@@ -3,18 +3,22 @@ import { assertPlainObject, assertString } from './_validate';
 
 export interface EventQuery {
   event_type?: string;
+  event_types?: string[];
   since?: string;
   until?: string;
   limit?: number;
   before_event_id?: string;
   after_event_id?: string;
   thread_id?: string;
+  thread_ids?: string[];
   event_id?: string;
 }
 
 export function buildEventQueryString(params: EventQuery): string {
   const qs = new URLSearchParams();
   if (params.event_type) qs.set('event_type', params.event_type);
+  if (params.event_types !== undefined) qs.set('event_types', params.event_types?.join(',') ?? '');
+  if (params.thread_ids !== undefined) qs.set('thread_ids', params.thread_ids?.join(',') ?? '');
   if (params.since) qs.set('since', params.since);
   if (params.until) qs.set('until', params.until);
   if (params.limit != null) qs.set('limit', String(params.limit));

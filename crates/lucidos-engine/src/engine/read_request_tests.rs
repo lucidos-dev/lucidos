@@ -59,8 +59,6 @@ async fn start_chat_thread(bus: &EventBus, thread_id: Uuid) {
     .unwrap();
 }
 
-/// `ThreadReplySeen` is recorded only on a real flip, so a second device
-/// seeing the same reply adds nothing.
 #[tokio::test]
 async fn a_sighting_is_recorded_once_per_request() {
     let (pool, db_name) = setup_test_db().await;
@@ -88,8 +86,6 @@ async fn a_sighting_is_recorded_once_per_request() {
     teardown_test_db(&db_name).await;
 }
 
-/// A sighting taken before a newer request is stale: it records nothing and
-/// leaves the newer request pending.
 #[tokio::test]
 async fn a_sighting_older_than_a_new_request_clears_nothing() {
     let (pool, db_name) = setup_test_db().await;
@@ -101,7 +97,6 @@ async fn a_sighting_older_than_a_new_request_clears_nothing() {
         .await
         .unwrap();
     let seen_at = summary_version(&pool, thread_id).await;
-    // A newer request rides a newer reply, which moves the summary on.
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::ResponseGenerated {
@@ -137,7 +132,6 @@ async fn a_sighting_older_than_a_new_request_clears_nothing() {
     teardown_test_db(&db_name).await;
 }
 
-/// The request names the agent thread that asked, as an agent archive does.
 #[tokio::test]
 async fn a_request_names_the_asking_thread() {
     let (pool, db_name) = setup_test_db().await;
@@ -192,8 +186,6 @@ async fn seen_devices(pool: &PgPool, thread_id: Uuid) -> (bool, Vec<String>) {
     .unwrap()
 }
 
-/// On a team gateway a sighting is one person's: Sam reading on one device
-/// clears the request on Sam's other device, and leaves it for Kim.
 #[tokio::test]
 async fn a_person_sees_a_reply_for_themselves_only() {
     let (pool, db_name) = setup_test_db().await;
@@ -228,7 +220,6 @@ async fn a_person_sees_a_reply_for_themselves_only() {
         (true, vec!["sam-phone".to_string(), "kim-phone".to_string()])
     );
 
-    // A new request is unread for everyone again.
     record_agent_read_decision(&bus, thread_id, ReadDecision::Requested, false)
         .await
         .unwrap();

@@ -1,31 +1,19 @@
-//! Inputs a read-only copy of a coding-agent session starts with.
-
 use std::path::PathBuf;
 
 use uuid::Uuid;
 
-/// Why a side question got no answer.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SideQuestionFailure {
-    /// The thread cannot take side questions. The text tells the user why.
     Refused(&'static str),
-    /// The ask names an image this workspace never received.
     UnknownImage(String),
-    /// A side question with this id is running or was answered. Only a
-    /// failed one may be asked again.
     AlreadyAsked,
-    /// Nothing asked with this id on the thread, so there is nothing to dismiss.
     NotAsked,
-    /// The agent could not answer. The text says what went wrong.
     Failed(String),
 }
 
-/// What a session copy needs: the thread's session and the flags its main
-/// session runs with. Side questions and the cache keep-alive ask one.
 pub struct SessionCopy {
     pub cwd: PathBuf,
     pub session_id: String,
-    /// What the session's latest spawn appended, when this engine saw it.
     pub system_prompt: Option<String>,
     pub account_pin: Option<crate::runtime::AccountPin>,
     pub model: Option<String>,
@@ -40,13 +28,10 @@ pub struct SessionCopy {
 }
 
 impl SessionCopy {
-    /// Whether the copy carries what the session's spawn appended. Without it
-    /// the copy's prefix differs from the session's, so it misses the cache.
     pub(crate) fn shares_the_prefix(&self) -> bool {
         self.system_prompt.is_some()
     }
 
-    /// The copy's spawn: the session's own flags, resuming its session.
     pub fn spawn_args<'a>(
         &'a self,
         workspace_path: &'a std::path::Path,
@@ -79,9 +64,7 @@ impl SessionCopy {
         }
     }
 
-    /// The model to price a reply at: the one its copy named, else the
-    /// session's own.
-    pub fn model_of(&self, reply: &crate::runtime::claude_code::SessionCopyReply) -> String {
+    pub fn model_of(&self, reply: &crate::runtime::SessionCopyReply) -> String {
         reply
             .model
             .clone()

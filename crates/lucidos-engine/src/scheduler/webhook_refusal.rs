@@ -1,4 +1,4 @@
-//! The periodic refusal check: read each hook's own record, judge it, report it.
+//! INVARIANT: The periodic refusal check: read each hook's own record, judge it, report it.
 //!
 //! # It has no gates, and that is the load-bearing part
 //!
@@ -32,7 +32,7 @@ use crate::core::{Webhook, WebhookStore};
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::types::SharedEngine;
 
-/// Every 15 minutes, on the ingress check's own cadence.
+/// INVARIANT: Every 15 minutes, on the ingress check's own cadence.
 ///
 /// The two readings are independent but they answer one question between them,
 /// so a user comparing the timeline sees them at the same marks.
@@ -57,7 +57,6 @@ impl Drop for CheckGuard {
     }
 }
 
-/// One refusal check, registered on [`WEBHOOK_REFUSAL_CRON`].
 pub(crate) async fn run_webhook_refusal_check(engine: SharedEngine, pool: PgPool) {
     let Some(_guard) = CheckGuard::try_acquire() else {
         log_legacy!("[WebhookRefusal] Skipping run; the previous cycle is still going");
@@ -71,7 +70,7 @@ pub(crate) async fn run_webhook_refusal_check(engine: SharedEngine, pool: PgPool
     }
 }
 
-/// The cycle proper.
+/// INVARIANT: The cycle proper.
 ///
 /// A read that fails stops the whole cycle rather than judging what it did
 /// get. Half the hooks is not a reading. Retracting a live fault over a failed
@@ -95,11 +94,6 @@ async fn run_cycle(
     Ok(())
 }
 
-/// What this reading should announce, if anything.
-///
-/// Pure, so every rule it applies is testable against hand-built rows. It
-/// returns the events themselves rather than a private decision type, which is
-/// what stops the plan and the emit drifting apart.
 fn plan(hooks: &[Webhook], declared: &HashMap<String, StandingRefusal>) -> Vec<SystemEvent> {
     let mut out: Vec<SystemEvent> = hooks
         .iter()
@@ -116,7 +110,7 @@ fn plan(hooks: &[Webhook], declared: &HashMap<String, StandingRefusal>) -> Vec<S
         })
         .collect();
 
-    // A declaration whose hook is gone has nothing left to judge, and nothing
+    // INVARIANT: A declaration whose hook is gone has nothing left to judge, and nothing
     // else will ever retract it. Sweeping here is what keeps a deleted hook's
     // bar from standing for good.
     let live: std::collections::HashSet<String> =
@@ -125,8 +119,6 @@ fn plan(hooks: &[Webhook], declared: &HashMap<String, StandingRefusal>) -> Vec<S
         .iter()
         .filter(|(id, _)| !live.contains(*id))
         .collect();
-    // A HashMap has no order, and two events written in one cycle are ordered
-    // by nothing else. Sorting keeps the timeline reproducible.
     orphans.sort_by(|a, b| a.0.cmp(b.0));
     out.extend(orphans.into_iter().filter_map(|(id, said)| {
         announce(
@@ -140,7 +132,6 @@ fn plan(hooks: &[Webhook], declared: &HashMap<String, StandingRefusal>) -> Vec<S
     out
 }
 
-/// One decision, as the event it becomes.
 fn announce(
     webhook_id: &str,
     webhook_name: &str,
@@ -166,8 +157,6 @@ fn announce(
                 refusing_secs: run.map_or(0, refusing_secs),
             })
         }
-        // `Recover` is only reached with a declaration in hand, so the run it
-        // reports is whatever that declaration named.
         Decision::Recover(resolution) => {
             declared.map(|said| SystemEvent::WebhookDeliveriesRecovered {
                 webhook_id: webhook_id.to_string(),
@@ -181,7 +170,6 @@ fn announce(
     }
 }
 
-/// What the cycle writes to the log for one announcement.
 fn cycle_line(event: &SystemEvent) -> String {
     match event {
         SystemEvent::WebhookDeliveriesRefused {
@@ -208,17 +196,11 @@ fn cycle_line(event: &SystemEvent) -> String {
     }
 }
 
-/// What the timeline says about one hook right now.
-///
-/// Deliberately thin. The declaration decides WHETHER a fault stands, and the
-/// live row describes it. So the descriptive half of the payload is read by
-/// nobody and is not carried here. What survives is what a retraction needs to
-/// pair itself with the declaration it retracts.
 #[derive(Debug, Clone)]
 pub struct StandingRefusal {
     pub webhook_name: String,
     pub declared: Declared,
-    /// How long the run has been going by now, in seconds.
+    /// INVARIANT: How long the run has been going by now, in seconds.
     ///
     /// The declaration's own age plus the age of the row carrying it, which is
     /// the WHOLE run rather than the part since it was announced. Nothing is
@@ -228,32 +210,16 @@ pub struct StandingRefusal {
     pub refusing_secs: i64,
 }
 
-/// The `WebhookDeliveriesRefused` fields this engine reads back.
-///
-/// Unlisted fields are ignored, which is what keeps the reader working against
-/// a payload a newer engine widened.
 #[derive(Debug, Deserialize)]
 struct RefusedPayload {
     webhook_id: String,
     webhook_name: String,
     cause: RefusalCause,
     refusing_since: chrono::DateTime<chrono::Utc>,
-    /// How long the run had been going when this was written, measured then by
-    /// Postgres. `0` for a payload from before the field existed.
     #[serde(default)]
     refusing_secs: i64,
 }
 
-/// Every standing refusal, keyed by webhook id.
-///
-/// The newest of the two events per hook decides, which is why the window is
-/// `DISTINCT ON`. Unlike the ingress declaration this is per hook rather than
-/// global: the ingress is one funnel in front of everything, and a refusal
-/// belongs to the one hook that is doing the refusing.
-///
-/// Postgres computes the row's age, per ADR 0053, and it is added to the age
-/// the payload already carried. The same clock measured both halves, and
-/// neither is a host reading.
 pub async fn declared_refusals(
     pool: &PgPool,
 ) -> Result<HashMap<String, StandingRefusal>, sqlx::Error> {
@@ -287,12 +253,6 @@ pub async fn declared_refusals(
         .collect())
 }
 
-/// The refusal a stored payload declares.
-///
-/// A recovery declares nothing. Neither does a payload this engine cannot
-/// read: an unknown `cause`, or a `refusing_since` that will not parse, would
-/// pin a fault nothing can name or date. That case is self-repairing, because
-/// the next cycle re-declares from the row.
 fn parse_declaration(event_type: &str, data: &serde_json::Value) -> Option<RefusedPayload> {
     if event_type != "WebhookDeliveriesRefused" {
         return None;
@@ -300,7 +260,6 @@ fn parse_declaration(event_type: &str, data: &serde_json::Value) -> Option<Refus
     serde_json::from_value(data.clone()).ok()
 }
 
-/// The cause, for a log line.
 fn cause_word(cause: RefusalCause) -> &'static str {
     match cause {
         RefusalCause::Disabled => "it is switched off",
@@ -308,7 +267,6 @@ fn cause_word(cause: RefusalCause) -> &'static str {
     }
 }
 
-/// The resolution, for a log line.
 fn resolution_word(resolution: Resolution) -> &'static str {
     match resolution {
         Resolution::Accepted => "a delivery verified",

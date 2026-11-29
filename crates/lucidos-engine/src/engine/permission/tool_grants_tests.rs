@@ -25,7 +25,6 @@ fn by_card(thread_id: Option<Uuid>) -> ChangedBy {
     }
 }
 
-/// Run the boot import for one lane and return its result.
 async fn ensure_imported(bus: &EventBus, dir: &Path, file: GrantFile) -> Result<(), BoxError> {
     let _guard = STANDING_LOCK.lock().await;
     import_locked(bus, dir, file).await
@@ -47,8 +46,6 @@ async fn import_events(pool: &sqlx::PgPool, file: GrantFile) -> i64 {
     .unwrap()
 }
 
-/// Every line of the file becomes a standing row, once. A second boot imports
-/// nothing more, and the file is deleted after import.
 #[tokio::test]
 async fn the_import_moves_each_line_into_a_row_exactly_once() {
     let (pool, db) = setup_test_db().await;
@@ -78,8 +75,6 @@ async fn the_import_moves_each_line_into_a_row_exactly_once() {
     teardown_test_db(&db).await;
 }
 
-/// A committed import with its original file still on disk is the crash
-/// window. Boot removes the file without restoring a revoked grant.
 #[tokio::test]
 async fn boot_retries_cleanup_of_a_committed_import() {
     let (pool, db) = setup_test_db().await;
@@ -198,6 +193,7 @@ async fn boot_retires_open_and_queued_legacy_reviews_without_changing_grants() {
                 multi_select: false,
                 owner_approval: None,
                 permission_request,
+                hook_input: None,
             },
         )
         .await;
@@ -228,9 +224,6 @@ async fn boot_retires_open_and_queued_legacy_reviews_without_changing_grants() {
     teardown_test_db(&db).await;
 }
 
-/// Each lane's rows hold exactly the lines its file granted, whatever their
-/// shape. The matcher reads the same lines, so no grant widens or drops.
-/// Nothing in the import touches a trigger.
 #[tokio::test]
 async fn the_import_keeps_every_line_shape_verbatim_in_every_lane() {
     let (pool, db) = setup_test_db().await;
@@ -278,7 +271,6 @@ async fn the_import_keeps_every_line_shape_verbatim_in_every_lane() {
     teardown_test_db(&db).await;
 }
 
-/// Two boots racing the import still import once.
 #[tokio::test]
 async fn concurrent_imports_import_once() {
     let (pool, db) = setup_test_db().await;
@@ -300,7 +292,6 @@ async fn concurrent_imports_import_once() {
     teardown_test_db(&db).await;
 }
 
-/// A file that cannot be read is not imported, and grants nothing.
 #[tokio::test]
 async fn an_unreadable_file_is_not_imported_and_grants_nothing() {
     let (pool, db) = setup_test_db().await;
@@ -318,7 +309,6 @@ async fn an_unreadable_file_is_not_imported_and_grants_nothing() {
     teardown_test_db(&db).await;
 }
 
-/// The event and rows roll back together, leaving the file for the next boot.
 #[tokio::test]
 async fn failed_projection_leaves_the_import_file_in_place() {
     let (pool, db) = setup_test_db().await;
@@ -352,7 +342,6 @@ async fn failed_projection_leaves_the_import_file_in_place() {
     teardown_test_db(&db).await;
 }
 
-/// A revoked line stays revoked across a reboot after the file is consumed.
 #[tokio::test]
 async fn a_revoked_line_stays_revoked_after_a_reboot() {
     let (pool, db) = setup_test_db().await;
@@ -376,7 +365,6 @@ async fn a_revoked_line_stays_revoked_after_a_reboot() {
     teardown_test_db(&db).await;
 }
 
-/// A pattern with a control character cannot be stored as one editor line.
 #[tokio::test]
 async fn a_line_with_a_control_character_is_refused() {
     let (pool, db) = setup_test_db().await;
@@ -398,8 +386,6 @@ async fn a_line_with_a_control_character_is_refused() {
     teardown_test_db(&db).await;
 }
 
-/// "Allow for this thread" is a durable row held by that thread. Another
-/// thread never sees it, and a fresh bus after a restart still does.
 #[tokio::test]
 async fn a_thread_grant_binds_only_its_own_thread() {
     let (pool, db) = setup_test_db().await;
@@ -422,8 +408,6 @@ async fn a_thread_grant_binds_only_its_own_thread() {
     teardown_test_db(&db).await;
 }
 
-/// A standing grant made in a thread outlives that thread's delete. The thread
-/// it was granted in turns unknown, and the grant keeps granting.
 #[tokio::test]
 async fn a_standing_grant_outlives_the_thread_it_was_made_in() {
     let (pool, db) = setup_test_db().await;
@@ -453,8 +437,6 @@ async fn a_standing_grant_outlives_the_thread_it_was_made_in() {
     teardown_test_db(&db).await;
 }
 
-/// The coding-agent lane's old "Allow for this thread" grants lived only as
-/// resolution events. The import turns each into a row its thread holds.
 #[tokio::test]
 async fn old_coding_agent_thread_allows_import_as_thread_grants() {
     let (pool, db) = setup_test_db().await;
@@ -501,8 +483,6 @@ async fn old_coding_agent_thread_allows_import_as_thread_grants() {
     teardown_test_db(&db).await;
 }
 
-/// A card's allow pick lands where its scope says: a thread grant for this
-/// thread, a standing line for the narrow and broad picks.
 #[tokio::test]
 async fn a_card_allow_lands_by_its_scope() {
     let (pool, db) = setup_test_db().await;
@@ -527,8 +507,6 @@ async fn a_card_allow_lands_by_its_scope() {
     teardown_test_db(&db).await;
 }
 
-/// An old thread grant whose pattern is refused today is left out. Every other
-/// grant still imports, and the import lands once.
 #[tokio::test]
 async fn a_refused_old_thread_grant_never_blocks_the_import() {
     let (pool, db) = setup_test_db().await;
@@ -580,8 +558,6 @@ async fn a_refused_old_thread_grant_never_blocks_the_import() {
     teardown_test_db(&db).await;
 }
 
-/// A database read failure leaves the gate with no allows and gives Settings
-/// an error.
 #[tokio::test]
 async fn an_unreadable_database_never_hands_the_gate_back_to_the_file() {
     let (pool, db) = setup_test_db().await;

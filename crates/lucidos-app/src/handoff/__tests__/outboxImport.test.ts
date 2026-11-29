@@ -154,6 +154,26 @@ describe('native outbox import', () => {
     });
   });
 
+  it('leaves the native payload available for replay while its last write is pending', async () => {
+    const { target } = memoryTarget();
+    const payloads = [payload('e1')];
+    const invoke = desktop(payloads);
+    let writeStarted!: () => void;
+    const started = new Promise<void>(resolve => { writeStarted = resolve; });
+    let finishWrite!: () => void;
+    const written = new Promise<void>(resolve => { finishWrite = resolve; });
+    target.putPendingUpload = () => { writeStarted(); return written; };
+
+    const importing = importNativeOutbox(invoke, target);
+    await Promise.race([started, importing]);
+    try {
+      await settle();
+      expect(invoke.mock.calls).toEqual([[OUTBOX_HANDOFF_COMMANDS.take]]);
+    } finally { finishWrite(); }
+    await expect(importing).resolves.toBe(2);
+    expect(invoke).toHaveBeenLastCalledWith(OUTBOX_HANDOFF_COMMANDS.acknowledge, { payloads });
+  });
+
   it('acknowledges nothing when nothing is stored', async () => {
     const invoke = desktop([]);
     expect(await importNativeOutbox(invoke, memoryTarget().target)).toBe(0);

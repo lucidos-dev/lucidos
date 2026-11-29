@@ -98,9 +98,21 @@ describe('a grouping change', () => {
     const drawn = drawing!.firstElementChild as HTMLElement;
     expect(drawn.className).toBe('thread-view-drawing-list');
     expect(drawn.inert).toBe(true);
-    expect(drawn.querySelector('[id], [data-thread-nav], [data-flip-id]')).toBeNull();
+    expect(drawn.querySelector('.ongoing-grouping')).toBeNull();
     expect(q('.thread-drawer-body > .thread-drawer-list .ongoing-grouping')).not.toBeNull();
     expect(drawing!.nextElementSibling!.classList.contains('thread-filter-cover')).toBe(true);
+  });
+
+  it('starts a new cover on reversal while carrying the drawing already on screen', () => {
+    act(() => { groupingButton().click(); });
+    const first = q('.thread-view-drawing')!;
+    const content = first.firstElementChild!;
+    expect(host.querySelector('.thread-drawer-list .ongoing-grouping')).not.toBeNull();
+    act(() => { groupingButton().click(); });
+    const next = q('.thread-view-drawing')!;
+    expect(next).not.toBe(first);
+    expect(next.firstElementChild).toBe(content);
+    expect(next.querySelector('.ongoing-grouping')).toBeNull();
   });
 
   it('drops the drawing on the cover fuse', () => {
@@ -141,6 +153,26 @@ describe('drawLeavingList', () => {
     document.body.appendChild(pane);
     expect(drawLeavingList(list)).toBeNull();
     pane.remove();
+  });
+
+  it('copies visible rows but not a departure layer whose animation cannot be cloned', () => {
+    const list = document.createElement('div');
+    list.style.visibility = 'visible';
+    list.innerHTML = '<div>Visible row</div><div class="flip-departure-layer">Leaving row</div>';
+    const drawing = drawLeavingList(list);
+    expect(drawing?.node.textContent).toBe('Visible row');
+    expect(list.querySelector('.flip-departure-layer')).not.toBeNull();
+  });
+
+  it('strips lookup identities from the drawing without changing the live list', () => {
+    const list = document.createElement('div');
+    list.style.visibility = 'visible';
+    list.id = 'live-list';
+    list.innerHTML = '<div id="live-row" data-thread-nav="thread" data-flip-id="row">Row</div>';
+    const drawing = drawLeavingList(list);
+    expect(drawing?.node.hasAttribute('id')).toBe(false);
+    expect(drawing?.node.querySelector('[id], [data-thread-nav], [data-flip-id]')).toBeNull();
+    expect(list.querySelector('#live-row[data-thread-nav][data-flip-id]')).not.toBeNull();
   });
 
   it('draws nothing for an empty list, as on a collapsed drawer', () => {

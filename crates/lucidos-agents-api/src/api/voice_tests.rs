@@ -1,12 +1,13 @@
 use super::*;
-use crate::api::voice_ticket::{mint, CallTickets, NOT_FROM_THE_SHELL};
+use crate::api::socket_ticket::SocketTickets;
+use crate::api::voice_ticket::{mint, NOT_FROM_THE_SHELL};
 use crate::core::subprocess_origin::{
     init_agent_origin_secret, mint_agent_origin_token, HEADER_AGENT_ORIGIN_TOKEN,
+    QUERY_SOCKET_TICKET,
 };
 use crate::engine::thread_events::MessageOrigin;
 use crate::test_support::{setup_test_db, teardown_test_db};
 use crate::voice::registry::LiveVoiceSessions;
-use crate::voice::QUERY_CALL_TICKET;
 
 const OWNERS_PHONE: &str = "owners-phone";
 const OWNERS_LAPTOP: &str = "owners-laptop";
@@ -24,7 +25,7 @@ fn device_headers(device_id: &str) -> HeaderMap {
 }
 
 fn call_uri(thread_id: Uuid, ticket: Option<&str>) -> Uri {
-    let ticket = ticket.map_or(String::new(), |t| format!("&{QUERY_CALL_TICKET}={t}"));
+    let ticket = ticket.map_or(String::new(), |t| format!("&{QUERY_SOCKET_TICKET}={t}"));
     format!("/voice?thread_id={thread_id}{ticket}")
         .parse()
         .expect("a valid URI")
@@ -32,14 +33,14 @@ fn call_uri(thread_id: Uuid, ticket: Option<&str>) -> Uri {
 
 struct Line {
     sessions: LiveVoiceSessions,
-    tickets: CallTickets,
+    tickets: SocketTickets,
 }
 
 impl Line {
     fn new() -> Self {
         Self {
             sessions: LiveVoiceSessions::new(),
-            tickets: CallTickets::new(),
+            tickets: SocketTickets::new(),
         }
     }
 

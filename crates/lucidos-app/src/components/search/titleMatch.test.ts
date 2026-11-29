@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { bestFirst, rankByTitle, titleRank, type TitleRank } from './titleMatch';
+import { bestFirst, rankByTitle, titleRank, TITLE_MATCH_LEVELS, type TitleRank } from './titleMatch';
+import engineTitleMatch from '../../../../lucidos-engine/src/engine/title_match.rs?raw';
 import fixture from '../../generated/title-match-fixture.json';
 
 interface FixtureCase {
@@ -9,6 +10,13 @@ interface FixtureCase {
 }
 
 describe('titleRank agrees with the engine', () => {
+  it('orders match levels the same way as the Rust enum', () => {
+    const variants = engineTitleMatch.match(/\benum TitleMatch\s*\{([^}]+)\}/)?.[1];
+    const kebab = (name: string) => name.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
+    const levels = [...(variants ?? '').matchAll(/^\s*([A-Z]\w+),\s*$/gm)].map(([, name]) => kebab(name));
+    expect(levels).toEqual(TITLE_MATCH_LEVELS);
+  });
+
   it.each(fixture as FixtureCase[])('"$title" for "$query"', ({ title, query, expected }) => {
     const rank = titleRank(title, query);
     expect(rank.level).toBe(expected.level);

@@ -1,9 +1,3 @@
-//! User corrections to long-term memory: the `MemoryCorrected` event that
-//! records one, and the rebuild replay that re-applies it.
-//!
-//! The event is the authority. A rebuild re-extracts facts from the same
-//! source events, so without it every corrected fact comes back.
-
 use crate::core::EventRow;
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
@@ -18,18 +12,18 @@ use super::scoring::{MEMORY_DEDUP_CANDIDATES, MEMORY_DEDUP_THRESHOLD, MEMORY_SUP
 
 pub const MEMORY_CORRECTED: &str = "MemoryCorrected";
 
-/// How close a re-extracted entry must sit to the one the user removed. High,
+/// INVARIANT: How close a re-extracted entry must sit to the one the user removed. High,
 /// because the replay has no LLM to confirm a match: it must only ever catch
 /// the same fact again, never a neighbour of it.
 const REPLAY_SIMILARITY: f32 = 0.85;
 
 const CORRECTION_TOPIC: &str = "Memory Correction";
 
-/// One of the four built-in v5 namespaces, the same one the other derived-id
+/// INVARIANT: One of the four built-in v5 namespaces, the same one the other derived-id
 /// sites use (`core::image_described_backfill`, `core::aux_context_backfill`).
 const CORRECTION_NAMESPACE: Uuid = Uuid::NAMESPACE_OID;
 
-/// Record a correction before anything is deleted, and return its event id.
+/// INVARIANT: Record a correction before anything is deleted, and return its event id.
 ///
 /// Recording first makes the event the checkpoint: if a delete then fails, the
 /// next rebuild still applies the correction the user asked for.
@@ -56,7 +50,7 @@ pub async fn record_correction(
         .ok_or_else(|| "MemoryCorrected was not persisted".into())
 }
 
-/// Write the corrected fact under the identity its replay will reuse, so a
+/// INVARIANT: Write the corrected fact under the identity its replay will reuse, so a
 /// rebuild upserts this row instead of adding a second copy.
 pub async fn index_correction(
     index: &PgVectorIndex,
@@ -83,9 +77,6 @@ pub async fn index_correction(
         .await
 }
 
-/// What the replay reads from a `MemoryCorrected` payload. Current rows wrap
-/// it in the `SystemEvent` `data` envelope and carry `removed`. Rows from the
-/// retired factory are flat and carry only `deleted_summaries`.
 #[derive(Deserialize)]
 struct RecordedCorrection {
     #[serde(default)]
@@ -105,15 +96,14 @@ impl RecordedCorrection {
     }
 }
 
-/// When a replay may remove an entry. Only one that came back: written after
+/// INVARIANT: When a replay may remove an entry. Only one that came back: written after
 /// the correction, from a source that predates it. Anything already there when
 /// the user corrected was judged then, and a fact stated again afterwards is
 /// new information, not the wrong fact.
 #[derive(Clone, Copy)]
 struct ReplayWindow {
-    /// The event's `created`, on the database clock that stamps a source event.
+    /// INVARIANT: The event's `created`, on the database clock that stamps a source event.
     corrected_at: DateTime<Utc>,
-    /// The engine clock that stamps `memory_entries.created_at`.
     recorded_at: DateTime<Utc>,
 }
 
@@ -123,7 +113,7 @@ impl ReplayWindow {
     }
 }
 
-/// Rebuild Phase 3: re-apply every correction, oldest first.
+/// INVARIANT: Rebuild Phase 3: re-apply every correction, oldest first.
 pub async fn replay_corrections(
     index: &PgVectorIndex,
     embedder: &dyn EmbeddingProvider,
@@ -159,10 +149,6 @@ pub async fn replay_corrections(
     }
 }
 
-/// Entries that say what a removed one said, found two ways. The same source
-/// catches a re-extraction, since a rebuild keeps the source and not the id.
-/// The folding rule catches copies from other sources that live extraction had
-/// merged into the removed entry, but a concurrent rebuild wrote separately.
 async fn re_extracted_matches(
     index: &PgVectorIndex,
     embedder: &dyn EmbeddingProvider,
@@ -184,7 +170,7 @@ async fn re_extracted_matches(
     matches
 }
 
-/// Entries live extraction would have folded into the removed one: a near
+/// INVARIANT: Entries live extraction would have folded into the removed one: a near
 /// duplicate it skips, or a close entry sharing an entity that it supersedes.
 ///
 /// Extraction weighs a batch only against what was stored before it, so the
@@ -222,9 +208,6 @@ async fn folded_matches(
         .collect()
 }
 
-/// The removed fact as its own source re-extracted it: the closest entry from
-/// that source that came back, if it sits within `REPLAY_SIMILARITY`. Only the
-/// closest, since one extraction also yields sibling facts that stood beside it.
 async fn same_source_match(
     index: &PgVectorIndex,
     embedder: &dyn EmbeddingProvider,
@@ -275,8 +258,6 @@ async fn entries_by_id(index: &PgVectorIndex, ids: impl Iterator<Item = Uuid>) -
     entries
 }
 
-/// Rows from the retired factory name no source: match on the removed text
-/// alone.
 async fn legacy_matches(
     index: &PgVectorIndex,
     embedder: &dyn EmbeddingProvider,
@@ -321,10 +302,6 @@ async fn delete_returned(index: &PgVectorIndex, matches: Vec<MemoryEntry>, windo
     }
 }
 
-/// The id and source of the entry a correction writes. The id derives from
-/// the event, so every replay upserts one row rather than adding a copy. The
-/// source is the event itself, so `sources_indexed` sees the row and "View
-/// source" resolves it.
 fn correction_entry_identity(event_id: Uuid) -> (Uuid, MemorySource) {
     let key = format!("memory-correction:{event_id}");
     (

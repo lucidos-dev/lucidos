@@ -1,11 +1,3 @@
-//! The landing lane as clients see it: the open lane batch with its step, and
-//! the changes waiting for the next batch. `GET /api/v1/changes` and every
-//! `ChangesUpdated` frame carry it as `landing_lane`.
-//!
-//! The driver publishes it after every message it handles, so it is always
-//! the driver's own lane. A restart starts it empty until recovery restores
-//! the lane.
-
 use super::state::Lane;
 use uuid::Uuid;
 
@@ -13,9 +5,6 @@ pub use crate::engine::thread_events::landing_lane::{
     ArrivalHoldSnapshot, LaneSnapshot, LaneStep, OpenBatchSnapshot, RemoteLaneEntry,
 };
 
-/// The snapshot of `lane`. `landing` is the batch the driver is landing,
-/// from its lane thread's clean finish until it lands or goes back to the
-/// lane thread.
 pub(crate) fn snapshot_of(lane: &Lane, landing: Option<Uuid>) -> LaneSnapshot {
     LaneSnapshot {
         setting: Default::default(),
@@ -98,8 +87,6 @@ mod tests {
         assert_eq!(snapshot, LaneSnapshot::default());
     }
 
-    /// The open batch names its lane thread and the members still to land.
-    /// What waits behind it is listed apart, in order.
     #[test]
     fn the_snapshot_holds_the_open_batch_and_what_waits_behind_it() {
         let mut lane = lane_with_batch(vec![member(1), member(2)]);
@@ -125,8 +112,6 @@ mod tests {
         );
     }
 
-    /// While the batch hardens again, the snapshot names it as the holder
-    /// and lists what it holds. No hold, no key on the wire.
     #[test]
     fn the_snapshot_names_the_batch_that_holds_arrivals() {
         let mut lane = lane_with_batch(vec![member(1)]);
@@ -148,8 +133,6 @@ mod tests {
         assert!(unheld.get("arrival_hold").is_none());
     }
 
-    /// While a press hands changes over, what conflicts waits with no batch
-    /// open, and the snapshot says the lane gathers.
     #[test]
     fn the_snapshot_says_when_the_lane_gathers_a_press() {
         let mut lane = Lane::default();
@@ -163,8 +146,6 @@ mod tests {
         assert_eq!(json["gathering"], true);
     }
 
-    /// The step reads `landing` only while the driver lands this batch. A
-    /// marker for another batch, or none, reads `resolving`.
     #[test]
     fn the_step_is_landing_only_while_the_lane_lands_this_batch() {
         let lane = lane_with_batch(vec![member(1)]);
@@ -174,8 +155,6 @@ mod tests {
         assert_eq!(step(Some(BATCH)), LaneStep::Landing);
     }
 
-    /// A member announced as landed leaves the batch's list while the batch
-    /// is still open.
     #[test]
     fn a_landed_member_leaves_the_open_batch() {
         let mut lane = lane_with_batch(vec![member(1), member(2)]);
@@ -184,7 +163,6 @@ mod tests {
         assert_eq!(batch.members, vec![id(2)]);
     }
 
-    /// The wire shape clients read: snake_case keys and step values.
     #[test]
     fn the_wire_shape_is_snake_case() {
         let lane = lane_with_batch(vec![member(1)]);
@@ -202,8 +180,6 @@ mod tests {
         assert!(empty.get("waiting_for_origin").is_none());
     }
 
-    /// While `origin` holds the lane, the snapshot carries why, for the
-    /// client to show beside what waits.
     #[test]
     fn the_snapshot_says_why_origin_holds_the_lane() {
         let mut lane = Lane::default();

@@ -59,14 +59,6 @@ fn safari_user_agent() -> &'static str {
     })
 }
 
-/// Label prefix for a preview's child webview, the sibling of
-/// `app_window::APP_WINDOW_PREFIX`.
-///
-/// The ACL boundary for arbitrary third-party content is scoped on this exact
-/// string: `capabilities/panel-preview.json` globs `url-preview-*`. Renaming
-/// the label without the capability denies the three report commands, so the
-/// title and URL stop updating and a content read times out. Named here, and
-/// the ACL tests build their fixtures from it, so a rename cannot pass green.
 pub(crate) const PREVIEW_LABEL_PREFIX: &str = "url-preview-";
 
 /// One `webview_get_content` waiting on the page it asked to read.

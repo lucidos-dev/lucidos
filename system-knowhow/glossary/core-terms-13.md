@@ -31,7 +31,9 @@ It is a toggle, not a hold-to-talk microphone: the microphone stays open for the
 
 **Holding it picks which microphone a call opens**, from those this browser can see. Otherwise a call takes the system default, which on a Mac can be a nearby iPhone. The choice is per device and applies from your next call.
 
-**Three things hide it, and a live call overrides them all**, so you never lose the ring-off button. Voice ships off; Settings → Models → Voice is the switch. Every thread but the home thread draws no handset. And a workspace opened through another gateway draws none, because that relay carries no call.
+A live call keeps the control visible so you can always hang up. Start a call
+from the home thread with the Lucidos Agent. Voice ships off. Turn it on in
+Settings → Models → Voice.
 See also: *voice session*, *home thread*.
 
 ### Voice session
@@ -82,7 +84,7 @@ See also: *quiet pick*, *quiet reply*, *wake question*.
 An answer that picks only *quiet options* and types no text beside them. It ends the turn rather than waking the agent.
 
 ### Quiet reply
-A fixed acknowledgement a *quiet option* carries, written by the agent when it asked, such as "Then everything is set up correctly." A *quiet pick* shows it as the agent's final reply, and no model call writes it. The Lucidos Agent and Codex write it as `quiet_reply`, and Claude Code as `[quiet: <reply>]`, which ends at the first `]`. A pick of several quiet options shows their replies in option order, one per paragraph. Only a quiet option may carry one. A Claude Code or Codex agent that is no longer running shows no reply, and neither does a turn the user stopped.
+A fixed acknowledgement a *quiet option* carries, written by the agent when it asked, such as "Then everything is set up correctly." A *quiet pick* shows it as the agent's final reply, and no model call writes it. The Lucidos Agent, Codex and Pi write it as `quiet_reply`, and Claude Code as `[quiet: <reply>]`, which ends at the first `]`. A pick of several quiet options shows their replies in option order, one per paragraph. Only a quiet option may carry one. A coding agent that is no longer running shows no reply, and neither does a turn the user stopped.
 
 ### Release notice
 What a release asks you to know or do after upgrading. A release has one notice, with a summary for each item that applies to the workspace. Most releases carry none. The release notes in *What's New* describe what changed.
@@ -109,16 +111,16 @@ One exception applies when the desktop app is open on the Mac that runs the work
 
 An offered version is newer than the running binary, so its notes are not in that binary's history. They arrive with the update check. So the offer's notes appear only where a real update is pending, and never fall back to the installed list. That would show your CURRENT version's contents under the heading of the one you were about to install.
 
-Three ways in. The Lucidos menu's version row opens it (tap the Lucidos mark in the header). That row carries a dot until this device reads the notes for the release it runs; the dot is per device. The update notice on Settings > System > Overview links here too, as does the update toast, next to Update & restart.
+Three ways in. The Lucidos menu's version row opens it (tap the Lucidos mark in the header). That row carries a dot until this device reads the notes for the release it runs; the dot is per device. The update notice on Settings > Updates & Installs links here too, as does the update toast, next to Update & restart.
 
 The two update links open the release they announced, since they answer "what is in it". They open the panel at the top, so an offer never lands you mid-list. Every other way in opens the release you are running.
 
 ### System attention badge
-A small blue dot on the way into **Settings > System**, saying something there awaits you. It appears at every step in: the hamburger that opens the menu drawer, that drawer's **Settings** row, the **System** row, and the page's own row in the System list.
+A small blue dot on the way into **Settings**, saying something there awaits you. It appears at every step in: the hamburger that opens the menu drawer, that drawer's **Settings** row, and the row of the page that holds the work.
 
-Two things raise it, on two pages. A Lucidos update you can take is *What's New*. An unanswered *release notice* is **Release Notices**. Both are work, which separates the dot from news you might simply read. Hovering the hamburger says which.
+Two things raise it, on two pages. A Lucidos update you can take dots **Settings > Updates & Installs**. An unanswered *release notice* dots **Settings > System** and its **Release Notices** row. Both are work, which separates the dot from news you might simply read. Hovering the hamburger says which.
 
-Upstream of those pages one dot stands for both. On a System row it means work on that row's page, so an update never dots Release Notices.
+Upstream of those pages one dot stands for both. On a Settings row it means work on that row's page, so an update never dots System.
 
 **It clears by being acted on, never by being seen.** Install the update or answer the notice and it goes. Opening and closing the panel changes nothing, nor does closing the release notice card.
 

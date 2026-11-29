@@ -61,6 +61,7 @@ instead of writing.
 import csv
 import json
 import math
+import re
 import statistics
 import sys
 from datetime import date
@@ -68,7 +69,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 TARGET = ROOT / "crates/lucidos-core/src/llm/rung_estimates.json"
-PRICE_TABLE = ROOT / "crates/lucidos-core/src/llm/model_prices.json"
+PRICE_TABLE = TARGET.with_name("model_prices.json")
+PI_MENU = TARGET.with_name("pi_menu_options.json")
+PREFERENCES = ROOT / "crates/lucidos-core/src/core/preference_catalog.rs"
+
+
+def pi_default():
+    catalog = PREFERENCES.read_text()
+    defaults = []
+    for name in ("MODEL_PI", "REASONING_PI"):
+        spec = catalog.split(f"pub const {name}:", 1)[1].split("\n});", 1)[0]
+        defaults.append(re.search(r'PrefDefault::Value\("([^"]+)"\)', spec)[1])
+    return tuple(defaults)
 
 SOURCE = (
     "Lucidos estimate from Artificial Analysis (artificialanalysis.ai): its "
@@ -86,6 +98,7 @@ SHIPPED_DEFAULTS = {
     "chat": REFERENCE,
     "claude_code": REFERENCE,
     "codex": ("gpt-6.2-sol", "medium"),
+    "pi": pi_default(),
 }
 # Models whose coding index rows are ignored: the index measured them at one
 # effort only, so they take general, and max reads as xhigh. docs/temporary-measures.md.
@@ -130,7 +143,13 @@ MODELS = {
     "grok-4.20": ("Grok 4.20", {"chat": ["none", "low", "medium", "high"]}),
 }
 
-SURFACES = {"chat": "general", "claude_code": "coding", "codex": "coding"}
+# The curated Pi ids are Vertex Gemini rows. The engine checks each estimated
+# pair against the provider's supported_efforts.
+for row in json.loads(PI_MENU.read_text()):
+    surfaces = MODELS[row["value"]][1]
+    surfaces["pi"] = surfaces["chat"]
+
+SURFACES = {"chat": "general", "claude_code": "coding", "codex": "coding", "pi": "coding"}
 
 # The models the independent view fits against: AA's current index measures
 # each at every coding effort.

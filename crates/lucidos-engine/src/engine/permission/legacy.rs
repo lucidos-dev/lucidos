@@ -1,11 +1,3 @@
-//! The three tool-permission cards, read as permission requests (ADR 0664).
-//!
-//! Three cards ask before a tool call: the command guard's, a coding agent's
-//! and an MCP tool's. Each keeps its own events, consent route and grant file.
-//! This module reads an open card as a permission request over a typed
-//! [`super::Action`]. A batch and the owner's words then answer it through the card's
-//! own resolver, so it stores the same grant its button stores.
-
 use uuid::Uuid;
 
 pub use super::tool_grants::AnsweredBy;
@@ -18,7 +10,6 @@ use crate::engine::LucidosEngine;
 
 pub use crate::engine::thread_events::permission::legacy::{LegacyLane, LegacyPick};
 
-/// The patterns an MCP card's buttons store, keyed by scope.
 pub fn mcp_offer(server_id: &str, tool_name: &str) -> GrantOffer {
     use crate::engine::mcp_permission::derive_mcp_allow_pattern;
     let pattern = |scope| derive_mcp_allow_pattern(server_id, tool_name, scope);
@@ -31,8 +22,6 @@ pub fn mcp_offer(server_id: &str, tool_name: &str) -> GrantOffer {
     }
 }
 
-/// A pick's label and detail, as the engine words it. An Always allow names
-/// the line it stores. `None` when the card offers no such button.
 pub fn pick_words(pick: LegacyPick, offer: &GrantOffer) -> Option<(String, String)> {
     let line = pick.scope().and_then(|scope| offer.pattern(scope));
     match (pick, line) {
@@ -53,7 +42,6 @@ pub fn pick_words(pick: LegacyPick, offer: &GrantOffer) -> Option<(String, Strin
     }
 }
 
-/// The picks a card with `offer` draws, each with its label and detail.
 pub fn offered_picks(offer: &GrantOffer) -> Vec<(LegacyPick, String, String)> {
     LegacyPick::ALL
         .into_iter()
@@ -61,17 +49,13 @@ pub fn offered_picks(offer: &GrantOffer) -> Vec<(LegacyPick, String, String)> {
         .collect()
 }
 
-/// An open tool-permission card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LegacyCard {
     pub lane: LegacyLane,
     pub thread_id: Uuid,
     pub request_id: String,
-    /// When the card was asked, in the event order.
     pub sequence: i64,
-    /// What the card asks, as the engine reads it aloud.
     pub question: String,
-    /// The tool the card is about.
     pub tool_name: String,
     pub offer: GrantOffer,
 }
@@ -145,7 +129,6 @@ impl LegacyCard {
         })
     }
 
-    /// The card a request event asks, or `None` for any other event.
     pub fn from_event(thread_id: Uuid, sequence: i64, event: &ThreadEvent) -> Option<Self> {
         let lane = match event {
             ThreadEvent::CommandPermissionRequested { .. } => LegacyLane::Command,
@@ -157,7 +140,6 @@ impl LegacyCard {
         Self::from_payload(lane, thread_id, sequence, &payload)
     }
 
-    /// The card's buttons as question options, with stable engine ids.
     pub fn options(&self) -> Vec<(LegacyPick, QuestionOption)> {
         offered_picks(&self.offer)
             .into_iter()
@@ -176,7 +158,6 @@ impl LegacyCard {
             .collect()
     }
 
-    /// The pick an engine option id names, when this card offers it.
     pub fn pick_of(&self, option_id: &str) -> Option<LegacyPick> {
         self.options()
             .into_iter()
@@ -184,8 +165,6 @@ impl LegacyCard {
             .map(|(pick, _)| pick)
     }
 
-    /// The card as a permission request: its typed action, the tool it is
-    /// about, and each option's choice.
     pub fn request(&self) -> PermissionRequest {
         PermissionRequest {
             action: self.lane.action(),
@@ -202,7 +181,6 @@ impl LegacyCard {
         }
     }
 
-    /// Answer the card with `pick`. See [`resolve_pick`].
     pub async fn resolve(
         &self,
         engine: &LucidosEngine,
@@ -222,10 +200,6 @@ impl LegacyCard {
     }
 }
 
-/// Answer card `request_id` in `lane` with `pick`, through the lane's own
-/// resolver. It stores exactly what the card's button stores, and the answer
-/// differs from a tap only in who answered. `false` when the card is no
-/// longer pending.
 pub async fn resolve_pick(
     engine: &LucidosEngine,
     lane: LegacyLane,
@@ -242,7 +216,7 @@ pub async fn resolve_pick(
                 request_id,
                 allowed,
                 scope,
-                // Words and batches pick Deny, never Always deny: only a tap
+                // INVARIANT: Words and batches pick Deny, never Always deny: only a tap
                 // on the card sets a standing rule.
                 false,
                 answered_by,
@@ -276,7 +250,6 @@ pub async fn resolve_pick(
     }
 }
 
-/// Cards built through [`LegacyCard::from_event`], for tests.
 #[cfg(test)]
 impl LegacyCard {
     fn of(event: ThreadEvent) -> Self {
@@ -325,7 +298,6 @@ impl LegacyCard {
     }
 }
 
-/// Every tool-permission card still open on `thread_id`, newest first.
 pub async fn open_cards(
     pool: &sqlx::PgPool,
     thread_id: Uuid,

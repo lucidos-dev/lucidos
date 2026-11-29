@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-11-19
+- **Amended by**: [ADR 0838](0838-event-hook-input-cards.md) for missing hook input
 
 ## Context
 
@@ -57,7 +58,7 @@ Three facts about the event bus shaped the mechanism:
    events, which the engine records atomically with the hooked event.
 7. **A hook can ask for data.** Its definition declares arguments, and every
    surface offers them up front. A hook may also answer "needs input": a
-   person gets a picker card, an agent gets a structured tool result. Nothing
+   person gets a question card, an agent gets a structured tool result. Nothing
    is recorded until the input arrives.
 8. **Every refusal is an event** naming the hook, the hooked event, the actor
    and the reason. A crash or timeout refuses too. No hook is asked about an
@@ -272,3 +273,44 @@ Python runs without writing its cache.
   `run_thread` call already returned, so only `EventHookRefused` records it.
 - The scheduler reads a hook that timed out as a transient failure, because its
   reason says "timed out".
+
+
+## Amendment, 2026-11-26: choices for declared arguments
+
+Each first-message argument names a label and a choices script in the hook
+folder. Arming covers that script with the same hash as the hook. The
+choices script reads the app projection through the read-only agent
+database role and runs with confined writes. Its output is a bounded list
+of values and labels. The first-message hook verifies a supplied value
+against the projection.
+
+Phase 5 adds selection in the composer and arguments on each spawn surface.
+Phase 6 adds inline creation with the needs-input re-ask. That keeps the
+created event and the link in the same append as the first message.
+
+
+## Amendment, 2026-11-26: first-message needs input
+
+An agent spawn asks the first-message hooks before queueing. When a hook
+needs an argument, the spawn tool returns its name and top choices and
+leaves the thread unstarted. The hook and its choices query share that
+hook's timeout budget. This replaces the phase 4 rule that
+`run_thread` returns before it asks. The executor checks the hook against the event it will record.
+The policy or the event's final route can change while work waits in the queue.
+
+The first ask has one deadline across all hooks. It stops at 60 seconds
+for local sends and 15 seconds for routed spawns. The shorter deadline
+leaves time to return a refusal through the gateway. A remote start
+that needs owner approval refuses while first-message hooks are armed.
+The receiving workspace can start the thread locally.
+
+The owner sees the pending starter in the transcript with a shared question card.
+The engine holds the unadmitted starter and answers durably. Its allow verdict
+records the starter and any returned domain events in one transaction. Cancel
+leaves the starter visible and records the refusal. See
+[ADR 0838](0838-event-hook-input-cards.md) and
+[ADR 0841](0841-regular-starts-with-hook-knowhow.md).
+
+A refusal of a child's first message reports failure through the same
+parent delivery path as other child reports. A needs-input response
+to a caller that can retry does not report a child failure.

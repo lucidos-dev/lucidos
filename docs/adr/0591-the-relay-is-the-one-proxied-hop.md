@@ -51,9 +51,12 @@ only for a gateway pairing.
   can do anything those devices can do on A. So A trusts a paired B like
   itself. A's "Add a remote gateway" form says to add only a gateway you run
   (amended after review).
-- **WebSocket upgrades are not relayed.** A answers 501 with the reason.
-  Voice is the only WebSocket user, so a relayed workspace has no voice: the
-  call toggle hides there, and Settings says why (amended after review).
+- **WebSocket upgrades share the relayed HTTP auth boundary.** A checks the
+  browser origin and sends the pairing credential and signed device claim
+  over TLS using HTTP/1.1. B forwards the upgrade under the namespaced device.
+  A closes the splice when it revokes the device, forgets the peer, or replaces
+  the pairing.
+  B closes it on unpairing.
 
 ## Rationale
 
@@ -74,8 +77,9 @@ shadows a local workspace and no local route changes.
 
 - A's devices see B's frontend, served by B's engine, at A's origin. Links,
   notifications and the workspace list follow in later phases of the plan.
-- A relayed workspace's voice calls need a WebSocket relay, which does not
-  exist yet.
+- Relayed workspaces support voice and thread terminal sockets. Both gateways
+  must support the WebSocket relay. The client checks that a message can make
+  the round trip before opening a shell or dialing a call through the relay.
 - B's engine sees one device row per relayed device per pairing. Unpairing
   leaves those rows as history.
 

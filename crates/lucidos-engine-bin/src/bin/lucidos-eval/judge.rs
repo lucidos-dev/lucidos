@@ -4,10 +4,11 @@ use std::sync::Arc;
 use lucidos_engine::core::prefs;
 use lucidos_engine::llm::model_registry::{self, ModelRegistry, ModelRouting, ProviderKind};
 use lucidos_engine::llm::provider::{LlmProvider, Message, MessageContent};
-use lucidos_engine::llm::provider_build::{
-    build_active_provider, ProviderBuildContext, ProviderBuildOutcome,
+use lucidos_engine::llm::provider_factory::{
+    ProviderBuildContext, ProviderBuildOutcome, ProviderFactory,
 };
-use lucidos_engine::llm::vertex;
+use lucidos_llm_providers::engine::provider_adapters::ProviderAdapters;
+use lucidos_llm_providers::llm::vertex;
 use serde::{Deserialize, Serialize};
 
 use crate::arm::Arm;
@@ -23,7 +24,9 @@ fn provider_kinds() -> Vec<ProviderKind> {
         .filter(|kind| {
             !matches!(
                 kind,
-                ProviderKind::ClaudeGateway | ProviderKind::ChatGptPlan
+                ProviderKind::ClaudeGateway
+                    | ProviderKind::ChatGptPlan
+                    | ProviderKind::GitHubCopilot
             )
         })
         .collect()
@@ -170,8 +173,9 @@ impl<'a> Judge<'a> {
         let pinned = provider_override(std::env::var(JUDGE_PROVIDER_VAR).ok().as_deref())?;
         let registry = judge_registry(&config.model, pinned)?;
         let context = judge_context(&config.model, &registry);
-        let ProviderBuildOutcome { llm: provider, .. } =
-            build_active_provider(None, &context).await?;
+        let ProviderBuildOutcome { llm: provider, .. } = ProviderAdapters::default()
+            .build_active(None, &context)
+            .await?;
         if !provider.is_configured() {
             return Err(no_provider_message().into());
         }
@@ -258,6 +262,7 @@ pub(crate) fn judge_context(model: &str, registry: &ModelRegistry) -> ProviderBu
         not_served: Default::default(),
         claude_gateway_access: None,
         chatgpt_plan_access: None,
+        github_copilot_token_cache: None,
     }
 }
 
@@ -302,7 +307,7 @@ fn how_to_configure(kind: ProviderKind) -> &'static str {
         ProviderKind::XAi => "set LUCIDOS_XAI_API_KEY",
         ProviderKind::OpenCodeFree => "set LUCIDOS_OPENCODE_FREE=1 (keyless, no account)",
         ProviderKind::Local => "set LUCIDOS_LOCAL_BASE_URL",
-        ProviderKind::ClaudeGateway | ProviderKind::ChatGptPlan => {
+        ProviderKind::ClaudeGateway | ProviderKind::ChatGptPlan | ProviderKind::GitHubCopilot => {
             "use another provider: the eval has no workspace to sign in from"
         }
     }

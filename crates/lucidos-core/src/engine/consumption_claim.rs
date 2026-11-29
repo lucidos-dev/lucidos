@@ -24,7 +24,9 @@ pub(crate) fn claim_of(event: &ThreadEvent, meta: &EventMeta) -> Option<MessageC
         ThreadEvent::ChatTurnSettingsResolved { .. } => {
             meta.request_event_id.map(MessageClaim::Consumes)
         }
-        ThreadEvent::UserQuestionAnswered { .. } | ThreadEvent::UserOnlyMessagePosted { .. } => {
+        ThreadEvent::UserQuestionAnswered { .. }
+        | ThreadEvent::UserOnlyMessagePosted { .. }
+        | ThreadEvent::CodingAgentCommandReceived { .. } => {
             meta.event_id.map(MessageClaim::Consumes)
         }
         ThreadEvent::QueuedMessageRemoved {
@@ -56,7 +58,7 @@ where
 const CONSUMED_PREDICATE: &str = "e.thread_id = candidate.thread_id AND ( \
     (e.event_type = 'PromptInjected' AND e.payload->>'injected_message_id' = candidate.id::text) \
  OR (e.event_type = 'ChatTurnSettingsResolved' AND e.payload->>'request_event_id' = candidate.id::text) \
- OR (e.event_type IN ('UserQuestionAnswered', 'UserOnlyMessagePosted') AND e.id = candidate.id))";
+ OR (e.event_type IN ('UserQuestionAnswered', 'UserOnlyMessagePosted', 'CodingAgentCommandReceived') AND e.id = candidate.id))";
 
 pub const HELD_MESSAGE_RECEIPT_TYPES: &[&str] = &[
     "PromptInjected",
@@ -133,16 +135,21 @@ async fn was_consumed<'e, E>(
     executor: E,
     thread_id: Uuid,
     message: Uuid,
+    thread_type: ThreadType,
 ) -> Result<bool, sqlx::Error>
 where
     E: sqlx::PgExecutor<'e>,
 {
     sqlx::query_scalar(&format!(
-        "WITH candidate AS (SELECT $1::uuid AS thread_id, $2::uuid AS id) \
-         SELECT EXISTS (SELECT 1 FROM events e CROSS JOIN candidate WHERE {CONSUMED_PREDICATE})"
+        "WITH candidate AS (SELECT $1::uuid AS thread_id, $2::uuid AS id)
+         SELECT EXISTS (SELECT 1 FROM parked_hook_starts WHERE thread_id=$1 AND starter_id=$2)
+            OR EXISTS (SELECT 1 FROM events e CROSS JOIN candidate
+            WHERE ({CONSUMED_PREDICATE})
+              AND ($3 OR e.event_type IN ('CodingAgentCommandReceived', 'UserOnlyMessagePosted')))"
     ))
     .bind(thread_id)
     .bind(message)
+    .bind(thread_type == ThreadType::Chat)
     .fetch_one(executor)
     .await
 }
@@ -167,7 +174,7 @@ pub(crate) async fn check(
         }
         MessageClaim::Removes(message) => {
             let kind = thread_kind(tx, thread_id).await?;
-            if kind.0 != ThreadType::Chat || !was_consumed(&mut **tx, thread_id, message).await? {
+            if !was_consumed(&mut **tx, thread_id, message, kind.0).await? {
                 return Ok(());
             }
             (CONSUMED_REASON, kind)
@@ -277,7 +284,8 @@ async fn take_back(
         })
         .await
     {
-        Ok(_) => Ok(TakeBackOutcome::Removed),
+        Ok(Some(_)) => Ok(TakeBackOutcome::Removed),
+        Ok(None) => Ok(TakeBackOutcome::AlreadyRemoved),
         Err(error) if is_consumed_refusal(&*error) => Ok(TakeBackOutcome::Consumed),
         Err(error) => {
             if was_removed(bus.pool(), thread_id, message_id).await? {
@@ -374,6 +382,23 @@ pub async fn take_back_unconsumed(
         }
     }
     Ok(report)
+}
+
+pub async fn has_accepted_input(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    message_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM events
+         WHERE event_type IN ('OrdinarySubmissionAccepted', 'DraftSubmissionAccepted')
+           AND payload->'data'->'request'->>'thread_id' = $1
+           AND payload->'data'->'request'->>'event_id' = $2)",
+    )
+    .bind(thread_id.to_string())
+    .bind(message_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// INVARIANT: Restore accepted content while holding the removal's append transaction.

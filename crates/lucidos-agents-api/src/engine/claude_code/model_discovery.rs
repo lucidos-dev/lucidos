@@ -24,6 +24,7 @@ pub(crate) impl LucidosEngine {
         };
         let pool = self.pool().clone();
         let workspace = self.workspace_path().to_path_buf();
+        let agent_backend = self.agent_backend.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let binary_override = prefs::CODING_AGENT_CLAUDE_PATH.read(&pool).await;
@@ -66,7 +67,7 @@ pub(crate) impl LucidosEngine {
                 agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
                 sandbox,
             };
-            match crate::runtime::claude_code::probe_cc_models(args).await {
+            match agent_backend.probe_cc_models(args).await {
                 Ok(found) => {
                     log_legacy!(
                         "[CcModels] Claude Code {} lists {} models",

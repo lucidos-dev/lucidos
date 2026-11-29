@@ -8,7 +8,7 @@ One part of `system-knowhow/glossary`, which lists every part.
 ## Advanced (coding agents) (continued)
 
 ### Active coding thread
-A *coding-agent thread* in this workspace that is ongoing or blocked, including Claude Code and Codex. It counts while running a turn, paused for resume after **Switch**, waiting on its own background task, or awaiting a question or permission answer. Keep-alive-only turns do not count. Idle, finished, failed, canceled and archived threads do not count unless they still have a live event wait.
+A *coding-agent thread* in this workspace that is ongoing or blocked, including Claude Code, Codex and Pi. It counts while running a turn, paused for resume after **Switch**, waiting on its own background task, or awaiting a question or permission answer. Keep-alive-only turns do not count. Idle, finished, failed, canceled and archived threads do not count unless they still have a live event wait.
 See also: *build deferral*.
 
 ### Landing nudge

@@ -11,8 +11,12 @@ import { fanOutEventFrame, fanOutEventStreamStatus } from './app-frame-channel';
 import { showToast, removeToast } from '../store';
 import { errorDetail } from '../../utils/errorDetail';
 import { forgetTreeBackfillOrder } from './treeBackfill';
+import { checkConnection } from './connection';
 import { lazyModule } from '../../utils/lazyComponent';
 import { prefetchWhenIdle } from '../../utils/idlePrefetch';
+import { pruneClosedWindows } from '../../utils/windowStorage';
+import { knownWindows } from '../windowPeers';
+import { isStorageQuotaError } from '../../utils/workspaceStorage';
 
 const eventSink = lazyModule(() => import('./thread-sync'));
 
@@ -67,9 +71,16 @@ const drain = () => {
   try {
     while (pending.length) pending.shift()!(sink);
   } catch (error) {
-    const storageQuotaExceeded = error instanceof DOMException && error.name === 'QuotaExceededError';
+    const storageQuotaExceeded = isStorageQuotaError(error);
+    if (storageQuotaExceeded && pruneClosedWindows(Date.now(), 1, new Set(knownWindows().map((peer) => peer.id))) > 0) {
+      showToast("This device's browser storage was full. Lucidos cleared saved state from closed windows and is refreshing your threads.", 'warning', {
+        title: 'Storage freed', key: 'event-dispatch-error',
+      });
+      queueMicrotask(retryEventStreamNow);
+      return;
+    }
     const message = storageQuotaExceeded
-      ? 'Lucidos reached a storage limit on this device. Some threads may be out of date. Try reconnecting to refresh them.'
+      ? "This device's browser storage is full, so some threads may be out of date. Reconnect to refresh them. If this keeps coming back, clear this site's data in your browser settings."
       : `Live updates could not be applied: ${errorDetail(error)}`;
     showToast(message, 'error', {
       title: storageQuotaExceeded ? 'Live updates interrupted' : undefined,
@@ -186,6 +197,11 @@ export function connectThreadEvents(): void {
       forgetTreeBackfillOrder();
       markEventStreamStatus('disconnected');
       fanOutEventStreamStatus('error');
+      if (REMOTE_GATEWAY !== null) {
+        void checkConnection().catch((e: unknown) => {
+          postClientLog('event-stream', 'remote recovery read failed', { error: errorDetail(e) });
+        });
+      }
 
       if (getEventStream()?.ownsReconnect) return;
 

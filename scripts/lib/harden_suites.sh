@@ -62,6 +62,24 @@ hs_is_cargo_suite() {
     return 1
 }
 
+# Labels of the build slots a full suite takes, in acquisition order.
+hs_slot_labels() {
+    case "$1" in
+        lint-rust | lint | shell-lint) printf '%s\n' 'make lint' ;;
+        confinement)
+            printf '%s\n' 'confinement tests'
+            hs_slot_labels engine
+            ;;
+        *)
+            if hs_names_engine_tests "$1"; then
+                printf '%s\n' 'engine test build' 'engine tests'
+            elif hs_is_cargo_suite "$1"; then
+                printf 'the /harden %s suite\n' "$1"
+            fi
+            ;;
+    esac
+}
+
 # Selected suites whose commands never compile or consume generated output.
 hs_is_independent_suite() {
     case "$1" in
@@ -110,6 +128,32 @@ hs_main_check_covers() { # <setting>
 
 # The tier of `/harden` a branch runs, from whatever named it: `fast` for an
 # integrated sub-thread, `full` for anything else, an empty answer included.
+# The paths the branch changes against main, committed or not, which is what
+# suite selection reads. Under main-check coverage a clean lane branch reads
+# only what its new lines touch (ADR 0758): a catch-up on its full marker, or
+# on a first harden the resolutions its members' certified heads leave.
+hs_branch_paths() { # <root> <harden-scope.sh>
+    local root=$1 scope=$2 lucidos=${HS_LUCIDOS_CMD:-lucidos} marker heads paths=""
+    if [ -n "${HS_MAIN_CHECK_COVERED:-}" ] &&
+        [[ "$(git -C "$root" symbolic-ref --quiet --short HEAD)" == lane/* ]] &&
+        git -C "$root" diff --quiet HEAD --; then
+        if marker=$("$lucidos" hardened sha 2>/dev/null) && [ -n "$marker" ]; then
+            [ "$("$lucidos" hardened tier 2>/dev/null)" = full ] &&
+                paths=$(cd "$root" && "$scope" --lane-suite-paths "$marker")
+        else
+            heads=$("$lucidos" hardened reviewed-heads 2>/dev/null) && [ -n "$heads" ] &&
+                paths=$(cd "$root" && HARDEN_REVIEWED_HEADS="$heads" "$scope" --suite-paths main)
+        fi
+        if [ -n "$paths" ]; then
+            printf '%s\n' "$paths"
+            git -C "$root" ls-files -o --exclude-standard
+            return
+        fi
+    fi
+    git -C "$root" diff --no-renames --name-only "$(git -C "$root" merge-base main HEAD)" --
+    git -C "$root" ls-files -o --exclude-standard
+}
+
 hs_normalize_tier() { # <answer>
     if [ "${1:-}" = fast ]; then echo fast; else echo full; fi
 }
@@ -187,7 +231,7 @@ crates/lucidos-core/src/core/git/mod.rs 1
 crates/lucidos-agents-api/src/engine/agent_session/lifecycle_tests/propose.rs 1
 crates/lucidos-agents-api/src/engine/agent_session/prompts.rs 6
 crates/lucidos-engine/src/engine/change_ops_emitters.rs 4
-crates/lucidos-engine/src/engine/change_ops_withheld_work_tests.rs 3
+crates/lucidos-engine/src/engine/change_ops_withheld_work_tests.rs 4
 crates/lucidos-engine/src/engine/event_bus_engine_tests/proposed_apply_cycle.rs 1
 crates/lucidos-engine/src/engine/frontend_refresh.rs 1
 crates/lucidos-engine/src/engine/git_ops/plan_marker.rs 1
@@ -199,7 +243,7 @@ crates/lucidos-agents-api/src/engine/successor_tests.rs 7
 crates/lucidos-wire-codegen/src/tests.rs 1
 crates/lucidos-core/src/engine/thread_lifecycle_tests/invariants.rs 1
 crates/lucidos-engine/src/engine/approved_plan_tests.rs 3
-crates/lucidos-engine/src/runtime/startup_instructions/tests.rs 3'
+crates/lucidos-runtime/src/runtime/startup_instructions/tests.rs 3'
 
 # Print "path count" for each source file that may read a safe path and is not
 # in HS_READ_CHECK_KNOWN at that count. Returns 1 when it prints anything, and
@@ -422,7 +466,13 @@ for name in sorted(members):
 # under the source dir at run time. Neither cargo nor an include site shows
 # that edge, so an edit there must select the reader's tests by this table.
 HS_SOURCE_READERS='crates/lucidos-core/src crates/lucidos-wire-codegen
-crates/lucidos-core/src crates/lucidos-engine-boot'
+crates/lucidos-core/src crates/lucidos-engine-boot
+crates/lucidos-llm-providers/src crates/lucidos-core
+crates/lucidos-llm-providers/src crates/lucidos-engine
+crates/lucidos-llm-providers/src crates/lucidos-agents-api
+crates/lucidos-runtime/src crates/lucidos-core
+crates/lucidos-runtime/src crates/lucidos-engine
+crates/lucidos-runtime/src crates/lucidos-agents-api'
 
 # Print "<path><TAB><crate dir>" for each path that a member's build compiles
 # in from outside its own directory. A dep-info file belongs to the members
@@ -636,8 +686,8 @@ hs_generated_drift() { # <root>
     return 0
 }
 
-# The engine libraries use the Postgres suite. The root executable remains
-# in the small-crate suite because its tests do not need the test database.
+# The engine libraries use the Postgres suite. The root executable runs in
+# the small-crate suite, with Postgres for its constructor test.
 HS_TIER_MAP_DEFAULT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/crates/crate-tiers.tsv"
 hs_engine_libraries() {
     awk '($3 == "engine" || $3 == "leaf") && $1 != "lucidos-engine-bin" {print $1}' \
@@ -736,6 +786,8 @@ hs_script_lib_tests() { # changed paths on stdin
             scripts/lint-shell.sh) t=scripts/lib/lint_shell_test.sh ;;
             scripts/with-build-slot.sh) t=scripts/lib/with_build_slot_test.sh ;;
             scripts/build-prerequisites.sh) t=scripts/lib/build_prerequisites_test.sh ;;
+            scripts/check-plan-sections.sh | .claude/skills/implementation-plan/SKILL.md) t=scripts/lib/check_plan_sections_test.sh ;;
+            scripts/archive-landed-plans.sh) t=scripts/lib/plan_archive_test.sh ;;
             scripts/dev-prerequisites.sh | scripts/lib/dev_prerequisites.sh) t=scripts/lib/dev_prerequisites_test.sh ;;
             scripts/lib/*_test.sh) t=$p ;;
             scripts/lib/*.sh) t="${p%.sh}_test.sh" ;;
@@ -823,8 +875,8 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
             scripts/harden-other-model-review.sh | scripts/lib/other_model_review.sh | scripts/lib/harden_other_model_review_test.sh) other_model=1 ;;
             # The engine's own sandbox wiring, and the script that runs the tests.
             crates/lucidos-core/src/core/agent_sandbox* | crates/lucidos-core/src/runtime/agent_sandbox* | \
-                crates/lucidos-engine/src/runtime/agent_sandbox* | crates/lucidos-engine/src/runtime/python.rs | \
-                crates/lucidos-engine/src/runtime/browser/* | \
+                crates/lucidos-engine/src/runtime/agent_sandbox* | crates/lucidos-runtime/src/runtime/python.rs | \
+                crates/lucidos-runtime/src/runtime/browser/* | \
                 scripts/confinement-tests.sh | scripts/lib/confinement_tests_test.sh) confinement=1 ;;
         esac
         case "$p" in
@@ -1014,7 +1066,8 @@ hs_engine_tests_command() { # <names-file> <suite>
     local package=""
     case "$2" in
         core) package=" --core" ;;
-        engine | driver) package=" --engine" ;;
+        engine) package=" --engine" ;;
+        driver) package=" --package lucidos-runtime" ;;
         agents) package=" --agents" ;;
     esac
     echo "./scripts/test-engine.sh$package -- -- --exact $(tr '\n' ' ' < "$1" | sed 's/ *$//')"
@@ -1109,14 +1162,18 @@ hs_script_libs_command() { # <state-dir>
 
 # The small crates' test command, for the ones the diff reaches.
 hs_crates_command() { # <state-dir>
-    local small crates="" c
+    local small runner="cargo test --locked" flag=-p c
     small="$(hs_small_crates "$(hs_state_reach "$1" 2> /dev/null)")"
     if [ -z "$small" ] || [ "$small" = '*' ]; then
         echo "make test-crates"
         return 0
     fi
-    for c in $small; do crates="$crates -p $c"; done
-    echo "cargo test --locked${crates}"
+    if hs_reach_has "$small" lucidos-engine-bin; then
+        runner="./scripts/test-engine.sh --package-targets"
+        flag=--package
+    fi
+    for c in $small; do runner="$runner $flag $c"; done
+    echo "$runner"
 }
 
 # Print the shell command a suite runs, from the run's state directory: its
@@ -1168,10 +1225,15 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
             ;;
         core) echo "./scripts/test-engine.sh --core" ;;
         agents)
-            local extra cmd="./scripts/test-engine.sh --agents"
+            local extra has_runtime="" cmd="./scripts/test-engine.sh --agents"
             for extra in $(hs_extra_engine_libraries "$(hs_state_reach "$state" 2>/dev/null)"); do
                 cmd="$cmd --package $extra"
+                [ "$extra" = lucidos-runtime ] && has_runtime=1
             done
+            if [ "$mode" = early ] && [ -n "$has_runtime" ]; then
+                for m in $HS_DRIVER_MODULES; do skips="$skips --skip $m"; done
+                cmd="$cmd -- --$skips"
+            fi
             echo "$cmd"
             ;;
         codegen-step) echo "./scripts/codegen.sh" ;;
@@ -1182,7 +1244,7 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
         engine-filtered) echo "./scripts/test-engine.sh -- -- $(hs_engine_filters "$state/test-inputs" < "$state/paths")" ;;
         engine-touched) hs_engine_touched_command "$state" ;;
         script-libs) hs_script_libs_command "$state" ;;
-        driver) echo "./scripts/test-engine.sh --engine -- -- $HS_DRIVER_MODULES" ;;
+        driver) echo "./scripts/test-engine.sh --package lucidos-runtime -- -- $HS_DRIVER_MODULES" ;;
         ts) echo "cd crates/lucidos-app && npx tsc --noEmit && npm test --ignore-scripts && npx vite build" ;;
         vite) echo "cd crates/lucidos-app && npx vite build" ;;
         vitest) echo "cd crates/lucidos-app && npm test --ignore-scripts" ;;

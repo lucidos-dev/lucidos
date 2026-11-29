@@ -154,6 +154,20 @@ pub(crate) fn targets(ws: &Workspace, via: Option<String>) -> Result<(), BoxErro
     )
 }
 
+pub(crate) fn outgoing_pairings(ws: &Workspace) -> Result<Vec<String>, BoxError> {
+    let directory = read_value(
+        ws,
+        &Selection::default(),
+        request(ReadKind::WorkspaceTargets, None, Vec::new()),
+    )?;
+    Ok(directory["outgoing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["name"].as_str().map(str::to_string))
+        .collect())
+}
+
 fn liveness(ws: &Workspace, route: &Selection, thread: Option<&str>) {
     let Some(thread) = thread else {
         return;
@@ -175,17 +189,26 @@ pub(crate) fn threads(
     action: &ThreadsCmd,
 ) -> Result<(), BoxError> {
     let read = match action {
-        ThreadsCmd::Get { thread } | ThreadsCmd::Messages { thread } | ThreadsCmd::Liveness { thread } => {
-            let kind = match action { ThreadsCmd::Get { .. } => ReadKind::ThreadSummary, ThreadsCmd::Messages { .. } => ReadKind::ThreadMessages, _ => ReadKind::ThreadLiveness };
-            if kind != ReadKind::ThreadLiveness { liveness(ws, route, Some(thread)); }
+        ThreadsCmd::Get { thread } | ThreadsCmd::Messages { thread } => {
+            let kind = match action {
+                ThreadsCmd::Get { .. } => ReadKind::ThreadSummary,
+                _ => ReadKind::ThreadMessages,
+            };
+            liveness(ws, route, Some(thread));
             request(kind, Some(thread.clone()), Vec::new())
         }
-        ThreadsCmd::List { active, status, source, parent, my_children, has_draft, change_state, .. }
-        | ThreadsCmd::Count { active, status, source, parent, my_children, has_draft, change_state } => {
+        ThreadsCmd::Liveness { ids: Some(ids), .. } => {
+            request(ReadKind::ThreadsLiveness, None, vec![("ids", ids.clone())])
+        }
+        ThreadsCmd::Liveness { thread, .. } => {
+            request(ReadKind::ThreadLiveness, thread.clone(), Vec::new())
+        }
+        ThreadsCmd::List { active, status, source, parent, parents, my_children, has_draft, change_state, .. }
+        | ThreadsCmd::Count { active, status, source, parent, parents, my_children, has_draft, change_state } => {
             if *my_children { return Err("Routed reads need an explicit --parent in the target workspace, not --my-children from the source.".into()); }
             let (kind, limit) = match action { ThreadsCmd::List { limit, .. } => (ReadKind::Threads, *limit), _ => (ReadKind::ThreadsCount, None) };
             request(kind, None, crate::threads::build_query_params(&crate::threads::ListFilters {
-                active: active.then_some(true), status, source: source.as_deref(), limit, parent: parent.clone(),
+                active: active.then_some(true), status, source: source.as_deref(), limit, parent: parent.clone(), parents: parents.as_deref(),
                 has_draft: *has_draft, change_state: change_state.clone(),
             }))
         }
@@ -200,9 +223,10 @@ pub(crate) fn events(
     action: &EventsCmd,
 ) -> Result<(), BoxError> {
     let read = match action {
-        EventsCmd::Query { event_type, since, until, before_event_id, after_event_id, thread_id, limit } => {
+        EventsCmd::Query { event_type, types, thread_ids, since, until, before_event_id, after_event_id, thread_id, limit } => {
             liveness(ws, route, thread_id.as_deref());
             request(ReadKind::Events, thread_id.clone(), crate::events::build_query_params(&crate::events::QueryFilters {
+                event_types: types.as_deref(), thread_ids: thread_ids.as_deref(),
                 event_type: event_type.as_deref(), since: since.as_deref(), until: until.as_deref(),
                 before_event_id: before_event_id.as_deref(), after_event_id: after_event_id.as_deref(), thread_id: thread_id.as_deref(), limit: *limit,
             }))
@@ -286,6 +310,18 @@ mod tests {
             Vec::new(),
         );
         let (route, read) = route.for_read(read).unwrap();
+        assert_eq!(route.to.as_deref(), Some("target@cloud"));
+        assert_eq!(read.thread_id.as_deref(), Some("thread-1"));
+    }
+
+    #[test]
+    fn a_qualified_link_selects_its_remote_target() {
+        let read = request(
+            ReadKind::ThreadMessages,
+            Some("thread:target@cloud/thread-1".into()),
+            Vec::new(),
+        );
+        let (route, read) = Selection::default().for_read(read).unwrap();
         assert_eq!(route.to.as_deref(), Some("target@cloud"));
         assert_eq!(read.thread_id.as_deref(), Some("thread-1"));
     }

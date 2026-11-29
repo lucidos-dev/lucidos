@@ -131,6 +131,26 @@ subscribability gate and the refusal wording are one implementation. The
 delivery routes down the coding-agent lane (into a live session, or a fresh
 resume when there is none), exactly as a child completion does.
 
+### Discover cards from sub-threads
+
+Subscribe to `SubThreadCardOpened` with `{"ancestor_thread_id":"<this-thread-id>"}`.
+The engine offers a copy only to its addressed thread, even if the condition
+is omitted. It covers sub-threads at any depth, including those spawned after
+arming. It works with any wake mode. Triggers cannot subscribe to this event.
+
+The matchable payload has five fields. `ancestor_thread_id` names the
+recipient. `child_thread_id` is the first hop toward the source.
+`source_thread_id` and `source_event_id` identify the original opening.
+`card_kind` is `question` or `permission-request`.
+Read and answer the card in the source thread using the usual authority.
+
+Arming reports matching cards still open in the current tree, even if they
+are old. The report leaves the wait armed for a new opening. If it includes
+`next_after`, pass it as `after` along with `wait_id` to `list_event_waits`.
+Re-arming can report a card again while it is still open. After a sub-thread
+moves to top level, reports and new openings use the new tree. A wait can
+still deliver an opening committed for it before the move.
+
 ### Limits
 
 Three, all refused at registration with an error the agent reads in the same

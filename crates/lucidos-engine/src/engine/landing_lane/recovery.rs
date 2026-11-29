@@ -1,10 +1,3 @@
-//! Rebuild the lane from events after a restart.
-//!
-//! The lane keeps no table. Its queue and its resolving batch are a fold over
-//! the lane's own events and the `ChangeApplied` of its members, in sequence
-//! order. A change whose row is no longer pending leaves the queue. What the
-//! open batch does next follows from its lane thread ([`batch_recovery`]).
-
 use super::state::{Lane, Place, ResolvingBatch};
 use super::LaneMember;
 use crate::engine::thread_events::MessageOrigin;
@@ -18,7 +11,6 @@ pub(crate) struct BatchFailure {
     pub(super) actor: Option<MessageOrigin>,
 }
 
-/// One event the lane's state depends on.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LaneRecord {
     Queued(LaneMember),
@@ -32,7 +24,6 @@ pub(crate) enum LaneRecord {
     },
     BatchEnded(Uuid),
     BatchFailureRequested(BatchFailure),
-    /// `LaneArrivalsHeld`, `age_secs` before the read.
     ArrivalsHeld {
         batch_id: Uuid,
         age_secs: u64,
@@ -40,9 +31,6 @@ pub(crate) enum LaneRecord {
     ArrivalsReleased(Uuid),
 }
 
-/// Fold `records`, oldest first, into the lane they describe. While a hold
-/// is open, every `ChangeQueued` is an arrival it held: nothing else queues
-/// a change then.
 pub(crate) fn fold(records: &[LaneRecord], is_pending: impl Fn(Uuid) -> bool) -> Lane {
     let mut lane = Lane::default();
     let mut queued = HashMap::new();
@@ -93,20 +81,12 @@ pub(crate) fn fold(records: &[LaneRecord], is_pending: impl Fn(Uuid) -> bool) ->
     lane
 }
 
-/// What recovery hands the driver: the lane, every batch this workspace
-/// opened, open or closed, and the members a failed batch left queued.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct LaneRestore {
     pub(crate) lane: Lane,
     pub(super) remote_failure: Option<BatchFailure>,
-    /// Only these batches' lane worktrees are this workspace's to retire.
     pub(crate) opened_here: HashSet<Uuid>,
-    /// Pending changes whose latest lane event queued them, yet the lane
-    /// holds them nowhere. A crash between `LaneBatchFailed` and a member's
-    /// `ChangeUnqueued` leaves one.
     pub(crate) stranded: Vec<Uuid>,
-    /// How long ago the lane's open arrival hold began, so its cap counts
-    /// from then.
     pub(crate) hold_age_secs: Option<u64>,
 }
 
@@ -148,8 +128,6 @@ impl LaneRestore {
     }
 }
 
-/// The pending changes in `records` still queued by their latest lane event
-/// that `lane` holds nowhere, in the order they were first queued.
 fn stranded(records: &[LaneRecord], lane: &Lane, is_pending: impl Fn(Uuid) -> bool) -> Vec<Uuid> {
     let mut order = Vec::new();
     let mut queued = HashMap::new();
@@ -173,36 +151,27 @@ fn stranded(records: &[LaneRecord], lane: &Lane, is_pending: impl Fn(Uuid) -> bo
         .collect()
 }
 
-/// Where the open batch's lane thread stood when the engine stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaneThreadState {
-    /// The batch formed, but its lane thread never got its first prompt.
     NotOpened,
-    /// Its last turn ended cleanly and nothing ran after it.
     Finished,
-    /// A turn was cut off, stopped or failed, or waits on a question. Agent
+    /// INVARIANT: A turn was cut off, stopped or failed, or waits on a question. Agent
     /// recovery and the thread's own Continue own it from here.
     Unfinished,
-    /// It was archived or deleted, and the engine stopped before the lane
-    /// heard of it.
     Closed,
 }
 
-/// What a restart does with the open batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchRecovery {
-    /// Open the lane thread, as the batch's start would have.
     OpenLaneThread,
-    /// Land it, as the lane thread's clean completion would have.
     Land,
-    /// Wait for the lane thread: a user switch resumes it, and a crash leaves
+    /// INVARIANT: Wait for the lane thread: a user switch resumes it, and a crash leaves
     /// it a Continue. The lane opens no second batch meanwhile.
     AwaitLaneThread,
-    /// Fail it whole, as archiving or deleting the lane thread does.
     Fail,
 }
 
-/// The open batch's next step after a restart. Never a second resolution:
+/// INVARIANT: The open batch's next step after a restart. Never a second resolution:
 /// a crashed lane thread is never resumed by the lane, only by its own
 /// cause-gated recovery or a Continue.
 pub(crate) fn batch_recovery(thread: LaneThreadState) -> BatchRecovery {
@@ -246,9 +215,6 @@ mod tests {
         true
     }
 
-    /// The full life of a lane, cut at every step: what a restart at that
-    /// moment rebuilds. One clean member lands, two conflict and resolve as a
-    /// batch, and a fourth waits behind it.
     #[test]
     fn a_restart_at_every_lane_step_rebuilds_that_step() {
         let history = [
@@ -308,8 +274,6 @@ mod tests {
         assert_eq!(batch.unlanded().collect::<Vec<_>>(), vec![&remote]);
     }
 
-    /// Killed at batch open: the batch is back, with its lane thread, and
-    /// the lane thread still has to be opened.
     #[test]
     fn a_restart_at_batch_open_opens_the_lane_thread() {
         let history = [LaneRecord::Queued(member(2)), started(vec![member(2)])];
@@ -322,8 +286,6 @@ mod tests {
         );
     }
 
-    /// Killed mid-resolution: the batch stays open and blocks a second one,
-    /// and the lane leaves the thread to its own recovery.
     #[test]
     fn a_restart_mid_resolution_waits_for_the_lane_thread() {
         let history = [
@@ -340,8 +302,6 @@ mod tests {
         assert_eq!(lane.place(id(5)), Place::Waiting);
     }
 
-    /// Killed after the lane thread finished but before the landing: the
-    /// restart lands it, exactly as the completion would have.
     #[test]
     fn a_restart_after_a_clean_finish_lands_the_batch() {
         assert_eq!(
@@ -350,15 +310,11 @@ mod tests {
         );
     }
 
-    /// Archived or deleted while the engine was going down: the restart fails
-    /// the batch, as the archive would have, and never reopens the thread.
     #[test]
     fn a_restart_after_the_lane_thread_closed_fails_the_batch() {
         assert_eq!(batch_recovery(LaneThreadState::Closed), BatchRecovery::Fail);
     }
 
-    /// Killed between two members' `ChangeApplied`: only the rest are left
-    /// to announce, and the batch is still open for its verdict.
     #[test]
     fn a_restart_between_announcements_leaves_only_the_rest() {
         let history = [
@@ -373,7 +329,6 @@ mod tests {
         );
     }
 
-    /// A change discarded or applied elsewhere while queued does not come back.
     #[test]
     fn a_change_no_longer_pending_leaves_the_queue() {
         let history = [LaneRecord::Queued(member(1)), LaneRecord::Queued(member(2))];
@@ -387,7 +342,6 @@ mod tests {
         assert!(fold(&history, all_pending).waiting().is_empty());
     }
 
-    /// Apply pressed again after a failed batch queues a fresh snapshot.
     #[test]
     fn a_requeue_after_a_failed_batch_takes_the_new_snapshot() {
         let again = LaneMember {
@@ -406,8 +360,6 @@ mod tests {
         assert!(lane.resolving().is_none());
     }
 
-    /// A restart retires lane worktrees of batches this workspace opened,
-    /// open ones included in the set, and no other batch's.
     #[test]
     fn a_restore_knows_every_batch_this_workspace_opened() {
         let closed = Uuid::from_bytes([7; 16]);
@@ -427,9 +379,6 @@ mod tests {
         assert_eq!(LaneRestore::of(&[], all_pending), LaneRestore::default());
     }
 
-    /// Killed between `LaneBatchFailed` and the members' `ChangeUnqueued`:
-    /// each member still reads as queued, yet no lane holds it. The restart
-    /// names those still pending, and no member that left, landed or waits.
     #[test]
     fn a_restart_names_the_members_a_failed_batch_left_queued() {
         let history = [
@@ -457,8 +406,6 @@ mod tests {
         }
     }
 
-    /// I11: killed during a hold, the restart holds the same arrivals in
-    /// arrival order, apart from what waited before it, and knows its age.
     #[test]
     fn a_restart_during_a_hold_rebuilds_its_arrivals_in_order() {
         let history = [
@@ -477,8 +424,6 @@ mod tests {
         assert!(restore.stranded.is_empty());
     }
 
-    /// A released hold, or one whose batch ended before the release was
-    /// written, comes back closed. Its arrivals still wait, in order.
     #[test]
     fn a_released_or_ended_hold_is_not_rebuilt() {
         let base = [
@@ -499,7 +444,6 @@ mod tests {
         }
     }
 
-    /// A held arrival discarded or applied elsewhere leaves the hold too.
     #[test]
     fn a_held_arrival_no_longer_pending_leaves_the_hold() {
         let history = [
@@ -512,7 +456,6 @@ mod tests {
         assert_eq!(lane.arrival_hold().unwrap().arrivals(), &[id(3)]);
     }
 
-    /// A failed batch's members come back neither queued nor resolving.
     #[test]
     fn a_failed_batch_is_not_rebuilt() {
         let history = [

@@ -9,7 +9,9 @@ import { pickerFooter, type PickerFooterProps } from '../../picker/PickerFooter'
 import { EMPTY_RESTORE_DRAFT, IDLE_RESTORE_UPLOAD } from '../../picker/workspaceForms';
 import { HTTPS_ONLY_NOTE } from '../remoteGatewayForm';
 import * as control from '../../../api/client/control';
+import { RETURN_ADDRESS_UNPROVED } from '../../../generated/gateway-constants';
 import { openFold } from './openFold';
+import { pairedRemoteGateways } from '../../../store/actions/settingsGateway';
 
 vi.mock('../../../api/client/control', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../api/client/control')>()),
@@ -43,6 +45,7 @@ let host: HTMLDivElement;
 afterEach(() => {
   render(null, host);
   host.remove();
+  vi.unstubAllGlobals();
   vi.mocked(control.listRemoteGateways).mockResolvedValue([]);
 });
 
@@ -133,4 +136,49 @@ it('shows stored return access until the owner change completes and reloads', as
   await vi.waitFor(() => {
     expect(host.querySelector<HTMLInputElement>(`input[aria-label="${input!.getAttribute('aria-label')}"]`)?.checked).toBe(true);
   });
+});
+
+it('shows address proof diagnostics only below the affected return access switch and clears them on retry', async () => {
+  const remotes = ['cloud', 'backup'].map(name => ({
+    name, address: `https://${name}.example.com`, pairing_id: `pair-${name}`,
+    gateway_protocol: 5, added_at: '2020-01-01T00:00:00Z', header_names: [], return_access: false,
+  }));
+  const addresses = ['https://external.example.com', 'https://local.example.com'];
+  const guidance = "Set this gateway's External address in Settings, Access.";
+  vi.mocked(control.listRemoteGateways).mockResolvedValue(remotes);
+  pairedRemoteGateways.value = { status: 'not-loaded' };
+  const change = vi.mocked(control.setRemoteGatewayReturnAccess);
+  const actual = await vi.importActual<typeof control>('../../../api/client/control');
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({
+    error: `The peer could not verify a return address.\n\nAddresses tried\n${addresses.join('\n')}\n\n${guidance}`,
+    reason: RETURN_ADDRESS_UNPROVED,
+  }, { status: 502 }));
+  vi.stubGlobal('fetch', fetch);
+  change.mockImplementationOnce(actual.setRemoteGatewayReturnAccess);
+  host = document.createElement('div');
+  document.body.append(host);
+  await act(async () => { render(<RemoteGatewaysSection available />, host); });
+  await act(async () => { await Promise.resolve(); });
+  await act(() => { openFold(host, 'cloud'); openFold(host, 'backup'); });
+
+  const toggle = (name: string) => host.querySelector<HTMLInputElement>(
+    `input[aria-label="Allow agents on ${name} to read and start threads through this gateway"]`,
+  )!;
+  await act(async () => { toggle('cloud').click(); });
+  const note = await vi.waitFor(() => {
+    const next = toggle('cloud').closest('.settings-row')?.nextElementSibling;
+    expect(next?.getAttribute('role')).toBe('alert');
+    return next!;
+  });
+  expect([...note.children].map(line => line.textContent)).toEqual(['Addresses tried', ...addresses, guidance]);
+  expect(toggle('backup').closest('.settings-row')?.nextElementSibling?.getAttribute('role')).not.toBe('alert');
+  expect(toggle('cloud').checked).toBe(false);
+
+  await vi.waitFor(() => expect(toggle('cloud').disabled).toBe(false));
+  let reject!: (error: Error) => void;
+  change.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+  await act(async () => { toggle('cloud').click(); });
+  expect(host.textContent).not.toContain('Addresses tried');
+  await act(async () => { reject(new control.GatewayError('Registration refused', 502)); });
+  expect(toggle('cloud').closest('.settings-row')?.nextElementSibling?.getAttribute('role')).not.toBe('alert');
 });

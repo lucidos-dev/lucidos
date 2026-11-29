@@ -1,21 +1,11 @@
-//! One apply at a time per change.
-//!
-//! An apply claims its change before it reads the row, so the read and the act
-//! sit inside one claim. A second apply is refused until the first lets go, and
-//! one that claims after a finished apply reads `applied`. The claim lives in
-//! memory: one engine owns the database (`startup_lease.rs`), and a restart
-//! releases every claim with the process. ADR 0442.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use uuid::Uuid;
 
-/// What a released claim tells the landing lane: the change it waited on.
 type LaneWaitRelease = Box<dyn Fn(Uuid) + Send + Sync>;
 
-/// The changes an apply holds right now.
 #[derive(Default)]
 pub(crate) struct ApplyClaims {
     held: Mutex<HashMap<Uuid, Holder>>,
@@ -23,20 +13,14 @@ pub(crate) struct ApplyClaims {
     lane_wait_release: OnceLock<LaneWaitRelease>,
 }
 
-/// Who holds a change. The generation tells a holder from the one that took
+/// INVARIANT: Who holds a change. The generation tells a holder from the one that took
 /// the change over after it, so a late drop never releases the newer claim.
 struct Holder {
     generation: u64,
-    /// Set when the holder's merge session handed its duty to a continuation:
-    /// the session's `external_continuation_requested` flag.
     handed_off: Option<Arc<AtomicBool>>,
-    /// The landing lane found this change held and waits for its release.
     lane_waiting: bool,
 }
 
-/// Holds one change for one apply, including the merge session or recovery
-/// task it hands off to. Dropping it lets the change go on every exit: an
-/// error, a panic, a dropped request future.
 pub struct ApplyClaim {
     claims: Arc<ApplyClaims>,
     change_id: Uuid,
@@ -44,14 +28,11 @@ pub struct ApplyClaim {
 }
 
 impl ApplyClaims {
-    /// Claim `change_id`, or `None` while another apply holds it. A holder
-    /// whose merge session handed its duty to a continuation holds nothing:
-    /// a wedged run can keep its claim long after it gave up the merge.
     pub(crate) fn try_claim(self: &Arc<Self>, change_id: Uuid) -> Option<ApplyClaim> {
         self.claim(change_id, false)
     }
 
-    /// [`Self::try_claim`] for the landing lane. When another holder has the
+    /// INVARIANT: [`Self::try_claim`] for the landing lane. When another holder has the
     /// change, its release tells the lane, through the callback that
     /// [`Self::on_lane_wait_release`] set. That holder may never reach the
     /// lane: a refused Apply, Discard or Set aside lets go silently.
@@ -59,8 +40,6 @@ impl ApplyClaims {
         self.claim(change_id, true)
     }
 
-    /// Whether an apply holds `change_id` now. A holder whose merge session
-    /// handed its duty off holds nothing, as in [`Self::try_claim`].
     pub(crate) fn is_held(&self, change_id: Uuid) -> bool {
         self.held().get(&change_id).is_some_and(|holder| {
             !holder
@@ -70,7 +49,6 @@ impl ApplyClaims {
         })
     }
 
-    /// Set what a release the lane waits on calls, once, at lane start.
     pub(crate) fn on_lane_wait_release(&self, release: impl Fn(Uuid) + Send + Sync + 'static) {
         if self.lane_wait_release.set(Box::new(release)).is_err() {
             log_legacy!("[ApplyClaim] the lane's release callback was already set");
@@ -89,7 +67,6 @@ impl ApplyClaims {
                 holder.lane_waiting |= for_lane;
                 return None;
             }
-            // A continuation taking over inherits what the lane waits on.
             lane_waiting = holder.lane_waiting && !for_lane;
         }
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
@@ -108,7 +85,6 @@ impl ApplyClaims {
         })
     }
 
-    /// A panic under this lock leaves the map consistent.
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Holder>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -119,7 +95,6 @@ impl ApplyClaim {
         self.change_id
     }
 
-    /// Whether this claim still holds its change, or a continuation took it.
     pub fn is_current(&self) -> bool {
         self.claims
             .held()
@@ -127,8 +102,6 @@ impl ApplyClaim {
             .is_some_and(|h| h.generation == self.generation)
     }
 
-    /// Tie the claim to the merge session that carries it. Once that session
-    /// hands its duty off (`flag` set), the continuation may take the claim.
     pub fn carried_by_session(&self, flag: Arc<AtomicBool>) {
         if let Some(holder) = self
             .claims
@@ -154,7 +127,7 @@ impl Drop for ApplyClaim {
                 false
             }
         };
-        // Outside the lock: the callback may claim again.
+        // INVARIANT: Outside the lock: the callback may claim again.
         if lane_waiting {
             if let Some(release) = self.claims.lane_wait_release.get() {
                 release(self.change_id);
@@ -164,9 +137,6 @@ impl Drop for ApplyClaim {
 }
 
 impl crate::engine::LucidosEngine {
-    /// Claim a change found by an earlier read, then read it again under the
-    /// claim. `None` when another apply holds it or it is no longer pending:
-    /// that apply, or whatever resolved the change, announces the outcome.
     pub async fn claim_pending_change(
         &self,
         change_id: Uuid,
@@ -183,7 +153,6 @@ impl crate::engine::LucidosEngine {
     }
 }
 
-/// What an apply refused by a held claim tells its caller.
 pub const APPLY_IN_PROGRESS_MESSAGE: &str =
     "This change is already being applied. Its outcome arrives when that apply finishes.";
 
@@ -191,9 +160,6 @@ pub const APPLY_IN_PROGRESS_MESSAGE: &str =
 mod tests {
     use super::*;
 
-    /// Two applies of one change. Apply A claims, then parks where the real
-    /// apply runs its tiers. Apply B arrives in that gap. Before the claim,
-    /// both read the row as pending and both reset the shared temp worktree.
     #[tokio::test]
     async fn a_running_apply_refuses_a_second_apply_of_the_same_change() {
         let claims = Arc::new(ApplyClaims::default());
@@ -228,8 +194,6 @@ mod tests {
         );
     }
 
-    /// A held change reads held until the claim drops, or until its session
-    /// hands the duty off.
     #[test]
     fn is_held_follows_the_claim_and_its_handoff() {
         let claims = Arc::new(ApplyClaims::default());
@@ -247,9 +211,6 @@ mod tests {
         assert!(!claims.is_held(change));
     }
 
-    /// A merge session wedged past the watchdog keeps its claim until its run
-    /// returns, which may be never. Once it hands the duty to a continuation,
-    /// the continuation takes the claim, and the old drop leaves it alone.
     #[test]
     fn a_continuation_takes_over_the_claim_of_a_run_that_handed_off() {
         let claims = Arc::new(ApplyClaims::default());
@@ -273,9 +234,6 @@ mod tests {
         assert!(claims.try_claim(change).is_some());
     }
 
-    /// The lane found a change held, and the holder lets go without reaching
-    /// the lane, as a refused Apply does. Its release tells the lane, once. A
-    /// release the lane never waited on, and the lane's own, tell it nothing.
     #[test]
     fn a_release_the_lane_waited_on_tells_the_lane() {
         let claims = Arc::new(ApplyClaims::default());
@@ -304,8 +262,6 @@ mod tests {
         );
     }
 
-    /// A continuation takes over a claim the lane waits on. The old holder's
-    /// drop tells the lane nothing, and the continuation's release does.
     #[test]
     fn a_continuation_owes_the_lane_the_release() {
         let claims = Arc::new(ApplyClaims::default());
@@ -335,8 +291,6 @@ mod tests {
         assert!(claims.try_claim(Uuid::new_v4()).is_some());
     }
 
-    /// ADR 0060 rejected an in-memory claim because a missed clear wedges
-    /// Apply. A drop guard clears on every exit, a panic included.
     #[tokio::test]
     async fn a_claim_never_outlives_its_holder() {
         let claims = Arc::new(ApplyClaims::default());

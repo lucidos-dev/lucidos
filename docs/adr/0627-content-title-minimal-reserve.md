@@ -9,7 +9,7 @@ The symmetric reserve introduced for stable navigation truncated content titles 
 
 ## Decision
 
-Wide desktop panes reserve the persistent control pairs and fold optional actions progressively. Below 34rem, move optional actions and Refresh into a leading overflow menu. Keep the bell and dashboard toggle trailing, with compact chevrons bracketing the centered title.
+Wide desktop panes reserve the persistent control pairs and fold optional actions progressively. Below 34rem, move optional actions and Refresh into the leading slot. Show a lone action directly and use an overflow menu for two or more. Keep the bell and dashboard toggle trailing, with compact chevrons bracketing the centered title.
 
 The header row spans the pane; edge padding and traffic-light clearance inset controls without shifting the title axis.
 

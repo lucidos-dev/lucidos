@@ -107,6 +107,8 @@ pub(super) fn describe_tool_event(event: &EventRow) -> (String, String) {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EventQueryFilters<'a> {
+    pub event_types: Option<&'a [&'a str]>,
+    pub thread_ids: Option<&'a [Uuid]>,
     pub event_type: Option<&'a str>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
@@ -235,17 +237,21 @@ impl EventStore {
     ) -> Result<Vec<EventRow>, sqlx::Error> {
         sqlx::query_as::<_, EventRow>(
             "SELECT id, event_type, payload, created, thread_id, sequence FROM events \
-             WHERE ($1::text IS NULL OR event_type = $1) \
+             WHERE ($1::text[] IS NULL OR event_type = ANY($1)) \
              AND ($2::timestamptz IS NULL OR created > $2) \
              AND ($3::timestamptz IS NULL OR created < $3) \
              AND ($5::timestamptz IS NULL OR created < $5 OR (created = $5 AND id < $6)) \
              AND ($7::timestamptz IS NULL OR created > $7 OR (created = $7 AND id > $8)) \
-             AND ($9::uuid IS NULL OR thread_id = $9) \
+             AND ($9::uuid[] IS NULL OR thread_id = ANY($9)) \
              AND ($10::uuid IS NULL OR id = $10) \
              AND event_type <> ALL($11) \
              ORDER BY created DESC, id DESC LIMIT $4",
         )
-        .bind(filters.event_type)
+        .bind(
+            filters
+                .event_types
+                .or_else(|| filters.event_type.as_ref().map(std::slice::from_ref)),
+        )
         .bind(filters.since)
         .bind(filters.until)
         .bind(limit)
@@ -253,7 +259,11 @@ impl EventStore {
         .bind(before_cursor.map(|(_, i)| i))
         .bind(after_cursor.map(|(c, _)| c))
         .bind(after_cursor.map(|(_, i)| i))
-        .bind(filters.thread_id)
+        .bind(
+            filters
+                .thread_ids
+                .or_else(|| filters.thread_id.as_ref().map(std::slice::from_ref)),
+        )
         .bind(filters.event_id)
         .bind(ThreadEvent::SIDE_QUESTION_EVENT_TYPES)
         .fetch_all(&self.pool)

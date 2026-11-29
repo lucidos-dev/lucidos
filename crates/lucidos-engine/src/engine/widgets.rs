@@ -1,11 +1,3 @@
-//! The checks and verbs a widget instance goes through (ADRs 0402, 0415).
-//!
-//! Each verb checks first and then writes. Sizing a thread's cards writes one
-//! thread event and touches no file.
-//!
-//! Everything here keys on the *widget instance*: the widget plus its canonical
-//! params. The label is not part of the key.
-
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
@@ -22,11 +14,11 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub use crate::engine::thread_events::WidgetParams;
 
-/// The most bytes a widget's canonical params may take. They ride the frame
+/// INVARIANT: The most bytes a widget's canonical params may take. They ride the frame
 /// URL, so a large value belongs in a file the widget reads.
 pub const WIDGET_PARAMS_MAX_BYTES: usize = 2048;
 
-/// JSON with every object's keys sorted, so one set of params always gives one
+/// INVARIANT: JSON with every object's keys sorted, so one set of params always gives one
 /// string: the engine's instance identity. A whole-number float writes as an
 /// integer, as JavaScript writes it, so params the frontend sends back name
 /// the same instance.
@@ -54,7 +46,6 @@ pub fn canonical_widget_params(params: &WidgetParams) -> String {
     serde_json::to_string(&ordered).unwrap_or_default()
 }
 
-/// One widget instance's identity: the widget and its canonical params.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceKey {
     pub app_id: String,
@@ -70,7 +61,7 @@ impl InstanceKey {
     }
 }
 
-/// The widget a stored event names, or `None` when it no longer lists: its
+/// INVARIANT: The widget a stored event names, or `None` when it no longer lists: its
 /// folder is gone, or its manifest does not parse, as for the apps list. Any
 /// other read failure fails, since it says nothing about whether it exists.
 pub(crate) fn listed_widget(
@@ -88,8 +79,6 @@ pub(crate) fn listed_widget(
     }
 }
 
-/// The widget this id names, or why it cannot be used. Only a missing folder
-/// or manifest means there is no such widget.
 pub(crate) fn widget(app_manager: &AppManager, app_id: &str) -> Result<App, WidgetCheckFailed> {
     let app = existing_app(app_manager, app_id, "widget")?;
     if !app.is_widget() {
@@ -101,8 +90,6 @@ pub(crate) fn widget(app_manager: &AppManager, app_id: &str) -> Result<App, Widg
     Ok(app)
 }
 
-/// What a dashboard tile can be: a widget, or an app that shows as a shortcut.
-/// Only a missing folder or manifest means there is no such thing.
 pub(crate) fn tile_app(app_manager: &AppManager, app_id: &str) -> Result<App, WidgetCheckFailed> {
     existing_app(app_manager, app_id, "widget or app")
 }
@@ -120,8 +107,6 @@ fn existing_app(
     })
 }
 
-/// Whether these params fit what the widget's manifest declares: no unknown
-/// name, every required name present, and within the size cap.
 pub fn check_widget_params(app: &App, params: Option<&WidgetParams>) -> Result<(), String> {
     let empty = WidgetParams::new();
     let params = params.unwrap_or(&empty);
@@ -154,8 +139,6 @@ pub fn check_widget_params(app: &App, params: Option<&WidgetParams>) -> Result<(
     Ok(())
 }
 
-/// Whether this thread may hold this widget: a reusable one anywhere, any
-/// other only in the thread that made it.
 fn check_widget_owner(app: &App, thread_id: Uuid) -> Result<(), WidgetCheckFailed> {
     if !app.reusable && app.origin_thread() != Some(thread_id) {
         return Err(Refused(format!(
@@ -166,9 +149,6 @@ fn check_widget_owner(app: &App, thread_id: Uuid) -> Result<(), WidgetCheckFaile
     Ok(())
 }
 
-/// Whether a widget can be embedded in this thread with these params, with
-/// no thread lookup. A question card runs it on each
-/// option's widget before it is asked (ADR 0415).
 pub fn check_widget_embed(
     app_manager: &AppManager,
     app_id: &str,
@@ -189,8 +169,6 @@ async fn thread_exists(pool: &PgPool, thread_id: Uuid) -> Result<bool, BoxError>
     .await?)
 }
 
-/// The widget instance a request names, as it arrives: `app_id`, and an
-/// optional `params` object and `label`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WidgetInstanceArgs {
     pub app_id: String,
@@ -203,7 +181,6 @@ pub struct WidgetInstanceArgs {
 impl TryFrom<WidgetInstanceArgs> for WidgetInstance {
     type Error = String;
 
-    /// Trim the id and label; a blank label means none.
     fn try_from(args: WidgetInstanceArgs) -> Result<Self, String> {
         let app_id = args.app_id.trim();
         if app_id.is_empty() {
@@ -220,8 +197,6 @@ impl TryFrom<WidgetInstanceArgs> for WidgetInstance {
     }
 }
 
-/// The widget instance a verb names: the widget, its params, and the label
-/// its tile reads.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WidgetInstance {
     pub app_id: String,
@@ -230,7 +205,6 @@ pub struct WidgetInstance {
 }
 
 impl WidgetInstance {
-    /// Read an instance from a tool's JSON arguments.
     pub fn from_args(args: &Value) -> Result<Self, String> {
         let args: WidgetInstanceArgs = serde_json::from_value(args.clone())
             .map_err(|e| format!("bad widget arguments: {e}"))?;
@@ -238,11 +212,8 @@ impl WidgetInstance {
     }
 }
 
-/// Why a widget verb did not run. The API answers a refusal with 409 and a
-/// failed read with 500, which is why the two stay apart.
 #[derive(Debug)]
 pub enum WidgetCheckFailed {
-    /// The request itself is wrong: the reason is for the caller.
     Refused(String),
     ReadFailed(BoxError),
 }
@@ -258,8 +229,6 @@ impl std::fmt::Display for WidgetCheckFailed {
 
 use WidgetCheckFailed::{ReadFailed, Refused};
 
-/// Whether a widget instance's cards in this thread can take this size: the
-/// thread exists, it may hold the widget, and the widget declares the size.
 pub async fn check_card_size(
     pool: &PgPool,
     app_manager: &AppManager,
@@ -276,7 +245,6 @@ pub async fn check_card_size(
     check_declared_size(&app, size).map_err(Refused)
 }
 
-/// Whether the widget draws at this size: one its manifest declares.
 pub fn check_declared_size(app: &App, size: WidgetSize) -> Result<(), String> {
     if app.sizes.contains(&size) {
         return Ok(());
@@ -290,7 +258,6 @@ pub fn check_declared_size(app: &App, size: WidgetSize) -> Result<(), String> {
     ))
 }
 
-/// Write the one thread event a checked card size consists of.
 pub async fn emit_card_size(
     event_bus: &EventBus,
     instance: WidgetInstance,
@@ -313,7 +280,7 @@ pub async fn emit_card_size(
     Ok(())
 }
 
-/// The newest size picked for one widget instance's cards in a thread. A paged
+/// INVARIANT: The newest size picked for one widget instance's cards in a thread. A paged
 /// thread snapshot carries these, since the `InlineWidgetSized` that set one
 /// may sit behind the page.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
@@ -325,8 +292,6 @@ pub struct CardSize {
     pub size: WidgetSize,
 }
 
-/// A thread's card sizes: the newest `InlineWidgetSized` per widget instance,
-/// oldest first.
 pub async fn thread_card_sizes(pool: &PgPool, thread_id: Uuid) -> Result<Vec<CardSize>, BoxError> {
     let rows: Vec<(i64, Value)> = sqlx::query_as(
         "SELECT sequence, payload FROM events \
@@ -353,7 +318,7 @@ pub async fn thread_card_sizes(pool: &PgPool, thread_id: Uuid) -> Result<Vec<Car
     Ok(sizes)
 }
 
-/// Whether a widget may be made reusable, or stop being reusable. Stopping
+/// INVARIANT: Whether a widget may be made reusable, or stop being reusable. Stopping
 /// hands the widget back to its origin thread, so that thread must exist:
 /// otherwise nothing could show the widget or ever remove it.
 pub async fn check_set_reusable(
@@ -451,7 +416,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Invariant I14: a plugin widget stays reusable and shows in any thread.
     #[tokio::test]
     async fn a_plugin_widget_stays_reusable_and_shows_anywhere() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -503,9 +467,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// I6 and I10 of the one-render plan: a card size is checked like an
-    /// embed. It refuses an undeclared size, and writes one
-    /// `InlineWidgetSized` with the instance and the size.
     #[tokio::test]
     async fn a_card_size_is_checked_and_written_as_one_event() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -587,8 +548,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// I6 of the one-render plan, past the loaded page: a thread's card sizes
-    /// are the newest pick per instance, keyed by canonical params.
     #[tokio::test]
     async fn card_sizes_are_the_newest_pick_per_instance() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -645,8 +604,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// Stopping reuse hands a widget back to its origin thread. With that
-    /// thread deleted nothing could show or remove it, so it is refused.
     #[tokio::test]
     async fn stop_reusing_needs_a_living_origin_thread() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -703,7 +660,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// A legacy `WidgetShown { app_id }` still parses as it did.
     #[test]
     fn a_legacy_widget_shown_row_replays_unchanged() {
         let event =
@@ -777,8 +733,6 @@ mod tests {
         assert!(WidgetInstance::from_args(&json!({"params": {}})).is_err());
     }
 
-    /// JavaScript writes `1.0` as `1`, so a param read back by the frontend
-    /// must name the instance the engine stored.
     #[test]
     fn a_whole_float_and_its_integer_are_one_instance() {
         assert_eq!(
@@ -787,8 +741,6 @@ mod tests {
         );
     }
 
-    /// Identity compares canonical params: the same set in any key order, at
-    /// any depth, is one instance.
     #[test]
     fn reordered_params_are_one_instance() {
         assert_eq!(

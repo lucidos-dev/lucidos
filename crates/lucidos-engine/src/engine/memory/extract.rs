@@ -1,9 +1,3 @@
-//! Per-item memory extraction & indexing: build the extraction context for an
-//! event, turn a stored event / raw text / artifact into facts, dedup against
-//! existing entries, and persist. The heavy `index_memory_inner_impl` (extract
-//! → embed → dedup → supersede → insert) lives here; the batch rebuild that
-//! drives it in bulk lives in `super::rebuild`.
-
 use crate::core::EventRow;
 use crate::engine::LucidosEngine;
 use crate::memory::{EmbeddingProvider, ExtractedFact, MemorySource};
@@ -48,7 +42,6 @@ impl LucidosEngine {
         ctx
     }
 
-    /// Build extraction context including conversation summary for chat indexing.
     pub fn extraction_context_with_conversation(
         base_context: &str,
         recent_messages: &str,
@@ -63,13 +56,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Build the full extraction context for a specific event: base profile/language
-    /// PLUS the most recent prior messages from the same thread, so Gemini can resolve
-    /// pronouns and inherit entities (e.g. "the order" → "the customer's order").
-    ///
-    /// `current_event_id` is excluded so the event being extracted doesn't appear in
-    /// its own prompt. Returns `None` only when profile, language, AND thread context
-    /// are all empty.
     pub(crate) async fn build_extraction_context_for_event(
         &self,
         thread_id: Option<uuid::Uuid>,
@@ -80,7 +66,6 @@ impl LucidosEngine {
             return (!base.is_empty()).then_some(base);
         };
 
-        // 6 messages is enough to resolve coreferences without ballooning the prompt.
         let recent = match self
             .event_store
             .recent_thread_messages_for_extraction(tid, 6, current_event_id)
@@ -97,13 +82,7 @@ impl LucidosEngine {
         (!combined.is_empty()).then_some(combined)
     }
 
-    /// Extract the content to index into memory from a stored event.
-    /// Deserializes to ThreadEvent and delegates to `indexable_text()` —
-    /// single source of truth shared with the live memory consumer.
-    /// Returns None for event types that should not be indexed or for
-    /// trigger threads.
     pub(in crate::engine) fn memory_content_for_event(event: &EventRow) -> Option<String> {
-        // Skip trigger-driven threads (scheduled or event-fired)
         if event.payload.get("channel").and_then(|v| v.as_str()) == Some("trigger") {
             return None;
         }
@@ -115,7 +94,7 @@ impl LucidosEngine {
         thread_event.indexable_text().map(ToString::to_string)
     }
 
-    /// Index raw text content into memory without an EventRow wrapper.
+    /// INVARIANT: Index raw text content into memory without an EventRow wrapper.
     /// Used for live chat/response indexing where we already have the text.
     /// `event_id` must be a real persisted event ID so "View source" can look it up.
     pub(crate) async fn index_text(
@@ -134,9 +113,6 @@ impl LucidosEngine {
         )
     }
 
-    /// Index an event into memory using the shared content extraction logic (for rebuild).
-    /// Returns `Some(was_fallback)` if content was indexed, `None` if skipped.
-    /// Defers deletes to a shared buffer for batching.
     pub(crate) async fn index_event_deferred(
         &self,
         event: &EventRow,
@@ -163,7 +139,6 @@ impl LucidosEngine {
         None
     }
 
-    /// Index arbitrary content into memory (for artifacts and other non-event content).
     pub async fn index_memory(
         &self,
         source: MemorySource,
@@ -175,29 +150,21 @@ impl LucidosEngine {
             .await
     }
 
-    /// File extensions that should be skipped during memory extraction.
-    /// Only truly unextractable formats — binary, images, archives.
-    /// Text-based formats (json, csv, yaml, etc.) are kept because they may
-    /// contain meaningful user content (e.g., skill data.json files).
     const SKIP_ARTIFACT_EXTENSIONS: &[&str] = &[
-        // Images
-        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "tiff", // Archives
-        "zip", "tar", "gz", "bz2", "xz", "7z", "rar", // Binary
-        "wasm", "bin", "dat", "exe", "dll", "so", "dylib",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "tiff", "zip", "tar", "gz",
+        "bz2", "xz", "7z", "rar", "wasm", "bin", "dat", "exe", "dll", "so", "dylib",
     ];
 
-    /// Artifact paths that should never be indexed into memory.
+    /// INVARIANT: Artifact paths that should never be indexed into memory.
     /// user_profile.md is always loaded into extraction context already —
     /// indexing it creates a feedback loop where wrong facts in the profile
     /// get re-extracted as memory entries during rebuild.
     const SKIP_ARTIFACT_PATHS: &[&str] = &["user_profile.md"];
 
     pub(crate) fn should_skip_artifact_for_memory(path: &str) -> bool {
-        // Skip by path suffix
         if Self::SKIP_ARTIFACT_PATHS.iter().any(|p| path.ends_with(p)) {
             return true;
         }
-        // Skip by extension (binary/image/archive)
         if let Some(ext) = path.rsplit('.').next() {
             Self::SKIP_ARTIFACT_EXTENSIONS.contains(&ext.to_lowercase().as_str())
         } else {
@@ -205,7 +172,7 @@ impl LucidosEngine {
         }
     }
 
-    /// Normalize an artifact path coming off the EventBus into the form
+    /// INVARIANT: Normalize an artifact path coming off the EventBus into the form
     /// `MemorySource::Artifact { path, .. }` expects: relative to
     /// `data/artifacts/`.
     ///
@@ -219,8 +186,6 @@ impl LucidosEngine {
         path.strip_prefix("artifacts/").unwrap_or(path)
     }
 
-    /// Index an artifact's content into memory. Truncates to 4000 chars.
-    /// Used by both live artifact operations and memory rebuild.
     pub(crate) async fn index_artifact_memory(
         &self,
         path: &str,
@@ -233,7 +198,6 @@ impl LucidosEngine {
             .await
     }
 
-    /// Like index_artifact_memory but defers deletes to a shared buffer (for use during rebuild).
     pub(crate) async fn index_artifact_memory_deferred(
         &self,
         path: &str,
@@ -282,12 +246,6 @@ impl LucidosEngine {
         .await
     }
 
-    /// The thread an indexing job's LLM cost belongs to.
-    ///
-    /// An event's own thread, or the thread that wrote an artifact at that
-    /// commit while it still exists. `None` for an event row with no
-    /// `thread_id`, and for an artifact no surviving thread wrote. Either
-    /// lookup sits next to an LLM round trip, so its cost does not register.
     async fn source_thread_id(&self, source: &MemorySource) -> Option<Uuid> {
         let found = match source {
             MemorySource::Event { id } => {
@@ -324,15 +282,6 @@ impl LucidosEngine {
 
         let verbose = !self.rebuilding_memory.load(Ordering::SeqCst);
 
-        // The embedding model loads in the background (see `memory::EmbedderSlot`).
-        // While it isn't ready, embedding these facts would fail and the item
-        // would be dropped at the `embed_batch` step below anyway — so skip the
-        // costly LLM fact-extraction entirely rather than burn a call whose
-        // result we'd discard. Items created during this window are NOT
-        // auto-indexed once the model lands (the post-install `reembed_stale`
-        // sweep only re-embeds EXISTING rows); a manual memory rebuild recovers
-        // them. See docs/known-gaps.md § "Memory created during the model-load
-        // window isn't auto-indexed".
         if !self.embedder.is_ready() {
             if verbose {
                 log_legacy!(
@@ -343,12 +292,10 @@ impl LucidosEngine {
             return false;
         }
 
-        // An artifact never takes the raw-text fallback: a CSV export or a data
-        // file stored verbatim is noise, not a fact.
         let is_artifact = matches!(source, MemorySource::Artifact { .. });
         let mut used_fallback = false;
         let memory_call = self.aux_call(crate::engine::ContextPurpose::Memory).await;
-        // Cloned, and hoisted out of the retry loop, so no `RwLock` guard is held
+        // INVARIANT: Cloned, and hoisted out of the retry loop, so no `RwLock` guard is held
         // across the `extract_facts` await below. `user_language` is a
         // write-preferring `tokio::sync::RwLock`, so a read guard parked on a
         // multi-minute LLM round trip makes a `preferences(set, language)` write
@@ -356,18 +303,12 @@ impl LucidosEngine {
         // every chat turn, `chat/process/run.rs`) then queues behind that pending
         // writer. Every other read site already clones.
         let language = self.user_language.read().await.clone();
-        // Extraction is billed to the thread the source event belongs to, so
-        // its cost lands where the conversation that caused it lives. A
-        // source with no thread records on the home thread.
         let capture = crate::engine::AuxCapture::for_thread_or_home(
             &self.event_bus,
             self.source_thread_id(&source).await,
             crate::engine::ContextPurpose::Memory,
         );
         let lang_ref = (!language.is_empty()).then_some(language.as_str());
-        // The purpose's deadline bounds the WHOLE resample, not each call
-        // inside it. Three attempts, each carrying the provider's own
-        // retries, is exactly how a caller escapes a per-call bound.
         let resample = resample_extraction(verbose, || {
             crate::memory::extract_facts(content, context, lang_ref, &memory_call, &capture)
         });
@@ -402,7 +343,6 @@ impl LucidosEngine {
             },
         };
 
-        // Batch-embed all fact summaries
         let texts: Vec<&str> = facts.iter().map(|f| f.fact.as_str()).collect();
         let embeddings = match self.embedder.embed_batch(&texts).await {
             Ok(e) => e,
@@ -420,7 +360,6 @@ impl LucidosEngine {
             Insert,
         }
 
-        // Run similarity searches in chunks to avoid exhausting the DB pool
         const DB_CONCURRENCY: usize = 10;
         let mut similarity_results = Vec::with_capacity(embeddings.len());
         let embedding_model = self.embedder.model_id();
@@ -439,7 +378,6 @@ impl LucidosEngine {
             similarity_results.extend(futures::future::join_all(chunk_futures).await);
         }
 
-        // Determine dedup actions from similarity results
         let actions: Vec<DedupAction> = facts
             .iter()
             .zip(similarity_results.into_iter())
@@ -479,9 +417,8 @@ impl LucidosEngine {
             })
             .collect();
 
-        // Collect all IDs to supersede and all entries to insert
         let mut all_delete_ids: Vec<Uuid> = Vec::new();
-        let mut to_insert: Vec<(usize, Uuid)> = Vec::new(); // (fact index, new id)
+        let mut to_insert: Vec<(usize, Uuid)> = Vec::new();
         let mut skipped = 0u32;
         let mut superseded = 0u32;
 
@@ -501,7 +438,7 @@ impl LucidosEngine {
             }
         }
 
-        // Batch-delete superseded entries (or defer during rebuild to avoid deadlocks)
+        // INVARIANT: Batch-delete superseded entries (or defer during rebuild to avoid deadlocks)
         if !all_delete_ids.is_empty() {
             if let Some(deferred) = deferred_deletes {
                 deferred.lock().unwrap().extend(all_delete_ids);
@@ -512,7 +449,6 @@ impl LucidosEngine {
             }
         }
 
-        // Insert new entries in chunks
         let mut insert_results = Vec::with_capacity(to_insert.len());
         for chunk in to_insert.chunks(DB_CONCURRENCY) {
             let chunk_futures: Vec<_> = chunk
@@ -559,17 +495,13 @@ impl LucidosEngine {
     }
 }
 
-/// What extracting one item yielded.
 #[derive(Debug)]
 enum Extraction {
     Facts(Vec<ExtractedFact>),
-    /// The model read the content and found nothing worth remembering.
     Nothing,
-    /// No attempt produced a readable answer.
     Failed(&'static str),
 }
 
-/// Bound the whole extraction and announce one failure before the caller chooses its fallback.
 async fn report_extraction(
     bus: &crate::engine::event_bus::EventBus,
     source: &MemorySource,
@@ -600,10 +532,6 @@ async fn report_extraction(
     outcome
 }
 
-/// Up to three extraction attempts, retrying only a failed call or an
-/// unreadable reply. An empty list is an answer, so it ends the resample:
-/// asking again only shopped for a different one. Each attempt carries the
-/// purpose's attempt cap on its requests, so a stalled one cannot eat the rest.
 async fn resample_extraction<F, Fut>(verbose: bool, mut attempt_call: F) -> Extraction
 where
     F: FnMut() -> Fut,
@@ -634,10 +562,6 @@ where
                 if verbose {
                     log_legacy!(@Memory, "Extraction failed (attempt {}/3): {}", attempt, e);
                 }
-                // Exponential backoff before the next attempt, for a transient
-                // error only. The provider already retried internally; this
-                // delay lets the rate-limit window reset. An unreadable reply
-                // resamples at once.
                 if attempt < 3 && crate::llm::is_transient_error(&e.to_string()) {
                     tokio::time::sleep(crate::llm::retry_delay(attempt, 2)).await;
                 }
@@ -647,8 +571,6 @@ where
     Extraction::Failed(reason)
 }
 
-/// The surviving thread that wrote `path` (relative to `data/artifacts/`)
-/// at `commit`, read from the artifact event that announced the write.
 pub(crate) async fn artifact_writer_thread(
     pool: &sqlx::PgPool,
     path: &str,

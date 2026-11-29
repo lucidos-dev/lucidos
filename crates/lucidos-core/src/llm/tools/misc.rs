@@ -39,6 +39,7 @@ pub const NAVIGABLE_SETTINGS_VIEWS: &[&str] = &[
     "users",
     "system",
     "system-overview",
+    "updates",
     "appearance",
     "keyboard-shortcuts",
     "release-notices",
@@ -69,7 +70,7 @@ pub(super) fn get_navigate_ui_tool() -> ToolDefinition {
                 "settings_view": {
                     "type": "string",
                     "enum": NAVIGABLE_SETTINGS_VIEWS,
-                    "description": "Only with target 'settings'; omitting it lands on the Settings home list. Non-obvious: 'models' also holds the current chat model, 'permissions' the command guard, 'coding-agents' binary paths and repositories, 'accounts' credentials and OAuth, 'access' remote reach, 'appearance' theme, font and scale, 'system-overview' versions and restart."
+                    "description": "Only with target 'settings'; omitting it lands on the Settings home list. Non-obvious: 'models' also holds the current chat model, 'permissions' the command guard, 'coding-agents' binary paths and repositories, 'accounts' credentials and OAuth, 'access' remote reach, 'appearance' theme, font and scale, 'system-overview' versions and restart, 'updates' updates and installs."
                 },
                 "app_id": {
                     "type": "string",
@@ -109,7 +110,7 @@ pub(super) fn get_navigate_ui_tool() -> ToolDefinition {
                 },
                 "coding_agent": {
                     "type": "string",
-                    "enum": CodingAgent::ALL.map(CodingAgent::as_str),
+                    "enum": CodingAgent::WIRE_VALUES,
                     "description": "'new-chat' only."
                 },
                 "folder": {
@@ -368,7 +369,7 @@ pub(super) fn await_event_tools() -> Vec<ToolDefinition> {
                     "on": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Any match delivers, and the result names which fired. Same shape as a trigger's `on_event`.",
+                        "description": "SubThreadCardOpened watches sub-threads and reports open cards at arming.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -411,10 +412,13 @@ pub(super) fn event_wait_agent_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: tn::LIST_EVENT_WAITS.to_string(),
-            description: "What THIS thread is subscribed to right now: each subscription's id, what it watches, your reason, when you armed it, and when it times out. CALL IT BEFORE TELLING THE USER WHETHER YOU ARE STILL WATCHING: a spend, a timeout and a user pressing Stop waiting all land while you are not running. It is also where the `wait_id` comes from.".to_string(),
+            description: "List this thread's active subscriptions, including IDs, conditions, reasons and deadlines. Pass wait_id and after from a card report for its next page.".to_string(),
             parameters: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "wait_id": {"type": "string"},
+                    "after": {"type": "integer", "minimum": 0}
+                },
                 "required": []
             }),
         },
@@ -448,7 +452,7 @@ pub const READ_ARG: &str = "read";
 pub(super) fn request_read_tools() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: tn::REQUEST_READ.to_string(),
-        description: "Decide if this reply belongs in Review. read: true for requested findings or a later read. read: false for acknowledgements, ready or applied changes, kickoffs or progress. Trigger runs: false for routine reports or after a notification, except for failures it omitted. The engine judges a trigger run's yes. Unsure or asking a question: skip. This sends no notification.".to_string(),
+        description: "Decide if this reply belongs in Review. read: true for pure findings (if proposing fixes or options, use ask_user_question) or a later read. read: false for acknowledgements, ready or applied changes, kickoffs or progress. Trigger runs: false for routine reports or after a notification, except for failures it omitted. The engine judges a trigger run's yes. Unsure or asking a question: skip. This sends no notification.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -647,7 +651,7 @@ pub mod navigate_targets_codegen {
             &mut out,
             "CODING_AGENT_TARGETS",
             "CodingAgentTarget",
-            &CodingAgent::ALL.map(CodingAgent::as_str),
+            &CodingAgent::WIRE_VALUES,
         );
         out
     }

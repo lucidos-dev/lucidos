@@ -1,16 +1,3 @@
-//! The permission model (ADR 0664): *actions*, *permission requests* and
-//! *permissions*.
-//!
-//! A permission request is a `UserQuestionAsked` the engine raised and worded,
-//! carrying a [`PermissionRequest`]. The owner's pick records a
-//! `PermissionGranted`, which the `permissions` table folds. A gate asks
-//! [`live_permission`] and spends a once permission with [`spend`].
-//!
-//! Only an engine-worded option grants, and only from the owner's device. An
-//! agent's answer, or an option the request does not carry, grants nothing.
-//! The owner picks by a tap or, on supported cards, by speaking on a call.
-//! [`words`] reads the transcript.
-
 pub mod batch;
 pub use crate::engine::thread_events::permission::device_session;
 pub mod legacy;
@@ -30,7 +17,6 @@ use crate::engine::thread_events::{AnswerKind, EventMeta, MessageOrigin, ThreadE
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The unique index that makes a once permission single-use.
 const SPENT_UNIQUE_INDEX: &str = "events_permission_spent_unique";
 
 pub(crate) use crate::engine::thread_events::permission::engine_card_sql;
@@ -45,8 +31,6 @@ pub use crate::engine::thread_events::permission::request::{
 };
 pub use crate::engine::thread_events::permission::{PreparedCard, PreparedOption};
 
-/// The request a card on `thread_id`, posted or queued, carries, or `None`
-/// for any other card.
 pub async fn card_request(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -66,9 +50,6 @@ pub async fn card_request(
     Ok(request.map(serde_json::from_value).transpose()?)
 }
 
-/// The newest request for `action` on `thread_id` still waiting for the
-/// owner, by card id: an open card (ADR 0803), or a *queued card* the owner
-/// sees once it posts.
 pub async fn tappable_request(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -89,21 +70,15 @@ pub async fn tappable_request(
     .await?)
 }
 
-/// What an answer to a permission request did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
-    /// The owner picked an option that grants: `PermissionGranted` landed.
     Granted(Uuid),
-    /// The owner picked the option that grants nothing.
     Refused,
-    /// The owner picked Always deny: it grants nothing, and the card's own
-    /// handler records the deny.
     RefusedStanding,
-    /// The answer was no owner's pick of an option, so it decided nothing.
     Ignored,
 }
 
-/// Act on an answer the card already recorded. Only a device's pick of one of
+/// INVARIANT: Act on an answer the card already recorded. Only a device's pick of one of
 /// the request's own options counts.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_answer(
@@ -134,7 +109,6 @@ pub async fn resolve_answer(
         return Ok(Resolution::Ignored);
     }
     if request.lines.is_some() {
-        // A historical file review no longer changes standing grants.
         return Ok(Resolution::Ignored);
     }
     match choice {
@@ -183,7 +157,6 @@ pub async fn resolve_answer(
         }
         Some(PermissionChoice::Refuse) => Ok(Resolution::Refused),
         Some(PermissionChoice::RefuseStanding) => Ok(Resolution::RefusedStanding),
-        // Historical options: file review, and a retired step card's Unpause.
         Some(PermissionChoice::Revoke | PermissionChoice::RetiredUnpause) | None => {
             Ok(Resolution::Ignored)
         }
@@ -196,7 +169,7 @@ pub use crate::engine::thread_events::permission::{
     live_permission, permission_row, PermissionRow, PermissionUser,
 };
 
-/// Use `permission` for one action. A once permission records its spend, and
+/// INVARIANT: Use `permission` for one action. A once permission records its spend, and
 /// `false` means the spend did not land: a lost race or a failed write. An
 /// unknown never allows the action.
 pub async fn spend(bus: &EventBus, permission: &PermissionRow) -> bool {
@@ -236,19 +209,13 @@ pub async fn spend(bus: &EventBus, permission: &PermissionRow) -> bool {
     }
 }
 
-/// What a revoke did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokeOutcome {
     Revoked,
-    /// It had already ended. Nothing was recorded.
     AlreadyEnded,
     NotFound,
 }
 
-/// Revoke a permission, as `actor`. Revoking only takes power away, so any
-/// identified caller may do it.
-///
-/// A standing tool grant is revoked as a change to its lane's stored set.
 pub async fn revoke(
     bus: &EventBus,
     permission_id: Uuid,
@@ -285,8 +252,6 @@ pub async fn revoke(
             .await?;
         }
         (_, _, _, granted_in) => {
-            // A standing grant outlives the thread it was granted in, so its
-            // revoke lands in the home thread once that thread is deleted.
             let thread_id = match granted_in {
                 Some(thread_id) => thread_id,
                 None => crate::engine::home_thread::ensure_home_thread(bus, bus.pool()).await?,
@@ -302,8 +267,6 @@ pub async fn revoke(
     Ok(RevokeOutcome::Revoked)
 }
 
-/// Every permission, newest first. `live_only` keeps the live ones. A tool
-/// grant often has no card, so only its end decides whether it is live.
 pub async fn list(pool: &sqlx::PgPool, live_only: bool) -> Result<Vec<PermissionRow>, sqlx::Error> {
     let rows: Vec<PermissionRow> = sqlx::query_as(&format!(
         "SELECT {ROW_COLUMNS} FROM permissions p \
@@ -323,10 +286,9 @@ pub async fn list(pool: &sqlx::PgPool, live_only: bool) -> Result<Vec<Permission
 pub(crate) use crate::engine::thread_events::permission::action_wire;
 pub use crate::engine::thread_events::permission::thread_user;
 
-/// The longest title the card shows, in characters.
 const TITLE_MAX_CHARS: usize = 120;
 
-/// A title on one line, capped, with its markdown escaped, so it cannot end
+/// INVARIANT: A title on one line, capped, with its markdown escaped, so it cannot end
 /// a card's bold sentence or start one of its own. Another thread may have
 /// written it.
 pub fn one_line(title: &str) -> String {

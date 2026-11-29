@@ -5,8 +5,9 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error: same
 import { dirname, resolve } from 'node:path';
-import { panelOverlay } from '../store';
+import { panelOverlay, threadMap, workspaceName } from '../store';
 import type { Notification } from '../types';
+import type { ThreadState } from '../thread-events';
 
 const sendSeededPrompt = vi.fn(async () => true);
 vi.mock('./compose', () => ({ sendSeededPrompt }));
@@ -50,6 +51,28 @@ describe('notificationDiscussPrompt', () => {
 
   it('names an untitled notification rather than quoting empty bold', () => {
     expect(notificationDiscussPrompt(notif({ title: '' }))).toContain('> **Notification**');
+  });
+
+  it('includes a link to the thread when thread_id is set', () => {
+    workspaceName.value = 'dev';
+    threadMap.value = new Map([
+      ['th-1', { meta: { id: 'th-1', title: 'Landing: fix bug' } } as ThreadState],
+    ]);
+    try {
+      expect(notificationDiscussPrompt(notif({ thread_id: 'th-1' }))).toContain(
+        '\n\nLinked thread: [Landing: fix bug](thread:dev/th-1)',
+      );
+    } finally {
+      workspaceName.value = '';
+      threadMap.value = new Map();
+    }
+  });
+
+  it('includes a link to the thread from a thread-targeted tap when thread_id is absent', () => {
+    const prompt = notificationDiscussPrompt(
+      notif({ tap: { kind: 'navigate', to: { target: 'thread', id: 'th-9' } } }),
+    );
+    expect(prompt).toContain('\n\nLinked thread: [Linked thread](thread:th-9)');
   });
 });
 

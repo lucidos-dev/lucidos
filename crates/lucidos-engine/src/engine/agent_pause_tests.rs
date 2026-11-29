@@ -4,12 +4,9 @@ use crate::test_support::{setup_test_db, teardown_test_db};
 use MessageAudience::{Agent, UserOnly};
 use PauseChange::{Pause, Resume};
 
-/// Every combination of (users mentioned, agent mentioned, paused, question
-/// open).
 #[test]
 fn every_mention_and_pause_combination_has_one_route() {
     let table = [
-        // users, agent, paused => pause change, audience
         ((false, false, false), (None, Agent)),
         ((false, false, true), (None, UserOnly)),
         ((true, false, false), (Some(Pause), UserOnly)),
@@ -20,7 +17,6 @@ fn every_mention_and_pause_combination_has_one_route() {
         ((true, true, true), (Some(Resume), Agent)),
     ];
     for ((users, agent, paused), (pause_change, audience)) in table {
-        // An open card changes only the untagged message on a paused thread.
         for question_open in [false, true] {
             let audience = match (users, agent, paused, question_open) {
                 (false, false, true, true) => Agent,
@@ -44,8 +40,6 @@ fn device(id: &str) -> Option<MessageOrigin> {
     })
 }
 
-/// The pause lives only in events, so a fresh connection after a restart
-/// reads the same state. A chip repeat records nothing.
 #[tokio::test]
 async fn the_pause_folds_from_events_and_survives_a_restart() {
     let (pool, db_name) = setup_test_db().await;

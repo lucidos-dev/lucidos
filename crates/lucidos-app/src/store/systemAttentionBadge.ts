@@ -26,8 +26,8 @@ export function releaseNoticeBadge(): string | null {
   return systemAttentionBadgeLabel(null, owedReleaseNoticeCount());
 }
 
-export function systemPageBadge(key: SettingsNavKey): string | null {
-  if (key === 'whats-new') return updateBadge();
-  if (key === 'release-notices') return releaseNoticeBadge();
+export function settingsRowBadge(key: SettingsNavKey): string | null {
+  if (key === 'updates') return updateBadge();
+  if (key === 'system' || key === 'release-notices') return releaseNoticeBadge();
   return null;
 }

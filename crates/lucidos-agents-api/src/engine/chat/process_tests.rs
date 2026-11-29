@@ -54,6 +54,7 @@ fn run_build(
         mcp_servers_context,
         "",
         "",
+        "",
         setup_reminder,
         thread_depth_context,
         "",
@@ -793,6 +794,7 @@ fn build_capture_sections_bills_the_todo_list_block() {
         "",
         "",
         "",
+        "",
         block,
         "user msg",
         &TurnTail {
@@ -862,6 +864,7 @@ fn build_capture_sections_bills_the_mcp_tools_not_sent_notice() {
         "",
         "",
         "",
+        "",
         "user msg",
         &TurnTail {
             child_threads: "",
@@ -886,6 +889,7 @@ fn build_capture_sections_bills_the_mcp_tools_not_sent_notice() {
 fn build_capture_sections_surfaces_the_two_relocated_tail_blocks() {
     let sections = build_capture_sections(
         "sys",
+        "",
         "",
         "",
         "",
@@ -2141,6 +2145,7 @@ fn every_section() -> TurnSections<'static> {
         mcp_servers: "MCP",
         mcp_dropped_notice: "DROPPED",
         trigger_knowhow: "TRIGGERDOCS",
+        start_hook_knowhow: "HOOK DOCS",
         setup_reminder: "SETUP",
         request: "ASK",
         tail: TurnTail {
@@ -2167,10 +2172,13 @@ fn is_ascending(xs: &[usize]) -> bool {
 }
 
 #[test]
-fn the_stable_text_holds_the_five_stable_sections_in_order() {
+fn the_stable_text_holds_the_stable_sections_in_order() {
     let text = assemble_turn_text(&every_section());
-    assert_eq!(text.stable, "PROFILE\n\nEMAIL\n\nOAUTH\n\nDEPTH\n\nKNOWHOW");
-    for token in ["PROFILE", "EMAIL", "OAUTH", "DEPTH", "KNOWHOW"] {
+    assert_eq!(
+        text.stable,
+        "PROFILE\n\nEMAIL\n\nOAUTH\n\nDEPTH\n\nKNOWHOW\n\nHOOK DOCS"
+    );
+    for token in ["PROFILE", "EMAIL", "OAUTH", "DEPTH", "KNOWHOW", "HOOK DOCS"] {
         assert!(
             !text.volatile.contains(token),
             "{token} leaked:\n{}",
@@ -2233,6 +2241,7 @@ fn every_section_appears_exactly_once_across_the_two_texts() {
         "OAUTH",
         "DEPTH",
         "KNOWHOW",
+        "HOOK DOCS",
         "DEVICE",
         "MEMORY",
         "HISTORY",
@@ -2646,10 +2655,9 @@ async fn available_defaults_reach_chat_calls_without_changing_pins_or_history() 
     let ledger = crate::llm::not_served::NotServedLedger::default();
     let router = crate::llm::RoutingProvider::new(
         crate::llm::RoutingBackends {
-            openai: Some(std::sync::Arc::new(
-                crate::llm::OpenAiProvider::new("fixture-key".into(), "claude-opus-5-5".into())
-                    .unwrap(),
-            )),
+            openai: Some(std::sync::Arc::new(crate::llm::mock::MockProvider::new(
+                "claude-opus-5-5".into(),
+            ))),
             ..Default::default()
         },
         routes.registry.clone(),

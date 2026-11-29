@@ -8,7 +8,6 @@ async fn restore_floor_excludes_archived_transient_cuts_but_keeps_new_fires() {
     start(&bus, old, false).await;
     abort(&bus, old, AbortCause::EngineShutdown, false).await;
     assert_eq!(find_cut_fires(&pool).await.unwrap().len(), 1);
-    // Test-only observed-boundary fixture. Production writes are journal-bound.
     sqlx::query("INSERT INTO snapshot_restore_boundary (restore_id, snapshot, restored_at, event_sequence) SELECT $1, $2, now(), COALESCE(MAX(sequence),0) FROM events")
         .bind(Uuid::new_v4())
         .bind(crate::core::snapshot::handle::Handle::generate().as_str())
@@ -180,7 +179,6 @@ async fn negative(case: &str) {
         }
         "parked" => emit(&bus, thread, "UserQuestionAsked", json!({"tool_use_id": "question", "cc_session_id": "", "question": "Which report?", "options": [], "multi_select": false})).await,
         "old" => {
-            // Test-only historical fixture; production timestamps remain bus-owned.
             sqlx::query("UPDATE events SET created = now() - make_interval(secs => $2) WHERE aggregate_id = $1 AND event_type = 'ResponseAborted'")
                 .bind(thread.to_string()).bind((BOOT_REPORT_LOOKBACK_SECS + 1) as f64).execute(&pool).await.unwrap();
         }
@@ -247,7 +245,6 @@ async fn positive(pin: bool, review: bool, completed: bool) {
             json!({"trigger_id": "cut-fire"}),
         )
         .await;
-        // A later engine-driven turn was cut after the fire did its own work.
         emit(
             &bus,
             thread,
@@ -412,9 +409,6 @@ fn cron_deadline_uses_the_first_slot_after_the_cut_fire() {
     );
 }
 
-/// Stored crons use the standard day of week, where 0 is Sunday. The slot
-/// must match the scheduler's reading. Otherwise a weekday trigger cut on a
-/// Friday gets a Sunday deadline, and a Sunday-only trigger never retries.
 #[test]
 fn cron_deadline_reads_the_standard_day_of_week() {
     let friday = "2026-10-23T09:00:00Z".parse().unwrap();
@@ -537,7 +531,6 @@ async fn reporting_resumes_after_every_durable_step_without_duplicates() {
                     .unwrap();
             }
         }
-        // A fresh manager reconstructs its memory from the same durable queue.
         let next_queue = boot_queue(&pool, &bus);
         next_queue.recover_persisted_entries().await;
         for candidate in find_cut_fires(&pool).await.unwrap() {

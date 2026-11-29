@@ -19,15 +19,18 @@ the same events: `ThreadReadRequested` for `yes`, `ThreadReadNotRequested` for
 `no` (ADR 0409, ADR 0417). It takes the thread from `$LUCIDOS_THREAD_ID` and
 has no thread flag, so it can only decide for your own reply.
 
-Say `yes` when you end with an answer the user asked for and no change to
-apply: an investigation, a review, a researched answer. Say it too when they
-said they would read it later. Once your turn ends, the thread waits under
-**Review** until they have seen your final reply. Say `no` for a plain "done",
-and when you propose a change, since a ready change already lists the thread
-under Review. Say `no` too for a progress report while your sub-threads still
-run, your event wait is armed, or a successor session carries the work on.
-Say `yes` then only for something the
-user should read before the work finishes, such as a failure or a finding.
+Say `yes` when you end with a pure answer and no change to apply: an
+investigation, a review, or a researched answer. With no ready change or parent
+acting on your report, put proposed fixes, recommendations, or offers on a
+question card instead of `yes`. Say it too when they said they would read it
+later. Once your turn ends, the thread waits under **Review** until they have
+seen your final reply.
+
+Say `no` for a plain "done", and when you propose a change, since a ready change
+already lists the thread under Review. Say `no` too for a progress report while
+your sub-threads still run, your event wait is armed, or a successor session
+carries the work on. Say `yes` then only for something the user should read
+before the work finishes, such as a failure or a finding.
 
 A sub-thread whose parent acts on its report, a `wake` or `wake-when-all-done`
 child, says `no` for a routine result such as a review verdict. The user reads
@@ -233,7 +236,7 @@ per-device key. The chat agent's in-process equivalent is the grouped
 
 Run from an agent's own process, `set` and `reset` take only the keys the
 agent's tool may write. A key the catalog keeps for the owner, such as `command_guard` or
-`network_bind`, answers 403 (`system-knowhow/preferences/how-a-write-propagates.md` § Who may write a key).
+`max_tool_calls`, answers 403 (`system-knowhow/preferences/how-a-write-propagates.md` § Who may write a key).
 
 ### `lucidos triggers list | create | update | delete | run`
 

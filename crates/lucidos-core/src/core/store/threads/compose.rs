@@ -175,6 +175,17 @@ pub(crate) async fn pin_legacy_compose_agents(
         .collect())
 }
 
+#[derive(Debug)]
+struct ComposeRestoreRefusal(&'static str);
+
+impl std::fmt::Display for ComposeRestoreRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ComposeRestoreRefusal {}
+
 pub(crate) async fn restore_compose_slot(
     tx: &mut Transaction<'_, Postgres>,
     thread_id: Uuid,
@@ -188,9 +199,9 @@ pub(crate) async fn restore_compose_slot(
     .bind(thread_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let mut draft = row
-        .map(ComposeReport::from)
-        .ok_or("Stop restoration has no live compose slot")?;
+    let mut draft = row.map(ComposeReport::from).ok_or(ComposeRestoreRefusal(
+        "Restoration has no live compose slot",
+    ))?;
     if !text.is_empty() {
         if !draft.text.trim().is_empty() {
             draft.text.push_str("\n\n");
@@ -206,8 +217,7 @@ pub(crate) async fn restore_compose_slot(
     }
     if draft.text.len() > MAX_COMPOSE_TEXT_BYTES || draft.image_hashes.len() > MAX_COMPOSE_IMAGES {
         return Err(
-            "Stop restoration exceeds the compose text or image limit; the input was not removed"
-                .into(),
+            ComposeRestoreRefusal("Restoration exceeds the compose text or image limit").into(),
         );
     }
     draft.restorations.push(ComposeRestoration {
@@ -225,9 +235,7 @@ pub(crate) async fn restore_compose_slot(
         || restored_images > MAX_COMPOSE_IMAGES
         || serde_json::to_vec(&draft.restorations)?.len() > MAX_COMPOSE_TEXT_BYTES * 2
     {
-        return Err(
-            "Stop restoration journal exceeds the compose limit; the input was not removed".into(),
-        );
+        return Err(ComposeRestoreRefusal("Restoration journal exceeds the compose limit").into());
     }
     let row: ComposeReportRow = sqlx::query_as(&format!(
         "UPDATE thread_summaries SET compose_text=$2,compose_images=$3,compose_restorations=$4,compose_epoch=compose_epoch+1 \

@@ -95,12 +95,6 @@ pub enum DatabaseProblem {
     NotAnswering,
 }
 
-/// What one probe showed about a slow workspace. Two signs in one sample merge
-/// to the greater, so a timeout outweighs a database sign.
-///
-/// A database sign means the engine answered promptly and its database did
-/// not. That is what tells a stuck database from a starved host, where the
-/// engine itself stops answering too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SlowSign {
     Database(DatabaseProblem),
@@ -108,10 +102,6 @@ pub enum SlowSign {
     NoAnswer,
 }
 
-/// What the supervisor's probe of one engine says about Lucidos being slow.
-/// Liveness is not health: only an engine that answered, or is alive and past
-/// its cold boot, can be slow. A dead or booting one is the supervisor's
-/// business.
 pub fn slow_sign(
     outcome: crate::stack::ProbeOutcome,
     alive: bool,
@@ -687,6 +677,7 @@ mod tests {
             (Unreachable, true, true, NotAnswering, None),
             (Unreachable, false, true, Reachable, None),
             (Other, true, true, NotAnswering, None),
+            (Foreign, true, true, NotAnswering, None),
         ];
         for (outcome, alive, past_boot, database, sign) in table {
             assert_eq!(
@@ -718,18 +709,20 @@ mod tests {
     fn a_timeout_outweighs_a_database_sign_in_the_same_sample() {
         // Either order: the engine that stopped answering is the stronger
         // evidence, since a starved host also makes its database probe fail.
-        for order in [
-            [NOT_ANSWERING, SlowSign::NoAnswer],
-            [SlowSign::NoAnswer, NOT_ANSWERING],
-        ] {
-            let watch = Slowness::default();
-            for sign in order {
-                watch.record_slow("dev", sign);
+        for database in [NOT_ANSWERING, POOL_EXHAUSTED] {
+            for order in [
+                [database, SlowSign::NoAnswer],
+                [SlowSign::NoAnswer, database],
+            ] {
+                let watch = Slowness::default();
+                for sign in order {
+                    watch.record_slow("dev", sign);
+                }
+                assert_eq!(
+                    watch.slow_since_sample.lock().unwrap()["dev"],
+                    SlowSign::NoAnswer
+                );
             }
-            assert_eq!(
-                watch.slow_since_sample.lock().unwrap()["dev"],
-                SlowSign::NoAnswer
-            );
         }
         assert!(POOL_EXHAUSTED < NOT_ANSWERING);
     }

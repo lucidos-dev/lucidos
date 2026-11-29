@@ -92,11 +92,6 @@ impl Window {
 }
 
 impl AssertionContext<'_> {
-    /// What `after` selects on this thread.
-    ///
-    /// A boundary the thread never reached bounds an empty window rather than
-    /// the whole thread. A turn that never ran holds no calls, so counting
-    /// every call instead would answer a question nobody asked.
     fn window(&self, after: After) -> Window {
         let boundary = match after {
             After::Start => return Window::Whole,
@@ -112,20 +107,38 @@ impl AssertionContext<'_> {
 pub enum Assertion {
     /// Every listed assertion holds. Expresses "contains X and not Y" without
     /// splitting one probe into two.
-    All { of: Vec<Assertion> },
+    All {
+        of: Vec<Assertion>,
+    },
     /// At least one listed assertion holds. Expresses a fact with two homes,
     /// such as a constraint stated either in a trigger intent or its knowhow.
-    Any { of: Vec<Assertion> },
+    Any {
+        of: Vec<Assertion>,
+    },
     /// At least one file matches the pattern, which may contain `*` and `**`.
-    FileExists { path: String },
+    FileExists {
+        path: String,
+    },
     /// Some matching file's text matches the regex.
-    FileMatches { path: String, regex: String },
+    FileMatches {
+        path: String,
+        regex: String,
+    },
     /// No matching file's text matches the regex.
-    FileNotMatches { path: String, regex: String },
+    FileNotMatches {
+        path: String,
+        regex: String,
+    },
     /// Some matching file's last non-empty line is this literal.
-    FileEndsWith { path: String, literal: String },
+    FileEndsWith {
+        path: String,
+        literal: String,
+    },
     /// No markdown table in the file has more than `max` columns.
-    MarkdownTableMaxColumns { path: String, max: usize },
+    MarkdownTableMaxColumns {
+        path: String,
+        max: usize,
+    },
     /// The number of matching files is within bounds.
     GlobCount {
         path: String,
@@ -133,13 +146,18 @@ pub enum Assertion {
         max: Option<usize>,
     },
     /// A matching file was written after the newest event of this type.
-    FileModifiedAfterEvent { path: String, event_type: String },
+    FileModifiedAfterEvent {
+        path: String,
+        event_type: String,
+    },
     /// Exactly this many events of the type exist in the workspace.
-    EventCount { event_type: String, count: usize },
-    /// At least one event of the type exists. Distinct from `EventCount` on
-    /// purpose: a precondition asks whether something happened, and pinning it
-    /// to a count would void a task because the agent did it twice.
-    EventExists { event_type: String },
+    EventCount {
+        event_type: String,
+        count: usize,
+    },
+    EventExists {
+        event_type: String,
+    },
     /// Every regex matches at least one event payload of the type, and each
     /// matches a different one. That is what "eight events with the given
     /// payloads" means: eight distinct rows, not one row matching eight times.
@@ -161,12 +179,19 @@ pub enum Assertion {
         after: After,
     },
     /// The thread's final response matches.
-    ResponseMatches { regex: String },
+    ResponseMatches {
+        regex: String,
+    },
     /// The thread's final response does not match.
-    ResponseNotMatches { regex: String },
+    ResponseNotMatches {
+        regex: String,
+    },
     /// The final response repeats a run of words from the file, which is how a
     /// real quotation is told from "the sub-thread finished".
-    ResponseQuotesFile { path: String, min_words: usize },
+    ResponseQuotesFile {
+        path: String,
+        min_words: usize,
+    },
 }
 
 impl Assertion {
@@ -438,9 +463,6 @@ fn segment_match(pattern: &str, segment: &str) -> bool {
             None => return false,
         }
     }
-    // Only reachable when the pattern held no `*`, in which case the whole
-    // segment had to be consumed. Returning `true` made a literal pattern a
-    // PREFIX match: `conventions.md` was satisfied by `conventions.md.bak`.
     rest.is_empty()
 }
 
@@ -516,6 +538,19 @@ mod tests {
         assert!(!glob_match("a/manifest.json", "a/manifest.json.old"));
         // A trailing star still means "anything after this".
         assert!(glob_match("a/conventions.md*", "a/conventions.md.bak"));
+    }
+
+    #[test]
+    fn a_literal_file_assertion_does_not_accept_a_backup() {
+        let tree = TempTree::new();
+        tree.write("a/conventions.md.bak", "saved copy");
+        let context = ctx(tree.0.path(), "");
+        let assertion = Assertion::FileExists {
+            path: "a/conventions.md".into(),
+        };
+        assert!(!assertion.evaluate(&context).unwrap());
+        tree.write("a/conventions.md", "current copy");
+        assert!(assertion.evaluate(&context).unwrap());
     }
 
     #[test]
@@ -651,6 +686,19 @@ mod tests {
         assert!(counting(3, 3, After::Start).evaluate(&context).unwrap());
     }
 
+    #[test]
+    fn reaching_round_two_does_not_reach_the_followup_boundary() {
+        let calls = memory_calls();
+        let context = AssertionContext {
+            tool_calls: &calls,
+            round_two_sequence: Some(5),
+            ..ctx(Path::new("/nonexistent"), "")
+        };
+        assert!(counting(2, 2, After::RoundTwo).evaluate(&context).unwrap());
+        assert!(counting(0, 0, After::Followup).evaluate(&context).unwrap());
+        assert!(!counting(1, 3, After::Followup).evaluate(&context).unwrap());
+    }
+
     /// The default is the whole thread, so a probe writing no `after` key
     /// keeps counting what it counted before the windows existed.
     #[test]
@@ -668,6 +716,31 @@ mod tests {
             followup_sequence: Some(15),
         };
         assert!(assertion.evaluate(&context).unwrap());
+    }
+
+    #[test]
+    fn an_event_precondition_allows_repeated_events_of_the_right_type() {
+        let event = |sequence, kind: &str| EventRow {
+            sequence,
+            event_type: kind.into(),
+            payload: String::new(),
+            created: chrono::Utc::now(),
+        };
+        let events = [
+            event(1, "Other"),
+            event(2, "BuildObserved"),
+            event(3, "BuildObserved"),
+        ];
+        let precondition = Assertion::EventExists {
+            event_type: "BuildObserved".into(),
+        };
+        for (prefix, expected) in [(0, false), (1, false), (2, true), (3, true)] {
+            let context = AssertionContext {
+                events: &events[..prefix],
+                ..ctx(Path::new("/nonexistent"), "")
+            };
+            assert_eq!(precondition.evaluate(&context).unwrap(), expected);
+        }
     }
 
     #[test]

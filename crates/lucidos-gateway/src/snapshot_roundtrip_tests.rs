@@ -101,9 +101,14 @@ async fn run_fixture(relocated: bool) -> Result<(), BoxError> {
     }
     if !result.is_ok_and(|status| status.is_ok_and(|status| status.success())) {
         let kept = home.keep();
+        let log = kept.join(".lucidos/fixture.log");
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let tail: Vec<&str> = text.lines().rev().take(150).collect();
         return Err(format!(
-            "isolated snapshot fixture failed; log retained at {}",
-            kept.join(".lucidos/fixture.log").display()
+            "isolated snapshot fixture failed; log retained at {}\n--- last {} lines of the fixture log ---\n{}",
+            log.display(),
+            tail.len(),
+            tail.iter().rev().copied().collect::<Vec<_>>().join("\n")
         )
         .into());
     }
@@ -213,8 +218,7 @@ async fn child() -> Result<(), BoxError> {
     let token = lucidos_local_token::ensure()?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
-    let mut state =
-        GatewayState::for_tests_with(Some(home), &token, false).with_live_engine_sockets();
+    let mut state = GatewayState::for_tests_with(Some(home), &token).with_live_engine_sockets();
     let inner = Arc::get_mut(&mut state.inner).ok_or("fixture state shared too soon")?;
     inner.app_data = app_data.clone();
     inner.registry_path = app_data.join("config/workspaces.json");

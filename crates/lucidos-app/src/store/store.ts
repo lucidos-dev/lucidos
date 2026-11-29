@@ -96,6 +96,7 @@ export type PanelOverlay =
   | { type: 'url-preview'; url: string }
   | { type: 'notification-detail'; notification: Notification }
   | { type: 'plugin-detail'; marketplaceId: string; pluginId: string; name: string }
+  | { type: 'terminal'; threadId: string }
   | null;
 
 export const panelOverlay = signal<PanelOverlay>(null);
@@ -159,14 +160,14 @@ export function closeInlineFormIfActive(form: InlineForm): void {
   if (activeInlineForm.value === form) closeInlineForm();
 }
 
-export type SettingsSubview = 'main' | 'system' | 'system-overview' | 'providers' | 'models' | 'intelligence' | 'appearance' | 'memory' | 'devices' | 'users' | 'accounts' | 'backup' | 'coding-agents' | 'locale' | 'marketplaces' | 'disk-usage' | 'prompt-footprint' | 'permissions' | 'mcp' | 'keyboard-shortcuts' | 'access' | 'webhooks' | 'event-hooks' | 'environment-variables' | 'thread-queue' | 'whats-new' | 'release-notices' | 'debugging' | 'communication-surfaces';
+export type SettingsSubview = 'main' | 'system' | 'system-overview' | 'providers' | 'models' | 'intelligence' | 'appearance' | 'memory' | 'devices' | 'users' | 'accounts' | 'backup' | 'coding-agents' | 'locale' | 'marketplaces' | 'disk-usage' | 'prompt-footprint' | 'permissions' | 'mcp' | 'keyboard-shortcuts' | 'access' | 'webhooks' | 'event-hooks' | 'environment-variables' | 'thread-queue' | 'whats-new' | 'release-notices' | 'debugging' | 'developer' | 'communication-surfaces' | 'updates';
 export type SettingsNavKey = Exclude<SettingsSubview, 'main'>;
 export interface SettingsNavItem {
   key: SettingsNavKey;
   label: string;
   short?: string;
 }
-export type SettingsNavGroup = 'Assistant' | 'Workspace' | 'This device';
+export type SettingsNavGroup = 'Assistant' | 'Workspace' | 'Gateway' | 'This device';
 export interface SettingsHomeNavItem extends SettingsNavItem {
   group: SettingsNavGroup;
 }
@@ -185,6 +186,7 @@ export const SETTINGS_SYSTEM_SUBPANEL_ITEMS: SettingsNavItem[] = [
   { key: 'prompt-footprint', label: 'Workspace Prompt Footprint', short: 'Footprint' },
   { key: 'environment-variables', label: 'Environment Variables', short: 'Env Vars' },
   { key: 'debugging', label: 'Debugging' },
+  { key: 'developer', label: 'Developer' },
   { key: 'communication-surfaces', label: 'Communication Surfaces', short: 'Surfaces' },
 ];
 
@@ -198,12 +200,13 @@ export const SETTINGS_NAV_ITEMS: SettingsHomeNavItem[] = [
   { key: 'accounts', label: 'Accounts', group: 'Workspace' },
   { key: 'locale', label: 'Locale', group: 'Workspace' },
   { key: 'marketplaces', label: 'Marketplaces', group: 'Workspace' },
-  { key: 'access', label: 'Access', group: 'Workspace' },
   { key: 'webhooks', label: 'Webhooks', group: 'Workspace' },
   { key: 'event-hooks', label: 'Event Hooks', group: 'Workspace' },
-  { key: 'devices', label: 'Devices', group: 'Workspace' },
-  { key: 'users', label: 'Users', group: 'Workspace' },
   { key: 'system', label: 'System', group: 'Workspace' },
+  { key: 'access', label: 'Access', group: 'Gateway' },
+  { key: 'devices', label: 'Devices', group: 'Gateway' },
+  { key: 'users', label: 'Users', group: 'Gateway' },
+  { key: 'updates', label: 'Updates & Installs', short: 'Updates', group: 'Gateway' },
   { key: 'appearance', label: 'Appearance & Behavior', short: 'Appearance', group: 'This device' },
   { key: 'keyboard-shortcuts', label: 'Keyboard Shortcuts', short: 'Shortcuts', group: 'This device' },
 ];
@@ -247,24 +250,40 @@ export function aliasRetiredSettingsSubview(raw: string): string {
   return RETIRED_SETTINGS_SUBVIEWS.get(raw) ?? raw;
 }
 
-const RETIRED_SETTINGS_ANCHORS = new Map<string, string>([
-  ['models:providers', 'providers'],
-  ['models:vertex-ai', 'providers:vertex'],
-  ['models:region', 'providers:vertex-region'],
-  ['command-safety:judge-model', 'models:command-judge'],
-  ['command-safety:coding-agents', 'permissions:coding-agent-auto-answer'],
-  ['appearance:agent-brand-colours', 'appearance:agent-icon-colors'],
+interface MovedSettingsAnchor {
+  anchor: string;
+  view: Exclude<SettingsSubview, 'main'>;
+}
+
+const RETIRED_SETTINGS_ANCHORS = new Map<string, MovedSettingsAnchor>([
+  ['models:providers', { anchor: 'providers', view: 'providers' }],
+  ['models:vertex-ai', { anchor: 'providers:vertex', view: 'providers' }],
+  ['models:region', { anchor: 'providers:vertex-region', view: 'providers' }],
+  ['command-safety:judge-model', { anchor: 'models:command-judge', view: 'models' }],
+  ['command-safety:coding-agents', { anchor: 'permissions:coding-agent-auto-answer', view: 'permissions' }],
+  ['appearance:agent-brand-colours', { anchor: 'appearance:agent-icon-colors', view: 'appearance' }],
+  ['system:update-check', { anchor: 'updates:update-check', view: 'updates' }],
+  ['system:update-channel', { anchor: 'updates:update-channel', view: 'updates' }],
+  ['system:installs', { anchor: 'updates:installs', view: 'updates' }],
+  ['access:network', { anchor: 'access:machine', view: 'access' }],
+  ['system:engine-bind', { anchor: 'access:machine', view: 'access' }],
   ...[
     'anthropic', 'openai', 'openrouter', 'xai', 'opencode-free', 'local', 'claude-gateway',
     'typesafe', 'cloudflare-workers-ai', 'system-one-custom',
-  ].flatMap((id): [string, string][] => [
-    [`models:${id}`, `providers:${id}`],
-    [`models:${id}-usage`, `providers:${id}-usage`],
+  ].flatMap((id): [string, MovedSettingsAnchor][] => [
+    [`models:${id}`, { anchor: `providers:${id}`, view: 'providers' }],
+    [`models:${id}-usage`, { anchor: `providers:${id}-usage`, view: 'providers' }],
   ]),
 ]);
 
+export const RETIRED_SETTINGS_ANCHOR_IDS: readonly string[] = [...RETIRED_SETTINGS_ANCHORS.keys()];
+
 export function aliasRetiredSettingsAnchor(raw: string): string {
-  return RETIRED_SETTINGS_ANCHORS.get(raw) ?? raw;
+  return RETIRED_SETTINGS_ANCHORS.get(raw)?.anchor ?? raw;
+}
+
+export function settingsLinkView(view: string, fragment: string): string {
+  return RETIRED_SETTINGS_ANCHORS.get(fragment)?.view ?? view;
 }
 
 {
@@ -614,7 +633,7 @@ export function threadIsBlocked(thread: ThreadState): boolean {
   if (!listsInOngoing(thread)) return false;
   return effectiveThreadStatus(thread) === 'failed'
     || thread.meta.isStoppedChild === true
-    || notReadyReason(thread) === 'hardening_missing';
+    || (!thread.meta.codingAgentIntegrated && notReadyReason(thread) === 'hardening_missing');
 }
 
 export function notReadyReason(thread: ThreadState | undefined): UnproposedReason | null {

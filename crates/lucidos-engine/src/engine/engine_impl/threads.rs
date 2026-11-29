@@ -1,21 +1,8 @@
-//! Memory accessors and thread registration / cancellation / title generation.
-//!
-//! Part of the `LucidosEngine` inherent impl, split from engine_impl.rs.
-
 use super::super::*;
 use crate::engine::PreEmittedOrigin;
 
-/// How long a follow-up waits for the turn ahead of it before that turn is
-/// treated as wedged and evicted. Named so the log line and the doc comment
-/// cannot drift from the value.
 const STUCK_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// A thread's naming slot, held while its name is being generated.
-///
-/// A guard rather than a `remove` at the end of the task, for the reason
-/// `VoiceSessionSlot` is one: a task that panicked mid-name would otherwise
-/// hold the slot for the life of the process, and that thread could never be
-/// named again.
 pub struct NamingSlot {
     being_named: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     thread_id: uuid::Uuid,
@@ -30,12 +17,10 @@ impl Drop for NamingSlot {
 }
 
 impl LucidosEngine {
-    /// Get a reference to the embedder for sharing with read-only handlers
     pub fn embedder(&self) -> &Arc<crate::memory::EmbedderSlot> {
         &self.embedder
     }
 
-    /// Get a reference to the memory index for sharing with read-only handlers
     pub fn memory_index(&self) -> &Option<PgVectorIndex> {
         &self.memory_index
     }
@@ -48,7 +33,7 @@ impl LucidosEngine {
         self.cancel_rebuild.store(true, Ordering::SeqCst);
     }
 
-    /// Tell this thread's handle that the agentic loop just took `n` injected
+    /// INVARIANT: Tell this thread's handle that the agentic loop just took `n` injected
     /// prompts off the channel, so a blocking tool stops treating them as
     /// unread. No-op once the thread is deregistered.
     ///
@@ -78,15 +63,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Record the `request_event_id` this turn stamps on its own events, so an
-    /// abort emitted from outside the loop (restart teardown, stuck-turn
-    /// eviction, shutdown sweep) terminates THIS turn rather than whichever
-    /// originating-type event happens to be newest. Read back by
-    /// `engine::in_flight_request_event_id`; see [`ThreadHandle::request_event_id`]
-    /// for what goes wrong without it.
-    ///
-    /// `generation` is the caller's own registration ([`ThreadGuard::generation`])
-    /// and is load-bearing; `record_request_event_id` documents why.
     pub fn set_thread_request_event_id(
         &self,
         thread_id: Uuid,
@@ -101,9 +77,6 @@ impl LucidosEngine {
         );
     }
 
-    /// The `injection_notify` + unread-count pair for a thread, for a tool that
-    /// wants to stop blocking when the user says something. `None` once the
-    /// thread is deregistered.
     pub fn injection_wakeup(
         &self,
         thread_id: Uuid,
@@ -118,15 +91,6 @@ impl LucidosEngine {
             .map(|h| (h.injection_notify.clone(), h.pending_injections.clone()))
     }
 
-    /// Hand a prompt to the turn running on this thread, if one is.
-    ///
-    /// Returns whether it landed. **`false` is an ordinary answer, not an
-    /// error**: an idle thread has no loop to inject into, and this never
-    /// starts one. A caller that needs a turn to run sends a message instead.
-    ///
-    /// For a prompt whose exchange-starter is already on the wire, or belongs
-    /// to somebody else. Anything user-shaped goes through the chat path,
-    /// which handles the idle case and the persistence this skips.
     pub fn inject_into_live_turn(&self, thread_id: Uuid, prompt: InjectedPrompt) -> bool {
         let threads = self.active_threads.lock().unwrap();
         match threads.get(&thread_id) {
@@ -135,7 +99,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Atomically hand over the batch or reserve its re-run.
     pub fn hand_over_or_admit(
         &self,
         thread_id: Uuid,
@@ -149,8 +112,6 @@ impl LucidosEngine {
         )
     }
 
-    /// The engine's entry point to
-    /// [`crate::engine::inject_the_rest_of_a_sentence`].
     pub fn inject_the_rest_of_a_sentence(
         &self,
         thread_id: Uuid,
@@ -165,35 +126,15 @@ impl LucidosEngine {
         )
     }
 
-    /// Record that this turn is about to read its history. The engine's entry
-    /// point to [`crate::engine::record_history_read_begun`].
     pub fn note_history_read_begun(&self, thread_id: Uuid, generation: u64) {
         crate::engine::record_history_read_begun(&self.active_threads, thread_id, generation);
     }
 
-    /// Admit one run on `thread_id`, or refuse because a turn already owns it.
-    /// The engine's entry point to [`crate::engine::try_register_thread`], where
-    /// the single-flight contract is documented.
     pub fn try_register_thread(&self, thread_id: Uuid) -> Option<ThreadRegistration> {
         crate::engine::try_register_thread(&self.active_threads, &self.thread_completion, thread_id)
             .admitted()
     }
 
-    /// Register a thread, waiting for any existing request on the same thread
-    /// to finish first. This queues follow-up messages instead of cancelling
-    /// in-progress work. The user must explicitly cancel if they want to
-    /// interrupt the current request.
-    ///
-    /// Safety: if the existing thread doesn't finish within
-    /// [`STUCK_TURN_TIMEOUT`], it is force-cancelled and evicted. This prevents
-    /// follow-up messages from hanging forever if a CC task gets stuck (e.g.,
-    /// process crash without proper guard cleanup).
-    ///
-    /// Both exits take the slot through the single-flight functions, so this
-    /// never installs a handle over a live turn. A caller that can coalesce a
-    /// redundant wake should reach for [`Self::try_register_thread`] first and
-    /// inject on a refusal. Queueing a second turn for one logical event is
-    /// still a second paid model call.
     pub async fn register_thread_queued(&self, thread_id: Uuid) -> ThreadRegistration {
         crate::engine::admit_with_stuck_turn_eviction(
             &self.active_threads,
@@ -201,7 +142,7 @@ impl LucidosEngine {
             thread_id,
             STUCK_TURN_TIMEOUT,
             || async {
-                // Engine-initiated abort: emit ResponseAborted with actor=System
+                // INVARIANT: Engine-initiated abort: emit ResponseAborted with actor=System
                 // BEFORE the eviction cancels the token. Without it the
                 // downstream cancel arms default to ResponseCanceled, since
                 // they read is_shutdown=false. The frontend renders that as a
@@ -219,7 +160,7 @@ impl LucidosEngine {
         .await
     }
 
-    /// Remove a chat thread's `ThreadHandle` from `active_threads`, cancel its
+    /// INVARIANT: Remove a chat thread's `ThreadHandle` from `active_threads`, cancel its
     /// token, and notify any completion waiters. The agentic loop's own
     /// `ThreadGuard::drop` will then no-op (generation mismatch).
     ///
@@ -239,17 +180,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Cancel a specific thread. Returns `true` if the thread had an active
-    /// `cancel_token` registered (the cancel landed and the per-thread loop
-    /// will observe it). Returns `false` when there is no active entry — the
-    /// caller can then fall back to settling the projection.
-    ///
-    /// `actor` records *who clicked Stop* so the agentic-loop cancel arm
-    /// can stamp the emitted `ResponseCanceled` with the originating device.
-    /// Pass `None` for engine-internal cancels (shutdown, restart) — those
-    /// emit their own boundary events with explicit actor upstream, and the
-    /// idempotency gate in `emit_response_canceled` suppresses the loop's
-    /// follow-up emit.
     pub fn cancel_thread(
         &self,
         thread_id: Uuid,
@@ -266,7 +196,7 @@ impl LucidosEngine {
         }
     }
 
-    /// Cancel a live Lucidos Agent turn because an urgent child follow-up is
+    /// INVARIANT: Cancel a live Lucidos Agent turn because an urgent child follow-up is
     /// superseding it. The Lucidos Agent's half of interrupt-and-redirect, and
     /// deliberately a distinct entry point from [`Self::cancel_thread`]: the
     /// two differ in what the interrupted turn is *called*, and the difference
@@ -297,8 +227,6 @@ impl LucidosEngine {
         )
     }
 
-    /// Cancel a live Lucidos Agent turn because a Hold reached its thread.
-    /// The turn ends as `CancelCause::Hold`, which leaves no Stop hold.
     pub fn cancel_thread_for_hold(
         &self,
         thread_id: Uuid,
@@ -329,11 +257,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Read and clear the cause [`Self::cancel_thread_for_followup`] or
-    /// [`Self::cancel_thread_for_hold`] set. The agentic-loop cancel arms call
-    /// this to pick it over `UserStop`. Drained on read, so a stale cause
-    /// cannot relabel the next turn on the same thread. The `active_threads`
-    /// analog of `take_session_redirect_cause`.
     pub fn take_cancel_cause(
         &self,
         thread_id: Uuid,
@@ -345,12 +268,6 @@ impl LucidosEngine {
             .and_then(|h| h.cancel_cause.lock().unwrap().take())
     }
 
-    /// Read and clear the pending cancel actor for `thread_id`. Returns
-    /// `None` when no actor was stamped or the thread is not registered.
-    /// The agentic-loop cancel arms call this when emitting
-    /// `ResponseCanceled` so the event's `meta.actor` records the device
-    /// that clicked Stop. Drained on read to avoid carrying a stale device
-    /// across the next request that lands on the same thread.
     pub fn take_cancel_actor(
         &self,
         thread_id: Uuid,
@@ -362,13 +279,6 @@ impl LucidosEngine {
             .and_then(|h| h.cancel_actor.lock().unwrap().take())
     }
 
-    /// Unified entry point for FanOut: a child thread has completed and the
-    /// parent needs to react. Routes through [`Self::process_message_with_steps`]
-    /// — same fast-path / slow-path decisions as a user follow-up, no parallel
-    /// routing. The re-entry-vs-user distinction (suppressing duplicate
-    /// exchange-starter events) lives on [`crate::engine::AgentInputKind::ReentryFromEngine`]
-    /// and [`crate::engine::InjectedPromptKind::ReentryFromEngine`]; this caller
-    /// triggers it by passing `pre_emitted_origin = Some(child_completed_event_id)`.
     pub async fn notify_parent_of_child_completion(
         self: &Arc<Self>,
         parent_thread_id: Uuid,
@@ -377,7 +287,7 @@ impl LucidosEngine {
         child_terminal_event_id: Option<Uuid>,
         parent_is_coding_agent: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Same formatter `build_messages_now` uses on reload, so the
+        // INVARIANT: Same formatter `build_messages_now` uses on reload, so the
         // inflight wake matches what a post-restart resume would project.
         let row = match self
             .event_store
@@ -393,8 +303,6 @@ impl LucidosEngine {
                 .into());
             }
         };
-        // A callback can already be queued in memory when a durable restore
-        // floor is learned. Check its own persisted row again at dispatch.
         if let Some(boundary) = crate::core::snapshot::boundary::read(self.pool()).await? {
             if row
                 .sequence
@@ -408,7 +316,7 @@ impl LucidosEngine {
         {
             return Ok(());
         }
-        // **The parent may have been waiting for this itself.** A thread can
+        // INVARIANT: **The parent may have been waiting for this itself.** A thread can
         // `await_event` on `ChildThreadCompleted`, and the card the fan-in just
         // emitted is a bus event like any other, so the event-wait dispatcher
         // matches it and drives its own wake. Both wakes then want the same
@@ -456,7 +364,7 @@ impl LucidosEngine {
                 None,
                 None,
                 None,
-                None, // provider_override
+                None,
                 None,
                 None,
                 Some(parent_is_coding_agent),
@@ -477,12 +385,13 @@ impl LucidosEngine {
                 None,
                 crate::engine::FollowUpUrgency::Normal,
                 None,
+                None,
             )
             .await
             .map(|_| ())
     }
 
-    /// Will one of the parent's own *event waits* carry this
+    /// INVARIANT: Will one of the parent's own *event waits* carry this
     /// `ChildThreadCompleted` instead? See the call site for why the fan-in
     /// callback stands down when it will.
     ///
@@ -519,13 +428,6 @@ impl LucidosEngine {
         child_terminal_event_id: Option<Uuid>,
         row: &crate::core::EventRow,
     ) -> bool {
-        // Probe 1, the live cache. Scoped to a wait that actually MATCHES this
-        // event: a thread may hold several, and one watching something else
-        // says nothing about this completion. Asked through `waits_matching_row`
-        // so the question is put against the same *matchable payload* the
-        // dispatcher will match, and not the stored column: a wait scoped with a
-        // `thread_id` condition matches only the former, and the two answering
-        // differently is a duplicate turn.
         if !self.live_waits.is_empty().await {
             let live = self.live_waits.for_thread(parent_thread_id).await;
             if !crate::engine::event_wait::waits_matching_row(&live, row).is_empty() {
@@ -533,9 +435,6 @@ impl LucidosEngine {
             }
         }
 
-        // Probe 2, the persisted resolution. Either id counts: an OR-wait
-        // resolves on one arm, and which arm won says nothing about whether
-        // the parent has been told.
         let mut delivered_ids = vec![child_completed_event_id.to_string()];
         if let Some(terminal_id) = child_terminal_event_id {
             delivered_ids.push(terminal_id.to_string());
@@ -548,9 +447,6 @@ impl LucidosEngine {
         .await
     }
 
-    /// Get list of thread IDs with a live processing task (chat loop running).
-    /// Does NOT include idle coding-agent sessions, which are tracked via
-    /// `thread_summaries.status`.
     pub fn processing_thread_ids(&self) -> Vec<Uuid> {
         self.active_threads
             .lock()
@@ -560,8 +456,6 @@ impl LucidosEngine {
             .collect()
     }
 
-    /// Drain any messages left on the injection channel after the agentic
-    /// loop exited — see the call site in `chat/process.rs` for the race.
     pub(crate) fn drain_orphaned_injections(
         injection_rx: &mut mpsc::UnboundedReceiver<InjectedPrompt>,
     ) -> Vec<InjectedPrompt> {
@@ -572,7 +466,7 @@ impl LucidosEngine {
         orphans
     }
 
-    /// Tear down a finished chat turn and recover any follow-up that raced the
+    /// INVARIANT: Tear down a finished chat turn and recover any follow-up that raced the
     /// teardown — closing the finalize-window race where a follow-up posted
     /// while the turn is going idle gets acknowledged but is NEITHER injected
     /// nor queued.
@@ -601,13 +495,11 @@ impl LucidosEngine {
         guard: ThreadGuard,
         injection_rx: &mut mpsc::UnboundedReceiver<InjectedPrompt>,
     ) -> Vec<InjectedPrompt> {
-        // Remove from active_threads (drops injection_tx) + notify waiters,
-        // closing the inject gate, THEN sweep anything already buffered.
         drop(guard);
         Self::drain_orphaned_injections(injection_rx)
     }
 
-    /// Take this thread's naming slot, or answer `None` because a name is
+    /// INVARIANT: Take this thread's naming slot, or answer `None` because a name is
     /// already on its way.
     ///
     /// The window the namer's "no title yet" read cannot close on its own:
@@ -628,12 +520,6 @@ impl LucidosEngine {
         })
     }
 
-    /// Cancel all active threads. `actor` is stamped on every handle's
-    /// cancel slot so the agentic-loop cancel arms can attribute the
-    /// resulting `ResponseCanceled` events. Pass `None` for engine-internal
-    /// cancels (shutdown, restart) — those already emit boundary events
-    /// with explicit actor upstream. Returns whether any thread was active
-    /// (so the thread-id-less `cancel_chat` can report an honest `canceled`).
     pub fn cancel_all_threads(
         &self,
         actor: Option<crate::engine::thread_events::MessageOrigin>,

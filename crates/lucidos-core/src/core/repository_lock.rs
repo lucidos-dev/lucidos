@@ -1,12 +1,10 @@
-/// INVARIANT: The workspace repo lock. Every in-engine writer of the workspace repo holds
-/// it across its whole read, file change and commit. A merge holds it across
-/// catch-up, sha read, ref move and the repo-root tree sync.
+/// INVARIANT: Data mutations hold the workspace repo lock across the file change
+/// and commit. A merge holds it across catch-up, sha read, ref move and tree sync.
 ///
 /// Two windows close only because both sides take it. A targeted data write
 /// saves a file, then commits it, and a `checkout -f main` between the two
-/// rewrites the file to its old bytes. A `commit_all_dirty` snapshot between
-/// `update-ref` and the tree sync stages the old tree over the new head, which
-/// commits every merged file as deleted.
+/// rewrites the file to its old bytes. An auto-commit can prepare during a
+/// merge, but it must rescan under the lock after the tree sync.
 ///
 /// Take it through [`lock_workspace_repo`], whose [`WorkspaceRepoLock`] every
 /// commit helper requires. tokio's mutex is not re-entrant, so no holder may
@@ -46,6 +44,13 @@ impl MainLocks {
         }
     }
 
+    pub async fn lock_repo_with_timeout(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<WorkspaceRepoLock> {
+        tokio::time::timeout(wait, self.lock_repo()).await.ok()
+    }
+
     pub async fn lock_main(&self) -> MainMoveLock {
         let merge = self.lock_merge().await;
         MainMoveLock {
@@ -76,6 +81,23 @@ pub struct MainMoveLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bounded_repo_wait_times_out_and_leaves_the_lock_available() {
+        use std::time::Duration;
+
+        let locks = MainLocks::private_for_test();
+        let held = locks.lock_repo().await;
+        let wait = Duration::from_secs(20);
+        let started = tokio::time::Instant::now();
+        assert!(locks.lock_repo_with_timeout(wait).await.is_none());
+        let elapsed = started.elapsed();
+        assert!((wait..wait + Duration::from_millis(10)).contains(&elapsed));
+
+        drop(held);
+        assert!(locks.lock_repo_with_timeout(wait).await.is_some());
+        assert_eq!(started.elapsed(), elapsed);
+    }
 
     #[tokio::test]
     async fn merge_mutex_serializes_concurrent_access() {

@@ -791,3 +791,14 @@ fn a_name_that_became_awaitable_is_still_not_emittable() {
         );
     }
 }
+
+#[test]
+fn addressed_card_openings_are_reserved_and_wait_only() {
+    let name = crate::engine::event_bus::SystemEvent::SUB_THREAD_CARD_OPENED;
+    assert_eq!(
+        validate_subscribable_event_type(name, SubscriptionSurface::Wait),
+        Ok(SubscriptionVerdict::KnownSystemEvent)
+    );
+    assert!(validate_subscribable_event_type(name, SubscriptionSurface::Trigger).is_err());
+    assert!(validate_emittable_event_type(name).is_err());
+}

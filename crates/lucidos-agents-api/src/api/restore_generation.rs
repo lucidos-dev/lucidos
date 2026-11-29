@@ -6,9 +6,9 @@ use axum::response::{IntoResponse, Response};
 use super::{error::ApiError, AppState};
 
 pub(super) const GENERATION: &str = "x-lucidos-restore-generation";
-const CALLER_KIND: &str = "x-lucidos-caller-kind";
+pub(super) const CALLER_KIND: &str = "x-lucidos-caller-kind";
 
-fn browser_shaped(headers: &HeaderMap) -> bool {
+pub(super) fn browser_shaped(headers: &HeaderMap) -> bool {
     headers.contains_key(crate::core::subprocess_origin::HEADER_DEVICE_ID)
         || headers.contains_key("origin")
         || headers
@@ -60,11 +60,11 @@ pub(super) async fn enforce(
     request: Request,
     next: Next,
 ) -> Response {
-    enforce_with_pool(State((state.pool, state.call_tickets)), request, next).await
+    enforce_with_pool(State((state.pool, state.socket_tickets)), request, next).await
 }
 
 async fn enforce_with_pool(
-    State((pool, tickets)): State<(sqlx::PgPool, super::voice_ticket::CallTickets)>,
+    State((pool, tickets)): State<(sqlx::PgPool, super::socket_ticket::SocketTickets)>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -86,11 +86,12 @@ async fn enforce_with_pool(
         Err(error) => return ApiError::db(error).into_response(),
     };
     let generation = boundary.map(|b| b.restore_id);
-    let ticket_matches = route == "/voice"
-        && super::voice_ticket::ticket_in(request.uri())
+    let socket = super::mutating_gate::MUTATING_SOCKET_ROUTES.contains(&route);
+    let ticket_matches = socket
+        && super::socket_ticket::ticket_in(request.uri())
             .and_then(|ticket| tickets.peek_device(&ticket, generation))
             .is_some();
-    let admitted = if route == "/voice" {
+    let admitted = if socket {
         ticket_matches
             && (!request.headers().contains_key(GENERATION)
                 || matches_generation(request.headers(), generation))
@@ -125,7 +126,7 @@ mod tests {
         let generation = uuid::Uuid::new_v4();
         sqlx::query("INSERT INTO snapshot_restore_boundary (singleton, restore_id, snapshot, restored_at, event_sequence) VALUES (TRUE, $1, 'fixture', NOW(), 0)")
             .bind(generation).execute(&pool).await.unwrap();
-        let tickets = crate::api::voice_ticket::CallTickets::new();
+        let tickets = crate::api::socket_ticket::SocketTickets::new();
         let router = Router::new()
             .route("/chat/stream", post(|| async { StatusCode::ACCEPTED }))
             .route("/voice", get(|| async { StatusCode::ACCEPTED }))
@@ -169,9 +170,19 @@ mod tests {
             assert_eq!(response.status(), expected, "{path}");
         }
         let home = uuid::Uuid::new_v4();
-        let old = tickets.mint("fixture-device", home, None).unwrap();
+        let old = tickets
+            .mint(
+                "fixture-device",
+                crate::api::socket_ticket::SocketTarget::Call { thread_id: home },
+                None,
+            )
+            .unwrap();
         let current = tickets
-            .mint("fixture-device", home, Some(generation))
+            .mint(
+                "fixture-device",
+                crate::api::socket_ticket::SocketTarget::Call { thread_id: home },
+                Some(generation),
+            )
             .unwrap();
         for (ticket, explicit, expected) in [
             (&old, None, StatusCode::CONFLICT),

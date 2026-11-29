@@ -1,5 +1,5 @@
 use lucidos_update_channel::{
-    check_bundle_url, is_upgrade, Channel, UpdateAddress, GATEWAY_STATUS_PATH,
+    check_bundle_url, is_upgrade, url_for_diagnostics, Channel, UpdateAddress, GATEWAY_STATUS_PATH,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -284,9 +284,9 @@ fn resolve_update_source(status: Option<&str>) -> Result<UpdateSource, String> {
             Ok(None) => Ok(UpdateSource::Published),
             Err(refused) => Err(format!("The update check did not run: {refused}")),
         },
-        Some(other) => Err(format!(
-            "The update check did not run: the gateway reported update_address {other}"
-        )),
+        Some(_) => Err(
+            "The update check did not run: the gateway reported an invalid update_address".into(),
+        ),
     }
 }
 
@@ -360,9 +360,31 @@ fn updater_with_token<R: Runtime>(
     })
 }
 
+fn update_request_error(error: tauri_plugin_updater::Error) -> String {
+    match error {
+        // URL deserialization errors can include the raw manifest field.
+        tauri_plugin_updater::Error::Serialization(_) => {
+            "The server returned an invalid update manifest".into()
+        }
+        tauri_plugin_updater::Error::Reqwest(error) => {
+            let destination = error.url().map(url_for_diagnostics);
+            let error = error.without_url();
+            match destination {
+                Some(url) => format!("{error} for {url}"),
+                None => error.to_string(),
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 async fn check_offer(updater: &ChannelUpdater) -> Result<Option<Update>, String> {
     *updater.offered.lock().unwrap() = None;
-    let update = updater.updater.check().await.map_err(|e| e.to_string())?;
+    let update = updater
+        .updater
+        .check()
+        .await
+        .map_err(update_request_error)?;
     if let Some(update) = &update {
         check_bundle_url(&update.download_url)?;
         if let Some(local) = &updater.local {
@@ -452,7 +474,7 @@ async fn check_and_download(
             },
         )
         .await
-        .map_err(|e| UpdateFailure::new(Some(version.clone()), e.to_string()))?;
+        .map_err(|e| UpdateFailure::new(Some(version.clone()), update_request_error(e)))?;
 
     Ok((update, bytes))
 }

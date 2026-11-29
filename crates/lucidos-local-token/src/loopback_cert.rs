@@ -3,48 +3,6 @@ use std::path::{Path, PathBuf};
 
 pub const PUBLIC_CERT_FILE: &str = "loopback-ca.pem";
 
-pub const PREVIEW_LEAF_DIR: &str = "preview-tls";
-
-pub const PREVIEW_TLS_CERT_ENV: &str = "LUCIDOS_PREVIEW_TLS_CERT";
-pub const PREVIEW_TLS_KEY_ENV: &str = "LUCIDOS_PREVIEW_TLS_KEY";
-
-pub const PREVIEW_USER_TLS_CERT_ENV: &str = "LUCIDOS_PREVIEW_USER_TLS_CERT";
-pub const PREVIEW_USER_TLS_KEY_ENV: &str = "LUCIDOS_PREVIEW_USER_TLS_KEY";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TlsPair {
-    pub cert: String,
-    pub key: String,
-}
-
-impl TlsPair {
-    pub fn from_values(cert: Option<&str>, key: Option<&str>) -> Option<TlsPair> {
-        let cert = cert.map(str::trim).filter(|c| !c.is_empty())?;
-        let key = key.map(str::trim).filter(|k| !k.is_empty())?;
-        Some(TlsPair {
-            cert: cert.to_string(),
-            key: key.to_string(),
-        })
-    }
-
-    pub fn files(&self) -> [&str; 2] {
-        [&self.cert, &self.key]
-    }
-
-    fn from_env(cert_env: &str, key_env: &str) -> Option<TlsPair> {
-        let var = |name: &str| std::env::var(name).ok();
-        Self::from_values(var(cert_env).as_deref(), var(key_env).as_deref())
-    }
-}
-
-pub fn preview_leaf_from_env() -> Option<TlsPair> {
-    TlsPair::from_env(PREVIEW_TLS_CERT_ENV, PREVIEW_TLS_KEY_ENV)
-}
-
-pub fn preview_user_from_env() -> Option<TlsPair> {
-    TlsPair::from_env(PREVIEW_USER_TLS_CERT_ENV, PREVIEW_USER_TLS_KEY_ENV)
-}
-
 pub fn public_cert_path() -> Option<PathBuf> {
     public_cert_in(lucidos_home::private::relocated(), lucidos_home::path())
 }
@@ -60,10 +18,6 @@ pub fn read_at(path: &Path) -> io::Result<String> {
             ),
         )
     })
-}
-
-pub fn preview_leaf_dir() -> Option<PathBuf> {
-    Some(public_cert_path()?.with_file_name(PREVIEW_LEAF_DIR))
 }
 
 pub fn read() -> io::Result<String> {
@@ -99,22 +53,6 @@ mod tests {
             Some(PathBuf::from("/tmp/e2e").join(PUBLIC_CERT_FILE))
         );
         assert_eq!(public_cert_in(None, None), None);
-    }
-
-    #[test]
-    fn half_a_pair_is_no_pair() {
-        let (cert, key) = ("/certs/cert.pem", "/certs/key.pem");
-        for (c, k) in [(None, None), (Some(cert), None), (Some(cert), Some(" "))] {
-            assert_eq!(TlsPair::from_values(c, k), None, "{c:?} / {k:?}");
-        }
-        assert_eq!(
-            TlsPair::from_values(Some(" /certs/cert.pem "), Some("/certs/key.pem\n")),
-            TlsPair::from_values(Some(cert), Some(key))
-        );
-        assert_eq!(
-            TlsPair::from_values(Some(cert), Some(key)).unwrap().files(),
-            [cert, key]
-        );
     }
 
     #[test]

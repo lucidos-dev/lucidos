@@ -150,7 +150,23 @@ describe('queued message grouping', () => {
     expect(props.map(p => p.streamingBuffer)).toEqual(['', 'next turn live']);
   });
 
-  it('moves queued messages after a later active question divider', () => {
+  it('keeps the previous model and effort when the render window hides their turn', () => {
+    const completed = message('completed', 1, [
+      { seq: 2, event: { type: 'ResponseGenerated', model: 'example-model', reasoning_effort: 'high', created: TS } },
+    ]);
+    const floor = message('visible floor', 3);
+    const last = message('unclamped tail', 4);
+    const props = exchangeNodes(renderExchanges([completed, floor, last], 't1', '', 1, 5)).map(node => node.props);
+    expect(props).toMatchObject([
+      { exchange: floor, priorModel: 'example-model', priorEffort: 'high', rowsHidden: 5 },
+      { exchange: last, priorModel: 'example-model', priorEffort: 'high', rowsHidden: 0 },
+    ]);
+  });
+
+  it.each([
+    { floor: 0, seqs: [1, 4, 3], queued: [false, false, true], last: [false, true, false] },
+    { floor: 2, seqs: [4, 3], queued: [false, true], last: [true, false] },
+  ])('moves queued messages after a later active question even at window floor $floor', ({ floor, seqs, queued, last }) => {
     threadMap.value = new Map([['t1', makeThread('t1', 'waiting_for_user_answer')]]);
     const active = message('active', 1, [
       { seq: 2, event: { type: 'TextStreamed', text: 'Working...', created: TS } as any },
@@ -166,12 +182,12 @@ describe('queued message grouping', () => {
       userSeq: 4,
       steps: [],
     };
-    const nodes = renderExchanges([active, message('queued before question', 3), question], 't1', '');
+    const nodes = renderExchanges([active, message('queued before question', 3), question], 't1', '', floor);
 
     const props = exchangeNodes(nodes).map(node => node.props);
-    expect(props.map(p => (p.exchange as Exchange).userSeq)).toEqual([1, 4, 3]);
-    expect(props.map(p => p.isQueued)).toEqual([false, false, true]);
-    expect(props.map(p => p.isLast)).toEqual([false, true, false]);
+    expect(props.map(p => (p.exchange as Exchange).userSeq)).toEqual(seqs);
+    expect(props.map(p => p.isQueued)).toEqual(queued);
+    expect(props.map(p => p.isLast)).toEqual(last);
   });
 
   it('does not mark or group CC/Codex follow-ups as queued', () => {

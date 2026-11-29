@@ -9,6 +9,7 @@ use lucidos_diagnostic_log::private;
 use lucidos_gateway_stamp::row_stream::{self, Poke};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+use crate::badge_events::BadgeEvents;
 use crate::engine_hop::{self, Credential, EngineAddress};
 use crate::stack::{self, StackRuntime};
 
@@ -66,10 +67,20 @@ impl RowSubscription {
         self.task.as_ref().is_some_and(|t| !t.0.is_finished())
     }
 
-    pub fn start(&mut self, stack: Weak<AsyncMutex<StackRuntime>>, engine: EngineAddress) {
+    pub fn start(
+        &mut self,
+        stack: Weak<AsyncMutex<StackRuntime>>,
+        engine: EngineAddress,
+        badge_events: Option<BadgeEvents>,
+    ) {
         self.forget_devices();
         let silence_limit = self.silence_limit;
-        self.task = Some(Task(tokio::spawn(run(stack, engine, silence_limit))));
+        self.task = Some(Task(tokio::spawn(run(
+            stack,
+            engine,
+            silence_limit,
+            badge_events,
+        ))));
     }
 
     pub fn stop(&mut self) {
@@ -133,10 +144,11 @@ async fn run(
     stack: Weak<AsyncMutex<StackRuntime>>,
     engine: EngineAddress,
     silence_limit: Duration,
+    badge_events: Option<BadgeEvents>,
 ) {
     let refresh = Notify::new();
     let end = tokio::select! {
-        end = follow(&stack, &engine, &refresh, silence_limit) => end,
+        end = follow(&stack, &engine, &refresh, silence_limit, badge_events.as_ref()) => end,
         () = refresh_on_poke(&stack, &engine, &refresh) => End::Closed,
     };
     let Some(stack) = stack.upgrade() else { return };
@@ -154,6 +166,9 @@ async fn run(
     }
     s.row_subscription.refused = refused;
     s.blank_row();
+    if let Some(events) = &badge_events {
+        events.notify_local();
+    }
 }
 
 async fn follow(
@@ -161,6 +176,7 @@ async fn follow(
     engine: &EngineAddress,
     refresh: &Notify,
     silence_limit: Duration,
+    badge_events: Option<&BadgeEvents>,
 ) -> End {
     let Ok(req) = Request::get(row_stream::request_path()).body(Body::empty()) else {
         return End::Closed;
@@ -191,6 +207,9 @@ async fn follow(
                     return End::Closed;
                 };
                 stack.lock().await.row_subscription.forget_devices();
+                if let Some(events) = badge_events {
+                    events.notify_local();
+                }
             }
             refresh.notify_one();
         }

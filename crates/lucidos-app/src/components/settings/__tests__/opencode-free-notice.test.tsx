@@ -1,39 +1,43 @@
-import { describe, it, expect } from 'vitest';
-import type { ComponentChildren, VNode } from 'preact';
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { render } from 'preact';
+import { act } from 'preact/test-utils';
 import { OpenCodeFreeSettings } from '../OpenCodeFreeSettings';
-
-function vnodeToText(node: ComponentChildren): string {
-  if (node === null || node === undefined || typeof node === 'boolean') return '';
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(vnodeToText).join('');
-  const v = node as VNode<Record<string, unknown>>;
-  const props = (v.props ?? {}) as Record<string, unknown>;
-  const scalar = (value: unknown) =>
-    typeof value === 'string' || typeof value === 'number' || value === true;
-  const attrs = Object.entries(props)
-    .filter(([k, value]) => k !== 'children' && scalar(value))
-    .map(([k, value]) => ` ${k}="${String(value)}"`)
-    .join('');
-  const tag = typeof v.type === 'string' ? v.type : ((v.type as { name?: string })?.name ?? 'C');
-  return `<${tag}${attrs}>${vnodeToText(props.children as ComponentChildren)}</${tag}>`;
-}
+import { preferences } from '../../../store/store';
 
 describe('OpenCodeFreeSettings', () => {
-  const rendered = vnodeToText(OpenCodeFreeSettings());
+  let host: HTMLDivElement;
+
+  beforeEach(() => {
+    preferences.value = { status: 'loaded', data: {} };
+    host = document.createElement('div');
+    act(() => { render(<OpenCodeFreeSettings />, host); });
+  });
+
+  afterEach(() => {
+    render(null, host);
+    preferences.value = { status: 'not-loaded' };
+  });
 
   it('renders the privacy notice beside the toggle, not behind the explainer', () => {
-    expect(rendered).toContain('type="checkbox"');
-    expect(rendered).toContain('settings-row-note');
-    expect(rendered).toMatch(/third-party relay/);
-    expect(rendered).toMatch(/may train on what you send/);
+    const toggle = host.querySelector('input[type="checkbox"]');
+    const notice = toggle?.closest('.settings-row')?.nextElementSibling;
+    expect(notice?.classList.contains('settings-row-note')).toBe(true);
+    expect(notice?.textContent).toMatch(/third-party relay/);
+    expect(notice?.textContent).toMatch(/may train on what you send/);
   });
 
   it('offers no key field, because the tier is keyless', () => {
-    expect(rendered).not.toContain('type="password"');
-    expect(rendered).not.toContain('settings-text-input');
+    expect(host.querySelectorAll('input')).toHaveLength(1);
+    expect(host.querySelector('input[type="checkbox"]')).not.toBeNull();
   });
 
-  it('is off until the preference says otherwise', () => {
-    expect(rendered).not.toContain('checked="true"');
+  it('follows changes to the served preference without remounting', () => {
+    const toggle = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(toggle.checked).toBe(false);
+    act(() => { preferences.value = { status: 'loaded', data: { opencode_free_enabled: 'true' } }; });
+    expect(toggle.checked).toBe(true);
+    act(() => { preferences.value = { status: 'loaded', data: { opencode_free_enabled: 'false' } }; });
+    expect(toggle.checked).toBe(false);
   });
 });

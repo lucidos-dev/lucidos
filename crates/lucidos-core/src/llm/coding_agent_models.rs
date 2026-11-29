@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+use super::{model_registry::ProviderKind, reasoning::supported_efforts};
 
 use crate::core::coding_agent::CodingAgent;
 
@@ -173,6 +175,96 @@ pub fn codex_reasoning_effort_options() -> &'static [CcMenuOption] {
     &CODEX_MENU_OPTIONS.reasoning_efforts
 }
 
+/// The canonical provider family used to determine a Pi model's reasoning
+/// effort vocabulary when computing the static menu options.
+pub fn pi_model_effort_provider(model: &str) -> ProviderKind {
+    if model.starts_with("claude-") {
+        ProviderKind::Anthropic
+    } else if model.starts_with("gpt-") {
+        ProviderKind::OpenAi
+    } else if model.starts_with("grok-") {
+        ProviderKind::XAi
+    } else if model.starts_with("gemini-") {
+        ProviderKind::Vertex
+    } else if model.ends_with("-free") {
+        ProviderKind::OpenCodeFree
+    } else {
+        ProviderKind::OpenRouter
+    }
+}
+
+/// Thinking levels `pi --thinking` accepts (ADR 0831). Models whose native
+/// effort ladder includes `none` or `max` are filtered to this set for Pi.
+const PI_ACCEPTED_EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+
+static PI_MODEL_OPTIONS: LazyLock<Arc<[CcMenuOption]>> = LazyLock::new(|| {
+    let rows: Vec<CcMenuOption> = serde_json::from_str(include_str!("pi_menu_options.json"))
+        .expect("pi_menu_options.json is malformed");
+    rows.into_iter()
+        .map(|mut row| {
+            let provider = pi_model_effort_provider(&row.value);
+            row.reasoning_efforts = Some(
+                supported_efforts(provider, &row.value)
+                    .iter()
+                    .filter(|tier| PI_ACCEPTED_EFFORTS.contains(tier))
+                    .map(|tier| tier.to_string())
+                    .collect(),
+            );
+            row
+        })
+        .collect()
+});
+
+pub fn pi_model_options() -> &'static Arc<[CcMenuOption]> {
+    &PI_MODEL_OPTIONS
+}
+
+pub fn pi_effort_vocabulary() -> &'static [&'static str] {
+    static EFFORTS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        super::EFFORT_LADDER
+            .iter()
+            .copied()
+            .filter(|tier| PI_ACCEPTED_EFFORTS.contains(tier))
+            .filter(|tier| {
+                pi_model_options().iter().any(|row| {
+                    row.reasoning_efforts
+                        .as_deref()
+                        .is_some_and(|efforts| efforts.iter().any(|e| e == tier))
+                })
+            })
+            .collect()
+    });
+    &EFFORTS
+}
+
+static PI_EFFORT_OPTIONS: LazyLock<Vec<CcMenuOption>> = LazyLock::new(|| {
+    pi_effort_vocabulary()
+        .iter()
+        .map(|tier| {
+            let supported_models = pi_model_options()
+                .iter()
+                .filter(|row| {
+                    row.reasoning_efforts
+                        .as_deref()
+                        .is_some_and(|efforts| efforts.iter().any(|e| e == tier))
+                })
+                .map(|row| row.value.clone())
+                .collect();
+            CcMenuOption {
+                value: tier.to_string(),
+                label: tier.to_string(),
+                description: String::new(),
+                supported_models: Some(supported_models),
+                resolved_model: None,
+                context_window: None,
+                reasoning_efforts: None,
+                default_effort: None,
+                offered: true,
+            }
+        })
+        .collect()
+});
+
 pub fn efforts_for_model(model: &str, efforts: &[CcMenuOption]) -> Vec<String> {
     efforts
         .iter()
@@ -189,6 +281,7 @@ pub fn coding_agent_model_options(agent: CodingAgent) -> Arc<[CcMenuOption]> {
     match agent {
         CodingAgent::ClaudeCode => cc_model_options(),
         CodingAgent::Codex => CODEX_MODEL_OPTIONS.clone(),
+        CodingAgent::Pi => pi_model_options().clone(),
     }
 }
 
@@ -199,6 +292,7 @@ pub fn curated_coding_agent_model_options(agent: CodingAgent) -> &'static [CcMen
     match agent {
         CodingAgent::ClaudeCode => curated_cc_model_options(),
         CodingAgent::Codex => codex_model_options(),
+        CodingAgent::Pi => pi_model_options(),
     }
 }
 
@@ -234,6 +328,7 @@ pub fn coding_agent_reasoning_effort_options(agent: CodingAgent) -> &'static [Cc
     match agent {
         CodingAgent::ClaudeCode => cc_reasoning_effort_options(),
         CodingAgent::Codex => codex_reasoning_effort_options(),
+        CodingAgent::Pi => &PI_EFFORT_OPTIONS,
     }
 }
 
@@ -242,6 +337,17 @@ pub fn validate_coding_agent_model(
     model: Option<&str>,
 ) -> Result<Option<String>, String> {
     validate_model_against(agent, model, &coding_agent_model_options(agent))
+}
+
+/// Validate input whose caller will keep the ID as supplied.
+pub fn validate_coding_agent_model_id(agent: CodingAgent, model: &str) -> Result<(), String> {
+    let model = model.trim();
+    let options = coding_agent_model_options(agent);
+    if model.is_empty() || offered_row(&options, model).is_some() {
+        Ok(())
+    } else {
+        Err(model_not_offered(agent, model, &options))
+    }
 }
 
 pub fn validate_model_against(
@@ -255,6 +361,34 @@ pub fn validate_model_against(
     if offered_row(options, model).is_some() {
         return Ok(Some(model.to_string()));
     }
+    let mut exact = options.iter().filter(|row| {
+        row.value.eq_ignore_ascii_case(model) || row.label.eq_ignore_ascii_case(model)
+    });
+    if let Some(row) = exact.next() {
+        return if exact.next().is_none() {
+            Ok(Some(row.value.clone()))
+        } else {
+            Err(model_not_offered(agent, model, options))
+        };
+    }
+    if model.len() > 1
+        && model.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && model.bytes().any(|byte| byte.is_ascii_alphabetic())
+    {
+        let mut matches = options.iter().filter(|row| {
+            [row.value.as_str(), row.label.as_str()]
+                .into_iter()
+                .flat_map(|text| text.split(|c: char| !c.is_ascii_alphanumeric()))
+                .any(|token| token.eq_ignore_ascii_case(model))
+        });
+        if let Some(row) = matches.next().filter(|_| matches.next().is_none()) {
+            return Ok(Some(row.value.clone()));
+        }
+    }
+    Err(model_not_offered(agent, model, options))
+}
+
+fn model_not_offered(agent: CodingAgent, model: &str, options: &[CcMenuOption]) -> String {
     let offered = options
         .iter()
         .map(describe_row)
@@ -263,10 +397,10 @@ pub fn validate_model_against(
     let hint = likely_intended_model(model, options)
         .map(|likely| format!(", which spells that model '{likely}'"))
         .unwrap_or_default();
-    Err(format!(
+    format!(
         "model '{model}' is not offered by {}{hint}. Choose one of: {offered}",
         agent.as_str(),
-    ))
+    )
 }
 
 pub fn offered_row<'a>(options: &'a [CcMenuOption], model: &str) -> Option<&'a CcMenuOption> {
@@ -342,12 +476,18 @@ pub fn validate_coding_agent_effort(
     };
     let options = coding_agent_reasoning_effort_options(agent);
     let model = model.map(str::trim).unwrap_or("");
+    if agent == CodingAgent::Pi && model.is_empty() && pi_effort_vocabulary().contains(&effort) {
+        return Ok(Some(effort.to_string()));
+    }
     // INVARIANT: A discovered row names its own tiers, and the picker offers exactly
     // those. Refusing anything else keeps the spawn and the picker in step.
     let row_tiers = offered_row(&coding_agent_model_options(agent), model)
         .and_then(|o| o.reasoning_efforts.clone());
     if let Some(tiers) = row_tiers {
         return effort_within_row_tiers(agent, model, effort, &tiers);
+    }
+    if agent == CodingAgent::Pi && !model.is_empty() {
+        return Err(format!("Pi does not offer model '{model}'"));
     }
     if efforts_for_model(model, options)
         .iter()
@@ -399,4 +539,58 @@ pub fn effort_within_row_tiers(
          It offers: {offered}",
         agent.as_str()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callers_that_keep_the_input_require_a_model_id() {
+        assert!(validate_coding_agent_model_id(CodingAgent::Pi, "neon").is_err());
+        assert!(validate_coding_agent_model_id(CodingAgent::Pi, "gemini-4-neon").is_ok());
+    }
+
+    #[test]
+    fn shorthand_resolves_to_one_canonical_picker_value() {
+        let options = curated_coding_agent_model_options(CodingAgent::Pi);
+        for (shorthand, expected) in [
+            (" neon ", "gemini-4-neon"),
+            ("Gemini 4 NEON", "gemini-4-neon"),
+            ("CARBON", "gemini-4-carbon"),
+        ] {
+            assert_eq!(
+                validate_model_against(CodingAgent::Pi, Some(shorthand), options),
+                Ok(Some(expected.to_string())),
+            );
+        }
+        for rejected in ["gemini", "gemini-4", "claude-sonnet-9", "x", "7"] {
+            let error = validate_model_against(CodingAgent::Pi, Some(rejected), options)
+                .expect_err("ambiguous and unknown names must fail");
+            assert!(error.contains(&format!("model '{rejected}' is not offered by pi")));
+        }
+    }
+
+    #[test]
+    fn exact_picker_matches_take_precedence_over_tokens() {
+        let options = OFFERED_CURATED_CC_MODEL_OPTIONS.as_ref();
+        assert_eq!(
+            validate_model_against(CodingAgent::ClaudeCode, Some("Opus"), options),
+            Ok(Some("opus".into())),
+        );
+        let aliased_picker = [
+            CcMenuOption {
+                label: "Flagship".into(),
+                ..offered_row(options, "claude-opus-5-5").unwrap().clone()
+            },
+            CcMenuOption {
+                label: "Flagship (1M)".into(),
+                ..offered_row(options, "claude-opus-5-5[1m]").unwrap().clone()
+            },
+        ];
+        assert_eq!(
+            validate_model_against(CodingAgent::ClaudeCode, Some("FLAGSHIP"), &aliased_picker),
+            Ok(Some("claude-opus-5-5".into())),
+        );
+    }
 }

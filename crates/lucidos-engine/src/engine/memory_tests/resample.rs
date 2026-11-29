@@ -13,7 +13,6 @@ fn fact() -> ExtractedFact {
     }
 }
 
-/// Runs the resample over scripted replies and counts the calls it made.
 async fn run(replies: Vec<fn() -> Reply>) -> (Extraction, u32) {
     let calls = AtomicU32::new(0);
     let outcome = resample_extraction(false, || {
@@ -25,8 +24,6 @@ async fn run(replies: Vec<fn() -> Reply>) -> (Extraction, u32) {
     (outcome, calls.load(Ordering::SeqCst))
 }
 
-/// `[]` is the model's answer: nothing here is worth remembering. Asking
-/// again only buys a different answer to the same question.
 #[tokio::test(start_paused = true)]
 async fn an_empty_reply_is_final_after_one_call() {
     let (outcome, calls) = run(vec![|| Ok(vec![])]).await;
@@ -49,8 +46,6 @@ async fn a_failed_call_is_retried_until_facts_arrive() {
     assert_eq!(calls, 3);
 }
 
-/// Three failures leave the content unread, which is the one case the
-/// fallback fact exists for.
 #[tokio::test(start_paused = true)]
 async fn three_failed_calls_read_as_failed() {
     let (outcome, calls) = run(vec![

@@ -94,7 +94,7 @@ The user is watching this thread, so talk to them in your replies here. Do **NOT
 
 ## 6. Confirm when done
 
-When every step is complete, confirm briefly what is ready to use. If the plugin ships an app, give a **clickable app link**: a markdown link with the `app:<id>` scheme, e.g. `[Super Slides](app:super-slides)`. The `<id>` is the app's folder name under `data/apps/`. A bare app name in prose is not a link. Also mention the trigger that will run, or whatever else the setup enabled.
+When every step is complete, confirm briefly what is ready to use. Link any app or trigger the setup enabled.
 
 **Finishing this thread is what flips the plugin's card.** Its button reads **Setup** while the thread runs or waits for the user's answer, and **Open** once it does neither. So a thread parked on an unanswered question keeps the card on Setup for good. Ask only what you need, then finish.
 

@@ -284,7 +284,7 @@ describe('--mobile-header-offset stays off the document root', () => {
 
   it('writes scrollTop only through holdAcrossRelayout, so a send landing survives the keyboard', () => {
     expect(hookSource).not.toMatch(/\.scrollTop\s*[+-]?=(?!=)/);
-    expect(hookSource.match(/holdAcrossRelayout\(currentContainer/g) ?? []).toHaveLength(3);
+    expect(hookSource.match(/holdAcrossRelayout\(currentContainer/g) ?? []).toHaveLength(4);
   });
 
   it('re-takes its baseline at every write of ours, not on the scroll event', () => {

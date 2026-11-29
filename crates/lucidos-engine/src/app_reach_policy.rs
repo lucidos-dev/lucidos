@@ -1,8 +1,5 @@
-//! Route classifications shared by the HTTP gate and the SDK generator.
-
 use Reach::{Agent, App, Asset, Host};
 
-/// Who may reach a route. See the table in this module's doc.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reach {
     App,
@@ -11,7 +8,7 @@ pub enum Reach {
     Agent,
 }
 
-/// Every route the `/api/v1` router serves, with its answer and, for an `App`
+/// INVARIANT: Every route the `/api/v1` router serves, with its answer and, for an `App`
 /// route, the methods an app frame may use.
 ///
 /// Paths are spelled exactly as the module routers write them, which is also
@@ -80,6 +77,21 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/claude-code/interrupt", Host, &[]),
     ("/claude-code/stop", Host, &[]),
     ("/coding-agents/binaries", Host, &[]),
+    ("/coding-agents/pi/status", Host, &[]),
+    ("/coding-agents/pi/install", Host, &[]),
+    ("/coding-agents/pi/remove", Host, &[]),
+    (
+        "/coding-agents/pi/vertex/publishers/google/models/:call",
+        Host,
+        &[],
+    ),
+    ("/coding-agents/pi/anthropic/v1/messages", Host, &[]),
+    ("/coding-agents/pi/openai-responses/responses", Host, &[]),
+    (
+        "/coding-agents/pi/openai-completions/chat/completions",
+        Host,
+        &[],
+    ),
     ("/coding-agent/intelligence-ladder", Host, &[]),
     ("/command-checkpoint/diff", Host, &[]),
     ("/command-checkpoint/undo", Host, &[]),
@@ -122,13 +134,6 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/engine/host-log-transfer/:id/status", Agent, &[]),
     ("/engine/rebuild", Host, &[]),
     ("/engine/version-status", Host, &[]),
-    // Read only. Every `run_bash` and `run_python` the agent runs gets the
-    // user env vars (`build_script_env_vars`). The reserved list guards the
-    // names the engine owns, not the ones an interpreter executes. So a
-    // writable `/env-vars` turns app authority into host code execution:
-    // `PYTHONPATH` beside a file the app wrote through `/data/*path` runs on
-    // the next Python tool call, with `CRED_*` and `OAUTH_*` in scope. The
-    // read is what ADR 0231 opened, and it stays.
     ("/env-vars", App, &["GET"]),
     ("/events", Host, &[]),
     ("/events/:event_id/context", Host, &[]),
@@ -141,8 +146,6 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/events/types", App, &["GET"]),
     ("/follow-main/nudge", Host, &[]),
     ("/fonts", App, &["GET"]),
-    // Loaded as a tag too. A capture also reads the bytes over the bridge, to
-    // embed the face in its snapshot. They are public vendored fonts.
     ("/fonts/:file", App, &["GET"]),
     ("/form-requests/:request_id/cancel", Host, &[]),
     ("/form-requests/pending", Host, &[]),
@@ -156,6 +159,7 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/history", Host, &[]),
     ("/hooks", Host, &[]),
     ("/hooks/:slug", Host, &[]),
+    ("/hooks/:slug/arguments/:argument/choices", Host, &[]),
     ("/hooks/:slug/arm", Host, &[]),
     ("/hooks/:slug/disarm", Host, &[]),
     ("/intelligence-ladder", Host, &[]),
@@ -171,13 +175,13 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/internal/client-logs", Agent, &[]),
     ("/internal/coding-agent-diff-refresh", Agent, &[]),
     ("/internal/hardened-state", Agent, &[]),
-    ("/internal/integrated-heads", Agent, &[]),
     ("/internal/mark-hardened", Agent, &[]),
     ("/internal/mark-planned", Agent, &[]),
     ("/internal/permission-prompt", Agent, &[]),
     ("/internal/planned-state", Agent, &[]),
     ("/internal/request-app-capture-for-test", Agent, &[]),
     ("/internal/restart-intent", Agent, &[]),
+    ("/internal/reviewed-heads", Agent, &[]),
     ("/internal/seed-change-for-test", Agent, &[]),
     ("/internal/start-plan", Agent, &[]),
     ("/knowhow", App, &["GET"]),
@@ -217,7 +221,6 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/models/background", Host, &[]),
     ("/models/spend-cap-holds", Host, &[]),
     ("/models/spend-cap-holds/:provider/clear", Host, &[]),
-    ("/network-config", Host, &[]),
     ("/notification", App, &["GET"]),
     ("/notification/native-receipt", Host, &[]),
     ("/notification/read", App, &["POST"]),
@@ -251,8 +254,6 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/plugins/installed", Host, &[]),
     ("/plugins/marketplaces", Host, &[]),
     ("/plugins/marketplaces/:id", Host, &[]),
-    // Plugin media is third-party bytes, drawn by the shell's `<img>` and
-    // `<video>` only (ADR 0414). No app needs another plugin's pictures.
     (
         "/plugins/media/catalog/:marketplace_id/:plugin_id/:version/*path",
         Host,
@@ -273,6 +274,10 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/providers/claude-gateway", Host, &[]),
     ("/providers/claude-gateway/sign-in", Host, &[]),
     ("/providers/claude-gateway/sign-out", Host, &[]),
+    ("/providers/github-copilot/device/poll", Host, &[]),
+    ("/providers/github-copilot/device/start", Host, &[]),
+    ("/providers/github-copilot/sign-out", Host, &[]),
+    ("/providers/github-copilot/status", Host, &[]),
     ("/proxy-modules/reload", Host, &[]),
     (
         "/proxy/:name",
@@ -292,7 +297,7 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/push/subscribe", Host, &[]),
     ("/push/unsubscribe", Host, &[]),
     ("/push/vapid-key", Host, &[]),
-    // The recall tools read every thread's words, so they stay with the user
+    // INVARIANT: The recall tools read every thread's words, so they stay with the user
     // and their agent, like memory search.
     ("/recall/date", Host, &[]),
     ("/recall/find", Host, &[]),
@@ -319,7 +324,6 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/sse-worker.js", Asset, &[]),
     ("/standing-applies", Host, &[]),
     ("/standing-applies/:thread_id", Host, &[]),
-    ("/tailnet-status", Host, &[]),
     ("/thread-queue", Host, &[]),
     ("/thread-queue/drop", Host, &[]),
     ("/thread-queue/policy", Host, &[]),
@@ -354,8 +358,22 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/threads/:thread_id/switch-estimate", Host, &[]),
     ("/threads/:thread_id/cache-warmth", Host, &[]),
     ("/threads/:thread_id/cache-keep-alive", Host, &[]),
-    ("/threads/:thread_id/automation-pause", Host, &[]), // retired alias
+    ("/threads/:thread_id/automation-pause", Host, &[]), // INVARIANT: Legacy one-release alias retained under ADR 0805.
     ("/threads/:thread_id/hold", Host, &[]),
+    ("/threads/:thread_id/terminal", Host, &[]),
+    ("/threads/:thread_id/terminal/:terminal_id", Host, &[]),
+    (
+        "/threads/:thread_id/terminal/:terminal_id/socket",
+        Host,
+        &[],
+    ),
+    (
+        "/threads/:thread_id/terminal/:terminal_id/ticket",
+        Host,
+        &[],
+    ),
+    ("/threads/:thread_id/terminal/:terminal_id/type", Host, &[]),
+    ("/terminal-suggestions", Host, &[]),
     ("/threads/:thread_id/context-ceiling", Host, &[]),
     ("/threads/:thread_id/successor", Host, &[]),
     ("/threads/:thread_id/successor/withdraw", Host, &[]),
@@ -368,6 +386,11 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
         Agent,
         &[],
     ),
+    (
+        "/threads/:thread_id/event-waits/:wait_id/pending-cards",
+        Agent,
+        &[],
+    ),
     ("/threads/:thread_id/event-waits/cancel", Agent, &[]),
     ("/threads/:thread_id/events", Host, &[]),
     ("/threads/:thread_id/expected-wake", Agent, &[]),
@@ -375,6 +398,7 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/threads/:thread_id/images", Host, &[]),
     ("/threads/:thread_id/images/:index", Host, &[]),
     ("/threads/:thread_id/liveness", App, &["GET"]),
+    ("/threads/liveness", App, &["GET"]),
     ("/threads/:thread_id/mcp-servers/:id/disable", Host, &[]),
     ("/threads/:thread_id/mcp-servers/:id/enable", Host, &[]),
     ("/threads/:thread_id/messages", Host, &[]),
@@ -393,7 +417,7 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/threads/count", App, &["GET"]),
     ("/threads/delete", Host, &[]),
     ("/threads/delete-preflight", Host, &[]),
-    // A user's unsent drafts and held messages are for the user and their
+    // INVARIANT: A user's unsent drafts and held messages are for the user and their
     // agent. No app needs them, so the bridge refuses both.
     ("/threads/drafts", Host, &[]),
     ("/threads/filter-facets", Host, &[]),
@@ -433,7 +457,6 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/widgets/stop-reusing", Host, &[]),
     ("/workspace-label", Host, &[]),
     ("/workspace-operations", Agent, &[]),
-    // Gateway ingress verifies its operation-bound stamp before dispatch.
     (
         lucidos_gateway_stamp::workspace_operation::RECEIVE_ROUTE,
         Host,
@@ -458,10 +481,6 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/ws-echo", Host, &[]),
 ];
 
-/// The classification for a route pattern, or `None` when the table is silent.
-///
-/// `None` means denied. It is distinct from `Some(Host)` only for the caller
-/// that wants to tell a missing answer from a deliberate one.
 pub fn entry_for(route: &str) -> Option<(Reach, &'static [&'static str])> {
     ROUTE_REACH
         .iter()
@@ -469,10 +488,6 @@ pub fn entry_for(route: &str) -> Option<(Reach, &'static [&'static str])> {
         .map(|(_, reach, methods)| (*reach, *methods))
 }
 
-/// May an app frame call this method on this route pattern?
-///
-/// Default deny: an unknown route, a non-`App` route, and a method the row does
-/// not list all answer false.
 pub fn app_may_call(route: &str, method: &str) -> bool {
     match entry_for(route) {
         Some((App, methods)) => methods.iter().any(|m| m.eq_ignore_ascii_case(method)),
@@ -480,7 +495,7 @@ pub fn app_may_call(route: &str, method: &str) -> bool {
     }
 }
 
-/// The header the host bridge stamps with the calling app's id.
+/// INVARIANT: The header the host bridge stamps with the calling app's id.
 ///
 /// The host sets it after dropping every `x-lucidos-*` the app supplied, so in
 /// the shell an app cannot name another app. In a standalone app tab there is

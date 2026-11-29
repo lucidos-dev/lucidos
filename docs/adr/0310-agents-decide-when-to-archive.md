@@ -21,23 +21,22 @@ Agents get an archive action and decide when to use it:
 
 - **The `threads` tool's `archive` action**, and `lucidos threads archive`
   through `POST /api/v1/threads/:thread_id/archive`.
-- **The ladder is detach's** (ADR 0278). The caller is authenticated, never
-  stated: the tool's own thread, or the verified origin token on the route. It
-  may archive **itself** or **one of its own direct children**, and nothing
-  else. No standing instruction widens it. A route caller with no token is the
-  user, exactly as on the detach route. ADR 0349 adds one wider path, separate
-  from this action: an `apply_triage` the user replied to.
+- **Archive uses the shared authority check** (ADR 0168). The caller is
+  authenticated by the tool's own thread or the route's verified origin
+  token. Authority comes from the caller's subtree, the owner's standing
+  instruction (including verified trigger provenance), or a matching
+  archive permission for the target (ADR 0688).
 - **It is the Archive button's cascade**, not a copy. The same gate refuses the
   same states with the same slugs, `parent_not_archivable` for a thread waiting
   on the user (ADR 0259). The target's own sub-threads go with it, as they do
   for the button. ADR 0312 narrows this for a pinned thread: an agent is
   refused a pinned target (`thread_pinned`) and leaves pinned sub-threads open.
-- **A direct child archives at once.** **The calling thread archives when its
+- **An eligible target archives at once.** **The calling thread archives when its
   turn ends.** Its call records a persisted `ThreadArchiveRequested`, and the
   *archive request* resolver runs the cascade once the thread settles. A newer
   message or archive closes the request.
 - **The event says who.** Every agent archive and request carries the actor
-  `Api { mode: agent, source_thread_id: <caller> }`.
+  an agent origin that identifies the calling thread or trigger.
 - **The judgement lives in the guidance.** The chat system prompt, the
   coding-agent prompt and `orchestrating-sub-threads.md` say: archive a thread
   once its change is applied and no follow-up is expected. Leave it open while
@@ -69,11 +68,6 @@ rule).
 second one written to agree with it. The two would drift, and each side's tests
 would still pass.
 
-**Direct children, not descendants.** The ladder matches detach and follow-up
-(ADR 0043). A grandchild is its own parent's to archive. The Archive route's
-wider reach for a token-bearing caller (ADR 0168) stays as it is; this action
-does not use it.
-
 ## Consequences
 
 - Applied threads leave the drawer when an agent archives them. Nothing
@@ -95,14 +89,19 @@ does not use it.
   request asked for.
 - **Archive the calling thread at once.** The gate refuses a running thread,
   and the turn's end would move it straight back to the inbox.
-- **Reuse `POST /api/v1/threads/archive` for the CLI.** Its token-bearing reach
-  is self, every descendant and anything under a standing instruction. The
-  action here is narrower on purpose, and changing that route's reach would
-  change it for every existing caller.
-
 ## Amendment, 2026-10-12: archive removes the worktree, whatever it holds
 
 "Archive is not free" holds more strongly now. ADR 0458 removes an archived
 thread's worktree an hour after it idles, dirty or ahead of main, not only a
 merged, clean one. The work stays on the thread's branch, dirt included, and a
 later follow-up rebuilds the tree from it.
+
+## Amendment, 2026-11-26: archive honors the shared authority check
+
+The CLI route and tool originally allowed only the calling thread and its
+direct children. The permission request already used shared authority, so
+it could report that an agent had authority for an archive the action would
+refuse. Both entry points now use the same authority as the permission
+request. The shared execution check spends a matching Allow once grant when
+the caller needs it. The target still has to pass the archive lifecycle and
+pinned-thread checks.

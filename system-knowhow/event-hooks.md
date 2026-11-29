@@ -84,6 +84,44 @@ receipt asks you to review a hook, open **Settings > Event Hooks** and review
 its installed content before arming it. The list shows which plugin owns
 the hook. Uninstall the plugin to remove its hooks and end their armings.
 
+## Declared arguments
+
+A hook on `MessageReceived` can offer choices before the first message.
+Each argument has a kebab-case name and a label. An optional choices script
+lives inside the hook folder.
+
+```toml
+[arguments.ticket]
+label = "Ticket"
+choices_script = "choices.py"
+```
+
+The choices script reads one JSON object on stdin. It receives `hook`,
+`argument`, `query` and `limit`. An empty `query` asks for the first page.
+Return at most `limit` choices as a JSON array. Each row has a unique string
+`value` and a display `label`.
+
+```json
+[{"value": "TK-42", "label": "Login timeout"}]
+```
+
+The script can read the workspace projection through the read-only
+`LUCIDOS_DATABASE_URL`. It runs only for an armed hook that still matches
+its content hash. It needs a sandbox that confines writes. Create or link
+records in the hook's answer to the first message.
+
+| Surface | How to supply an argument |
+|---|---|
+| Thread | Choose an option on the ordinary question card or reply in the composer. The original starter is visible above the card. |
+| CLI | Read values with `lucidos hooks choices --slug <slug> --argument ticket --query login`. Pass `--hook-arg ticket=TK-42` on `lucidos spawn-thread`. Repeat the flag for each argument. |
+| Agent tools | Pass `hook_args: {"ticket": "TK-42"}` to `run_thread` or `run_coding_agent`. Use the declarations from the target workspace. |
+| Queue recovery | `ThreadQueued`, `OrdinarySubmissionAccepted` and `DraftSubmissionAccepted` keep supplied values under `request.hook_args`. |
+
+The hook receives the supplied values it declares under `arguments` on
+stdin. Treat each value as untrusted input and verify it against the
+projection. The hook decides what to do if a value is
+missing or stale.
+
 ## What the script reads
 
 The script runs as a trigger script does, under the agent sandbox, with no
@@ -108,6 +146,21 @@ stored secret is masked out of it. `origin`, or `actor` on the change events,
 says who caused the event, so the hook decides itself whether engine-started
 work counts.
 
+For `ChangeProposed` and `ChangeApplyRequested`, the script also reads
+`payload.change_context`. Lucidos adds it after it checks the hook's
+condition. The event store keeps the original payload.
+
+| Field | Value |
+|---|---|
+| `coding_agent_kind` | The thread's repository kind. |
+| `landing_files` | The proposed files, or the current committed and uncommitted files at the Apply request. `null` means Git could not give a list. |
+| `plan_marker.state` | `present`, `missing`, `changed`, or `unreadable`. |
+| `plan_marker.kind` | The marker kind if present, such as `planned` or `plan_only`. |
+| `plan_marker.file_bound` | The files named by a bounded security fix, or `null`. |
+
+The Apply file list describes the branch when the hook runs. Treat an
+unknown list as unknown, and check again if the candidate changes.
+
 The script may run the `lucidos` CLI. Lucidos records anything it emits as the
 hook's own, with actor `event_hook`, and never asks a hook about it.
 
@@ -120,10 +173,37 @@ It prints one JSON object on stdout, and exits 0:
   together with the hooked event, in one transaction, or records none of them.
   Name only your own domain events: an engine event name is a refusal.
   Include a `summary` in each payload, as `lucidos events emit` asks.
+  A first-message or trigger-start hook can also return `"knowhow": "app-id/workflow"`.
+  Supply a knowhow ID of up to 160 ASCII bytes, using letters, digits, hyphens or underscores in slash-separated segments.
+  Each loaded section must fit the 24 KiB knowhow cap. Up to eight distinct IDs are recorded on the admitted starter and resolved using the normal knowhow reader for that thread's chat and coding-agent prompts. Use this to admit a thread and let its agent discuss workflow decisions there.
 - `{"answer": "refuse", "reason": "<what to do>"}`. The person or agent that
   caused the event reads the reason, so say how to fix it.
-- `{"answer": "needs-input", "argument": "<name>"}` refuses for now, with
-  cause `missing-input`. No surface offers hook arguments yet.
+- `{"answer": "needs-input", "argument": "<name>"}` asks for a declared argument.
+  A first message or trigger fire waits on a question card in Blocked across engine restarts.
+  If another trigger fire targets the same thread while the hook waits, the scheduler sends its failure notice.
+  Cancel records a `missing-input` refusal. The starter stays visible in the transcript.
+  Proposal and Apply hooks refuse missing input immediately.
+
+A hook can include a `choices` array in the answer.
+Each choice has a `value`, a display `label`, and optional `description` and `create` fields.
+If `choices` is omitted and a choices script is configured, Lucidos asks it with an empty query.
+That initial query includes a secret-masked `context` with `text`, `event_type`, and `thread_id`.
+The CLI can send a search query to the choices script.
+
+A pick goes under `arguments` on the next ask.
+A choice with `create: true` passes its value under `create_arguments`.
+Use the starter to derive a title, or ask for another argument.
+
+Text entered in the bottom composer goes under `reply_arguments`, keyed by the argument name.
+Use it to clarify a choice or ask a follow-up question.
+
+An API caller can supply a title with a `new:<hook>:<argument>` key in `hook_args` when the argument declares `create_label`.
+Each answer accumulates with answers to other arguments.
+Validate the inputs and return creation and link events in the final `allow` answer.
+Lucidos records them with the held starter in one transaction.
+
+While first-message hooks are armed, Lucidos refuses routed starts that still require remote-start permission.
+Start the thread from the receiving workspace or use a route that already has permission.
 
 A hook fails closed. A crash, a run past `timeout_secs` and output that is no
 answer each refuse the event. With several hooks on one event, Lucidos asks
@@ -144,10 +224,9 @@ Read them with `lucidos events query --type EventHookRefused`.
 
 What the actor sees:
 
-- **A person's first message**: an error toast with the reason. The thread
-  shows no message.
-- **An agent's new thread**: `run_thread` or `lucidos spawn-thread` returns,
-  but the new thread never starts. Only `EventHookRefused` says why.
+- **A person's first message**: the send shows the refusal reason.
+- **An agent's new thread**: the spawn returns the reason. If it is a child
+  thread, the parent also receives a child failure report.
 - **A trigger fire**: it fails, and the failure notice names the hook.
 - **A proposal**: the thread's not-ready strip reads "Not ready: an event hook
   stopped it".
@@ -225,3 +304,16 @@ can trust it.
   the hook refuses its events until the owner arms it again.
 - **A slow script.** Every matching event waits for it. Keep it under a few
   seconds, and narrow the `condition`.
+
+### Shadow checks for changes
+
+Proposal and Apply shadow checks let an armed hook observe the candidate
+a built-in plan check evaluated. They run for held and clear candidates,
+including proposals evaluated during recovery. The request
+includes `thread_id` and `change_context`. Paths that cannot be passed
+unchanged through secret masking cause an unavailable verdict.
+
+Shadow replies are diagnostic. They neither gate a change nor append
+events. The engine logs both decisions and the armed hook content hash
+under `[ChangeHookShadow]`. An unavailable verdict does not count as a
+match.

@@ -235,6 +235,7 @@ async fn user_question_lifecycle_propagates_count() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta::NONE,
     })
@@ -340,6 +341,7 @@ async fn a_held_waiting_child_raises_no_attention_on_its_parent() {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     })
     .await
     .unwrap();
@@ -378,6 +380,79 @@ async fn a_held_waiting_child_raises_no_attention_on_its_parent() {
     assert_eq!(
         rebuilt(&pool, parent_id).await,
         (1, 1),
+        "the rebuild agrees"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn held_stopped_child_drops_ancestor_attention_until_resumed() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _callback_rx) = EventBus::new(pool.clone());
+    async fn counts(pool: &PgPool, parent_id: Uuid) -> (i32, i32) {
+        (
+            read_blocking_descendant_count(pool, parent_id).await,
+            read_attention_descendant_count(pool, parent_id).await,
+        )
+    }
+    async fn rebuilt(pool: &PgPool, parent_id: Uuid) -> (i32, i32) {
+        EventBus::rebuild_blocking_descendant_count(pool)
+            .await
+            .unwrap();
+        counts(pool, parent_id).await
+    }
+
+    let (parent_id, child_id) = spawn_parent_with_idle_cc_child(&bus, &pool).await;
+    sqlx::query("UPDATE thread_summaries SET is_stopped_child = true WHERE thread_id = $1")
+        .bind(child_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt(&pool, parent_id).await, (0, 1));
+
+    let hold_id = Uuid::new_v4();
+    bus.emit(BusEvent::Thread {
+        thread_id: child_id,
+        event: ThreadEvent::ThreadHoldPlaced {
+            reason: "Paused".into(),
+            hold_id,
+            root_thread_id: child_id,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        counts(&pool, parent_id).await,
+        (0, 0),
+        "holding a stopped child clears ancestor attention"
+    );
+    assert_eq!(
+        rebuilt(&pool, parent_id).await,
+        (0, 0),
+        "the rebuild agrees"
+    );
+
+    bus.emit(BusEvent::Thread {
+        thread_id: child_id,
+        event: ThreadEvent::ThreadHoldLifted {
+            hold_id,
+            cause: crate::engine::thread_events::HoldLiftCause::Resume,
+        },
+        meta: EventMeta::NONE,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        counts(&pool, parent_id).await,
+        (0, 1),
+        "lifting the hold restores ancestor attention"
+    );
+    assert_eq!(
+        rebuilt(&pool, parent_id).await,
+        (0, 1),
         "the rebuild agrees"
     );
 

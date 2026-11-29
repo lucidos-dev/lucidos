@@ -7,6 +7,7 @@ import {
   type ThreadAggregate,
   type ThreadState,
 } from '../thread-events';
+import { threadIsBlocked } from '../store';
 import { upsertThread } from '../actions/thread-loading';
 import type { CodingAgentChangeState, ThreadSummary } from '../../api/threads';
 
@@ -70,6 +71,19 @@ describe('the change state on the live thread', () => {
     applyAggregateToMeta(thread.meta, aggregate(1, { ...PROPOSED }));
     expect(applyAggregateToMeta(thread.meta, aggregate(2, { ...PROPOSED }))).toBe(false);
     expect(applyAggregateToMeta(thread.meta, aggregate(3, { kind: 'proposed', requires_restart: false }))).toBe(true);
+  });
+
+  it('leaves integrated hardening holds with the parent after hydration and live updates', () => {
+    const hold = { kind: 'unproposed', reason: 'hardening_missing' } as const;
+    const map = new Map<string, ThreadState>();
+    upsertThread(map, { ...summary(1, hold), coding_agent_integrated: true }, false);
+    expect(threadIsBlocked(map.get(T)!)).toBe(false);
+
+    const live = freshThread();
+    applyAggregateToMeta(live.meta, aggregate(1, hold));
+    expect(threadIsBlocked(live)).toBe(true);
+    applyAggregateToMeta(live.meta, { ...aggregate(2, hold), codingAgentIntegrated: true });
+    expect(threadIsBlocked(live)).toBe(false);
   });
 
   it('follows the list read', () => {

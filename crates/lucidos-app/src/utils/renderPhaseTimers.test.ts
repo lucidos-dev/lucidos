@@ -39,4 +39,17 @@ describe('renderPhaseTimers', () => {
     expect(base.link).toBe(9);
     expect(typeof base.start).toBe('number');
   });
+
+  it('keeps counters monotonic across repeated reads', () => {
+    const base = currentPerfBaseline();
+    addMarkdownParseMs(10);
+    addLinkifyMs(4);
+    expect(readRenderPhaseTotals()).toEqual({ markdownMs: 10, linkifyMs: 4 });
+    expect(readRenderPhaseTotals()).toEqual({ markdownMs: 10, linkifyMs: 4 });
+    addMarkdownParseMs(6);
+    addLinkifyMs(1);
+    const second = readRenderPhaseTotals();
+    expect(second.markdownMs - base.md).toBe(16);
+    expect(second.linkifyMs - base.link).toBe(5);
+  });
 });

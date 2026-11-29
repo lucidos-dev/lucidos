@@ -1,9 +1,3 @@
-//! A scripted [`VoiceProvider`] the tests drive.
-//!
-//! It answers the questions a real provider cannot answer cheaply: what the
-//! session was opened with, in what order history grew, and what the runtime
-//! does when a talker fails mid-call. No socket, no credential, no latency.
-
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,49 +7,29 @@ use super::provider::{SessionOpening, VoiceEvent, VoiceProvider, VoiceSession};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Everything a mock session recorded, readable while the session is still
-/// alive. Shared so a test can assert without owning the session.
 #[derive(Debug, Default)]
 pub struct MockLog {
-    /// What each `open` was given. One entry per session.
     pub openings: Vec<SessionOpening>,
-    /// The session's history, oldest first.
-    ///
-    /// Item 0 is the resident block. Every later item is an append. Nothing
-    /// here can rewrite an earlier entry, which is the append-only invariant
-    /// expressed as a data structure rather than as a rule.
     pub history: Vec<String>,
-    /// Caller audio bytes pushed upstream. Counted, never kept: no audio is
-    /// written down anywhere (parent plan, decision 12).
     pub audio_in_bytes: usize,
-    /// Items the talker was asked to answer out loud, oldest first. Every one
-    /// is in `history` too: a speak appends and then asks.
     pub asked_to_speak: Vec<String>,
-    /// Tool calls answered, as `(tool_call_id, note)`, oldest first. An
-    /// unanswered one leaves the talker holding a call it never heard back on.
     pub resolved_tool_calls: Vec<(String, String)>,
     pub cancels: usize,
     pub closed: bool,
 }
 
-/// A provider that hands out sessions replaying a fixed script.
 pub struct MockVoiceProvider {
     script: Mutex<Vec<VoiceEvent>>,
-    /// A talker the test drives event by event, instead of by a fixed script.
     live: Mutex<Option<mpsc::Receiver<VoiceEvent>>>,
-    /// What `close` hands back, standing in for a real provider still holding
-    /// the caller's last words as the line goes.
     holding: Mutex<Vec<VoiceEvent>>,
     log: Arc<Mutex<MockLog>>,
     open_error: Option<String>,
     ends_after_script: bool,
-    /// What the seam member of the same name answers. See
-    /// [`MockVoiceProvider::holding_no_answer_tool`].
     holds_the_answer_tool: bool,
 }
 
 impl MockVoiceProvider {
-    /// A provider whose session replays `script` and then goes quiet.
+    /// INVARIANT: A provider whose session replays `script` and then goes quiet.
     ///
     /// Quiet, NOT closed. An exhausted script is a talker with nothing more to
     /// say, and the loop reads a closed session as the provider dropping the
@@ -73,23 +47,11 @@ impl MockVoiceProvider {
         }
     }
 
-    /// A talker with no way to hand a choice id back, as a Live one has.
-    ///
-    /// The whole of what separates the two providers here, so a test states
-    /// which side it is about rather than naming one.
     pub fn holding_no_answer_tool(mut self) -> Self {
         self.holds_the_answer_tool = false;
         self
     }
 
-    /// A talker the test drives one event at a time.
-    ///
-    /// A fixed script drains as fast as the loop polls it, so it cannot express
-    /// "the talker is still speaking WHILE this happens". The floor rule is
-    /// exactly that shape, and this is what lets a test state it.
-    ///
-    /// Closing the sender leaves the talker quiet, not gone, matching
-    /// [`Self::new`].
     pub fn driven() -> (Self, mpsc::Sender<VoiceEvent>) {
         let (tx, rx) = mpsc::channel(16);
         let mut provider = Self::new(vec![]);
@@ -97,16 +59,11 @@ impl MockVoiceProvider {
         (provider, tx)
     }
 
-    /// A provider whose session is STILL HOLDING `held` when it is closed.
-    ///
-    /// A turn-less protocol accumulates the caller's words and gives them up
-    /// only as the socket goes. This is that, with no socket.
     pub fn still_holding(mut self, held: Vec<VoiceEvent>) -> Self {
         self.holding = Mutex::new(held);
         self
     }
 
-    /// A provider that replays `script` and then drops the call.
     pub fn ending_after(script: Vec<VoiceEvent>) -> Self {
         Self {
             ends_after_script: true,
@@ -114,8 +71,6 @@ impl MockVoiceProvider {
         }
     }
 
-    /// A provider that refuses to open, so the runtime's failure path is
-    /// reachable without a live credential.
     pub fn refusing(message: &str) -> Self {
         Self {
             script: Mutex::new(Vec::new()),
@@ -128,7 +83,6 @@ impl MockVoiceProvider {
         }
     }
 
-    /// The shared record. Clone it before opening a session.
     pub fn log(&self) -> Arc<Mutex<MockLog>> {
         Arc::clone(&self.log)
     }
@@ -171,7 +125,6 @@ impl VoiceProvider for MockVoiceProvider {
 struct MockVoiceSession {
     script: std::collections::VecDeque<VoiceEvent>,
     live: Option<mpsc::Receiver<VoiceEvent>>,
-    /// What `close` hands back. See `MockVoiceProvider::still_holding`.
     holding: Vec<VoiceEvent>,
     log: Arc<Mutex<MockLog>>,
     ends_after_script: bool,
@@ -222,7 +175,6 @@ impl VoiceSession for MockVoiceSession {
         match self.script.pop_front() {
             Some(event) => Some(event),
             None if self.ends_after_script => None,
-            // Quiet, not gone. See `MockVoiceProvider::new`.
             None => std::future::pending().await,
         }
     }
@@ -232,10 +184,6 @@ impl VoiceSession for MockVoiceSession {
         Ok(())
     }
 
-    /// Drop the caller's words, exactly as a turn-less provider does.
-    ///
-    /// Only the caller's: the talker's half of what this session holds is
-    /// untouched, matching `LiveSession`, which clears one accumulator.
     async fn caller_words_were_taken(&mut self) {
         self.holding.retain(|event| {
             !matches!(

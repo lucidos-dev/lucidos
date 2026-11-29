@@ -14,11 +14,30 @@ import {
   bindingSearchText,
   type Binding,
 } from './shortcuts';
+import { SHORTCUT_MATCH_CASES } from '../../../../packages/lucidos-sdk/src/shortcutMatchCases';
 
 type Evt = Parameters<typeof eventToBinding>[0];
 function evt(over: Partial<Evt>): Evt {
   return { metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, key: 'k', ...over };
 }
+
+describe('matchesEvent across keyboard layouts', () => {
+  it.each(SHORTCUT_MATCH_CASES)('$name', ({ binding, event, matches }) => {
+    expect(matchesEvent(event, binding)).toBe(matches);
+  });
+});
+
+describe('eventToBinding on a layout where punctuation needs Shift', () => {
+  it('records the character without Shift', () => {
+    expect(eventToBinding(evt({ metaKey: true, shiftKey: true, key: '/', code: 'Digit7' })))
+      .toEqual({ mod: true, shift: false, alt: false, key: '/' });
+  });
+
+  it('keeps Shift on a letter and a digit', () => {
+    expect(eventToBinding(evt({ metaKey: true, shiftKey: true, key: 'K' })).shift).toBe(true);
+    expect(eventToBinding(evt({ metaKey: true, shiftKey: true, key: '1' })).shift).toBe(true);
+  });
+});
 
 describe('normalizeKey', () => {
   it('lowercases single chars and folds + to =', () => {
@@ -189,8 +208,18 @@ describe('the toggle shortcuts', () => {
     expect(formatBinding(shortcutDef('refreshPanel').defaultBinding, false)).toBe('Ctrl+R');
   });
 
-  it('marks Apply and the voice call, and nothing else, host-only', () => {
-    expect(SHORTCUT_DEFS.filter((d) => d.hostOnly).map((d) => d.id)).toEqual(['toggleCall', 'applyChange']);
+  it('uses no key that is a dead key on common non-US layouts', () => {
+    const deadOnSomeLayout = new Set(['`', '´', '^', '~', '¨']);
+    expect(SHORTCUT_DEFS.filter((d) => deadOnSomeLayout.has(d.defaultBinding.key)).map((d) => d.id)).toEqual([]);
+  });
+
+  it('opens the thread terminal on VS Code\'s panel chord', () => {
+    expect(formatBinding(shortcutDef('toggleThreadTerminal').defaultBinding, true)).toBe('⌘J');
+    expect(formatBinding(shortcutDef('toggleThreadTerminal').defaultBinding, false)).toBe('Ctrl+J');
+  });
+
+  it('marks Apply, the voice call and the terminal, and nothing else, host-only', () => {
+    expect(SHORTCUT_DEFS.filter((d) => d.hostOnly).map((d) => d.id)).toEqual(['toggleCall', 'toggleThreadTerminal', 'applyChange']);
   });
 });
 

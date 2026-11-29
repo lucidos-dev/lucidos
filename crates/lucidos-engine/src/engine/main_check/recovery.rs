@@ -1,14 +1,9 @@
-//! The main check rebuilt from events after a restart. It keeps no table: its
-//! own events and the landings between them are the whole state.
-
 use super::runner::RunLink;
 use super::state::{CheckRange, MainCheck, Verdict};
 use uuid::Uuid;
 
-/// One stored event the main check's state depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MainCheckRecord {
-    /// Restoring retains historical verdicts but expires pending follow-up work.
     RestoreBoundary,
     Started(CheckRange),
     RunLinked {
@@ -20,30 +15,21 @@ pub(super) enum MainCheckRecord {
         verdict: Verdict,
     },
     RedClosed(Uuid),
-    /// A `ChangeApplied` that carried a landing merge: `main` moved for a
-    /// Lucidos-source change.
     Landed {
         thread_id: Option<Uuid>,
         pre_sha: Option<String>,
     },
 }
 
-/// What a restart found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Recovered {
     pub(super) check: MainCheck,
-    /// The check that was running when the engine stopped, before its run
-    /// was on record. Its runner cancelled the run, so it is abandoned.
     pub(super) interrupted: Option<CheckRange>,
-    /// The check that was running when the engine stopped, with its run on
-    /// record. It stays running, and the next start reattaches to the run.
     pub(super) reattach: Option<(CheckRange, RunLink)>,
-    /// Fix closures inferred at landing that still need a recorded
-    /// acknowledgment: each red's check id and its repair owner.
     pub(super) fix_landed: Vec<(Uuid, Uuid)>,
 }
 
-/// Fold the records, oldest first. Nothing here starts a check.
+/// INVARIANT: Fold the records, oldest first. Nothing here starts a check.
 pub(super) fn fold(records: &[MainCheckRecord]) -> Recovered {
     let mut check = MainCheck::default();
     let mut fix_landed = Vec::new();
@@ -141,8 +127,6 @@ mod tests {
         assert_eq!(fold(&[]), Recovered::default());
     }
 
-    /// A restart mid-run finds the running check and takes it out: its runner
-    /// died with the engine.
     #[test]
     fn a_check_running_at_restart_is_interrupted() {
         let recovered = fold(&[landed(None, "a"), started(1, "a", "b")]);
@@ -160,8 +144,6 @@ mod tests {
         }
     }
 
-    /// A restart after the run was on record keeps the check running and
-    /// names the run to reattach to. What landed meanwhile stays owed.
     #[test]
     fn a_check_whose_run_is_on_record_is_reattached() {
         let recovered = fold(&[
@@ -181,7 +163,6 @@ mod tests {
         );
     }
 
-    /// A link to an earlier check never reattaches a later one.
     #[test]
     fn an_earlier_checks_link_does_not_reattach_the_running_one() {
         let recovered = fold(&[
@@ -212,7 +193,6 @@ mod tests {
         );
     }
 
-    /// The fix landed, and the restart came before the red closed.
     #[test]
     fn a_fix_that_landed_before_the_close_is_found() {
         let records = vec![
@@ -322,8 +302,6 @@ mod tests {
         }
     }
 
-    /// An open flaky fix thread survives a restart, and a landing from it
-    /// closes it in the replay.
     #[test]
     fn a_flaky_fix_thread_rebuilds_open_until_a_landing_from_it() {
         let open = vec![started(1, "a", "b"), ended(1, passed_flaky(8))];

@@ -1,4 +1,4 @@
-//! The *compaction view*: the context a compactor call reads (OptChat §4).
+//! INVARIANT: The *compaction view*: the context a compactor call reads (OptChat §4).
 //!
 //! It is a memory view's fold at a smaller budget. It grows one line per
 //! built entry, and once past [`COMPACTION_VIEW_BYTES`] one batch merges it
@@ -20,41 +20,31 @@ use super::prompt::flatten;
 use super::view::{trailing_cache_rungs, ViewBlocks};
 use super::NodeAddr;
 
-/// Where the sawtooth of the built prefix peaks; it drops to half.
 pub(crate) const COMPACTION_VIEW_BYTES: usize = 32 * 1024;
 
-/// Room for built lines past the built prefix. Every call's tail differs, so
-/// it is what a call sends uncached; it stays this small however much room
-/// the prefix leaves.
 const TAIL_BYTES: usize = 8 * 1024;
 
-/// The most a compaction view holds.
 pub(crate) const MAX_BYTES: usize = COMPACTION_VIEW_BYTES + TAIL_BYTES;
 
-/// Marks on a compaction view's last block ends: what an explicit-mode GPT
+/// INVARIANT: Marks on a compaction view's last block ends: what an explicit-mode GPT
 /// request takes, less the one at its prefix's end. GPT reads an entry only
 /// at a mark in the very place an earlier request wrote it.
-const TRAILING_CACHE_RUNGS: usize = crate::llm::openai::MAX_EXPLICIT_BREAKPOINTS - 1;
+const TRAILING_CACHE_RUNGS: usize = crate::llm::openai_wire::MAX_EXPLICIT_BREAKPOINTS - 1;
 
 const OPEN: &str = "<chat>\n";
 const CLOSE: &str = "</chat>\n";
 
-/// One tree's compaction view, kept for a drain.
 #[derive(Default)]
 pub(crate) struct CompactionView {
     prefix: Fold,
 }
 
 impl CompactionView {
-    /// Fold in the entries up to `built_prefix`, over which every node is
-    /// built.
     pub(crate) fn advance(&mut self, built_prefix: u64, size: &impl Fn(NodeAddr) -> Option<usize>) {
         self.prefix
             .advance(built_prefix, size, Budget::sawtooth(COMPACTION_VIEW_BYTES));
     }
 
-    /// The nodes a call reads whose context ends at `end`. Every leaf below
-    /// `end` is built, so the view holds no placeholder.
     pub(crate) fn tiles(
         &self,
         end: u64,
@@ -68,15 +58,11 @@ impl CompactionView {
         self.prefix.with_tail(end, size, tail)
     }
 
-    /// Lines of the built prefix, which lead every call's tiles unchanged.
     pub(crate) fn prefix_lines(&self) -> usize {
         self.prefix.lines()
     }
 }
 
-/// Which prefixes of a view of `blocks` whole blocks take a mark, ascending,
-/// as block counts: the last whole block of its first `prefix_lines` lines,
-/// then its last block ends.
 pub(crate) fn mark_blocks(blocks: usize, prefix_lines: usize) -> Vec<usize> {
     let mut marks = trailing_cache_rungs(blocks, TRAILING_CACHE_RUNGS);
     let prefix = prefix_lines / super::view::BLOCK_LINES;
@@ -86,18 +72,14 @@ pub(crate) fn mark_blocks(blocks: usize, prefix_lines: usize) -> Vec<usize> {
     marks
 }
 
-/// A stored line as a compaction view shows it.
 fn line(text: &str) -> String {
     flatten(text) + "\n"
 }
 
-/// A line's bytes in a compaction view, from its stored text.
 pub(crate) fn line_bytes(text: &str) -> usize {
     line(text).len()
 }
 
-/// `lines` as a compaction view, cut into blocks, marked by [`mark_blocks`]
-/// for `view`'s prefix.
 pub(crate) fn render<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     view: &CompactionView,
@@ -108,8 +90,6 @@ pub(crate) fn render<'a>(
     })
 }
 
-/// `lines` as context no other call shares, so it takes no mark: a mark
-/// there would write an entry nothing reads.
 pub(crate) fn render_unshared<'a>(lines: impl IntoIterator<Item = &'a str>) -> ViewBlocks {
     ViewBlocks::render(OPEN, lines.into_iter().map(line), CLOSE, |_| Vec::new())
 }

@@ -31,13 +31,26 @@ function normalizeKey(key: string): string {
   return key.length === 1 ? key.toLowerCase() : key;
 }
 
-export function matchesHostBinding(
-  e: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'key'>,
-  bindings: readonly HostBinding[] = hostBindings,
-): boolean {
-  const key = normalizeKey(e.key);
-  return bindings.some((b) => (e.metaKey || e.ctrlKey) === b.mod
-    && e.shiftKey === b.shift && e.altKey === b.alt && key === b.key);
+type HostChord = Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'key'>
+  & Partial<Pick<KeyboardEvent, 'code'>>;
+
+function isPunctuationKey(key: string): boolean {
+  return key.length === 1 && !/[\p{L}\p{N}\s]/u.test(key);
+}
+
+function digitOfCode(code: string | undefined): string | undefined {
+  return code === undefined ? undefined : /^Digit([0-9])$/.exec(code)?.[1];
+}
+
+function matchesOne(e: HostChord, b: HostBinding): boolean {
+  if ((e.metaKey || e.ctrlKey) !== b.mod || e.altKey !== b.alt) return false;
+  const shiftFits = e.shiftKey === b.shift;
+  if (normalizeKey(e.key) === b.key) return shiftFits || (!b.shift && isPunctuationKey(b.key));
+  return shiftFits && digitOfCode(e.code) === b.key;
+}
+
+export function matchesHostBinding(e: HostChord, bindings: readonly HostBinding[] = hostBindings): boolean {
+  return bindings.some((b) => matchesOne(e, b));
 }
 
 type ChordSource = Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'altKey' | 'key'>
@@ -60,6 +73,7 @@ export function isForwardableKeydown(e: ChordSource, mac: boolean = IS_MAC): boo
 export interface ForwardedKeydown {
   type: typeof FORWARD_KEYDOWN_TYPE;
   key: string;
+  code: string;
   metaKey: boolean;
   ctrlKey: boolean;
   shiftKey: boolean;
@@ -70,6 +84,7 @@ export function toForwardedKeydown(e: KeyboardEvent): ForwardedKeydown {
   return {
     type: FORWARD_KEYDOWN_TYPE,
     key: e.key,
+    code: e.code,
     metaKey: e.metaKey,
     ctrlKey: e.ctrlKey,
     shiftKey: e.shiftKey,

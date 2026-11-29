@@ -18,7 +18,7 @@ function setup(readyState = 2, clip = 'artifacts/sample.mp4', startOnScreen = tr
     readyState: { get: () => readyState, configurable: true },
     load: { value: () => { readyState = 0; } },
     duration: { get: () => 120 },
-    paused: { get: () => true },
+    paused: { get: () => true, configurable: true },
     seekable: { value: { length: 1, start: () => 0, end: () => 120 }, configurable: true },
     currentTime: { value: 61, writable: true, configurable: true },
   });
@@ -298,18 +298,98 @@ describe('built-in video player intent', () => {
     expect(scrub.value).toBe('91');
   });
 
-  it('requests standard full screen during the idle tap when supported', () => {
-    const s = setup(0, 'artifacts/sample.mp4', true, false);
+  function offerEveryFullScreen(s: ReturnType<typeof setup>) {
+    const player = s.window.document.querySelector<HTMLElement>('#player')!;
     const standard = vi.fn().mockResolvedValue(undefined);
+    const ofVideo = vi.fn().mockResolvedValue(undefined);
     const native = vi.fn();
     Object.defineProperty(s.window.document, 'fullscreenEnabled', { value: true });
-    Object.defineProperty(s.video, 'requestFullscreen', { value: standard });
+    Object.defineProperty(player, 'requestFullscreen', { value: standard });
+    Object.defineProperty(s.video, 'requestFullscreen', { value: ofVideo });
     Object.defineProperty(s.video, 'webkitEnterFullscreen', { value: native });
-    s.window.document.querySelector<HTMLButtonElement>('#full')!.click();
-    expect(standard).toHaveBeenCalledOnce();
-    expect(native).not.toHaveBeenCalled();
-    expect(s.play).not.toHaveBeenCalled();
-    s.window.document.dispatchEvent(new s.window.Event('fullscreenchange'));
+    const fullScreenAs = (element: Element | null) => {
+      Object.defineProperty(s.window.document, 'fullscreenElement', { value: element, configurable: true });
+      s.window.document.dispatchEvent(new s.window.Event('fullscreenchange'));
+    };
+    return { standard, ofVideo, native, enter: () => fullScreenAs(player), leave: () => fullScreenAs(null) };
+  }
+
+  const click = (s: ReturnType<typeof setup>, id: string) => s.window.document.querySelector<HTMLElement>(id)!.click();
+  const playing = (s: ReturnType<typeof setup>) => Object.defineProperty(s.video, 'paused', { get: () => false });
+
+  it('takes the player into full screen during the idle tap with playback frozen', () => {
+    const s = setup(0, 'artifacts/sample.mp4', true, false);
+    const full = offerEveryFullScreen(s);
+    click(s, '#full');
+    expect(full.standard).toHaveBeenCalledOnce();
+    expect(full.ofVideo).not.toHaveBeenCalled();
+    expect(full.native).not.toHaveBeenCalled();
+    expect(s.play).toHaveBeenCalledOnce();
+    expect(s.video.playbackRate).toBe(0);
+    full.enter();
+    expect(s.video.loop).toBe(true);
+    expect(s.video.controls).toBe(false);
+    full.leave();
+    expect(s.pause).toHaveBeenCalledOnce();
+    expect(s.video.playbackRate).toBe(1);
+    expect(s.video.loop).toBe(false);
+  });
+
+  it('plays a frozen clip that something else paused on the first tap', () => {
+    const s = setup(0, 'artifacts/sample.mp4', true, false);
+    const full = offerEveryFullScreen(s);
+    click(s, '#full');
+    full.enter();
+    expect(s.video.paused).toBe(true);
+    click(s, '#stage');
+    expect(s.video.playbackRate).toBe(1);
+    expect(s.play).toHaveBeenCalledTimes(2);
+  });
+
+  it('freezes instead of pausing a loaded clip in full screen, never using the native player', () => {
+    const s = setup();
+    const full = offerEveryFullScreen(s);
+    playing(s);
+    click(s, '#full');
+    expect(full.standard).toHaveBeenCalledOnce();
+    expect(full.native).not.toHaveBeenCalled();
+    full.enter();
+    click(s, '#play');
+    expect(s.pause).not.toHaveBeenCalled();
+    expect(s.video.playbackRate).toBe(0);
+    expect(s.window.document.querySelector('#play')!.getAttribute('aria-label')).toBe('Play');
+    click(s, '#stage');
+    expect(s.video.playbackRate).toBe(1);
+    expect(s.window.document.querySelector('#play')!.getAttribute('aria-label')).toBe('Pause');
+    s.intersect(false);
+    expect(s.video.hasAttribute('src')).toBe(true);
+  });
+
+  it('freezes a full screen clip just before its end, and replays it from the start', () => {
+    const s = setup();
+    const full = offerEveryFullScreen(s);
+    playing(s);
+    click(s, '#full');
+    full.enter();
+    s.video.currentTime = 119.8;
+    s.video.dispatchEvent(new s.window.Event('timeupdate'));
+    expect(s.video.playbackRate).toBe(0);
+    click(s, '#play');
+    expect(s.video.currentTime).toBe(0);
+    expect(s.video.playbackRate).toBe(1);
+  });
+
+  it('leaves full screen from the full screen button', () => {
+    const s = setup();
+    const full = offerEveryFullScreen(s);
+    const exit = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(s.window.document, 'exitFullscreen', { value: exit });
+    click(s, '#full');
+    full.enter();
+    expect(s.window.document.querySelector('#full')!.getAttribute('aria-label')).toBe('Leave full screen');
+    click(s, '#full');
+    expect(exit).toHaveBeenCalledOnce();
+    expect(full.standard).toHaveBeenCalledOnce();
   });
 
   it('waits for metadata for Safari full screen and falls back to native playback', () => {

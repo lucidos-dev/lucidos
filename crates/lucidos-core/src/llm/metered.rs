@@ -4,12 +4,12 @@ use std::sync::Arc;
 use crate::llm::spend_cap::SpendCapPolicy;
 
 use crate::llm::call_trace::{self, CallFailure};
-use crate::llm::image::{ImageProvider, ImageResult, ImageSize};
 use crate::llm::judgment::{Judgment, JudgmentProvider, Question};
 use crate::llm::prefill::PrefillBody;
 use crate::llm::provider::{
     LlmProvider, LlmResponse, Message, ModelSelection, TokenCallback, ToolDefinition,
 };
+use crate::llm::provider_factory::{ImageProvider, ImageResult, ImageSize};
 use crate::llm::web_search::{WebSearchChain, WebSearchProvider, WebSearchResult};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -113,7 +113,7 @@ tokio::task_local! {
 }
 
 /// INVARIANT: Every actual route checks here, including a fallback inside one call.
-pub(crate) async fn check_provider(provider: crate::llm::ProviderKind) -> Result<(), BoxError> {
+pub async fn check_provider(provider: crate::llm::ProviderKind) -> Result<(), BoxError> {
     if let Ok((policy, interactive)) =
         SPEND_POLICY.try_with(|(policy, interactive, _)| (policy.clone(), *interactive))
     {
@@ -124,7 +124,7 @@ pub(crate) async fn check_provider(provider: crate::llm::ProviderKind) -> Result
 }
 
 /// INVARIANT: Observe a refusal before a search or routing fallback can consume it.
-pub(crate) async fn http_spend_cap(
+pub async fn http_spend_cap(
     provider: crate::llm::ProviderKind,
     status: u16,
     headers: &reqwest::header::HeaderMap,

@@ -291,127 +291,6 @@ async fn recovery_fails_a_retry_a_restart_interrupted() {
 }
 
 #[tokio::test]
-async fn codex_side_question_records_its_resolved_model_and_cost() {
-    use crate::llm::ProviderBuildContext;
-    use crate::test_support::test_db_url;
-    if !crate::test_support::in_engine_child(
-        "engine::agent_session::side_question::tests::codex_side_question_records_its_resolved_model_and_cost",
-    )
-    .await
-    {
-        return;
-    }
-    let (pool, db) = setup_test_db().await;
-    let workspace = tempfile::tempdir().unwrap();
-    let script = workspace.path().join("codex-stub.sh");
-    let guard_reply = serde_json::json!({"id":6,"result":{"data":[{"errors":[],"hooks":[{
-        "eventName":"preToolUse","handlerType":"command",
-        "command":crate::runtime::codex_side_question::TOOL_GUARD_COMMAND,
-        "key":crate::runtime::codex_side_question::GUARD_KEY,"isManaged":false,
-        "matcher":"*","async":false,"enabled":true,"trustStatus":"trusted"
-    }]}]}})
-    .to_string()
-    .replace('\'', "'\"'\"'");
-    std::fs::write(&script, r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
-    *'"method":"config/read"'*) printf '%s\n' '{"id":5,"result":{"config":{"mcp_servers":{}}}}' ;;
-    *'"id":7'*) printf '%s\n' '{"id":7,"result":{"data":[{"errors":[],"hooks":[]}]}}' ;;
-    *'"method":"hooks/list"'*) printf '%s\n' '__GUARD_REPLY__' ;;
-    *'"method":"thread/fork"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"fork"},"model":"gpt-5.5"}}' ;;
-    *'"method":"turn/start"'*)
-      printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn"}}}'
-      printf '%s\n' '{"method":"item/completed","params":{"threadId":"fork","item":{"type":"agentMessage","id":"answer","text":"An answer"}}}'
-      printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"fork","tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":5}}}}'
-      printf '%s\n' '{"method":"turn/completed","params":{"threadId":"fork","turn":{"id":"turn","status":"completed"}}}' ;;
-  esac
-done
-"#.replace("__GUARD_REPLY__", &guard_reply)).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    for (key, value) in [
-        (
-            crate::core::prefs::AGENTS_UNSANDBOXED.spec.key,
-            "true".to_string(),
-        ),
-        (
-            crate::core::prefs::CODING_AGENT_CODEX_PATH.key(),
-            script.to_string_lossy().into_owned(),
-        ),
-    ] {
-        crate::core::preferences::PreferenceStore::set_row_for_test(&pool, key, &value)
-            .await
-            .unwrap();
-    }
-    let engine = LucidosEngine::new(
-        workspace.path().to_path_buf(),
-        &test_db_url(&db),
-        ProviderBuildContext {
-            default_model: "mock".into(),
-            model_is_mock: true,
-            vertex_project_id: String::new(),
-            vertex_location: crate::llm::vertex::location_handle(String::new()),
-            vertex_token_cache: None,
-            model_registry: Default::default(),
-            not_served: Default::default(),
-            claude_gateway_access: None,
-            chatgpt_plan_access: None,
-        },
-        std::sync::Arc::new(crate::engine::agent_recovery::EngineAgentHost),
-    )
-    .await
-    .unwrap();
-    let thread = Uuid::new_v4();
-    seed_thread(&pool, thread, "claude_code", "codex").await;
-    record(
-        &engine.event_bus,
-        thread,
-        ThreadEvent::CodingAgentIdled {
-            has_changes: false,
-            is_external_repo: false,
-            requires_restart: false,
-            cc_session_id: Some("main".into()),
-            coding_agent: CodingAgent::Codex,
-            reason: None,
-            worktree_path: None,
-            worktree_head_sha: None,
-            bg_bash_pending: false,
-            turn_end: None,
-        },
-        EventMeta::NONE,
-    )
-    .await
-    .unwrap();
-    let answer = engine
-        .answer_codex_side_question(
-            thread,
-            "question",
-            &[],
-            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
-    assert_eq!(answer, "An answer");
-    let capture: serde_json::Value = sqlx::query_scalar(
-        "SELECT payload FROM events WHERE thread_id=$1 AND event_type='ContextCaptured'",
-    )
-    .bind(thread)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(capture["purpose"], "side_question");
-    assert_eq!(capture["model"], "gpt-5.5");
-    assert_eq!(capture["usage"]["input_tokens"], 100);
-    drop(engine);
-    pool.close().await;
-    teardown_test_db(&db).await;
-}
-
-#[tokio::test]
 async fn an_ask_waiting_for_admission_rechecks_the_id_once_admitted() {
     if !crate::test_support::in_engine_child(
         "engine::agent_session::side_question::tests::an_ask_waiting_for_admission_rechecks_the_id_once_admitted",
@@ -447,4 +326,13 @@ async fn an_ask_waiting_for_admission_rechecks_the_id_once_admitted() {
     drop(engine);
     pool.close().await;
     teardown_test_db(&db).await;
+}
+
+#[test]
+fn a_pi_thread_asks_pi_and_an_unknown_backend_is_refused() {
+    assert!(matches!(
+        agent_for(row("claude_code", Some("pi"))),
+        Ok(SideQuestionAgent::Pi)
+    ));
+    assert!(agent_for(row("claude_code", Some("pi-next"))).is_err());
 }

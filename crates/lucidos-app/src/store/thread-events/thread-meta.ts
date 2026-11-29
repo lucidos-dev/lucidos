@@ -34,6 +34,7 @@ export type ThreadAggregate = {
   cacheKeepAliveStatus?: CacheKeepAliveStatus | null;
   codingAgentChangeState: CodingAgentChangeState;
   codingAgentIsExternalRepo: boolean;
+  codingAgentIntegrated?: boolean;
   isSaved: boolean;
   pinFolder?: string;
   home?: true;
@@ -49,7 +50,7 @@ export type ThreadAggregate = {
   ccRepoName?: string;
   codingAgentKind?: 'lucidos' | 'app' | 'external';
   codingAgentFolder?: string;
-  codingAgent?: 'claude-code' | 'codex';
+  codingAgent?: CodingAgent;
   codingAgents?: CodingAgent[];
   state: ThreadComposeState;
 };
@@ -78,6 +79,10 @@ export function sameCodingAgents(a: CodingAgent[] | undefined, b: CodingAgent[] 
   const prev = a ?? [];
   const next = b ?? [];
   return prev.length === next.length && next.every((agent, i) => prev[i] === agent);
+}
+
+export function onlyRecordedCodingAgent(agents?: CodingAgent[]): CodingAgent | undefined {
+  return agents?.length === 1 ? agents[0] : undefined;
 }
 
 export const UNVERSIONED = -1;
@@ -123,6 +128,7 @@ export function applyAggregateToMeta(meta: ThreadMeta, agg: ThreadAggregate): bo
   if (agg.liveEventWaits !== undefined && !sameWaits(meta.liveEventWaits, agg.liveEventWaits)) { meta.liveEventWaits = agg.liveEventWaits; changed = true; }
   if (agg.cacheKeepAliveStatus !== undefined && !sameKeepAliveStatus(meta.cacheKeepAliveStatus, agg.cacheKeepAliveStatus)) { meta.cacheKeepAliveStatus = agg.cacheKeepAliveStatus; changed = true; }
   if (!sameChangeState(meta.codingAgentChangeState, agg.codingAgentChangeState)) { meta.codingAgentChangeState = agg.codingAgentChangeState; changed = true; }
+  if (agg.codingAgentIntegrated && !meta.codingAgentIntegrated) { meta.codingAgentIntegrated = true; changed = true; }
   if (meta.codingAgentIsExternalRepo !== agg.codingAgentIsExternalRepo) { meta.codingAgentIsExternalRepo = agg.codingAgentIsExternalRepo; changed = true; }
   if (meta.saved !== agg.isSaved) { meta.saved = agg.isSaved; changed = true; }
   const nextPinFolder = agg.pinFolder ?? null;
@@ -153,8 +159,9 @@ export function applyAggregateToMeta(meta: ThreadMeta, agg: ThreadAggregate): bo
     meta.codingAgentFolder = agg.codingAgentFolder;
     changed = true;
   }
-  if (agg.codingAgent && meta.codingAgent !== agg.codingAgent) {
-    meta.codingAgent = agg.codingAgent;
+  const backend = agg.codingAgent ?? meta.codingAgent ?? onlyRecordedCodingAgent(agg.codingAgents);
+  if (meta.codingAgent !== backend) {
+    meta.codingAgent = backend;
     changed = true;
   }
   if (agg.codingAgents && !sameCodingAgents(meta.codingAgents, agg.codingAgents)) {
@@ -208,6 +215,7 @@ export type ThreadMeta = {
   liveEventWaitCount: number;
   codingAgentChangeState: CodingAgentChangeState;
   codingAgentIsExternalRepo: boolean;
+  codingAgentIntegrated?: boolean;
   lastRevivedAt: string;
   parentThreadId?: string;
   parentThreadTitle?: string;
@@ -219,14 +227,34 @@ export type ThreadMeta = {
   repoName?: string;
   codingAgentKind?: 'lucidos' | 'app' | 'external';
   codingAgentFolder?: string;
-  codingAgent?: 'claude-code' | 'codex';
+  codingAgent?: CodingAgent;
   codingAgents?: CodingAgent[];
   state: ThreadComposeState;
   latestTodoList: TodoItem[] | null;
   latestTodoNotes?: string | null;
   liveEventWaits: EventWaitSummary[];
+  liveTerminal?: LiveTerminal | null;
+  terminalSeq?: number;
   cacheKeepAliveStatus?: CacheKeepAliveStatus | null;
 };
+
+export type LiveTerminal = { terminalId: string };
+
+export function terminalProjection(meta: ThreadMeta, event: { type: string; terminal_id?: string }, seq: number): boolean {
+  if (event.type !== 'TerminalOpened' && event.type !== 'TerminalExited') return false;
+  const known = meta.liveTerminal;
+  if (meta.terminalSeq !== undefined && meta.terminalSeq > seq) return false;
+  meta.terminalSeq = seq;
+  if (event.type === 'TerminalOpened' && event.terminal_id) {
+    meta.liveTerminal = { terminalId: event.terminal_id };
+    return true;
+  }
+  if (event.type === 'TerminalExited' && (!known || known.terminalId === event.terminal_id)) {
+    meta.liveTerminal = null;
+    return known !== null && known !== undefined;
+  }
+  return false;
+}
 
 export type ThreadComposeState = 'composing' | 'active' | 'discarded';
 export type ComposeChannelMode = 'lucidos' | 'claude_code' | null;
@@ -287,7 +315,7 @@ export function makeOptimisticThreadState(opts: {
   repoName?: string;
   codingAgentKind?: 'lucidos' | 'app' | 'external';
   codingAgentFolder?: string;
-  codingAgent?: 'claude-code' | 'codex';
+  codingAgent?: CodingAgent;
   state?: ThreadComposeState;
   status?: ThreadStatus;
 }): ThreadState {

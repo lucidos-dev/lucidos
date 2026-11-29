@@ -261,6 +261,8 @@ above. Horizontally centred on the element and clamped inside the viewport, with
 the arrow kept on the anchor. Pointer scrolling repositions the tooltip.
 It hides on mouseout, mousedown and when the frame loses focus.
 A touch swipe dismisses it.
+A popup toggle (`aria-haspopup` with `aria-expanded="true"`) shows none, so it
+never covers the menu it opened.
 
 **A pointer waits 300ms before the tooltip appears**, so crossing a toolbar does
 not trail one behind the cursor.

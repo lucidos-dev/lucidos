@@ -15,6 +15,7 @@ import {
   isBindableChord,
   isComposerEnterChord,
   type Binding,
+  type ChordEvent,
   type ShortcutId,
 } from '../../utils/shortcuts';
 
@@ -26,8 +27,6 @@ const LEGACY_SHORTCUT_IDS: Partial<Record<ShortcutId, string>> = {
   prevTurnOrNotification: 'prevThreadTurn',
   nextTurnOrNotification: 'nextThreadTurn',
 };
-
-type EventLike = Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'key'>;
 
 function overrides(): Partial<Record<ShortcutId, Binding>> {
   if (preferences.value.status !== 'loaded') return {};
@@ -71,7 +70,7 @@ export function isCustomized(id: ShortcutId): boolean {
   return !!o && !bindingsEqual(o, shortcutDef(id).defaultBinding);
 }
 
-export function matchShortcut(e: EventLike, exclude?: ShortcutId): ShortcutId | null {
+export function matchShortcut(e: ChordEvent, exclude?: ShortcutId): ShortcutId | null {
   const o = overrides();
   for (const def of SHORTCUT_DEFS) {
     const own = o[def.id];
@@ -117,7 +116,7 @@ export type RecordOutcome =
 
 const BARE_MODIFIERS = new Set(['Control', 'Meta', 'Shift', 'Alt']);
 
-export function recordChord(e: EventLike & { key: string }, id: ShortcutId): RecordOutcome {
+export function recordChord(e: ChordEvent, id: ShortcutId): RecordOutcome {
   if (BARE_MODIFIERS.has(e.key)) return { kind: 'modifier' };
   if (e.key === 'Escape') return { kind: 'cancel' };
   const binding = eventToBinding(e);

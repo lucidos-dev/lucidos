@@ -2,6 +2,7 @@
   "description": "Another repository's factory. Its map adds a Review stage, entered by its own ReviewStarted domain event. It has no Hardening. Its change refreshes the frontend, so Live is the served frontend's commit.",
   "observed_at": "2026-11-02T12:00:00Z",
   "events": [
+    {"seq": 0, "at": "2026-11-02T08:59:00Z", "type": "ServedFrontendCommitChanged", "thread": null, "data": {"source_commit": "0000000000"}},
     {"seq": 1, "at": "2026-11-02T09:00:00Z", "type": "PlanStarted", "thread": "thread-a", "data": {"kind": "implementation"}},
     {"seq": 2, "at": "2026-11-02T09:05:00Z", "type": "PlanProposed", "thread": "thread-a", "data": {"kind": "implementation"}},
     {"seq": 3, "at": "2026-11-02T09:15:00Z", "type": "PlanApproved", "thread": "thread-a", "data": {"kind": "implementation", "scope": "implement", "branch_name": "feature"}},

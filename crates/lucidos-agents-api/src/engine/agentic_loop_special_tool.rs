@@ -1,11 +1,17 @@
+use crate::api::workspace_operations::{
+    send_outbound_operation, ACK_REMOTE_START, REMOTE_START_STARTED,
+};
 use crate::engine::tools::ToolDispatchExt;
 use uuid::Uuid;
 
-use crate::engine::http::workspace_client::cross_workspace_http_client;
-use crate::engine::thread_events::{ActorMode, EventChannel, EventMeta, WakeMode};
+use crate::engine::http::workspace_client::{
+    self, cross_workspace_http_client, CrossWorkspaceSpawn, WorkspaceCallCtx,
+};
+use crate::engine::thread_events::{ActorMode, EventChannel, EventMeta, SpawnVerdict, WakeMode};
 use crate::engine::LucidosEngine;
 use crate::llm::tool_names as tn;
 use crate::triggers::{normalize_route_setting, validate_trigger_reasoning_effort};
+use lucidos_gateway_stamp::workspace_operation::{RoutingRequest, WorkspaceOperation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Relation {
@@ -46,6 +52,15 @@ pub(crate) fn parse_relation(
     }
 }
 
+fn parse_hook_args(args: &serde_json::Value) -> Result<crate::core::event_hooks::HookArgs, String> {
+    match args.get("hook_args") {
+        Some(value) if !value.is_null() => serde_json::from_value(value.clone()).map_err(|_| {
+            "hook_args must be an object mapping argument names to string values.".into()
+        }),
+        _ => Ok(Default::default()),
+    }
+}
+
 pub(crate) fn parse_coding_agent(
     args: &serde_json::Value,
 ) -> Result<Option<crate::runtime::CodingAgent>, String> {
@@ -54,13 +69,14 @@ pub(crate) fn parse_coding_agent(
         Some(serde_json::Value::String(s)) => match s.as_str() {
             "claude-code" | "claude_code" => Ok(Some(crate::runtime::CodingAgent::ClaudeCode)),
             "codex" => Ok(Some(crate::runtime::CodingAgent::Codex)),
+            "pi" => Ok(Some(crate::runtime::CodingAgent::Pi)),
             other => Err(format!(
-                "coding_agent must be \"claude-code\" or \"codex\", got {:?}",
+                "coding_agent must be \"claude-code\", \"codex\" or \"pi\", got {:?}",
                 other
             )),
         },
         Some(other) => Err(format!(
-            "coding_agent must be \"claude-code\" or \"codex\", got {}",
+            "coding_agent must be \"claude-code\", \"codex\" or \"pi\", got {}",
             other
         )),
     }
@@ -89,8 +105,8 @@ pub(crate) fn pick_installed_coding_agent(
         )),
         (_, None) => Err(
             "No coding agent is installed on this machine, so no session can start. \
-             Tell the user to install Claude Code or Codex, or to set its binary path in \
-             Settings › Coding agents."
+             Tell the user to install Claude Code or Codex, or to install Pi in \
+             Settings › Coding Agents. A binary path can also be set there."
                 .to_string(),
         ),
     }
@@ -183,16 +199,14 @@ pub(crate) impl LucidosEngine {
         &self,
         requested: Option<crate::runtime::CodingAgent>,
     ) -> Result<crate::runtime::CodingAgent, String> {
-        let installed = crate::runtime::installed_coding_agents(self.pool()).await;
+        let installed =
+            crate::runtime::installed_coding_agents(self.pool(), &self.model_routes()).await;
         pick_installed_coding_agent(requested, |agent| installed.contains(&agent))
     }
 }
 
 fn coding_agent_label(agent: crate::runtime::CodingAgent) -> &'static str {
-    match agent {
-        crate::runtime::CodingAgent::ClaudeCode => "Claude Code",
-        crate::runtime::CodingAgent::Codex => "Codex",
-    }
+    agent.display_name()
 }
 
 impl Relation {
@@ -284,6 +298,80 @@ impl Relation {
     }
 }
 
+fn remote_coding_agent_request(
+    target: &str,
+    thread_id: Uuid,
+    spawn: CrossWorkspaceSpawn<'_>,
+    ctx: &WorkspaceCallCtx,
+) -> RoutingRequest {
+    // Only the destination knows which picker rows are offered there.
+    let spawn = CrossWorkspaceSpawn {
+        model: spawn.model.map(str::trim),
+        reasoning_effort: spawn.reasoning_effort.map(str::trim),
+        ..spawn
+    };
+    let body = workspace_client::merge_caller_fields(
+        workspace_client::build_cross_workspace_coding_agent_body(thread_id, &spawn),
+        ctx,
+    );
+    RoutingRequest {
+        via: None,
+        to: Some(target.to_string()),
+        operation: WorkspaceOperation::Spawn {
+            body: body.as_object().expect("spawn body is an object").clone(),
+        },
+    }
+}
+
+fn unverified_remote_spawn(reason: &str, target: &str, thread_id: Uuid) -> String {
+    let link = crate::core::store::thread_link(target, thread_id);
+    format!("Error: {reason} Inspect [the requested thread]({link}) before retrying.")
+}
+
+fn remote_coding_agent_reply(
+    status: axum::http::StatusCode,
+    reply: &serde_json::Value,
+    target: &str,
+    thread_id: Uuid,
+    coding_agent: crate::runtime::CodingAgent,
+) -> String {
+    if !status.is_success() {
+        let reason = format!("Routed spawn in {target} returned HTTP {status}: {reply}");
+        return if status.is_server_error() {
+            unverified_remote_spawn(&reason, target, thread_id)
+        } else {
+            format!("Error: {reason}")
+        };
+    }
+    if reply["thread_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        != Some(thread_id)
+    {
+        return unverified_remote_spawn(
+            "The gateway did not acknowledge the requested thread.",
+            target,
+            thread_id,
+        );
+    }
+    let link = crate::core::store::thread_link(target, thread_id);
+    if let Some(start) = reply[ACK_REMOTE_START]
+        .as_str()
+        .filter(|start| *start != REMOTE_START_STARTED)
+    {
+        return format!(
+            "Top-level {} thread created in workspace '{target}'. {start} \
+             Include this link in your reply: [Open thread]({link})",
+            coding_agent_label(coding_agent)
+        );
+    }
+    format!(
+        "Top-level {} thread accepted in workspace '{target}'. It runs independently. \
+         Include this link in your reply: [Open thread]({link})",
+        coding_agent_label(coding_agent)
+    )
+}
+
 pub(super) struct ChatAskOutcome {
     pub result: String,
     pub quiet: bool,
@@ -337,6 +425,10 @@ pub(super) impl LucidosEngine {
             if prompt.is_empty() {
                 Some("Error: prompt is required".to_string())
             } else {
+                let hook_args = match parse_hook_args(tool_args) {
+                    Ok(args) => args,
+                    Err(e) => return Some(format!("Error: {e}")),
+                };
                 let parent_is_home =
                     crate::engine::home_thread::spawner_is_home(&self.pool, thread_id).await;
                 let relation = match parse_relation(tool_args, parent_is_home) {
@@ -377,6 +469,8 @@ pub(super) impl LucidosEngine {
                             relation,
                             requested_agent.unwrap_or(crate::runtime::CodingAgent::ClaudeCode),
                             tool_args,
+                            &hook_args,
+                            user_images.is_some_and(|images| !images.is_empty()),
                             SpawnSource {
                                 thread_id,
                                 tool_called_event_id,
@@ -404,10 +498,16 @@ pub(super) impl LucidosEngine {
                     Ok(e) => e,
                     Err(e) => return Some(format!("Error: {}", e)),
                 };
+                let surface = match crate::runtime::intelligence_ladder::LadderSurface::try_from(
+                    coding_agent,
+                ) {
+                    Ok(surface) => surface,
+                    Err(error) => return Some(format!("Error: {error}")),
+                };
                 if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick(
                     self.pool(),
                     &self.model_routes(),
-                    coding_agent.into(),
+                    surface,
                     spawn_model.as_deref(),
                     spawn_effort.as_deref(),
                 )
@@ -552,6 +652,7 @@ pub(super) impl LucidosEngine {
                 let images = resolved_images.as_deref().or(user_images);
                 let cc_thread_id = uuid::Uuid::new_v4();
                 let request = crate::engine::thread_queue::ThreadQueueRequest::CodingAgent {
+                    hook_args,
                     depth: 0,
                     prompt: prompt.to_string(),
                     cc_thread_id,
@@ -585,6 +686,10 @@ pub(super) impl LucidosEngine {
             if prompt.is_empty() {
                 Some("Error: prompt is required".to_string())
             } else {
+                let hook_args = match parse_hook_args(tool_args) {
+                    Ok(args) => args,
+                    Err(e) => return Some(format!("Error: {e}")),
+                };
                 let parent_is_home =
                     crate::engine::home_thread::spawner_is_home(&self.pool, thread_id).await;
                 let relation = match parse_relation(tool_args, parent_is_home) {
@@ -646,6 +751,7 @@ pub(super) impl LucidosEngine {
                             // on the admitted path, preserving the ordering.
                             let request =
                                 crate::engine::thread_queue::ThreadQueueRequest::SubThread {
+                                    hook_args,
                                     depth: 0,
                                     prompt: prompt.to_string(),
                                     child_thread_id,
@@ -758,6 +864,7 @@ pub(super) impl LucidosEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn cross_workspace_run_coding_agent(
         &self,
         prompt: &str,
@@ -765,6 +872,8 @@ pub(super) impl LucidosEngine {
         relation: Relation,
         coding_agent: crate::runtime::CodingAgent,
         tool_args: &serde_json::Value,
+        hook_args: &crate::core::event_hooks::HookArgs,
+        has_current_images: bool,
         source: SpawnSource,
     ) -> String {
         if matches!(relation, Relation::Child(_)) {
@@ -777,11 +886,29 @@ pub(super) impl LucidosEngine {
                 target_ws
             );
         }
-        let target =
+        let remote = target_ws
+            .split_once('@')
+            .filter(|_| !target_ws.contains(['/', '\\']));
+        let target = if let Some((workspace, pairing)) = remote {
+            use lucidos_gateway_constants::is_valid_workspace_id;
+            if !is_valid_workspace_id(workspace) || !is_valid_workspace_id(pairing) {
+                return format!(
+                    "Error: invalid routed workspace '{target_ws}'. Use the workspace slug and pairing name as <workspace>@<pairing>."
+                );
+            }
+            if tool_args["images"]
+                .as_array()
+                .map_or(has_current_images, |images| !images.is_empty())
+            {
+                return "Error: the paired-workspace tool cannot forward images. Use `lucidos spawn-thread --image <path>` with the same destination and model picks, or pass `images: []` to send text only.".to_string();
+            }
+            None
+        } else {
             match crate::engine::http::workspace_resolver::resolve_workspace(target_ws, None) {
-                Ok(t) => t,
+                Ok(t) => Some(t),
                 Err(e) => return format!("Error: cannot resolve workspace '{}': {}", target_ws, e),
-            };
+            }
+        };
         let title = tool_args
             .get("title")
             .and_then(|v| v.as_str())
@@ -793,14 +920,57 @@ pub(super) impl LucidosEngine {
             .get("folder")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
-        let requested_model = tool_args.get("model").and_then(|v| v.as_str());
+        let ctx = WorkspaceCallCtx {
+            self_workspace: self.workspace_name(),
+            source_thread_id: Some(source.thread_id),
+            source_event_id: source.tool_called_event_id,
+            mode: ActorMode::Agent,
+        };
+        let spawn = CrossWorkspaceSpawn {
+            hook_args,
+            prompt,
+            title,
+            folder,
+            coding_agent: Some(coding_agent),
+            model: tool_args.get("model").and_then(|v| v.as_str()),
+            reasoning_effort: tool_args.get("reasoning_effort").and_then(|v| v.as_str()),
+        };
+        let verdict = crate::engine::agent_session::spawn_gate::thread_spawn_verdict(
+            self.event_bus.pool(),
+            &self.trigger_configs,
+            source.thread_id,
+        );
+        let Some(target) = target else {
+            let verdict = verdict.await;
+            if let SpawnVerdict::Refused { reason } = &verdict {
+                return format!("Error: {reason}");
+            }
+            let thread_id = Uuid::new_v4();
+            let request = remote_coding_agent_request(target_ws, thread_id, spawn, &ctx);
+            return match send_outbound_operation(request, source.thread_id, verdict.to_header())
+                .await
+            {
+                Ok(reply) => remote_coding_agent_reply(
+                    reply.status,
+                    &reply.json,
+                    target_ws,
+                    thread_id,
+                    coding_agent,
+                ),
+                Err(error) if error.status.is_server_error() => {
+                    unverified_remote_spawn(&error.message, target_ws, thread_id)
+                }
+                Err(error) => format!("Error: {}", error.message),
+            };
+        };
         let model = match coding_agent {
-            crate::runtime::CodingAgent::ClaudeCode => requested_model
+            crate::runtime::CodingAgent::ClaudeCode => spawn
+                .model
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(str::to_string),
-            crate::runtime::CodingAgent::Codex => {
-                match crate::runtime::validate_coding_agent_model(coding_agent, requested_model) {
+            crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => {
+                match crate::runtime::validate_coding_agent_model(coding_agent, spawn.model) {
                     Ok(m) => m,
                     Err(e) => return format!("Error: {}", e),
                 }
@@ -808,36 +978,23 @@ pub(super) impl LucidosEngine {
         };
         let effort_model = match coding_agent {
             crate::runtime::CodingAgent::ClaudeCode => None,
-            crate::runtime::CodingAgent::Codex => model.as_deref(),
+            crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => {
+                model.as_deref()
+            }
         };
         let reasoning_effort = match crate::runtime::validate_coding_agent_effort(
             coding_agent,
             effort_model,
-            tool_args.get("reasoning_effort").and_then(|v| v.as_str()),
+            spawn.reasoning_effort,
         ) {
             Ok(e) => e,
             Err(e) => return format!("Error: {}", e),
         };
-        let ctx = crate::engine::http::workspace_client::WorkspaceCallCtx {
-            self_workspace: self.workspace_name(),
-            source_thread_id: Some(source.thread_id),
-            source_event_id: source.tool_called_event_id,
-            mode: ActorMode::Agent,
-        };
-        let spawn = crate::engine::http::workspace_client::CrossWorkspaceSpawn {
-            prompt,
-            title,
-            folder,
-            coding_agent: Some(coding_agent),
+        let spawn = CrossWorkspaceSpawn {
             model: model.as_deref(),
             reasoning_effort: reasoning_effort.as_deref(),
+            ..spawn
         };
-        let verdict = crate::engine::agent_session::spawn_gate::thread_spawn_verdict(
-            self.event_bus.pool(),
-            &self.trigger_configs,
-            source.thread_id,
-        )
-        .await;
         match crate::engine::http::workspace_client::spawn_coding_agent_in_workspace(
             cross_workspace_http_client(),
             &target,
@@ -845,13 +1002,14 @@ pub(super) impl LucidosEngine {
             &ctx,
             &target.proto,
             crate::core::base_path::gateway_port().as_deref(),
-            &verdict,
+            &verdict.await,
         )
         .await
         {
             Ok(cc_thread_id) => {
                 relation.run_coding_agent_success_text(cc_thread_id, target_ws, coding_agent)
             }
+            Err(result) if result.starts_with('{') => result,
             Err(e) => format!("Error: {}", e),
         }
     }
@@ -1285,6 +1443,262 @@ mod tests {
         );
         assert!(top.contains("workspace 'dev'"), "{top}");
         assert!(top.contains(&link), "{top}");
+    }
+
+    #[test]
+    fn cross_workspace_routed_spawn_carries_model_effort_and_provenance() {
+        use crate::runtime::CodingAgent;
+
+        let thread = Uuid::new_v4();
+        let caller = Uuid::new_v4();
+        let event = Uuid::new_v4();
+        let ctx = WorkspaceCallCtx {
+            self_workspace: "source".into(),
+            source_thread_id: Some(caller),
+            source_event_id: Some(event),
+            mode: ActorMode::Agent,
+        };
+        let hook_args = [("target".into(), "fixture".into())].into();
+        for model in [" neon ", " future-model "] {
+            let request = remote_coding_agent_request(
+                "target@pairing",
+                thread,
+                CrossWorkspaceSpawn {
+                    hook_args: &hook_args,
+                    prompt: "Review this change",
+                    title: Some("Review change"),
+                    folder: Some("fixture-repo"),
+                    coding_agent: Some(CodingAgent::Pi),
+                    model: Some(model),
+                    reasoning_effort: Some(" future-tier "),
+                },
+                &ctx,
+            );
+            assert_eq!(request.via, None);
+            assert_eq!(request.to.as_deref(), Some("target@pairing"));
+            let WorkspaceOperation::Spawn { body } = request.operation else {
+                panic!("expected a spawn operation");
+            };
+            assert_eq!(
+                body,
+                json!({
+                    "thread_id": thread,
+                    "message": "Review this change",
+                    "mode": "agent",
+                    "use_coding_agent": true,
+                    "coding_agent": "pi",
+                    "cc_model": model.trim(),
+                    "reasoning_effort": "future-tier",
+                    "title": "Review change",
+                    "folder": "fixture-repo",
+                    "hook_args": {"target": "fixture"},
+                    "caller_workspace": "source",
+                    "caller_thread_id": caller,
+                    "caller_event_id": event,
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            );
+        }
+    }
+
+    #[test]
+    fn cross_workspace_routed_spawn_checks_the_ack_and_links_pending_threads() {
+        use crate::runtime::CodingAgent;
+        use axum::http::StatusCode;
+
+        let thread = Uuid::new_v4();
+        let result = |ack: serde_json::Value| {
+            remote_coding_agent_reply(
+                StatusCode::OK,
+                &ack,
+                "target@pairing",
+                thread,
+                CodingAgent::Pi,
+            )
+        };
+        let link = format!("thread:target@pairing/{thread}");
+        let success = result(json!({"thread_id": thread, "remote_start": "Started."}));
+        assert!(
+            success.contains(&link) && success.contains("thread accepted"),
+            "{success}"
+        );
+
+        let waiting =
+            result(json!({"thread_id": thread, "remote_start": "Waiting for the owner."}));
+        assert!(
+            waiting.contains(&link) && waiting.contains("Waiting for the owner."),
+            "{waiting}"
+        );
+        assert!(!waiting.contains("session started"), "{waiting}");
+
+        let mismatched = result(json!({"thread_id": Uuid::new_v4()}));
+        assert!(
+            mismatched.starts_with("Error:") && mismatched.contains(&link),
+            "{mismatched}"
+        );
+
+        let unverified = remote_coding_agent_reply(
+            StatusCode::BAD_GATEWAY,
+            &json!({"error": "No acknowledgment"}),
+            "target@pairing",
+            thread,
+            CodingAgent::Pi,
+        );
+        assert!(
+            unverified.contains(&link) && unverified.contains("before retrying"),
+            "{unverified}"
+        );
+    }
+
+    #[test]
+    fn cross_workspace_routed_spawn_enforces_relation_and_source_verdict() {
+        crate::test_support::run_on_engine_runtime(
+            "engine::agentic_loop::special_tool::tests::cross_workspace_routed_spawn_enforces_relation_and_source_verdict",
+            routed_spawn_gate_case,
+        );
+    }
+
+    async fn routed_spawn_gate_case() {
+        use crate::api::permission_requests::test_fixtures::open_turn;
+        use crate::engine::thread_events::MessageOrigin;
+
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let child = run_coding_agent_result(
+            &engine,
+            json!({"prompt": "do it", "workspace": "target@pairing", "relation": "child"}),
+        )
+        .await;
+        assert!(child.contains("requires relation=\"top\""), "{child}");
+        let invalid = run_coding_agent_result(
+            &engine,
+            json!({"prompt": "do it", "workspace": "target@bad@pairing", "relation": "top"}),
+        )
+        .await;
+        assert!(invalid.contains("invalid routed workspace"), "{invalid}");
+        let alias = run_coding_agent_result(
+            &engine,
+            json!({"prompt": "do it", "workspace": "my.workspace@pairing", "relation": "top"}),
+        )
+        .await;
+        assert!(alias.contains("Use the workspace slug"), "{alias}");
+
+        let with_images = run_coding_agent_result(
+            &engine,
+            json!({
+                "prompt": "do it", "workspace": "target@pairing", "relation": "top",
+                "images": ["thread:1"],
+            }),
+        )
+        .await;
+        assert!(
+            with_images.starts_with("Error:") && with_images.contains("--image"),
+            "{with_images}"
+        );
+
+        let thread_id = Uuid::new_v4();
+        open_turn(&engine.event_bus, thread_id, MessageOrigin::System).await;
+        let result = engine
+            .handle_special_tool(
+                tn::RUN_CODING_AGENT,
+                &json!({
+                    "prompt": "do it", "workspace": "target@pairing", "relation": "top",
+                    "coding_agent": "pi", "model": "future-model", "reasoning_effort": "future-tier",
+                }),
+                thread_id,
+                None,
+                None,
+                None,
+                "tu-1",
+                &EventMeta::NONE,
+                &tokio_util::sync::CancellationToken::new(),
+                &caller(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.starts_with("Error:") && result.contains("the host system"),
+            "{result}"
+        );
+        drop(engine);
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
+    #[test]
+    fn cross_workspace_routed_spawn_dispatches_a_signed_operation() {
+        crate::test_support::run_on_engine_runtime(
+            "engine::agentic_loop::special_tool::tests::cross_workspace_routed_spawn_dispatches_a_signed_operation",
+            routed_spawn_dispatch_case,
+        );
+    }
+
+    async fn routed_spawn_dispatch_case() {
+        use crate::api::permission_requests::test_fixtures::{open_turn, owner_device};
+        use axum::{routing::post, Json, Router};
+        use lucidos_gateway_stamp::workspace_operation::{
+            SignedOperation, PROTOCOL_HEADER, PROTOCOL_VERSION,
+        };
+
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let source = Uuid::new_v4();
+        open_turn(&engine.event_bus, source, owner_device()).await;
+        crate::api::gateway_stamp::test_support::stamp_for("owner-phone");
+
+        let gateway = Router::new().route(
+            "/~/api/v1/workspace-operations",
+            post(move |Json(signed): Json<SignedOperation>| async move {
+                let envelope = signed.envelope;
+                assert!(!signed.stamp.is_empty());
+                assert_eq!(envelope.caller_thread_id, source.to_string());
+                assert_eq!(envelope.verdict, SpawnVerdict::Allowed.to_header());
+                assert_eq!(envelope.request.to.as_deref(), Some("target@pairing"));
+                let WorkspaceOperation::Spawn { body } = envelope.request.operation else {
+                    panic!("expected a spawn operation");
+                };
+                assert_eq!(body["cc_model"], "future-model");
+                assert_eq!(body["reasoning_effort"], "future-tier");
+                assert_eq!(body["coding_agent"], "pi");
+                (
+                    [(PROTOCOL_HEADER, PROTOCOL_VERSION)],
+                    Json(json!({
+                        "thread_id": body["thread_id"],
+                        "remote_start": REMOTE_START_STARTED,
+                    })),
+                )
+            }),
+        );
+        let gateway = lucidos_local_token::test_support::serve_https(gateway);
+        std::env::set_var("LUCIDOS_GATEWAY_PORT", gateway.port().to_string());
+        let result = engine
+            .handle_special_tool(
+                tn::RUN_CODING_AGENT,
+                &json!({
+                    "prompt": "do it", "workspace": "target@pairing", "relation": "top",
+                    "coding_agent": "pi", "model": "future-model", "reasoning_effort": "future-tier",
+                }),
+                source,
+                None,
+                None,
+                None,
+                "tu-1",
+                &EventMeta::NONE,
+                &tokio_util::sync::CancellationToken::new(),
+                &caller(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.contains("[Open thread](thread:target@pairing/"),
+            "{result}"
+        );
+        assert!(result.contains("thread accepted"), "{result}");
+        drop(engine);
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
     }
 
     async fn run_coding_agent_result(

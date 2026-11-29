@@ -17,6 +17,25 @@ pub(crate) fn cmd_event_waits_list(ws: &Workspace) -> Result<(), BoxError> {
     send_and_print("GET", &url, http_client()?.get(&url))
 }
 
+pub(crate) fn cmd_event_waits_pending_cards(
+    ws: &Workspace,
+    wait_id: uuid::Uuid,
+    after: i64,
+) -> Result<(), BoxError> {
+    let thread_id = calling_thread()?;
+    let url = format!(
+        "{}/api/v1/threads/{}/event-waits/{}/pending-cards",
+        ws.base_url(),
+        thread_id,
+        wait_id,
+    );
+    send_and_print(
+        "GET",
+        &url,
+        http_client()?.get(&url).query(&[("after", after)]),
+    )
+}
+
 pub(crate) fn cmd_event_waits_cancel(
     ws: &Workspace,
     wait_id: Option<&str>,

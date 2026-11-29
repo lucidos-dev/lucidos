@@ -1,9 +1,5 @@
-//! Test helpers that construct the full engine.
-
 use crate::test_support::test_db_url;
 
-/// A whole engine on database `db`, with the mock model. Keep the workspace
-/// alive for as long as the engine runs.
 #[cfg(test)]
 pub async fn boot_mock_engine(
     db: &str,
@@ -18,7 +14,6 @@ pub async fn boot_mock_engine(
     .await
 }
 
-/// A mock-model engine with the caller's session host and an isolated workspace.
 pub async fn boot_mock_engine_with_host(
     db: &str,
     agent_host: std::sync::Arc<dyn crate::engine::agent_host::AgentHost>,
@@ -35,14 +30,16 @@ pub async fn boot_mock_engine_with_host(
                 default_model: "mock".into(),
                 model_is_mock: true,
                 vertex_project_id: String::new(),
-                vertex_location: crate::llm::vertex::location_handle(String::new()),
+                vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
                 vertex_token_cache: None,
                 model_registry: Default::default(),
                 not_served: Default::default(),
                 claude_gateway_access: None,
                 chatgpt_plan_access: None,
+                github_copilot_token_cache: None,
             },
             agent_host,
+            Box::new(crate::engine::provider_test_support::TestProviders::default()),
         )
         .await
         .unwrap(),
@@ -51,9 +48,6 @@ pub async fn boot_mock_engine_with_host(
     (engine, workspace)
 }
 
-/// Returns the same 384-dim vector for every text. pgvector stores
-/// `vector(384)`, so anything that writes a memory entry needs this width,
-/// and every pair of texts is maximally similar.
 pub struct Fixed384Embedder;
 
 #[async_trait::async_trait]

@@ -1,20 +1,8 @@
-use crate::support::{base_url, browser_handshake, db_url, user_client};
+use crate::support::{base_url, browser_handshake, home_thread_id, user_client};
 use lucidos_engine::core::prefs;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use uuid::Uuid;
-
-async fn home_thread() -> Uuid {
-    let pool = sqlx::PgPool::connect(&db_url())
-        .await
-        .expect("Failed to connect to E2E workspace database");
-    let home = sqlx::query_scalar("SELECT thread_id FROM thread_summaries WHERE is_home")
-        .fetch_one(&pool)
-        .await
-        .expect("the workspace has a home thread");
-    pool.close().await;
-    home
-}
 
 async fn dial(client: &reqwest::Client, thread_id: Uuid, ticket: Option<&str>) -> StatusCode {
     let mut path = format!("/api/v1/voice?thread_id={thread_id}");
@@ -72,7 +60,7 @@ async fn set_voice_enabled(client: &reqwest::Client, on: Option<bool>) {
 async fn an_upgrade_without_a_ticket_is_refused() {
     let client = user_client().await;
     assert_eq!(
-        dial(&client, home_thread().await, None).await,
+        dial(&client, home_thread_id().await, None).await,
         StatusCode::CONFLICT,
         "the owner's device header alone must not open a call"
     );
@@ -81,7 +69,7 @@ async fn an_upgrade_without_a_ticket_is_refused() {
 #[tokio::test]
 async fn an_app_document_cannot_mint_a_ticket() {
     let client = user_client().await;
-    let home = home_thread().await;
+    let home = home_thread_id().await;
     let app_referer = format!("{}/app/habit-tracker/", base_url());
     assert_eq!(
         mint(&client, home, Some(&app_referer)).await.status(),
@@ -98,7 +86,7 @@ async fn an_app_document_cannot_mint_a_ticket() {
 #[tokio::test]
 async fn a_ticket_spent_on_another_thread_cannot_then_open_home() {
     let client = user_client().await;
-    let home = home_thread().await;
+    let home = home_thread_id().await;
 
     set_voice_enabled(&client, Some(true)).await;
     let steps = tokio::spawn({

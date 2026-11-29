@@ -63,7 +63,7 @@ The PreToolUse hook Claude Code runs before every `Bash` call in a Lucidos
 session. It checks standing denies with the engine before applying two local rules:
 
 - **Broad kills.** `ps` or `pgrep` output fed to `kill`, `pkill -f`, and any
-  kill aimed at `claude`. A Claude Code process's argv names tools like
+  kill aimed at `claude` or `pi`. A coding agent's argv names tools like
   `cargo`, so an argv match kills every concurrent session.
 - **A `cd` with an output redirection** (`>`, `>>`, `&>`, `tee`). Claude
   Code's own safety check stops every such command for manual approval,
@@ -75,6 +75,36 @@ Inside Lucidos, an unreadable payload or an unverified standing deny decision
 refuses the call. Both hooks retry connection refusals for up to three seconds.
 If the refusal says the engine may be restarting, wait a few seconds and run
 the command again. The hook runs automatically.
+
+### Hidden: `lucidos pi-gate`
+
+The command Lucidos runs inside a Pi session, once for each tool call and each
+question. A Lucidos extension loaded into pi calls it. pi has no permission
+system, so this is the only check between the model and a tool. It reads one
+JSON request on stdin:
+
+- **`{"kind":"tool_call","tool","toolCallId","input"}`** prints
+  `{"decision":"allow"}` or `{"decision":"deny","reason"}`. An allow for a file
+  tool carries `path`, the absolute path the gate judged. The extension writes
+  that path into the call.
+- **`{"kind":"question","toolCallId","input"}`** asks the owner and prints
+  `{"text","isError"}`.
+
+A tool call passes these checks in order:
+
+1. The tool is `bash`, `edit`, `write`, `read` or the question tool. Any other
+   name is refused.
+2. A path starting with `~`, `@` or `file:` is refused. So is one holding
+   whitespace other than a plain space.
+3. A `bash` call passes the broad-kill rule of `cc-bash-guard`.
+4. An `edit` or `write` passes the plan gate, as under `lucidos planned mark`.
+5. A `read` inside the working folder is allowed. Every other call asks the
+   engine's permission core, which may show the owner a permission card.
+
+Only an explicit allow lets a call run. An unreadable request, an unreachable
+engine and a failed plan check all refuse it, and the reason asks the agent to
+retry. The command needs `LUCIDOS_THREAD_ID` and the session's origin token,
+which the engine sets on pi. It is never invoked directly.
 
 ### `lucidos data path <relative> [--mkdir]`
 
@@ -110,6 +140,11 @@ refreshes live, and memory picks the file up under either *memory module*. An
 
 Content is limited to 100 MiB per write. A failed write exits non-zero, prints
 the engine's reason on stderr, and prints no link.
+
+The engine waits up to 20 seconds for the workspace repo lock. A
+`workspace_repo_busy` refusal (HTTP 503) leaves the file untouched, so running
+the command again is safe. The CLI stops waiting for the response after 60
+seconds. On that timeout the engine may still finish the write.
 
 The engine checks a tree's rules before anything reaches disk. A file
 under `themes/` must be a valid theme (`system-knowhow/themes/switch-themes.md` § "Make a
@@ -211,7 +246,7 @@ $ lucidos events emit AnalysisCompleted \
 
 The CLI prints the server's JSON response on stdout (`{"success": true, "event_id": "..."}`).
 
-### `lucidos events query [--type T] [--since iso] [--until iso] [--thread-id UUID] [--before-event-id UUID | --after-event-id UUID] [--limit N]`
+### `lucidos events query [--type T | --types <list>] [--since iso] [--until iso] [--thread-id UUID | --thread-ids <list>] [--before-event-id UUID | --after-event-id UUID] [--limit N]`
 
 GET events from the parent workspace's event store. Outputs the raw JSON array on stdout, newest-first.
 

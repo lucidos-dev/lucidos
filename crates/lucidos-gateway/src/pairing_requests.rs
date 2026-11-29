@@ -46,8 +46,9 @@ pub(crate) fn awaiting_owner() -> Response {
         Json(serde_json::json!({
             "paired": false,
             "awaiting_owner": true,
-            "message": "waiting for the owner to tap Allow in Settings, Access on a device \
-                        already paired",
+            "message": "waiting for the owner to tap Allow in Settings, Access on any device \
+                        already paired here. A code started from a paired device needs no \
+                        Allow. Never move or edit the gateway's files to skip this.",
         })),
     )
         .into_response()

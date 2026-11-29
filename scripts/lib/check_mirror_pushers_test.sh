@@ -37,6 +37,7 @@ new_fixture() { # -> prints the repo path
     git init -q "$repo"
     put "$repo" scripts/lib/release_tree.sh 'git -C "$repo" push "$url" "$sha:$ref"'
     put "$repo" scripts/lib/release_main_sync.sh 'git -C "$repo" push "$remote" "refs/heads/main:refs/heads/main"'
+    put "$repo" scripts/lib/plan_archive.sh 'git -C "$repo" push "$ORIGIN_REMOTE" "refs/heads/$branch:refs/heads/$branch"'
     put "$repo" scripts/release.sh 'git -C "$REPO_ROOT" push $ORIGIN_REMOTE main'
     put "$repo" scripts/lib/thing_test.sh 'git -C "$root" push -q "$REMOTE" HEAD:refs/heads/main'
     put "$repo" scripts/notes.sh '# a comment may say: git push lucidos main'
@@ -81,6 +82,7 @@ echo "test: a push past the one door fails"
     expect_stray "a raw push in a script fails" scripts/publish.sh 'git -C "$repo" push lucidos "$c:refs/heads/main"'
     expect_stray "a bare push in a script fails" scripts/quick.sh 'out="$(git push)"'
     expect_stray "a mirror push in release.sh fails" scripts/release.sh 'git -C "$REPO_ROOT" push --force "$REMOTE" "$c:refs/tags/v1"'
+    expect_stray "a non-origin push in plan_archive.sh fails" scripts/lib/plan_archive.sh 'git -C "$repo" push lucidos plans-archive'
     expect_stray "a push in a workflow fails" .github/workflows/sync.yml '        run: git push mirror HEAD:main'
     expect_stray "a push in a Makefile fails" Makefile '	git push lucidos main'
     expect_stray "a Rust push to a variable remote fails" crates/engine/src/sync.rs '    git_cmd(&["push", remote, "main"], &repo).await?;'

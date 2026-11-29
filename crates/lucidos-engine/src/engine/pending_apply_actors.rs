@@ -1,4 +1,4 @@
-//! Per-`change_id` stash for the user actor of an in-flight Apply.
+//! INVARIANT: Per-`change_id` stash for the user actor of an in-flight Apply.
 //!
 //! When the user clicks Apply on a pending change whose Claude Code session has exited
 //! (Tier 3 slow path with conflict resolution), `apply_change` has the user's
@@ -26,9 +26,6 @@ pub struct PendingApplyActors {
 }
 
 impl PendingApplyActors {
-    /// Park `actor` for `change_id`. Replaces any existing entry — the latest
-    /// Apply click wins, which matches the user-visible "second click wins"
-    /// behavior of the apply pipeline itself.
     pub(crate) fn stash(&self, change_id: Uuid, actor: MessageOrigin) {
         match self.inner.lock() {
             Ok(mut g) => {
@@ -42,9 +39,6 @@ impl PendingApplyActors {
         }
     }
 
-    /// Remove and return the actor parked for `change_id`, if any. One-shot:
-    /// the second call returns `None` so a cleanup that fires twice (e.g. on a
-    /// retry) doesn't double-stamp.
     pub fn take(&self, change_id: Uuid) -> Option<MessageOrigin> {
         match self.inner.lock() {
             Ok(mut g) => g.remove(&change_id),
@@ -102,10 +96,6 @@ mod tests {
 
     #[test]
     fn restash_replaces_previous_actor() {
-        // The user clicks Apply, the call stashes actor A. Before the merge
-        // completes, they click Apply again on the same change (e.g. from a
-        // different device) — the new call stashes actor B. The cleanup that
-        // eventually fires must see B (the active intent), not A.
         let store = PendingApplyActors::default();
         let id = Uuid::new_v4();
         store.stash(id, device("phone"));

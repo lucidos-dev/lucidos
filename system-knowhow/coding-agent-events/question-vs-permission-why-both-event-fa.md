@@ -55,7 +55,7 @@ The guard matters most for a coding agent, because its subprocess outlives the t
 
 An interruption (engine restart, watchdog kill) emits `ResponseAborted` while the agent is still alive. `external_terminal_emitted` then suppresses the duplicate *terminal* and drops the agent's further text, thoughts, tool calls and tool results. That includes any reply to the restart's interrupt, which Claude Code reports to the model as a user rejection. Only text streamed before the interruption can still land, as a `CodingAgentTextStreamed` milliseconds later.
 
-Then come the `ProposalWithheld` for the work the agent leaves on its way out, `CodingAgentIdled` and `SessionEnded`. The guard keeps all four from walking the thread back from `failed` to `idle`. The drain lives in the shared `agent_session` layer, so Claude Code and Codex behave identically.
+Then come the `ProposalWithheld` for the work the agent leaves on its way out, `CodingAgentIdled` and `SessionEnded`. The guard keeps all four from walking the thread back from `failed` to `idle`. The drain lives in the shared `agent_session` layer, so every backend behaves identically.
 
 `ResponseFailed` and `CodingAgentIdled` are both triggerable. The cleanest wiring for "notify me when a coding agent errors" is:
 

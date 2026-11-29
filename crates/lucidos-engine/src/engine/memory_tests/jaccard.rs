@@ -12,7 +12,6 @@ fn no_overlap() {
 
 #[test]
 fn partial_overlap() {
-    // "hello world foo" vs "hello world bar" → intersection={"hello","world"}, union={"hello","world","foo","bar"}
     let sim = jaccard_similarity("hello world foo", "hello world bar");
     assert!((sim - 0.5).abs() < f32::EPSILON);
 }
@@ -24,7 +23,6 @@ fn empty_strings() {
 
 #[test]
 fn high_overlap_above_threshold() {
-    // 4 out of 5 words shared → 0.8
     let sim = jaccard_similarity(
         "the user works on projects daily",
         "the user works on projects weekly",
@@ -32,11 +30,8 @@ fn high_overlap_above_threshold() {
     assert!(sim > 0.7);
 }
 
-// --- Tests for the user's concern: distinct same-topic facts must NOT be deduped ---
-
 #[test]
 fn started_vs_completed_same_project_survives_dedup() {
-    // "Started X" vs "Completed X" — distinct lifecycle events
     let sim = jaccard_similarity(
         "Started the Lucidos migration to PostgreSQL",
         "Completed the Lucidos migration to PostgreSQL",
@@ -102,9 +97,6 @@ fn same_topic_different_preferences_survives_dedup() {
 
 #[test]
 fn near_duplicate_with_few_extra_words_below_threshold() {
-    // 7 shared out of 9 total = 0.778 — below 0.8 threshold.
-    // Adding 2+ words to a 7-word fact drops below dedup.
-    // This means the 0.8 threshold is strict, which is conservative (fewer false dedup).
     let sim = jaccard_similarity(
         "Works at Acme as a software engineer",
         "Works at Acme as a software engineer in Oslo",
@@ -131,9 +123,6 @@ fn verbatim_duplicate_gets_deduped() {
 
 #[test]
 fn single_word_swap_in_short_fact_survives_dedup() {
-    // 5 shared out of 7 union = 5/7 ≈ 0.714 — below 0.8 threshold.
-    // This shows the 0.8 threshold is conservative: even a single word swap
-    // in a 6-word fact drops below it. Only near-verbatim duplicates are removed.
     let sim = jaccard_similarity(
         "Started the habit tracker skill project",
         "Started the habit tracker skill development",
@@ -147,9 +136,6 @@ fn single_word_swap_in_short_fact_survives_dedup() {
 
 #[test]
 fn long_fact_single_word_swap_gets_deduped() {
-    // With longer facts, a single word swap is a smaller portion of the total,
-    // so the Jaccard stays above 0.8.
-    // 11 words, 1 different: 10/12 ≈ 0.833
     let sim = jaccard_similarity(
         "Alex completed the migration of the Lucidos backend to PostgreSQL successfully",
         "Alex completed the migration of the Lucidos backend to PostgreSQL yesterday",
@@ -163,7 +149,6 @@ fn long_fact_single_word_swap_gets_deduped() {
 
 #[test]
 fn completely_different_facts_same_topic_survives() {
-    // Both about "Lucidos" topic but completely different facts
     let sim = jaccard_similarity(
         "Lucidos uses event sourcing with PostgreSQL",
         "Lucidos desktop app built with Tauri framework",
@@ -177,7 +162,6 @@ fn completely_different_facts_same_topic_survives() {
 
 #[test]
 fn similar_structure_different_entities_survives() {
-    // Same sentence structure, different entities
     let sim = jaccard_similarity(
         "Had a meeting with Alex about the migration plan",
         "Had a meeting with Sarah about the deployment strategy",

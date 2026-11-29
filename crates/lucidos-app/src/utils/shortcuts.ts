@@ -17,6 +17,7 @@ export type ShortcutId =
   | 'toggleCall'
   | 'openAgentMenu'
   | 'showThreadDiff'
+  | 'toggleThreadTerminal'
   | 'applyChange'
   | 'focusNewestToast'
   | 'openThreadActions'
@@ -98,6 +99,7 @@ export const SHORTCUT_DEFS: readonly ShortcutDef[] = [
   { id: 'toggleCall', label: 'Start or end a voice call', category: 'Thread', defaultBinding: B(true, true, false, 'h'), mnemonic: 'Slack\'s huddle chord', hostOnly: true },
   { id: 'openAgentMenu', label: 'Open the model and effort list', category: 'Thread', defaultBinding: B(true, true, false, 'g'), mnemonic: 'G for aGent' },
   { id: 'showThreadDiff', label: 'Show what the thread changed', category: 'Thread', defaultBinding: B(true, true, false, 'd'), mnemonic: 'D for Diff' },
+  { id: 'toggleThreadTerminal', label: 'Open or close the thread terminal', category: 'Thread', defaultBinding: B(true, false, false, 'j'), mnemonic: 'VS Code\'s panel chord', hostOnly: true },
   { id: 'applyChange', label: 'Apply the thread\'s change, or apply on settle', category: 'Thread', defaultBinding: B(true, true, false, 'a'), mnemonic: 'A for Apply', hostOnly: true },
   { id: 'toggleThreadDrawer', label: 'Show or hide thread drawer', category: 'Panes', defaultBinding: B(true, true, false, '1'), mnemonic: 'Panes count 1, 2, 3 from the left' },
   { id: 'toggleThreadPane', label: 'Focus or hide thread pane', category: 'Panes', defaultBinding: B(true, true, false, '2'), mnemonic: 'Panes count 1, 2, 3 from the left' },
@@ -133,27 +135,32 @@ export function normalizeKey(key: string): string {
   return key.length === 1 ? key.toLowerCase() : key;
 }
 
-export function eventToBinding(
-  e: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'key'>,
-): Binding {
+export type ChordEvent = Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'key'>
+  & Partial<Pick<KeyboardEvent, 'code'>>;
+
+function isPunctuationKey(key: string): boolean {
+  return key.length === 1 && !/[\p{L}\p{N}\s]/u.test(key);
+}
+
+function digitOfCode(code: string | undefined): string | undefined {
+  return code === undefined ? undefined : /^Digit([0-9])$/.exec(code)?.[1];
+}
+
+export function eventToBinding(e: ChordEvent): Binding {
+  const key = normalizeKey(e.key);
   return {
     mod: e.metaKey || e.ctrlKey,
-    shift: e.shiftKey,
+    shift: e.shiftKey && !isPunctuationKey(key),
     alt: e.altKey,
-    key: normalizeKey(e.key),
+    key,
   };
 }
 
-export function matchesEvent(
-  e: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'key'>,
-  b: Binding,
-): boolean {
-  return (
-    (e.metaKey || e.ctrlKey) === b.mod &&
-    e.shiftKey === b.shift &&
-    e.altKey === b.alt &&
-    normalizeKey(e.key) === b.key
-  );
+export function matchesEvent(e: ChordEvent, b: Binding): boolean {
+  if ((e.metaKey || e.ctrlKey) !== b.mod || e.altKey !== b.alt) return false;
+  const shiftFits = e.shiftKey === b.shift;
+  if (normalizeKey(e.key) === b.key) return shiftFits || (!b.shift && isPunctuationKey(b.key));
+  return shiftFits && digitOfCode(e.code) === b.key;
 }
 
 export function bindingsEqual(a: Binding, b: Binding): boolean {
@@ -183,11 +190,12 @@ export function parseBinding(s: string): Binding | null {
   const key = parts.pop();
   if (!key) return null;
   const set = new Set(parts);
+  const normalized = normalizeKey(key);
   return {
     mod: set.has('mod'),
-    shift: set.has('shift'),
+    shift: set.has('shift') && !isPunctuationKey(normalized),
     alt: set.has('alt'),
-    key: normalizeKey(key),
+    key: normalized,
   };
 }
 

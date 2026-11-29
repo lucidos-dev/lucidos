@@ -168,8 +168,8 @@ export async function followUpdateRoute(route: UpdateRoute): Promise<void> {
     showToast(UPDATE_ON_DESKTOP, 'info', { key: UPDATE_ON_DESKTOP_KEY });
     return;
   }
-  settingsScrollTarget.value = 'system:maintenance';
-  openSettingsSubview('system-overview');
+  settingsScrollTarget.value = 'updates:updates';
+  openSettingsSubview('updates');
 }
 
 export function reportUpdateCheck(verdict: UpdateCheckVerdict): void {

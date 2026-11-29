@@ -5,7 +5,6 @@ use crate::llm::model_registry::{empty, ModelRegistry, ModelRouting};
 use crate::test_support::{seed_coding_thread, setup_test_db, teardown_test_db};
 use sqlx::PgPool;
 
-/// A PNG whose trailing byte varies, so each seed is its own blob.
 fn png(seed: u8) -> Vec<u8> {
     let mut bytes = vec![
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
@@ -115,8 +114,6 @@ fn chat(text: &str, key: &str) -> CreateDraftRequest {
     }
 }
 
-/// I11 and I12: the draft lands exactly, as the send reads it, and nothing
-/// navigates, messages, queues or starts.
 #[tokio::test]
 async fn a_draft_lands_exactly_and_silently() {
     let bench = Bench::new().await;
@@ -208,7 +205,6 @@ async fn a_draft_lands_exactly_and_silently() {
     bench.close().await;
 }
 
-/// I12: a retry with the same key returns the draft as edited, and writes nothing.
 #[tokio::test]
 async fn a_retry_never_overwrites_an_edit() {
     let bench = Bench::new().await;
@@ -241,7 +237,6 @@ async fn a_retry_never_overwrites_an_edit() {
     bench.close().await;
 }
 
-/// I13: every refusal writes no row, no event and no blob.
 #[tokio::test]
 async fn invalid_input_writes_nothing() {
     let bench = Bench::new().await;
@@ -337,8 +332,6 @@ async fn invalid_input_writes_nothing() {
     bench.close().await;
 }
 
-/// A coding-agent draft pins its backend and keeps its destination, so the
-/// send never guesses either.
 #[tokio::test]
 async fn a_coding_draft_pins_its_backend_and_destination() {
     let bench = Bench::new().await;
@@ -378,8 +371,6 @@ async fn a_coding_draft_pins_its_backend_and_destination() {
     bench.close().await;
 }
 
-/// The owner sent or discarded the draft: the key is spent, and a retry
-/// says so rather than creating a second draft.
 #[tokio::test]
 async fn a_spent_key_refuses_and_creates_nothing() {
     let bench = Bench::new().await;

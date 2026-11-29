@@ -3,11 +3,13 @@ import { type DeepLinkTarget } from '../../store/thread-events/exchange-anchors'
 import { scrollPosition } from './scrollOwner';
 import { nowMs } from '../../utils/scrollActivity';
 import { recordReadingLine } from './scrollHold';
-import { markBoot } from '../../utils/bootTiming';
+import { hasPendingBootLanding, markBoot } from '../../utils/bootTiming';
+import { bootSplashPresent } from '../../utils/bootSplash';
+import { notificationNavigationPending } from '../../utils/notificationNavigation';
 import { isElementVisible, unmeasurableBox } from '../../utils/elementVisibility';
 import { postClientLog } from '../../utils/clientLog';
 import { resolveTarget, isLiveEdgeTop, clampToScrollRange, isAtLiveEdge } from './scrollSurface';
-import { landingTargetOf, smoothScrollToElement } from './scrollNavigation';
+import { isElementOnScreen, landingTargetOf, smoothScrollToElement } from './scrollNavigation';
 import { followState, unparkTheRide, rideToLiveEdge, stopFollowingBottom, wakeParkedRide } from './scrollRide';
 import { applyNavFocus, clearNavFocus } from '../shared/focusMarker';
 import { EVENT_RESOLVE_DEADLINE_MS, EVENT_RESOLVE_MAX_WAIT_MS } from './deepLinkBudget';
@@ -15,6 +17,33 @@ import { EVENT_RESOLVE_DEADLINE_MS, EVENT_RESOLVE_MAX_WAIT_MS } from './deepLink
 export const deepLinkTarget = signal<DeepLinkTarget | null>(null);
 
 const SCROLL_SETTLE_FALLBACK_MS = 1000;
+
+let cancelPendingResolution: (() => void) | undefined;
+let bootLandingFrame: number | null = null;
+
+function stopWatchingForBootLanding(): void {
+  if (bootLandingFrame === null) return;
+  cancelAnimationFrame(bootLandingFrame);
+  bootLandingFrame = null;
+}
+
+function watchForBootLanding(target: HTMLElement): void {
+  if (!hasPendingBootLanding() || target.isConnected === false) return;
+  if (isElementOnScreen(target)) {
+    markBoot('landed');
+    return;
+  }
+
+  let deadline: number | undefined;
+  const check = (frameTime: number) => {
+    bootLandingFrame = null;
+    if (!hasPendingBootLanding() || target.isConnected === false) return;
+    deadline ??= frameTime + SCROLL_SETTLE_FALLBACK_MS;
+    if (isElementOnScreen(target)) markBoot('landed');
+    else if (frameTime < deadline) bootLandingFrame = requestAnimationFrame(check);
+  };
+  bootLandingFrame = requestAnimationFrame(check);
+}
 
 export function hasPendingEventScroll(): boolean {
   return scrollPosition.claim() !== null;
@@ -69,7 +98,7 @@ function scrollToSelectorAndPulse(
   pulseTarget?: string | ((target: HTMLElement) => HTMLElement | null),
   opts?: DeepLinkOptions,
 ): void {
-  if (typeof document === 'undefined' || !document.querySelectorAll) return;
+  if (opts?.signal?.aborted || typeof document === 'undefined' || !document.querySelectorAll) return;
 
   let resolved = false;
   let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
@@ -81,10 +110,7 @@ function scrollToSelectorAndPulse(
   let reported = false;
   let pastFirstLook = false;
 
-  scrollPosition.transition({ type: 'claim-link', claim });
-  for (const listener of _deepLinkClaimListeners) listener();
-  deepLinkTarget.value = linkTarget;
-
+  const previousResolution = cancelPendingResolution;
   const releaseClaim = () => {
     if (scrollPosition.claim() === claim) {
       scrollPosition.transition({ type: 'release-link', claim });
@@ -106,6 +132,8 @@ function scrollToSelectorAndPulse(
 
   const stopWatching = () => {
     stopObserving();
+    if (cancelPendingResolution === cancel) cancelPendingResolution = undefined;
+    opts?.signal?.removeEventListener('abort', cancel);
     if (deadlineTimer !== null) {
       clearTimeout(deadlineTimer);
       deadlineTimer = null;
@@ -119,7 +147,6 @@ function scrollToSelectorAndPulse(
   ) => {
     if (reported) return;
     reported = true;
-    if (outcome === 'landed' || outcome === 'landed-after-wait') markBoot('landed');
     let visible = 0;
     for (let i = 0; i < matches.length; i++) if (isElementVisible(matches[i])) visible++;
     postClientLog('deeplink', 'outcome', {
@@ -133,6 +160,14 @@ function scrollToSelectorAndPulse(
       to_top: landing ? Math.round(landing.toTop) : null,
     });
   };
+
+  const cancel = () => {
+    stopWatching();
+    releaseClaim();
+    reportOutcome('superseded', document.querySelectorAll<HTMLElement>(selector()));
+    opts?.onSuperseded?.();
+  };
+  opts?.signal?.addEventListener('abort', cancel, { once: true });
 
   const watchForABox = (matches: ArrayLike<HTMLElement>) => {
     if (typeof ResizeObserver !== 'function') return;
@@ -162,7 +197,7 @@ function scrollToSelectorAndPulse(
 
   let lookedFor = '';
   const tryResolve = () => {
-    if (resolved) return;
+    if (resolved || opts?.signal?.aborted || (opts?.onSuperseded && cancelPendingResolution !== cancel)) return;
     lookedFor = selector();
     const matches = document.querySelectorAll<HTMLElement>(lookedFor);
     let target: HTMLElement | null = null;
@@ -177,7 +212,7 @@ function scrollToSelectorAndPulse(
       return;
     }
     resolved = true;
-    stopObserving();
+    stopWatching();
 
     pinHeaderForScroll();
     if (typeof document !== 'undefined' && document.dispatchEvent) {
@@ -191,14 +226,16 @@ function scrollToSelectorAndPulse(
       fromTop: container ? container.scrollTop : 0,
       toTop: container ? clampToScrollRange(container, landingTop) : 0,
     });
+    markBoot('targetRendered');
+    const instant = bootSplashPresent() || notificationNavigationPending();
     if (container && landsOnTheEdge && followState() !== 'off') {
       unparkTheRide(container);
-      rideToLiveEdge(container);
+      rideToLiveEdge(container, { instant });
     } else {
       stopFollowingBottom();
       smoothScrollToElement(target, { kind: 'link', claim }, () => {
         if (container) recordReadingLine(container, target);
-      });
+      }, { instant });
     }
     scrollPosition.transition({ type: 'link-landed', claim, atEdge: landsOnTheEdge });
     if (scrollPosition.claim() === claim) {
@@ -210,14 +247,21 @@ function scrollToSelectorAndPulse(
         : pulseTarget?.(target) ?? null;
     const pulseEl = pulseTarget ? pulseChild ?? target : target;
     applyNavFocus(pulseEl, { settleGuard: hasPendingEventScroll });
+    if (scrollPosition.claim() === claim) watchForBootLanding(target);
+    holdClaimUntilScrollSettles();
+    opts?.onLanded?.();
   };
+
+  cancelPendingResolution = opts?.onSuperseded ? cancel : undefined;
+  stopWatchingForBootLanding();
+  scrollPosition.transition({ type: 'claim-link', claim });
+  previousResolution?.();
+  for (const listener of _deepLinkClaimListeners) listener();
+  deepLinkTarget.value = linkTarget;
 
   tryResolve();
   pastFirstLook = true;
-  if (resolved) {
-    holdClaimUntilScrollSettles();
-    return;
-  }
+  if (resolved || (opts?.onSuperseded && cancelPendingResolution !== cancel)) return;
 
   observer = new MutationObserver((records) => {
     const current = selector();
@@ -259,6 +303,7 @@ function scrollToSelectorAndPulse(
       if (resolved || !wasOurs) {
         if (!resolved) {
           reportOutcome('superseded', document.querySelectorAll<HTMLElement>(selector()));
+          opts?.onSuperseded?.();
         }
         return;
       }
@@ -273,7 +318,10 @@ function scrollToSelectorAndPulse(
 }
 
 export interface DeepLinkOptions {
+  signal?: AbortSignal;
+  onLanded?: () => void;
   onUnresolved?: () => void;
+  onSuperseded?: () => void;
   stillArriving?: () => boolean;
 }
 
@@ -317,6 +365,8 @@ export function scrollToChangeAndPulse(changeId: string, opts?: DeepLinkOptions)
 }
 
 export function clearPendingEventScroll(): void {
+  cancelPendingResolution?.();
+  stopWatchingForBootLanding();
   scrollPosition.transition({ type: 'release-link' });
   deepLinkTarget.value = null;
   clearNavFocus();

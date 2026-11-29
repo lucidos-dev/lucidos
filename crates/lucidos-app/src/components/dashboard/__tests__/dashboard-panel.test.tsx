@@ -11,6 +11,7 @@ vi.mock('../Dashboard', () => ({
 import { DashboardPanel } from '../DashboardPanel';
 import { MOBILE_PANE_CONFIGS } from '../../layout/MobileAppHeader';
 import { DashboardRail } from '../DashboardRail';
+import railSource from '../DashboardRail.tsx?raw';
 import { closeDashboardPanel, dashboardPanelOpen } from '../../../store/dashboards';
 import { focusedThreadId, mobileView, setMobileView, threadMap } from '../../../store/store';
 import { revealDashboard } from '../../../store/actions/dashboardNav';
@@ -47,6 +48,10 @@ afterEach(() => {
   viewportIsMobile.value = false;
   closeDashboardPanel();
   _resetOverlayStackForTesting();
+});
+
+it('clamps the rail using the stored split ratio even when the canvas yields', () => {
+  expect(railSource).toMatch(/dashboardRailCeiling\(\s*roomPx,\s*threadPx,\s*splitRatio\.peek\(\),\s*bounds\s*\)/);
 });
 
 describe('the header button', () => {

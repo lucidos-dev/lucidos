@@ -6,7 +6,10 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde::Serialize;
 
-use crate::gateway_protocol::{ListedWorkspace, GATEWAY_API_PREFIX, WORKSPACES_PATH};
+use crate::gateway_protocol::{
+    ListedWorkspace, GATEWAY_API_PREFIX, HEADER_CLAIM_REFUSED, HEADER_DEVICE_UNREAD,
+    WORKSPACES_CLAIM_PREFIX, WORKSPACES_PATH,
+};
 use crate::remote_gateways::RemoteGateway;
 use crate::server::GatewayState;
 
@@ -67,36 +70,59 @@ async fn list(
     device: Option<Extension<crate::auth::AuthenticatedDevice>>,
 ) -> Json<Vec<RemoteGatewayListing>> {
     let device = device.map(|Extension(d)| d);
+    Json(list_for_device(&state, device.as_ref()).await)
+}
+
+pub(crate) async fn list_for_device(
+    state: &GatewayState,
+    device: Option<&crate::auth::AuthenticatedDevice>,
+) -> Vec<RemoteGatewayListing> {
+    list_for_device_with_timeout(state, device, LIST_TIMEOUT).await
+}
+
+pub(crate) async fn list_for_device_with_timeout(
+    state: &GatewayState,
+    device: Option<&crate::auth::AuthenticatedDevice>,
+    timeout: Duration,
+) -> Vec<RemoteGatewayListing> {
     let client = state.peer_connection().clone();
     let listings = state.remote_gateways().list().into_iter().map(|gateway| {
         let client = client.clone();
         let state = state.clone();
-        let device = device.clone();
+        let device = device.cloned();
         async move {
-            let deadline = tokio::time::Instant::now() + LIST_TIMEOUT;
-            let listing = match fetch(&client, &gateway).await {
-                Ok(mut workspaces) => {
-                    futures::future::join_all(workspaces.iter_mut().map(|workspace| {
-                        let device = device.as_ref();
-                        let client = &client;
-                        let state = &state;
-                        let gateway = &gateway;
-                        async move {
-                            workspace.unread_count = None;
-                            if workspace.health == crate::stack::Health::Healthy {
-                                if let Some(device) = device {
-                                    workspace.unread_count = tokio::time::timeout_at(
-                                        deadline,
-                                        inbox_count(state, client, gateway, &workspace.id, device),
-                                    )
-                                    .await
-                                    .ok()
-                                    .flatten();
+            let deadline = tokio::time::Instant::now() + timeout;
+            let listing = match fetch(&state, &client, &gateway, device.as_ref(), timeout).await {
+                Ok((mut workspaces, device_scoped)) => {
+                    if !device_scoped {
+                        futures::future::join_all(workspaces.iter_mut().map(|workspace| {
+                            let device = device.as_ref();
+                            let client = &client;
+                            let state = &state;
+                            let gateway = &gateway;
+                            async move {
+                                workspace.unread_count = None;
+                                if workspace.health == crate::stack::Health::Healthy {
+                                    if let Some(device) = device {
+                                        workspace.unread_count = tokio::time::timeout_at(
+                                            deadline,
+                                            inbox_count(
+                                                state,
+                                                client,
+                                                gateway,
+                                                &workspace.id,
+                                                device,
+                                            ),
+                                        )
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                    }
                                 }
                             }
-                        }
-                    }))
-                    .await;
+                        }))
+                        .await;
+                    }
                     state.remote_gateways().last_seen.lock().unwrap().insert(
                         format!("{}@{}", gateway.pairing_id, gateway.address),
                         chrono::Utc::now().to_rfc3339(),
@@ -127,61 +153,124 @@ async fn list(
             }
         }
     });
-    Json(futures::future::join_all(listings).await)
+    futures::future::join_all(listings).await
 }
 
 async fn fetch(
+    state: &GatewayState,
     client: &crate::peer_connection::PeerConnection,
     gateway: &RemoteGateway,
-) -> Result<Vec<ListedWorkspace>, (ReasonKind, String)> {
+    device: Option<&crate::auth::AuthenticatedDevice>,
+    timeout: Duration,
+) -> Result<(Vec<ListedWorkspace>, bool), (ReasonKind, String)> {
+    match fetch_once(state, client, gateway, device, timeout).await {
+        Err(FetchError::ClaimRefused) if device.is_some() => {
+            fetch_once(state, client, gateway, None, timeout)
+                .await
+                .map_err(|e| match e {
+                    FetchError::ClaimRefused => (
+                        ReasonKind::Refused,
+                        format!("{} refused the workspace request", gateway.address),
+                    ),
+                    FetchError::Failed(err) => err,
+                })
+        }
+        Ok(res) => Ok(res),
+        Err(FetchError::ClaimRefused) => Err((
+            ReasonKind::Refused,
+            format!("{} refused the workspace request", gateway.address),
+        )),
+        Err(FetchError::Failed(err)) => Err(err),
+    }
+}
+
+enum FetchError {
+    ClaimRefused,
+    Failed((ReasonKind, String)),
+}
+
+async fn fetch_once(
+    state: &GatewayState,
+    client: &crate::peer_connection::PeerConnection,
+    gateway: &RemoteGateway,
+    device: Option<&crate::auth::AuthenticatedDevice>,
+    timeout: Duration,
+) -> Result<(Vec<ListedWorkspace>, bool), FetchError> {
     if gateway.gateway_protocol < 1 {
-        return Err((
+        return Err(FetchError::Failed((
             ReasonKind::Incompatible,
             "Update the remote gateway to a compatible Lucidos version".into(),
-        ));
+        )));
     }
-    let request = client
+    let mut request = client
         .request(
             gateway,
             reqwest::Method::GET,
             &format!("{GATEWAY_API_PREFIX}{WORKSPACES_PATH}"),
         )
-        .map_err(|e| (ReasonKind::Refused, e))?
-        .timeout(LIST_TIMEOUT);
+        .map_err(|e| FetchError::Failed((ReasonKind::Refused, e)))?
+        .timeout(timeout);
+    if let Some(device) = device {
+        if let Some((_, headers)) = crate::relay::signed_claim_headers(
+            state,
+            &gateway.credential,
+            WORKSPACES_CLAIM_PREFIX.to_string(),
+            Some(device.clone()),
+        ) {
+            request = request.headers(headers);
+        }
+    }
     let response = request.send().await.map_err(|e| {
-        (
+        FetchError::Failed((
             transport_reason(&e),
             format!(
                 "could not reach {}: {}",
                 gateway.address,
                 crate::external_address::error_chain(&e)
             ),
-        )
+        ))
     })?;
     match response.status() {
         status if status.is_success() => {
+            let device_scoped = device.is_some()
+                && response
+                    .headers()
+                    .get(HEADER_DEVICE_UNREAD)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim() == "1");
             let bytes = response
                 .bytes()
                 .await
-                .map_err(|e| (transport_reason(&e), e.to_string()))?;
-            serde_json::from_slice(&bytes).map_err(|_| {
-                (
+                .map_err(|e| FetchError::Failed((transport_reason(&e), e.to_string())))?;
+            let workspaces = serde_json::from_slice(&bytes).map_err(|_| {
+                FetchError::Failed((
                     ReasonKind::Incompatible,
                     format!("{} answered with an unreadable list", gateway.address),
-                )
-            })
+                ))
+            })?;
+            Ok((workspaces, device_scoped))
         }
-        reqwest::StatusCode::UNAUTHORIZED => Err((
-            ReasonKind::Revoked,
-            format!(
-                "{} no longer grants this gateway access. Remove it here and pair again",
-                gateway.address
-            ),
-        )),
-        status => Err((
+        reqwest::StatusCode::UNAUTHORIZED => {
+            if response
+                .headers()
+                .get(HEADER_CLAIM_REFUSED)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "1")
+            {
+                return Err(FetchError::ClaimRefused);
+            }
+            Err(FetchError::Failed((
+                ReasonKind::Revoked,
+                format!(
+                    "{} no longer grants this gateway access. Remove it here and pair again",
+                    gateway.address
+                ),
+            )))
+        }
+        status => Err(FetchError::Failed((
             ReasonKind::Refused,
             format!("{} answered HTTP {}", gateway.address, status.as_u16()),
-        )),
+        ))),
     }
 }
 

@@ -1,9 +1,3 @@
-//! Tests for `seed_branch_work`.
-//!
-//! Each test builds a real `git init -b main` repo + a worktree on a CC-style
-//! branch, then drives the seed helper through the same shape the bootstrap
-//! site uses. We assert the column reflects the on-disk state after seeding.
-
 use super::seed_branch_work;
 use crate::engine::event_bus::EventBus;
 use crate::engine::git_ops::git_cmd;
@@ -19,8 +13,6 @@ async fn session_bootstrap_seeds_unproposed_when_branch_has_commits() {
     let branch = "claude-code/seed-true";
     let (_tmp, repo_root, wt) = make_repo_and_worktree(branch).await;
 
-    // Add a commit on the worktree branch beyond main — this is the on-disk
-    // state we want the seed to detect.
     std::fs::write(wt.join("a.txt"), "hello").unwrap();
     git_cmd(&["add", "a.txt"], &wt).await.unwrap();
     git_cmd(&["commit", "-m", "feat: add a"], &wt)
@@ -54,8 +46,6 @@ async fn session_bootstrap_seeds_unproposed_when_branch_has_commits() {
 async fn session_bootstrap_leaves_change_state_none_when_branch_is_fresh() {
     let branch = "claude-code/seed-fresh";
     let (_tmp, repo_root, _wt) = make_repo_and_worktree(branch).await;
-
-    // No additional commits on the branch — `branch_changed_files` is empty.
 
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());

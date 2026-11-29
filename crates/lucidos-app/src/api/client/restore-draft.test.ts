@@ -31,17 +31,21 @@ it('leaves a lost response to durable recovery, without a transport retry', asyn
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-it('transports pending bytes and deduplicates landed hashes in the atomic create', async () => {
+it('transports photo-sized pending bytes and deduplicates landed hashes in the atomic create', async () => {
+  const bytes = new Uint8Array(2 * 1024 * 1024).map((_, index) => index % 251);
   const fetch = vi.fn().mockResolvedValue(new Response('{}'));
   globalThis.fetch = fetch;
   await createRecoveredDraft('fresh', 'generation', {
     threadId: 'archived', draft: { text: 'with image', image_hashes: ['b'.repeat(64)], mode: null }, selection: {},
     uploads: [{ localId: 'image', threadId: 'archived', name: 'image.png', mime: 'image/png',
-      bytes: new Uint8Array([1]).buffer, size: 1, createdAt: 0, ownerId: 'old-page', landedHash: 'b'.repeat(64) }],
+      bytes: bytes.buffer, size: bytes.length, createdAt: 0, ownerId: 'old-page', landedHash: 'b'.repeat(64) }],
   });
   expect(fetch).toHaveBeenCalledTimes(1);
   const body = JSON.parse(fetch.mock.calls[0][1].body);
-  expect(body.recovered_images).toEqual([{ hash: 'b'.repeat(64), base64: 'AQ==' }]);
+  expect(body.recovered_images).toHaveLength(1);
+  expect(body.recovered_images[0].hash).toBe('b'.repeat(64));
+  const decoded = Uint8Array.from(atob(body.recovered_images[0].base64), char => char.charCodeAt(0));
+  expect(decoded.length === bytes.length && decoded.every((byte, index) => byte === bytes[index])).toBe(true);
   expect(body.recovered_compose.image_hashes).toEqual(['b'.repeat(64)]);
 });
 

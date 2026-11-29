@@ -2,6 +2,7 @@
 <html lang="en" translate="no" data-theme-mode="dark">
 <head>
     <meta name="lucidos-build-id" content="__LUCIDOS_BUILD_ID__">
+    <script>var previewStoragePrefix = document.querySelector('meta[name="lucidos-frontend-preview"]') ? 'preview:' : '';</script>
     <!-- Capture before resource discovery and navigation scripts. Never send a launch credential in a manifest request. -->
     <script>
       (function () {
@@ -20,7 +21,7 @@
         history.replaceState(history.state, '', url.href);
         try {
           var peerMeta = document.querySelector('meta[name="lucidos-peer-client"]');
-          function peerKey(name) { return peerMeta ? 'peer:' + peerMeta.getAttribute('content') + ':' + name : name; }
+          function peerKey(name) { return previewStoragePrefix + (peerMeta ? 'peer:' + peerMeta.getAttribute('content') + ':' + name : name); }
           var spent = JSON.parse(localStorage.getItem(peerKey('lucidos.pairing.spentLaunchCodes')) || '[]');
           if (Array.isArray(spent) && spent.indexOf((raw || '').trim()) !== -1) window.lucidosPairingLaunch = false;
         } catch (e) { /* unavailable storage still allows the launch to pair */ }
@@ -138,8 +139,8 @@
           var firstDocument = false;
           if (pwa && gateway) {
             try {
-              firstDocument = !sessionStorage.getItem('lucidos-pwa-workspace-session');
-              sessionStorage.setItem('lucidos-pwa-workspace-session', '1');
+              firstDocument = !sessionStorage.getItem(previewStoragePrefix + 'lucidos-pwa-workspace-session');
+              sessionStorage.setItem(previewStoragePrefix + 'lucidos-pwa-workspace-session', '1');
             } catch (e) { /* without session storage, only the picker resumes */ }
           }
 
@@ -150,8 +151,8 @@
           var entry = firstDocument && performance.getEntriesByType('navigation')[0];
           var legacyLaunch = entry && entry.type !== 'back_forward' &&
               location.pathname === baseHref && !location.search && !location.hash && !document.referrer;
-          var slug = pwa && gateway && localStorage.getItem('lucidos-pwa-workspace');
-          if (!slug || !routeSegment.test(slug)) slug = localStorage.getItem('lucidos-last-workspace');
+          var slug = pwa && gateway && localStorage.getItem(previewStoragePrefix + 'lucidos-pwa-workspace');
+          if (!slug || !routeSegment.test(slug)) slug = localStorage.getItem(previewStoragePrefix + 'lucidos-last-workspace');
           if ((picker || legacyLaunch) && slug && routeSegment.test(slug) && baseHref !== '/' + slug + '/') {
             window.lucidosWorkspaceResume = true;
             Promise.resolve(window.lucidosRemoteClientReady).then(function () {
@@ -163,7 +164,7 @@
           if (pwa && gateway && !picker) {
             // The gateway shell shares only the route. Peer preferences keep their
             // own namespace installed later by the bundle.
-            var saveRoute = localStorage.setItem.bind(localStorage, 'lucidos-pwa-workspace');
+            var saveRoute = localStorage.setItem.bind(localStorage, previewStoragePrefix + 'lucidos-pwa-workspace');
             window.lucidosRememberPwaWorkspace = function (route) {
               if (!routeSegment.test(route)) return;
               try { saveRoute(route); } catch (e) { /* storage unavailable */ }
@@ -206,9 +207,9 @@
       // Quiet the splash for a load that CONTINUES a session rather than
       // starting one. The user was in the app a moment ago, so a full brand
       // launch is a lie about what just happened. Two loads qualify:
-      //   1. A REFRESH the user asked for (`lucidos-splash-quiet`, a one-shot
-      //      sessionStorage flag stamped by `refreshClient` in hooks/sw-update.ts,
-      //      the single refresh funnel). This trigger is PERMANENT.
+      //   1. A user-requested REFRESH or local in-place workspace switch.
+      //      Both write the one-shot sessionStorage flag `lucidos-splash-quiet`
+      //      for the destination. This trigger is PERMANENT.
       //   2. A NOTIFICATION TAP (`?notification=…` on the URL). TEMPORARY MEASURE
       //      (docs/temporary-measures.md § "Cross-document notification-tap reload
       //      on iOS"): WebKit gives a push tap no reload-free channel
@@ -249,8 +250,52 @@
         var bootPeer = document.querySelector('meta[name="lucidos-peer-client"]');
         function wsKey(name) {
           var key = bootSlug ? 'ws:' + bootSlug + ':' + name : name;
-          return bootPeer ? 'peer:' + bootPeer.getAttribute('content') + ':' + key : key;
+          return previewStoragePrefix + (bootPeer ? 'peer:' + bootPeer.getAttribute('content') + ':' + key : key);
         }
+        // Preload deep-linked thread data while the JS bundle parses.
+        // Matches utils/deepLinkPreload.ts and basePath.ts.
+        (function () {
+          if (typeof fetch !== 'function') return;
+          var seg = bootBaseHref ? bootBaseHref.replace(/^\/+|\/+$/g, '') : '';
+          if (seg === '~') return;
+          var api = (seg ? '/' + seg : '') + '/api/v1';
+          var uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          var tid = null;
+          var hashThread = /^#thread=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(location.hash);
+          if (hashThread) {
+            tid = hashThread[1];
+          } else {
+            try {
+              var hp = location.hash.charAt(0) === '#' ? new URLSearchParams(location.hash.slice(1)) : new URLSearchParams();
+              var sp = new URLSearchParams(location.search);
+              var get = function (k) { var v = hp.get(k); return v !== null ? v : sp.get(k); };
+              if (!get('notification')) return;
+              var rawTap = get('tap');
+              if (rawTap) {
+                var parsed = JSON.parse(rawTap);
+                if (parsed && parsed.kind === 'navigate' && parsed.to && parsed.to.target === 'thread') {
+                  var c = typeof parsed.to.id === 'string' ? parsed.to.id : parsed.to.thread_id;
+                  if (typeof c === 'string' && uuidRe.test(c)) tid = c;
+                }
+              }
+            } catch (e) { return; }
+          }
+          if (!tid) return;
+          var headers = {};
+          try {
+            var devId = localStorage.getItem(wsKey('lucidos-device-id'));
+            if (devId) headers['x-lucidos-device-id'] = devId;
+          } catch (e) { /* storage unavailable */ }
+          try { performance.mark('lucidos:deeplink:preload-start'); } catch (e) { /* unsupported */ }
+          var opts = { credentials: 'same-origin', headers: headers };
+          var safeFetch = function (u) { return fetch(u, opts).catch(function () { return null; }); };
+          window.__lucidosDeepLinkPreload = {
+            threadId: tid,
+            summary: safeFetch(api + '/threads/' + tid),
+            events: safeFetch(api + '/threads/' + tid + '/events?limit=400'),
+            startedAt: typeof performance !== 'undefined' ? performance.now() : 0,
+          };
+        })();
         // Consume the refresh flag FIRST and unconditionally, so it cannot survive
         // a load that then declines to quiet for some other reason. One-shot, so a
         // refresh whose reload never happened can quiet at most ONE later load.
@@ -288,6 +333,7 @@
               notification = new URLSearchParams(location.search).get('notification');
             }
             quiet = !!notification;
+            if (quiet) d.setAttribute('data-boot-notification', '');
           } catch (e) { quiet = false; }
         }
         if (!quiet) return;
@@ -300,7 +346,7 @@
         // snap the gradient flat in one frame, the seam jump the handover exists
         // to prevent. Read here, never consumed: the handover script owns the flag.
         try {
-          if (sessionStorage.getItem('lucidos-splash-mark-formed') === '1') return;
+          if (sessionStorage.getItem(previewStoragePrefix + 'lucidos-splash-mark-formed') === '1') return;
         } catch (e) { /* no storage means no handover either */ }
         d.setAttribute('data-boot-splash-quiet', '');
         // The canvas goes flat too, because the iOS standalone bottom safe-area
@@ -385,7 +431,7 @@
     -->
     <style>
       /* lucidos-boot-splash-css-start */
-      .boot-splash {
+      .notification-navigation-cover, .boot-splash {
         position: fixed;
         /* The height is PINNED against growth, so the mark and the status line
            never drop. An installed iOS app can open on a viewport that stops
@@ -451,7 +497,7 @@
          context. The gradient stretches with it: a soft gradient rescaled by a
          strip's height reads as nothing, where a seam at the strip shows. The
          splash's opacity and visibility carry it out with the rest. */
-      .boot-splash::before {
+      .notification-navigation-cover::before, .boot-splash::before {
         content: '';
         position: fixed;
         inset: 0;
@@ -515,13 +561,12 @@
          in <head>, which sets the attribute on <html> before the splash parses).
          A push tap arrives as a full cross-document load of `?notification=…`,
          and this splash is what the user stares at. But that load CONTINUES a
-         session, so it gets no launch ceremony: no mark, no status, and the
-         app's own flat --bg-primary instead of the brand gradient. The cover
-         then reads as the app redrawing rather than relaunching.
+         session. The notification status sits on the app's flat background
+         without the launch mark.
          hooks/useBootSplashReady.ts also skips the min-reveal floor here, since
-         there is no reveal to wait out. Only the DELAYED status survives
-         (utils/bootSplash.ts writes it past STATUS_DELAY_MS): quiet is not
-         silent, and a genuinely stuck tap still has to say so. */
+         there is no reveal to wait out. A notification tap shows its own
+         status from the first frame. A refresh waits for the delayed boot
+         status. */
       :root[data-boot-splash-quiet] .boot-splash::before {
         background: var(--bg-primary, #07172e);
       }
@@ -579,6 +624,33 @@
         transition: opacity calc(0.3s * var(--duration-scale, 1)) ease;
       }
       .boot-splash-status.boot-splash-status-shown { opacity: 1; }
+      .notification-navigation-cover { pointer-events: auto; }
+      .notification-navigation-cover::before { background: var(--bg-primary); }
+      .notification-navigation-cover .boot-splash-status {
+        color: var(--text-primary);
+        transition: none;
+      }
+      /* The notification status can paint before the application CSS loads. */
+      @keyframes notification-progress-shimmer {
+        from { background-position: 200% 0; }
+        to { background-position: -200% 0; }
+      }
+      .notification-progress-status {
+        background: linear-gradient(90deg,
+          var(--text-muted, color-mix(in srgb, currentColor 70%, transparent)) 0% 35%,
+          var(--text-primary, currentColor) 50%,
+          var(--text-muted, color-mix(in srgb, currentColor 70%, transparent)) 65% 100%);
+        background-size: 200% 100%;
+        -webkit-background-clip: text;
+        background-clip: text;
+        -webkit-text-fill-color: transparent;
+        animation: notification-progress-shimmer 2.6s linear infinite;
+      }
+      :root[data-motion="reduce"] .notification-progress-status {
+        animation: none;
+        background: none;
+        -webkit-text-fill-color: currentColor;
+      }
       /* A status CHANGE: fade the old words out, swap them while invisible,
          and let the shown rule above fade the new ones in. A new label is a
          new width, and an instant swap lurches the centred line sideways.
@@ -797,8 +869,8 @@
       (function () {
         var formed;
         try {
-          formed = sessionStorage.getItem('lucidos-splash-mark-formed') === '1';
-          sessionStorage.removeItem('lucidos-splash-mark-formed');
+          formed = sessionStorage.getItem(previewStoragePrefix + 'lucidos-splash-mark-formed') === '1';
+          sessionStorage.removeItem(previewStoragePrefix + 'lucidos-splash-mark-formed');
         } catch (e) { formed = false; }
         if (!formed) return;
         var splash = document.querySelector('.boot-splash');
@@ -828,7 +900,7 @@
         var renderingList;
         try {
           renderingList = new URLSearchParams(location.search).has('pick') ||
-            !localStorage.getItem('lucidos-last-workspace');
+            !localStorage.getItem(previewStoragePrefix + 'lucidos-last-workspace');
         } catch (e) { renderingList = true; }
         if (renderingList && splash) {
           var status = splash.querySelector('.boot-splash-status');
@@ -840,10 +912,8 @@
       // Apply the quiet cover the <head> script decided on. The stylesheet has
       // already dropped the mark and the gradient off the attribute. Two things
       // left need this markup:
-      //   • The baked "Opening your workspace…" is a launch message, so clear it.
-      //     The `boot-splash-quiet` tag says it is cleared, which lifts the
-      //     stylesheet's first-frame hide off the status line for the DELAYED
-      //     status (utils/bootSplash.ts writes it past STATUS_DELAY_MS).
+      //   • Name the notification on a deep link. Clear the launch message on
+      //     a normal refresh. The quiet class lifts the first-frame status hide.
       //   • Repaint <body> flat to match the canvas, since its inline gradient
       //     would otherwise show through the cover's exit fade.
       (function () {
@@ -852,7 +922,13 @@
         var splash = document.querySelector('.boot-splash');
         if (splash) {
           var status = splash.querySelector('.boot-splash-status');
-          if (status) { status.textContent = ''; status.classList.remove('boot-splash-status-shown'); }
+          if (status && d.hasAttribute('data-boot-notification')) {
+            status.textContent = 'Opening notification…';
+            status.classList.add('notification-progress-status');
+          } else if (status) {
+            status.textContent = '';
+            status.classList.remove('boot-splash-status-shown');
+          }
           splash.classList.add('boot-splash-quiet');
         }
         if (document.body) document.body.style.background = d.style.background;
@@ -888,7 +964,7 @@
         var workspacePeer = document.querySelector('meta[name="lucidos-peer-client"]');
         function wsKey(name) {
           var key = workspaceSlug ? 'ws:' + workspaceSlug + ':' + name : name;
-          return workspacePeer ? 'peer:' + workspacePeer.getAttribute('content') + ':' + key : key;
+          return previewStoragePrefix + (workspacePeer ? 'peer:' + workspacePeer.getAttribute('content') + ':' + key : key);
         }
         var recovered = false;
         var handedOver = false;
@@ -1005,6 +1081,7 @@
           // target in the recovery state.
           var escape = revealGatewayEscape();
           if (status) {
+            status.classList.remove('notification-progress-status');
             status.textContent = escape ? "Can't reach this workspace" : 'Tap to retry';
             status.classList.add('boot-splash-status-shown');
           }

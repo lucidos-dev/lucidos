@@ -5,6 +5,8 @@
 - **Amended by**: [0745: Loopback serves HTTPS from a per-user, name-constrained CA](0745-loopback-serves-tls-from-a-per-user-ca.md), which gives the preview a leaf from the loopback CA
 - **Amends**: [ADR 0055](0055-frontend-preview-is-a-separate-origin.md)
 
+- **Preview amendment**: [ADR 0828](0828-frontend-preview-through-the-gateway.md) replaces the preview port, Vite authentication and certificate handoff with a private socket behind the gateway.
+
 ## Context
 
 ADR 0055 had the preview's Vite proxy `/api`, `/app` and `/data` straight back

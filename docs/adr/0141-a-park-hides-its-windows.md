@@ -27,6 +27,8 @@ worth keeping.
 
 ## Decision
 
+See [ADR 0816](0816-dismissed-windows-leave-the-arrangement.md) for how a reopen skips individually closed windows.
+
 A park **hides every app window and destroys none**. `main` loses its special
 case rather than gaining company. ADR 0718 extends retention to individual
 Cmd-W and red-button closes, using the same hide operation.

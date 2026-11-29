@@ -10,6 +10,9 @@ const REPO_MARKER: &str = "scripts/web-dev.sh";
 /// spell the same two components and cannot import this.
 pub const WORKTREES_SUBPATH: &str = ".lucidos/worktrees";
 
+/// Where a thread's pi sessions and scratch files live, inside the workspace.
+pub const PI_SESSIONS_SUBPATH: &str = ".lucidos/pi-sessions";
+
 /// INVARIANT: Does `path` lie inside a coding-agent worktree — one of the
 /// `<workspace>/.lucidos/worktrees/<thread>/` copies the engine creates per
 /// coding-agent thread?
@@ -31,6 +34,12 @@ pub fn path_is_in_cc_worktree(path: &Path) -> bool {
     let marker: Vec<_> = Path::new(WORKTREES_SUBPATH).components().collect();
     let comps: Vec<_> = path.components().collect();
     comps.windows(marker.len()).any(|w| w == marker.as_slice())
+}
+
+pub fn managed_claude_code_settings_path() -> PathBuf {
+    lucidos_claude_code_managed::managed_settings_path(Path::new(
+        lucidos_claude_code_managed::MANAGED_DIR,
+    ))
 }
 
 pub fn user_cache_root_from(xdg_cache_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {

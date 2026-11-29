@@ -156,6 +156,7 @@ impl Bench {
                         snapshot_handle: None,
                     }),
                     permission_request: None,
+                    hook_input: None,
                 },
                 meta: EventMeta::NONE,
             })

@@ -181,10 +181,9 @@ function renderToast(t: ToastItem, entryDurationMs: number) {
       data-toast-tap={tap ?? undefined}
       onClick={onCardClick}
     >
-      {t.spinning
-        ? <span class="mini-spinner toast-icon" />
-        : <span class="toast-icon" aria-hidden="true"><ToneIcon tone={t.type} /></span>
-      }
+      <span class="toast-icon" aria-hidden="true">
+        {t.spinning ? <span class="mini-spinner" /> : <ToneIcon tone={t.type} />}
+      </span>
       <div class="toast-body">
         <div class="toast-heading" tabIndex={-1}>
           {t.title ? <span class="toast-title">{linkifyText(t.title)}</span> : linkifyText(t.message)}

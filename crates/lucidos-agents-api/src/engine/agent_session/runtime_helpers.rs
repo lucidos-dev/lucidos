@@ -207,7 +207,7 @@ pub(crate) impl LucidosEngine {
         prompt: &str,
         reason: EngineReason,
     ) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
-        let coding_agent = self.thread_coding_agent(thread_id).await;
+        let coding_agent = self.thread_coding_agent(thread_id).await?;
         let result = self
             .event_bus
             .emit(crate::engine::event_bus::BusEvent::Thread {
@@ -310,6 +310,7 @@ pub(crate) impl LucidosEngine {
                     Some(origin),
                     None,
                     crate::engine::FollowUpUrgency::Normal,
+                    None,
                     None,
                 )
                 .await;

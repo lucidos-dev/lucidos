@@ -7,10 +7,17 @@ import { showToast } from '../../store/store';
 import { continueInSuccessor } from '../../store/actions/successor';
 import { errorDetail } from '../../utils/errorDetail';
 
-export function ProviderBlockActions({ threadId, sessionCodingAgent }: { threadId: string; sessionCodingAgent: CodingAgent }) {
+const CAN_SWITCH_TO_CLAUDE: Record<CodingAgent, boolean> = {
+  'claude-code': false,
+  codex: true,
+  pi: false,
+};
+
+export function ProviderBlockActions({ threadId, sessionCodingAgent }: { threadId: string; sessionCodingAgent?: CodingAgent }) {
   const [busy, setBusy] = useState(false);
   const { loadable: binaries } = useLoadableFetch(getCodingAgentBinaries, []);
-  const claudeUsable = sessionCodingAgent !== 'claude-code' && binaries.status === 'loaded' && binaries.data.claude_code.valid;
+  const claudeUsable = sessionCodingAgent && CAN_SWITCH_TO_CLAUDE[sessionCodingAgent]
+    && binaries.status === 'loaded' && binaries.data.claude_code.valid;
 
   async function proceed(implementer?: SuccessorImplementer): Promise<void> {
     setBusy(true);

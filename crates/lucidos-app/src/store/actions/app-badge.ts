@@ -1,11 +1,17 @@
 
-import { computed, signal } from '@preact/signals';
+import { computed, effect, signal, untracked } from '@preact/signals';
 import { unreadCount } from '../store';
+import { gapRefreshedVersion } from '../eventGap';
 import { IS_PICKER, WORKSPACE_ID } from '../../utils/basePath';
 import { isTauri } from '../../utils/platform';
+import { setDockBadge } from '../../utils/tauri';
 import { listRemoteWorkspaces, listWorkspaces, type WorkspaceStatus } from '../../api/client/control';
-import { notifyRows } from '../../utils/notificationRows';
+import { computeUnreadBadgeTotal } from '../../utils/notificationRows';
 import { mergeRemoteListings, type RemoteGatewayView } from '../../utils/remoteWorkspaces';
+
+export const BADGE_EVENTS_URL = '/~/api/v1/control/badge-events';
+
+const badgeGapVersion = gapRefreshedVersion();
 
 type BadgingNavigator = Navigator & {
   setAppBadge?: (count?: number) => Promise<void>;
@@ -34,25 +40,19 @@ function badgesEveryWorkspace(): boolean {
   return WORKSPACE_ID !== null;
 }
 
-const otherWorkspacesUnread = computed(() =>
-  peerWorkspaces.value
-    .filter((w) => w.id !== WORKSPACE_ID)
-    .reduce((sum, w) => sum + (w.unread_count ?? 0), 0),
-);
-
-export const crossWorkspaceUnreadTotal = computed(
-  () => unreadCount.value + (badgesEveryWorkspace() ? otherWorkspacesUnread.value : 0),
-);
-
-export const notificationsMenuUnreadTotal = computed(() =>
-  notifyRows({
+export const unreadBadgeTotal = computed(() =>
+  computeUnreadBadgeTotal({
     peers: peerWorkspaces.value,
     remotePeers: remotePeerWorkspaces.value,
     ownUnread: unreadCount.value,
     ownId: WORKSPACE_ID,
     ownName: null,
-  }).reduce((sum, row) => sum + row.count, 0),
+  }),
 );
+
+export const crossWorkspaceUnreadTotal = unreadBadgeTotal;
+
+export const notificationsMenuUnreadTotal = unreadBadgeTotal;
 
 export async function refreshOtherWorkspacesUnread(): Promise<void> {
   if (IS_PICKER || !badgesEveryWorkspace()) return;
@@ -79,12 +79,69 @@ async function refreshRemotePeers(): Promise<void> {
     const listings = await listRemoteWorkspaces();
     if (seq !== remoteRefreshSeq) return;
     remotePeerWorkspaces.value = mergeRemoteListings(remotePeerWorkspaces.value, listings);
+    syncWorkspaceAppBadge();
   } catch (e) {
     console.warn('[app-badge] remote workspace unread refresh failed; keeping the last rows', e);
   }
 }
 
 export function syncWorkspaceAppBadge(): void {
-  if (IS_PICKER || isTauri()) return;
-  applyAppBadge(crossWorkspaceUnreadTotal.value);
+  if (IS_PICKER) return;
+  const total = unreadBadgeTotal.value;
+  if (isTauri()) {
+    setDockBadge(total);
+    return;
+  }
+  applyAppBadge(total);
+}
+
+interface BadgeEventFrame {
+  type?: string;
+}
+
+export function startCrossWorkspaceBadgeEvents(): () => void {
+  if (IS_PICKER || !badgesEveryWorkspace()) return () => {};
+
+  const es = typeof EventSource === 'function' ? new EventSource(BADGE_EVENTS_URL) : null;
+  if (es) {
+    es.onmessage = (event: MessageEvent) => {
+      let frame: BadgeEventFrame;
+      try {
+        frame = JSON.parse(String(event.data)) as BadgeEventFrame;
+      } catch {
+        return;
+      }
+      switch (frame.type) {
+        case 'StreamHello':
+        case 'Lagged':
+          void refreshOtherWorkspacesUnread();
+          break;
+        case 'LocalChanged':
+          void refreshLocalPeers();
+          break;
+        case 'RemoteChanged':
+          void refreshRemotePeers();
+          break;
+      }
+    };
+  } else {
+    void refreshOtherWorkspacesUnread();
+  }
+
+  let initialGap = true;
+  const stopGap = effect(() => {
+    void badgeGapVersion.value;
+    if (initialGap) {
+      initialGap = false;
+      return;
+    }
+    untracked(() => {
+      void refreshOtherWorkspacesUnread();
+    });
+  });
+
+  return () => {
+    stopGap();
+    es?.close();
+  };
 }

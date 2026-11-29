@@ -20,6 +20,8 @@ The backend that serves a *model*. Each *model registry* entry names its provide
 
 **ChatGPT plan** (`chatgpt-plan`) is the *ChatGPT plan provider*: GPT models on the user's own ChatGPT subscription, set up with Sign in with ChatGPT. No launch env var sets it up either.
 
+**GitHub Copilot** (`github-copilot`) is the *GitHub Copilot provider*: registered Claude, Gemini, GPT and Grok models served on the user's GitHub Copilot subscription via device-code sign-in. No launch env var sets it up.
+
 OpenAI, OpenRouter, xAI, OpenCode Free and Local all speak the OpenAI Chat Completions wire format but are distinct backends.
 
 A model naming several providers stays ONE picker entry, served by whichever has credentials. The first-party Claude models list Vertex and Anthropic, since their ids match on both. A backend that spells a model differently says so per provider: Grok is `grok-4.6` on xAI and `x-ai/grok-4.6` on OpenRouter.
@@ -63,6 +65,14 @@ When the plan's usage limit is reached, the failed turn says so and Lucidos send
 Only the first ChatGPT account may sign in to a workspace again. To switch accounts, sign out, then press **Use another account**, or run `lucidos chatgpt-plan sign-out --forget-account`. Lucidos then registers with OpenAI afresh, and a usage limit set for the old registration does not carry over.
 See also: *provider*, *preferred provider*.
 
+### GitHub Copilot provider
+The `github-copilot` *provider*: registered models served on the user's GitHub Copilot subscription (Individual, Business or Enterprise) instead of pay-per-token API keys. Set it up on the GitHub Copilot card under **Settings → Providers**, or with `lucidos github-copilot sign-in`.
+
+Signing in uses GitHub's device flow and works from desktop, phone PWAs and remote gateways. An optional domain field supports GitHub Enterprise Cloud data-residency hosts (`*.ghe.com`) alongside `github.com`. The engine verifies an active Copilot seat, seals the GitHub OAuth token in the workspace database, and refreshes short-lived Copilot session tokens in memory. No API response, app, script, proxy or coding-agent subprocess receives the token.
+
+While you are signed in, registered Copilot-served models route through Copilot ahead of pay-per-token APIs and after dedicated single-vendor plans (`claude-gateway` and `chatgpt-plan`). A *preferred provider* still wins. Quota, rate-limit, auth or organisation-policy errors fail visibly and never fall back to an API key. Cache keep-alive beats and the *builtin provider proxy* never use Copilot.
+See also: *provider*, *preferred provider*.
+
 ### System One model
 A model that answers typed questions with a probability for every answer, rather than writing text. It cannot hold a conversation, so it never appears in the chat model picker. Six are offered: TypeSafe's **Jev**, Jev through **OpenRouter**, Cloudflare's **Clef** and **Clef-flash**, **OpenAI Decisions**, and a **custom** endpoint. OpenAI Decisions is GPT-6 Luna on OpenAI's Decisions API. A custom endpoint can be a model hosted on the user's own machine.
 
@@ -73,7 +83,7 @@ A System One model is picked in the model control of a decision Lucidos makes: t
 Most decisions run on a chat model until you pick, and storing a key moves none of them. One is the exception: the Wake decision runs on OpenAI Decisions while the OpenAI provider is set up, unless you picked a model for it.
 
 ### Builtin provider proxy
-A *provider*'s API exposed through the engine's proxy **without** re-entering the credential in `data/config/apis.json`. Apps reach it with `lucidos.proxy(<name>).fetch(path, init)`, scripts with `lucidos proxy <name>`, and the Lucidos Agent with `proxy_request`. The builtin names are `anthropic`, `claude-gateway`, `local`, `openai`, `openrouter`, `typesafe`, `vertex` and `xai`. `opencode-free` has none (ADR 0104), and neither has `chatgpt-plan`: apps and scripts never spend the user's ChatGPT plan (ADR 0636). The `claude-gateway` proxy uses the engine's issuer-bound sign-in and managed model policy (ADR 0614).
+A *provider*'s API exposed through the engine's proxy **without** re-entering the credential in `data/config/apis.json`. Apps reach it with `lucidos.proxy(<name>).fetch(path, init)`, scripts with `lucidos proxy <name>`, and the Lucidos Agent with `proxy_request`. The builtin names are `anthropic`, `claude-gateway`, `local`, `openai`, `openrouter`, `typesafe`, `vertex` and `xai`. `opencode-free` has none (ADR 0104), and neither have `chatgpt-plan` (ADR 0636) or `github-copilot` (ADR 0836): apps and scripts never spend those subscriptions. The `claude-gateway` proxy uses the engine's issuer-bound sign-in and managed model policy (ADR 0614).
 
 When `<name>` matches one and no `apis.json` entry exists, the engine forwards to that provider's API root (every default root includes `/v1`). It injects the credential from Settings → Providers server-side, so the secret never reaches the caller. A same-named `apis.json` entry is consulted first and overrides the builtin. The Lucidos Agent's context lists every builtin and whether it is configured. `request_credential` refuses a key a configured builtin already injects (ADR 0350).
 

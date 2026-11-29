@@ -1,5 +1,18 @@
 use crate::{domains, Arg, ArgIn, ArgType, Method, Operation};
 
+const FREE_TEXT_ARGS: &[&str] = &[
+    "command",
+    "correction",
+    "description",
+    "label",
+    "name",
+    "q",
+    "query",
+    "reason",
+    "text",
+    "value",
+];
+
 fn pascal(name: &str) -> String {
     name.split(['-', '_'])
         .map(|s| {
@@ -61,8 +74,17 @@ pub fn render_cli_module() -> String {
                 out.push_str(&format!("    {} {{\n", variant));
                 for a in op.caller_args() {
                     out.push_str(&format!("        /// {}\n", a.description));
+                    let hyphen_values = if a.ty == ArgType::Json
+                        || (a.ty == ArgType::Str
+                            && a.enum_values.is_empty()
+                            && FREE_TEXT_ARGS.contains(&a.name))
+                    {
+                        ", allow_hyphen_values = true"
+                    } else {
+                        ""
+                    };
                     out.push_str(&format!(
-                        "        #[arg(long)]\n        {}: {},\n",
+                        "        #[arg(long{hyphen_values})]\n        {}: {},\n",
                         a.name,
                         rust_field_type(a)
                     ));

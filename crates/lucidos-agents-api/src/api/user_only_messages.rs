@@ -513,6 +513,7 @@ mod tests {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                hook_input: None,
             },
             meta: EventMeta {
                 channel: Some(EventChannel::Chat),

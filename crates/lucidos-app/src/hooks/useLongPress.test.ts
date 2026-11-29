@@ -201,10 +201,30 @@ describe('makeLongPressHandlers', () => {
     expect(onLongPress).toHaveBeenCalledWith(target, { x: 120, y: 340 });
   });
 
+  it('swallows the click paired with a touch contextmenu and no more', () => {
+    h.onContextMenu(contextMenuEvent());
+    const paired = clickEvent();
+    h.onClick(paired);
+    expect(paired.preventDefault).toHaveBeenCalledOnce();
+    expect(paired.stopPropagation).toHaveBeenCalledOnce();
+    expect(onClick).not.toHaveBeenCalled();
+    h.onClick(clickEvent());
+    expect(onClick).toHaveBeenCalledOnce();
+  });
+
   it('a right-button pointerdown never arms a hold', () => {
     h.onPointerDown(pointerDown({ button: 2 }));
     vi.advanceTimersByTime(DELAY);
     expect(onLongPress).not.toHaveBeenCalled();
+  });
+
+  it('starts the suppression fuse at lift rather than when the hold fires', () => {
+    h.onPointerDown(pointerDown());
+    vi.advanceTimersByTime(DELAY + 5000);
+    h.onPointerUp({} as PointerEvent);
+    h.onClick(clickEvent());
+    expect(onLongPress).toHaveBeenCalledOnce();
+    expect(onClick).not.toHaveBeenCalled();
   });
 
   it('the click suppressor auto-disarms after the fuse so a later tap still navigates', () => {

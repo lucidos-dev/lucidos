@@ -14,7 +14,7 @@ use crate::core::{
 };
 use crate::engine::thread_events::ActorMode;
 
-/// The most one JSON-RPC frame may carry, its newline excluded.
+/// INVARIANT: The most one JSON-RPC frame may carry, its newline excluded.
 ///
 /// A frame past this is a framing fault, not a big result, so the call errors
 /// instead of truncating. A cut frame parses as nothing. Its tail is then read
@@ -24,15 +24,8 @@ use crate::engine::thread_events::ActorMode;
 /// flight can hold in memory.
 pub(super) const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
-/// The most one logged stderr line may carry.
-///
-/// Truncating here, unlike the frame above, because stderr is a log and not the
-/// protocol. An over-long line is logged in pieces and the server keeps
-/// running.
 const MAX_STDERR_CHUNK_BYTES: usize = 8 * 1024;
 
-/// Returns the MCP `client_info.name` value to use for a given actor mode.
-/// MCP servers log this name to identify the calling client.
 fn mcp_client_name(mode: ActorMode) -> &'static str {
     match mode {
         ActorMode::Agent => "Lucidos Agent",
@@ -41,8 +34,6 @@ fn mcp_client_name(mode: ActorMode) -> &'static str {
     }
 }
 
-/// The line a spawn logs. Like the env map, which it leaves out, an argument
-/// can carry a key, so the argv is masked.
 fn spawn_log_line(server_label: &str, command: &str, args: &[String]) -> String {
     format!(
         "[MCP] Spawning '{server_label}': {command} {}",
@@ -50,8 +41,6 @@ fn spawn_log_line(server_label: &str, command: &str, args: &[String]) -> String 
     )
 }
 
-/// The secret values a server starts with, which its stderr may echo: those
-/// its argv carries, its secret-shaped env, and what it inherits.
 fn launch_secret_values(args: &[String], env: &HashMap<String, String>) -> Vec<String> {
     let env_pairs: Vec<(String, String)> = env
         .iter()
@@ -62,18 +51,14 @@ fn launch_secret_values(args: &[String], env: &HashMap<String, String>) -> Vec<S
     secrets
 }
 
-/// What one capped read off a server's pipe found.
 #[derive(Debug, PartialEq, Eq)]
 enum CappedRead {
-    /// A line, its newline included when the stream had one.
     Line,
-    /// The stream ended with nothing left to read.
     Eof,
-    /// More than `cap` bytes arrived with no newline.
     OverCap,
 }
 
-/// Read one newline-terminated line into `buf`, refusing to grow past `cap`.
+/// INVARIANT: Read one newline-terminated line into `buf`, refusing to grow past `cap`.
 ///
 /// `read_line` has no cap. A server holding its newline back could therefore
 /// grow the buffer for a whole 30s deadline and take the engine down with it.
@@ -84,19 +69,15 @@ async fn read_capped_line<R: AsyncBufRead + Unpin + ?Sized>(
     buf: &mut Vec<u8>,
 ) -> std::io::Result<CappedRead> {
     loop {
-        // Checked at the top, so `room` below can never underflow, whatever
+        // INVARIANT: Checked at the top, so `room` below can never underflow, whatever
         // buffer a caller hands in.
         if buf.len() > cap {
             return Ok(CappedRead::OverCap);
         }
-        // One byte over the cap, so a line of exactly `cap` bytes still has
-        // room for the newline that ends it.
         let room = cap + 1 - buf.len();
         let (found, used) = {
             let available = reader.fill_buf().await?;
             if available.is_empty() {
-                // A stream that ends mid-line still delivered that line. The
-                // next call answers `Eof`.
                 let ended = if buf.is_empty() {
                     CappedRead::Eof
                 } else {
@@ -123,11 +104,6 @@ async fn read_capped_line<R: AsyncBufRead + Unpin + ?Sized>(
     }
 }
 
-/// The next stderr line to log, or `None` once the stream is done.
-///
-/// A line past [`MAX_STDERR_CHUNK_BYTES`] comes back in pieces rather than
-/// erroring. A server that floods stderr therefore costs bounded memory, and
-/// every byte still reaches the log.
 async fn next_stderr_chunk<R: AsyncBufRead + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
     let mut chunk = Vec::new();
     match read_capped_line(reader, MAX_STDERR_CHUNK_BYTES, &mut chunk).await {
@@ -136,27 +112,17 @@ async fn next_stderr_chunk<R: AsyncBufRead + Unpin>(reader: &mut R) -> Option<Ve
     }
 }
 
-/// An active MCP client connected to a server process via stdio.
 pub struct McpClient {
     child: Child,
     stdin: ChildStdin,
     reader: BufReader<ChildStdout>,
     next_id: AtomicU64,
-    /// The registry id of the server this talks to. Every error names it, so a
-    /// workspace running several servers can say which one misbehaved.
     server_label: String,
-    /// Tools discovered from the server. Behind an `Arc` because the manager
-    /// keeps a snapshot of it outside this struct's lock.
     pub tools: Arc<[McpTool]>,
-    /// Server info from the initialize response.
     pub server_name: Option<String>,
 }
 
 impl McpClient {
-    /// Spawn an MCP server process and complete the handshake.
-    ///
-    /// `server_label` is the registry id, carried so every later error can name
-    /// the server that produced it.
     pub async fn connect(
         sandbox: &crate::runtime::agent_sandbox::Sandbox,
         server_label: &str,
@@ -172,17 +138,8 @@ impl McpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Its own group, so a stop reaches what an `npx`/`uvx` launcher forks,
-        // and a signal to the engine's group never reaches the server.
         crate::runtime::spawn_env::isolate_in_process_group(&mut cmd);
 
-        // Augment PATH with common interpreter / package-manager bin dirs so a
-        // user-configured server like `npx` / `uvx` / `node` resolves even if
-        // the engine's own PATH is a service manager's minimal one (startup
-        // already augments the process PATH via `augment_process_path`; this
-        // per-spawn call keeps the guarantee local and is a deduped no-op
-        // then). Skip when the caller pinned PATH explicitly in `env` (don't
-        // override their choice).
         if !env.contains_key("PATH") {
             cmd.env(
                 "PATH",
@@ -198,9 +155,6 @@ impl McpClient {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            // A NotFound on a bare (non-absolute) command is almost always the
-            // PATH issue above — name it so the user can fix it, rather than a
-            // bare ENOENT. (`setup_server` carries the same guidance.)
             if e.kind() == std::io::ErrorKind::NotFound && !command.contains('/') {
                 format!(
                     "Failed to spawn MCP server '{command}': {e}. '{command}' was not found on \
@@ -223,7 +177,6 @@ impl McpClient {
             .take()
             .ok_or("Failed to capture MCP server stdout")?;
 
-        // Spawn a task to drain stderr and log it masked, in bounded pieces.
         if let Some(stderr) = child.stderr.take() {
             let label = server_label.to_string();
             let secrets = launch_secret_values(args, env);
@@ -253,16 +206,13 @@ impl McpClient {
             server_name: None,
         };
 
-        // Perform MCP handshake
         client.handshake(mode).await?;
 
-        // Discover tools
         client.discover_tools().await?;
 
         Ok(client)
     }
 
-    /// Send JSON-RPC initialize + initialized notification.
     async fn handshake(
         &mut self,
         mode: ActorMode,
@@ -287,7 +237,6 @@ impl McpClient {
             )
             .into());
         }
-        // Neither a result nor an error is a broken answer, not a quiet yes.
         let Some(result) = response.result else {
             return Err(format!(
                 "MCP server '{}' answered initialize with neither a result nor an error",
@@ -295,8 +244,6 @@ impl McpClient {
             )
             .into());
         };
-        // The result itself is read leniently: a server may omit fields we do
-        // not need, and none of them gate the connection.
         if let Ok(init) = serde_json::from_value::<InitializeResult>(result) {
             log_legacy!(
                 "[MCP] '{}' speaks protocol {}",
@@ -314,13 +261,12 @@ impl McpClient {
             }
         }
 
-        // Send initialized notification
         self.notify("notifications/initialized").await?;
 
         Ok(())
     }
 
-    /// Call tools/list and cache the results.
+    /// INVARIANT: Call tools/list and cache the results.
     ///
     /// A `tools/list` that FAILED is a failure, never a server with no tools.
     /// The two used to read the same: the error was logged and the connect
@@ -362,7 +308,6 @@ impl McpClient {
         Ok(())
     }
 
-    /// Call an MCP tool and return the result as a string.
     pub async fn call_tool(
         &mut self,
         name: &str,
@@ -410,9 +355,6 @@ impl McpClient {
                         }
                         output.push_str("[Resource content]");
                     }
-                    // A content kind this engine has no arm for. The model sees
-                    // a placeholder, so log which server and tool sent it: that
-                    // is the only trace of what the model was denied.
                     ToolCallContent::Unknown => {
                         crate::log_legacy!(
                             "[MCP] Server '{}' tool '{}' returned an unsupported content block",
@@ -437,11 +379,6 @@ impl McpClient {
         }
     }
 
-    /// Write one newline-terminated JSON-RPC frame to the server's stdin.
-    ///
-    /// Both writers go through here so the failure names the server. A bare
-    /// "Broken pipe" says nothing, and this pipe now breaks on purpose: an
-    /// over-cap frame kills the process, and the next call is what finds out.
     async fn write_frame<T: serde::Serialize>(
         &mut self,
         frame: &T,
@@ -462,7 +399,6 @@ impl McpClient {
         Ok(())
     }
 
-    /// Send a JSON-RPC request and wait for the response.
     async fn request(
         &mut self,
         method: &str,
@@ -472,8 +408,6 @@ impl McpClient {
         self.write_frame(&JsonRpcRequest::new(id, method, params))
             .await?;
 
-        // Read lines until we get a response with our id.
-        // MCP servers may send notifications interleaved with responses.
         let timeout = tokio::time::Duration::from_secs(30);
         let deadline = tokio::time::Instant::now() + timeout;
 
@@ -494,7 +428,7 @@ impl McpClient {
                     .into());
                 }
                 Ok(Ok(CappedRead::OverCap)) => {
-                    // Finding where this frame ends means reading the rest of
+                    // INVARIANT: Finding where this frame ends means reading the rest of
                     // it, which is the unbounded read the cap exists to stop.
                     // So the stream cannot be resynchronised. The process is
                     // killed rather than left to answer the next call with the
@@ -514,8 +448,6 @@ impl McpClient {
                         continue;
                     }
 
-                    // Anything that is not our response is skipped: a
-                    // notification, or a reply to an id we are not waiting on.
                     if let Ok(resp) = serde_json::from_slice::<JsonRpcResponse>(trimmed) {
                         if resp.id == Some(id) {
                             return Ok(resp);
@@ -542,7 +474,6 @@ impl McpClient {
         }
     }
 
-    /// Send a JSON-RPC notification (no response expected).
     async fn notify(
         &mut self,
         method: &str,
@@ -550,7 +481,7 @@ impl McpClient {
         self.write_frame(&JsonRpcNotification::new(method)).await
     }
 
-    /// Whether the server process has exited.
+    /// INVARIANT: Whether the server process has exited.
     ///
     /// A probe that could not run is unknown, never a "no", so an `Err` from
     /// `try_wait` answers `false`. Reading unknown as "exited" would drop a
@@ -560,7 +491,7 @@ impl McpClient {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
-    /// Kill the server and every process it started, giving them a grace to
+    /// INVARIANT: Kill the server and every process it started, giving them a grace to
     /// clean up first.
     ///
     /// The server leads its own process group, so signalling the group reaches
@@ -570,7 +501,7 @@ impl McpClient {
         if let Some(pid) = self.child.id() {
             crate::runtime::spawn_env::graceful_kill_child_process_group(
                 pid,
-                crate::runtime::claude_code::GROUP_TEARDOWN_GRACE,
+                crate::runtime::GROUP_TEARDOWN_GRACE,
             )
             .await;
         }
@@ -583,8 +514,6 @@ impl McpClient {
         }
     }
 
-    /// SIGKILL the server's whole process group, for a caller that cannot
-    /// await the grace. Same reaping guard as [`Self::shutdown`].
     fn kill_now(&mut self) {
         if let Some(pid) = self.child.id() {
             crate::runtime::spawn_env::kill_child_process_group_now(pid);
@@ -603,8 +532,6 @@ impl Drop for McpClient {
 mod tests {
     use super::*;
 
-    /// Several published servers take their key as an argument, and this
-    /// line runs on every start, the on-demand one inside `call_tool` too.
     #[test]
     fn the_spawn_log_line_never_carries_an_argument_secret() {
         let args: Vec<String> = ["-y", "search-server", "--api-key", "opaque-secret-value"]
@@ -617,8 +544,6 @@ mod tests {
         );
     }
 
-    /// A server that echoes its launch secrets to stderr, say in a debug
-    /// banner, must not land them in the engine log either.
     #[test]
     fn a_stderr_line_echoing_a_launch_secret_is_masked() {
         let args: Vec<String> = ["--api-key", "opaque-argv-secret"]
@@ -650,9 +575,6 @@ mod tests {
         assert_eq!(mcp_client_name(ActorMode::Human), "Lucidos");
     }
 
-    /// The cap is a limit on the frame, so both sides of the boundary have to
-    /// be stated. A line of exactly the cap is legal; one byte more is a
-    /// framing fault, and the buffer never grows past the cap either way.
     #[tokio::test]
     async fn read_capped_line_refuses_a_frame_over_the_cap() {
         let cap = 16;
@@ -680,8 +602,6 @@ mod tests {
         );
     }
 
-    /// A server that never sends a newline is the reported hazard. The read has
-    /// to end on its own rather than on the 30s deadline.
     #[tokio::test]
     async fn read_capped_line_ends_a_newline_free_flood() {
         let cap = 64;
@@ -695,8 +615,6 @@ mod tests {
         assert!(buf.len() <= cap + 1);
     }
 
-    /// A stream ending mid-line still delivered that line, and only the call
-    /// after it reports the end.
     #[tokio::test]
     async fn read_capped_line_reports_a_partial_tail_then_end_of_stream() {
         let mut reader = BufReader::new("first\nsecond".as_bytes());
@@ -723,9 +641,6 @@ mod tests {
         assert!(buf.is_empty());
     }
 
-    /// The stderr drain had the same unbounded read as the frame reader, with
-    /// no deadline at all. It truncates rather than erroring, so every byte
-    /// still reaches the log and nothing about the connection changes.
     #[tokio::test]
     async fn stderr_chunks_are_bounded() {
         let flood = "y".repeat(MAX_STDERR_CHUNK_BYTES * 2 + 5);

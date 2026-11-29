@@ -1,7 +1,3 @@
-//! *Text search*: a literal phrase inside workspace files, for Search
-//! Everywhere's Text category. A live parallel scan of the four browseable data
-//! roots, with no index (ADR 0383).
-
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::Read;
@@ -20,19 +16,14 @@ use crate::engine::title_match::{title_match, TitleMatch};
 
 const MIN_QUERY_CHARS: usize = 3;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// The Text section's share of the All tab.
 const PREVIEW_LINES: usize = 5;
 const PREVIEW_LINES_PER_FILE: usize = 3;
-/// Preview mode ranks the lines it found once it holds this many.
 const PREVIEW_CANDIDATE_BUDGET: usize = 200;
 const ALL_LINES_CAP: usize = 5_000;
 const SNIPPET_BEFORE_CHARS: usize = 32;
 const SNIPPET_AFTER_CHARS: usize = 160;
-/// Files scanned in parallel between two stop checks.
 const SCAN_CHUNK_FILES: usize = 256;
 
-/// `preview` answers the All tab: a few of the best lines, found fast.
-/// `all` answers the Text tab: every line, up to [`ALL_LINES_CAP`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TextSearchMode {
@@ -41,7 +32,6 @@ pub enum TextSearchMode {
 }
 
 impl TextSearchMode {
-    /// Lines the scan collects, across every file, before it stops.
     fn line_budget(self) -> usize {
         match self {
             Self::Preview => PREVIEW_CANDIDATE_BUDGET,
@@ -49,7 +39,6 @@ impl TextSearchMode {
         }
     }
 
-    /// Lines the response returns, best first.
     fn returned_lines(self) -> usize {
         match self {
             Self::Preview => PREVIEW_LINES,
@@ -58,13 +47,9 @@ impl TextSearchMode {
     }
 }
 
-/// One matching line. `before` and `after` are its context, cut to a few
-/// dozen characters with an ellipsis where cut. The three strings concatenate
-/// to the visible snippet, so a client needs no offsets to highlight `matched`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TextSearchHit {
     pub(crate) path: String,
-    /// 1-based.
     pub(crate) line: usize,
     pub(crate) before: String,
     pub(crate) matched: String,
@@ -80,16 +65,11 @@ pub enum TextSearchResponse {
     #[serde(rename = "ok")]
     Searched {
         hits: Vec<TextSearchHit>,
-        /// The scan found or skipped lines it did not return: a cap cut them,
-        /// preview mode stopped early, or the request was cancelled.
         truncated: bool,
-        /// Text files over [`MAX_FILE_BYTES`], not searched.
         skipped_large_files: usize,
     },
 }
 
-/// Searches the workspace's browseable data files. `cancelled` is polled per
-/// file, so a dropped request stops reading.
 pub fn search_workspace_text(
     workspace_path: &Path,
     query: &str,
@@ -102,7 +82,6 @@ pub fn search_workspace_text(
             min_query_chars: MIN_QUERY_CHARS,
         });
     }
-    // A pasted wall of text can exceed the regex size limit.
     let matcher = RegexBuilder::new(&regex::escape(query))
         .case_insensitive(true)
         .build()?;
@@ -130,7 +109,6 @@ fn best_first(a: &RankedHit, b: &RankedHit) -> Ordering {
         .then_with(|| a.hit.line.cmp(&b.hit.line))
 }
 
-/// One file's lines, and whether it had matching lines the scan left out.
 struct FileScan {
     hits: Vec<RankedHit>,
     cut: bool,
@@ -144,10 +122,9 @@ fn search_entries(
     cancelled: &CancellationToken,
 ) -> TextSearchResponse {
     let (mut candidates, skipped_large_files) = triage(entries, cancelled);
-    // Newest first, so an early stop keeps the files the user touched last.
     candidates.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.path.cmp(&b.path)));
 
-    // Shared by the parallel scans, so memory stays bounded by the budget
+    // INVARIANT: Shared by the parallel scans, so memory stays bounded by the budget
     // rather than by the budget times the files in a chunk.
     let collected = AtomicUsize::new(0);
     let mut found: Vec<RankedHit> = Vec::new();
@@ -188,7 +165,7 @@ enum Triaged {
     Skip,
 }
 
-/// Splits the entries into files to scan and a count of text files too large
+/// INVARIANT: Splits the entries into files to scan and a count of text files too large
 /// to scan. A file that vanished or cannot be read since the walk is skipped:
 /// the walk and the scan race every write.
 fn triage(
@@ -230,8 +207,6 @@ fn triage(
     (candidates, skipped_large)
 }
 
-/// The first [`BINARY_SNIFF_BYTES`] of a file, and the open file positioned
-/// after them, so a binary is rejected without reading the rest.
 fn read_head(abs: &Path) -> std::io::Result<(Vec<u8>, File)> {
     let mut file = File::open(abs)?;
     let mut head = Vec::with_capacity(BINARY_SNIFF_BYTES);
@@ -241,9 +216,6 @@ fn read_head(abs: &Path) -> std::io::Result<(Vec<u8>, File)> {
     Ok((head, file))
 }
 
-/// Every matching line of one file, one hit per line, while the search's
-/// shared line budget lasts. Preview mode keeps the file's best
-/// [`PREVIEW_LINES_PER_FILE`].
 fn scan_file(
     file: &Candidate,
     matcher: &Regex,
@@ -316,7 +288,6 @@ fn scan_file(
     FileScan { hits, cut }
 }
 
-/// The last [`SNIPPET_BEFORE_CHARS`] characters, led by [`ELLIPSIS`] if cut.
 fn cut_before(s: &str) -> String {
     let count = s.chars().count();
     if count <= SNIPPET_BEFORE_CHARS {

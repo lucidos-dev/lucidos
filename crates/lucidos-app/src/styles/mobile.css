@@ -557,7 +557,8 @@
     .mobile-swipe-pane .mobile-thread-title-row {
         --title-icon-box: 1.25rem;
         display: flex;
-        align-items: flex-start;
+        align-items: center;
+        flex-wrap: wrap;
         gap: 0.25rem 0.75rem;
         padding: 0.5rem calc(var(--header-padding-x) + var(--phone-side-inset)) 0.5rem calc(1rem + var(--phone-side-inset));
         background: var(--bg-primary);
@@ -607,6 +608,23 @@
 
     .mobile-swipe-pane .mobile-thread-title-row.scrolled::after {
         opacity: 1;
+    }
+
+    .mobile-thread-users-panel {
+        flex: 0 0 100%;
+        min-width: 0;
+    }
+
+    .mobile-thread-users-panel:empty {
+        display: none;
+    }
+
+    .mobile-thread-users-panel .thread-users-panel {
+        max-block-size: 50dvh;
+        margin-inline: 0;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        pointer-events: auto;
     }
 
 }
@@ -885,6 +903,11 @@
 
     .mobile-swipe-pane .content-pane-body {
         padding-bottom: max(var(--keyboard-band, 0px), var(--keyboard-band-hold, 0px));
+    }
+
+    .mobile-swipe-pane .content-pane-body:has(> .terminal-view) {
+        /* INVARIANT: The terminal fills the app height, which already excludes the keyboard. */
+        padding-bottom: 0;
     }
 
     .mobile-swipe-pane .content-pane-body.has-app-ui {

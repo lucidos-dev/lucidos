@@ -1,28 +1,8 @@
-//! The **event-wait dispatcher**: the second consumer of the EventBus, beside
-//! the trigger matcher. It holds the live waits, matches every subscribable
-//! event against them, and drives the re-entry of the waiting thread.
-//!
-//! **No table.** The persisted `EventWaitStarted` IS the wait (ADR 0047).
-//! [`LiveWaits`] is a cache, rebuilt at boot by [`rebuild_live_waits`], and
-//! nothing here holds state that cannot be reconstructed that way.
-//!
-//! **The watermark closes two gaps with one mechanism.** Each wait records the
-//! event store's *committed horizon* at registration, and both registration and
-//! boot run [`catch_up_from_watermark`] forward from it. That covers events that
-//! landed while the engine was down, and the live race between the emit and the
-//! cache insert. A horizon rather than `MAX(sequence)`, because no event at or
-//! below it can still commit afterwards (ADR 0364).
-//!
-//! **The third gap is REPORTED, not closed.** An event arriving between the
-//! model deciding to wait and the call landing sits BELOW the watermark.
-//! [`arming_lookback_matches`] scans backwards for it and reports what it
-//! finds. It never delivers: only the model has the turn in its context
-//! (ADR 0047). Every wait is detached (ADR 0049).
-
 mod agent_surface;
 mod background_task;
 mod dispatcher;
 pub mod keep_alive;
+mod pending_cards;
 mod pending_wake;
 mod ping_plan;
 mod register;
@@ -31,19 +11,16 @@ mod wait_durations;
 
 pub use agent_surface::CancelEventWaitOutcome;
 pub(crate) use keep_alive::KeepAliveBeats;
-/// Re-exported so the expected wake decision's tests can build a pending wake.
 #[cfg(any(test, feature = "test-support"))]
 pub use keep_alive::WaitAgent;
+pub use pending_cards::PendingCardPage;
 pub use pending_wake::PendingWake;
 pub(crate) use ping_plan::ReEstimates;
 pub(crate) use register::describe_subscriptions;
-pub use register::AwaitEventOutcome;
-/// Re-exported so the knowhow pins in `engine::value_pins_tests` can read it.
 #[cfg(any(test, feature = "test-support"))]
 pub use register::MAX_LIVE_WAITS_PER_THREAD;
-/// Re-exported so the `await_event` schema's `maximum` is the cap the refusal
-/// uses.
 pub use register::MAX_TIMEOUT_SECS;
+pub use register::{AwaitEventOutcome, RegisteredEventWait};
 pub(crate) use register::{MAX_RECENT_SUBSCRIPTIONS, RECENT_SUBSCRIPTION_WINDOW_SECS};
 pub(crate) use remembered_requests::RememberedRequests;
 pub(crate) use wait_durations::WaitDurationsCache;
@@ -60,15 +37,11 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::core::event_subscription::{is_subscribable, matchable_payload, EventSubscription};
+use crate::engine::event_bus::SystemEvent;
 use crate::engine::thread_events::{
     BackgroundWaitTiming, EngineReason, EventMeta, EventWaitOutcome, MessageOrigin, ThreadEvent,
 };
 
-/// One live wait, as reconstructed from its `EventWaitStarted`.
-///
-/// Every field is a copy of that event's payload. Nothing is derived and kept
-/// here, because anything derived would be state the boot rebuild has to guess
-/// at.
 #[derive(Debug, Clone)]
 pub struct LiveWait {
     pub wait_id: Uuid,
@@ -76,9 +49,6 @@ pub struct LiveWait {
     pub tool_use_id: String,
     pub on: Vec<EventSubscription>,
     pub reason: String,
-    /// When the subscription was armed. Recorded on the event rather than
-    /// derived from `expires_at`. The age is what makes `list_event_waits`
-    /// answerable, and a derived one would drift the moment a deadline did.
     pub armed_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub background_timing: Option<BackgroundWaitTiming>,
@@ -86,44 +56,42 @@ pub struct LiveWait {
 }
 
 impl LiveWait {
-    /// Index of the first `on:` entry matching this event, if any.
-    ///
-    /// Returns the index rather than a bool because the delivery names which
-    /// entry fired: a wait is a rendezvous, not a stream, so a model watching
-    /// several events needs to know which one delivered.
     pub fn matched_index(&self, event_type: &str, payload: &Value) -> Option<usize> {
+        if event_type == SystemEvent::SUB_THREAD_CARD_OPENED
+            && payload
+                .get("ancestor_thread_id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                != Some(self.thread_id)
+        {
+            return None;
+        }
         self.on
             .iter()
             .position(|sub| sub.matches(event_type, payload))
     }
 
-    /// Does this subscription watch `event_type` at all?
-    ///
-    /// The name only, deliberately ignoring any `condition`, because this
-    /// answers "could this fire on that event?" rather than "would this
-    /// particular payload fire it?" ([`Self::matched_index`] is that question).
-    /// It is what a stand-down by event type resolves against. "Stop telling
-    /// me about X" means every watch that could fire on an X, whatever slice of
-    /// it each one asked for.
-    ///
-    /// **`any`, so a subscription watching several event types answers yes to
-    /// each, and a stand-down by one of its names ends the whole thing.** That
-    /// is the intended reading. A wait is ONE rendezvous with several triggers,
-    /// spent by the first match, not several independent watches sharing a row.
-    /// Its later legs cannot be delivered once one is gone, and nothing in this
-    /// family mutates a wait. The report names every event type it ended, so
-    /// the caller reads exactly what went. ADR 0059 records the rejected
-    /// re-arm.
+    /// Relay rows are addressed and forward-only even when a pre-arming
+    /// opening's post-commit broadcast arrives after the wait was installed.
+    fn matched_index_at(
+        &self,
+        event_type: &str,
+        payload: &Value,
+        sequence: Option<i64>,
+    ) -> Option<usize> {
+        if event_type == SystemEvent::SUB_THREAD_CARD_OPENED
+            && sequence.is_none_or(|seq| seq <= self.watermark)
+        {
+            return None;
+        }
+        self.matched_index(event_type, payload)
+    }
+
     pub fn watches(&self, event_type: &str) -> bool {
         self.on.iter().any(|sub| sub.matches_type(event_type))
     }
 }
 
-/// The live-waits cache: `wait_id` to [`LiveWait`].
-///
-/// Keyed by `wait_id` rather than by thread because a thread may hold several
-/// at once (up to `MAX_LIVE_WAITS_PER_THREAD`), and because delivery consumes
-/// exactly one wait.
 #[derive(Debug, Default)]
 pub struct LiveWaits {
     inner: RwLock<HashMap<Uuid, LiveWait>>,
@@ -138,7 +106,6 @@ impl LiveWaits {
         self.inner.write().await.insert(wait.wait_id, wait);
     }
 
-    /// Update timing only if the wait has not resolved.
     pub(super) async fn update_timing(
         &self,
         wait_id: Uuid,
@@ -153,7 +120,7 @@ impl LiveWaits {
         }
     }
 
-    /// Remove and return a wait. **The one-shot gate.**
+    /// INVARIANT: Remove and return a wait. **The one-shot gate.**
     ///
     /// Delivery, expiry and cancellation all resolve through this, and the
     /// caller must act only on `Some`. Two matching events arriving back to
@@ -164,12 +131,6 @@ impl LiveWaits {
         self.inner.write().await.remove(&wait_id)
     }
 
-    /// Remove and return a wait, but only if it belongs to `thread_id`.
-    ///
-    /// One lock, so a caller addressing a wait by id cannot check membership
-    /// and then take across a window in which the wait resolves. The thread
-    /// scope is what makes an id from one thread's UI unable to cancel
-    /// another's.
     pub async fn take_on_thread(&self, thread_id: Uuid, wait_id: Uuid) -> Option<LiveWait> {
         let mut inner = self.inner.write().await;
         match inner.get(&wait_id) {
@@ -178,8 +139,6 @@ impl LiveWaits {
         }
     }
 
-    /// Every live wait for one thread, for the waiting indicator and for
-    /// the cancel-on-archive sweep.
     pub async fn for_thread(&self, thread_id: Uuid) -> Vec<LiveWait> {
         self.inner
             .read()
@@ -190,8 +149,6 @@ impl LiveWaits {
             .collect()
     }
 
-    /// Snapshot of every live wait, oldest watermark first so a burst of
-    /// matches resolves in registration order.
     pub async fn snapshot(&self) -> Vec<LiveWait> {
         let mut all: Vec<LiveWait> = self.inner.read().await.values().cloned().collect();
         all.sort_by_key(|w| w.watermark);
@@ -203,36 +160,41 @@ impl LiveWaits {
     }
 }
 
-/// Which waits a given event resolves, in registration order.
+/// INVARIANT: Which waits a given event resolves, in registration order.
 ///
 /// Pure, so the matching rule is testable without a bus or a database. The
 /// caller still has to win the [`LiveWaits::take`] race for each one before
 /// acting on it.
-pub fn waits_matching(waits: &[LiveWait], event_type: &str, payload: &Value) -> Vec<(Uuid, usize)> {
+#[cfg(test)]
+fn waits_matching(waits: &[LiveWait], event_type: &str, payload: &Value) -> Vec<(Uuid, usize)> {
+    waits_matching_at(waits, event_type, payload, None)
+}
+
+fn waits_matching_at(
+    waits: &[LiveWait],
+    event_type: &str,
+    payload: &Value,
+    sequence: Option<i64>,
+) -> Vec<(Uuid, usize)> {
     waits
         .iter()
-        .filter_map(|w| w.matched_index(event_type, payload).map(|i| (w.wait_id, i)))
+        .filter_map(|w| {
+            w.matched_index_at(event_type, payload, sequence)
+                .map(|i| (w.wait_id, i))
+        })
         .collect()
 }
 
-/// [`waits_matching`] for a caller holding a persisted [`crate::core::EventRow`]
-/// rather than a live bus event.
-///
-/// It exists so such a caller cannot ask the question against the stored
-/// `payload` column, which is not what any dispatch path matches. The
-/// *matchable payload* adds the row's own thread, and a wait scoped with a
-/// `thread_id` condition matches only that view (ADR 0062). Asking with the raw
-/// column makes a thread-scoped subscription look un-subscribed, and its thread
-/// is then re-entered twice for one completion.
 pub fn waits_matching_row(waits: &[LiveWait], row: &crate::core::EventRow) -> Vec<(Uuid, usize)> {
-    waits_matching(
+    waits_matching_at(
         waits,
         &row.event_type,
         &matchable_payload(&row.event_type, row.payload.clone(), row.thread_id),
+        row.sequence,
     )
 }
 
-/// Whether this bus event should be offered to the wait matcher at all.
+/// INVARIANT: Whether this bus event should be offered to the wait matcher at all.
 ///
 /// Two rules, and only the second is specific to waits:
 ///
@@ -250,7 +212,7 @@ pub fn is_awaitable_event(event: &ThreadEvent) -> bool {
     !crate::core::event_subscription::EVENT_WAIT_EVENT_TYPES.contains(&event.event_type())
 }
 
-/// The `EventWaitStarted` rows on this thread that are still live, oldest
+/// INVARIANT: The `EventWaitStarted` rows on this thread that are still live, oldest
 /// first.
 ///
 /// "Live" means no `EventWaitDelivered` / `EventWaitExpired` /
@@ -296,10 +258,9 @@ const LIVE_WAITS_SQL: &str = unresolved_waits_sql!(concat!(
     "e.sequence > ",
     crate::core::snapshot::boundary::restore_floor_sql!()
 ));
-/// The unresolved waits a restored snapshot carried in, at or before `$1`.
 const ARCHIVED_WAITS_SQL: &str = unresolved_waits_sql!("e.sequence <= $1");
 
-/// Rebuild the live-waits cache from the event store (I3). Runs at boot, and is
+/// INVARIANT: Rebuild the live-waits cache from the event store (I3). Runs at boot, and is
 /// the reason no table is needed.
 ///
 /// Returns the waits it loaded. Expired ones are loaded too rather than
@@ -330,9 +291,6 @@ pub async fn rebuild_live_waits(
     Ok(loaded)
 }
 
-/// Cancel every subscription a restored snapshot carried in (ADR 0612). They
-/// never load into the live cache, so nothing else could end them. Runs before
-/// dispatch, and a crash retry finds the cancels already written.
 pub(crate) async fn settle_restored_waits(
     pool: &sqlx::PgPool,
     bus: &crate::engine::event_bus::EventBus,
@@ -364,13 +322,6 @@ pub(crate) async fn settle_restored_waits(
     Ok(())
 }
 
-/// Parse a persisted `EventWaitStarted` payload back into a [`LiveWait`].
-///
-/// Reads the fields individually rather than deserializing the whole
-/// `ThreadEvent`, because the persisted payload has its `type` tag stripped
-/// (see `ThreadEvent::to_payload`). `sequence` and `created` are the row's own,
-/// used as the fallbacks for the two fields a payload written before they
-/// existed does not carry: the watermark, and the arming time.
 fn live_wait_from_payload(
     thread_id: Uuid,
     payload: &Value,
@@ -390,10 +341,6 @@ fn live_wait_from_payload(
         .as_str()?
         .parse::<DateTime<Utc>>()
         .ok()?;
-    // The row's own `created` is the right fallback rather than a computed
-    // `expires_at - timeout`. The event was written at registration, so the two
-    // differ only by the emit. The computed one is a guess that can be wrong by
-    // a whole timeout on a legacy subscription.
     let armed_at = payload
         .get("armed_at")
         .and_then(|v| v.as_str())
@@ -419,17 +366,9 @@ fn live_wait_from_payload(
     })
 }
 
-/// How many rows the catch-up scan reads per round-trip.
-///
-/// The scan pages instead of reading everything, because a wait is a
-/// rendezvous and only its FIRST match matters. A timeout runs to 24 hours, and
-/// the tool positively recommends high-cardinality subscriptions. So a wait
-/// registered a day before a restart can have tens of thousands of candidate
-/// rows behind it, payloads and all. An unbounded read would pull every one of
-/// them into memory on the startup path to look at the first.
 const CATCH_UP_PAGE: i64 = 200;
 
-/// How many pages the **arming lookback** may read before giving up.
+/// INVARIANT: How many pages the **arming lookback** may read before giving up.
 ///
 /// The forward scan has no such budget and needs none. It stops at its first
 /// match, and it is the mechanism that must not miss one. The lookback is
@@ -439,41 +378,45 @@ const CATCH_UP_PAGE: i64 = 200;
 /// are what the model meant.
 const ARMING_LOOKBACK_MAX_PAGES: usize = 3;
 
-/// The first event after a wait's watermark that matches it, if any.
-///
-/// The catch-up scan (S7). Filters by the subscribed event types in SQL and
-/// evaluates the conditions in Rust, so the condition language has exactly one
-/// implementation. That split is why this cannot be a bare `LIMIT 1`. Only
-/// Rust can say whether a `condition` holds, so the scan pages forward until a
-/// row passes both the name filter and the condition.
 pub async fn catch_up_from_watermark(
     pool: &sqlx::PgPool,
     wait: &LiveWait,
 ) -> Result<Option<(Uuid, String, Value, usize)>, Box<dyn std::error::Error + Send + Sync>> {
-    let types: Vec<_> = wait
+    let relay = SystemEvent::SUB_THREAD_CARD_OPENED;
+    let ordinary_types: Vec<_> = wait
         .on
         .iter()
         .flat_map(EventSubscription::event_type_candidates)
+        .filter(|name| *name != relay)
         .collect();
-    if types.is_empty() {
+    let watches_relay = wait.watches(relay);
+    if ordinary_types.is_empty() && !watches_relay {
         return Ok(None);
     }
+    let aggregate = SystemEvent::SUB_THREAD_CARD_AGGREGATE;
     let mut after = wait.watermark;
     loop {
-        // `thread_id` rather than `aggregate_id`, deliberately. The question
-        // is "which thread does this row belong to, or none", over a result set
-        // that can include rows belonging to no thread. That is exactly what
-        // the column holds, and `aggregate_id::uuid` fails to cast on a system
-        // row.
+        // The addressed branch uses the aggregate/ID/sequence index before
+        // paging. Keep it separate from the workspace-wide scan even on a
+        // mixed wait, so a busy family cannot fill another thread's pages.
         let rows: Vec<(Uuid, String, Value, Option<Uuid>, i64)> = sqlx::query_as(&format!(
-            "SELECT id, event_type, payload, thread_id, sequence FROM events \
-             WHERE sequence > $1 AND event_type = ANY($2) AND {} \
-             ORDER BY sequence LIMIT $3",
+            "SELECT id, event_type, payload, thread_id, sequence FROM (
+                 (SELECT id, event_type, payload, thread_id, sequence FROM events
+                  WHERE sequence > $1 AND event_type = ANY($2) AND {}
+                  ORDER BY sequence LIMIT $3)
+                 UNION ALL
+                 (SELECT id, event_type, payload, thread_id, sequence FROM events
+                  WHERE $4 AND aggregate = '{aggregate}' AND aggregate_id = $5
+                    AND event_type = '{relay}' AND sequence > $1
+                  ORDER BY sequence LIMIT $3)
+             ) candidates ORDER BY sequence LIMIT $3",
             not_an_engine_turn_idle_sql("")
         ))
         .bind(after)
-        .bind(&types)
+        .bind(&ordinary_types)
         .bind(CATCH_UP_PAGE)
+        .bind(watches_relay)
+        .bind(wait.thread_id.to_string())
         .fetch_all(pool)
         .await?;
 
@@ -481,11 +424,9 @@ pub async fn catch_up_from_watermark(
         if let Some(&(_, _, _, _, last_seq)) = rows.last() {
             after = last_seq;
         }
-        for (id, event_type, payload, thread_id, _) in rows {
-            // The same view the live dispatcher matched against, so a wait that
-            // would have matched live matches on replay too.
+        for (id, event_type, payload, thread_id, seq) in rows {
             let payload = matchable_payload(&event_type, payload, thread_id);
-            if let Some(idx) = wait.matched_index(&event_type, &payload) {
+            if let Some(idx) = wait.matched_index_at(&event_type, &payload, Some(seq)) {
                 return Ok(Some((id, event_type, payload, idx)));
             }
         }
@@ -495,32 +436,17 @@ pub async fn catch_up_from_watermark(
     }
 }
 
-/// One event the *arming lookback* found: something matching the subscription
-/// that had already happened by the time the wait was armed.
-///
-/// Carries the age because the age is what makes the report usable. Only the
-/// model tells a miss from something it handled a moment ago, and it tells them
-/// apart by when.
-///
-/// An **age** rather than the row's `created`, for the reason
-/// [`arming_lookback_matches`] takes a window rather than a cutoff. `created`
-/// is written by the database, so subtracting it from the engine's clock is a
-/// cross-clock comparison. It misreports the age whenever the two drift
-/// (ADR 0053), so the subtraction happens inside the query.
 #[derive(Debug, Clone)]
 pub struct LookbackMatch {
     pub event_type: String,
     pub payload: Value,
-    /// Whole seconds between the event and the scan, measured by the database.
     pub age_secs: i64,
 }
 
-/// What the *arming lookback* found, bounded.
 #[derive(Debug, Clone, Default)]
 pub struct ArmingLookback {
-    /// Newest first, at most the caller's limit.
     pub matches: Vec<LookbackMatch>,
-    /// There were more than the limit. Deliberately a bool rather than a total:
+    /// INVARIANT: There were more than the limit. Deliberately a bool rather than a total:
     /// counting them all would mean scanning the whole window, which is the
     /// unbounded read this function exists to avoid.
     pub more: bool,
@@ -532,26 +458,6 @@ impl ArmingLookback {
     }
 }
 
-/// **The arming lookback**: matches that landed in a short window BEFORE the
-/// wait was armed, for the tool result to report.
-///
-/// The third gap, and the one the watermark deliberately does NOT close. A
-/// match found here is reported, never delivered (ADR 0047).
-///
-/// `already_delivered` is the ONE thing suppressed: events this thread was
-/// literally handed by an earlier wait. **Nothing coarser is sound.** "Already
-/// told" is a property of an individual event under a predicate, not of a point
-/// on the timeline, and only a delivery names one. So two overlapping
-/// subscriptions may each report the same undelivered event.
-///
-/// Scans newest first and stops at `limit + 1` matches, so the caller can say
-/// "and more" without the total. **Bounded in pages, not just per page**: the
-/// condition is evaluated in Rust, so the row `LIMIT` bounds one round trip but
-/// not their number. Registration awaits this probe inside the tool call.
-///
-/// `window_secs` is a duration, NOT a cutoff instant, so the database resolves
-/// it against its own clock (ADR 0053). A cutoff the engine computed would
-/// silently report nothing once the two clocks drift past the window.
 pub async fn arming_lookback_matches(
     pool: &sqlx::PgPool,
     on: &[EventSubscription],
@@ -563,19 +469,17 @@ pub async fn arming_lookback_matches(
     let types: Vec<_> = on
         .iter()
         .flat_map(EventSubscription::event_type_candidates)
+        .filter(|name| *name != SystemEvent::SUB_THREAD_CARD_OPENED)
         .collect();
     if types.is_empty() {
         return Ok(ArmingLookback::default());
     }
-    // One past the limit, so `more` can be set without counting the rest.
     let wanted = limit.saturating_add(1);
     let mut found: Vec<LookbackMatch> = Vec::with_capacity(wanted);
     let mut upper = watermark;
     let mut pages = 0;
     while found.len() < wanted {
         if pages == ARMING_LOOKBACK_MAX_PAGES {
-            // Not silent: a budget nobody can see reads as "the window was
-            // empty", which is the wrong conclusion to hand a debugger.
             crate::log_legacy!(
                 "[EventWait] Arming lookback hit its {ARMING_LOOKBACK_MAX_PAGES}-page budget \
                  for {types:?}; reporting the {} match(es) found so far",
@@ -584,7 +488,7 @@ pub async fn arming_lookback_matches(
             break;
         }
         pages += 1;
-        // `now()` on both sides of the window and of the age: the cutoff and
+        // INVARIANT: `now()` on both sides of the window and of the age: the cutoff and
         // the elapsed time are the database's own arithmetic, so neither can be
         // thrown off by the engine host's clock. See the doc comment.
         // `thread_id` for the same reason as the catch-up scan above: it is the
@@ -611,10 +515,6 @@ pub async fn arming_lookback_matches(
             upper = last_seq - 1;
         }
         for (id, event_type, payload, thread_id, age_secs, _) in rows {
-            // Matched against the same view as every other path, and REPORTED
-            // as that view. The injected `thread_id` tells the model which
-            // thread the match belongs to, which is what it needs to scope the
-            // wait it arms next.
             let payload = matchable_payload(&event_type, payload, thread_id);
             if !already_delivered.contains(&id)
                 && EventSubscription::any_matches(on, &event_type, &payload)
@@ -667,14 +567,6 @@ const WAIT_SPENT_NOTICE: &str = "\n\nThis subscription is now spent: the first m
      await_event again before this turn ends. Narrating it does not do it: a turn that \
      ends with no new call leaves nothing watching for this, whatever the sentence said.";
 
-/// The body of the expiry re-entry.
-///
-/// `never_seen` names any watched event type this workspace has **never**
-/// emitted. That is the one moment the fact is worth stating. `await_event`
-/// deliberately accepts an unknown name, since it may be a domain event nobody
-/// has emitted yet. Registration confirms only that the subscription was
-/// accepted, so a typo is invisible until exactly here. Naming it turns a
-/// baffling timeout into an obvious one.
 fn expiry_text(wait: &LiveWait, never_seen: &[String]) -> String {
     let watched: Vec<&str> = wait.on.iter().map(|s| s.event_type.as_str()).collect();
     let mut text = format!(
@@ -697,9 +589,6 @@ fn expiry_text(wait: &LiveWait, never_seen: &[String]) -> String {
     text
 }
 
-/// The text a delivery carries. Closes with [`WAIT_SPENT_NOTICE`], which this
-/// needs more than the old attached tool result did: it normally starts a fresh
-/// turn, so the model has no open call to remind it that it was ever watching.
 pub fn delivery_reentry_text(event_type: &str, payload: &Value, reason: &str) -> String {
     format!(
         "An event you subscribed to has arrived (you were waiting because: {reason}).\n\n\
@@ -709,16 +598,8 @@ pub fn delivery_reentry_text(event_type: &str, payload: &Value, reason: &str) ->
     )
 }
 
-/// The most of any one string field a re-entry prints.
 const REENTRY_STRING_MAX_BYTES: usize = 4000;
 
-/// The payload with every string over [`REENTRY_STRING_MAX_BYTES`] cut to its
-/// tail.
-///
-/// A re-entry becomes the next turn's prompt, and some payloads carry a whole
-/// log: a `BackgroundBashCompleted` holds up to a megabyte of stdout. The TAIL
-/// is kept because that is where a build or test run reports how it ended.
-/// The marker leads, so the reader knows the start is missing before reading.
 fn tail_long_strings(value: &Value) -> Value {
     match value {
         Value::String(s) if s.len() > REENTRY_STRING_MAX_BYTES => {
@@ -738,7 +619,6 @@ fn tail_long_strings(value: &Value) -> Value {
     }
 }
 
-/// The text an expiry re-entry carries.
 pub fn expiry_reentry_text(wait: &LiveWait, never_seen: &[String]) -> String {
     format!(
         "A subscription you registered has timed out.\n\n{}",
@@ -746,48 +626,28 @@ pub fn expiry_reentry_text(wait: &LiveWait, never_seen: &[String]) -> String {
     )
 }
 
-/// How a resolved wait hands its payload back to the thread.
-///
-/// Produced by [`emit_delivery`] / [`emit_expiry`] so the *emit* writes the
-/// anchor and the dispatcher just actuates the re-entry.
 #[derive(Debug, Clone)]
 pub struct WaitReentry {
-    /// The already-persisted `PromptInjected` this re-entry anchors to.
+    /// INVARIANT: The already-persisted `PromptInjected` this re-entry anchors to.
     /// Never a fresh `MessageReceived`: nobody said anything.
     pub anchor_event_id: Uuid,
-    /// The prompt for the re-entry, the same prose the anchor carries.
     pub text: String,
 }
 
-/// What **Stop waiting** did to one wait.
-///
-/// Three states rather than a bool, because the two failures are not the same
-/// thing to a user. A wait that already resolved is gone and the button was
-/// stale. A wait whose cancel could not be written is still there and still
-/// cancellable. Collapsing them tells the user "already resolved" about a wait
-/// that is about to keep waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelWaitOutcome {
     Canceled,
-    /// No live wait with that id on that thread.
     NotLive,
-    /// The wait is live; persisting the cancel failed.
     EmitFailed,
 }
 
-/// One re-entry in flight, as it travels over the engine's re-entry channel.
-///
-/// Plain data on purpose. Handing the turn to a consumer task, rather than
-/// awaiting it in place, keeps `run_agentic_loop`'s future from containing
-/// itself. Registration can resolve a wait inline through its catch-up scan.
-/// See `WAIT_REENTRY_RX` for the full argument.
 #[derive(Debug, Clone)]
 pub struct WaitReentryRequest {
     pub thread_id: Uuid,
     pub reentry: WaitReentry,
 }
 
-/// Emit a resolution plus its **re-entry anchor**, and report what the
+/// INVARIANT: Emit a resolution plus its **re-entry anchor**, and report what the
 /// dispatcher should re-enter with.
 ///
 /// The anchor is the second event of the pair, and there is exactly one shape:
@@ -821,8 +681,6 @@ pub async fn emit_delivery(
     .await
 }
 
-/// Emit the resolution event for an expired wait plus its re-entry anchor. Same
-/// shape and same ordering rule as [`emit_delivery`].
 pub async fn emit_expiry(
     bus: &crate::engine::event_bus::EventBus,
     wait: &LiveWait,
@@ -839,18 +697,6 @@ pub async fn emit_expiry(
     .await
 }
 
-/// Emit the resolution event for a **canceled** wait.
-///
-/// The one resolution that re-enters nothing, and therefore has no anchor. The
-/// user ended the subscription, so the thread is left exactly as it was. There
-/// is nothing to close, because `await_event` paired its own call at
-/// registration.
-///
-/// `actor` is the device that ended it, and this is the one resolution that can
-/// have one. A delivery and an expiry are the engine acting on its own, while
-/// every cancel cause traces back to a person. Stamped per
-/// `.claude/rules/rust.md` so the timeline can say who. `None` for the
-/// engine-internal causes, whose actor is already on their own event.
 pub async fn emit_cancel(
     bus: &crate::engine::event_bus::EventBus,
     wait: &LiveWait,
@@ -862,9 +708,6 @@ pub async fn emit_cancel(
         event: ThreadEvent::EventWaitCanceled {
             wait_id: wait.wait_id,
             cause,
-            // Self-contained, like a delivery: a cancel renders at its own
-            // place in the transcript and the `EventWaitStarted` it resolves is
-            // routinely outside the loaded window by then.
             on: wait.on.clone(),
             reason: wait.reason.clone(),
         },
@@ -875,7 +718,7 @@ pub async fn emit_cancel(
     Ok(())
 }
 
-/// The shared body of [`emit_delivery`] and [`emit_expiry`]: the resolution and
+/// INVARIANT: The shared body of [`emit_delivery`] and [`emit_expiry`]: the resolution and
 /// its re-entry anchor, as one atomic emit.
 ///
 /// One `Err` therefore means nothing was written. The persisted
@@ -887,20 +730,16 @@ async fn emit_resolution(
     resolution: ThreadEvent,
     wake_text: impl FnOnce() -> String,
 ) -> Result<WaitReentry, Box<dyn std::error::Error + Send + Sync>> {
-    // Only a DELIVERY carries the matched event's name and payload as fields,
-    // so only its anchor links back for a structured render. An expiry's text
-    // already says everything it has.
     let resolution_is_delivery = matches!(resolution, ThreadEvent::EventWaitDelivered { .. });
     let resolution_id = Uuid::new_v4();
     let anchor_event_id = Uuid::new_v4();
     let text = wake_text();
     let anchor = ThreadEvent::PromptInjected {
         text: text.clone(),
-        // Agent mode with an engine origin, by design: see `MessageOrigin`.
         mode: crate::engine::thread_events::ActorMode::Agent,
         origin: Some(reentry_origin(wait, resolution_is_delivery)),
         injected_message_id: None,
-        // The prose in `text` stays exactly as the model needs it. This is
+        // INVARIANT: The prose in `text` stays exactly as the model needs it. This is
         // the same delivery addressed to the client instead, so it can name
         // the event and fold the payload away.
         delivered_event_id: resolution_is_delivery.then_some(resolution_id),
@@ -924,8 +763,6 @@ async fn emit_resolution(
     })
 }
 
-/// Who wrote a re-entry anchor and why: the engine, closing a wait the agent
-/// set. Each watched event type is named once, in the order the agent wrote.
 fn reentry_origin(wait: &LiveWait, delivered: bool) -> MessageOrigin {
     let mut watched: Vec<String> = Vec::new();
     for sub in &wait.on {
@@ -944,16 +781,9 @@ fn reentry_origin(wait: &LiveWait, delivered: bool) -> MessageOrigin {
     })
 }
 
-/// How often the deadline sweep looks for expired waits.
-///
-/// A wait's `timeout_secs` is the user-visible promise, and this is the
-/// resolution it is kept to: an expiry can land up to this late. Ten seconds is
-/// far below what anyone waiting tens of minutes will notice. It is cheap too,
-/// because the sweep scans an in-memory map holding a handful of entries per
-/// subscribed thread.
 pub const DEADLINE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Re-entries the event store says were persisted but never ran (I3b), oldest
+/// INVARIANT: Re-entries the event store says were persisted but never ran (I3b), oldest
 /// first.
 ///
 /// The selection is the whole recovery rule, so it lives here on the pool
@@ -1030,7 +860,7 @@ pub async fn lost_wait_reentries(
         .collect())
 }
 
-/// Has a wait on `thread_id` already been delivered by one of `event_ids`?
+/// INVARIANT: Has a wait on `thread_id` already been delivered by one of `event_ids`?
 ///
 /// The persisted half of the child-completion stand-down gate
 /// (`LucidosEngine::child_completion_has_an_event_wait`), which is where the
@@ -1072,8 +902,6 @@ pub async fn wait_delivery_names_any(
     }
 }
 
-/// Waits whose deadline has passed, oldest first. The pure half of the
-/// deadline sweep, so the boundary is testable without a clock.
 pub fn expired_waits(waits: &[LiveWait], now: DateTime<Utc>) -> Vec<Uuid> {
     waits
         .iter()

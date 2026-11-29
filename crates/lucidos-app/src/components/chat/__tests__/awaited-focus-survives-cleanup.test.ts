@@ -41,13 +41,6 @@ describe('an awaited focus survives ThreadView stale-pointer cleanup', () => {
     expect(miss).toContain('stopFollowingBottom()');
   });
 
-  it('every non-focused exit from the bootstrap releases the flag', () => {
-    expect(threads).toMatch(/catch \(error\) \{\s*releaseAwait\(threadId, previousFocus\);/);
-    expect(threads).toMatch(/if \(await threadQueueHolds\(threadId\)\) return \{ kind: 'awaiting' \};/);
-    expect(threads).toMatch(/if \(!found\) \{\s*releaseAwait\(threadId, previousFocus\);/);
-    expect(threads).toMatch(/if \(awaitedThreadId\.value === threadId\) awaitedThreadId\.value = null;/);
-  });
-
   it('ThreadView releases the await once the thread lands in the map', () => {
     expect(threadView).toMatch(
       /threadInMap\s*&&\s*awaitedThreadId\.value === threadId\)\s*\{\s*awaitedThreadId\.value = null;/,

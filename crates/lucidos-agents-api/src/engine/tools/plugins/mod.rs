@@ -1634,6 +1634,7 @@ fn build_upstream_patch_thread_request(
 ) -> crate::engine::thread_queue::ThreadQueueRequest {
     let plugin_name = &plugin.name;
     crate::engine::thread_queue::ThreadQueueRequest::SubThread {
+        hook_args: Default::default(),
         // Stamped by `submit` from the submitting task's chain depth.
         depth: 0,
         prompt: format!(
@@ -1714,6 +1715,7 @@ fn build_setup_thread_request(
     };
 
     crate::engine::thread_queue::ThreadQueueRequest::SubThread {
+        hook_args: Default::default(),
         // Stamped by `submit` from the submitting task's chain depth.
         depth: 0,
         prompt,

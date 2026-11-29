@@ -70,7 +70,7 @@ pub(crate) fn log_request(
     );
 }
 
-pub(crate) fn log_response(meta: &TurnMeta, provider_tag: &str) {
+pub fn log_response(meta: &TurnMeta, provider_tag: &str) {
     if !enabled() {
         return;
     }

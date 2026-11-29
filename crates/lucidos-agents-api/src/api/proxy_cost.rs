@@ -52,7 +52,7 @@ fn is_model_host(base_url: &str) -> bool {
         return false;
     };
     let provider_bases = [
-        crate::llm::openai::OPENAI_DEFAULT_BASE_URL,
+        crate::llm::openai_wire::OPENAI_DEFAULT_BASE_URL,
         crate::llm::ANTHROPIC_API_BASE_URL,
         crate::llm::OPENROUTER_BASE_URL,
         crate::llm::XAI_BASE_URL,
@@ -63,7 +63,7 @@ fn is_model_host(base_url: &str) -> bool {
         .filter_map(|base| host_of(base))
         .any(|known| known == host)
         || host == GEMINI_API_HOST
-        || crate::llm::vertex::is_vertex_host(&host)
+        || crate::llm::vertex_defaults::is_vertex_host(&host)
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]

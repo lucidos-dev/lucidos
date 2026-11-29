@@ -8,8 +8,18 @@ One part of `system-knowhow/remote-access`, which lists every part.
 ## Settings → Access
 
 The page that drives all of this: point the user here before hand-running
-commands. It was called **Mobile Access** until the **Network access** bind
-setting moved onto its bottom from Settings → System.
+commands. It sits in the Settings **Gateway** group, beside Devices, Users and
+Updates & Installs, because the gateway owns every answer on it. The page
+reads only the gateway (`/~/api/v1/control/...`), never the workspace engine.
+Opened on a direct engine port, with no gateway in front, it says so and shows
+nothing else.
+
+**The *gateway switcher* heads every page of the group** while a *remote
+gateway* is paired. It picks whose Access, Devices, Users and Updates &
+Installs the pages show, and opens on the current workspace's gateway. A remote
+gateway's Devices and Users load through its *manage grant*. Its Access and
+Updates & Installs pages do not open from another gateway yet: the page says to
+open Settings on that gateway itself.
 
 **It opens with Pair a device**, because pairing is what most readers came for
 and the code already carries the best address. **Other addresses** folds under
@@ -18,11 +28,10 @@ order, because the first must be true before the second buys anything:
 
 | Section | Question | Where the answer comes from |
 |---|---|---|
-| 1. The machine running Lucidos | Is the engine's machine on a tailnet? | `detected_tailscale_ip` from `GET /api/v1/network-config` in any browser; the fuller `get_connect_info` probe on the packaged desktop app |
+| 1. The machine running Lucidos | Is the engine's machine on a tailnet? | `detected_tailscale_ip` from `GET /~/api/v1/control/network-config` in any browser; the fuller `get_connect_info` probe on the packaged desktop app |
 | 2. This device | Has the device reading the page joined that tailnet? | The address this device was served on |
 
-**Section 1 carries an HTTPS row** when the page is served by the gateway
-itself. It reads `GET /~/api/v1/control/tls` and says which certificate serves,
+**Section 1 carries an HTTPS row.** It reads `GET /~/api/v1/control/tls` and says which certificate serves,
 until when, or why there is none (§ Automatic: the gateway's own certificate).
 
 **Pair a device is the action they lead to**, not a third question. It sits at
@@ -87,7 +96,8 @@ already paired. A new device pairs first, so it never needs one of these:
 
 - **Local network**: only when the gateway serves a LAN address. Plain HTTP,
   so no PWA install and no push. Under a loopback bind (the packaged default)
-  the row is absent; the **Network access** section further down says why.
+  the row is absent. The gateway bind is set in the workspace picker's
+  header gear → **Network access**.
   Packaged desktop app only, since detecting a LAN address needs the bridge.
 - **Tailscale**: the tailnet address over plain HTTP until `serve` is verified,
   and `https://<name>.ts.net/<slug>/` once it is. Rendered **everywhere**,

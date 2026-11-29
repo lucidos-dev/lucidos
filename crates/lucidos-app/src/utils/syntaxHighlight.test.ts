@@ -10,6 +10,10 @@ it('keeps the language bundle deferred and replaces escaped fallback after loadi
   await facade.loadSyntaxHighlighter();
   expect(facade.syntaxHighlighter.value).not.toBeNull();
   expect(facade.highlightFileLines('const x = 1', 'js').join('')).toContain('hljs-keyword');
+  const html = '<p>text</p>';
+  const highlighted = facade.highlightFileLines(html, 'htm');
+  expect(highlighted.join('')).toContain('hljs-tag');
+  expect(highlighted).toEqual(facade.highlightFileLines(html, 'html'));
 });
 
 it('does not retry failed highlighting imports from repeated renders', async () => {

@@ -10,8 +10,11 @@ One part of `system-knowhow/thread-events`, which lists every part.
 Persisted events are stored with `event_type` set to the variant name and `payload` as the variant's JSON object. `EventMeta` merges cross-cutting fields into the payload at persist time (`EventMeta::apply` in `crates/lucidos-core/src/engine/thread_events/meta.rs`):
 
 - `request_event_id`: links response and terminal events back to the originating request.
-- `channel`: `"chat"` / `"claude_code"` / `"trigger"` (`EventChannel`). `"claude_code"` is the coding-agent channel for both Claude Code and Codex, kept for compatibility with existing rows and clients.
+- `channel`: `"chat"` / `"claude_code"` / `"trigger"` (`EventChannel`). `"claude_code"` is the coding-agent channel for Claude Code, Codex and Pi, kept for compatibility with existing rows and clients.
 - `actor`: the `MessageOrigin` of who initiated. Stamped by mutating HTTP handlers via `api/actor::user_actor`.
+- `initial_coding_agent`: the resolved backend when a `MessageReceived` launches a coding-agent session. The thread summary can name the backend before the session starts.
+
+An admitted `MessageReceived` or `TriggerStarted` can carry engine-owned `start_hook_knowhow`, a list of knowhow IDs selected by allowing event hooks. The thread uses them as prompt context. A `HookStartParked` display event carries only the pending starter; it does not admit or dispatch the start.
 
 Some variants (`ChangeApplied`, `ChangeDiscarded`, `ChangeReverted`, `ChangeApplyFailed`, `ChangeHardened`, `ThreadStarted`, `ThreadDiscarded`, `ImageUploaded`) carry `actor` as their own field, which predates `EventMeta`. `MessageReceived` and several others use `origin: Option<MessageOrigin>`. Treat either as that event's canonical "who did this" field.
 

@@ -1,20 +1,3 @@
-//! A *batch* (ADR 0664): one permission request that carries several exact
-//! items. An item answers a card in a sub-thread below the raiser, widens one
-//! trigger's grants, or classifies or deletes workspaces (ADR 0671). The card
-//! may be a question card, a permission request or a tool-permission card.
-//!
-//! The engine words the batch and hashes its items. One confirm spends it
-//! once, and [`run_batch`] checks each item again as it runs. An item whose
-//! card closed, whose options changed, whose plan changed or whose trigger's
-//! definition digest changed is skipped, and its `BatchItemRan` receipt says
-//! why.
-//!
-//! Four rules keep a batch from closing a circle. Only the owner's confirm
-//! runs it. No batch holds a batch. Each item is one exact pick or one
-//! trigger's grant, never a standing power, so no item picks an Always allow
-//! and none answers an unattested caller's card. A thread's batch never holds
-//! a card of its own. A secret read is never an item.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -38,23 +21,16 @@ use crate::scheduler::user_tasks::{
 };
 use crate::triggers::{TriggerConfig, TriggerRun};
 
-/// The in-memory trigger registry a batch reads its trigger items from.
 pub type Triggers = std::sync::RwLock<HashMap<String, TriggerConfig>>;
 
-/// How many hex characters of a definition digest a batch card shows.
 const SHOWN_DIGEST_CHARS: usize = 12;
 
-/// The most items one batch carries. Each is a line the owner reads before
-/// one confirm.
 pub const MAX_BATCH_ITEMS: usize = 20;
 
-/// How much of a card's question an item line quotes.
 const QUESTION_EXCERPT_CHARS: usize = 120;
 
-/// The most workspaces one classification or deletion group names.
 pub const MAX_WORKSPACES_PER_GROUP: usize = 200;
 
-/// How many slugs a classification line names before "and N more".
 const SHOWN_SLUGS: usize = 3;
 
 pub const RUN_LABEL: &str = "Run all";
@@ -67,31 +43,23 @@ pub use crate::engine::thread_events::permission::batch::{
     Batch, BatchItem, BatchItemOutcome, ClassifiedOrigin,
 };
 
-/// One item a caller asks a batch to carry. The engine resolves it into a
-/// [`BatchItem`], reading every word from the card itself.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BatchItemRequest {
     CardAnswer {
         thread_id: Uuid,
-        /// The card to answer: a question card's id or a tool-permission
-        /// card's request id. Absent means the thread's only open card.
         #[serde(default)]
         tool_use_id: Option<String>,
-        /// The option's label, as the card shows it.
         option: String,
     },
     TriggerGrant {
-        /// The trigger's id or slug.
         trigger: String,
-        /// Side-effect category names, as the trigger's grant spells them.
         #[serde(default)]
         side_effects: Vec<String>,
         #[serde(default)]
         coding_agents: bool,
     },
     WorkspaceClassification {
-        /// The workspaces' slugs.
         workspaces: Vec<String>,
         origin: ClassifiedOrigin,
         evidence: String,
@@ -101,12 +69,9 @@ pub enum BatchItemRequest {
     },
 }
 
-/// Why a batch was not raised.
 #[derive(Debug)]
 pub enum BatchError {
-    /// The request breaks a batch rule. The text says which item and why.
     Refused(String),
-    /// What the batch needs could not be read.
     Unreadable(String),
 }
 
@@ -124,7 +89,6 @@ fn unreadable(e: impl std::fmt::Display) -> BatchError {
     BatchError::Unreadable(format!("The batch could not be built: {e}"))
 }
 
-/// An open card as a batch reads it.
 pub struct OpenCard {
     tool_use_id: String,
     question: String,
@@ -155,7 +119,6 @@ impl OpenCard {
             .get("permission_request")
             .cloned()
             .unwrap_or_default();
-        // A request this build cannot read is no card a batch may answer.
         let permission_request: Option<PermissionRequest> =
             serde_json::from_value(request.clone()).ok()?;
         Some(Self {
@@ -184,8 +147,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 pub use crate::engine::thread_events::permission::batch::items_digest;
 
-/// Every card open on `thread_id`, newest first, by the same predicate that
-/// says a thread is parked on a question.
 pub async fn open_cards(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -201,8 +162,6 @@ pub async fn open_cards(
     Ok(payloads.iter().filter_map(OpenCard::from_payload).collect())
 }
 
-/// Resolve `requests` into the exact items a batch raised on `raiser` would
-/// carry. Refuses the whole batch when any one item breaks a rule.
 pub async fn build_batch(
     pool: &sqlx::PgPool,
     triggers: &Triggers,
@@ -256,7 +215,6 @@ pub async fn build_batch(
     Ok(Batch { items, digest })
 }
 
-/// Why `item` repeats `seen`, when the two act on the same card or trigger.
 fn duplicate(seen: &BatchItem, item: &BatchItem) -> Option<&'static str> {
     match (seen, item) {
         (
@@ -309,8 +267,6 @@ fn duplicate(seen: &BatchItem, item: &BatchItem) -> Option<&'static str> {
     }
 }
 
-/// One classification group: a known origin, the agent's evidence, and at
-/// most [`MAX_WORKSPACES_PER_GROUP`] distinct workspace slugs.
 fn build_classification(
     workspaces: &[String],
     origin: ClassifiedOrigin,
@@ -361,7 +317,6 @@ fn validate_workspace_group(workspaces: &[String], kind: &str) -> Result<(), Bat
     Ok(())
 }
 
-/// A trigger by its id, or else by its slug.
 fn find_trigger(triggers: &Triggers, id_or_slug: &str) -> Option<TriggerConfig> {
     let configs = triggers.read().unwrap_or_else(|e| e.into_inner());
     configs
@@ -370,8 +325,6 @@ fn find_trigger(triggers: &Triggers, id_or_slug: &str) -> Option<TriggerConfig> 
         .cloned()
 }
 
-/// Resolve one trigger's grant into an item that adds only what the trigger
-/// lacks, bound to its definition digest.
 fn build_trigger_grant(
     triggers: &Triggers,
     trigger: &str,
@@ -401,13 +354,11 @@ fn build_trigger_grant(
     })
 }
 
-/// A card open on a sub-thread: a question card or a tool-permission card.
 enum AnyCard {
     Question(OpenCard),
     Tool(LegacyCard),
 }
 
-/// Every card open on `thread_id`, both kinds, newest first.
 async fn any_open_cards(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<Vec<AnyCard>, BatchError> {
     let questions = open_cards(pool, thread_id).await.map_err(unreadable)?;
     let tools = legacy::open_cards(pool, thread_id)
@@ -472,7 +423,6 @@ async fn build_card_answer(
     }
 }
 
-/// The option on a card whose label is `wanted`, ignoring case and spaces.
 fn option_labelled<'a, T>(
     options: &'a [T],
     label: impl Fn(&T) -> &str,
@@ -558,7 +508,6 @@ fn answer_tool_card(card: LegacyCard, option: &str) -> Result<BatchItem, BatchEr
     })
 }
 
-/// A card's question as one line of at most [`QUESTION_EXCERPT_CHARS`].
 fn excerpt(question: &str) -> String {
     let line = question.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= QUESTION_EXCERPT_CHARS {
@@ -568,9 +517,6 @@ fn excerpt(question: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// Word `batch` for its card: one line per item. A card answer names the
-/// thread, the question, the pick and any plan it approves. A trigger grant
-/// names the trigger, its digest, what it runs, the grants and its MCP servers.
 pub async fn word_batch(
     pool: &sqlx::PgPool,
     triggers: &Triggers,
@@ -658,8 +604,6 @@ pub async fn word_batch(
         .finish(None))
 }
 
-/// A thread's display title. A thread with none reads as untitled, never as
-/// its id: card text shows no raw id.
 async fn thread_title(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<String, BatchError> {
     let title: Option<(Option<String>, Option<String>)> =
         sqlx::query_as("SELECT title, first_message FROM thread_summaries WHERE thread_id = $1")
@@ -673,7 +617,7 @@ async fn thread_title(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<String, Ba
         .unwrap_or_else(|| "Untitled thread".to_owned()))
 }
 
-/// What a permission request asks for, worded from its typed request and
+/// INVARIANT: What a permission request asks for, worded from its typed request and
 /// never from the card's question, which quotes the agent's reason.
 pub async fn word_permission_request(
     pool: &sqlx::PgPool,
@@ -815,7 +759,7 @@ fn word_trigger_grant(
     )
 }
 
-/// One line per group: the count, up to three slugs, the origin, and the
+/// INVARIANT: One line per group: the count, up to three slugs, the origin, and the
 /// agent's evidence, quoted on one line so it cannot pose as engine text.
 fn word_classification(workspaces: &[String], origin: ClassifiedOrigin, evidence: &str) -> String {
     let mut shown = workspaces
@@ -839,7 +783,6 @@ fn word_classification(workspaces: &[String], origin: ClassifiedOrigin, evidence
     )
 }
 
-/// Prepare an engine-worded batch on `raiser`, returning the id its question tool asks with.
 pub async fn raise_batch(
     bus: &EventBus,
     triggers: &Triggers,
@@ -888,8 +831,6 @@ pub async fn raise_batch(
         .map_err(|e| BatchError::Unreadable(format!("The batch could not be prepared: {e}")))
 }
 
-/// Why `item` may not run now, or `None` when its card, plan or trigger is
-/// exactly as the batch showed it.
 pub async fn item_drift(
     pool: &sqlx::PgPool,
     triggers: &Triggers,
@@ -953,7 +894,6 @@ pub async fn item_drift(
         BatchItem::WorkspaceClassification { workspaces, .. } => {
             return crate::engine::workspace_classification::unclassified_drift(workspaces).await
         }
-        // The broker checks existence and origin under each workspace's lock.
         BatchItem::WorkspaceDeletion { .. } => return Ok(None),
     };
     let cards = open_cards(pool, thread_id)
@@ -979,8 +919,6 @@ pub async fn item_drift(
     }
 }
 
-/// Why a trigger grant may not run, or `None` when the trigger still has the
-/// definition digest the batch showed.
 fn trigger_drift(triggers: &Triggers, trigger_id: &str, shown: &str) -> Option<String> {
     let configs = triggers.read().unwrap_or_else(|e| e.into_inner());
     match configs.get(trigger_id) {
@@ -992,7 +930,6 @@ fn trigger_drift(triggers: &Triggers, trigger_id: &str, shown: &str) -> Option<S
     }
 }
 
-/// Record one item's receipt on the batch's thread.
 pub async fn record_item(
     bus: &EventBus,
     raiser: Uuid,
@@ -1019,7 +956,7 @@ pub async fn record_item(
     }
 }
 
-/// Spend a confirmed batch's grant once, then run each item that is still
+/// INVARIANT: Spend a confirmed batch's grant once, then run each item that is still
 /// exactly as the batch showed it. A lost spend runs nothing. A refused batch
 /// ends the trigger runs that parked on it.
 pub fn run_batch(
@@ -1072,14 +1009,11 @@ pub fn run_batch(
     })
 }
 
-/// A confirmed batch as boot reads it: the grant, its thread, how it ended,
-/// the batch, and the indexes that already have a receipt.
 type ConfirmedBatchRow = (Uuid, Uuid, Option<String>, serde_json::Value, Vec<i64>);
 
-/// The receipt reason for an item a restart cut off.
 const RESTARTED_REASON: &str = "Lucidos restarted before this item ran";
 
-/// Close out every batch a restart cut off. A confirmed batch runs after its
+/// INVARIANT: Close out every batch a restart cut off. A confirmed batch runs after its
 /// confirm returns, so a restart can stop it between items. Each item with no
 /// receipt gets one, skipped, so the owner reads which cards still wait. A
 /// confirm the restart caught before its spend is spent here, unrun. Runs at
@@ -1143,8 +1077,6 @@ fn outcome_of(result: Result<(), String>) -> BatchItemOutcome {
     }
 }
 
-/// The thread of the intent run that parked on this item's card. A script
-/// fire has already ended, so it names none.
 fn parked_run_thread(item: &BatchItem) -> Option<Uuid> {
     match item {
         BatchItem::TriggerProgramGrant {
@@ -1161,7 +1093,7 @@ fn parked_run_thread(item: &BatchItem) -> Option<Uuid> {
     }
 }
 
-/// Record one item's receipt. A parked run whose Allow was skipped can never
+/// INVARIANT: Record one item's receipt. A parked run whose Allow was skipped can never
 /// resume, so its turn ends as failed rather than waiting on an answered card.
 async fn close_item(
     bus: &EventBus,
@@ -1181,8 +1113,6 @@ async fn close_item(
     }
 }
 
-/// Record the owner's Always deny for each trigger entry on this batch's
-/// card. The deny holds for that trigger only.
 async fn deny_blocked_entries(
     engine: &Arc<LucidosEngine>,
     batch: &Batch,
@@ -1223,7 +1153,6 @@ async fn deny_blocked_entries(
     }
 }
 
-/// End each parked trigger run the owner refused on this batch's card.
 async fn refuse_blocked_runs(
     engine: &Arc<LucidosEngine>,
     batch: &Batch,
@@ -1234,8 +1163,6 @@ async fn refuse_blocked_runs(
     }
 }
 
-/// Run one item as the owner who confirmed the batch. A grant the trigger
-/// holds is the owner's Always allow on a blocked run's card.
 async fn apply_item(
     engine: &Arc<LucidosEngine>,
     raiser: Uuid,
@@ -1364,7 +1291,7 @@ async fn apply_item(
     }
 }
 
-/// Widen a trigger's grants by `item`. Under the registry's write lock, the
+/// INVARIANT: Widen a trigger's grants by `item`. Under the registry's write lock, the
 /// trigger must still have the digest the batch showed and the grants it held
 /// a moment ago.
 pub async fn apply_trigger_grant(

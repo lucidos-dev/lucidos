@@ -1,18 +1,9 @@
-//! Argument validation for `await_event`.
-//!
-//! Every case here is a refusal the model reads inside the same turn, which is
-//! the one advantage this tool has over a trigger's silent footgun. So the
-//! assertions are about the WORDS as much as the outcome: a refusal that does
-//! not say what to do instead just gets retried verbatim.
-
 use super::*;
 use serde_json::json;
 
 fn args(on: Value, timeout: Value, reason: &str) -> Value {
     json!({ "on": on, "timeout_secs": timeout, "reason": reason })
 }
-
-// ── the `on:` list ───────────────────────────────────────────────────
 
 #[test]
 fn a_well_formed_subscription_list_parses() {
@@ -41,9 +32,6 @@ fn a_missing_on_list_is_refused() {
     assert!(err.contains("`on`"), "{err}");
 }
 
-/// S3, the half that makes `await_event` better than a trigger: a subscription
-/// that could never fire is an error at the tool boundary, not a silent no-op
-/// the user discovers days later.
 #[test]
 fn a_streaming_event_is_refused_with_something_to_do_instead() {
     let err = parse_subscriptions(&json!({ "on": [{"event_type": "TextStreamed"}] })).unwrap_err();
@@ -62,9 +50,6 @@ fn the_event_wait_family_is_refused_as_self_satisfying() {
     }
 }
 
-/// The bug ADR 0113 fixed. A persisted system event is a durable fact with no
-/// thread event beside it, so it is awaitable. The old refusal told the model to
-/// wait on a companion event that does not exist.
 #[test]
 fn a_persisted_system_event_is_accepted() {
     for name in ["NotificationCreated", "BackupCompleted"] {
@@ -74,8 +59,6 @@ fn a_persisted_system_event_is_accepted() {
     }
 }
 
-/// The other side of the same rule. A transient frame writes no row, so it stays
-/// refused, and the refusal names the event that ends the run it reports on.
 #[test]
 fn a_transient_system_frame_is_refused_and_names_the_terminal_event() {
     let err =
@@ -87,9 +70,6 @@ fn a_transient_system_frame_is_refused_and_names_the_terminal_event() {
     );
 }
 
-/// The case the refusals must NOT catch. A domain event nobody has emitted yet
-/// is the single most useful thing to wait on, so an unknown name is accepted;
-/// the never-emitted note rides on the eventual expiry instead.
 #[test]
 fn an_unknown_name_is_accepted_because_it_may_be_a_domain_event() {
     let subs = parse_subscriptions(&json!({ "on": [{"event_type": "ReleasePublished"}] }))
@@ -97,8 +77,6 @@ fn an_unknown_name_is_accepted_because_it_may_be_a_domain_event() {
     assert_eq!(subs[0].event_type, "ReleasePublished");
 }
 
-/// One bad entry refuses the whole call. A partially-registered wait would
-/// watch for less than the model asked for while reading as a success.
 #[test]
 fn one_blocked_entry_refuses_the_whole_list() {
     let err = parse_subscriptions(&json!({
@@ -107,8 +85,6 @@ fn one_blocked_entry_refuses_the_whole_list() {
     .unwrap_err();
     assert!(err.contains("ThoughtStreamed"), "{err}");
 }
-
-// ── timeout_secs ─────────────────────────────────────────────────────
 
 #[test]
 fn timeout_secs_is_required_and_says_why() {
@@ -141,8 +117,6 @@ fn timeout_secs_must_be_a_whole_number() {
     assert!(err.contains("whole number"), "{err}");
 }
 
-// ── the refusal text the caps produce ────────────────────────────────
-
 #[test]
 fn describe_subscriptions_reads_as_the_or_it_is() {
     use crate::core::event_subscription::EventSubscription;
@@ -164,10 +138,6 @@ fn describe_subscriptions_reads_as_the_or_it_is() {
     assert!(text.contains("where"), "{text}");
 }
 
-// ── what the arming lookback suppresses ─────────────────────────────
-
-/// The one sound suppression: an event this thread was literally handed by an
-/// earlier wait. Nothing else is evidence the thread has seen it.
 #[tokio::test]
 async fn a_delivered_event_is_excluded_from_the_lookback() {
     use crate::engine::event_bus::EventBus;
@@ -209,7 +179,6 @@ async fn a_delivered_event_is_excluded_from_the_lookback() {
     );
     assert_eq!(excluded.len(), 1, "and only that one");
 
-    // Another thread's deliveries are none of this thread's business.
     assert!(
         delivered_event_ids(&pool, uuid::Uuid::new_v4(), ARMING_LOOKBACK_SECS)
             .await
@@ -222,16 +191,6 @@ async fn a_delivered_event_is_excluded_from_the_lookback() {
     teardown_test_db(&db_name).await;
 }
 
-/// **Nothing coarser than a delivery may suppress a report.** Two rounds of
-/// review killed a sequence floor here, each time because it hid an event
-/// nobody had told the thread about: first a floor at the last `EventWait*` of
-/// any kind (an unrelated `ChildThreadCompleted` delivery hid a missed
-/// `ChangeProposed`), then a floor on shared event *type* (a `ChangeProposed`
-/// wait conditioned on one repo hid a `ChangeProposed` for another).
-///
-/// This pins the shape that makes both impossible: registrations, expiries and
-/// cancels contribute NOTHING to the exclusion set, whatever they were about,
-/// and a delivery contributes exactly one event id rather than a cutoff.
 #[tokio::test]
 async fn only_a_delivery_suppresses_and_only_the_event_it_named() {
     use crate::engine::event_bus::EventBus;
@@ -243,7 +202,6 @@ async fn only_a_delivery_suppresses_and_only_the_event_it_named() {
     let thread_id = uuid::Uuid::new_v4();
     let wait_id = uuid::Uuid::new_v4();
 
-    // A whole wait lifecycle that hands the thread no event.
     for event in [
         ThreadEvent::EventWaitStarted {
             background_timing: None,
@@ -272,7 +230,6 @@ async fn only_a_delivery_suppresses_and_only_the_event_it_named() {
          suppress nothing: a floor here is what hid the missed event twice"
     );
 
-    // A delivery of a DIFFERENT event does not suppress an unrelated one.
     let other = uuid::Uuid::new_v4();
     seed_thread_event(
         &bus,
@@ -305,15 +262,8 @@ async fn only_a_delivery_suppresses_and_only_the_event_it_named() {
     teardown_test_db(&db_name).await;
 }
 
-// ── the whole-argument shape ─────────────────────────────────────────
-
-/// `reason` is what the user reads in the indicator, and it is the difference
-/// between "asleep on purpose" and "stalled". Refusing an empty one is worth a
-/// wasted call.
 #[test]
 fn a_missing_reason_is_caught_by_the_same_pass_as_the_rest() {
-    // Parsing succeeds for the other two fields, so the reason check is the
-    // one that has to fire; assert the pieces the caller composes.
     let a = args(json!([{"event_type": "ChangeProposed"}]), json!(60), "   ");
     assert!(parse_subscriptions(&a).is_ok());
     assert!(parse_timeout_secs(&a).is_ok());

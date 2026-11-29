@@ -1,13 +1,3 @@
-//! The *intelligence ladder*: one *ladder surface*'s picks, each an
-//! *intelligence rung* (one model at one effort), least to most intelligent.
-//! The surfaces are chat (the Lucidos Agent), Claude Code and Codex.
-//!
-//! The *rung estimates* (`llm/rung_estimates.json`) hold every estimated
-//! pair's bands, and each surface's shipped pairs in order with whether each
-//! is on. An owner's override replaces the on rungs with an ordered list.
-//! Cost per task is the token band times the price table's output price, so
-//! a price change moves it (ADR 0500, ADR 0525).
-
 use sqlx::PgPool;
 
 use super::CodingAgent;
@@ -41,7 +31,6 @@ use crate::llm::{intelligence_rungs::CONTEXT_VARIANT, model_prices, model_regist
 use std::collections::HashMap;
 
 impl ChatOffer {
-    /// The offer with the registry's labels, read from the `models` table.
     pub async fn load(pool: &PgPool, routes: ModelRoutes) -> Self {
         let labels = crate::core::ModelStore::list(pool)
             .await
@@ -89,7 +78,7 @@ impl ChatOffer {
                             "[IntelligenceLadder] availability unknown for {}: {e}",
                             route.wire_id
                         );
-                        // An unreadable listing is unknown. Keep configured-route
+                        // INVARIANT: An unreadable listing is unknown. Keep configured-route
                         // eligibility; only an authoritative refusal removes it.
                     }
                 }
@@ -103,13 +92,12 @@ impl ChatOffer {
     }
 }
 
-/// The backend's default implementer, from its preferences.
-///
-/// A stored model the backend no longer offers would break every spawn with
-/// no pick, so it reads as no default, logged. An effort the model does not
-/// take is dropped the same way.
 pub async fn default_implementer(pool: &PgPool, agent: CodingAgent) -> Option<DefaultImplementer> {
     let stored = match agent {
+        CodingAgent::Pi => DefaultImplementer {
+            model: prefs::MODEL_PI.read(pool).await,
+            effort: Some(prefs::REASONING_PI.read(pool).await),
+        },
         CodingAgent::ClaudeCode => DefaultImplementer {
             model: prefs::MODEL_CLAUDE_CODE.read(pool).await,
             effort: Some(prefs::REASONING_CLAUDE_CODE.read(pool).await),
@@ -122,9 +110,8 @@ pub async fn default_implementer(pool: &PgPool, agent: CodingAgent) -> Option<De
     offered_default(agent, stored)
 }
 
-/// `stored`, kept only as far as `agent` offers it.
 fn offered_default(agent: CodingAgent, stored: DefaultImplementer) -> Option<DefaultImplementer> {
-    if let Err(e) = super::validate_coding_agent_model(agent, Some(&stored.model)) {
+    if let Err(e) = super::validate_coding_agent_model_id(agent, &stored.model) {
         log_legacy!("[IntelligenceLadder] ignoring the default implementer: {e}");
         return None;
     }
@@ -139,7 +126,7 @@ fn offered_default(agent: CodingAgent, stored: DefaultImplementer) -> Option<Def
     })
 }
 
-/// Resolve automatic defaults without rewriting owner preferences or thread pins.
+/// INVARIANT: Resolve automatic defaults without rewriting owner preferences or thread pins.
 pub async fn default_chat_selection(pool: &PgPool, offer: &ChatOffer) -> DefaultImplementer {
     let registry = &offer.routes.registry;
     let stored = prefs::CHAT_MODEL.stored(pool).await;
@@ -161,8 +148,6 @@ pub async fn default_chat_selection(pool: &PgPool, offer: &ChatOffer) -> Default
     DefaultImplementer { model, effort }
 }
 
-/// The tier a new chat thread on `model` runs at: the account's stored tier,
-/// else the model's *default effort*.
 async fn chat_effort_for(pool: &PgPool, registry: &ModelRegistry, model: &str) -> Option<String> {
     match crate::core::PreferenceStore::user_chat_effort(pool, model).await {
         Some(effort) => Some(effort),
@@ -170,8 +155,6 @@ async fn chat_effort_for(pool: &PgPool, registry: &ModelRegistry, model: &str) -
     }
 }
 
-/// Fill a chat pick the way a new chat thread fills it: a missing model is
-/// the account's chat model, and a missing effort its tier for the model.
 async fn fill_chat_pick(
     pool: &PgPool,
     offer: &ChatOffer,
@@ -193,11 +176,8 @@ async fn fill_chat_pick(
     (Some(model), effort)
 }
 
-/// How far back the measured share looks.
 const LONG_PROMPT_WINDOW_DAYS: i32 = 30;
 
-/// The share of the workspace's recent Claude Code calls whose prompt passed
-/// [`LONG_PROMPT_TOKENS`]. `None` without any call, or when the query fails.
 pub(crate) async fn measure_long_prompt_share(pool: &PgPool) -> Option<f64> {
     sqlx::query_scalar::<_, Option<f64>>(
         "SELECT (count(*) FILTER (WHERE (payload->'usage'->>'input_tokens')::bigint > $1))::float8 \
@@ -216,14 +196,11 @@ pub(crate) async fn measure_long_prompt_share(pool: &PgPool) -> Option<f64> {
     .flatten()
 }
 
-/// How long a measured share serves before it is measured again.
 const MEASURED_SHARE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 static MEASURED_SHARE: std::sync::Mutex<Option<(std::time::Instant, Option<f64>)>> =
     std::sync::Mutex::new(None);
 
-/// [`measure_long_prompt_share`], cached for [`MEASURED_SHARE_TTL`]: it scans
-/// a month of captures, and the ladder is read on every plan card.
 async fn measured_long_prompt_share(pool: &PgPool) -> Option<f64> {
     let cached = *MEASURED_SHARE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, share)) = cached.filter(|(at, _)| at.elapsed() < MEASURED_SHARE_TTL) {
@@ -235,7 +212,6 @@ async fn measured_long_prompt_share(pool: &PgPool) -> Option<f64> {
     share
 }
 
-/// The long-prompt share the bands use: the owner's setting, else measured.
 pub async fn long_prompt_share(pool: &PgPool) -> LongPromptShare {
     let measured = measured_long_prompt_share(pool).await;
     let set = prefs::LONG_PROMPT_SHARE
@@ -251,7 +227,6 @@ pub async fn long_prompt_share(pool: &PgPool) -> LongPromptShare {
     }
 }
 
-/// The default rung of a coding agent, from its default implementer.
 async fn default_coding_intelligence_rung(
     pool: &PgPool,
     agent: CodingAgent,
@@ -261,7 +236,6 @@ async fn default_coding_intelligence_rung(
         .and_then(|d| d.intelligence_rung())
 }
 
-/// `surface`'s effective ladder, read from the workspace's preferences.
 pub async fn load(
     pool: &PgPool,
     routes: &ModelRoutes,
@@ -270,7 +244,6 @@ pub async fn load(
     load_resolved(pool, routes, surface, None).await
 }
 
-/// Load a surface against a caller-selected reference, including an absent one.
 pub async fn load_with_reference(
     pool: &PgPool,
     routes: &ModelRoutes,
@@ -286,6 +259,11 @@ async fn load_resolved(
     surface: LadderSurface,
     reference: Option<Option<IntelligenceRung>>,
 ) -> IntelligenceLadder {
+    let pi_offer = if surface == LadderSurface::Pi {
+        Some(PiOffer(ChatOffer::load(pool, routes.clone()).await))
+    } else {
+        None
+    };
     let chat_offer = if surface.coding_agent().is_none() {
         Some(ChatOffer::load(pool, routes.clone()).await)
     } else {
@@ -308,6 +286,16 @@ async fn load_resolved(
         },
     };
     let override_value = surface.override_pref().read(pool).await;
+    if let Some(offer) = pi_offer {
+        return assemble(
+            surface,
+            &offer,
+            override_value.as_deref(),
+            default,
+            reference,
+            Some(long_prompt_share(pool).await),
+        );
+    }
     match chat_offer {
         Some(offer) => assemble(
             surface,
@@ -328,7 +316,26 @@ async fn load_resolved(
     }
 }
 
-/// Other installed backends measured against the current ladder's reference.
+struct PiOffer(ChatOffer);
+
+impl SurfaceOffer for PiOffer {
+    fn offers(&self, model: &str, effort: &str) -> bool {
+        is_offered(CodingAgent::Pi, model, effort)
+    }
+
+    fn available(&self, model: &str, effort: &str) -> bool {
+        self.offers(model, effort) && self.0.available(model, effort)
+    }
+
+    fn label(&self, model: &str) -> String {
+        CodingAgentOffer(CodingAgent::Pi).label(model)
+    }
+
+    fn is_free(&self, _model: &str) -> bool {
+        false
+    }
+}
+
 pub async fn other_backend_ladders(
     pool: &PgPool,
     routes: &ModelRoutes,
@@ -337,32 +344,26 @@ pub async fn other_backend_ladders(
     let Some(agent) = current.coding_agent else {
         return Vec::new();
     };
-    let installed = crate::runtime::installed_coding_agents(pool).await;
+    let installed = crate::runtime::installed_coding_agents(pool, routes).await;
     let mut ladders = Vec::new();
     for other in other_coding_agents(agent, |a| installed.contains(&a)) {
-        ladders
-            .push(load_with_reference(pool, routes, other.into(), current.reference.clone()).await);
+        if let Ok(surface) = LadderSurface::try_from(other) {
+            ladders
+                .push(load_with_reference(pool, routes, surface, current.reference.clone()).await);
+        }
     }
     ladders
 }
 
-/// Whether `agent` substituted another model for `model` on the live account,
-/// and `model` has not served since. Only Claude Code swaps.
 pub fn is_refused(agent: CodingAgent, model: &str) -> bool {
-    agent == CodingAgent::ClaudeCode && super::cc_model_discovery::is_refused(model)
+    match agent {
+        CodingAgent::ClaudeCode => super::cc_model_discovery::is_refused(model),
+        CodingAgent::Codex | CodingAgent::Pi => false,
+    }
 }
 
-/// The reason slug an off-ladder refusal carries, for a client to tell it
-/// from its siblings.
 pub const OFF_LADDER_REASON: &str = "off-intelligence-ladder";
 
-/// Refuse an agent's explicit pick that is not a rung on `surface`'s
-/// effective ladder. A request naming neither model nor effort picks
-/// nothing, so it passes: the new thread runs on the surface's default.
-///
-/// The pick is filled as the new thread fills it, so a model-only pick is
-/// judged at the effort it would run at. A pick that still lacks one half is
-/// refused, since no rung names half a pair.
 pub async fn check_agent_pick(
     pool: &PgPool,
     routes: &ModelRoutes,

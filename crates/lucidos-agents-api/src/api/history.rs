@@ -249,6 +249,9 @@ pub(super) async fn health(State(state): State<AppState>) -> (StatusCode, Json<s
         "database_pool_exhausted": database.is_pool_exhausted(),
         "release": crate::build_identity().release,
         "release_dirty": crate::build_identity().release_dirty,
+        // INVARIANT: The gateway's Updates page reads this as the build the
+        // engine runs (ADR 0824). It must match `lucidos-engine --build-id`.
+        "build_id": crate::build_identity().id,
         "engine_version": engine_version,
         "latest_engine_version": latest_engine_version,
         "latest_tauri_app_version": latest_tauri_app_version,
@@ -798,6 +801,8 @@ pub(super) async fn get_session_messages(
 
 #[derive(Deserialize)]
 pub(super) struct EventsQueryParams {
+    event_types: Option<String>,
+    thread_ids: Option<String>,
     #[serde(default, alias = "type")]
     event_type: Option<String>,
     #[serde(default)]
@@ -904,6 +909,30 @@ pub(super) async fn query_events(
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     let until = parse_optional_rfc3339("until", q.until.as_deref())
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    use super::batch_query::{exclusive, parse_ids, parse_list};
+
+    exclusive(
+        "event_type",
+        q.event_type.is_some(),
+        "event_types",
+        q.event_types.is_some(),
+    )?;
+    exclusive(
+        "thread_id",
+        q.thread_id.is_some(),
+        "thread_ids",
+        q.thread_ids.is_some(),
+    )?;
+    let event_types = q
+        .event_types
+        .as_deref()
+        .map(|raw| parse_list("event_types", raw))
+        .transpose()?;
+    let thread_ids = q
+        .thread_ids
+        .as_deref()
+        .map(|raw| parse_ids("thread_ids", raw))
+        .transpose()?;
     let limit = q.limit.clamp(1, 1000);
     if let Err(msg) = validate_cursor_pair(q.before_event_id, q.after_event_id) {
         return Err((StatusCode::BAD_REQUEST, msg));
@@ -927,6 +956,8 @@ pub(super) async fn query_events(
         .query_events_paged(
             crate::core::store::EventQueryFilters {
                 event_type: q.event_type.as_deref(),
+                event_types: event_types.as_deref(),
+                thread_ids: thread_ids.as_deref(),
                 since,
                 until,
                 before_event_id: q.before_event_id,
@@ -1168,7 +1199,7 @@ mod tests {
             return;
         }
         let (pool, db) = setup_test_db().await;
-        for pref in crate::llm::provider_build::PROVIDER_ENABLED_SWITCHES {
+        for pref in crate::llm::provider_preferences::PROVIDER_ENABLED_SWITCHES {
             seed_preference(&pool, pref.key(), "false").await.unwrap();
         }
         seed_preference(&pool, prefs::OPENCODE_FREE_ENABLED.key(), "false")
@@ -1183,14 +1214,16 @@ mod tests {
                     default_model: prefs::CHAT_MODEL.default_text().into(),
                     model_is_mock: false,
                     vertex_project_id: String::new(),
-                    vertex_location: crate::llm::vertex::location_handle(String::new()),
+                    vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
                     vertex_token_cache: None,
                     model_registry: Default::default(),
                     not_served: Default::default(),
                     claude_gateway_access: None,
                     chatgpt_plan_access: None,
+                    github_copilot_token_cache: None,
                 },
                 std::sync::Arc::new(crate::engine::agent_recovery::EngineAgentHost),
+                Box::new(crate::engine::provider_test_support::TestProviders::default()),
             )
             .await
             .expect("engine boots without provider or opt-in"),
@@ -1211,7 +1244,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             pending_oauth_flows: Default::default(),
             reveal_tokens: Default::default(),
-            call_tickets: Default::default(),
+            socket_tickets: Default::default(),
             event_hooks: std::sync::Arc::new(crate::api::hooks::NoEventHooks),
         };
         let (status, Json(body)) = health(State(state.clone())).await;
@@ -1249,6 +1282,7 @@ mod tests {
                 None,
                 None,
                 crate::engine::FollowUpUrgency::Normal,
+                None,
                 None,
             )
             .await;

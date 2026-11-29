@@ -95,8 +95,9 @@ export function renderExchanges(
   const thread = threadMap.value.get(threadId);
   const threadMeta = thread?.meta;
   const threadIsCC = threadMeta?.channel === 'claude_code';
-  const threadBackend = threadMeta?.codingAgent ?? 'claude-code';
-  const sessionBackends = threadIsCC ? sessionCodingAgents(exchanges, threadBackend) : [];
+  const threadBackend = threadMeta?.codingAgent;
+  const firstBackend = thread?.hasOlderEvents ? undefined : threadMeta?.codingAgents?.[0];
+  const sessionBackends = threadIsCC ? sessionCodingAgents(exchanges, threadBackend, firstBackend) : [];
   const threadIdle = isRenderedThreadIdle(thread);
   const threadAwaitingAnswer = threadMeta?.status === 'waiting_for_user_answer';
   const threadCanceling = cancelingThreadIds.value.has(threadId);
@@ -174,7 +175,7 @@ export function renderExchanges(
         priorEffort={lastEffort}
         isContinuableAbort={i === continuableIdx}
         threadIsCC={threadIsCC}
-        sessionCodingAgent={isQueued ? threadBackend : sessionBackends[i] ?? threadBackend}
+        sessionCodingAgent={isQueued ? threadBackend : sessionBackends[i]}
         threadIdle={flagsMatter && threadIdle}
         threadAwaitingAnswer={flagsMatter && threadAwaitingAnswer}
         behindOpenQuestion={behindOpenQuestion}

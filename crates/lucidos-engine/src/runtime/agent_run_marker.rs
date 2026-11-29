@@ -1,19 +1,3 @@
-//! The *agent run marker*: a random token every coding-agent spawn carries in
-//! its environment as `LUCIDOS_AGENT_RUN`.
-//!
-//! Every process the agent starts inherits it, whatever process group it lands
-//! in. Claude Code runs each Bash call in a group of its own, so tearing down
-//! the agent's group never reaches those calls. The marker does: once the agent
-//! is gone, [`AgentRun::finish`] tears down every process group holding a
-//! process that carries it (ADR 0391).
-//!
-//! The environment is a kernel fact (ADR 0025, ADR 0251). A process whose
-//! environment cannot be read is never ours.
-//!
-//! A teardown that promises its threads an auto-resume reaps nothing. The
-//! session resuming a thread adopts its marker on the next engine. That
-//! session's own end then reaps what the old one left running (ADR 0478).
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,22 +6,21 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-pub(crate) use crate::core::environment_variables::AGENT_RUN_ENV;
+pub use crate::core::environment_variables::AGENT_RUN_ENV;
 
-/// sccache sets this in the environment of the daemon it forks. The agents'
+/// INVARIANT: sccache sets this in the environment of the daemon it forks. The agents'
 /// daemon is shared by every session, so it is never reaped, even when the
 /// agent that forked it passed its marker on.
 const SHARED_DAEMON_ENTRY: &[u8] = b"SCCACHE_START_SERVER=1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AgentRunMarker(String);
+pub struct AgentRunMarker(String);
 
 impl AgentRunMarker {
-    pub(crate) fn mint() -> Self {
+    pub fn mint() -> Self {
         Self::from_uuid(Uuid::new_v4())
     }
 
-    /// A marker as `mint` writes one, or `None`.
     fn parse(value: &str) -> Option<Self> {
         Uuid::try_parse(value).ok().map(Self::from_uuid)
     }
@@ -46,7 +29,7 @@ impl AgentRunMarker {
         Self(uuid.simple().to_string())
     }
 
-    pub(crate) fn value(&self) -> &str {
+    pub fn value(&self) -> &str {
         &self.0
     }
 
@@ -55,24 +38,22 @@ impl AgentRunMarker {
     }
 }
 
-/// Set once a teardown promises its threads an auto-resume. From then on an
+/// INVARIANT: Set once a teardown promises its threads an auto-resume. From then on an
 /// agent's end leaves its marked processes running for the session that
 /// resumes it. The engine owns one, and every thread's [`AgentRun`] shares it.
 #[derive(Clone, Debug, Default)]
 pub struct TeardownHandover(Arc<AtomicBool>);
 
 impl TeardownHandover {
-    pub(crate) fn hand_over(&self) {
+    pub fn hand_over(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn is_handed_over(&self) -> bool {
+    pub fn is_handed_over(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
 }
 
-/// One agent spawn's marker, and what the spawn's end does with the processes
-/// carrying it.
 #[derive(Clone, Debug)]
 pub struct AgentRun {
     marker: AgentRunMarker,
@@ -81,8 +62,6 @@ pub struct AgentRun {
 }
 
 impl AgentRun {
-    /// A spawn no later session continues, such as a side question. It mints
-    /// a fresh marker, records nothing, and always reaps.
     pub fn unrecorded() -> Self {
         Self {
             marker: AgentRunMarker::mint(),
@@ -91,7 +70,7 @@ impl AgentRun {
         }
     }
 
-    /// The thread's own agent session. It adopts the marker an earlier engine
+    /// INVARIANT: The thread's own agent session. It adopts the marker an earlier engine
     /// recorded for the thread, else mints one, then records its marker.
     ///
     /// Only a record another engine process wrote is adopted. In this engine
@@ -120,12 +99,11 @@ impl AgentRun {
         }
     }
 
-    pub(crate) fn marker(&self) -> &AgentRunMarker {
+    pub fn marker(&self) -> &AgentRunMarker {
         &self.marker
     }
 
-    /// Call once the agent child is gone.
-    pub(crate) async fn finish(self, grace: Duration) {
+    pub async fn finish(self, grace: Duration) {
         let whose = match self.thread_id {
             Some(thread_id) => format!("thread {thread_id}"),
             None => "an unrecorded run".to_string(),
@@ -144,18 +122,14 @@ impl AgentRun {
     }
 }
 
-/// Names this engine process, so a record from another one can be told apart.
 static ENGINE_BOOT: LazyLock<String> = LazyLock::new(|| Uuid::new_v4().simple().to_string());
 
-/// Where the marker of a thread's latest agent session is recorded.
 fn record_path(workspace: &Path, thread_id: Uuid) -> PathBuf {
     workspace
         .join(".lucidos/agent-runs")
         .join(thread_id.to_string())
 }
 
-/// The marker in a `<engine boot> <marker>` record, when another engine
-/// process wrote it.
 fn marker_from_another_engine(record: &str) -> Option<AgentRunMarker> {
     let (boot, marker) = record.trim_end().split_once(' ')?;
     if boot == ENGINE_BOOT.as_str() {
@@ -164,7 +138,7 @@ fn marker_from_another_engine(record: &str) -> Option<AgentRunMarker> {
     AgentRunMarker::parse(marker)
 }
 
-/// Replace the record in one rename, so a reader never sees half of one.
+/// INVARIANT: Replace the record in one rename, so a reader never sees half of one.
 fn write_record(path: &Path, marker: &AgentRunMarker) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -177,7 +151,7 @@ fn write_record(path: &Path, marker: &AgentRunMarker) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Tear down every process group holding a process that carries `marker`:
+/// INVARIANT: Tear down every process group holding a process that carries `marker`:
 /// SIGTERM, `grace`, then SIGKILL for what a fresh scan still finds.
 ///
 /// Call it once the agent child is gone. The second scan is what makes the
@@ -214,15 +188,13 @@ const SIGKILL: i32 = 9;
 
 fn signal_groups(groups: &BTreeSet<i32>, signal: i32) {
     for &group in groups {
-        // `groups_to_signal` admits only ids above 1, so the cast is lossless.
+        // INVARIANT: `groups_to_signal` admits only ids above 1, so the cast is lossless.
         super::spawn_env::signal_child_process_group(group as u32, signal);
     }
 }
 
 async fn scan_groups(marker: &AgentRunMarker) -> BTreeSet<i32> {
     let entry = marker.entry();
-    // A scan that could not run finds nothing, so it kills nothing. Say so,
-    // since "nothing outlived the agent" is the other way to read an empty set.
     let found = match tokio::task::spawn_blocking(move || platform::marked_processes(&entry)).await
     {
         Ok(found) => found,
@@ -234,10 +206,6 @@ async fn scan_groups(marker: &AgentRunMarker) -> BTreeSet<i32> {
     groups_to_signal(&found, platform::own_group())
 }
 
-/// The groups to signal for the `(pid, pgid)` pairs found carrying a marker.
-///
-/// Group 0 means the caller's own group to `kill(2)`, and group 1 is launchd
-/// or init, so neither is ever named (ADR 0025). Nor is the engine's own group.
 fn groups_to_signal(found: &[(i32, i32)], own_group: i32) -> BTreeSet<i32> {
     found
         .iter()
@@ -246,14 +214,10 @@ fn groups_to_signal(found: &[(i32, i32)], own_group: i32) -> BTreeSet<i32> {
         .collect()
 }
 
-/// Whether a process with these environment entries is one to reap.
 fn reapable(entries: &[&[u8]], marker_entry: &[u8]) -> bool {
     entries.contains(&marker_entry) && !entries.contains(&SHARED_DAEMON_ENTRY)
 }
 
-/// The environment out of a macOS `KERN_PROCARGS2` buffer. Its layout is
-/// argc, the exec path, NUL padding, argc argv strings, then the environment
-/// up to an empty string. Anything that does not parse is `None`.
 #[cfg(any(target_os = "macos", test))]
 fn procargs2_environment(buf: &[u8]) -> Option<Vec<&[u8]>> {
     let argc = usize::try_from(i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?)).ok()?;
@@ -267,8 +231,6 @@ fn procargs2_environment(buf: &[u8]) -> Option<Vec<&[u8]>> {
     Some(strings.take_while(|s| !s.is_empty()).collect())
 }
 
-/// The entries of a NUL-separated environment block, as Linux's
-/// `/proc/<pid>/environ` holds it.
 #[cfg(any(target_os = "linux", test))]
 fn environ_entries(buf: &[u8]) -> Vec<&[u8]> {
     buf.split(|&b| b == 0).filter(|s| !s.is_empty()).collect()
@@ -309,7 +271,6 @@ mod platform {
             crate::log_legacy!("[AgentRunMarker] could not list processes, reaping nothing");
             return Vec::new();
         };
-        // Room for processes started between the two calls.
         let mut pids = vec![0i32; count + 64];
         let Ok(bytes) = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())) else {
             return Vec::new();

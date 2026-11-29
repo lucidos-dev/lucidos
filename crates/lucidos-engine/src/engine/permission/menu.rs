@@ -1,10 +1,3 @@
-//! Each action's *permission menu*: the scopes its permission request offers.
-//!
-//! The default menu offers Allow once and Don't allow. A card asked ahead,
-//! with no act waiting, offers Always allow, Always deny and Cancel instead. The lasting scopes depend on
-//! the action. An act that destroys work, sends the owner's words or replaces
-//! a workspace stays once-only.
-
 use uuid::Uuid;
 
 use super::{Action, GrantBreadth, Holder, Lifetime, PermissionChoice, RequestOption};
@@ -16,19 +9,13 @@ pub const DONT_ALLOW_LABEL: &str = "Don't allow";
 pub const ALWAYS_DENY_LABEL: &str = "Always deny";
 pub const CANCEL_LABEL: &str = "Cancel";
 
-/// The lasting scopes one action's card offers, and how far each reaches.
-/// `None` leaves that scope off the card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Menu {
     pub(crate) this_thread: Option<GrantBreadth>,
     pub(crate) always: Option<GrantBreadth>,
-    /// No act waits on the card. It offers no Allow once, adds Always deny
-    /// beside Always allow, and its decline reads Cancel.
     pub(crate) asked_ahead: bool,
 }
 
-/// The menu of `action`, or `None` for an action no agent asks for: a card
-/// answer, a tool call, a batch, an engine step, or a retired verb.
 pub fn menu(action: Action) -> Option<Menu> {
     use GrantBreadth::{Any, Asked};
     let (this_thread, always) = match action {
@@ -84,9 +71,6 @@ pub fn menu(action: Action) -> Option<Menu> {
     })
 }
 
-/// The options a card for `action` offers `asker`, in the order it shows
-/// them. `declined` says what Don't allow leaves in place. Empty for an
-/// action with no menu.
 pub fn options(action: Action, asker: Uuid, declined: &str) -> Vec<RequestOption> {
     let Some(menu) = menu(action) else {
         return Vec::new();
@@ -167,7 +151,6 @@ pub fn options(action: Action, asker: Uuid, declined: &str) -> Vec<RequestOption
 mod tests {
     use super::*;
 
-    /// Every action, so a new variant must take a row in this test.
     fn every_action() -> Vec<Action> {
         let all = [
             Action::Archive,
@@ -218,7 +201,6 @@ mod tests {
             Action::SpawnSuccessor,
         ];
         for action in all {
-            // A match with no wildcard: adding a variant breaks this line.
             match action {
                 Action::Archive
                 | Action::Cancel
@@ -278,7 +260,6 @@ mod tests {
             .collect()
     }
 
-    /// Each card offers exactly its action's row of the menu table.
     #[test]
     fn every_card_offers_exactly_its_menu() {
         let full = vec![
@@ -334,8 +315,6 @@ mod tests {
         }
     }
 
-    /// Only create reaches past its asked target. Every other lasting option
-    /// names the same target, and Always allow holds on the workspace.
     #[test]
     fn lasting_options_reach_and_hold_as_the_table_says() {
         let asker = Uuid::new_v4();
@@ -375,8 +354,6 @@ mod tests {
                 breadth: GrantBreadth::Asked,
             }
         );
-        // A generic permission request cannot stand in for the transfer
-        // broker's validated source manifest and destination.
         assert!(!action.proposable());
         assert!(!action.is_workspace_verb());
         assert!(!action.is_engine_step());

@@ -2,8 +2,8 @@ use super::read_decision::{
     chat_turn_read, coding_agent_turn_read, decision_from, read_decision_chat_judge,
     read_decision_prompt, record_forced_decision, wake_settles_first, AnsweredQuestion,
     ForcedReadDecision, InFlight, OpeningSource, PushedNotification, TurnRead,
-    PARENT_ACTS_READ_RULE, PUSH_MESSAGE_BYTES, READ_DECISION_INSTRUCTIONS, READ_QUESTION_ID,
-    READ_THRESHOLD,
+    PARENT_ACTS_READ_RULE, PARENT_MAY_ACT_READ_RULE, PUSH_MESSAGE_BYTES,
+    READ_DECISION_INSTRUCTIONS, READ_QUESTION_ID, READ_THRESHOLD,
 };
 use super::wake_decision::{record_wake_decision, OwedReport, WakeDecision};
 use super::*;
@@ -1022,6 +1022,15 @@ fn the_judge_keeps_its_parent_paragraph_byte_for_byte() {
 }
 
 #[test]
+fn a_decision_an_open_card_already_asks_is_no_read() {
+    let rule = "On its own, a decision that an open card in this workspace already asks is a no. \
+                Blocked lists the thread that holds that question or permission card.";
+    assert!(READ_DECISION_INSTRUCTIONS.contains(rule), "judge");
+    assert!(PARENT_ACTS_READ_RULE.contains(rule), "wake child");
+    assert!(PARENT_MAY_ACT_READ_RULE.contains(rule), "decide child");
+}
+
+#[test]
 fn only_an_agent_opened_turn_waking_its_parent_carries_the_note() {
     let filed = TurnRead {
         report_wakes_parent: false,
@@ -1042,6 +1051,66 @@ fn only_an_agent_opened_turn_waking_its_parent_carries_the_note() {
         let prompt = read_decision_prompt(&quiet);
         assert!(!prompt.contains(PARENT_NOTE), "{prompt}");
     }
+}
+
+#[tokio::test]
+async fn integrated_read_request_is_carried_only_for_agent_turns() {
+    use super::read_decision::parent_carries_read;
+    use crate::engine::read_request::record_read_decision;
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    let cc = EventChannel::ClaudeCode;
+    emit(&bus, parent, cc, message("Coordinate the work")).await;
+    emit(&bus, child, cc, child_message("Write the report", parent)).await;
+    sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE, is_coding_agent = TRUE WHERE thread_id = $1")
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let decision = ReadDecision::Requested;
+    let turn = coding_agent_turn_read(&pool, child, None).await.unwrap();
+    assert!(!turn.reply_is_the_users());
+    let parent_carries =
+        parent_carries_read(&pool, child, decision, async { turn.reply_is_the_users() }).await;
+    assert!(parent_carries.is_integrated());
+    record_read_decision(&bus, child, decision, None, parent_carries.is_carried())
+        .await
+        .unwrap();
+    assert!(
+        coding_agent_turn_read(&pool, child, None)
+            .await
+            .unwrap()
+            .decided
+    );
+
+    emit(&bus, child, cc, idled_event()).await;
+    bus.emit(BusEvent::Thread {
+        thread_id: child,
+        event: message("Show me the report"),
+        meta: EventMeta {
+            channel: Some(cc),
+            actor: Some(MessageOrigin::Device {
+                device_id: "test-device".into(),
+            }),
+            ..EventMeta::NONE
+        },
+    })
+    .await
+    .unwrap();
+    let turn = coding_agent_turn_read(&pool, child, None).await.unwrap();
+    assert!(turn.reply_is_the_users());
+    assert!(
+        !parent_carries_read(&pool, child, decision, async { turn.reply_is_the_users() })
+            .await
+            .is_carried()
+    );
+
+    pool.close().await;
+    teardown_test_db(&db).await;
 }
 
 #[tokio::test]
@@ -1128,6 +1197,7 @@ fn asked(tool_use_id: &str, question: &str, options: &[(&str, &str)]) -> ThreadE
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 
@@ -1574,18 +1644,20 @@ fn peeking_a_hold_agrees_with_taking_it_without_consuming_it() {
 #[test]
 fn only_an_unpaused_due_hold_hides_its_owner_reason() {
     let mut ledger = ReentryLedger::default();
-    assert!(ledger.hold_reentry("a1", false).contains(PLAN));
-    assert!(ledger.hold_reentry("a1", false).contains(HARDEN));
-    assert!(!ledger.hold_reentry("a1", true).contains(PLAN));
-    assert!(!ledger.hold_reentry("a1", true).contains(HARDEN));
+    assert!(ledger.hold_reentry("a1", false, false).contains(PLAN));
+    assert!(ledger.hold_reentry("a1", false, false).contains(HARDEN));
+    assert!(!ledger.hold_reentry("a1", true, false).contains(PLAN));
+    assert!(!ledger.hold_reentry("a1", true, false).contains(HARDEN));
+    assert!(ledger.hold_reentry("a1", false, true).contains(PLAN));
     ledger.take_due(&idle(session("a1", Some(PLAN))));
-    assert!(!ledger.hold_reentry("a1", false).contains(PLAN));
-    assert!(ledger.hold_reentry("a1", false).contains(HARDEN));
+    assert!(!ledger.hold_reentry("a1", false, false).contains(PLAN));
+    assert!(ledger.hold_reentry("a1", false, false).contains(HARDEN));
+    assert!(!ledger.hold_reentry("a1", false, true).contains(HARDEN));
     ledger.take_due(&idle(session("a1", Some(HARDEN))));
-    assert!(!ledger.hold_reentry("a1", false).contains(HARDEN));
-    assert!(ledger.hold_reentry("b2", false).contains(HARDEN));
+    assert!(!ledger.hold_reentry("a1", false, false).contains(HARDEN));
+    assert!(ledger.hold_reentry("b2", false, false).contains(HARDEN));
     assert!(!ledger
-        .hold_reentry("b2", false)
+        .hold_reentry("b2", false, false)
         .contains(ProposalHold::Plan(PlanHold::PlanOnlyAwaitingApproval)));
 }
 

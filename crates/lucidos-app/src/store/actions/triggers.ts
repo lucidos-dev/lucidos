@@ -88,19 +88,21 @@ function loadedWithout(list: Loadable<TriggerInfo[]>, triggerId: string): boolea
   return list.status === 'loaded' && !list.data.some((t) => t.id === triggerId);
 }
 
-export async function navigateToTrigger(triggerId: string, source?: string): Promise<void> {
+export async function navigateToTrigger(triggerId: string, source?: string, signal?: AbortSignal): Promise<void> {
   const from = source ? ` (requested by ${source})` : '';
   const loadFailed = `Couldn't open trigger "${triggerId}"${from}: triggers failed to load`;
 
   if (triggers.value.status !== 'loaded') await loadTriggers();
+  if (signal?.aborted) return;
   if (loadedWithout(triggers.value, triggerId)) {
     const snapshot = triggers.value;
     await loadTriggers();
     if (triggers.value.status === 'failed') {
       triggers.value = snapshot;
-      showToast(loadFailed, 'error');
+      if (!signal?.aborted) showToast(loadFailed, 'error');
       return;
     }
+    if (signal?.aborted) return;
     if (loadedWithout(triggers.value, triggerId)) {
       showToast(`Trigger "${triggerId}" no longer exists${from}`, 'error');
       return;

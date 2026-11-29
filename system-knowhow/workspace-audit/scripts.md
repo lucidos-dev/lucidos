@@ -21,6 +21,12 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 
 ## Checks
 
+- **A Pi spawn read as a started session.** The spawn's reply does not say whether pi started. Pi needs a Vertex provider and a usable pi binary in the destination workspace.
+  Flag a script that reports success on the reply to `lucidos spawn-thread --coding-agent pi` alone as **stale**.
+  The target thread's `SessionStarted` or `ResponseFailed` is the evidence. See `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.
+- **An arming report read only through its first page.** A `lucidos await-event`
+  script can receive `pending_cards.next_after`. Check that it follows the
+  continuation with `lucidos event-waits pending-cards` before acting on the set.
 - **A handed-off Apply retried as a failed push.** Treat a queued response as pending and follow its outcome through the source thread.
 - **Plan marker scripts expecting thread evidence from a terminal.** A CLI call outside a coding-agent thread writes the marker alone.
   See `system-knowhow/lucidos-cli/subcommands-11.md` § `lucidos planned mark`.
@@ -41,6 +47,7 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 - **Retrying a spawn that awaits permission.** The CLI explains direct fallback on stderr, including a generic note when gateway routing cannot carry the workspace name.
   Follow `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`; waiting for Allow is not a failed delivery.
   A routed spawn whose `remote_start` names the target owner's card is waiting too. Flag scripts that spawn again on it as **broken**.
+  A routed spawn can succeed with `link: null` on an older engine. Preserve its returned thread ID and avoid retrying it.
 
 - **Trigger scripts working around a grant card.** Check trigger writes against `system-knowhow/lucidos-cli/subcommands-5.md` § `lucidos ask-permission <action> --trigger <id> --reason <R>`.
   Flag scripts that pass relative or home-folder grant paths, or rerun a trigger before the owner answers, as **broken**.
@@ -120,6 +127,9 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
 Per `system-knowhow/lucidos-cli.md`:
 
 - Writes to `data/` go through `lucidos data write`, not raw HTTP and not open-coded paths under `$LUCIDOS_WORKSPACE/data/`. Do not flag a script's own runtime state (a cursor, a last-seen id) written directly under `data/artifacts/<plugin-id>/` or `data/triggers/<slug>/state/`. That is the intended pattern, per `system-knowhow/plugins/authoring-a-marketplace.md` § "Where a plugin keeps its runtime state".
+- Flag a script that automatically repeats a data write after a CLI timeout.
+  Check `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write`.
+  Compare any restart retry logic with `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Waiting through an engine restart.
 - Domain events go through `lucidos events emit` / `lucidos events query`.
 - External API calls go through `lucidos proxy <name>` when the workspace owns a credential for the service. The patterns are the `cross-cutting` section's. A script adds one consequence: a credential in argv also lands in shell history.
 - No hardcoded absolute paths to a specific workspace.
@@ -177,3 +187,7 @@ Three rules the rewrite has to follow:
 Run `lucidos diagnostic-log query` to investigate script failures that appear in Lucidos logs.
 See [Agent Sandbox](../agent-sandbox.md) for the access rules.
 A maintainer bundle omits legacy log text; its absence does not establish an audit finding.
+
+- **Agent-started frontend preview processes.** Use `lucidos frontend-preview start` so the engine supervises the process beyond the agent turn.
+  Flag procedures starting Vite directly as **broken** when they promise a preview that outlives that turn.
+  Reference: `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.

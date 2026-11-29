@@ -69,11 +69,14 @@ describe('makeOrderSaver', () => {
     const { drawn, answers, saver } = harness();
     const before = saver.readStarted();
     const done = saver.reorder(['b', 'a']);
+    const during = saver.readStarted();
+    expect(during).not.toBe(before);
     saver.stored(['a', 'b'], before);
-    saver.stored(['a', 'b'], saver.readStarted());
+    saver.stored(['a', 'b'], during);
     answers[0].resolve();
     await done;
     saver.stored(['a', 'b'], before);
+    saver.stored(['a', 'b'], during);
     expect(drawn).toEqual([['b', 'a']]);
     saver.stored(['x'], saver.readStarted());
     expect(drawn[drawn.length - 1]).toEqual(['x']);

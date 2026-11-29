@@ -86,19 +86,25 @@ impl EventBus {
         }
         let mut append = self.begin_append().await?;
         Self::lock_thread_append(&mut append.tx, thread_id).await?;
-        // INVARIANT: Message identities are workspace-wide, including concurrent requests
-        // naming different threads.
-        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
-            .bind(0x6f72_6469_i32)
-            .bind(message_id.to_string())
-            .execute(&mut *append.tx)
-            .await?;
-        if let Some(receipt) = read_receipt(&mut *append.tx, &intent, &actor).await? {
+        lock_ordinary_message(&mut append.tx, message_id).await?;
+        let (receipt, used_id): (Option<serde_json::Value>, bool) = sqlx::query_as(
+            "SELECT (
+                 SELECT payload FROM events WHERE event_type = 'OrdinarySubmissionAccepted'
+                 AND payload->'data'->>'message_event_id' = ($1::uuid)::text
+             ), EXISTS (SELECT 1 FROM events WHERE id = $1)",
+        )
+        .bind(message_id)
+        .fetch_one(&mut *append.tx)
+        .await?;
+        if let Some(receipt) = decode_receipt(receipt, &intent, &actor)? {
             append.tx.rollback().await?;
             return Ok(OrdinaryAcceptance {
                 receipt,
                 replayed: true,
             });
+        }
+        if used_id {
+            return Err("ordinary_retry_identity_conflict".into());
         }
         if expected_epoch.is_none() {
             let saved_input: bool = sqlx::query_scalar(
@@ -217,6 +223,14 @@ async fn read_receipt<'e>(
     let payload: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT payload FROM events WHERE event_type='OrdinarySubmissionAccepted' AND payload->'data'->>'message_event_id'=$1",
     ).bind(message_id.to_string()).fetch_optional(executor).await?;
+    decode_receipt(payload, intent, actor)
+}
+
+fn decode_receipt(
+    payload: Option<serde_json::Value>,
+    intent: &OrdinarySubmissionIntent,
+    actor: &MessageOrigin,
+) -> Result<Option<OrdinarySubmissionReceipt>, Box<dyn std::error::Error + Send + Sync>> {
     let Some(payload) = payload else {
         return Ok(None);
     };
@@ -235,10 +249,22 @@ async fn read_receipt<'e>(
         return Err("ordinary_retry_identity_conflict".into());
     }
     Ok(Some(OrdinarySubmissionReceipt {
-        event_id: message_id,
+        event_id: intent.message_event_id,
         entry_id,
         compose,
     }))
+}
+
+pub(super) async fn lock_ordinary_message(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(0x6f72_6469_i32)
+        .bind(id.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 pub fn ordinary_message_id(

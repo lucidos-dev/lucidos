@@ -113,3 +113,5 @@ mod integration_recovery_tests;
 #[cfg(test)]
 #[path = "../agent_recovery_integration_tests/startup.rs"]
 mod integration_startup_tests;
+
+pub use super::chat::process::parked_hook_starts::resume_answered_hook_starts_on_startup;

@@ -1,3 +1,4 @@
+import { AGENT_CATALOG } from '@lucidos/agent-catalog';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ComponentChildren } from 'preact';
 import {
@@ -5,7 +6,7 @@ import {
 } from '../../api/client';
 import { createTrigger } from '../../api/client/triggers';
 import type {
-  ApiResult, Band, CodingAgent, IntelligenceLadder, LadderSurface, ServedIntelligenceRung, LongPromptShare,
+  ApiResult, Band, CodingAgentLadderSurface, IntelligenceLadder, LadderSurface, ServedIntelligenceRung, LongPromptShare,
 } from '../../api/types';
 import { useLoadableFetch } from '../../hooks/useLoadableFetch';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
@@ -23,23 +24,26 @@ import { ListSkeletonOf, SkBlock, SkText, useSkeleton } from '../shared/Skeleton
 import { ToggleIconButton } from '../shared/ToggleIconButton';
 import {
   draggedRung, keepPricesCurrentTrigger, KEEP_PRICES_CURRENT_SLUG, LADDER_SURFACES, ladderAnchor, ladderOverride,
-  movedRung, percent, starredLadder, toggledRung, type PriceCheckCadence,
+  movedRung, percent, starredLadder, toggledRung, type DisplayedLadderSurface, type PriceCheckCadence,
 } from './intelligenceLadder';
 import { useRowDrag } from '../../hooks/useRowDrag';
 
 interface PageData {
-  ladders: Record<LadderSurface, IntelligenceLadder>;
+  ladders: Record<DisplayedLadderSurface, IntelligenceLadder>;
   pricesChecked: string;
 }
 
 async function loadPage(): Promise<PageData> {
-  const [chat, claudeCode, codex, prices] = await Promise.all([
+  const [chat, prices, ...agentLadders] = await Promise.all([
     getChatLadder(),
-    getCodingAgentLadder('claude-code'),
-    getCodingAgentLadder('codex'),
     getModelPrices(),
+    ...AGENT_CATALOG.map((agent) => getCodingAgentLadder(agent.id)),
   ]);
-  return { ladders: { chat, 'claude-code': claudeCode, codex }, pricesChecked: prices.checked };
+  const ladders = {
+    chat,
+    ...Object.fromEntries(AGENT_CATALOG.map((agent, i) => [agent.id, agentLadders[i]!])),
+  } as Record<DisplayedLadderSurface, IntelligenceLadder>;
+  return { ladders, pricesChecked: prices.checked };
 }
 
 async function write(what: string, request: Promise<ApiResult>): Promise<boolean> {
@@ -56,7 +60,7 @@ async function write(what: string, request: Promise<ApiResult>): Promise<boolean
   }
 }
 
-function ladderPref(surface: LadderSurface): string {
+function ladderPref(surface: DisplayedLadderSurface): string {
   return surface === 'chat' ? CHAT_LADDER_PREF : LADDER_PREFS[surface].ladder;
 }
 
@@ -140,6 +144,7 @@ export function IntelligencePage() {
             return (
               <LadderBlock
                 key={surface}
+                surface={surface}
                 name={name}
                 ladder={stars[surface]?.ladder ?? edits[surface] ?? served}
                 pending={edits[surface] !== undefined || stars[surface] !== undefined}
@@ -314,7 +319,7 @@ function LadderSection({
   footer,
   children,
 }: {
-  surface: LadderSurface;
+  surface: DisplayedLadderSurface;
   name: string;
   customised: boolean;
   controls?: ComponentChildren;
@@ -367,6 +372,7 @@ export function offLadderDefault(ladder: IntelligenceLadder): string | null {
 }
 
 function LadderBlock({
+  surface,
   name,
   ladder,
   pending,
@@ -375,6 +381,7 @@ function LadderBlock({
   setLadder,
   header,
 }: {
+  surface: DisplayedLadderSurface;
   name: string;
   ladder: IntelligenceLadder;
   pending: boolean;
@@ -384,7 +391,6 @@ function LadderBlock({
   header: ComponentChildren;
 }) {
   const [showOff, setShowOff] = useState(false);
-  const surface = ladder.surface;
   const offCount = ladder.rungs.filter((r) => !r.on).length;
   const ladderWhat = `the ${name} intelligence ladder`;
   const offDefault = offLadderDefault(ladder);
@@ -496,7 +502,7 @@ function SortNotice({ surface, name }: { surface: LadderSurface; name: string })
   );
 }
 
-function CopyFromChatButton({ agent, name }: { agent: CodingAgent; name: string }) {
+function CopyFromChatButton({ agent, name }: { agent: CodingAgentLadderSurface; name: string }) {
   const [copying, setCopying] = useState(false);
   const copy = async () => {
     const ok = await showConfirm(

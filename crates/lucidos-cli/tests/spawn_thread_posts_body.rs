@@ -180,6 +180,55 @@ async fn spawn_thread_relation_child_posts_parent_fields_in_body() {
     assert!(body.get("caller_event_id").is_none());
 }
 
+/// A dev server on `[::1]` can share the engine's port, because the engine binds
+/// `127.0.0.1` only. Naming `localhost` then reaches that server, which answers
+/// the spawn with an empty 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_thread_reaches_the_engine_when_another_server_holds_ipv6_loopback() {
+    let (port, captured) = start_capture_server().await;
+    let Ok(impostor) = tokio::net::TcpListener::bind(("::1", port)).await else {
+        eprintln!("skipped: this host cannot bind [::1]:{port}");
+        return;
+    };
+    tokio::spawn(async move {
+        let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
+        axum::serve(impostor, app).await.unwrap();
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let caller = tmp.path().join("dev");
+    write_ports_file(&caller, port);
+    let output = cli(env!("CARGO_BIN_EXE_lucidos"))
+        .args([
+            "spawn-thread",
+            "--to",
+            "dev",
+            "--cc",
+            "--relation",
+            "child",
+            "--message",
+            "spawn cc subtask",
+            "--insecure-http",
+        ])
+        .env("LUCIDOS_WORKSPACE", &caller)
+        .env("LUCIDOS_THREAD_ID", uuid::Uuid::new_v4().to_string())
+        .env("LUCIDOS_EVENT_ID", uuid::Uuid::new_v4().to_string())
+        .env_remove("LUCIDOS_REPO")
+        .env("LUCIDOS_WORKSPACES_ROOT", tmp.path())
+        .current_dir(&caller)
+        .output()
+        .expect("spawn cli");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        captured.lock().unwrap().is_some(),
+        "the engine got the spawn"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawn_thread_codex_shortcut_posts_coding_agent_body() {
     let (port, captured) = start_capture_server().await;

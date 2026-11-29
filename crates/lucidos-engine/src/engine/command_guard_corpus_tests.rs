@@ -70,7 +70,6 @@ fn audit_secret_rows_are_owned_by_the_executing_boundary() {
                     "{}: {mode:?}, truncation={truncation}: {verdict:?}",
                     case.id
                 );
-                // Detection remains available to steer a kernel refusal.
                 assert!(paths.command(&case.command), "{}", case.id);
             }
         }

@@ -411,7 +411,7 @@ pub fn router() -> Router<AppState> {
         .route("/snapshots/:handle/restore", post(restore::restore))
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 pub(crate) fn assert_restore_slot_busy(database_url: &str, slots: &snapshot::ArchiveJobSlot) {
     let error = Session::open_for_database(
         database_url,

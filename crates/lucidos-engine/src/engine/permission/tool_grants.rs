@@ -1,14 +1,3 @@
-//! *Tool grants*: the permission grants the three tool cards store, held as
-//! `permissions` rows that carry their grant file line as `pattern`.
-//!
-//! The rows are the authority. Each lane's gate reads its lines here and
-//! matches them with its own predicate, so a line means exactly what it meant
-//! in the file. A standing grant belongs to the workspace, and "Allow for this
-//! thread" is a row held by that thread.
-//!
-//! Legacy grant files are read at boot and removed after their imports commit.
-//! The gates and Settings use the store for every subsequent read and write.
-
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -25,25 +14,19 @@ use crate::engine::thread_events::{
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Serializes read-modify-write changes to standing grants.
 pub(crate) static STANDING_LOCK: Mutex<()> = Mutex::const_new(());
 
-/// The unique index that lets each grant file be imported once.
 const IMPORTED_UNIQUE_INDEX: &str = "events_grant_file_imported_unique";
 
 pub use crate::engine::thread_events::permission::{lane_action, lane_of};
 
-/// The lines a lane's gate matches for one thread.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GrantedLines {
-    /// The workspace's standing grants.
     pub standing: Vec<String>,
-    /// The thread's own "Allow for this thread" grants.
     pub thread: Vec<String>,
 }
 
 impl GrantedLines {
-    /// Whether either set holds `pattern` exactly.
     pub fn contains(&self, pattern: &str) -> bool {
         self.standing
             .iter()
@@ -52,8 +35,6 @@ impl GrantedLines {
     }
 }
 
-/// The lines `file`'s gate matches for `thread_id`. A store read failure
-/// grants nothing, so the gate asks instead.
 pub async fn granted_lines(
     bus: &EventBus,
     file: GrantFile,
@@ -95,7 +76,6 @@ async fn live_lines(
     Ok(lines)
 }
 
-/// The workspace's live standing lines for `file`, oldest first.
 pub async fn standing_lines(pool: &sqlx::PgPool, file: GrantFile) -> Result<Vec<String>, BoxError> {
     Ok(live_lines(pool, file, None).await?.standing)
 }
@@ -111,7 +91,7 @@ async fn is_imported(pool: &sqlx::PgPool, file: GrantFile) -> Result<bool, sqlx:
     .await
 }
 
-/// Consume the legacy inputs before recovery can resume a session.
+/// INVARIANT: Consume the legacy inputs before recovery can resume a session.
 pub async fn import_legacy_files(bus: &EventBus, dir: &Path) {
     for file in GrantFile::ALL {
         let _guard = STANDING_LOCK.lock().await;
@@ -127,7 +107,7 @@ pub async fn import_legacy_files(bus: &EventBus, dir: &Path) {
     }
 }
 
-/// Close old review cards before the card queue starts. Every one was an
+/// INVARIANT: Close old review cards before the card queue starts. Every one was an
 /// engine card on the chat channel, so there is no parked caller to resume.
 async fn retire_legacy_reviews(bus: &EventBus) -> Result<(), BoxError> {
     let cards: Vec<(Uuid, String)> = sqlx::query_as(
@@ -160,7 +140,7 @@ async fn retire_legacy_reviews(bus: &EventBus) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Stamp each lane at its first boot, even when no legacy file exists.
+/// INVARIANT: Stamp each lane at its first boot, even when no legacy file exists.
 /// Once stamped, a leftover or reappearing file needs only cleanup.
 async fn import_locked(bus: &EventBus, dir: &Path, file: GrantFile) -> Result<(), BoxError> {
     let path = dir.join(file.file_name());
@@ -202,7 +182,7 @@ fn read_legacy_file(path: &Path) -> Result<Option<String>, std::io::Error> {
     }
 }
 
-/// The coding-agent lane kept its "Allow for this thread" grants as resolution
+/// INVARIANT: The coding-agent lane kept its "Allow for this thread" grants as resolution
 /// events and rebuilt them per thread. Each becomes a thread-held row once.
 ///
 /// `r.thread_id = q.thread_id` is a trust boundary: only events the engine wrote
@@ -229,7 +209,7 @@ async fn import_coding_agent_thread_allows(bus: &EventBus) -> Result<(), BoxErro
     .fetch_all(bus.pool())
     .await?;
     for (thread_id, request_id, pattern) in rows {
-        // Older cards stamped patterns unscreened. One that is refused now is
+        // INVARIANT: Older cards stamped patterns unscreened. One that is refused now is
         // left out, so it cannot block the import of every other grant.
         if refuse_control_characters(std::slice::from_ref(&pattern)).is_err() {
             crate::log_legacy!(
@@ -251,7 +231,6 @@ async fn import_coding_agent_thread_allows(bus: &EventBus) -> Result<(), BoxErro
     Ok(())
 }
 
-/// Who answered a tool card, and how they picked.
 #[derive(Clone, Debug)]
 pub struct AnsweredBy {
     pub actor: Option<MessageOrigin>,
@@ -259,7 +238,6 @@ pub struct AnsweredBy {
 }
 
 impl AnsweredBy {
-    /// A tap on the card itself.
     pub fn tap(actor: Option<MessageOrigin>) -> Self {
         Self {
             actor,
@@ -268,8 +246,6 @@ impl AnsweredBy {
     }
 }
 
-/// Record a tool card's "Allow for this thread": a row `thread_id` holds,
-/// carrying `pattern`. `request_id` names the card.
 pub async fn grant_for_thread(
     bus: &EventBus,
     file: GrantFile,
@@ -297,8 +273,6 @@ pub async fn grant_for_thread(
     Ok(())
 }
 
-/// Record a tool card's allow pick of `scope`, carrying `pattern`: a thread
-/// grant for `Session`, else a standing line.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_card_allow(
     bus: &EventBus,
@@ -326,25 +300,18 @@ pub async fn record_card_allow(
     }
 }
 
-/// One change to a lane's standing grants.
 pub enum StandingChange<'a> {
-    /// Grant these lines too.
     Add(&'a [String]),
-    /// Revoke these lines.
     Remove(&'a [String]),
-    /// The standing lines become exactly these.
     Replace(&'a [String]),
 }
 
-/// What made a standing change, as the audit row and new rows record it.
 pub struct ChangedBy {
     pub source: GrantSource,
     pub thread_id: Option<Uuid>,
     pub actor: Option<MessageOrigin>,
 }
 
-/// Apply `change` to the stored standing grants. Returns `Ok(false)` when
-/// the set was already current.
 pub async fn change_standing(
     bus: &EventBus,
     file: GrantFile,
@@ -400,8 +367,6 @@ async fn emit_standing(
     Ok(())
 }
 
-/// `live`, then each of `lines` it lacks, sorted. New rows share one grant
-/// time and the table orders them by pattern.
 fn with_added(live: &[String], lines: &[String]) -> Vec<String> {
     let added: BTreeSet<&String> = lines.iter().filter(|l| !live.contains(l)).collect();
     live.iter()
@@ -414,7 +379,6 @@ fn as_set(lines: &[String]) -> BTreeSet<&str> {
     lines.iter().map(String::as_str).collect()
 }
 
-/// Keep a stored pattern representable as one line in the Settings editor.
 fn refuse_control_characters(lines: &[String]) -> Result<(), BoxError> {
     match lines.iter().find(|l| l.chars().any(char::is_control)) {
         Some(line) => {

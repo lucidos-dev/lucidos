@@ -24,6 +24,7 @@ import { tooltipWithShortcut } from '../../store/actions/keybindings';
 import { getDraft } from '../../store/composeDrafts';
 import { askSideQuestion, routeSideQuestion, sideQuestionModeOn } from '../../store/sideQuestions';
 import { ComposeDestinationRow } from './ComposeDestinationRow';
+import { pickAnswer } from './QuestionCard';
 import { followAnsweredQuestion, followCanceledTurn, followSentMessage, followSideQuestion } from './scrollState';
 import { CaptureIcon, CheckIcon, ImageIcon, CameraIcon, FileIcon, CloseIcon, ClearIcon, GlobeIcon, SendArrowIcon, StopIcon, WarningIcon } from '../shared/icons';
 import { BlobImage } from '../shared/BlobImage';
@@ -32,7 +33,7 @@ import {
   codingAgentMenuAction, composerRowMembers, isComposeContext, LazyCodingAgentControlMenu, PromptActionsRight, promptRowToggles,
   sideQuestionToggleAction,
 } from './PromptRowControls';
-import { CODING_AGENT_MENU_FOLD_KEY, menuCodingAgent } from './ControlMenuTrigger';
+import { CODING_AGENT_MENU_FOLD_KEY } from './ControlMenuTrigger';
 import { LazyRungControl } from './LazyRungControl';
 import { RUNG_FOLD_KEY, RungMenuIcon } from './RungButtons';
 import { renderHeaderAction, renderMenuAction, type HeaderActionSpec } from '../layout/headerActions';
@@ -51,7 +52,7 @@ import { HoldStrip } from './HoldStrip';
 import { mentionCandidates, mentionQueryAt, type MentionCandidate } from './mentions';
 import { mentionableUsers, mentionsEnabled } from '../../store/actions/users';
 import { useAgentPaused } from '../../hooks/useAgentPaused';
-import { CODING_AGENT_NAME } from './agentExitCopy';
+import { CODING_AGENT_LABEL, CODING_AGENT_NAME } from '../../utils/formatChannel';
 import { LUCIDOS_AGENT_LABEL } from '../../store/thread-events';
 import { lazyComponent } from '../../utils/lazyComponent';
 export * from './prompt-input-helpers';
@@ -61,7 +62,7 @@ import { threadEntryFocusTarget } from './choiceCardNav';
 import { focusIntoPane } from '../layout/paneFocus';
 import { syncTextareaValue, promptCaretRequest, requestPromptCaret, placeTextareaCaret } from './promptValueSync';
 import { endPromptHistory, sentPrompts, stepPromptHistory } from './promptHistory';
-import { effectiveCodingAgentBackend, effectiveSendMode } from './promptToggleMode';
+import { effectiveCodingAgentBackend, effectiveSendMode, hasNativeSlashMenu } from './promptToggleMode';
 import { resizeTextarea, remeasureTextarea, isTextareaHeightAnimating, useFontMetricsResize, useWidthRemeasure, animateTextareaHeightFrom, easeEmptiedTextarea, remeasureTextareaForPlaceholder } from './promptResize';
 import { isMobile } from '../../utils/viewport';
 import { cameraIsAvailable } from '../../utils/platform';
@@ -310,8 +311,11 @@ export function PromptInput() {
     mentionThreadId ? threadMap.value.get(mentionThreadId) : undefined,
     resolveCodingAgent(mentionThreadId),
   );
+  const mentionAgent = mentionBackend === null
+    ? LUCIDOS_AGENT_LABEL
+    : mentionBackend ? CODING_AGENT_NAME[mentionBackend] : CODING_AGENT_LABEL;
   const mentionOffer = mention && mentionsEnabled.value
-    ? mentionCandidates(mention.query, mentionableUsers.value, mentionBackend ? CODING_AGENT_NAME[mentionBackend] : LUCIDOS_AGENT_LABEL)
+    ? mentionCandidates(mention.query, mentionableUsers.value, mentionAgent)
     : [];
 
   function autoResize() {
@@ -391,7 +395,11 @@ export function PromptInput() {
       } else if (threadId) {
         return sendFollowup(threadId, msg, imageHashes, { useCodingAgent: intent.useCodingAgent || undefined, context: intent.context, focus: shouldFocus });
       } else {
-        return sendMessage(msg, imageHashes, { useCodingAgent: intent.useCodingAgent || undefined, context: intent.context, focus: shouldFocus });
+        return sendMessage(msg, imageHashes, {
+          useCodingAgent: intent.useCodingAgent || undefined,
+          context: intent.context,
+          focus: shouldFocus,
+        });
       }
     });
 
@@ -449,6 +457,14 @@ export function PromptInput() {
       return;
     }
     const thread = threadId ? threadMap.value.get(threadId) : undefined;
+    const question = findLatestPendingQuestion(thread);
+    if (!sideQuestionMode && threadId && question?.hookInput && thread && effectiveThreadStatus(thread) === 'waiting_for_user_answer') {
+      if (currentImages.length || uploadInFlight) {
+        showToast('Answer this hook with text or choose an option on its card.', 'info');
+        return;
+      }
+      return submitHookReply(threadId, question.toolUseId, msg);
+    }
     const useCodingAgent = effectiveSendMode(thread) === 'claude_code';
     const sideQuestion = routeSideQuestion(msg, {
       started: threadId !== null && thread !== undefined && thread.meta.state !== 'composing',
@@ -490,6 +506,12 @@ export function PromptInput() {
 
     armCancelSettle();
     await beginSend(threadId, thread, msg, currentImages, { useCodingAgent, context });
+    restoreComposerFocus();
+  }
+
+  async function submitHookReply(threadId: string, toolUseId: string, text: string) {
+    const outcome = await pickAnswer(threadId, toolUseId, { kind: 'FreeText', text });
+    if (outcome === 'sent') endPromptHistory(threadId);
     restoreComposerFocus();
   }
 
@@ -546,7 +568,7 @@ export function PromptInput() {
     setMention(mentionsEnabled.value ? mentionQueryAt(val, el.selectionStart ?? val.length) : null);
     const tid = focusedThreadId.value;
     const thread = tid ? threadMap.value.get(tid) : undefined;
-    const isClaudeCodeMode = effectiveCodingAgentBackend(thread, resolveCodingAgent(tid)) === 'claude-code';
+    const isClaudeCodeMode = hasNativeSlashMenu(effectiveCodingAgentBackend(thread, resolveCodingAgent(tid)));
     if (opensSlashMenu(val, isClaudeCodeMode)) {
       writeComposerValue(el, '');
       autoResize();
@@ -845,6 +867,10 @@ export function PromptInput() {
 
   function cancelExchangeForTarget() {
     if (isCancelSettling()) return;
+    if (focusedTid && pendingQ?.hookInput) {
+      void pickAnswer(focusedTid, pendingQ.toolUseId, { kind: 'Canceled' });
+      return;
+    }
     const targetId = cancelTargetId;
     if (!targetId) return;
     const targetQuestionId = findLatestPendingQuestion(focusedThread)?.toolUseId;
@@ -906,7 +932,7 @@ export function PromptInput() {
     </button>
   ) : null;
 
-  const pendingRung = !inComposeContext && !promptCodingAgent && ['running', 'waiting_for_user_answer', 'paused'].includes(focusedStatus)
+  const pendingRung = !inComposeContext && promptCodingAgent === null && ['running', 'waiting_for_user_answer', 'paused'].includes(focusedStatus)
     && chatTurnSelection(focusedThreadId.value ?? undefined).pending;
   const rungDisabledReason = answersCard && promptCodingAgent
     ? 'Answer or cancel the pending question or permission request before changing the model and effort'
@@ -1021,9 +1047,7 @@ export function PromptInput() {
     },
   } : null;
   const members = composerRowMembers({
-    codingAgentMenu: promptCodingAgent === null ? null : codingAgentMenuAction(
-      menuCodingAgent(promptCodingAgent, codingAgentControlThreadId, composeControlThreadId),
-    ),
+    codingAgentMenu: promptCodingAgent ? codingAgentMenuAction(promptCodingAgent) : null,
     attachImage: attachImageAction,
     readouts,
     wipPreview: wipPreviewAction(focusedThread),
@@ -1032,7 +1056,7 @@ export function PromptInput() {
       promptCodingAgent, focusedThread,
       sideQuestionRefusal === null ? sideQuestionToggleAction(sideQuestionMode, toggleSideQuestionMode) : null,
     ),
-    rung: {
+    rung: promptCodingAgent === undefined ? null : {
       key: RUNG_FOLD_KEY,
       dataRole: 'rung-control',
       label: pendingRung ? 'Model and effort *' : 'Model and effort',

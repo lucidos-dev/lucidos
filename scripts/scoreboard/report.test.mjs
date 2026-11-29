@@ -55,8 +55,10 @@ test('the database URL becomes PG variables, read-only, and never an argument', 
 });
 
 test('arguments: days, json, and nothing unknown', () => {
-  assert.deepEqual(parseArgs(['--days', '30', '--json']), { days: 30, json: true, timingsLog: null, cargoSuites: [] });
+  assert.deepEqual(parseArgs(['--days', '30', '--json']), { days: 30, json: true, timingsLog: null, cargoSuites: [], slotLabels: new Map() });
   assert.deepEqual(parseArgs(['--cargo-suites', 'crates lint']).cargoSuites, ['crates', 'lint']);
+  const labels = parseArgs(['--slot-labels', 'engine\tengine test build\nengine\tengine tests']).slotLabels;
+  assert.deepEqual(labels.get('engine'), ['engine test build', 'engine tests']);
   assert.throws(() => parseArgs(['--days', 'week']), /whole number/);
   assert.throws(() => parseArgs(['--since']), /unknown argument/);
 });
@@ -111,4 +113,45 @@ test('lab medians and counts are displayed per host and run', () => {
   const text = formatText(report);
   assert.match(text, /first-host.*linux arm64.*10 cores.*48 GiB.*rustc 1.*build.*2 seconds.*3/);
   assert.match(text, /second-host.*darwin arm64.*8 cores.*32 GiB.*v24.*setup.*deferred/);
+});
+
+test('the report shows lane components, predecessor gaps and slot join coverage', () => {
+  const at = '2026-11-02T12:00:00Z';
+  const round = {
+    seq: 1, at, type: 'HardenRunCompleted', thread: 'thread-a',
+    data: { head_sha: 'aaaa', iteration: 1, suites: {
+      round: 'full', codegen_step: { start: 100, end: 103, exit: 0 },
+      suites: {
+        crates: { queued: 100, start: 104, end: 110, exit: 0 },
+        confinement: { queued: 100, start: 111, end: 115, exit: 0 },
+      },
+    } },
+  };
+  const release = {
+    seq: 2, at: '1970-01-01T00:01:49Z', type: 'BuildSlotReleased',
+    data: { label: 'crates slot', wait_ms: 1000, hold_ms: 3000 },
+  };
+  const harden_suites = suiteTimings([round, release], {
+    observedAt: at, days: 7, cargoSuites: ['crates', 'confinement'],
+    slotLabels: new Map([['crates', ['crates slot']]]),
+  });
+  const lane = harden_suites.lane_waits.confinement;
+  assert.equal(lane.rounds, 1);
+  assert.deepEqual(lane.slot_join, { joined: 1, eligible: 1 });
+  assert.deepEqual(lane.immediate_predecessor.counts, { crates: 1 });
+  assert.equal(lane.by_predecessor.crates.slot_wait_s.n, 1);
+  assert.deepEqual(Object.values(lane.seconds).map((s) => s.n), [1, 1, 1, 1, 1]);
+
+  const text = formatText({
+    ...buildScoreboard(fixture.events, { observedAt: fixture.observed_at, days: 7 }),
+    harden_suites,
+    main_check_seconds: {},
+    lane_batches: {},
+    github_build_seconds: { unavailable: 'no timings log' },
+    perf_samples: { unavailable: 'no diagnostic log', notes: [] },
+  });
+  assert.match(text, /Cargo lane wait for confinement, full rounds \(seconds\)/);
+  assert.match(text, /1\/1 eligible rounds/);
+  assert.match(text, /refused_gate\s+too few \(n=1\)/);
+  assert.match(text, /Immediate predecessor: crates \(1\). Gap: too few \(n=1\)/);
 });

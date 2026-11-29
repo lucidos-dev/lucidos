@@ -20,6 +20,13 @@ export function parseFlag(raw: string): boolean | null {
 
 // One export per key, so a bundle imports only what it reads.
 
+export const PREF_WEBHOOK_PUBLIC_URL = {
+  key: "webhook_public_url",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
 export const PREF_LANGUAGE = {
   key: "language",
   scope: "global",
@@ -543,7 +550,7 @@ export const PREF_CODING_AGENT_DEFAULT = {
   key: "coding_agent_default",
   scope: "global",
   type: "enum",
-  values: ["claude-code", "codex"],
+  values: ["claude-code", "codex", "pi"],
   fallback: "claude-code",
 } as const;
 
@@ -556,6 +563,13 @@ export const PREF_CODING_AGENT_CLAUDE_PATH = {
 
 export const PREF_CODING_AGENT_CODEX_PATH = {
   key: "coding_agent_codex_path",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_CODING_AGENT_PI_PATH = {
+  key: "coding_agent_pi_path",
   scope: "global",
   type: "text",
   fallback: null,
@@ -630,11 +644,26 @@ export const PREF_MODEL_CODEX = {
   fallback: "gpt-6.2-sol",
 } as const;
 
+export const PREF_MODEL_PI = {
+  key: "model_pi",
+  scope: "global",
+  type: "coding-agent-model",
+  fallback: "gemini-4-neon",
+} as const;
+
 export const PREF_REASONING_CODEX = {
   key: "reasoning_codex",
   scope: "global",
   type: "enum",
   values: ["low", "medium", "high", "xhigh", "max"],
+  fallback: "medium",
+} as const;
+
+export const PREF_REASONING_PI = {
+  key: "reasoning_pi",
+  scope: "global",
+  type: "enum",
+  values: ["low", "medium", "high", "xhigh"],
   fallback: "medium",
 } as const;
 
@@ -654,6 +683,13 @@ export const PREF_INTELLIGENCE_LADDER_CLAUDE_CODE = {
 
 export const PREF_INTELLIGENCE_LADDER_CODEX = {
   key: "intelligence_ladder_codex",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_INTELLIGENCE_LADDER_PI = {
+  key: "intelligence_ladder_pi",
   scope: "global",
   type: "text",
   fallback: null,
@@ -809,6 +845,13 @@ export const PREF_COMMAND_GUARD = {
   fallback: "true",
 } as const;
 
+export const PREF_TERMINAL_ENABLED = {
+  key: "terminal_enabled",
+  scope: "global",
+  type: "flag",
+  fallback: "false",
+} as const;
+
 export const PREF_COMMAND_GUARD_JUDGE = {
   key: "command_guard_judge",
   scope: "global",
@@ -931,13 +974,6 @@ export const PREF_VOICE_INPUT_DEVICE = {
   fallback: null,
 } as const;
 
-export const PREF_NETWORK_BIND = {
-  key: "network_bind",
-  scope: "global",
-  type: "text",
-  fallback: null,
-} as const;
-
 export const PREF_ENGINE_SWITCH_DISMISSED_BUILD = {
   key: "engine_switch_dismissed_build",
   scope: "global",
@@ -1008,6 +1044,13 @@ export const PREF_PROVIDER_ENABLED_CHATGPT_PLAN = {
   fallback: "true",
 } as const;
 
+export const PREF_PROVIDER_ENABLED_GITHUB_COPILOT = {
+  key: "provider_enabled_github_copilot",
+  scope: "global",
+  type: "flag",
+  fallback: "true",
+} as const;
+
 export const PREF_PROVIDER_ENABLED_TYPESAFE = {
   key: "provider_enabled_typesafe",
   scope: "global",
@@ -1072,6 +1115,7 @@ export const PREF_SYSTEM_ONE_OPENROUTER_MODEL = {
 } as const;
 
 export const PREFERENCE_CATALOG = {
+  "webhook_public_url": PREF_WEBHOOK_PUBLIC_URL,
   "language": PREF_LANGUAGE,
   "timezone": PREF_TIMEZONE,
   "chat_model": PREF_CHAT_MODEL,
@@ -1142,6 +1186,7 @@ export const PREFERENCE_CATALOG = {
   "coding_agent_default": PREF_CODING_AGENT_DEFAULT,
   "coding_agent_claude_path": PREF_CODING_AGENT_CLAUDE_PATH,
   "coding_agent_codex_path": PREF_CODING_AGENT_CODEX_PATH,
+  "coding_agent_pi_path": PREF_CODING_AGENT_PI_PATH,
   "coding_agent_claude_permission_mode": PREF_CODING_AGENT_CLAUDE_PERMISSION_MODE,
   "coding_agent_auto_compact_trial": PREF_CODING_AGENT_AUTO_COMPACT_TRIAL,
   "cache_keep_alive_mode": PREF_CACHE_KEEP_ALIVE_MODE,
@@ -1151,10 +1196,13 @@ export const PREFERENCE_CATALOG = {
   "model_claude_code": PREF_MODEL_CLAUDE_CODE,
   "reasoning_claude_code": PREF_REASONING_CLAUDE_CODE,
   "model_codex": PREF_MODEL_CODEX,
+  "model_pi": PREF_MODEL_PI,
   "reasoning_codex": PREF_REASONING_CODEX,
+  "reasoning_pi": PREF_REASONING_PI,
   "intelligence_ladder_chat": PREF_INTELLIGENCE_LADDER_CHAT,
   "intelligence_ladder_claude_code": PREF_INTELLIGENCE_LADDER_CLAUDE_CODE,
   "intelligence_ladder_codex": PREF_INTELLIGENCE_LADDER_CODEX,
+  "intelligence_ladder_pi": PREF_INTELLIGENCE_LADDER_PI,
   "long_prompt_share": PREF_LONG_PROMPT_SHARE,
   "agent-icon-colors": PREF_AGENT_ICON_COLORS,
   "theme-mode": PREF_THEME_MODE,
@@ -1174,6 +1222,7 @@ export const PREFERENCE_CATALOG = {
   "backup_reminder_dismissed": PREF_BACKUP_REMINDER_DISMISSED,
   "backup_overdue_reminder_dismissed": PREF_BACKUP_OVERDUE_REMINDER_DISMISSED,
   "command_guard": PREF_COMMAND_GUARD,
+  "terminal_enabled": PREF_TERMINAL_ENABLED,
   "command_guard_judge": PREF_COMMAND_GUARD_JUDGE,
   "coding_agent_auto_answer": PREF_CODING_AGENT_AUTO_ANSWER,
   "agents_unsandboxed": PREF_AGENTS_UNSANDBOXED,
@@ -1191,7 +1240,6 @@ export const PREFERENCE_CATALOG = {
   "cache_cards": PREF_CACHE_CARDS,
   "keybindings": PREF_KEYBINDINGS,
   "voice_input_device": PREF_VOICE_INPUT_DEVICE,
-  "network_bind": PREF_NETWORK_BIND,
   "engine_switch_dismissed_build": PREF_ENGINE_SWITCH_DISMISSED_BUILD,
   "client_refresh_dismissed_build": PREF_CLIENT_REFRESH_DISMISSED_BUILD,
   "provider_enabled_vertex": PREF_PROVIDER_ENABLED_VERTEX,
@@ -1202,6 +1250,7 @@ export const PREFERENCE_CATALOG = {
   "provider_enabled_local": PREF_PROVIDER_ENABLED_LOCAL,
   "provider_enabled_claude_gateway": PREF_PROVIDER_ENABLED_CLAUDE_GATEWAY,
   "provider_enabled_chatgpt_plan": PREF_PROVIDER_ENABLED_CHATGPT_PLAN,
+  "provider_enabled_github_copilot": PREF_PROVIDER_ENABLED_GITHUB_COPILOT,
   "provider_enabled_typesafe": PREF_PROVIDER_ENABLED_TYPESAFE,
   "provider_enabled_cloudflare_workers_ai": PREF_PROVIDER_ENABLED_CLOUDFLARE_WORKERS_AI,
   "provider_enabled_system_one_custom": PREF_PROVIDER_ENABLED_SYSTEM_ONE_CUSTOM,

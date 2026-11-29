@@ -49,6 +49,13 @@ describe('statusLabel', () => {
     expect(result.className).toBe('working');
   });
 
+  it('names an agent update only on an active turn with no steps yet', () => {
+    expect(statusLabel('coding-agent-working', false, 'Pi').label).toBe('Updating Pi');
+    expect(statusLabel('pending', false, 'Pi').label).toBe('Updating Pi');
+    expect(statusLabel('coding-agent-working', true, 'Pi').label).toBe('Working');
+    expect(statusLabel('done', false, 'Pi').label).toBe('Done');
+  });
+
   it('coding-agent-working → Working', () => {
     const result = statusLabel('coding-agent-working', false);
     expect(result.label).toBe('Working');

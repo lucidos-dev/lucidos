@@ -9,7 +9,6 @@ import type { OverflowMenuOpener } from '../shared/OverflowMenu';
 import { useLongPress } from '../../hooks/useLongPress';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
 import { callStatusLabel, isOnCall } from '../../voice/callState';
-import { voiceReachable } from '../../voice/socketUrl';
 import type { CallPhase } from '../../voice/callState';
 import { pressCallToggle } from '../../store/voice';
 import { voiceCall } from '../../store/voiceCall';
@@ -98,7 +97,7 @@ export function CallToggle({ available = true, attrs }: { available?: boolean; a
 }
 
 function callOffered(available: boolean): boolean {
-  return voiceEnabled() && available && voiceReachable();
+  return voiceEnabled() && available;
 }
 
 export function callToggleAction(available: boolean): HeaderActionSpec | null {

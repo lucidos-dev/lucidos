@@ -1,6 +1,3 @@
-//! Tier 1 for a thread with nothing pending, the soft-pressure Tier 1 window,
-//! and the wake that runs a cycle early (ADR 0311).
-
 use super::common::*;
 use super::ActiveThreads;
 use crate::engine::event_bus::EventBus;
@@ -13,8 +10,6 @@ use uuid::Uuid;
 
 const HALF_HOUR: i64 = 30 * 60;
 
-/// One non-archived thread with a worktree holding build artifacts and a
-/// commit of its own, so Tier 0 never claims it.
 struct Scenario {
     age_secs: i64,
     saved: bool,
@@ -24,7 +19,6 @@ struct Scenario {
     active: fn() -> Arc<dyn ActiveThreads>,
 }
 
-/// What one cleanup cycle left behind.
 #[derive(Debug)]
 struct Outcome {
     tier_1_events: usize,
@@ -34,7 +28,6 @@ struct Outcome {
 }
 
 impl Scenario {
-    /// Idle for `age_secs`, nothing pending, ample disk, no live session.
     fn idle(age_secs: i64) -> Self {
         Self {
             age_secs,
@@ -135,8 +128,6 @@ async fn a_parent_owing_fan_in_keeps_its_build_artifacts_with_ample_disk() {
     assert!(outcome.target_left, "{outcome:?}");
 }
 
-/// The cycle checks liveness, then waits on the database. A session that
-/// started in that window must not lose `target/` mid-build.
 #[tokio::test]
 async fn a_session_that_starts_during_the_cycle_keeps_its_build_artifacts() {
     let outcome = Scenario {
@@ -162,7 +153,6 @@ async fn soft_pressure_strips_an_hour_idle_thread_with_a_pending_change() {
     assert!(outcome.source_left, "{outcome:?}");
 }
 
-/// A lookup that cannot run must never read as "nothing pending".
 #[tokio::test]
 async fn an_unanswered_lookup_counts_as_pending() {
     let (pool, db_name) = setup_test_db().await;
@@ -178,7 +168,6 @@ async fn an_unanswered_lookup_counts_as_pending() {
     teardown_test_db(&db_name).await;
 }
 
-/// A wake runs a cycle at once, not at the next interval.
 #[tokio::test]
 async fn a_wake_runs_a_cleanup_cycle_before_the_interval() {
     let (pool, db_name) = setup_test_db().await;
@@ -189,7 +178,6 @@ async fn a_wake_runs_a_cleanup_cycle_before_the_interval() {
     worker.interval = Duration::from_secs(60 * 60);
     let wake = worker.cleanup_wake.clone();
     let task = tokio::spawn(worker.run_loop());
-    // The first cycle runs at once over an empty worktrees dir.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let thread_id = Uuid::new_v4();

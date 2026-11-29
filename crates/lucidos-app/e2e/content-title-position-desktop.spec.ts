@@ -59,7 +59,7 @@ async function measure(page: Page): Promise<HeaderMetrics | null> {
     const compact = actions.hasAttribute('data-compact');
     const more = actions.querySelector<HTMLElement>('.content-header-more');
     const visibleRefresh = refresh && refresh.getBoundingClientRect().width > 0 ? refresh : null;
-    const leading = compact ? (more ?? nav) : (visibleRefresh ?? nav);
+    const leading = compact ? (more ?? row.querySelector('[data-compact-action]') ?? visibleRefresh ?? nav) : (visibleRefresh ?? nav);
     const minSpan = resolve('--desktop-nav-min-span');
     const sideReserve = resolve('--content-side-reserve');
     return {
@@ -231,9 +231,15 @@ test.describe('the desktop content title holds its position across views', () =>
         if (!shown) {
           expect(header.backX, 'back clears leading overflow').toBeGreaterThanOrEqual(header.navRight - 0.6);
           expect(header.boxRight, 'forward clears trailing controls').toBeLessThanOrEqual(header.actionsLeft + 0.6);
-          await page.locator('.desktop-header .content-header-more').click();
-          await expect(page.getByRole('menuitem', { name: 'Refresh', exact: true })).toBeVisible();
-          await page.keyboard.press('Escape');
+          const more = page.locator('.desktop-header .content-header-more');
+          if (destination === 'Memory') {
+            await expect(more).toHaveCount(0);
+            await expect(page.locator('.desktop-header').getByRole('button', { name: 'Refresh', exact: true })).toBeVisible();
+          } else {
+            await more.click();
+            await expect(page.getByRole('menuitem', { name: 'Refresh', exact: true })).toBeVisible();
+            await page.keyboard.press('Escape');
+          }
         }
         const title = page.locator('.desktop-header .pane-header-title-text');
         await expect(title).toBeVisible();

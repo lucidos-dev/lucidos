@@ -14,7 +14,7 @@ A workspace an agent creates through the *workspace broker* starts with it off. 
 
 ## Advanced (coding agents)
 
-The surface for users running coding-agent workflows: Claude Code and Codex, the Apply / Discard flow on Lucidos's own repo, the hardening gate, and the external-repo variant for user-added repositories. Most users never meet these.
+The surface for users running coding-agent workflows: Claude Code, Codex and Pi, the Apply / Discard flow on Lucidos's own repo, the hardening gate, and the external-repo variant for user-added repositories. Most users never meet these.
 
 ### Apply
 The user-clicked action that merges a *coding-agent thread*'s worktree branch into `main`. **Always non-disruptive**: it never restarts the engine on click. The button reads **Apply** for a change that needs no restart. It reads **Apply\*** when the change is engine-affecting, a compact asterisk marker the tooltip explains.
@@ -24,7 +24,7 @@ The user-clicked action that merges a *coding-agent thread*'s worktree branch in
 There is no "Apply & Restart" label: even for an **Apply\***, the restart is the separate *Switch to new version*, never Apply itself. A merged *change* touching engine-affecting source also starts a background engine rebuild (dev only). That surfaces later as *New version available / Switch to new version*. If the session didn't run *hardening* first, Apply runs it synchronously and the user waits. Source: `crates/lucidos-engine/src/engine/git_ops/restart_detection.rs` (`files_require_restart`).
 
 ### Start failure
-A *coding-agent thread* whose agent process exited on its own before its session began, usually from an expired login or no network. Lucidos shows a red card headed "Claude Code could not start" (or "Codex could not start"). It quotes the CLI's own words and says why Lucidos did not retry.
+A *coding-agent thread* whose agent process exited on its own before its session began, usually from an expired login or no network. Lucidos shows a red card headed "Claude Code could not start" ("Codex could not start" or "Pi could not start"). It quotes the CLI's own words and says why Lucidos did not retry.
 
 The card offers **Try again**, which is *Continue* and resends the message the agent never read. Lucidos never retries a start failure by itself, because one repeats until its cause is fixed. An exit after the session began gets the same card, headed "stopped unexpectedly". A hang or a stray signal kill still resumes once by itself.
 
@@ -33,7 +33,7 @@ The affordance for moving the *engine* onto a newer version. Lucidos shows **"Ne
 
 In a **dev** build the switch also moves the gateway and the *dev window* when the build made newer ones. All three then run the same version. The dev window restarts only when its own code changed.
 
-The packaged path **narrates itself**, since it downloads and swaps a whole signed bundle before restarting the stack. The toast and **Settings → System** show the same named *update phase* throughout. The phases: *Checking for updates* → *Downloading* → *Verifying* → *Installing* → *Restarting background services* → *Relaunching*. Downloading shows bytes transferred, and a progress bar when the server declares a size. The download can be **cancelled**, since nothing is written yet and the update stays on offer. From *Installing* on there is no half-installed state to return to, so cancel is withheld; a failure names its reason.
+The packaged path **narrates itself**, since it downloads and swaps a whole signed bundle before restarting the stack. The toast and **Settings → Updates & Installs** show the same named *update phase* throughout. The phases: *Checking for updates* → *Downloading* → *Verifying* → *Installing* → *Restarting background services* → *Relaunching*. Downloading shows bytes transferred, and a progress bar when the server declares a size. The download can be **cancelled**, since nothing is written yet and the update stays on offer. From *Installing* on there is no half-installed state to return to, so cancel is withheld; a failure names its reason.
 
 After a user-initiated switch, in-flight threads auto-resume with no manual *Continue*. *Coding-agent threads* pick up where they left off. Chat and trigger threads re-enter with a note summarising what the interrupted run did. A thread parked on an *AskUserQuestion* answer is preserved; answering resumes it. A restart that was **not** a deliberate switch (a crash) never auto-resumes: those threads keep **Continue**, so work that may have crashed the engine can't loop.
 
@@ -43,11 +43,13 @@ Distinct from the client-bundle **"New version available"** toast with its Refre
 
 Source: `crates/lucidos-engine/src/engine/engine_version.rs`, `crates/lucidos-engine/src/engine/frontend_snapshot.rs`, `crates/lucidos-engine/src/engine/frontend_refresh.rs`, `crates/lucidos-app/src/store/actions/engine-update.ts`, `client-update.ts`.
 
-**The gateway polls once per machine** (ADR 0108, `crates/lucidos-gateway/src/release_check.rs`), for every install shape, not just the macOS app. The client still installs, so narration, cancelling and failure work as above. A headless install has no client, so it gets the `install.sh` command to re-run. Settings > System > Overview carries the off switch, and `PRIVACY.md` says what the poll sends.
+**The gateway polls once per machine** (ADR 0108, `crates/lucidos-gateway/src/release_check.rs`), for every install shape, not just the macOS app. The client still installs, so narration, cancelling and failure work as above. A headless install has no client, so it gets the `install.sh` command to re-run. Settings > Updates & Installs carries the off switch, and `PRIVACY.md` says what the poll sends.
 
 **Taking the offer opens a confirm that says what the switch brings**, rather than restarting at once (ADR 0229). It names the version and lists only the commits the switch brings, under *New*, *Fixed* and *Improved*. **Switch** commits; **Later** just closes it and is not a dismissal, so the toast stays. The same confirm opens from Settings → System, and from the Lucidos menu's **Restart** row while it wears the *New version* pill. A packaged build reports no commits, so its confirm lists the applied *changes* the restart activates, grouped by proposing *thread*. A plain restart shows that too, under its shorter question.
 
 The button for *Switch to new version* reads **Switch**, on the toast and in the confirm.
+
+**Every workspace on a gateway runs the same engine binary**, so a stopped or new workspace starts on the newest build. A running one keeps its build until it switches. **Workspace builds** on Settings → Updates & Installs lists each workspace with its build. **Switch all running** restarts every running workspace on an older build, each as its own Switch would. Stopped workspaces stay stopped: nothing restarts an idle workspace for a new build (ADR 0824).
 
 **A version not built yet is its own, quieter signal** (dev only). With new engine code in source and nothing built, there is nothing to switch onto. So the brand mark carries a small dot instead of the switch badge, and the toast offers **Build new version**.
 
@@ -180,3 +182,8 @@ The Lucidos menu says **New version waits**, names up to three holding threads, 
 The maintenance tick starts the build within about ten seconds after the last active coding thread finishes, if still needed. In `follow_main_build=auto`, an engine restart derives the hold again from pending source. With `on-switch`, a restart leaves **Build new version** instead. Each workspace counts only its own threads, on macOS and Linux source installs. Packaged updates are unaffected.
 See also: *active coding thread*, *follow main*.
 
+### Thread terminal
+A thread's built-in terminal, a shell on the host shown in the content pane. A *coding-agent thread*'s starts in its worktree with its coding-agent profile. A chat thread's starts in the workspace's `data/` folder. Any *paired device* that can open the thread can use it while Terminal is on (Settings → System → Developer). It is not sandboxed, agents never see it, and Lucidos records only when it opened and how it ended.
+
+### Terminal suggestion
+A command an agent offers with a **Run in terminal** button. Tapping it opens the *thread terminal* and types the command without pressing Enter. *Coding-agent sign-in* is a terminal suggestion.

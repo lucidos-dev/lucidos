@@ -253,11 +253,26 @@ mod tests {
                 "claude-fable-5-2",
                 1_000_000,
                 "high",
-                vec!["anthropic", "claude-gateway"],
+                vec!["github-copilot", "anthropic", "claude-gateway"],
             ),
-            ("gemini-4-argon", 1_048_576, "medium", vec!["vertex"]),
-            ("gemini-4-carbon", 1_048_576, "medium", vec!["vertex"]),
-            ("gemini-4-neon", 1_048_576, "high", vec!["vertex"]),
+            (
+                "gemini-4-argon",
+                1_048_576,
+                "medium",
+                vec!["github-copilot", "vertex"],
+            ),
+            (
+                "gemini-4-carbon",
+                1_048_576,
+                "medium",
+                vec!["github-copilot", "vertex"],
+            ),
+            (
+                "gemini-4-neon",
+                1_048_576,
+                "high",
+                vec!["github-copilot", "vertex"],
+            ),
         ] {
             let m = ModelStore::get(&pool, id).await.unwrap().expect(id);
             assert!(m.is_builtin() && m.vision && m.successor.is_none());
@@ -269,10 +284,12 @@ mod tests {
                     .collect::<Vec<_>>(),
                 providers
             );
+            assert!(m.routes.iter().all(|r| r.context_window == Some(window)));
             assert!(m
                 .routes
                 .iter()
-                .all(|r| r.context_window == Some(window) && r.id.is_none()));
+                .filter(|r| r.provider != "github-copilot")
+                .all(|r| r.id.is_none()));
             assert!(ModelStore::get(&pool, &format!("{id}[1m]"))
                 .await
                 .unwrap()
@@ -314,7 +331,8 @@ mod tests {
         let route =
             crate::llm::model_registry::resolve_route(&registry, "custom-gemini", None, |_| true)
                 .unwrap();
-        let defaults = crate::llm::vertex::sdk_request_defaults(&route.wire_id, Some("medium"));
+        let defaults =
+            crate::llm::vertex_defaults::sdk_request_defaults(&route.wire_id, Some("medium"));
         let cap = defaults["body"]["generationConfig"]["maxOutputTokens"]
             .as_u64()
             .unwrap() as usize;
@@ -376,6 +394,7 @@ mod tests {
                 .map(|r| (r.provider.as_str(), r.id.as_deref(), r.context_window))
                 .collect::<Vec<_>>(),
             [
+                ("github-copilot", Some("claude-haiku-5.5"), Some(1_000_000)),
                 ("vertex", None, Some(1_000_000)),
                 ("anthropic", None, Some(1_000_000)),
                 ("claude-gateway", None, Some(1_000_000)),
@@ -495,7 +514,7 @@ mod tests {
             match (at("openai"), at("chatgpt-plan")) {
                 (Some(openai), Some(plan)) => {
                     assert!(m.id.starts_with("gpt-"), "{}", m.id);
-                    assert_eq!(plan + 1, openai, "{}: right before openai", m.id);
+                    assert!(plan < openai, "{}: plan before openai", m.id);
                     let (o, p) = (&m.routes[openai], &m.routes[plan]);
                     assert_eq!(
                         (&o.id, o.context_window),
@@ -541,8 +560,11 @@ mod tests {
             assert_eq!(m.successor, None, "{id}");
             assert_eq!(m.default_effort.as_deref(), Some(effort), "{id}");
             let plan = (first_party == "openai").then_some(("chatgpt-plan", None, Some(window)));
+            let copilot =
+                (first_party == "openai").then_some(("github-copilot", None, Some(window)));
             let expected: Vec<_> = plan
                 .into_iter()
+                .chain(copilot)
                 .chain([
                     (first_party, None, Some(window)),
                     ("openrouter", Some(openrouter_id), Some(window)),
@@ -1241,9 +1263,13 @@ mod tests {
             provider: "chatgpt-plan".to_string(),
             ..folded.clone()
         };
+        let copilot = Route {
+            provider: "github-copilot".to_string(),
+            ..folded.clone()
+        };
         assert_eq!(
             m.routes,
-            vec![plan, folded],
+            vec![plan, copilot, folded],
             "the retired columns must fold into exactly one route"
         );
         pool.close().await;
@@ -1261,16 +1287,16 @@ mod tests {
             assert_eq!(model.default_effort, None);
             let providers: Vec<_> = model.routes.iter().map(|r| r.provider.as_str()).collect();
             let expected = if id.ends_with("sol") {
-                vec!["chatgpt-plan", "openai", "openrouter"]
+                vec!["chatgpt-plan", "github-copilot", "openai", "openrouter"]
             } else {
-                vec!["chatgpt-plan", "openai"]
+                vec!["chatgpt-plan", "github-copilot", "openai"]
             };
             assert_eq!(providers, expected);
             for route in &model.routes {
                 assert_eq!(route.context_window, Some(1_050_000));
             }
             if id.ends_with("sol") {
-                assert_eq!(model.routes[2].wire_id(id), "openai/gpt-6.2-sol");
+                assert_eq!(model.routes[3].wire_id(id), "openai/gpt-6.2-sol");
             }
         }
         sqlx::raw_sql(seed).execute(&pool).await.unwrap();
@@ -1323,8 +1349,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("{id} must be seeded"));
+            let non_copilot: Vec<_> = m
+                .routes
+                .iter()
+                .filter(|r| r.provider != "github-copilot")
+                .collect();
             assert_eq!(
-                m.routes
+                non_copilot
                     .iter()
                     .map(|r| r.provider.as_str())
                     .collect::<Vec<_>>(),
@@ -1332,8 +1363,8 @@ mod tests {
                 "{id} must reach every backend, Vertex first"
             );
             assert!(
-                m.routes.iter().all(|r| r.id.is_none()),
-                "{id} is spelled the same on every backend"
+                non_copilot.iter().all(|r| r.id.is_none()),
+                "{id} is spelled the same on every first-party backend"
             );
             assert_eq!(
                 m.preferred_provider, None,
@@ -1357,7 +1388,7 @@ mod tests {
                     .iter()
                     .map(|r| r.provider.as_str())
                     .collect::<Vec<_>>(),
-                vec!["anthropic", "claude-gateway"],
+                vec!["github-copilot", "anthropic", "claude-gateway"],
                 "{id} is not on Vertex"
             );
         }

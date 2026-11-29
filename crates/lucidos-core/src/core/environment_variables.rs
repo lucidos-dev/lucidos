@@ -68,10 +68,8 @@ const RESERVED_EXACT: &[&str] = &[
     "LUCIDOS_EVENT_ID",
     "LUCIDOS_SESSION_KIND",
     AGENT_RUN_ENV,
-    // INVARIANT: Network exposure switches. The engine reads them after
-    // `apply_to_process_env`, so a stored row would change how the NEXT boot
-    // binds, serves TLS, or gates cross-origin browsers. Only the launcher sets
-    // these, never a user row an agent can write.
+    // INVARIANT: Only the launcher sets network exposure switches. Stored rows
+    // cannot change the listener, TLS settings, or cross-origin browser access.
     "LUCIDOS_BIND_LOOPBACK",
     "LUCIDOS_BIND_ALL",
     "LUCIDOS_BIND_ADDR",
@@ -536,8 +534,9 @@ pub async fn apply_to_process_env(pool: &PgPool) {
         }
     };
     for (name, value) in &pairs {
-        // SAFETY: called once at startup, before the engine begins serving
-        // requests or running recovery sweeps. This mirrors the prior
+        // SAFETY: called once at startup, before the engine publishes its
+        // live router or runs thread recovery. The boot response uses no
+        // process environment. This mirrors the prior
         // `dotenvy::from_path_override` startup load (which also mutated process
         // env via `set_var`); no request-handling thread reads these vars at
         // this point.

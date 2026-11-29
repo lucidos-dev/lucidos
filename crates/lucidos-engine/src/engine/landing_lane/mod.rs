@@ -1,24 +1,3 @@
-//! The *landing lane*: the one path that moves `main` for a Lucidos-source
-//! change (ADR 0463).
-//!
-//! Apply queues the change as its exact branch commit, the *snapshot*. The lane
-//! lands what merges cleanly at once, one *landing merge* per change. What
-//! would conflict is set aside into one resolving *lane batch*, which its
-//! *lane thread* resolves on an *integration branch* and lands whole. Later
-//! arrivals that merge cleanly keep landing. While an Apply All press is open
-//! the lane opens no batch, so the press's conflicts resolve in one (ADR
-//! 0480). While a batch hardens again after a catch-up, the lane holds clean
-//! arrivals until the batch ends or a cap passes (ADR 0694). App changes keep
-//! the Apply tiers, and external-repo threads propose nothing.
-//!
-//! - `state`: the pure queue, batch and press rules.
-//! - `landing`: landing merges, built without a worktree.
-//! - `integration`: a batch's integration branch, its check and its landing.
-//! - `lane_thread`: the coding-agent thread that resolves a batch.
-//! - `recovery`: the lane rebuilt from events after a restart.
-//! - `snapshot`: the lane as clients see it.
-//! - `driver`: the engine task that runs it all, one message at a time.
-
 mod driver;
 mod integration;
 mod landing;
@@ -46,8 +25,6 @@ use uuid::Uuid;
 
 pub use crate::engine::thread_events::landing_lane::{LaneHoldRelease, LaneMember};
 
-/// Whether a change lands through the lane. Only Lucidos source in the
-/// engine's own repository does: the lane serves one repository.
 pub fn takes_landing_lane(
     kind: &ApplyKindContext,
     change_repo_root: &Path,
@@ -58,8 +35,6 @@ pub fn takes_landing_lane(
             == crate::engine::git_ops::canonical_repo_root(lane_repo_root)
 }
 
-/// The pending changes on `thread_id` whose latest lane event queued them,
-/// with the snapshot each was queued at.
 pub(crate) async fn queued_changes(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -89,7 +64,7 @@ pub(crate) async fn queued_changes(
         .collect())
 }
 
-/// The changes among `change_ids` the lane holds: their latest lane event is
+/// INVARIANT: The changes among `change_ids` the lane holds: their latest lane event is
 /// `ChangeQueued`, waiting or in the open batch, and they are still pending.
 /// Read from events, so it answers before the lane restores after a restart.
 pub(crate) async fn lane_held_changes(
@@ -133,7 +108,6 @@ pub(crate) async fn handoff_started(pool: &sqlx::PgPool, id: Uuid) -> Result<boo
     Ok(latest.as_deref() == Some("ChangeHandoffStarted"))
 }
 
-/// The snapshot `change_id` waits at, when it is queued.
 pub async fn queued_snapshot(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -146,7 +120,7 @@ pub async fn queued_snapshot(
         .map(|m| m.snapshot_sha))
 }
 
-/// The thread `change_id`'s latest `ChangeQueued` went on, when it has one.
+/// INVARIANT: The thread `change_id`'s latest `ChangeQueued` went on, when it has one.
 /// Its `ChangeUnqueued` goes on the same thread, or the change reads queued.
 async fn queued_thread(pool: &sqlx::PgPool, change_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
@@ -160,8 +134,6 @@ async fn queued_thread(pool: &sqlx::PgPool, change_id: Uuid) -> Result<Option<Uu
     .map(Option::flatten)
 }
 
-/// The landing merge `ChangeApplied` recorded for `change_id`, when the lane
-/// landed it. `None` for an app change and for every apply before the lane.
 pub(crate) async fn landing_merge_of(
     pool: &sqlx::PgPool,
     thread_id: Uuid,

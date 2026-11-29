@@ -1,0 +1,515 @@
+use super::*;
+
+const API_V1_ORIGIN: &str = "http://127.0.0.1:4100/api/v1";
+
+struct Fixture {
+    managed: tempfile::TempDir,
+    workspace: tempfile::TempDir,
+    thread_id: Uuid,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            managed: tempfile::tempdir().unwrap(),
+            workspace: tempfile::tempdir().unwrap(),
+            thread_id: Uuid::new_v4(),
+        }
+    }
+
+    fn write(&self, key: &str, system_prompt: Option<&str>) -> PiProfile {
+        self.write_for(None, key, system_prompt)
+    }
+
+    fn write_for(&self, copy: Option<Uuid>, key: &str, system_prompt: Option<&str>) -> PiProfile {
+        std::fs::create_dir_all(self.workspace.path().join(".lucidos")).unwrap();
+        write_profile(&ProfileInputs {
+            managed_root: self.managed.path(),
+            workspace: self.workspace.path(),
+            thread_id: self.thread_id,
+            copy,
+            api_v1_origin: API_V1_ORIGIN,
+            key,
+            system_prompt,
+        })
+        .unwrap()
+    }
+
+    fn scratch(&self) -> PathBuf {
+        self.workspace
+            .path()
+            .join(PI_SESSIONS_SUBPATH)
+            .join(self.thread_id.to_string())
+            .join("scratch")
+    }
+}
+
+fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+    pairs
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect()
+}
+
+fn value_of<'a>(env: &'a PiEnv, name: &str) -> Option<&'a str> {
+    env.set
+        .iter()
+        .find(|(key, _)| key == name)
+        .and_then(|(_, value)| value.to_str())
+}
+
+mod guard_tests {
+    use super::LOCKDOWN_ARGS;
+
+    #[test]
+    fn the_lockdown_arguments_are_the_ones_the_contract_suite_proves() {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/pi-contract/pi-rpc.mjs");
+        let source = std::fs::read_to_string(script).unwrap();
+        let list = source
+            .split_once("export const LOCKDOWN_ARGS = [")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .expect("pi-rpc.mjs no longer exports LOCKDOWN_ARGS as a literal list");
+        let proven: Vec<&str> = list
+            .split(',')
+            .map(|item| item.trim().trim_matches('\''))
+            .filter(|item| !item.is_empty())
+            .collect();
+        assert_eq!(proven, LOCKDOWN_ARGS);
+    }
+}
+
+#[test]
+fn the_model_file_names_only_the_engine_routes_and_the_session_key() {
+    let f = Fixture::new();
+    let profile = f.write("key-one", None);
+    let models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+    let providers = models["providers"].as_object().unwrap();
+    assert_eq!(providers.len(), 4);
+    assert_eq!(
+        providers["google-vertex"],
+        json!({ "baseUrl": format!("{API_V1_ORIGIN}{VERTEX_ROUTE}"), "apiKey": "key-one" })
+    );
+    for (id, api, route) in [
+        ("lucidos-anthropic", "anthropic-messages", ANTHROPIC_ROUTE),
+        (
+            "lucidos-openai-responses",
+            "openai-responses",
+            OPENAI_RESPONSES_ROUTE,
+        ),
+        (
+            "lucidos-openai-completions",
+            "openai-completions",
+            OPENAI_COMPLETIONS_ROUTE,
+        ),
+    ] {
+        let entry = &providers[id];
+        assert_eq!(entry["baseUrl"], format!("{API_V1_ORIGIN}{route}"));
+        assert_eq!(entry["api"], api);
+        assert_eq!(entry["apiKey"], "key-one");
+        let list = entry["models"].as_array().unwrap();
+        assert_eq!(list.len(), pi_model_options().len());
+    }
+    assert!(profile
+        .agent_dir
+        .starts_with(f.managed.path().join(PROFILES_DIR)));
+    assert!(profile.gate_path.starts_with(f.managed.path()));
+    assert!(profile
+        .session_dir
+        .starts_with(f.workspace.path().join(PI_SESSIONS_SUBPATH)));
+}
+
+#[test]
+fn adaptive_claude_models_declare_adaptive_thinking_compat_and_thinking_levels() {
+    let f = Fixture::new();
+    let profile = f.write("key-one", None);
+    let models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+
+    let anthropic_models = models["providers"]["lucidos-anthropic"]["models"]
+        .as_array()
+        .unwrap();
+    fn find<'a>(list: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
+        list.iter()
+            .find(|m| m["id"] == id)
+            .unwrap_or_else(|| panic!("missing model {id}"))
+    }
+
+    for id in [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+        "claude-haiku-5-5",
+    ] {
+        let model = find(anthropic_models, id);
+        assert_eq!(model["compat"]["forceAdaptiveThinking"], true, "{id}");
+        assert_eq!(model["compat"]["supportsTemperature"], false, "{id}");
+        assert_eq!(model["maxTokens"], 128_000, "{id}");
+        assert_eq!(model["thinkingLevelMap"]["xhigh"], "xhigh", "{id}");
+    }
+
+    for always_on in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+        let model = find(anthropic_models, always_on);
+        assert!(
+            model["thinkingLevelMap"]["off"].is_null(),
+            "{always_on} must disable off"
+        );
+        assert!(
+            model["thinkingLevelMap"]["minimal"].is_null(),
+            "{always_on} must disable minimal"
+        );
+    }
+
+    let haiku = find(anthropic_models, "claude-haiku-5-5");
+    assert!(
+        haiku["thinkingLevelMap"].get("off").is_none(),
+        "haiku 5.5 allows thinking off"
+    );
+
+    let responses_models = models["providers"]["lucidos-openai-responses"]["models"]
+        .as_array()
+        .unwrap();
+    let opus_responses = find(responses_models, "claude-opus-5-5");
+    assert!(
+        opus_responses.get("compat").is_none(),
+        "lucidos-openai-responses must not carry anthropic-only compat"
+    );
+    let gpt_responses = find(responses_models, "gpt-6.2-sol");
+    assert_eq!(gpt_responses["thinkingLevelMap"]["xhigh"], "xhigh");
+
+    let completions_models = models["providers"]["lucidos-openai-completions"]["models"]
+        .as_array()
+        .unwrap();
+    for id in ["claude-opus-5-5", "gpt-6.2-sol"] {
+        let model = find(completions_models, id);
+        assert!(
+            model.get("compat").is_none(),
+            "lucidos-openai-completions must not carry anthropic-only compat ({id})"
+        );
+        assert!(
+            model.get("thinkingLevelMap").is_none(),
+            "lucidos-openai-completions must not opt xhigh in ({id})"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_key_file_is_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let profile = f.write("key-one", None);
+    let mode = std::fs::metadata(profile.agent_dir.join("models.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_credential_file_links_to_scratch_and_is_emptied_before_each_spawn() {
+    let f = Fixture::new();
+    let profile = f.write("key-one", None);
+    let link = profile.agent_dir.join(CREDENTIAL_FILE);
+    let credentials = f.scratch().join(CREDENTIAL_FILE);
+    assert_eq!(std::fs::read_link(&link).unwrap(), credentials);
+
+    let planted = format!(r#"{{"{PROVIDER}":{{"key":"planted"}}}}"#);
+    std::fs::write(&credentials, planted).unwrap();
+    let again = f.write("key-two", None);
+    assert_eq!(std::fs::read_to_string(&credentials).unwrap(), "{}");
+    let models = std::fs::read_to_string(again.agent_dir.join("models.json")).unwrap();
+    assert!(models.contains("key-two") && !models.contains("key-one"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_the_agent_planted_is_removed_and_never_written_through() {
+    let f = Fixture::new();
+    f.write("key-one", None);
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim");
+    std::fs::write(&victim, "keep me").unwrap();
+
+    let credentials = f.scratch().join(CREDENTIAL_FILE);
+    std::fs::remove_file(&credentials).unwrap();
+    std::os::unix::fs::symlink(&victim, &credentials).unwrap();
+    f.write("key-two", None);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+
+    std::fs::remove_dir_all(f.scratch()).unwrap();
+    std::os::unix::fs::symlink(outside.path(), f.scratch()).unwrap();
+    f.write("key-three", None);
+    assert!(!outside.path().join(CREDENTIAL_FILE).exists());
+    assert!(std::fs::symlink_metadata(f.scratch()).unwrap().is_dir());
+}
+
+#[test]
+fn the_system_prompt_file_follows_the_spawn() {
+    let f = Fixture::new();
+    let with = f.write("key", Some("LUCIDOS PROMPT"));
+    let path = with.system_prompt.expect("a prompt file");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "LUCIDOS PROMPT");
+
+    let without = f.write("key", None);
+    assert!(without.system_prompt.is_none());
+    assert!(!path.exists(), "a past spawn's prompt must not outlive it");
+}
+
+#[test]
+fn the_arguments_lock_pi_down_then_name_the_profile_and_the_model() {
+    let f = Fixture::new();
+    let profile = f.write("key", Some("prompt"));
+    let fresh = argv(&ArgvInputs {
+        profile: &profile,
+        wire_family: PiWireFamily::Vertex,
+        model: "gemini-4-neon",
+        reasoning_effort: None,
+        session: SessionArgs::Own {
+            resume_session_id: None,
+            skills_dir: None,
+        },
+    });
+    let text: Vec<String> = fresh
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(text[..LOCKDOWN_ARGS.len()], LOCKDOWN_ARGS);
+    let rest: Vec<&str> = text[LOCKDOWN_ARGS.len()..]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let model = format!("{PROVIDER}/gemini-4-neon");
+    assert_eq!(
+        rest,
+        [
+            "--agent-dir",
+            profile.agent_dir.to_str().unwrap(),
+            "--session-dir",
+            profile.session_dir.to_str().unwrap(),
+            "--extension",
+            profile.gate_path.to_str().unwrap(),
+            "--model",
+            model.as_str(),
+            "--append-system-prompt",
+            profile.system_prompt.as_ref().unwrap().to_str().unwrap(),
+        ]
+    );
+
+    let effort = crate::llm::coding_agent_models::pi_effort_vocabulary()
+        .first()
+        .copied()
+        .expect("Pi offers an effort");
+    let resumed = argv(&ArgvInputs {
+        profile: &profile,
+        wire_family: PiWireFamily::Vertex,
+        model: "gemini-4-neon",
+        reasoning_effort: Some(effort),
+        session: SessionArgs::Own {
+            resume_session_id: Some("session-a"),
+            skills_dir: None,
+        },
+    });
+    let tail: Vec<String> = resumed[fresh.len() - 2..]
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "--thinking",
+            effort,
+            "--append-system-prompt",
+            profile.system_prompt.as_ref().unwrap().to_str().unwrap(),
+            "--session-id",
+            "session-a",
+        ]
+    );
+
+    let with_skills = argv(&ArgvInputs {
+        profile: &profile,
+        wire_family: PiWireFamily::Anthropic,
+        model: "claude-opus-5-5",
+        reasoning_effort: None,
+        session: SessionArgs::Own {
+            resume_session_id: None,
+            skills_dir: Some(Path::new("/worktree/.claude/skills")),
+        },
+    });
+    let at = with_skills
+        .iter()
+        .position(|arg| arg == "--skill")
+        .expect("the skills folder is named");
+    assert_eq!(with_skills[at + 1], "/worktree/.claude/skills");
+    let model_at = with_skills
+        .iter()
+        .position(|arg| arg == "--model")
+        .expect("--model flag is present");
+    assert_eq!(
+        with_skills[model_at + 1],
+        "lucidos-anthropic/claude-opus-5-5"
+    );
+}
+
+#[test]
+fn a_copy_forks_the_session_file_with_every_tool_off_and_no_skills() {
+    let f = Fixture::new();
+    let profile = f.write_for(Some(Uuid::new_v4()), "key", None);
+    let copy = argv(&ArgvInputs {
+        profile: &profile,
+        wire_family: PiWireFamily::Vertex,
+        model: "gemini-4-neon",
+        reasoning_effort: None,
+        session: SessionArgs::Copy {
+            source: Path::new("/sessions/1_session-a.jsonl"),
+        },
+    });
+    let tail: Vec<String> = copy[copy.len() - 3..]
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        tail,
+        ["--fork", "/sessions/1_session-a.jsonl", NO_TOOLS_ARG]
+    );
+    assert!(!copy
+        .iter()
+        .any(|arg| arg == "--skill" || arg == "--session-id"));
+}
+
+#[test]
+fn a_copy_gets_folders_of_its_own_and_leaves_its_session_alone() {
+    let f = Fixture::new();
+    let own = f.write("session-key", None);
+    std::fs::write(own.session_dir.join("1_session-a.jsonl"), "history").unwrap();
+    let own_models = std::fs::read(own.agent_dir.join("models.json")).unwrap();
+
+    let copy = f.write_for(Some(Uuid::new_v4()), "copy-key", None);
+    for (mine, theirs) in [
+        (&copy.dir, &own.dir),
+        (&copy.agent_dir, &own.agent_dir),
+        (&copy.session_dir, &own.session_dir),
+        (&copy.state_dir, &own.state_dir),
+    ] {
+        assert_ne!(mine, theirs);
+    }
+    assert!(copy.dir.starts_with(f.managed.path().join(PROFILES_DIR)));
+    assert!(copy.state_dir.starts_with(&own.state_dir));
+    assert_eq!(
+        std::fs::read(own.agent_dir.join("models.json")).unwrap(),
+        own_models,
+        "the session's key file changed under a running pi"
+    );
+
+    copy.remove();
+    assert!(!copy.dir.exists() && !copy.state_dir.exists());
+    assert_eq!(
+        std::fs::read_to_string(own.session_dir.join("1_session-a.jsonl")).unwrap(),
+        "history"
+    );
+    assert!(own.dir.exists());
+}
+
+#[test]
+fn the_session_file_is_found_by_the_id_pi_ends_its_name_with() {
+    let f = Fixture::new();
+    let own = f.write("key", None);
+    let find = |id: &str| session_file(f.workspace.path(), f.thread_id, id).unwrap();
+    assert_eq!(find("session-a"), None);
+    std::fs::write(own.session_dir.join("1T2Z_other_session-a.jsonl"), "").unwrap();
+    std::fs::write(own.session_dir.join("1T2Z_session-a.jsonl"), "").unwrap();
+    assert_eq!(
+        find("session-a"),
+        Some(own.session_dir.join("1T2Z_session-a.jsonl"))
+    );
+}
+
+#[test]
+fn no_provider_credential_variable_reaches_pi() {
+    let session = PiEnv {
+        set: os(&[
+            ("GOOGLE_API_KEY", "user-key"),
+            ("COPILOT_GITHUB_TOKEN", "ghu_secret"),
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("OPENAI_API_KEY", "sk-openai-secret"),
+            ("OPENROUTER_API_KEY", "sk-or-secret"),
+            ("XAI_API_KEY", "xai-secret"),
+            ("LUCIDOS_WORKSPACE", "/home/u/ws"),
+        ]),
+        removed: vec!["LUCIDOS_SESSION_KIND".into()],
+    };
+    let inherited = os(&[
+        ("GOOGLE_APPLICATION_CREDENTIALS", "/home/u/adc.json"),
+        ("GEMINI_API_KEY", "k"),
+        ("VERTEX_LOCATION", "eu"),
+        ("GCLOUD_PROJECT", "p"),
+        ("ANTHROPIC_BASE_URL", "https://example.test"),
+        ("OPENAI_BASE_URL", "https://example.test"),
+        ("COPILOT_GITHUB_TOKEN", "ghu_inherited"),
+        ("HOME", "/home/u"),
+    ]);
+    let env = pi_env(session, &inherited, "[\"lucidos\",\"pi-gate\"]", "nonce-1");
+
+    for name in [
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GEMINI_API_KEY",
+        "VERTEX_LOCATION",
+        "GCLOUD_PROJECT",
+        "COPILOT_GITHUB_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENROUTER_API_KEY",
+        "XAI_API_KEY",
+    ] {
+        assert!(value_of(&env, name).is_none(), "{name} is still set");
+        assert!(env.removed.contains(&name.into()), "{name} is not removed");
+    }
+    assert!(!env.removed.contains(&"HOME".into()));
+    assert!(env.removed.contains(&"LUCIDOS_SESSION_KIND".into()));
+    assert_eq!(value_of(&env, "LUCIDOS_WORKSPACE"), Some("/home/u/ws"));
+    assert_eq!(value_of(&env, "PI_OFFLINE"), Some("1"));
+    assert_eq!(
+        value_of(&env, GATE_COMMAND_ENV),
+        Some("[\"lucidos\",\"pi-gate\"]")
+    );
+    assert_eq!(value_of(&env, GATE_NONCE_ENV), Some("nonce-1"));
+}
+
+#[test]
+fn the_engine_route_is_never_sent_through_a_proxy() {
+    let bare = pi_env(
+        PiEnv {
+            set: Vec::new(),
+            removed: Vec::new(),
+        },
+        &[],
+        "gate",
+        "nonce",
+    );
+    assert_eq!(value_of(&bare, "NO_PROXY"), Some(LOOPBACK_HOST));
+    assert_eq!(value_of(&bare, "no_proxy"), Some(LOOPBACK_HOST));
+
+    let listed = format!("internal.test, {LOOPBACK_HOST}");
+    let merged = pi_env(
+        PiEnv {
+            set: os(&[("no_proxy", listed.as_str())]),
+            removed: Vec::new(),
+        },
+        &os(&[("NO_PROXY", "example.test")]),
+        "gate",
+        "nonce",
+    );
+    let every_host = format!("example.test,internal.test,{LOOPBACK_HOST}");
+    assert_eq!(value_of(&merged, "NO_PROXY"), Some(every_host.as_str()));
+    assert_eq!(value_of(&merged, "no_proxy"), value_of(&merged, "NO_PROXY"));
+}

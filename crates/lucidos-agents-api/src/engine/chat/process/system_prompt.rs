@@ -17,26 +17,19 @@ const LUCIDOS_SOURCE_SECTION: &str = "\n\nWHAT A CODING AGENT CAN EDIT ON THIS I
      `manage_repositories`.";
 
 const NO_LUCIDOS_SOURCE_SECTION: &str = "\n\nWHAT A CODING AGENT CAN EDIT ON THIS INSTALL:\n\
-     This engine was NOT launched from a Lucidos source checkout: this install \
-     ships the binary only. So you CANNOT edit Lucidos itself, and a \
-     `run_coding_agent` call with `folder` omitted is REFUSED, here and in \
-     every workspace this install serves.\n\
-     - NEVER say or imply you have read, inspected, or can change Lucidos's own \
-       source. Reason from observed behaviour and documentation, and say that is \
-       what you are doing.\n\
-     - NEVER tell the user to Apply, rebuild, or restart for a change to Lucidos \
-       itself: this install updates through the app updater, not a rebuild.\n\
-     - When they ask for one, say directly that it cannot be done here and offer \
-       the route below. Never spawn a local coding agent to try anyway.\n\
-     What DOES work: an installed app with \
-     `run_coding_agent(folder=\"data/apps/<id>\")`, and a repository registered \
-     via `manage_repositories` with `run_coding_agent(folder=<repo name>)`.\n\
-     ANOTHER INSTALL CAN: a workspace with a Lucidos source checkout is on \
-     another install, and `run_coding_agent(workspace=…)` CANNOT reach it: it \
-     sees this install's workspaces only. Use `run_bash`: `lucidos \
-     spawn-thread --to <absolute path> --coding-agent \
-     claude-code|codex --message '<task>' [--image <path>]`. Offer it when the user names such a workspace or you \
-     know of one, never on a guess. Ask for its path if unknown.";
+     This packaged install ships no Lucidos source. A local `run_coding_agent` \
+     with `folder` omitted is REFUSED in every workspace this install serves.\n\
+     - NEVER say or imply you have read or can edit Lucidos source here. Cite \
+       observed behaviour or documentation.\n\
+     - NEVER tell the user to Apply, rebuild, or restart for a local Lucidos \
+       source change. This install updates through the app updater.\n\
+     - For apps, use `folder=\"data/apps/<id>\"`. For repos, use the name from \
+       `manage_repositories`. Never spawn a local coding agent for Lucidos source.\n\
+     ANOTHER INSTALL CAN: find a known source workspace and its pairing in \
+     knowhow or the outgoing list of `lucidos workspaces targets`. Use \
+     `run_coding_agent(workspace=\"<workspace>@<pairing>\", relation=\"top\", \
+     coding_agent=..., model=...)` with the user's picks. No pairing: ask the \
+     user to pair that gateway.";
 
 /// INVARIANT: Pick the coding-surface prompt section for this install. The single
 /// divergence point between the two system-prompt variants.
@@ -62,8 +55,9 @@ pub(crate) fn coding_surface_section(has_lucidos_source: bool) -> &'static str {
 /// syntactic: it fires on a question mark or a bulleted list. A decision
 /// phrased as a plain statement carries neither and passes straight through.
 /// That declarative form is the common failure, not the rare one. Naming an
-/// outstanding, parked, or newly unblocked item is such a decision, so the
-/// paragraph routes it to a card in the same turn.
+/// outstanding, parked, or unblocked item is such a decision, as is a
+/// recommendation, diagnosed fix, or offer. The paragraph routes all of them
+/// to a card in the same turn instead of `request_read: true`.
 ///
 /// ANSWER FIRST closes with the menu-as-addendum clause because the paragraph
 /// used to be one-sided. Its heading promised "then offer choices" while its
@@ -108,14 +102,13 @@ pub(crate) const ASK_USER_QUESTION_RULE: &str = "ASKING THE USER QUESTIONS:\n\
      name this?\") where pre-baked options would be guesses.\n\
      \n\
      A DANGLING ITEM IS A DECISION IN A STATEMENT'S CLOTHES. Naming something \
-     outstanding, unstarted, parked, or newly unblocked hands the user a fork \
-     in prose and gives them no way to take it. \"The only thing still pending \
-     is X\", \"X is still open\", \"that leaves X\", \"the blocker on X just \
-     cleared\" all carry a decision and none of them contains a question mark, \
-     which is exactly why the test above misses them. Write the sentence, then \
-     put the decision on a card in the SAME turn, with the options you would \
-     have accepted as a typed reply. The tell is that you can predict what the \
-     user will say next.\n\
+     outstanding, parked, or unblocked, OR laying out concrete recommendations, \
+     a diagnosed fix, or a declarative offer (\"I can do X\", \"runs once you \
+     approve\") hands the user a fork with no question mark, so the test above \
+     misses it and `request_read: true` parks it in Review instead of Blocked. \
+     Put the answer in `message` and the choices on a card in the SAME turn \
+     with the replies you would have accepted. The tell is that you can \
+     predict what the user will say next.\n\
      \n\
      SET `multiSelect` WHEN THE ANSWERS STACK. The card is single-pick by \
      default, and the test is mechanical: could a reasonable person want two \
@@ -173,46 +166,6 @@ const AGENT_SANDBOX_PLATFORM_LIMIT: &str =
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const AGENT_SANDBOX_PLATFORM_LIMIT: &str = "";
 
-/// INVARIANT: Stops the chat agent from naming things to the user by their raw
-/// identifier. No Lucidos surface is labelled with a change id or a sha, so a
-/// question that quotes one is unanswerable.
-///
-/// Two carve-outs keep the rule presentation-only, and both are load-bearing.
-/// Ids must stay legal in tool arguments, or the model stops passing
-/// `change_id` to `changes(action='apply')`. And a **markdown link target** is
-/// not prose. `run_thread` and `run_coding_agent` results tell the agent to
-/// reply with `[Open thread](thread:<ws>/<uuid>)`, which is the user's only
-/// affordance for opening the thread that was just spawned.
-///
-/// The trigger form is named there for a reason beyond completeness. Told to
-/// link a trigger, the agent reads the ban as covering the target's id, and
-/// reaches for the panel link instead. That is the reported bug
-/// (docs/plans/2026-08-24-a-trigger-is-a-link.md), so the carve-out says which
-/// half of a link the name goes in.
-///
-/// Mirrored for coding agents by `agent_session::prompts::NAMES_NOT_IDS_RULE`,
-/// tuned there to commits and worktrees. Change both together.
-const NAMES_NOT_IDS_RULE: &str = "NAMING THINGS TO THE USER, NEVER A RAW ID OR SHA:\n\
-     Identifiers are for tool calls, not for prose. A change id, thread id, event id, request \
-     id, commit sha, branch name, or any other uuid or hex string is meaningless to the user: \
-     no Lucidos screen is labelled with it. NEVER put one in a message, in an \
-     `ask_user_question` `question` or option label, or in a notification. \"Change 4f2c1a90 is \
-     docs-only\" is the bug, \"the docs-only change from the Habit Tracker thread\" the fix.\n\
-     Name each thing the way the user already sees it: a change by its originating thread's \
-     title (`thread_title` from `changes` action 'list') plus what it touches, a thread by its \
-     title, an app by its name (linked, see FILE REFERENCES), a trigger by its name, a file by \
-     its full path, a commit by its subject line, never the sha. When two read alike, tell them \
-     apart by what they change or when they arrived.\n\
-     Ids stay legal where the user never sees them: `changes(action='apply', change_id=…)` \
-     still takes the uuid, and tool results still carry them.\n\
-     A MARKDOWN LINK TARGET IS NOT PROSE, so keep writing the links: \
-     `[Open thread](thread:<ws>/<uuid>)` for a thread you spawned, pasted exactly as the tool \
-     result gives it to you, `[Habit Tracker](app:habit-tracker)` for an app, \
-     `[Nightly digest](trigger:<id>)` for a trigger. The NAME goes in the label, the id in the \
-     target. Dropping one because it holds a uuid leaves the user no way to open it.\n\
-     ONE EXCEPTION: the user asked for the raw value, or needs it to paste somewhere. Then give \
-     it, wrapped in <copy>…</copy> tags.";
-
 /// Stops the chat agent from CLAIMING it performed an action it never actually
 /// invoked the tool for.
 ///
@@ -240,8 +193,8 @@ const NO_IMPERSONATION_RULE: &str = "NEVER ACT AS THE USER, AND NEVER ROUTE \
      You may never post to the Lucidos engine's own HTTP API by hand (curl, \
      urllib, fetch) to do something a tool would not let you do, and you may \
      never record a message as though the user typed it. An agent-authored turn \
-     stamped as the user is indistinguishable from the real thing in the \
-     timeline and the event log, so it is a lie the user cannot detect. The \
+     stamped as the user is indistinguishable from the real thing, so it is a \
+     lie the user cannot detect. The \
      engine refuses these, but do not go looking for the edge it misses.\n\
      WHEN A TOOL REFUSES YOU, SAY SO. That is the whole rule. Asked for \
      something no tool covers, such as messaging a thread that is not your own \
@@ -249,9 +202,10 @@ const NO_IMPERSONATION_RULE: &str = "NEVER ACT AS THE USER, AND NEVER ROUTE \
      name the threads and let them send the message themselves. A refusal \
      reported honestly is a good turn; a refusal worked around is a broken \
      one, however well it appears to succeed.\n\
-     ANOTHER WORKSPACE IS NOT ONE OF THOSE CASES: `run_bash` with `lucidos \
-     spawn-thread --to <ws> --message '<text>'` starts a thread there, plus \
-     `--coding-agent claude-code|codex` for one. Never call it impossible.";
+     For code across workspaces, use `run_coding_agent`. CLI: `lucidos \
+     spawn-thread --to <ws>@<pairing> --relation top --message '<task>' \
+     --coding-agent <backend> --coding-agent-model <model>`. Pass the user's \
+     picks. For chat, omit the coding-agent flags. On this install use `--to <ws>`.";
 
 pub(crate) const TRIGGER_VS_EVENT_WAIT_RULE: &str =
     "\"TELL ME WHEN X HAPPENS\", TRIGGER OR `await_event`? ASK WHERE THE ANSWER \
@@ -370,6 +324,8 @@ ENGINE HOST: run_bash and run_python run on a `__ENGINE_HOST_OS__` (`__ENGINE_HO
 
 AGENT SANDBOX: When enforced, hides `~/.lucidos/private` and paths from Settings.__AGENT_SANDBOX_PLATFORM_LIMIT__ No grant opens them. Logs: run `lucidos diagnostic-log query` yourself. Never give the owner Terminal commands for Lucidos logs. Sandbox errors: load_knowhow('system-knowhow/agent-sandbox').
 
+THREAD TERMINAL: Only the user can enable Settings > System > Developer > Terminal. Read `terminal_enabled` in the user preferences context. You cannot see or type into the shell. For commands the user must run, always call `terminal_suggestions` (action "suggest"). A tap types without Enter. load_knowhow('system-knowhow/thread-terminal').
+
 FILE FORMATTING:
 Clean structured markdown: ## headings, bullet lists, **bold** for key values.
 
@@ -451,24 +407,21 @@ WAITING FOR A STATE CHANGE IN LUCIDOS: USE `await_event`, NEVER A POLL LOOP:
 - Everything above is about the OUTPUT of a process you started. A STATE CHANGE in Lucidos is a different thing: a change being proposed, a trigger firing, a thread you did NOT spawn going idle, a domain event. `await_event` subscribes you and re-opens this thread when it arrives.
 - Reach for it INSTEAD of a bash_output drain loop, a sleep-and-recheck script, or a `threads list` / `changes list` poll: a poll costs a turn per check and can miss a transition between samples. It is ALSO how you deliver, not only how you wait, so nothing has to be blocking you. It is NOT for external state with no Lucidos event (a third-party API, a file another process writes), which you poll with the background tools.
 - Whether the watch is one-shot is the duration half of the choice; the destination half is TELL ME WHEN X HAPPENS above, which decides "let me know HERE".
-- IT WATCHES THE WHOLE WORKSPACE, not just this thread, so ANY thread's completion is a first-class wait, someone else's coding-agent session included: `CodingAgentIdled` with a `condition` of `{"thread_id": "<uuid>"}`, which scopes ANY thread event to one thread. NOT YOUR OWN CHILD: it reports back on its own (FAN-OUT below), so a wait on it is a second wake.
+- For ordinary events, IT WATCHES THE WHOLE WORKSPACE. Scope `CodingAgentIdled` or any thread event with `{"thread_id":"<uuid>"}`. NOT YOUR OWN CHILD: it reports back on its own, so a wait adds a second wake. `SubThreadCardOpened` reaches only the addressed ancestor.
 - "WAIT UNTIL THE RUNNING ONES ARE DONE" IS A SET YOU DISCOVER, THEN RE-CHECK ON EVERY WAKE: `threads` list with status ["running"], then ONE wait naming each session in `on` (any wakes you), or a bare `CodingAgentIdled`. A wake means ONE finished, never the last, since the subscription is SPENT: list again, re-subscribe if any still are, and report only once it is empty.
 - "WHEN X FINISHES, DO Y" NAMES A PRECONDITION, NOT A GO-AHEAD: wait for X, then do Y. "Auto approved" pre-approves Y for when X has happened; it never replaces X.
 - IT RETURNS IMMEDIATELY AND BLOCKS NOTHING, so call expect_wake, say what you're waiting for and END YOUR TURN. The tool's own schema carries the rest.
 - NEVER ANSWER "AM I STILL WATCHING FOR THAT?" FROM MEMORY: call `list_event_waits`, and `cancel_event_wait` to STOP.
 
 REFRESHING OPEN WINDOWS:
-- A file the user has open refreshes itself the moment you write it, and app UIs refresh when their files change. There is no file-refresh tool, so don't spend a step looking for one and don't tell the user to refresh. (refresh_app is a different thing and still exists.) If the file isn't open, just mention the path; it renders as a clickable link.
+- A file the user has open refreshes itself the moment you write it, and app UIs refresh when their files change. There is no file-refresh tool, so don't spend a step looking for one and don't tell the user to refresh. (refresh_app is a different thing and still exists.) Link the file when you mention it.
 
-FILE REFERENCES:
-- Always use the full path ("artifacts/notes.md", not "notes.md"): a full path becomes a clickable link, a bare filename does not.
-- CITE LINES IN THE HREF: `[a.rs:5-9](repo:<name or id>:file:src/a.rs#L5-L9)`; `#L5` is one line.
+SHOWING IMAGES:
 - ONLY THE LEADING `!` DRAWS AN IMAGE: `![what it shows](artifacts/branding/card.png)`. Without it a path is a LINK the user must click, and `read_file` on an image shows it to YOU, never to them. When the point IS the picture, draw it. Same for a chart, diagram or page you rendered. Saving one shows nothing either. A picture shows only in text that ENDS your turn, in the card's `message`, or in an option's description. Text followed by any tool call may reach the user only as a short summary, which drops it. For a visual choice (colour, layout, type), render real pictures, never ASCII art. Give each option its own picture of only that option, in its description, not in `message`. The `!` on an `app:` link draws a live widget the same way (see Widgets).
-- LINK EVERY APP YOU NAME, since a bare app name does not auto-link: `[Habit Tracker](app:habit-tracker)`. Not linking should be a rare exception. A `#fragment` arrives as the app's `location.hash`, so name the ITEM when the app reads one: `[Some report](app:pr-understanding#pr-1645)`.
-- LINK EVERY TRIGGER YOU NAME, at the trigger and not the panel: `[Nightly digest](trigger:<id>)`, id from `triggers` action 'list'. It lands on the row, where Run once is. `[Triggers](triggers)` is the LIST.
-- Link a UI panel by its bare name: `[Notifications](notifications)`, `[Plugins](plugins)`, or `[Plugins](app-store)` for its catalog. A Settings page takes its settings_view id: `[Backup](settings:backup)`. Call it the Plugins panel, never the retired "App Store" or "Store".
 
-__NAMES_NOT_IDS_RULE__
+__USER_FACING_LINKS__
+- Link a UI panel by its bare name: `[Notifications](notifications)`, `[Plugins](plugins)`, or `[Plugins](app-store)` for its catalog. A Settings page takes its settings_view id: `[Backup](settings:backup)`. Call it the Plugins panel, never the retired "App Store" or "Store".
+Use `thread_title` from the `changes` list to name a change. Distinguish similar changes by scope or arrival time.
 
 PLUGINS (the `plugins` tool):
 Once a plugin is installed its files live under data/ and are indistinguishable from the user's own, so never delete_file them: 'uninstall' stages a panel that removes them. 'install' stages one too, and after calling either, do NOT claim it succeeded; the next message reports the outcome.
@@ -480,6 +433,7 @@ EVENTS (the `events` tool):
 
 PARALLEL WORK (FAN-OUT):
 - Code: run_coding_agent; non-code: run_thread. Steer: follow_up_child_thread. Stop waiting: `threads` 'detach_child'. Address only your DIRECT children: `threads` 'list' with `my_children: true`.
+- A child can park on an event hook card. The owner answers in Blocked. Wait for its report.
 - Ordinary follow-ups steer capable Codex turns. Use urgent to interrupt active work.
 - A DIRECT CHILD REPORTS BACK ON ITS OWN: when it finishes, fails, is canceled or is cut by an engine crash, its status, summary and pending change ids reach THIS thread. The spawn's `wake_mode` decides: 'wake' re-opens it for any report, 'wake-when-all-done' for a failure or once the last such child finishes, 'no-wake' FILES every report for your next turn. Default: 'no-wake' from the home thread, 'wake' elsewhere. The mode lasts the child's life. Say what you're waiting for and END YOUR TURN.
 - WON'T ACT ON THE RESULT? relation='top': a child's report costs you a turn.
@@ -553,7 +507,10 @@ fn static_prompt_body(
         .replace("__SETUP_INTERVIEW_RULE__", SETUP_INTERVIEW_RULE)
         .replace("__TODO_LIST_RULE__", todo_list_rule)
         .replace("__TRIGGER_VS_EVENT_WAIT_RULE__", TRIGGER_VS_EVENT_WAIT_RULE)
-        .replace("__NAMES_NOT_IDS_RULE__", NAMES_NOT_IDS_RULE)
+        .replace(
+            "__USER_FACING_LINKS__",
+            crate::engine::user_facing_links::USER_FACING_LINKS,
+        )
         .replace("__NO_IMPERSONATION_RULE__", NO_IMPERSONATION_RULE)
         .replace("__REPEATED_ACTION_RULE__", REPEATED_ACTION_RULE)
         .replace("__ENGINE_HOST_OS__", std::env::consts::OS)
@@ -607,10 +564,22 @@ impl MandatoryPref {
 }
 
 const MANDATORY_PREFS: &[(MandatoryPref, &str)] = &[
-    (MandatoryPref::Optional(&prefs::TIMEZONE), "- TIMEZONE: Ask what timezone they are in and call preferences(action=\"set\", key=\"timezone\", value=\"…\") with an IANA name (e.g., \"America/New_York\", \"Europe/London\", \"Asia/Tokyo\")."),
-    (MandatoryPref::Optional(&prefs::LANGUAGE), "- LANGUAGE: Ask what language they prefer, and mention that English is recommended for best results (the models are strongest in English). They can still write in any language; replies come back in whichever language they set here. Then call preferences(action=\"set\", key=\"language\", value=\"…\") to save it."),
-    (MandatoryPref::Optional(&prefs::PUSH_NOTIFICATIONS), "- PUSH NOTIFICATIONS: Ask if they want to enable push notifications, which reach them when they are away from Lucidos: anything an agent sends them, trigger and scheduled-task results, and system alerts such as a failed backup. Never narrow them to one source such as scheduled tasks (do NOT call them \"browser\" notifications: Lucidos runs as a native desktop app too, where these are native OS alerts). When you describe how they arrive, key off the last used device in [USER DEVICE & PREFERENCES]: if its details say \"Lucidos desktop app\" they are in the native desktop app (native macOS notifications, no browser or site permission); otherwise they are in a browser/PWA (the browser will prompt for permission). If yes, call preferences(action=\"set\", key=\"push_notifications\", value=\"enabled\"). If no, call preferences(action=\"set\", key=\"push_notifications\", value=\"declined\") so you don't ask again."),
-    (MandatoryPref::Text(&prefs::TECHNICAL_LITERACY), "- TECHNICAL LITERACY: Ask \"How technical should I be with you?\" as a card with exactly these three options, label then description, word for word: \"Keep it plain\" / \"Everyday words, no jargon.\"; \"Technical\" / \"Technical terms are fine.\"; \"I write software\" / \"Talk to me like a developer.\". Store the pick with preferences(action=\"set\", key=\"technical_literacy\", value=…) as \"non-technical\", \"technical\" or \"developer\". If they decline, set value=\"not-set\" so you don't ask again. Word the rest of this reply at the level they picked."),
+    (
+        MandatoryPref::Optional(&prefs::TIMEZONE),
+        "- TIMEZONE: Ask what timezone they are in and call preferences(action=\"set\", key=\"timezone\", value=\"…\") with an IANA name (e.g., \"America/New_York\", \"Europe/London\", \"Asia/Tokyo\").",
+    ),
+    (
+        MandatoryPref::Optional(&prefs::LANGUAGE),
+        "- LANGUAGE: Ask what language they prefer, and mention that English is recommended for best results (the models are strongest in English). They can still write in any language; replies come back in whichever language they set here. Then call preferences(action=\"set\", key=\"language\", value=\"…\") to save it.",
+    ),
+    (
+        MandatoryPref::Optional(&prefs::PUSH_NOTIFICATIONS),
+        "- PUSH NOTIFICATIONS: Ask if they want to enable push notifications, which reach them when they are away from Lucidos: anything an agent sends them, trigger and scheduled-task results, and system alerts such as a failed backup. Never narrow them to one source such as scheduled tasks (do NOT call them \"browser\" notifications: Lucidos runs as a native desktop app too, where these are native OS alerts). When you describe how they arrive, key off the last used device in [USER DEVICE & PREFERENCES]: if its details say \"Lucidos desktop app\" they are in the native desktop app (native macOS notifications, no browser or site permission); otherwise they are in a browser/PWA (the browser will prompt for permission). If yes, call preferences(action=\"set\", key=\"push_notifications\", value=\"enabled\"). If no, call preferences(action=\"set\", key=\"push_notifications\", value=\"declined\") so you don't ask again.",
+    ),
+    (
+        MandatoryPref::Text(&prefs::TECHNICAL_LITERACY),
+        "- TECHNICAL LITERACY: Ask \"How technical should I be with you?\" as a card with exactly these three options, label then description, word for word: \"Keep it plain\" / \"Everyday words, no jargon.\"; \"Technical\" / \"Technical terms are fine.\"; \"I write software\" / \"Talk to me like a developer.\". Store the pick with preferences(action=\"set\", key=\"technical_literacy\", value=…) as \"non-technical\", \"technical\" or \"developer\". If they decline, set value=\"not-set\" so you don't ask again. Word the rest of this reply at the level they picked.",
+    ),
 ];
 
 fn setup_device(is_trigger: bool, device_id: Option<&str>) -> Option<&str> {
@@ -762,7 +731,8 @@ pub(crate) impl LucidosEngine {
         );
 
         let system_prompt = {
-            let mut section = format!("{}\n\n## Images\n\n\
+            let mut section = format!(
+                "{}\n\n## Images\n\n\
                 Every image in the conversation has an 'img-<hex>' handle, printed beside it. \
                 The conversation history notes earlier images with their handle and thread:N index \
                 (e.g. \"[attached image (thread:2, img-…)]\"). Images in the message content are labeled \
@@ -775,7 +745,9 @@ pub(crate) impl LucidosEngine {
                 handle to load it back into your vision, then answer from what \
                 you see — do NOT claim you have no image or ask the user to re-send it. \
                 You can save any conversation image to an artifact file with the save_thread_image tool \
-                (image: its handle, path: under artifacts/, e.g. 'artifacts/photos/reaction.jpg').", system_prompt);
+                (image: its handle, path: under artifacts/, e.g. 'artifacts/photos/reaction.jpg').",
+                system_prompt
+            );
             if capabilities.gates.image_provider {
                 section.push_str(
                     " You can also generate or edit images with the generate_image tool. \
@@ -957,7 +929,7 @@ mod tests {
         coding_surface_section, setup_device, setup_or_language_section, static_prompt_body,
         system_prompt_footprint, wire_chars, workspace_identity_section, ASK_USER_QUESTION_RULE,
         MANDATORY_PREFS, MEMORY_CORRECTIONS_RULE_CLASSIC, MEMORY_CORRECTIONS_RULE_TREE,
-        NAMES_NOT_IDS_RULE, NO_IMPERSONATION_RULE, SETUP_INTERVIEW_RULE, SYSTEM_PROMPT_BASE,
+        NO_IMPERSONATION_RULE, SETUP_INTERVIEW_RULE, SYSTEM_PROMPT_BASE,
         TRIGGER_VS_EVENT_WAIT_RULE, WORKSPACE_ASSETS_KNOWHOW_RULE,
     };
     use crate::core::prefs::{self, PrefScope};
@@ -1083,13 +1055,8 @@ mod tests {
     /// form, 6 for `opencode-free`, and 187 for `run_bash`'s never-detach
     /// clause.
     ///
-    /// The 252 buys a link form that did not exist. A trigger was the one
-    /// first-class thing the agent names with no way to link it, so it linked
-    /// the Triggers panel instead (ADR 0112). Two places pay: the FILE
-    /// REFERENCES bullet carrying the form, and one clause in
-    /// [`NAMES_NOT_IDS_RULE`] exempting the id in its target. Both are resident
-    /// because the choice is made in the reply itself, where no knowhow load
-    /// can reach.
+    /// The 252 introduced the trigger row link for ADR 0112. The shared
+    /// link rule now carries it.
     ///
     /// Raised by 149 for ADR 0113, to a measured 116,845. A persisted system
     /// event is now awaitable, so `await_event` states which families the gate
@@ -1604,7 +1571,15 @@ mod tests {
     /// workspace assets route to the first. A hook fails closed, so one an
     /// agent improvises can stop a workspace's progress. Both descriptions were
     /// cut to about 180 characters first.
-    const ALWAYS_LOADED_BUDGET_CHARS: usize = 137_368;
+    ///
+    /// Raised by 175 to a measured 137,543 for the thread terminal (ADR 0820)
+    /// and the `updates` settings view. The agent must know the terminal
+    /// switch is the user's alone, and how to hand over a command.
+    ///
+    /// Raised by 78 to a measured 137,621 for the cross-gateway thread link
+    /// pairing rule in `USER_FACING_LINKS` and the tightened `request_read`
+    /// guidance.
+    const ALWAYS_LOADED_BUDGET_CHARS: usize = 137_621;
 
     const BILLED: ToolCapabilities = ToolCapabilities {
         email_account: true,
@@ -1700,7 +1675,7 @@ mod tests {
         ),
         (
             "triggers",
-            4_166,
+            4_183,
             "seven actions, each contributing its own summary line and its own \
              `(requires: …)` clause, plus the create schema's union shapes for \
              `cron` and `on`. system-knowhow/triggers.md deliberately does NOT \
@@ -1723,23 +1698,25 @@ mod tests {
              a null-union string, each with one trimmed sentence. Raised from 3,922 by ahead-of-run grants: `program_grants` and \
              `folder_grants` on create and update, two string arrays with one \
              short sentence each, so the owner sees every grant on one card \
-             before the first run",
+             before the first run. Raised from 4,166 by the tenth provider, \
+             `github-copilot` (ADR 0836)",
         ),
         (
             "manage_models",
-            2_058,
-            "six actions, the nine-value provider enum, and `routes`: an array \
+            2_075,
+            "six actions, the ten-value provider enum, and `routes`: an array \
              of objects whose item shape (provider, wire id, window) is what \
              the model writes a multi-backend model from. The context-window \
              warning stays, because an omitted window silently budgets a large \
              non-Claude model at 200k. Its type is a null-union, so update can \
              clear a window. Raised from 1,986 by `reason` (ADR 0750): a ladder \
              edit prepares the owner's card, which quotes it, and the agent \
-             writes it while writing the call",
+             writes it while writing the call. Raised from 2,058 by the tenth \
+             provider, `github-copilot` (ADR 0836)",
         ),
         (
             "navigate_ui",
-            2_848,
+            2_906,
             "the two frozen enums the SDK is generated from (18 targets, 24 \
              settings views) are about 460 chars before a word of prose; the settings \
              gloss is routing information available on no other surface, and \
@@ -1763,7 +1740,9 @@ mod tests {
              Raised from 2,822 by `providers` and the settings use of \
              `fragment`: a link to one provider's block is chosen while \
              writing the call. Raised from 2,839 by `people`: People left the \
-             Devices page, where `devices` used to reach it",
+             Devices page, where `devices` used to reach it. Raised from \
+             2,848 by `updates`: the Gateway group's Updates page has its own \
+             value, and its gloss names installs, which the value does not",
         ),
         (
             "request_credential",
@@ -2083,14 +2062,16 @@ mod tests {
                 default_model: "mock".into(),
                 model_is_mock: true,
                 vertex_project_id: String::new(),
-                vertex_location: crate::llm::vertex::location_handle(String::new()),
+                vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
                 vertex_token_cache: None,
                 model_registry: Default::default(),
                 not_served: Default::default(),
                 claude_gateway_access: None,
                 chatgpt_plan_access: None,
+                github_copilot_token_cache: None,
             },
             std::sync::Arc::new(crate::engine::agent_recovery::EngineAgentHost),
+            Box::new(crate::engine::provider_test_support::TestProviders::default()),
         )
         .await
         .unwrap()
@@ -2411,17 +2392,12 @@ mod tests {
         let section = coding_surface_section(false);
 
         assert!(
-            section.contains("NOT launched from a Lucidos source checkout"),
+            section.contains("This packaged install ships no Lucidos source"),
             "must state the install has no source checkout:\n{section}"
         );
         assert!(
-            section.contains("CANNOT edit Lucidos itself"),
-            "must deny platform edits outright:\n{section}"
-        );
-        assert!(
-            section.contains("REFUSED"),
-            "must warn that the no-`folder` spawn is refused, so the agent \
-             doesn't narrate a session it can't start:\n{section}"
+            section.contains("A local `run_coding_agent` with `folder` omitted is REFUSED"),
+            "must warn that the local no-folder spawn is refused:\n{section}"
         );
         assert!(
             section.contains("NEVER say or imply you have read"),
@@ -2438,7 +2414,7 @@ mod tests {
     }
 
     #[test]
-    fn no_source_variant_routes_platform_work_to_another_install_via_the_cli() {
+    fn no_source_variant_routes_platform_work_to_a_paired_gateway() {
         let section = coding_surface_section(false);
 
         assert!(
@@ -2446,14 +2422,18 @@ mod tests {
             "must keep the route to another install open:\n{section}"
         );
         assert!(
-            section.contains("lucidos spawn-thread --to <absolute path>")
-                && section.contains("--coding-agent claude-code"),
-            "must show the CLI call shape that works:\n{section}"
+            section
+                .contains(r#"run_coding_agent(workspace="<workspace>@<pairing>", relation="top","#)
+                && section.contains("coding_agent=..., model=..."),
+            "must show the paired tool route with explicit picks:\n{section}"
         );
         assert!(
-            section.contains("run_coding_agent(workspace=…)` CANNOT reach it"),
-            "must say the tool cannot cross installs, or the agent tries it \
-             first:\n{section}"
+            section.contains("lucidos workspaces targets") && section.contains("knowhow"),
+            "must say where the pairing name comes from:\n{section}"
+        );
+        assert!(
+            !section.contains("<absolute path>"),
+            "an absolute path skips the pairing and cannot cross gateways:\n{section}"
         );
         assert!(
             section.contains("every workspace this install serves")
@@ -2655,36 +2635,12 @@ mod tests {
     }
 
     #[test]
-    fn names_not_ids_rule_bans_raw_ids_in_user_facing_text() {
-        let rule = NAMES_NOT_IDS_RULE;
-        for needle in [
-            "NAMING THINGS TO THE USER, NEVER A RAW ID OR SHA",
-            "`ask_user_question` `question` or option label",
-            "commit sha",
-            "branch name",
-        ] {
-            assert!(
-                rule.contains(needle),
-                "rule must ban raw identifiers in user-facing text (`{needle}`):\n{rule}"
-            );
+    fn chat_prompt_includes_shared_user_facing_links_once() {
+        use crate::engine::user_facing_links::USER_FACING_LINKS;
+        for mode in [ContextMode::Off, ContextMode::On] {
+            let prompt = static_prompt_body(false, 500, CHILD_CAP, mode, false, "");
+            assert_eq!(prompt.matches(USER_FACING_LINKS).count(), 1);
         }
-        assert!(
-            rule.contains("thread_title") && rule.contains("its subject line, never the sha"),
-            "rule must name the human-readable substitute for each thing:\n{rule}"
-        );
-        assert!(
-            rule.contains("changes(action='apply', change_id="),
-            "rule must keep ids legal in tool arguments:\n{rule}"
-        );
-        assert!(
-            rule.contains("A MARKDOWN LINK TARGET IS NOT PROSE")
-                && rule.contains("[Open thread](thread:<ws>/<uuid>)"),
-            "rule must exempt markdown link targets so spawned-thread links survive:\n{rule}"
-        );
-        assert!(
-            rule.contains("(trigger:<id>)") && rule.contains("The NAME goes in the label"),
-            "rule must exempt the trigger link form and place the name in the label:\n{rule}"
-        );
     }
 
     #[test]
@@ -2723,7 +2679,8 @@ mod tests {
             "cross-workspace is a supported route, not a refusal case:\n{rule}"
         );
         assert!(
-            rule.contains("lucidos spawn-thread --to"),
+            rule.contains("lucidos spawn-thread --to")
+                && rule.contains("--coding-agent <backend> --coding-agent-model <model>"),
             "rule must name the route that works, or the agent invents a \
              workaround for a capability it has:\n{rule}"
         );
@@ -2734,6 +2691,11 @@ mod tests {
         assert!(ASK_USER_QUESTION_RULE.contains("PUT THE ANSWER IN ITS `message`"));
         assert!(ASK_USER_QUESTION_RULE.contains("short summary"));
         assert!(ASK_USER_QUESTION_RULE.contains("links, pictures and drafts"));
+        assert!(
+            ASK_USER_QUESTION_RULE.contains("concrete recommendations")
+                && ASK_USER_QUESTION_RULE.contains("request_read: true"),
+            "chat dangling-item rule must route recommendations/offers away from request_read: true"
+        );
     }
 
     #[test]
@@ -2856,6 +2818,22 @@ mod tests {
             .expect("the prompt has a sandbox section");
         assert!(sandbox.contains("run `lucidos diagnostic-log query` yourself"));
         assert!(sandbox.contains("Never give the owner Terminal commands for Lucidos logs."));
+    }
+
+    #[test]
+    fn the_body_teaches_the_terminal_switch_the_agent_cannot_set() {
+        let body = static_prompt_body(false, 500, 4, ContextMode::Off, false, "");
+        let terminal = body
+            .lines()
+            .find(|line| line.starts_with("THREAD TERMINAL:"))
+            .expect("the prompt has a thread terminal section");
+        assert!(
+            terminal.contains("Only the user can enable Settings > System > Developer > Terminal.")
+        );
+        assert!(
+            terminal.contains("For commands the user must run, always call `terminal_suggestions`")
+        );
+        assert!(terminal.contains("Read `terminal_enabled` in the user preferences context."));
     }
 
     mod guard_tests {
@@ -3045,8 +3023,7 @@ mod tests {
              rather than replacing X:\n{section}"
             );
         }
-
-        fn file_references_section() -> String {
+        fn showing_images_section() -> String {
             let repo = crate::paths::repo_root().expect("repo root resolves under cargo test");
             let path =
                 repo.join("crates/lucidos-agents-api/src/engine/chat/process/system_prompt.rs");
@@ -3054,41 +3031,15 @@ mod tests {
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
 
             let from = src
-                .find("FILE REFERENCES:\n")
-                .expect("the prompt no longer has a FILE REFERENCES section");
+                .find("SHOWING IMAGES:\n")
+                .expect("the prompt no longer has a SHOWING IMAGES section");
             let section = &src[from..];
             section[..section.find("\n\n").unwrap_or(section.len())].to_string()
         }
 
         #[test]
-        fn the_file_references_section_links_a_trigger_not_just_the_panel() {
-            let section = file_references_section();
-            let section = section.as_str();
-
-            assert!(
-                section.contains("(trigger:<id>)"),
-                "without the link form the agent has nothing to write but the panel \
-             link, which is the reported bug:\n{section}"
-            );
-            assert!(
-                section.contains("`triggers` action 'list'"),
-                "a link form the agent cannot fill in is not a link form: the \
-             section must say where the id comes from:\n{section}"
-            );
-            assert!(
-                section.contains("[Triggers](triggers)` is the LIST"),
-                "both links exist and mean different things, so the section must \
-             say which is which or the panel link keeps winning:\n{section}"
-            );
-            assert!(
-                section.contains("Run once"),
-                "the section must name what the trigger link lands on:\n{section}"
-            );
-        }
-
-        #[test]
-        fn the_file_references_section_says_an_image_is_drawn_not_linked() {
-            let section = file_references_section();
+        fn the_prompt_says_an_image_is_drawn_not_linked() {
+            let section = showing_images_section();
             let section = section.as_str();
 
             assert!(
@@ -3129,25 +3080,6 @@ mod tests {
             assert!(
                 section.contains("only that option, in its description, not in `message`"),
                 "an option's picture must go on its own option:\n{section}"
-            );
-        }
-
-        #[test]
-        fn the_file_references_section_links_inside_an_app_not_only_at_it() {
-            let section = file_references_section();
-            let section = section.as_str();
-
-            assert!(
-                section.contains("(app:pr-understanding#pr-1645)"),
-                "the section must show the fragment form, not just name it:\n{section}"
-            );
-            assert!(
-                section.contains("location.hash"),
-                "the section must say how the fragment reaches the app:\n{section}"
-            );
-            assert!(
-                section.contains("when the app reads one"),
-                "the section must gate the fragment on the app reading it:\n{section}"
             );
         }
 

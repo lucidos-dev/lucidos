@@ -1,3 +1,4 @@
+import { PREF_WEBHOOK_PUBLIC_URL } from '@lucidos/preference-catalog';
 import { useEffect, useState } from 'preact/hooks';
 import {
   createWebhook,
@@ -12,10 +13,11 @@ import { ListRowAddCard } from '../shared/ListRowAddCard';
 import { LoadingFade } from '../shared/LoadingFade';
 import { ListSkeletonOf, SkBlock, SkText } from '../shared/Skeleton';
 import { LoadableError } from '../shared/LoadableError';
-import { credentials, showConfirm, showToast, webhooksVersion } from '../../store/store';
+import { credentials, preferences, showConfirm, showToast, webhooksVersion } from '../../store/store';
 import { loadCredentials } from '../../store/actions/credentials';
+import { loadPreferences } from '../../store/actions/preferences';
 import { openCredentialSettings } from '../../store/actions/menu';
-import { currentIngressOutage } from '../../store/actions/webhookIngress';
+import { currentIngressOutage, ingressIsUnverified, loadWebhookIngress } from '../../store/actions/webhookIngress';
 import { currentWebhookRefusals } from '../../store/actions/webhookRefusals';
 import { toFailed, loadingIfFresh, type Loadable } from '../../store/types';
 import { useCoarseClock } from '../../hooks/useCoarseClock';
@@ -23,8 +25,9 @@ import { useDelayedLoading } from '../../hooks/useDelayedLoading';
 import { useVersionedRefresh } from '../../hooks/useVersionedRefresh';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { copyToClipboard } from '../../utils/clipboard';
+import { publicWebhookDeliveryUrl, WebhookPublicUrlField } from './WebhookPublicUrlField';
 import { lastDeliveryLine, lastRefusalLine } from './webhookDelivery';
-import { webhookIngressRowLine } from '../../utils/webhookIngressNotice';
+import { UNVERIFIED_INGRESS_NOTICE, webhookIngressRowLine } from '../../utils/webhookIngressNotice';
 import { webhookRefusalRowLine } from '../../utils/webhookRefusalNotice';
 import {
   algorithmLabel,
@@ -207,8 +210,10 @@ export function confirmWebhookDeletion(hook: Pick<Webhook, 'name'>): Promise<boo
 }
 
 function WebhookRow(
-  { hook, outage = null, refusal = null, now = new Date(0), onChanged = () => {} }: {
+  { hook, publicUrl = '', unverified = false, outage = null, refusal = null, now = new Date(0), onChanged = () => {} }: {
     hook?: Webhook;
+    publicUrl?: string;
+    unverified?: boolean;
     outage?: WebhookIngressOutage | null;
     refusal?: WebhookRefusal | null;
     now?: Date;
@@ -217,6 +222,7 @@ function WebhookRow(
 ) {
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<SignatureDraft | null>(null);
+  const deliveryUrl = hook && publicWebhookDeliveryUrl(publicUrl, hook.delivery_path);
   const delivery = hook ? lastDeliveryLine(hook, now) : null;
   const lastRefusal = hook ? lastRefusalLine(hook, now) : null;
 
@@ -285,8 +291,8 @@ function WebhookRow(
           {hook && <>Emits {hook.event_type}, verified by {verifierLabel(hook)}</>}
         </SkText>
         {hook?.hmac && !editing && <SignatureRow hmac={hook.hmac} />}
-        <SkText class="list-row-details list-row-details-prose" as="div" w="13rem">
-          {hook && <><code>{hook.delivery_path}</code> on the hook port</>}
+        <SkText class="list-row-details list-row-details-prose webhook-delivery-url" as="div" w="13rem">
+          {hook && <><code>{deliveryUrl ?? hook.delivery_path}</code>{!deliveryUrl && ' on the hook port'}</>}
         </SkText>
         {delivery && <div class="list-row-details">{delivery}</div>}
         {lastRefusal && <div class="list-row-details">{lastRefusal}</div>}
@@ -294,6 +300,9 @@ function WebhookRow(
           <div class="list-row-details webhook-refusal-warning">
             {webhookRefusalRowLine(refusal)}
           </div>
+        )}
+        {hook?.enabled && unverified && (
+          <div class="list-row-details">{UNVERIFIED_INGRESS_NOTICE}</div>
         )}
         {hook?.enabled && outage && (
           <div class="list-row-details webhook-ingress-warning">
@@ -380,8 +389,15 @@ export function WebhooksPage() {
       .catch((e: unknown) => setLoadable(toFailed(e)));
   }
 
-  useEffect(() => { void reload(); }, []);
-  usePanelRefresh('webhooks', reload);
+  useEffect(() => {
+    void reload();
+    void loadPreferences();
+  }, []);
+  usePanelRefresh('webhooks', () => Promise.all([
+    reload(),
+    loadPreferences(),
+    loadWebhookIngress(),
+  ]));
   useEffect(() => {
     if (credentials.value.status === 'not-loaded') void loadCredentials();
   }, []);
@@ -391,6 +407,9 @@ export function WebhooksPage() {
   const tick = useCoarseClock();
   const now = new Date(tick);
   const outage = currentIngressOutage(tick);
+  const unverified = ingressIsUnverified();
+  const prefs = preferences.value;
+  const publicUrl = prefs.status === 'loaded' ? prefs.data[PREF_WEBHOOK_PUBLIC_URL.key] ?? '' : '';
   const refusals = new Map(
     currentWebhookRefusals(tick).map((refusal) => [refusal.webhook_id, refusal]),
   );
@@ -402,6 +421,8 @@ export function WebhooksPage() {
         trigger can react to it. Deliveries arrive on the gateway's hook port,
         which is the only surface you can expose to the public internet.
       </p>
+      {prefs.status === 'loaded' && <WebhookPublicUrlField stored={publicUrl} />}
+      {prefs.status === 'failed' && <LoadableError noun="preferences" error={prefs.error} />}
       {loadable.status === 'failed' && <LoadableError noun="webhooks" error={loadable.error} />}
       <LoadingFade
         showSkeleton={showLoading}
@@ -414,6 +435,8 @@ export function WebhooksPage() {
               <WebhookRow
                 key={hook.id}
                 hook={hook}
+                publicUrl={publicUrl}
+                unverified={unverified}
                 outage={outage}
                 refusal={refusals.get(hook.id) ?? null}
                 now={now}

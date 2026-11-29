@@ -1,3 +1,5 @@
+import { CODING_AGENT_NAME } from '../../utils/formatChannel';
+import type { ContextProducer } from '../../generated/thread-event-wire';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { ContextSection, ContextCapture, Loadable } from '../../store/types';
 import { toFailed } from '../../store/types';
@@ -16,6 +18,14 @@ import { DisclosureChevron } from '../shared/DisclosureChevron';
 import { Disclosure } from '../shared/Disclosure';
 import { LoadingFade } from '../shared/LoadingFade';
 import { SkText, SkeletonProvider } from '../shared/Skeleton';
+
+const CAPTURE_PRODUCER_NAME: Record<ContextProducer, string | null> = {
+  claude_code: CODING_AGENT_NAME['claude-code'],
+  codex: CODING_AGENT_NAME.codex,
+  pi: CODING_AGENT_NAME.pi,
+  main_llm: null,
+  auxiliary: null,
+};
 
 
 type CaptureFacts = { tokens: TokenScale; missingBody: MissingBodyReason };
@@ -187,7 +197,7 @@ function ContextSectionsArea({ snap }: { snap: ContextCapture }) {
       tokens: sectionTokenScale(hydrated),
       missingBody: missingBodyReason(hydrated, currentCaptureContext()),
     };
-    const agent = hydrated.producer === 'claude_code' ? 'Claude Code' : hydrated.producer === 'codex' ? 'Codex' : null;
+    const agent = hydrated.producer ? CAPTURE_PRODUCER_NAME[hydrated.producer] : null;
     return (
       <>
         <div class="step-detail-context-meta">

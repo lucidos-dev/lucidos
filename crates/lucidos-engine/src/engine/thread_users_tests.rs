@@ -30,7 +30,6 @@ fn user(id: &str, emails: &[&str], devices: &[&str]) -> User {
     }
 }
 
-/// Sam holds two devices and an email; Kim holds one device.
 fn team() -> UserSnapshot {
     UserSnapshot {
         users: vec![
@@ -49,7 +48,6 @@ fn event(event_type: &str, actor: MessageOrigin) -> RoleEvent {
     }
 }
 
-/// A user mention recorded by `actor`, naming `user_id`.
 fn mentioned(user_id: &str, actor: MessageOrigin) -> RoleEvent {
     RoleEvent {
         user_id: Some(user_id.into()),
@@ -67,7 +65,6 @@ fn a_user_started_root_thread_starts_with_its_requester_and_a_fire_with_none() {
     let started = fold(Some(&device("sam-phone")), &[], &snapshot);
     assert_eq!(driver_id(&started), Some("sam"));
 
-    // A ticket fire names its author by email, and still starts with nobody.
     let fired = fold(Some(&fire_by("sam@example.com")), &[], &snapshot);
     assert_eq!(fired.driver, None);
     assert_eq!(fold(None, &[], &snapshot).driver, None);
@@ -131,8 +128,6 @@ fn a_watch_is_per_user_so_any_of_their_devices_can_end_it() {
     assert_eq!(ids, vec!["kim"]);
 }
 
-/// A mention names the user it made a watcher, not its sender. That user
-/// leaves from any device, and a removed user watches nothing.
 #[test]
 fn a_mention_makes_the_named_user_a_watcher() {
     let snapshot = team();
@@ -149,8 +144,6 @@ fn a_mention_makes_the_named_user_a_watcher() {
     assert!(fold(None, &left, &snapshot).watchers.is_empty());
 }
 
-/// A user-only message reaches the mentioned users, the driver and the
-/// watchers. A woken one reaches only the mentioned. Never the sender.
 #[test]
 fn a_user_only_message_reaches_who_it_is_for_never_its_sender() {
     let roles = ThreadUsers {
@@ -172,7 +165,6 @@ fn a_user_only_message_reaches_who_it_is_for_never_its_sender() {
     );
 }
 
-/// Events store device ids, so moving a device re-attributes the role it took.
 #[test]
 fn moving_a_device_to_another_user_moves_the_role_it_took() {
     let taken = [event("RootThreadDriverTaken", device("kim-phone"))];
@@ -208,7 +200,6 @@ fn a_gate_always_reaches_someone() {
     );
     assert_eq!(audience(&driven, true, &snapshot), Audience::Team);
 
-    // A driver who holds no device yet cannot be pushed, so the team is.
     let mut deviceless = team();
     deviceless.users[0].device_ids.clear();
     let driven_alone = fold(
@@ -232,10 +223,6 @@ fn a_gateway_with_one_user_pushes_everyone() {
     assert!(!Audience::Devices(BTreeSet::from(["a".to_string()])).reaches(None));
 }
 
-// ---- Against the database ----
-
-/// A trigger-born root: its `TriggerStarted` is its first event, and it has
-/// no `MessageReceived` of its own.
 async fn fire_thread(bus: &EventBus, thread_id: Uuid, email: &str) {
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -300,6 +287,7 @@ async fn ask(bus: &EventBus, thread_id: Uuid, tool_use_id: &str) {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::Chat),
@@ -341,8 +329,6 @@ async fn count(pool: &PgPool, thread_id: Uuid, event_type: &str) -> i64 {
         .unwrap()
 }
 
-/// The answer from a source sets a driver only when its actor email matches
-/// a user, and a driver answering again records nothing.
 #[tokio::test]
 async fn answering_a_gate_takes_the_driver_role_for_a_known_user_only() {
     let (pool, db_name) = setup_test_db().await;
@@ -384,8 +370,6 @@ async fn answering_a_gate_takes_the_driver_role_for_a_known_user_only() {
     teardown_test_db(&db_name).await;
 }
 
-/// An overdue gate escalates once, reaches the team while open, and the
-/// driver keeps the root thread. The answer narrows the audience again.
 #[tokio::test]
 async fn an_overdue_gate_escalates_once_and_the_driver_keeps_the_root_thread() {
     let (pool, db_name) = setup_test_db().await;
@@ -451,8 +435,6 @@ async fn an_overdue_gate_escalates_once_and_the_driver_keeps_the_root_thread() {
     teardown_test_db(&db_name).await;
 }
 
-/// A held thread's open question waits on its hold, not on a user. So it is
-/// neither an overdue gate nor an open gate in the listing.
 #[tokio::test]
 async fn a_held_thread_with_an_old_question_is_no_open_gate() {
     let (pool, db_name) = setup_test_db().await;
@@ -502,8 +484,6 @@ async fn a_held_thread_with_an_old_question_is_no_open_gate() {
     teardown_test_db(&db_name).await;
 }
 
-/// A thread started with a user has its sender as requester, so it has a
-/// driver like any user-started root thread.
 #[tokio::test]
 async fn a_thread_started_with_a_user_is_driven_by_its_sender() {
     let (pool, db_name) = setup_test_db().await;
@@ -529,7 +509,6 @@ async fn a_thread_started_with_a_user_is_driven_by_its_sender() {
     teardown_test_db(&db_name).await;
 }
 
-/// Replaying a watch after an explicit Unwatch preserves the user choice.
 #[tokio::test]
 async fn a_mention_records_a_watch_only_for_a_user_without_a_role() {
     let (pool, db_name) = setup_test_db().await;
@@ -548,7 +527,6 @@ async fn a_mention_records_a_watch_only_for_a_user_without_a_role() {
     apply_message_watches(&pool, &bus, &notice, root, &notice.mentions)
         .await
         .unwrap();
-    // Explicit Unwatch between delivery and recovery must survive the replay.
     record(
         &bus,
         root,
@@ -570,8 +548,6 @@ async fn a_mention_records_a_watch_only_for_a_user_without_a_role() {
     teardown_test_db(&db_name).await;
 }
 
-/// Roles live only in events, so a fresh connection after a restart reads
-/// the same roles.
 #[tokio::test]
 async fn roles_survive_a_restart() {
     let (pool, db_name) = setup_test_db().await;
@@ -600,9 +576,6 @@ async fn roles_survive_a_restart() {
     teardown_test_db(&db_name).await;
 }
 
-/// The factory listing. Kim watches a driven item. A ticket gate with no
-/// driver needs the team, and so does an escalated gate. An archived root is
-/// done.
 #[tokio::test]
 async fn the_listing_shows_open_root_threads_with_their_views() {
     let (pool, db_name) = setup_test_db().await;
@@ -624,7 +597,6 @@ async fn the_listing_shows_open_root_threads_with_their_views() {
     .await
     .unwrap();
     fire_thread(&bus, ticket, "sam@example.com").await;
-    // A later message is a follow-up, never the requester.
     start_thread(&bus, ticket, device("kim-phone")).await;
     ask(&bus, ticket, "gate-t").await;
     start_thread(&bus, escalated, device("sam-laptop")).await;
@@ -681,8 +653,6 @@ fn named(id: &str) -> UserRef {
     }
 }
 
-/// A takeover tells the user displaced. A finished root thread tells its
-/// driver and watchers once each, never the user who finished it.
 #[test]
 fn a_notice_reaches_the_users_it_concerns() {
     let takeover = Takeover {
@@ -716,8 +686,6 @@ fn a_notice_reaches_the_users_it_concerns() {
     );
 }
 
-/// A notification that names its audience keeps it, and one that opens a
-/// thread gets its root thread's audience on a team gateway.
 #[tokio::test]
 async fn a_notification_records_who_it_is_for() {
     use crate::scheduler::notifications::{default_tap, Tap};
@@ -762,7 +730,6 @@ async fn a_notification_records_who_it_is_for() {
     teardown_test_db(&db_name).await;
 }
 
-/// Real delivery wiring at each crash boundary, isolated from host credentials.
 #[tokio::test]
 async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
     use crate::{llm::ProviderBuildContext, test_support::*};
@@ -797,14 +764,16 @@ async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
                 default_model: "mock".into(),
                 model_is_mock: true,
                 vertex_project_id: String::new(),
-                vertex_location: crate::llm::vertex::location_handle(String::new()),
+                vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
                 vertex_token_cache: None,
                 model_registry: Default::default(),
                 not_served: Default::default(),
                 claude_gateway_access: None,
                 chatgpt_plan_access: None,
+                github_copilot_token_cache: None,
             },
             std::sync::Arc::new(crate::engine::agent_host::NoAgentHost::default()),
+            Box::new(crate::engine::provider_test_support::TestProviders::default()),
         )
         .await
         .unwrap(),
@@ -870,7 +839,6 @@ async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
                 .is_err(),
             "native client has not acknowledged"
         );
-        // Exercise cached presence while the native dispatch is still incomplete.
         crate::core::DevicePresenceStore::record_visible(&pool, "kim-phone")
             .await
             .unwrap();
@@ -928,7 +896,6 @@ async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
                 .await
                 .unwrap();
         }
-        // Recovery keeps the original devices even if current topology shrinks.
         let collapsed = UserSnapshot {
             users: vec![user("sam", &[], &["new-device"])],
             relayed: vec![],
@@ -969,7 +936,6 @@ async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
             "completed dispatch must emit nothing on replay"
         );
     }
-    // A connected browser with no OS transport still receives its first check.
     let browser_thread = Uuid::new_v4();
     start_thread(bus, browser_thread, device("sam-phone")).await;
     let browser_event: Uuid = sqlx::query_scalar(
@@ -1022,7 +988,6 @@ async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
         receiver.try_recv().is_err(),
         "completed browser delivery must not repeat its toast check"
     );
-    // Membership may shrink before the first attempt has frozen any plan.
     let shrinking_thread = Uuid::new_v4();
     start_thread(bus, shrinking_thread, device("sam-phone")).await;
     let shrinking_event: Uuid = sqlx::query_scalar(
@@ -1083,7 +1048,6 @@ async fn durable_delivery_recovers_frozen_audiences_without_rewatching() {
             "reading a pending native notification cancels its retry"
         );
     }
-    // One user's positive pong must not consume another user's delivery.
     let shared_thread = Uuid::new_v4();
     start_thread(bus, shared_thread, device("sam-phone")).await;
     let shared_event: Uuid = sqlx::query_scalar(

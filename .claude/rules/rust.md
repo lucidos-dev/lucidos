@@ -27,6 +27,7 @@ paths:
   - `thread_hold::HoldError`: the Hold and Resume routes answer `NotFound` with 404, `Refused` with 400 and `Internal` with 500.
   - `event_bus::CardSlotTaken`: Validate refuses an agent permission prompt while another card is open, and `card_queue::post_permission_prompt` waits for a free slot and emits again.
   - `core::snapshot::store::DiskFloorRefused`: the snapshot capture job reads its `needed_bytes` to fail with the space to free. Every other caller sees the `snapshot_disk_floor` slug.
+  - `core::store::ComposeRestoreRefusal`: a hook can settle a canceled starter when the compose slot cannot hold it. Database errors still propagate.
   - `api::error::ApiError` is not an error type in this sense. It is the `/api/v1` response shape (`status` plus `{"error": msg}`), and handlers return `Result<_, ApiError>`. Internal code keeps the boxed trait object. `ApiError::with_reason` adds a `reason` slug for a refusal a client must tell apart.
   - A new custom type needs the same structural reason. "I want a typed error for this layer" is not one. If the caller only formats the error into a string, use the boxed trait object.
 - **Shared state:** `Arc<Mutex<T>>` for exclusive access, `Arc<RwLock<T>>` for read-heavy.
@@ -84,9 +85,9 @@ Only conversational data goes through the HTTP API. DB access, vector search, em
 
 **A gateway's loopback listener is always https, from the loopback CA.** Name it with `lucidos_local_token::client::origin(port)`. Plaintext loopback gets the outbox hand-off or a `301`, never the API, so there is no http fallback.
 
-- **A client of a loopback listener builds through `lucidos_local_token::client`** (the *loopback client*): only the loopback CA, no proxy, no redirect. A grep test fails on a second copy. Shell uses `scripts/lib/loopback_curl.sh`, the Vite preview `loopbackAgent`.
+- **A client of a loopback listener builds through `lucidos_local_token::client`** (the *loopback client*): only the loopback CA, no proxy, no redirect. A grep test fails on a second copy. Shell uses `scripts/lib/loopback_curl.sh`.
 - **What a process serves on its own port** resolves through `net_config::tls_scheme` / `tls_scheme_from`, never `LUCIDOS_TLS_*` inline. A gateway-spawned or e2e engine serves plain http.
-- **The gateway hands its frontend preview two pairs**: `LUCIDOS_PREVIEW_TLS_*` (the preview leaf) and `LUCIDOS_PREVIEW_USER_TLS_*` (its user certificate). The engine never serves with them.
+- **The frontend preview has no TLS listener.** Vite serves HTTP and HMR on a private Unix socket; the gateway authenticates and proxies it under `/~preview/<key>/<slug>/`.
 - **The gateway's hop to an engine has no scheme.** It uses the *engine socket* through `engine_hop` (ADR 0445).
 
 ## API URL Conventions

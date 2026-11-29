@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
+import { AGENT_CATALOG } from '@lucidos/agent-catalog';
 import {
+  MANAGED_BINARY_AGENTS,
+  UNMANAGED_BINARY_AGENTS,
   binaryStatusLine,
   binaryVersionLabel,
   storedOverride,
@@ -59,5 +62,18 @@ describe('storedOverride', () => {
     expect(storedOverride(status({ source: 'override', path: '/x/claude' }))).toBe('/x/claude');
     expect(storedOverride(status({ source: 'detected', path: '/y/claude' }))).toBe('');
     expect(storedOverride(status({ source: 'not-found' }))).toBe('');
+  });
+});
+
+describe('AGENT_CATALOG binary partitioning', () => {
+  it('partitions every catalog agent into managed or unmanaged by capability', () => {
+    const combined = [...UNMANAGED_BINARY_AGENTS, ...MANAGED_BINARY_AGENTS];
+    expect(combined.map((a) => a.id).sort()).toEqual(AGENT_CATALOG.map((a) => a.id).sort());
+    for (const agent of UNMANAGED_BINARY_AGENTS) {
+      expect(agent.capabilities.supports_managed_install).toBe(false);
+    }
+    for (const agent of MANAGED_BINARY_AGENTS) {
+      expect(agent.capabilities.supports_managed_install).toBe(true);
+    }
   });
 });

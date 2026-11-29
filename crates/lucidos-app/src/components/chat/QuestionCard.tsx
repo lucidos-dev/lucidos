@@ -1,7 +1,7 @@
 import { signal } from '@preact/signals';
 import type { ComponentChildren } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { answerThreadQuestion, retryUnsentPick } from '../../store/actions/chat-claude-code';
+import { answerThreadQuestion, retryUnsentPick, type AnswerOutcome } from '../../store/actions/chat-claude-code';
 import { recoverQuestionPick } from '../../store/actions/questionPickRecovery';
 import { createTapGate } from '../../utils/tapGesture';
 import { pendingAnswers, unsentPicks, type UnsentPick } from '../../store/pendingDecisions';
@@ -149,7 +149,7 @@ export async function pickAnswer(
   toolUseId: string,
   answer: AnswerKind,
   follow: (toolUseId: string) => void = followAnsweredQuestion,
-): Promise<void> {
+): Promise<AnswerOutcome | undefined> {
   if (pendingAnswers.map.peek().has(toolUseId)) return;
   handAnsweredCardFocusToPrompt();
   pendingAnswers.set(toolUseId, answer);
@@ -157,6 +157,7 @@ export async function pickAnswer(
   const outcome = await answerThreadQuestion(threadId, toolUseId, answer);
   if (outcome === 'sent') discardUnsentAnswers(threadId, toolUseId);
   else pendingAnswers.clear(toolUseId);
+  return outcome;
 }
 
 export function QuestionBody({ threadId, eventId, toolUseId, question, options, multiSelect, grantSelection, resolved, typedAnswer, terminated }: QuestionBodyProps) {
@@ -457,7 +458,7 @@ export function AnsweredBody({
   const isSelected = (id: string) =>
     (resolved.kind === 'Selected' && resolved.option_id === id) ||
     (resolved.kind === 'MultiSelected' && resolved.option_ids.includes(id));
-  const customText = typedAnswerText(resolved);
+  const customText = resolved.kind === 'HookInput' ? resolved.value ?? 'Create' : typedAnswerText(resolved);
   const imageHashes =
     resolved.kind === 'FreeText' || resolved.kind === 'MultiSelected' ? resolved.image_hashes ?? [] : [];
   return (

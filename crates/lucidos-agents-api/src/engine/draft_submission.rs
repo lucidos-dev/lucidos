@@ -57,7 +57,7 @@ impl DraftSubmissionService<'_> {
         self.accept_current(request, actor, authority, raw).await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn submit(
         &self,
         request: SubmitDraftRequest,
@@ -125,9 +125,10 @@ impl DraftSubmissionService<'_> {
         snapshot.resolve_images(self.workspace)?;
         let (model, provider, effort, cc_model, backend) = if coding {
             let bound = if active {
-                Some(strict_backend(
-                    binding.coding_agent.as_deref().unwrap_or("claude-code"),
-                )?)
+                Some(
+                    CodingAgent::parse_stored(binding.coding_agent.as_deref())
+                        .map_err(|_| "draft_coding_backend_unsupported")?,
+                )
             } else {
                 None
             };
@@ -171,6 +172,7 @@ impl DraftSubmissionService<'_> {
         };
         let report = snapshot.report();
         let queue_request = ThreadQueueRequest::AgentChat {
+            hook_args: snapshot.selection().hook_args.clone(),
             user_addressing: None,
             message: report.text.clone(),
             thread_id: request.thread_id,
@@ -361,10 +363,7 @@ struct Binding {
 }
 
 fn strict_backend(value: &str) -> Result<CodingAgent, Box<dyn std::error::Error + Send + Sync>> {
-    CodingAgent::ALL
-        .into_iter()
-        .find(|backend| backend.as_str() == value)
-        .ok_or_else(|| "draft_coding_backend_unsupported".into())
+    CodingAgent::parse(value).ok_or_else(|| "draft_coding_backend_unsupported".into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,7 +472,7 @@ pub(crate) impl super::LucidosEngine {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn submit_saved_draft(
         &self,
         request: SubmitDraftRequest,
@@ -503,6 +502,16 @@ pub(crate) impl super::LucidosEngine {
             configured,
         }
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn submit_saved_draft_for_test(
+    engine: &super::LucidosEngine,
+    request: SubmitDraftRequest,
+    actor: MessageOrigin,
+    authority: DraftSubmissionAuthority,
+) -> Result<DraftSubmissionReceipt, Box<dyn std::error::Error + Send + Sync>> {
+    engine.submit_saved_draft(request, actor, authority).await
 }
 
 #[cfg(test)]

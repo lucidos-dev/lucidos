@@ -1,6 +1,4 @@
 mod guard_tests {
-    /// No code emits a retired event or writes a retired card field. Their
-    /// variants stay only so stored rows read.
     #[test]
     fn nothing_emits_a_retired_allow_once_event() {
         let retired = [
@@ -8,7 +6,6 @@ mod guard_tests {
             "ThreadEvent::OwnerApprovalSpent {",
             "owner_approval: Some(",
         ];
-        // A match pattern reads a variant.
         let reads = |line: &str| line.contains("{ .. }");
         let mut hits = Vec::new();
         for (rel, text) in crate::test_support::source_scan::production_sources() {

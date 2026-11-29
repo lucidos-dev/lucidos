@@ -47,6 +47,12 @@ describe('installRow', () => {
     expect(text).toContain('port unknown');
   });
 
+  it('shows the wire kind if the gateway names a newer install kind', () => {
+    const kind = 'future-install' as InstallRecord['kind'];
+    const text = vnodeToText(installRow(record({ kind })));
+    expect(text).toContain('<span class="list-row-type">future-install</span>');
+  });
+
   it('marks the one serving this workspace', () => {
     expect(vnodeToText(installRow(record({ running_here: true })))).toContain(
       'serving this workspace',

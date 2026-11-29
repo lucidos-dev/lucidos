@@ -1,12 +1,9 @@
-//! A driver that recovery restores holds every message until the restore.
+//! INVARIANT: A driver that recovery restores holds every message until the restore.
 //! The landing lane and the main check both start their driver before their
 //! recovery runs. A message handled first would act on an empty state.
 
-/// Holds every message until the restore arrives, then hands the restore over
-/// first and what waited behind it in order.
 #[derive(Debug)]
 pub(crate) struct UntilRestored<T> {
-    /// `Some` until the restore arrives, with what came before it.
     held: Option<Vec<T>>,
 }
 
@@ -19,8 +16,6 @@ impl<T> Default for UntilRestored<T> {
 }
 
 impl<T> UntilRestored<T> {
-    /// What to handle now, in order: nothing before the restore, then the
-    /// restore and everything held behind it, then each message as it comes.
     pub(crate) fn admit(&mut self, msg: T, is_restore: bool) -> Vec<T> {
         match self.held.take() {
             None => vec![msg],

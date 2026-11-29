@@ -12,6 +12,7 @@
 #      Allowed:
 #        scripts/lib/release_tree.sh       the one gated pusher
 #        scripts/lib/release_main_sync.sh  pushes origin, never the mirror
+#        scripts/lib/plan_archive.sh       only lines naming $ORIGIN_REMOTE (ADR 0837)
 #        scripts/release.sh                only lines naming $ORIGIN_REMOTE
 #        a Rust line naming "origin"       the engine's main push, and fixtures
 #        scripts/lib/*_test.sh             throwaway repos only
@@ -55,7 +56,7 @@ is_comment() { # <text>
 push_is_allowed() { # <path> <text>
     case "$1" in
         scripts/lib/release_tree.sh | scripts/lib/release_main_sync.sh | scripts/lib/*_test.sh) return 0 ;;
-        scripts/release.sh) [[ "$2" == *'$ORIGIN_REMOTE'* ]] ;;
+        scripts/release.sh | scripts/lib/plan_archive.sh) [[ "$2" == *'$ORIGIN_REMOTE'* ]] ;;
         *.rs) [[ "$2" == *'"origin"'* ]] ;;
         *) return 1 ;;
     esac

@@ -2,7 +2,6 @@ use super::*;
 use crate::llm::model_registry::{self, ProviderKind};
 use crate::test_support::{setup_test_db, teardown_test_db};
 
-/// An offer that takes every pair, and joins the models it is given.
 struct EveryPair(Vec<IntelligenceRung>);
 
 impl SurfaceOffer for EveryPair {
@@ -42,8 +41,6 @@ fn the_shipped_models_on_keep_the_shipped_ladder() {
     assert_eq!(upgraded_chat_ladder(&EveryPair(joining), &enabled), None);
 }
 
-/// An empty override is refused at save. So when no model that was on can
-/// join, the upgrade keeps the shipped ladder rather than failing every boot.
 #[test]
 fn an_upgrade_where_no_enabled_model_joins_keeps_the_shipped_ladder() {
     let enabled = vec!["retired-model".to_string()];
@@ -51,9 +48,6 @@ fn an_upgrade_where_no_enabled_model_joins_keeps_the_shipped_ladder() {
     assert_eq!(upgraded_chat_ladder(&EveryPair(joining), &enabled), None);
 }
 
-/// Every model that was on lists, at least on the rung it joins at. A model
-/// that was off lists nothing. Shipped order holds, and an unbanded model
-/// follows. A model the estimates do not know never lists.
 #[test]
 fn an_upgrade_lists_every_enabled_model_in_shipped_order() {
     let enabled: Vec<String> = [
@@ -87,8 +81,6 @@ fn an_upgrade_lists_every_enabled_model_in_shipped_order() {
     assert!(pairs.iter().all(|p| p.model != "claude-opus-5-5"));
 }
 
-/// A rung with no estimate stays off by default: the upgrade lists the
-/// estimated model and leaves the unestimated one off.
 #[test]
 fn an_upgrade_leaves_a_model_without_an_estimate_off() {
     let enabled: Vec<String> = ["claude-haiku-5-5", "my-model"]
@@ -100,8 +92,6 @@ fn an_upgrade_leaves_a_model_without_an_estimate_off() {
     assert!(pairs.iter().all(|p| p.model != "my-model"));
 }
 
-/// A model's shipped rungs survive even when the rung it joins at has no
-/// estimate: only the joining rung stays off.
 #[test]
 fn an_upgrade_keeps_the_shipped_rungs_of_a_model_whose_joining_rung_is_unestimated() {
     let enabled: Vec<String> = ["claude-haiku-5-5", "gpt-6-sol"]
@@ -116,8 +106,6 @@ fn an_upgrade_keeps_the_shipped_rungs_of_a_model_whose_joining_rung_is_unestimat
     assert!(!pairs.contains(&pair("claude-haiku-5-5", "no-such-effort")));
 }
 
-/// With nothing estimated among the models that were on, the upgrade keeps
-/// the shipped ladder rather than saving an empty override.
 #[test]
 fn an_upgrade_of_only_unestimated_models_keeps_the_shipped_ladder() {
     let enabled = vec!["my-model".to_string()];
@@ -146,8 +134,6 @@ const MIGRATION: &str = include_str!(
     "../../../lucidos-core/migrations/20261019131405_chat_ladder_replaces_enabled.sql"
 );
 
-/// The migration seeded with a custom enabled set: every model that was on
-/// lists on the chat ladder after, and the upgrade runs once.
 #[tokio::test]
 async fn upgrading_a_custom_enabled_set_hides_nothing_and_runs_once() {
     let (pool, db_name) = setup_test_db().await;
@@ -249,8 +235,6 @@ async fn an_upgrade_never_overwrites_an_override() {
     teardown_test_db(&db_name).await;
 }
 
-/// Turning a model on adds the rung it joins at, a repeat changes nothing,
-/// and turning it off takes every rung that runs it.
 #[tokio::test]
 async fn a_model_turns_on_and_off_the_chat_ladder() {
     let (pool, db_name) = setup_test_db().await;
@@ -343,7 +327,6 @@ async fn the_last_model_cannot_leave_the_chat_ladder() {
     teardown_test_db(&db_name).await;
 }
 
-/// Deleting a user model takes it off the chat ladder, but refuses to delete the default.
 #[tokio::test]
 async fn deleting_a_user_model_takes_it_off_the_chat_ladder() {
     let (pool, db_name) = setup_test_db().await;
@@ -413,8 +396,6 @@ async fn deleting_a_user_model_takes_it_off_the_chat_ladder() {
     teardown_test_db(&db_name).await;
 }
 
-/// The default stays undeletable while it is off the ladder. The override
-/// leaves it out, and its unavailable provider keeps the default rung off.
 #[tokio::test]
 async fn the_default_model_off_the_ladder_cannot_be_deleted() {
     let (pool, db_name) = setup_test_db().await;
@@ -473,8 +454,6 @@ async fn the_default_model_off_the_ladder_cannot_be_deleted() {
     teardown_test_db(&db_name).await;
 }
 
-/// A model added to the registry joins the served ladder off, unbanded, so
-/// the owner can turn it on. A model the shipped pairs name keeps them.
 #[tokio::test]
 async fn a_user_model_joins_the_chat_ladder_off_and_unbanded() {
     let (pool, db_name) = setup_test_db().await;
@@ -516,9 +495,6 @@ async fn a_user_model_joins_the_chat_ladder_off_and_unbanded() {
     teardown_test_db(&db_name).await;
 }
 
-/// Copy from Lucidos Agent writes the coding agent's override once, with only
-/// the pairs it runs, and leaves the chat override alone. A copy equal to the
-/// shipped ladder stores nothing, and chat cannot copy onto itself.
 #[tokio::test]
 async fn copy_from_chat_writes_the_coding_override_and_leaves_chat_alone() {
     let (pool, db_name) = setup_test_db().await;
@@ -600,9 +576,6 @@ async fn copy_from_chat_writes_the_coding_override_and_leaves_chat_alone() {
     teardown_test_db(&db_name).await;
 }
 
-/// Sort by intelligence rewrites the override in the surface's own order and
-/// keeps the same rungs on. A sort that lands on the shipped ladder clears the
-/// override, so `customised` goes false.
 #[tokio::test]
 async fn sort_ladder_writes_the_sorted_override_and_clears_one_equal_to_shipped() {
     let (pool, db_name) = setup_test_db().await;
@@ -665,17 +638,12 @@ async fn sort_ladder_writes_the_sorted_override_and_clears_one_equal_to_shipped(
 }
 
 mod guard_tests {
-    /// The chat ladder is the only switch for what the picker lists, so no code
-    /// reads the `models.enabled` column it replaced. The column itself stays
-    /// until a later migration drops it.
     #[test]
     fn nothing_reads_the_enabled_column_of_models() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let statement = regex::Regex::new(r"\b(?:FROM|UPDATE|INTO|JOIN)\s+models\b").unwrap();
         let enabled = regex::Regex::new(r"\benabled\b").unwrap();
         let mut offenders = Vec::new();
-        // Browser runs create and remove nested worktrees under test-results.
-        // The index names the source population without traversing that runtime data.
         let sources = std::process::Command::new("git")
             .args(["ls-files", "-z", "--", "*.rs"])
             .current_dir(&crates)

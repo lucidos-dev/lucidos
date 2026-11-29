@@ -130,16 +130,9 @@ mod tests {
     async fn only_the_owners_device_may_close_a_red() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-        crate::core::DeviceStore::register(
-            &pool,
-            &bus,
-            "owner-phone",
-            Some("Mozilla/5.0"),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        crate::core::DeviceStore::register(&pool, &bus, "owner-phone", Some("Mozilla/5.0"), None)
+            .await
+            .unwrap();
 
         let script = headers_with(&[(
             lucidos_local_token::HEADER_LOCAL_TOKEN,

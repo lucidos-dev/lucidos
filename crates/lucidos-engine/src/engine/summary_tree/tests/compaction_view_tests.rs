@@ -1,10 +1,3 @@
-//! The compaction view over simulated drains of a synthetic thread, with
-//! `IN_FLIGHT` calls at once and answers in launch order. Plan:
-//! `docs/plans/2026-10-08-tree-compactor-follows-optchat-revision-3c190e06.md`.
-//! - a call reads only built lines, up to its own end, within its budget;
-//! - the view kept for a drain equals a replay;
-//! - consecutive calls read most of their view from the prompt cache.
-
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -16,22 +9,16 @@ use crate::engine::summary_tree::shape::{complete_addresses, LeafOrder, Pending}
 use crate::engine::summary_tree::view::{BLOCK_LINES, LOOKBACK_BLOCKS};
 use crate::engine::summary_tree::NodeAddr;
 
-/// Calls a drain runs at once on one thread.
 const IN_FLIGHT: usize = 8;
 
-/// Calls a workspace drain runs at once: every lane slot, since its leaves
-/// read no other line and build in any order.
 const WORKSPACE_IN_FLIGHT: usize = 128;
 
-/// One simulated call: what it read, how many of those lines were the
-/// built prefix, and how many calls had answered when it launched.
 struct Launch {
     tiles: Vec<NodeAddr>,
     prefix_lines: usize,
     answered: usize,
 }
 
-/// What a call's context is, from the drain's state at launch.
 trait Context {
     fn advance(&mut self, built_prefix: u64, built: &HashMap<NodeAddr, usize>);
     fn tiles(&self, end: u64, built: &HashMap<NodeAddr, usize>) -> Vec<NodeAddr>;
@@ -52,13 +39,10 @@ impl Context for CompactionView {
     }
 }
 
-/// Drain a tree over `entries` from nothing, as the build loop does, and
-/// check each call's context as it launches.
 fn drain(entries: u64, order: LeafOrder, context: &mut impl Context) -> Vec<Launch> {
     drain_with(entries, order, IN_FLIGHT, context)
 }
 
-/// [`drain`] with `in_flight` calls at once.
 fn drain_with(
     entries: u64,
     order: LeafOrder,
@@ -105,12 +89,9 @@ fn drain_with(
     launches
 }
 
-/// How a provider finds an entry an earlier request wrote.
 #[derive(Clone, Copy, Debug)]
 enum Cache {
-    /// Claude: at most [`LOOKBACK_BLOCKS`] block ends back from a mark.
     Lookback,
-    /// GPT: only at a mark in this request, in the very same place.
     ExactMark,
 }
 
@@ -124,10 +105,6 @@ fn bytes(tiles: &[NodeAddr]) -> usize {
     tiles.iter().map(|t| synthetic(*t)).sum()
 }
 
-/// Mean view bytes per call, and the mean a call sends at full price. Each
-/// call writes an entry at each of its cache rungs. A call reads only entries that
-/// calls answered before it launched wrote, since an entry becomes readable
-/// once its writer's response starts.
 fn cost(launches: &[Launch], cache: Cache) -> (f64, f64) {
     let mut written: HashMap<u64, usize> = HashMap::new();
     let (mut sent, mut uncached) = (0usize, 0usize);
@@ -169,8 +146,6 @@ fn a_call_reads_built_lines_within_its_budget() {
     }
 }
 
-/// The view a drain keeps live is the view a fresh replay over the same built
-/// nodes reads, at every launch.
 #[test]
 fn a_live_compaction_view_equals_a_replay() {
     struct Checked(CompactionView);
@@ -199,7 +174,6 @@ fn a_live_compaction_view_equals_a_replay() {
     );
 }
 
-/// The built prefix the build loop tracks is the one a scan finds.
 #[test]
 fn the_pending_set_tracks_the_built_prefix() {
     let len = 37;
@@ -217,8 +191,6 @@ fn the_pending_set_tracks_the_built_prefix() {
     }
 }
 
-/// Consecutive compactions read most of their view from the prompt cache,
-/// under both providers' rules. The table goes to the log.
 #[test]
 fn consecutive_compactions_read_most_of_their_view_from_cache() {
     let entries = 10_000;
@@ -238,13 +210,6 @@ fn consecutive_compactions_read_most_of_their_view_from_cache() {
     }
 }
 
-/// The workspace tree builds leaves in any order, every lane slot busy. So its
-/// built prefix stalls behind one slow leaf while the tail grows. Merges there
-/// still read their prefix from the cache, and the tail keeps to its room.
-///
-/// The bound stays loose by nature. A call reads only what calls answered
-/// before it launched wrote, about [`WORKSPACE_IN_FLIGHT`] launches back. The
-/// prefix rolls over more often than that.
 #[test]
 fn a_stalled_prefix_keeps_merges_reading_from_cache() {
     let entries = 6_000;
@@ -267,8 +232,6 @@ fn a_stalled_prefix_keeps_merges_reading_from_cache() {
     );
 }
 
-/// The tail folds among itself, so the built prefix leads every call's
-/// tiles line for line, however long the tail behind it grows.
 #[test]
 fn the_tail_never_rewrites_the_prefix() {
     let built: HashMap<NodeAddr, usize> = (0..600).map(|i| (NodeAddr::leaf(i), 512)).collect();

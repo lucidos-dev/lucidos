@@ -2349,16 +2349,18 @@ describe('preference enforcement under the rules the store relies on', () => {
     }
   });
 
-  it('a stored style override paints on a fresh load', async () => {
+  it('paints the stored background override over the inline theme background on first load', async () => {
     preferences.value = { status: 'not-loaded' };
     vi.spyOn(apiClient, 'getPreferences').mockResolvedValue({
-      preferences: { [STYLE_OVERRIDES_KEY]: JSON.stringify({ '--accent': '#ff0000' }) },
+      preferences: { [STYLE_OVERRIDES_KEY]: JSON.stringify({ '--bg-primary': '#ff0000' }) },
     });
     const paint = vi.spyOn(document.documentElement.style, 'setProperty');
 
     await loadPreferences();
 
-    expect(paint).toHaveBeenCalledWith('--accent', '#ff0000');
+    const backgroundWrites = paint.mock.calls.filter(([name]) => name === '--bg-primary');
+    expect(backgroundWrites.length).toBeGreaterThan(1);
+    expect(backgroundWrites[backgroundWrites.length - 1]).toEqual(['--bg-primary', '#ff0000']);
   });
 
   it('a font mirror in this device never answers for the font preference while loading', () => {

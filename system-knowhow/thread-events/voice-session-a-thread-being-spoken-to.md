@@ -105,14 +105,14 @@ cannot says why: a fixed backend, or the agent's own chat model.
 | `read_decision` | The turn-end gate's forced *read decision*. It runs for a turn that left the decision open, including when the agent said yes during a trigger run or one of its wakes. Recorded on that thread. | `model_read_decision` |
 | `image_gen` | One `generate_image` call. | `image_model` |
 | `voice` | One spoken reply from a *voice session*'s talker. | `model_voice_talker` |
-| `command_judge` | The *command guard*'s judge over one ambiguous command, on either backend. | `model_command_judge` |
+| `command_judge` | The *command guard*'s judge over one ambiguous command, on any backend. | `model_command_judge` |
 | `judge_tool` | One call of the agent's own `judge` tool. | fixed: TypeSafe |
 | `intent_loop` | Retired: one round of the removed intent sub-loop. Old rows still carry it, and nothing records it now. | the agent's own |
 | `memory_correction` | The verdict behind `memory(action="correct")`, over which entries to delete. | the agent's own |
 | `artifact_summary` | The summary written for a file the `import_file` tool imported. | the agent's own |
-| `side_question` | One *side question*: a Lucidos Agent round, or a Claude Code session copy, or a Codex ephemeral fork's whole run. | the agent's own |
+| `side_question` | One *side question*: a Lucidos Agent round, or a Claude Code or Pi session copy, or a Codex ephemeral fork's whole run. | the agent's own |
 | `web_search` | One `web_search` call, on whichever backend answered. | fixed per backend |
-| `proxy` | One model call an app or script made through the credentialed proxy (`/api/v1/proxy/...`, `lucidos proxy`). Recorded on the thread whose subprocess made it, else on the home thread. A call made during a trigger fire also carries that trigger in `emitting_trigger_id`, beside its thread when the fire has one. Only a reply carrying a usage block records. | the caller's |
+| `proxy` | One model call an app or script made through the credentialed proxy (`/api/v1/proxy/...`, `lucidos proxy`). Recorded on the thread whose subprocess made it, else on the home thread. A call made during a trigger fire also carries that trigger in `emitting_trigger_id`, beside its thread when the fire has one. Only a reply carrying a usage block records. A Pi model call that outlives its pi process is recorded here too, on that process's thread. | the caller's |
 
 `memory_correction`, `artifact_summary` and `side_question` run
 on the agent's own chat model, as `intent_loop` did. They own no preference, so Settings offers no

@@ -1,4 +1,4 @@
-//! The engine's hot copy of `artifacts/user_profile.md`.
+//! INVARIANT: The engine's hot copy of `artifacts/user_profile.md`.
 //!
 //! Every chat turn renders the profile into its context and memory extraction
 //! reads it, both from memory rather than from disk, so a writer that updates
@@ -23,7 +23,7 @@
 use std::path::Path;
 use tokio::sync::RwLock;
 
-/// The one artifact the engine keeps a live in-memory copy of, relative to
+/// INVARIANT: The one artifact the engine keeps a live in-memory copy of, relative to
 /// `data/artifacts/`.
 ///
 /// The match against it is EXACT at every call site: `imported/user_profile.md`
@@ -31,19 +31,11 @@ use tokio::sync::RwLock;
 /// and a suffix match would let it overwrite the real one.
 pub(crate) const USER_PROFILE_ARTIFACT: &str = "user_profile.md";
 
-/// The read-cache for `artifacts/user_profile.md`, owned by the engine.
 pub struct UserProfileCache {
     content: RwLock<String>,
 }
 
 impl UserProfileCache {
-    /// Load the profile from a workspace the way engine startup does: a missing
-    /// or unreadable file leaves the cache empty, which renders as no profile
-    /// section at all.
-    ///
-    /// This is the definition every other method is measured against, since
-    /// "what the engine would serve after a restart" is what a stale cache
-    /// disagrees with.
     pub fn load_from_workspace(workspace_path: &Path) -> Self {
         let content = read_from_disk(workspace_path);
         if !content.is_empty() {
@@ -54,12 +46,11 @@ impl UserProfileCache {
         }
     }
 
-    /// The current profile, empty when there is none.
     pub async fn snapshot(&self) -> String {
         self.content.read().await.clone()
     }
 
-    /// Apply an artifact write that has LANDED. `artifact_path` is relative to
+    /// INVARIANT: Apply an artifact write that has LANDED. `artifact_path` is relative to
     /// `data/artifacts/`; anything but the profile is a no-op.
     ///
     /// **When to call it: after the write and commit succeeded, and before any
@@ -73,7 +64,7 @@ impl UserProfileCache {
         if artifact_path != USER_PROFILE_ARTIFACT {
             return;
         }
-        // Stored verbatim, the same raw bytes that landed on disk: the section
+        // INVARIANT: Stored verbatim, the same raw bytes that landed on disk: the section
         // renderer takes the file as-is, so trimming or normalising here would
         // make the running engine disagree with a restarted one. Non-UTF-8
         // content stores as empty for that same reason, since that is what
@@ -82,10 +73,6 @@ impl UserProfileCache {
         *self.content.write().await = text.to_string();
     }
 
-    /// [`Self::artifact_written`] for a writer that does not hold the content:
-    /// `run_python` copies its staged output straight into `data/` and commits
-    /// the paths afterwards, so the file is the only place the new profile
-    /// exists. Reads the same way a restart would.
     pub async fn artifact_written_on_disk(&self, workspace_path: &Path, artifact_path: &str) {
         if artifact_path != USER_PROFILE_ARTIFACT {
             return;
@@ -93,8 +80,6 @@ impl UserProfileCache {
         *self.content.write().await = read_from_disk(workspace_path);
     }
 
-    /// Apply an artifact delete that has LANDED. Deleting the profile clears
-    /// the cache, matching the empty profile a restart would load.
     pub async fn artifact_deleted(&self, artifact_path: &str) {
         if artifact_path != USER_PROFILE_ARTIFACT {
             return;
@@ -103,9 +88,6 @@ impl UserProfileCache {
     }
 }
 
-/// The profile as the filesystem holds it. A missing or unreadable file (a
-/// directory in its place, non-UTF-8 bytes) reads as empty, which is the whole
-/// definition of "what the engine serves after a restart".
 fn read_from_disk(workspace_path: &Path) -> String {
     let path = workspace_path
         .join(crate::core::ARTIFACTS_DIR)
@@ -117,7 +99,6 @@ fn read_from_disk(workspace_path: &Path) -> String {
 mod tests {
     use super::*;
 
-    /// A workspace whose profile holds `content`, or none at all for `None`.
     fn workspace_with_profile(content: Option<&str>) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         let artifacts = tmp.path().join(crate::core::ARTIFACTS_DIR);
@@ -159,8 +140,6 @@ mod tests {
         let ws = workspace_with_profile(Some("mine"));
         let cache = UserProfileCache::load_from_workspace(ws.path());
 
-        // Every near-miss the match has to reject: a nested copy, a longer
-        // name ending in the profile's, and a sibling with a suffix.
         for path in [
             "notes.md",
             "imported/user_profile.md",
@@ -173,8 +152,6 @@ mod tests {
         }
     }
 
-    /// The writer that does not hold the content (`copy_file`, `run_python`)
-    /// has to end up with exactly what a restart would read.
     #[tokio::test]
     async fn a_write_seen_only_on_disk_is_reread_into_the_cache() {
         let ws = workspace_with_profile(Some("old"));
@@ -206,8 +183,6 @@ mod tests {
         )
         .unwrap();
 
-        // The profile file did change, but this write was not of the profile,
-        // so it is not this call's business to publish it.
         cache
             .artifact_written_on_disk(ws.path(), "imported/user_profile.md")
             .await;

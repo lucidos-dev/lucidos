@@ -137,7 +137,7 @@ fn write_from_worktree_targets_the_parent_workspace_engine() {
 }
 
 #[test]
-fn write_of_a_picture_says_the_user_cannot_see_it_yet() {
+fn write_of_a_picture_prints_the_reminder_before_the_absolute_path() {
     let (port, _requests) = spawn_stub_engine(StatusCode::OK);
 
     let tmp = tempfile::tempdir().unwrap();
@@ -166,20 +166,15 @@ fn write_of_a_picture_says_the_user_cannot_see_it_yet() {
         "![options.png](artifacts/design/options.png)"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("The user cannot see this picture yet"),
-        "a saved picture must say it is not shown yet, got: {stderr}"
-    );
-    assert!(
-        stderr.contains("give each option its own picture of only that option"),
-        "a choice between pictures must put each on its own option, got: {stderr}"
-    );
-    assert!(
-        stderr
-            .trim()
-            .ends_with("ws/data/artifacts/design/options.png"),
-        "the path must stay stderr's last line, got: {stderr}"
-    );
+    let mut lines = stderr.lines();
+    let path = workspace
+        .canonicalize()
+        .unwrap()
+        .join("data/artifacts/design/options.png");
+    assert_eq!(lines.next_back(), path.to_str(), "{stderr}");
+    let reminder = lines.collect::<Vec<_>>().join("\n");
+    assert!(reminder.contains("The user cannot see this picture yet"));
+    assert!(reminder.contains("give each option its own picture of only that option"));
 }
 
 #[test]

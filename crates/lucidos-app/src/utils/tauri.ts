@@ -141,6 +141,10 @@ export function nudgeDockBadge(): void {
   invoke('nudge_dock_badge').catch(() => {});
 }
 
+export function setDockBadge(count: number): void {
+  invoke('set_dock_badge', { count }).catch(() => {});
+}
+
 export function getNativeWindowShown(): Promise<boolean> {
   return invoke<boolean>('get_native_window_shown');
 }

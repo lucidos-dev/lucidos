@@ -142,7 +142,7 @@ app runs in. The whole reachable set, with the methods each opens:
 | `/notification`, `/notifications/before` | GET |
 | `/notification/read`, `/notifications/read-all` | POST |
 | `/apps`, `/app` | GET |
-| `/threads/list`, `/threads/count`, `/threads/:thread_id/liveness` | GET |
+| `/threads/list`, `/threads/count`, `/threads/liveness`, `/threads/:thread_id/liveness` | GET |
 | `/oauth/:provider/access-token` | GET |
 | `/proxy/:name/*path` | any method |
 | `/ui/navigate` | POST |

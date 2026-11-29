@@ -33,8 +33,6 @@ fn equal_weights_give_the_plain_median() {
     );
 }
 
-/// The process gets faster, so old slow runs must give way to new fast ones
-/// even when they outnumber them.
 #[test]
 fn recent_runs_outweigh_older_ones() {
     let mut runs: Vec<PhaseRun> = (0..6).map(|_| run(60.0, 40.0)).collect();
@@ -42,7 +40,6 @@ fn recent_runs_outweigh_older_ones() {
     assert_eq!(estimate(&runs).map(|e| e.typical_secs), Some(600));
 }
 
-/// A run parked overnight measures the user, not the phase.
 #[test]
 fn runs_past_four_hours_are_dropped() {
     let mut runs: Vec<PhaseRun> = (0..5).map(|_| run(1.0, 10.0)).collect();
@@ -56,8 +53,6 @@ fn runs_past_four_hours_are_dropped() {
     );
 }
 
-/// Insert one event `ago_secs` in the past. Events for one thread must be
-/// inserted oldest first, since `sequence` orders them.
 async fn event(pool: &PgPool, thread: Uuid, event_type: &str, ago_secs: f64) {
     sqlx::query(
         "INSERT INTO events (id, event_type, payload, created, thread_id, aggregate, aggregate_id) \
@@ -73,7 +68,6 @@ async fn event(pool: &PgPool, thread: Uuid, event_type: &str, ago_secs: f64) {
     .expect("insert event");
 }
 
-/// A phase run on its own thread, `ago_days` back, lasting `minutes`.
 async fn phase_run(pool: &PgPool, start: &str, end: &str, ago_days: f64, minutes: f64) {
     let thread = Uuid::new_v4();
     let started = ago_days * DAY;
@@ -102,7 +96,6 @@ async fn only_runs_that_succeeded_count() {
         )
         .await;
     }
-    // Failed runs would drag both estimates down if they counted.
     for _ in 0..5 {
         phase_run(
             &pool,
@@ -121,7 +114,6 @@ async fn only_runs_that_succeeded_count() {
         )
         .await;
     }
-    // Outside the window.
     for _ in 0..5 {
         phase_run(&pool, "MergeConflictDetected", "ChangeApplied", 120.0, 90.0).await;
     }

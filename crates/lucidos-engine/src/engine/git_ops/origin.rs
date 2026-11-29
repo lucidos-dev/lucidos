@@ -1,6 +1,3 @@
-//! Talking to a repository's `origin` remote: whether it has one, fetching its
-//! `main`, and pushing to it. The landing lane builds on these (ADR 0589).
-
 use super::{
     git_answer, git_cmd_await_lock_file, git_cmd_env_timeout, GitAnswer, MainLocks,
     WorkspaceRepoLock,
@@ -9,27 +6,18 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
 
-/// The remote-tracking ref a fetch of `origin`'s `main` updates.
 pub(crate) const ORIGIN_MAIN: &str = "refs/remotes/origin/main";
 
-/// A fetch of one branch. Longer than [`super::GIT_TIMEOUT`]: it crosses the
-/// network.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// A push of `main`, which can carry a whole batch.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// A credential prompt would hang the engine until the timeout.
 const NO_PROMPT: [(&str, &str); 1] = [("GIT_TERMINAL_PROMPT", "0")];
 
-/// Whether the repository has an `origin` remote. `Unknown` when git could not
-/// be asked.
 pub(crate) async fn origin_remote(repo_root: &Path) -> GitAnswer {
     git_answer(&["remote", "get-url", "origin"], repo_root).await
 }
 
-/// Fetch `origin`'s `main` into [`ORIGIN_MAIN`] and return its tip. `Ok(None)`
-/// when `origin` has no `main` yet. `Err` when `origin` could not be reached.
 pub(crate) async fn fetch_origin_main(repo_root: &Path) -> Result<Option<String>, String> {
     let refspec = format!("+refs/heads/main:{ORIGIN_MAIN}");
     let out = run_remote(
@@ -51,7 +39,7 @@ pub(crate) async fn fetch_origin_main(repo_root: &Path) -> Result<Option<String>
         .ok_or_else(|| format!("could not read {ORIGIN_MAIN} after the fetch"))
 }
 
-/// Verify receive-pack can create and delete queue refs. Use an object origin
+/// INVARIANT: Verify receive-pack can create and delete queue refs. Use an object origin
 /// already holds and a reserved, non-change ref that intake will ignore.
 pub(crate) async fn probe_origin_landing_queue(repo_root: &Path) -> Result<(), String> {
     let tip = fetch_origin_main(repo_root)
@@ -75,8 +63,6 @@ pub(crate) async fn probe_origin_landing_queue(repo_root: &Path) -> Result<(), S
     Ok(())
 }
 
-/// Publish one transaction on origin. The caller supplies the refspecs and
-/// any compare-and-swap leases.
 pub(crate) async fn push_origin_refs(repo_root: &Path, updates: &[&str]) -> Result<(), String> {
     let mut args = vec![
         "push",
@@ -96,8 +82,6 @@ pub(crate) async fn push_origin_refs(repo_root: &Path, updates: &[&str]) -> Resu
     ))
 }
 
-/// Read exact refs advertised by origin. Transport errors are distinct from
-/// a successful listing with no matching refs.
 pub(crate) async fn list_origin_refs(
     repo_root: &Path,
     pattern: &str,
@@ -123,8 +107,6 @@ pub(crate) async fn list_origin_refs(
         .collect()
 }
 
-/// Fetch exactly the advertised object, without moving local refs or
-/// FETCH_HEAD. A withdrawn advertisement is retryable.
 pub(crate) async fn fetch_origin_object(repo_root: &Path, oid: &str) -> Result<(), String> {
     let output = run_remote(
         &["fetch", "--no-tags", "--no-write-fetch-head", "origin", oid],
@@ -139,21 +121,16 @@ pub(crate) async fn fetch_origin_object(repo_root: &Path, oid: &str) -> Result<(
     }
 }
 
-/// How a push to `origin`'s `main` went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PushOutcome {
     Pushed,
-    /// `origin` moved since the last fetch, so the push was not a fast-forward.
     Rejected(String),
-    /// `origin` could not be reached, refused the credential, or timed out.
     Failed(String),
 }
 
-/// One push to `origin`'s `main` at a time. Two that overlap race at the
-/// remote, which refuses one ("cannot lock ref").
 static ORIGIN_PUSH_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Push `sha` to `origin`'s `main`, as a fast-forward only. A successful push
+/// INVARIANT: Push `sha` to `origin`'s `main`, as a fast-forward only. A successful push
 /// also moves [`ORIGIN_MAIN`] and tells the gateway, which nudges the
 /// gateways it is paired with (`landing_gateway`).
 ///
@@ -172,7 +149,7 @@ pub(crate) async fn push_to_origin_main(repo_root: &Path, sha: &str) -> PushOutc
     }
 }
 
-/// Whether `origin`'s `main`, fetched now, contains `sha`. The tracking ref
+/// INVARIANT: Whether `origin`'s `main`, fetched now, contains `sha`. The tracking ref
 /// alone can be stale, and a wrong yes would claim a push that never happened.
 async fn origin_holds(repo_root: &Path, sha: &str) -> bool {
     let Ok(Some(tip)) = fetch_origin_main(repo_root).await else {
@@ -210,9 +187,6 @@ async fn push_sha(repo_root: &Path, sha: &str) -> PushOutcome {
     }
 }
 
-/// Why a push failed. `--porcelain` prints each refused ref on stdout as
-/// `!<TAB>src:dst<TAB>summary`. stderr holds the remote's own `remote:` lines
-/// and git's "failed to push", so the refusal leads and stderr follows.
 fn push_refusal(stdout: &str, stderr: &str) -> String {
     stdout
         .lines()
@@ -223,9 +197,6 @@ fn push_refusal(stdout: &str, stderr: &str) -> String {
         .join("\n")
 }
 
-/// Whether a failed push was refused because `origin` moved: git names a
-/// non-fast-forward, or a tip it has not fetched. A hook or permission refusal
-/// is not this: fetching again would not help.
 pub(super) fn push_was_rejected(stdout: &str, stderr: &str) -> bool {
     const MOVED: [&str; 3] = ["non-fast-forward", "fetch first", "stale info"];
     MOVED
@@ -233,32 +204,24 @@ pub(super) fn push_was_rejected(stdout: &str, stderr: &str) -> bool {
         .any(|reason| stdout.contains(reason) || stderr.contains(reason))
 }
 
-/// Whether a landing goes to `origin` before local `main` (ADR 0589). Only a
-/// gateway that holds a pairing lands origin-first (`landing_gateway`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandingOrder {
     OriginFirst,
-    /// Land locally, then push in the background.
     LocalFirst,
-    /// The gateway did not say whether it is paired. A landing on a repository
+    /// INVARIANT: The gateway did not say whether it is paired. A landing on a repository
     /// with an `origin` waits, as origin-first would.
     Unknown(String),
 }
 
-/// Where `origin` stood when a landing read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OriginTip {
-    /// The repository has no `origin`, so `main` lands locally.
     NoOrigin,
-    /// The landing is local-first, so `origin` was not read.
     LocalFirst,
-    /// `origin` has no `main` yet. The first push creates it.
     Empty,
     At(String),
 }
 
 impl OriginTip {
-    /// Whether moving `main` to `tip` needs a push first.
     pub(crate) fn needs_push(&self, tip: &str) -> bool {
         match self {
             OriginTip::NoOrigin | OriginTip::LocalFirst => false,
@@ -267,33 +230,25 @@ impl OriginTip {
         }
     }
 
-    /// Whether `origin` holds a landing once its push went.
     pub(crate) fn origin_first(&self) -> bool {
         matches!(self, OriginTip::Empty | OriginTip::At(_))
     }
 }
 
-/// What a landing builds on: the newer of local `main` and `origin/main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LandingBase {
-    /// Local `main` as read.
     pub(crate) local: String,
-    /// The commit the landing builds on.
     pub(crate) base: String,
     pub(crate) origin: OriginTip,
 }
 
-/// Why a landing could not read its base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BaseRefusal {
-    /// Local `main` could not be read.
     MainUnreadable(String),
-    /// `origin` could not be reached, or it and local `main` have diverged, or
-    /// the gateway did not say whether it is paired. The landing waits.
     Origin(String),
 }
 
-/// Fetch `origin` when the landing is origin-first, and pick the base it builds
+/// INVARIANT: Fetch `origin` when the landing is origin-first, and pick the base it builds
 /// on. The caller holds the merge lock, so local `main` stays put.
 ///
 /// Local `main` ahead of `origin` is a base too: the landing's push then
@@ -349,8 +304,6 @@ pub(crate) async fn landing_base(
     Ok(at(&base, OriginTip::At(tip)))
 }
 
-/// `origin`'s `main` as `git ls-remote` reports it, without fetching.
-/// `Ok(None)` when `origin` has no `main`. `Err` when it could not be reached.
 pub(crate) async fn ls_remote_main(repo_root: &Path) -> Result<Option<String>, String> {
     let out = run_remote(
         &["ls-remote", "origin", "refs/heads/main"],
@@ -367,22 +320,16 @@ pub(crate) async fn ls_remote_main(repo_root: &Path) -> Result<Option<String>, S
         .map(str::to_string))
 }
 
-/// How following `origin`'s `main` went (ADR 0589).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FollowOutcome {
-    /// The repository has no `origin`, so there is nothing to follow.
     NoOrigin,
-    /// `origin` did not answer.
     Unreachable(String),
-    /// `origin` answered, and local `main` already has its tip.
     UpToDate,
-    /// Local `main` fast-forwarded from `from` to `to`.
     Followed { from: String, to: String },
-    /// `origin` answered, but local `main` could not fast-forward to it.
     Refused(String),
 }
 
-/// Bring local `main` up to `origin`'s, as a fast-forward only. A cheap
+/// INVARIANT: Bring local `main` up to `origin`'s, as a fast-forward only. A cheap
 /// `ls-remote` decides whether to fetch at all.
 ///
 /// The merge lock spans the fetch and the move, as in a landing pass, so no
@@ -431,8 +378,6 @@ pub(crate) async fn follow_origin_main(locks: &MainLocks, repo_root: &Path) -> F
     }
 }
 
-/// Whether `tip` is strictly ahead of `local` on one line. `false` when local
-/// `main` already holds it. `Err` when the two have diverged.
 async fn origin_is_ahead(repo_root: &Path, local: &str, tip: &str) -> Result<bool, String> {
     let ancestor = |older, newer| async move {
         match is_ancestor(repo_root, older, newer).await {
@@ -453,7 +398,7 @@ async fn origin_is_ahead(repo_root: &Path, local: &str, tip: &str) -> Result<boo
     ))
 }
 
-/// Move `main` from `from` to `to`, a known fast-forward. A checkout on `main`
+/// INVARIANT: Move `main` from `from` to `to`, a known fast-forward. A checkout on `main`
 /// merges `--ff-only`: git keeps an uncommitted edit, or refuses when the new
 /// commits touch it. Any other checkout keeps its HEAD and tree, and only the
 /// ref moves.

@@ -20,7 +20,7 @@ import { preferencesSettled } from '../../store/actions/preferences';
 import { loadOlderThreads, reloadAfterFilterChange, filterChangedSinceLoad, ensureThreadInMap, loadThreadEvents } from '../../store/actions/thread-loading';
 import { ThreadStatusIcon } from '../shared/ThreadStatusIcon';
 import { ThreadIcon } from '../shared/ThreadIcon';
-import { visualStatusFor, type VisualStatus } from '../shared/threadVisualStatus';
+import { resolveVisualStatus, visualStatusFor, type VisualStatus } from '../shared/threadVisualStatus';
 import { PinThreadButton } from '../shared/PinThreadButton';
 import { ThreadOverflowMenu } from '../shared/ThreadOverflowMenu';
 import { DraftOverflowMenu } from '../shared/DraftOverflowMenu';
@@ -50,7 +50,7 @@ import { clearStackedMark, placeStackedMark } from './agentMarkLift';
 import { isMobile } from '../../utils/viewport';
 import { scrollBehavior } from '../../utils/motion';
 import type { ThreadSearchResult } from '../../api/threads';
-import { FolderIcon, PinIcon, CurrentIcon, HoldIcon, ArchiveIcon, DraftsIcon, BlockedIcon, ReviewIcon, InFlightIcon, SearchIcon, ChevronRightIcon, ClaudeIcon, CodexIcon } from '../shared/icons';
+import { FolderIcon, PinIcon, CurrentIcon, HoldIcon, ArchiveIcon, DraftsIcon, BlockedIcon, ReviewIcon, InFlightIcon, SearchIcon, ChevronRightIcon, ClaudeIcon, CodexIcon, PiIcon } from '../shared/icons';
 import { CategoryIcon } from '../shared/CategoryIcon';
 import type { ComponentType, VNode } from 'preact';
 import { customFolderSectionKey, knownFolderOf, splitByCustomFolder, threadFolders, type CustomFolderSectionKey, type ThreadFolder } from '../../store/threadFolders';
@@ -70,6 +70,8 @@ function formatCreatedTimestamp(createdAt: string | undefined): string {
 function SectionPinIcon({ size }: { size?: string }) {
     return <PinIcon size={size} className="section-icon-pin" />;
 }
+
+export const MAX_PAGES_PER_FILL = 40;
 
 export const SECTION_META: Record<DisplaySection, { title: string; Icon: ComponentType<{ size?: string }> }> = {
     saved: { title: 'Pinned', Icon: SectionPinIcon },
@@ -767,7 +769,6 @@ function ThreadList({ frozen }: { frozen: boolean }) {
         if (!sentinel || !root) return;
         fillingRef.current = true;
         try {
-            const MAX_PAGES_PER_FILL = 40;
             let pages = 0;
             while (
                 pages < MAX_PAGES_PER_FILL &&
@@ -1059,11 +1060,12 @@ function RowActions({ children }: { children: ComponentChildren }) {
     return <span class="thread-row-actions-line"><span class="thread-row-actions">{children}</span></span>;
 }
 
-type AgentGlyph = 'claude' | 'codex' | 'trigger' | 'lucidos';
+type AgentGlyph = 'claude' | 'codex' | 'pi' | 'trigger' | 'lucidos';
 
 const AGENT_GLYPHS: Record<AgentGlyph, () => VNode> = {
     claude: () => <ClaudeIcon />,
     codex: () => <CodexIcon />,
+    pi: () => <PiIcon />,
     trigger: () => <CategoryIcon category="triggers" />,
     lucidos: () => <LucidosGlyph />,
 };
@@ -1072,8 +1074,14 @@ function isStackedAgents(channel: string | undefined, agents: CodingAgent[] | un
     return channel === 'claude_code' && !!agents && agents.length > 1;
 }
 
+const CODING_AGENT_GLYPH: Record<CodingAgent, AgentGlyph | null> = {
+    'claude-code': 'claude',
+    codex: 'codex',
+    pi: 'pi',
+};
+
 function agentGlyph(channel: string, codingAgent?: CodingAgent): AgentGlyph | null {
-    if (channel === 'claude_code') return codingAgent === 'codex' ? 'codex' : 'claude';
+    if (channel === 'claude_code') return codingAgent ? CODING_AGENT_GLYPH[codingAgent] : null;
     if (channel === 'trigger') return 'trigger';
     if (channel === 'chat' || channel === 'lucidos') return 'lucidos';
     return null;
@@ -1200,7 +1208,7 @@ interface ThreadRowContentProps {
     title: string;
     createdLabel: string;
     channel: string;
-    codingAgent?: 'claude-code' | 'codex';
+    codingAgent?: CodingAgent;
     codingAgents?: CodingAgent[];
     visualStatus: VisualStatus;
     contextName?: string;
@@ -1680,7 +1688,9 @@ function SearchResults() {
 function SearchResultRow({ result }: { result: ThreadSearchResult }) {
     const liveThread = threadMap.value.get(result.thread_id);
     const status: ThreadStatus = liveThread ? effectiveThreadStatus(liveThread) : result.status;
-    const visualStatus = visualStatusFor(status, liveThread?.meta);
+    const visualStatus = liveThread
+        ? visualStatusFor(status, liveThread.meta)
+        : resolveVisualStatus(status, false, false, false, false, result.hold != null);
     const section = liveThread?.meta.section ?? result.section;
     const isFocused = focusedThreadId.value === result.thread_id;
     const isHighlighted = highlightedKey.value === result.thread_id;

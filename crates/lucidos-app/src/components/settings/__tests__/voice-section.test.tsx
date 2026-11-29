@@ -15,10 +15,9 @@ import {
   VOICE_RESIDENT_SECTIONS,
 } from '../../../store/actions/preferences';
 
-const reach = vi.hoisted(() => ({ reachable: true }));
-vi.mock('../../../voice/socketUrl', async (original) => ({
-  ...(await original<typeof import('../../../voice/socketUrl')>()),
-  voiceReachable: () => reach.reachable,
+vi.mock('../../../utils/basePath', async (original) => ({
+  ...(await original<typeof import('../../../utils/basePath')>()),
+  REMOTE_GATEWAY: 'cloud',
 }));
 
 function vnodeToText(node: ComponentChildren): string {
@@ -50,16 +49,6 @@ function render(stored: Record<string, string>): string {
 describe('the Voice settings section', () => {
   afterEach(() => {
     preferences.value = { status: 'not-loaded' };
-    reach.reachable = true;
-  });
-
-  it('explains, with no switch, that a relayed workspace has no voice', () => {
-    reach.reachable = false;
-    const rendered = render({ voice_enabled: 'true' });
-    expect(rendered).toContain('opened through another gateway');
-    expect(rendered).toContain('models:voice"');
-    expect(rendered).not.toContain('models:voice-enabled');
-    expect(rendered).not.toContain('Talker model');
   });
 
   it('offers only the switch while voice is off', () => {

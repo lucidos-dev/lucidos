@@ -5,15 +5,16 @@ use crate::core::{preferences::local_base_url_rejection, prefs, AuthType, Creden
 use crate::llm::judgment::{
     TYPESAFE_API_BASE_URL, TYPESAFE_API_KEY_ENV, TYPESAFE_CREDENTIAL_SERVICE,
 };
-use crate::llm::vertex::{self, TokenCache};
 use crate::llm::{
     resolve_anthropic_auth, resolve_bearer_key, resolve_openai_api_key, AnthropicAuth,
     ANTHROPIC_API_BASE_URL, OPENAI_DEFAULT_BASE_URL, OPENROUTER_BASE_URL, XAI_BASE_URL,
 };
+use crate::llm::{vertex_auth, vertex_defaults};
 use crate::proxy_auth_layer::{AuthLayer, AuthMutation, LayerInput, RetryHint, ScopeBinding};
 use async_trait::async_trait;
 use axum::http::{HeaderName, StatusCode};
 use std::sync::{Arc, LazyLock};
+use vertex_auth::TokenCache;
 
 type BuiltinTarget = (String, Vec<Arc<dyn AuthLayer>>);
 
@@ -90,7 +91,7 @@ pub(crate) const BUILTIN_PROXIES: [BuiltinProxy; 8] = [
     },
 ];
 
-pub(crate) const PROVIDERS_WITHOUT_PROXY: [(&str, &str); 2] = [
+pub(crate) const PROVIDERS_WITHOUT_PROXY: [(&str, &str); 3] = [
     (
         "opencode-free",
         "the keyless free tier serves chat only (ADR 0104)",
@@ -98,6 +99,10 @@ pub(crate) const PROVIDERS_WITHOUT_PROXY: [(&str, &str); 2] = [
     (
         "chatgpt-plan",
         "apps and scripts never spend the user's ChatGPT plan (ADR 0636)",
+    ),
+    (
+        "github-copilot",
+        "apps and scripts never spend the user's GitHub Copilot subscription",
     ),
 ];
 
@@ -130,18 +135,20 @@ pub(crate) fn model_proxy_info(provider: &str, wire_id: &str) -> Option<super::M
         ProviderKind::Anthropic | ProviderKind::ClaudeGateway => {
             ModelProxyProtocol::AnthropicMessages
         }
-        ProviderKind::OpenAi if crate::llm::openai::uses_responses_api(wire_id) => {
+        ProviderKind::OpenAi if crate::llm::openai_wire::uses_responses_api(wire_id) => {
             ModelProxyProtocol::OpenaiResponses
         }
         ProviderKind::OpenAi
         | ProviderKind::OpenRouter
         | ProviderKind::XAi
         | ProviderKind::Local => ModelProxyProtocol::OpenaiChatCompletions,
-        ProviderKind::Vertex if crate::llm::VertexProvider::is_claude_model(wire_id) => {
+        ProviderKind::Vertex if crate::llm::claude_model::is_vertex_claude_model(wire_id) => {
             ModelProxyProtocol::VertexAnthropic
         }
         ProviderKind::Vertex => ModelProxyProtocol::VertexGoogle,
-        ProviderKind::OpenCodeFree | ProviderKind::ChatGptPlan => return None,
+        ProviderKind::OpenCodeFree | ProviderKind::ChatGptPlan | ProviderKind::GitHubCopilot => {
+            return None
+        }
     };
     Some(super::ModelProxyInfo {
         name: proxy.name.to_string(),
@@ -162,7 +169,7 @@ pub(crate) fn model_proxy_info(provider: &str, wire_id: &str) -> Option<super::M
                         )
                     }
                     ModelProxyProtocol::VertexGoogle => {
-                        crate::llm::vertex::sdk_request_defaults(wire_id, effort)
+                        crate::llm::vertex_defaults::sdk_request_defaults(wire_id, effort)
                     }
                     _ => serde_json::json!({ "body": {}, "headers": {} }),
                 };
@@ -329,7 +336,7 @@ async fn resolve_openai(pool: &sqlx::PgPool) -> Result<BuiltinTarget, (StatusCod
     let key = resolve_openai_api_key(
         cred,
         std::env::var(crate::llm::OPENAI_API_KEY_ENV).ok(),
-        crate::llm::openai::codex_detect::load(),
+        crate::llm::provider_credentials::codex_detect::load(),
     )
     .map(|(k, _)| k);
     let Some(key) = key else {
@@ -456,7 +463,7 @@ fn anthropic_target(auth: Option<AnthropicAuth>) -> Result<BuiltinTarget, (Statu
                 StaticHeaderLayer::api_key(
                     "anthropic-oauth-beta".to_string(),
                     "anthropic-beta",
-                    crate::llm::anthropic::ANTHROPIC_OAUTH_BETA.to_string(),
+                    crate::llm::anthropic_wire::ANTHROPIC_OAUTH_BETA.to_string(),
                     pinned("anthropic", ANTHROPIC_API_BASE_URL),
                 )
                 .map_err(|e| {
@@ -558,7 +565,7 @@ async fn resolve_vertex(
             "set VERTEX_PROJECT_ID or run `gcloud auth application-default login`",
         ));
     }
-    let region = vertex::read_location(engine.vertex_location());
+    let region = vertex_defaults::read_location(engine.vertex_location());
     let base_url = vertex_base_url(&project, &region);
     let cache = engine
         .vertex_token_cache()
@@ -570,11 +577,11 @@ async fn resolve_vertex(
 }
 
 pub(crate) fn vertex_base_url(project: &str, region: &str) -> String {
-    let host = vertex::vertex_host(region);
+    let host = vertex_defaults::vertex_host(region);
     format!("https://{host}/v1/projects/{project}/locations/{region}")
 }
 
-static PROXY_VERTEX_TOKEN_CACHE: LazyLock<TokenCache> =
+pub(super) static PROXY_VERTEX_TOKEN_CACHE: LazyLock<TokenCache> =
     LazyLock::new(|| Arc::new(std::sync::Mutex::new(None)));
 
 struct VertexAdcLayer {
@@ -640,7 +647,7 @@ impl AuthLayer for VertexAdcLayer {
                     .to_string(),
             ));
         }
-        let token = vertex::get_cached_access_token(&self.token_cache)
+        let token = vertex_auth::get_cached_access_token(&self.token_cache)
             .await
             .map_err(|e| {
                 (
@@ -810,7 +817,10 @@ mod tests {
             let base = vertex_base_url("proj", region);
             let url = reqwest::Url::parse(&base).expect("base parses");
             let host = url.host_str().expect("base has a host");
-            assert!(vertex::is_vertex_host(host), "{region} named host {host}");
+            assert!(
+                vertex_defaults::is_vertex_host(host),
+                "{region} named host {host}"
+            );
         }
     }
 
@@ -1175,7 +1185,7 @@ mod tests {
         assert!(
             headers.contains(&(
                 "anthropic-beta".to_string(),
-                crate::llm::anthropic::ANTHROPIC_OAUTH_BETA.to_string()
+                crate::llm::anthropic_wire::ANTHROPIC_OAUTH_BETA.to_string()
             )),
             "must inject the OAuth beta companion header: {headers:?}"
         );

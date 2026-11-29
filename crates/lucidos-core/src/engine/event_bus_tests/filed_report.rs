@@ -239,6 +239,54 @@ async fn a_declined_coding_agent_idle_is_filed_with_its_status() {
 }
 
 #[tokio::test]
+async fn an_integrated_hardening_hold_wakes_the_parent_without_a_branch() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, mut callback_rx) = EventBus::new(pool.clone());
+    use crate::engine::thread_events::{UnproposedReason, WakeMode};
+
+    let (parent, child) =
+        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::NoWake)).await;
+    emit(&bus, parent, reply("Started a child for it.")).await;
+    emit_cc_session_started(&bus, child).await;
+    sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE WHERE thread_id = $1")
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = format!("{} The report is ready.", "Completed a check. ".repeat(24));
+    emit(&bus, child, reply(&report)).await;
+    emit(
+        &bus,
+        child,
+        ThreadEvent::ProposalWithheld {
+            branch_name: "claude-code/test".into(),
+            files: vec!["README.md".into()],
+            reason: UnproposedReason::HardeningMissing,
+            agent_returns: false,
+        },
+    )
+    .await;
+    emit_cc_idled(&bus, child, true, None).await;
+
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE thread_id = $1 AND event_type = 'ChildThreadCompleted'",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["status"], "failure");
+    let summary = payload["summary"].as_str().unwrap();
+    assert!(summary.contains("missing hardening"), "{summary}");
+    assert!(summary.contains("The report is ready."), "{summary}");
+    assert!(payload["integrated_branch"].is_null());
+    assert_eq!(drain_callbacks(&mut callback_rx), 1);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn an_unchanged_integrated_report_files_without_waking_again() {
     use crate::engine::thread_events::{CodingAgent, UnproposedReason, WakeMode};
 

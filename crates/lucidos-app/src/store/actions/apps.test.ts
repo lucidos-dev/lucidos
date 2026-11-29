@@ -254,6 +254,17 @@ describe('refreshAppUI', () => {
       threadsLoaded.value = false;
     });
 
+    it('drops the applied WIP preview even if the app pane is closed', async () => {
+      seedWipThread('wip-thread-closed', 'notes-app');
+      focusedThreadId.value = 'wip-thread-closed';
+      wipPreviewThreadId.value = 'wip-thread-closed';
+      panelOverlay.value = { type: 'file-preview', path: 'artifacts/readme.md' };
+      const { refreshAppUI } = await import('./apps');
+      await refreshAppUI('notes-app');
+      expect(wipPreviewThreadId.value).toBeNull();
+      expect(panelOverlay.value).toEqual({ type: 'file-preview', path: 'artifacts/readme.md' });
+    });
+
     it('default refreshAppUI() drops WIP that matches the refreshed app (Apply / file-edit path)', async () => {
       seedWipThread('wip-thread-1', 'notes-app');
       panelOverlay.value = { type: 'app-ui', app: notesApp };
@@ -332,6 +343,17 @@ describe('openAppById', () => {
     expect(errors).toHaveLength(1);
     expect(errors[0].message).toMatch(/trip-planner-2026/);
     expect(errors[0].message).toMatch(/no longer exists/i);
+  });
+
+  it('re-reads the app list on a cache miss so a newly written app can open', async () => {
+    appsList.value = { status: 'loaded', data: [notesApp] };
+    mockListAppsApi.mockResolvedValue([notesApp, tripPlanner]);
+    mockGetAppApi.mockReset();
+    const { openAppById } = await import('./apps');
+    await openAppById(tripPlanner.id);
+    expect(mockListAppsApi).toHaveBeenCalledTimes(1);
+    expect(mockGetAppApi).not.toHaveBeenCalled();
+    expect(panelOverlay.value).toEqual({ type: 'app-ui', app: tripPlanner });
   });
 
   it('opens a widget by id, since the apps list never holds one (ADR 0402)', async () => {
@@ -617,6 +639,27 @@ describe('exitAppFullscreen', () => {
   });
 });
 
+it('focuses the app after the synchronous WebKit fullscreen request', async () => {
+  const request = vi.fn();
+  const focus = vi.fn();
+  const panel = { webkitRequestFullscreen: request };
+  const frame = {
+    contentWindow: {}, closest: () => panel, focus,
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+  };
+  const query = vi.spyOn(document, 'querySelectorAll').mockReturnValue([frame] as unknown as NodeListOf<Element>);
+  try {
+    const { toggleAppFullscreen } = await import('./apps');
+    toggleAppFullscreen();
+    await Promise.resolve();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(appPseudoFullscreen.value).toBe(false);
+  } finally {
+    query.mockRestore();
+  }
+});
+
 describe('a reload restore of the open app', () => {
   it('posts nothing when a reload restores the open app', async () => {
     vi.resetModules();
@@ -624,11 +667,21 @@ describe('a reload restore of the open app', () => {
     localStorage.setItem('app-window-open', notesApp.id);
     mockListAppsApi.mockResolvedValueOnce([notesApp]);
     const store = await import('../store');
-    const { loadApps } = await import('./apps');
-    await loadApps();
+    const { loadApps, refreshApps } = await import('./apps');
+    try {
+      await loadApps();
+      expect(store.panelOverlay.value).toEqual({ type: 'app-ui', app: notesApp });
+      expect(mockRecordAppOpenedApi).not.toHaveBeenCalled();
 
-    expect(store.panelOverlay.value).toEqual({ type: 'app-ui', app: notesApp });
-    expect(mockRecordAppOpenedApi).not.toHaveBeenCalled();
-    localStorage.removeItem('app-window-open');
+      const file = { type: 'file-preview', path: 'artifacts/readme.md' } as const;
+      store.panelOverlay.value = file;
+      localStorage.setItem('app-window-open', notesApp.id);
+      mockListAppsApi.mockResolvedValueOnce([notesApp, tripPlanner]);
+      await refreshApps();
+      expect(store.panelOverlay.value).toEqual(file);
+      expect(store.appsList.value).toEqual({ status: 'loaded', data: [notesApp, tripPlanner] });
+    } finally {
+      localStorage.removeItem('app-window-open');
+    }
   });
 });

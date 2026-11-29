@@ -201,7 +201,7 @@
 }
 
 .search-everywhere-pending .mini-spinner {
-    margin-inline: calc((var(--icon-size-md) - 0.75rem) / 2);
+    margin-inline: calc((var(--icon-size-md) - var(--spinner-size)) / 2);
 }
 
 .search-everywhere-empty {

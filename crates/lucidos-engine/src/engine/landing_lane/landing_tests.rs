@@ -1,5 +1,3 @@
-//! Landing merges against real repositories.
-
 use super::*;
 use crate::engine::change_ops::revert_landing_merge;
 use std::path::PathBuf;
@@ -27,7 +25,6 @@ async fn repo() -> (tempfile::TempDir, PathBuf) {
     (tmp, repo)
 }
 
-/// A branch off `main` that writes `file`, returning its head.
 async fn branch_writing(repo: &Path, branch: &str, file: &str, text: &str) -> String {
     git(repo, &["branch", branch, "main"]).await;
     let tree = tempfile::tempdir().unwrap();
@@ -61,8 +58,6 @@ fn landed(chain: &LandingChain, n: usize) -> LandingMerge {
     }
 }
 
-/// Three members, three landing merges, one line each on the first-parent
-/// history, and the repo-root tree follows `main`.
 #[tokio::test]
 async fn three_members_land_as_three_merges_in_first_parent_order() {
     let (_tmp, repo) = repo().await;
@@ -111,7 +106,6 @@ async fn three_members_land_as_three_merges_in_first_parent_order() {
     }
 }
 
-/// A member that conflicts is set aside, and the members after it still land.
 #[tokio::test]
 async fn a_conflicting_member_is_set_aside_and_the_rest_land() {
     let (_tmp, repo) = repo().await;
@@ -142,9 +136,6 @@ async fn a_conflicting_member_is_set_aside_and_the_rest_land() {
     );
 }
 
-/// A batch a pass opens starts on `main` as the pass left it. When the same
-/// pass landed a member, that is its landing merge, not `main` as it read it.
-/// Otherwise the integration branch would miss what the pass just landed.
 #[tokio::test]
 async fn a_batch_the_pass_opens_starts_on_main_as_the_pass_left_it() {
     let (_tmp, repo) = repo().await;
@@ -223,8 +214,6 @@ async fn an_unresolvable_snapshot_is_set_aside() {
     assert_eq!(git(&repo, &["rev-parse", "main"]).await, base);
 }
 
-/// The lane lands exactly the snapshot it queued. A commit the source thread
-/// makes meanwhile stays on its branch and off `main`.
 #[tokio::test]
 async fn the_lane_lands_the_snapshot_and_keeps_a_later_commit_on_the_branch() {
     let (_tmp, repo) = repo().await;
@@ -263,8 +252,6 @@ async fn the_lane_lands_the_snapshot_and_keeps_a_later_commit_on_the_branch() {
     );
 }
 
-/// A crash between moving `main` and announcing the landing heals: recovery
-/// finds the merge whose second parent is the snapshot.
 #[tokio::test]
 async fn recovery_finds_the_landing_merge_of_a_snapshot() {
     let (_tmp, repo) = repo().await;
@@ -306,9 +293,6 @@ fn a_rev_list_line_names_the_merge_and_its_parents() {
     );
 }
 
-/// Every mover of `main` takes the merge lock first. A Revert pressed while a
-/// pass holds it waits, so the pass's guarded move still lands. The revert
-/// then follows on the new `main`.
 #[tokio::test]
 async fn a_revert_waits_for_a_landing_pass_and_cannot_fail_it() {
     use crate::engine::change_ops::{revert_on_main, RevertTarget};
@@ -328,7 +312,6 @@ async fn a_revert_waits_for_a_landing_pass_and_cannot_fail_it() {
     let first_merge = landed(&published.chain, 0);
     let second = branch_writing(&repo, "b2", "b.txt", "b").await;
 
-    // A pass between its read of `main` and its move.
     let pass = locks.lock_merge().await;
     let base = git(&repo, &["rev-parse", "main"]).await;
     let chain = build_landing_chain(&repo, &base, &[input(2, &second)]).await;
@@ -365,8 +348,6 @@ async fn a_revert_waits_for_a_landing_pass_and_cannot_fail_it() {
     assert!(repo.join("b.txt").exists(), "the pass's change stays");
 }
 
-/// Revert undoes exactly one change: the middle member's lines go, and the
-/// members on either side keep theirs.
 #[tokio::test]
 async fn reverting_a_landing_merge_undoes_that_change_only() {
     let (_tmp, repo) = repo().await;
@@ -395,7 +376,6 @@ async fn reverting_a_landing_merge_undoes_that_change_only() {
 }
 
 mod with_origin {
-    //! A pass against a bare `origin` (ADR 0589).
 
     use super::*;
     use crate::engine::git_ops::common::{git_ok, OriginFixture};
@@ -414,8 +394,6 @@ mod with_origin {
             .unwrap()
     }
 
-    /// Unpaired, a pass lands locally and never reads `origin`, so an
-    /// unreachable one stops nothing. The driver pushes after.
     #[tokio::test]
     async fn a_local_first_pass_lands_without_origin() {
         let f = OriginFixture::new().await;
@@ -430,8 +408,6 @@ mod with_origin {
         assert_eq!(f.origin_main().await, before);
     }
 
-    /// The gateway did not say whether it is paired: the pass waits, as an
-    /// origin-first one would, and says why.
     #[tokio::test]
     async fn an_unknown_order_waits_and_moves_nothing() {
         let f = OriginFixture::new().await;
@@ -446,8 +422,6 @@ mod with_origin {
         assert_eq!(f.local_main().await, before);
     }
 
-    /// A landing counts once `origin/main` holds it, and local `main` is the
-    /// same commit.
     #[tokio::test]
     async fn a_landing_is_on_origin_before_main_moves() {
         let f = OriginFixture::new().await;
@@ -458,8 +432,6 @@ mod with_origin {
         assert_eq!(f.local_main().await, merge.merge_sha);
     }
 
-    /// Another gateway pushed first. The pass builds on its tip, so local
-    /// `main` stays an ancestor of `origin/main` and nothing diverges.
     #[tokio::test]
     async fn a_pass_builds_on_what_another_gateway_pushed() {
         let f = OriginFixture::new().await;
@@ -474,8 +446,6 @@ mod with_origin {
         assert!(f.repo.join("other.txt").exists());
     }
 
-    /// An outside push that conflicts sets the member aside for a batch.
-    /// Local `main` follows `origin`, and nothing is pushed.
     #[tokio::test]
     async fn an_outside_push_that_conflicts_sets_the_member_aside() {
         let f = OriginFixture::new().await;
@@ -488,8 +458,6 @@ mod with_origin {
         assert_eq!(f.local_main().await, theirs);
     }
 
-    /// A push refused because `origin` moved rebuilds the pass. The hook
-    /// refuses the first push only, the way a race with another lane would.
     #[tokio::test]
     async fn a_rejected_push_rebuilds_and_lands() {
         let f = OriginFixture::new().await;
@@ -510,7 +478,6 @@ mod with_origin {
         assert_eq!(f.origin_main().await, merge.merge_sha);
     }
 
-    /// GitHub out of reach: the pass waits, says why, and moves nothing.
     #[tokio::test]
     async fn an_unreachable_origin_moves_nothing_and_says_why() {
         let f = OriginFixture::new().await;
@@ -524,8 +491,6 @@ mod with_origin {
         assert_eq!(f.local_main().await, before);
     }
 
-    /// `origin` refuses the push outright: the pass waits and local `main`
-    /// never gets a merge `origin` lacks.
     #[tokio::test]
     async fn a_refused_push_leaves_main_alone() {
         let f = OriginFixture::new().await;
@@ -540,9 +505,6 @@ mod with_origin {
         assert_eq!(f.origin_main().await, before);
     }
 
-    /// A push landed on `origin` but reported a failure, so the pass waited.
-    /// The next pass finds the member on `main` and announces the merge it
-    /// already has, so the restart flag and the merge survive.
     #[tokio::test]
     async fn a_push_whose_answer_was_lost_lands_with_its_merge() {
         use crate::engine::landing_lane::driver::PassOutcome;
@@ -564,8 +526,6 @@ mod with_origin {
         assert_eq!(f.local_main().await, merge.merge_sha);
     }
 
-    /// A crash between the push and the local move: recovery finds the
-    /// landing merge on `origin/main`.
     #[tokio::test]
     async fn recovery_finds_a_landing_merge_only_origin_holds() {
         let f = OriginFixture::new().await;

@@ -1,6 +1,5 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -17,9 +16,6 @@ use crate::LoopbackCa;
 pub const LEAF_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 pub(crate) const BACKDATE: Duration = Duration::from_secs(60 * 60);
-
-const PREVIEW_CERT_FILE: &str = "preview-cert.pem";
-const PREVIEW_KEY_FILE: &str = "preview-key.pem";
 
 pub struct Leaf {
     pub cert_der: CertificateDer<'static>,
@@ -39,12 +35,6 @@ impl Leaf {
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(CertifiedKey::new(vec![self.cert_der.clone()], signer))
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreviewLeaf {
-    pub cert: PathBuf,
-    pub key: PathBuf,
 }
 
 impl LoopbackCa {
@@ -79,24 +69,6 @@ impl LoopbackCa {
             key,
             not_after,
         })
-    }
-
-    pub fn write_preview_leaf(&self, dir: &Path, now: SystemTime) -> io::Result<PreviewLeaf> {
-        lucidos_home::ensure_storage_root(dir)?;
-        let leaf = self.mint_leaf(now)?;
-        let written = PreviewLeaf {
-            cert: dir.join(PREVIEW_CERT_FILE),
-            key: dir.join(PREVIEW_KEY_FILE),
-        };
-        for (path, contents) in [
-            (&written.key, leaf.key_pem()),
-            (&written.cert, leaf.cert_pem),
-        ] {
-            let staged = path.with_extension(format!("{}.tmp", std::process::id()));
-            lucidos_local_token::write_owner_only(&staged, &contents)?;
-            std::fs::rename(&staged, path)?;
-        }
-        Ok(written)
     }
 }
 

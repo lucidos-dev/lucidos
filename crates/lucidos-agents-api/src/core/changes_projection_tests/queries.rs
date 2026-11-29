@@ -1062,7 +1062,7 @@ async fn the_sub_thread_count_and_the_filter_agree_on_one_tree() {
         .list_thread_summaries(crate::core::store::ThreadSummaryFilters {
             status: crate::core::store::StatusFilter::Any,
             sources: None,
-            parent: None,
+            parents: None,
             has_draft: None,
             change_state: None,
             limit: 100,

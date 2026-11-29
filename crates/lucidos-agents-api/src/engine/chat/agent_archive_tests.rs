@@ -34,50 +34,25 @@ async fn spawn(bus: &EventBus, parent: Option<Uuid>) -> Uuid {
     id
 }
 
-async fn authorize(
+async fn check_eligibility(
     pool: &PgPool,
-    caller: Option<Uuid>,
+    caller: Uuid,
     target: Uuid,
-) -> Result<AgentArchiveTarget, AgentArchiveError> {
-    LucidosEngine::authorize_agent_archive(pool, caller, target).await
+) -> Result<(), AgentArchiveError> {
+    LucidosEngine::check_agent_archive_eligibility(pool, target, caller == target).await
 }
 
 #[tokio::test]
-async fn an_agent_reaches_only_itself_and_its_direct_children() {
+async fn a_running_caller_may_request_its_own_archive() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let root = spawn(&bus, None).await;
-    let caller = spawn(&bus, Some(root)).await;
-    let sibling = spawn(&bus, Some(root)).await;
-    let child = spawn(&bus, Some(caller)).await;
-    let grandchild = spawn(&bus, Some(child)).await;
+    let caller = spawn(&bus, None).await;
 
-    assert_eq!(
-        authorize(&pool, Some(caller), caller).await.unwrap(),
-        AgentArchiveTarget::Caller,
-        "a running caller may ask; the request waits for its turn to end"
-    );
-    assert_eq!(
-        authorize(&pool, Some(caller), child).await.unwrap(),
-        AgentArchiveTarget::DirectChild
-    );
-    for other in [root, sibling, grandchild] {
-        let refusal = authorize(&pool, Some(caller), other).await.unwrap_err();
-        assert!(
-            matches!(refusal, AgentArchiveError::NotYourThread(id) if id == other),
-            "{refusal:?}"
-        );
-        assert_eq!(refusal.status_code(), 403);
-        assert_eq!(refusal.reason(), "not_your_thread");
-    }
+    check_eligibility(&pool, caller, caller).await.unwrap();
     let unknown = Uuid::new_v4();
     assert!(matches!(
-        authorize(&pool, Some(caller), unknown).await,
+        check_eligibility(&pool, caller, unknown).await,
         Err(AgentArchiveError::UnknownThread(id)) if id == unknown
-    ));
-    assert!(matches!(
-        authorize(&pool, None, child).await,
-        Err(AgentArchiveError::NoCaller)
     ));
 
     teardown_test_db(&db).await;
@@ -99,6 +74,7 @@ async fn a_waiting_caller_gets_the_archive_routes_refusal() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::Chat),
@@ -108,7 +84,7 @@ async fn a_waiting_caller_gets_the_archive_routes_refusal() {
     .await
     .unwrap();
 
-    let refusal = authorize(&pool, Some(caller), caller).await.unwrap_err();
+    let refusal = check_eligibility(&pool, caller, caller).await.unwrap_err();
     let AgentArchiveError::Refused((status, body)) = &refusal else {
         panic!("expected the route's refusal, got {refusal:?}");
     };
@@ -139,7 +115,7 @@ async fn a_discarded_thread_is_refused() {
         .await
         .unwrap();
 
-    let refusal = authorize(&pool, Some(caller), child).await.unwrap_err();
+    let refusal = check_eligibility(&pool, caller, child).await.unwrap_err();
     assert!(matches!(refusal, AgentArchiveError::Discarded(id) if id == child));
     assert_eq!(refusal.status_code(), 409);
 
@@ -163,7 +139,7 @@ async fn a_pinned_thread_is_refused_to_an_agent() {
     }
 
     for target in [child, caller] {
-        let refusal = authorize(&pool, Some(caller), target).await.unwrap_err();
+        let refusal = check_eligibility(&pool, caller, target).await.unwrap_err();
         let AgentArchiveError::Refused((status, body)) = &refusal else {
             panic!("expected the pinned refusal, got {refusal:?}");
         };
@@ -235,7 +211,7 @@ async fn no_agent_archives_the_home_thread() {
         .await
         .unwrap();
 
-    let refusal = authorize(&pool, Some(home), home).await.unwrap_err();
+    let refusal = check_eligibility(&pool, home, home).await.unwrap_err();
     let AgentArchiveError::Refused((status, body)) = &refusal else {
         panic!("expected the route's refusal, got {refusal:?}");
     };
@@ -245,8 +221,8 @@ async fn no_agent_archives_the_home_thread() {
 
     let other = spawn(&bus, None).await;
     assert!(matches!(
-        authorize(&pool, Some(other), home).await,
-        Err(AgentArchiveError::NotYourThread(id)) if id == home
+        check_eligibility(&pool, other, home).await,
+        Err(AgentArchiveError::Refused((_, body))) if body["reason"] == "home_thread"
     ));
 
     teardown_test_db(&db).await;

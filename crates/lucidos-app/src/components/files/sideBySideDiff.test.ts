@@ -192,6 +192,14 @@ describe('sideBySideColumns', () => {
     expect(right.map(r => r.html)).toEqual([header, 'esc(a)', 'esc(a1)', 'esc(a2)', '', 'esc(b)']);
   });
 
+  it('highlights a comment that continues from a preceding line in the hunk', () => {
+    const { left, right } = sideBySideColumns(file([hunk([
+      ctx('/* opening'), ctx('still a comment'), ctx('end */'),
+    ])]), 'rs');
+    expect(left[2].html).toContain('hljs-comment');
+    expect(right[2].html).toBe(left[2].html);
+  });
+
   it('routes the content through the escaper rather than injecting it raw', () => {
     const { right } = sideBySideColumns(file([hunk([add('<script>x</script>')])], 'notes.txt'), 'txt');
     expect(right[1].html).toBe('esc(<script>x</script>)');

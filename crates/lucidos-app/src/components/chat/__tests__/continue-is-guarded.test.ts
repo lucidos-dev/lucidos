@@ -11,10 +11,20 @@ vi.mock('../scrollState', async (importOriginal) => ({
 
 import { continueThread } from '../../../api/client';
 import { continueStoppedThread } from '../continueStoppedThread';
+import { followContinuedThread } from '../scrollState';
 
 describe('continueStoppedThread', () => {
   beforeEach(() => {
     vi.mocked(continueThread).mockReset();
+    vi.mocked(followContinuedThread).mockClear();
+  });
+
+  it('registers the landing before the request can deliver the resumed turn', async () => {
+    vi.mocked(continueThread).mockResolvedValueOnce(undefined);
+
+    expect(await continueStoppedThread('t-landing')).toBe(true);
+    expect(followContinuedThread).toHaveBeenCalledOnce();
+    expect(followContinuedThread).toHaveBeenCalledBefore(vi.mocked(continueThread));
   });
 
   it('sends one continue for two presses in flight together', async () => {

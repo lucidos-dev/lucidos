@@ -1,15 +1,8 @@
-//! Integration tests for the [`ThreadQueue`] manager: real Postgres
-//! (`setup_test_db`) + real EventBus + a gated mock executor, so admission /
-//! queueing / drain / recovery mechanics are exercised end-to-end without an
-//! LLM. The pure decision logic is tested separately in `policy.rs`.
-
 use super::*;
 use crate::test_support::{setup_test_db, teardown_test_db};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Seed durable queue state only. Owner authorization is exercised by the
-/// acceptance tests; this fixture isolates recovery and manager admission.
 async fn persisted_saved_draft(f: &Fixture, admitted: bool, recorded: bool) -> (Uuid, Uuid) {
     use crate::core::draft_submission::{DraftSubmissionAuthority, DraftSubmissionReceipt};
     use crate::engine::thread_events::{ActorMode, EventChannel, EventMeta};
@@ -139,7 +132,6 @@ async fn routing_an_input_wakes_its_queued_successor_without_another_event() {
     let (first, message) = entries[0];
     let second = entries[1].0;
     wait_for_executed(&executor, vec![first]).await;
-    // Let the initial timer and acceptance drains settle before routing A.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(executor.executed_ids(), vec![first]);
     assert!(f.bus.accepted_input_has_predecessor(second));
@@ -174,7 +166,6 @@ async fn routing_an_input_wakes_its_queued_successor_without_another_event() {
         })
         .await
         .unwrap();
-    // No explicit drain, completion, acceptance or other event after routing.
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         wait_for_executed(&executor, vec![first, second]),
@@ -409,7 +400,6 @@ async fn live_ordinary_acceptance_reconciles_without_restart_or_background_capac
         .unwrap();
     let entry = accepted.receipt.entry_id;
     f.queue.state.lock().await.policy.max_concurrent_sub_thread = 0;
-    // Deliberately omit any dispatch wake: periodic reconciliation owns it.
     f.queue.drain().await;
     wait_for_executed(&f.executor, vec![entry]).await;
     assert!(f.queue.state.lock().await.active.is_empty());
@@ -492,8 +482,6 @@ async fn recovered_ordinary_input_uses_user_gate_without_background_reservation(
         vec![entry],
         "recovery cannot double-dispatch"
     );
-    // A completion-write failure cannot discard the durable membership or
-    // authorize the same manager to dispatch the unconfirmed input again.
     sqlx::raw_sql("CREATE FUNCTION refuse_user_completion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic completion failure'; END $$; CREATE TRIGGER refuse_user_completion BEFORE DELETE ON thread_queue FOR EACH ROW EXECUTE FUNCTION refuse_user_completion();")
         .execute(&f.pool).await.unwrap();
     executor.release_one();
@@ -507,7 +495,6 @@ async fn recovered_ordinary_input_uses_user_gate_without_background_reservation(
     assert_eq!(executor.executed_ids(), vec![entry]);
     sqlx::raw_sql("DROP TRIGGER refuse_user_completion ON thread_queue; DROP FUNCTION refuse_user_completion();")
         .execute(&f.pool).await.unwrap();
-    // A fresh process reconstructs the same accepted input and executes once.
     let fresh_bus = EventBus::new(f.pool.clone()).0;
     let (fresh, fresh_executor) = gated_queue(
         &f.pool,
@@ -551,8 +538,6 @@ async fn held_input_frees_its_user_slot_while_it_waits_for_the_receipt() {
         .unwrap();
     let entry = accepted.receipt.entry_id;
     drop(accepted);
-    // The bus defers this message behind its recording barrier, and the
-    // gated executor records nothing. Write the held row the turn would write.
     sqlx::query(
         "INSERT INTO events (id, thread_id, event_type, payload, aggregate, aggregate_id) \
          VALUES ($1, $2, 'MessageReceived', $3, 'thread', $2::text)",
@@ -607,7 +592,6 @@ async fn insert_thread_event(
     .unwrap();
 }
 
-/// Writes an engine permission card and returns its `tool_use_id`.
 async fn raise_engine_permission_card(pool: &sqlx::PgPool, thread: Uuid) -> String {
     let tool_use_id = format!("permission-request:{}", Uuid::new_v4());
     insert_thread_event(
@@ -625,7 +609,6 @@ async fn raise_engine_permission_card(pool: &sqlx::PgPool, thread: Uuid) -> Stri
     tool_use_id
 }
 
-/// Accepts one typed message and returns its queue entry.
 async fn accept_typed_message(f: &Fixture, thread: Uuid) -> Uuid {
     use crate::engine::event_bus::OrdinarySubmissionIntent;
     let id = Uuid::new_v4();
@@ -733,7 +716,6 @@ async fn recovery_rebuilds_saved_and_ordinary_recording_order_before_capacity_ad
         .unwrap();
     let ordinary_entry = accepted.receipt.entry_id;
     drop(accepted);
-    // A fresh bus, not merely a manager, discards all old runtime order.
     let bus = EventBus::new(f.pool.clone()).0;
     let (queue, _executor) = gated_queue(
         &f.pool,
@@ -777,7 +759,6 @@ async fn recovery_rebuilds_saved_and_ordinary_recording_order_before_capacity_ad
         ordinary.has_input_ahead(),
         "unrecorded failure retains the barrier"
     );
-    // Durable cancellation is an explicit terminal decision for this input.
     bus.emit(BusEvent::System(SystemEvent::ThreadQueueDropped {
         entry_id: saved_entry,
         reason: "synthetic cancellation".into(),
@@ -894,9 +875,6 @@ async fn saved_draft_with_recorded_message_is_not_readmitted_by_reconciliation()
     teardown_test_db(&f.db).await;
 }
 
-/// Executor whose `execute` parks until the test releases a permit —
-/// `release_one()` lets exactly one execution finish, so tests control slot
-/// lifetimes deterministically.
 struct GatedExecutor {
     gate: Arc<tokio::sync::Semaphore>,
     executed: Arc<std::sync::Mutex<Vec<Uuid>>>,
@@ -942,20 +920,10 @@ impl ThreadQueueExecutor for GatedExecutor {
     }
 }
 
-/// Executor that records the chain depth each hook observes, and parks
-/// `execute` on a gate like [`GatedExecutor`] so the test controls slot
-/// lifetimes.
-///
-/// The bug this exists for was invisible from outside the queue. `prepare` is
-/// awaited inline by `submit` and read the fire's depth. `execute` runs one
-/// `tokio::spawn` later and read 0, because a task-local does not follow a
-/// spawn.
 struct DepthProbeExecutor {
     gate: Arc<tokio::sync::Semaphore>,
     prepared: Arc<std::sync::Mutex<Vec<u32>>>,
     executed: Arc<std::sync::Mutex<Vec<u32>>>,
-    /// Fires as `execute` starts, so a test can await the spawned task instead
-    /// of sleeping for it.
     entered: tokio::sync::mpsc::UnboundedSender<u32>,
 }
 
@@ -1021,9 +989,6 @@ fn test_policy(max_total: usize) -> CapacityPolicy {
         max_concurrent_coding_agent: max_total,
         max_concurrent_per_trigger: 1,
         max_queued_per_trigger: 2,
-        // Background-only tests want no reserved floor (it only governs the
-        // background-vs-user reclaim priority); user-priority tests set it
-        // explicitly via set_policy.
         reserved_background: 0,
         overflow: OverflowPolicy::DropOldest,
         max_event_trigger_depth: DEFAULT_MAX_EVENT_TRIGGER_DEPTH,
@@ -1031,23 +996,17 @@ fn test_policy(max_total: usize) -> CapacityPolicy {
     }
 }
 
-/// Acquire a user-initiated pool slot in a detached task, holding the guard
-/// until the returned sender is dropped (or fired). While the task waits for a
-/// slot the entry shows as `queued` in `user_entries()`; once admitted it
-/// shows as `admitted`. Dropping the sender releases the slot.
 fn spawn_user_slot(queue: Arc<ThreadQueue>, thread_id: Uuid) -> oneshot::Sender<()> {
     let (release_tx, release_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         let _guard = queue
             .acquire_user_slot(thread_id, "user message".to_string())
             .await;
-        let _ = release_rx.await; // hold the slot until the test releases it
-                                  // _guard drops here → slot released + drain.
+        let _ = release_rx.await;
     });
     release_tx
 }
 
-/// Status of the in-memory user-initiated entry for `thread_id`, if present.
 async fn user_status(queue: &ThreadQueue, thread_id: Uuid) -> Option<&'static str> {
     queue
         .user_entries()
@@ -1103,11 +1062,9 @@ fn event_trigger_request(trigger_id: &str) -> ThreadQueueRequest {
     }
 }
 
-/// A top-relation spawn: attributed to its launching thread, with no callback
-/// linkage. `submit` refuses an unattributed spawn in debug builds.
 fn sub_thread_request(child_thread_id: Uuid) -> ThreadQueueRequest {
     ThreadQueueRequest::SubThread {
-        // Stamped by `submit` from the submitting task's chain depth.
+        hook_args: Default::default(),
         depth: 0,
         prompt: "do the thing".to_string(),
         child_thread_id,
@@ -1143,11 +1100,7 @@ struct Fixture {
     queue: Arc<ThreadQueue>,
     executor: Arc<GatedExecutor>,
     trigger_configs: Arc<std::sync::RwLock<HashMap<String, crate::triggers::TriggerConfig>>>,
-    /// The engine's shutdown signal, as the queue holds it. Flip it to begin a
-    /// teardown.
     shutting_down: Arc<AtomicBool>,
-    /// Where the overflow guard's `TriggerDisabled` would project the on-disk
-    /// trigger definition. Held so it outlives every queue built from it.
     workspace: tempfile::TempDir,
 }
 
@@ -1194,8 +1147,6 @@ async fn row_thread_id(pool: &sqlx::PgPool, entry_id: Uuid) -> Option<Uuid> {
         .expect("thread_queue query")
 }
 
-/// `(queued_at, admitted_at)` for one entry, so a test can pin that recovery
-/// and the follow-up admit leave the original stamps alone.
 async fn row_stamps(pool: &sqlx::PgPool, entry_id: Uuid) -> (DateTime<Utc>, Option<DateTime<Utc>>) {
     sqlx::query_as("SELECT queued_at, admitted_at FROM thread_queue WHERE id = $1")
         .bind(entry_id)
@@ -1204,9 +1155,6 @@ async fn row_stamps(pool: &sqlx::PgPool, entry_id: Uuid) -> (DateTime<Utc>, Opti
         .expect("thread_queue stamps query")
 }
 
-/// How many times `event_type` was persisted for this entry. Recovery of a
-/// `queued` row must add none: a re-emitted `ThreadQueued` would reset
-/// `queued_at` and mark work as re-fired that never ran.
 async fn entry_event_count(pool: &sqlx::PgPool, entry_id: Uuid, event_type: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = $1 AND aggregate_id = $2")
         .bind(event_type)
@@ -1216,9 +1164,6 @@ async fn entry_event_count(pool: &sqlx::PgPool, entry_id: Uuid, event_type: &str
         .expect("events count query")
 }
 
-/// Create the `thread_summaries` row a started TRIGGER fire leaves behind.
-/// `TriggerStarted` is the real starter event of a trigger thread. Its row is
-/// what the boot sweep reads to decide an admitted entry already did its work.
 async fn materialize_trigger_thread(bus: &EventBus, thread_id: Uuid, trigger_id: &str) {
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -1244,8 +1189,6 @@ async fn materialize_trigger_thread(bus: &EventBus, thread_id: Uuid, trigger_id:
     .expect("TriggerStarted emit");
 }
 
-/// The `emitting_trigger_id` carried by each of one entry's three lifecycle
-/// frames, in arrival order. Waits until all three have come off the bus.
 async fn entry_frame_markers(
     rx: &mut tokio::sync::broadcast::Receiver<crate::engine::event_bus::EmittedEvent>,
     entry_id: Uuid,
@@ -1280,8 +1223,6 @@ async fn entry_frame_markers(
     .expect("all three lifecycle frames arrive")
 }
 
-/// A manager wired to a fresh [`GatedExecutor`]. The one construction site, so
-/// a new `ThreadQueue::new` argument lands in one place.
 fn gated_queue(
     pool: &sqlx::PgPool,
     bus: &EventBus,
@@ -1303,9 +1244,6 @@ fn gated_queue(
     (queue, executor)
 }
 
-/// A manager wired to a caller-supplied executor. `set_executor` is a
-/// `OnceLock`, so a fixture that wants a different probe has to build its own
-/// queue rather than swap one in.
 fn queue_with_executor(
     pool: &sqlx::PgPool,
     bus: &EventBus,
@@ -1328,9 +1266,6 @@ fn queue_with_executor(
     queue
 }
 
-/// A fresh manager over the same database, standing in for the next engine
-/// process. The old process's in-flight executions died with it, and the new
-/// process is not shutting down.
 fn restarted_queue(f: &Fixture, max_total: usize) -> (Arc<ThreadQueue>, Arc<GatedExecutor>) {
     gated_queue(
         &f.pool,
@@ -1350,10 +1285,6 @@ async fn cron_row_count(pool: &sqlx::PgPool, trigger_id: &str) -> i64 {
         .expect("thread_queue count query")
 }
 
-/// Emit a `ThreadQueued` (+ optional `ThreadQueueAdmitted`) for a cron trigger
-/// straight through the bus, creating a projection row WITHOUT going through
-/// `submit` (which now coalesces). Reproduces the pre-restart projection state a
-/// restart storm leaves behind — multiple cron rows for one trigger.
 async fn emit_cron_queued(bus: &EventBus, trigger_id: &str, admitted: bool) -> Uuid {
     let entry_id = Uuid::new_v4();
     let request = serde_json::to_value(cron_request(trigger_id)).expect("serialize cron request");
@@ -1382,8 +1313,6 @@ async fn emit_cron_queued(bus: &EventBus, trigger_id: &str, admitted: bool) -> U
     entry_id
 }
 
-/// Poll until `cond` returns true (queue completion fans out through spawned
-/// tasks, so DB state lands asynchronously after a release).
 async fn wait_until<F, Fut>(mut cond: F)
 where
     F: FnMut() -> Fut,
@@ -1401,9 +1330,6 @@ where
     .expect("condition not reached within 10s");
 }
 
-/// Wait until the executor has run exactly `expected`, in order. Admission
-/// returns once `execute` is spawned, not once it runs, so reading
-/// `executed_ids` straight after an admission races the spawned task.
 async fn wait_for_executed(executor: &Arc<GatedExecutor>, expected: Vec<Uuid>) {
     wait_until(|| {
         let executor = executor.clone();
@@ -1424,15 +1350,12 @@ async fn submit_within_capacity_admits_executes_and_completes() {
     assert!(outcome.admitted, "first submit must admit under capacity");
     assert_eq!(outcome.position, 0);
     wait_for_executed(&f.executor, vec![outcome.entry_id]).await;
-    // Persisted active-session record: row exists with status 'admitted'.
     assert_eq!(
         row_status(&f.pool, outcome.entry_id).await.as_deref(),
         Some("admitted")
     );
-    // prepare ran inline before submit returned.
     assert_eq!(f.executor.prepared.load(Ordering::SeqCst), 1);
 
-    // Work finishes → slot releases, row deleted, completion resolves.
     f.executor.release_one();
     outcome
         .completion
@@ -1476,7 +1399,6 @@ async fn submit_over_capacity_queues_then_drains_in_fifo_order() {
         Some("queued")
     );
 
-    // A finishes → B (and only B) admits and executes, FIFO.
     f.executor.release_one();
     wait_for_executed(&f.executor, vec![a.entry_id, b.entry_id]).await;
     assert_eq!(
@@ -1516,7 +1438,6 @@ async fn drop_entry_deletes_row_and_resolves_completion() {
         .expect("drop must resolve the completion channel");
     assert_eq!(row_status(&f.pool, b.entry_id).await, None);
 
-    // Dropping an admitted (running) entry is refused.
     let err = f
         .queue
         .drop_entry(a.entry_id, "test drop", None)
@@ -1566,7 +1487,6 @@ async fn per_trigger_fifo_and_drop_oldest_overflow() {
         .unwrap()
         .insert("trig-a".to_string(), test_trigger_config("trig-a"));
 
-    // per-trigger concurrency 1: first fire admits, the rest queue.
     let a = f.queue.submit(event_trigger_request("trig-a"), None).await;
     let b = f.queue.submit(event_trigger_request("trig-a"), None).await;
     let c = f.queue.submit(event_trigger_request("trig-a"), None).await;
@@ -1574,8 +1494,6 @@ async fn per_trigger_fifo_and_drop_oldest_overflow() {
     assert!(!b.admitted, "per-trigger cap of 1 → second fire queues");
     assert!(!c.admitted);
 
-    // max_queued_per_trigger = 2 → the next fire overflows; DropOldest
-    // drops B (the oldest queued) and keeps the newcomer.
     let d = f.queue.submit(event_trigger_request("trig-a"), None).await;
     assert!(!d.admitted);
     let pool = f.pool.clone();
@@ -1597,8 +1515,6 @@ async fn per_trigger_fifo_and_drop_oldest_overflow() {
         Some("queued")
     );
 
-    // A different trigger is unaffected by trig-a's backlog (cross-trigger
-    // is best-effort, capacity allows it).
     f.trigger_configs
         .write()
         .unwrap()
@@ -1618,8 +1534,6 @@ async fn cron_coalesces_redundant_fires_on_submit() {
         .unwrap()
         .insert("trig-a".to_string(), test_trigger_config("trig-a"));
 
-    // First cron fire admits and runs (the executor parks it as the in-flight
-    // fire).
     let a = f.queue.submit(cron_request("trig-a"), None).await;
     assert!(a.admitted, "first cron fire admits");
     assert_eq!(
@@ -1627,9 +1541,6 @@ async fn cron_coalesces_redundant_fires_on_submit() {
         Some("admitted")
     );
 
-    // A second cron fire while one is active → coalesced: not admitted, no queue
-    // row, and its completion resolves immediately so the cron loop / missed-grace
-    // submitter proceeds to the next occurrence rather than hanging.
     let b = f.queue.submit(cron_request("trig-a"), None).await;
     assert!(!b.admitted, "redundant cron fire must not admit");
     assert_eq!(b.position, 0);
@@ -1643,12 +1554,10 @@ async fn cron_coalesces_redundant_fires_on_submit() {
         .expect("coalesced completion must resolve immediately")
         .expect("completion channel ok");
 
-    // A third fire also coalesces — the backlog can never grow past one.
     let c = f.queue.submit(cron_request("trig-a"), None).await;
     assert!(!c.admitted);
     assert_eq!(row_status(&f.pool, c.entry_id).await, None);
 
-    // Only the first fire ever executed; exactly one cron row exists.
     assert_eq!(f.executor.executed_ids(), vec![a.entry_id]);
     assert_eq!(cron_row_count(&f.pool, "trig-a").await, 1);
 
@@ -1658,20 +1567,18 @@ async fn cron_coalesces_redundant_fires_on_submit() {
 
 #[tokio::test]
 async fn cron_coalesces_against_a_queued_fire() {
-    let f = fixture(1).await; // single slot
+    let f = fixture(1).await;
     f.trigger_configs
         .write()
         .unwrap()
         .insert("trig-a".to_string(), test_trigger_config("trig-a"));
 
-    // Occupy the only slot with background work so the cron fire can't admit.
     let blocker = f
         .queue
         .submit(sub_thread_request(Uuid::new_v4()), None)
         .await;
     assert!(blocker.admitted);
 
-    // First cron fire queues (pool full).
     let a = f.queue.submit(cron_request("trig-a"), None).await;
     assert!(!a.admitted);
     assert_eq!(
@@ -1679,7 +1586,6 @@ async fn cron_coalesces_against_a_queued_fire() {
         Some("queued")
     );
 
-    // Second cron fire coalesces against the queued one — no second row.
     let b = f.queue.submit(cron_request("trig-a"), None).await;
     assert!(!b.admitted);
     assert_eq!(row_status(&f.pool, b.entry_id).await, None);
@@ -1701,9 +1607,6 @@ async fn recover_collapses_duplicate_cron_rows_to_one() {
         .unwrap()
         .insert("trig-a".to_string(), test_trigger_config("trig-a"));
 
-    // Simulate the projection state a restart storm leaves: three cron rows for
-    // one trigger (one in-flight `admitted` that died with the process, two
-    // still `queued`).
     let admitted_id = emit_cron_queued(&f.bus, "trig-a", true).await;
     let queued1 = emit_cron_queued(&f.bus, "trig-a", false).await;
     let queued2 = emit_cron_queued(&f.bus, "trig-a", false).await;
@@ -1712,8 +1615,6 @@ async fn recover_collapses_duplicate_cron_rows_to_one() {
     let (queue2, executor2) = restarted_queue(&f, 5);
     queue2.recover_persisted_entries().await;
 
-    // The duplicates are coalesced away — exactly one cron row survives (the
-    // oldest, re-queued), and a drain re-fires it exactly once.
     assert_eq!(
         cron_row_count(&f.pool, "trig-a").await,
         1,
@@ -1729,8 +1630,6 @@ async fn recover_collapses_duplicate_cron_rows_to_one() {
         Some("queued"),
         "the oldest cron fire is kept and re-queued"
     );
-    // A drain re-fires exactly the single surviving cron entry (execution is
-    // spawned, so poll rather than assert synchronously).
     queue2.drain().await;
     wait_for_executed(&executor2, vec![admitted_id]).await;
 
@@ -1754,7 +1653,6 @@ async fn drain_skips_paused_triggers_and_drops_deleted_ones() {
     assert!(blocker.admitted);
     assert!(!fire.admitted);
 
-    // Pause the trigger, then free capacity: the fire must stay queued.
     f.trigger_configs
         .write()
         .unwrap()
@@ -1763,14 +1661,11 @@ async fn drain_skips_paused_triggers_and_drops_deleted_ones() {
         .paused = true;
     f.executor.release_one();
     blocker.completion.await.expect("blocker completes");
-    // Drain ran on completion; paused trigger entries stay queued.
     assert_eq!(
         row_status(&f.pool, fire.entry_id).await.as_deref(),
         Some("queued")
     );
 
-    // Resume → drain admits it. The blocker's own drain may still be running
-    // and win the entry, emitting its admission after this drain returns.
     f.trigger_configs
         .write()
         .unwrap()
@@ -1786,7 +1681,6 @@ async fn drain_skips_paused_triggers_and_drops_deleted_ones() {
     })
     .await;
 
-    // A queued fire whose trigger was deleted gets dropped at drain time.
     let orphan = f.queue.submit(event_trigger_request("trig-a"), None).await;
     assert!(
         !orphan.admitted,
@@ -1815,17 +1709,13 @@ async fn recover_requeues_admitted_trigger_entries_after_restart() {
         Some("admitted")
     );
 
-    // "Restart" with the entry still bound to no thread: the process died
-    // before the fire minted one, so nothing ran and the fire is owed.
     let (queue2, executor2) = restarted_queue(&f, 5);
     queue2.recover_persisted_entries().await;
 
-    // The admitted-but-dead fire re-queued (status back to 'queued')…
     assert_eq!(
         row_status(&f.pool, a.entry_id).await.as_deref(),
         Some("queued")
     );
-    // …and a drain re-fires it.
     queue2.drain().await;
     wait_for_executed(&executor2, vec![a.entry_id]).await;
     assert_eq!(
@@ -1845,28 +1735,17 @@ async fn recover_hands_off_spawn_entries_whose_thread_materialized() {
     let a = f.queue.submit(sub_thread_request(child), None).await;
     assert!(a.admitted);
 
-    // Materialize the thread, which is what the dead process's execution did
-    // before crashing.
     emit_message_received(&f.bus, child).await;
 
     let (queue2, _executor2) = restarted_queue(&f, 5);
     queue2.recover_persisted_entries().await;
 
-    // The spawn already happened — the entry completes (row deleted) and
-    // ownership passes to thread-level recovery (chat settle / CC resume).
     assert_eq!(row_status(&f.pool, a.entry_id).await, None);
 
     f.pool.close().await;
     teardown_test_db(&f.db).await;
 }
 
-/// THE restart-replay bug: a cron fire ran, parked on `ask_user_question`, and
-/// the engine restarted. Parking emits no terminal event, so nothing ever
-/// completed the entry and its row sat at `admitted`. The boot sweep re-queued
-/// it and the whole trigger ran a second time, five minutes after the first.
-///
-/// The fire's thread is bound to the entry, so the sweep can see the work
-/// already started and hand the thread to thread-level recovery instead.
 #[tokio::test]
 async fn recover_hands_off_a_cron_fire_whose_thread_started() {
     let f = fixture(5).await;
@@ -1888,9 +1767,6 @@ async fn recover_hands_off_a_cron_fire_whose_thread_started() {
         None,
         "a fire that already started completes instead of re-queuing"
     );
-    // Nothing re-fires. `prepare` is awaited INLINE inside `drain`, ahead of
-    // the spawn, so a zero here is deterministic. An empty `executed_ids` would
-    // only mean the spawned task had not run yet.
     queue2.drain().await;
     assert_eq!(
         executor2.prepared.load(Ordering::SeqCst),
@@ -1902,9 +1778,6 @@ async fn recover_hands_off_a_cron_fire_whose_thread_started() {
     teardown_test_db(&f.db).await;
 }
 
-/// A handed-off fire must not consume its trigger's coalescing slot. The
-/// handoff row already ran. The queued sibling behind it never did, so dropping
-/// it as a "duplicate scheduled fire" would lose a run nobody notices.
 #[tokio::test]
 async fn a_handed_off_cron_fire_leaves_its_queued_sibling_alone() {
     let f = fixture(5).await;
@@ -1939,12 +1812,6 @@ async fn a_handed_off_cron_fire_leaves_its_queued_sibling_alone() {
     teardown_test_db(&f.db).await;
 }
 
-/// The residual case that keeps the guard above from being over-eager. This
-/// fire got as far as minting a thread id and no further, so nothing ran and
-/// the fire is still owed.
-///
-/// Its sibling, an entry bound to no thread at all, is covered by
-/// `recover_requeues_admitted_trigger_entries_after_restart`.
 #[tokio::test]
 async fn recover_requeues_an_admitted_cron_fire_whose_thread_never_existed() {
     let f = fixture(5).await;
@@ -1971,9 +1838,6 @@ async fn recover_requeues_an_admitted_cron_fire_whose_thread_never_existed() {
     teardown_test_db(&f.db).await;
 }
 
-/// The branch the handoff must leave alone. A `queued` row never ran, so it
-/// reloads silently: no `ThreadQueued` re-emit, and the original `queued_at`
-/// stands so the backlog-age notification keeps counting from the real wait.
 #[tokio::test]
 async fn recover_loads_a_queued_row_silently_with_its_original_queued_at() {
     let f = fixture(5).await;
@@ -2008,9 +1872,6 @@ async fn recover_loads_a_queued_row_silently_with_its_original_queued_at() {
     teardown_test_db(&f.db).await;
 }
 
-/// A cron entry binds no thread at submit time, so admission alone leaves the
-/// row unbound. The fire reports the thread it mints, which is the half that
-/// gives the boot handoff above something to test.
 #[tokio::test]
 async fn admitting_a_cron_entry_records_its_thread_id() {
     let f = fixture(5).await;
@@ -2064,20 +1925,12 @@ async fn set_policy_persists_and_reloads() {
         .expect("set_policy emits CapacityPolicyChanged");
 
     assert_eq!(f.queue.policy().await, policy);
-    // A fresh boot reconstructs the policy from the latest event.
     assert_eq!(ThreadQueue::load_policy(&f.pool).await, policy);
 
     f.pool.close().await;
     teardown_test_db(&f.db).await;
 }
 
-/// Every lifecycle frame of a trigger fire's entry names its owning trigger, so
-/// the matcher can keep that fire from waking the trigger.
-///
-/// None of the three can read the ambient scope. `ThreadQueued` goes out before
-/// the fire starts, and `ThreadQueueCompleted` comes from the sibling task that
-/// joins it. `ThreadQueueCompleted` is the one that matters most: it is
-/// persisted, so a broad subscription really does wake on it.
 #[tokio::test]
 async fn a_trigger_fires_queue_frames_name_the_trigger_that_owns_them() {
     let f = fixture(10).await;
@@ -2089,7 +1942,7 @@ async fn a_trigger_fires_queue_frames_name_the_trigger_that_owns_them() {
     let mut rx = f.bus.subscribe();
     let a = f.queue.submit(event_trigger_request("trig-a"), None).await;
     assert!(a.admitted);
-    f.executor.release_one(); // execution finishes → the sibling task completes
+    f.executor.release_one();
 
     for (name, marker) in entry_frame_markers(&mut rx, a.entry_id).await {
         assert_eq!(marker.as_deref(), Some("trig-a"), "{name} lost its owner");
@@ -2099,10 +1952,6 @@ async fn a_trigger_fires_queue_frames_name_the_trigger_that_owns_them() {
     teardown_test_db(&f.db).await;
 }
 
-/// The fail-open direction. A sub-thread a fire spawns is not the fire, so its
-/// frames must carry no marker even though `submit` runs inside the fire's
-/// scope. Inherit it and the trigger stops hearing about work it asked for,
-/// which is the one failure that never recovers.
 #[tokio::test]
 async fn a_sub_thread_a_fire_submits_does_not_inherit_the_fires_marker() {
     let f = fixture(10).await;
@@ -2124,9 +1973,6 @@ async fn a_sub_thread_a_fire_submits_does_not_inherit_the_fires_marker() {
     teardown_test_db(&f.db).await;
 }
 
-/// A script fire's `lucidos spawn-thread` names its fire for cost
-/// attribution, in the queued request. Its frames still carry no marker,
-/// so the spawn keeps waking the trigger.
 #[tokio::test]
 async fn a_spawn_from_a_script_fire_names_the_fire_without_marking_its_frames() {
     let f = fixture(10).await;
@@ -2176,8 +2022,6 @@ async fn pause_trigger_overflow_pauses_via_bus_event() {
     let _a = f.queue.submit(event_trigger_request("trig-a"), None).await;
     let _b = f.queue.submit(event_trigger_request("trig-a"), None).await;
     let _c = f.queue.submit(event_trigger_request("trig-a"), None).await;
-    // Fourth fire overflows (cap 2) → trigger paused through the bus, the
-    // newcomer stays queued (nothing dropped).
     let d = f.queue.submit(event_trigger_request("trig-a"), None).await;
     assert!(!d.admitted);
     assert_eq!(
@@ -2217,8 +2061,6 @@ async fn user_slot_admits_under_capacity_and_counts_against_the_pool() {
     })
     .await;
 
-    // A user slot occupies the shared pool: a background spawn still fits the
-    // 2nd slot, but a third occupant queues — the user is counted.
     let bg = f
         .queue
         .submit(sub_thread_request(Uuid::new_v4()), None)
@@ -2240,14 +2082,12 @@ async fn user_slot_admits_under_capacity_and_counts_against_the_pool() {
 #[tokio::test]
 async fn user_slot_queues_at_true_pool_max_then_admits_on_release() {
     let f = fixture(1).await;
-    // Fill the only slot with background work.
     let bg = f
         .queue
         .submit(sub_thread_request(Uuid::new_v4()), None)
         .await;
     assert!(bg.admitted);
 
-    // A person typing now waits — user-initiated is prioritized, not exempt.
     let tid = Uuid::new_v4();
     let _release = spawn_user_slot(f.queue.clone(), tid);
     let q = f.queue.clone();
@@ -2257,7 +2097,6 @@ async fn user_slot_queues_at_true_pool_max_then_admits_on_release() {
     })
     .await;
 
-    // Free the slot → the user admits.
     f.executor.release_one();
     bg.completion.await.ok();
     wait_until(|| {
@@ -2270,15 +2109,9 @@ async fn user_slot_queues_at_true_pool_max_then_admits_on_release() {
     teardown_test_db(&f.db).await;
 }
 
-/// A chat task torn down while its request still WAITS for a slot must leave
-/// nothing behind. The guard used to be built only after the wake resolved, so
-/// an abort dropped the future with the reservation still in `user_queued`. The
-/// drainer then admitted that dead waiter, its wake send failed into `let _ =`,
-/// and the slot was held for the life of the process.
 #[tokio::test]
 async fn a_cancelled_waiter_releases_its_reserved_slot() {
     let f = fixture(1).await;
-    // Fill the only slot with background work, so the user request queues.
     let bg = f
         .queue
         .submit(sub_thread_request(Uuid::new_v4()), None)
@@ -2291,7 +2124,6 @@ async fn a_cancelled_waiter_releases_its_reserved_slot() {
         let _guard = acquiring
             .acquire_user_slot(tid, "user message".to_string())
             .await;
-        // Never reached: this task is aborted while its request is queued.
         std::future::pending::<()>().await;
     });
 
@@ -2309,8 +2141,6 @@ async fn a_cancelled_waiter_releases_its_reserved_slot() {
     })
     .await;
 
-    // Free the pool and send a fresh request: it admits at once, which is only
-    // true if the abandoned waiter left no slot occupied.
     f.executor.release_one();
     bg.completion.await.ok();
     let next_tid = Uuid::new_v4();
@@ -2329,10 +2159,9 @@ async fn a_cancelled_waiter_releases_its_reserved_slot() {
 async fn reserved_background_floor_reclaims_ahead_of_waiting_user() {
     let f = fixture(2).await;
     let mut policy = test_policy(2);
-    policy.reserved_background = 1; // background can always reclaim 1 slot
+    policy.reserved_background = 1;
     f.queue.set_policy(policy, None).await.expect("set_policy");
 
-    // Fill the pool (2) with user work.
     let u1 = Uuid::new_v4();
     let u2 = Uuid::new_v4();
     let r1 = spawn_user_slot(f.queue.clone(), u1);
@@ -2347,7 +2176,6 @@ async fn reserved_background_floor_reclaims_ahead_of_waiting_user() {
     })
     .await;
 
-    // A background spawn and a third user both wait (pool full).
     let bg = f
         .queue
         .submit(sub_thread_request(Uuid::new_v4()), None)
@@ -2361,9 +2189,6 @@ async fn reserved_background_floor_reclaims_ahead_of_waiting_user() {
     })
     .await;
 
-    // Release one user slot. background_active (0) is below the floor (1) with
-    // background queued → background RECLAIMS the freed slot ahead of the
-    // waiting user.
     drop(r1);
     let pool = f.pool.clone();
     let bg_id = bg.entry_id;
@@ -2386,10 +2211,9 @@ async fn reserved_background_floor_reclaims_ahead_of_waiting_user() {
 async fn user_waiter_preempts_background_above_the_floor() {
     let f = fixture(1).await;
     let mut policy = test_policy(1);
-    policy.reserved_background = 0; // no floor → pure user priority
+    policy.reserved_background = 0;
     f.queue.set_policy(policy, None).await.expect("set_policy");
 
-    // Fill the slot with background, then queue a background AND a user.
     let bg1 = f
         .queue
         .submit(sub_thread_request(Uuid::new_v4()), None)
@@ -2409,7 +2233,6 @@ async fn user_waiter_preempts_background_above_the_floor() {
     })
     .await;
 
-    // Free the slot → no floor, so the user wins it ahead of queued background.
     f.executor.release_one();
     bg1.completion.await.ok();
     wait_until(|| {
@@ -2427,10 +2250,6 @@ async fn user_waiter_preempts_background_above_the_floor() {
     teardown_test_db(&f.db).await;
 }
 
-// ---- I12: occupancy is read at admission, not mirrored by a subscriber ----
-
-/// Wait for the next `ThreadQueueChanged`, which the gate emits once its
-/// reservation or waiter is in place. The timeout only bounds a failure.
 async fn next_queue_change(
     rx: &mut tokio::sync::broadcast::Receiver<crate::engine::event_bus::EmittedEvent>,
 ) {
@@ -2454,9 +2273,6 @@ async fn next_queue_change(
     .expect("no ThreadQueueChanged");
 }
 
-/// A user thread parks, then resumes: `running` again in `thread_summaries`,
-/// with no gate behind it. No subscriber sees either event, which is the worst
-/// a broadcast lag can do. Admission must still count the thread.
 #[tokio::test]
 async fn admission_counts_a_running_user_thread_no_subscriber_saw() {
     let f = fixture(1).await;
@@ -2496,9 +2312,6 @@ async fn admission_counts_a_running_user_thread_no_subscriber_saw() {
     teardown_test_db(&f.db).await;
 }
 
-// ---- A user thread counts exactly while it is running ----
-
-/// Minimal `CodingAgentIdled` for the drain-hint classifier test.
 fn cc_idled() -> crate::engine::thread_events::ThreadEvent {
     crate::engine::thread_events::ThreadEvent::CodingAgentIdled {
         has_changes: false,
@@ -2514,8 +2327,6 @@ fn cc_idled() -> crate::engine::thread_events::ThreadEvent {
     }
 }
 
-/// Minimal `UserQuestionAsked` — the thread parks on the user
-/// (`waiting_for_user_answer`), so it stops counting.
 fn user_question_asked() -> crate::engine::thread_events::ThreadEvent {
     crate::engine::thread_events::ThreadEvent::UserQuestionAsked {
         tool_use_id: "tu-1".to_string(),
@@ -2526,11 +2337,10 @@ fn user_question_asked() -> crate::engine::thread_events::ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 
-/// Minimal `UserQuestionAnswered` — the user resolved the prompt, so the thread
-/// goes back to `running` and counts again.
 fn user_question_answered() -> crate::engine::thread_events::ThreadEvent {
     crate::engine::thread_events::ThreadEvent::UserQuestionAnswered {
         compose: None,
@@ -2552,7 +2362,6 @@ fn response_generated() -> crate::engine::thread_events::ThreadEvent {
     }
 }
 
-/// A user `MessageReceived` on a chat thread: the row is created, `running`.
 async fn emit_message_received(bus: &EventBus, thread_id: Uuid) {
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -2594,8 +2403,6 @@ async fn emit_on(
     .expect("thread event emit");
 }
 
-/// Acquire a user slot in a detached task. The first receiver resolves once
-/// the gate admits; dropping the returned sender releases the slot.
 fn spawn_admitted_user_slot(
     queue: Arc<ThreadQueue>,
     thread_id: Uuid,
@@ -2619,9 +2426,6 @@ async fn admitted(rx: oneshot::Receiver<()>) {
         .expect("the gate task died");
 }
 
-/// A user thread stops counting the moment it leaves `running`, whatever the
-/// cause, while the chat task still holds its guard: the parked coding-agent
-/// shape, where the task never returns.
 #[tokio::test]
 async fn a_user_thread_that_leaves_running_stops_counting() {
     for leave in [
@@ -2649,8 +2453,6 @@ async fn a_user_thread_that_leaves_running_stops_counting() {
     }
 }
 
-/// The resume family ADR 0010 fixed: a thread parks, the user answers, and it
-/// runs again. It counts again because `thread_summaries` says `running`.
 #[tokio::test]
 async fn a_resumed_user_thread_counts_again() {
     let f = fixture(2).await;
@@ -2668,10 +2470,6 @@ async fn a_resumed_user_thread_counts_again() {
     teardown_test_db(&f.db).await;
 }
 
-/// A reservation counts until its thread starts. A thread can start AND park
-/// before any admission looks, so it is never observed `running`. Its turn
-/// start is in the log, so the reservation is seen and the parked thread holds
-/// nothing, guard or no guard.
 #[tokio::test]
 async fn a_thread_that_starts_and_parks_unobserved_holds_no_slot() {
     let f = fixture(1).await;
@@ -2701,8 +2499,6 @@ async fn a_thread_that_starts_and_parks_unobserved_holds_no_slot() {
     teardown_test_db(&f.db).await;
 }
 
-/// A follow-up whose message already set its thread `running` does not wait
-/// for the slot its own thread holds.
 #[tokio::test]
 async fn a_follow_up_on_a_running_thread_does_not_wait_for_its_own_slot() {
     let f = fixture(1).await;
@@ -2724,8 +2520,6 @@ async fn a_follow_up_on_a_running_thread_does_not_wait_for_its_own_slot() {
     teardown_test_db(&f.db).await;
 }
 
-/// A freed slot drains on the next admission read, under a held guard and with
-/// no subscriber in the loop.
 #[tokio::test]
 async fn a_drain_admits_into_a_slot_a_user_thread_freed() {
     let f = fixture(1).await;
@@ -2751,9 +2545,6 @@ async fn a_drain_admits_into_a_slot_a_user_thread_freed() {
     teardown_test_db(&f.db).await;
 }
 
-/// I12: a lagged drain hint still drains. The thread's terminal went out
-/// before the subscriber existed, and the broadcast then overflowed. The lag
-/// arm drains, and the waiting user message takes the freed slot.
 #[tokio::test]
 async fn a_lagged_drain_hint_still_drains() {
     use crate::engine::event_bus::BUS_CAPACITY;
@@ -2781,9 +2572,6 @@ async fn a_lagged_drain_hint_still_drains() {
     teardown_test_db(&f.db).await;
 }
 
-/// A user follow-up into a thread an agent started. The row keeps
-/// `initiator = 'system'`, so only the live admission makes the thread count:
-/// while it runs, and not once it settles.
 #[tokio::test]
 async fn a_follow_up_into_an_agent_started_thread_counts_while_it_runs() {
     use crate::engine::thread_events::{ActorMode, EventChannel, EventMeta, ThreadEvent};
@@ -2852,7 +2640,6 @@ async fn a_follow_up_into_an_agent_started_thread_counts_while_it_runs() {
     teardown_test_db(&f.db).await;
 }
 
-/// Only `running` user threads in `thread_summaries` count.
 #[tokio::test]
 async fn occupancy_follows_thread_status() {
     let f = fixture(2).await;
@@ -2869,13 +2656,10 @@ async fn occupancy_follows_thread_status() {
     teardown_test_db(&f.db).await;
 }
 
-/// A background (non-user) running thread never counts as user occupancy:
-/// the `thread_queue` projection counts it.
 #[tokio::test]
 async fn occupancy_ignores_a_background_thread() {
     let f = fixture(2).await;
     let tid = Uuid::new_v4();
-    // An agent-driven MessageReceived → initiator='system', status='running'.
     f.bus
         .emit(BusEvent::Thread {
             thread_id: tid,
@@ -2915,18 +2699,15 @@ async fn occupancy_ignores_a_background_thread() {
 #[tokio::test]
 async fn snapshot_merges_background_rows_and_user_entries() {
     let f = fixture(5).await;
-    // Background sub-thread spawn → a persisted `thread_queue` row.
     let bg = f
         .queue
         .submit(sub_thread_request(Uuid::new_v4()), None)
         .await;
     assert!(bg.admitted);
-    // User-initiated reservation → in-memory only, no row.
     let tid = Uuid::new_v4();
     let (admitted_rx, _release) = spawn_admitted_user_slot(f.queue.clone(), tid);
     admitted(admitted_rx).await;
 
-    // The single merged view both the panel API and the LLM tool read.
     let snap = f.queue.snapshot().await.expect("snapshot");
     let bg_entry = snap
         .entries
@@ -2952,7 +2733,6 @@ fn moves_user_occupancy_selects_status_transitions() {
     use crate::engine::thread_events::ThreadEvent;
     use crate::runtime::CodingAgent;
 
-    // Parks, resumes, continuations, terminals, and turn starts.
     assert!(moves_user_occupancy(&user_question_asked()));
     assert!(moves_user_occupancy(&user_question_answered()));
     assert!(moves_user_occupancy(&cc_idled()));
@@ -2982,7 +2762,6 @@ fn moves_user_occupancy_selects_status_transitions() {
         origin: None,
     }));
 
-    // Per-token streaming / neutral: never move status.
     assert!(!moves_user_occupancy(&ThreadEvent::TextStreamed {
         text: "hi".into()
     }));
@@ -2997,7 +2776,6 @@ fn moves_user_occupancy_selects_status_transitions() {
     }));
     assert!(!moves_user_occupancy(&ThreadEvent::ThreadSaved));
 
-    // An input read moves status only when it started a turn.
     let read = |started_turn| ThreadEvent::CodingAgentInputRead {
         input_event_id: Uuid::new_v4(),
         started_turn,
@@ -3007,15 +2785,6 @@ fn moves_user_occupancy_selects_status_transitions() {
     assert!(!moves_user_occupancy(&read(false)));
 }
 
-// ---- Event-trigger chain depth ----
-
-/// THE boundary the bug lived at, measured with a probe.
-///
-/// A trigger fire hands its `run_thread` spawn to the queue, and the queue
-/// hands the execution to `tokio::spawn`. `EVENT_TRIGGER_DEPTH` follows an
-/// await chain and not a spawn, so `prepare` read the fire's depth and
-/// `execute` read 0. With execution at 0 the chain restarts every hop, and
-/// the depth cap can never end a loop that passes through spawned work.
 #[tokio::test]
 async fn a_fires_spawned_work_runs_at_the_fires_own_depth() {
     use crate::scheduler::user_tasks::EVENT_TRIGGER_DEPTH;
@@ -3036,7 +2805,6 @@ async fn a_fires_spawned_work_runs_at_the_fires_own_depth() {
         Arc::default(),
     );
 
-    // Submitted from inside the fire, exactly as the `run_thread` tool does.
     let outcome = EVENT_TRIGGER_DEPTH
         .scope(
             FIRE_DEPTH,
@@ -3062,12 +2830,6 @@ async fn a_fires_spawned_work_runs_at_the_fires_own_depth() {
     teardown_test_db(&db).await;
 }
 
-/// The same request, admitted by the drainer instead of by `submit`.
-///
-/// The drainer runs on the completing entry's task, whose own chain depth is 0.
-/// A depth read from the ambient task there would be 0 too. One queued fire
-/// would then behave differently from an identical one that had a free slot.
-/// The depth travels on the request precisely so both answer the same.
 #[tokio::test]
 async fn a_queued_spawn_keeps_its_depth_when_the_drainer_admits_it() {
     use crate::scheduler::user_tasks::EVENT_TRIGGER_DEPTH;
@@ -3078,7 +2840,6 @@ async fn a_queued_spawn_keeps_its_depth_when_the_drainer_admits_it() {
     let configs = Arc::new(std::sync::RwLock::new(HashMap::new()));
     let workspace = tempfile::tempdir().expect("temp workspace");
     let (probe, mut entered) = DepthProbeExecutor::new();
-    // One slot, so the second submit has to wait for the drainer.
     let queue = queue_with_executor(
         &pool,
         &bus,
@@ -3106,7 +2867,6 @@ async fn a_queued_spawn_keeps_its_depth_when_the_drainer_admits_it() {
         .await;
     assert!(!second.admitted, "the pool is full, so this one queues");
 
-    // Free the slot. The drain that follows runs on the completing task.
     probe.release_one();
     let drained_depth = entered.recv().await.expect("the queued entry drains");
 
@@ -3125,12 +2885,6 @@ async fn a_queued_spawn_keeps_its_depth_when_the_drainer_admits_it() {
     teardown_test_db(&db).await;
 }
 
-/// A coding-agent session emits from a spawn tree the executor's scope cannot
-/// reach, so its thread carries the depth instead.
-///
-/// The binding lasts as long as the WORK, not as long as the thread: once the
-/// entry completes, a later user Continue on the same thread starts a fresh
-/// chain at 0.
 #[tokio::test]
 async fn an_admitted_spawns_thread_carries_the_chain_depth_until_it_completes() {
     use crate::scheduler::user_tasks::{chain_depth_for_thread, EVENT_TRIGGER_DEPTH};
@@ -3176,12 +2930,6 @@ async fn an_admitted_spawns_thread_carries_the_chain_depth_until_it_completes() 
     teardown_test_db(&db).await;
 }
 
-/// The depth survives a restart on the persisted request, and the re-queued
-/// entry re-fires at it.
-///
-/// This is the half that has to survive. The registry does not: it is rebuilt
-/// when the entry is admitted, so a re-fire after a restart carries the same
-/// chain the dead process was on.
 #[tokio::test]
 async fn a_re_queued_entry_re_fires_at_the_depth_it_was_submitted_with() {
     use crate::scheduler::user_tasks::{
@@ -3196,8 +2944,6 @@ async fn a_re_queued_entry_re_fires_at_the_depth_it_was_submitted_with() {
         .await;
     assert!(outcome.admitted);
 
-    // The previous process died mid-flight: its in-memory registry went with
-    // it, and its thread never materialized, so the row is owed a re-fire.
     forget_chain_depth(child, outcome.entry_id);
     assert_eq!(chain_depth_for_thread(child), None);
 
@@ -3231,11 +2977,6 @@ async fn a_re_queued_entry_re_fires_at_the_depth_it_was_submitted_with() {
     teardown_test_db(&f.db).await;
 }
 
-/// A row handed to thread recovery leaves NO chain-depth binding behind.
-///
-/// The handoff completes the entry without an in-memory slot, so nothing would
-/// ever clear one. It would outlive the work, and a later user Continue on that
-/// thread would inherit a chain it has nothing to do with.
 #[tokio::test]
 async fn a_handed_off_row_leaves_no_chain_depth_behind() {
     use crate::scheduler::user_tasks::{
@@ -3248,7 +2989,6 @@ async fn a_handed_off_row_leaves_no_chain_depth_behind() {
         .scope(2, f.queue.submit(sub_thread_request(child), None))
         .await;
     assert!(outcome.admitted);
-    // A live thread is what makes the boot sweep hand off instead of re-queue.
     materialize_trigger_thread(&f.bus, child, "t1").await;
     forget_chain_depth(child, outcome.entry_id);
 
@@ -3265,12 +3005,6 @@ async fn a_handed_off_row_leaves_no_chain_depth_behind() {
     teardown_test_db(&f.db).await;
 }
 
-/// Two entries can name one thread, and the first to finish must not take the
-/// other's binding with it.
-///
-/// A plain `thread -> depth` map let it. The surviving entry's work then fell
-/// back to 0 and escaped the cap, silently, which is the failure the whole
-/// carrier exists to prevent.
 #[test]
 fn one_entry_completing_leaves_a_sibling_entrys_binding_alone() {
     use crate::scheduler::user_tasks::{
@@ -3299,7 +3033,6 @@ fn one_entry_completing_leaves_a_sibling_entrys_binding_alone() {
     assert_eq!(chain_depth_for_thread(thread), None);
 }
 
-/// Re-registering one owner replaces its row rather than stacking another.
 #[test]
 fn re_registering_the_same_entry_does_not_stack_a_second_binding() {
     use crate::scheduler::user_tasks::{
@@ -3319,12 +3052,6 @@ fn re_registering_the_same_entry_does_not_stack_a_second_binding() {
     );
 }
 
-/// The frame that closes a fire's entry carries that fire's depth.
-///
-/// It goes out on the sibling task that joins the work, where the ambient scope
-/// reads 0. `ThreadQueueCompleted` is persisted and therefore subscribable, so
-/// at depth 0 two triggers subscribed to it would wake each other forever. The
-/// self-wake gate cannot help: each wakes the OTHER.
 #[tokio::test]
 async fn the_frame_closing_a_fire_carries_the_fires_depth() {
     use crate::scheduler::user_tasks::EVENT_TRIGGER_DEPTH;
@@ -3373,8 +3100,6 @@ fn delay_titles(
     titles
 }
 
-/// The 23-fire burst from a recovery pass: the queue got deep, drained in
-/// seconds, and must never have said the trigger was delayed.
 #[tokio::test]
 async fn a_deep_burst_that_drains_fast_never_reports_a_delay() {
     const BURST: usize = 23;
@@ -3426,8 +3151,6 @@ async fn a_deep_burst_that_drains_fast_never_reports_a_delay() {
     teardown_test_db(&f.db).await;
 }
 
-/// A fire stuck behind a busy slot alerts once its wait passes the threshold,
-/// states the wait, and the cooldown keeps the next check quiet.
 #[tokio::test]
 async fn a_fire_stalled_past_the_wait_threshold_reports_a_delay_once() {
     let f = fixture(10).await;
@@ -3465,8 +3188,6 @@ async fn a_fire_stalled_past_the_wait_threshold_reports_a_delay_once() {
         "the per-trigger cooldown suppresses a repeat"
     );
 
-    // A paused trigger's fires wait for resume on purpose: no alert until
-    // the user resumes it.
     f.trigger_configs
         .write()
         .unwrap()
@@ -3501,11 +3222,6 @@ async fn a_fire_stalled_past_the_wait_threshold_reports_a_delay_once() {
     teardown_test_db(&f.db).await;
 }
 
-// ---------------------------------------------------------------------------
-// Keep-awake: an admitted entry holds the computer awake until its work ends.
-// ---------------------------------------------------------------------------
-
-/// A failed completion write must retain the reservation and its waiter.
 #[tokio::test]
 async fn drop_write_failure_retains_queued_work_and_its_completion_waiter() {
     let f = fixture(1).await;
@@ -3600,7 +3316,6 @@ async fn completion_write_failure_keeps_background_slot_and_waiter_until_confirm
     teardown_test_db(&f.db).await;
 }
 
-/// Executor whose work panics.
 struct PanickingExecutor;
 
 struct FailedWriteExecutor;
@@ -3854,8 +3569,6 @@ async fn ordinary_chat_panic_retains_unrecorded_followup_for_restart() {
     teardown_test_db(&f.db).await;
 }
 
-/// Records the user's message and the turn's `ResponseFailed` when asked,
-/// then returns the error, as a chat turn does after a provider refusal.
 struct FailedTurnExecutor {
     bus: EventBus,
     records_outcome: bool,
@@ -4028,7 +3741,6 @@ async fn saved_draft_panic_before_message_recording_retains_work_for_restart() {
     teardown_test_db(&f.db).await;
 }
 
-/// Waits for an entry's joiner to drop its keep-awake hold.
 async fn awake_hold_released(entry_id: Uuid) -> bool {
     for _ in 0..100 {
         if !crate::core::keep_awake::is_held(&entry_id.to_string()) {
@@ -4058,7 +3770,6 @@ async fn an_entry_keeps_the_computer_awake_until_its_work_ends() {
     teardown_test_db(&f.db).await;
 }
 
-/// A panic in the work still reaches the joiner, which drops the hold.
 #[tokio::test]
 async fn an_entry_whose_work_panics_releases_its_hold() {
     let (pool, db) = setup_test_db().await;
@@ -4085,12 +3796,6 @@ async fn an_entry_whose_work_panics_releases_its_hold() {
     teardown_test_db(&db).await;
 }
 
-// ── Shutdown holds trigger fires for the next engine ────────────────────────
-//
-// A teardown stops coding-agent sessions, which frees their pool slots and
-// drains the queue. A trigger fire admitted then starts on an engine whose API
-// is closing, so its script's `lucidos` callback is refused and the run fails.
-
 #[tokio::test]
 async fn a_trigger_fire_queued_before_shutdown_waits_for_the_next_engine() {
     let f = fixture(1).await;
@@ -4107,13 +3812,10 @@ async fn a_trigger_fire_queued_before_shutdown_waits_for_the_next_engine() {
     assert!(blocker.admitted);
     assert!(!fire.admitted, "the pool is full, so the fire queues");
 
-    // The teardown begins, then frees the blocker's slot.
     f.shutting_down.store(true, Ordering::SeqCst);
     f.executor.release_one();
     blocker.completion.await.expect("blocker completes");
     f.queue.drain().await;
-    // The completion handle resolves before `ThreadQueueCompleted` deletes the
-    // row. A next engine that recovers it first would run the blocker again.
     let pool = f.pool.clone();
     let blocker_id = blocker.entry_id;
     wait_until(|| {
@@ -4133,7 +3835,6 @@ async fn a_trigger_fire_queued_before_shutdown_waits_for_the_next_engine() {
         "the fire stays queued for the next engine"
     );
 
-    // The next engine recovers the row and runs it.
     let (next, next_executor) = restarted_queue(&f, 1);
     next.recover_persisted_entries().await;
     next.drain().await;
@@ -4170,8 +3871,6 @@ async fn a_trigger_fire_submitted_during_shutdown_is_queued_not_started() {
     }
     assert!(f.executor.executed_ids().is_empty());
 
-    // A held cron fire still coalesces a second fire of the same trigger.
-    // So a catch-up of the same slot cannot double it.
     let again = f.queue.submit(cron_request("trig-cron"), None).await;
     assert!(again.coalesced);
     assert_eq!(cron_row_count(&f.pool, "trig-cron").await, 1);
@@ -4335,7 +4034,6 @@ async fn expired_retry_is_dropped_once_and_opens_the_cut_thread() {
                 dropped_reason(&f.pool, entry).await.as_deref(),
                 Some("retry-deadline-passed")
             );
-            // Simulate a crash after the notification but before completion.
             f.queue
                 .drop_retry_if_expired(entry, &request)
                 .await
@@ -4421,7 +4119,6 @@ async fn admitted_script_requeues_once_then_drops_and_notifies_once() {
     second.recover_persisted_entries().await;
     assert_eq!(row_status(&f.pool, id).await.as_deref(), Some("queued"));
     assert_eq!(entry_event_count(&f.pool, id, "ThreadQueued").await, 2);
-    // A restart while it is merely queued is harmless and keeps its bound.
     let (third, _) = restarted_queue(&f, 1);
     third.recover_persisted_entries().await;
     assert_eq!(entry_event_count(&f.pool, id, "ThreadQueued").await, 2);
@@ -4531,7 +4228,6 @@ async fn recovery_finishes_an_expired_requeued_retry_after_notification_before_d
         }))
         .await
         .unwrap();
-    // Fail the drop write only, leaving the preceding durable notice in place.
     sqlx::raw_sql("CREATE FUNCTION fail_retry_drop_for_test() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN IF NEW.event_type = 'ThreadQueueDropped' THEN RAISE EXCEPTION 'simulated crash before drop';
         END IF; RETURN NEW; END $$;
@@ -4575,7 +4271,6 @@ async fn restored_queue_drops_archived_entries_and_preserves_new_work_on_every_b
         .bind(Uuid::new_v4()).bind("20261031T120000Z-0123456789abcdef")
         .execute(&f.pool).await.unwrap();
     let new = emit_cron_queued(&f.bus, "trig-new", false).await;
-    // The queue's own BIGSERIAL is unrelated to the event horizon.
     sqlx::query("UPDATE thread_queue SET sequence = sequence + 1000000")
         .execute(&f.pool)
         .await
@@ -4608,7 +4303,6 @@ async fn restored_queue_refuses_missing_provenance_and_late_requeues() {
     sqlx::query("INSERT INTO snapshot_restore_boundary (restore_id, snapshot, restored_at, event_sequence) SELECT $1, $2, now(), MAX(sequence) FROM events")
         .bind(Uuid::new_v4()).bind(crate::core::snapshot::handle::Handle::generate().as_str())
         .execute(&f.pool).await.unwrap();
-    // A stale writer's late requeue must not renew the original request.
     let archived: serde_json::Value = sqlx::query_scalar("SELECT payload FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'entry_id' = $1")
         .bind(old.to_string()).fetch_one(&f.pool).await.unwrap();
     let mut event: SystemEvent = serde_json::from_value(archived).unwrap();
@@ -4616,7 +4310,6 @@ async fn restored_queue_refuses_missing_provenance_and_late_requeues() {
         *requeued = true;
     }
     f.bus.emit(BusEvent::System(event)).await.unwrap();
-    // Model an imported projection without its source event.
     sqlx::query("DELETE FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'entry_id' = $1")
         .bind(missing.to_string()).execute(&f.pool).await.unwrap();
     let (next, _) = restarted_queue(&f, 1);

@@ -28,6 +28,8 @@ import {
 import { isInViewport } from '../../utils/viewport';
 import { isPageActive } from '../../utils/pageActive';
 import { repaintLandedContent } from '../../utils/pageResume';
+import { cancelNotificationNavigation, trackNotificationNavigation } from '../../utils/notificationNavigation';
+import { errorDetail } from '../../utils/errorDetail';
 import { postClientLog } from '../../utils/liveness';
 
 const NOTIFICATION_TOAST_PREFIX = 'notification-';
@@ -69,7 +71,8 @@ export function classifyInAppRow(target: DeepLinkTarget): InAppRow {
   return 'row2_or_3_toast_and_badge';
 }
 
-export function dispatchDeepLink(target: DeepLinkTarget): boolean {
+export function dispatchDeepLink(target: DeepLinkTarget, source?: 'os-notification'): boolean {
+  const withCover = source === 'os-notification';
   const action = resolveDeepLink(target);
   postClientLog('deeplink', 'dispatch', {
     action: action.type,
@@ -83,22 +86,40 @@ export function dispatchDeepLink(target: DeepLinkTarget): boolean {
   switch (action.type) {
     case 'navigate':
       if (action.notification) markReadOptimistic(action.notification, target.restoreGeneration);
-      handleNavigationRequest(action.to);
+      if (withCover) {
+        openWithProgress(signal => handleNavigationRequest(action.to, { notificationSignal: signal }));
+        return true;
+      }
+      void handleNavigationRequest(action.to);
       return dispatched();
     case 'restore-snapshot':
+      if (withCover) cancelNotificationNavigation();
       if (action.notification) markReadOptimistic(action.notification, target.restoreGeneration);
       void confirmSnapshotRestore(action.tap);
       return dispatched();
     case 'undo-config-change':
+      if (withCover) cancelNotificationNavigation();
       if (action.notification) markReadOptimistic(action.notification, target.restoreGeneration);
       void confirmConfigUndo(action.tap);
       return dispatched();
     case 'view-notification':
+      if (withCover) {
+        openWithProgress(signal => viewNotification(action.id, target.restoreGeneration, signal));
+        return true;
+      }
       void viewNotification(action.id, target.restoreGeneration);
       return dispatched();
     case 'noop':
       return false;
   }
+}
+
+function openWithProgress(
+  land: (signal: AbortSignal) => Promise<unknown> | void,
+): void {
+  void trackNotificationNavigation(land).catch(error => {
+    showToast(`Could not open notification: ${errorDetail(error)}`, 'error');
+  });
 }
 
 function dispatched(): boolean {

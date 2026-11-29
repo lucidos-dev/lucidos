@@ -33,6 +33,13 @@ describe('the bar is up for exactly as long as the outage is', () => {
     expect(shouldRenderIngressBanner({ ...DESKTOP, outage: null })).toBe(false);
   });
 
+  it('shows an unverified notice only in the active layout', () => {
+    const state = { ...DESKTOP, outage: null, unverified: true };
+    expect(shouldRenderIngressBanner(state)).toBe(true);
+    expect(shouldRenderIngressBanner({ ...state, mobileViewport: true })).toBe(false);
+    expect(shouldRenderIngressBanner({ ...state, mobileViewport: true, layout: 'mobile' })).toBe(true);
+  });
+
   it('shows a standing outage immediately, with no fuse of its own', () => {
     expect(shouldRenderIngressBanner({ ...DESKTOP, outage: outage() })).toBe(true);
   });
@@ -121,6 +128,18 @@ describe('ingressBannerBody renders the bar', () => {
     expect(bar.props.onClick).toBeUndefined();
     expect(bar.props.class as string).not.toContain('accent-edge');
     expect(bar.props.style).toBeUndefined();
+  });
+
+  it('shows only the settings action while ingress is unverified', () => {
+    const onOpenWebhooks = vi.fn();
+    const node = ingressBannerBody({
+      layout: 'desktop', outage: null, unverified: true, onOpenWebhooks, onDiscuss: vi.fn(),
+    });
+    expect(textOf(node)).toContain('Public webhook ingress is unverified');
+    const buttons = findByType(node, 'button');
+    expect(buttons.map(textOf)).toEqual(['Open Webhooks']);
+    (buttons[0].props.onClick as () => void)();
+    expect(onOpenWebhooks).toHaveBeenCalledOnce();
   });
 
   it('renders nothing when there is no outage to report', () => {

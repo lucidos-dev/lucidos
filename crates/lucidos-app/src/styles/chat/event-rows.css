@@ -57,6 +57,21 @@
     overflow-wrap: anywhere;
 }
 
+.terminal-suggestion-command {
+    display: block;
+    padding: var(--space-xs) var(--space-sm);
+    border-radius: var(--radius-control);
+    background: var(--bg-tertiary);
+    font-family: var(--font-mono);
+    font-size: var(--font-size-sm);
+    white-space: pre-wrap;
+}
+
+.terminal-suggestion-note {
+    margin: var(--space-xs) 0 0;
+    color: var(--text-secondary);
+}
+
 .event-row-meta {
     display: flex;
     align-items: center;

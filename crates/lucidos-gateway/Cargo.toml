@@ -25,6 +25,7 @@ lucidos-tailscale = { path = "../lucidos-tailscale" }
 lucidos-home = { path = "../lucidos-home" }
 lucidos-local-token = { path = "../lucidos-local-token", features = ["client"] }
 lucidos-loopback-ca = { path = "../lucidos-loopback-ca" }
+lucidos-loopback-listener = { path = "../lucidos-loopback-listener" }
 # The only road to an engine: its Unix socket, connected only once the kernel
 # names this user as the listener (ADR 0014 §1 keeps the engine crate out).
 lucidos-engine-socket = { path = "../lucidos-engine-socket" }
@@ -55,8 +56,8 @@ lucidos-shell-env = { path = "../lucidos-shell-env" }
 fs2 = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 axum = { version = "0.7", features = ["macros"] }
-# The WebSocket upgrade hop (ADR 0151). `reqwest` cannot carry an upgrade, so
-# that one path speaks HTTP/1.1 directly and then splices the two byte streams.
+# The workspace engine WebSocket hop (ADR 0151) speaks HTTP/1.1 directly
+# over the engine socket and splices the two byte streams.
 # No WebSocket library here on purpose: the gateway never parses a frame. Both
 # crates are already in the tree under `axum`, which is built on them.
 hyper = { version = "1", features = ["client", "http1"] }

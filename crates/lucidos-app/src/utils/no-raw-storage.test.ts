@@ -76,10 +76,10 @@ describe('no raw browser storage outside the sanctioned wrappers', () => {
     const bad: string[] = [];
     for (const m of html.matchAll(STORAGE_API_G)) {
       const after = html.slice(m.index! + m[0].length);
-      const arg = after.replace(/^\s*\(\s*/, '');
+      const arg = after.replace(/^\s*\(\s*/, '').replace(/^previewStoragePrefix \+ /, '');
       if (arg.startsWith('wsKey(')) continue;
       if (m[0] === 'localStorage.setItem' &&
-          arg.startsWith(`.bind(localStorage, '${PWA_RESUME_KEY}')`)) continue;
+          arg.startsWith(`.bind(localStorage, previewStoragePrefix + '${PWA_RESUME_KEY}')`)) continue;
       const lit = arg.replace(/^peerKey\(\s*/, '').match(/^['"]([^'"]+)['"]/);
       if (lit && GLOBAL_KEYS.has(lit[1])) continue;
       if (lit && m[1] === 'sessionStorage' && BOOT_TAB_KEYS.has(lit[1])) continue;

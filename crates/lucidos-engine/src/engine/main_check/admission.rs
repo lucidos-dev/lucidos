@@ -1,5 +1,3 @@
-//! Repair admission samples chosen workspace work and the machine-wide build pool.
-//! The settle clock is disposable: a restart begins a fresh idle window.
 use std::time::{Duration, Instant};
 
 pub(crate) const REPAIR_SETTLE: Duration = Duration::from_secs(120);
@@ -57,7 +55,6 @@ pub(crate) async fn sample_work(pool: &sqlx::PgPool) -> Result<WorkSample, sqlx:
                 EXISTS(SELECT 1 FROM thread_summaries WHERE apply_in_flight),
                 EXISTS(SELECT 1 FROM thread_queue WHERE status = 'queued')"
     ).fetch_one(pool).await?;
-    // Probing the flock pool takes no slot. Failure drops only this term.
     static POOL_WARNING: std::sync::Once = std::sync::Once::new();
     let host_builds =
         tokio::task::spawn_blocking(|| {

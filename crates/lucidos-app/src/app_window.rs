@@ -399,6 +399,7 @@ fn live_app_windows(app: &tauri::AppHandle) -> Vec<desktop::LiveWindow> {
                 visible: webview.window().is_visible().unwrap_or(false),
                 minimized: webview.window().is_minimized().unwrap_or(false),
                 last_focused: last_focused(&label),
+                dismissed: window_screen::is_dismissed(&label),
                 label,
             }
         })
@@ -570,6 +571,9 @@ pub(crate) fn get_native_window_shown(window: tauri::Window) -> bool {
 
 pub(crate) fn note_window_shown(app: &tauri::AppHandle, label: &str, shown: bool) {
     if shown {
+        if window_screen::is_dismissed(label) {
+            window_persist::note_windows_changed(app);
+        }
         window_screen::note_shown(label);
     } else {
         window_screen::note_hidden(label);
@@ -598,15 +602,16 @@ pub(crate) fn enter_menu_bar_only_if_no_windows(app: &tauri::AppHandle, excludin
     }
 }
 
-pub(crate) fn hide_app_window(window: &tauri::Window) {
+pub(crate) fn hide_app_window(window: &tauri::Window) -> bool {
     let app = window.app_handle();
     if let Err(error) = window.hide() {
         eprintln!("[Window] Could not hide {}: {error}", window.label());
-        return;
+        return false;
     }
     note_window_shown(app, window.label(), false);
     emit_window_active(app, window.label(), false);
     enter_menu_bar_only_if_no_windows(app, None);
+    true
 }
 
 pub(crate) fn close_all_to_tray(app: &tauri::AppHandle) {
@@ -665,6 +670,24 @@ pub(crate) fn reopen_client(app: &tauri::AppHandle) {
     match &plan.front {
         Some(label) => front_window(app, label),
         None if !plan.build.is_empty() => activation::activate_app_frontmost(),
+        None if window_screen::is_dismissed(MAIN_WINDOW_LABEL) => {
+            if let Some(label) = desktop::retained_picker(&live, &origin) {
+                front_window(app, label);
+                return;
+            }
+            let result = parse_window_url(&window_target::picker_url(&origin)).and_then(|url| {
+                open_app_window(
+                    app,
+                    WebviewUrl::External(url),
+                    Birthplace::Beside(None),
+                    None,
+                )
+            });
+            match result {
+                Ok(()) => activation::activate_app_frontmost(),
+                Err(e) => eprintln!("[Tauri] Failed to open the workspace picker: {e}"),
+            }
+        }
         None => show_main_window(app),
     }
 }

@@ -1,6 +1,6 @@
 ---
 name: ThreadEvent Reference
-description: Every `ThreadEvent`, by family (chat, coding-agent, lifecycle, changes, background bash, plugin, repo, merge conflict, transient SSE-only). With payload, persistence, and whether a trigger can subscribe. Load for "what events fire on a thread" or "can I trigger on ResponseGenerated / ChangeApplied / BackgroundBashCompleted". Also for "is X persisted" and "is X a real event name".
+description: Every thread event by family, with its current name, payload, persistence, and trigger eligibility. Load to find what fires on a thread or whether a trigger can subscribe to ResponseGenerated, ChangeApplied, or BackgroundBashCompleted.
 ---
 
 <!-- domain-event: BuildBroken: Example domain event emitted by a build-monitoring script. -->
@@ -41,14 +41,15 @@ This doc is split into parts so each one fits a coding agent's tool output. Load
 | `system-knowhow/thread-events/one-table-two-enums` | One table, two enums; Today the scheduler uses a blocklist (Triggerable is not the same question as awaitable); Check the name before you subscribe (The path is checked too, not just the name); Persisted vs transient |
 | `system-knowhow/thread-events/wire-format-and-metadata` | Wire format and metadata (Saved-draft origins: `origin.kind == "saved_draft"`; Another workspace: `origin.kind == "workspace"`; Engine origins: `origin.kind == "engine"`); Volume classes; Chat / agentic loop |
 | `system-knowhow/thread-events/chat-agentic-loop` | Chat / agentic loop (continued) |
-| `system-knowhow/thread-events/chat-agentic-loop-2` | Resume / continuation; Coding agent (Claude Code / Codex) |
-| `system-knowhow/thread-events/coding-agent-claude-code-codex` | Coding agent (Claude Code / Codex) (continued) |
+| `system-knowhow/thread-events/chat-agentic-loop-2` | Resume / continuation; Coding agent (Claude Code / Codex / Pi) |
+| `system-knowhow/thread-events/coding-agent-claude-code-codex` | Coding agent (Claude Code / Codex / Pi) (continued) |
 | `system-knowhow/thread-events/coding-agent-claude-code-codex-2` | Question / permission machinery |
 | `system-knowhow/thread-events/form-requests` | Form requests; Thread lifecycle |
 | `system-knowhow/thread-events/thread-lifecycle` | Thread lifecycle (continued) (Deleting a thread is a `engine::event_bus::SystemEvent`, not one of these; Correcting a memory is a `engine::event_bus::SystemEvent` too; A dashboard reports as `engine::event_bus::SystemEvent`s; Freeing disk space reports as `engine::event_bus::SystemEvent`s); Planning stages |
 | `system-knowhow/thread-events/changes-per-thread-coding-agent-change-p` | Changes (per-thread coding-agent change proposals); Cross-thread / context |
 | `system-knowhow/thread-events/event-wait-a-thread-holding-a-subscripti` | Event wait (a thread holding a subscription) (A subscription does not hold the turn; The re-entry anchor; Both agents, one registration; Limits; The cache keep-alive status; The expected wake; The ping plan) |
 | `system-knowhow/thread-events/voice-session-a-thread-being-spoken-to` | Voice session (a thread being spoken to); Which call each purpose names; Transient: never persisted, broadcast over SSE only; Indexable text; Concrete payload shapes (selected) |
+| `system-knowhow/thread-events/thread-terminal` | Thread terminal |
 | `system-knowhow/thread-events/concrete-payload-shapes-selected` | Concrete payload shapes (selected) (continued) (`MessageReceived`; `QueuedMessageRemoved`; `ImageDescribed`; `ConversationSummarized`; `ResponseGenerated`; `ResponseCanceled` / `ResponseAborted` / `ResponseFailed`) |
 | `system-knowhow/thread-events/concrete-payload-shapes-selected-2` | Concrete payload shapes (selected) (continued) (`BackgroundBashStarted` / `BackgroundBashCompleted`; `ContextCaptured`; `ModelCallFailed`; Provider spend-cap holds) |
 | `system-knowhow/thread-events/concrete-payload-shapes-selected-3` | Concrete payload shapes (selected) (continued) (`ToolResult`; Plan and implementation stages; `ChangeProposed`; `ProposalWithheld`; `ChangeWithdrawn`; `ChangeApplied`; `ChildThreadCompleted`; `ChildReportFiled`; `ChildThreadStopped`; `ChildThreadDetached`) |

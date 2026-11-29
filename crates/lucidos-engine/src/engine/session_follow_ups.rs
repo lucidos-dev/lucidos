@@ -1,11 +1,5 @@
-//! Recover inputs the coding agent did not read.
-
 use crate::engine::AgentUserInput;
 
-/// Drain any follow-up messages that were queued in `msg_rx` but never consumed
-/// (e.g. because the CC process exited before reading them). Returns them so
-/// callers can re-process them with a fresh Claude Code session instead of showing
-/// a scary "interrupted" banner.
 pub fn drain_lost_followups(
     msg_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentUserInput>,
 ) -> Vec<AgentUserInput> {
@@ -16,10 +10,6 @@ pub fn drain_lost_followups(
     lost
 }
 
-/// Convert drained CC follow-ups into orphaned injections for re-processing,
-/// each keeping its kind. Only inputs with an `origin_event_id` are kept.
-/// An unread Continue keeps its instructions as engine re-entry. Redelivered
-/// non-human inputs stay owed in the store for the next session instead.
 pub fn lost_followups_to_orphans(lost: Vec<AgentUserInput>) -> Vec<crate::engine::InjectedPrompt> {
     use crate::engine::thread_events::ActorMode;
     use crate::engine::{AgentInputKind, InjectedPromptKind, RedeliveredInput};

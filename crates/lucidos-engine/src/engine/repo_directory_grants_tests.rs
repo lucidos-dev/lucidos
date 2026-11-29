@@ -1,13 +1,6 @@
 use super::*;
 use crate::engine::git_ops::git_cmd;
 
-/// A clone with a sibling directory, and a worktree of it inside a workspace:
-///
-/// ```text
-/// <tmp>/projects/repo          main checkout
-/// <tmp>/projects/sibling       what `../sibling` means from the clone
-/// <tmp>/ws/.lucidos/worktrees/thread-1
-/// ```
 struct Fixture {
     _tmp: tempfile::TempDir,
     main: PathBuf,
@@ -21,8 +14,6 @@ impl Fixture {
         Self::with_git_dir(None).await
     }
 
-    /// `git_dir` places the clone's `.git` elsewhere (`--separate-git-dir`),
-    /// relative to the temp root.
     async fn with_git_dir(git_dir: Option<&str>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -88,7 +79,6 @@ impl Fixture {
     }
 }
 
-/// The reported bug: `../sibling` from a worktree named nothing.
 #[tokio::test]
 async fn an_entry_leaving_the_repo_resolves_against_the_main_checkout() {
     let fx = Fixture::new().await;
@@ -96,8 +86,6 @@ async fn an_entry_leaving_the_repo_resolves_against_the_main_checkout() {
     assert_eq!(fx.grants().await, vec![fx.sibling.clone()]);
 }
 
-/// Git records no main checkout for a `--separate-git-dir` clone, and names its
-/// git dir instead. Anchoring there would make `..` grant the git dir's parent.
 #[tokio::test]
 async fn a_clone_with_its_git_dir_elsewhere_grants_nothing() {
     let fx = Fixture::with_git_dir(Some("gitdirs/repo.git")).await;
@@ -105,8 +93,6 @@ async fn a_clone_with_its_git_dir_elsewhere_grants_nothing() {
     assert!(fx.grants().await.is_empty());
 }
 
-/// A submodule keeps its shared `.git` outside its checkout, so the main
-/// checkout rule alone would not cover it.
 #[tokio::test]
 async fn a_grant_never_overlaps_the_repos_git_dir() {
     let fx = Fixture::new().await;
@@ -132,8 +118,6 @@ async fn two_spellings_of_one_directory_grant_it_once() {
     assert_eq!(fx.grants().await, vec![fx.sibling.clone()]);
 }
 
-/// An entry inside the repo already means the worktree's own copy. Moving it
-/// would point the agent at the user's working tree.
 #[tokio::test]
 async fn an_entry_inside_the_repo_is_left_to_claude_code() {
     let fx = Fixture::new().await;
@@ -153,8 +137,6 @@ async fn absolute_and_home_entries_are_left_to_claude_code() {
     assert!(fx.grants().await.is_empty());
 }
 
-/// No entry may widen the grant onto the clone, the workspace, or anything
-/// that contains them.
 #[tokio::test]
 async fn a_grant_never_covers_the_repo_the_workspace_or_an_ancestor() {
     let fx = Fixture::new().await;
@@ -188,7 +170,6 @@ async fn a_missing_directory_or_a_file_grants_nothing() {
     assert!(fx.grants().await.is_empty());
 }
 
-/// Refused entries do not take the good ones down with them.
 #[tokio::test]
 async fn one_refused_entry_leaves_the_others_granted() {
     let fx = Fixture::new().await;
@@ -211,7 +192,6 @@ async fn unreadable_settings_grant_nothing() {
     assert!(fx.grants().await.is_empty(), "no entry");
 }
 
-/// In the clone itself, Claude Code resolves the entry correctly already.
 #[tokio::test]
 async fn a_session_in_the_main_checkout_gets_nothing_extra() {
     let fx = Fixture::new().await;
@@ -222,7 +202,6 @@ async fn a_session_in_the_main_checkout_gets_nothing_extra() {
     assert!(resolve(&fx.main, &fx.workspace).await.is_empty());
 }
 
-/// An unknown main checkout is never guessed at.
 #[tokio::test]
 async fn a_directory_outside_any_repo_grants_nothing() {
     let fx = Fixture::new().await;

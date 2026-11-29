@@ -1,40 +1,23 @@
-//! Simple commands as the shell runs them, each with the heredoc text it reads.
-//!
-//! The filesystem floor reads operands from these. A quote, a comment or a
-//! heredoc body never starts a command here, so data stays data.
 use super::operations::bare_head;
 use crate::engine::command_guard as guard;
 
-/// What a heredoc body is to the command that reads it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Input {
-    /// A shell, a pipeline or an unknown program may run it.
     Shell(String),
-    /// A Python interpreter runs it.
     Python(String),
-    /// Earlier shell code can change which program reads this input.
     Uncertain(String),
-    /// A sink copies it and never runs it. `written` when the copy lands in a
-    /// file, which a later command may run.
     Data { body: String, written: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LiveSegment {
     pub(super) text: String,
-    /// The next segment reads this one's output.
     pub(super) piped: bool,
     pub(super) backgrounded: bool,
     pub(super) conditional: bool,
     pub(super) inputs: Vec<Input>,
 }
 
-/// Each simple command in `command`, split only at unquoted control
-/// operators. `None` when a quote, an expansion or a heredoc cannot be
-/// placed for sure, so the caller falls back to the plain split.
-///
-/// A substitution body stays inside its segment: the catastrophic floor
-/// classifies each body on its own.
 pub(super) fn live_segments(command: &str) -> Option<Vec<LiveSegment>> {
     let mut quotes = guard::QuoteState::default();
     let mut segments: Vec<LiveSegment> = Vec::new();
@@ -139,7 +122,6 @@ pub(super) fn live_segments(command: &str) -> Option<Vec<LiveSegment>> {
                         input = Input::Uncertain(body.to_string());
                     }
                     segments[consumer].inputs.push(input);
-                    // An unquoted body runs its substitutions whoever reads it.
                     if !doc.literal {
                         segments[consumer].inputs.extend(
                             guard::substitution_bodies(body)
@@ -181,8 +163,6 @@ pub(super) fn can_shadow_command(command: &str) -> bool {
         })
 }
 
-/// Any consumer this cannot prove to be a sink or Python reads the body as
-/// shell, which is how the floor read every body before.
 fn heredoc_input(consumer: &LiveSegment, body: &str) -> Input {
     let shell = || Input::Shell(body.to_string());
     if consumer.piped {

@@ -1,11 +1,10 @@
-//! Durable planning stages. A start is an event, never permission to edit.
 use super::event_bus::{BusEvent, EventBus};
 use super::thread_events::{EventMeta, PlanKind, PlanScope, ThreadEvent};
 use sha2::{Digest, Sha256};
 use std::io::{Error as PlanReadError, ErrorKind};
 use uuid::Uuid;
 
-/// Serialize planning starts across engines. Retrying after an acknowledged or
+/// INVARIANT: Serialize planning starts across engines. Retrying after an acknowledged or
 /// interrupted request observes the committed event and does not start twice.
 /// A kind switch or a completed approval/landing starts a new planning cycle.
 pub async fn start(
@@ -120,7 +119,6 @@ async fn plan_blob_if_present(
     let Some((metadata, _)) = entry.split_once('\t') else {
         return Err(PlanReadError::other("could not read the plan's tree entry"));
     };
-    // ls-tree prints mode, type and object ID before the tab.
     match metadata
         .split_ascii_whitespace()
         .collect::<Vec<_>>()
@@ -172,7 +170,7 @@ async fn prior_implementation_approval(
     path: &str,
     version: &str,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    // Only engine-checked approvals are sources. Every inheritance points
+    // INVARIANT: Only engine-checked approvals are sources. Every inheritance points
     // straight to the human approval, even across several generations.
     sqlx::query_scalar(
         "WITH RECURSIVE ancestors AS ( \
@@ -198,8 +196,6 @@ async fn prior_implementation_approval(
     .await
 }
 
-/// Mark the committed revision. Returns whether it inherited approval.
-/// The marker and its fact either both commit or neither does.
 #[allow(clippy::too_many_arguments)]
 pub async fn propose(
     bus: &EventBus,
@@ -253,7 +249,7 @@ pub async fn propose(
         head.to_string(),
         reason.map(str::to_string),
     );
-    // The event timestamp binds the marker to the fact in this transaction.
+    // INVARIANT: The event timestamp binds the marker to the fact in this transaction.
     let event_type = event.event_type();
     if !bus.emit_with_mutation(thread, event, move |conn| Box::pin(async move {
         sqlx::query("INSERT INTO planned_branches (repo_root, branch_name, state, plan_path, reason, files, head_sha, kind, plan_version, planned_at) VALUES ($1, $2, $8, $3, $4, NULL, $5, $6, $10, (SELECT created FROM events WHERE thread_id = $7 AND event_type = $9 ORDER BY sequence DESC LIMIT 1)) ON CONFLICT (repo_root, branch_name) DO UPDATE SET state = EXCLUDED.state, plan_path = EXCLUDED.plan_path, reason = EXCLUDED.reason, files = NULL, head_sha = EXCLUDED.head_sha, kind = EXCLUDED.kind, planned_at = EXCLUDED.planned_at, plan_version = EXCLUDED.plan_version, carried_without_plan = FALSE")
@@ -264,7 +260,7 @@ pub async fn propose(
     Ok(inherited.is_some())
 }
 
-/// Check approval while holding the marker command lock; compare-and-swap
+/// INVARIANT: Check approval while holding the marker command lock; compare-and-swap
 /// also refuses a concurrent legacy writer that does not hold that lock.
 pub(crate) async fn approve(
     bus: &EventBus,
@@ -306,7 +302,7 @@ pub(crate) async fn approve(
     )
     .await?;
     let sha = plan_blob(repo, branch, &path).await.map_err(unreadable)?;
-    // Resolve the marker's proposal before checking its owner. Filtering by
+    // INVARIANT: Resolve the marker's proposal before checking its owner. Filtering by
     // caller first would mistake another thread's modern proposal for legacy.
     let prior: Option<(Uuid, String, String)> = sqlx::query_as(
         "SELECT thread_id, payload->>'plan_sha', payload->>'kind' FROM events \
@@ -708,7 +704,6 @@ mod tests {
             .await
             .unwrap()
             .is_some());
-        // The other marker still checks its original blob after the first approval.
         tokio::fs::write(second.path().join("docs/plans/plan.md"), "Changed plan")
             .await
             .unwrap();
@@ -744,6 +739,7 @@ mod tests {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                hook_input: None,
             },
             meta: EventMeta::NONE,
         })

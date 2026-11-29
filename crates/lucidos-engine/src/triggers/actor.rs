@@ -1,21 +1,12 @@
-//! The trigger **actor** (ADR 0623): the payload field holding the email of
-//! the person behind a fire.
-//!
-//! The engine never names a source. The field is a payload path in the syntax
-//! trigger conditions use. A fire records the email it resolves to, and a
-//! display maps that email to an operator. `system-knowhow/triggers.md`
-//! § "Actor" is the author's guide.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::event_subscription::condition;
 
-/// The key holding a trigger's actor field in its lifecycle event payloads.
+/// INVARIANT: The key holding a trigger's actor field in its lifecycle event payloads.
 /// Not `actor`: the event bus writes the event's own actor under that key.
 pub const ACTOR_FIELD_KEY: &str = "actor_field";
 
-/// A trigger's actor field: one payload path.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ActorField(pub String);
@@ -24,7 +15,6 @@ const SHAPE_ERROR: &str = "actor must be a payload path naming an email field, \
      e.g. \"payload.sender.email\"";
 
 impl ActorField {
-    /// Parse a submitted field. `null` and `""` mean none, which clears one.
     pub fn parse(field: Option<&Value>) -> Result<Option<Self>, String> {
         match field {
             None | Some(Value::Null) => Ok(None),
@@ -36,7 +26,6 @@ impl ActorField {
         }
     }
 
-    /// Refuse a field on a script trigger: a script fire records no origin.
     pub fn check_run(
         field: Option<&Self>,
         run: &crate::triggers::TriggerRun,
@@ -50,8 +39,6 @@ impl ActorField {
         }
     }
 
-    /// Read a stored field. A malformed one reads as none, so one bad event
-    /// row cannot wedge the trigger registry.
     pub(crate) fn from_stored(field: Option<&Value>, trigger_id: &str) -> Option<Self> {
         Self::parse(field).unwrap_or_else(|e| {
             log_legacy!("[Triggers] Ignored actor on trigger {trigger_id}: {e}");
@@ -59,8 +46,6 @@ impl ActorField {
         })
     }
 
-    /// The email this payload names, lowercased. `None` when the field is
-    /// absent or does not hold one email.
     pub fn email_in(&self, payload: &Value) -> Option<String> {
         let email = condition::resolve(payload, &self.0)?.as_str()?.trim();
         let (local, domain) = email.split_once('@')?;

@@ -31,12 +31,13 @@ const OVERLAYS: Record<NonNullable<PanelOverlay>['type'], Coverage> = {
   'notification-detail': { static: 'rendered from the notification already in memory' },
   'plugin-detail': { registers: ['plugins/PluginDetailPage.tsx'] },
   form: { static: 'an editor holding the user\'s draft' },
+  terminal: { static: 'a live socket stream, never refetched' },
 };
 
 const SETTINGS: Record<SettingsSubview, Coverage> = {
   main: { static: 'navigation only' },
   system: { static: 'navigation only' },
-  'system-overview': { registers: ['settings/SystemPage.tsx', 'settings/InstallsSection.tsx'] },
+  'system-overview': { static: 'store signals the event stream keeps current' },
   'release-notices': { registers: ['settings/ReleaseNoticesPage.tsx'] },
   'whats-new': { registers: ['settings/WhatsNewPage.tsx'] },
   'thread-queue': { registers: ['thread-queue/ThreadQueueView.tsx'] },
@@ -57,12 +58,20 @@ const SETTINGS: Record<SettingsSubview, Coverage> = {
   permissions: { registers: ['settings/AllowlistEditor.tsx'] },
   mcp: { registers: ['settings/McpServersPage.tsx'] },
   'keyboard-shortcuts': { static: 'preferences, which stay live over SSE' },
-  access: { registers: ['settings/MobileAccessPage.tsx', 'settings/NetworkAccessPage.tsx'] },
+  access: { registers: ['settings/MobileAccessPage.tsx'] },
   webhooks: { registers: ['settings/WebhooksPage.tsx'] },
   'event-hooks': { registers: ['settings/EventHooksPage.tsx'] },
   'environment-variables': { registers: ['settings/EnvironmentVariablesPage.tsx'] },
   debugging: { static: 'device-local switches' },
+  developer: { static: 'one preference switch, kept current by PreferencesChanged' },
   'communication-surfaces': { static: 'sample banners drawn from local signals' },
+  updates: {
+    registers: [
+      'settings/UpdatesPage.tsx',
+      'settings/EngineBuildsSection.tsx',
+      'settings/InstallsSection.tsx',
+    ],
+  },
 };
 
 const components: string = resolve(dirname(fileURLToPath(import.meta.url)), '../../components');

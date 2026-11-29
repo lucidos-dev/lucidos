@@ -49,10 +49,11 @@ function applied(id: string): Change {
   };
 }
 
-const observed: Element[] = [];
+const observed: { target: Element; root: Element | Document | null | undefined }[] = [];
 
 class RecordingObserver {
-  observe(el: Element) { observed.push(el); }
+  constructor(_callback: IntersectionObserverCallback, private options?: IntersectionObserverInit) {}
+  observe(target: Element) { observed.push({ target, root: this.options?.root }); }
   disconnect() {}
   unobserve() {}
   takeRecords() { return []; }
@@ -70,6 +71,7 @@ beforeEach(() => {
   changesHasMore.value = true;
   collapsedChangesSectionIds.value = new Set(['applied']);
   host = document.createElement('div');
+  host.className = 'content-pane-body';
   document.body.appendChild(host);
 });
 
@@ -89,6 +91,6 @@ describe('Recently applied loads older changes', () => {
     await act(() => { toggleChangesSectionCollapsed('applied'); });
     const sentinel = host.querySelector('.dropdown-panel-loading-more');
     expect(sentinel).not.toBeNull();
-    expect(observed).toContain(sentinel);
+    expect(observed).toContainEqual({ target: sentinel, root: host });
   });
 });

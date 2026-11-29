@@ -8,6 +8,7 @@ import {
   revealBootEscape,
   setBootStatus,
 } from '../utils/bootSplash';
+import { bootDeepLinkLanded } from '../utils/bootTiming';
 import { WORKSPACE_ID } from '../utils/basePath';
 import type { ConnectionStatus } from '../store/types';
 
@@ -34,9 +35,10 @@ export function bootSplashShouldRelease(
   connection: ConnectionStatus,
   threads: boolean,
   databaseIsReachable: boolean,
+  notificationLanded = false,
 ): boolean {
   if (isWorkspaceReady(connection, threads)) return true;
-  return connection === 'connected' && !databaseIsReachable;
+  return connection === 'connected' && (!databaseIsReachable || notificationLanded);
 }
 
 export function delayedBootStatus(connection: ConnectionStatus, isDirect: boolean): string {
@@ -82,7 +84,12 @@ export function useBootSplashReady(): void {
 
     const stop = effect(() => {
       if (dismissArmed) return;
-      if (!bootSplashShouldRelease(connectionStatus.value, threadsLoaded.value, databaseReachable.value)) return;
+      if (!bootSplashShouldRelease(
+        connectionStatus.value,
+        threadsLoaded.value,
+        databaseReachable.value,
+        bootDeepLinkLanded.value,
+      )) return;
       dismissArmed = true;
       const remaining = remainingRevealMs(msSinceLoad(), bootSplashPlaysNoReveal());
       if (remaining === 0) finish();

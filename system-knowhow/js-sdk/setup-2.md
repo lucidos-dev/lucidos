@@ -40,12 +40,12 @@ view, sort or filter with `.segmented-control` or `.pill-bar`, never by swapping
 | `.markdown-content` | A container for rendered markdown (headings, tables, code, blockquotes) |
 | `.table-scroll-wrapper` | Wrap a `<table>` inside `.markdown-content` in this. A table always fits its container and wraps its cells, so this is a safety net. It catches a single token wider than the container and scrolls it inside the wrapper instead of widening your iframe body. Cells are capped at `60ch`, so one prose column cannot starve the key column beside it. |
 | `.image-scroll-wrapper` | Wrap an `<img>` inside `.markdown-content` in this. An image cannot reflow, so this is the normal path. The wrapper stays within your container width and pans an oversized image sideways inside itself, instead of widening the body. The image keeps its natural width (no `max-width` cap to shrink a screenshot to a thumbnail) and is capped at `24rem` tall, aspect ratio preserved. A smaller image renders unchanged, with no scrollbar. These rules leave a bare unwrapped `<img>` alone. |
-| `data-stack` + `data-label` (attributes, not classes) | Opt a wide table into the stacked mobile layout: `data-stack` on the `<table>` and `data-label="<column header>"` on every `<td>`. At 768px and under, each row becomes a card, the header row hides, and each cell shows its `data-label` above its value. Worth it from about 4 columns up. Below that the scroll wrapper reads better. |
+| `data-stack` + `data-label` (attributes, not classes) | Opt a wide table into the stacked mobile layout: `data-stack` on the `<table>` and `data-label="<column header>"` on every `<td>`. At 768px and under, each row becomes a card, the header row hides, and each cell shows its `data-label` above its value. Worth it from 3 columns up. Below that the scroll wrapper reads better. |
 | `.progress-bar` + `.progress-bar-fill`, `.progress-label` | A progress indicator |
 | `<input type="checkbox">` (element, no class) | A plain checkbox already renders as the Lucidos checkbox: a soft accent-tinted box with a tick that draws on, sized in `em` to its row's text, identical in every browser. The `indeterminate` DOM property shows a dash. Put it in a `<label>` with its text and set no width or height on it. |
 | `.text-input` | A free-text field, the box every host text field uses: `<input class="text-input">` or `<textarea class="text-input">`. Gives the themed background, border, radius, placeholder colour and focus ring. |
 | `.toggle-switch` + `.toggle-slider` | An on/off switch, the one Settings draws. Markup is `<label class="toggle-switch"><input type="checkbox" role="switch"><span class="toggle-slider"></span></label>`: the real checkbox stays in the markup and carries the state, so read and set `checked` as usual. `disabled` on the input dims it, and `toggle-switch-disabled` on the label adds the not-allowed cursor. Give it an accessible name with an `aria-label` on the input, or a visible `<label for>`. |
-| `.mini-spinner` | The spinning ring the host shows for a working state, such as a save in flight: `<span class="mini-spinner" aria-hidden="true"></span>` beside text that says what is happening. It stops under reduced motion and stays drawn. Recolour it with `--spinner-color`, for example `style="--spinner-color: currentColor"` inside a button. A busy button is a disabled `.action-btn` holding the ring and its label. Loading data draws a skeleton or nothing, never a spinner. |
+| `.mini-spinner` | The spinner the host shows for a working state, such as a save in flight: `<span class="mini-spinner" aria-hidden="true"></span>` beside text that says what is happening. A faint ring stays still and a solid arc turns on it. It stops under reduced motion and stays drawn. Recolour it with `--spinner-color`, for example `style="--spinner-color: currentColor"` inside a button. Size it with `--spinner-size` (default `0.75rem`), never `width` or `height`. Its stroke follows its size, so `--spinner-weight` no longer exists and setting it does nothing. Keep the span empty, and leave its `::before` and `::after` alone: they draw it. A busy button is a disabled `.action-btn` holding the spinner and its label. Loading data draws a skeleton or nothing, never a spinner. |
 | `.empty-state`, `.error-text` | Empty/error placeholders |
 | `data-tooltip` (an attribute, plus the `#tooltip` rules that paint it) | A themed Lucidos tooltip on any element. Write the attribute, and `sdk.js` builds, positions and paints the box (§ Tooltips, under lucidos.ui). |
 | `.ring`, `.bar-run`, `.choice-row` + `.choice` | The widget shapes: a ring gauge, a run of bars for a short series, and a wrapping row of choices to pick from. App frames only, since the host draws none. See § Widget shapes below. |
@@ -176,6 +176,11 @@ lucidos.data.url(path: string): string   // synchronous, returns URL
 lucidos.data.edit(path: string, operations: EditOperation[]): Promise<void>
 lucidos.data.upload(file: File): Promise<UploadResult>  // 120s timeout
 ```
+
+`write` and `delete` wait up to 60 seconds for the response. If the workspace
+repo lock stays busy for 20 seconds, the engine refuses the mutation.
+The SDK throws an HTTP 503 `SdkError` with a message that it is safe to retry.
+A client timeout leaves the outcome unknown.
 
 ### Types
 

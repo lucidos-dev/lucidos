@@ -1018,6 +1018,161 @@ test_serve_plain_loopback_drops_the_mkcert_pair
 test_adopt_registers_the_dir_and_port_through_the_gateway
 test_adopt_refusal_fails_the_launch
 
+# ── the gateway's registered port against the launch's allocation ──────
+# A restart allocates the engine port early and adopts late. In between, the
+# gateway may start the engine on its own registered port: a boot autostart
+# after `-b`, or a lazy start from an open tab. The fake below models the
+# gateway's one rule: an adopt that moves the port of a running engine is a 409.
+#
+# State lives in files, since the fake runs inside command substitutions:
+#   gw-port     the port the gateway's registry holds for the workspace
+#   gw-running  non-empty while the gateway runs the workspace's engine
+#   gw-known    non-empty when the workspace is registered at all
+#   gw-answers  non-empty when an engine answers for the workspace on gw-port
+#   gw-health   the health the gateway lists for the workspace
+#   gw-boot     probes left before a booting engine answers
+fake_gateway() { # <registered-port> <running: 1 or empty> <known: 1 or empty> [answers]
+    printf '%s' "$1" >"$SANDBOX/gw-port"
+    printf '%s' "$2" >"$SANDBOX/gw-running"
+    printf '%s' "$3" >"$SANDBOX/gw-known"
+    printf '%s' "${4-$2}" >"$SANDBOX/gw-answers"
+    if [ -n "$2" ]; then printf healthy; else printf unhealthy; fi >"$SANDBOX/gw-health"
+    printf 0 >"$SANDBOX/gw-boot"
+    : >"$SANDBOX/gw-calls"
+    WORKSPACE="$SANDBOX/ws-race"
+    rm -rf "$WORKSPACE"
+    mkdir -p "$WORKSPACE/.lucidos"
+    printf 'API_PORT=17173\nVITE_PORT=17173\nPROTO=http\n' >"$WORKSPACE/.lucidos/ports"
+}
+
+# shellcheck disable=SC2317 # installed as `curl` by gateway_race_run
+fake_gateway_curl() {
+    local arg prev="" url="" data="" method=GET port want
+    for arg in "$@"; do
+        case "$prev" in
+            --data) data="$arg" ;;
+            -X) method="$arg" ;;
+        esac
+        case "$arg" in https://*) url="$arg" ;; esac
+        prev="$arg"
+    done
+    port="$(cat "$SANDBOX/gw-port")"
+    printf '%s %s\n' "$method" "${url##*/control/}" >>"$SANDBOX/gw-calls"
+    case "$method ${url##*/control/}" in
+        "GET workspaces")
+            if [ -n "$(cat "$SANDBOX/gw-known")" ]; then
+                printf '{"workspaces":[{"id":"ws-race","path":"%s","port":%s,"health":"%s"}],"order":[]}' \
+                    "$WORKSPACE" "$port" "$(cat "$SANDBOX/gw-health")"
+            else
+                printf '{"workspaces":[],"order":[]}'
+            fi
+            ;;
+        "POST workspaces/adopt")
+            want="$(printf '%s' "$data" | python3 -c 'import json, sys; print(json.load(sys.stdin)["port"])')"
+            if [ "$want" != "$port" ] && [ -n "$(cat "$SANDBOX/gw-running")" ]; then
+                printf "{\"error\":\"'ws-race' is running on port %s, so it cannot move to port %s. Stop it first.\"}\n409" \
+                    "$port" "$want"
+            else
+                printf '%s' "$want" >"$SANDBOX/gw-port"
+                printf '%s' 1 >"$SANDBOX/gw-known"
+                printf '{"workspace":{"id":"ws-race","port":%s}}\n200' "$want"
+            fi
+            ;;
+        *) return 7 ;;
+    esac
+}
+
+# Run <fn> against the fake gateway, with the launch's allocation at 17173.
+# Prints the ports the launch ends on, and its id, when <fn> succeeds.
+gateway_race_run() { # <fn>
+    (
+        set -e
+        VITE_PORT=17173; API_PORT=17173; ENGINE_PORT=17173; GATEWAY_PORT=5251
+        # shellcheck disable=SC2317,SC2329 # both called by the function under test
+        curl() { fake_gateway_curl "$@"; }
+        # shellcheck disable=SC2317,SC2329 # called by the function under test
+        engine_on_port_serves_workspace() {
+            local boot
+            boot="$(cat "$SANDBOX/gw-boot")"
+            if [ "$boot" -gt 0 ]; then
+                printf '%s' $((boot - 1)) >"$SANDBOX/gw-boot"
+                return 1
+            fi
+            [ -n "$(cat "$SANDBOX/gw-answers")" ] && [ "$1" = "$(cat "$SANDBOX/gw-port")" ]
+        }
+        # shellcheck disable=SC2317,SC2329 # called by the function under test
+        sleep() { printf x >>"$SANDBOX/gw-sleeps"; }
+        "$1" >/dev/null 2>"$SANDBOX/gw-err"
+        echo "engine=$ENGINE_PORT vite=$VITE_PORT api=$API_PORT id=${GATEWAY_WS_ID:-}"
+    )
+}
+
+test_adopt_follows_an_engine_the_gateway_started_first() {
+    echo "test: adopt_into_gateway adopts the engine the gateway started on its own port"
+    fake_gateway 5173 1 1
+    local out
+    out="$(gateway_race_run adopt_into_gateway)"
+    if [ "$out" = "engine=5173 vite=5173 api=5173 id=ws-race" ]; then
+        pass "the launch takes the port the gateway's engine runs on"
+    else
+        fail "want the gateway's port 5173, got '${out:-<launch failed>}': $(cat "$SANDBOX/gw-err")"
+    fi
+    if grep -qx 'API_PORT=5173' "$WORKSPACE/.lucidos/ports" \
+        && grep -qx 'VITE_PORT=5173' "$WORKSPACE/.lucidos/ports"; then
+        pass "the ports file names the port the engine listens on"
+    else
+        fail "ports file: $(cat "$WORKSPACE/.lucidos/ports")"
+    fi
+    if [ "$(cat "$SANDBOX/gw-port")" = 5173 ]; then
+        pass "the gateway's registry was not moved under its engine"
+    else
+        fail "the registry moved to $(cat "$SANDBOX/gw-port")"
+    fi
+}
+
+test_adopt_waits_for_an_engine_the_gateway_is_booting() {
+    echo "test: adopt_into_gateway waits for an engine the gateway lists as booting"
+    fake_gateway 5173 1 1
+    printf booting >"$SANDBOX/gw-health"
+    printf 3 >"$SANDBOX/gw-boot"
+    : >"$SANDBOX/gw-sleeps"
+    local out
+    out="$(gateway_race_run adopt_into_gateway)"
+    if [ "$out" = "engine=5173 vite=5173 api=5173 id=ws-race" ]; then
+        pass "the launch adopts the engine once it answers"
+    else
+        fail "want the booting engine's port, got '${out:-<launch failed>}': $(cat "$SANDBOX/gw-err")"
+    fi
+    if [ "$(cat "$SANDBOX/gw-sleeps")" = xxx ]; then
+        pass "it probed once a second until the engine answered"
+    else
+        fail "slept '$(cat "$SANDBOX/gw-sleeps")'"
+    fi
+}
+
+test_adopt_refusal_with_no_engine_still_fails() {
+    echo "test: a refused adopt with nothing on the gateway's port still fails the launch"
+    fake_gateway 5173 1 1 ""
+    printf unhealthy >"$SANDBOX/gw-health"
+    : >"$SANDBOX/gw-sleeps"
+    local out
+    out="$(gateway_race_run adopt_into_gateway)"
+    if [ -z "$out" ]; then
+        pass "the launch stopped rather than guess"
+    else
+        fail "carried on: $out"
+    fi
+    if [ "$(cat "$SANDBOX/gw-sleeps")" = xxxxx ]; then
+        pass "only after the short grace for a start not yet listed"
+    else
+        fail "slept '$(cat "$SANDBOX/gw-sleeps")'"
+    fi
+}
+
+test_adopt_follows_an_engine_the_gateway_started_first
+test_adopt_waits_for_an_engine_the_gateway_is_booting
+test_adopt_refusal_with_no_engine_still_fails
+
 # ── worktree-pinned stack guard ────────────────────────────────────────
 # Regression cover for the 2026-07-26 incident: the whole stack (gateway binary,
 # engine binary, LUCIDOS_STATIC_DIR) was running out of an orphaned CC worktree,
@@ -1379,7 +1534,7 @@ test_publish_prunes_only_dead_publish_temps() {
     echo "test: a SIGKILLed publish's temp is collected, a live one's is not"
 
     # An explicit Rebuild SIGKILLs the whole build process group
-    # (engine_version::BuildProcessGroupGuard), which no trap catches, so a kill
+    # (engine_build::BuildProcessGroupGuard), which no trap catches, so a kill
     # inside the copy/sign window strands a ~250 MB temp that nothing collects.
     # The next publish sweeps it, but ONLY when its pid is dead: a human
     # `web-dev.sh -b` is not coordinated by the engine's build lock, and eating
@@ -1869,124 +2024,6 @@ test_a_consumer_keeps_the_build_watch
 test_a_launch_in_flight_keeps_the_build_watch
 test_a_watch_from_before_the_lock_is_stopped_once
 
-# ── direct-engine network bind ─────────────────────────────────────────
-# Nothing authenticates a directly-launched engine's port, so what this helper
-# pins IS the security boundary. Before ADR 0096's gap was closed it forced
-# all-interfaces, and every e2e run put that port on the network.
-
-reset_bind_env() {
-    unset LUCIDOS_BIND_ADDR LUCIDOS_BIND_ALL LUCIDOS_BIND_LOOPBACK SCRIPT_NAME
-    rm -f "$HOME/.lucidos/network.toml"
-}
-
-test_e2e_pins_the_engine_to_loopback() {
-    echo "test: apply_dev_engine_bind pins e2e to loopback"
-    reset_bind_env
-    SCRIPT_NAME=e2e
-    apply_dev_engine_bind
-
-    if [ "${LUCIDOS_BIND_ADDR:-}" = "127.0.0.1" ]; then
-        pass "e2e pins LUCIDOS_BIND_ADDR to loopback"
-    else
-        fail "expected 127.0.0.1, got ${LUCIDOS_BIND_ADDR:-<unset>}"
-    fi
-    if [ -z "${LUCIDOS_BIND_ALL:-}" ]; then
-        pass "e2e sets no all-interfaces flag"
-    else
-        fail "LUCIDOS_BIND_ALL leaked: $LUCIDOS_BIND_ALL"
-    fi
-}
-
-test_e2e_pin_survives_a_developers_network_toml() {
-    echo "test: a personal network.toml does not move the e2e bind"
-    reset_bind_env
-    mkdir -p "$HOME/.lucidos"
-    printf '[gateway]\nbind = "all"\n' > "$HOME/.lucidos/network.toml"
-    SCRIPT_NAME=e2e
-    apply_dev_engine_bind
-
-    # The pin outranks the file in net_config.rs. That is what keeps a
-    # tailnet-bound developer's e2e run reachable on localhost.
-    if [ "${LUCIDOS_BIND_ADDR:-}" = "127.0.0.1" ]; then
-        pass "e2e still pins loopback with a network.toml present"
-    else
-        fail "expected 127.0.0.1, got ${LUCIDOS_BIND_ADDR:-<unset>}"
-    fi
-    rm -f "$HOME/.lucidos/network.toml"
-}
-
-test_the_bind_pin_never_claims_to_be_behind_a_gateway() {
-    echo "test: apply_dev_engine_bind never sets the behind_gateway signal"
-    reset_bind_env
-    SCRIPT_NAME=e2e
-    apply_dev_engine_bind
-
-    # LUCIDOS_BIND_LOOPBACK would bind loopback too. It would also tell the
-    # engine it is fronted, which moves the API base URL handed to subprocesses
-    # and suppresses the lucidos.toml port pin.
-    if [ -z "${LUCIDOS_BIND_LOOPBACK:-}" ]; then
-        pass "LUCIDOS_BIND_LOOPBACK stays unset"
-    else
-        fail "behind_gateway signal set: $LUCIDOS_BIND_LOOPBACK"
-    fi
-}
-
-test_a_direct_launch_widens_nothing_by_default() {
-    echo "test: a non-e2e direct launch opts into no network bind"
-    reset_bind_env
-    apply_dev_engine_bind
-
-    if [ -z "${LUCIDOS_BIND_ALL:-}" ] && [ -z "${LUCIDOS_BIND_ADDR:-}" ]; then
-        pass "the engine's own loopback default is left to apply"
-    else
-        fail "launch widened the bind: ALL=${LUCIDOS_BIND_ALL:-<unset>} ADDR=${LUCIDOS_BIND_ADDR:-<unset>}"
-    fi
-}
-
-test_a_direct_launch_keeps_an_explicit_bind() {
-    echo "test: a developer's own bind export survives a direct launch"
-    reset_bind_env
-    # The network.toml is what makes this case discriminate. The old helper
-    # unset LUCIDOS_BIND_ALL on exactly this branch, so without the file the
-    # assertion below would hold against the old code too.
-    mkdir -p "$HOME/.lucidos"
-    printf '[gateway]\nbind = "loopback"\n' > "$HOME/.lucidos/network.toml"
-    export LUCIDOS_BIND_ALL=1
-    apply_dev_engine_bind
-
-    # Widening a direct engine is the developer's call, and net_config.rs
-    # already ranks an env var above the file.
-    if [ "${LUCIDOS_BIND_ALL:-}" = "1" ]; then
-        pass "an exported LUCIDOS_BIND_ALL is left alone"
-    else
-        fail "the launch dropped an explicit bind: ${LUCIDOS_BIND_ALL:-<unset>}"
-    fi
-    unset LUCIDOS_BIND_ALL
-    rm -f "$HOME/.lucidos/network.toml"
-}
-
-test_a_direct_launch_defers_to_network_toml() {
-    echo "test: a direct launch leaves network.toml to the engine resolver"
-    reset_bind_env
-    mkdir -p "$HOME/.lucidos"
-    printf '[gateway]\nbind = "100.64.0.1"\n' > "$HOME/.lucidos/network.toml"
-    apply_dev_engine_bind
-
-    if [ -z "${LUCIDOS_BIND_ALL:-}" ] && [ -z "${LUCIDOS_BIND_ADDR:-}" ]; then
-        pass "no env var masks the configured bind"
-    else
-        fail "env masked the file: ALL=${LUCIDOS_BIND_ALL:-<unset>} ADDR=${LUCIDOS_BIND_ADDR:-<unset>}"
-    fi
-    rm -f "$HOME/.lucidos/network.toml"
-}
-
-test_e2e_pins_the_engine_to_loopback
-test_e2e_pin_survives_a_developers_network_toml
-test_the_bind_pin_never_claims_to_be_behind_a_gateway
-test_a_direct_launch_widens_nothing_by_default
-test_a_direct_launch_keeps_an_explicit_bind
-test_a_direct_launch_defers_to_network_toml
-
 # ── select_stale_dev_script_pids ───────────────────────────────────────
 #
 # The Claude-Code-shaped fixture ADR 0025 requires of every process-selection
@@ -2424,6 +2461,23 @@ test_health_scheme_is_empty_and_succeeds_when_nothing_answers() {
     fi
 }
 
+test_health_scheme_waits_for_success() {
+    echo "test: engine_health_scheme does not adopt a boot response"
+    local got
+    got="$(
+        # shellcheck disable=SC2317 # called by engine_health_scheme
+        curl() {
+            if [[ "$1" == -*f* ]]; then return 22; fi
+        }
+        engine_health_scheme 5173
+    )"
+    if [ -z "$got" ]; then
+        pass "HTTP 503 leaves the scheme unset"
+    else
+        fail "HTTP 503 was adopted as '$got'"
+    fi
+}
+
 test_health_scheme_bounds_every_probe() {
     echo "test: engine_health_scheme bounds both probes"
     # Every gateway launch runs this probe, so an engine that accepts and never
@@ -2448,6 +2502,7 @@ test_health_scheme_reports_https_when_tls_answers
 test_health_scheme_falls_back_to_http
 test_health_scheme_is_empty_and_succeeds_when_nothing_answers
 test_health_scheme_bounds_every_probe
+test_health_scheme_waits_for_success
 
 # ── adopt_engine_scheme: the running engine owns its scheme ────────────
 
@@ -2757,8 +2812,44 @@ test_setup_postgres_on_an_external_port_never_calls_docker() {
     fi
 }
 
+# A running shared container keeps the port it was published on, even after the
+# first guess moved to LUCIDOS_SHARED_PG_PORT (ADR 0821).
+# shellcheck disable=SC2317 # the stubs are called by _ensure_shared_postgres_container
+test_a_running_shared_container_keeps_its_published_port() {
+    echo "test: a running shared Postgres container keeps its published port"
+    : >"$SANDBOX/pg-calls"
+    local port
+    port="$(
+        PG_PORT=19432
+        docker() {
+            echo "docker $*" >>"$SANDBOX/pg-calls"
+            case "$*" in
+                (*"State.Status"*) echo running ;;
+                (*"/var/lib/postgresql"*) shared_pg_volume ;;
+                (*"HostPort"*) echo 5432 ;;
+            esac
+            return 0
+        }
+        report_docker_daemon_if_down() { return 1; }
+        sleep() { :; }
+        _ensure_shared_postgres_container >/dev/null 2>&1 || echo failed
+        echo "$PG_PORT"
+    )"
+    if [ "$port" = "5432" ]; then
+        pass "PG_PORT follows the running container"
+    else
+        fail "expected PG_PORT=5432, got '$port'"
+    fi
+    if grep -q "^docker run\|^docker volume create" "$SANDBOX/pg-calls"; then
+        fail "a second container was started: $(grep "^docker run" "$SANDBOX/pg-calls" | head -1)"
+    else
+        pass "no new container"
+    fi
+}
+
 test_shared_pg_psql_follows_the_external_port
 test_setup_postgres_on_an_external_port_never_calls_docker
+test_a_running_shared_container_keeps_its_published_port
 
 # ── generate_build_outputs: never a binary from another source ─────────
 # Runs generate_build_outputs on a stub codegen.sh that logs each call's

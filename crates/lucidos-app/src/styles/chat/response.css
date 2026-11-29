@@ -594,8 +594,7 @@ html[data-theme-mode="dark"] .thread-skeleton-block {
 
 .question-option-sending.mini-spinner {
     --spinner-color: var(--accent);
-    width: 0.875rem;
-    height: 0.875rem;
+    --spinner-size: 0.875rem;
 }
 
 .question-option:focus-visible {
@@ -1239,4 +1238,3 @@ body:not(.is-touch) .code-block-copy-btn.copy-btn-copied {
     opacity: 0.9;
     color: var(--text-primary);
 }
-

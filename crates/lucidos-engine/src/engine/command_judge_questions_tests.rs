@@ -1,5 +1,3 @@
-//! The tie-break, the redaction, and the card sentence.
-
 use std::collections::HashMap;
 
 use super::*;
@@ -15,9 +13,6 @@ fn input(command: &str, out_of_workspace: bool) -> JudgeInput {
     }
 }
 
-/// Build a lane answer from its distribution. `choice` is set to the highest
-/// option, which is what the wire does, so a test cannot accidentally rely on
-/// it: [`read_lane`] never reads it.
 fn lanes(safe: f64, reversible: f64, irreversible: f64) -> Answers {
     let probabilities = HashMap::from([
         (SAFE.to_string(), safe),
@@ -39,7 +34,6 @@ fn lanes(safe: f64, reversible: f64, irreversible: f64) -> Answers {
     )]))
 }
 
-/// Add a category answer beside an existing lane one, at `probability`.
 fn with_category_at(answers: &Answers, category: &str, probability: f64) -> Answers {
     let mut map = HashMap::new();
     if let Some(lane) = answers.choice(LANE) {
@@ -56,23 +50,17 @@ fn with_category_at(answers: &Answers, category: &str, probability: f64) -> Answ
     Answers::new(map)
 }
 
-/// The same, at a probability that clears [`CATEGORY_MIN_PROBABILITY`].
 fn with_category(answers: Answers, category: &str) -> Answers {
     with_category_at(&answers, category, 0.9)
 }
 
-/// A command with no messaging signal, and one that sends mail.
 const PLAIN: &str = "ls";
 const SENDS_MAIL: &str = "sendmail -t < x";
 
-/// A read-only fetch with no messaging signal: the shape that was blocked as an
-/// email.
 const READ_ONLY_FETCH: &str = "import urllib.request\n\
      req = urllib.request.Request('https://docs.example.com/pricing', headers={'User-Agent': 'x'})\n\
      html = urllib.request.urlopen(req, timeout=20).read().decode()";
 
-/// The invariant this whole module exists for. The command text leaves the
-/// machine for a third party, so the password goes first.
 #[test]
 fn the_state_carries_a_redacted_command() {
     let state = state(&input(
@@ -114,8 +102,6 @@ fn both_questions_travel_together_as_choices() {
     }
 }
 
-/// `Catastrophic` is the static pass's exclusive answer, and the judge has
-/// never been able to return it. Offering it as an option would change that.
 #[test]
 fn the_lane_question_offers_three_options_and_no_catastrophic() {
     let questions = questions();
@@ -129,8 +115,6 @@ fn the_lane_question_offers_three_options_and_no_catastrophic() {
     }
 }
 
-/// The judge cannot see where the command runs, so both questions tell it.
-/// Without that it read a write to `.lucidos/tmp` as destruction outside.
 #[test]
 fn both_questions_say_where_the_command_runs() {
     let questions = questions();
@@ -234,8 +218,6 @@ fn empty_and_malformed_lane_distributions_ask() {
     }
 }
 
-/// A distribution naming options nobody asked for reads as all-zero, so it
-/// lands on ask rather than on whatever the model happened to pick.
 #[test]
 fn an_unrecognized_distribution_asks() {
     let answers = Answers::new(HashMap::from([(
@@ -275,9 +257,6 @@ fn an_irreversible_lane_with_no_category_answer_falls_to_other() {
     assert_eq!(verdict.category, Some(SideEffectCategory::Other));
 }
 
-/// An unattended trigger runs an irreversible command only when its grant
-/// names the category. So an unsure category must not name one the user
-/// happens to have granted for a different side effect.
 #[test]
 fn an_unsure_category_falls_to_other() {
     let irreversible = lanes(0.05, 0.05, 0.9);
@@ -293,8 +272,6 @@ fn an_unsure_category_falls_to_other() {
     );
 }
 
-/// The same all-zero reading the lane gets. A category the distribution never
-/// mentions cannot clear the floor.
 #[test]
 fn a_category_missing_from_its_own_distribution_falls_to_other() {
     let answers = Answers::new(HashMap::from([
@@ -321,8 +298,6 @@ fn a_category_missing_from_its_own_distribution_falls_to_other() {
     );
 }
 
-/// A judgment carries no prose, so every lane and category pair has to produce a
-/// sentence here. A blank card is worse than a general one.
 #[test]
 fn every_verdict_carries_a_card_sentence() {
     for (probabilities, category) in [
@@ -349,8 +324,6 @@ fn every_verdict_carries_a_card_sentence() {
     }
 }
 
-/// Two irreversible commands of different kinds must not read the same, or the
-/// card stops telling the user anything.
 #[test]
 fn two_categories_produce_two_different_sentences() {
     let email = read(&with_category(lanes(0.05, 0.05, 0.9), "email"), SENDS_MAIL).summary;
@@ -358,8 +331,6 @@ fn two_categories_produce_two_different_sentences() {
     assert_ne!(email, cloud);
 }
 
-/// The logged reason carries the distribution rather than model prose, so a
-/// reader can see how close the verdict was.
 #[test]
 fn the_reason_records_the_distribution() {
     let verdict = read(&lanes(0.1, 0.2, 0.7), PLAIN);
@@ -371,8 +342,6 @@ fn the_reason_records_the_distribution() {
     );
 }
 
-/// Whatever a model says, a command with no messaging signal is not an email.
-/// The lane stays: the command still asks.
 #[test]
 fn an_email_answer_without_a_messaging_signal_falls_to_other() {
     let verdict = read(
@@ -415,8 +384,6 @@ fn a_none_answer_reads_as_other() {
     assert_eq!(verdict.category, Some(SideEffectCategory::Other));
 }
 
-/// A tie between `none` and any real category goes to the first option, which
-/// must be `none`. Otherwise a model unsure about a harmless command guesses.
 #[test]
 fn the_category_question_lists_none_first() {
     let questions = questions();

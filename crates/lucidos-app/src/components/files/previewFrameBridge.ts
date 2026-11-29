@@ -79,12 +79,22 @@ export const PREVIEW_BRIDGE_SOURCE = String.raw`function (cfg, win, doc, finder,
     if (key === '+') return '=';
     return key.length === 1 ? key.toLowerCase() : key;
   }
+  function isPunctuationKey(key) {
+    return key.length === 1 && !/[\p{L}\p{N}\s]/u.test(key);
+  }
+  function digitOfCode(code) {
+    var m = typeof code === 'string' ? /^Digit([0-9])$/.exec(code) : null;
+    return m ? m[1] : undefined;
+  }
+  function matchesOne(e, b) {
+    if ((e.metaKey || e.ctrlKey) !== b.mod || e.altKey !== b.alt) return false;
+    var shiftFits = e.shiftKey === b.shift;
+    if (normalizeKey(e.key) === b.key) return shiftFits || (!b.shift && isPunctuationKey(b.key));
+    return shiftFits && digitOfCode(e.code) === b.key;
+  }
   function isShortcut(e) {
-    var key = normalizeKey(e.key);
     for (var i = 0; i < cfg.bindings.length; i++) {
-      var b = cfg.bindings[i];
-      if ((e.metaKey || e.ctrlKey) === b.mod && e.shiftKey === b.shift
-        && e.altKey === b.alt && key === b.key) return true;
+      if (matchesOne(e, cfg.bindings[i])) return true;
     }
     return false;
   }
@@ -101,7 +111,7 @@ export const PREVIEW_BRIDGE_SOURCE = String.raw`function (cfg, win, doc, finder,
     var shortcut = isShortcut(e);
     if (!shortcut && e.key !== 'Escape') return;
     if (shortcut) e.preventDefault();
-    post({ type: frameType, nonce: nonce, kind: 'chord', key: e.key, metaKey: e.metaKey,
+    post({ type: frameType, nonce: nonce, kind: 'chord', key: e.key, code: e.code, metaKey: e.metaKey,
       ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey });
   }, true);
   function scrollToFragment(id, smooth) {
@@ -188,7 +198,7 @@ export type PreviewFrameMessage =
   | { kind: 'download'; href: string; name: string; baseUri: string | null }
   | {
     kind: 'chord';
-    chord: { key: string; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean };
+    chord: { key: string; code?: string; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean };
   }
   | { kind: 'fragment-missing'; id: string }
   | { kind: 'swipe'; dx: number }
@@ -219,10 +229,12 @@ export function readPreviewFrameMessage(
       const flags = [data.metaKey, data.ctrlKey, data.shiftKey, data.altKey];
       if (typeof data.key !== 'string' || data.key.length > 32) return null;
       if (!flags.every((f) => typeof f === 'boolean')) return null;
+      const code = typeof data.code === 'string' && data.code.length <= 32 ? { code: data.code } : {};
       return {
         kind: 'chord',
         chord: {
           key: data.key,
+          ...code,
           metaKey: data.metaKey as boolean,
           ctrlKey: data.ctrlKey as boolean,
           shiftKey: data.shiftKey as boolean,

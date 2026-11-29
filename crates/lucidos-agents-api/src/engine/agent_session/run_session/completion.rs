@@ -574,11 +574,24 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                 .or_unknown(true);
             let continuation_pending = net_action == SafetyNetAction::EmitContinuationRequested
                 || external_continuation_requested.load(std::sync::atomic::Ordering::Acquire);
+            let successor_starting =
+                crate::engine::pending_handoff::successor_to_start(self.pool(), thread_id)
+                    .await
+                    .unwrap_or_else(|e| {
+                        log_legacy!(
+                            "[AgentSession] successor_to_start check failed for lane thread {}: {}",
+                            thread_id,
+                            e
+                        );
+                        None
+                    })
+                    .is_some();
             *lane_answered = true;
             match lane_thread_end(
                 has_unmerged,
                 &last_terminal_kind,
                 continuation_pending,
+                successor_starting,
                 pending_stop,
             ) {
                 Some(end) => self.report_lane_thread_end(duty.batch_id, thread_id, end),

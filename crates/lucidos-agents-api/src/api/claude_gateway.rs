@@ -7,7 +7,9 @@ use serde::Deserialize;
 use super::error::ApiError;
 use super::AppState;
 use crate::core::prefs;
-use crate::engine::claude_gateway_sign_in::{configured_origin, ClaudeGatewayStatus, SignInState};
+use crate::engine::provider_host::{
+    configured_origin, ClaudeGatewaySignInState, ClaudeGatewayStatus,
+};
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -19,8 +21,8 @@ pub(super) fn router() -> Router<AppState> {
 async fn status(State(state): State<AppState>) -> Result<Json<ClaudeGatewayStatus>, ApiError> {
     state
         .engine
-        .claude_gateway_sign_in
-        .status(&state.pool)
+        .workspace_providers
+        .claude_gateway_status(&state.pool)
         .await
         .map(Json)
         .map_err(ApiError::db)
@@ -36,7 +38,7 @@ async fn sign_in(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<SignInRequest>,
-) -> Result<Json<SignInState>, ApiError> {
+) -> Result<Json<ClaudeGatewaySignInState>, ApiError> {
     let actor = super::actor::require_user_actor(&headers, &state.pool, None).await?;
     if let Some(url) = request.url {
         super::settings::require_owner_for_human_only_preference(
@@ -59,8 +61,8 @@ async fn sign_in(
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     state
         .engine
-        .claude_gateway_sign_in
-        .start(&state.pool, &state.engine.event_bus, origin, Some(actor))
+        .workspace_providers
+        .claude_gateway_sign_in(&state.pool, &state.engine.event_bus, origin, Some(actor))
         .await
         .map(Json)
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))
@@ -73,8 +75,8 @@ async fn sign_out(
     let actor = super::actor::require_user_actor(&headers, &state.pool, None).await?;
     let signed_out = state
         .engine
-        .claude_gateway_sign_in
-        .sign_out(&state.pool, &state.engine.event_bus, Some(actor))
+        .workspace_providers
+        .claude_gateway_sign_out(&state.pool, &state.engine.event_bus, Some(actor))
         .await
         .map_err(ApiError::db)?;
     Ok(Json(serde_json::json!({ "signed_out": signed_out })))

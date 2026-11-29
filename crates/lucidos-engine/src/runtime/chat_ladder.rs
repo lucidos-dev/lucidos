@@ -1,11 +1,3 @@
-//! The Lucidos Agent's intelligence ladder as the only switch for what the
-//! model picker lists (ADR 0525). This module turns one model on or off it and copies it
-//! onto a coding agent's ladder. It also runs the one-time upgrade from the
-//! model registry's `enabled` flag it replaced.
-//!
-//! The ladder edits that serve every surface live here too: set the rungs,
-//! remove a model, sort, and set the default rung.
-
 use sqlx::PgPool;
 
 use super::chat_ladder_policy::upgraded_chat_ladder;
@@ -19,19 +11,14 @@ use crate::core::PreferenceStore;
 use crate::engine::event_bus::EventBus;
 use crate::engine::thread_events::MessageOrigin;
 
-/// What turning a model on or off the chat ladder did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatLadderChange {
-    /// The model already was as asked.
     Unchanged,
-    /// The model joined at this rung.
     TurnedOn(IntelligenceRung),
-    /// These rungs, every one that ran the model, went off.
     TurnedOff(Vec<IntelligenceRung>),
 }
 
 impl ChatLadderChange {
-    /// The change in a sentence, for a tool result or a log line.
     pub fn describe(&self, model: &str) -> String {
         match self {
             Self::Unchanged => format!("'{model}' already was as asked on the Lucidos Agent's ladder."),
@@ -47,7 +34,6 @@ impl ChatLadderChange {
     }
 }
 
-/// An override as the preference stores it.
 fn override_value(pairs: &[IntelligenceRung]) -> String {
     pairs
         .iter()
@@ -56,10 +42,6 @@ fn override_value(pairs: &[IntelligenceRung]) -> String {
         .join(", ")
 }
 
-/// Turn `model` on the chat ladder at the rung it joins at, or turn off
-/// every rung that runs it. A change writes the whole on-list as the owner's
-/// override. Refuses a model with no registry row, a retired one, and taking
-/// off the default or last model on the ladder.
 pub async fn set_model_on_chat_ladder(
     pool: &PgPool,
     event_bus: &EventBus,
@@ -74,7 +56,7 @@ pub async fn set_model_on_chat_ladder(
     } else {
         default_model(pool, routes, &served).await
     };
-    // Before the unchanged answer: a default off the ladder stays undeletable.
+    // INVARIANT: Before the unchanged answer: a default off the ladder stays undeletable.
     served.refuse_the_default(model, default.as_deref())?;
     if served.lists_model(model) == on {
         return Ok(ChatLadderChange::Unchanged);
@@ -107,9 +89,6 @@ pub async fn set_model_on_chat_ladder(
     Ok(change)
 }
 
-/// Delete a user model, taking it off the chat ladder first. Refuses when it
-/// is the default or the ladder's last model. Callers refuse a
-/// builtin before this.
 pub async fn delete_user_model(
     pool: &PgPool,
     event_bus: &EventBus,
@@ -123,7 +102,6 @@ pub async fn delete_user_model(
         .map_err(|e| format!("Failed to delete model '{model}': {e}"))
 }
 
-/// Set the default rung and keep a newly enabled rung in a customised ladder.
 pub async fn set_default_intelligence_rung(
     pool: &PgPool,
     event_bus: &EventBus,
@@ -169,6 +147,11 @@ pub async fn set_default_intelligence_rung(
             prefs::REASONING_CLAUDE_CODE.key(),
             rung.effort.clone(),
         ),
+        LadderSurface::Pi => (
+            prefs::MODEL_PI.key(),
+            prefs::REASONING_PI.key(),
+            rung.effort.clone(),
+        ),
         LadderSurface::Codex => (
             prefs::MODEL_CODEX.key(),
             prefs::REASONING_CODEX.key(),
@@ -185,7 +168,7 @@ pub async fn set_default_intelligence_rung(
                     .into_iter()
                     .map(|(model, effort)| IntelligenceRung::new(model, effort))
                     .collect();
-                // Work from the stored list so unavailable rungs and the old
+                // INVARIANT: Work from the stored list so unavailable rungs and the old
                 // default's read-time placement do not change what is saved.
                 let insert_at = pairs
                     .iter()
@@ -210,10 +193,6 @@ pub async fn set_default_intelligence_rung(
         .map_err(|e| e.to_string())
 }
 
-/// Copy from Lucidos Agent: write the chat rungs that are on into `target`'s
-/// override, once. Only pairs `target` offers survive, ordered on its
-/// profile. A copy equal to the shipped ladder clears the override instead.
-/// Returns the rungs now on. The chat override is only read.
 pub async fn copy_chat_ladder_to(
     pool: &PgPool,
     event_bus: &EventBus,
@@ -238,8 +217,6 @@ pub async fn copy_chat_ladder_to(
     Ok(pairs)
 }
 
-/// Save `pairs` as `surface`'s override. A list equal to the `shipped` rungs
-/// clears the override instead, so the ladder follows later shipped changes.
 async fn save_override(
     pool: &PgPool,
     event_bus: &EventBus,
@@ -264,9 +241,6 @@ async fn save_override(
     })
 }
 
-/// The model the default rung runs. Chat may store no default rung, and then
-/// its default selection names the model. A coding-agent ladder with no
-/// default rung has no default model.
 async fn default_model(
     pool: &PgPool,
     routes: &ModelRoutes,
@@ -282,8 +256,6 @@ async fn default_model(
     }
 }
 
-/// Turn on exactly `asked` on `surface`'s ladder, in its order. Returns the
-/// rungs now on. [`ladder::IntelligenceLadder::intelligence_rungs_set_to`] says what it refuses.
 pub async fn set_intelligence_rungs(
     pool: &PgPool,
     event_bus: &EventBus,
@@ -307,8 +279,6 @@ pub async fn set_intelligence_rungs(
     Ok(pairs)
 }
 
-/// Turn off every rung on `surface`'s ladder that runs `model`. Returns the
-/// rungs now on. [`ladder::IntelligenceLadder::intelligence_rungs_without`] says what it refuses.
 pub async fn remove_model_from_ladder(
     pool: &PgPool,
     event_bus: &EventBus,
@@ -332,10 +302,6 @@ pub async fn remove_model_from_ladder(
     Ok(pairs)
 }
 
-/// Sort by intelligence: write `surface`'s rungs that are on into its
-/// override, least to most intelligent on its profile. The same rungs stay
-/// on, and the off ones keep their shipped place. A sort equal to the shipped
-/// ladder clears the override instead. Returns the rungs now on.
 pub async fn sort_ladder(
     pool: &PgPool,
     event_bus: &EventBus,
@@ -363,10 +329,6 @@ pub async fn sort_ladder(
     Ok(pairs)
 }
 
-/// Turn the models a workspace had on before the chat ladder replaced
-/// `enabled` into its chat override, once. The migration snapshots them into
-/// `chat_ladder_upgrade_models`, and this empties it. An override the owner
-/// already set is never overwritten.
 pub async fn upgrade_from_enabled(pool: &PgPool, event_bus: &EventBus, routes: &ModelRoutes) {
     let enabled: Vec<String> = match sqlx::query_scalar(
         "SELECT model_id FROM chat_ladder_upgrade_models ORDER BY model_id",

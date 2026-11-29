@@ -1,20 +1,7 @@
-//! The plain-text form of a notification body, for the surfaces that cannot
-//! render markdown: the in-app toast, the macOS banner and the web push.
-//!
-//! The body is markdown, and the notification detail view renders it as such.
-//! An OS banner shows its text verbatim, so every `**` and `- ` the author
-//! wrote would reach the lock screen as literal characters.
-
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
-/// `markdown` with its markup removed and its structure kept as line breaks.
-///
-/// Blocks are separated by a blank line and list items start with a bullet.
-/// A link keeps its label and an image keeps its alt text. Raw HTML keeps its
-/// text and loses its tags, with `<br>` as a line break.
 pub fn plain_text_body(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
-    // One entry per open list: `Some(n)` is ordered and numbers from n.
     let mut lists: Vec<Option<u64>> = Vec::new();
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
@@ -28,7 +15,6 @@ pub fn plain_text_body(markdown: &str) -> String {
             Event::Start(Tag::List(first)) => lists.push(first),
             Event::End(TagEnd::List(_)) => {
                 lists.pop();
-                // A nested list ends inside its parent's item.
                 if lists.is_empty() {
                     end_block(&mut out);
                 } else {
@@ -69,8 +55,6 @@ pub fn plain_text_body(markdown: &str) -> String {
     out.trim().to_string()
 }
 
-/// Append the text of an HTML fragment: tags go, and `<br>` becomes a line
-/// break. An unclosed `<` is text, as the markdown renderer shows it.
 fn push_html_text(out: &mut String, html: &str) {
     let mut rest = html;
     while let Some(open) = rest.find('<') {
@@ -93,14 +77,12 @@ fn push_html_text(out: &mut String, html: &str) {
     out.push_str(rest);
 }
 
-/// Leave `out` at the start of a line.
 fn start_line(out: &mut String) {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
 }
 
-/// Close a block with one blank line, never more.
 fn end_block(out: &mut String) {
     let len = out.trim_end_matches('\n').len();
     out.truncate(len);

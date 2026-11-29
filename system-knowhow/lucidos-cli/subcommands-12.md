@@ -11,17 +11,18 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 Continue this thread in a *successor session*: a fresh session in this same thread, with a clean context. Use it when the user says "handoff this session" or picks an `Implement in a fresh session` option. In a Lucidos thread, advice from anywhere to run `/clear` or to write a handoff file means this too. Wraps `POST /api/v1/threads/:id/successor` for `$LUCIDOS_THREAD_ID`.
 
-1. **Write a *handoff narrative*** to a file outside the repo. It needs one markdown heading for each of: Outcomes, Decisions, Gotchas, State, Next step, Files. The engine names any it lacks and refuses the handoff.
+1. **Write the *handoff narrative*** to `.lucidos/handoff.md` in the current worktree.
+   Use these headings: Outcomes, Decisions, Gotchas, State, Next step, Files. The engine rejects a narrative with missing headings.
 2. **Run the command, then end your turn.** The successor session starts in this thread once the turn ends, and reads the narrative first.
 
 ```bash
-lucidos successor start --narrative "$TMPDIR/handoff.md"
+lucidos successor start --narrative .lucidos/handoff.md
 
 # At an automatic checkpoint, name it again, so the session skips that checkpoint:
-lucidos successor start --narrative "$TMPDIR/handoff.md" --at phase-commit --progress 2/5
+lucidos successor start --narrative .lucidos/handoff.md --at phase-commit --progress 2/5
 
 # Build on another rung (the plan card's pick), as `lucidos intelligence-ladder` prints it:
-lucidos successor start --narrative "$TMPDIR/handoff.md" \
+lucidos successor start --narrative .lucidos/handoff.md \
   --coding-agent-model <model id> --reasoning-effort <level>
 ```
 
@@ -29,7 +30,7 @@ lucidos successor start --narrative "$TMPDIR/handoff.md" \
 
 | Flag | Omitted |
 |---|---|
-| `--coding-agent <claude-code\|codex>` | this thread's backend |
+| `--coding-agent <claude-code\|codex\|pi>` | this thread's backend |
 | `--coding-agent-model <id>` | this thread's model on the same backend, else the backend's default implementer. Naming this thread's model without a `[1m]` suffix keeps its exact id, `[1m]` included, so the session reads the same prompt cache |
 | `--reasoning-effort <low\|medium\|high\|xhigh\|max>` | this thread's effort on the same backend while the new model accepts it, else the backend's default implementer |
 
@@ -41,7 +42,7 @@ What the handoff does:
 - **The current session ends with its turn**, and the successor session then starts in the same thread. Its first message is the narrative, and its `SessionStarted` records continuity `handoff`. Another message arriving first starts it too, with the narrative ahead of that message.
 - **Past the *context ceiling*, a natural turn end waits for input.** If ceiling re-entry interrupted running work, the agent’s narrative handoff starts after its turn instead. An engine brief keeps waiting. The input is a message, a finished task, a wake or a child's report. The input follows the narrative in the first message. Input that arrives meanwhile waits for the new session.
 - **The narrative ends on a "Still running" list**: the background tasks, event waits and working children the session leaves behind. Their results reach the new session.
-- **The backend may change.** A session on Claude Code may hand off to Codex, and back. The thread's backend follows its newest session.
+- **The backend may change.** A successor session can use Claude Code, Codex or Pi. The thread's backend follows its newest session.
 - **A parent sees nothing change.** It keeps waiting on this thread, and hears from it once, at the real end.
 - **No authority is needed**, and no permission card is ever asked for. A thread can hand off only itself.
 - **Refused** for a thread that is not a coding-agent thread, or an archived thread. An *integrated sub-thread* hands off like any other: its successor session keeps the branch its parent merges. A thread with a handoff already pending is refused with reason `handoff-pending`. A handoff past the context ceiling is refused with reason `ceiling-lifted` when a person raised the ceiling first. Hand off again if you still mean to. A second request racing a handoff waits for the first, then is refused.
@@ -70,13 +71,13 @@ A thread that is not idle is refused.
 
 ### `lucidos frontend-preview start [--thread-id <uuid>]` / `lucidos frontend-preview stop` / `lucidos frontend-preview status`
 
-Start, stop, or inspect the **frontend preview**: a Vite dev server the engine supervises inside a coding-agent worktree, on its own port. So a TypeScript or CSS change is visible in the real app **before Apply**. Wraps `POST /api/v1/frontend-preview/start` / `/stop` and `GET /api/v1/frontend-preview`. Development only, and refused on a packaged install.
+Start, stop, or inspect the **frontend preview**: a Vite dev server the engine supervises inside a coding-agent worktree, served through the gateway at `/~preview/<key>/<slug>/`. So a TypeScript or CSS change is visible in the real app **before Apply**. Wraps `POST /api/v1/frontend-preview/start` / `/stop` and `GET /api/v1/frontend-preview`. Development only, and refused on a packaged install.
 
 ```bash
 # Inside a coding-agent worktree: preview THIS thread's branch. --thread-id
 # defaults to $LUCIDOS_THREAD_ID, which every coding-agent subprocess carries.
 lucidos frontend-preview start
-# → Frontend preview running for thread <uuid> at https://localhost:6173/
+# → Frontend preview running for thread <uuid> at https://localhost:5251/~preview/<key>/<slug>/
 
 # Point it at a different thread's worktree (there is one slot, so this replaces
 # whatever was running).
@@ -97,13 +98,15 @@ lucidos frontend-preview stop
 - its dependencies were never provisioned;
 - no workspace gateway launched the engine. It answers only once Vite is actually serving, so the printed URL is live when you paste it into a reply.
 
-**The printed URL uses the host the CLI reached the engine on**, which from inside the worktree is `localhost`. That is right for the host machine and wrong for a phone. The in-app control (the coding-agent control menu's *Frontend preview* section) builds the URL from the page's own location, so it resolves on a tailnet. Point the user at that control rather than pasting a `localhost` URL. It also carries the device id, which the CLI cannot know. Without it the preview renders with none of that device's scoped preferences.
+**The printed URL uses the gateway origin the CLI reached.** The API returns a preview path, and the CLI joins it to that origin. A loopback URL still belongs to the host machine. Point phone and desktop users at the coding-agent control menu's *Frontend preview* section. Its **Open** action uses the page's own origin. The device id already belongs to that origin; no query parameter is needed.
 
-**Other devices reach the preview only when the gateway has a user certificate** (`LUCIDOS_TLS_CERT` / `LUCIDOS_TLS_KEY`). Without one, Vite serves `https://localhost` on the gateway machine alone, because the local certificate names nothing else. The status then carries `loopback_only: true`, and the in-app control says so instead of offering a dead link.
+**No extra port or preview certificate is needed.** Any device that can open the workspace through its gateway can open the preview there. Through a remote gateway, the pairing must be trusted: the peer's WIP code runs at the opening gateway's origin. An untrusted, unknown, old or stopped peer shows an explanation instead. A packaged opening gateway can relay a source gateway's preview; a packaged source gateway cannot start one.
+
+**Preview storage is separate:** dev bundles prefix localStorage keys and IndexedDB names with `preview:`, preserving the built client's drafts, outbox and preferences.
 
 The preview registers **no service worker** and cannot do push: a dev server emits unhashed module URLs a worker would cache past a hot update.
 
-**The preview needs a paired device.** It reaches the engine through the workspace gateway, and serves its own files only to a browser holding the gateway's device cookie. So it opens in a browser that already has Lucidos open, and answers 401 to anything else, a `curl` included. See ADR 0055 and ADR 0267.
+**The preview needs a paired device.** It reaches the engine through the workspace gateway, and serves its own files only to a browser holding the gateway's device cookie. So it opens in a browser that already has Lucidos open, and answers 401 to anything else, a `curl` included. The gateway gates HTML, modules and HMR, and strips credentials before proxying to Vite on its private Unix socket. See ADR 0828.
 
 ### `lucidos knowhow list`
 
@@ -130,7 +133,7 @@ $ lucidos knowhow read system-knowhow/building-an-app
 [END SYSTEM-KNOWHOW]
 ```
 
-**Why this exists.** The chat Lucidos Agent loads `system-knowhow/*.md` with its in-process `load_knowhow` tool, using the same id. An *app coding-agent thread* runs in a sparse-checkout *worktree* narrowed to one `data/apps/<id>/` folder, with neither the files nor that tool. This subcommand is how such a session (Claude Code or Codex) pulls the same guidance on demand:
+**Why this exists.** The chat Lucidos Agent loads `system-knowhow/*.md` with its in-process `load_knowhow` tool, using the same id. An *app coding-agent thread* runs in a sparse-checkout *worktree* narrowed to one `data/apps/<id>/` folder, with neither the files nor that tool. This subcommand is how such a session (Claude Code, Codex or Pi) pulls the same guidance on demand:
 
 - `system-knowhow/building-an-app`: when an app is the right answer, scaffolding defaults, common mistakes.
 - `system-knowhow/js-sdk`: the `lucidos.*` SDK surface.

@@ -58,6 +58,41 @@ async fn requested_chat_thread(bus: &EventBus) -> Uuid {
 }
 
 #[tokio::test]
+async fn integrated_read_request_leaves_review_to_the_parent() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = Uuid::new_v4();
+    emit_thread_message(&bus, parent, None, "Coordinate the work").await;
+
+    for (integrated, parent_report) in [(true, true), (false, true), (true, false)] {
+        let child = Uuid::new_v4();
+        emit_thread_message(&bus, child, Some(parent), "Write the report").await;
+        sqlx::query(
+            "UPDATE thread_summaries SET coding_agent_integrated = $2 WHERE thread_id = $1",
+        )
+        .bind(child)
+        .bind(integrated)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        emit(
+            &bus,
+            child,
+            ThreadEvent::ThreadReadRequested { parent_report },
+        )
+        .await;
+        assert_eq!(
+            read_requested(&pool, child).await,
+            !(integrated && parent_report)
+        );
+    }
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn a_request_sets_the_flag_and_a_sighting_clears_it() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
@@ -413,6 +448,29 @@ async fn work_held_for_a_harden_drops_the_request() {
     )
     .await;
     assert!(!read_requested(&pool, child).await);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn integrated_hardening_hold_preserves_the_users_read_request() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+
+    let child = requested_coding_agent_thread(&bus, &pool).await;
+    sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE WHERE thread_id = $1")
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+    emit(
+        &bus,
+        child,
+        withheld(crate::engine::thread_events::UnproposedReason::HardeningMissing),
+    )
+    .await;
+    assert!(read_requested(&pool, child).await);
 
     pool.close().await;
     teardown_test_db(&db_name).await;

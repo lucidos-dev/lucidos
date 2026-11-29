@@ -38,6 +38,17 @@ describe('the prompt dialog\'s field', () => {
     expect((await drawn()).value).toBe('Old');
   });
 
+  it('seeds a replacement prompt without keeping the first prompt’s draft', async () => {
+    const first = showPrompt('Name it.', { defaultValue: 'Old' });
+    const originalField = await drawn();
+    originalField.value = 'Draft';
+
+    act(() => { void showPrompt('Name the next one.', { defaultValue: 'New' }); });
+    expect(await first).toBeNull();
+    expect(field()).toBe(originalField);
+    expect(originalField.value).toBe('New');
+  });
+
   it('keeps text typed right after it draws, and submits it', async () => {
     const answer = showPrompt('Name it.', { defaultValue: 'Old' });
     (await drawn()).value = 'Typed';

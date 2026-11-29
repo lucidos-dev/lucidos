@@ -102,7 +102,7 @@ export function resolvedRoute(modelId: string): RouteInfo | undefined {
     : undefined;
   return preferred
     ?? row.routes.find((r) => isProviderConfigured(r.provider))
-    ?? row.routes.find((r) => r.provider !== 'chatgpt-plan')
+    ?? row.routes.find((r) => r.provider !== 'chatgpt-plan' && r.provider !== 'github-copilot')
     ?? row.routes[0];
 }
 

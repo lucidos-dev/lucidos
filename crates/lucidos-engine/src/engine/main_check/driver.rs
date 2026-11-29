@@ -1,4 +1,4 @@
-//! The main check's driver: one task owns the scheduler and takes one message
+//! INVARIANT: The main check's driver: one task owns the scheduler and takes one message
 //! at a time, so a landing, a verdict and a Close never race.
 //!
 //! It emits the main check's events, runs each check's child, opens the fix
@@ -31,7 +31,6 @@ use crate::engine::handoff_state::{lineage_root, successor_thread_of, MAX_HANDOF
 use crate::engine::thread_events::MessageOrigin;
 use crate::engine::until_restored::UntilRestored;
 
-/// What the driver hears.
 pub(crate) enum MainCheckMsg {
     SampleWork,
     #[cfg(test)]
@@ -43,87 +42,66 @@ pub(crate) enum MainCheckMsg {
         actor: Option<MessageOrigin>,
         reply: oneshot::Sender<Result<(), CloseRefusal>>,
     },
-    /// A Lucidos-source change landed on `main`: from `thread_id` through the
-    /// lane here, or from another gateway, followed from `origin`. `pre_sha`
-    /// is `main` before it.
     Landed {
         thread_id: Option<Uuid>,
         pre_sha: Option<String>,
     },
-    /// The running check's workflow run started.
     RunLinked {
         check_id: Uuid,
         link: RunLink,
     },
-    /// The running check's first test job started.
     TestsStarted {
         check_id: Uuid,
     },
-    /// The running check's child ended.
     Ended {
         check_id: Uuid,
         report: RunReport,
     },
-    /// The maintainer closes the red.
     Close {
         actor: Option<MessageOrigin>,
         reply: oneshot::Sender<Result<(), CloseRefusal>>,
     },
-    /// The main-check setting may have changed.
     SettingChanged,
-    /// Rebuild from events after a restart. The driver handles nothing
+    /// INVARIANT: Rebuild from events after a restart. The driver handles nothing
     /// before it succeeds (`UntilRestored`): a landing that came first would
     /// start a check on an empty scheduler, even while main is red.
     Restore,
 }
 
-/// What the driver asks of the engine.
 pub(crate) struct DriverHooks {
-    /// Send a fix thread, red or flaky, its first prompt.
     pub(crate) open_fix_thread: Box<dyn Fn(FixThreadOpening) + Send + Sync>,
-    /// Publish a changed snapshot to clients.
     pub(crate) publish: Box<dyn Fn(MainCheckSnapshot) + Send + Sync>,
 }
 
-/// Where the driver works.
 pub(crate) struct DriverSetup {
     pub(crate) pool: sqlx::PgPool,
     pub(crate) bus: EventBus,
     pub(crate) repo_root: PathBuf,
     pub(crate) command: MainCheckCommand,
-    /// For the thread links in a fix thread's prompt.
     pub(crate) workspace_name: String,
     pub(crate) tx: UnboundedSender<MainCheckMsg>,
     pub(crate) runner: Arc<RunnerSlot>,
 }
 
-/// The reason a check the engine's restart cut off is abandoned with.
 pub(crate) const ENGINE_RESTARTED: &str = "The engine restarted while the check ran.";
-/// The mirror's remote, as `E2E_GITHUB_REMOTE` in `scripts/lib/e2e_github.sh`
+/// INVARIANT: The mirror's remote, as `E2E_GITHUB_REMOTE` in `scripts/lib/e2e_github.sh`
 /// names it.
 const MIRROR_REMOTE: &str = "lucidos";
-/// The release library GitHub mode strips with. The public mirror lacks it.
 const RELEASE_LIB: &str = "scripts/lib/release_tree.sh";
 
 pub(crate) struct Driver {
     setup: DriverSetup,
     hooks: DriverHooks,
     check: MainCheck,
-    /// Why this checkout cannot run a check, read again at each landing.
     unavailable: Option<String>,
     setting: MainCheckSetting,
-    /// The running check's workflow run, once its child names it.
     run_link: Option<RunLink>,
-    /// The running check's tests started, so a newer `main` no longer
+    /// INVARIANT: The running check's tests started, so a newer `main` no longer
     /// cancels it. True when unknown: an unknown never cancels.
     tests_started: bool,
     published: Option<MainCheckSnapshot>,
-    /// `main` as git last read it. `None` once a landing moved it unread.
     main: Option<String>,
-    /// Every message waits here until recovery restored the check.
     until_restored: UntilRestored<MainCheckMsg>,
-    /// The restore came, but its recovery query failed. The gate stays shut,
-    /// and each message retries the restore first.
     restore_failed: bool,
     admission: Admission,
     notified_red: Option<Uuid>,
@@ -156,8 +134,6 @@ impl Driver {
         }
     }
 
-    /// Take one message off the channel. Until a restore succeeds it only
-    /// waits.
     pub(crate) async fn deliver(&mut self, msg: MainCheckMsg) {
         if self.restore_failed && !matches!(msg, MainCheckMsg::Restore) {
             self.pass_gate(MainCheckMsg::Restore).await;
@@ -169,7 +145,7 @@ impl Driver {
         self.pass_gate(msg).await;
     }
 
-    /// Keep a message until a restore succeeds. A Close answers at once
+    /// INVARIANT: Keep a message until a restore succeeds. A Close answers at once
     /// instead: held, the maintainer's request would wait for the next landing.
     fn hold_after_failed_restore(&mut self, msg: MainCheckMsg) {
         match msg {
@@ -188,8 +164,6 @@ impl Driver {
         while let Some(msg) = admitted.next() {
             self.handle(msg).await;
             if self.restore_failed {
-                // What waited must not meet the empty scheduler a failed
-                // restore leaves.
                 self.until_restored = UntilRestored::default();
                 for held in admitted.by_ref() {
                     self.hold_after_failed_restore(held);
@@ -276,7 +250,7 @@ impl Driver {
         }
     }
 
-    /// Every landing reaches the scheduler, so a fix still closes its red and
+    /// INVARIANT: Every landing reaches the scheduler, so a fix still closes its red and
     /// nothing that landed is forgotten. Only starting a check needs `main`
     /// and a checkout that can run one.
     async fn landed(&mut self, thread_id: Option<Uuid>, pre_sha: Option<String>) {
@@ -326,8 +300,6 @@ impl Driver {
         self.carry_out(effects, None).await;
     }
 
-    /// Read the setting and why this checkout cannot run a check. Both can
-    /// change between landings. An unreadable setting keeps the last one.
     async fn read_setting(&mut self) {
         self.unavailable =
             unavailable_reason(&self.setup.repo_root, &self.setup.command.program).await;
@@ -344,9 +316,6 @@ impl Driver {
         }
     }
 
-    /// A newer `main` cancels a check whose tests have not started, and the
-    /// next check starts on it (ADR 0694). A check whose tests started runs to
-    /// its verdict, and the newer `main` waits for the next check.
     async fn supersede_building(&mut self, main: Option<&str>) -> Vec<Effect> {
         let (Some(running), Some(main)) = (self.check.running().cloned(), main) else {
             return Vec::new();
@@ -381,8 +350,6 @@ impl Driver {
         self.setting != MainCheckSetting::Here
     }
 
-    /// A changed setting holds starts, or lifts the hold and starts what
-    /// landed meanwhile.
     async fn setting_changed(&mut self) {
         self.read_setting().await;
         let main = match self.unavailable {
@@ -397,7 +364,7 @@ impl Driver {
         self.carry_out(effects, None).await;
     }
 
-    /// The running check's run started. It goes on record before a stop may
+    /// INVARIANT: The running check's run started. It goes on record before a stop may
     /// detach from it, so a restart always finds the run it left going.
     async fn run_linked(&mut self, check_id: Uuid, link: RunLink) {
         if self.check.running().is_none_or(|r| r.check_id != check_id)
@@ -562,8 +529,6 @@ impl Driver {
         }
     }
 
-    /// The repair owning this pass's flaky findings. Archived or deleted flaky
-    /// repairs are forgotten before this pass chooses an owner.
     async fn flaky_fix_to_open(&mut self, flaky: &[FailedTest]) -> Option<Uuid> {
         if flaky.is_empty() {
             return None;
@@ -591,11 +556,6 @@ impl Driver {
         Ok(())
     }
 
-    /// Rebuild from events. A check the restart cut off reattaches to its run
-    /// when the run is on record, and is abandoned otherwise. A red whose fix
-    /// already landed closes. Unprompted repairs remain waiting for admission.
-    /// Nothing here starts a check or a repair. A
-    /// failed recovery query leaves the restore to the next message.
     pub(crate) async fn restore(&mut self) {
         self.read_setting().await;
         if let Err(error) = settle_restored_checks(&self.setup.pool, &self.setup.bus).await {
@@ -614,7 +574,6 @@ impl Driver {
         self.restore_failed = false;
         let recovered = fold(&records);
         self.check = recovered.check;
-        // A freshly folded check holds nothing, so this starts nothing.
         let _ = self
             .check
             .hold_starts(self.starts_held(), None, Uuid::new_v4());
@@ -643,8 +602,6 @@ impl Driver {
         self.refresh_repair().await;
     }
 
-    /// Pick up the run an earlier engine left going. A checkout that cannot
-    /// run the check abandons it instead.
     async fn reattach(&mut self, range: CheckRange, link: RunLink) {
         if let Some(reason) = self.unavailable.clone() {
             log_legacy!(
@@ -684,7 +641,7 @@ impl Driver {
         self.repair_owner.is_some() && !self.repair_running
     }
 
-    /// A waiting repair may start by itself: only under `here`. Fix now
+    /// INVARIANT: A waiting repair may start by itself: only under `here`. Fix now
     /// still starts one under any setting.
     pub(crate) fn repair_admits(&self) -> bool {
         self.repair_waits() && self.setting == MainCheckSetting::Here
@@ -831,7 +788,7 @@ impl Driver {
             started_by,
             actor,
         };
-        // A failed durable write cannot authorize paid work.
+        // INVARIANT: A failed durable write cannot authorize paid work.
         if let Err(error) = self.setup.bus.emit(BusEvent::System(event)).await {
             log_legacy!(
                 "[MainCheck] repair admission could not be recorded: {}",
@@ -956,8 +913,6 @@ impl Driver {
             .await;
     }
 
-    /// `main` as git reads it now, kept for [`Self::main_now`]. `None` when
-    /// git could not read it.
     async fn read_main(&mut self) -> Option<String> {
         let read = branch_head_sha(&self.setup.repo_root, "main").await;
         if read.is_some() {
@@ -966,17 +921,12 @@ impl Driver {
         read
     }
 
-    /// `main` now, or as git last read it when git cannot read it now. Only
-    /// a landing moves `main`, and each landing reads it again.
     async fn main_now(&mut self) -> Option<String> {
         let read = self.read_main().await;
         read.or_else(|| self.main.clone())
     }
 }
 
-/// The repair prompt's last part: arm an *event wait* on this repair's red,
-/// what each delivery means, and standing it down at hand-off (ADR 0694).
-/// A live wait withholds Apply, and checks before the fix lands cannot judge it.
 pub(super) fn repair_wait_instructions(owner: Uuid) -> String {
     format!(
         "\nLater checks report to this repair while you work. First, arm an event wait on them:\n\
@@ -1000,9 +950,6 @@ pub(super) fn repair_wait_instructions(owner: Uuid) -> String {
     )
 }
 
-/// Why this checkout cannot run the main check, or `None` when it can: it
-/// needs the check script, the private release library and the mirror's
-/// remote.
 pub(crate) async fn unavailable_reason(repo_root: &Path, program: &Path) -> Option<String> {
     if !program.is_file() {
         return Some(format!("this checkout has no {}", program.display()));
@@ -1016,8 +963,6 @@ pub(crate) async fn unavailable_reason(repo_root: &Path, program: &Path) -> Opti
     missing_remote_reason(has_remote)
 }
 
-/// Why the mirror's remote rules a check out. An unknown answer is no
-/// missing remote: a check that cannot push only costs a no-verdict run.
 fn missing_remote_reason(has_remote: GitAnswer) -> Option<String> {
     if has_remote.or_unknown(true) {
         return None;
@@ -1027,22 +972,16 @@ fn missing_remote_reason(has_remote: GitAnswer) -> Option<String> {
     ))
 }
 
-/// What the event log holds of a fix thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FixThreadTrace {
-    /// It has events, so its prompt went out.
     Prompted,
-    /// It has events, and the maintainer's last word on it was to archive it.
     Archived,
-    /// The maintainer deleted it. `ThreadsDeleted` is the only trace a delete
+    /// INVARIANT: The maintainer deleted it. `ThreadsDeleted` is the only trace a delete
     /// leaves, so the thread must not come back.
     Deleted,
-    /// Nothing at all: the restart came before its prompt.
     Unprompted,
 }
 
-/// The thread a landing counts for: a successor's landing is its first
-/// thread's work. An unreadable chain counts for the landing thread itself.
 async fn landing_thread(pool: &sqlx::PgPool, thread_id: Uuid) -> Uuid {
     lineage_root(pool, thread_id).await.unwrap_or_else(|e| {
         log_legacy!(
@@ -1054,8 +993,6 @@ async fn landing_thread(pool: &sqlx::PgPool, thread_id: Uuid) -> Uuid {
     })
 }
 
-/// What the log holds of a fix thread, following its handoffs: a thread that
-/// archived itself for a successor is still worked on, by the successor.
 async fn fix_thread_trace(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -1102,7 +1039,6 @@ async fn own_fix_thread_trace(
     })
 }
 
-/// Only a check begun in the current generation retains automation authority.
 async fn permits_fix_recovery(pool: &sqlx::PgPool, check_id: Uuid) -> Result<bool, sqlx::Error> {
     let Some(boundary) = crate::core::snapshot::boundary::read(pool).await? else {
         return Ok(true);
@@ -1113,7 +1049,7 @@ async fn permits_fix_recovery(pool: &sqlx::PgPool, check_id: Uuid) -> Result<boo
     Ok(first.is_some_and(|sequence| sequence > boundary.event_sequence))
 }
 
-/// Settle archived checks before any boot subscriber can dispatch. Keeping
+/// INVARIANT: Settle archived checks before any boot subscriber can dispatch. Keeping
 /// this independent of Driver construction lets first boot fail closed.
 pub(crate) async fn settle_restored_checks(
     pool: &sqlx::PgPool,
@@ -1144,8 +1080,6 @@ pub(crate) async fn settle_restored_checks(
     Ok(())
 }
 
-/// Every event the main check's state depends on, oldest first, with a
-/// synthetic observation at the durable restore floor to expire owed work.
 pub(super) async fn load_records(pool: &sqlx::PgPool) -> Result<Vec<MainCheckRecord>, sqlx::Error> {
     let mut boundary = crate::core::snapshot::boundary::read(pool).await?;
     let rows: Vec<(String, serde_json::Value, Option<Uuid>, i64)> = sqlx::query_as(
@@ -1186,15 +1120,12 @@ pub(super) async fn load_records(pool: &sqlx::PgPool) -> Result<Vec<MainCheckRec
     Ok(records)
 }
 
-/// The list of tests under `name` in an event's data, empty when absent.
 fn failed_tests(data: Option<&serde_json::Value>, name: &str) -> Vec<FailedTest> {
     data.and_then(|d| d.get(name))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default()
 }
 
-/// One stored event as a [`MainCheckRecord`]. Thread events store their
-/// fields flat, system events under `data`.
 fn record(
     event_type: &str,
     payload: &serde_json::Value,
@@ -1270,8 +1201,6 @@ fn record(
 mod tests {
     use super::*;
 
-    /// A `MainCheckFailed` row written before `failures` existed still replays,
-    /// with none. A row that carries them replays them.
     #[test]
     fn a_failed_row_replays_with_or_without_failures() {
         let check_id = Uuid::new_v4();
@@ -1301,7 +1230,6 @@ mod tests {
         );
     }
 
-    /// A `git remote` that timed out never reads as a missing remote.
     #[test]
     fn an_unknown_remote_answer_is_no_missing_remote() {
         assert_eq!(missing_remote_reason(GitAnswer::Unknown), None);
@@ -1312,7 +1240,6 @@ mod tests {
     mod guard_tests {
         use super::*;
 
-        /// The remote and the library are the shell's, word for word.
         #[test]
         fn the_preconditions_match_the_e2e_driver() {
             let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

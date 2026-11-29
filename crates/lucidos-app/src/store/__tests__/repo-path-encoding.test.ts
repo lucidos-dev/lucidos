@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { encodeRepoPath, parseRepoPath } from '../store';
+import { encodeRepoPath, parseRepoPath } from '../repoPath';
+import repoPath from '../repoPath.ts?raw';
+import { stripComments } from './sourceScan';
+
+it('keeps the repo locator codec a leaf so path utilities do not load the store', () => {
+  expect(stripComments(repoPath)).not.toMatch(/\bimport(?:\s*['"{*(]|\s+(?!type\b)[\w$])/);
+  expect(stripComments(repoPath)).not.toMatch(/\bexport\s+(?:\*|\{[^}]*\})\s+from\s+['"]/);
+});
 
 describe('encodeRepoPath / parseRepoPath', () => {
   it('round-trips file mode', () => {

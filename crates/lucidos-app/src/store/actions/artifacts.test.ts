@@ -391,11 +391,10 @@ describe('loadArtifacts keeps the newest answer', () => {
   it('retries a list whose last load failed', async () => {
     mockListArtifacts.mockResolvedValue({ artifacts: ['artifacts/a.md'] });
     const { artifacts } = await import('../store');
-    const { refreshArtifacts, loadArtifacts } = await import('./artifacts');
+    const { refreshArtifacts } = await import('./artifacts');
     artifacts.value = { status: 'failed', error: 'Request timed out after 10000ms' };
     refreshArtifacts();
-    await loadArtifacts();
-    expect(artifacts.value).toEqual({ status: 'loaded', data: ['artifacts/a.md'] });
+    await vi.waitFor(() => expect(artifacts.value).toEqual({ status: 'loaded', data: ['artifacts/a.md'] }));
   });
 
   it('keeps the loaded value when a refresh lists the same paths', async () => {

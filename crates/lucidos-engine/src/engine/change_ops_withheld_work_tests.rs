@@ -1,7 +1,3 @@
-//! What a turn end does with work it does not propose (ADR 0400), at the
-//! free functions the engine methods wrap: the plan hold, the unfinished turn,
-//! and Bring back of an incomplete set-aside row.
-
 use super::*;
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::git_ops::git_cmd;
@@ -13,7 +9,6 @@ use crate::test_support::{
 
 const BRANCH: &str = "claude-code/withheld-work";
 
-/// A coding-agent thread on `BRANCH`, with `a.txt` committed beyond main.
 async fn thread_with_work(bus: &EventBus) -> (tempfile::TempDir, PathBuf, Uuid) {
     let (tmp, repo, wt) = make_repo_and_worktree(BRANCH).await;
     std::fs::write(wt.join("a.txt"), "work").unwrap();
@@ -102,7 +97,6 @@ fn files(names: &[&str]) -> Vec<String> {
     names.iter().map(|n| n.to_string()).collect()
 }
 
-/// The hold [`withhold_unready`] put on a proposal, if any.
 async fn hold_of(
     pool: &sqlx::PgPool,
     bus: &EventBus,
@@ -122,9 +116,6 @@ async fn hold_of(
     }
 }
 
-/// I3: a plan hold proposes nothing and announces exactly one
-/// `ProposalWithheld`, carrying the branch, its files and the hold's reason.
-/// Once the marker satisfies the floor, the proposal goes ahead unannounced.
 #[tokio::test]
 async fn a_plan_hold_announces_the_branch_files_and_reason_once() {
     let (pool, db) = setup_test_db().await;
@@ -182,9 +173,6 @@ async fn a_plan_hold_announces_the_branch_files_and_reason_once() {
     teardown_test_db(&db).await;
 }
 
-/// A planned branch that never ran `/harden` proposes nothing: Apply would
-/// harden it first, so it is not ready. A branch that lands only a plan is
-/// never held for hardening, under either marker kind.
 #[tokio::test]
 async fn unhardened_work_is_held_but_a_plan_alone_is_not() {
     use crate::engine::git_ops::{record_hardened, record_planned, PlanMarkerKind};
@@ -246,10 +234,6 @@ async fn unhardened_work_is_held_but_a_plan_alone_is_not() {
     teardown_test_db(&db).await;
 }
 
-/// A turn that handed off withdraws the pending change even when it still
-/// carries all the work. So no Apply or Review shows before the successor
-/// session starts. Nothing is announced. A branch with no open change gets no
-/// write, and a set-aside change the branch has not moved past stays put.
 #[tokio::test]
 async fn handed_off_work_withdraws_the_pending_change_unannounced() {
     let (pool, db) = setup_test_db().await;
@@ -280,7 +264,6 @@ async fn handed_off_work_withdraws_the_pending_change_unannounced() {
     );
     assert_eq!(payloads(&pool, thread_id, "ChangeWithdrawn").await.len(), 1);
 
-    // The idle that set it aside recorded the head it covers.
     let parked = Uuid::new_v4();
     emit(&bus, thread_id, proposed(parked, "plan", &plan, true)).await;
     emit(
@@ -311,8 +294,6 @@ async fn handed_off_work_withdraws_the_pending_change_unannounced() {
         "a set-aside change stays where the user put it"
     );
 
-    // A turn that committed past it withdraws it, or Apply would merge
-    // commits it never covered.
     let wt = repo.parent().unwrap().join("wt");
     std::fs::write(wt.join("b.txt"), "more").unwrap();
     git_cmd(&["add", "."], &wt).await.unwrap();
@@ -328,7 +309,6 @@ async fn handed_off_work_withdraws_the_pending_change_unannounced() {
     teardown_test_db(&db).await;
 }
 
-/// The branch head, as a marker records it.
 async fn branch_head(repo: &std::path::Path) -> String {
     String::from_utf8(git_cmd(&["rev-parse", BRANCH], repo).await.unwrap().stdout)
         .unwrap()
@@ -336,10 +316,6 @@ async fn branch_head(repo: &std::path::Path) -> String {
         .to_string()
 }
 
-/// An integrated sub-thread proposes no code. Without a fresh marker its work
-/// waits for hardening, as independent work does. With a fresh marker of
-/// either tier it is handed up as `integrated_into_parent`, and no
-/// `ChangeProposed` is ever written. A plan alone proposes normally.
 #[tokio::test]
 async fn an_integrated_child_hands_up_hardened_work_and_never_proposes() {
     use crate::engine::git_ops::{record_hardened, record_planned, HardenTier, PlanMarkerKind};
@@ -421,8 +397,6 @@ async fn an_integrated_child_hands_up_hardened_work_and_never_proposes() {
         .await
         .is_empty());
 
-    // A plan alone needs no hardening, and no parent would ever be told of
-    // it, so it proposes like independent work.
     let plan = files(&["docs/plans/2026-10-13-x.md"]);
     assert_eq!(
         hold_of(&pool, &bus, &input(thread_id, &repo_str, "plan", &plan)).await,
@@ -433,9 +407,6 @@ async fn an_integrated_child_hands_up_hardened_work_and_never_proposes() {
     teardown_test_db(&db).await;
 }
 
-/// A fast marker certifies only an integrated sub-thread. Independent work
-/// that carries one is still held as `hardening_missing`, and Apply still
-/// has to harden it first.
 #[tokio::test]
 async fn an_independent_branch_with_only_a_fast_marker_is_not_hardened() {
     use crate::engine::git_ops::{
@@ -480,9 +451,6 @@ async fn an_independent_branch_with_only_a_fast_marker_is_not_hardened() {
     teardown_test_db(&db).await;
 }
 
-/// I4: an unfinished turn that committed past a pending change withdraws it,
-/// so Apply can never merge the partial commits. The work lands unproposed
-/// for `turn_incomplete`, and the branch keeps every commit (I5).
 #[tokio::test]
 async fn an_unfinished_turn_past_a_pending_change_withdraws_it() {
     let (pool, db) = setup_test_db().await;
@@ -534,9 +502,6 @@ async fn an_unfinished_turn_past_a_pending_change_withdraws_it() {
     teardown_test_db(&db).await;
 }
 
-/// I4: an unfinished turn that added nothing past a pending change leaves it
-/// pending, since Apply would merge exactly what was proposed. Nothing is
-/// announced, because the change still carries all the work.
 #[tokio::test]
 async fn an_unfinished_turn_with_no_new_commits_keeps_the_pending_change() {
     let (pool, db) = setup_test_db().await;
@@ -570,8 +535,6 @@ async fn an_unfinished_turn_with_no_new_commits_keeps_the_pending_change() {
     teardown_test_db(&db).await;
 }
 
-/// I4: an amend or an auto-commit can move the branch and keep the files and
-/// the description. A moved branch withdraws the change all the same.
 #[tokio::test]
 async fn an_unfinished_turn_that_moved_the_branch_withdraws_even_with_the_same_files() {
     let (pool, db) = setup_test_db().await;
@@ -599,8 +562,6 @@ async fn an_unfinished_turn_that_moved_the_branch_withdraws_even_with_the_same_f
     teardown_test_db(&db).await;
 }
 
-/// I4: a set-aside change the stopped turn committed past is withdrawn too, so
-/// Bring back cannot make the partial commits applicable.
 #[tokio::test]
 async fn an_unfinished_turn_withdraws_a_set_aside_change_it_moved_past() {
     let (pool, db) = setup_test_db().await;
@@ -631,8 +592,6 @@ async fn an_unfinished_turn_withdraws_a_set_aside_change_it_moved_past() {
     teardown_test_db(&db).await;
 }
 
-/// The branch counts as moved unless the last idle that recorded a head
-/// recorded its current one. No idle, or an unreadable head, counts as moved.
 #[tokio::test]
 async fn the_branch_moved_unless_the_last_idle_recorded_its_head() {
     let (pool, db) = setup_test_db().await;
@@ -676,7 +635,6 @@ async fn the_branch_moved_unless_the_last_idle_recorded_its_head() {
     teardown_test_db(&db).await;
 }
 
-/// I4: an unfinished turn with no change on its branch creates none.
 #[tokio::test]
 async fn an_unfinished_turn_never_creates_a_pending_change() {
     let (pool, db) = setup_test_db().await;
@@ -710,9 +668,6 @@ async fn an_unfinished_turn_never_creates_a_pending_change() {
     teardown_test_db(&db).await;
 }
 
-/// Bring back of an incomplete set-aside row withdraws it rather than making
-/// it pending, surfaces the thread, and reads how the last turn ended. An
-/// unfinished turn's work is then withheld, never proposed (decision 17).
 #[tokio::test]
 async fn bring_back_withdraws_an_incomplete_set_aside_row_and_redecides_it() {
     let stopped = ThreadEvent::ResponseCanceled {
@@ -776,9 +731,6 @@ async fn bring_back_withdraws_an_incomplete_set_aside_row_and_redecides_it() {
     }
 }
 
-/// The engine method routes an incomplete row through the withdrawal and then
-/// re-decides with its answer. A plain `ChangeBroughtBack` there would make
-/// unfinished work pending again.
 #[test]
 fn bring_back_redecides_an_incomplete_row_instead_of_restoring_it() {
     let src = include_str!("change_ops/set_aside.rs");
@@ -805,7 +757,6 @@ fn bring_back_redecides_an_incomplete_row_instead_of_restoring_it() {
     assert!(!arm.contains("ChangeBroughtBack"));
 }
 
-/// An unfinished turn routes through the withholding, never the proposal.
 #[test]
 fn propose_turn_work_withholds_every_unfinished_turn() {
     let src = include_str!("change_ops/propose.rs");
@@ -821,10 +772,6 @@ fn propose_turn_work_withholds_every_unfinished_turn() {
     assert_eq!(body.matches("propose_change(").count(), 1);
 }
 
-/// A held turn end that committed past an open change withdraws it, or Apply
-/// would merge commits the change never covered: an abnormal session end
-/// proposes as hardened and then consumes the marker. An open change that
-/// still carries all the work stands as the branch's proposal.
 #[tokio::test]
 async fn a_hold_withdraws_an_open_change_the_turn_committed_past() {
     use crate::engine::git_ops::{record_planned, PlanMarkerKind};
@@ -852,7 +799,6 @@ async fn a_hold_withdraws_an_open_change_the_turn_committed_past() {
         *h = true;
     }
     emit(&bus, thread_id, hardened).await;
-    // The idle that proposed it recorded the head it covers.
     let head = String::from_utf8(git_cmd(&["rev-parse", BRANCH], &repo).await.unwrap().stdout)
         .unwrap()
         .trim()
@@ -920,9 +866,6 @@ async fn a_hold_withdraws_an_open_change_the_turn_committed_past() {
     teardown_test_db(&db).await;
 }
 
-/// A queued change is frozen. A turn that commits past it proposes nothing
-/// and withdraws nothing: its work waits as `awaiting_landing`. Once the
-/// change lands, the next decision proposes again.
 #[tokio::test]
 async fn work_after_a_queued_change_waits_for_its_landing() {
     let (pool, db) = setup_test_db().await;
@@ -1034,9 +977,6 @@ async fn a_hold_the_agent_will_reenter_announces_no_owner_action() {
     teardown_test_db(&db).await;
 }
 
-/// A hook on `ChangeProposed` refuses a turn end's proposal before anything
-/// else moves. A pending sibling on another branch survives. The work is
-/// withheld as `hook_refused`, which withdraws the open change it moved past.
 #[tokio::test]
 async fn a_refusing_hook_withholds_a_proposal_and_keeps_its_sibling() {
     use crate::engine::git_ops::{record_hardened, record_planned, HardenTier, PlanMarkerKind};
@@ -1101,5 +1041,55 @@ async fn a_refusing_hook_withholds_a_proposal_and_keeps_its_sibling() {
     assert_eq!(hook_refusals(&pool, "require-a-plan").await, 1);
 
     pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_plan_shadow_hook_sees_both_proposal_verdicts_without_enforcing() {
+    use crate::core::event_hooks::PROPOSAL_CHECK_EVENT;
+    use crate::engine::git_ops::{record_planned, PlanMarkerKind};
+    use crate::test_support::{hook_refusals, install_refusing_hook};
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (_tmp, repo, thread_id) = thread_with_work(&bus).await;
+    let repo_str = repo.to_string_lossy().to_string();
+    let plan = files(&["docs/plans/example.md"]);
+    let slug = "shadow-plan";
+    let asker = install_refusing_hook(&bus, slug, PROPOSAL_CHECK_EVENT, "shadow refused").await;
+
+    let hold = hold_of(&pool, &bus, &input(thread_id, &repo_str, "work", &plan)).await;
+    assert_eq!(hold, Some(ProposalHold::Plan(PlanHold::Missing)));
+
+    record_planned(
+        &pool,
+        &repo,
+        BRANCH,
+        PlanMarkerKind::Planned,
+        None,
+        None,
+        &[],
+        "abc",
+    )
+    .await
+    .unwrap();
+    let hold = hold_of(&pool, &bus, &input(thread_id, &repo_str, "work", &plan)).await;
+    assert_eq!(hold, None);
+
+    let asked = asker.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[0].payload["change_context"]["plan_marker"]["state"],
+        "missing"
+    );
+    assert_eq!(
+        asked[1].payload["change_context"]["plan_marker"]["kind"],
+        "planned"
+    );
+    assert_eq!(
+        asked[1].payload["change_context"]["landing_files"],
+        serde_json::json!(plan)
+    );
+    assert_eq!(hook_refusals(&pool, slug).await, 0);
     teardown_test_db(&db).await;
 }

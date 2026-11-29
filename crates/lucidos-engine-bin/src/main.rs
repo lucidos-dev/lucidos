@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
 
+mod tcp_boot;
+
 const TEARDOWN_DEADLINE: Duration = Duration::from_secs(20);
 
 fn arm_teardown_deadline(deadline: Duration, on_expiry: impl FnOnce() + Send + 'static) {
@@ -82,6 +84,10 @@ async fn shutdown_signal(
     engine.abort_in_flight_for_restart(teardown_actor).await;
 
     engine.settle_running_background_tasks_at_teardown().await;
+    engine
+        .terminals
+        .teardown(lucidos_engine::engine::bash_background_recovery::REAP_WAIT)
+        .await;
 
     engine.shutdown_agent_sessions().await;
     engine.shutdown_active_threads().await;
@@ -242,38 +248,23 @@ async fn run_preflight() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     Ok(())
 }
 
-async fn resolve_bind_choice(engine: &SharedEngine) -> net_config::BindChoice {
-    let loopback_signal = std::env::var("LUCIDOS_BIND_LOOPBACK")
-        .is_ok_and(|v| lucidos_engine::core::prefs::env_switch_is_on(&v));
-    let bind_addr_env = std::env::var("LUCIDOS_BIND_ADDR").ok();
-    let bind_all_env = std::env::var("LUCIDOS_BIND_ALL").ok();
-    let net = net_config::read_network_toml();
-    let per_workspace_bind = if !loopback_signal && !net.engine_inherit {
-        match lucidos_engine::core::prefs::NETWORK_BIND
-            .try_stored(engine.pool())
-            .await
-        {
-            Ok(stored) => stored,
-            Err(e) => {
+/// Log once that a stored per-workspace bind is ignored. Every engine binds
+/// loopback, and the gateway bind is the only network setting (ADR 0826).
+async fn log_ignored_network_bind(engine: &SharedEngine) {
+    use lucidos_engine::core::{preferences::PreferenceStore, prefs};
+    match PreferenceStore::get_all(engine.pool()).await {
+        Ok(stored) => match stored.get(prefs::NETWORK_BIND_RETIRED).map(|v| v.trim()) {
+            Some(value) if !value.is_empty() && !value.eq_ignore_ascii_case("loopback") => {
                 log_legacy!(
-                    "[Startup] WARNING: could not read the network_bind setting ({}), \
-                     falling back",
-                    e
-                );
-                None
+                    "[Startup] This workspace stores network_bind = {value:?}, which is ignored: \
+                     engines bind loopback only. Set the gateway bind in the workspace picker's \
+                     Network access control to reach Lucidos from other devices (ADR 0826)."
+                )
             }
-        }
-    } else {
-        None
-    };
-    net_config::resolve_engine_bind(
-        loopback_signal,
-        bind_addr_env.as_deref(),
-        bind_all_env.as_deref(),
-        net.engine_inherit,
-        net.gateway_bind.as_deref(),
-        per_workspace_bind.as_deref(),
-    )
+            _ => {}
+        },
+        Err(e) => log_legacy!("[Startup] could not read stored preferences ({e})"),
+    }
 }
 
 async fn own_workspace(
@@ -332,6 +323,47 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         lucidos_engine::engine::register_as_build_watch_consumer(std::path::Path::new(&static_dir));
     }
     let _owner_lock = own_workspace(&workspace_path).await?;
+
+    let api_port_env = std::env::var("LUCIDOS_API_PORT").ok();
+    let api_port_raw = api_port_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let api_port = match api_port_raw {
+        Some(raw) => raw.parse::<u16>().unwrap_or_else(|e| {
+            log_legacy!("[Startup] LUCIDOS_API_PORT={raw:?} is not a port ({e}); using 3000");
+            3000
+        }),
+        None => 3000,
+    };
+    let tls_cert = std::env::var("LUCIDOS_TLS_CERT")
+        .ok()
+        .map(|v| v.trim().to_string());
+    let tls_key = std::env::var("LUCIDOS_TLS_KEY")
+        .ok()
+        .map(|v| v.trim().to_string());
+    let scheme = net_config::tls_scheme_from(tls_cert.as_deref(), tls_key.as_deref());
+    let tls_config = if scheme == net_config::SCHEME_HTTPS {
+        let cert = tls_cert.unwrap_or_default();
+        let key = tls_key.unwrap_or_default();
+        Some(axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?)
+    } else {
+        None
+    };
+    let bound_tcp = lucidos_loopback_listener::bind(&[std::net::SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        api_port,
+    ))])
+    .inspect_err(|e| log_legacy!("[Startup] cannot bind port {api_port}: {e}"))?;
+    if let Some(e) = &bound_tcp.ipv6_loopback_unavailable {
+        let port = bound_tcp.port().unwrap_or(api_port);
+        log_legacy!(
+            "[Startup] {}",
+            lucidos_loopback_listener::describe_unavailable(port, e)
+        );
+    }
+    let mut tcp = tcp_boot::BootServer::start(bound_tcp.listeners, tls_config).await?;
+
     let boot_database_url = lucidos_engine::core::database_url();
     let restore_boot =
         if lucidos_engine::core::snapshot::boot_guard::ensure_normal_boot(&boot_database_url)
@@ -420,14 +452,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         lucidos_engine_boot::provider_context::build_provider_context(&database_url).await;
 
     let agent_host = Arc::new(lucidos_agents_api::engine::agent_recovery::EngineAgentHost);
-    let engine = lucidos_engine_boot::construction::construct_engine(
+    let workspace_providers =
+        Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default());
+    let agent_backend: Arc<dyn lucidos_engine::runtime::AgentBackend> =
+        Arc::new(lucidos_runtime::LocalAgentBackend);
+    let mut engine = lucidos_engine_boot::construction::construct_engine(
         workspace_path.clone(),
         &database_url,
         provider_ctx,
         agent_host,
+        workspace_providers,
+        Arc::clone(&agent_backend),
         restore_boot,
     )
     .await?;
+    let agent_registry = lucidos_engine::runtime::AgentRegistry::from_backend(
+        &agent_backend,
+        &engine.coding_agent_context(),
+    );
+    engine.register_agent_registry(agent_registry);
     lucidos_engine::internal_faults::start(&workspace_path, engine.event_bus.clone());
     log_legacy!("[Startup] PostgreSQL connected");
     boot_stages.lap("engine setup");
@@ -595,6 +638,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let shared_engine: SharedEngine = Arc::new(engine);
     shared_engine.set_self_arc(&shared_engine);
+
     shared_engine.session_spawn_gate.hold();
     let serving = shared_engine.session_spawn_gate.subscribe();
     let event_hooks = Arc::new(lucidos_event_hooks::WorkspaceHooks);
@@ -617,6 +661,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     shared_engine.start_landing_lane_driver();
     lucidos_engine::landing_gateway::enable();
     lucidos_engine::gateway_users::enable();
+    lucidos_engine::gateway_devices::enable(shared_engine.pool.clone());
     lucidos_engine_boot::follow_main::spawn(&shared_engine);
     shared_engine.start_main_check_driver();
     shared_engine.start_standing_apply_resolver();
@@ -690,7 +735,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     lucidos_engine::engine::todo_consumer::spawn(shared_engine.clone());
     boot_stages.lap("summary resets");
 
-    lucidos_engine::runtime::claude_code::sweep_stale_session_files(shared_engine.workspace_path());
+    lucidos_runtime::runtime::claude_code::sweep_stale_session_files(
+        shared_engine.workspace_path(),
+    );
 
     let recovering_threads =
         lucidos_agents_api::engine::agent_recovery::recover_orphaned_worktrees(&shared_engine)
@@ -758,6 +805,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .await,
         Ok(false)
     );
+    let held_back_sweep_waits = held_back_sweep_waits
+        || !matches!(
+            shared_engine
+                .event_bus
+                .hooks_armed_on(lucidos_engine::core::event_hooks::PROPOSAL_CHECK_EVENT,)
+                .await,
+            Ok(false)
+        );
     if !held_back_sweep_waits {
         lucidos_agents_api::engine::agent_recovery::propose_held_back_changes_on_startup(
             shared_engine.pool(),
@@ -800,6 +855,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     shared_engine.start_wait_reentry_consumer();
     shared_engine.start_event_wait_dispatcher();
     lucidos_agents_api::engine::agent_recovery::start_background_task_reaper(&shared_engine);
+    lucidos_engine::engine::terminal::lifecycle::recover_at_boot(&shared_engine).await;
+    lucidos_engine::engine::terminal::lifecycle::start(&shared_engine);
     shared_engine.refire_unresolved_wait_reentries().await;
 
     shared_engine.settle_abandoned_background_tasks().await;
@@ -814,6 +871,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     lucidos_agents_api::engine::agent_recovery::begin_allowed_starts_on_startup(&shared_engine)
         .await;
+
+    lucidos_agents_api::engine::agent_recovery::resume_answered_hook_starts_on_startup(
+        &shared_engine,
+    )
+    .await;
 
     shared_engine.recover_apply_all_batches().await;
 
@@ -908,7 +970,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     shared_engine.thread_queue.start_draining();
     boot_stages.lap("scheduler");
 
-    let bind_choice = resolve_bind_choice(&shared_engine).await;
+    log_ignored_network_bind(&shared_engine).await;
 
     let started_at = chrono::Utc::now();
     let app = create_router(
@@ -920,13 +982,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         workspace_path,
         scheduler.clone(),
         started_at,
-        &bind_choice,
         event_hooks,
     );
     shared_engine.record_engine_version_activated().await;
-    let _served_frontend_sync = shared_engine.spawn_served_frontend_sync();
-    let _version_status_watch = shared_engine.spawn_version_status_watch();
-    shared_engine.init_frontend_preview();
+    let _served_frontend_sync =
+        lucidos_engine_boot::frontend_tasks::spawn_served_frontend_sync(shared_engine.clone());
+    let _version_status_watch =
+        lucidos_engine_boot::version_watch::spawn_version_status_watch(shared_engine.clone());
+    lucidos_engine_boot::frontend_tasks::init_frontend_preview(shared_engine.clone());
     let _db_health_probe = lucidos_engine_boot::db_health_probe::spawn(shared_engine.clone());
     let aux_backfill = shared_engine.clone();
     tokio::spawn(async move {
@@ -944,20 +1007,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Err(e) => log_legacy!("[AuxContextBackfill] failed: {}", e),
         }
     });
-    let api_port_env = std::env::var("LUCIDOS_API_PORT").ok();
-    let api_port_raw = api_port_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let api_port = match api_port_raw {
-        Some(raw) => raw.parse::<u16>().unwrap_or_else(|e| {
-            log_legacy!("[Startup] LUCIDOS_API_PORT={raw:?} is not a port ({e}); using 3000");
-            3000
-        }),
-        None => 3000,
-    };
-    let addrs = net_config::bind_socket_addrs(&bind_choice, api_port);
-    let bind_label = net_config::bind_scope_label(&bind_choice);
 
     if !lucidos_engine::gateway_users::await_first_answer().await {
         let engine = shared_engine.clone();
@@ -965,6 +1014,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             lucidos_agents_api::api::announce_users_if_changed(
                 &engine.event_bus,
                 lucidos_engine::gateway_users::late_first_answer(),
+            )
+            .await;
+        });
+    }
+
+    if lucidos_engine::gateway_devices::known().is_none() {
+        let engine = shared_engine.clone();
+        tokio::spawn(async move {
+            lucidos_agents_api::api::announce_renamed_devices(
+                &engine.event_bus,
+                lucidos_engine::gateway_devices::late_first_answer().await,
             )
             .await;
         });
@@ -983,7 +1043,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         HTTP_DRAIN,
     );
 
-    let handles: Vec<_> = addrs.iter().map(|_| axum_server::Handle::new()).collect();
     if held_back_sweep_waits {
         let engine = shared_engine.clone();
         let mut serving = serving.clone();
@@ -999,59 +1058,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
     }
     let shutdown = tokio::spawn(shutdown_signal(
-        handles.clone(),
+        tcp.handles().to_vec(),
         socket_drain,
         shared_engine.clone(),
         scheduler,
     ));
 
-    let tls_cert = std::env::var("LUCIDOS_TLS_CERT")
-        .ok()
-        .map(|v| v.trim().to_string());
-    let tls_key = std::env::var("LUCIDOS_TLS_KEY")
-        .ok()
-        .map(|v| v.trim().to_string());
-    let scheme = net_config::tls_scheme_from(tls_cert.as_deref(), tls_key.as_deref());
     boot_stages.lap("router");
     log_legacy!("[Startup] Boot stages: {}", boot_stages.summary());
 
-    let gate = shared_engine.session_spawn_gate.clone();
-    let readiness_handles = handles.clone();
-    let readiness = tokio::spawn(async move {
-        let bound =
-            futures::future::join_all(readiness_handles.iter().map(axum_server::Handle::listening))
-                .await;
-        if let Some(bound) = bound.into_iter().collect::<Option<Vec<_>>>() {
-            log_legacy!(
-                "[Startup] API server listening on {}://{}  ({})",
-                scheme,
-                bound[0],
-                bind_label
-            );
-            gate.open();
-        }
-    });
-
-    let listeners = addrs.into_iter().zip(handles);
-    if scheme == net_config::SCHEME_HTTPS {
-        let (cert_path, key_path) = (tls_cert.unwrap_or_default(), tls_key.unwrap_or_default());
-        let tls_config =
-            axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path).await?;
-        let tcp = futures::future::try_join_all(listeners.map(|(addr, handle)| {
-            axum_server::bind_rustls(addr, tls_config.clone())
-                .handle(handle)
-                .serve(app.clone().into_make_service())
-        }));
-        serve_until_shutdown(tcp, socket_server).await?;
-    } else {
-        let tcp = futures::future::try_join_all(listeners.map(|(addr, handle)| {
-            axum_server::bind(addr)
-                .handle(handle)
-                .serve(app.clone().into_make_service())
-        }));
-        serve_until_shutdown(tcp, socket_server).await?;
-    }
-    readiness.abort();
+    tcp.publish(app);
+    log_legacy!(
+        "[Startup] API server listening on {}://{}  (loopback only)",
+        scheme,
+        tcp.address()
+    );
+    shared_engine.session_spawn_gate.open();
+    serve_until_shutdown(tcp.join(), socket_server).await?;
 
     if let Err(e) = shutdown.await {
         log_legacy!("[Shutdown] teardown task failed: {e}");
@@ -1135,7 +1158,7 @@ mod ownership_tests {
             "boot_report::report",
             "recover_orphaned",
             "lucidos_engine_socket::bind",
-            "axum_server::bind",
+            "lucidos_loopback_listener::bind",
         ] {
             let at = body
                 .find(stateful)
@@ -1175,5 +1198,57 @@ mod ownership_tests {
         );
         assert_eq!(lucidos_owner_lock::engine::waiting_pid(dir.path()), None);
         drop(lock);
+    }
+}
+
+#[cfg(test)]
+mod tcp_bind_tests {
+    #[test]
+    fn the_api_port_binds_through_the_loopback_pair() {
+        let source = include_str!("main.rs");
+        let tests = source
+            .find("mod tcp_bind_tests")
+            .expect("this module exists");
+        let body = &source[..tests];
+        let tcp_bind = body
+            .find("lucidos_loopback_listener::bind(&[std::net::SocketAddr::from((")
+            .expect("the API port binds through the loopback pair");
+        let tcp_boot = body
+            .find("tcp_boot::BootServer::start(")
+            .expect("boot serves a startup response");
+        assert!(tcp_bind < tcp_boot);
+        for startup_step in [
+            "RestoreBoot::acquire(",
+            "construction::construct_engine(",
+            "session_spawn_gate.hold()",
+            "agent_recovery::start_archive_request_resolver(",
+            "agent_recovery::recover_orphan_cc_permission_requests(",
+        ] {
+            let step = body.find(startup_step).expect("boot still runs this step");
+            assert!(
+                tcp_boot < step,
+                "the API port must be listening before {startup_step}"
+            );
+        }
+        let switch_recovery = body
+            .find("agent_recovery::settle_agent_switch_threads(")
+            .expect("boot recovers switch threads");
+        let socket_bind = body
+            .find("lucidos_engine_socket::bind(")
+            .expect("boot binds the engine socket");
+        let publish = body
+            .find("tcp.publish(app)")
+            .expect("boot publishes the live router");
+        let resume = body
+            .find("session_spawn_gate.open()")
+            .expect("boot releases the session spawn gate");
+        assert!(tcp_boot < switch_recovery);
+        assert!(switch_recovery < socket_bind && socket_bind < publish && publish < resume);
+        for late_bind in ["axum_server::bind(", "axum_server::bind_rustls("] {
+            assert!(
+                !body.contains(late_bind),
+                "{late_bind} binds inside serve, so it would skip the [::1] half"
+            );
+        }
     }
 }

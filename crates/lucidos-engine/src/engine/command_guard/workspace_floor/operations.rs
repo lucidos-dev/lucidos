@@ -1,4 +1,3 @@
-//! Destructive operations, inspected in their execution context.
 use super::live_segments::{can_shadow_command, live_segments};
 use crate::engine::command_guard::{self as guard, Catastrophe};
 use std::cell::LazyCell;
@@ -13,8 +12,6 @@ enum Operation<'a> {
     NamedCommand(&'a str),
 }
 
-/// Whether a workspace walk may fall back to the substring match when it
-/// meets syntax it cannot place.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fallback {
     Substring,
@@ -31,8 +28,6 @@ impl Operation<'_> {
     }
 }
 
-/// Walks once without the fallback, so a parsed operation is never reported
-/// as a fallback match, then once with it.
 fn finding(walk: impl Fn(Operation) -> bool) -> Option<Catastrophe> {
     if walk(Operation::Workspace(Fallback::Off)) {
         Some(Catastrophe::Proven(super::REASON))
@@ -47,7 +42,6 @@ pub(in crate::engine::command_guard) fn names_command(command: &str, name: &str)
     shell(command, 0, command, Operation::NamedCommand(name))
 }
 
-/// Ambiguous executable syntax keeps the previous conservative refusal.
 fn conservative(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let url = lower.replace("%2f", "/");
@@ -61,8 +55,6 @@ fn conservative(text: &str) -> bool {
         || url.contains("/~/api/v1/control/trash")
 }
 
-/// The walk that may only report parsed operations. The provers below add to
-/// it alone, so a prover bug over-refuses and never clears a command.
 const PROOF: Operation<'static> = Operation::Workspace(Fallback::Off);
 
 pub(super) fn destructive(command: &str) -> Option<Catastrophe> {
@@ -72,7 +64,6 @@ pub(super) fn destructive(command: &str) -> Option<Catastrophe> {
     })
 }
 
-/// Proves only literal bindings in simple command sequences.
 fn bound_database_operation(command: &str) -> bool {
     static ASSIGN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -143,14 +134,12 @@ fn bound_database_operation(command: &str) -> bool {
                 piped = segment.piped.then(|| echoed_text(&resolved)).flatten();
             }
             "" | "cd" | "true" | ":" => piped = None,
-            // An arbitrary command can rebind variables or define a function.
             _ => return false,
         }
     }
     false
 }
 
-/// Substitution inserts an operand, never shell syntax.
 fn resolve_shell_references(command: &str, bindings: &HashMap<String, String>) -> String {
     static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))").unwrap()
@@ -207,7 +196,7 @@ pub(super) fn disk(command: &str, is_python: bool) -> bool {
     if is_python {
         python(command, 0, command, Operation::Disk)
     } else {
-        // Leading shell comments cannot supply operands or executable input.
+        // INVARIANT: Leading shell comments cannot supply operands or executable input.
         // Exclude them from the fallback context as well as the operation walk.
         // Do not strip inline text or interpreter input with shell rules.
         let mut command = command.trim_start_matches([' ', '\t', '\n']);
@@ -238,7 +227,6 @@ fn inspect(command: &str, depth: usize, context: &str, operation: Operation) -> 
     shell(command, depth + 1, context, operation)
 }
 
-/// A heredoc's consumer can feed a later pipe only until its chain ends.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputPipeline {
     Open,
@@ -253,8 +241,6 @@ struct PendingHeredoc {
     pipeline: InputPipeline,
 }
 
-/// Split only live shell control operators. Heredoc bodies belong to their
-/// consumer, rather than becoming new shell commands at each newline.
 fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bool {
     let mut quotes = guard::QuoteState::default();
     let mut pending: Vec<PendingHeredoc> = Vec::new();
@@ -297,12 +283,12 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             }
         }
         let byte = command.as_bytes()[i];
-        // Redirect modifiers are plumbing, not control operators. Keep the
+        // INVARIANT: Redirect modifiers are plumbing, not control operators. Keep the
         // consumer intact across `2>&1`, `&>>file`, `>|file` and `>>!file`.
         // The quote-aware traversal places the operator; the ordinary argv
         // reader places its target, including a quoted or concatenated path.
         if command[i..].starts_with("&>") {
-            // Bash/zsh attach this redirect to the preceding command. A
+            // INVARIANT: Bash/zsh attach this redirect to the preceding command. A
             // POSIX shell instead backgrounds that command and starts a new
             // one at `>`. Unwrapping loses the interpreter, so inspect both
             // readings rather than choosing this machine's shell semantics.
@@ -358,7 +344,7 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             posix_start = None;
             continue;
         }
-        // A compound can pipe a heredoc after its terminator or after a
+        // INVARIANT: A compound can pipe a heredoc after its terminator or after a
         // separator inside the group. This simple-command walk cannot prove
         // that stdin stays data there, so retain the original conservative
         // floor. Protected expansions, arithmetic and quoted data were
@@ -373,7 +359,6 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             return true;
         }
         if command[i..].starts_with("<<<") {
-            // A here-string may feed a program. Keep unknown input conservative.
             if operation.conservative(context) {
                 return true;
             }
@@ -402,8 +387,6 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             } else {
                 1
             };
-            // Each pending input is closed or piped once, so later sibling
-            // separators do not repeatedly walk already resolved inputs.
             for input in &mut pending[open_inputs..] {
                 input.pipeline = if byte == b'|' && !conditional {
                     InputPipeline::Piped
@@ -493,7 +476,6 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
         )
 }
 
-/// Literal text that `echo` or `printf` pipes into `psql` is SQL.
 fn piped_sql_drop(input: Option<String>, consumer: &str, operation: Operation) -> bool {
     operation == PROOF
         && input.is_some_and(|sql| {
@@ -513,7 +495,6 @@ fn piped_sql_drop(input: Option<String>, consumer: &str, operation: Operation) -
         })
 }
 
-/// The text a literal `echo` or `printf` segment writes.
 fn echoed_text(segment: &str) -> Option<String> {
     let words = guard::shell_argv(segment);
     if words.iter().any(|w| w.expands) {
@@ -549,8 +530,6 @@ fn segment_readings(
         || posix.is_some_and(|command| segment(command, depth, context, operation))
 }
 
-/// Read just one redirect target, so sibling redirects never parse the whole
-/// remaining suffix. Quote placement stays with the shared shell quote state.
 fn disk_redirect_target(command: &str, mut at: usize) -> bool {
     while command
         .as_bytes()
@@ -586,7 +565,6 @@ fn stdin(
 ) -> bool {
     let words = guard::shell_argv(consumer);
     let refs: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
-    // A pipeline may send the input into an interpreter further downstream.
     if piped {
         return operation.conservative(context) || inspect(body, depth + 1, context, operation);
     }
@@ -660,8 +638,6 @@ fn segment(command: &str, depth: usize, context: &str, operation: Operation) -> 
         })
         && operation.conservative(context)
     {
-        // These control heads have the same unproven compound stdin flow as
-        // the live brace/parenthesis cases in the shared traversal.
         return true;
     }
     if refs.iter().any(|w| guard::is_code_injecting_assignment(w))
@@ -682,7 +658,6 @@ fn segment(command: &str, depth: usize, context: &str, operation: Operation) -> 
                     .any(|arg| arg.strip_prefix("of=").is_some_and(guard::is_disk_device))
                     || (words.iter().any(|word| word.expands) && operation.conservative(context))
             }
-            // These leaf parsers own workspace destruction, not disk writes.
             "dropdb" | "pg_ctl" | "psql" | "curl" | "wget" if operation == Operation::Disk => {
                 operation.conservative(context)
             }
@@ -738,7 +713,7 @@ fn segment(command: &str, depth: usize, context: &str, operation: Operation) -> 
             "rg" | "grep" | "which" => {
                 guard::args_have_exec_capable_flag(args) && operation.conservative(context)
             }
-            // The invoked command's operands may come from stdin, so its
+            // INVARIANT: The invoked command's operands may come from stdin, so its
             // argv alone cannot prove that it avoids a protected target.
             "xargs" | "gxargs" | "parallel" => operation.conservative(context),
             h if guard::EXEC_WRAPPER_HEADS.contains(&h)
@@ -747,13 +722,13 @@ fn segment(command: &str, depth: usize, context: &str, operation: Operation) -> 
                 false
             }
             h if INERT_READERS.contains(&h) && *proven_inert => false,
-            // An unknown program can run a file written by an earlier sink,
+            // INVARIANT: An unknown program can run a file written by an earlier sink,
             // or change how a later command resolves (for example, `hash`).
             _ => operation.conservative(context),
         })
 }
 
-/// Heads the floor exempts in a segment proven to only read. None evaluates
+/// INVARIANT: Heads the floor exempts in a segment proven to only read. None evaluates
 /// an operand as code, as `test -v` evaluates an array subscript. None runs a
 /// command that a config file names, as git runs hooks and `ack` a pager.
 const INERT_READERS: [&str; 16] = [
@@ -761,7 +736,7 @@ const INERT_READERS: [&str; 16] = [
     "basename", "dirname", "realpath",
 ];
 
-/// True when `command` only reads ([`guard::script_proven_read_only`]) and
+/// INVARIANT: True when `command` only reads ([`guard::script_proven_read_only`]) and
 /// expands nothing that can run code. zsh's `${(e)x}` and an arithmetic
 /// `$((x))` both run a command substitution that the value of `x` holds.
 fn segment_proven_inert(command: &str) -> bool {
@@ -888,8 +863,6 @@ fn request_method(arg: &str) -> Option<&str> {
     (name.len() >= 2 && ["request", "method"].iter().any(|f| f.starts_with(name))).then_some(value)
 }
 
-/// The existing Python lexer identifies literal subprocess calls. Only code
-/// whose remaining executable text has no execution signal loses its literals.
 fn python(code: &str, depth: usize, context: &str, operation: Operation) -> bool {
     if depth >= MAX_DEPTH {
         return operation.conservative(context);
@@ -915,7 +888,7 @@ fn python(code: &str, depth: usize, context: &str, operation: Operation) -> bool
         return operation.conservative(context);
     };
     let compact: String = executable.chars().filter(|c| !c.is_whitespace()).collect();
-    // The existing side-effect proof is deliberately broad. Requiring known
+    // INVARIANT: The existing side-effect proof is deliberately broad. Requiring known
     // data calls as well prevents an unknown callable from receiving an inert
     // string exemption, including an alias of an execution primitive.
     let unknown_execution =
@@ -923,9 +896,6 @@ fn python(code: &str, depth: usize, context: &str, operation: Operation) -> bool
     unknown_execution && operation.conservative(context)
 }
 
-/// Shell commands the text proves although the subprocess lexer leaves them
-/// unread: `os.system` or `os.popen` of a literal, and a literal bound to a
-/// name that a later call passes.
 pub(super) fn python_evident_shell_outs(code: &str) -> Vec<String> {
     let Some(words) = python_identifiers(code) else {
         return Vec::new();
@@ -942,9 +912,6 @@ pub(super) fn python_evident_shell_outs(code: &str) -> Vec<String> {
     commands
 }
 
-/// Literal source passed to Python's compiler or evaluator. Compilation on
-/// its own gives a possible target because another expression may run it.
-/// Source with an escape the decoder cannot read gives a possible target too.
 pub(super) fn python_source_literals(code: &str) -> Vec<(String, bool)> {
     let Some(words) = python_identifiers(code) else {
         return Vec::new();
@@ -992,8 +959,6 @@ pub(super) fn python_source_literals(code: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Each identifier outside strings and comments, or `None` when a string
-/// cannot be placed for sure.
 pub(super) fn python_identifiers(code: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let mut words = Vec::new();
     let mut i = 0;
@@ -1018,8 +983,6 @@ pub(super) fn python_identifiers(code: &str) -> Option<Vec<std::ops::Range<usize
     Some(words)
 }
 
-/// A one-line string literal at `at` with no escapes and no formatting: its
-/// text and the offset past it.
 fn plain_python_string(code: &str, at: usize) -> Option<(&str, usize)> {
     python_literal_text(code, at, false)
 }
@@ -1028,8 +991,6 @@ fn python_literal_text(code: &str, at: usize, allow_triple: bool) -> Option<(&st
     python_literal_raw(code, at, allow_triple).filter(|(text, _)| !text.contains('\\'))
 }
 
-/// Decodes the quote, backslash and whitespace escapes. The flag is false
-/// when another escape stays undecoded in the text.
 fn decode_simple_escapes(raw: &str) -> (String, bool) {
     let mut out = String::with_capacity(raw.len());
     let mut complete = true;
@@ -1054,7 +1015,6 @@ fn decode_simple_escapes(raw: &str) -> (String, bool) {
     (out, complete)
 }
 
-/// A string literal's text between its quotes, escapes undecoded.
 fn python_literal_raw(code: &str, at: usize, allow_triple: bool) -> Option<(&str, usize)> {
     let quote = at + usize::from(code[at..].starts_with(['r', 'R', 'u', 'U']));
     let q = code[quote..]
@@ -1091,8 +1051,6 @@ fn os_shell_literals(code: &str, words: &[std::ops::Range<usize>]) -> Vec<String
         .collect()
 }
 
-/// The code with each name replaced by the string literal last bound
-/// to it at the start of a statement. `None` when nothing resolves.
 fn python_with_bindings(
     code: &str,
     words: &[std::ops::Range<usize>],
@@ -1150,8 +1108,6 @@ fn python_with_bindings(
 fn python_data_calls(code: &str) -> bool {
     static CALL: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"([\w.]+)\s*\(").unwrap());
-    // Calls that only examine values or write ordinary file contents. Unknown
-    // names keep the fallback, even when a human could prove them harmless.
     static IMPORT: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\b(from|import)\s+([^\n;]+)").unwrap());
     let imports_known = IMPORT.captures_iter(code).all(|c| {
@@ -1194,9 +1150,6 @@ fn python_data_calls(code: &str) -> bool {
         .any(|s| code.contains(s))
 }
 
-/// Methods that read a file or reshape a string. None runs a command or
-/// reaches the network. A module receiver is excluded, since `os.replace`
-/// renames a path.
 const PURE_METHODS: [&str; 12] = [
     "read_text",
     "read_bytes",
@@ -1226,7 +1179,7 @@ fn python_without_literals(code: &str) -> Option<String> {
             let end = guard::python_word_end(code, i);
             let word = &code[i..end];
             if code[end..].starts_with(['\'', '"']) && guard::is_python_string_prefix(word) {
-                // Formatted strings can run arbitrary expressions.
+                // INVARIANT: Formatted strings can run arbitrary expressions.
                 if word.to_ascii_lowercase().contains(['f', 't']) {
                     return None;
                 }
@@ -1244,8 +1197,6 @@ fn python_without_literals(code: &str) -> Option<String> {
     Some(out)
 }
 
-/// SQL literals and comments cannot introduce a DROP statement. Double quotes
-/// delimit identifiers; dollar quotes delimit data, including function bodies.
 fn sql_drop(sql: &str, operation: Operation) -> bool {
     if sql.contains('\\') && operation.conservative(sql) {
         return true;
@@ -1275,10 +1226,10 @@ fn sql_drop(sql: &str, operation: Operation) -> bool {
                 }
             }
         } else if rest.starts_with("U&\"") || rest.starts_with("u&\"") {
-            // Unicode identifiers can encode the protected database prefix.
+            // INVARIANT: Unicode identifiers can encode the protected database prefix.
             return operation.conservative(sql);
         } else if rest.starts_with('\'') {
-            // Retain a separator token so identifiers cannot join across data.
+            // INVARIANT: Retain a separator token so identifiers cannot join across data.
             tokens.push(String::new());
             i += 1;
             loop {

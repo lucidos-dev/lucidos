@@ -1,5 +1,6 @@
+import type { ChildNoteEvent } from '../../store/types';
 import { focusThreadOrBootstrap } from '../../store/actions/threads';
-import { effectiveThreadStatus, isMidTurn, threadMap } from '../../store/store';
+import { effectiveThreadStatus, isMidTurn, threadIsHeld, threadMap } from '../../store/store';
 import { renderMarkdown } from '../../utils/renderMarkdown';
 import { eventNameChip, eventRowBody } from './EventRow';
 import type { EventRowTone } from './EventRow';
@@ -88,7 +89,11 @@ interface StoppedProps {
 function childStoppedState(childThreadId: string): { label: string; tone: EventRowTone } {
   const child = threadMap.value.get(childThreadId);
   if (!child) return { label: 'Stopped', tone: 'halted' };
-  if (child.meta.isStoppedChild) return { label: 'Waiting for you', tone: 'live' };
+  if (child.meta.isStoppedChild) {
+    return threadIsHeld(child)
+      ? { label: 'On hold', tone: 'none' }
+      : { label: 'Waiting for you', tone: 'live' };
+  }
   if (isMidTurn(effectiveThreadStatus(child))) return { label: 'Continued', tone: 'live' };
   return { label: 'No longer waiting', tone: 'none' };
 }
@@ -116,4 +121,25 @@ export function ChildMovedOutRow(props: StoppedProps) {
     stateLabel: 'No longer waiting',
     tone: 'none',
   });
+}
+
+export function ChildNoteRow({ note }: { note: ChildNoteEvent }) {
+  const child = { childThreadId: note.child_thread_id, childThreadTitle: note.child_thread_title };
+  switch (note.type) {
+    case 'ChildReportFiled':
+      return (
+        <ChildCompletionRow
+          {...child}
+          status={note.status}
+          summary={note.summary}
+          pendingChangeIds={note.pending_change_ids}
+          subThreadPendingChanges={note.sub_thread_pending_changes}
+          filed
+        />
+      );
+    case 'ChildThreadStopped':
+      return <ChildStoppedRow {...child} />;
+    case 'ChildThreadDetached':
+      return <ChildMovedOutRow {...child} />;
+  }
 }

@@ -7,7 +7,8 @@ export function peerClient(): string | null {
 }
 
 export function peerPrefix(peer: string | null): string {
-  return peer === null ? '' : `peer:${peer}:`;
+  const preview = typeof document !== 'undefined' && document.querySelector('meta[name="lucidos-frontend-preview"]') !== null;
+  return `${preview ? 'preview:' : ''}${peer === null ? '' : `peer:${peer}:`}`;
 }
 
 export function peerScopedKey(key: string, peer: string | null): string {

@@ -1,8 +1,3 @@
-//! The integration branch against real repositories: the lane thread's
-//! landing merges, the completion check, the catch-up, and the landing.
-//!
-//! Each test plays the lane thread with plain git in the lane worktree.
-
 use super::*;
 use crate::engine::change_ops::revert_landing_merge;
 use crate::engine::landing_lane::landing::{publish_clean_pass, LandingInput, LandingStep};
@@ -18,7 +13,6 @@ async fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A merge the test expects to stop on a conflict.
 async fn git_conflicts(dir: &Path, args: &[&str]) {
     let out = git_cmd(args, dir).await.unwrap();
     assert!(!out.status.success(), "git {args:?} should conflict");
@@ -30,8 +24,6 @@ struct Fixture {
     workspace: PathBuf,
 }
 
-/// A repo whose `main` holds `a.txt`, `b.txt`, `c.txt`, `d.txt` and `e.txt`,
-/// each reading `base`, and a workspace beside it for worktrees.
 async fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
@@ -54,7 +46,6 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    /// A member branch off `main` that writes `file`, returning its snapshot.
     async fn member(&self, branch: &str, file: &str, text: &str) -> String {
         git(&self.repo, &["branch", branch, "main"]).await;
         let wt = self.workspace.join(format!("src-{branch}"));
@@ -68,7 +59,6 @@ impl Fixture {
         git(&wt, &["rev-parse", "HEAD"]).await
     }
 
-    /// `main` writes `text` into each of `files`, in the repo-root tree.
     async fn main_writes(&self, files: &[&str], text: &str) -> String {
         for f in files {
             std::fs::write(self.repo.join(f), text).unwrap();
@@ -77,7 +67,6 @@ impl Fixture {
         git(&self.repo, &["rev-parse", "main"]).await
     }
 
-    /// Open a lane worktree for a batch based at `main` now.
     async fn lane(&self) -> (LaneWorktree, String) {
         let base = git(&self.repo, &["rev-parse", "main"]).await;
         let lane = LaneWorktree::of(&self.workspace, Uuid::new_v4());
@@ -96,8 +85,6 @@ fn member(n: u8, snapshot: &str) -> LaneMember {
     }
 }
 
-/// The lane thread's landing merge of one member whose file conflicts with
-/// `main`: merge, resolve to `resolved`, commit.
 async fn land_conflicting(lane: &Path, snapshot: &str, title: &str, file: &str, resolved: &str) {
     git_conflicts(
         lane,
@@ -119,9 +106,6 @@ fn read(dir: &Path, file: &str) -> String {
     std::fs::read_to_string(dir.join(file)).unwrap()
 }
 
-/// Three members that each conflict with `main` land as three landing
-/// merges, in first-parent order. Each has its own first parent, and its
-/// snapshot as second parent. Reverting the middle one undoes only it.
 #[tokio::test]
 async fn a_conflicted_batch_lands_as_one_landing_merge_per_member() {
     let fx = fixture().await;
@@ -195,8 +179,6 @@ async fn a_conflicted_batch_lands_as_one_landing_merge_per_member() {
     assert_eq!(read(&fx.repo, "c.txt"), "main+m3\n");
 }
 
-/// A clean change lands while the batch resolves, and the batch then lands
-/// over it with a clean catch-up merge.
 #[tokio::test]
 async fn a_pass_through_lands_mid_resolution_and_the_batch_catches_up() {
     let fx = fixture().await;
@@ -288,9 +270,6 @@ async fn a_pass_through_lands_mid_resolution_and_the_batch_catches_up() {
     assert_eq!(read(&fx.repo, "d.txt"), "pass\n");
 }
 
-/// The resolver edits a file a pass-through change touched. The catch-up
-/// conflicts, goes back to the lane thread with what main gained, and moves
-/// nothing. Once the lane thread merges main itself, the batch lands.
 #[tokio::test]
 async fn a_catch_up_conflict_goes_back_to_the_lane_thread_and_never_fails() {
     let fx = fixture().await;
@@ -358,7 +337,6 @@ async fn a_catch_up_conflict_goes_back_to_the_lane_thread_and_never_fails() {
         "the catch-up merge was aborted"
     );
 
-    // The follow-up turn: the lane thread merges main and resolves.
     git_conflicts(
         &lane.path,
         &["merge", "--no-ff", &main_sha, "-m", CATCH_UP_SUBJECT],
@@ -391,7 +369,6 @@ async fn a_catch_up_conflict_goes_back_to_the_lane_thread_and_never_fails() {
     assert_eq!(read(&fx.repo, "a.txt"), "main+m1\n");
 }
 
-/// The completion check refuses anything half done or out of shape.
 #[tokio::test]
 async fn the_completion_check_refuses_a_half_done_branch() {
     let fx = fixture().await;
@@ -429,7 +406,6 @@ async fn the_completion_check_refuses_a_half_done_branch() {
         .is_ok());
 }
 
-/// A fast-forward is no landing merge: Revert would have nothing to undo.
 #[tokio::test]
 async fn a_fast_forwarded_member_has_no_landing_merge() {
     let fx = fixture().await;
@@ -440,8 +416,6 @@ async fn a_fast_forwarded_member_has_no_landing_merge() {
     assert!(ff.is_err_and(|e| e.contains("no landing merge")));
 }
 
-/// The lane worktree sits at `lane-<short id>` on `lane/<batch id>`, starts
-/// at the base, survives a second open, and goes with its branch.
 #[tokio::test]
 async fn the_lane_worktree_opens_once_and_goes_with_its_branch() {
     let fx = fixture().await;
@@ -496,9 +470,6 @@ async fn the_lane_worktree_opens_once_and_goes_with_its_branch() {
         .is_empty());
 }
 
-/// A lane thread mid-rebase has a detached HEAD, and a timed-out git read
-/// names no branch either. Neither re-adds the tree over the lane thread's
-/// work. Only a branch git names that is not the lane's is refused.
 #[tokio::test]
 async fn a_live_lane_worktree_on_no_branch_is_kept_with_its_work() {
     let fx = fixture().await;
@@ -528,8 +499,6 @@ async fn a_live_lane_worktree_on_no_branch_is_kept_with_its_work() {
     );
 }
 
-/// The lane worktree gets the cached generated files, as every Lucidos
-/// worktree does, so `/harden`'s `vite build` finds them.
 #[tokio::test]
 async fn the_lane_worktree_gets_the_cached_generated_files() {
     let fx = fixture().await;
@@ -545,9 +514,6 @@ async fn the_lane_worktree_gets_the_cached_generated_files() {
     assert_eq!(read(&lane.path, "generated.out"), "--cached-only");
 }
 
-/// The removal moves the tree aside like every worktree removal, so no
-/// half-deleted tree is left at the lane path. A lane thread that checked out
-/// another branch keeps that branch, and the lane branch still goes.
 #[tokio::test]
 async fn a_lane_worktree_goes_aside_and_keeps_a_branch_that_is_not_the_lanes() {
     let fx = fixture().await;
@@ -587,9 +553,6 @@ async fn a_lane_worktree_goes_aside_and_keeps_a_branch_that_is_not_the_lanes() {
     );
 }
 
-/// Several workspaces can share one checkout. A restart retires only lane
-/// worktrees of closed batches its own workspace opened: never the open
-/// batch's, and never a lane branch another workspace made.
 #[tokio::test]
 async fn a_restart_retires_only_this_workspaces_closed_lane_worktrees() {
     let fx = fixture().await;
@@ -623,7 +586,6 @@ async fn a_restart_retires_only_this_workspaces_closed_lane_worktrees() {
     );
 }
 
-/// Recovery reports a landing a crash cut off with `main` before the move.
 #[tokio::test]
 async fn main_before_the_last_move_comes_from_the_reflog() {
     let fx = fixture().await;
@@ -633,8 +595,6 @@ async fn main_before_the_last_move_comes_from_the_reflog() {
 }
 
 impl Fixture {
-    /// Give the repo a bare `origin` holding its `main`, and a second clone
-    /// that plays another gateway. Returns `(origin, other)`.
     async fn with_origin(&self) -> (PathBuf, PathBuf) {
         let root = self.repo.parent().unwrap();
         let origin = root.join("origin.git");
@@ -661,8 +621,6 @@ impl Fixture {
     }
 }
 
-/// The other clone writes `text` into `file` and pushes, as another gateway
-/// landing first. Returns the new `origin/main`.
 async fn other_pushes(other: &Path, file: &str, text: &str) -> String {
     std::fs::write(other.join(file), text).unwrap();
     git(other, &["commit", "-am", &format!("other: write {file}")]).await;
@@ -670,8 +628,6 @@ async fn other_pushes(other: &Path, file: &str, text: &str) -> String {
     git(other, &["rev-parse", "HEAD"]).await
 }
 
-/// Another gateway landed while the batch resolved. The batch catches up with
-/// `origin/main`, pushes, and only then moves local `main` (ADR 0589).
 #[tokio::test]
 async fn a_batch_catches_up_with_origin_and_pushes_before_main_moves() {
     let fx = fixture().await;
@@ -730,8 +686,6 @@ async fn a_batch_catches_up_with_origin_and_pushes_before_main_moves() {
     assert_eq!(read(&fx.repo, "a.txt"), "main+m1\n");
 }
 
-/// An outside push that conflicts goes back to the lane thread, and nothing
-/// reaches `origin`.
 #[tokio::test]
 async fn an_outside_push_that_conflicts_goes_back_to_the_lane_thread() {
     let fx = fixture().await;
@@ -765,7 +719,6 @@ async fn an_outside_push_that_conflicts_goes_back_to_the_lane_thread() {
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
 }
 
-/// With `origin` out of reach, the batch waits and `main` stays put.
 #[tokio::test]
 async fn an_unreachable_origin_keeps_the_batch_waiting() {
     let fx = fixture().await;
@@ -801,7 +754,6 @@ async fn an_unreachable_origin_keeps_the_batch_waiting() {
     assert_eq!(git(&origin, &["rev-parse", "main"]).await, base);
 }
 
-/// A complete merge graph does not certify that the resolver hardened it.
 #[tokio::test]
 async fn an_unhardened_integration_never_moves_main() {
     let fx = fixture().await;
@@ -974,8 +926,6 @@ async fn assert_catch_up_certificate(covered: bool, overlapping: bool) {
 }
 
 mod guard_tests {
-    /// No Lucidos-source change can fail because `main` moved: the lane never
-    /// produces the concurrent-main error the app path uses for that.
     #[test]
     fn the_lane_never_reports_a_concurrent_main_conflict() {
         use crate::test_support::source_scan::production_sources;

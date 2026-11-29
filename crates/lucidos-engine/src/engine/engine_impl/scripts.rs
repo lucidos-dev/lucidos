@@ -1,17 +1,18 @@
-//! Conversation lookup, script env/exec, dirty-commit helper.
-//!
-//! Part of the `LucidosEngine` inherent impl, split from engine_impl.rs.
-
 use super::super::*;
+use crate::core::script_output::ScriptSuccess;
 use crate::core::subprocess_origin::subprocess_origin_env_vars;
 
-/// Wall-clock budget for a scheduled `.sh` task: the tool call limit, which the Seatbelt watcher covers.
+/// A script trigger run that exited 0. `refused_folder` names a folder outside
+/// the trigger's grants where the sandbox refused a write the script survived.
+#[derive(Debug)]
+pub struct ScriptRun {
+    pub output: String,
+    pub refused_folder: Option<crate::triggers::folder_grant::TriggerFolderGrant>,
+}
+
 const SHELL_SCRIPT_TIMEOUT_SECS: u64 = crate::llm::tools::MAX_TIMEOUT_SECS;
 
 impl LucidosEngine {
-    /// Record a trigger completion.
-    /// LLM triggers have a real thread_id and go through EventBus as a thread event.
-    /// Script triggers have no thread — they use a system event.
     pub async fn record_trigger_completed(
         &self,
         trigger_id: &str,
@@ -19,12 +20,6 @@ impl LucidosEngine {
         result_summary: &str,
         thread_id: Option<Uuid>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Engine-level guarantee: a trigger run's summary is never empty. The
-        // script/intent call sites supply a kind-specific fallback, but this is
-        // the single choke point both run kinds (and any future caller) pass
-        // through, so the guarantee holds regardless — a blank summary never
-        // reads as a no-op fire to the learning/audit sweeps. See
-        // `crate::triggers::summary`.
         let result_summary =
             crate::triggers::ensure_non_empty_summary(result_summary, trigger_name);
         if let Some(tid) = thread_id {
@@ -56,7 +51,6 @@ impl LucidosEngine {
         Ok(())
     }
 
-    /// Get a snapshot of the conversation at a specific event (thin wrapper)
     pub async fn get_conversation_at_event(
         &self,
         event_id: Uuid,
@@ -66,19 +60,6 @@ impl LucidosEngine {
             .await
     }
 
-    /// Build the env for script execution: the user's variables, the engine's
-    /// own (`LUCIDOS_WORKSPACE`, `PATH`, the database handle, origin), and the
-    /// `CRED_*` / `OAUTH_*` variables `mentions` names. Used by `run_bash`,
-    /// `run_bash_background`, `run_python`, `run_python_background` and
-    /// `execute_script` (scheduled tasks).
-    ///
-    /// `LUCIDOS_WORKSPACE` + the `.lucidos/bin` symlink let scripts call
-    /// `lucidos data write` / `lucidos events emit` / `lucidos events query`
-    /// instead of hand-rolling HTTP requests back to the engine.
-    ///
-    /// `emitting_trigger_id` is the trigger whose fire this subprocess is, so
-    /// its emits back through the CLI carry the marker ADR 0137 needs. Every
-    /// caller states it, and `None` is the honest answer outside a fire.
     pub(crate) async fn build_script_env_vars(
         &self,
         thread_id: Option<Uuid>,
@@ -98,7 +79,7 @@ impl LucidosEngine {
         env
     }
 
-    /// Env for a coding agent's *background task*: what the agent's own shell
+    /// INVARIANT: Env for a coding agent's *background task*: what the agent's own shell
     /// gets (`runtime::spawn_env::apply_lucidos_env`), and no more.
     ///
     /// **No `CRED_*` or `OAUTH_*`.** A coding agent's shell never holds the
@@ -131,8 +112,6 @@ impl LucidosEngine {
         Ok(env_vars)
     }
 
-    /// Env for the event hook `slug`'s script: what a trigger script gets, but
-    /// never a secret, and the hook's own origin token.
     pub async fn build_event_hook_env_vars(
         &self,
         chain_depth: u32,
@@ -145,15 +124,17 @@ impl LucidosEngine {
         .await
     }
 
-    /// Everything a Lucidos-spawned subprocess gets except the secrets.
-    /// `origin` is its [`subprocess_origin_env_vars`] or a hook's token.
+    pub async fn build_event_hook_choices_env_vars(&self) -> Vec<(String, String)> {
+        self.build_env_without_secrets(Vec::new()).await
+    }
+
     async fn build_env_without_secrets(
         &self,
         origin: Vec<(&'static str, String)>,
     ) -> Vec<(String, String)> {
         use crate::core::EnvironmentVariableStore;
 
-        // User-managed environment variables FIRST. The spawn applies the pairs
+        // INVARIANT: User-managed environment variables FIRST. The spawn applies the pairs
         // in order, so an engine-owned var always wins a collision. `env_pairs`
         // also drops reserved names, as a second backstop.
         let mut env_vars = EnvironmentVariableStore::spawn_pairs(&self.pool, "Python").await;
@@ -171,13 +152,6 @@ impl LucidosEngine {
         env_vars
     }
 
-    /// Env for a bash or python tool, which is [`Self::build_script_env_vars`]
-    /// plus the ambient trigger. The tool runs inside the fire rather than as
-    /// work the fire hands off, so the marker travels with it (ADR 0137).
-    ///
-    /// Reading `ACTIVE_TRIGGER_ID` is right for exactly that reason. A spawn
-    /// that starts a new thread passes `None` instead, and says so at its own
-    /// call site.
     pub async fn build_tool_env_vars(
         &self,
         thread_id: Uuid,
@@ -217,22 +191,13 @@ impl LucidosEngine {
         sandbox.for_trigger(workspace, &folders)
     }
 
-    /// Execute a script file by workspace-relative path. Used by scheduled script tasks.
-    ///
-    /// Runtime is determined by file extension:
-    /// - `.py` → Python (per-workspace venv)
-    /// - `.sh` → Bash (`/bin/sh`)
-    ///
-    /// `emitting_trigger_id` is set when this script IS a trigger's fire, which
-    /// is every scheduled-script run. It reaches the origin token, so the
-    /// script's own emits cannot wake the trigger that ran it (ADR 0137).
     pub async fn execute_script(
         &self,
         script_path: &str,
         args: &[String],
         extra_env: &[(String, String)],
         emitting_trigger_id: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<ScriptRun, Box<dyn std::error::Error + Send + Sync>> {
         if crate::core::is_path_traversal(script_path) {
             return Err("Invalid script path: must be relative, no '..'".into());
         }
@@ -247,7 +212,6 @@ impl LucidosEngine {
             .and_then(|e| e.to_str())
             .unwrap_or("");
 
-        // Script args + the credentials/OAuth vars the script file names
         let mut env_vars = vec![
             ("LUCIDOS_SCRIPT_PATH".to_string(), script_path.to_string()),
             (
@@ -258,9 +222,6 @@ impl LucidosEngine {
         for (i, arg) in args.iter().enumerate() {
             env_vars.push((format!("LUCIDOS_ARG_{}", i), arg.clone()));
         }
-        // A scheduled script runs without a thread context, so it has no source
-        // thread id to attribute its HTTP callbacks back to. It does carry its
-        // trigger: the script IS the fire, not work the fire handed off.
         let script_env = self
             .build_script_env_vars(
                 None,
@@ -274,11 +235,6 @@ impl LucidosEngine {
         env_vars.extend(script_env.vars.iter().cloned());
         env_vars.extend(extra_env.iter().cloned());
 
-        // Read before the env is moved into a runtime below. A script's stdout
-        // becomes the trigger summary and its stderr becomes the failure
-        // notification, so both carry any credential the script echoed. Same
-        // treatment the synchronous `run_bash` and `run_python` tools give
-        // their own output. See `core::subprocess_secret_values`.
         let secrets =
             crate::core::subprocess_secret_values(&env_vars, crate::core::inherited_secret_env());
 
@@ -290,7 +246,7 @@ impl LucidosEngine {
             None => sandbox,
         };
         let result = match extension {
-            // A script runs IN PLACE, from its real on-disk path — never from
+            // INVARIANT: A script runs IN PLACE, from its real on-disk path — never from
             // a copy. `__file__`-relative resolution is the whole
             // point: a trigger script reaching its sibling `../state/` dir the
             // ordinary way must land in the real `data/triggers/<slug>/state/`.
@@ -306,8 +262,14 @@ impl LucidosEngine {
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() }),
             "sh" => {
-                self.execute_shell_script(&sandbox, &full_path, env_vars)
-                    .await
+                execute_shell_script(
+                    &sandbox,
+                    &full_path,
+                    self.workspace_path(),
+                    env_vars,
+                    std::time::Duration::from_secs(SHELL_SCRIPT_TIMEOUT_SECS),
+                )
+                .await
             }
             _ => {
                 let msg = match crate::triggers::validate_script_extension(script_path) {
@@ -318,12 +280,8 @@ impl LucidosEngine {
             }
         };
 
-        // Both arms, because a failure is the likelier leak: a script that dies
-        // mid-request prints the request it was making. The secret note stays
-        // in the log above: no agent reads this output, and in a notification
-        // it would crowd out what the script wrote.
-        let output = match result {
-            Ok(output) => crate::core::redact_subprocess_output(&output, &secrets),
+        let run = match result {
+            Ok(run) => run,
             Err(e) => {
                 let diagnostic = crate::core::redact_subprocess_output(&e.to_string(), &secrets);
                 return Err(crate::triggers::folder_grant::script_failure(
@@ -334,62 +292,27 @@ impl LucidosEngine {
             }
         };
 
-        // Auto-commit any files the script touched under artifacts/
         self.commit_dirty_logged("Script task output", script_path)
             .await;
 
-        Ok(output)
-    }
-
-    async fn execute_shell_script(
-        &self,
-        sandbox: &crate::runtime::agent_sandbox::Sandbox,
-        script_path: &std::path::Path,
-        env_vars: Vec<(String, String)>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        use crate::core::sanitize_for_jsonb;
-
-        // Typed for the same reason as the bash tools: `code().unwrap_or(-1)`
-        // reported a script killed by SIGSEGV as "exit -1", a number that reads
-        // like an ordinary status. `describe()` names the signal instead.
-        let (output, outcome, denial) = run_shell_script_with_timeout(
-            sandbox,
-            script_path,
-            self.workspace_path(),
-            &env_vars,
-            crate::core::inherited_secret_env(),
-            std::time::Duration::from_secs(SHELL_SCRIPT_TIMEOUT_SECS),
-        )
-        .await?;
-
-        let stdout = sanitize_for_jsonb(&String::from_utf8_lossy(&output.stdout));
-        let stderr = sanitize_for_jsonb(&String::from_utf8_lossy(&output.stderr));
-
-        if outcome.is_success() {
-            Ok(stdout)
-        } else {
-            let error = crate::core::script_output::script_error_output(
-                &stderr,
-                &stdout,
-                stdout.len() as u64,
-            );
-            let denial = denial.map(|d| format!("\n{d}")).unwrap_or_default();
-            Err(format!(
-                "Shell script error ({}):\n{error}{denial}",
-                outcome.describe()
+        let refused_folder = run.refusal_evidence.and_then(|evidence| {
+            let evidence = crate::core::redact_subprocess_output(&evidence, &secrets);
+            crate::triggers::folder_grant::folder_refusal(
+                &sandbox,
+                self.workspace_path(),
+                &evidence,
             )
-            .into())
-        }
+        });
+        Ok(ScriptRun {
+            output: crate::core::redact_subprocess_output(&run.stdout, &secrets),
+            refused_folder,
+        })
     }
 
-    /// Commit all dirty data/ files with a 30s timeout, logging success/failure.
-    /// Shared by all code paths that may produce dirty files (scripts, Claude Code, run_python).
     pub async fn commit_dirty_logged(&self, message: &str, context: &str) {
-        // `commit_all_dirty` takes the workspace repo lock itself and moves it
-        // into its blocking closure, so a caller must not hold it here. The
-        // timeout therefore bounds waiting for the lock as well as the snapshot.
-        // Giving up while still queued starts no git work at all. The next
-        // auto-commit picks the same files up, because it stages all of data/.
+        // INVARIANT: The timeout covers preparation and waiting for the repo lock.
+        // Once the final rescan and commit start, the blocking task keeps the lock
+        // until it finishes. A later auto-commit can pick up any remaining files.
         match tokio::time::timeout(
             std::time::Duration::from_secs(30),
             self.artifact_manager.commit_all_dirty(message),
@@ -421,8 +344,6 @@ impl LucidosEngine {
     }
 }
 
-/// A chat or script subprocess's env, and the note for any secret name its
-/// text mentioned that the workspace does not have.
 #[derive(Debug, Default)]
 pub struct ScriptEnv {
     pub vars: Vec<(String, String)>,
@@ -430,8 +351,6 @@ pub struct ScriptEnv {
 }
 
 impl ScriptEnv {
-    /// `result` with the secret-names note appended, when there is one. The
-    /// one place a tool result gains it.
     pub fn with_note(&self, mut result: String) -> String {
         if let Some(note) = &self.secret_note {
             if !result.is_empty() {
@@ -443,13 +362,6 @@ impl ScriptEnv {
     }
 }
 
-/// The `CRED_*` and `OAUTH_*` vars `mentions` names, the OAuth tokens
-/// refreshed first, and the note for any name nothing set.
-///
-/// A text naming no env-shaped word reads no credential, and one naming no
-/// `OAUTH_*` variable loads and refreshes no OAuth account. A failed lookup
-/// is logged and drops the note, which would otherwise call every name
-/// unknown.
 pub(crate) async fn named_secret_env_vars(
     pool: &sqlx::PgPool,
     mentions: &crate::core::credentials::SecretMentions,
@@ -516,17 +428,6 @@ pub(crate) async fn named_secret_env_vars(
     }
 }
 
-/// Every secret value a subprocess could have held that the store still has,
-/// ready for [`crate::core::redact_subprocess_output`].
-///
-/// For output read back after its spawn env is gone, such as a persisted
-/// `BackgroundBashCompleted` row. It covers each injectable credential, each
-/// OAuth access token, and the secret-shaped `environment_variables` rows.
-///
-/// A *secret reference* stays unresolved, because resolving runs `op` on every
-/// read. A value rotated since the output was written is not here either.
-/// An `Err` means the list is incomplete, so the caller must not hand the
-/// output on.
 pub async fn stored_secret_values(pool: &sqlx::PgPool) -> Result<Vec<String>, String> {
     use crate::core::credentials::credential_env_vars_for;
     use crate::core::{oauth, CredentialStore, EnvironmentVariableStore, OAuthStore};
@@ -554,7 +455,7 @@ pub async fn stored_secret_values(pool: &sqlx::PgPool) -> Result<Vec<String>, St
     ))
 }
 
-/// Masks every stored event payload against [`stored_secret_values`].
+/// INVARIANT: Masks every stored event payload against [`stored_secret_values`].
 ///
 /// Each reader that hands stored rows out, to the model or over HTTP, calls
 /// this. An `Err` means the rows are not masked, so the caller must withhold
@@ -573,8 +474,6 @@ pub async fn mask_stored_events(
     Ok(())
 }
 
-/// The engine-owned, secret-free part of a script's env: workspace and PATH,
-/// the database handle, origin attribution and host protection.
 fn engine_owned_script_env(
     workspace: &std::path::Path,
     ps_shim_dir: Option<&std::path::Path>,
@@ -582,9 +481,6 @@ fn engine_owned_script_env(
 ) -> Vec<(String, String)> {
     use crate::runtime::lucidos_cli::{lucidos_cli_dir, workspace_script_env_vars};
 
-    // Prepend the bundled PG client dir (packaged: <resources>/postgres/bin)
-    // to the script PATH so `psql "$LUCIDOS_DATABASE_URL"` resolves; it's not
-    // on the launchd minimal PATH. Unset in dev (docker PG on PATH).
     let pg_bin_dir = std::env::var_os("LUCIDOS_PG_BIN_DIR").map(std::path::PathBuf::from);
     let mut env_vars = workspace_script_env_vars(
         workspace,
@@ -593,23 +489,10 @@ fn engine_owned_script_env(
         pg_bin_dir.as_deref(),
     );
 
-    // The read-only database handle, and no `PG*` vars: an empty connection
-    // string must reach nothing (ADR 0481).
     env_vars.extend(crate::core::lucidos_database_url_env());
 
-    // The origin token, and the source thread when there is one. Every script
-    // env takes it as an argument, so a future subprocess surface cannot ship
-    // without origin attribution. That gap grew the original incident.
-    //
-    // The caller reads the depth inline, because a script trigger builds its
-    // env inside the fire's own scope. So the script's `lucidos events emit`
-    // stays on the fire's chain instead of restarting at 0.
     env_vars.extend(origin.into_iter().map(|(k, v)| (k.to_string(), v)));
 
-    // Host-process kill-guard env (LUCIDOS_HOST_PID + optional
-    // FRONTEND_PID + optional API_PORT), from one definition too. Without it,
-    // a python/bash tool that shells out to `web-dev.sh` or `ports.sh` could
-    // free up the engine's port by killing the engine itself.
     env_vars.extend(
         crate::core::subprocess_origin::host_protection_env_vars()
             .into_iter()
@@ -618,10 +501,58 @@ fn engine_owned_script_env(
     env_vars
 }
 
-/// Spawn the script under the engine's `pipefail` shell (see `core::shell`) in
+/// Run a trigger's shell script and shape its result. A script that exits 0
+/// under a trigger write scope also returns what it left about refused writes.
+pub(crate) async fn execute_shell_script(
+    sandbox: &crate::runtime::agent_sandbox::Sandbox,
+    script_path: &std::path::Path,
+    workspace_dir: &std::path::Path,
+    env_vars: Vec<(String, String)>,
+    timeout: std::time::Duration,
+) -> Result<ScriptSuccess, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::core::sanitize_for_jsonb;
+
+    let (output, outcome, pid, started) = run_shell_script_with_timeout(
+        sandbox,
+        script_path,
+        workspace_dir,
+        &env_vars,
+        crate::core::inherited_secret_env(),
+        timeout,
+    )
+    .await?;
+
+    let stdout = sanitize_for_jsonb(&String::from_utf8_lossy(&output.stdout));
+    let stderr = sanitize_for_jsonb(&String::from_utf8_lossy(&output.stderr));
+
+    if outcome.is_success() {
+        let refusal_evidence = sandbox
+            .refusal_evidence(pid, started, format!("{stdout}\n{stderr}"))
+            .await;
+        Ok(ScriptSuccess {
+            stdout,
+            refusal_evidence,
+        })
+    } else {
+        let error =
+            crate::core::script_output::script_error_output(&stderr, &stdout, stdout.len() as u64);
+        let denial = sandbox
+            .seatbelt_write_refusal(pid, started)
+            .await
+            .map(|d| format!("\n{d}"))
+            .unwrap_or_default();
+        Err(format!(
+            "Shell script error ({}):\n{error}{denial}",
+            outcome.describe()
+        )
+        .into())
+    }
+}
+
+/// INVARIANT: Spawn the script under the engine's `pipefail` shell (see `core::shell`) in
 /// `workspace_dir` with `env_vars` and without the `inherited` secrets,
-/// waiting up to `timeout` for it to finish. A failed script also returns any
-/// Seatbelt write denial the log holds for it.
+/// waiting up to `timeout` for it to finish. It also returns the child's pid
+/// and start time, which match its Seatbelt write denials in the log.
 /// `kill_on_drop(true)` is the load-bearing part: on timeout the
 /// `wait_with_output` future is dropped, taking the owned child with it, and
 /// the OS sends SIGKILL — so a hung scheduled script can't leak an orphaned
@@ -639,7 +570,8 @@ async fn run_shell_script_with_timeout(
     (
         std::process::Output,
         crate::core::shell::TaskOutcome,
-        Option<String>,
+        Option<u32>,
+        chrono::DateTime<chrono::Utc>,
     ),
     Box<dyn std::error::Error + Send + Sync>,
 > {
@@ -664,8 +596,7 @@ async fn run_shell_script_with_timeout(
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => {
             let outcome = crate::core::shell::TaskOutcome::from_status(output.status);
-            let denial = sandbox.seatbelt_write_refusal(pid, started, &outcome).await;
-            Ok((output, outcome, denial))
+            Ok((output, outcome, pid, started))
         }
         Ok(Err(e)) => Err(format!("Error executing shell script: {}", e).into()),
         Err(_) => Err(format!("Shell script timed out after {}s", timeout.as_secs()).into()),
@@ -676,9 +607,6 @@ async fn run_shell_script_with_timeout(
 mod tests {
     use super::*;
 
-    /// The engine half of every script, tool and agent-task env. The user's
-    /// own variables come first and may name `PG*`; the engine adds none
-    /// (ADR 0481).
     #[test]
     fn a_script_env_gets_the_read_only_handle_and_no_libpq_defaults() {
         crate::test_support::install_agent_database_url();
@@ -737,14 +665,12 @@ mod tests {
         }
     }
 
-    /// Run `script` the way a scheduled script runs, with the secrets its own
-    /// file names, and return its stdout.
     async fn run_script_with_its_secrets(pool: &sqlx::PgPool, script: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("task.sh");
         std::fs::write(&path, script).unwrap();
         let env = named_secret_env_vars(pool, &SecretMentions::of_script_file(&path)).await;
-        let (output, _, _) = run_shell_script_with_timeout(
+        let (output, _, _, _) = run_shell_script_with_timeout(
             &crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
             &path,
             dir.path(),
@@ -757,8 +683,6 @@ mod tests {
         env.with_note(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// The core of path 1: with two credentials stored, a script naming one
-    /// sees that one in its environment and not the other.
     #[tokio::test]
     async fn a_subprocess_gets_only_the_credential_it_names() {
         let (pool, db) = crate::test_support::setup_test_db().await;
@@ -780,8 +704,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db).await;
     }
 
-    /// An unknown name never fails the run. The output carries a note naming
-    /// the real credentials, and no value.
     #[tokio::test]
     async fn an_unknown_name_runs_and_notes_the_real_names() {
         let (pool, db) = crate::test_support::setup_test_db().await;
@@ -806,8 +728,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db).await;
     }
 
-    /// An OAuth account follows the same rule: only a script naming one of
-    /// its variables gets the token.
     #[tokio::test]
     async fn an_oauth_token_reaches_only_a_script_naming_it() {
         let (pool, db) = crate::test_support::setup_test_db().await;
@@ -852,10 +772,6 @@ mod tests {
 
     #[tokio::test]
     async fn shell_script_timeout_kills_child() {
-        // A script that sleeps then writes a sentinel. With kill_on_drop the
-        // timeout SIGKILLs the shell mid-sleep, so the sentinel is never
-        // written. Without it, the orphaned child would finish the sleep and
-        // touch the sentinel after the future was dropped.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
         let sentinel = dir.join("sentinel");
@@ -878,8 +794,6 @@ mod tests {
         .expect_err("script should time out");
         assert!(err.to_string().contains("timed out"), "got: {}", err);
 
-        // Wait past the script's sleep; a leaked child would have touched the
-        // sentinel by now.
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         assert!(
             !sentinel.exists(),
@@ -905,17 +819,6 @@ mod tests {
             );
         }
 
-        /// A scheduled script's output leaves through the redaction, not around it.
-        ///
-        /// Sibling of `the_bash_tool_result_leaves_through_the_secret_redaction` in
-        /// `engine/tools/bash.rs`, and the same invariant. `execute_script` injects
-        /// the secrets the script names, then hands stdout to the trigger
-        /// summary and stderr to the failure notification. The scheduler persists
-        /// both.
-        ///
-        /// A source scan because driving the composition needs an engine and a
-        /// database, where the wiring is what actually regresses.
-        /// `core::subprocess_secrets` covers the redaction itself.
         #[test]
         fn a_scheduled_script_result_leaves_through_the_secret_redaction() {
             let src = crate::test_support::source_scan::read_production_source(
@@ -927,18 +830,17 @@ mod tests {
                     "execute_script must read the injected secrets before the env is moved \
                  into a runtime",
                 );
-            // Bound to the end of `execute_script`, so a later redaction elsewhere
-            // in the file cannot satisfy this count and a moved one cannot hide.
             let end = src[at..]
-                .find("self.commit_dirty_logged(\"Script task output\", script_path)")
-                .expect("execute_script still commits dirty artifacts after the script returns");
+                .find("pub async fn commit_dirty_logged(")
+                .expect("execute_script is followed by commit_dirty_logged");
             let body = &src[at..at + end];
             assert_eq!(
                 body.matches("crate::core::redact_subprocess_output(")
                     .count(),
-                2,
-                "both arms must redact. A script that dies mid-request prints the request it \
-             was making, so the error path is the likelier leak of the two."
+                3,
+                "the error, the refusal evidence and the output must all redact. A script \
+             that dies mid-request prints the request it was making, so the error path is \
+             the likelier leak."
             );
             assert!(
                 src.contains("crate::core::InheritedSecrets::Strip(inherited)"),

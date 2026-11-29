@@ -1,4 +1,4 @@
-//! What a Tree backfill has spent, against the cap it pauses at.
+//! INVARIANT: What a Tree backfill has spent, against the cap it pauses at.
 //!
 //! **A backfill episode** runs from `TreeBackfillStarted` to
 //! `TreeBackfillEnded` or `TreeBackfillReset`. Its spend is every compactor
@@ -17,51 +17,37 @@ use super::compactor_models::{priced, Tokens};
 use super::estimate::compaction_captures_where;
 use crate::llm::ServiceTier;
 
-/// The cap, as a multiple of the estimate's central figure.
 const CAP_MULTIPLE: f64 = 1.5;
 
-/// How far one raise moves the cap, as a share of the central figure.
 const RAISE_SHARE: f64 = 0.5;
 
-/// The cap a backfill estimated at `central` dollars pauses at.
 pub(crate) fn cap_for(central: f64) -> f64 {
     central * CAP_MULTIPLE
 }
 
 pub use crate::engine::thread_events::tree_backfill::StartEstimate;
 
-/// The open episode, as the events record it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Episode {
-    /// The estimate's central figure, `None` for an unpriced model.
     pub(crate) central_usd: Option<f64>,
     pub cap_usd: Option<f64>,
     pub(crate) spent_usd: f64,
-    /// A `TreeBackfillCapReached` already names the current cap.
     pub(crate) cap_announced: bool,
 }
 
 impl Episode {
-    /// What the episode has spent, when its model is priced. An unpriced
-    /// model's calls add nothing, so a spend of zero would mislead.
     pub(crate) fn priced_spend(&self) -> Option<f64> {
         self.central_usd.map(|_| self.spent_usd)
     }
 
-    /// The backfill waits for the user: it has spent its cap.
     pub fn held(&self) -> bool {
         self.cap_usd.is_some_and(|cap| self.spent_usd >= cap)
     }
 
-    /// The cap one press of Continue sets: half the estimate past whichever
-    /// is higher, the cap or the spend. In-flight calls finish after a hold,
-    /// so the spend can pass the cap a little.
     pub fn next_cap(&self) -> Option<f64> {
         Some(self.cap_usd?.max(self.spent_usd) + self.central_usd? * RAISE_SHARE)
     }
 
-    /// Price `tokens` of `model`, served on `tier`, into the spend. `true`
-    /// when this call reached the cap and nothing has announced it yet.
     pub(crate) fn spend(&mut self, model: &str, tier: Option<ServiceTier>, tokens: Tokens) -> bool {
         let Some(priced) = priced(model) else {
             return false;
@@ -73,7 +59,6 @@ impl Episode {
     }
 }
 
-/// The newest `TreeBackfillStarted`, and whether a later row closed it.
 const NEWEST_START_SQL: &str = "SELECT s.sequence, s.payload->'data', EXISTS ( \
        SELECT 1 FROM events e \
        WHERE e.event_type IN ('TreeBackfillEnded', 'TreeBackfillReset') \
@@ -81,7 +66,6 @@ const NEWEST_START_SQL: &str = "SELECT s.sequence, s.payload->'data', EXISTS ( \
      FROM events s WHERE s.event_type = 'TreeBackfillStarted' \
      ORDER BY s.sequence DESC LIMIT 1";
 
-/// The newest raise after the start in `$1`.
 const NEWEST_RAISE_SQL: &str = "SELECT sequence, (payload->'data'->>'cap_usd')::float8 \
      FROM events WHERE event_type = 'TreeBackfillCapRaised' AND sequence > $1 \
      ORDER BY sequence DESC LIMIT 1";
@@ -89,7 +73,6 @@ const NEWEST_RAISE_SQL: &str = "SELECT sequence, (payload->'data'->>'cap_usd')::
 const CAP_REACHED_SINCE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM events \
      WHERE event_type = 'TreeBackfillCapReached' AND sequence > $1)";
 
-/// Compactor tokens per model and service tier since the sequence in `$1`.
 const SPENT_SQL: &str = concat!(
     "SELECT payload->>'model', payload->'usage'->>'service_tier', \
        sum((payload->'usage'->>'input_tokens')::bigint)::float8, \
@@ -101,7 +84,6 @@ const SPENT_SQL: &str = concat!(
     " AND payload ? 'usage' AND sequence > $1 GROUP BY 1, 2"
 );
 
-/// The open episode, or `None` when no backfill episode is open.
 pub async fn load(pool: &PgPool) -> Result<Option<Episode>, sqlx::Error> {
     let start: Option<(i64, serde_json::Value, bool)> = sqlx::query_as(NEWEST_START_SQL)
         .fetch_optional(pool)
@@ -129,8 +111,6 @@ pub async fn load(pool: &PgPool) -> Result<Option<Episode>, sqlx::Error> {
     }))
 }
 
-/// What the compactor has spent since `seq`. A model the catalog does not
-/// price adds nothing, since nothing could cap it.
 pub(crate) async fn spent_since(pool: &PgPool, seq: i64) -> Result<f64, sqlx::Error> {
     type Row = (
         Option<String>,
@@ -176,7 +156,6 @@ mod tests {
         assert!(!episode(None, 1e9).held(), "no cap never holds");
     }
 
-    /// A raise moves past the spend when in-flight calls overshot the cap.
     #[test]
     fn a_raise_adds_a_share_of_the_estimate_past_the_cap_or_the_spend() {
         let step = 10.0 * RAISE_SHARE;
@@ -185,7 +164,6 @@ mod tests {
         assert_eq!(episode(None, 3.0).next_cap(), None);
     }
 
-    /// Only the call that crosses the cap reports it, once.
     #[test]
     fn the_crossing_call_reports_the_cap_once() {
         let call = Tokens {
@@ -205,8 +183,6 @@ mod tests {
         assert!((e.spent_usd - 3.0 * one).abs() < 1e-12);
     }
 
-    /// A Flex call costs Sol its Flex share of every rate, cache reads and
-    /// writes included.
     #[test]
     fn a_flex_call_is_priced_at_the_flex_rate() {
         let call = Tokens {
@@ -230,8 +206,6 @@ mod tests {
     mod guard_tests {
         use super::*;
 
-        /// The prose that states the cap and the raise reads these constants.
-        /// A pin, since prose cannot import them.
         #[test]
         fn every_prose_copy_states_the_cap_and_the_raise() {
             let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

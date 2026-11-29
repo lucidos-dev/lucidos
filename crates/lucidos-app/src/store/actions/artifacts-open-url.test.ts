@@ -249,6 +249,24 @@ describe('openUrl / openUrlOutsideApp: system browser vs in-app webview routing'
       await vi.waitFor(() => expect(openExternal).toHaveBeenCalledWith(LOCAL));
     });
 
+    it('does not hand a custom application scheme to the OS without confirmation', () => {
+      platformMocks.isTauri = true;
+      const target = 'example-app://open/report';
+      openUrlOutsideApp(target);
+      expect(confirmState.value).toMatchObject({ visible: true, message: expect.stringContaining(target) });
+      expect(openExternal).not.toHaveBeenCalled();
+      confirmState.value.resolve?.(false);
+    });
+
+    it.each(['http://example.test/', 'https://example.test/', 'mailto:team@example.test', 'tel:+15550101000'])(
+      'lets the OS handle the web link %s without a local-file confirm', (target) => {
+        platformMocks.isTauri = true;
+        openUrlOutsideApp(target);
+        expect(confirmState.value.visible).toBe(false);
+        expect(openExternal).toHaveBeenCalledWith(target);
+      },
+    );
+
     it('a declined confirm opens nothing', async () => {
       platformMocks.isTauri = true;
 

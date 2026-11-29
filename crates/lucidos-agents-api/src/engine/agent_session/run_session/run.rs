@@ -14,8 +14,10 @@ use crate::engine::agent_session::spawn_claim::SpawnClaimExt;
 use crate::engine::agent_session::spawn_gate::SpawnGateExt;
 use crate::engine::agent_session::stranded_follow_ups::StrandedFollowUpsExt;
 use crate::engine::agent_session::text_buffer::CodingAgentTextBuffer;
+use crate::engine::agent_sign_in::{McpSignInWatch, SignInOffer};
 use crate::engine::agentic_loop::should_flush;
 use crate::engine::change_ops::{now_epoch_millis, ProposeOutcome};
+use crate::engine::chat::process::StartHookContextExt;
 use crate::engine::claude_code::control::ControlExt;
 use crate::engine::claude_code::{CcModelDiscoveryExt, STALE_RESUME_ERROR};
 use crate::engine::event_wait::OwnerTurn;
@@ -25,12 +27,15 @@ use crate::engine::git_ops::{
 };
 use crate::engine::start_failure::AgentStartFailure;
 use crate::engine::thread_events::{
-    CodingAgentExit, CodingAgentExitStage, EventChannel, SessionEndReason,
+    AgentSignInTarget, CodingAgentExit, CodingAgentExitStage, EventChannel, SessionEndReason,
 };
 use crate::engine::turn_end::read_decision::TurnEndDecisionExt;
 use crate::engine::{AgentUserInput, LucidosEngine, ProcessResult, QuietPick, StopReason};
-use crate::runtime::agent_runtime::forwards_verbatim;
-use crate::runtime::billing_provider::BillingAttribution;
+use crate::runtime::agent_runtime::{forwards_verbatim, McpServerStatus};
+use crate::runtime::agent_sign_in::SignInReason;
+use crate::runtime::billing_provider::{
+    BillingAttribution, BillingEvidenceSource, BillingProvider,
+};
 use crate::runtime::{AgentEvent, AgentExitFacts, AgentInput, CodingAgent};
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -64,6 +69,110 @@ use crate::engine::session_queries::{
     change_description_fallback, default_claude_config_dir, live_claude_config_dir,
 };
 use crate::engine::types::WithdrawInputRequest;
+
+async fn record_mcp_server_statuses(
+    engine: &LucidosEngine,
+    thread_id: Uuid,
+    agent: CodingAgent,
+    meta: &crate::engine::thread_events::EventMeta,
+    sign_in_watch: &mut McpSignInWatch,
+    servers: Vec<McpServerStatus>,
+    binary_override: Option<&str>,
+) {
+    let owed = sign_in_watch.report(&servers);
+    engine
+        .event_bus
+        .emit_or_log(
+            crate::engine::event_bus::BusEvent::Thread {
+                thread_id,
+                event: crate::engine::thread_events::ThreadEvent::CodingAgentMcpStatusesReported {
+                    agent,
+                    servers,
+                },
+                meta: meta.clone(),
+            },
+            "[AgentSession] CodingAgentMcpStatusesReported",
+        )
+        .await;
+    for server in owed {
+        offer_mcp_sign_in(engine, thread_id, agent, meta, server, binary_override).await;
+    }
+}
+
+/// Offer a sign-in to the MCP server `name`, which the watch says is owed one
+/// for `reason` (ADR 0823).
+async fn offer_mcp_sign_in(
+    engine: &LucidosEngine,
+    thread_id: Uuid,
+    agent: CodingAgent,
+    meta: &crate::engine::thread_events::EventMeta,
+    (name, reason): (String, SignInReason),
+    binary_override: Option<&str>,
+) {
+    crate::engine::agent_sign_in::post_suggestion(
+        crate::engine::agent_sign_in::SuggestionSink {
+            bus: &engine.event_bus,
+            posted: &engine.sign_in_contexts.posted(),
+        },
+        thread_id,
+        SignInOffer {
+            agent,
+            target: &AgentSignInTarget::McpServer { name },
+            reason,
+            gateway: false,
+        },
+        binary_override,
+        meta.clone(),
+    )
+    .await;
+}
+
+fn probe_claude_sign_in(
+    backend: &dyn crate::runtime::AgentBackend,
+    args: Option<crate::runtime::SpawnArgs<'_>>,
+    bus: crate::engine::event_bus::EventBus,
+    posted: crate::engine::sign_in_contexts::PostedSignIns,
+    thread_id: Uuid,
+    meta: crate::engine::thread_events::EventMeta,
+) {
+    let Some(args) = args else { return };
+    let Ok(command) = backend.claude_auth_status_command(&args) else {
+        return;
+    };
+    let binary_override = args.binary_override.map(str::to_owned);
+    tokio::spawn(async move {
+        let Some(status) = crate::engine::agent_sign_in::claude_status(command).await else {
+            return;
+        };
+        if status.get("loggedIn").and_then(|value| value.as_bool()) != Some(false) {
+            return;
+        }
+        let gateway = status
+            .get("forcedLoginMethod")
+            .and_then(|value| value.as_str())
+            == Some("gateway");
+        if gateway
+            || status.get("apiProvider").and_then(|value| value.as_str()) == Some("firstParty")
+        {
+            crate::engine::agent_sign_in::post_suggestion(
+                crate::engine::agent_sign_in::SuggestionSink {
+                    bus: &bus,
+                    posted: &posted,
+                },
+                thread_id,
+                SignInOffer {
+                    agent: CodingAgent::ClaudeCode,
+                    target: &AgentSignInTarget::ModelLogin,
+                    reason: SignInReason::Requested,
+                    gateway,
+                },
+                binary_override.as_deref(),
+                meta,
+            )
+            .await;
+        }
+    });
+}
 
 fn release_tool_slot(tools_in_flight: &std::sync::atomic::AtomicI32) {
     let prev = tools_in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -113,11 +222,12 @@ pub(crate) struct InputGate {
     handed_off: bool,
     provider_blocked: bool,
     ceiling_owed: bool,
+    sign_in_refresh: bool,
 }
 
 impl InputGate {
     fn receives(&self) -> bool {
-        !self.handed_off && !self.provider_blocked
+        !self.handed_off && !self.provider_blocked && !self.sign_in_refresh
     }
 
     fn forwards(&self) -> bool {
@@ -367,8 +477,7 @@ impl CallModels {
     fn of(session_model: Option<&str>, reported_model: Option<&str>) -> Self {
         let reported_model = reported_model.filter(|m| !m.is_empty());
         let with_session_window = |reported: &str| {
-            let reconciled =
-                crate::runtime::claude_code::reconcile_cc_model(session_model, reported);
+            let reconciled = crate::runtime::reconcile_cc_model(session_model, reported);
             match reconciled.ends_with("[1m]") {
                 true => format!("{reported}[1m]"),
                 false => reported.to_string(),
@@ -391,7 +500,7 @@ fn effort_in_force(
 ) -> Option<String> {
     match coding_agent {
         CodingAgent::ClaudeCode => spawn_effort.map(String::from),
-        CodingAgent::Codex => reported_effort,
+        CodingAgent::Codex | CodingAgent::Pi => reported_effort,
     }
 }
 
@@ -579,8 +688,11 @@ pub(crate) impl LucidosEngine {
     ) -> bool {
         input_gate.handed_off =
             crate::engine::pending_handoff::handoff_pending(self.pool(), thread_id).await;
-        let leaves_queue_to_next_session = !input_gate.forwards();
         let mut sessions = self.agent_sessions.lock().await;
+        input_gate.sign_in_refresh |= sessions
+            .get(&thread_id)
+            .is_some_and(|s| s.respawn_after_sign_in);
+        let leaves_queue_to_next_session = !input_gate.forwards();
         let redirect_pending = sessions
             .get_mut(&thread_id)
             .map(|s| std::mem::take(&mut s.redirect_followup_pending))
@@ -812,6 +924,10 @@ pub(crate) impl LucidosEngine {
         let is_resolution_session = conflict_change_id.is_some() || lane_duty.is_some();
         let thread_id_str = thread_id.to_string();
         let coding_agent = claim.entry.coding_agent;
+        let is_claude_code = match coding_agent {
+            CodingAgent::ClaudeCode => true,
+            CodingAgent::Codex | CodingAgent::Pi => false,
+        };
         let app_spawn_id: Option<String> = {
             let mut guard = self
                 .pending_app_spawn
@@ -1138,43 +1254,42 @@ pub(crate) impl LucidosEngine {
             default_claude_config_dir(),
         );
         let effective_pin = injected_pin.clone().or_else(|| live_account.clone());
-        let cc_defaults = (coding_agent == CodingAgent::ClaudeCode).then(|| {
-            crate::runtime::claude_code::CcSettingsScope {
-                env: &user_env_vars,
-                inherited: crate::core::inherited_env_var,
-                config_dir: effective_pin
-                    .as_ref()
-                    .map(|pin| std::path::Path::new(pin.dir())),
-                project_dir: &cwd,
-            }
+        let cc_defaults = (is_claude_code).then(|| crate::runtime::CcSettingsScope {
+            env: &user_env_vars,
+            inherited: crate::core::inherited_env_var,
+            config_dir: effective_pin
+                .as_ref()
+                .map(|pin| std::path::Path::new(pin.dir())),
+            project_dir: &cwd,
         });
         let cc_reasoning_effort =
             pinned_effort.or_else(|| cc_defaults.as_ref().and_then(|s| s.default_effort()));
         let cc_default_model = cc_defaults.as_ref().and_then(|s| s.default_model());
-        let binary_override_pref = match coding_agent {
-            crate::runtime::CodingAgent::ClaudeCode => {
-                &crate::core::prefs::CODING_AGENT_CLAUDE_PATH
-            }
-            crate::runtime::CodingAgent::Codex => &crate::core::prefs::CODING_AGENT_CODEX_PATH,
-        };
-        let binary_override = binary_override_pref.read(self.pool()).await;
+        let binary_override =
+            crate::engine::agent_sign_in::configured_binary_override(self.pool(), coding_agent)
+                .await;
         let notes = match coding_agent {
             crate::runtime::CodingAgent::ClaudeCode => {
                 crate::runtime::claude_code_notes::notes_visibility(cc_model.as_deref())
             }
-            crate::runtime::CodingAgent::Codex => {
+            crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => {
                 crate::runtime::claude_code_notes::NotesVisibility::Shown
             }
         };
-        let system_prompt =
+        let mut system_prompt =
             crate::engine::agent_session::prompts::with_notes_visibility(system_prompt, notes);
+        let start_hook_knowhow = self.start_hook_knowhow(thread_id, origin_id).await;
+        if !start_hook_knowhow.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&start_hook_knowhow);
+        }
         let permission_mode = match coding_agent {
             crate::runtime::CodingAgent::ClaudeCode => {
                 crate::core::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE
                     .stored(self.pool())
                     .await
             }
-            crate::runtime::CodingAgent::Codex => None,
+            crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => None,
         };
         // The auto-compact trial reaches Claude Code only. The same value feeds
         // the spawn env and the `SessionStarted` record below. A temporary
@@ -1184,14 +1299,14 @@ pub(crate) impl LucidosEngine {
                 crate::engine::auto_compact_trial::resolve(self.pool(), thread_id, &user_env_vars)
                     .await
             }
-            crate::runtime::CodingAgent::Codex => None,
+            crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => None,
         };
         let repo_directory_grants = match coding_agent {
             crate::runtime::CodingAgent::ClaudeCode => {
                 self.remember_cc_system_prompt(thread_id, &system_prompt);
                 crate::engine::repo_directory_grants::resolve(&cwd, self.workspace_path()).await
             }
-            crate::runtime::CodingAgent::Codex => Vec::new(),
+            crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => Vec::new(),
         };
         let Some(startup_permit) = startup_permit.filter(|_| !startup_cancel.is_cancelled()) else {
             crate::engine::git_ops::cleanup_failed_spawn(
@@ -1213,43 +1328,49 @@ pub(crate) impl LucidosEngine {
                 .await;
         let sandbox_mode = sandbox.as_ref().ok().map(|sandbox| sandbox.mode());
         let execution_sandbox = sandbox.as_ref().ok().cloned();
+        let mut auth_status = None;
+        let mut sign_in_context = None;
         let spawned = match sandbox {
             Ok(sandbox) => {
-                spawn_or_resume(
-                    self,
-                    coding_agent,
-                    crate::runtime::SpawnArgs {
-                        worktree_path: &cwd,
-                        coding_agent_kind: session_kind,
-                        workspace_path: self.workspace_path(),
-                        allowed_tools: Some(&allowed_tools),
-                        system_prompt: Some(&system_prompt),
-                        session_context: Some(&session_context),
-                        resume_session_id: resume_session_id.as_deref(),
-                        model: cc_model.as_deref(),
-                        reasoning_effort: cc_reasoning_effort.as_deref(),
+                let args = crate::runtime::SpawnArgs {
+                    worktree_path: &cwd,
+                    coding_agent_kind: session_kind,
+                    workspace_path: self.workspace_path(),
+                    allowed_tools: Some(&allowed_tools),
+                    system_prompt: Some(&system_prompt),
+                    session_context: Some(&session_context),
+                    resume_session_id: resume_session_id.as_deref(),
+                    model: cc_model.as_deref(),
+                    reasoning_effort: cc_reasoning_effort.as_deref(),
+                    thread_id,
+                    spawning_event_id,
+                    repo_name: repo_name.as_deref(),
+                    interactive: interactive_session && !integrated,
+                    build_slot_class,
+                    user_env_vars: &user_env_vars,
+                    binary_override: binary_override.as_deref(),
+                    permission_mode: permission_mode.as_deref(),
+                    account_pin: injected_pin.as_ref(),
+                    additional_directories: &repo_directory_grants,
+                    auto_compact,
+                    keep_alive: matches!(first_prompt, PromptFor::KeepAlive(_)),
+                    agent_run: crate::runtime::agent_run_marker::AgentRun::for_thread(
+                        self.workspace_path(),
                         thread_id,
-                        spawning_event_id,
-                        repo_name: repo_name.as_deref(),
-                        interactive: interactive_session && !integrated,
-                        build_slot_class,
-                        user_env_vars: &user_env_vars,
-                        binary_override: binary_override.as_deref(),
-                        permission_mode: permission_mode.as_deref(),
-                        account_pin: injected_pin.as_ref(),
-                        additional_directories: &repo_directory_grants,
-                        auto_compact,
-                        keep_alive: matches!(first_prompt, PromptFor::KeepAlive(_)),
-                        agent_run: crate::runtime::agent_run_marker::AgentRun::for_thread(
-                            self.workspace_path(),
-                            thread_id,
-                            self.teardown_handover.clone(),
-                        ),
-                        sandbox,
-                    },
-                    agent_cancel.clone(),
-                )
-                .await
+                        self.teardown_handover.clone(),
+                    ),
+                    sandbox,
+                };
+                if is_claude_code {
+                    auth_status = Some(args.clone());
+                }
+                let context = crate::engine::sign_in_contexts::SignInContext::capture(
+                    coding_agent,
+                    &args,
+                    (is_claude_code).then(|| effective_pin.clone()).flatten(),
+                );
+                sign_in_context = Some(context);
+                spawn_or_resume(self, coding_agent, args, agent_cancel.clone()).await
             }
             Err(e) => Err(e),
         };
@@ -1267,6 +1388,9 @@ pub(crate) impl LucidosEngine {
                 return Err(format!("Failed to start the coding agent: {}", e).into());
             }
         };
+        if let Some(context) = &sign_in_context {
+            self.sign_in_contexts.remember(thread_id, context.clone());
+        }
 
         log_legacy!(
             "[AgentSession] [TIMING] CC process spawned: {:?}",
@@ -1326,6 +1450,14 @@ pub(crate) impl LucidosEngine {
             )
             .await;
             let death = drain_startup_death(&mut events_rx);
+            probe_claude_sign_in(
+                self.agent_backend.as_ref(),
+                auth_status.take(),
+                self.event_bus.clone(),
+                self.sign_in_contexts.posted(),
+                thread_id,
+                meta.clone(),
+            );
             return Err(
                 match classify_startup_failure(resume_session_id.is_some(), death.reason.clone()) {
                     StartupFailure::Failed(plain) => {
@@ -1397,6 +1529,7 @@ pub(crate) impl LucidosEngine {
                         })
                     });
                 session.execution_sandbox = execution_sandbox.clone();
+                session.sign_in_context = sign_in_context;
                 session.worktree_path = worktree_path.clone();
                 session.branch_name = Some(branch_name.clone());
                 session.repo_root = Some(repo_root.clone());
@@ -1540,7 +1673,63 @@ pub(crate) impl LucidosEngine {
         let mut api_calls_seen: u32 = 0;
         let mut init_session_id: Option<String> = None;
         let billing_launch_id = Uuid::new_v4();
-        let mut billing_attribution = BillingAttribution::default();
+        let mut billing_attribution = match coding_agent {
+            CodingAgent::ClaudeCode | CodingAgent::Codex => BillingAttribution::default(),
+            CodingAgent::Pi => {
+                let configured = self.configured_provider_kinds();
+                let resolved_provider = normalized_model
+                    .as_deref()
+                    .and_then(|model| {
+                        crate::llm::model_registry::resolve_route(
+                            self.model_registry(),
+                            model,
+                            None,
+                            |p| configured.contains(&p),
+                        )
+                        .ok()
+                    })
+                    .map(|route| route.provider);
+                match resolved_provider {
+                    Some(crate::llm::ProviderKind::GitHubCopilot) => BillingAttribution::Known {
+                        provider: BillingProvider::GithubCopilot,
+                        source: BillingEvidenceSource::PiModelRoute,
+                    },
+                    Some(crate::llm::ProviderKind::Anthropic) => {
+                        let is_subscription =
+                            crate::core::CredentialStore::get(&self.pool, "anthropic")
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|c| c.auth_type == crate::core::AuthType::Bearer);
+                        BillingAttribution::Known {
+                            provider: if is_subscription {
+                                BillingProvider::AnthropicSubscription
+                            } else {
+                                BillingProvider::Anthropic
+                            },
+                            source: BillingEvidenceSource::PiModelRoute,
+                        }
+                    }
+                    Some(crate::llm::ProviderKind::ClaudeGateway) => BillingAttribution::Known {
+                        provider: BillingProvider::ClaudeGateway,
+                        source: BillingEvidenceSource::PiModelRoute,
+                    },
+                    Some(crate::llm::ProviderKind::OpenAi) => BillingAttribution::Known {
+                        provider: BillingProvider::Openai,
+                        source: BillingEvidenceSource::PiModelRoute,
+                    },
+                    Some(crate::llm::ProviderKind::ChatGptPlan) => BillingAttribution::Known {
+                        provider: BillingProvider::ChatgptPlan,
+                        source: BillingEvidenceSource::PiModelRoute,
+                    },
+                    Some(crate::llm::ProviderKind::Vertex) | None => BillingAttribution::Known {
+                        provider: BillingProvider::Vertex,
+                        source: BillingEvidenceSource::PiModelRoute,
+                    },
+                    Some(_) => BillingAttribution::default(),
+                }
+            }
+        };
         self.observe_coding_agent_billing(
             thread_id,
             coding_agent,
@@ -1554,6 +1743,7 @@ pub(crate) impl LucidosEngine {
         let mut last_thought_persisted_len: usize = 0;
         const THOUGHT_FLUSH_THRESHOLD: usize = 240;
         let mut is_waiting = false;
+        let mut mcp_sign_in_watch = McpSignInWatch::new(coding_agent);
         let mut input_gate = InputGate::default();
         let mut proposed_change = false;
         let mut reentry_ledger = crate::engine::turn_end::ReentryLedger::default();
@@ -1575,6 +1765,20 @@ pub(crate) impl LucidosEngine {
         const INTERRUPT_ESCALATE_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
 
         'event_loop: loop {
+            if is_waiting
+                && input_gate.sign_in_refresh
+                && inputs.owed() == 0
+                && !agent_cancel.is_cancelled()
+            {
+                self.exit_idle_subprocess_unless_owed(
+                    thread_id,
+                    msg_rx,
+                    inputs.owed(),
+                    &agent_cancel,
+                    &mut input_gate,
+                )
+                .await;
+            }
             let escalate_deadline = interrupt_escalate_at;
             tokio::select! {
                 event_opt = events_rx.recv() => {
@@ -1635,6 +1839,16 @@ pub(crate) impl LucidosEngine {
                     child_reports.publish(inputs.owed_child_reports());
                     if let AgentEvent::Exited { exit } = ev {
                         exit_facts = exit;
+                        if init_session_id.is_none() && !agent_cancel.is_cancelled() {
+                            probe_claude_sign_in(
+                                self.agent_backend.as_ref(),
+                                auth_status.take(),
+                                self.event_bus.clone(),
+                                self.sign_in_contexts.posted(),
+                                thread_id,
+                                meta.clone(),
+                            );
+                        }
                         self.flush_coding_agent_thought(
                             thread_id,
                             &claude_thought_buf,
@@ -1764,18 +1978,24 @@ pub(crate) impl LucidosEngine {
                     let turn_ended = turn_has_terminal(emitted_terminal_event, &external_terminal_emitted);
                     match ev {
                         AgentEvent::SteerFallback { .. } | AgentEvent::BillingObserved { .. } | AgentEvent::UsageRestored { .. } | AgentEvent::UsageUnscoped { .. } => unreachable!("billing and snapshots handled before activity"),
-                        AgentEvent::Init { session_id: cc_sid, model: init_model, slash_commands: cmds, skills, agent_version, can_steer } => {
+                        AgentEvent::McpServerStatuses(mcp_servers) => {
+                            record_mcp_server_statuses(self, thread_id, coding_agent, &meta, &mut mcp_sign_in_watch, mcp_servers, binary_override.as_deref()).await;
+                        }
+                        AgentEvent::Init { session_id: cc_sid, model: init_model, slash_commands: cmds, skills, mcp_servers, agent_version, can_steer } => {
+                            if let Some(mcp_servers) = mcp_servers {
+                                record_mcp_server_statuses(self, thread_id, coding_agent, &meta, &mut mcp_sign_in_watch, mcp_servers, binary_override.as_deref()).await;
+                            }
                             log_legacy!("[AgentSession] [TIMING] Init event received: {:?}", cc_start.elapsed());
                             let first_init = init_session_id.replace(cc_sid.clone()).is_none();
                             let requested_model = cc_model.as_deref().or(cc_default_model.as_deref());
                             let substitution = init_model
                                 .as_deref()
-                                .filter(|_| first_init && coding_agent == CodingAgent::ClaudeCode)
-                                .and_then(|m| crate::runtime::claude_code::substituted_cc_model(requested_model, m))
+                                .filter(|_| first_init && is_claude_code)
+                                .and_then(|m| crate::runtime::substituted_cc_model(requested_model, m))
                                 .zip(requested_model.map(String::from));
                             let mut model_swap = None;
                             if let Some((served, requested)) = &substitution {
-                                let served = crate::runtime::claude_code::reconcile_cc_model(
+                                let served = crate::runtime::reconcile_cc_model(
                                     requested_model,
                                     served,
                                 );
@@ -1802,7 +2022,7 @@ pub(crate) impl LucidosEngine {
                                         s.current_reasoning_effort = rung_effort.clone();
                                     }
                                     if let Some(ref m) = init_model {
-                                        let norm = crate::runtime::claude_code::reconcile_cc_model(
+                                        let norm = crate::runtime::reconcile_cc_model(
                                             requested_model,
                                             m,
                                         );
@@ -1819,7 +2039,7 @@ pub(crate) impl LucidosEngine {
                                     None
                                 }
                             };
-                            if coding_agent == CodingAgent::ClaudeCode {
+                            if is_claude_code {
                                 self.refresh_cc_models_if_stale(
                                     agent_version.as_deref(),
                                     live_account.as_ref(),
@@ -1847,7 +2067,7 @@ pub(crate) impl LucidosEngine {
                                 log_legacy!("[AgentSession] Failed to persist Init CodingAgentSettingsChanged for {}: {}", thread_id, e);
                             }
                             let served_as_asked = first_init
-                                && coding_agent == CodingAgent::ClaudeCode
+                                && is_claude_code
                                 && init_model.is_some();
                             if let (None, true, Some(requested)) = (&substitution, served_as_asked, requested_model) {
                                 self.record_cc_model_served(
@@ -1995,6 +2215,7 @@ pub(crate) impl LucidosEngine {
                             tools_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             tool_calls_seen = tool_calls_seen.saturating_add(1);
                             tool_names.record(&id, &name);
+                            let owed_sign_in = mcp_sign_in_watch.take_tool_call(&name);
                             if crate::runtime::is_user_question_tool(&name) {
                                 question_flushes.0.flushed(&id, &name, &input);
                             } else {
@@ -2014,6 +2235,9 @@ pub(crate) impl LucidosEngine {
                                     },
                                     meta: meta.clone(),
                                 }, "[AgentSession] CodingAgentToolCalled").await;
+                            }
+                            if let Some(server) = owed_sign_in {
+                                offer_mcp_sign_in(self, thread_id, coding_agent, &meta, (server, SignInReason::ToolCall), binary_override.as_deref()).await;
                             }
                         }
                         AgentEvent::ToolResult { id, .. } if turn_ended => {
@@ -2136,8 +2360,7 @@ pub(crate) impl LucidosEngine {
                         }
                         AgentEvent::Exited { .. } => unreachable!("Exited handled above"),
                         AgentEvent::Result { text, error: cc_error, provider_error, turn_end, .. } => {
-                                        let err_suffix = cc_error.as_deref().map(|e| format!(" (error: {})", e)).unwrap_or_default();
-                                        log_legacy!("[AgentSession] Result event received — entering waiting state{}", err_suffix);
+                                        log!("[AgentSession] Result event received, entering waiting state failure={} thread={}", cc_error.is_some(), thread_id);
                                         if provider_error.as_ref().is_some_and(|e| e.is_policy_block()) {
                                             input_gate.provider_blocked = true;
                                         }
@@ -2253,6 +2476,16 @@ pub(crate) impl LucidosEngine {
                                             cc_error,
                                             buffered_text_empty && result_text_empty && !ended_on_quiet_answer,
                                         );
+                                        if matches!(terminal_kind, TerminalKind::Failed { .. }) {
+                                            probe_claude_sign_in(
+                                                self.agent_backend.as_ref(),
+                                                auth_status.take(),
+                                                self.event_bus.clone(),
+                                                self.sign_in_contexts.posted(),
+                                                thread_id,
+                                                meta.clone(),
+                                            );
+                                        }
                                         let terminal_text = QuietPick::terminal_text(
                                             quiet_pick,
                                             &text,
@@ -2365,6 +2598,7 @@ pub(crate) impl LucidosEngine {
                                             reentry_ledger.hold_reentry(
                                                 reentry_head.as_deref().unwrap_or_default(),
                                                 !crate::engine::thread_hold::may_start_turn(self.pool(), thread_id).await,
+                                                integrated,
                                             )
                                         } else {
                                             crate::engine::change_ops::HoldReentry::default()
@@ -2415,7 +2649,10 @@ pub(crate) impl LucidosEngine {
                                                             proposed_change = true;
                                                         }
                                                         Ok(ProposeOutcome::Held(hold)) => {
-                                                            held_proposal = Some(hold);
+                                                            // The integrated child's parent handles a missing harden.
+                                                            if !integrated || hold != crate::engine::change_ops::ProposalHold::HardeningMissing {
+                                                                held_proposal = Some(hold);
+                                                            }
                                                         }
                                                         Ok(ProposeOutcome::Unfinished | ProposeOutcome::AwaitingLanding(_) | ProposeOutcome::Refused(_)) => {}
                                                         Err(e) => {
@@ -2637,6 +2874,16 @@ pub(crate) impl LucidosEngine {
                         let _sessions = self.agent_sessions.lock().await;
                         requeue_at_head(&msg_tx, msg_rx, user_input);
                         continue 'event_loop;
+                    }
+                    {
+                        // Serialize prompt admission with the successful login's session mark.
+                        // Anything already admitted remains with the input ledger until settled.
+                        let sessions = self.agent_sessions.lock().await;
+                        if sessions.get(&thread_id).is_some_and(|s| s.respawn_after_sign_in) {
+                            input_gate.sign_in_refresh = true;
+                            requeue_at_head(&msg_tx, msg_rx, user_input);
+                            continue 'event_loop;
+                        }
                     }
                     if crate::engine::thread_stop::is_automatic_input(user_input.kind)
                         && !crate::engine::thread_hold::may_start_turn(self.pool(), thread_id).await {
@@ -3146,7 +3393,10 @@ impl<'a> HeldBlocks<'a> {
     ) -> Self {
         Self {
             sent,
-            conversation: conversation.filter(|_| coding_agent == CodingAgent::ClaudeCode),
+            conversation: conversation.filter(|_| match coding_agent {
+                CodingAgent::ClaudeCode => true,
+                CodingAgent::Codex | CodingAgent::Pi => false,
+            }),
             unread,
         }
     }
@@ -4458,12 +4708,13 @@ mod coding_agent_capture_tests {
         let unscoped = snapshot.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut billing = live_billing.clone();
+        let meta = EventMeta::NONE;
         tokio::join!(
             engine.record_usage_flushed_at_stop(
                 &mut rx,
                 thread,
                 &token,
-                &EventMeta::NONE,
+                &meta,
                 CodingAgent::Codex,
                 Some("test-model"),
                 None,
@@ -4881,6 +5132,23 @@ mod loop_rule_tests {
         }
         assert!(InputGate::default().receives());
         assert!(InputGate::default().forwards());
+    }
+
+    #[test]
+    fn sign_in_refresh_leaves_queued_input_for_resume_but_waits_for_admitted_input() {
+        let gate = InputGate {
+            sign_in_refresh: true,
+            ..InputGate::default()
+        };
+        assert!(!gate.receives());
+        assert_eq!(
+            terminate_decision(2, 0, true, !gate.forwards()),
+            TerminateDecision::Terminate,
+        );
+        assert!(matches!(
+            terminate_decision(2, 1, true, !gate.forwards()),
+            TerminateDecision::KeepAliveForFollowup { unread: 1, .. },
+        ));
     }
 
     #[test]

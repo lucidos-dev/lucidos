@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { enginePackaged, preferences } from '../../store/store';
+import { enginePackaged, preferences, RETIRED_SETTINGS_ANCHOR_IDS, settingsLinkView } from '../../store/store';
 import { getSettingsSearchResults, findSettingsEntry, settingsLinkAnchor, settingsSearchEntryIds } from './searchIndex';
+import { SYSTEM_ONE_PROVIDERS } from '../settings/judgmentBackend';
 
 const platformMocks = vi.hoisted(() => ({ isIOS: false }));
 vi.mock('../../utils/platform', async (importOriginal) => ({
@@ -299,10 +300,19 @@ describe('settings search: ranked before the cut', () => {
     const ids = getSettingsSearchResults('theme', 50).map((r) => r.id);
     expect(ids[0]).toBe('appearance:theme');
     expect(ids.indexOf('appearance:theme')).toBeLessThan(ids.indexOf('appearance'));
+    expect(getSettingsSearchResults('theme', 1).map(result => result.id)).toEqual(['appearance:theme']);
   });
 });
 
 describe('settingsLinkAnchor', () => {
+  it('lands Cache cards on the header that survives turning keep-alive off', () => {
+    expect(settingsLinkAnchor('models', 'models:cache-cards')).toBe('models:cache-keep-alive');
+  });
+
+  it.each(Object.values(SYSTEM_ONE_PROVIDERS))('lands $label In use by on its provider header', ({ id, anchor }) => {
+    expect(settingsLinkAnchor('providers', `providers:${id}-usage`)).toBe(anchor);
+  });
+
   it('lands every full indexed anchor without adding a view prefix', () => {
     for (const id of settingsSearchEntryIds()) {
       const entry = findSettingsEntry(id)!;
@@ -326,6 +336,14 @@ describe('settingsLinkAnchor', () => {
   it('resolves retired full anchors before finding their landing row', () => {
     expect(settingsLinkAnchor('providers', 'models:vertex-ai')).toBe('providers:vertex');
     expect(settingsLinkAnchor('providers', 'models:region')).toBe('providers:vertex');
+  });
+
+  it('opens each retired anchor on the page whose row now holds it', () => {
+    const indexed = RETIRED_SETTINGS_ANCHOR_IDS.filter(id => findSettingsEntry(id) !== undefined);
+    expect(indexed).toContain('access:network');
+    for (const id of indexed) {
+      expect({ id, view: settingsLinkView('main', id) }).toEqual({ id, view: findSettingsEntry(id)?.subview });
+    }
   });
 
   it('preserves unknown full anchors without adding a prefix', () => {

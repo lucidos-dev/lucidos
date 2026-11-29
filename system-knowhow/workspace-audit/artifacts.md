@@ -21,6 +21,9 @@ Verify routed exports in the target workspace. Version-build status describes
 the source version. Use the artifact checks below to verify delivery.
 See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <change-id>` for the separate Apply outcome.
 
+- **An artifact identified by its card relay.** Follow the relay to the source
+  thread before checking any artifact named by a card. The relay only identifies
+  the opening.
 - **A handed-off snapshot counted as a landed change.** Use the source thread’s `ChangeApplied` as evidence of landing.
 - **Fix markers mistaken for plan files.** A simple or bounded security fix can record `PlanApproved` without a plan path.
   Verify delivery using the artifact path itself.
@@ -28,12 +31,21 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
 - **CLI metadata mistaken for workspace artifacts.** The hidden `lucidos cli-surface` command writes codegen metadata to the caller's output directory.
   Check for a separate workspace write before reporting that this file was delivered as an artifact.
 
+- **An artifact write timeout reported as delivered or refused.** Read the artifact and verify its contents before reporting delivery.
+  Check `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write`.
+  For a boot response, use `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Waiting through an engine restart.
+
 - **Routed exports losing their target.** Keep the selected routing gateway, target workspace and thread alongside exported diagnostic metadata.
   Check `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § `lucidos workspaces targets`; a thread link identifies a target without granting access.
   Flag reports treating source-workspace summaries as remote full messages as **stale**.
+  Use the returned spawn link when identifying the exported target. The CLI request may use a directory alias.
 
 - **Spawn diagnostics mistaken for verified attribution.** A CLI fallback note explains why a spawn arrived directly.
   Check exported attribution against `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`; the note does not verify its claimed source.
+
+- **A thread's backend taken from its spawn command.** `--coding-agent` asks for a backend, and a successor session can move the thread to Claude Code, Codex or Pi.
+  Check a backend that an exported report names against the target thread's newest `SessionStarted.coding_agent`. Flag a mismatch as **stale**.
+  See `system-knowhow/lucidos-cli/subcommands-12.md` § The backend may change.
 
 - **Routed spawn exports assumed started.** A saved routed spawn result carries `remote_start`, which can say the thread waits for the target owner.
   Flag reports treating a saved `thread_id` as a started thread as **stale** unless `remote_start` says `Started.`.
@@ -85,6 +97,9 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
 
 - **Snapshot archives treated as artifacts.** Check snapshot procedures against `system-knowhow/backups/workspace-snapshots.md`.
   Flag instructions to move archives into `data/artifacts/` as **broken**; the external snapshot store owns them.
+
+**Frontend preview links are live routes, not exported artifacts.** Check saved instructions against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.
+Flag second-port or preview-certificate instructions as **stale**.
 
 For each finding, capture: **location**, **what's wrong**, **which reference owns the rule** (link, don't quote), **suggested fix**.
 

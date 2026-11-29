@@ -1,12 +1,3 @@
-//! The history the *handoff estimate* reads: how many main-session calls one
-//! unit of work took at past runs of a checkpoint, and how large a fresh
-//! successor's context gets (ADR 0505).
-//!
-//! A sample runs from a `HandoffCheckpointReached` to the first *clean turn
-//! end* after it. A handoff in between leaves it whole: the *successor
-//! session* carries on in the same thread. A legacy *successor thread* is
-//! followed up to its own clean turn end.
-
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -15,21 +6,15 @@ use crate::engine::handoff_state::MAX_HANDOFF_HOPS;
 use crate::engine::question_park_sql::closes_question_sql;
 use crate::engine::session_capture_sql::MAIN_SESSION_CAPTURE;
 
-/// Fewer samples than this, and a median widens or falls back.
 const MIN_SAMPLES: usize = 3;
 
-/// How many of the most recent samples a median reads.
 const RECENT_SAMPLES: usize = 20;
 
-/// How many recent checkpoint runs a median looks through for its samples.
-/// Some are still open, and only some fall in the size band.
 const CANDIDATE_RUNS: i64 = 60;
 
-/// Which call of a successor's session measures its fresh context. By then
-/// it has read the narrative, the plan and the files that matter.
 const FRESH_CALL: i64 = 10;
 
-/// A SQL predicate: the `CodingAgentIdled` row aliased `idle` is a *clean
+/// INVARIANT: A SQL predicate: the `CodingAgentIdled` row aliased `idle` is a *clean
 /// turn end*. Its turn finished on a `ResponseGenerated`, and at the idle no
 /// question is open, no event wait is live and no message is unread. A
 /// question stays open until a park-ending event, as the restart preserve
@@ -89,33 +74,24 @@ pub(crate) fn clean_turn_end_sql(idle: &str) -> String {
     )
 }
 
-/// The repository a `thread_summaries` row aliased `alias` works in: its
-/// registered repository id, else its folder. An app thread has only a folder.
 pub(crate) fn thread_repo_sql(alias: &str) -> String {
     format!("COALESCE({alias}.cc_repo_id, {alias}.coding_agent_folder)")
 }
 
-/// What a median pools on: the repository, the checkpoint's name, the model
-/// and the effort.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistoryKey {
-    /// The repository, as [`thread_repo_sql`] reads it.
     pub repo: Option<String>,
     pub name: String,
     pub model: String,
     pub reasoning_effort: Option<String>,
 }
 
-/// One finished sample: the context it entered at, and its calls per unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Sample {
     context_tokens: u64,
     calls_per_unit: f64,
 }
 
-/// The median calls per unit for `key` near `context_tokens`. It reads the
-/// samples that entered at half to double this context, then all sizes when
-/// those are too few. `None` when even all sizes are too few.
 pub(crate) async fn calls_per_unit(
     pool: &PgPool,
     key: &HistoryKey,
@@ -135,8 +111,6 @@ pub(crate) async fn calls_per_unit(
     Ok(median_of_recent(&band).or_else(|| median_of_recent(&all)))
 }
 
-/// The median of the first [`RECENT_SAMPLES`], newest first, or `None` under
-/// [`MIN_SAMPLES`].
 fn median_of_recent(values: &[f64]) -> Option<f64> {
     let mut recent: Vec<f64> = values.iter().take(RECENT_SAMPLES).copied().collect();
     if recent.len() < MIN_SAMPLES {
@@ -151,7 +125,6 @@ fn median_of_recent(values: &[f64]) -> Option<f64> {
     })
 }
 
-/// One recorded checkpoint run a median may sample.
 #[derive(sqlx::FromRow)]
 struct CheckpointRow {
     thread_id: Uuid,
@@ -161,8 +134,6 @@ struct CheckpointRow {
     total: Option<i32>,
 }
 
-/// The finished samples for `key`, newest first. A run still open, or one
-/// that left no units, gives none.
 async fn samples(pool: &PgPool, key: &HistoryKey) -> Result<Vec<Sample>, sqlx::Error> {
     let sql = format!(
         "SELECT e.thread_id, e.sequence, \
@@ -206,10 +177,6 @@ async fn samples(pool: &PgPool, key: &HistoryKey) -> Result<Vec<Sample>, sqlx::E
     Ok(found)
 }
 
-/// The main-session calls from `after` on `thread_id` to the first clean
-/// turn end, following each handoff made before it. A leg that hands off
-/// counts up to the spawn, never the old thread's later calls. `None` while
-/// the work has not reached one.
 pub(crate) async fn sample_calls(
     pool: &PgPool,
     thread_id: Uuid,
@@ -250,8 +217,6 @@ pub(crate) async fn sample_calls(
     Ok(None)
 }
 
-/// The median context of recent *successor sessions* at their tenth
-/// main-session call. Legacy *successor threads* count too.
 pub(crate) async fn fresh_tokens_median(pool: &PgPool) -> Result<Option<f64>, sqlx::Error> {
     let fresh_call = |thread: &str, after: &str| {
         format!(

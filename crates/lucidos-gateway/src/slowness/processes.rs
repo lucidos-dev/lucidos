@@ -632,14 +632,17 @@ mod tests {
 
     #[test]
     fn stat_parsing_survives_a_command_with_parentheses() {
-        let stat = "42 (a (b) c) S 7 42 42 0 -1 4194560 100 0 0 0 250 30 0 0 20 0 1";
-        assert_eq!(
-            parse_stat(stat),
-            Some(Stat {
-                ppid: 7,
-                cpu_ticks: 280
-            })
-        );
+        for command in ["a (b) c", "has no nesting", "has ) more ) than opens"] {
+            let stat = format!("42 ({command}) S 7 42 42 0 -1 4194560 100 0 0 0 250 30 0 0 20 0 1");
+            assert_eq!(
+                parse_stat(&stat),
+                Some(Stat {
+                    ppid: 7,
+                    cpu_ticks: 280
+                }),
+                "{stat}"
+            );
+        }
         assert_eq!(parse_stat("42 (short) S 7 42"), None);
         assert_eq!(parse_stat("garbage"), None);
     }

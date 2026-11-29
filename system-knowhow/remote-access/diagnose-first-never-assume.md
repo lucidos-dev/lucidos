@@ -98,7 +98,8 @@ that opens that page, where **Waiting for your Allow** lists the request.
 
 A code a paired device minted never waits. When no paired device works any
 more, `lucidos devices revoke --all` clears the stale rows, and the next code
-pairs at once.
+pairs at once. Never move, rename or edit the gateway's own files to skip the
+Allow: these two paths cover every case.
 
 A terminal does the same, and is the fallback when nothing is paired at all:
 
@@ -173,20 +174,21 @@ public address, and the long *pairing secret* in the QR is the only way in
 ### The one exception: a webhook's own socket
 
 A *webhook* is the one surface meant for callers who will never join your
-tailnet: GitHub cannot pair. So webhook deliveries answer on their own port, the
-*hook socket*. That port is the only thing you point `tailscale funnel` at (ADR
-0097).
+tailnet: GitHub cannot pair. Webhook deliveries answer on their own port, the
+*hook socket*. Point any public webhook route exclusively at this socket
+(ADR 0097).
 
-**The isolation is structural.** Funnel maps a *port*, never a path, so it
-cannot express "expose only the webhooks". The hook socket has one route,
+**The isolation is structural.** The hook socket has one delivery route,
 `POST /<slug>/<webhook-id>`, and answers 404 to everything else, a wrong method
-included. So a public caller reaches no control plane and no workspace. Funnel
-on the gateway's own port would put both one auth bug away from the internet.
+included. This keeps the control plane and workspace UI outside the public
+webhook route.
 
 The hook port is the gateway's plus ten: **5261** in dev, **5262** packaged.
 `LUCIDOS_HOOK_PORT` overrides it, and `0` switches the socket off.
 It binds loopback unless `LUCIDOS_HOOK_BIND_ADDR` says otherwise (§ In a
 container).
+
+#### Tailscale Funnel
 
 ```bash
 tailscale funnel --bg 5262   # packaged: publish ONLY the hook socket
@@ -194,37 +196,68 @@ tailscale funnel status      # what is public right now
 tailscale funnel off         # stop publishing
 ```
 
-`tailscale funnel --help` is the authority for the installed version, as
-`serve --help` is below. Deliveries arrive at
-`https://<machine>.<tailnet>.ts.net/<slug>/<webhook-id>`.
+`tailscale funnel --help` is the authority for the installed version.
+Deliveries arrive at `https://<machine>.<tailnet>.ts.net/<slug>/<webhook-id>`.
 
-**A public port is not an open door.** Every delivery still authenticates, by
-bearer token or by the sender's own signature. Each webhook emits one pinned
-event, fixed at creation. Create one with `lucidos webhooks create`.
-`system-knowhow/lucidos-cli.md` covers the tokens and the GitHub, Slack and
-Stripe signature shapes.
+#### Cloudflare Tunnel
 
-**Senders resend.** GitHub retries a slow response, Stripe retries for days,
-and by default each arrival emits again. `--dedupe` names the header carrying
-the sender's delivery id and collapses the repeat. The CLI page covers it, and
-the `--headers` allow-list that puts a chosen request header in the payload.
+Run `cloudflared` on the gateway host. Add a published application with a
+dedicated public hostname such as `hooks.example.com` and the origin service
+`http://127.0.0.1:5262` for a packaged install. Use the actual hook port.
+[Cloudflare Tunnel setup](https://developers.cloudflare.com/tunnel/get-started/)
+
+#### Reverse proxy over the tailnet
+
+On the gateway host, set `LUCIDOS_HOOK_BIND_ADDR` to that host's actual
+Tailscale IP literal. On the proxy, serve a public HTTPS hostname and forward
+its webhook requests to that IP and the hook port over the tailnet. Only the
+proxy needs to reach the hook port. Keep the backend connection on the tailnet.
+
+#### Set the public webhook URL
+
+Open **Settings → Webhooks** in each workspace that uses the route. Enter the
+HTTPS base URL in **Public webhook URL**. Lucidos uses
+this URL ahead of Funnel discovery. Copy the delivery URL shown for each
+webhook into its sender's configuration.
+
+If you publish on a path prefix such as `https://example.com/hooks`, configure
+the public route to strip `/hooks` before forwarding
+`/<slug>/<webhook-id>` to the hook socket. A dedicated hostname can forward
+the delivery path as-is.
+[Cloudflare Tunnel path forwarding](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/#how-traffic-is-matched)
+
+**Every delivery still authenticates** by bearer token or by the sender's
+own signature. Each webhook emits one pinned event, fixed at creation. Create
+one with `lucidos webhooks create`. `system-knowhow/lucidos-cli.md` covers the
+tokens and the GitHub, Slack and Stripe signature shapes.
+
+**Senders can redeliver.** By default each arrival emits again. `--dedupe`
+names the header carrying the sender's delivery id and collapses the repeat.
+The CLI page covers it, and the `--headers` allow-list that puts a chosen
+request header in the payload.
 
 **Lucidos watches this path, and only watches.** Every 15 minutes it knocks on
-each public webhook address from outside and expects a 401. It reads only
-`tailscale serve status --json` (to learn the funnel's port), and never runs a
-mutating `tailscale` command, so it never re-arms a funnel you turned off.
+each public address for an enabled webhook and expects a 401 from the hook
+verifier. With a public webhook URL set, it probes that route. Otherwise it
+reads `tailscale serve status --json` to discover a Funnel serving the hook
+port. Lucidos leaves all tunnel and proxy configuration to you.
 
-It catches one address family going dark while the other still works, which
-one probe alone would miss. The outage shows as a bar across the app and a line
-on the row in **Settings → Webhooks**. It emits `WebhookIngressDegraded` and
-`WebhookIngressRecovered` once each per outage, for a *trigger* to act on.
+It catches one address family going dark while the other still works. The
+outage shows as a bar across the app and a line on the row in **Settings →
+Webhooks**. Lucidos emits `WebhookIngressDegraded` and `WebhookIngressRecovered`
+once each per outage, for a *trigger* to act on.
 
-**A sleeping computer is not a dead funnel.** A round the machine slept
-through, or the first one after a wake, never counts toward an outage. A sleep
-of 30 minutes or more emits `WebhookDeliveriesSleptThrough` once, with
-`slept_secs`. GitHub does not resend a failed delivery on its own, so a trigger
-on it can tell you to check the sender's delivery log. Never answer it by
-re-arming the funnel: nothing failed there.
+Lucidos may have a running hook socket and an enabled webhook but no public
+route to probe. In that case, **Public webhook ingress is unverified** appears
+in the app bar and on enabled rows. Set the public webhook URL if you
+already run a public route. If you set a URL and still see the notice after
+the next check, confirm its hostname resolves to a public address.
+
+**Sleep pauses outage detection.** A round the machine slept through, or the
+first one after a wake, never counts toward an outage. A sleep of 30 minutes
+or more emits `WebhookDeliveriesSleptThrough` once, with `slept_secs`. GitHub
+does not resend a failed delivery on its own, so a trigger on it can tell you
+to check the sender's delivery log.
 
 ## Why HTTPS matters, and when it does not
 

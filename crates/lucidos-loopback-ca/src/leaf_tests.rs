@@ -66,28 +66,6 @@ fn nothing_is_served_past_not_after() {
     assert!(served_cert(&resolver).is_none());
 }
 
-#[test]
-fn the_preview_leaf_is_owner_only_and_chains_to_the_ca() {
-    use std::os::unix::fs::PermissionsExt;
-    let (scratch, _dir, ca) = fresh_ca();
-    let now = SystemTime::now();
-    let written = ca
-        .write_preview_leaf(&scratch.path().join("preview"), now)
-        .unwrap();
-    let mode = std::fs::metadata(&written.key)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
-
-    let pem = std::fs::read(&written.cert).unwrap();
-    let der: CertificateDer<'static> =
-        rustls::pki_types::pem::PemObject::from_pem_slice(&pem).unwrap();
-    verify(&ca, &der, "localhost", now).unwrap();
-    KeyPair::from_pem(&std::fs::read_to_string(&written.key).unwrap()).unwrap();
-}
-
 async fn answer_once(listener: tokio::net::TcpListener, config: Arc<rustls::ServerConfig>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (stream, _) = listener.accept().await.unwrap();

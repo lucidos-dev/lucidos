@@ -119,7 +119,12 @@ async fn gateway(engine: &Engine) -> (GatewayState, tempfile::TempDir) {
 async fn probe(state: &GatewayState, engine: &Engine, event_filter: bool) {
     let stack = state.stack_for_test("dev").await;
     let mut s = stack.lock().await;
-    s.keep_row_subscription(event_filter, &stack, &engine.address);
+    s.keep_row_subscription(
+        event_filter,
+        &stack,
+        &engine.address,
+        Some(state.badge_events().clone()),
+    );
 }
 
 async fn until(state: &GatewayState, what: &str, seen: impl Fn(&StackRuntime) -> bool) {

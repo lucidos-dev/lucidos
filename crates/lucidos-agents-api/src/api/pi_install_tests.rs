@@ -1,0 +1,132 @@
+use super::*;
+use crate::api::gateway_stamp::test_support::stamped_device_headers;
+use crate::api::permission_requests::tests::{agent_headers, permission_test_state};
+use crate::test_support::{boot_mock_engine, in_engine_child, setup_test_db, teardown_test_db};
+use axum::{body::Body, http::Request};
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn owner_api_preserves_hash_failure_and_remove_clears_it() {
+    if !in_engine_child(
+        "api::pi_install::tests::owner_api_preserves_hash_failure_and_remove_clears_it",
+    )
+    .await
+    {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let state = permission_test_state(engine, workspace.path().into()).await;
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route("/*path", get(|| async { "wrong archive" })),
+        )
+        .await
+        .unwrap();
+    });
+    let owner = stamped_device_headers("owner-device");
+    let failure = install_at(&state, &owner, root.path(), &base)
+        .await
+        .unwrap_err();
+    assert!(failure.message.contains("SHA-256 mismatch"), "{failure:?}");
+    let status = managed::status(root.path(), None, true, true);
+    assert_eq!(status.state, managed::State::NotInstalled);
+    assert!(status.last_error.unwrap().contains("SHA-256 mismatch"));
+    assert!(pi_install::installed(root.path()).unwrap().is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE event_type = 'PiInstallFailed'"
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE event_type = 'PiDownloadProgressed'"
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap(),
+        0,
+        "progress is transient"
+    );
+    let Json(removed) = remove_at(&state, &owner, root.path()).await.unwrap();
+    assert!(removed.installed_version.is_none());
+    assert!(removed.last_error.is_none());
+    let status = managed::status(root.path(), None, true, true);
+    assert_eq!(status.state, managed::State::NotInstalled);
+    assert!(status.last_error.is_none());
+    // Exercise the actual router: neither agent-origin mutation reaches disk.
+    for uri in ["/coding-agents/pi/install", "/coding-agents/pi/remove"] {
+        let mut request = Request::post(uri).body(Body::empty()).unwrap();
+        request
+            .headers_mut()
+            .extend(agent_headers(Some(uuid::Uuid::new_v4())));
+        let response = router()
+            .with_state(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+    }
+    server.abort();
+    state.pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn an_install_outlives_the_caller_that_started_it() {
+    if !in_engine_child("api::pi_install::tests::an_install_outlives_the_caller_that_started_it")
+        .await
+    {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let state = permission_test_state(engine, workspace.path().into()).await;
+    let root = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let caller_left = std::sync::Arc::new(tokio::sync::Notify::new());
+    let download_may_answer = caller_left.clone();
+    let server = tokio::spawn(async move {
+        let answer = get(move || async move {
+            download_may_answer.notified().await;
+            "wrong archive"
+        });
+        axum::serve(listener, Router::new().route("/*path", answer))
+            .await
+            .unwrap();
+    });
+    let owner = stamped_device_headers("owner-device");
+    let terminal_events = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE event_type = 'PiInstallFailed'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    };
+    let call = install_at(&state, &owner, root.path(), &base);
+    let disconnect = tokio::time::timeout(std::time::Duration::from_millis(300), call).await;
+    assert!(disconnect.is_err(), "the download is still held open");
+    assert_eq!(terminal_events().await, 0);
+    caller_left.notify_one();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while terminal_events().await == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the abandoned install never reported its outcome"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    server.abort();
+    state.pool.close().await;
+    teardown_test_db(&db).await;
+}

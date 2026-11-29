@@ -8,6 +8,14 @@ If a needed concept genuinely isn't in either glossary, add it here (if dev-only
 
 ## Terms
 
+### Caller class
+A fixed five-value label (`gateway`, `app-client`, `agent-cli`, `trigger`,
+`other`) written to engine `[API]` diagnostic request logs as `caller=<class>`.
+The engine derives it from verified transport, token, and gateway headers for
+diagnostics only. It never affects auth, routing, or actor attribution. Distinct
+from `x-lucidos-caller-kind` (`browser`, `local-process`, `external`), which the
+gateway attaches to proxied requests.
+
 ### Route-backed tool
 A manifest domain's grouped LLM tool that runs the route its `lucidos` CLI
 calls, rather than a hand-written handler (ADR 0751). The engine maps the
@@ -139,6 +147,21 @@ goes. The metered call reads it back for `ttft_ms` and `request_id` on a
 `ContextCaptured`, and for a `ModelCallFailed` row when the call fails. A
 write outside a metered call is a no-op. Plan:
 `docs/plans/2026-10-19-gateway-telemetry-request-id-ttft-prompt-id-api-error.md`.
+
+### Workspace providers
+
+The engine's provider host, defined by the `WorkspaceProviders` trait.
+The executable supplies one instance per workspace. It builds chat and image
+providers and manages provider sign-in, gateway watchers and proxy access.
+
+### Agent backend
+
+The engine's runtime driver factory, defined by the `AgentBackend` trait
+alongside `PythonBackend` and `BrowserBackend`. The executable supplies one
+instance per workspace. It constructs coding-agent runtimes, Python and browser
+runtimes, side-question runners, model probes, and binary detection. Distinct
+from a thread's coding agent backend (Claude Code, Codex, or Pi), which names
+which agent CLI a session runs.
 
 ### Provider error
 `llm::ProviderError`: how every failed model call reads, whichever provider
@@ -551,16 +574,21 @@ no data prefix gets `artifacts/` in front, which is how a hand-kept copy of the
 list misroutes a file.
 
 ### Workspace repo lock
-`WORKSPACE_REPO_MUTEX` in `crates/lucidos-engine/src/engine/git_ops/mod.rs`. Every
-in-engine writer of the workspace repo holds it across its read, file change and
-commit. Every merge to `main` holds it across catch-up, sha read, ref move and tree
-sync. Each commit helper on `AppManager` and `ArtifactManager` takes a
-`&WorkspaceRepoLock`, which only `git_ops` can mint, so an unlocked write does
-not compile. A merge takes `MAIN_LOCKS`, the pair of `MERGE_MUTEX` and this lock.
+`WORKSPACE_REPO_MUTEX` in `crates/lucidos-core/src/core/repository_lock.rs`.
+Data mutations hold it across the file change and commit. Every merge to
+`main` holds it across catch-up, SHA read, ref move and tree sync. A merge
+takes `MAIN_LOCKS`, the pair of `MERGE_MUTEX` and this lock.
 
-`AppManager`'s own writes and `commit_all_dirty` take it themselves. tokio's mutex
-is not re-entrant, so a holder must not call them. Taken after `MERGE_MUTEX`
-wherever both are held.
+`AppManager`'s own writes and the *workspace auto-commit* take it themselves.
+Tokio's mutex is not re-entrant, so a holder must not call them. Take
+`MERGE_MUTEX` first wherever both are held.
+
+### Workspace auto-commit
+`ArtifactManager::commit_all_dirty` records pending changes under `data/`.
+It refreshes stat data in a private index without the workspace repo lock.
+Under the lock it reuses those tracked entries if HEAD matches the prepared base.
+It rescans the working tree, then writes the index and commits any tree
+changes. The rescan sees files synced by a merge before it releases the lock.
 
 ### Always-loaded set
 `CLAUDE.md` plus every `.claude/rules/*.md` carrying no `paths:` frontmatter: the instructions that enter a coding-agent session unconditionally, as a user message after the system prompt. One of the two unconditional layers, the other being the *engine system prompt*, and together they are the whole budget an agent pays before reading a line of code. Measured and gated by `scripts/check-context-budget.sh` on two arms: total size against `CONTEXT_BUDGET_CEILING` (a ratchet, lowering needs no ceremony and raising needs a reason in the commit message), and membership against `CONTEXT_BUDGET_EXPECTED_ALWAYS`, which is the regression detector for a rule meant to be path-scoped that silently became resident (the four ways that happens: a `globs:` key, a `path:` typo, a `paths:` of exactly `**`, and frontmatter that never closes). The set is not uniform in reach: `CLAUDE.md` alone also reaches a *Codex session*, because both Codex drivers point codex's project-doc fallback list at it (`CODEX_PROJECT_DOC_FALLBACKS`), while the unscoped rule files reach *Claude Code* only. It owns *repo truth*; session truth belongs to the *engine system prompt*, and `docs/agent-config.md` § Which surface owns a rule states the split.
@@ -792,7 +820,9 @@ Two or more entries of the *install inventory* configured for the same gateway p
 ### Peer install
 An entry of the *install inventory* that the asking gateway neither belongs to (`running_here` false) nor shares a port with. The port arm covers *port contention*: only one of two installs on a port binds it, so if that one is the asker, the other's URL lands back on the asker. It has its own gateway, port, registry and Postgres, and this gateway can manage nothing inside it. What a peer install answers for is *where a workspace lives*: `crate::peers` reads its `config/workspaces.json` from disk to resolve one name, and probes its `/~/api/v1/health` to learn the scheme it serves and whether it is up. Two installs carrying one workspace name is refused rather than guessed, the same way *port contention* addresses nobody. One install found twice (two bundles sharing a data dir) is deduplicated, because that is one install rather than two.
 
-**A thread link into a peer install resolves through `GET /~/api/v1/control/workspace-location?name=…`** and opens the peer gateway's OWN origin, `<scheme>://<host>:<peer port>/<slug>/#thread=<uuid>` (ADR 0196). Nothing is proxied and no workspace data crosses: the peer authenticates the browser itself (ADR 0132, ADR 0094). The URL is composed by swapping the port, so the client builds one only when `location.port` matches the stamped `GATEWAY_PORT`. Its tab is keyed on `<peer port>-<slug>`, since two installs may both serve a slug. The user-facing behaviour is *cross-gateway link* in `system-knowhow/glossary.md`.
+**A thread link into a peer install resolves through `GET /~/api/v1/control/workspace-location?name=…`** and offers to open the peer gateway's OWN origin, `<scheme>://<host>:<peer port>/<slug>/#thread=<uuid>` (ADR 0196). It is the last resort. An outgoing gateway pairing that carries the name opens through the remote route first. The jump waits for an **Open anyway** tap (ADR 0840).
+
+Nothing is proxied and no workspace data crosses: the peer authenticates the browser itself (ADR 0132, ADR 0094). The URL is composed by swapping the port, so the client builds one only when `location.port` matches the stamped `GATEWAY_PORT`. Its tab is keyed on `<peer port>-<slug>`, since two installs may both serve a slug. The user-facing behaviour is *cross-gateway link* in `system-knowhow/glossary.md`.
 
 ### Shadowed engine
 A workspace served by an OLDER Lucidos than the client showing it, which is what *port contention* usually produces. Not always: the gateway re-adopts an engine that outlived it, so a survivor of a failed restart reads the same. The surfaces therefore state the two versions and point at *install inventory*, rather than asserting a cause. `shadowedEngine()` derives it from the engine's own `/health` `release` against `window.__LUCIDOS_APP_VERSION__`. So it holds against a gateway too old to say anything for itself, which is exactly the gateway this happens with. It is the fifth `UpdateCheckVerdict`, returned BEFORE the client-updater fallback: that fallback compares the client's version and nothing else, and answered "Lucidos is up to date" over an engine ten releases behind.
@@ -808,9 +838,9 @@ Failure-isolated. A stack that fails to boot or crash-loops shows as `unhealthy`
 
 The frontend is base-path-aware (`crates/lucidos-app/src/utils/basePath.ts`, reading the stamped `<base href>`) so one bundle serves under `/`, `/<slug>/` and `/~/`. The service worker scopes per prefix.
 
-**Every engine binds loopback, packaged and dev alike (ADR 0096).** `LUCIDOS_BIND_LOOPBACK=1` is set as the `behind_gateway` signal, and the TLS cert is stripped. The gateway proxies and probes over each engine's *engine socket*, never its TCP port (ADR 0445). The gateway is therefore the sole network-facing surface in both builds.
+**Every engine binds loopback, packaged, dev and directly launched alike (ADRs 0096, 0826).** The gateway still sets `LUCIDOS_BIND_LOOPBACK=1`, now only as the `behind_gateway` signal, and strips the TLS cert. The gateway proxies and probes over each engine's *engine socket*, never its TCP port (ADR 0445). The gateway is therefore the sole network-facing surface in both builds.
 
-`http://localhost:5173/` still reaches a dev workspace app directly (base `/`), from THAT machine only. Every other device goes through the shared dev gateway at `/<slug>/`, on its fixed port (default **5251**, override `LUCIDOS_DEV_GATEWAY_PORT`). `LUCIDOS_GATEWAY_ENGINE_LOOPBACK=0` restores the old all-interfaces topology, and reopens the bypass ADR 0096 closed.
+`http://localhost:17173/` still reaches a dev workspace app directly (base `/`), from THAT machine only. Every other device goes through the shared dev gateway at `/<slug>/`, on its fixed port (default **5251**, override `LUCIDOS_DEV_GATEWAY_PORT`). Nothing restores the old all-interfaces topology: ADR 0826 removed `LUCIDOS_GATEWAY_ENGINE_LOOPBACK`.
 
 Dev's gateway data (registry, pidfile, log) is machine-global under `$HOME/.lucidos/gateway`, NOT per-workspace, so one gateway fronts every workspace launched from any `web-dev.sh`.
 
@@ -1319,6 +1349,8 @@ The internal name for a **thread subscription**, and the one the code uses throu
 
 A thread's one-shot subscription to an event, registered by the `await_event` LLM tool (Lucidos Agent) or the `lucidos await-event` CLI subcommand (coding agent, over `POST /api/v1/threads/<id>/event-waits`, the same registration underneath). Registration returns immediately and does NOT hold the turn: the turn ends with an ordinary terminator, the thread is plain `idle` while it watches, and the engine re-opens it when a matching event lands (or the deadline passes). Same `{event_type, condition}` shape and the same matcher as a *trigger*'s `on:` list (`core::event_subscription`), differing in what happens on a match: a trigger spawns a NEW thread and stays armed, a wait resumes an EXISTING one and is spent. Persisted as `EventWaitStarted` (which carries `armed_at`, the arming time the agent-facing list reports; rows written before 2026-08-07 fall back to the event row's own `created`), resolved by exactly one of `EventWaitDelivered` / `EventWaitExpired` / `EventWaitCanceled`, none of which writes a status. There is no table: the event IS the wait, and the dispatcher (`engine/event_wait/`) rebuilds its live set from the event store at boot.
 
+**An addressed sub-thread card wait** watches `SubThreadCardOpened` from the ancestor's own thread. The engine checks the recipient before matching conditions. The one-shot lifecycle and watermark are shared with ordinary waits. Each relay carries the source thread and event IDs and leaves the card in the source thread. See ADR 0817.
+
 **The agent owns all three verbs on its own subscriptions** (`engine/event_wait/agent_surface.rs`): `await_event` arms, `list_event_waits` reads, `cancel_event_wait` stands down, mirrored as `lucidos await-event` / `lucidos event-waits list` / `lucidos event-waits cancel`. All three are scoped to the CALLING thread and take no thread argument, which is what stops one thread reading or ending another's; it is also why the family is a deliberate non-domain in the *capability parity manifest*, whose generators would have to make the thread id an ordinary flag. The read exists because an agent cannot otherwise know: a subscription is spent when it fires and can expire or be stopped while the agent is not running, and one told its user twice that a watch was armed when it had been dead for two hours.
 
 **Ending one is never silent, and a thread-level Stop is not one of the ways.** Stop ends the turn only (removed 2026-08-07; `EventWaitCancelCause::ThreadCanceled` is retired but still deserialized for old rows). The live causes are `UserStop` (the **Stop waiting** button), `AgentStandDown`, `ThreadArchived`, `ThreadDiscarded` and `SnapshotRestored`. A workspace restore writes the last for every subscription the snapshot carried in. `AgentStandDown` also covers a thread stopping a background task it watched, through `bash_kill`, `lucidos background-task stop` or `lucidos hardened mark` (ADR 0369). The archive confirms first, naming every subscription the cascade would stop, and every stop leaves a mark in the transcript when it happens.
@@ -1405,12 +1437,22 @@ An emit site that asks the *event hooks* before its act happens, so it can honou
 Sites are added by need. Four ask today, one per type in `ASKED_EVENT_TYPES`: a thread's first message, a trigger fire's start, a change proposal and an Apply request.
 See also: *asked token*, *event hook*.
 
+### Parked hook start
+
+A pending first message or trigger fire that waits for the owner to answer an event hook.
+The transcript shows the starter through a display event. Admission records the original starter only after the hooks allow it.
+The shared card and restart state commit together.
+Once the hooks allow, the *asked token* records the starter alongside their returned events.
+
+
 ### Asked token
-The proof an *asking site* holds that it asked the *event hooks* about one pending event. Only `EventBus::ask_hooks` mints one, and `EventBus::emit_asked` takes it. The compiler does not stop a plain `emit` of an asked type: that records unasked, as a recording site does. So a new asking site must call `ask_hooks` itself.
+The proof an *asking site* holds that it asked the *event hooks* about one pending event. The event bus mints one after the hooks allow the event. `EventBus::emit_asked` spends it. A plain `emit` records the event without asking, so every new asking site must call the hook gate before it records.
 See also: *asking site*, *append ticket*.
 
 ### Arming lookback
 The short backwards scan an *event wait* runs at registration (`arming_lookback_matches`, window `ARMING_LOOKBACK_SECS` = 3 minutes), naming in the `await_event` tool result anything matching that had already happened by the time the wait was armed. It exists for the gap the *watermark* cannot close: the stretch between the model deciding to wait for something and the call landing, which on 2026-08-06 was 84 seconds and cost a thread the `ChangeProposed` it was waiting for. **It reports, it never delivers**: no `EventWaitDelivered`, no re-entry, the wait is not consumed, and the model decides within the same turn whether the match is one it missed or one it handled itself a moment ago. Only the model can tell those apart, because only it has the turn in context, and that division of labour is what allows the window to be approximate. Bounded at 3 reported matches, newest first, each with its age; more than that sets a flag rather than a total, since counting the rest would mean reading the whole window. **Exactly one thing is suppressed**, and it is an exact set rather than a cutoff: events this thread was literally handed by an earlier wait (`delivered_event_ids`, read from `EventWaitDelivered.event_id`). Two rounds of review killed a *sequence floor* here, each time because it hid an event nobody had reported. A floor at the thread's last `EventWait*` of any kind let an unrelated `ChildThreadCompleted` delivery bury a missed `ChangeProposed`; narrowing it to a shared event *type* still let a `ChangeProposed` wait conditioned on one repo bury a `ChangeProposed` for another, and `[A, B]` bury a later `[A, C]`'s `C`. "Already told" is a property of an individual event under a specific predicate, not of a point on the timeline, and only a delivery names an individual event. The residual cost is accepted deliberately: two overlapping subscriptions may each report the same undelivered event, which is one duplicated paragraph the model is told it may ignore, weighed against the missed event this whole mechanism exists to surface. The window is deliberately a constant rather than the turn: a model decides to subscribe mid-turn, so early events in a long turn are archaeology, not a missed rendezvous. **It is measured by the database clock at both ends**, and passed to the scan as a duration rather than a cutoff instant: `events.created` is stamped by Postgres, so a cutoff the engine computed from its own `Utc::now()` would put two clocks on opposite sides of one comparison, and any drift past the window empties it silently (ADR 0053). The reported age is the same statement's arithmetic for the same reason.
+
+A wait watching `SubThreadCardOpened` also reports matching, still-open cards in the caller's current sub-thread tree, regardless of age. It uses the recipient relay's sequence at the watermark when present. The source event sequence covers cards that predate the relay. A later page uses the same saved wait and watermark and drops cards that have resolved. A re-arm can report the same opening again while it is pending.
 
 ### Matchable payload
 What a subscription's `condition` is evaluated against: the event's own serialized fields plus `thread_id`, the thread it belongs to. Built by `core::event_subscription::matchable_payload`, and every consumer that offers a payload to `EventSubscription::matches` goes through it, so the four matching paths (the live *event wait* dispatcher, the catch-up scan from the *watermark*, the *arming lookback*, and *trigger* dispatch) cannot disagree about what a condition can name.
@@ -1635,7 +1677,7 @@ Only the Lucidos tool guard and admin-managed hooks run in the fork. Before fork
 ### Session spawn gate
 
 The engine binary holds this gate before recovery and opens it after all configured API listeners bind.
-Claude Code and Codex wait at `spawn_or_resume` before their runtime starts a process.
+Every coding agent waits at `spawn_or_resume` before its runtime starts a process.
 An engine that never holds the gate starts sessions immediately. See ADR 0814.
 
 ### Session continuity
@@ -1797,15 +1839,17 @@ See also: `docs/plans/2026-08-04-choice-card-keyboard-focus.md`.
 The *agent session* when its *coding agent* is *Claude Code*; the sibling term for `CodingAgent::Codex` is *Codex session* (see entry). Often shortened to *CC session* in conversation, comments, and commit messages. Prefer *agent session* when the discussion is agent-agnostic (the runtime map, the spawn dispatcher, recovery semantics that apply to any *CodingAgent*); reach for *Claude Code session* (or *CC session*) only when the behavior is CC-specific — `--resume` flag semantics, the `/harden` gate, the stop-reminder hook, the `cc_session_id` field on interception events. No extra mechanics beyond *agent session*; same subprocess + worktree pairing.
 
 ### Codex session
-The *agent session* when its *coding agent* is *Codex* (`CodingAgent::Codex`, `CodexRuntime` in `crates/lucidos-engine/src/runtime/codex.rs`). Two drivers behind one runtime, selected by `LUCIDOS_CODEX_PROTOCOL` (ADR 0005): the default **app-server driver** (`runtime/codex_app_server.rs`) holds ONE persistent `codex app-server` child per session speaking line-delimited JSON-RPC over stdio — `thread/start` / `thread/resume`, `turn/start` per input, real per-token streaming via `item/agentMessage/delta`, graceful `turn/interrupt`, and approval requests bridged onto the engine's PermissionCard flow (`approvalPolicy: on-request`); the **exec escape hatch** (`LUCIDOS_CODEX_PROTOCOL=exec`, `runtime/codex.rs`) runs one `codex exec --json` child per turn, resuming via `codex exec resume <thread_id>`, non-interactive with the sandbox as the only guard. Both share the Codex thread id (rides the same `cc_session_id` plumbing CC's session id uses — the two protocols read the same on-disk rollout, so a thread can switch protocols between sessions), the `--sandbox workspace-write` profile (network on, plus `CodexConfig.sandbox_writable_roots` — the worktree's shared git dir and the workspace's `data/` tree, without which `lucidos data write` to the parent workspace fails with `EPERM`; ADR 0004 §4), and the `lucidos` MCP server exposing `ask_user_question` (QuestionCards work on both). No slash commands / skills. Tool activity surfaces as Codex item types (`command_execution`, `file_change`, `mcp_tool_call`, `web_search`, `todo_list`) on the same `CodingAgent*` events.
+The *agent session* when its *coding agent* is *Codex* (`CodingAgent::Codex`, `CodexRuntime` in `crates/lucidos-runtime/src/runtime/codex.rs`). Two drivers sit behind one runtime, selected by `LUCIDOS_CODEX_PROTOCOL` (ADR 0005). The default **app-server driver** (`runtime/codex_app_server.rs`) holds one persistent `codex app-server` child per session over line-delimited JSON-RPC on stdio. It handles `thread/start`, `thread/resume`, `turn/start`, per-token streaming (`item/agentMessage/delta`), graceful `turn/interrupt`, and approval requests bridged to PermissionCard (`approvalPolicy: on-request`). The **exec escape hatch** (`LUCIDOS_CODEX_PROTOCOL=exec`, `runtime/codex.rs`) runs one `codex exec --json` child per turn and resumes via `codex exec resume <thread_id>`. It is non-interactive, with the sandbox as the only guard.
+
+Both share the Codex thread id on the `cc_session_id` plumbing, so a thread can switch protocols between sessions. Both use `--sandbox workspace-write` with network enabled plus `CodexConfig.sandbox_writable_roots` for the shared git dir and workspace `data/` tree (ADR 0004 §4). Both mount the `lucidos` MCP server for `ask_user_question`, so QuestionCards work on either protocol. Neither supports slash commands or skills. Tool activity surfaces as Codex item types (`command_execution`, `file_change`, `mcp_tool_call`, `web_search`, `todo_list`) on the same `CodingAgent*` events.
 
 ### Close cascade
 The progressive-close behaviour: each invocation resolves EXACTLY ONE close *layer* for the focused thread — draft (confirm-discard the unsent compose draft) → change (Apply / Discard / Cancel choice) → archive — re-running *resolveThreadActions* each time so resolving one layer surfaces the next (stateless re-eval; no cursor, no "cascade in progress" flag). `nextCloseLayer` picks the front-most layer, `runCloseCascade` invokes it; in-flight apply/discard/archive gate it to a no-op (the async bridge that keeps stateless re-eval honest). Driven by the per-thread buttons (each click resolves its own layer) and the `closeThread` keybinding (default `Ctrl/Cmd+Shift+W`) — a *keybinding registry* entry dispatched generically via `matchShortcut` / `SHORTCUT_ACTIONS` in `useKeyboardShortcuts.ts` and rebindable in Settings → Keyboard Shortcuts. Shift-modified so plain `Cmd/Ctrl+W`, the browser's reserved tab-close, is left alone (sibling of the `Ctrl+Shift+O` new-thread chord). Distinct from *Escape*, which is non-destructive and never triggers it.
 
 ### CodingAgent (enum)
-The Rust enum representing which *coding agent* (the user-facing role, see system-knowhow glossary) is driving a session. Two variants: `CodingAgent::ClaudeCode` (the `claude` CLI, `ClaudeCodeRuntime`) and `CodingAgent::Codex` (the OpenAI `codex` CLI, `CodexRuntime`). Wire/DB values are kebab-case (`"claude-code"` / `"codex"` — `as_str()` and serde share the root); `CodingAgent::parse` defaults unknown/NULL to `ClaudeCode` for legacy rows. Replaces the older `AgentKind` enum, whose name didn't make the scope explicit. The engine's `agent_runtimes` registry is keyed by this enum, so adding a coding agent is variant + runtime impl + registration.
+The Rust enum selecting a session’s *coding agent*. It has three variants: `ClaudeCode`, `Codex` and `Pi`. Their wire and database values are `claude-code`, `codex` and `pi`. `CodingAgent::parse` rejects unknown values. The engine’s `agent_runtimes` registry maps each variant to its runtime.
 
-A thread's backend is chosen at first send and persisted on `SessionStarted.coding_agent` → `thread_summaries.coding_agent`. Only a successor-session handoff may switch it (ADR 0560): the other backend has no session to resume, so nothing flips it mid-thread. The thread reads its newest session's backend, and `thread_summaries.coding_agents` lists every backend it ran on. A turn's header reads the backend of the session it ran in.
+A thread's backend is chosen at first send and persisted on `SessionStarted.coding_agent` → `thread_summaries.coding_agent`. Only a successor-session handoff may switch it (ADR 0560): another backend has no session to resume, so nothing flips it mid-thread. The thread reads its newest session's backend, and `thread_summaries.coding_agents` lists every backend it ran on. A turn's header reads the backend of the session it ran in.
 
 ### Effort in force
 The reasoning effort a coding-agent thread's calls actually run at, as opposed to the last one the user picked. It is read from the newest main-session `ContextCaptured`, the same record `thread_model` reads the model from (`handoff_estimate::thread_effort_in_force`). Before a thread's first call it falls back to the spawn-time `CodingAgentSettingsChanged`. A live session tracks it as `AgentSession.reasoning_effort_in_force`, seeded at spawn and updated per main-session usage frame, and a control request never writes it.
@@ -1828,7 +1872,7 @@ The git branch an *agent session* works on, named for the thread that owns it (A
 
 `lucidos-<coding-agent>-<app|repo>-<scope-name>-<slug>-<short thread id>[-<n>]`
 
-`<coding-agent>` is `CodingAgent::as_str()` (`claude-code` / `codex`). The scope segment is the app id for an *app coding-agent thread*, and the registered repository's name otherwise. Lucidos source is `repo-lucidos`, whether or not the checkout is registered. `<slug>` is the thread's display name (title, else first message) kebab-cased, capped at 48 chars on a word boundary, falling back to `thread`.
+`<coding-agent>` is `CodingAgent::as_str()` (`claude-code`, `codex` or `pi`). The scope segment is the app id for an *app coding-agent thread*, and the registered repository's name otherwise. Lucidos source is `repo-lucidos`, whether or not the checkout is registered. `<slug>` is the thread's display name (title, else first message) kebab-cased, capped at 48 chars on a word boundary, falling back to `thread`.
 
 The trailing `<short thread id>` is `git_ops::short_thread_id`. It is the same 8 hex the thread's worktree directory carries (`thread-<id>`), and it is what makes the name **unique by construction**. The slug cannot do that job: it is a prompt's opening words, which parallel partitions of one job legitimately share. `-<n>` starts at **2**, allocated against the branches existing right then, so a freed name is reused. With the id in place it only ever means one thread minting twice.
 
@@ -3000,7 +3044,7 @@ What the *keep-alive run* does for one waiting thread, as its tick last saw it (
 - **`turned_off`**: the user turned the *keep-alive switch* off. It carries when, the run's pings and cost, and the context a cold reply rereads.
 
 Every state but `not_kept` also carries `ping_usd` and `reread_usd`: one ping (a cache read of the context) and the reread (a cache write of it) at today's list price. `Spent::priced` sets both from the model of the last cache write and the session's TTL, so the card and the cache-warm line quote one price. Each is absent for an unpriced model, and on a status stored before prices. An `ended` status copies them from its warming run. `stopped`, `ended` and `turned_off` also carry the optional `beat_every_secs` and `odds` of the run's cap; `ended` copies both from its warming run. These four carry the run's *cap source* too, and so do `past_give_up_time` and `wake_past_reread_cap`.
-- **`not_kept`**: the thread waits and gets no keep-alive. Its `reason` is `codex`, `off`, `no_wake_children`, `children_awaiting_user`, `uncacheable_provider`, `provider_paused`, `prefill_paused`, `pings_paused`, `cache_expired`, `restarted`, `past_give_up_time`, `wake_past_reread_cap`, `nothing_pending`, `unattended_trigger`, `model_changed`, `beat_missed` or `unknown_ttl`.
+- **`not_kept`**: the thread waits and gets no keep-alive. Its `reason` is `codex`, `pi`, `off`, `no_wake_children`, `children_awaiting_user`, `uncacheable_provider`, `provider_paused`, `prefill_paused`, `pings_paused`, `cache_expired`, `restarted`, `past_give_up_time`, `wake_past_reread_cap`, `nothing_pending`, `unattended_trigger`, `model_changed`, `beat_missed` or `unknown_ttl`.
 
 `wake_past_reread_cap` means the *ping plan* refused: the expected wake lies past what pings may cost.
 
@@ -3025,7 +3069,7 @@ The card that closes the feed of a waiting thread while its prompt cache is warm
 
 `keep_alive` is the *cache keep-alive status* the tick would record, or the reason it records none. It carries its own prices, and is null only when cold.
 
-The card shows only when `keep_alive` is `not_kept`, the one state that draws no keep-alive card, so a cache never has two cards. It reads the chip `Prompt cache` with the explainer, the state `Not kept` and the detail `Warm until HH:MM`. It goes at that time. With an unknown lifetime the detail reads `Lifetime unknown`, and the card stays. A `not_kept` reason is `codex`, `restarted`, `uncacheable_provider`, `provider_paused`, `prefill_paused`, `pings_paused`, `cache_expired`, `past_give_up_time`, `wake_past_reread_cap`, `nothing_pending`, `unattended_trigger`, `model_changed`, `beat_missed`, `unknown_ttl` or `off`.
+The card shows only when `keep_alive` is `not_kept`, the one state that draws no keep-alive card, so a cache never has two cards. It reads the chip `Prompt cache` with the explainer, the state `Not kept` and the detail `Warm until HH:MM`. It goes at that time. With an unknown lifetime the detail reads `Lifetime unknown`, and the card stays. Its `reason` is any that the *cache keep-alive status* lists for `not_kept`, since one function computes both.
 
 The info icon opens the one shared explainer (`KeepAliveExplainerButton`), which the card and the waiting panel open too. It says what the cache is, the run's sentence, the switch and the setting behind it. A run with *cap odds*, an interval and prices adds its math, with the slot table folded behind "Show the math": a warming run its expected cost, a closed run (stopped, ended or turned off) its final score, with the row it landed in marked. A run without them prices its reread.
 
@@ -3593,7 +3637,7 @@ It is advisory. The last line of `.lucidos/other-model-review.out` is one status
 A verdict counts only with proof the reviewer read the patch: status `reviewed` and the diff's exact file list. See [ADR 0681](adr/0681-other-model-review-proves-it-read-the-patch.md).
 
 ### Merge-only diff
-A branch whose every commit since its last `/harden`, apart from commits already reviewed, is a merge. Reviewed means on `main`, or under a head one of the branch's *integrated sub-threads* hardened. `/harden` Phase 0.4 detects it with `scripts/harden-scope.sh`, fed by `lucidos hardened sha` and `lucidos hardened integrated-heads`. The review then covers only the resolution (`git show --remerge-diff` per merge) and the *overlap*: files both sides of a merge changed.
+A branch whose every commit since its last `/harden`, apart from commits already reviewed, is a merge. Reviewed means on `main`, or under a head another run certified. One of the branch's *integrated sub-threads* hardened it, or a lane member's full marker sits at exactly the snapshot the lane merged (ADR 0829). `/harden` Phase 0.4 detects it with `scripts/harden-scope.sh`, fed by `lucidos hardened sha` and `lucidos hardened reviewed-heads`. The review then covers only the resolution (`git show --remerge-diff` per merge) and the *overlap*: files both sides of a merge changed.
 
 Every suite the branch selects still runs. Anything the script cannot establish answers `FULL`, so a doubt takes the full procedure. See [ADR 0295](adr/0295-merge-only-hardening.md) and [ADR 0465](adr/0465-integrated-sub-threads.md).
 
@@ -3987,7 +4031,10 @@ B's own client, served by A at A's origin for B's workspaces under a *trusted pa
 A's memory of B's health and contract verdict per relayed workspace (`relay_probe_cache.rs`). One probe serves a burst of data requests for 30 seconds. A navigation always probes. A store write, B's refusal or a transport error drops the verdict. It holds no authorization: B checks the claim and the *contract binding* on every request. A B without `claim-bound-contract` gets a probe on every request.
 
 ### Control hop
-A's forward of a device's picker action to a *remote gateway*'s control plane (ADR 0811). A serves `/~/api/v1/remote-gateways/<name>/control/*` and forwards to B's `/~/api/gateway/v1/control/*`. B serves an exact allow-list, and only while the pairing carries the *control grant*. Its claim names the fixed prefix `/~/control/`, so it never verifies on a relay or manage route. It shares `gateway_hop.rs` with the manage hop.
+A's forward of a device's picker action to a *remote gateway*'s control plane (ADR 0811). A serves `/~/api/v1/remote-gateways/<name>/control/*` and forwards to B's `/~/api/gateway/v1/control/*`. B serves an exact allow-list, and only while the pairing carries the *control grant* or the *admin grant*. Its claim names the fixed prefix `/~/control/`, so it never verifies on a relay or manage route. It shares `gateway_hop.rs` with the manage hop and the *admin hop*.
+
+### Admin hop
+A's forward of a device's call to a *remote gateway*'s Settings **Gateway** group (ADR 0830). A serves `/~/api/v1/remote-gateways/<name>/admin/*` and forwards to B's `/~/api/gateway/v1/admin/*`, laid out like B's own `/~/api/v1/`. B serves it only while the pairing carries the *admin grant*. No grant switch is on its allow-list. Its claim names the fixed prefix `/~/admin/`. A handler reads the caller as a `HopCaller` extension, which names the device and the gateway.
 
 ### Restore upload session
 The gateway's on-disk half of a *restore upload* (ADR 0810), in `restore_upload.rs`. It keeps `archive.part` and `upload.json` (length, offset, filename, last write) in an owner-only directory under the gateway config dir. It answers the tus 1.0 subset and survives a gateway restart. The restore commit moves the file into the restore flow.
@@ -4046,6 +4093,11 @@ The run has two legs. The *remote leg* is everything GitHub runs. The *local leg
 
 ### Fake Claude Code
 The stand-in `claude` CLI that answers the engine on *GitHub mode*'s browser shards: `crates/lucidos-app/e2e/fake-claude-code/claude.mjs`. It speaks the stream-json lines the engine parses and answers `Say exactly: "X"` with X. Any other prompt gets a fixed `no rule` reply, so a spec that needs a real model fails loudly. Each shard links it to `$HOME/.local/bin/claude`, only on a runner and never over an existing file. A spec that needs the real CLI tags its test `@real-claude-code` and stays on the *local leg*. The *drift check* (`drift-check.mjs`), run daily by the workspace trigger `claude-code-fake-drift` when Claude Code's version changed, diffs the fake against the real CLI (ADR 0388).
+
+### Fake pi
+
+The stand-in pi CLI at `crates/lucidos-app/e2e/fake-pi/pi.mjs`.
+It speaks pi's RPC protocol and drives scripted test turns without calling Vertex.
 
 ### e2e run branch
 The `e2e/<run-id>` branch on the public mirror that one *GitHub mode* run pushes and its workflow runs from. The run id is a UTC timestamp plus a random suffix, so the sweep can age a branch without asking the API. The driver deletes its own branch at the end. Each run also sweeps finished ones over a day old. Only refs matching that shape are ever deleted (`e2e_github_is_run_branch`). Not the *temp branch* of a merge worktree.
@@ -4116,7 +4168,13 @@ A workspace that returns inside that window is a failure, and the warning quotes
 The **keep list** (`LUCIDOS_RECLAIM_KEEP`, default `dev personal`) is matched exactly, so `devbox` is not caught by `dev`. An engine whose workspace id cannot be read is left alone, and never counted as a survivor. Available memory is read through `scripts/lib/host_memory_guard.sh`'s own function, so this step and the in-run floor share one formula. Distinct from the *host-pid kill guard*, which is about never signalling a protected pid: this step signals nothing.
 
 ### Network bind config
-The durable, user-configurable control over what address the *workspace gateway* and each *engine* listen on, with a loopback-first security default. Lives machine-globally in `~/.lucidos/network.toml`: `[gateway] bind = "loopback" | "all" | "<IP>"` (the gateway's own bind, machine-wide, since it binds before any workspace is chosen) and `[engine] inherit = true | false` (true: every engine binds the gateway's bind; false: each engine reads its own per-workspace **`network_bind`** preference, so `dev` can be on the tailnet while `myws` stays loopback). Resolved at process start by `crates/lucidos-{engine,gateway}/src/net_config.rs`: two **deliberately duplicated** modules, since the gateway has no dependency on the engine (ADR 0014 §1). Precedence (highest first): the engine's `LUCIDOS_BIND_LOOPBACK` floor (a packaged behind-gateway engine never faces the network) → the `LUCIDOS_BIND_ADDR` / `LUCIDOS_GATEWAY_BIND_ADDR` env (a literal IP, e.g. a Tailscale `100.x`) → the `LUCIDOS_BIND_ALL` / `LUCIDOS_GATEWAY_BIND_ALL` env → the file / per-workspace pref → loopback. A malformed value fails safe to loopback, **never** to all-interfaces. Edited from the **workspace picker** (the gateway bind + inherit toggle, via `/~/api/v1/control/network-config`) and per-workspace **Settings → Access → Network access** (the engine bind, via `/api/v1/network-config`). A change takes effect only after a gateway / engine **restart**: a live socket cannot be re-bound. Env vars override the file so launch scripts / e2e are unaffected.
+The durable, user-configurable control over what address the *workspace gateway* listens on, with a loopback-first security default. Lives machine-globally in `~/.lucidos/network.toml` as `[gateway] bind = "loopback" | "all" | "<IP>"` (machine-wide, since the gateway binds before any workspace is chosen).
+
+Every *engine* binds loopback, whatever the file or environment says (ADR 0826): the retired per-workspace `network_bind` preference and the `[engine] inherit` flag are ignored, and an engine logs a stored wide value once at boot.
+
+Resolved at process start by `crates/lucidos-gateway/src/net_config.rs`. Precedence (highest first): `LUCIDOS_GATEWAY_BIND_ADDR` (a literal IP, e.g. a Tailscale `100.x`) → `LUCIDOS_GATEWAY_BIND_ALL` → the file → loopback. A malformed value fails safe to loopback, **never** to all-interfaces.
+
+Edited from the **workspace picker** (via `/~/api/v1/control/network-config`). A change takes effect only after a gateway **restart**: a live socket cannot be re-bound. Env vars override the file so launch scripts / e2e are unaffected.
 
 The gateway splits its resolved addresses into **required** and **optional** (`net_config::bind_plan`), which is not a second config knob but the answer to what a bind FAILURE means. A literal `<IP>` is always served alongside loopback, and only loopback is required: the gateway serves on it immediately and retries the configured address in the background (capped backoff) until the interface exists, then listens on it too, with no restart. That is the one exception to the restart sentence above, and it exists because launchd starts the packaged service before `tailscaled` has assigned the machine's `100.x` address, so binding it fails with `EADDRNOTAVAIL`. Until 2026-08-07 that failure aborted the whole `serve()` (one `try_join_all`, fail-fast on any address), taking the loopback listener with it and stranding the desktop window on its startup splash for the service's full health timeout. `loopback` and `all` have no optional half, so a bind failure there is still fatal, correctly: it means the port is held, not that an interface is missing. Addresses still being waited on are reported by `GET /~/api/v1/health` as `pending_binds`.
 
@@ -4184,7 +4242,13 @@ The desktop side-by-side layout (`SplitLayout`, `splitRatio` in `crates/lucidos-
 The two-column rendering of a repository diff in the Files panel: the original on the left, the changed file on the right, aligned row for row with a *filler* row wherever one side has no line (`sideBySideDiff.tsx`, `diffSideBySide` in `crates/lucidos-app/src/store/store.ts`, persisted to `localStorage` as `lucidos-diff-side-by-side`). Its counterpart is the **unified** rendering, the `-`/`+`/context hunks carrying both files' line numbers in one column, which is also what a surface too narrow for two columns falls back to (`fitsSideBySide` against `SIDE_BY_SIDE_MIN_REM`, measured off the diff's own container by the one `DiffView` that passes `measureFit`). Both are modes of the same *diff body* (`diffBodyKind` in `store/diffBody.ts`, which also names the whole-file and rendered-markdown bodies) and both render their lines through `LineNumberedCode`; a column passes `selection: 'none'`, since its numbers are the old file's on the left and the new file's on the right and one file-level `selectedLines` cannot mean both. **Never call this a "split diff"**: *Split* is already taken, one entry up, for the desktop pane layout (`splitRatio`, `SplitLayout`), and the collision is easy to make because that entry's own definition calls the pane layout side-by-side. In the UI the toggle reads "Show side by side" / "Show unified".
 
 ### Header shorthand
-The short form of a destination's name that the header bar renders when the full one does not fit there (`SettingsNavItem.short` in `crates/lucidos-app/src/store/store.ts`, resolved by `settingsSubviewShortLabel` and reached through `getContentTitleShort` in `components/layout/headerHelpers.ts`). The bar is the narrowest surface a name ever appears on: on a phone the title is the one shrinkable member of a fixed-width cluster between the two nav chevrons (`.header-title-cluster`), which leaves it around a dozen characters, fewer at a raised UI scale, and fewer again in a monospace font. **Authored, never derived.** Shrinking the font to fit was the alternative and is rejected on the same grounds the iOS and Material top-bar conventions give: a title whose size changes from screen to screen makes the bar jitter as the user navigates, and this header already carried a JS measurement for exactly this problem (`--mobile-content-title-max`) that was deleted for the complexity. Higher screen density buys none of it back, since a phone's CSS-pixel width is the same however many dots the panel has. **Only the bar reads it**: the Settings home list, Search Everywhere, the back/forward history menu (`navEntryTitle`) and the title's own tap tooltip all keep the full label, so a shorthand never becomes the category's real name and the canonical-term rule (`.claude/rules/glossary.md`) is not in play: dropping the qualifier off a compound chrome label is not choosing a different word for the concept. Each of the four keeps its head noun, which is also the check to apply to a new one. Four exist today (Appearance & Behavior, Keyboard Shortcuts, Environment Variables, Coding Agents); a category that fits gets none, and the character budget is pinned in `store/settings-nav.test.ts` so a new long category has to author one. The ellipsis survives underneath for the titles we do NOT author: file names, app names, web page titles, thread titles.
+The short form of a destination's name that the header bar renders when the full one does not fit. It lives in `SettingsNavItem.short` (`crates/lucidos-app/src/store/store.ts`), resolved by `settingsSubviewShortLabel` and read through `getContentTitleShort` (`components/layout/headerHelpers.ts`). The bar is the narrowest surface a name appears on. On a phone the title is the one shrinkable member of the fixed cluster between the nav chevrons (`.header-title-cluster`). That leaves about a dozen characters, and fewer at a raised UI scale or in a monospace font.
+
+**Authored, never derived.** Shrinking the font to fit is rejected, as the iOS and Material top-bar conventions reject it. A title whose size changes per screen makes the bar jitter during navigation. This header once measured titles in JS (`--mobile-content-title-max`), and that code was deleted for its complexity. Higher screen density buys nothing back, since a phone's CSS-pixel width does not depend on its dots.
+
+**Only the bar reads it.** The Settings home list, Search Everywhere, the history menu (`navEntryTitle`) and the title's tap tooltip keep the full label. So a shorthand never becomes the category's real name. The canonical-term rule (`.claude/rules/glossary.md`) is not in play: dropping a qualifier off a compound chrome label picks no new word. Each short form keeps its head noun, which is the check for a new one.
+
+The `short` fields in `store/store.ts` are the list, such as Environment Variables, Coding Agents, and Updates & Installs. A category that fits gets none. `store/settings-nav.test.ts` pins the character budget, so a new long category must author one. The ellipsis remains for titles we do not author: file, app, web page and thread titles.
 
 ### Menu item
 One of the seven top-level destinations the *content pane* shows when no *panel overlay* is open. `MENU_ITEMS` in `crates/lucidos-app/src/store/types.ts` is the list: files, apps, plugins, triggers, settings, changes and notifications. `activeMenuItem` holds the current one, and `switchMenuItem` navigates to it, loading its data, pushing nav state and revealing the pane. `MENU_ITEM_LABELS` is the one map naming them, read by the **menu drawer**'s rows, the header title, the history menu and Search Everywhere's `menu` category. The set is not the menu drawer's rows: Notifications is reached from the bell, and the drawer's Browser row opens a URL preview. A menu item's name is also a `CategoryIcon` key, so a search result or a history row wears the page's own glyph.
@@ -4323,13 +4387,13 @@ The per-user certificate authority that signs what every Lucidos loopback listen
 
 The certificate is public, so a copy also lives outside the private subtree, at `~/.lucidos/loopback-ca.pem` (beside a relocated subtree under `LUCIDOS_PRIVATE_DIR`). An agent's sandbox reads it there.
 
-It signs two kinds of leaf. The gateway's loopback leaf lives only in memory and re-mints on the first handshake past half its life (`LeafResolver`). The frontend preview's leaf is written to disk for Vite, fresh at each engine spawn, in `preview-tls/<workspace>/` beside the public copy. Vite serves `localhost` with it and every other name with the user's own certificate.
+The gateway's loopback leaf lives only in memory and re-mints on the first handshake past half its life (`LeafResolver`). The frontend preview uses the gateway's existing origin and has no leaf of its own (ADR 0828).
 
 Trust goes into the user's own store only: the login keychain on macOS, the NSS user database and each Firefox profile on Linux. Owned by the `lucidos-loopback-ca` crate. The user-facing name is the *local certificate*.
 See also: *local token*, *private subtree*, *Trust step*, `docs/plans/2026-11-19-desktop-window-https.md`.
 
 ### Loopback client
-The one client setup for a Lucidos loopback listener, async or blocking: `lucidos_local_token::client`, beside the CA certificate's public path in `lucidos_local_token::loopback_cert`. Every in-tree client of the gateway, an engine or the preview on loopback builds through it. So the TLS and proxy settings have one definition. A grep test (`crates/lucidos-local-token/tests/one_definition.rs`) fails on a second copy. Its shell twin is `scripts/lib/loopback_curl.sh`, and the Vite preview's is `loopbackAgent` in `vite/gatewaySession.ts`.
+The one client setup for a Lucidos loopback listener, async or blocking: `lucidos_local_token::client`, beside the CA certificate's public path in `lucidos_local_token::loopback_cert`. Every in-tree client of the gateway or an engine on loopback builds through it. So the TLS and proxy settings have one definition. A grep test (`crates/lucidos-local-token/tests/one_definition.rs`) fails on a second copy. Its shell twin is `scripts/lib/loopback_curl.sh`.
 See also: *Loopback CA*, `docs/plans/2026-11-19-desktop-window-https.md` (decision 12).
 
 ### Trust step
@@ -4501,7 +4565,7 @@ A request is **open** while the thread holds no newer `ThreadArchived` or `Messa
 
 The resolver (`engine/archive_request.rs`) is a bus subscriber beside the standing apply resolver. It watches only threads with an open request and re-takes `request_verdict` on each of their events. It runs `archive_family` once the thread is idle, settled (`TurnSettle`) and not parked on a question. It also waits out a live event wait, a pending change, a blocking descendant and a pin (ADR 0312). It never drops a request: it waits or archives.
 
-The direct-child half of an agent archive needs none of this and runs the cascade at once. The ladder is `authorize_agent_archive` (`engine/chat/agent_archive.rs`), detach's ladder applied to archive.
+An agent archiving a different thread uses the shared `thread_reach` authority check. `check_agent_archive_eligibility` checks the target's state, then the cascade can run at once.
 
 ### Loadable<T>
 The four-state TypeScript type for every async-fetched value: `{ status: 'not-loaded' }` / `'loading'` / `'loaded'; data: T` / `'failed'; error: string`. Store signals **must** wrap async data in `Loadable<T>` — bare arrays are a bug because they mask loading as empty.
@@ -5055,6 +5119,8 @@ The single file [`docs/temporary-measures.md`](temporary-measures.md) that track
 ### Route
 One way a *model* in the *model registry* can be served: a *provider*, the id sent to that provider, and optionally that backend's own context window. A `models` row carries an ordered list of them in its `routes` JSONB column, so one row is one model however many backends serve it.
 
+This is the sense of "a model's route" in code and prose. `ModelRoutes` and `engine.model_routes()` carry the registry and its configured providers. The Pi runtime's *Model route* is a different thing: one engine HTTP path.
+
 The id is optional and defaults to the row's own, because a first-party Claude id is byte-identical on Vertex and on the direct Anthropic API. It is spelled out only where a backend differs, as OpenRouter's `anthropic/claude-opus-5-5` does. Every id-shape rule reads the ROUTE's wire id, never the row's. A route with a different spelling is never judged by a string it does not send.
 
 Resolution is `llm::model_registry::resolve_route`: the turn's own pick, then the row's *preferred provider*, then the first configured route. **An explicit choice is honoured or refused, never substituted**, so a turn pinned to a parked backend errors rather than leaving for another vendor. A pick the row cannot serve at all is STALE rather than a refusal: it yields to the row's preference, then to the first configured route.
@@ -5286,7 +5352,12 @@ Asking with the tool rather than in prose is load-bearing, not cosmetic. Approva
 
 The gate is binary **satisfying/not**, with no `Fresh`/`Stale` re-check like hardening. Planning is a settled decision a follow-up commit doesn't invalidate, so `head_sha` is diagnostic only.
 
-Three enforcement points. The `cc-plan-gate` PreToolUse hook blocks Claude Code's first source edit while the marker is Missing (deny: run the skill) or `proposed` (deny: get approval, then `planned approve`), exempting `docs/plans/` writes and repos without the skill. The shared system-prompt rule reaches *both* Claude Code and Codex, which has no PreToolUse hook. The Apply-time floor in `change_ops/apply.rs` refuses a non-satisfying Lucidos-source change, and is both the hard backstop and the only hard enforcement for Codex.
+Four enforcement points:
+
+- **The `cc-plan-gate` PreToolUse hook** blocks Claude Code's first source edit while the marker does not satisfy the gate. A Missing marker's denial says to run the skill. A `proposed` one says to get approval, then `planned approve`. The hook exempts `docs/plans/` writes and repos without the skill, and allows the edit when it cannot reach the engine.
+- **Pi's gate** (`crates/lucidos-cli/src/pi_gate.rs`) runs the same check on `edit` and `write`, with the same exemptions. It blocks the edit when it cannot reach the engine.
+- **The shared system-prompt rule** reaches every backend. Codex has no hook before an edit, so the rule is all that asks it to plan first.
+- **The Apply-time floor** in `change_ops/apply.rs` refuses a Lucidos-source change whose marker does not satisfy the gate. It is the hard backstop, and the only hard enforcement for Codex.
 
 Engine helpers live in `git_ops/plan_marker.rs` (`PlanMarkerState`, `PlanMarkerState::satisfies_gate` / `PlanMarkerKind::satisfies_gate`, `record_planned`, `approve_plan`, `bounded_fix_violations`, `plan_marker_files`, `consume_plan_marker`). The CLI is `lucidos planned` (`mark --plan` / `mark --simple` / `mark --security-fix` / `approve` / `state`). App coding-agent threads and external repos are exempt. Consumed on in-session apply (`apply_now`), so a reused branch re-triggers the gate for new work.
 
@@ -5939,7 +6010,7 @@ Evidence that a request came from a client the user has registered on this works
 
 **Where that header came from decides what it is worth.** Through the *workspace gateway* it is the gateway's own. `auth_api::enforce` strips the client's copy and re-injects the device it authenticated, the same treatment `x-forwarded-prefix` gets. Straight to the engine's loopback port it is whatever the caller typed. That second case is the posture above, and the reason nothing reads it as authorization. See ADR 0094's amendment.
 
-**A socket upgrade names its device through a *call ticket*.** A browser `WebSocket` cannot set the header, so the voice socket carries a ticket instead (see *Call ticket*). The gateway's authenticated header still wins: a header naming another device than the ticket refuses the upgrade.
+**A socket upgrade names its device through a *socket ticket*.** A browser `WebSocket` cannot set the header, so the voice and terminal sockets carry a ticket instead (see *Socket ticket*). The gateway's authenticated header still wins: a header naming another device than the ticket refuses the upgrade.
 
 **Since ADR 0647 the device is the owner only under a *gateway stamp*.** A registered id with no valid stamp still attributes the request, but as an *unattested caller* carrying the id as a hint.
 
@@ -5975,12 +6046,19 @@ The per-engine secret a *gateway stamp* is signed with. The gateway mints a fres
 
 **It never touches a file or an environment variable**, because every subprocess can read both. A gateway restart re-keys each engine a gateway spawned, through a successor pipe or an idle engine switch. The engine says so in its health body (`started_by_gateway`, from `LUCIDOS_STARTED_BY_GATEWAY`). The one exception is the e2e harness's key for its disposable workspace, kept in a 0600 file so later test processes can sign (`scripts/lib/e2e_stamp.sh`).
 
-### Call ticket
-A single-use credential that lets one *device* open the voice socket on one thread. `POST /api/v1/voice/ticket` with `{ "thread_id" }` mints it, and `GET /api/v1/voice?thread_id=…&ticket=…` redeems it (`api::voice_ticket::CallTickets`, `QUERY_CALL_TICKET`). It lives thirty seconds, in memory, and a restart costs one retry.
+### Socket ticket
+A single-use credential that lets one *device* open one socket. `SocketTarget` names what it opens: the voice socket on one thread, or one *thread terminal*. `api::socket_ticket::SocketTickets` holds them, and the socket URL carries one as `?ticket=` (`QUERY_SOCKET_TICKET`). It lives thirty seconds, in memory, and a restart costs one retry.
 
-It exists because a browser sends no `Referer` on a socket handshake. So the upgrade cannot tell the shell from an app page on the same origin. The mint is a plain `fetch`, which does carry one. So the mint runs the strict reveal rule (`RefererRule::Required`) and every refusal the upgrade would make, and its message reaches the person.
+| Socket | Mint | Redeem |
+|---|---|---|
+| Voice | `POST /api/v1/voice/ticket` with `{ "thread_id" }` | `GET /api/v1/voice?thread_id=…&ticket=…` |
+| Terminal | `POST /api/v1/threads/:id/terminal` (opens, then mints) or `POST /api/v1/threads/:id/terminal/:terminal_id/ticket` | `GET /api/v1/threads/:id/terminal/:terminal_id/socket?ticket=…` |
 
-The upgrade spends the ticket first, then re-runs every check, and a ticket tried on the wrong thread is spent. The client opens the microphone before it mints. See ADR 0598.
+It exists because a browser sends no `Referer` on a socket handshake. So the upgrade cannot tell the shell from an app page on the same origin. The mint is a plain `fetch`, which does carry one. So the mint runs the strict reveal rule (`RefererRule::Required`) and every refusal the upgrade would make, and its message reaches the person. Only a device actor mints one.
+
+A ticket is bound to its target, the minting device and the restore generation. The upgrade spends the ticket first, then re-runs every check, and a ticket tried on the wrong target is spent. A gateway device header naming another device refuses the upgrade. The voice client opens the microphone before it mints. See ADRs 0598 and 0820.
+
+Retired name: *call ticket*, from when only the voice socket used one.
 
 ### Device hand-over
 Moving one *device*'s whole row to a new id, in the one page load where a client knows both. `DeviceStore::hand_over` re-keys five tables in a single transaction (`devices`, `preferences`, `push_subscriptions`, `pinned_apps`, `device_presence`), behind `POST /api/v1/devices/hand-over`, and announces `DeviceHandedOver`. `push_log` is excluded as history, like an event payload.
@@ -6157,7 +6235,7 @@ Two kinds are excluded, with the reasons recorded in the module. Ones another me
 **Stateless and self-clearing**: this prompt's origin, or for a live-session follow-up its `CodingAgentPromptSent`, becomes the next prompt's boundary once the agent's own `CodingAgentInputRead` names it. A read marked `verbatim` does not count: a *verbatim input* carried no note. An event is never lost, and repeats only on a prompt computed while an earlier one was still unread. No projection column and no state to clear back it: the `events` table is the cursor. It also returns `explains_worktree_reset`, naming a known cause for a HEAD move (an Apply, a Discard, or a tier-2 worktree clean). The external-edit detector reads it, so it does not report the reset as an unexplained hand edit.
 
 ### Resume-time note
-A `[Note from engine: …]` block **reconciling what changed since the agent's previous prompt**. It is prepended to a resumed coding agent's next prompt, assembled in `build_resume_prompt_text` (`agent_session/run_session/run.rs`) for Claude Code and Codex alike. Three kinds today: *branch adoption*, the *turn-gap note*, and the external-edit note. The turn-gap note alone also rides a kept-alive session's follow-ups, through `build_followup_prompt_text`.
+A `[Note from engine: …]` block **reconciling what changed since the agent's previous prompt**. It is prepended to a resumed coding agent's next prompt, assembled in `build_resume_prompt_text` (`agent_session/run_session/run.rs`) for every backend. Three kinds today: *branch adoption*, the *turn-gap note*, and the external-edit note. The turn-gap note alone also rides a kept-alive session's follow-ups, through `build_followup_prompt_text`.
 
 They are **not events**: nothing persists or renders them, and they ride only on the in-memory prompt text. On a resume they ride only a non-empty user message, so a note can never trigger an otherwise-empty LLM call. A *verbatim input* carries none of them. Documented user-facing in `system-knowhow/coding-agent-events/resume-time-notes-prepended-to-the-next.md` § "Resume-time notes prepended to the next prompt".
 
@@ -6176,11 +6254,12 @@ The user's answer to a coding-agent question, rebuilt from the `events` table an
 It exists because an answer cannot always be delivered *in band*. Normally the engine wakes the blocked hook (Claude Code) or MCP call (Codex) and the answer returns as that tool's result, but when the subprocess was torn down while the card was on screen there is no blocked call left to wake, and Claude Code has already closed the tool call in its own transcript as rejected, so the hook never re-fires on `--resume`. Before 2026-08-10 the resume sent only "Continue from where you left off." and the answer reached the model nowhere at all, next to a transcript stamp reading "the user doesn't want to proceed": the model read the pair as approval. The recap therefore also states that an interrupted question call is a teardown artifact, neither an approval nor a refusal. Distinct from a *resume-time note* (see above).
 
 ### Frontend preview
-A Vite dev server the engine spawns and supervises inside a coding-agent *worktree*, on **its own port** (`engine::frontend_preview`, ADR 0055). A TypeScript or CSS change in that branch is then visible in the real app, with hot reload, **before Apply**. Dev only, and refused on a packaged build.
+A Vite dev server the engine supervises inside a coding-agent *worktree*. The gateway serves its private Unix socket at `/~preview/<key>/<slug>/` (`engine::frontend_preview`, ADR 0828). A TypeScript or CSS change in that branch is then visible in the real app, with hot reload, **before Apply**. Dev only, and refused on a packaged build.
 
 - **One slot per workspace**: starting it for another thread replaces the running one.
 - **The engine owns the process**, because a `vite` a coding agent starts itself dies with the agent's turn. The engine kills every process the session started.
-- **It goes through the gateway.** Vite forwards the API to the workspace's gateway, and every byte it serves needs a paired device. So there is no preview without a gateway (ADR 0267).
+- **The gateway gates every byte and HMR upgrade.** Vite receives no credentials. The bundle reaches data through the ordinary workspace prefix on the same origin. A gateway relay forwards the preview only on a trusted pairing; the preview path stays identical on each hop (ADR 0828).
+- **Preview storage is namespaced** with `preview:` for localStorage keys and IndexedDB names, keeping drafts, outbox and preferences separate from the built client.
 - **Distinct from the WIP app preview** (`?thread_id=` in `api/apps.rs`), which serves an app's files from a worktree and covers `data/apps/` only.
 - **Distinct from a *worktree-pinned stack*,** the failure this deliberately is not. The preview never touches `LUCIDOS_STATIC_DIR`, so the workspace URL keeps serving `dist/` whether one is running or not.
 
@@ -6205,7 +6284,7 @@ Freeing the disk a *worktree* occupies once it is spent. **Exactly one subsystem
 - Tier 0 removes zero-information trees (clean, no pending change, no commits ahead) after a grace window.
 - Tier 1 strips untracked build artifacts at 24h idle. It runs after 1h, outside the retention gate, for a thread with *nothing pending*: no live session, no pending change, no owed fan-in, and not saved. The worktree, its source and its branch stay (ADR 0311).
 - Tier 2 removes the tree at 30d.
-- Disk pressure escalates all three. Under hard pressure Tier 0 and Tier 1 act at once on a thread with nothing live (ADR 0311 amendment).
+- Below the soft threshold, Tier 0, Tier 1 and archived removal have no idle wait (ADR 0311 amendment).
 - An archived thread skips Tier 0 and Tier 2 and takes the *archived removal* instead (ADR 0458).
 
 Every full removal goes through `remove_worktree_and_optionally_delete_branch`, which first renames the tree to a `reclaiming-` sibling. A crash therefore leaves the whole tree or a leftover the worker deletes on its next pass, never a half-deleted tree at the thread path.
@@ -6215,7 +6294,11 @@ Every full removal goes through `remove_worktree_and_optionally_delete_branch`, 
 A thread **delete** is not reclamation either. *Recommended cleanup* lists the other three removals the worker does not own. A delete is one of two places the branch rule inverts: `BranchDisposal::Always` takes the branch even holding commits nothing merged. Once the thread's events are gone, `lookup_thread_by_short` cannot name the directory's thread. The worker's orphan path would then keep the tree for good (ADR 0035 amendment, ADR 0192). The other is the landing lane, which takes its own *integration branch*.
 
 ### Archived removal
-The cleanup worker's removal of an *archived* thread's *worktree*, once the thread has been idle `ARCHIVED_REMOVAL_GRACE` (1h, zero under hard disk pressure). It replaces Tier 0 and Tier 2 for archived threads, and takes a tree that is dirty or ahead of main. It strips build artifacts, commits any remaining dirt as a *snapshot commit*, removes the tree, and keeps any branch with commits ahead (`BranchDisposal::WhenMerged`).
+The cleanup worker's removal of an *archived* thread's *worktree*.
+It waits `ARCHIVED_REMOVAL_GRACE` (1 h) on comfortable disk and can act immediately under soft pressure.
+It replaces Tier 0 and Tier 2 for archived threads and can remove a tree that is dirty or ahead of main.
+The worker strips build artifacts and commits any remaining dirt as a *snapshot commit*.
+It then removes the worktree and keeps the branch (`BranchDisposal::Keep`).
 
 The tree stays, with a log line, while it is in use, owes a fan-in or holds a pending change. It also stays on a detached HEAD, when git cannot confirm it is its own work tree, or with dirt on another branch. A full removal wakes the branch-work net, which sets the snapshot aside. See ADR 0458.
 
@@ -6305,7 +6388,7 @@ So a banner taken as prose states one failure **twice**, which is what the trans
 Recognised by the backend's own flag rather than by an `API Error` prefix, deliberately: the prefix is a *temporary measure* elsewhere (transient-vs-permanent classification, and the `is_error: true` + `subtype: success` contradiction), and reusing it here would drop a turn where the model itself writes about an API error. Two things stay downstream of the drop and are not redundant with it: the Result flush declines to emit `result.result` as text when it is verbatim the failure reason (`result_text_is_own_prose`), which is reachable precisely because the banner no longer sits in the text buffer; and the frontend's echo drop (`failureEchoPredicate`) remains the backstop for events older engines already persisted, for the chat channel, for Codex, and for a CC that stops flagging its banner.
 
 ### CodingAgentKind
-Rust enum (`Lucidos | App | External`) discriminating the *coding-agent thread* flavor. Serialized as snake_case on `SessionStarted.coding_agent_kind` and persisted in `thread_summaries.coding_agent_kind`. Distinct from `CodingAgent` (which picks the backend product — Claude Code or Codex); a thread of any kind can run on any backend. The `apply_change` path reads it to decide whether to run the `/harden` gate, whether to gate engine restart via `files_require_restart`, and whether to emit `AppUiRefreshRequested` after a successful merge.
+Rust enum (`Lucidos | App | External`) discriminating the *coding-agent thread* flavor. Serialized as snake_case on `SessionStarted.coding_agent_kind` and persisted in `thread_summaries.coding_agent_kind`. Distinct from `CodingAgent` (which picks the backend product — Claude Code, Codex or Pi); a thread of any kind can run on any backend. The `apply_change` path reads it to decide whether to run the `/harden` gate or check `files_require_restart`. The kind also controls whether a successful merge emits `AppUiRefreshRequested`.
 
 ### Web search backend
 One implementation of `WebSearchProvider` (`llm::web_search`), exposing one configured provider's search facility.
@@ -6348,7 +6431,12 @@ An extra window's label is `window-<uuid>`, which never recurs, so no new window
 
 `geometry` also OUTLIVES a window's closing, so reopening a workspace later lands at the size it was left. Every path that puts a workspace on screen with no window on it reads that frame back (`window_session::frame_for_url`). That is a launch restore, a reopen, a picker or switcher row, and a notification tap. File > New Window deliberately does not: it opens a second window on the workspace you are already on.
 
-Written by every geometry-save site through `persist_windows`, and by the `Destroyed` arm, which is what drops a window the user closed. A park reaches neither: Close to Menu Bar hides every window rather than destroying any, so the record still names them all and `desktop::reopen_plan` shows them again (ADR 0141). Two halves gate every write, and both rule out a launch with no arrangement yet rather than testing what is on screen now. `any_window_is_navigated` means some window is off the bundled splash, so this is not boot. `PresentedGate` means a window reached the screen at some point, so this is not a login start. A third guard, `TEARING_DOWN`, stands the `Destroyed` recapture down while a deliberate exit destroys the windows it just recorded.
+Geometry saves write through `persist_windows`. An individual packaged close also
+writes the session to drop the *dismissed window* from the arrangement. Every live
+app window counts toward the navigation gate, including a dismissed window.
+`PresentedGate` requires that some window reached the screen.
+`TEARING_DOWN` prevents close and destruction events from rewriting an
+arrangement already saved for a deliberate exit.
 
 Fails soft in every direction, since it sits on the client's boot path. Distinct from the *next-boot record*, the service role's one-shot instruction to the gateway about *engines*. This is the client's standing arrangement about *windows*, and a restart needs both to give back what it took.
 
@@ -6387,7 +6475,14 @@ One gap is deliberate. `tauri-plugin-window-state` has its own `RunEvent::Exit` 
 ### Park
 What Close to Menu Bar does to the packaged macOS client (`close_all_to_tray`; ADR 0141). Every app window is HIDDEN and none is destroyed, and the client drops to menu-bar-only. Cmd-Q is bound to it, so it is the ordinary way a Mac user puts Lucidos away. It stops nothing: the launchd service keeps running, and the only full teardown is "Quit and Stop Background Service".
 
-A parked window is still part of the arrangement. Nothing is destroyed, so no `Destroyed` re-capture runs and the *window session* still names every parked workspace. The reverse is a **reopen**: the tray's "Open Lucidos", or a Dock click. `desktop::reopen_plan` then shows every hidden window and builds any recorded workspace this process no longer holds.
+A parked window is still part of the arrangement. Nothing is destroyed, so no `Destroyed` re-capture runs and the *window session* still names every parked workspace. The reverse is a **reopen**: the tray's "Open Lucidos", or a Dock click. `desktop::reopen_plan` shows parked windows and builds recorded workspace windows
+the process no longer holds.
+
+### Dismissed window
+A retained packaged macOS app window the user closed with Cmd-W or its red
+close button (ADR 0816). It stays hidden and leaves the *window session*'s open
+arrangement. The session keeps its workspace geometry. Showing the window
+again clears its dismissal.
 
 ### Typed log line
 A diagnostic log line stored as its code template plus classified values,
@@ -6956,17 +7051,49 @@ The notifications whose OS pushes share one tag, so a burst replaces one banner 
 ### Lead time
 Of a change, the time from its first plan fact to Live, minus the waits on the user. Overlapping waits count once. A missing fact makes it unknown, never a guess. The *stage rules* compute it (`scripts/scoreboard/stage-rules.mjs`).
 
+### First observed live
+The first rollout observation whose commit contains the change. The scoreboard records it as `first_observed_live_at`. A match can use the change's own landing commit or a later landing in the same known repository.
+
+### Proven first live
+The scoreboard's `live_at` timestamp. Proof requires an earlier observation of the same rollout surface. Every observation between Apply and the match must identify a version known to predate Apply. An observation on that surface or a landing in the same known repository before Apply can establish the version's age.
+
+A revert before the match ends the claim. Changes that need no rollout are live at landing. When rollout is unproven, the scoreboard reports `live-unproven` in place of lead time.
+
 ### Unit cost
 A per-round or per-build cost that barely depends on feature size: rounds per change, seconds per harden round, build slot wait and hold, engine build time. The *scoreboard* reports them (`scripts/scoreboard/unit-costs.mjs`).
 
 ### Stage rules
 The pure function from a change's events to its stage visits, waits and conditions (`scripts/scoreboard/stage-rules.mjs`). It names no Lucidos event: it reads a *stage map* (`system-knowhow/glossary/core-terms-12.md`). Lucidos's own map adds Hardening (`scripts/scoreboard/lucidos-stage-map.mjs`).
 
+### Lane wait breakdown
+
+A partition of a Cargo suite's queued-to-start interval in a full harden round.
+The scoreboard reports five kinds of time.
+
+- `codegen` covers the codegen step's run.
+- `preceding_run` covers an earlier Cargo suite's run. A unique set of build-slot releases can identify the slot wait within that run.
+- `gate` covers the gap from one step's end to the next step's start, including the memory gate and handoff.
+- `refused_gate` covers the gap ending at a step whose memory gate refused it.
+- `unknown` covers time with missing or conflicting evidence.
+
 ### Scoreboard
 The report of delivery measures that a loop run reads: *lead time* per change, stage times, waits and *unit costs*. `./scripts/scoreboard.sh` prints it as text, or JSON with `--json`.
 
 ### Improvement loop
-A scheduled coding-agent run that reads the *scoreboard*, writes a report, and starts at most its **allowance** of planning threads, each proposing one improvement. It never edits source or applies a change. The procedure is the `improvement-loop` skill. A workspace trigger holds the schedule and the proposal limits, and computes the allowance.
+A scheduled coding-agent run that reads the *scoreboard* and writes a report.
+It proposes delivery findings within its **allowance** of planning threads.
+If none qualify and the allowance permits, it can propose one kept-list batch.
+The [improvement-loop skill](../.claude/skills/improvement-loop/SKILL.md) defines the procedure.
+A workspace trigger sets the schedule and computes the allowance.
+
+### Terminal registry
+The engine map that owns each *thread terminal*'s PTY, keyed by thread (ADRs 0356 and 0820). A socket never owns the shell. A shell with no *terminal attachment* keeps running until it exits, times out or is ended.
+
+### Terminal attachment
+One client socket attached to a *thread terminal*. Attachments come and go, several can share one terminal, and any of them can type. Dropping the last one never ends the shell.
+
+### Terminal type route
+The engine route that writes a *terminal suggestion* into a thread terminal. It refuses a newline, control characters and a shell with another program in the foreground, and it never sends Enter (ADR 0820).
 
 ## When to add a term
 
@@ -6975,3 +7102,40 @@ Add it here if it's dev-only: engine plumbing, DB schema, test infrastructure, b
 ## When a term changes
 
 Update this file in the same commit that renames or retires the term — same rule as `system-knowhow/glossary.md`. `/harden` flags drift.
+
+## Pi runtime
+
+### Pi pin
+
+The pi version and each platform’s archive name, byte size and SHA-256 hash compiled into Lucidos.
+`scripts/bump-pi.sh` is the only writer.
+
+### Pi contract suite
+
+The tests under `scripts/pi-contract/` exercise the real pinned pi binary against a scripted model endpoint on loopback.
+A pin change runs this suite to verify the RPC and extension contracts.
+
+### Gate extension
+
+The Lucidos extension that checks Pi tool calls before pi executes them.
+An error in its check blocks the call.
+
+### Session key
+
+The credential one pi process presents to the engine’s model route.
+It lives in engine memory and in that process’s profile, and ends with the process.
+It names its thread, so the route records each call under that thread.
+The agent sandbox hides every profile but the agent’s own, since each holds a live key.
+See [pi_session_keys.rs](../crates/lucidos-engine/src/runtime/pi_session_keys.rs).
+
+### Model route
+
+The engine HTTP path a pi process calls for its model.
+It is not a *Route*, which is one way the model registry serves a model.
+`ModelRoutes` in Rust names that other sense. Write "Pi's model route" where the context does not name Pi.
+
+`POST /api/v1/coding-agents/pi/vertex/publishers/google/models/:call` is the only path Pi uses for model calls.
+It checks the session key and forwards through the workspace’s Vertex provider.
+It reads each call’s token counts from Vertex’s answer and hands them to the key’s holder, which records them.
+The route records a call itself when the call outlives its pi process.
+See [pi_vertex.rs](../crates/lucidos-agents-api/src/api/pi_vertex.rs).

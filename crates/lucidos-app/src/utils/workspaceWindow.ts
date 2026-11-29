@@ -1,6 +1,7 @@
 
 import { openWorkspace } from '../api/client/control';
-import { workspaceRouteUrlSegment } from './basePath';
+import { markSplashQuiet } from './workspaceStorage';
+import { parseWorkspaceRoute, workspaceRouteUrlSegment } from './basePath';
 import { isMac, isStandalone, isTauri } from './platform';
 import type { ClickModifiers } from './documentNavigation';
 import { openNewTab } from './newTab';
@@ -78,6 +79,8 @@ export async function openWorkspaceIn(
   landing?: WorkspaceLanding,
 ): Promise<void> {
   if (mode === 'in-place') {
+    const route = parseWorkspaceRoute(id);
+    if (route?.gateway === null) markSplashQuiet(route.slug);
     openWorkspace(id, landing);
     return;
   }

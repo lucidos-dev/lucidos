@@ -169,7 +169,7 @@ export function createCallRunner(options: CallRunnerOptions): CallRunner {
     let ticket: string;
     try {
       checkRestore();
-      ticket = await options.ports.mintCallTicket(threadId);
+      ticket = await options.ports.mintSocketTicket(threadId);
       checkRestore();
     } catch (err) {
       if (mine === generation) input({ kind: 'failed', message: setupRefusal(err) });

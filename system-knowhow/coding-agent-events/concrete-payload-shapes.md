@@ -29,7 +29,9 @@ One part of `system-knowhow/coding-agent-events`, which lists every part.
 
 **A quiet pick ends the turn.** `quiet: true` on the event means the pick was only *quiet options*, with nothing typed. The engine derives it from the asked options, never from the client. A card whose every option is quiet is refused before it is written.
 
-A batch of several questions carries no quiet option, and a chat card with deliveries held behind it wakes the agent anyway. Otherwise a quiet pick emits no resume marker and no `ContinuationRequested`, and the projection settles the thread to `idle` instead of `running`. A live agent stops: the Claude Code hook returns `continue: false`, the Lucidos Agent's loop ends without another model call, and Codex's tool result tells it to end its turn. The turn ends on the picked options' *quiet replies* (in option order, one per paragraph) when they have any: the engine emits them as the final reply, read from the stored `UserQuestionAsked`, never from the answer request. With no reply the turn ends empty, as before. A Claude Code or Codex agent whose process has died shows no reply, because that leg opens no turn to carry it.
+A batch of several questions carries no quiet option, and a chat card with deliveries held behind it wakes the agent anyway. Otherwise a quiet pick emits no resume marker and no `ContinuationRequested`, and the projection settles the thread to `idle` instead of `running`. A live agent stops. The Claude Code hook returns `continue: false`, and the Lucidos Agent's loop ends without another model call. The tool result tells Codex or Pi to end its turn.
+
+The turn ends on the picked options' *quiet replies* (in option order, one per paragraph) when they have any: the engine emits them as the final reply, read from the stored `UserQuestionAsked`, never from the answer request. With no reply the turn ends empty, as before. A coding agent whose process has died shows no reply, because that leg opens no turn to carry it.
 
 **A typed answer can carry images.** `image_hashes` names the blobs the user attached, and `text` may then be empty. A coding agent reads one line per image in its answer, naming the blob's absolute path under `data/blobs/`, and opens it itself. The Lucidos Agent receives the images as image blocks after its question tool's result. An answer naming a blob the workspace never received is refused with a 409.
 
@@ -63,3 +65,34 @@ That text lives in the CC binary and CC's private JSONL, outside the engine's re
 
 So treat a long-pending `Asked` with no matching `Answered` as "the user is still being prompted", not as a guaranteed future event.
 
+
+### Coding-agent sign-in
+
+- `CodingAgentCommandReceived` carries `text`, `agent` and optional
+  `user_image_hashes`, `app_folder` and `repo_id`. The event ID is the
+  accepted input ID. It can establish the thread on a first send.
+- `CodingAgentCommandAnswered` carries `agent`, `message` and optional
+  `servers`. Its `meta.request_event_id` names the command. Neither row is
+  included in the agent's prompt.
+- `CodingAgentMcpStatusesReported` carries `agent` and a complete `servers`
+  list of `{name, status, needs_sign_in}` entries. A valid empty list replaces
+  the prior list. A missing or malformed report leaves it in place.
+- A sign-in is a `TerminalCommandSuggested` (ADR 0820). Its `command` is
+  the thread CLI's own login, by absolute path: `<cli> mcp login <server>
+  --no-browser`, or `env BROWSER=false <cli> auth login` for a Claude
+  account. A Claude gateway profile gets the bare `<cli>`, with a label to
+  run `/login` there. If `/mcp` or `/login` posted it,
+  `meta.request_event_id` names the command.
+- For Claude Code, a status report alone never posts an MCP sign-in
+  (ADR 0823). The engine posts one, once per session per server, when the
+  agent calls a tool named `mcp__<server>__<tool>` on a server the latest
+  report marks `needs_sign_in`. Its label reads "A tool call needs the
+  <server> MCP server. Sign in to it".
+- Codex hides a signed-out server's tools, so for Codex the report itself
+  posts one, once per session per server. That one and a `/mcp` one read
+  "Sign in to the <server> MCP server".
+- `AgentSignInNeeded` and `AgentSignInRequested` are retired. Recorded
+  ones still load: `AgentSignInNeeded` carries `agent`, `target` and
+  optional `gateway`, and `AgentSignInRequested` carries `request_id` and a
+  JSON string `payload`. The target is `{kind: "mcp-server", name}` or
+  `{kind: "model-login"}`.

@@ -529,6 +529,130 @@ async fn draft(pool: &sqlx::PgPool, thread: Uuid) -> (String, serde_json::Value,
 }
 
 #[tokio::test]
+async fn a_canceled_hook_with_a_full_composer_settles_its_accepted_input() {
+    use crate::core::event_hooks::HookInputCard;
+    use crate::engine::event_bus::ParkHookStart;
+    use crate::engine::thread_events::EventChannel;
+
+    let (pool, db) = setup_test_db().await;
+    let bus = EventBus::new(pool.clone()).0;
+    let thread = Uuid::new_v4();
+    let starter = Uuid::new_v4();
+    let card = Uuid::new_v4();
+    accept_human_input(&bus, thread, starter).await;
+    assert!(bus
+        .park_hook_start(
+            thread,
+            ParkHookStart {
+                card_id: card,
+                starter_id: starter,
+                previous_card: None,
+                starter: message_received("take me back"),
+                meta: EventMeta {
+                    channel: Some(EventChannel::Chat),
+                    ..EventMeta::NONE
+                },
+                state: serde_json::json!({}),
+                title: None,
+            },
+            Box::new(HookInputCard {
+                starter_id: None,
+                hook: "gate".into(),
+                argument: "team".into(),
+                label: "Choose a team".into(),
+                create_label: None,
+                choices_timeout_secs: 5,
+                choices: vec![],
+            }),
+        )
+        .await
+        .unwrap());
+    let full = "x".repeat(crate::core::store::MAX_COMPOSE_TEXT_BYTES);
+    sqlx::query("UPDATE thread_summaries SET compose_text=$2 WHERE thread_id=$1")
+        .bind(thread)
+        .bind(&full)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = draft(&pool, thread).await;
+    emit(
+        &bus,
+        thread,
+        ThreadEvent::UserQuestionAnswered {
+            tool_use_id: card.to_string(),
+            answer: AnswerKind::Canceled,
+            quiet: true,
+            compose: None,
+        },
+        EventMeta::NONE,
+    )
+    .await
+    .unwrap();
+    bus.fail_parked_hook_start(
+        thread,
+        card,
+        starter,
+        Some(EventChannel::Chat),
+        "Canceled.".into(),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("the canceled start must settle with a full composer");
+
+    let reason: String = sqlx::query_scalar(
+        "SELECT payload->>'error' FROM events WHERE id=$1 AND event_type='ResponseFailed'",
+    )
+    .bind(starter)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "Canceled.");
+    let visible_starter: String = sqlx::query_scalar(
+        "SELECT payload->'starter'->>'text' FROM events
+         WHERE thread_id=$1 AND event_type='HookStartParked' AND payload->>'starter_id'=$2",
+    )
+    .bind(thread)
+    .bind(starter.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(visible_starter, "take me back");
+    assert_eq!(draft(&pool, thread).await, before);
+    assert!(has_accepted_input(&pool, thread, &starter.to_string())
+        .await
+        .unwrap());
+    let parked: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM parked_hook_starts WHERE thread_id=$1)")
+            .bind(thread)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!parked);
+    let stale_removal = bus
+        .emit(BusEvent::Thread {
+            thread_id: thread,
+            event: ThreadEvent::QueuedMessageRemoved {
+                removed_message_id: starter,
+                restore_to_compose: true,
+                compose: None,
+            },
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+    assert!(stale_removal.is_none());
+    let report = take_back_unconsumed(&bus, Some(thread), Some(device_actor()))
+        .await
+        .unwrap();
+    assert!(report.taken_back_messages.is_empty());
+    assert!(report.failed_take_back_ids.is_empty());
+    assert_eq!(count(&pool, thread, "QueuedMessageRemoved").await, 1);
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn stop_restores_durably_once_when_the_response_is_lost() {
     let (pool, db) = setup_test_db().await;
     let bus = EventBus::new(pool.clone()).0;
@@ -673,7 +797,7 @@ async fn registered_unstamped_humans_restore_without_upgrading_attribution() {
     let bus = EventBus::new(pool.clone()).0;
     let thread = seed_chat_thread(&bus, "active").await;
     accept_human_input(&bus, thread, Uuid::new_v4()).await;
-    crate::core::DeviceStore::register(&pool, &bus, "registered-browser", None, None, None)
+    crate::core::DeviceStore::register(&pool, &bus, "registered-browser", None, None)
         .await
         .unwrap();
     for (id, mode, eligible) in [

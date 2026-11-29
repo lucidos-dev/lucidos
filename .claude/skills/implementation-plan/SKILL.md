@@ -161,10 +161,11 @@ when both name it. A typed reply requests changes; it needs no option. A real
 fork that has no slot is named in the question as a typed reply. A re-plan runs this checkpoint again before it asks again.
 
 **A fresh-session pick.** It approves implementation: record the approval as
-this repository does. Then run `lucidos successor start --narrative <file>`
-with the flags the checkpoint printed, and end your turn. The narrative names
-the plan's path, says the user approved implementation, and quotes the phase
-checkpoint below.
+this repository does. Write the handoff narrative to `.lucidos/handoff.md` in
+the current worktree. Run `lucidos successor start --narrative
+.lucidos/handoff.md` with the checkpoint flags, then end your turn. The
+narrative names the plan's path, says the user approved implementation, and
+quotes the phase checkpoint below.
 
 **Commit plan for later.** Record plan-only approval as this repository does
 (`lucidos planned approve --plan-only` in Lucidos), commit only the plan, and
@@ -247,6 +248,12 @@ Fill the Reachable Population section using the [population check](../../rules/b
 ### Reachable Population
 <who the fix covers, who it excludes, and why>
 
+### User Journey
+<numbered steps from where the user starts to done, or None: <reason>>
+
+### Visual Decisions
+<one item per drawn choice with its artifacts/ picture or preview link, or None: <reason>>
+
 ### Implementation Invariants
 <checklist using the invariant/source/verification/failure-signal shape>
 
@@ -254,13 +261,36 @@ Fill the Reachable Population section using the [population check](../../rules/b
 <ordered implementation phases; include touched invariants per phase>
 
 ### Verification
-<tests, smoke checks, inspections, or manual checks mapped to invariants>
+<tests, smoke checks, inspections, or manual checks mapped to invariants and journey steps>
 
 ### Open Questions
 <None, or load-bearing questions that block edits>
 ```
 
 If `Open Questions` contains a load-bearing unresolved decision, stop and ask the user instead of editing.
+
+### User Journey and Visual Decisions
+
+A plan is judged on the experience it ships, not only on its invariants.
+`scripts/check-plan-sections.sh` makes `lucidos planned mark --plan` refuse a
+plan without both sections.
+
+- **User Journey** walks the user from where they start to done. Cover how
+  they find the feature, first use, errors and empty states, and the way out.
+  Cover desktop and phone when both reach the surface. Read each step as the
+  user: a step that makes them hunt, type a command or guess is a design bug.
+  Fix it in the plan or ask about it.
+- **Visual Decisions** lists every choice about what is drawn. Each item names
+  the picked option and links its picture or live preview under `artifacts/`.
+  Get those picks with the [visual-options](../visual-options/SKILL.md) skill
+  before you write the plan.
+- **`None: <reason>`** fits either section only when the change draws nothing
+  and changes no step the user takes. A wrong `None` is a review finding at
+  `/harden`.
+- **Verification** names the check for each journey step: a browser e2e step
+  where one is practical, otherwise a screenshot check marked `manual`.
+- **The approval card shows the journey.** List its steps and embed the picked
+  pictures, so the user approves the experience, not only the mechanism.
 
 ### Implement in a fresh session
 
@@ -272,8 +302,8 @@ Always offer a fresh session. Recommend it when the estimate pays or the
 context ceiling is exceeded. Choose a rung by fit for the remaining work.
 A higher pick takes only one or two rungs above this thread, never the top.
 
-A handoff needs no permission card. A fresh-session pick approves implementation. Run `lucidos planned approve`, then write the six-section narrative.
-Run `lucidos successor start --narrative <file>` with the checkpoint flags
+A handoff needs no permission card. A fresh-session pick approves implementation. Run `lucidos planned approve`, then write the six-section narrative to `.lucidos/handoff.md` in the current worktree.
+Run `lucidos successor start --narrative .lucidos/handoff.md` with the checkpoint flags
 and the chosen backend, model id and effort.
 
 Use the full other-backend flags printed by the ladder; do not

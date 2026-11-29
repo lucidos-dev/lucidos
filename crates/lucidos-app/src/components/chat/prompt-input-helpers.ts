@@ -278,7 +278,7 @@ export function recoverableAnswerDraft(args: {
 
 export function findLatestPendingQuestion(
   thread: ThreadState | undefined,
-): { toolUseId: string; multiSelect: boolean } | null {
+): { toolUseId: string; multiSelect: boolean; hookInput?: true } | null {
   if (!thread) return null;
   const exchanges = computeExchanges(thread);
   for (let i = exchanges.length - 1; i >= 0; i--) {
@@ -286,7 +286,7 @@ export function findLatestPendingQuestion(
     const ue = ex.userEvent;
     if (ue.type !== 'UserQuestionAsked') continue;
     if (findQuestionAnswer(ex, ue.tool_use_id) || isTriggerGrantSelection(ue)) return null;
-    return { toolUseId: ue.tool_use_id, multiSelect: !!ue.multi_select };
+    return { toolUseId: ue.tool_use_id, multiSelect: !!ue.multi_select, ...(ue.hook_input ? { hookInput: true } : {}) };
   }
   return null;
 }

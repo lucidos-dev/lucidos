@@ -1,6 +1,3 @@
-//! The model call service: every call records once, on a thread, and nothing
-//! outside the service can make one.
-
 use super::*;
 use crate::llm::provider::MessageContent;
 use crate::test_support::{aux_captures, setup_test_db, teardown_test_db, ScriptedProvider};
@@ -19,7 +16,6 @@ async fn marked_home(pool: &sqlx::PgPool) -> Vec<Uuid> {
         .expect("read the home marker")
 }
 
-/// Each attempt is one row, naming the model, the tier and the time it took.
 #[tokio::test]
 async fn each_chat_attempt_records_one_row() {
     let (pool, db) = setup_test_db().await;
@@ -54,8 +50,6 @@ async fn each_chat_attempt_records_one_row() {
     teardown_test_db(&db).await;
 }
 
-/// A call no thread caused still records, on the home thread. Made before
-/// boot created Home, it creates Home itself, and that is the one Home.
 #[tokio::test]
 async fn a_call_with_no_thread_records_on_the_home_thread() {
     let (pool, db) = setup_test_db().await;
@@ -81,8 +75,6 @@ async fn a_call_with_no_thread_records_on_the_home_thread() {
     teardown_test_db(&db).await;
 }
 
-/// An existing home thread is reused, and a call made for a thread records
-/// there rather than on Home.
 #[tokio::test]
 async fn a_call_records_on_its_own_thread_and_reuses_home() {
     let (pool, db) = setup_test_db().await;
@@ -105,9 +97,6 @@ async fn a_call_records_on_its_own_thread_and_reuses_home() {
     teardown_test_db(&db).await;
 }
 
-/// A script fire's proxied call records on Home, stamped with the fire's
-/// trigger. The record's own task never sees the fire's ambient marker,
-/// so an unstated capture stays unstamped.
 #[tokio::test]
 async fn a_capture_stated_as_a_trigger_fire_stamps_its_row() {
     let (pool, db) = setup_test_db().await;
@@ -136,7 +125,6 @@ async fn a_capture_stated_as_a_trigger_fire_stamps_its_row() {
     teardown_test_db(&db).await;
 }
 
-/// A turn row the loop never finished still records its usage.
 #[tokio::test]
 async fn an_unfinished_turn_capture_still_records() {
     let (pool, db) = setup_test_db().await;
@@ -160,7 +148,6 @@ async fn an_unfinished_turn_capture_still_records() {
     .expect("the scripted model answers");
     drop(capture);
 
-    // A turn row writes no `purpose` key, so it is found by its producer.
     let mut rows: Vec<serde_json::Value> = Vec::new();
     for _ in 0..50 {
         rows = sqlx::query_scalar(
@@ -183,8 +170,6 @@ async fn an_unfinished_turn_capture_still_records() {
     teardown_test_db(&db).await;
 }
 
-/// A provider whose reply names another model than the one asked for, the
-/// way Google answers a retired Gemini id.
 struct Rerouting(ScriptedProvider);
 
 #[async_trait::async_trait]
@@ -210,8 +195,6 @@ impl LlmProvider for Rerouting {
     }
 }
 
-/// Both rows keep the model Lucidos asked for, the one the reply named, and
-/// the backend the router sent it to.
 #[tokio::test]
 async fn a_capture_records_the_model_that_served_the_call() {
     let (pool, db) = setup_test_db().await;
@@ -263,8 +246,6 @@ async fn a_capture_records_the_model_that_served_the_call() {
     teardown_test_db(&db).await;
 }
 
-/// The row the agentic loop builds from a turn's report for a call to
-/// `model`, cut to the fields the call itself reported.
 fn turn_row(model: &str) -> impl FnOnce(TurnReport) -> ThreadEvent + '_ {
     move |report| ThreadEvent::ContextCaptured {
         producer: ContextProducer::MainLlm,
@@ -292,8 +273,6 @@ fn turn_row(model: &str) -> impl FnOnce(TurnReport) -> ThreadEvent + '_ {
     }
 }
 
-/// A provider that reports a cache write split by lifetime and the
-/// fingerprint of the prefix it sent, the way the Anthropic wire does.
 struct CacheReporting(ScriptedProvider);
 
 #[async_trait::async_trait]
@@ -324,9 +303,6 @@ impl LlmProvider for CacheReporting {
     }
 }
 
-/// A turn row carries four things its call reported: the time it took, its
-/// effort, its cache write's lifetime split and its prefix fingerprint. The
-/// time places the request start, which a cache-gap measurement needs.
 #[tokio::test]
 async fn a_turn_row_carries_what_its_call_reported() {
     let (pool, db) = setup_test_db().await;
@@ -364,8 +340,6 @@ async fn a_turn_row_carries_what_its_call_reported() {
     teardown_test_db(&db).await;
 }
 
-/// A later round sends the same stable prefix as round 1, so only round 1
-/// keeps the fingerprint.
 #[tokio::test]
 async fn only_round_one_keeps_the_stable_prefix_fingerprint() {
     let (pool, db) = setup_test_db().await;
@@ -403,7 +377,6 @@ async fn only_round_one_keeps_the_stable_prefix_fingerprint() {
     teardown_test_db(&db).await;
 }
 
-/// A turn row nobody finished still records the call's time from `Drop`.
 #[tokio::test]
 async fn an_unfinished_turn_row_still_records_the_call_time() {
     let (pool, db) = setup_test_db().await;
@@ -449,11 +422,6 @@ async fn an_unfinished_turn_row_still_records_the_call_time() {
     teardown_test_db(&db).await;
 }
 
-// --- the lock -------------------------------------------------------------
-
-/// **Each billable provider method takes a `CallToken`.** That is what makes
-/// a model call outside `llm::metered` fail to compile. A new billable
-/// trait, or a method that drops the token, fails here first.
 #[test]
 fn every_billable_provider_method_takes_a_call_token() {
     let traits = [
@@ -468,7 +436,7 @@ fn every_billable_provider_method_takes_a_call_token() {
             "async fn ask(",
         ),
         (
-            include_str!("../../../../lucidos-core/src/llm/image.rs"),
+            include_str!("../../../../lucidos-core/src/llm/provider_factory.rs"),
             "pub trait ImageProvider",
             "async fn generate(",
         ),
@@ -493,9 +461,6 @@ fn every_billable_provider_method_takes_a_call_token() {
     }
 }
 
-// --- deadlines and the other call kinds -------------------------------------
-
-/// A provider that answers after `delay`.
 struct Slow {
     delay: std::time::Duration,
     inner: ScriptedProvider,
@@ -519,9 +484,6 @@ impl LlmProvider for Slow {
     }
 }
 
-/// The deadline bounds the provider call and nothing else. A call that runs
-/// out reports a typed timeout and records no capture, since it reported
-/// nothing. A call that answers in time keeps its answer and its row.
 #[tokio::test]
 async fn a_deadline_bounds_the_call_never_its_record() {
     let (pool, db) = setup_test_db().await;
@@ -566,7 +528,6 @@ async fn a_deadline_bounds_the_call_never_its_record() {
     teardown_test_db(&db).await;
 }
 
-/// Every `ModelCallFailed` row on a thread, oldest first.
 async fn failure_rows(pool: &sqlx::PgPool, thread: Uuid) -> Vec<serde_json::Value> {
     sqlx::query_scalar(
         "SELECT payload FROM events \
@@ -588,9 +549,6 @@ async fn capture_count(pool: &sqlx::PgPool, thread: Uuid) -> i64 {
     .expect("count the captures")
 }
 
-/// A failed call leaves a `ModelCallFailed`, never a capture a rollup could
-/// bill. The row holds facts only: the provider's message, which can echo the
-/// request, appears nowhere in it, while the caller still gets the error.
 #[tokio::test]
 async fn a_failed_call_records_facts_and_never_a_capture() {
     let (pool, db) = setup_test_db().await;
@@ -684,8 +642,6 @@ async fn a_route_resolution_failure_still_records_the_failed_call() {
     teardown_test_db(&db).await;
 }
 
-/// A call that runs past its deadline fails as a timeout, which no send
-/// attempt sees.
 #[tokio::test]
 async fn a_call_past_its_deadline_fails_as_a_timeout() {
     let (pool, db) = setup_test_db().await;
@@ -714,8 +670,6 @@ async fn a_call_past_its_deadline_fails_as_a_timeout() {
     teardown_test_db(&db).await;
 }
 
-/// A turn's failure row keeps the turn's `request_event_id`, so the exporter
-/// can name the prompt it belongs to.
 #[tokio::test]
 async fn a_failed_turn_call_keeps_the_turns_request() {
     let (pool, db) = setup_test_db().await;
@@ -752,8 +706,6 @@ async fn a_failed_turn_call_keeps_the_turns_request() {
     teardown_test_db(&db).await;
 }
 
-/// The `Drop` fallback records the turn's row under the turn's meta, not the
-/// empty one it wrote before.
 #[tokio::test]
 async fn an_unfinished_turn_row_keeps_the_turns_request() {
     let (pool, db) = setup_test_db().await;
@@ -801,7 +753,6 @@ async fn an_unfinished_turn_row_keeps_the_turns_request() {
     teardown_test_db(&db).await;
 }
 
-/// A search backend that answers with fixed usage.
 struct Answering;
 
 #[async_trait::async_trait]
@@ -829,8 +780,6 @@ impl crate::llm::web_search::WebSearchProvider for Answering {
     }
 }
 
-/// Each web search records one row, naming the backend's model and what it
-/// reported.
 #[tokio::test]
 async fn a_web_search_records_the_backend_that_answered() {
     let (pool, db) = setup_test_db().await;
@@ -852,7 +801,6 @@ async fn a_web_search_records_the_backend_that_answered() {
     teardown_test_db(&db).await;
 }
 
-/// The failed backend leaves transport facts which the fallback must not inherit.
 struct FailedSearch;
 
 #[async_trait::async_trait]
@@ -926,8 +874,6 @@ async fn a_web_search_fallback_keeps_only_its_own_billing_evidence() {
     teardown_test_db(&db).await;
 }
 
-/// A judgment provider the router sent to a backend, whose reply named the
-/// model that served it.
 struct Routed;
 
 #[async_trait::async_trait]
@@ -947,8 +893,6 @@ impl crate::llm::judgment::JudgmentProvider for Routed {
     }
 }
 
-/// A judgment row keeps the call's clock, the backend the router chose, and
-/// the model the reply named.
 #[tokio::test]
 async fn a_judgment_records_its_time_backend_and_served_model() {
     let (pool, db) = setup_test_db().await;
@@ -968,7 +912,6 @@ async fn a_judgment_records_its_time_backend_and_served_model() {
     teardown_test_db(&db).await;
 }
 
-/// A web search row keeps the call's clock too.
 #[tokio::test]
 async fn a_web_search_records_its_time() {
     let (pool, db) = setup_test_db().await;
@@ -986,7 +929,6 @@ async fn a_web_search_records_its_time() {
     teardown_test_db(&db).await;
 }
 
-/// A held auxiliary call sends nothing; a turn can probe and reopen it.
 #[tokio::test]
 async fn provider_spend_cap_holds_gate_auxiliary_calls_and_allow_turn_probes() {
     use crate::llm::{spend_cap::SpendCapReached, ProviderKind};
@@ -1180,8 +1122,6 @@ async fn a_provider_hold_announces_its_reset_without_another_call_or_status_read
 }
 
 mod guard_tests {
-    /// Every engine source a check judges, minus the provider layer and the
-    /// crate's test doubles.
     fn engine_sources() -> Vec<(String, String)> {
         crate::test_support::source_scan::production_sources()
             .into_iter()
@@ -1189,8 +1129,6 @@ mod guard_tests {
             .collect()
     }
 
-    /// The eval constructor is the one token outside this module, and only
-    /// `lucidos-eval` may use it.
     #[test]
     fn no_engine_source_mints_the_eval_token() {
         let minting: Vec<String> = engine_sources()
@@ -1204,11 +1142,6 @@ mod guard_tests {
         );
     }
 
-    /// What keeps embedding outside the service honest.
-    ///
-    /// Embedding costs nothing because it runs in-process on fastembed. A remote
-    /// embedder would be billable spend with no purpose and no row, so it fails
-    /// here first and the decision gets made deliberately.
     #[test]
     fn the_only_embedders_run_in_process() {
         let found: Vec<String> = engine_sources()

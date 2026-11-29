@@ -35,21 +35,21 @@ describe('notificationActions', () => {
     });
   });
 
-  it('offers Discuss exactly when there is no thread to open', () => {
+  it('keeps Discuss alongside Open thread when a thread is linked', () => {
     expect(notificationActions(n({ thread_id: 'th-1' }), false)).toMatchObject({
       openThread: true,
-      discuss: false,
+      discuss: true,
     });
     expect(notificationActions(n({ task_id: 'trig-1' }), false).discuss).toBe(true);
   });
 
-  it('drops Discuss when only a thread-targeted tap reaches the thread', () => {
+  it('keeps Discuss when a thread-targeted tap reaches the thread', () => {
     const a = notificationActions(
       n({ tap: { kind: 'navigate', to: { target: 'thread', id: 'th-9' } } }),
       false,
     );
     expect(a.navTap).toEqual({ target: 'thread', id: 'th-9' });
-    expect(a.discuss).toBe(false);
+    expect(a.discuss).toBe(true);
   });
 
   it('offers "Open trigger" for a trigger-failure notification', () => {

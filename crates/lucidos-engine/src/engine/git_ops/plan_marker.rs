@@ -1,48 +1,18 @@
-//! Durable "Planned" marker for coding-agent branches — the enforcement floor
-//! for the `implementation-plan` skill, modeled on the Hardened marker
-//! (`harden_marker.rs`). A plan is recorded by the skill in the `Proposed`
-//! (awaiting-approval) state, which does NOT satisfy the gate; the coding agent
-//! presents the plan and, once the human approves in chat, flips it to
-//! `Planned` via `lucidos planned approve`. A local fix is acknowledged
-//! directly as `AcknowledgedSimple` (no approval needed). An unattended run
-//! commits a scoped security fix as `BoundedSecurityFix`, which names the files
-//! it is bounded to. Those three permit source edits. `PlanOnly` permits landing
-//! plan files alone. `Proposed` and an absent row block both.
-//!
-//! Unlike hardening, the gate is binary satisfying/not, with no `Stale`
-//! re-check. Planning is a pre-condition *decision* about the branch's work
-//! that a follow-up commit does not invalidate, so the stored `head_sha` is
-//! diagnostic only.
-
 use super::plan_approval::{
     user_approved_plan, user_approved_plan_for, ApprovalTarget, PlanApprovalError,
 };
 use super::{canonical_repo_root, local_branch_exists};
 use std::path::Path;
 
-/// How many files a `BoundedSecurityFix` may name. The lane's whole claim is
-/// that the fix is small, so the cap is what turns "bounded" from an adjective
-/// into a checkable fact. Ten covers the usual shape (a module, its inline
-/// test, a knowhow file, a glossary entry, a migration) without admitting a
-/// refactor.
 pub(crate) const MAX_BOUNDED_SECURITY_FIX_FILES: usize = 10;
 
-/// The valid marker states. `Planned`, `AcknowledgedSimple` and
-/// `BoundedSecurityFix` permit source edits. `Proposed` and `PlanOnly` do not (see
-/// [`PlanMarkerKind::satisfies_gate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanMarkerKind {
-    /// A `docs/plans/` file was written and recorded by the skill, but the
-    /// human has not approved it yet. Does NOT satisfy the gate.
     Proposed,
-    /// The human approved the proposed plan (the agent ran `planned approve`),
-    /// or a legacy row recorded before the approval step existed. Satisfies.
     Planned,
-    /// Approved for later: permits landing plan files alone, never source edits.
     PlanOnly,
-    /// The agent declared this a local fix needing no plan. Satisfies.
     AcknowledgedSimple,
-    /// An unattended run (the nightly security pass) is committing a security
+    /// INVARIANT: An unattended run (the nightly security pass) is committing a security
     /// fix confined to the files recorded alongside it. Satisfies, and the
     /// Apply floor then refuses any branch that went outside that list.
     ///
@@ -56,8 +26,6 @@ pub enum PlanMarkerKind {
 }
 
 impl PlanMarkerKind {
-    /// Wire / DB string. Matches the `state` CHECK constraint in
-    /// `planned_branches`.
     pub fn as_db(&self) -> &'static str {
         match self {
             PlanMarkerKind::Proposed => "proposed",
@@ -68,16 +36,11 @@ impl PlanMarkerKind {
         }
     }
 
-    /// Parse a DB / wire `state` string. Unknown values are treated as
-    /// `Planned` defensively — a row whose state isn't the awaiting-approval
-    /// sentinel means a settled planning decision, so the gate should pass
-    /// rather than nag on a value drift. (`"proposed"` is matched explicitly,
-    /// so a drift never silently masquerades as awaiting-approval.)
     pub(crate) fn parse(raw: &str) -> Self {
         Self::parse_strict(raw).unwrap_or(PlanMarkerKind::Planned)
     }
 
-    /// Parse for a WRITE, where an unrecognized value is a caller mistake
+    /// INVARIANT: Parse for a WRITE, where an unrecognized value is a caller mistake
     /// rather than drift to tolerate.
     ///
     /// [`parse`](Self::parse)'s lenient default is right when reading a stored
@@ -97,7 +60,6 @@ impl PlanMarkerKind {
         }
     }
 
-    /// Whether source edits are approved. Plan-only approval never opens this gate.
     pub fn satisfies_gate(&self) -> bool {
         match self {
             PlanMarkerKind::Planned
@@ -107,18 +69,14 @@ impl PlanMarkerKind {
         }
     }
 
-    /// Whether this kind carries a file bound the Apply floor must enforce.
     pub fn is_file_bounded(&self) -> bool {
         matches!(self, PlanMarkerKind::BoundedSecurityFix)
     }
 }
 
-/// The result of reading the marker and verifying its committed plan revision.
-/// `change_ops::PlanFloor` decides what each state means for a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanMarkerState {
     Present(PlanMarkerKind),
-    /// An approved plan differs from the version recorded on its marker.
     Changed,
     Missing,
     Unreadable,
@@ -129,27 +87,61 @@ pub(crate) async fn plan_marker_state(
     repo_root: &Path,
     branch_name: &str,
 ) -> PlanMarkerState {
-    let stored: Option<(String, Option<String>, Option<String>, bool)> = match sqlx::query_as(
-        "SELECT state, plan_path, plan_version, carried_without_plan FROM planned_branches WHERE repo_root = $1 AND branch_name = $2",
+    plan_marker_snapshot(pool, repo_root, branch_name)
+        .await
+        .state
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PlanMarkerSnapshot {
+    pub state: PlanMarkerState,
+    pub file_bound: Option<Vec<String>>,
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredPlanMarker {
+    state: String,
+    plan_path: Option<String>,
+    plan_version: Option<String>,
+    carried_without_plan: bool,
+    files: Option<Vec<String>>,
+}
+
+pub(crate) async fn plan_marker_snapshot(
+    pool: &sqlx::PgPool,
+    repo_root: &Path,
+    branch_name: &str,
+) -> PlanMarkerSnapshot {
+    let stored: Result<Option<StoredPlanMarker>, _> = sqlx::query_as(
+        "SELECT state, plan_path, plan_version, carried_without_plan, files FROM planned_branches WHERE repo_root = $1 AND branch_name = $2",
     )
     .bind(canonical_repo_root(repo_root))
     .bind(branch_name)
     .fetch_optional(pool)
-    .await
-    {
-        Ok(v) => v,
+    .await;
+    let row = match stored {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return PlanMarkerSnapshot {
+                state: PlanMarkerState::Missing,
+                file_bound: None,
+            }
+        }
         Err(e) => {
             log_legacy!("[Plan] Failed to read planned_branches: {}", e);
-            return PlanMarkerState::Unreadable;
+            return PlanMarkerSnapshot {
+                state: PlanMarkerState::Unreadable,
+                file_bound: None,
+            };
         }
     };
-    match stored {
-        Some((state, Some(path), Some(version), allow_absence)) => {
+    let kind = PlanMarkerKind::parse(&row.state);
+    let state = match (row.plan_path, row.plan_version) {
+        (Some(path), Some(version)) => {
             use super::super::plan_lifecycle::committed_plan_version;
-            let kind = PlanMarkerKind::parse(&state);
             match committed_plan_version(repo_root, branch_name, &path).await {
                 Ok(Some(current)) if current == version => PlanMarkerState::Present(kind),
-                Ok(None) if allow_absence => PlanMarkerState::Present(kind),
+                Ok(None) if row.carried_without_plan => PlanMarkerState::Present(kind),
                 Ok(_) => changed_plan_state(kind),
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                     changed_plan_state(kind)
@@ -160,9 +152,13 @@ pub(crate) async fn plan_marker_state(
                 }
             }
         }
-        Some((state, _, _, _)) => PlanMarkerState::Present(PlanMarkerKind::parse(&state)),
-        None => PlanMarkerState::Missing,
-    }
+        _ => PlanMarkerState::Present(kind),
+    };
+    let file_bound = match state {
+        PlanMarkerState::Present(PlanMarkerKind::BoundedSecurityFix) => row.files,
+        _ => None,
+    };
+    PlanMarkerSnapshot { state, file_bound }
 }
 
 fn changed_plan_state(kind: PlanMarkerKind) -> PlanMarkerState {
@@ -172,16 +168,10 @@ fn changed_plan_state(kind: PlanMarkerKind) -> PlanMarkerState {
     }
 }
 
-/// Why a `record_planned` call was refused before it reached the database.
-/// Surfaced to the agent as the HTTP 400 body, so each variant's text is what
-/// the agent reads and acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanMarkerRejection {
-    /// A bounded security fix named no files, so there is no bound to enforce.
     BoundedFixNeedsFiles,
-    /// A bounded security fix named more files than the lane allows.
     BoundedFixTooManyFiles(usize),
-    /// A file list arrived for a kind that has no bound to record.
     FilesOnlyForBoundedFix,
 }
 
@@ -211,19 +201,11 @@ impl std::fmt::Display for PlanMarkerRejection {
 
 impl std::error::Error for PlanMarkerRejection {}
 
-/// Refuse a mark whose file list and kind disagree, before it reaches the
-/// database.
-///
-/// The schema carries the same pairing as a CHECK constraint, and both are
-/// wanted: the constraint is the floor no write path can dodge, this is the arm
-/// that tells the agent what to do instead. A raw constraint violation reads as
-/// an internal error and teaches nothing.
-/// Returns the CLEANED list to store, so no caller can record the raw one.
 pub fn validate_plan_files(
     kind: PlanMarkerKind,
     files: &[String],
 ) -> Result<Vec<String>, PlanMarkerRejection> {
-    // Trim first. `--files a.rs, b.rs` splits on the comma and keeps the
+    // INVARIANT: Trim first. `--files a.rs, b.rs` splits on the comma and keeps the
     // space. The bound is later compared to git's output with `==`, so an
     // untrimmed entry matches nothing. It would then refuse the apply forever,
     // and an unattended run has nobody to re-mark it.
@@ -248,13 +230,7 @@ pub fn validate_plan_files(
     Ok(files)
 }
 
-/// Record that `(repo_root, branch_name)` has a plan decision. Idempotent — a
-/// second mark upserts the new state/path/reason/files/HEAD. Called by the HTTP
-/// endpoint that the `lucidos planned mark` CLI POSTs to.
-///
-/// `files` is the bound a `BoundedSecurityFix` is confined to and must be empty
-/// for every other kind; [`validate_plan_files`] is the arm that says so.
-#[allow(clippy::too_many_arguments)] // one arg per planned_branches column, plus the pool
+#[allow(clippy::too_many_arguments)]
 pub async fn record_planned(
     pool: &sqlx::PgPool,
     repo_root: &Path,
@@ -279,7 +255,7 @@ pub async fn record_planned(
     .await
 }
 
-#[allow(clippy::too_many_arguments)] // one arg per marker column, plus the pool
+#[allow(clippy::too_many_arguments)]
 pub async fn record_planned_with_kind(
     pool: &sqlx::PgPool,
     repo_root: &Path,
@@ -306,7 +282,6 @@ pub async fn record_planned_with_kind(
     Ok(())
 }
 
-/// A validated marker write, usable in a thread event transaction.
 pub struct PlanMarkerWrite {
     root: String,
     branch: String,
@@ -371,14 +346,6 @@ impl PlanMarkerWrite {
     }
 }
 
-/// The branch `caller_thread`'s Apply lands in `repo_root`, when that is not
-/// `branch_name`.
-///
-/// A Lucidos or app thread keeps its engine-named branch through a
-/// `git switch -c`, so a marker on the side branch never reaches Apply. Three
-/// cases read `None`: an external thread, which adopts a renamed branch at idle;
-/// a caller with no session; and a tracked branch absent from `repo_root`. The
-/// last covers a rename, which the next spawn takes over, and another repo.
 pub async fn tracked_branch_elsewhere(
     pool: &sqlx::PgPool,
     repo_root: &Path,
@@ -387,7 +354,7 @@ pub async fn tracked_branch_elsewhere(
 ) -> Result<Option<String>, sqlx::Error> {
     let tracked = tracked_branch_named_otherwise(pool, caller_thread, branch_name).await?;
     Ok(match tracked {
-        // Unknown never refuses: a stray marker costs a re-mark, a false
+        // INVARIANT: Unknown never refuses: a stray marker costs a re-mark, a false
         // refusal strands the agent.
         Some(tracked)
             if local_branch_exists(repo_root, &tracked)
@@ -400,9 +367,6 @@ pub async fn tracked_branch_elsewhere(
     })
 }
 
-/// The newest session's branch, unless it is `branch_name` or the thread is
-/// external. A thread older than `coding_agent_kind` reads its durable
-/// `coding_agent_is_external_repo` flag instead.
 async fn tracked_branch_named_otherwise(
     pool: &sqlx::PgPool,
     caller_thread: &str,
@@ -426,9 +390,6 @@ async fn tracked_branch_named_otherwise(
     .await
 }
 
-/// Copy `from_branch`'s marker onto `to_branch`, a legacy successor thread's fresh
-/// branch. The successor carries the same work, so the user's decision on it
-/// carries too. A branch that already holds a marker keeps its own.
 pub async fn carry_planned(
     pool: &sqlx::PgPool,
     repo_root: &Path,
@@ -464,7 +425,6 @@ async fn copy_plan_marker(
     Ok(())
 }
 
-/// Copy only a parent's version-bound implementation marker to a new child.
 pub async fn carry_child_planned(
     pool: &sqlx::PgPool,
     repo: &Path,
@@ -525,7 +485,7 @@ pub async fn carry_child_planned(
 pub(crate) use crate::core::git::needs_hardening;
 pub use crate::core::git::{is_plan_file, lands_plan_files_only};
 
-/// Which of `changed` fall outside the `bound` a `BoundedSecurityFix` named.
+/// INVARIANT: Which of `changed` fall outside the `bound` a `BoundedSecurityFix` named.
 /// An empty result means the branch kept its promise.
 ///
 /// `docs/plans/` is always in bounds, matching the `cc-plan-gate` hook's own
@@ -545,19 +505,13 @@ pub(crate) fn bounded_fix_violations(bound: &[String], changed: &[String]) -> Ve
         .collect()
 }
 
-/// The three reads the bound check needs, each already resolved, so the
-/// decision itself is pure and testable without an engine.
 pub(crate) struct BoundedFixInputs {
-    /// The files the marker named.
     pub bound: Result<Vec<String>, String>,
-    /// What the branch has committed against its base.
     pub committed: Result<Vec<String>, String>,
-    /// What is dirty in the branch's worktree. `Ok(vec![])` when there is no
-    /// worktree, since then there is nothing for Apply to auto-commit.
     pub dirty: Result<Vec<String>, String>,
 }
 
-/// Why a `BoundedSecurityFix` branch may not apply, or `None` when everything
+/// INVARIANT: Why a `BoundedSecurityFix` branch may not apply, or `None` when everything
 /// it puts on main is inside the files it named.
 ///
 /// `committed` and `dirty` are added together because both land: every apply
@@ -614,13 +568,6 @@ pub(crate) fn bounded_fix_refusal_for(inputs: BoundedFixInputs) -> Option<String
     ))
 }
 
-/// The files a `BoundedSecurityFix` marker is confined to. `Ok` of an empty
-/// list for every other state and for a branch with no marker.
-///
-/// `Err` when the read itself failed, never an empty list. The Apply floor
-/// refuses either way, but the two need different words. An unreadable bound is
-/// the engine's problem. Told instead that it broke a bound it kept, an
-/// unattended agent would widen the bound for no reason.
 pub(crate) async fn plan_marker_files(
     pool: &sqlx::PgPool,
     repo_root: &Path,
@@ -640,7 +587,7 @@ pub(crate) async fn plan_marker_files(
     Ok(stored.flatten().unwrap_or_default())
 }
 
-/// Approve a proposed plan for its recorded kind. A design always stays plan-only.
+/// INVARIANT: Approve a proposed plan for its recorded kind. A design always stays plan-only.
 /// Requires the user's own approval on the owning thread. Missing or settled
 /// markers return `None`; only a proposed marker transitions.
 pub(crate) async fn approve_plan(
@@ -700,14 +647,13 @@ pub(crate) async fn approve_plan_for(
     }))
 }
 
-/// A plan the engine approved, with its landing and implementation scope.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ApprovedPlan {
     pub plan_path: Option<String>,
     pub plan_only: bool,
 }
 
-/// Delete the plan record once its change applied, alongside
+/// INVARIANT: Delete the plan record once its change applied, alongside
 /// `consume_harden_marker`. A `proposed` marker stays: a plan recorded while
 /// the Apply ran belongs to the next round, and `approve_plan` still has to
 /// find it.

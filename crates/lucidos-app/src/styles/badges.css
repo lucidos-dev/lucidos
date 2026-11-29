@@ -64,10 +64,15 @@
     }
 }
 
-.badge-icon > :is(.brand-badge-spinner, .brand-badge-queued),
+.badge-icon > .brand-badge-queued,
 .badge-icon svg {
     width: 100%;
     height: 100%;
+}
+
+.badge-icon > .mini-spinner {
+    --spinner-color: currentColor;
+    --spinner-size: calc(var(--badge-icon-box) - 2 * var(--badge-icon-inset));
 }
 
 

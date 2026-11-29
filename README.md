@@ -288,25 +288,31 @@ This starts one shared PostgreSQL Docker container, builds/runs the Rust engine 
 
 ### Ports
 
-The first workspace lands on `5173` for direct engine access: plain `http://`, loopback only, so it answers only on this machine (ADR 0096). Each additional workspace gets the next engine-port offset (`5174`, `5175`, …), stored in `~/.lucidos/port-registry` so the same workspace gets the same engine port every run. The shared dev gateway serves workspaces at `https://localhost:5251/<slug>/`, and `LUCIDOS_DEV_GATEWAY_PORT` overrides the port. Dev uses `5251` rather than the packaged app's `5252`, so a dev gateway and an installed `Lucidos.app` coexist. PostgreSQL uses one shared Docker container (`lucidos-pg-shared`) with one database per workspace; the chosen PG port is written to `<workspace>/.lucidos/ports`.
+The first workspace lands on `17173` for direct engine access: plain `http://`, loopback only, so it answers only on this machine (ADR 0096). The engine holds both `127.0.0.1` and `[::1]` on that port, so no other program can take `localhost` there (ADR 0821).
 
-If the target port is already taken by something else (e.g. another Vite app on `5173`), Lucidos walks forward to the next free offset and persists the new assignment. It does **not** kill the squatter. To pin a specific port:
+Each additional workspace gets the next engine-port offset (`17174`, `17175`, …), stored in `~/.lucidos/port-registry` so the same workspace gets the same engine port every run. The shared dev gateway serves workspaces at `https://localhost:5251/<slug>/`, and `LUCIDOS_DEV_GATEWAY_PORT` overrides the port. Dev uses `5251` rather than the packaged app's `5252`, so a dev gateway and an installed `Lucidos.app` coexist.
 
-- `LUCIDOS_VITE_PORT=5273 ./scripts/web-dev.sh -w dev`: env var, one-shot.
+PostgreSQL uses one shared Docker container (`lucidos-pg-shared`) with one database per workspace. A new container publishes `19432` (or the next free port); a running one keeps its port. The chosen PG port is written to `<workspace>/.lucidos/ports`.
+
+These bases sit off the defaults of common dev tools (Vite `5173`, Postgres `5432`, React `3000`). A workspace from before ADR 0821 keeps its offset and moves to the new base on its next launch, which says so once. A pin between `5173` and `6172` moves to the same offset on the new base.
+
+If the target port is already taken by something else, Lucidos walks forward to the next free offset and persists the new assignment. It does **not** kill the squatter. To pin a specific port:
+
+- `LUCIDOS_VITE_PORT=17273 ./scripts/web-dev.sh -w dev`: env var, one-shot.
 - `<workspace>/lucidos.toml`: per-workspace, persistent:
   ```toml
   [ports]
-  vite = 5273
+  vite = 17273
   ```
 
-Env var beats `lucidos.toml`. Both still collision-walk forward if the chosen base is taken. The chosen ports are logged to stderr when `web-dev.sh` starts.
+Env var beats `lucidos.toml`. A pinned port is never walked off: a foreign program on it fails the launch. The chosen ports are logged to stderr when `web-dev.sh` starts.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `LUCIDOS_WORKSPACE` | (none) | Workspace directory |
-| `LUCIDOS_VITE_PORT` | `5173` | Base direct engine port, overrides per-workspace offset + `lucidos.toml`. |
+| `LUCIDOS_VITE_PORT` | (none) | Direct engine port, at least `17173`. Overrides the per-workspace offset and `lucidos.toml`. |
 | `LUCIDOS_DEV_GATEWAY_PORT` | `5251` | Shared dev gateway port for `/<slug>/` and `/~/` (`5251` keeps dev clear of the packaged app's `5252`). |
 | `LUCIDOS_MODEL` | `claude-opus-5-5@default` | LLM model name |
 | `VERTEX_PROJECT_ID` | (none) | GCP project (for `claude-*`/`gemini-*`) |

@@ -263,7 +263,10 @@ async fn refuse_unoffered_effort(
             (engine.cc_thread_settings(thread_id).await.0, effort)
         }
     };
-    let agent = engine.thread_coding_agent(thread_id).await;
+    let agent = engine
+        .thread_coding_agent(thread_id)
+        .await
+        .map_err(|error| error.to_string())?;
     match crate::runtime::validate_coding_agent_effort(agent, model.as_deref(), Some(effort))? {
         Some(_) => Ok(()),
         None => Err("reasoning_effort must name a level".to_string()),
@@ -321,7 +324,11 @@ pub(super) async fn claude_code_commands(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let tid = super::parse_optional_uuid(query.thread_id.as_deref())?;
     let coding_agent = match tid {
-        Some(tid) => state.engine.thread_coding_agent(tid).await,
+        Some(tid) => state
+            .engine
+            .thread_coding_agent(tid)
+            .await
+            .map_err(|_| StatusCode::CONFLICT)?,
         None => query
             .coding_agent
             .unwrap_or(crate::runtime::CodingAgent::ClaudeCode),
@@ -333,11 +340,17 @@ pub(super) async fn claude_code_commands(
     let ladder_rungs = crate::runtime::intelligence_ladder::load(
         &state.pool,
         &state.engine.model_routes(),
-        coding_agent.into(),
+        crate::runtime::intelligence_ladder::LadderSurface::try_from(coding_agent)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     )
     .await
     .on_intelligence_rungs();
-    if coding_agent == crate::runtime::CodingAgent::Codex {
+    let fixed_commands = match coding_agent {
+        crate::runtime::CodingAgent::ClaudeCode => None,
+        crate::runtime::CodingAgent::Codex => Some(crate::runtime::codex_command_definitions()),
+        crate::runtime::CodingAgent::Pi => Some(crate::runtime::pi_command_definitions()),
+    };
+    if let Some(control_commands) = fixed_commands {
         let (current_model, current_effort) = match tid {
             Some(tid) => state.engine.cc_thread_settings(tid).await,
             None => (None, None),
@@ -350,7 +363,7 @@ pub(super) async fn claude_code_commands(
             None => false,
         };
         return Ok(Json(serde_json::json!({
-            "control_commands": crate::runtime::codex::codex_command_definitions(),
+            "control_commands": control_commands,
             "builtin_commands": [],
             "skill_commands": [],
             "current_model": current_model,
@@ -384,7 +397,7 @@ pub(super) async fn claude_code_commands(
         state.engine.cc_commands_for_repo(&repo_path).await
     };
     Ok(Json(serde_json::json!({
-        "control_commands": crate::runtime::claude_code::cc_command_definitions(),
+        "control_commands": crate::runtime::cc_command_definitions(),
         "builtin_commands": res.info.builtin_commands,
         "skill_commands": res.info.skill_commands,
         "current_model": res.current_model,
@@ -484,11 +497,11 @@ pub(super) async fn coding_agent_binaries(
     let claude_override = read_override(&prefs::CODING_AGENT_CLAUDE_PATH).await?;
     let codex_override = read_override(&prefs::CODING_AGENT_CODEX_PATH).await?;
     let (claude_code, codex) = tokio::join!(
-        crate::runtime::detect_agent_binary_with_version(
+        state.engine.agent_backend.detect_agent_binary_with_version(
             crate::runtime::CodingAgent::ClaudeCode,
             claude_override.as_deref(),
         ),
-        crate::runtime::detect_agent_binary_with_version(
+        state.engine.agent_backend.detect_agent_binary_with_version(
             crate::runtime::CodingAgent::Codex,
             codex_override.as_deref(),
         ),

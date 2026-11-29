@@ -87,9 +87,11 @@ The mark carries the only unread count on the thread pane and the threads drawer
 
 - **A path deeper than `/`** means the gateway served that page. Normal and wake pushes carry that recipient's cross-workspace total. The engine requests `GET /~/api/v1/control/unread-total?recipient-device-id=<device>` once per distinct recipient in each fan-out. Only authenticated local processes may select a recipient. Browser callers without that parameter receive their own authenticated count; they cannot override the recipient.
 - **A root scope** (direct engine) or a legacy row with no `scope_url` carries the workspace's own count.
-- **A remote workspace route** (`/<slug>@<gateway>/`) as the first segment means another gateway relayed the page. That origin's icon counts workspaces this engine cannot see, so the payload omits `app_badge` and leaves the icon alone. The tap still uses that scope, so it opens the page on the relaying gateway's origin.
+- **A remote workspace route** (`/<slug>@<gateway>/`) asks the install gateway for the paired device's unread total. The install gateway redeems a one-use badge receipt from the source gateway.
 
-Recipient requests run concurrently within the existing 1500 ms deadline. A failed count falls back only to that recipient's own workspace count. Missing or unknown recipients supply no personal aggregate; they never select the machine-wide total.
+The install gateway registers its External address with trusted peers, starting at boot and retrying after a peer is offline. An existing Agent return route can supply the callback address. The badge uses its own receipt and does not require Agent return access.
+
+Recipient requests run concurrently within 1500 ms. A local gateway count can fall back to the recipient's workspace count. When a relayed count is unavailable, the banner still arrives and the icon reconciles on foreground. Missing or unknown recipients never select the machine-wide total.
 
 A successful zero clears the badge. Before the gateway user list is known, own-count fallback stays unknown rather than guessing a shared reader. Legacy direct-engine subscriptions without a device retain their own count on single-reader installs.
 

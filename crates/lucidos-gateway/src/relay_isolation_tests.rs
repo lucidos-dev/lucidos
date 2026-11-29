@@ -521,11 +521,38 @@ async fn gateway_support_does_not_certify_an_old_running_engine() {
         "/dev@cloud/api/v1/threads/list",
         "/dev@cloud/data/report.html",
     ] {
-        let response = p.device_get(path, &[]).await;
+        let response = p
+            .device_get(
+                path,
+                &[("sec-fetch-dest", "empty"), ("accept", "text/html")],
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED, "{path}");
-        let body = String::from_utf8(body_bytes(response).await).unwrap();
-        assert!(body.contains("upgrade"), "{body}");
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(body["error"], "workspace_client_mismatch");
+        assert_eq!(body["behind"], "remote-engine");
+        assert!(body["theirs"].is_null());
     }
+}
+
+#[tokio::test]
+async fn a_public_asset_mismatch_does_not_disclose_contract_details() {
+    let p =
+        paired_with_engine(|_, _| axum::Router::new().fallback(|| async { "old engine" })).await;
+    let response = p
+        .to_a(
+            Request::builder()
+                .uri("/dev@cloud/api/v1/sdk.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"error": "workspace_client_mismatch"})
+    );
 }
 
 const PAGE_LOAD: &[(&str, &str)] = &[("sec-fetch-dest", "document")];
@@ -549,20 +576,45 @@ async fn running_engine_contract_is_checked_fresh_and_rejects_malformed_support(
         p.device_get("/dev@cloud/", PAGE_LOAD).await.status(),
         StatusCode::OK
     );
-    for invalid in [
-        serde_json::json!({}),
-        serde_json::json!("not a health object"),
-        serde_json::json!({"workspace_client": {"min": 2, "max": 4, "capabilities": ["workspace-api-v1"]}}),
-        serde_json::json!({"workspace_client": {"min": 0, "max": 1, "capabilities": []}}),
-        serde_json::json!({"workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::gateway()}),
-        serde_json::json!({"padding": "x".repeat(crate::remote_browser::MAX_CLIENT_HEALTH_BYTES + 1), "workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::engine()}),
+    let version = lucidos_gateway_stamp::workspace_client::VERSION;
+    for (invalid, side, range) in [
+        (serde_json::json!({}), "remote-engine", String::new()),
+        (
+            serde_json::json!("not a health object"),
+            "remote-engine",
+            String::new(),
+        ),
+        (
+            serde_json::json!({"workspace_client": {"min": version + 1, "max": version + 3, "capabilities": ["workspace-api-v1"]}}),
+            "this-gateway",
+            format!("{}-{}", version + 1, version + 3),
+        ),
+        (
+            serde_json::json!({"workspace_client": {"min": 0, "max": version - 1, "capabilities": []}}),
+            "remote-engine",
+            format!("0-{}", version - 1),
+        ),
+        (
+            serde_json::json!({"workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::gateway()}),
+            "remote-engine",
+            format!("{version}-{version}"),
+        ),
+        (
+            serde_json::json!({"padding": "x".repeat(crate::remote_browser::MAX_CLIENT_HEALTH_BYTES + 1), "workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::engine()}),
+            "remote-engine",
+            String::new(),
+        ),
     ] {
         *health.lock().unwrap() = invalid;
         let response = p.device_get("/dev@cloud/", PAGE_LOAD).await;
-        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("/~/?pick&"));
+        assert!(location.contains(&format!("behind={side}&")));
+        assert!(location.contains(&format!("theirs={range}&")));
     }
     *health.lock().unwrap() = serde_json::json!({"workspace_client": {
-        "min": 0, "max": 2, "capabilities": ["workspace-api-v1", "future-addition"]
+        "min": 0, "max": version + 1, "capabilities": ["workspace-api-v1", "future-addition"]
     }});
     assert_eq!(
         p.device_get("/dev@cloud/", PAGE_LOAD).await.status(),
@@ -826,4 +878,59 @@ async fn remote_production_client_continuity() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn preview_without_trust_never_contacts_the_peer() {
+    let p = paired().await;
+    let old = p.a.remote_gateways().list().remove(0);
+    let mut known = old.clone();
+    known.gateway_id = Some(p.b.gateway_id().into());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let peer = serve_https(axum::Router::new().fallback(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::INTERNAL_SERVER_ERROR }
+    }));
+    known.address = format!("https://localhost:{}", peer.port());
+    p.a.remote_gateways().replace(&old, known).unwrap();
+    let key = lucidos_gateway_stamp::frontend_preview::key(p.b.gateway_id());
+    for suffix in ["", "@vite/client"] {
+        let response = p
+            .device_get(&format!("/~preview/{key}/dev/{suffix}"), &[])
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = String::from_utf8(body_bytes(response).await).unwrap();
+        assert!(
+            body.contains("cloud") && body.contains("trusted pairing"),
+            "{body}"
+        );
+    }
+    assert!(p.seen.lock().unwrap().is_empty());
+    let response = p
+        .device_get(
+            &format!("/~preview/{key}/dev/"),
+            &[("connection", "upgrade"), ("upgrade", "websocket")],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "even probes must stay local"
+    );
+    assert!(p.b.directory().relayed.is_empty());
+}
+
+#[tokio::test]
+async fn unknown_preview_key_is_an_explained_refusal() {
+    let p = paired().await;
+    let response = p.device_get("/~preview/0123456789abcdef/dev/", &[]).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(
+        body.contains("re-pair") && body.contains("update"),
+        "{body}"
+    );
+    assert!(p.seen.lock().unwrap().is_empty());
 }

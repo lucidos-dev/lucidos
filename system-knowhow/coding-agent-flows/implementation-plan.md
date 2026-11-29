@@ -35,10 +35,11 @@ when both name it. A typed reply requests changes; it needs no option. A real
 fork that has no slot is named in the question as a typed reply. A re-plan runs this checkpoint again before it asks again.
 
 **A fresh-session pick.** It approves implementation: record the approval as
-this repository does. Then run `lucidos successor start --narrative <file>`
-with the flags the checkpoint printed, and end your turn. The narrative names
-the plan's path, says the user approved implementation, and quotes the phase
-checkpoint below.
+this repository does. Write the handoff narrative to `.lucidos/handoff.md` in
+the current worktree. Run `lucidos successor start --narrative
+.lucidos/handoff.md` with the checkpoint flags, then end your turn. The
+narrative names the plan's path, says the user approved implementation, and
+quotes the phase checkpoint below.
 
 **Commit plan for later.** Record plan-only approval as this repository does
 (`lucidos planned approve --plan-only` in Lucidos), commit only the plan, and

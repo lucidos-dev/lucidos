@@ -94,12 +94,7 @@
   color: #fff;
 }
 .ws-picker-reload.is-reloading svg {
-  animation: ws-reload-spin 0.8s linear infinite;
-}
-@keyframes ws-reload-spin {
-  to {
-    transform: rotate(360deg);
-  }
+  animation: spin 1s linear infinite;
 }
 
 .ws-picker-net-btn {
@@ -217,14 +212,6 @@
   color: #0c3f86;
   font-weight: 600;
   box-shadow: 0 0.0625rem 0.1875rem rgba(3, 25, 60, 0.35);
-}
-.ws-picker-net-toggle {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  margin-top: 0.625rem;
-  font-size: var(--font-size-md);
-  cursor: pointer;
 }
 .ws-picker-net-hint {
   margin: 0.25rem 0 0;
@@ -427,11 +414,11 @@
   background: #fff;
 }
 
-.ws-picker-gateways {
+.ws-picker .gateway-switcher {
   justify-content: center;
   margin-bottom: 0.75rem;
 }
-.ws-picker-gateways .pill-bar-btn {
+.ws-picker .gateway-switcher .pill-bar-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -443,21 +430,21 @@
   line-height: 1.2;
 }
 @media (hover: hover) {
-  .ws-picker-gateways .pill-bar-btn:hover:not(.active, :disabled) {
+  .ws-picker .gateway-switcher .pill-bar-btn:hover:not(.active, :disabled) {
     background: rgba(255, 255, 255, 0.24);
     color: #fff;
   }
 }
-.ws-picker-gateways .pill-bar-btn.active {
+.ws-picker .gateway-switcher .pill-bar-btn.active {
   background: #fff;
   border-color: #fff;
   color: #0c52ad;
 }
-.ws-picker-gateways .pill-bar-btn:disabled {
+.ws-picker .gateway-switcher .pill-bar-btn:disabled {
   opacity: 0.45;
   cursor: default;
 }
-.ws-picker-gateways .ws-picker-dot {
+.ws-picker .gateway-switcher .ws-picker-dot {
   --ws-picker-dot-size: 0.5rem;
 }
 
@@ -1101,6 +1088,7 @@
 }
 .ws-picker-restore-banner > .ws-picker-restore-text { flex: 1 1 auto; min-width: 0; }
 
+.ws-picker-opening-spinner,
 .ws-picker-restore-spinner {
   --spinner-color: #fff;
 }

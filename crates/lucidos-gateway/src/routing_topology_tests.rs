@@ -3,6 +3,14 @@ use serde_json::{json, Value};
 use snapshot_roundtrip_tests::fixture_client_builder;
 use std::os::unix::fs::PermissionsExt;
 
+fn fixture_workspace_dir(stem: &str, suffix: &str) -> String {
+    if suffix == "c" {
+        format!("workspaces/{stem}.{suffix}")
+    } else {
+        format!("workspaces/{stem}-{suffix}")
+    }
+}
+
 const TEST: &str = "server::routing_topology_tests::isolated_directional_gateway_routing";
 const DEVICE: &str = "routing-fixture-owner";
 const CREDENTIAL: &str = "routing-fixture-device-credential";
@@ -71,7 +79,7 @@ async fn isolated_directional_gateway_routing() -> Result<(), BoxError> {
     let result = tokio::time::timeout(Duration::from_secs(600), command.status()).await;
     for suffix in ["a", "b", "c"] {
         let id = format!("{stem}-{suffix}");
-        let workspace = app_data.join("workspaces").join(&id);
+        let workspace = app_data.join(fixture_workspace_dir(&stem, suffix));
         stack::reclaim_stale_engine(&workspace);
         let deadline = Instant::now() + Duration::from_secs(30);
         while stack::live_engine_pid(&workspace).is_some() && Instant::now() < deadline {
@@ -320,8 +328,7 @@ async fn node(
     std::fs::create_dir_all(&fixture)?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
-    let mut state =
-        GatewayState::for_tests_with(Some(fixture), token, false).with_live_engine_sockets();
+    let mut state = GatewayState::for_tests_with(Some(fixture), token).with_live_engine_sockets();
     let inner = Arc::get_mut(&mut state.inner).ok_or("state shared too soon")?;
     inner.app_data = app_data.into();
     inner.registry_path = app_data.join(format!("config/workspaces-{suffix}.json"));
@@ -334,11 +341,12 @@ async fn node(
     )?;
     inner.pg_backend = postgres::PgBackend::from_env()?;
     let reserved = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let workspace = Workspace::gateway_provisioned(
+    let mut workspace = Workspace::gateway_provisioned(
         format!("{stem}-{suffix}"),
         format!("Routing {suffix}"),
         reserved.local_addr()?.port(),
     );
+    workspace.dir = fixture_workspace_dir(stem, suffix);
     state
         .inner
         .registry
@@ -507,6 +515,12 @@ async fn exercise(a: &Node, b: &Node, c: &Node) -> Result<(), BoxError> {
     let ab = pair(a, b, "b")?;
     let ac = pair(a, c, "c")?;
     let target = format!("{}@c", c.workspace.id);
+    let target_path = c.workspace.resolve_dir(c.state.app_data());
+    let alias = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("missing fixture workspace basename")?;
+    let spawn_target = format!("{alias}@c");
     let thread = c
         .submit(
             "Say exactly: \"routing target conversation\" and nothing else.".into(),
@@ -532,7 +546,7 @@ async fn exercise(a: &Node, b: &Node, c: &Node) -> Result<(), BoxError> {
             &c.repo,
         ],
         Some(route),
-        Some(&target),
+        Some(&spawn_target),
     );
     let initial_count = c.get("/threads/count").await?;
     let (_, denied) = b.probe(&read).await?;
@@ -641,6 +655,11 @@ async fn exercise(a: &Node, b: &Node, c: &Node) -> Result<(), BoxError> {
     let spawned = proof["data"]["thread_id"]
         .as_str()
         .ok_or("missing routed thread identity")?;
+    assert_eq!(proof["data"]["to"], spawn_target);
+    assert_eq!(
+        proof["data"]["link"],
+        format!("thread:{}@c/{spawned}", c.workspace.id)
+    );
     assert_eq!(c.answer(spawned).await?, "routed spawn answer");
     let events = c.get(&format!("/threads/{spawned}/events")).await?;
     let origin = events["events"]
@@ -754,6 +773,23 @@ async fn exercise(a: &Node, b: &Node, c: &Node) -> Result<(), BoxError> {
     let (_, denied) = b.probe(&read).await?;
     assert_ne!(denied["code"], 0);
     restart_routing_process(a, b, c, &thread, &source).await?;
+    let (_, direct) = c
+        .probe(&args(
+            &[
+                "spawn-thread",
+                "--message",
+                "Direct spawn through the dotted directory",
+            ],
+            None,
+            target_path.to_str(),
+        ))
+        .await?;
+    assert_eq!(direct["code"], 0, "direct spawn: {direct}");
+    let link = direct["link"].as_str().ok_or("missing direct spawn link")?;
+    assert!(
+        link.starts_with(&format!("thread:{}/", c.workspace.id)),
+        "{direct}"
+    );
     crate::log!("Verified real A/B/C engines, target records and ladder, spawn provenance, revoke/unpair, engine restarts and routing-gateway process restart");
     Ok(())
 }
@@ -768,7 +804,7 @@ async fn router_child() -> Result<(), BoxError> {
         return Err("not an owned routing fixture".into());
     }
     let token = lucidos_local_token::ensure()?;
-    let mut state = GatewayState::for_tests_with(Some(home.join("gateway-a")), &token, false);
+    let mut state = GatewayState::for_tests_with(Some(home.join("gateway-a")), &token);
     let port: u16 = std::env::var("E2E_ROUTING_PORT")?.parse()?;
     let inner = Arc::get_mut(&mut state.inner).ok_or("router shared too soon")?;
     inner.gateway_port = port;

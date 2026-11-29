@@ -317,6 +317,17 @@ describe('the watch', () => {
     expect(markReadOptimistic).toHaveBeenCalledWith('n-1');
   });
 
+  it('does not consume a trigger summary just by opening the thread that sent it', () => {
+    focusedThreadId.value = 'trigger-run';
+    isInViewport.mockReturnValue(true);
+    servedUnreadNotifications.value = {
+      status: 'loaded',
+      data: [{ ...unread('summary', { kind: 'modal' }), thread_id: 'trigger-run' }],
+    };
+    dwell();
+    expect(markReadOptimistic).not.toHaveBeenCalled();
+  });
+
   describe('a notification that lands where the reader already is', () => {
     it('stays unread for the visit under way when it arrived', () => {
       focusedThreadId.value = 't-1';

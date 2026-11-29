@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { fetchProbeUrls } from './utils/swFetchPathProbe';
 // @ts-expect-error — Node APIs available at runtime via Vitest, no @types/node in project
 import { readFileSync } from 'node:fs';
 // @ts-expect-error — same
@@ -149,9 +150,10 @@ describe('Service Worker fetch handler', () => {
     expect(event.respondWith).not.toHaveBeenCalled();
   });
 
-  it('GET to /api/v1/health?sw-fetch-probe=1: forwards through respondWith', () => {
+  it('forwards the page’s marked health probe through respondWith', () => {
     mockFetch.mockResolvedValue(new Response('ok'));
-    const event = makeEvent('https://example.com/api/v1/health?sw-fetch-probe=1');
+    const { forwarded } = fetchProbeUrls('https://example.com/api/v1/health');
+    const event = makeEvent(forwarded);
     handlers.fetch(event);
     expect(event.respondWith).toHaveBeenCalledTimes(1);
     expect(mockFetch).toHaveBeenCalledTimes(1);
@@ -1022,6 +1024,17 @@ describe('Service Worker push handler — declarative envelope', () => {
     expect(opts.data).toEqual({});
   });
 
+  it('shows a visible notification even when the push has no data', async () => {
+    const { handlers, mockRegistration } = loadSw();
+    const waitUntil = vi.fn<(p: Promise<unknown>) => void>();
+    handlers.push({ data: null, waitUntil });
+    expect(waitUntil).toHaveBeenCalled();
+    await Promise.all(waitUntil.mock.calls.map(([work]) => work));
+    expect(mockRegistration.showNotification).toHaveBeenCalledExactlyOnceWith(
+      'Lucidos', expect.objectContaining({ body: 'New notification' }),
+    );
+  });
+
   it('non-JSON payload: defaults to Lucidos title + text body', async () => {
     const { handlers, mockRegistration } = loadSw();
     const ev = {
@@ -1135,6 +1148,42 @@ describe('Service Worker notificationclick handler — deep-link routing', () =>
     expect(client.focus).toHaveBeenCalledTimes(1);
     expect(client.navigate).not.toHaveBeenCalled();
     expect(openWindow).not.toHaveBeenCalled();
+  });
+
+  it('does not front an iframe even if its URL is the shell root', async () => {
+    const { handlers, matchAll, mockFetch, openWindow } = loadSw();
+    mockFetch.mockResolvedValue(new Response('ok'));
+    const iframe = { ...topLevelClient(), frameType: 'nested' };
+    matchAll.mockResolvedValue([iframe]);
+    const ev = makeClickEvent(threadData);
+    handlers.notificationclick(ev);
+    await Promise.all(ev._waited);
+
+    expect(iframe.focus).not.toHaveBeenCalled();
+    expect(iframe.postMessage).not.toHaveBeenCalled();
+    expect(openWindow).toHaveBeenCalledExactlyOnceWith(`https://example.com${threadData.navigate}`);
+  });
+
+  it('keeps the click alive until mark-read finishes, even after the tab is focused', async () => {
+    const { handlers, matchAll, mockFetch } = loadSw();
+    let completeRead!: (value: Response) => void;
+    const read = new Promise<Response>((resolve) => { completeRead = resolve; });
+    mockFetch.mockImplementation((url: string) => url.includes('/notification/read?')
+      ? read : Promise.resolve(new Response('ok')));
+    const client = topLevelClient();
+    matchAll.mockResolvedValue([client]);
+    const ev = makeClickEvent(threadData);
+    handlers.notificationclick(ev);
+    let finished = false;
+    const click = Promise.all(ev._waited).then(() => { finished = true; });
+
+    try {
+      await vi.waitFor(() => expect(client.focus).toHaveBeenCalledOnce());
+      expect(finished).toBe(false);
+    } finally {
+      completeRead(new Response('ok'));
+      await click;
+    }
   });
 
   it('Unwatch leaves the thread and marks the notification read, opening nothing', async () => {

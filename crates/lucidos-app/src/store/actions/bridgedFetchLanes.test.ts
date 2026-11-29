@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { FetchLanes } from './bridgedFetchLanes';
+import { BRIDGED_FETCH_SLOTS, FetchLanes } from './bridgedFetchLanes';
 
 const lane = (): { isConnected: boolean } => ({ isConnected: true });
 
@@ -47,6 +47,36 @@ describe('FetchLanes.enqueue', () => {
     await Promise.all([first, second, third]);
 
     expect(started).toEqual(['B', 'C']);
+  });
+
+  it('rotates lanes with a backlog instead of draining the first lane', async () => {
+    const lanes = new FetchLanes(1);
+    const [active, a, b] = [lane(), lane(), lane()];
+    const deadline = Date.now() + 60_000;
+    const started: string[] = [];
+    let release!: () => void;
+    const blocker = lanes.enqueue(active, deadline, () => new Promise<void>(resolve => { release = resolve; }));
+    const queue = (target: ReturnType<typeof lane>, name: string) => lanes.enqueue(target, deadline, async () => {
+      started.push(name);
+    });
+    const waiting = [queue(a, 'A1'), queue(a, 'A2'), queue(b, 'B1'), queue(b, 'B2')];
+    release();
+    await Promise.all([blocker, ...waiting]);
+    expect(started).toEqual(['A1', 'B1', 'A2', 'B2']);
+  });
+
+  it('reserves shell headroom by capping the app bridge at three concurrent fetches', async () => {
+    const lanes = new FetchLanes(BRIDGED_FETCH_SLOTS);
+    const releases: Array<() => void> = [];
+    const deadline = Date.now() + 60_000;
+    const calls = Array.from({ length: 4 }, () => lanes.enqueue(lane(), deadline, () =>
+      new Promise<void>(resolve => { releases.push(resolve); })));
+    expect(lanes.snapshot()).toMatchObject({ running: 3, queued: 1 });
+    releases.forEach(resolve => resolve());
+    await Promise.all(calls.slice(0, 3));
+    expect(releases).toHaveLength(4);
+    releases[3]();
+    await calls[3];
   });
 
   it('a call whose deadline passed while it waited is rejected and never sent', async () => {

@@ -469,6 +469,11 @@ div.brand-menu-ws-row {
     color: var(--text-muted);
 }
 
+.brand-menu-ws-opening {
+    flex: 0 0 auto;
+    font-size: var(--font-size-sm);
+}
+
 .brand-menu-ws-row.is-shut {
     opacity: 0.6;
 }
@@ -504,9 +509,7 @@ div.brand-menu-ws-row {
 
 .brand-menu-activity-mark .mini-spinner {
     --spinner-color: currentColor;
-    width: 0.625rem;
-    height: 0.625rem;
-    border-width: 0.09375rem;
+    --spinner-size: 0.625rem;
 }
 
 .brand-menu-activity-mark svg {

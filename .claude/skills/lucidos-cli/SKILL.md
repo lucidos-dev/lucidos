@@ -304,7 +304,7 @@ The CLI prints a `[title](thread:workspace/uuid)` markdown link on stdout — in
 | `--to <name\|path>` | **Required.** Target workspace name (resolved against `~/workspaces/<name>` or `$LUCIDOS_WORKSPACES_ROOT`) or absolute path. |
 | `--message <text>` | **Required.** Task prompt — must be self-contained; the spawned session has zero context from yours. |
 | `--title <text>` | **Required in practice** — the thread list shows titles, not message text. |
-| `--coding-agent <backend>` | Spawn a coding-agent session instead of a chat thread: `claude-code` or `codex`. Use for any code changes; chat threads are for research/questions. `--cc` and `--codex` are legacy shorthands for the two backends. |
+| `--coding-agent <backend>` | Spawn a coding-agent session instead of a chat thread: `claude-code`, `codex` or `pi`. Pi requires a registered runtime. Use for any code changes; chat threads are for research/questions. `--cc` and `--codex` are legacy shorthands for the two backends. |
 | `--relation <child\|top>` | `child` = same-workspace child thread (parent gets a callback when the spawned thread finishes). `top` (default) = independent top-level thread, no callback. (`sub` is accepted as a back-compat alias for `child`.) |
 | `--wake-mode <mode>` | With `--relation child`: what the child's report does to you. `wake` wakes you every time, `wake-when-all-done` once the last child of the batch finishes, `no-wake` never, not even for a failure. Omitted: `no-wake` from the home thread, else `wake`. Under the other modes a failure always wakes you. |
 | `--repo <name>` | Repo (name or UUID) the spawned worktree is created from. Defaults to `$LUCIDOS_REPO` (the caller's repo); pass `--repo ""` to force the target workspace's default repo. |

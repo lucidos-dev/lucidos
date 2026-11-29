@@ -280,20 +280,88 @@ input[type="checkbox"]:disabled {
 
 .mini-spinner {
     --spinner-color: var(--text-secondary);
+    --spinner-size: 0.75rem;
+    --spinner-stroke-share: 0.08;
+    --spinner-stroke-fixed: 0.0625rem;
+    --spinner-edge: 1px;
+    --spinner-stroke: calc(var(--spinner-stroke-share) * 200% + var(--spinner-stroke-fixed));
+    --spinner-ring: radial-gradient(closest-side, transparent calc(100% - var(--spinner-stroke) - var(--spinner-edge) / 2), #000 calc(100% - var(--spinner-stroke) + var(--spinner-edge) / 2), #000 calc(100% - var(--spinner-edge) / 2), transparent calc(100% + var(--spinner-edge) / 2));
+    --spinner-cap: calc(var(--spinner-stroke-share) * 100% + var(--spinner-stroke-fixed) + 2 * var(--spinner-edge));
+    --spinner-arc: 100deg;
+    --spinner-arc-sin: 0.9848;
+    --spinner-arc-cos: -0.1736;
+    --spinner-cap-dot: radial-gradient(closest-side, #000 calc(100% - var(--spinner-edge)), transparent);
+    --spinner-arc-shape:
+        var(--spinner-cap-dot) 50% calc(-1 * var(--spinner-edge)) / var(--spinner-cap) var(--spinner-cap) no-repeat,
+        var(--spinner-cap-dot) calc(50% + (50% + var(--spinner-edge)) * var(--spinner-arc-sin)) calc(50% - (50% + var(--spinner-edge)) * var(--spinner-arc-cos)) / var(--spinner-cap) var(--spinner-cap) no-repeat,
+        conic-gradient(#000 var(--spinner-arc), transparent 0);
     display: inline-block;
-    width: 0.75rem;
-    height: 0.75rem;
-    animation: spin 1.2s linear infinite;
+    position: relative;
+    width: var(--spinner-size);
+    height: var(--spinner-size);
     vertical-align: middle;
     flex-shrink: 0;
-    border: var(--spinner-weight) solid var(--spinner-color);
-    border-top-color: transparent;
     border-radius: 50%;
-    box-sizing: border-box;
 }
 
-:root[data-motion="reduce"] .mini-spinner {
+@supports (width: round(1px, 1px)) {
+    .mini-spinner {
+        width: round(var(--spinner-size), 1px);
+        height: round(var(--spinner-size), 1px);
+    }
+}
+
+@media (min-resolution: 1.5dppx) {
+    .mini-spinner {
+        --spinner-edge: 0.6667px;
+    }
+}
+
+@media (min-resolution: 2dppx) {
+    .mini-spinner {
+        --spinner-edge: 0.5px;
+    }
+}
+
+@media (min-resolution: 3dppx) {
+    .mini-spinner {
+        --spinner-edge: 0.3334px;
+    }
+}
+
+.mini-spinner::before,
+.mini-spinner::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--spinner-color);
+}
+
+.mini-spinner::before {
+    -webkit-mask: var(--spinner-ring);
+    mask: var(--spinner-ring);
+    opacity: 0.2;
+}
+
+.mini-spinner::after {
+    -webkit-mask: var(--spinner-ring), var(--spinner-arc-shape);
+    -webkit-mask-composite: source-in, source-over, source-over, source-over;
+    mask: var(--spinner-ring), var(--spinner-arc-shape);
+    mask-composite: intersect, add, add, add;
+    clip-path: circle(calc(50% + var(--spinner-edge) / 2));
+    animation: spin 1s linear infinite;
+}
+
+:root[data-motion="reduce"] .mini-spinner::after {
     animation: none;
+}
+
+@media (forced-colors: active) {
+    .mini-spinner::before,
+    .mini-spinner::after {
+        --spinner-color: CanvasText;
+        forced-color-adjust: none;
+    }
 }
 
 
@@ -720,11 +788,14 @@ html[data-font-bold="none"] .markdown-content :is(strong, b) {
     max-width: 60ch;
     padding: 0.375rem 0.625rem;
     text-align: left;
+    vertical-align: top;
     border-bottom: 1px solid var(--border-color);
 }
 
 .markdown-content th a,
-.markdown-content td a {
+.markdown-content td a,
+.markdown-content th code,
+.markdown-content td code {
     word-break: normal;
     overflow-wrap: break-word;
 }
@@ -780,6 +851,7 @@ html[data-font-bold="none"] .markdown-content :is(strong, b) {
     }
 
     .markdown-content table[data-stack] td {
+        max-width: none;
         padding: 0.125rem 0;
         border-bottom: none;
     }

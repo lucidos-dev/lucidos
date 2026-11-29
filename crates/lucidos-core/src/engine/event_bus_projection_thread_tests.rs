@@ -245,6 +245,48 @@ async fn backends_of(pool: &sqlx::PgPool, thread_id: Uuid) -> (Option<String>, V
 }
 
 #[tokio::test]
+async fn coding_agent_identity_is_projected_before_the_session_starts() {
+    use crate::engine::thread_events::CodingAgent::{Codex, Pi};
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    for agent in [Pi, Codex] {
+        let thread_id = Uuid::new_v4();
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::MessageReceived {
+                text: "Start a coding-agent turn".into(),
+                user_image_hashes: vec![],
+                device_id: None,
+                image_description: None,
+                parent_thread_id: None,
+                spawning_event_id: None,
+                wake_mode: None,
+                mode: ActorMode::Agent,
+                model: None,
+                reasoning_effort: None,
+                provider: None,
+                origin: None,
+                voice_session_id: None,
+            },
+            meta: EventMeta {
+                channel: Some(EventChannel::ClaudeCode),
+                initial_coding_agent: Some(agent),
+                ..EventMeta::NONE
+            },
+        })
+        .await
+        .unwrap();
+
+        let expected = (Some(agent.as_str().into()), vec![agent.as_str().into()]);
+        assert_eq!(backends_of(&pool, thread_id).await, expected);
+        start_session_on(&bus, thread_id, agent).await;
+        assert_eq!(backends_of(&pool, thread_id).await, expected);
+    }
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn the_backends_a_thread_used_are_listed_once_in_first_use_order() {
     use crate::engine::thread_events::CodingAgent::{ClaudeCode, Codex};
     let (pool, db_name) = setup_test_db().await;

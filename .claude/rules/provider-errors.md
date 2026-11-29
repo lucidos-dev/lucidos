@@ -1,6 +1,7 @@
 ---
 paths:
   - "crates/lucidos-core/src/llm/**"
+  - "crates/lucidos-llm-providers/src/llm/**"
 ---
 
 # Provider errors

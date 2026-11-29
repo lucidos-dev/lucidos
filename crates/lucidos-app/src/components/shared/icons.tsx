@@ -53,6 +53,16 @@ export function CloseIcon() {
   );
 }
 
+export function TerminalIcon() {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/>
+      <path d="M4.5 6l2 2-2 2"/>
+      <path d="M8.5 10.5h3"/>
+    </svg>
+  );
+}
+
 export function CopyIcon() {
   return (
     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -559,6 +569,16 @@ export function WrapTextIcon() {
       <path d="M3 12h13a3.5 3.5 0 0 1 0 7h-3" />
       <polyline points="15 16 12 19 15 22" />
       <line x1="3" y1="19" x2="8" y2="19" />
+    </svg>
+  );
+}
+
+export function PiIcon() {
+  return (
+    <svg class="pi-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="var(--pi-mark, var(--pi-brand-coral))" d="M2 2h15v10h-5V7H2z" />
+      <path fill="var(--pi-mark, var(--pi-brand-blue))" d="M2 7h5v5h5v5H7v5H2z" />
+      <path fill="var(--pi-mark, var(--pi-brand-gold))" d="M17 12h5v10h-5z" />
     </svg>
   );
 }

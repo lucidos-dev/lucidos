@@ -130,8 +130,8 @@ describe('the panel that draws it', () => {
 });
 
 describe('ChatExchange wires it in', () => {
-  it('hands the decision to the panel', () => {
-    expect(chatExchangeSource).toMatch(/<ResponsePanel[\s\S]*?headerless=\{isSpeechOnly\}/);
+  it('hides the panel header for speech-only turns and sign-in panels', () => {
+    expect(chatExchangeSource).toMatch(/<ResponsePanel[\s\S]*?headerless=\{isSpeechOnly \|\| isSignInPanel\}/);
   });
 
   it('withholds the panel until there are words in it', () => {

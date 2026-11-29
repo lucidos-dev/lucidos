@@ -5,6 +5,7 @@ vi.mock('../../../utils/clientLog', () => ({ postClientLog }));
 
 import { awayFromBottom, showScrollToBottom, scrollToEventAndPulse, scrollToChangeAndPulse, hasPendingEventScroll, honourAnchoredMutation, markAnchorScroll, clearPendingEventScroll, followingLiveEdge, classifyScroll, makeScrollObservers, scrollToBottom, scrollToTop, isEventInViewport, isHeaderPinnedForScroll, setActiveScrollElement, setFollowLiveEdge, setTranscriptLive, readerGestureForTest, stopFollowingBottom, resumeFollowingBottom, EVENT_RESOLVE_DEADLINE_MS, EVENT_RESOLVE_MAX_WAIT_MS } from '../scrollState';
 import { navFocusElement, clearNavFocus, NAV_FOCUS_FADE_MS, NAV_FOCUS_HOLD_MS, NAV_FOCUS_RAMP_MS } from '../../shared/focusMarker';
+import { _resetBootTimingForTesting, bootDeepLinkLanded, markBoot } from '../../../utils/bootTiming';
 
 const hasNavFocus = (): boolean => navFocusElement() !== null;
 
@@ -113,13 +114,13 @@ function fireAttributeMutation(attributeName: string) {
 }
 
 beforeEach(() => {
+  clearPendingEventScroll();
   moObservations.length = 0;
   lastMoCallback = null;
   roObserved.length = 0;
   roCallback = null;
   roDisconnects = 0;
   postClientLog.mockClear();
-  clearPendingEventScroll();
 });
 
 describe('scrollToEventAndPulse — MutationObserver setup', () => {
@@ -1386,6 +1387,50 @@ describe('a deep link says how it ended', () => {
     });
   });
 
+  it.each([0, 1_100])('marks notification boot landed after a distant target comes into view (first frame delayed %i ms)', (delay) => {
+    vi.stubGlobal('location', { search: '?notification=n1', hash: '' });
+    const now = performance.now.bind(performance);
+    const clock = vi.spyOn(performance, 'now');
+    try {
+      markBoot('clientStarted');
+      restore = installFakeDom({ dataEventMatches: [makeVisibleEl(8400)] });
+      scrollToEventAndPulse('e-7');
+      clock.mockImplementation(() => now() + delay);
+
+      expect(outcomeLine()).toMatchObject({ outcome: 'landed', to_top: 8400 });
+      vi.advanceTimersByTime(200);
+      expect(isEventInViewport('e-7')).toBe(false);
+      expect(bootDeepLinkLanded.value).toBe(false);
+
+      vi.advanceTimersByTime(600);
+      expect(isEventInViewport('e-7')).toBe(true);
+      expect(bootDeepLinkLanded.value).toBe(true);
+    } finally {
+      clock.mockRestore();
+      _resetBootTimingForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('jumps immediately behind an active boot splash so a distant target lands without a hidden smooth scroll', () => {
+    vi.stubGlobal('location', { search: '?notification=n1', hash: '' });
+    try {
+      markBoot('clientStarted');
+      restore = installFakeDom({ dataEventMatches: [makeVisibleEl(8400)] });
+      const origQuerySelector = document.querySelector;
+      (document as unknown as { querySelector: (sel: string) => Element | null }).querySelector =
+        (sel) => (sel === '.boot-splash' ? ({ className: 'boot-splash' } as Element) : origQuerySelector?.call(document, sel) ?? null);
+      scrollToEventAndPulse('e-7');
+
+      expect(outcomeLine()).toMatchObject({ outcome: 'landed', to_top: 8400 });
+      expect(isEventInViewport('e-7')).toBe(true);
+      expect(bootDeepLinkLanded.value).toBe(true);
+    } finally {
+      _resetBootTimingForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('says it landed AFTER WAITING when the target arrived late', () => {
     restore = installFakeDom({});
 
@@ -1430,12 +1475,12 @@ describe('a deep link says how it ended', () => {
     const matches: any[] = [];
     restore = installFakeDom({ dataEventMatches: matches });
 
-    scrollToEventAndPulse('e-old');
+    const superseded = vi.fn();
+    scrollToEventAndPulse('e-old', { onSuperseded: superseded });
     vi.advanceTimersByTime(1000);
     scrollToEventAndPulse('e-new');
 
-    vi.advanceTimersByTime(EVENT_RESOLVE_DEADLINE_MS - 900);
-
+    expect(superseded).toHaveBeenCalledOnce();
     expect(outcomeLine()).toMatchObject({ outcome: 'superseded' });
   });
 

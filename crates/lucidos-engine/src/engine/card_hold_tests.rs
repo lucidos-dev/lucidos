@@ -1,6 +1,3 @@
-//! While a card is open, no turn starts on its thread (ADR 0803). One test
-//! per wake, and the close hands them back.
-
 use super::*;
 use crate::core::store::thread_hold::may_start_turn;
 use crate::engine::event_bus::{BusEvent, EventBus};
@@ -53,9 +50,6 @@ async fn cards_raised(pool: &sqlx::PgPool, thread_id: Uuid) -> i64 {
     .unwrap()
 }
 
-/// Every engine wake shares one admission: an event-wait delivery, a
-/// turn-end nudge, a context-ceiling re-entry and a report read. An open card
-/// holds each one and raises nothing more. The close lets them run.
 #[tokio::test]
 async fn an_open_card_holds_every_engine_step() {
     let (pool, db) = setup_test_db().await;
@@ -74,8 +68,6 @@ async fn an_open_card_holds_every_engine_step() {
     teardown_test_db(&db).await;
 }
 
-/// The card's close finds the card it closed by its own event, once. A later
-/// event closes nothing more, so held wakes are handed over a single time.
 #[tokio::test]
 async fn a_close_names_the_card_it_closed_once() {
     let (pool, db) = setup_test_db().await;

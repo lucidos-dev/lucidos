@@ -1,5 +1,3 @@
-//! Context, recording and eligibility for session handoffs.
-
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -11,32 +9,19 @@ use crate::engine::thread_events::{HandoffCause, HandoffOpening, HandoffRequest,
 use crate::runtime::intelligence_ladder::drops_context_variant;
 use crate::runtime::{validate_coding_agent_effort, validate_coding_agent_model, CodingAgent};
 
-/// Context size, in input tokens, from which plan approval offers a successor
-/// session.
 pub const HANDOFF_OFFER_TOKENS: u64 = 150_000;
 
-/// What the user says to have the agent hand off. The engine prompt teaches
+/// INVARIANT: What the user says to have the agent hand off. The engine prompt teaches
 /// it, and the Successor card's Continue sends it while the cache is warm.
 pub const HANDOFF_REQUEST: &str = "handoff this session";
 
-/// Why the projection refuses a second handoff of one thread, rolling the
-/// racing emit back. The route's advisory lock normally stops one first.
 pub use super::pending_handoff::{successor_to_start, ALREADY_HANDED_OFF};
 
-/// A thread's context size and what it calls for. The CLI and the composer
-/// read these decisions rather than comparing numbers of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ThreadContext {
-    /// The input tokens of the thread's latest main-session model call.
-    /// `None` when the thread has made none.
     pub input_tokens: Option<u64>,
-    /// The thread may start a successor session at all, at any size. A plan
-    /// card reads it to offer a fresh session for a cheaper implementer.
     pub can_hand_off: bool,
-    /// Over [`HANDOFF_OFFER_TOKENS`], on a thread that can hand off.
     pub offer: bool,
-    /// The thread has an applied change, so a new request can go to a
-    /// successor session after it.
     pub applied: bool,
 }
 
@@ -52,8 +37,6 @@ impl ThreadContext {
     }
 }
 
-/// The implementer a handoff asks for. An omitted field carries over, as
-/// [`resolve_implementer`] decides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ImplementerRequest {
     #[serde(default)]
@@ -65,7 +48,6 @@ pub struct ImplementerRequest {
 }
 
 impl ImplementerRequest {
-    /// Any named implementer field takes precedence over the pending card pick.
     pub fn is_explicit(&self) -> bool {
         self.coding_agent.is_some()
             || self.coding_agent_model.is_some()
@@ -73,7 +55,7 @@ impl ImplementerRequest {
     }
 }
 
-/// The successor's implementer: what the handoff asked for, the old thread's
+/// INVARIANT: The successor's implementer: what the handoff asked for, the old thread's
 /// for the rest. Refuses a model or effort the backend does not offer.
 ///
 /// A model carries over only on the same backend. A pick of the old model
@@ -123,8 +105,6 @@ pub fn resolve_implementer(
 
 pub use crate::engine::thread_events::SessionReading;
 
-/// Read [`SessionReading`]. A sub-agent's call and an auxiliary call on the
-/// thread do not count.
 pub async fn session_reading(
     pool: &PgPool,
     thread_id: Uuid,
@@ -153,9 +133,6 @@ pub async fn session_reading(
     })
 }
 
-/// A thread's context size, from [`session_reading`], and what it calls for.
-/// A thread whose handoff is pending is offered nothing, and so is one that
-/// handed off to a legacy successor thread before successor sessions.
 pub async fn thread_context(pool: &PgPool, thread_id: Uuid) -> Result<ThreadContext, sqlx::Error> {
     let tokens = session_reading(pool, thread_id).await?.tokens;
     let (can_hand_off, applied): (bool, bool) = sqlx::query_as(&format!(
@@ -176,8 +153,6 @@ pub async fn thread_context(pool: &PgPool, thread_id: Uuid) -> Result<ThreadCont
     Ok(context)
 }
 
-/// The context size the user last declined the Successor card at, from the
-/// latest `SuccessorOfferDeclined`.
 pub(crate) async fn latest_offer_decline(
     pool: &PgPool,
     thread_id: Uuid,
@@ -194,16 +169,13 @@ pub(crate) async fn latest_offer_decline(
     Ok(tokens.and_then(|t| u64::try_from(t).ok()))
 }
 
-/// What the user asked for on the *Successor card* while the cache was warm,
-/// and the agent's narrative spawn has not yet used.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PendingRequest {
-    /// The user's first request for the successor, when they typed one.
     pub request: Option<HandoffRequest>,
     pub implementer: ImplementerRequest,
 }
 
-/// The latest `SuccessorRequested` of `thread_id` that its turn has not yet
+/// INVARIANT: The latest `SuccessorRequested` of `thread_id` that its turn has not yet
 /// ended on. A `CodingAgentIdled` after it closes the request, so a later
 /// handoff by the agent never picks up a stale one.
 pub async fn pending_successor_request(
@@ -221,49 +193,59 @@ pub async fn pending_successor_request(
     .bind(thread_id)
     .fetch_optional(pool)
     .await?;
-    Ok(payload.map(|p| {
-        let text = |key: &str| p.get(key).and_then(|v| v.as_str()).map(str::to_string);
-        // The route stamps the requester, so a missing actor is only a
-        // hand-written row. It still reads as a person, never as the engine.
-        let by = p
-            .get("actor")
-            .and_then(|a| serde_json::from_value(a.clone()).ok())
-            .unwrap_or(super::thread_events::MessageOrigin::Api {
-                user_agent: None,
-                mode: super::thread_events::ActorMode::Human,
-                source_thread_id: None,
-                emitting_trigger_id: None,
-            });
-        PendingRequest {
-            request: text("message").map(|message| HandoffRequest { message, by }),
-            implementer: ImplementerRequest {
-                coding_agent: text("coding_agent").map(|a| CodingAgent::parse(&a)),
-                coding_agent_model: text("coding_agent_model"),
-                reasoning_effort: text("reasoning_effort"),
-            },
-        }
-    }))
+    payload.map(decode_successor_request).transpose()
 }
 
-/// Why a fresh session starts from a *handoff brief* rather than a narrative.
+fn decode_successor_request(p: serde_json::Value) -> Result<PendingRequest, sqlx::Error> {
+    let text = |key: &str| p.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    let by = p
+        .get("actor")
+        .and_then(|a| serde_json::from_value(a.clone()).ok())
+        .unwrap_or(super::thread_events::MessageOrigin::Api {
+            user_agent: None,
+            mode: super::thread_events::ActorMode::Human,
+            source_thread_id: None,
+            emitting_trigger_id: None,
+        });
+    let coding_agent = match p.get("coding_agent") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) => {
+            Some(CodingAgent::parse_stored(Some(value)).map_err(sqlx::Error::Protocol)?)
+        }
+        Some(_) => {
+            return Err(sqlx::Error::Protocol(
+                "Invalid coding agent in successor request".into(),
+            ))
+        }
+    };
+    Ok(PendingRequest {
+        request: text("message").map(|message| HandoffRequest { message, by }),
+        implementer: ImplementerRequest {
+            coding_agent,
+            coding_agent_model: text("coding_agent_model"),
+            reasoning_effort: text("reasoning_effort"),
+        },
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn pi_next_successor_request_cannot_inherit_the_current_backend() {
+    use serde_json::json;
+    let legacy = decode_successor_request(json!({})).unwrap();
+    assert_eq!(legacy.implementer.coding_agent, None);
+    assert!(decode_successor_request(json!({"coding_agent": "pi-next"})).is_err());
+    assert!(decode_successor_request(json!({"coding_agent": 4})).is_err());
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BriefCause {
-    /// The prompt cache was cold, so waking the old session would cost too
-    /// much (ADR 0539).
     CacheCold,
-    /// The coding agent refused to resume the previous session.
     ResumeFailed,
-    /// The previous session reached its *context ceiling* and ended its
-    /// *ceiling re-entry* without handing off.
     NoNarrative,
-    /// The provider's safety systems blocked the previous session's last turn
-    /// (a *provider block*). `policy` is the reason, in plain words.
     ProviderBlocked { policy: &'static str },
 }
 
-/// The opening of a session that starts with no *handoff narrative*. It tells
-/// the session how to rebuild what it needs from this thread. With no
-/// request to follow it, it asks the session to offer the open items.
 pub fn handoff_brief(
     thread_id: Uuid,
     cause: BriefCause,
@@ -322,9 +304,6 @@ pub fn handoff_brief(
     )
 }
 
-/// The opening of a *successor session* that starts from the previous
-/// session's *handoff narrative*. A handoff at a checkpoint resumes at the
-/// step after it, so the session never runs that one again.
 pub fn narrative_opening(checkpoint: Option<&str>, narrative: &str) -> String {
     let skip = checkpoint
         .map(|name| {
@@ -341,8 +320,6 @@ pub fn narrative_opening(checkpoint: Option<&str>, narrative: &str) -> String {
     )
 }
 
-/// The sections a *handoff narrative* must carry, as markdown headings. A
-/// heading matches when its text starts with the name, in any case.
 pub const NARRATIVE_SECTIONS: [&str; 6] = [
     "Outcomes",
     "Decisions",
@@ -352,7 +329,6 @@ pub const NARRATIVE_SECTIONS: [&str; 6] = [
     "Files",
 ];
 
-/// The sections `narrative` lacks, in [`NARRATIVE_SECTIONS`] order.
 pub fn missing_narrative_sections(narrative: &str) -> Vec<&'static str> {
     let headings: Vec<String> = narrative
         .lines()
@@ -368,7 +344,7 @@ pub fn missing_narrative_sections(narrative: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether `thread_id` has a change waiting in the landing lane. The lane
+/// INVARIANT: Whether `thread_id` has a change waiting in the landing lane. The lane
 /// holds its snapshot, so the thread cannot hand off until it lands.
 pub(crate) async fn awaits_landing(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
     Ok(!super::landing_lane::queued_changes(pool, thread_id)
@@ -376,25 +352,15 @@ pub(crate) async fn awaits_landing(pool: &PgPool, thread_id: Uuid) -> Result<boo
         .is_empty())
 }
 
-/// What keeps a coding-agent thread from handing off, whoever asks. An
-/// *integrated sub-thread* hands off like any other: its successor session
-/// keeps the branch its parent merges (ADR 0560).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffBlock {
-    /// It continued in a *legacy successor thread*.
     LegacySuccessor(Uuid),
     Archived,
-    /// A lane thread whose batch landed or failed: no session runs on it
-    /// again, so nothing would start the handoff (ADR 0662).
     LaneEnded,
-    /// Its change is applying.
     Applying,
-    /// Its change waits in the landing lane.
     AwaitingLanding,
 }
 
-/// The first [`HandoffBlock`] that holds for `thread_id`, if any. A thread
-/// with no summary row has none: the caller refuses it as missing.
 pub async fn handoff_block(
     pool: &PgPool,
     thread_id: Uuid,
@@ -424,7 +390,6 @@ pub async fn handoff_block(
     })
 }
 
-/// A handoff to record: [`record_handoff`] writes it as `SessionHandedOff`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewHandoff {
     pub opening: HandoffOpening,
@@ -435,14 +400,9 @@ pub struct NewHandoff {
     pub request: Option<HandoffRequest>,
     pub cause: HandoffCause,
     pub starts: SessionStart,
-    /// The ceiling the session crossed, on a ceiling handoff.
     pub crossing: Option<super::context_ceiling::CeilingCrossing>,
 }
 
-/// Why a handoff happens and when its session starts. A session past its
-/// *context ceiling* waits for input unless its re-entry cut a turn short.
-/// An agent's interrupted turn carries on after the narrative turn ends.
-/// A request typed by the user starts immediately.
 pub fn cause_and_start(
     past_ceiling: bool,
     at_checkpoint: bool,
@@ -467,7 +427,7 @@ pub fn cause_and_start(
     (cause, starts)
 }
 
-/// Take `thread_id`'s handoff lock until the returned transaction ends. Every
+/// INVARIANT: Take `thread_id`'s handoff lock until the returned transaction ends. Every
 /// writer of a handoff or its withdrawal holds it, across engines, so the
 /// second writer re-reads what the first recorded.
 pub async fn lock_handoff(
@@ -482,19 +442,13 @@ pub async fn lock_handoff(
     Ok(claim)
 }
 
-/// What [`record_handoff`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffRecord {
     Recorded,
-    /// A handoff is pending already: one per session.
     Pending,
-    /// A ceiling handoff found the session no longer past its ceiling: a
-    /// person's raise or return landed first.
     CeilingLifted,
 }
 
-/// Resolve a plan only from this session's repository AND branch. Legacy
-/// sessions without a folder have no provable binding and carry no plan path.
 pub async fn handoff_plan_path(
     pool: &PgPool,
     thread_id: Uuid,
@@ -524,7 +478,7 @@ pub async fn handoff_plan_path(
     .map(Option::flatten)
 }
 
-/// Record `handoff` on `thread_id`, unless one is pending already. One
+/// INVARIANT: Record `handoff` on `thread_id`, unless one is pending already. One
 /// handoff per session, across engines ([`lock_handoff`]). A ceiling handoff
 /// re-reads the crossing under the lock, so a person's raise always wins.
 pub async fn record_handoff(
@@ -568,8 +522,6 @@ pub async fn record_handoff(
     Ok(HandoffRecord::Recorded)
 }
 
-/// What the thread's last applied change did, for a brief. Best effort: a
-/// brief without it is still whole.
 pub async fn last_applied_summary(pool: &PgPool, thread_id: Uuid) -> Option<String> {
     sqlx::query_scalar::<_, String>(
         "SELECT COALESCE(summary, description) FROM changes \
@@ -585,21 +537,14 @@ pub async fn last_applied_summary(pool: &PgPool, thread_id: Uuid) -> Option<Stri
     })
 }
 
-/// The work a session leaves running at its handoff. Its results reach the
-/// thread, so the successor session must know not to start it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StillRunning {
-    /// Background tasks, by description.
     pub tasks: Vec<String>,
-    /// Live event waits, by reason and the event types they watch.
     pub waits: Vec<String>,
-    /// Working child threads, by title.
     pub children: Vec<String>,
 }
 
 impl StillRunning {
-    /// `opening` with a "Still running" block after it. Nothing running
-    /// leaves `opening` as it is.
     pub fn after(&self, opening: String) -> String {
         let lines: Vec<String> = (self.tasks.iter().map(|t| format!("- Background task: {t}")))
             .chain(self.waits.iter().map(|w| format!("- Event wait: {w}")))
@@ -617,8 +562,6 @@ impl StillRunning {
 }
 
 impl super::LucidosEngine {
-    /// What `thread_id` leaves running now: its unstopped background tasks,
-    /// its live event waits and its working children.
     pub async fn still_running(&self, thread_id: Uuid) -> StillRunning {
         let tasks = self
             .bash_background
@@ -665,8 +608,6 @@ impl super::LucidosEngine {
     }
 }
 
-/// Whether `thread_id` handed off to a successor. A failed read counts as
-/// no, as the integrated flag's read does: the thread then proposes as usual.
 pub async fn handed_off(pool: &PgPool, thread_id: Uuid) -> bool {
     successor_thread_of(pool, thread_id)
         .await
@@ -677,7 +618,6 @@ pub async fn handed_off(pool: &PgPool, thread_id: Uuid) -> bool {
         .is_some()
 }
 
-/// The successor `thread_id` handed off to, if any.
 pub async fn successor_thread_of(
     pool: &PgPool,
     thread_id: Uuid,
@@ -691,7 +631,6 @@ pub async fn successor_thread_of(
     .flatten())
 }
 
-/// The thread `thread_id` continues, if it is a successor.
 pub async fn predecessor_of(pool: &PgPool, thread_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
     Ok(sqlx::query_scalar::<_, Option<Uuid>>(
         "SELECT successor_of FROM thread_summaries WHERE thread_id = $1",
@@ -702,11 +641,8 @@ pub async fn predecessor_of(pool: &PgPool, thread_id: Uuid) -> Result<Option<Uui
     .flatten())
 }
 
-/// How far a handoff chain is followed, so a corrupt cycle ends.
 pub(crate) const MAX_HANDOFF_HOPS: usize = 16;
 
-/// The thread a chain of handoffs began at: `thread_id` itself when it is no
-/// successor. A change a successor lands belongs to this thread's work.
 pub(crate) async fn lineage_root(pool: &PgPool, thread_id: Uuid) -> Result<Uuid, sqlx::Error> {
     let mut root = thread_id;
     for _ in 0..MAX_HANDOFF_HOPS {
@@ -718,7 +654,7 @@ pub(crate) async fn lineage_root(pool: &PgPool, thread_id: Uuid) -> Result<Uuid,
     Ok(root)
 }
 
-/// The commit a successor's first branch starts at, from its old thread's
+/// INVARIANT: The commit a successor's first branch starts at, from its old thread's
 /// `SuccessorThreadSpawned`. `None` for a thread that is no successor, and
 /// for one that has had a session: a later fresh branch follows `main`, so a
 /// discarded handoff never comes back.
@@ -742,7 +678,6 @@ pub async fn carried_base(
     handoff_base(pool, old_thread_id).await
 }
 
-/// The commit `thread_id`'s branch stood at when it handed off.
 pub async fn handoff_base(pool: &PgPool, thread_id: Uuid) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT payload->>'base_sha' FROM events \
@@ -754,7 +689,7 @@ pub async fn handoff_base(pool: &PgPool, thread_id: Uuid) -> Result<Option<Strin
     .await
 }
 
-/// An ended turn intentionally kept running for an owed successor. Automatic
+/// INVARIANT: An ended turn intentionally kept running for an owed successor. Automatic
 /// orphan sweeps must spare this gap; liveness reports it stalled after grace.
 pub async fn between_successor_sessions(
     pool: &PgPool,

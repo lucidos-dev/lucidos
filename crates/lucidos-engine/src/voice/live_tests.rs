@@ -31,10 +31,6 @@ fn talker_streamed(pcm: &[u8]) -> serde_json::Value {
     serde_json::json!({ "type": "session.output_audio.delta", "delta": encoded })
 }
 
-// The opening frame.
-
-/// The model rides the payload rather than the URL, which is the first thing
-/// this protocol does differently from the Realtime one.
 #[test]
 fn the_opening_frame_names_the_model_and_starts_a_session() {
     let start = session_start("gpt-live-1", &opening());
@@ -42,8 +38,6 @@ fn the_opening_frame_names_the_model_and_starts_a_session() {
     assert_eq!(start["session"]["model"], "gpt-live-1");
 }
 
-/// Client delegation, never the managed one. Responses mode would rent a second
-/// brain that holds tools and acts, which ADR 0149 forbids.
 #[test]
 fn the_session_delegates_to_us_and_never_to_a_rented_backend() {
     let start = session_start("gpt-live-1", &opening());
@@ -55,8 +49,6 @@ fn the_session_delegates_to_us_and_never_to_a_rented_backend() {
     );
 }
 
-/// The persona opens the instructions. What this session KNOWS arrives
-/// separately, as the resident block.
 #[test]
 fn the_opening_frame_carries_the_persona_and_not_the_resident_block() {
     let start = session_start("gpt-live-1", &opening());
@@ -74,11 +66,6 @@ fn the_opening_frame_carries_the_persona_and_not_the_resident_block() {
     );
 }
 
-/// The one thing a tool-less talker has nowhere else to read.
-///
-/// Realtime carries this in the `delegate` tool's description, which client
-/// delegation never declares. Without it the talker promises to go and look and
-/// then asks for nothing, which is the defect this closes.
 #[test]
 fn a_tool_less_talker_is_told_when_to_ask_for_help() {
     let start = session_start("gpt-live-1", &opening());
@@ -99,9 +86,6 @@ fn a_tool_less_talker_is_told_when_to_ask_for_help() {
     }
 }
 
-/// A `[WORKING]` note rides the quiet channel, and the Live model still spoke
-/// after one. "Not spoken on arrival" is the channel's promise, not the
-/// model's, so the instructions say it too.
 #[test]
 fn a_tool_less_talker_is_told_a_working_note_is_no_cue_to_speak() {
     let start = session_start("gpt-live-1", &opening());
@@ -120,9 +104,6 @@ fn a_tool_less_talker_is_told_a_working_note_is_no_cue_to_speak() {
     );
 }
 
-/// A call opens listening (ADR 0666). The Live talker opened two calls with a
-/// recap nobody asked for, so the opening says the caller has not spoken yet.
-/// It also names the `[EARLIER]` note as the talker's alone.
 #[test]
 fn a_tool_less_talker_is_told_the_call_opens_listening() {
     let start = session_start("gpt-live-1", &opening());
@@ -145,9 +126,6 @@ fn a_tool_less_talker_is_told_the_call_opens_listening() {
     }
 }
 
-/// The Live model said "Good, I'm" and "Yeah!" into the caller's pauses. A
-/// session takes no turn-taking settings, so the provider's own label is the
-/// only lever.
 #[test]
 fn a_tool_less_talker_leaves_an_unfinished_sentence_in_silence() {
     let start = session_start("gpt-live-1", &opening());
@@ -166,10 +144,6 @@ fn a_tool_less_talker_leaves_an_unfinished_sentence_in_silence() {
     );
 }
 
-/// The load-bearing half: a promise and the handover are one turn.
-///
-/// Its absence is what a caller actually meets. They hear "on it", nothing is
-/// asked for, and they wait until they hang up.
 #[test]
 fn the_talker_may_not_promise_work_it_has_not_handed_over() {
     let start = session_start("gpt-live-1", &opening());
@@ -183,15 +157,6 @@ fn the_talker_may_not_promise_work_it_has_not_handed_over() {
     );
 }
 
-/// Handing over is also how this talker settles what is waiting on the caller.
-///
-/// It holds no answering tool, so the ask is the whole of its reach. The engine
-/// reads one against a parked question as the caller's answer. A talker that
-/// never asks therefore leaves the card open for good, which is the reported
-/// call.
-///
-/// Both halves, because one without the other is a different defect. Told only
-/// to hand over, it settles the card with somebody still weighing it up.
 #[test]
 fn the_talker_is_told_that_handing_over_is_what_settles_a_card() {
     let start = session_start("gpt-live-1", &opening());
@@ -211,12 +176,6 @@ fn the_talker_is_told_that_handing_over_is_what_settles_a_card() {
     }
 }
 
-/// The protocol has no transcription settings, so the opening frame names
-/// neither the workspace's transcriber nor its language.
-///
-/// Asserted rather than assumed. `SessionOpening` carries both, the Realtime
-/// provider configures both, and the natural reading of that asymmetry is that
-/// this one forgot. It did not: there is no key to write them to.
 #[test]
 fn the_opening_frame_configures_no_transcriber_and_no_language() {
     let mut opening = opening();
@@ -235,8 +194,6 @@ fn the_opening_frame_configures_no_transcriber_and_no_language() {
     }
 }
 
-/// One format both ways, at the rate the seam named. A client that cannot
-/// negotiate must not be handed a rate it did not ask for.
 #[test]
 fn the_audio_format_and_voice_come_from_the_opening() {
     let start = session_start("gpt-live-1", &opening());
@@ -246,12 +203,6 @@ fn the_audio_format_and_voice_come_from_the_opening() {
     assert_eq!(audio["output"]["voice"], "marin");
 }
 
-/// The talker declares no tools, because client delegation has none to declare.
-/// A payload that grew a tool list would be Responses mode by another name.
-///
-/// Read off the session OBJECT, never off the frame's text. The instructions
-/// now discuss delegating in prose. A substring scan hits that policy and says
-/// nothing about what was declared.
 #[test]
 fn the_opening_frame_declares_no_tools() {
     let start = session_start("gpt-live-1", &opening());
@@ -266,10 +217,6 @@ fn the_opening_frame_declares_no_tools() {
     }
 }
 
-// Appends.
-
-/// The provider requires the key on all three appends. Left out, the append is
-/// refused and the note reaches nobody.
 #[test]
 fn every_append_writes_its_delegation_key_even_when_there_is_none() {
     let session = append_frame(COMMENTARY, "lucidos-1", None, "the order shipped");
@@ -287,19 +234,12 @@ fn every_append_writes_its_delegation_key_even_when_there_is_none() {
     assert_eq!(owned["delegation_id"], "item_9tA");
 }
 
-/// Every append names itself, which is what lets a refusal say what it
-/// refused. With no name, `error_events` reads every refusal as the session
-/// ending and drops a working call.
 #[test]
 fn every_append_names_itself() {
     let frame = append_frame(COMMENTARY, "lucidos-7", None, "the order shipped");
     assert_eq!(frame["event_id"], "lucidos-7");
 }
 
-/// The block is what the session KNOWS, so it rides the quiet channel.
-///
-/// Sent as steering it was new orders landing after the session started, and
-/// the talker answered them aloud before the caller had spoken (ADR 0211).
 #[test]
 fn the_resident_block_opens_on_the_quiet_channel() {
     let frames = opening_appends(&opening().resident_block);
@@ -317,7 +257,6 @@ fn the_resident_block_opens_on_the_quiet_channel() {
     );
 }
 
-/// Every section switched off is a real state, and it opens no append at all.
 #[test]
 fn a_block_with_nothing_in_it_opens_no_append() {
     for blank in ["", "   ", "\n\n"] {
@@ -329,8 +268,6 @@ fn a_block_with_nothing_in_it_opens_no_append() {
     }
 }
 
-/// A block over the cap arrives whole, and every piece names itself so a
-/// refusal can say which one it refused.
 #[test]
 fn a_long_block_opens_as_several_quiet_appends() {
     let frames = opening_appends(&"alpha bravo ".repeat(400));
@@ -341,18 +278,12 @@ fn a_long_block_opens_as_several_quiet_appends() {
     }
 }
 
-/// Two kinds, and which one is used decides whether the caller hears it.
-///
-/// The provider has a third, `session.instructions.append`. This module sends
-/// none, because steering is not what either of the two things it says is
-/// (ADR 0211).
 #[test]
 fn each_append_kind_is_the_one_its_seam_member_promises() {
     assert_eq!(append_frame(COMMENTARY, "e", None, "x")["type"], COMMENTARY);
     assert_eq!(append_frame(THINKING, "e", None, "x")["type"], THINKING);
 }
 
-/// A note inside the cap is one append, whole and unchanged.
 #[test]
 fn a_short_note_is_one_chunk_and_keeps_every_character() {
     assert_eq!(
@@ -361,15 +292,11 @@ fn a_short_note_is_one_chunk_and_keeps_every_character() {
     );
 }
 
-/// Even nothing yields a piece, so a caller cannot lose a note to an empty
-/// return.
 #[test]
 fn an_empty_note_still_yields_one_chunk() {
     assert_eq!(chunks(""), vec![""]);
 }
 
-/// A blank resident block is a real state: every section can be switched off.
-/// Sending it would be a frame the provider has to refuse.
 #[test]
 fn a_blank_note_is_worth_no_append_at_all() {
     for blank in ["", "   ", "\n\n"] {
@@ -382,8 +309,6 @@ fn a_blank_note_is_worth_no_append_at_all() {
     assert_eq!(appendable("Workspace: dev"), vec!["Workspace: dev"]);
 }
 
-/// The cap is the provider's, and going over it is refused. A refused answer is
-/// one the caller never hears, so a long one is split rather than cut.
 #[test]
 fn a_long_answer_is_split_and_nothing_is_lost() {
     let long = "alpha bravo ".repeat(400);
@@ -403,8 +328,6 @@ fn a_long_answer_is_split_and_nothing_is_lost() {
     );
 }
 
-/// A whitespace run longer than the cap yields a piece that trims to nothing.
-/// An empty append is a frame the provider refuses, so it is dropped.
 #[test]
 fn a_long_run_of_whitespace_yields_no_empty_piece() {
     let padded = format!("{}the order shipped", " ".repeat(APPEND_CHARS * 2));
@@ -416,8 +339,6 @@ fn a_long_run_of_whitespace_yields_no_empty_piece() {
     assert!(pieces.concat().contains("the order shipped"));
 }
 
-/// Multi-byte text is split on a char boundary. Slicing by byte index would
-/// panic mid-character.
 #[test]
 fn a_long_answer_of_multibyte_text_never_splits_a_character() {
     let long = "é".repeat(APPEND_CHARS * 3);
@@ -428,9 +349,6 @@ fn a_long_answer_of_multibyte_text_never_splits_a_character() {
     assert!(rejoined.chars().all(|c| c == 'é'));
 }
 
-// The talker's own stream.
-
-/// Audio is forwarded as it arrives. Nothing here writes it down.
 #[test]
 fn talker_audio_is_decoded_and_forwarded() {
     let mut turn = TurnState::default();
@@ -438,7 +356,6 @@ fn talker_audio_is_decoded_and_forwarded() {
     assert_eq!(events, vec![VoiceEvent::Audio(vec![1, 2, 3])]);
 }
 
-/// What the talker is saying reaches the caller's screen as it says it.
 #[test]
 fn talker_words_are_forwarded_as_they_arrive() {
     let mut turn = TurnState::default();
@@ -451,8 +368,6 @@ fn talker_words_are_forwarded_as_they_arrive() {
     );
 }
 
-/// The turn ends when the talker's own WORDS go quiet, and it carries
-/// everything that turn said.
 #[test]
 fn a_talker_that_stops_saying_words_ends_its_turn() {
     let mut turn = TurnState::default();
@@ -468,11 +383,6 @@ fn a_talker_that_stops_saying_words_ends_its_turn() {
     );
 }
 
-/// **The merged-reply regression.** This provider streams audio between turns,
-/// so a clock reading the output STREAM never runs out. One call's two answers
-/// then arrived as a single row at the hangup.
-///
-/// Audio after the words must leave the bound exactly where the words set it.
 #[test]
 fn the_talkers_audio_never_pushes_its_own_turn_end_back() {
     let mut turn = TurnState::default();
@@ -486,9 +396,6 @@ fn the_talkers_audio_never_pushes_its_own_turn_end_back() {
     assert_eq!(turn.last_words, Some(armed), "audio moved the bound");
 }
 
-/// A blank delta says nothing, so it arms nothing. Both providers forward one
-/// exactly as it arrives, and a stream of them would hold the bound off for a
-/// whole call.
 #[test]
 fn a_blank_talker_delta_arms_no_turn_end() {
     let mut turn = TurnState::default();
@@ -500,8 +407,6 @@ fn a_blank_talker_delta_arms_no_turn_end() {
     assert!(talker_went_quiet(&mut turn).is_empty());
 }
 
-/// One end per turn. A second idle with nothing said would write a reply the
-/// caller never heard.
 #[test]
 fn a_turn_ends_once_however_often_the_stream_is_quiet() {
     let mut turn = TurnState::default();
@@ -510,9 +415,6 @@ fn a_turn_ends_once_however_often_the_stream_is_quiet() {
     assert!(talker_went_quiet(&mut turn).is_empty());
 }
 
-/// Usage is zero because this provider reports no tokens. Its own duration
-/// figures are cumulative snapshots, so summing them per turn would overstate
-/// every call.
 #[test]
 fn a_talker_turn_reports_no_tokens_rather_than_invented_ones() {
     let mut turn = TurnState::default();
@@ -524,10 +426,6 @@ fn a_talker_turn_reports_no_tokens_rather_than_invented_ones() {
     assert!(usage.modality.is_none());
 }
 
-// The caller's words.
-
-/// Deltas are forwarded as PARTIALS and held as well. The partial draws the
-/// caller's bubble as they speak; the held copy is what a delegation hands over.
 #[test]
 fn caller_deltas_are_forwarded_as_partials_and_still_held() {
     let mut turn = TurnState::default();
@@ -543,8 +441,6 @@ fn caller_deltas_are_forwarded_as_partials_and_still_held() {
             text: "on today".to_string()
         }]
     );
-    // Still whole when something finally asks for it, so the partial path
-    // costs the delegation nothing.
     assert_eq!(
         caller_finished(&mut turn, None),
         vec![VoiceEvent::UserTurnEnded {
@@ -553,17 +449,12 @@ fn caller_deltas_are_forwarded_as_partials_and_still_held() {
     );
 }
 
-/// A partial with nothing in it captions nothing, so it is not sent.
 #[test]
 fn an_empty_caller_delta_reaches_nobody() {
     let mut turn = TurnState::default();
     assert!(frame(caller_said(""), &mut turn).is_empty());
 }
 
-/// **The seven-bubble regression.** The talker's own output stream has holes in
-/// it, and `TALKER_IDLE` closes its turn on every one. The frame that resumes
-/// the stream must not be read as the talker answering: it said no words, so
-/// the caller has not been judged finished by anybody.
 #[test]
 fn a_hole_in_the_talkers_audio_never_cuts_the_callers_sentence() {
     let mut turn = TurnState::default();
@@ -572,7 +463,6 @@ fn a_hole_in_the_talkers_audio_never_cuts_the_callers_sentence() {
     frame(caller_said("Why "), &mut turn);
     for _ in 0..7 {
         frame(audio.clone(), &mut turn);
-        // The stream went quiet, exactly as it did on the reported call.
         talker_went_quiet(&mut turn);
         frame(caller_said("didn't you "), &mut turn);
         let resumed = frame(audio.clone(), &mut turn);
@@ -584,7 +474,6 @@ fn a_hole_in_the_talkers_audio_never_cuts_the_callers_sentence() {
             resumed
         );
     }
-    // One sentence, still whole, still waiting for a real boundary.
     let VoiceEvent::UserTurnEnded { transcript } = caller_finished(&mut turn, None).remove(0)
     else {
         panic!("the caller's words were not held");
@@ -593,14 +482,6 @@ fn a_hole_in_the_talkers_audio_never_cuts_the_callers_sentence() {
     assert_eq!(transcript.matches("didn't you").count(), 7);
 }
 
-/// **A hole in the MIDDLE of one answer is not a new answer.** `TALKER_IDLE` is
-/// 700 ms, so a 900 ms gap ends the talker's turn and empties its accumulator.
-/// The caller said nothing in that gap, so nothing of theirs may be handed over
-/// a second time.
-///
-/// This is why the boundary reads the CALLER's accumulator and nothing else.
-/// Gating on the talker's turn being fresh would cut here, which is the same
-/// split at a higher threshold rather than the split removed.
 #[test]
 fn a_nine_hundred_millisecond_hole_in_one_answer_never_cuts_the_caller() {
     let mut turn = TurnState::default();
@@ -609,7 +490,6 @@ fn a_nine_hundred_millisecond_hole_in_one_answer_never_cuts_the_caller() {
         &mut turn,
     );
 
-    // The answer opens, and THAT is the caller's boundary.
     let opened = frame(talker_said("Because "), &mut turn);
     assert_eq!(
         opened[0],
@@ -618,14 +498,12 @@ fn a_nine_hundred_millisecond_hole_in_one_answer_never_cuts_the_caller() {
         }
     );
 
-    // 900 ms with no output of any kind, so the reader ends the turn.
     assert_eq!(talker_went_quiet(&mut turn).len(), 1);
     assert!(
         turn.talker_words.is_empty(),
         "the accumulator survived the hole"
     );
 
-    // The rest of the same answer, and not one word of the caller's with it.
     let resumed = frame(talker_said("the update needed it"), &mut turn);
     assert_eq!(
         resumed,
@@ -635,10 +513,6 @@ fn a_nine_hundred_millisecond_hole_in_one_answer_never_cuts_the_caller() {
     );
 }
 
-/// The caller speaking INTO that hole is a real boundary, and exactly one.
-///
-/// What they said is handed over whole, and nothing of the sentence before it
-/// comes back: that one was already spent when the answer opened.
 #[test]
 fn a_caller_who_speaks_into_the_hole_gets_one_boundary_for_it() {
     let mut turn = TurnState::default();
@@ -658,11 +532,6 @@ fn a_caller_who_speaks_into_the_hole_gets_one_boundary_for_it() {
     assert_eq!(resumed.len(), 2, "{:?}", resumed);
 }
 
-/// A talker that streams audio and never a word ends no caller turn, and has
-/// no turn of its own to end.
-///
-/// The honest reading: with no words there is no reply to write down, and
-/// `call.rs` took no floor for one either.
 #[test]
 fn a_talker_that_only_streams_audio_has_no_turn_to_end() {
     let mut turn = TurnState::default();
@@ -671,8 +540,6 @@ fn a_talker_that_only_streams_audio_has_no_turn_to_end() {
     assert!(talker_went_quiet(&mut turn).is_empty());
 }
 
-/// The talker answering IS its judgment that the caller stopped. No timer
-/// decides it, which is the parent plan's decision 11.
 #[test]
 fn the_talker_taking_the_floor_finishes_the_callers_turn() {
     let mut turn = TurnState::default();
@@ -687,8 +554,6 @@ fn the_talker_taking_the_floor_finishes_the_callers_turn() {
     );
 }
 
-/// Only the FIRST delta of a turn finishes the caller's. Every later one would
-/// otherwise hand over an empty utterance.
 #[test]
 fn only_the_start_of_a_talker_turn_finishes_the_callers() {
     let mut turn = TurnState::default();
@@ -704,8 +569,6 @@ fn only_the_start_of_a_talker_turn_finishes_the_callers() {
     );
 }
 
-/// A talker turn with nothing said before it hands over no utterance. A blank
-/// row would claim the caller spoke when they did not.
 #[test]
 fn a_talker_turn_with_no_caller_words_hands_over_nothing() {
     let mut turn = TurnState::default();
@@ -718,8 +581,6 @@ fn a_talker_turn_with_no_caller_words_hands_over_nothing() {
     );
 }
 
-/// Whatever ended the call, the caller said what they said. Dropping it would
-/// lose a sentence from the thread for good.
 #[test]
 fn the_socket_closing_still_hands_over_what_the_caller_said() {
     let mut turn = TurnState::default();
@@ -733,8 +594,6 @@ fn the_socket_closing_still_hands_over_what_the_caller_said() {
     );
 }
 
-/// A turn the talker was mid-way through is owed too, or its words reach no
-/// transcript.
 #[test]
 fn the_socket_closing_ends_a_turn_the_talker_was_still_speaking() {
     let mut turn = TurnState::default();
@@ -750,14 +609,6 @@ fn the_socket_closing_ends_a_turn_the_talker_was_still_speaking() {
     );
 }
 
-// Delegation, which is the whole of this protocol's tool surface.
-
-/// The ask carries an id and no words. It hands the caller's words over as the
-/// utterance, and asks for nothing in its own name.
-///
-/// **The reason is empty, and that is the fix.** It used to be the caller's
-/// transcript, which the transcript then drew back at them as something the
-/// talker said.
 #[test]
 fn a_delegation_hands_over_the_callers_words_and_then_asks() {
     let mut turn = TurnState::default();
@@ -784,12 +635,6 @@ fn a_delegation_hands_over_the_callers_words_and_then_asks() {
     );
 }
 
-/// **The caller never hears their own sentence read back.** A Live delegation
-/// composes no words, so it carries none, however long the question was.
-///
-/// `WorkDelegated` renders a reason under the talker's speaker label, and
-/// `build.rs` writes no row for a blank one. That is what keeps the caller's
-/// question out of the talker's mouth, and out of the doer's history twice.
 #[test]
 fn a_delegation_carries_no_reason_of_its_own() {
     for question in ["move my three o'clock", "", &"a".repeat(1_000)] {
@@ -815,8 +660,6 @@ fn a_delegation_carries_no_reason_of_its_own() {
     }
 }
 
-/// An ask with nothing held still reaches the doer, and says so rather than
-/// inventing a reason. Dropping it would lose the work the caller asked for.
 #[test]
 fn a_delegation_with_no_held_words_still_asks() {
     let mut turn = TurnState::default();
@@ -834,8 +677,6 @@ fn a_delegation_with_no_held_words_still_asks() {
     ));
 }
 
-/// An ask with no id can never be answered, so it is dropped with a line
-/// saying so rather than acknowledged into nothing.
 #[test]
 fn a_delegation_with_no_id_is_dropped() {
     let mut turn = TurnState::default();
@@ -846,8 +687,6 @@ fn a_delegation_with_no_id_is_dropped() {
     assert!(events.is_empty());
 }
 
-/// A long question reaches the doer whole. Only the LOG line is clipped, and a
-/// turn started on half a question is a turn answering something else.
 #[test]
 fn a_long_question_is_handed_over_whole() {
     let mut turn = TurnState::default();
@@ -867,8 +706,6 @@ fn a_long_question_is_handed_over_whole() {
     assert_eq!(transcript.chars().count(), long.chars().count());
 }
 
-// Errors and the frames the seam has no word for.
-
 #[test]
 fn an_error_frame_ends_the_call_with_what_it_said() {
     let mut turn = TurnState::default();
@@ -884,9 +721,6 @@ fn an_error_frame_ends_the_call_with_what_it_said() {
     );
 }
 
-/// One frame carries two things, and only one of them is the session dying.
-/// A refused append costs one note, and dropping a working call over it is the
-/// worse failure.
 #[test]
 fn a_refused_command_is_logged_and_never_ends_the_call() {
     let mut turn = TurnState::default();
@@ -903,8 +737,6 @@ fn a_refused_command_is_logged_and_never_ends_the_call() {
     assert!(events.is_empty(), "a refused append ended the call");
 }
 
-/// An error with nothing to say still ends the call, rather than leaving the
-/// caller listening to silence.
 #[test]
 fn an_error_frame_with_no_message_still_says_something() {
     let mut turn = TurnState::default();
@@ -917,11 +749,6 @@ fn an_error_frame_with_no_message_still_says_something() {
     );
 }
 
-/// Most of what this protocol sends narrates its own state machine, and the
-/// seam has no word for any of it.
-///
-/// `session.closed` is deliberately absent. It is the terminal frame, and
-/// `read_frame` acts on it before this ever sees it.
 #[test]
 fn the_frames_the_seam_has_no_word_for_produce_nothing() {
     let mut turn = TurnState::default();
@@ -938,15 +765,10 @@ fn the_frames_the_seam_has_no_word_for_produce_nothing() {
     }
 }
 
-// The three ways a session ends.
-
 fn text_frame(value: serde_json::Value) -> Option<Result<Message, WsError>> {
     Some(Ok(Message::Text(value.to_string())))
 }
 
-/// The terminal frame carries the final usage, so it arrives while the socket
-/// is still open. Read as ordinary narration, the reader would wait on a socket
-/// nothing more is coming down and the caller would hear silence.
 #[test]
 fn the_terminal_frame_ends_the_session_and_hands_over_what_is_held() {
     let mut turn = TurnState::default();
@@ -965,8 +787,6 @@ fn the_terminal_frame_ends_the_session_and_hands_over_what_is_held() {
     );
 }
 
-/// A socket that fails owes the same. It used to break without flushing, which
-/// lost the caller's last sentence from the thread.
 #[test]
 fn a_failed_socket_ends_the_session_and_hands_over_what_is_held() {
     let mut turn = TurnState::default();
@@ -982,8 +802,6 @@ fn a_failed_socket_ends_the_session_and_hands_over_what_is_held() {
     );
 }
 
-/// A socket that simply goes is the third way, and the reader keeps reading
-/// until one of the three lands.
 #[test]
 fn an_ordinary_frame_leaves_the_session_running() {
     let mut turn = TurnState::default();
@@ -994,28 +812,12 @@ fn an_ordinary_frame_leaves_the_session_running() {
     assert!(gone);
 }
 
-/// A frame with no type is not a frame this maps. It must not panic either.
 #[test]
 fn an_untyped_frame_produces_nothing() {
     let mut turn = TurnState::default();
     assert!(frame(serde_json::json!({ "delta": "x" }), &mut turn).is_empty());
 }
 
-/// The one test that talks to the real provider. Only it can tell us the
-/// opening payload above is still a shape the API accepts.
-///
-/// Ignored, because it needs a credential and a network. Run it deliberately:
-///
-/// ```text
-/// cargo test -p lucidos-engine --lib voice::live -- --ignored --nocapture
-/// ```
-///
-/// It opens a session and listens. A pass means the provider accepted the
-/// opening frame and held the socket open. No audio, so the call costs a
-/// handshake.
-///
-/// Skips itself with a printed line when no key is configured, rather than
-/// failing: a machine with no OpenAI key is not a broken one.
 #[tokio::test]
 #[ignore]
 async fn a_real_session_accepts_the_opening_payload() {
@@ -1046,22 +848,15 @@ async fn a_real_session_accepts_the_opening_payload() {
     session.close().await;
 }
 
-/// The engine taking the caller's words empties the reader's own copy.
-///
-/// Without it the next boundary hands the same sentence over again, and one
-/// breath draws two rows. The session reaches the accumulator through the
-/// handle it shares with the reader.
 #[test]
 fn words_the_engine_took_are_gone_from_the_reader() {
     let mut turn = TurnState::default();
     let shared = Arc::clone(&turn.caller_words);
     frame(caller_said("why didn't you tell me"), &mut turn);
 
-    // What `LiveSession::caller_words_were_taken` does.
     shared.lock().expect("caller words").clear();
 
     assert!(caller_finished(&mut turn, None).is_empty());
-    // And the next thing they say is still theirs.
     frame(caller_said("to restart it"), &mut turn);
     assert_eq!(
         caller_finished(&mut turn, None),
@@ -1071,9 +866,6 @@ fn words_the_engine_took_are_gone_from_the_reader() {
     );
 }
 
-// The session clock.
-
-/// A caller fragment that says where it sits on the session timeline.
 fn caller_said_at(text: &str, start_ms: i64) -> serde_json::Value {
     serde_json::json!({
         "type": "session.input_transcript.delta",
@@ -1083,7 +875,6 @@ fn caller_said_at(text: &str, start_ms: i64) -> serde_json::Value {
     })
 }
 
-/// A talker fragment on the same clock. Its `start_ms` is the boundary.
 fn talker_said_at(text: &str, start_ms: i64) -> serde_json::Value {
     serde_json::json!({
         "type": "session.output_transcript.delta",
@@ -1101,7 +892,6 @@ fn a_delegation_at(offset_ms: i64) -> serde_json::Value {
     })
 }
 
-/// Pull the finished utterances out of what a frame produced.
 fn utterances(events: &[VoiceEvent]) -> Vec<String> {
     events
         .iter()
@@ -1112,11 +902,6 @@ fn utterances(events: &[VoiceEvent]) -> Vec<String> {
         .collect()
 }
 
-/// **The boundary is a point on the clock, not a moment of arrival.** Words the
-/// caller said after the talker took the floor are them talking OVER the reply.
-///
-/// Swept into the turn the talker just answered, they read as part of a
-/// question that was already put.
 #[test]
 fn what_they_said_after_the_boundary_is_not_part_of_the_turn_before_it() {
     let mut turn = TurnState::default();
@@ -1126,14 +911,12 @@ fn what_they_said_after_the_boundary_is_not_part_of_the_turn_before_it() {
     let cut = frame(talker_said_at("On", 2_500), &mut turn);
     assert_eq!(utterances(&cut), vec!["What's going on".to_string()]);
 
-    // Still theirs, and still owed a turn of its own.
     assert_eq!(
         utterances(&closing_events(&mut turn)),
         vec!["never mind".to_string()]
     );
 }
 
-/// Arrival order is not timeline order, so the row is assembled by the clock.
 #[test]
 fn the_pieces_are_joined_in_the_order_they_were_spoken() {
     let mut turn = TurnState::default();
@@ -1149,10 +932,6 @@ fn the_pieces_are_joined_in_the_order_they_were_spoken() {
     );
 }
 
-/// A stream that times some pieces and not others is joined as it arrived.
-///
-/// An untimed piece sorts ahead of every timed one. Sorting a mixed set would
-/// move a word from the middle of a sentence to its front.
 #[test]
 fn a_piece_with_no_timing_does_not_jump_to_the_front() {
     let mut turn = TurnState::default();
@@ -1168,8 +947,6 @@ fn a_piece_with_no_timing_does_not_jump_to_the_front() {
     );
 }
 
-/// An ask cuts on its own place in the session, for the same reason a spoken
-/// word does.
 #[test]
 fn an_ask_cuts_the_caller_off_where_the_frame_says_it_landed() {
     let mut turn = TurnState::default();
@@ -1190,7 +967,6 @@ fn an_ask_cuts_the_caller_off_where_the_frame_says_it_landed() {
     );
 }
 
-/// The rest of what an ask was made on, out of what a frame produced.
 fn continuations(events: &[VoiceEvent]) -> Vec<String> {
     events
         .iter()
@@ -1201,13 +977,6 @@ fn continuations(events: &[VoiceEvent]) -> Vec<String> {
         .collect()
 }
 
-/// **The ask goes out on its own frame, and the tail follows it** (F1).
-///
-/// The Home call's shape: the talker asked during the caller's pause, and
-/// "finished" began after the ask but before the talker's first word. It is
-/// the rest of the asked sentence, never a turn of its own.
-///
-/// Nothing waits for it. The ask is in the delegation frame's own batch.
 #[test]
 fn the_rest_of_an_asked_sentence_continues_the_ask() {
     let mut turn = TurnState::default();
@@ -1241,10 +1010,6 @@ fn the_rest_of_an_asked_sentence_continues_the_ask() {
     );
 }
 
-/// **A tail transcribed late still continues the ask.** Input transcription
-/// runs behind the audio, so the piece can land after the reply began.
-///
-/// It began before the reply, so the clock still places it in the sentence.
 #[test]
 fn a_tail_transcribed_after_the_reply_began_still_continues_the_ask() {
     let mut turn = TurnState::default();
@@ -1258,10 +1023,6 @@ fn a_tail_transcribed_after_the_reply_began_still_continues_the_ask() {
     assert!(utterances(&next).is_empty(), "{:?}", next);
 }
 
-/// **Words said over the reply are a turn of their own**, ask or no ask.
-///
-/// The reply began at 2.3 s, so "never mind" at 2.5 s answers it. Folded into
-/// the asked sentence, it would reach the doer as part of the question.
 #[test]
 fn words_said_over_the_reply_to_an_ask_do_not_continue_it() {
     let mut turn = TurnState::default();
@@ -1275,8 +1036,6 @@ fn words_said_over_the_reply_to_an_ask_do_not_continue_it() {
     assert_eq!(utterances(&next), vec!["never mind".to_string()]);
 }
 
-/// **With no ask, a late piece continues nothing.** The talker answered on
-/// its own, so no turn exists that the piece could belong to.
 #[test]
 fn a_late_piece_after_a_reply_with_no_ask_continues_nothing() {
     let mut turn = TurnState::default();
@@ -1289,11 +1048,6 @@ fn a_late_piece_after_a_reply_with_no_ask_continues_nothing() {
     assert_eq!(utterances(&next), vec!["release".to_string()]);
 }
 
-/// **An ask made mid-reply ends its sentence where the reply began.** The
-/// talker's first word was already its judgment that the caller finished.
-///
-/// A late piece from before that word continues the ask. A piece said over
-/// the reply does not, even though the ask came after it.
 #[test]
 fn an_ask_made_mid_reply_ends_its_sentence_where_the_reply_began() {
     let mut turn = TurnState::default();
@@ -1308,8 +1062,6 @@ fn an_ask_made_mid_reply_ends_its_sentence_where_the_reply_began() {
     assert_eq!(utterances(&next), vec!["thanks".to_string()]);
 }
 
-/// **The closing socket still marks the rest of an asked sentence.** A turn
-/// running when the line drops keeps going, and its sentence is owed whole.
 #[test]
 fn the_closing_socket_still_hands_over_the_rest_of_an_asked_sentence() {
     let mut turn = TurnState::default();
@@ -1323,8 +1075,6 @@ fn the_closing_socket_still_hands_over_the_rest_of_an_asked_sentence() {
     );
 }
 
-/// The socket going takes everything, boundary or not. A piece held back for a
-/// turn that will never come is a piece lost for good.
 #[test]
 fn the_closing_socket_takes_every_piece_that_is_left() {
     let mut turn = TurnState::default();
@@ -1338,11 +1088,6 @@ fn the_closing_socket_takes_every_piece_that_is_left() {
     );
 }
 
-/// **The caller's words lead the reply they triggered, in one batch.**
-///
-/// `call.rs` reads a finished utterance as a MOVE of the conversation: it
-/// closes the talker's row and writes the caller's. Released any later, it cuts
-/// the reply it is the question for in half (ADR 0188, ADR 0198).
 #[test]
 fn the_callers_words_reach_the_seam_ahead_of_the_reply_they_triggered() {
     let mut turn = TurnState::default();

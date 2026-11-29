@@ -1,11 +1,3 @@
-//! The *fix thread*: the one coding-agent thread a red main check opens, and
-//! the *flaky fix thread* a pass with flaky tests opens.
-//!
-//! Each is an ordinary independent thread in the Lucidos repo. Its first
-//! prompt carries what failed, where to read the run, and the changes that
-//! landed in the range. Its change goes through the landing lane like any
-//! other, and when one lands the thread's check closes.
-
 use std::path::Path;
 
 use uuid::Uuid;
@@ -15,19 +7,15 @@ use crate::engine::thread_events::EngineReason;
 use crate::engine::Implementer;
 use crate::runtime::CodingAgent;
 
-/// A change that landed in a check's range, for the fix thread's prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LandedChange {
     pub(crate) thread_id: Uuid,
     pub(crate) title: String,
 }
 
-/// The model a fix thread runs on: a named cause and a short log need no more.
 const FIX_THREAD_MODEL: &str = "claude-sonnet-5-5";
-const FIX_THREAD_EFFORT: &str = "medium";
+const FIX_THREAD_EFFORT: &str = "high";
 
-/// The implementer a red check's fix thread opens on. The workspace's own
-/// default decides nothing here.
 pub(crate) fn fix_thread_implementer() -> Implementer {
     Implementer {
         coding_agent: CodingAgent::ClaudeCode,
@@ -36,12 +24,9 @@ pub(crate) fn fix_thread_implementer() -> Implementer {
     }
 }
 
-/// How many characters of the summary a fix thread's title carries.
 const TITLE_SUMMARY_CHARS: usize = 60;
-/// How many landed changes the prompt lists by name.
 const LISTED_CHANGES: usize = 30;
 
-/// The fix thread's title: what is red.
 pub(crate) fn fix_thread_title(summary: &str) -> String {
     format!(
         "Fix main: {}",
@@ -49,7 +34,6 @@ pub(crate) fn fix_thread_title(summary: &str) -> String {
     )
 }
 
-/// The flaky fix thread's title: the first flaky test, and how many more.
 pub(crate) fn flaky_fix_thread_title(flaky: &[FailedTest]) -> String {
     let first = flaky.first().map_or("", |test| test.name.as_str());
     let more = match flaky.len() {
@@ -66,8 +50,6 @@ fn cut_to_title(line: &str) -> String {
     format!("{}{ellipsis}", &line[..cut])
 }
 
-/// A fix thread to open: the thread, its first prompt and title, who runs it,
-/// and the reason its first message carries.
 pub(crate) struct FixThreadOpening {
     pub(crate) thread_id: Uuid,
     pub(crate) prompt: String,
@@ -76,8 +58,6 @@ pub(crate) struct FixThreadOpening {
     pub(crate) reason: EngineReason,
 }
 
-/// The red check's fix thread. `landed` is what landed in the check's range,
-/// or `None` when git could not list it.
 pub(crate) fn red_opening(
     red: &RedCheck,
     landed: Option<&[LandedChange]>,
@@ -92,7 +72,6 @@ pub(crate) fn red_opening(
     }
 }
 
-/// The flaky fix thread of a check that passed with flaky tests.
 pub(crate) fn flaky_opening(
     flaky: &FlakyFix,
     landed: Option<&[LandedChange]>,
@@ -107,7 +86,6 @@ pub(crate) fn flaky_opening(
     }
 }
 
-/// The fix thread's first prompt.
 pub(crate) fn build_fix_thread_prompt(
     red: &RedCheck,
     landed: Option<&[LandedChange]>,
@@ -137,7 +115,6 @@ pub(crate) fn build_fix_thread_prompt(
     prompt
 }
 
-/// The flaky fix thread's first prompt: the red prompt, framed as flaky.
 pub(crate) fn build_flaky_fix_thread_prompt(
     flaky: &FlakyFix,
     landed: Option<&[LandedChange]>,
@@ -164,7 +141,6 @@ fn push_run_url(prompt: &mut String, run_url: Option<&str>) {
     }
 }
 
-/// The range the check covered, and the changes that landed in it.
 fn push_range(
     prompt: &mut String,
     range: &CheckRange,
@@ -192,7 +168,6 @@ fn push_range(
     }
 }
 
-/// What a fix thread must not do, and what it does instead.
 const FIX_RULES: &str =
     "\nThe check runs on Linux, and the failure may be Linux only. Find the cause and \
      fix it on your own branch, with a test that fails without the fix.\n\n\
@@ -206,7 +181,6 @@ const RED_ENDING: &str = "The red closes when it lands, and the next check cover
 const FLAKY_ENDING: &str = "This thread closes when it lands, or when the maintainer \
      archives or deletes it. Adding a retry to a flaky test is no fix.";
 
-/// One entry per test: its suite, its name, and the head of its error.
 fn push_failures(prompt: &mut String, heading: &str, tests: &[FailedTest]) {
     prompt.push_str(&format!("\n{heading} ({}):\n", tests.len()));
     for test in tests {
@@ -218,8 +192,6 @@ fn push_failures(prompt: &mut String, heading: &str, tests: &[FailedTest]) {
     }
 }
 
-/// The changes whose landing merges sit on `main`'s first-parent line in
-/// `from..to`, oldest first, once per thread. `None` when git could not say.
 pub(crate) async fn landed_changes_in_range(
     pool: &sqlx::PgPool,
     repo_root: &Path,
@@ -283,8 +255,6 @@ mod tests {
         }
     }
 
-    /// The prompt names the failure, the run, the tail, the range, and each
-    /// landed change as a thread link.
     #[test]
     fn the_prompt_carries_everything_the_fix_needs() {
         let thread = Uuid::from_bytes([3; 16]);
@@ -320,7 +290,6 @@ mod tests {
         }
     }
 
-    /// The failed tests lead, and the raw tail stays out once they parsed.
     #[test]
     fn the_prompt_lists_every_failed_test_in_place_of_the_tail() {
         let mut check = red("totals only", None);
@@ -339,7 +308,6 @@ mod tests {
         assert!(!prompt.contains("totals only"));
     }
 
-    /// A timing failure is a race, and the prompt says so.
     #[test]
     fn the_prompt_forbids_the_symptom_fix_and_names_linux() {
         let prompt = build_fix_thread_prompt(&red("", None), Some(&[]), "myws");
@@ -352,8 +320,6 @@ mod tests {
         }
     }
 
-    /// The fix thread's implementer is one the pickers offer, so it cannot
-    /// rot into a refusal at the first red.
     #[test]
     fn the_fix_thread_implementer_is_one_the_backend_offers() {
         let implementer = fix_thread_implementer();

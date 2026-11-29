@@ -1,9 +1,3 @@
-//! Answering a *permission request* in words (ADR 0664).
-//!
-//! A caller can answer through their own transcript from a registered device.
-//! Only words recorded after the card opened are eligible. A clear judgment
-//! selects an option through the card's resolver and records a spoken receipt.
-
 use std::sync::Arc;
 
 use serde_json::json;
@@ -26,15 +20,14 @@ use crate::llm::judgment::{
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The one question every backend answers.
 const QUESTION_ID: &str = "pick";
 
-/// The criterion that picks nothing. No option id can collide with it: a
+/// INVARIANT: The criterion that picks nothing. No option id can collide with it: a
 /// card's ids all start with `opt-`, and a tool-permission card's with
 /// `legacy-`.
 const NO_PICK: &str = "none";
 
-/// How sure the judgment must be before words pick an option. Granting is the
+/// INVARIANT: How sure the judgment must be before words pick an option. Granting is the
 /// costly mistake, so the bar is high and a tap stays the easy path.
 pub(crate) const PICK_THRESHOLD: f64 = 0.9;
 
@@ -50,8 +43,6 @@ ask for that.";
 const NO_PICK_NOTE: &str = "The words choose none of the options clearly: they ask \
 something, hesitate, set a condition, or are about something else.";
 
-/// Words a person recorded on a thread, from a device, that may answer an open
-/// permission request there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnerWords {
     pub(crate) thread_id: Uuid,
@@ -62,8 +53,6 @@ pub(crate) struct OwnerWords {
 }
 
 impl OwnerWords {
-    /// The words a stored event carries, or `None` when it carries none a
-    /// person spoke from a device.
     pub(crate) fn from_event(
         thread_id: Uuid,
         event_id: Uuid,
@@ -99,7 +88,6 @@ impl OwnerWords {
         Self::from_event(*thread_id, emitted.event_id, emitted.seq?, event, meta)
     }
 
-    /// The device that recorded the words, as the answer's actor.
     pub(crate) fn actor(&self) -> MessageOrigin {
         MessageOrigin::Device {
             device_id: self.device_id.clone(),
@@ -113,16 +101,12 @@ impl OwnerWords {
     }
 }
 
-/// Where a pick on an open request goes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OpenCard {
-    /// A permission request's own card, answered through the question path.
     Request { tool_use_id: String },
-    /// A tool-permission card, answered through its lane's resolver.
     Tool(LegacyCard),
 }
 
-/// A permission request still waiting on its thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenRequest {
     pub(crate) card: OpenCard,
@@ -131,7 +115,7 @@ pub struct OpenRequest {
     pub(crate) request: PermissionRequest,
 }
 
-/// The newest unanswered permission request on `thread_id` asked before
+/// INVARIANT: The newest unanswered permission request on `thread_id` asked before
 /// `sequence`. Words recorded before a request was asked never answer it.
 /// Spoken words can reach a tool-permission card. A request an agent
 /// prepared uses its own answer path.
@@ -193,7 +177,6 @@ pub async fn open_request_before(
     }))
 }
 
-/// What the judgment reads: the request and the owner's words.
 pub(crate) fn judgment_state(open: &OpenRequest, words: &OwnerWords) -> serde_json::Value {
     json!({
         "request": open.question,
@@ -202,8 +185,6 @@ pub(crate) fn judgment_state(open: &OpenRequest, words: &OwnerWords) -> serde_js
     })
 }
 
-/// One choice question over the request's own options, plus one that picks
-/// nothing. Only an option the request types is offered.
 pub(crate) fn judgment_question(open: &OpenRequest) -> Vec<(String, Question)> {
     let mut criteria: Vec<(String, Option<String>)> = open
         .options
@@ -239,9 +220,6 @@ pub(crate) fn judgment_question(open: &OpenRequest) -> Vec<(String, Question)> {
     )]
 }
 
-/// The option the answers pick, or `None`. A missing answer, the no-pick
-/// criterion, an option the request does not type, and a pick below
-/// [`PICK_THRESHOLD`] all pick nothing.
 pub(crate) fn picked_option(answers: &Answers, open: &OpenRequest) -> Option<String> {
     let answer = answers.choice(QUESTION_ID)?;
     let option = answer.choice.as_str();
@@ -251,8 +229,6 @@ pub(crate) fn picked_option(answers: &Answers, open: &OpenRequest) -> Option<Str
     (answer.probability(option) >= PICK_THRESHOLD).then(|| option.to_string())
 }
 
-/// Ask `judge` which option `words` choose, recording the call on the thread.
-/// A failed call picks nothing.
 pub(crate) async fn judge_words<J: JudgmentProvider + ?Sized>(
     capture: &AuxCapture,
     judge: &J,
@@ -274,8 +250,6 @@ pub(crate) async fn judge_words<J: JudgmentProvider + ?Sized>(
     }
 }
 
-/// Whether `device_id` is a device registered to this workspace. A failed
-/// lookup is a no: an unknown never grants.
 async fn registered(pool: &sqlx::PgPool, device_id: &str) -> bool {
     match crate::core::DeviceStore::is_registered(pool, device_id).await {
         Ok(registered) => registered,
@@ -287,9 +261,6 @@ async fn registered(pool: &sqlx::PgPool, device_id: &str) -> bool {
 }
 
 impl LucidosEngine {
-    /// Answer the open permission request `words` may pick an option of. Does
-    /// nothing when no request is open, the device is unknown, or the words
-    /// pick nothing.
     pub(crate) async fn answer_permission_in_words(self: &Arc<Self>, words: OwnerWords) {
         let open = match open_request_before(self.pool(), words.thread_id, words.sequence).await {
             Ok(Some(open)) => open,
@@ -365,8 +336,6 @@ impl LucidosEngine {
     }
 }
 
-/// Spawn the consumer that reads every person's words for an open permission
-/// request. Ends when the bus closes.
 pub fn spawn(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
     let rx = engine.event_bus.subscribe();
     tokio::spawn(async move {
@@ -375,8 +344,6 @@ pub fn spawn(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
         while let Some(result) = stream.next().await {
             let emitted = match result {
                 Ok(emitted) => emitted,
-                // The words are still on the thread as a message, and a tap
-                // still answers. Only the words' pick is lost.
                 Err(BroadcastStreamRecvError::Lagged(n)) => {
                     crate::log_legacy!(
                         "[Permission] Broadcast lagged by {n} events, so words among them \

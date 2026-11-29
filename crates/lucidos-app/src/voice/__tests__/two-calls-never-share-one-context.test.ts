@@ -2,29 +2,29 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { SAMPLE_RATE_HZ } from '../pcm';
 import type { AudioDevice, CallPorts } from '../ports';
 
-vi.mock('../captureWorklet', async (importOriginal) => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  captureWorkletUrl: () => 'blob:capture-worklet',
-}));
-
 const NOTHING = (): void => undefined;
 const A_LITTLE_AUDIO = new ArrayBuffer(4);
 
-function graphNode(): { connect: () => void; disconnect: () => void } {
-  return { connect: NOTHING, disconnect: NOTHING };
+function graphNode() {
+  return { connect: vi.fn<(target: unknown) => void>(), disconnect: NOTHING };
 }
 
 let contexts: FakeAudioContext[] = [];
+let rates: number | undefined;
+let worklets: FakeWorkletNode[] = [];
 
 class FakeAudioContext {
   readonly sampleRate: number;
   state: 'suspended' | 'running' | 'closed' = 'suspended';
   currentTime = 0;
   destination = graphNode();
-  audioWorklet = { addModule: (): Promise<void> => Promise.resolve() };
+  audioWorklet = { addModule: vi.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined) };
+  source = graphNode();
+  gains: ReturnType<FakeAudioContext['makeGain']>[] = [];
+  chunks: ReturnType<FakeAudioContext['makeChunk']>[] = [];
 
   constructor(options?: { sampleRate?: number }) {
-    this.sampleRate = options?.sampleRate ?? 44_100;
+    this.sampleRate = rates ?? options?.sampleRate ?? 44_100;
     contexts.push(this);
   }
 
@@ -46,11 +46,17 @@ class FakeAudioContext {
 
   createMediaStreamSource(): unknown {
     this.live();
-    return graphNode();
+    return this.source;
   }
 
-  createGain(): unknown {
+  createGain() {
     this.live();
+    const node = this.makeGain();
+    this.gains.push(node);
+    return node;
+  }
+
+  private makeGain() {
     const gain = {
       value: 1,
       cancelScheduledValues: NOTHING,
@@ -67,23 +73,35 @@ class FakeAudioContext {
 
   createBufferSource(): unknown {
     this.live();
+    const node = this.makeChunk();
+    this.chunks.push(node);
+    return node;
+  }
+
+  private makeChunk() {
     return { buffer: null, onended: null, start: NOTHING, stop: NOTHING, ...graphNode() };
   }
 }
 
 class FakeWorkletNode {
   port: { onmessage: ((event: MessageEvent) => void) | null } = { onmessage: null };
-  connect = NOTHING;
+  connect = graphNode().connect;
   disconnect = NOTHING;
+
+  constructor() {
+    worklets.push(this);
+  }
 }
 
-let mics: { grant: () => void; refuse: (err: unknown) => void }[] = [];
+let mics: { grant: () => void; refuse: (err: unknown) => void; stop: () => void }[] = [];
 
 function getUserMedia(): Promise<unknown> {
   return new Promise((resolve, reject) => {
+    const stop = vi.fn();
     mics.push({
-      grant: () => resolve({ getTracks: () => [{ stop: NOTHING }] }),
+      grant: () => resolve({ getTracks: () => [{ stop }] }),
       refuse: reject,
+      stop,
     });
   });
 }
@@ -103,6 +121,8 @@ describe('one context per call', () => {
   beforeEach(async () => {
     contexts = [];
     mics = [];
+    rates = undefined;
+    worklets = [];
     vi.stubGlobal('AudioContext', FakeAudioContext);
     vi.stubGlobal('AudioWorkletNode', FakeWorkletNode);
     vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
@@ -114,11 +134,81 @@ describe('one context per call', () => {
     vi.unstubAllGlobals();
   });
 
-  it('runs the call on the very context the press woke', () => {
+  it('creates and resumes the context before the press handler returns', async () => {
     ports.prime();
-    void ports.openAudio(NOTHING, null);
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0].state).toBe('running');
+    const opening = ports.openAudio(NOTHING, null);
     expect(contexts).toHaveLength(1);
     expect(contexts[0].sampleRate).toBe(SAMPLE_RATE_HZ);
+    mics[0].grant();
+    await (await opening).close();
+  });
+
+  it('keeps the capture worklet blob URL fetchable across consecutive openAudio calls', async () => {
+    const first = ports.openAudio(NOTHING, null);
+    mics[0].grant();
+    await (await first).close();
+
+    const second = ports.openAudio(NOTHING, null);
+    mics[1].grant();
+    await (await second).close();
+
+    const firstUrl = contexts[0].audioWorklet.addModule.mock.calls[0]?.[0];
+    const secondUrl = contexts[1].audioWorklet.addModule.mock.calls[0]?.[0];
+    expect(firstUrl).toMatch(/^blob:/);
+    expect(secondUrl).toBe(firstUrl);
+    const source = await fetch(secondUrl!).then((response) => response.text());
+    expect(source).toContain('registerProcessor');
+  });
+
+  it('refuses a browser that ignores the requested rate before opening the microphone', async () => {
+    rates = 48_000;
+    const opening = ports.openAudio(NOTHING, null);
+    expect(mics).toHaveLength(0);
+    await expect(opening).rejects.toThrow(/48000.*24000/);
+    ports.release();
+  });
+
+  it('keeps the capture worklet connected to the destination through a muted gain', async () => {
+    const opening = ports.openAudio(NOTHING, null);
+    mics[0].grant();
+    const device = await opening;
+    const [context] = contexts;
+    const [muted, speaker] = context.gains;
+    const [capture] = worklets;
+    expect(context.source.connect.mock.calls[0]?.[0]).toBe(capture);
+    expect(capture.connect.mock.calls[0]?.[0]).toBe(muted);
+    expect(muted.gain.value).toBe(0);
+    expect(muted.connect.mock.calls[0]?.[0]).toBe(context.destination);
+
+    device.play(A_LITTLE_AUDIO);
+    device.play(A_LITTLE_AUDIO);
+    expect(context.chunks).toHaveLength(2);
+    for (const chunk of context.chunks) {
+      expect(chunk.connect.mock.calls[0]?.[0]).toBe(speaker);
+    }
+    await device.close();
+  });
+
+  it.each(['worklet load', 'context resume', 'gain connection'])('stops the stream when %s fails', async (step) => {
+    const opening = ports.openAudio(NOTHING, null);
+    const [context] = contexts;
+    const failure = new Error(step);
+    if (step === 'worklet load') context.audioWorklet.addModule.mockRejectedValueOnce(failure);
+    if (step === 'context resume') vi.spyOn(context, 'resume').mockRejectedValueOnce(failure);
+    if (step === 'gain connection') {
+      const createGain = context.createGain.bind(context);
+      vi.spyOn(context, 'createGain').mockImplementation(() => {
+        const node = createGain();
+        node.connect.mockImplementationOnce(() => { throw failure; });
+        return node;
+      });
+    }
+    mics[0].grant();
+    await expect(opening).rejects.toThrow();
+    expect(mics[0].stop).toHaveBeenCalledOnce();
+    ports.release();
   });
 
   it('a stale call closing its device leaves a live call speaking', async () => {

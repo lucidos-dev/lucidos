@@ -1,6 +1,3 @@
-//! In-memory inbox for `POST /api/v1/presence-pong`. See
-//! `system-knowhow/notifications/3-the-presencecheck-protocol.md` §3 for the protocol.
-
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -10,13 +7,12 @@ use uuid::Uuid;
 
 use crate::scheduler::PresenceOutcome;
 
-/// Slots older than this are swept on the next `expect()` call. The
+/// INVARIANT: Slots older than this are swept on the next `expect()` call. The
 /// PresenceCheck deadline (`scheduler::push::DEADLINE_MS`) sits well
 /// under this; 5 s leaves plenty of headroom for a slow tokio scheduler
 /// tick while bounding leak size to "almost nothing" in steady state.
 const STALE_SLOT_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The page's response to a `SystemEvent::PresenceCheck`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PresencePongRequest {
     pub notification_id: Uuid,
@@ -24,16 +20,12 @@ pub struct PresencePongRequest {
     pub outcome: PresenceOutcome,
 }
 
-/// Collected pong for a single notification, owned by the tracker until
-/// the fan-out code decides.
 #[derive(Debug, Clone)]
 pub struct PresencePong {
     pub device_id: String,
     pub outcome: PresenceOutcome,
 }
 
-/// Spec §2 Step A: push_allowed iff no pong reports that the page already
-/// handled the notification in the app.
 pub fn decide_push_allowed(pongs: &[PresencePong]) -> bool {
     !pongs.iter().any(|p| p.outcome.suppresses_push())
 }
@@ -42,12 +34,9 @@ struct PendingSlot {
     pongs: Vec<PresencePong>,
     notify: Arc<Notify>,
     expected: usize,
-    /// `Some(push_allowed)` once [`PresenceTracker::decide`] ran. The slot
+    /// INVARIANT: `Some(push_allowed)` once [`PresenceTracker::decide`] ran. The slot
     /// stays until the sweep, so a late pong can tell what it missed.
     decided: Option<bool>,
-    /// Wall-clock instant the slot was registered. Used to sweep slots,
-    /// decided or not (a panicked fan-out task never decides), so the
-    /// HashMap doesn't grow unbounded.
     inserted_at: Instant,
 }
 
@@ -66,16 +55,10 @@ impl PresenceTracker {
         Self::default()
     }
 
-    /// Register interest in pongs for `notification_id`. `expected_pongs`
-    /// is the number of candidate devices the engine resolved at fan-out
-    /// time. The waiter wakes early when that many pongs arrive, or at the
-    /// first one that suppresses the push, since that settles the decision.
     pub fn expect(&self, notification_id: Uuid, expected_pongs: usize) -> Arc<Notify> {
         let notify = Arc::new(Notify::new());
         let mut g = self.inner.lock().unwrap();
 
-        // Sweep old slots, decided or not. Bounds the HashMap so a panicking
-        // fan-out task that never decides doesn't leak forever.
         let cutoff = Instant::now() - STALE_SLOT_AFTER;
         g.pending.retain(|_, slot| slot.inserted_at > cutoff);
 
@@ -93,8 +76,6 @@ impl PresenceTracker {
             )
             .is_some();
         if existed {
-            // UUIDs are collision-free in practice; if this fires the
-            // fan-out is being invoked twice for the same id (upstream bug).
             crate::log_legacy!(
                 "[PresenceTracker] expect() overwrote an existing slot for {} \
                  — dropped any pongs collected so far",
@@ -104,14 +85,7 @@ impl PresenceTracker {
         notify
     }
 
-    /// Record one pong. A pong after the decision, or for an unknown id, is
-    /// discarded per spec §3 "Failure handling", and the HTTP handler always
-    /// returns 200. A suppressing one that missed a push-allowed decision is
-    /// logged: that page handled the notification, and the push went out too.
     pub fn record(&self, req: PresencePongRequest) {
-        // Clone the Notify out of the slot so we drop the mutex before
-        // signalling — keeps the lock release decoupled from any spurious
-        // work `notify_one()` might do.
         let notify = {
             let mut g = self.inner.lock().unwrap();
             let Some(slot) = g.pending.get_mut(&req.notification_id) else {
@@ -140,7 +114,7 @@ impl PresenceTracker {
                 None
             }
         };
-        // notify_one stores a permit, so a wakeup arriving before the
+        // INVARIANT: notify_one stores a permit, so a wakeup arriving before the
         // waiter calls .notified() is preserved — using notify_waiters()
         // here would lose the wakeup and burn the full deadline.
         if let Some(n) = notify {
@@ -148,9 +122,6 @@ impl PresenceTracker {
         }
     }
 
-    /// Decide `push_allowed` for `notification_id` from the pongs recorded so
-    /// far, and close the slot to further pongs in the same step. An unknown
-    /// id has no pongs, so the push goes out.
     pub fn decide(&self, notification_id: Uuid) -> bool {
         let mut g = self.inner.lock().unwrap();
         let Some(slot) = g.pending.get_mut(&notification_id) else {
@@ -200,9 +171,6 @@ mod tests {
 
     #[test]
     fn s3_late_pong_after_decide_never_reopens_it() {
-        // Spec §3 — pongs arriving after the decision ack 200 (race is normal).
-        // Both directions: a late shown pong cannot take back a push that went
-        // out, and a late not_shown one cannot undo a suppression.
         let tracker = PresenceTracker::new();
         let pushed = Uuid::new_v4();
         tracker.expect(pushed, 1);
@@ -221,8 +189,6 @@ mod tests {
 
     #[tokio::test]
     async fn s3_all_candidates_pong_short_circuits_deadline() {
-        // When every expected device pongs, the waiter wakes immediately
-        // instead of waiting out the deadline.
         let tracker = PresenceTracker::new();
         let nid = Uuid::new_v4();
         let notify = tracker.expect(nid, 2);
@@ -236,7 +202,6 @@ mod tests {
             }
         });
 
-        // Give the waiter a chance to register.
         tokio::task::yield_now().await;
         tracker.record(req(nid, "dev-1", NotShown));
         tracker.record(req(nid, "dev-2", NotShown));
@@ -247,20 +212,12 @@ mod tests {
 
     #[tokio::test]
     async fn s3_pong_arriving_before_waiter_does_not_lose_wakeup() {
-        // Regression: an earlier impl used notify_waiters(), which only
-        // wakes CURRENT waiters. In the realistic flow (expect → emit
-        // SSE → SDK pong round-trip → record → tokio task picks up
-        // .notified()), pongs can land before the fan-out code calls
-        // .notified(). notify_one() stores a permit so the wakeup
-        // survives the gap.
         let tracker = PresenceTracker::new();
         let nid = Uuid::new_v4();
         let notify = tracker.expect(nid, 1);
 
-        // Record BEFORE any waiter exists.
         tracker.record(req(nid, "dev-1", NotShown));
 
-        // Now wait — must resolve immediately, not block for the timeout.
         tokio::time::timeout(std::time::Duration::from_millis(100), notify.notified())
             .await
             .expect("wakeup must survive the pre-await pong");
@@ -319,9 +276,6 @@ mod tests {
 
     #[test]
     fn s3_expect_sweeps_stale_slots() {
-        // The pending map must not grow unbounded if decide() is never
-        // called (e.g. fan-out task panics after expect + emit).
-        // A decided slot stays to answer late pongs, so it must age out too.
         let tracker = PresenceTracker::new();
         let stale_nid = Uuid::new_v4();
         let decided_nid = Uuid::new_v4();
@@ -329,8 +283,6 @@ mod tests {
         tracker.expect(decided_nid, 1);
         tracker.decide(decided_nid);
 
-        // Manually age the slots past the sweep cutoff so we don't sleep
-        // for STALE_SLOT_AFTER in a unit test.
         {
             let mut g = tracker.inner.lock().unwrap();
             for nid in [stale_nid, decided_nid] {
@@ -339,7 +291,6 @@ mod tests {
             }
         }
 
-        // The next expect() sweeps stale entries.
         let fresh_nid = Uuid::new_v4();
         tracker.expect(fresh_nid, 1);
 

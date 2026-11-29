@@ -12,6 +12,7 @@ pub(crate) struct ListFilters<'a> {
     pub source: Option<&'a str>,
     pub limit: Option<u32>,
     pub parent: Option<String>,
+    pub parents: Option<&'a str>,
     pub has_draft: Option<bool>,
     pub change_state: Option<String>,
 }
@@ -166,8 +167,7 @@ pub(crate) fn cmd_archive(ws: &Workspace, thread: &str) -> Result<(), BoxError> 
     if target.is_empty() || target.contains(['/', '?', '#']) || target.contains(char::is_whitespace)
     {
         return Err(format!(
-            "--thread takes `current` or a child thread's uuid, and '{target}' is neither. \
-             Run `lucidos threads list --my-children` to find a child's id."
+            "--thread takes `current` or a thread UUID, and '{target}' is neither."
         )
         .into());
     }
@@ -299,6 +299,9 @@ pub(crate) fn build_query_params(filters: &ListFilters<'_>) -> Vec<(&'static str
         if !trimmed.is_empty() {
             params.push(("parent", trimmed.to_string()));
         }
+    }
+    if let Some(parents) = filters.parents {
+        params.push(("parents", parents.to_string()));
     }
     if let Some(d) = filters.has_draft {
         params.push(("has_draft", d.to_string()));

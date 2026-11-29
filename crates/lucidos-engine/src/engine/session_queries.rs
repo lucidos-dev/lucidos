@@ -1,10 +1,8 @@
-//! Worktree and resume lookups shared with the engine.
-
 use std::path::{Path, PathBuf};
 
 use super::git_ops::{find_worktree_for_branch, short_thread_id, worktrees_dir, WorktreeLookup};
 
-/// Keeps a session-id lookup (bound to `thread_id = $1`) to events after the
+/// INVARIANT: Keeps a session-id lookup (bound to `thread_id = $1`) to events after the
 /// thread's newest `SessionEnded { StaleResume }`. That event proves every
 /// earlier id unresumable, and the fresh retry records its own id after it.
 /// Without the filter, a retry that auto-detects its sid picks the dead one
@@ -14,22 +12,10 @@ pub const AFTER_LAST_STALE_RESUME_SQL: &str = "sequence > COALESCE(( \
      WHERE thread_id = $1 AND event_type = 'SessionEnded' \
        AND payload->>'reason' = 'stale_resume'), 0)";
 
-/// Generate the deterministic per-thread worktree directory:
-/// `<workspace>/.lucidos/worktrees/thread-<short_thread_id>`.
-///
-/// Phase 6.1 of the CC resume architecture: every thread owns one persistent
-/// worktree, so the path is derived from the thread id rather than a random
-/// per-spawn UUID. The short prefix is for readability, and the thread's
-/// branch carries the same one. Collisions are avoided by the per-workspace
-/// scope (the namespace is effectively `(workspace, thread)`), and the full
-/// `thread_id` is recorded in `CodingAgentIdled.worktree_path` so lookups are
-/// unambiguous.
 pub fn deterministic_worktree_path(workspace_path: &Path, thread_id: uuid::Uuid) -> PathBuf {
     worktrees_dir(workspace_path).join(format!("thread-{}", short_thread_id(thread_id)))
 }
 
-/// Read the worktree path from the thread's latest `CodingAgentIdled`. First
-/// turns and idle events without a recorded path return `None`.
 pub async fn lookup_latest_worktree_path(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,
@@ -59,23 +45,6 @@ pub async fn lookup_latest_worktree_path(
     .map(PathBuf::from)
 }
 
-/// Resolve the worktree path for the next CC spawn on `thread_id`.
-///
-/// Resolution order:
-/// 1. The most-recent `CodingAgentIdled` event's `worktree_path` payload
-///    field. This is the fast, deterministic path: every CC turn after
-///    Phase 6.1 stamps it.
-/// 2. `git worktree list --porcelain` filtered to the thread's branch
-///    (if known). Covers legacy threads whose `CodingAgentIdled` events
-///    predate the `worktree_path` field but whose worktree still exists
-///    on disk.
-/// 3. The new deterministic path
-///    `<workspace>/.lucidos/worktrees/thread-<short>`. Used for the
-///    truly-first turn of a thread and for legacy threads whose worktree
-///    has already been cleaned up.
-///
-/// The returned path is not guaranteed to exist on disk — callers must
-/// check and create the worktree when missing (see `run_session.rs`).
 pub async fn resolve_worktree_path(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,
@@ -104,9 +73,6 @@ pub async fn resolve_worktree_path(
                 return path;
             }
             WorktreeLookup::NotFound => {}
-            // Same fallback as NotFound, and the log is what tells them apart.
-            // Step 3 below only computes a path, and the caller checks it on
-            // disk before using it, so nothing destructive rides on this.
             WorktreeLookup::Unknown => log_legacy!(
                 "[AgentSession] git worktree list gave no answer for thread {} branch {}; falling back to the deterministic path",
                 thread_id,
@@ -124,8 +90,6 @@ pub async fn resolve_worktree_path(
     path
 }
 
-/// The branch the thread's latest session ran on. `None` when no session
-/// recorded one, or the lookup failed.
 pub async fn lookup_session_branch_for_thread(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,
@@ -151,18 +115,6 @@ pub async fn lookup_session_branch_for_thread(
     .flatten()
 }
 
-/// Look up the most recent "originating event" id for a thread — the event
-/// whose id every event in the latest turn carries as `request_event_id`.
-/// Used by abort/recovery paths to stamp `request_event_id` on
-/// ResponseAborted so the rerun and frontend exchange grouping can find the
-/// right turn to anchor.
-///
-/// Callers pass the canonical list for their channel:
-/// - Chat / trigger: `CHAT_ORIGINATING_EVENT_TYPES` (MR / TriggerStarted / CTC)
-/// - CC: `CC_ORIGINATING_EVENT_TYPES` (chat list + CodingAgentUserMessageSent)
-///
-/// Both lists include `ChildThreadCompleted` because either agent can wake
-/// from a finished child — see the constants' docs.
 pub async fn latest_originating_event_id(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,
@@ -197,7 +149,7 @@ pub async fn latest_originating_event_id(
         .flatten()
 }
 
-/// Return the most-recent CC session id recorded for a thread, so the spawn /
+/// INVARIANT: Return the most-recent CC session id recorded for a thread, so the spawn /
 /// recovery paths can `--resume` the existing conversation instead of starting
 /// fresh.
 ///
@@ -256,12 +208,6 @@ async fn lookup_latest_session_id_where(
     .filter(|s| !s.is_empty())
 }
 
-/// Claude Code's default config dir when `CLAUDE_CONFIG_DIR` is unset: `$HOME/.claude`.
-///
-/// Record the effective config directory for a fresh session without
-/// `CLAUDE_CONFIG_DIR`. This keeps later resumes in the same directory if the
-/// user changes their configuration. If discovery fails, recovery can start a
-/// fresh session. Returns `None` when the home directory is unset.
 pub fn default_claude_config_dir() -> Option<String> {
     std::env::var_os("HOME").map(|home| {
         std::path::Path::new(&home)
@@ -271,7 +217,7 @@ pub fn default_claude_config_dir() -> Option<String> {
     })
 }
 
-/// The `CLAUDE_CONFIG_DIR` a spawn with these user variables would run under,
+/// INVARIANT: The `CLAUDE_CONFIG_DIR` a spawn with these user variables would run under,
 /// before any pin. The user-managed variable wins, then what Claude Code
 /// inherits from the engine's own env. `None` means unset. An empty user value
 /// still overrides the inherited one, and Claude Code reads empty as unset.
@@ -282,7 +228,6 @@ pub fn live_claude_config_dir(user_env_vars: &[(String, String)]) -> Option<Stri
     }
 }
 
-/// Get a fallback description for a change proposal: thread title if available, else branch name.
 pub async fn change_description_fallback(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,

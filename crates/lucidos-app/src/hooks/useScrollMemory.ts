@@ -1,4 +1,4 @@
-import { ANCHOR_PREFIX, ROW_PREFIX, LINE_PREFIX, LIVE_EDGE_VALUE, readSavedScroll, type SavedScroll } from '../store/savedScroll';
+import { ANCHOR_PREFIX, ROW_PREFIX, LINE_PREFIX, LIVE_EDGE_VALUE, readSavedScroll, writeSavedScroll, type SavedScroll } from '../store/savedScroll';
 export { LIVE_EDGE_VALUE, parseSavedScroll, readSavedScroll, type SavedScroll } from '../store/savedScroll';
 import { useEffect, useRef } from 'preact/hooks';
 import type { RefObject } from 'preact';
@@ -275,7 +275,7 @@ export function attachScrollMemory(
     lastSaved = next;
     hasWritten = true;
     try {
-      localStorage.setItem(key, next);
+      writeSavedScroll(key, next);
     } catch {  }
   };
 

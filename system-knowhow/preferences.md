@@ -1,6 +1,6 @@
 ---
 name: Preferences
-description: The preferences (Settings) the Lucidos Agent reads and changes with get_preferences / set_preference: theme mode, language, timezone, push, welcome message, chat model, reasoning effort, UI scale, font and more, with allowed values, defaults and global-vs-device scope.
+description: The preferences (Settings) the Lucidos Agent reads and changes with get_preferences / set_preference: theme, language, timezone, push, chat models, UI scale, font and public webhook URL. Includes allowed values, defaults and scope.
 ---
 
 # Preferences (Settings the agent can change)

@@ -1,4 +1,4 @@
-//! The engine task that runs the landing lane.
+//! INVARIANT: The engine task that runs the landing lane.
 //!
 //! One task owns the [`Lane`] and takes one message at a time, so the queue,
 //! the batch and every pass agree without a lock. Apply hands a change in and
@@ -49,82 +49,62 @@ use crate::engine::thread_events::{EventMeta, MessageOrigin, ThreadEvent, Unqueu
 use crate::engine::until_restored::UntilRestored;
 use crate::engine::{ApplyResult, ApplyStatus, LucidosEngine};
 
-/// A change an Apply hands to the lane, read under its claim.
 pub(crate) struct Submission {
     pub(crate) change: Change,
     pub(crate) claim: ApplyClaim,
     pub(crate) actor: Option<MessageOrigin>,
-    /// The commit the lane lands. A change already queued keeps the snapshot
-    /// it was queued at, whatever this says.
     pub(crate) snapshot_sha: String,
 }
 
-/// What the lane answers an Apply. Every `Err` was already announced as a
-/// `ChangeApplyFailed`, as `apply_change` promises.
 pub(crate) type LaneAnswer = Result<ApplyResult, String>;
 
 pub(crate) enum LaneMsg {
     SettingChanged,
     Submit(Box<Submission>, oneshot::Sender<LaneAnswer>),
-    /// A run on the lane thread ended, and its completion decided how.
     ThreadEnded {
         batch_id: Uuid,
         thread_id: Uuid,
         end: LaneThreadEnd,
     },
-    /// The lane thread is free after a clean finish. The hold keeps a new run
+    /// INVARIANT: The lane thread is free after a clean finish. The hold keeps a new run
     /// off it while the batch lands.
     Land {
         batch_id: Uuid,
         hold: Box<SpawnClaim>,
     },
-    /// Cancel from the lane: the batch fails whole.
     Cancel {
         batch_id: Uuid,
         actor: Option<MessageOrigin>,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// A thread was archived or deleted. When it is the open batch's lane
-    /// thread, the batch fails whole, as after a Cancel.
     ThreadClosed {
         thread_id: Uuid,
         actor: Option<MessageOrigin>,
     },
-    /// Discard or Set aside resolved the change.
     Withdrawn(Uuid, UnqueueReason),
-    /// A waiting member's apply claim went free after a pass found it held,
-    /// or a pass could not read its row. The waiting pass runs again.
     ClaimReleased(Uuid),
-    /// `origin` answered the follow task. A landing that waited for it tries
-    /// again.
     OriginAnswered,
     MainFollowed(String),
-    /// The user removed a waiting change from the lane.
     Remove {
         change_id: Uuid,
         actor: Option<MessageOrigin>,
         reply: oneshot::Sender<Result<(), LaneRemoval>>,
     },
-    /// Apply All was canceled: its members leave the lane. The reply names
+    /// INVARIANT: Apply All was canceled: its members leave the lane. The reply names
     /// the members the lane held, so Apply All leaves their threads alone.
     CancelMembers {
         change_ids: Vec<Uuid>,
         actor: Option<MessageOrigin>,
         reply: oneshot::Sender<Vec<Uuid>>,
     },
-    /// An Apply All press started handing changes over.
     PressOpened(Uuid),
-    /// That press has nothing left to hand over.
     PressSubmitted(Uuid),
-    /// Recovery rebuilt the lane from events. The driver handles nothing
+    /// INVARIANT: Recovery rebuilt the lane from events. The driver handles nothing
     /// before it (`UntilRestored`).
     Restored(Box<LaneRestore>),
-    /// The hold on clean arrivals for this batch reached its cap.
     HoldCapReached(Uuid),
 }
 
-/// How long the lane holds clean arrivals for one batch that hardens again
-/// after a catch-up (ADR 0694).
 const ARRIVAL_HOLD_CAP: Duration = Duration::from_secs(15 * 60);
 
 const QUEUED_BEHIND_BATCH: &str = "Queued in the landing lane. It would not merge cleanly onto \
@@ -140,15 +120,10 @@ const WAITING_FOR_ORIGIN: &str = "Queued in the landing lane. origin did not tak
 const LANDING_FAILED: &str = "The landing lane could not land this change";
 const CANCELED: &str = "Canceled from the landing lane.";
 const REMOVED: &str = "Removed from the landing lane.";
-/// Why a restart takes out a member whose failed batch never unqueued it.
 const BATCH_FAILED_BEFORE_RESTART: &str = "Its lane batch failed before the engine restarted.";
-/// Why the lane branch needs no plan of its own: each member cleared the
-/// plan floor at its own Apply.
 const LANE_PLAN_REASON: &str = "Lane batch: integrates changes whose own plans were \
      cleared at Apply.";
 
-/// One member of a clean pass or of the resolving batch, with everything its
-/// landing announces. It carries the member's apply claim.
 struct PassMember {
     member: LaneMember,
     local: Option<LocalPassMember>,
@@ -166,35 +141,25 @@ struct Driver {
     repo_root: PathBuf,
     workspace: PathBuf,
     lane: Lane,
-    /// Who pressed Apply for each waiting member, so its landing names them.
     actors: HashMap<Uuid, Option<MessageOrigin>>,
-    /// The resolving batch's members, each under the apply claim the lane
-    /// holds from batch start until the batch lands or fails (ADR 0442).
     held: HashMap<Uuid, PassMember>,
-    /// The batch being landed: from its lane thread's clean finish until it
+    /// INVARIANT: The batch being landed: from its lane thread's clean finish until it
     /// lands, fails, or goes back to its lane thread for a catch-up turn.
     landing: Option<Uuid>,
-    /// Why `origin` could not take the last landing. Cleared by the next
-    /// landing it takes (ADR 0589).
     waiting_for_origin: Option<String>,
     multiple_landers: bool,
-    /// A batch whose lane thread finished, waiting for `origin` to land, with
-    /// its lane thread.
     batch_waiting_for_origin: Option<(Uuid, Uuid)>,
     remote_batch_failure: Option<BatchFailure>,
-    /// Waiting members a pass returned because `origin` refused it. They pass
+    /// INVARIANT: Waiting members a pass returned because `origin` refused it. They pass
     /// again when `origin` answers, even while a batch holds the queue.
     origin_waiters: HashSet<Uuid>,
-    /// Members the hold cap released while their apply claim was busy. They
+    /// INVARIANT: Members the hold cap released while their apply claim was busy. They
     /// pass once the claim frees, even while a batch holds the queue.
     cap_owed: HashSet<Uuid>,
-    /// Every message waits here until recovery restored the lane.
     until_restored: UntilRestored<LaneMsg>,
 }
 
 impl LucidosEngine {
-    /// Hand a message to the lane. A closed channel drops it: the events
-    /// already written let recovery rebuild the lane at the next start.
     pub(crate) fn notify_landing_lane(&self, msg: LaneMsg) {
         if self.landing_lane_tx.send(msg).is_err() {
             log_legacy!(
@@ -203,9 +168,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Queue a change and wait for the lane's answer: `Applied` when it
-    /// landed in the clean pass, `Queued` when it waits or resolves. A
-    /// `Queued` change's Apply All press stops waiting on it, whoever queued it.
     pub(crate) async fn submit_to_landing_lane(&self, submission: Submission) -> LaneAnswer {
         let change_id = submission.change.id;
         let (reply, answer) = oneshot::channel();
@@ -219,7 +181,6 @@ impl LucidosEngine {
         answer
     }
 
-    /// Report how a run on a lane thread ended. Its completion calls this.
     pub fn report_lane_thread_end(&self, batch_id: Uuid, thread_id: Uuid, end: LaneThreadEnd) {
         self.notify_landing_lane(LaneMsg::ThreadEnded {
             batch_id,
@@ -228,8 +189,6 @@ impl LucidosEngine {
         });
     }
 
-    /// Cancel the resolving batch `batch_id`: it fails whole, and its lane
-    /// thread stops. `Err` when no such batch is resolving.
     pub async fn cancel_lane_batch(
         &self,
         batch_id: Uuid,
@@ -246,8 +205,6 @@ impl LucidosEngine {
             .unwrap_or_else(|_| Err("The landing lane stopped before it answered.".into()))
     }
 
-    /// Remove a waiting change from the lane. `Err` when the lane stopped
-    /// before it answered; the inner `Err` when the change may not go.
     pub async fn remove_from_landing_lane(
         &self,
         change_id: Uuid,
@@ -264,9 +221,6 @@ impl LucidosEngine {
             .map_err(|_| "The landing lane stopped before it answered.".to_string())
     }
 
-    /// Take canceled Apply All members out of the lane: a waiting one leaves,
-    /// and the open batch fails whole when it holds one. Returns the members
-    /// the lane held. Empty when the lane stopped before it answered.
     pub(crate) async fn cancel_lane_members(
         &self,
         change_ids: Vec<Uuid>,
@@ -281,24 +235,18 @@ impl LucidosEngine {
         answer.await.unwrap_or_default()
     }
 
-    /// An Apply All press starts handing changes over. Until it is submitted
-    /// the lane opens no batch, so the press's conflicts resolve in one.
     pub(crate) fn open_lane_press(&self, press_id: Uuid) {
         self.notify_landing_lane(LaneMsg::PressOpened(press_id));
     }
 
-    /// The press has nothing left to hand over. Repeating it is harmless.
     pub(crate) fn submit_lane_press(&self, press_id: Uuid) {
         self.notify_landing_lane(LaneMsg::PressSubmitted(press_id));
     }
 
-    /// `origin` answered the follow task, so a landing waiting for it can try
-    /// again.
     pub(crate) fn notify_origin_answered(&self) {
         self.notify_landing_lane(LaneMsg::OriginAnswered);
     }
 
-    /// The lane as clients see it, as the driver last published it.
     pub fn landing_lane_snapshot(&self) -> LaneSnapshot {
         match self.landing_lane_snapshot.read() {
             Ok(snapshot) => snapshot.clone(),
@@ -306,7 +254,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Start the lane's task. Spawned once at engine startup.
     pub fn start_landing_lane_driver(self: &Arc<Self>) {
         let rx = crate::engine::LANDING_LANE_RX.with(|cell| cell.borrow_mut().take());
         let Some(mut rx) = rx else {
@@ -330,7 +277,7 @@ impl LucidosEngine {
             cap_owed: HashSet::new(),
             until_restored: UntilRestored::default(),
         };
-        // Weak: the claims live on the engine, so a strong handle would cycle.
+        // INVARIANT: Weak: the claims live on the engine, so a strong handle would cycle.
         let engine = Arc::downgrade(self);
         self.apply_claims.on_lane_wait_release(move |change_id| {
             if let Some(engine) = engine.upgrade() {
@@ -349,8 +296,6 @@ impl LucidosEngine {
         self.start_lane_event_feed();
     }
 
-    /// Forward thread closures, main follows and landing setting changes to the lane.
-    /// A lag replays the events the bus dropped.
     fn start_lane_event_feed(self: &Arc<Self>) {
         let (mut rx, mut replay) = LagReplay::subscribe(
             &self.event_bus,
@@ -367,7 +312,7 @@ impl LucidosEngine {
         });
     }
 
-    /// Rebuild the lane from events and git after a restart.
+    /// INVARIANT: Rebuild the lane from events and git after a restart.
     ///
     /// Runs after agent recovery decided the lane thread's own fate (a switch
     /// resume queued, or a Continue offered) and before the queued resumes
@@ -416,7 +361,7 @@ impl Driver {
         match msg {
             LaneMsg::Submit(submission, reply) => {
                 let answer = self.submit(*submission).await;
-                // A caller that stopped waiting still gets its change landed.
+                // INVARIANT: A caller that stopped waiting still gets its change landed.
                 let _ = reply.send(answer);
             }
             LaneMsg::ThreadEnded {
@@ -586,7 +531,7 @@ impl Driver {
                     self.end_from_outside(batch.batch_id, "Another lander took a queue ref.", None)
                         .await;
                 }
-                // Closing a batch may publish results for other entries from
+                // INVARIANT: Closing a batch may publish results for other entries from
                 // this read. Intake again only after getting fresh refs.
                 self.announce().await;
                 if self.lane.resolving().is_none() {
@@ -645,7 +590,6 @@ impl Driver {
         Ok(())
     }
 
-    /// Publish the lane as clients see it.
     fn publish(&self) {
         let mut snapshot = super::snapshot::snapshot_of(&self.lane, self.landing);
         snapshot.setting = self.setting;
@@ -659,8 +603,6 @@ impl Driver {
         }
     }
 
-    /// Publish the lane, then tell every client the changes moved, so the
-    /// frame carries the lane as it stands now.
     async fn announce(&self) {
         self.publish();
         self.engine.broadcast_changes_updated().await;
@@ -670,7 +612,7 @@ impl Driver {
         let change_id = sub.change.id;
         match self.lane.place(change_id) {
             Place::Resolving => {
-                // The lane holds every member's claim, so this Apply got one
+                // INVARIANT: The lane holds every member's claim, so this Apply got one
                 // only because the lane lost it. The lane takes it back.
                 let thread = sub.change_thread();
                 let member = self
@@ -696,7 +638,6 @@ impl Driver {
                 Ok(queued(change_id, sub.change_thread(), self.why_waiting()))
             }
             Place::Waiting => {
-                // A pass ran while this Apply held the claim and skipped it.
                 if self
                     .lane
                     .waiting()
@@ -764,8 +705,6 @@ impl Driver {
             self.announce().await;
             return Ok(queued(change_id, thread, HELD_FOR_BATCH));
         }
-        // Every arrival tries `main` first, whatever batch resolves: the
-        // merge decides, not the files it touches (ADR 0480).
         let mut members = self.claim_waiting(None).await;
         members.push(PassMember {
             member,
@@ -778,7 +717,6 @@ impl Driver {
         self.pass_answer(members, change_id, thread).await
     }
 
-    /// Run a pass over `members` and return `change_id`'s answer.
     async fn pass_answer(
         &mut self,
         members: Vec<PassMember>,
@@ -789,8 +727,6 @@ impl Driver {
         answer.unwrap_or_else(|| Ok(queued(change_id, thread, self.why_waiting())))
     }
 
-    /// Why a waiting change waits: behind the resolving batch, or for the rest
-    /// of an Apply All press.
     fn why_waiting(&self) -> &'static str {
         if self.lane.gathering() {
             GATHERING_FOR_PRESS
@@ -799,7 +735,6 @@ impl Driver {
         }
     }
 
-    /// The snapshot the lane holds for a waiting change, else `fallback`.
     fn snapshot_of(&self, change_id: Uuid, fallback: &str) -> String {
         self.lane
             .waiting()
@@ -808,7 +743,7 @@ impl Driver {
             .map_or_else(|| fallback.to_string(), |m| m.snapshot_sha.clone())
     }
 
-    /// Take the waiting members for a pass, claiming each. One whose claim
+    /// INVARIANT: Take the waiting members for a pass, claiming each. One whose claim
     /// another holds stays queued, and that claim's release runs the pass
     /// again ([`LaneMsg::ClaimReleased`]). One whose row could not be read
     /// stays queued for the next lane message. One no longer pending leaves with
@@ -819,7 +754,6 @@ impl Driver {
         self.claim_members(taken, skip).await
     }
 
-    /// Claim each of `taken` for a pass, as [`Self::claim_waiting`] describes.
     async fn claim_members(
         &mut self,
         taken: Vec<LaneMember>,
@@ -872,10 +806,6 @@ impl Driver {
         members
     }
 
-    /// A waiting member something else resolved leaves the lane, announced
-    /// with the reason its status gives. One that landed already left with
-    /// its `ChangeApplied`. The path that resolved it owns its thread's work:
-    /// settling here would bring a set-aside change back (ADR 0328).
     async fn leave_resolved(&mut self, member: LaneMember, change: Option<Change>) {
         let Some(reason) = unqueue_reason_for(change.as_ref().map(Change::status)) else {
             return;
@@ -892,23 +822,17 @@ impl Driver {
             .await;
     }
 
-    /// A local-first landing moved `main`, so `origin` gets it now. A failed
-    /// push shows the user a toast, and the landing stands.
     fn push_after(&self, order: &LandingOrder) {
         if *order == LandingOrder::LocalFirst {
             push_main_in_background(&self.repo_root, &self.engine.event_bus);
         }
     }
 
-    /// Record why `origin` could not take a landing. The next lane message
-    /// tries again.
     fn wait_for_origin(&mut self, why: String) {
         log_legacy!("[LandingLane] waiting for origin: {}", why);
         self.waiting_for_origin = Some(why);
     }
 
-    /// `origin` answered: land the batch that waited for it, and pass the
-    /// members it refused. While a batch holds the queue, only those pass.
     async fn retry_origin(&mut self) {
         if self.waiting_for_origin.is_none() {
             return;
@@ -928,7 +852,6 @@ impl Driver {
         self.run_pass(members).await;
     }
 
-    /// Land the batch that waited for `origin`, if it is still open.
     fn land_batch_waiting_for_origin(&mut self) {
         if let Some((batch_id, thread_id)) = self.batch_waiting_for_origin.take() {
             if self.lane.resolving_batch(batch_id).is_some() {
@@ -997,7 +920,6 @@ impl Driver {
                 }
                 return Ok(Some(note.reason));
             }
-            // A previous result was consumed but its ref deletion was cut off.
             remote::clear_result(&self.repo_root, id, &oid).await?;
         }
         if !started {
@@ -1031,9 +953,6 @@ impl Driver {
         Ok(None)
     }
 
-    /// Land what merges cleanly, set the rest aside, and announce each
-    /// member's outcome. Every member that leaves the lane settles its source
-    /// thread. Returns each member's answer.
     async fn run_pass(&mut self, members: Vec<PassMember>) -> HashMap<Uuid, LaneAnswer> {
         let mut answers = HashMap::new();
         if members.is_empty() {
@@ -1135,7 +1054,6 @@ impl Driver {
                 return answers;
             }
         };
-        // `origin` took this pass, so a batch that waited for it lands too.
         self.waiting_for_origin = None;
         if publication.moved_main()
             && publication.chain.steps.iter().any(|(id, step)| {
@@ -1186,9 +1104,6 @@ impl Driver {
         answers
     }
 
-    /// Members a pass could not land form the resolving batch, or wait while
-    /// the queue is held. A waiting member lets its claim go. A new batch
-    /// keeps its members' claims and opens its lane thread.
     async fn take_in_set_aside(
         &mut self,
         set_aside: Vec<PassMember>,
@@ -1229,7 +1144,6 @@ impl Driver {
             .await;
         let branch = lane_branch(batch.batch_id);
         if let Err(e) = create_lane_branch(&self.repo_root, &branch, &batch.base_sha).await {
-            // Opening the lane thread tries again.
             log_legacy!("[LandingLane] could not create {} yet: {}", branch, e);
         }
         for m in set_aside {
@@ -1240,8 +1154,6 @@ impl Driver {
         self.open_lane_thread(&batch);
     }
 
-    /// Create the lane worktree and send the lane thread its first prompt.
-    /// Spawned: the worktree takes a few seconds, and a pass must not wait.
     fn open_lane_thread(&self, batch: &ResolvingBatch) {
         let briefs: Vec<OwnedBrief> = batch
             .unlanded()
@@ -1288,7 +1200,6 @@ impl Driver {
 
     async fn thread_ended(&mut self, batch_id: Uuid, thread_id: Uuid, end: LaneThreadEnd) {
         if self.lane.resolving_batch(batch_id).is_none() {
-            // Canceled while it ran. Now that the run let go, its worktree goes.
             self.cleanup_lane_worktree(batch_id, thread_id, None);
             return;
         }
@@ -1326,7 +1237,7 @@ impl Driver {
         }
     }
 
-    /// Wait out the lane thread's teardown, then land under its hold. A run
+    /// INVARIANT: Wait out the lane thread's teardown, then land under its hold. A run
     /// that started meanwhile is a new turn on the batch: its own end decides.
     fn land_when_free(&self, batch_id: Uuid, thread_id: Uuid) {
         let engine = self.engine.clone();
@@ -1350,9 +1261,6 @@ impl Driver {
         });
     }
 
-    /// Land a batch whose lane thread finished cleanly: check the integration
-    /// branch, catch it up with `main`, and move `main`. A catch-up conflict
-    /// goes back to the same lane thread as a follow-up turn.
     async fn land_batch(&mut self, batch_id: Uuid, hold: SpawnClaim) {
         if self.landing != Some(batch_id) {
             return;
@@ -1439,8 +1347,8 @@ impl Driver {
                         None,
                     );
                 } else if let Err(e) = self.engine.create_notification(
-                    "Landing awaits hardening",
-                    "The integration head has no current full hardening. Continue the landing thread and run /harden before finishing.",
+                    "Landing paused: hardening needed",
+                    "The landing thread finished without running full hardening on its latest commit, so Lucidos held off merging to main. Open the landing thread and run /harden to finish landing this batch.",
                     None, Some(batch.lane_thread_id), None,
                     crate::scheduler::notifications::Tap::Modal, None,
                 ).await {
@@ -1486,9 +1394,6 @@ impl Driver {
         }
     }
 
-    /// Hold the claim of every member still to land. The lane holds them from
-    /// batch start, so this takes back only what a restart released. A member
-    /// another apply holds, or one no longer pending, fails the batch.
     async fn hold_members(&mut self, batch: &ResolvingBatch) -> Result<(), String> {
         for member in batch.unlanded() {
             if self.held.contains_key(&member.change_id) {
@@ -1528,8 +1433,6 @@ impl Driver {
         Ok(())
     }
 
-    /// Announce one member's landing merge under its claim, and count it
-    /// landed. Returns what settling its source thread needs.
     async fn land_member(
         &mut self,
         m: PassMember,
@@ -1556,8 +1459,6 @@ impl Driver {
         settle
     }
 
-    /// Close a batch whose members all landed: announce it, release the
-    /// lane thread's worktree, and start the next pass.
     async fn close_landed(
         &mut self,
         batch: &ResolvingBatch,
@@ -1649,8 +1550,6 @@ impl Driver {
         }
     }
 
-    /// The batch fails whole: every member leaves the lane, still pending and
-    /// apply-ready, and nothing queues it again by itself.
     async fn fail_batch(
         &mut self,
         batch_id: Uuid,
@@ -1722,11 +1621,8 @@ impl Driver {
         self.run_waiting().await;
     }
 
-    /// A failed batch's member leaves the lane with `ChangeUnqueued`, even
-    /// when its row cannot be read. Only a pending one also ends its Apply All
-    /// turn and settles its source thread.
     async fn unqueue_failed_member(&mut self, change_id: Uuid, reason: &str) {
-        // Kept until the member has left the lane: its claim goes with it.
+        // INVARIANT: Kept until the member has left the lane: its claim goes with it.
         let held = self.held.remove(&change_id);
         let change = match &held {
             Some(m) => m.local.as_ref().map(|local| local.change.clone()),
@@ -1774,7 +1670,7 @@ impl Driver {
         drop(held);
     }
 
-    /// Remove a closed batch's worktree and branch once its lane thread holds
+    /// INVARIANT: Remove a closed batch's worktree and branch once its lane thread holds
     /// no run. With a live run, that run's end comes back here.
     fn cleanup_lane_worktree(&self, batch_id: Uuid, thread_id: Uuid, hold: Option<SpawnClaim>) {
         let engine = self.engine.clone();
@@ -1816,9 +1712,6 @@ impl Driver {
         Ok(())
     }
 
-    /// Fail the resolving batch `batch_id` from outside its lane thread, and
-    /// stop the lane thread's run if one is live. Its end then retires the
-    /// worktree. Cancel, an archive and a delete all end a batch this way.
     async fn end_from_outside(
         &mut self,
         batch_id: Uuid,
@@ -1852,8 +1745,6 @@ impl Driver {
         }
     }
 
-    /// Announce a landed member under its claim. `None` means its snapshot
-    /// was already on `main`, so nothing merged.
     async fn announce_landing(
         &self,
         m: PassMember,
@@ -1928,8 +1819,6 @@ impl Driver {
         .with_version_build(build_request))
     }
 
-    /// The lane could not land a member: it leaves the lane, still pending,
-    /// and the failure is announced. Returns the message for the caller.
     async fn fail_member(&mut self, m: PassMember, error: &str) -> String {
         if m.member.remote.is_some() {
             match self.reject_remote(&[&m.member], error, false).await {
@@ -1980,7 +1869,7 @@ impl Driver {
             .await;
     }
 
-    /// Hold clean arrivals while batch `batch_id` hardens again after its
+    /// INVARIANT: Hold clean arrivals while batch `batch_id` hardens again after its
     /// catch-up, so no landing moves `main` under it before it lands. A hold
     /// already open keeps its arrivals and its cap.
     async fn hold_arrivals(&mut self, batch_id: Uuid) {
@@ -2010,8 +1899,6 @@ impl Driver {
         });
     }
 
-    /// End the hold for `batch_id`, if one is open, and announce it. Returns
-    /// the arrivals it held, in arrival order. They still wait in the queue.
     async fn release_arrivals(&mut self, batch_id: Uuid, cause: LaneHoldRelease) -> Vec<Uuid> {
         let Some(arrivals) = self.lane.release_arrivals(batch_id) else {
             return Vec::new();
@@ -2036,9 +1923,6 @@ impl Driver {
         arrivals
     }
 
-    /// The cap passed with the batch still open: the held arrivals, and the
-    /// members `origin` refused meanwhile, pass in queue order. What waited
-    /// behind the batch before the hold keeps waiting for it.
     async fn hold_cap_reached(&mut self, batch_id: Uuid) {
         let mut passing: HashSet<Uuid> = self
             .release_arrivals(batch_id, LaneHoldRelease::CapReached)
@@ -2057,7 +1941,7 @@ impl Driver {
         self.announce().await;
     }
 
-    /// Remember each id `claim_members` sent back to waiting because its
+    /// INVARIANT: Remember each id `claim_members` sent back to waiting because its
     /// claim was busy, so [`LaneMsg::ClaimReleased`] passes it.
     fn note_cap_owed(&mut self, members: &[PassMember], ids: impl IntoIterator<Item = Uuid>) {
         let waiting: HashSet<Uuid> = self.lane.waiting().iter().map(|m| m.change_id).collect();
@@ -2068,7 +1952,6 @@ impl Driver {
         );
     }
 
-    /// Start the next pass once the queue is free.
     async fn run_waiting(&mut self) {
         if self.lane.queue_held() || self.lane.waiting().is_empty() {
             return;
@@ -2078,9 +1961,6 @@ impl Driver {
         self.run_pass(members).await;
     }
 
-    /// Drop a waiting change, and return its row. A resolving member never
-    /// gets here: the lane holds its claim, which refuses the Discard or Set
-    /// aside, and Remove asks [`Lane::removal`] first.
     async fn withdraw(
         &mut self,
         change_id: Uuid,
@@ -2107,9 +1987,6 @@ impl Driver {
         change
     }
 
-    /// Take a waiting change out of the lane. It stays pending and
-    /// apply-ready, and its thread's withheld work is decided again, as after
-    /// a failed batch. A member of an Apply All press ends its turn there.
     async fn remove(
         &mut self,
         change_id: Uuid,
@@ -2151,7 +2028,7 @@ impl Driver {
         Ok(())
     }
 
-    /// Take the restored lane. The driver handled nothing before this, so no
+    /// INVARIANT: Take the restored lane. The driver handled nothing before this, so no
     /// claim it holds is dropped and no submission met an empty lane. A member
     /// a crash left queued after its batch failed leaves now.
     async fn restore(&mut self, restore: LaneRestore) {
@@ -2177,10 +2054,6 @@ impl Driver {
         self.run_waiting().await;
     }
 
-    /// A batch closes before its worktree goes, so a restart can find one a
-    /// closed batch left. No run is alive at startup, so it goes now. Only
-    /// a batch this workspace opened: another workspace on the same checkout
-    /// owns the rest.
     async fn remove_closed_lane_worktrees(&self, opened_here: &HashSet<Uuid>) {
         let open = self.lane.resolving().map(|b| b.batch_id);
         match lane_worktrees(&self.repo_root, &self.workspace).await {
@@ -2193,9 +2066,6 @@ impl Driver {
         }
     }
 
-    /// Canceled Apply All members leave the lane. A waiting one goes as
-    /// Remove takes it, and the open batch fails whole when it holds one.
-    /// Returns the members the lane held.
     async fn cancel_members(
         &mut self,
         change_ids: &[Uuid],
@@ -2219,8 +2089,6 @@ impl Driver {
         held.members()
     }
 
-    /// Bring the open batch back after a restart: take its claims again, heal
-    /// a landing a crash cut off, then do what its lane thread's state says.
     async fn restore_batch(&mut self, batch: ResolvingBatch) {
         let batch_id = batch.batch_id;
         if let Err(reason) = self.hold_members(&batch).await {
@@ -2268,8 +2136,6 @@ impl Driver {
         }
     }
 
-    /// A crash between moving `main` and announcing the batch's members left
-    /// landing merges on `main` that no `ChangeApplied` names. Announce them.
     async fn heal_landed_members(&mut self, batch: &ResolvingBatch) -> Vec<(Change, String)> {
         let mut healed = Vec::new();
         let unlanded: Vec<LaneMember> = batch.unlanded().cloned().collect();
@@ -2305,8 +2171,6 @@ impl Driver {
         healed
     }
 
-    /// A crash between moving `main` and announcing a landing left a waiting
-    /// change whose landing merge is already on `main`. Announce it now.
     async fn heal_landed_waiting(&mut self) {
         let waiting = self.lane.waiting().to_vec();
         for member in waiting {
@@ -2379,7 +2243,6 @@ impl Driver {
         }
     }
 
-    /// Settle the source thread after its change landed or its batch failed.
     fn spawn_settle_source(&self, change: Change, snapshot: String, landed: bool) {
         let engine = self.engine.clone();
         tokio::spawn(async move {
@@ -2403,7 +2266,7 @@ impl Driver {
 }
 
 impl LucidosEngine {
-    /// What a source thread's worktree and work become once the lane is done
+    /// INVARIANT: What a source thread's worktree and work become once the lane is done
     /// with its change. Runs outside the lane's task, since a sibling discard
     /// or a thread hold can wait.
     ///
@@ -2440,7 +2303,6 @@ impl LucidosEngine {
             .get(&thread_id)
             .is_some_and(|s| s.is_in_flight());
         if in_flight {
-            // The running turn's own end decides the work.
             return;
         }
         let finished =
@@ -2483,7 +2345,7 @@ impl LucidosEngine {
                 return;
             }
         };
-        // Asked again under the hold: a commit may have landed meanwhile.
+        // INVARIANT: Asked again under the hold: a commit may have landed meanwhile.
         if branch_head_sha(repo_root, branch).await.as_deref() != Some(snapshot) {
             return;
         }
@@ -2503,7 +2365,6 @@ impl Submission {
 }
 
 impl PassMember {
-    /// The thread the change's events go on.
     fn thread(&self) -> Uuid {
         self.change_thread().unwrap_or(self.member.change_id)
     }
@@ -2521,8 +2382,6 @@ impl PassMember {
     }
 }
 
-/// A member's part of the lane thread's prompt, owned so the lane thread can
-/// open outside the lane's task.
 struct OwnedBrief {
     title: String,
     summary: String,
@@ -2576,8 +2435,6 @@ pub(super) fn lane_event_types() -> Vec<&'static str> {
         .collect()
 }
 
-/// Forward thread closures, main follows and landing setting changes, including what a
-/// lag dropped. Returns `false` once the bus closes.
 pub(super) async fn forward_lane_events(
     received: Result<EmittedEvent, RecvError>,
     replay: &mut LagReplay,
@@ -2602,7 +2459,7 @@ pub(super) async fn forward_lane_events(
     true
 }
 
-/// Announce cancellation before admitting any recovered lane work. The floor
+/// INVARIANT: Announce cancellation before admitting any recovered lane work. The floor
 /// also excludes historical worktree ownership on every later boot. Emitting
 /// through the bus (rather than deleting rows) makes a crash retry observable.
 pub(crate) async fn settle_restored_lane(
@@ -2626,7 +2483,7 @@ pub(crate) async fn settle_restored_lane(
         }))
         .await?;
     }
-    // Latest queue authority matters: a fresh Apply after restoration must
+    // INVARIANT: Latest queue authority matters: a fresh Apply after restoration must
     // survive, including one for a change that appeared in the archive.
     let queued: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT thread_id, payload->>'change_id' FROM events queued \
@@ -2653,7 +2510,6 @@ pub(crate) async fn settle_restored_lane(
     Ok(())
 }
 
-/// Every event the lane's state depends on, oldest first.
 pub(super) async fn load_lane_records(pool: &sqlx::PgPool) -> Result<Vec<LaneRecord>, sqlx::Error> {
     let floor = crate::core::snapshot::boundary::read(pool)
         .await?
@@ -2677,8 +2533,6 @@ pub(super) async fn load_lane_records(pool: &sqlx::PgPool) -> Result<Vec<LaneRec
         .collect())
 }
 
-/// One stored event, written `age_secs` ago, as a [`LaneRecord`]. Thread
-/// events store their fields flat, system events under `data`.
 fn lane_record(event_type: &str, payload: &serde_json::Value, age_secs: i64) -> Option<LaneRecord> {
     let field = |name: &str| payload.get(name).and_then(|v| v.as_str());
     let change_id = || field("change_id").and_then(|s| Uuid::parse_str(s).ok());
@@ -2719,8 +2573,6 @@ fn lane_record(event_type: &str, payload: &serde_json::Value, age_secs: i64) -> 
     })
 }
 
-/// What names a member's landing merge and its place in the lane thread:
-/// its thread title, else the first line of its description, else its branch.
 fn member_title(change: &Change) -> String {
     change
         .thread_title
@@ -2738,7 +2590,7 @@ fn member_title(change: &Change) -> String {
         .unwrap_or_else(|| change.branch_name.clone())
 }
 
-/// Send the lane thread a turn. A turn that fails before its run answers
+/// INVARIANT: Send the lane thread a turn. A turn that fails before its run answers
 /// fails the batch whole, as any failure to start does. A run that did start
 /// answered already, and the closed batch makes a second answer a no-op.
 fn spawn_lane_turn(
@@ -2765,10 +2617,6 @@ fn spawn_lane_turn(
     );
 }
 
-/// The reason a waiting member leaves the lane when something else resolved
-/// it, by its status. `None` for one that landed or is still pending: a
-/// landing takes it out with its own `ChangeApplied`. A withdrawn or vanished
-/// change never comes back under its id, so it leaves as discarded.
 pub(super) fn unqueue_reason_for(status: Option<ChangeStatus>) -> Option<UnqueueReason> {
     match status {
         Some(ChangeStatus::Pending | ChangeStatus::Applied | ChangeStatus::Reverted) => None,
@@ -2779,16 +2627,11 @@ pub(super) fn unqueue_reason_for(status: Option<ChangeStatus>) -> Option<Unqueue
     }
 }
 
-/// What a clean pass did with one member.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PassOutcome<'a> {
-    /// It landed with this merge, made by this pass or by an earlier one.
     Lands(&'a LandingMerge),
-    /// Its snapshot was already on `main`: it lands with no merge.
     AlreadyOnMain,
-    /// `main` could not move, so it leaves the lane, still pending.
     Fails(&'a str),
-    /// It would conflict, so it joins a lane batch.
     SetAside,
 }
 
@@ -2803,9 +2646,6 @@ impl<'a> PassOutcome<'a> {
         }
     }
 
-    /// Whether the member leaves the lane, which settles its source thread:
-    /// `Some(true)` as landed, `Some(false)` as still pending. A member set
-    /// aside stays in the lane, so its thread waits on.
     pub(super) fn settles_source(&self) -> Option<bool> {
         match self {
             Self::Lands(_) | Self::AlreadyOnMain => Some(true),
@@ -2815,14 +2655,12 @@ impl<'a> PassOutcome<'a> {
     }
 }
 
-/// A source thread to settle once the lane is done with its change.
 struct SourceSettle {
     change: Change,
     snapshot: String,
     landed: bool,
 }
 
-/// The subject and body of a member's landing merge.
 fn landing_input(m: &PassMember) -> LandingInput {
     let brief = OwnedBrief::of(m);
     LandingInput {

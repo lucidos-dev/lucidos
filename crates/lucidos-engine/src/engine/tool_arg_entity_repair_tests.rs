@@ -1,14 +1,6 @@
-//! Tests for the tool-argument entity repair. Lifted into a sibling file
-//! because they dominate the module (`.claude/rules/rust.md` § Tests).
-//!
-//! The invariants these pin are named in
-//! `docs/plans/2026-08-09-tool-arg-html-entity-repair.md`.
-
 use super::*;
 use serde_json::json;
 
-/// The reported bug, end to end through the repair: the seven trigger groups
-/// created in one turn on 2026-08-09 landed as `Machine &amp; Tooling Health`.
 #[test]
 fn the_reported_trigger_group_name_comes_back_literal() {
     let mut args = json!({
@@ -18,13 +10,10 @@ fn the_reported_trigger_group_name_comes_back_literal() {
     });
     assert!(repair_tool_arg_entities("trigger_groups", &mut args));
     assert_eq!(args["name"], "Machine & Tooling Health");
-    // Untouched siblings stay untouched, including the non-string ones.
     assert_eq!(args["action"], "create");
     assert_eq!(args["order"], 6);
 }
 
-/// The brief's explicit ask: `& < > " '` all survive, not just `&`. A name
-/// carrying any of them would otherwise be corrupted silently.
 #[test]
 fn every_affected_character_round_trips() {
     let mut args = json!({
@@ -37,10 +26,6 @@ fn every_affected_character_round_trips() {
     );
 }
 
-/// The load-bearing safety property. These arguments carry HTML the model
-/// wrote on purpose, and `&amp;` inside them is correct. Rewriting one would
-/// corrupt a file in the user's workspace, which is strictly worse than the bug
-/// this module fixes.
 #[test]
 fn content_bearing_arguments_are_never_rewritten() {
     let html = "<p>Tools &amp; Toys</p>";
@@ -79,9 +64,6 @@ fn content_bearing_arguments_are_never_rewritten() {
     }
 }
 
-/// One tool call can hold both kinds at once: `create_app` names an app in
-/// plain text and ships its markup in the same object. The repair has to split
-/// them per key, not per call.
 #[test]
 fn a_single_call_splits_plain_text_from_markup() {
     let mut args = json!({
@@ -102,9 +84,6 @@ fn a_single_call_splits_plain_text_from_markup() {
     );
 }
 
-/// A trigger's intent lives inside `run`, so the walk has to descend rather
-/// than only reading the top level. (The `emit_event` payload's `summary`, the
-/// other nested case in the brief's sweep list, has its own test below.)
 #[test]
 fn nested_objects_are_reached() {
     let mut trigger = json!({
@@ -121,8 +100,6 @@ fn nested_objects_are_reached() {
     assert_eq!(trigger["run"]["type"], "intent");
 }
 
-/// `ask_user_question` nests its plain text two array levels deep, which is the
-/// deepest allow-listed shape in the tool surface.
 #[test]
 fn arrays_of_objects_are_reached() {
     let mut args = json!({
@@ -144,12 +121,6 @@ fn arrays_of_objects_are_reached() {
     assert_eq!(q["options"][1]["label"], "Hold");
 }
 
-/// The reason the allow-list is scoped per tool and not per key: `name` is a
-/// label in `trigger_groups` and an exact lookup key into
-/// `data/config/apis.json` in `proxy_request`. A key-only list read the second
-/// as the first, and would leave a proxy entry unresolvable. Both outbound
-/// tools are absent from the table, so their whole call, including the
-/// third-party body they compose, is left alone.
 #[test]
 fn an_outbound_tools_lookup_key_is_not_read_as_a_label() {
     let mut proxy = json!({
@@ -174,16 +145,11 @@ fn an_outbound_tools_lookup_key_is_not_read_as_a_label() {
     assert!(!repair_tool_arg_entities("http_request", &mut http));
     assert_eq!(http, before);
 
-    // Same word, same shape, opposite verdict, because the tool differs.
     let mut group = json!({"action": "create", "name": "vendor-&amp;-co"});
     assert!(repair_tool_arg_entities("trigger_groups", &mut group));
     assert_eq!(group["name"], "vendor-&-co");
 }
 
-/// An `emit_event` payload is our own domain event, but only its required
-/// `summary` is a documented line of prose. Everything else in it is arbitrary
-/// application data that a trigger `condition` later matches against, so the
-/// row for `events` names `summary` alone.
 #[test]
 fn only_the_documented_summary_of_an_event_payload_is_decoded() {
     let mut args = json!({
@@ -204,11 +170,6 @@ fn only_the_documented_summary_of_an_event_payload_is_decoded() {
     assert_eq!(args["payload"]["nested"]["title"], "X &amp; Y");
 }
 
-/// The specs are full paths, not leaf keys, so a DEEPER field that happens to
-/// share a listed name is still arbitrary application data. Only
-/// `payload.summary` is the documented one-liner; `payload.details.summary`
-/// belongs to whoever designed that event and may be matched by a trigger
-/// condition later.
 #[test]
 fn a_deeper_field_sharing_a_listed_name_is_not_decoded() {
     let mut args = json!({
@@ -228,9 +189,6 @@ fn a_deeper_field_sharing_a_listed_name_is_not_decoded() {
     assert_eq!(args["payload"]["details"]["message"], "a &amp; b");
 }
 
-/// The prune step matches on path SEGMENTS. A sibling key that merely starts
-/// with a listed path's text must not be mistaken for it, or the walk would
-/// wander into an unrelated subtree.
 #[test]
 fn a_sibling_sharing_a_path_prefix_is_not_mistaken_for_it() {
     assert!(is_at_or_under("payload.summary", "payload"));
@@ -250,11 +208,6 @@ fn a_sibling_sharing_a_path_prefix_is_not_mistaken_for_it() {
     assert_eq!(args["payload_extra"]["summary"], "a &amp; b");
 }
 
-/// `edit_file`'s JSON mode writes `new_value` verbatim into a `.json` or
-/// `.slides` file in the user's workspace, so a nested `name` inside it is the
-/// user's stored data, not our label. Decoding it would silently rewrite the
-/// file: the same corruption class as touching `content`, reached through an
-/// object instead of a string.
 #[test]
 fn the_edit_file_json_replacement_value_is_stored_data_not_a_label() {
     let mut args = json!({
@@ -274,10 +227,6 @@ fn the_edit_file_json_replacement_value_is_stored_data_not_a_label() {
     );
 }
 
-/// Two payloads the model composes for somewhere else: an MCP server's
-/// environment map, and a trigger's event-payload matcher. Neither needs an
-/// exclusion list, because `env.name` and `on.condition.name` are simply not
-/// the listed paths (`name`, `run.intent`).
 #[test]
 fn carried_containers_are_not_descended_into() {
     let mut mcp = json!({
@@ -294,8 +243,6 @@ fn carried_containers_are_not_descended_into() {
     assert_eq!(mcp["env"]["name"], "a &amp; b");
     assert_eq!(mcp["env"]["TOKEN"], "x &amp; y");
 
-    // Through `triggers`, which DOES allow-list `name`, so the condition is
-    // skipped by its own key rather than by the tool being absent.
     let mut trigger = json!({
         "action": "create",
         "name": "Watch groups &amp; report",
@@ -309,9 +256,6 @@ fn carried_containers_are_not_descended_into() {
     );
 }
 
-/// The same word at two depths in one call: `edit_file`'s own commit message
-/// repairs, and the `message` inside the JSON value it writes to disk does
-/// not, because that one is at `new_value.message`.
 #[test]
 fn a_carried_container_does_not_shield_its_siblings() {
     let mut args = json!({
@@ -325,11 +269,6 @@ fn a_carried_container_does_not_shield_its_siblings() {
     assert_eq!(args["new_value"]["message"], "left &amp; alone");
 }
 
-/// An `mcp__<server>__<tool>` call runs against a schema somebody else wrote,
-/// so none of the per-argument reasoning behind the allow-list applies to it:
-/// a third-party `name` may be an identifier, a template, or a value the
-/// server needs escaped. Declining leaves the model's entities in place, which
-/// is the lesser harm.
 #[test]
 fn a_third_party_mcp_tool_is_declined_whole() {
     let mut args = json!({
@@ -345,9 +284,6 @@ fn a_third_party_mcp_tool_is_declined_whole() {
     assert_eq!(args, before);
 }
 
-/// One pass, not a loop to a fixed point. A doubly-escaped value peels exactly
-/// one level, which is what a decoder owes: peeling twice would destroy text
-/// that was legitimately escaped once.
 #[test]
 fn decoding_peels_exactly_one_level() {
     assert_eq!(decode_xml_entities("&amp;lt;").unwrap(), "&lt;");
@@ -358,9 +294,6 @@ fn decoding_peels_exactly_one_level() {
     );
 }
 
-/// Entities we do not own, and a bare `&`, pass through byte-identical. The
-/// scanner steps over a declined `&` without consuming it, so the text on
-/// either side of one survives.
 #[test]
 fn unknown_entities_and_bare_ampersands_survive() {
     assert_eq!(decode_xml_entities("Tools & Toys"), None);
@@ -378,9 +311,6 @@ fn unknown_entities_and_bare_ampersands_survive() {
     );
 }
 
-/// A string with no `&` at all is the overwhelmingly common case and returns
-/// `None` without allocating, so the repair costs one scan per allow-listed
-/// argument.
 #[test]
 fn a_clean_string_allocates_nothing() {
     assert_eq!(decode_xml_entities("Demo Production"), None);
@@ -391,8 +321,6 @@ fn a_clean_string_allocates_nothing() {
     );
 }
 
-/// Multi-byte text either side of an entity: the scanner indexes by byte and
-/// must not slice off a char boundary.
 #[test]
 fn multibyte_text_around_an_entity_is_safe() {
     assert_eq!(
@@ -405,9 +333,6 @@ fn multibyte_text_around_an_entity_is_safe() {
     );
 }
 
-/// Anything that is not an object or an array is returned untouched, including
-/// a bare string at the root: an argument value only earns decoding by being
-/// reached through an allow-listed key.
 #[test]
 fn a_non_object_root_is_left_alone() {
     for mut v in [

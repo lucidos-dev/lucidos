@@ -858,13 +858,14 @@ mod tests {
     #[test]
     fn a_desk_whose_primary_could_hold_nothing_is_not_a_desk() {
         let real = panel_under_a_menu_bar(0, 0, 1728, 1117, 37);
-        let nothing = Rect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        };
-        assert!(Displays::new(vec![real], nothing).is_none());
+        for (width, height) in [(0, 0), (0, 1000), (1000, 0)] {
+            let unreadable = Rect {
+                width,
+                height,
+                ..real.work_area
+            };
+            assert!(Displays::new(vec![real.clone()], unreadable).is_none());
+        }
     }
 
     #[test]
@@ -924,16 +925,27 @@ mod tests {
     }
 
     #[test]
-    fn a_degenerate_size_falls_back_to_the_declared_default() {
-        let degenerate = Rect {
-            x: 500,
-            y: 400,
-            width: 1,
-            height: 1,
-        };
-        let fixed = sanitize(degenerate, &one_panel(), &policy()).expect("must be corrected");
-        assert_eq!((fixed.width, fixed.height), (1024, 768));
-        assert_eq!((fixed.x, fixed.y), (500, 400));
+    fn unreadable_minimum_dimensions_do_not_add_a_size_floor() {
+        let policy = Policy::from_declared(f64::NAN, f64::NAN, 1024.0, 768.0);
+        assert_eq!((policy.min_width, policy.min_height), (0, 0));
+        assert_eq!((policy.default_width, policy.default_height), (1024, 768));
+    }
+
+    #[test]
+    fn either_degenerate_dimension_falls_back_to_the_declared_default() {
+        let displays = one_panel();
+        let policy = policy();
+        for (width, height) in [(1, 650), (900, 1), (1, 1)] {
+            let degenerate = Rect {
+                x: 500,
+                y: 250,
+                width,
+                height,
+            };
+            let fixed = sanitize(degenerate, &displays, &policy).expect("must be corrected");
+            assert_eq!((fixed.width, fixed.height), (1024, 768));
+            assert_eq!((fixed.x, fixed.y), (500, 250));
+        }
     }
 
     #[test]
@@ -974,6 +986,41 @@ mod tests {
         let fixed = sanitize(hanging, &one_panel(), &policy()).expect("must be corrected");
         assert_eq!((fixed.x, fixed.y), (704, 250));
         assert_eq!((fixed.width, fixed.height), (1024, 768));
+    }
+
+    #[test]
+    fn home_requires_a_drag_handles_worth_of_work_area() {
+        let displays = one_panel();
+        let policy = policy();
+        let area = displays.primary;
+        let at_edge = Rect {
+            x: area.right() - policy.grab_width,
+            y: area.y,
+            width: policy.grab_width * 2,
+            height: policy.grab_height,
+        };
+        assert_eq!(home_work_area(&at_edge, &displays, &policy), Some(area));
+        let sliver = Rect {
+            x: at_edge.x + 1,
+            ..at_edge
+        };
+        assert_eq!(home_work_area(&sliver, &displays, &policy), None);
+        let in_menu_bar = Rect {
+            x: area.x,
+            y: area.y - policy.grab_height,
+            ..at_edge
+        };
+        assert_eq!(home_work_area(&in_menu_bar, &displays, &policy), None);
+
+        let across_two_panels = Rect {
+            x: area.right() - policy.grab_width * 2,
+            width: policy.grab_width * 3,
+            ..at_edge
+        };
+        assert_eq!(
+            home_work_area(&across_two_panels, &two_panels(), &policy),
+            Some(area)
+        );
     }
 
     #[test]
@@ -1050,6 +1097,7 @@ mod tests {
             height: 1080,
         };
         assert_eq!(sanitize(over_the_dock, &displays, &policy()), None);
+        assert_eq!(fit_to_displays(over_the_dock, &displays, &policy()), None);
     }
 
     #[test]

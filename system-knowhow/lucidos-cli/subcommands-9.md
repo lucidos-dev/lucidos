@@ -121,14 +121,15 @@ event, because nothing displays that record.
 $ lucidos browser forget-login --domain example.com
 ```
 
-### `lucidos hooks list | arm | disarm | remove`
+### `lucidos hooks list | choices | arm | disarm | remove`
 
 List every *event hook* under `data/hooks/` with its arming, and arm, disarm or
 remove one. Only the owner does the last three, from Settings > Event Hooks or
-this CLI.
+this CLI. Use `choices` to find values for a declared first-message argument.
 
 ```bash
 $ lucidos hooks list
+$ lucidos hooks choices --slug require-a-ticket --argument ticket --query login
 $ lucidos hooks arm --slug require-a-plan
 $ lucidos hooks disarm --slug require-a-plan --reason "The plan rule moved."
 $ lucidos hooks remove --slug require-a-plan

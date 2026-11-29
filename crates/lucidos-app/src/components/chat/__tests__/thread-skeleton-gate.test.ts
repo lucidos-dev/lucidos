@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { emptyReason } from '../ThreadView';
 import {
   wholeHistoryLoaded,
   showThreadSkeletonNow,
@@ -45,6 +46,16 @@ describe('threadIsLoadingNow', () => {
   ] as const)('is false for %s', (_name, patch) => {
     expect(threadIsLoadingNow({ ...LOADING, ...patch })).toBe(false);
   });
+});
+
+it('agrees with the empty transcript verdict about whether history is still loading', () => {
+  for (const flags of [false, true].flatMap(a => [false, true].flatMap(b =>
+    [false, true].flatMap(c => [false, true].map(d => [a, b, c, d] as const))))) {
+    const [animating, historyLoaded, eventsLoadFailed, disconnected] = flags;
+    const loading = threadIsLoadingNow({ ...LOADING, animating, historyLoaded, eventsLoadFailed, disconnected });
+    const verdict = emptyReason(animating, historyLoaded, eventsLoadFailed, false, 'thread', disconnected);
+    expect(loading, JSON.stringify(flags)).toBe(verdict.kind === 'loading');
+  }
 });
 
 describe('showThreadSkeletonNow', () => {

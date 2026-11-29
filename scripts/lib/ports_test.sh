@@ -192,6 +192,8 @@ lsof() {
 HEALTH_PORT=""
 HEALTH_WORKSPACE=""
 HEALTH_SCHEME="http"
+HEALTH_BOOTING=""
+HEALTH_STATUS=200
 CURL_TIMEOUT_FIRST=0
 curl() {
     local arg url="" calls
@@ -208,7 +210,13 @@ curl() {
         "$HEALTH_SCHEME://localhost:$HEALTH_PORT/api/v1/health") ;;
         *) return 7 ;;
     esac
-    printf '{"status":"ok","workspace":"ws","workspace_path":"%s"}' "$HEALTH_WORKSPACE"
+    if [ -n "$HEALTH_BOOTING" ]; then
+        printf 'HTTP/1.1 503 Service Unavailable\r\nX-Lucidos-Engine-Booting: 1\r\n\r\nStarting\n503'
+    elif [ "$HEALTH_STATUS" = 503 ]; then
+        printf 'HTTP/1.1 503 Service Unavailable\r\n\r\nUnavailable\n503'
+    else
+        printf 'HTTP/1.1 200 OK\r\n\r\n{"status":"ok","workspace":"ws","workspace_path":"%s"}\n200' "$HEALTH_WORKSPACE"
+    fi
 }
 
 # ── helpers ────────────────────────────────────────────────────────────
@@ -238,6 +246,8 @@ reset_state() {
     HEALTH_PORT=""
     HEALTH_WORKSPACE=""
     HEALTH_SCHEME="http"
+    HEALTH_BOOTING=""
+    HEALTH_STATUS=200
     CURL_TIMEOUT_FIRST=0
     clear_kill_attempts
     : > "$CURL_LOG"
@@ -509,7 +519,7 @@ test_reclaim_refuses_ancestor_with_engine_cmdline() {
         esac
     }
 
-    if _try_reclaim_stale_lucidos_on_port 5173 "$parent" >/dev/null 2>&1; then
+    if _try_reclaim_stale_lucidos_on_port 17173 "$parent" >/dev/null 2>&1; then
         fail "reclaim reported success against ancestor pid $parent"
     else
         pass "reclaim refused ancestor pid $parent despite the engine-shaped cmdline"
@@ -632,15 +642,15 @@ test_the_registry_ignores_the_e2e_root() {
 # ── Test 9: default allocation uses offset 0 ───────────────────────────
 test_default_allocation_uses_offset_0() {
     reset_state
-    echo "test: default allocation uses offset 0 (API=3000, Vite=5173, PG=5432)"
+    echo "test: default allocation uses offset 0 (engine=17173, PG=19432)"
     local ws
     ws="$(make_workspace "$SANDBOX/ws-a")"
 
     if allocate_ports "$ws" > /dev/null 2>&1; then
-        if [ "$API_PORT" = "3000" ] && [ "$VITE_PORT" = "5173" ] && [ "$PG_PORT" = "5432" ]; then
+        if [ "$API_PORT" = "17173" ] && [ "$VITE_PORT" = "17173" ] && [ "$PG_PORT" = "19432" ]; then
             pass "default ports assigned"
         else
-            fail "expected 3000/5173/5432, got $API_PORT/$VITE_PORT/$PG_PORT"
+            fail "expected 17173/17173/19432, got $API_PORT/$VITE_PORT/$PG_PORT"
         fi
     else
         fail "allocate_ports failed"
@@ -693,26 +703,26 @@ test_explicit_port_override_via_env_var() {
     local ws
     ws="$(make_workspace "$SANDBOX/ws-e")"
 
-    export LUCIDOS_VITE_PORT=5273
+    export LUCIDOS_VITE_PORT=17273
     allocate_ports "$ws" > /dev/null 2>&1
 
-    if [ "$VITE_PORT" = "5273" ]; then
+    if [ "$VITE_PORT" = "17273" ]; then
         pass "vite port = $VITE_PORT (override honored)"
     else
-        fail "expected VITE_PORT=5273, got $VITE_PORT"
+        fail "expected VITE_PORT=17273, got $VITE_PORT"
     fi
 
-    # API and PG should shift by the same offset (100): API=3100, PG=5532
-    if [ "$API_PORT" = "3100" ]; then
-        pass "API port shifted to $API_PORT (offset 100)"
+    # API_PORT names the engine port too. Postgres is shared, so no offset.
+    if [ "$API_PORT" = "17273" ]; then
+        pass "API port is the engine port ($API_PORT)"
     else
-        fail "expected API_PORT=3100, got $API_PORT"
+        fail "expected API_PORT=17273, got $API_PORT"
     fi
 
-    if [ "$PG_PORT" = "5532" ]; then
-        pass "PG port shifted to $PG_PORT"
+    if [ "$PG_PORT" = "19432" ]; then
+        pass "PG port is the shared one ($PG_PORT)"
     else
-        fail "expected PG_PORT=5532, got $PG_PORT"
+        fail "expected PG_PORT=19432, got $PG_PORT"
     fi
 }
 
@@ -725,15 +735,15 @@ test_explicit_port_override_via_lucidos_toml() {
 
     cat > "$ws/lucidos.toml" <<EOF
 [ports]
-vite = 5300
+vite = 17300
 EOF
 
     allocate_ports "$ws" > /dev/null 2>&1
 
-    if [ "$VITE_PORT" = "5300" ]; then
+    if [ "$VITE_PORT" = "17300" ]; then
         pass "lucidos.toml honored: VITE_PORT=$VITE_PORT"
     else
-        fail "expected VITE_PORT=5300, got $VITE_PORT"
+        fail "expected VITE_PORT=17300, got $VITE_PORT"
     fi
 }
 
@@ -746,22 +756,22 @@ test_env_var_beats_lucidos_toml() {
 
     cat > "$ws/lucidos.toml" <<EOF
 [ports]
-vite = 5300
+vite = 17300
 EOF
-    export LUCIDOS_VITE_PORT=5400
+    export LUCIDOS_VITE_PORT=17400
 
     allocate_ports "$ws" > /dev/null 2>&1
 
-    if [ "$VITE_PORT" = "5400" ]; then
+    if [ "$VITE_PORT" = "17400" ]; then
         pass "env var won: VITE_PORT=$VITE_PORT"
     else
-        fail "expected VITE_PORT=5400 (env), got $VITE_PORT"
+        fail "expected VITE_PORT=17400 (env), got $VITE_PORT"
     fi
 }
 
 # ── Test 14a: the collision walk resolves occupiers through the stub ───
 # The walk is where the incident started: test_collision_walks_forward marks
-# 5173 occupied, and pre-fix `lsof` was unstubbed, so _port_is_ours_or_free
+# the engine port occupied, and pre-fix `lsof` was unstubbed, so _port_is_ours_or_free
 # handed the reclaim path the REAL pid listening on 5173 — the user's engine.
 # Lock the property directly rather than trusting that every future test
 # remembers to keep the stub: whatever occupier the walk sees must be the
@@ -773,13 +783,13 @@ test_collision_walk_resolves_occupier_through_the_stub() {
     ws="$(make_workspace "$SANDBOX/ws-lsof-stub")"
 
     # Exactly the state test_collision_walks_forward sets up.
-    OCCUPIED_PORTS="5173"
+    OCCUPIED_PORTS="17173"
 
     OCCUPIER_PID=""
-    if _port_is_ours_or_free 5173 "$ws" >/dev/null 2>&1; then
-        fail "_port_is_ours_or_free called 5173 free while OCCUPIED_PORTS names it"
+    if _port_is_ours_or_free 17173 "$ws" >/dev/null 2>&1; then
+        fail "_port_is_ours_or_free called 17173 free while OCCUPIED_PORTS names it"
     else
-        pass "_port_is_ours_or_free reported 5173 occupied"
+        pass "_port_is_ours_or_free reported 17173 occupied"
     fi
 
     if [ "$OCCUPIER_PID" = "$FAKE_OCCUPIER_PID" ]; then
@@ -796,22 +806,22 @@ test_collision_walks_forward() {
     local ws
     ws="$(make_workspace "$SANDBOX/ws-h")"
 
-    # Simulate a foreign process holding 5173 (a foreign-process-on-5173 case)
-    OCCUPIED_PORTS="5173"
+    # Simulate a foreign process holding 17173 (a foreign-process-on-17173 case)
+    OCCUPIED_PORTS="17173"
 
     allocate_ports "$ws" > /dev/null 2>&1
 
-    # Expect offset 1 (vite=5174). Cannot land on 5173.
-    if [ "$VITE_PORT" -ge "5174" ]; then
-        pass "walked forward: VITE_PORT=$VITE_PORT (avoided 5173)"
+    # Expect offset 1 (vite=17174). Cannot land on 17173.
+    if [ "$VITE_PORT" -ge "17174" ]; then
+        pass "walked forward: VITE_PORT=$VITE_PORT (avoided 17173)"
     else
-        fail "expected VITE_PORT≥5174, got $VITE_PORT"
+        fail "expected VITE_PORT≥17174, got $VITE_PORT"
     fi
 
-    if [ "$VITE_PORT" != "5173" ]; then
+    if [ "$VITE_PORT" != "17173" ]; then
         pass "did not pick collided port"
     else
-        fail "VITE_PORT landed on collided 5173"
+        fail "VITE_PORT landed on collided 17173"
     fi
 }
 
@@ -822,8 +832,8 @@ test_collision_walk_persists() {
     local ws
     ws="$(make_workspace "$SANDBOX/ws-i")"
 
-    # First call hits collision on 5173 → walks to 5174 (or higher)
-    OCCUPIED_PORTS="5173"
+    # First call hits collision on 17173 → walks to 17174 (or higher)
+    OCCUPIED_PORTS="17173"
     allocate_ports "$ws" > /dev/null 2>&1
     local first_vite="$VITE_PORT"
 
@@ -856,8 +866,8 @@ test_pinned_port_collision_refuses_to_walk() {
     local ws
     ws="$(make_workspace "$SANDBOX/ws-j")"
 
-    export LUCIDOS_VITE_PORT=5273
-    OCCUPIED_PORTS="5273"
+    export LUCIDOS_VITE_PORT=17273
+    OCCUPIED_PORTS="17273"
 
     # Capture stderr to a file so the function runs in the parent shell
     # (a $() subshell would lose the exported VITE_PORT).
@@ -872,7 +882,7 @@ test_pinned_port_collision_refuses_to_walk() {
     fi
 
     case "$(cat "$errfile")" in
-        *"refusing to walk forward off a pinned port"*)
+        *"A pinned port is never walked off"*)
             pass "error explains the refusal" ;;
         *)  fail "error should say it refuses to walk off the pin, got: $(cat "$errfile")" ;;
     esac
@@ -901,29 +911,29 @@ test_chosen_ports_are_logged() {
     out=$(allocate_ports "$ws" 2>&1 1>/dev/null)
 
     case "$out" in
-        *"5173"*) pass "log mentions the chosen port" ;;
-        *) fail "expected '5173' in stderr, got: $out" ;;
+        *"17173"*) pass "log mentions the chosen port" ;;
+        *) fail "expected '17173' in stderr, got: $out" ;;
     esac
 }
 
 # ── Test 19: lucidos.toml with quoted vite value ───────────────────────
 test_lucidos_toml_with_quoted_vite_value() {
     reset_state
-    echo "test: lucidos.toml with vite = \"5320\" (quoted) is honored as int"
+    echo "test: lucidos.toml with vite = \"17320\" (quoted) is honored as int"
     local ws
     ws="$(make_workspace "$SANDBOX/ws-l")"
 
     cat > "$ws/lucidos.toml" <<EOF
 [ports]
-vite = "5320"
+vite = "17320"
 EOF
 
     allocate_ports "$ws" > /dev/null 2>&1
 
-    if [ "$VITE_PORT" = "5320" ]; then
+    if [ "$VITE_PORT" = "17320" ]; then
         pass "quoted toml value parsed: VITE_PORT=$VITE_PORT"
     else
-        fail "expected VITE_PORT=5320, got $VITE_PORT"
+        fail "expected VITE_PORT=17320, got $VITE_PORT"
     fi
 }
 
@@ -950,14 +960,14 @@ test_non_numeric_env_var_is_rejected() {
 # ── Test 21: out-of-range LUCIDOS_VITE_PORT is rejected ───────────────
 test_out_of_range_env_var_is_rejected() {
     reset_state
-    echo "test: LUCIDOS_VITE_PORT=100 (< 5173) is rejected"
+    echo "test: LUCIDOS_VITE_PORT=100 (< 17173) is rejected"
     local ws
     ws="$(make_workspace "$SANDBOX/ws-n")"
 
     export LUCIDOS_VITE_PORT=100
     local errfile="$SANDBOX/test21.err"
     if allocate_ports "$ws" 2> "$errfile" 1>/dev/null; then
-        fail "expected allocate_ports to fail on port <5173, got rc=0 API=${API_PORT:-unset}"
+        fail "expected allocate_ports to fail on port <17173, got rc=0 API=${API_PORT:-unset}"
     else
         pass "out-of-range override rejected (rc != 0)"
     fi
@@ -996,11 +1006,11 @@ test_stale_lucidos_engine_reclaimed_no_drift() {
     local ws
     ws="$(make_workspace "$SANDBOX/ws-stale-self")"
 
-    # First call: clean — gets offset 0 (vite=5173, api=3000).
+    # First call: clean, gets offset 0 (engine=17173).
     allocate_ports "$ws" > /dev/null 2>&1
-    [ "$VITE_PORT" = "5173" ] || { fail "setup: expected VITE_PORT=5173, got $VITE_PORT"; return; }
+    [ "$VITE_PORT" = "17173" ] || { fail "setup: expected VITE_PORT=17173, got $VITE_PORT"; return; }
 
-    # Now both ports look occupied to port_is_free (squatter). The suite-level
+    # Now the engine port looks occupied to port_is_free (squatter). The suite-level
     # lsof stub sets OCCUPIER_PID deterministically off that same OCCUPIED_PORTS
     # state, so the reclaim path is exercised everywhere rather than only on a
     # machine that happens to have a listener. (This test used to install its
@@ -1009,7 +1019,7 @@ test_stale_lucidos_engine_reclaimed_no_drift() {
     # The reclaim helper, when called, simulates a successful kill by
     # clearing OCCUPIED_PORTS — i.e. proves allocate_ports *consults* the
     # reclaim path before walking, and trusts its success.
-    OCCUPIED_PORTS="5173 3000"
+    OCCUPIED_PORTS="17173"
     # shellcheck disable=SC2329 # a seam: invoked indirectly by allocate_ports, not from this file
     _try_reclaim_stale_lucidos_on_port() {
         local port="$1"
@@ -1021,10 +1031,10 @@ test_stale_lucidos_engine_reclaimed_no_drift() {
 
     restore_reclaim_fn
 
-    if [ "$VITE_PORT" = "5173" ]; then
+    if [ "$VITE_PORT" = "17173" ]; then
         pass "reclaim succeeded, stayed on offset 0 (VITE_PORT=$VITE_PORT)"
     else
-        fail "drifted to VITE_PORT=$VITE_PORT (expected 5173 after reclaim)"
+        fail "drifted to VITE_PORT=$VITE_PORT (expected 17173 after reclaim)"
     fi
 }
 
@@ -1039,7 +1049,7 @@ test_foreign_occupier_still_walks_after_reclaim_refuses() {
     local ws
     ws="$(make_workspace "$SANDBOX/ws-foreign")"
 
-    OCCUPIED_PORTS="5173"
+    OCCUPIED_PORTS="17173"
     # shellcheck disable=SC2329 # a seam: invoked indirectly by allocate_ports, not from this file
     _try_reclaim_stale_lucidos_on_port() { return 1; }
 
@@ -1047,10 +1057,10 @@ test_foreign_occupier_still_walks_after_reclaim_refuses() {
 
     restore_reclaim_fn
 
-    if [ "$VITE_PORT" -ge "5174" ]; then
+    if [ "$VITE_PORT" -ge "17174" ]; then
         pass "walked past foreign occupier: VITE_PORT=$VITE_PORT"
     else
-        fail "expected VITE_PORT≥5174, got $VITE_PORT"
+        fail "expected VITE_PORT≥17174, got $VITE_PORT"
     fi
 }
 
@@ -1105,11 +1115,11 @@ test_a_stale_engine_pidfile_does_not_expose_a_live_engine() {
     # The incident shape: the pidfile names a pid that died, while the healthy
     # engine keeps serving the port.
     echo "999998" > "$ws/.lucidos/engine.pid"
-    OCCUPIED_PORTS="5173"
-    HEALTH_PORT=5173
+    OCCUPIED_PORTS="17173"
+    HEALTH_PORT=17173
     HEALTH_WORKSPACE="$ws"
 
-    if _port_is_ours_or_free 5173 "$ws"; then
+    if _port_is_ours_or_free 17173 "$ws"; then
         pass "the port reads as ours"
     else
         fail "a live engine serving this workspace read as a foreign occupier"
@@ -1131,11 +1141,11 @@ test_a_reclaim_leaves_an_answering_listener_alone() {
     echo "test: the reclaim refuses a listener that answers health"
     local pid
     spawn_fake_engine; pid="$FAKE_ENGINE_PID"
-    OCCUPIED_PORTS="5173"
-    HEALTH_PORT=5173
+    OCCUPIED_PORTS="17173"
+    HEALTH_PORT=17173
     HEALTH_WORKSPACE="$SANDBOX/ws-someone-else"
 
-    if _try_reclaim_stale_lucidos_on_port 5173 "$pid" 2>/dev/null; then
+    if _try_reclaim_stale_lucidos_on_port 17173 "$pid" 2>/dev/null; then
         fail "reported the port reclaimed while the engine still answers"
     else
         pass "refuses the port rather than stopping a live engine"
@@ -1157,7 +1167,7 @@ test_a_silent_listener_is_still_reclaimed() {
     # escalation ladder is never entered.
     OCCUPIED_PORTS=""
 
-    if _try_reclaim_stale_lucidos_on_port 5173 "$pid" 2>/dev/null; then
+    if _try_reclaim_stale_lucidos_on_port 17173 "$pid" 2>/dev/null; then
         pass "an orphaned engine is still cleaned up"
     else
         fail "refused to reclaim a port nothing answers on"
@@ -1172,7 +1182,7 @@ test_a_silent_listener_is_still_reclaimed() {
 test_the_health_probe_is_bounded() {
     reset_state
     echo "test: the health probe cannot hang a launch"
-    probe_engine_on_port 5173 || true
+    probe_engine_on_port 17173 || true
     if grep -q -- "--max-time" "$CURL_LOG"; then
         pass "every probe carries --max-time"
     else
@@ -1181,11 +1191,11 @@ test_the_health_probe_is_bounded() {
     # The FIRST line, not a grep of the whole log: two independent greps pass
     # just as happily on an implementation that probed http first.
     case "$(head -1 "$CURL_LOG")" in
-        *"https://localhost:5173/api/v1/health"*) pass "https is tried first" ;;
+        *"https://localhost:17173/api/v1/health"*) pass "https is tried first" ;;
         *) fail "expected https first, first probe was: $(head -1 "$CURL_LOG")" ;;
     esac
     case "$(sed -n '2p' "$CURL_LOG")" in
-        *"http://localhost:5173/api/v1/health"*) pass "http is the fallback" ;;
+        *"http://localhost:17173/api/v1/health"*) pass "http is the fallback" ;;
         *) fail "expected http second, saw: $(sed -n '2p' "$CURL_LOG")" ;;
     esac
 }
@@ -1195,14 +1205,14 @@ test_a_timing_out_probe_is_not_a_dead_engine() {
     echo "test: one slow probe does not condemn a live engine"
     local pid
     spawn_fake_engine; pid="$FAKE_ENGINE_PID"
-    OCCUPIED_PORTS="5173"
-    HEALTH_PORT=5173
+    OCCUPIED_PORTS="17173"
+    HEALTH_PORT=17173
     HEALTH_WORKSPACE="$SANDBOX/ws-loaded-host"
     # The whole first attempt times out, both schemes. Nothing refused the
     # connection, so the answer settles nothing and the reclaim must ask again.
     CURL_TIMEOUT_FIRST=2
 
-    if _try_reclaim_stale_lucidos_on_port 5173 "$pid" 2>/dev/null; then
+    if _try_reclaim_stale_lucidos_on_port 17173 "$pid" 2>/dev/null; then
         fail "a single 2s stall was read as a dead engine"
     else
         pass "asked again, and the second answer saved the engine"
@@ -1215,14 +1225,63 @@ test_a_timing_out_probe_is_not_a_dead_engine() {
     command kill "$pid" 2>/dev/null || true
 }
 
+test_reclaim_leaves_booting_and_unresponsive_engines_alone() {
+    local scenario pid expected_probes
+    for scenario in booting timeout; do
+        reset_state
+        echo "test: reclaim leaves a $scenario engine alone"
+        spawn_fake_engine
+        pid="$FAKE_ENGINE_PID"
+        OCCUPIED_PORTS="17173"
+        HEALTH_PORT=17173
+        if [ "$scenario" = booting ]; then
+            HEALTH_BOOTING=1
+            HEALTH_SCHEME=https
+            expected_probes=1
+        else
+            CURL_TIMEOUT_FIRST=4
+            expected_probes=4
+        fi
+
+        if _try_reclaim_stale_lucidos_on_port 17173 "$pid" 2>/dev/null; then
+            fail "reported a $scenario engine's port reclaimed"
+        elif [ -n "$(kill_attempts)" ]; then
+            fail "signalled a $scenario engine: $(kill_attempts)"
+        elif [ "$(wc -l < "$CURL_LOG" | tr -d '[:space:]')" != "$expected_probes" ]; then
+            fail "expected $expected_probes requests for a $scenario engine"
+        else
+            pass "left the $scenario holder alone"
+        fi
+        command kill "$pid" 2>/dev/null || true
+    done
+}
+
+test_a_generic_503_does_not_protect_a_stale_holder() {
+    reset_state
+    echo "test: reclaim stays available for a stale engine returning an unmarked 503"
+    local pid
+    spawn_fake_engine
+    pid="$FAKE_ENGINE_PID"
+    HEALTH_PORT=17173
+    HEALTH_STATUS=503
+
+    if _try_reclaim_stale_lucidos_on_port 17173 "$pid" 2>/dev/null &&
+       [[ "$(kill_attempts)" == *"-USR1:$pid"* ]]; then
+        pass "the unmarked 503 left the stale holder reclaimable"
+    else
+        fail "the unmarked 503 blocked reclaim"
+    fi
+    command kill "$pid" 2>/dev/null || true
+}
+
 test_a_pinned_port_keeps_its_live_engine() {
     reset_state
     echo "test: a pinned port with our engine on it is adopted, not swept"
     local ws
     ws="$(make_workspace "$SANDBOX/ws-pinned-live")"
-    printf '[ports]\nvite = 5173\n' > "$ws/lucidos.toml"
-    OCCUPIED_PORTS="5173"
-    HEALTH_PORT=5173
+    printf '[ports]\nvite = 17173\n' > "$ws/lucidos.toml"
+    OCCUPIED_PORTS="17173"
+    HEALTH_PORT=17173
     HEALTH_WORKSPACE="$ws"
 
     if allocate_ports "$ws" >/dev/null 2>&1; then
@@ -1230,10 +1289,10 @@ test_a_pinned_port_keeps_its_live_engine() {
     else
         fail "refused a pinned port its own engine is serving"
     fi
-    if [ "${VITE_PORT:-}" = "5173" ]; then
+    if [ "${VITE_PORT:-}" = "17173" ]; then
         pass "stayed on the pin (VITE_PORT=$VITE_PORT)"
     else
-        fail "expected VITE_PORT=5173, got ${VITE_PORT:-unset}"
+        fail "expected VITE_PORT=17173, got ${VITE_PORT:-unset}"
     fi
     if [ -z "$(kill_attempts)" ]; then
         pass "the sweep skipped the port its own engine holds"
@@ -1247,11 +1306,11 @@ test_another_workspaces_engine_is_neither_adopted_nor_killed() {
     echo "test: a live engine serving a DIFFERENT workspace is left alone"
     local ws
     ws="$(make_workspace "$SANDBOX/ws-asking")"
-    OCCUPIED_PORTS="5173"
-    HEALTH_PORT=5173
+    OCCUPIED_PORTS="17173"
+    HEALTH_PORT=17173
     HEALTH_WORKSPACE="$SANDBOX/ws-neighbour"
 
-    if _port_is_ours_or_free 5173 "$ws" 2>/dev/null; then
+    if _port_is_ours_or_free 17173 "$ws" 2>/dev/null; then
         fail "adopted a port another workspace's engine is serving"
     else
         pass "the port is not ours"
@@ -1302,12 +1361,11 @@ test_allocate_ports_engine_only_short_circuits() {
     kill "$fake_engine_pid" 2>/dev/null || true
 }
 
-# ── Test 24: .lucidos/ports records the user-facing port (post-swap),
-# not the raw 3000-range API_PORT. Consumers (status.sh, frontend
-# bookmarks) read this file as "the URL".
+# ── Test 24: .lucidos/ports records the engine port in both keys.
+# Consumers (status.sh, frontend bookmarks) read this file as "the URL".
 test_ports_file_records_user_facing_port() {
     reset_state
-    echo "test: .lucidos/ports records the user-facing port (post-swap), not the raw API port"
+    echo "test: .lucidos/ports records the engine port in both keys"
     local ws
     ws="$(make_workspace "$SANDBOX/ws-userfacing")"
 
@@ -1316,22 +1374,21 @@ test_ports_file_records_user_facing_port() {
     local ports_file="$ws/.lucidos/ports"
     [ -f "$ports_file" ] || { fail "ports file not written"; return; }
 
-    # offset 0 → vite=5173 (user-facing), api=3000 (would be the raw value
-    # we DON'T want to see in the file).
+    # offset 0 → engine=17173.
     local recorded_api recorded_vite
     recorded_api=$(awk -F= '/^API_PORT=/  { print $2 }' "$ports_file")
     recorded_vite=$(awk -F= '/^VITE_PORT=/ { print $2 }' "$ports_file")
 
-    if [ "$recorded_api" = "5173" ]; then
+    if [ "$recorded_api" = "17173" ]; then
         pass "API_PORT in file = $recorded_api (user-facing)"
     else
-        fail "expected API_PORT=5173 (user-facing), got $recorded_api (would leak raw 3000-range to consumers)"
+        fail "expected API_PORT=17173 (user-facing), got $recorded_api"
     fi
 
-    if [ "$recorded_vite" = "5173" ]; then
+    if [ "$recorded_vite" = "17173" ]; then
         pass "VITE_PORT in file = $recorded_vite (user-facing)"
     else
-        fail "expected VITE_PORT=5173, got $recorded_vite"
+        fail "expected VITE_PORT=17173, got $recorded_vite"
     fi
 
     if [ "$recorded_api" = "$recorded_vite" ]; then
@@ -1359,10 +1416,10 @@ test_ports_file_correct_in_engine_only_mode() {
     recorded_api=$(awk -F= '/^API_PORT=/  { print $2 }' "$ws/.lucidos/ports")
     recorded_vite=$(awk -F= '/^VITE_PORT=/ { print $2 }' "$ws/.lucidos/ports")
 
-    if [ "$recorded_api" = "5173" ] && [ "$recorded_vite" = "5173" ]; then
+    if [ "$recorded_api" = "17173" ] && [ "$recorded_vite" = "17173" ]; then
         pass "--engine-only ports file: API_PORT=VITE_PORT=$recorded_api"
     else
-        fail "expected both = 5173 (user-facing), got API=$recorded_api VITE=$recorded_vite"
+        fail "expected both = 17173 (user-facing), got API=$recorded_api VITE=$recorded_vite"
     fi
 }
 
@@ -1478,17 +1535,17 @@ test_the_walk_skips_an_offset_another_workspace_owns() {
     other="$(make_workspace "$SANDBOX/ws-owner")"
     mkdir -p "$(dirname "$LUCIDOS_PORT_REGISTRY")"
     printf '%s\t0\n%s\t1\n' "$ws" "$other" > "$LUCIDOS_PORT_REGISTRY"
-    OCCUPIED_PORTS="5173"
+    OCCUPIED_PORTS="17173"
     # shellcheck disable=SC2329 # a seam: invoked indirectly by allocate_ports
     _try_reclaim_stale_lucidos_on_port() { return 1; }
 
     allocate_ports "$ws" >/dev/null 2>&1
     restore_reclaim_fn
 
-    if [ "${VITE_PORT:-}" = "5175" ]; then
+    if [ "${VITE_PORT:-}" = "17175" ]; then
         pass "walked past the owned offset 1 to 2 (VITE_PORT=$VITE_PORT)"
     else
-        fail "expected VITE_PORT=5175, got ${VITE_PORT:-unset}"
+        fail "expected VITE_PORT=17175, got ${VITE_PORT:-unset}"
     fi
     if [ "$(registry_lookup "$other")" = "1" ]; then
         pass "the owner keeps its offset"
@@ -1508,12 +1565,12 @@ test_a_duplicate_offset_keeps_the_running_workspace() {
     other="$(make_workspace "$SANDBOX/ws-dup-other")"
     mkdir -p "$(dirname "$LUCIDOS_PORT_REGISTRY")"
     printf '%s\t0\n%s\t0\n' "$ws" "$other" > "$LUCIDOS_PORT_REGISTRY"
-    OCCUPIED_PORTS="5173"
-    HEALTH_PORT=5173
+    OCCUPIED_PORTS="17173"
+    HEALTH_PORT=17173
     HEALTH_WORKSPACE="$ws"
 
     allocate_ports "$ws" >/dev/null 2>&1
-    if [ "${VITE_PORT:-}" = "5173" ]; then
+    if [ "${VITE_PORT:-}" = "17173" ]; then
         pass "stayed on its own offset (VITE_PORT=$VITE_PORT)"
     else
         fail "walked off its own offset to ${VITE_PORT:-unset}"
@@ -1551,9 +1608,7 @@ test_a_killed_holder_leaves_nothing_to_reclaim() {
 }
 
 # ── Test 27: registry_save failure propagates through allocate_ports.
-# An mktemp or write failure must bubble up — silently
-# swallowing it leaves the file written but the offset unpersisted, so
-# the next restart can't find the entry and picks a fresh one (drift).
+# A write failure must bubble up so the caller knows the offset was not saved.
 test_registry_save_failure_propagates() {
     reset_state
     echo "test: registry_save failure propagates as allocate_ports non-zero"
@@ -1577,6 +1632,75 @@ test_registry_save_failure_propagates() {
     fi
 
     eval "$real_registry_save"
+}
+
+test_registry_save_without_directory_write() {
+    reset_state
+    echo "test: save updates an existing registry with a read-only parent"
+    if [ "$EUID" -eq 0 ]; then
+        echo "  skip: root can create entries in a read-only directory"
+        return
+    fi
+
+    local ws other registry_dir rc=0
+    ws="$(make_workspace "$SANDBOX/ws-registry")"
+    other="$(make_workspace "$SANDBOX/ws-other")"
+    registry_dir="$(dirname "$LUCIDOS_PORT_REGISTRY")"
+    mkdir -p "$registry_dir"
+    printf '%s\t%s\n' "$ws" 0 "$other" 2 "$ws" 0 > "$LUCIDOS_PORT_REGISTRY"
+    : > "$LUCIDOS_PORT_REGISTRY.lock"
+
+    chmod 0500 "$registry_dir"
+    if flock_open "$PORT_REGISTRY_LOCK_FD" "$LUCIDOS_PORT_REGISTRY.lock" ex; then
+        registry_save "$ws" 1 || rc=$?
+        flock_close "$PORT_REGISTRY_LOCK_FD"
+    else
+        rc=1
+    fi
+    chmod 0700 "$registry_dir"
+
+    if [ "$rc" -eq 0 ] && [ "$(cat "$LUCIDOS_PORT_REGISTRY")" = "$(printf '%s\t%s\n' "$other" 2 "$ws" 1)" ]; then
+        pass "updated the offset in place and preserved the other workspace"
+    else
+        fail "expected a single updated entry and the other workspace's entry"
+    fi
+}
+
+test_matching_registry_entry_collapses_duplicates() {
+    reset_state
+    echo "test: allocation collapses duplicates even when the first offset matches"
+    local ws
+    ws="$(make_workspace "$SANDBOX/ws-registry")"
+    mkdir -p "$(dirname "$LUCIDOS_PORT_REGISTRY")"
+    printf '%s\t%s\n' "$ws" 0 "$ws" 1 > "$LUCIDOS_PORT_REGISTRY"
+    if allocate_ports "$ws" >/dev/null && [ "$(cat "$LUCIDOS_PORT_REGISTRY")" = "$(printf '%s\t0' "$ws")" ]; then
+        pass "kept one entry at the chosen offset"
+    else
+        fail "expected one entry at the chosen offset"
+    fi
+}
+
+test_unchanged_registry_entry_is_not_rewritten() {
+    reset_state
+    echo "test: repeated allocation preserves the registry inode and mtime"
+    local ws before after
+    ws="$(make_workspace "$SANDBOX/ws-registry")"
+    if ! allocate_ports "$ws" >/dev/null; then
+        fail "initial allocation failed"
+        return
+    fi
+    touch -t 200001010000 "$LUCIDOS_PORT_REGISTRY"
+    before="$(stat -c '%i %Y' "$LUCIDOS_PORT_REGISTRY" 2>/dev/null || stat -f '%i %m' "$LUCIDOS_PORT_REGISTRY")"
+    if ! allocate_ports "$ws" >/dev/null; then
+        fail "repeated allocation failed"
+        return
+    fi
+    after="$(stat -c '%i %Y' "$LUCIDOS_PORT_REGISTRY" 2>/dev/null || stat -f '%i %m' "$LUCIDOS_PORT_REGISTRY")"
+    if [ "$before" = "$after" ]; then
+        pass "registry metadata stayed the same"
+    else
+        fail "repeated allocation rewrote the registry"
+    fi
 }
 
 # ── Test 26: allocate_ports preserves every key it did not come to set.
@@ -1618,10 +1742,10 @@ EOF
     fi
 
     # And it still did its own job.
-    if grep -qx "API_PORT=5173" "$ports_file"; then
+    if grep -qx "API_PORT=17173" "$ports_file"; then
         pass "API_PORT was rewritten in place"
     else
-        fail "expected API_PORT=5173: $(cat "$ports_file")"
+        fail "expected API_PORT=17173: $(cat "$ports_file")"
     fi
 }
 
@@ -1694,6 +1818,157 @@ PG_PORT=5435" ]; then
     fi
 }
 
+# ═══════════════════════════════════════════════════════════════════════
+# Suite: dev engine ports left the range other tools use (ADR 0821)
+# ═══════════════════════════════════════════════════════════════════════
+
+test_an_existing_workspace_moves_to_the_new_base_once() {
+    reset_state
+    echo "test: a registered workspace keeps its offset on the new base and says so once"
+    local ws first second
+    ws="$(make_workspace "$SANDBOX/ws-moves")"
+    mkdir -p "$(dirname "$LUCIDOS_PORT_REGISTRY")"
+    printf '%s\t%s\n' "$ws" 1 > "$LUCIDOS_PORT_REGISTRY"
+    printf 'API_PORT=5174\nVITE_PORT=5174\nPROTO=http\n' > "$ws/.lucidos/ports"
+
+    allocate_ports "$ws" 2> "$SANDBOX/move.err" >/dev/null
+    first="$(cat "$SANDBOX/move.err")"
+    if [ "$VITE_PORT" = "17174" ]; then
+        pass "offset 1 landed on 17174"
+    else
+        fail "expected VITE_PORT=17174, got ${VITE_PORT:-unset}"
+    fi
+    case "$first" in
+        *"moved from port 5174 to 17174"*) pass "the launch names both ports" ;;
+        *) fail "expected a move message, got: $first" ;;
+    esac
+
+    allocate_ports "$ws" 2> "$SANDBOX/move.err" >/dev/null
+    second="$(cat "$SANDBOX/move.err")"
+    case "$second" in
+        *"moved from port"*) fail "the move message repeated: $second" ;;
+        *) pass "the move message printed once" ;;
+    esac
+}
+
+test_a_live_engine_keeps_its_old_port_until_stopped() {
+    reset_state
+    echo "test: a workspace whose engine still answers on 5174 keeps it for this launch"
+    local ws err
+    ws="$(make_workspace "$SANDBOX/ws-live-old")"
+    mkdir -p "$(dirname "$LUCIDOS_PORT_REGISTRY")"
+    printf '%s\t%s\n' "$ws" 1 > "$LUCIDOS_PORT_REGISTRY"
+    printf 'API_PORT=5174\nVITE_PORT=5174\nPROTO=http\n' > "$ws/.lucidos/ports"
+    HEALTH_PORT=5174
+    HEALTH_WORKSPACE="$ws"
+
+    allocate_ports "$ws" 2> "$SANDBOX/alloc.err" >/dev/null
+    err="$(cat "$SANDBOX/alloc.err")"
+    if [ "${VITE_PORT:-}" = "5174" ] && grep -qx "VITE_PORT=5174" "$ws/.lucidos/ports"; then
+        pass "the launch and the ports file stay on 5174"
+    else
+        fail "expected 5174, got ${VITE_PORT:-unset}: $(cat "$ws/.lucidos/ports")"
+    fi
+    case "$err" in
+        *"still runs on its old port 5174. It moves to 17174 once stopped"*) pass "the launch says how to move it" ;;
+        *) fail "expected a still-running message, got: $err" ;;
+    esac
+    if [ "$(registry_lookup "$ws")" = "1" ]; then
+        pass "the offset is unchanged"
+    else
+        fail "offset changed to $(registry_lookup "$ws")"
+    fi
+}
+
+test_an_old_range_pin_moves_and_names_the_file() {
+    reset_state
+    echo "test: lucidos.toml vite = 5175 moves to 17175 and the launch names the file"
+    local ws err
+    ws="$(make_workspace "$SANDBOX/ws-old-pin")"
+    printf '# my pin\n[ports]\nvite = 5175\n\n[other]\nvite = 1\n' > "$ws/lucidos.toml"
+
+    allocate_ports "$ws" 2> "$SANDBOX/alloc.err" >/dev/null
+    err="$(cat "$SANDBOX/alloc.err")"
+    if [ "$VITE_PORT" = "17175" ]; then
+        pass "the pin moved to 17175"
+    else
+        fail "expected VITE_PORT=17175, got ${VITE_PORT:-unset}"
+    fi
+    if [ "$(cat "$ws/lucidos.toml")" = "$(printf '# my pin\n[ports]\nvite = 17175\n\n[other]\nvite = 1')" ]; then
+        pass "lucidos.toml rewritten, other lines kept"
+    else
+        fail "unexpected lucidos.toml: $(cat "$ws/lucidos.toml")"
+    fi
+    case "$err" in
+        *"$ws/lucidos.toml from 5175 to 17175"*) pass "the launch names the file and both ports" ;;
+        *) fail "expected a rewrite message, got: $err" ;;
+    esac
+}
+
+test_a_new_range_pin_stays_exact() {
+    reset_state
+    echo "test: lucidos.toml vite = 17200 is honoured exactly and not rewritten"
+    local ws err
+    ws="$(make_workspace "$SANDBOX/ws-new-pin")"
+    printf '[ports]\nvite = 17200\n' > "$ws/lucidos.toml"
+
+    allocate_ports "$ws" 2> "$SANDBOX/alloc.err" >/dev/null
+    err="$(cat "$SANDBOX/alloc.err")"
+    if [ "$VITE_PORT" = "17200" ] && grep -qx "vite = 17200" "$ws/lucidos.toml"; then
+        pass "pin honoured exactly"
+    else
+        fail "expected 17200 untouched, got ${VITE_PORT:-unset}: $(cat "$ws/lucidos.toml")"
+    fi
+    case "$err" in
+        *"moved the engine port pin"*) fail "a new-range pin was reported as moved" ;;
+        *) pass "no move message" ;;
+    esac
+}
+
+test_an_old_range_env_pin_is_translated_for_the_launch() {
+    reset_state
+    echo "test: LUCIDOS_VITE_PORT=5180 is translated to 17180 for this launch, with a message"
+    local ws err
+    ws="$(make_workspace "$SANDBOX/ws-old-env")"
+    export LUCIDOS_VITE_PORT=5180
+
+    allocate_ports "$ws" 2> "$SANDBOX/alloc.err" >/dev/null
+    err="$(cat "$SANDBOX/alloc.err")"
+    if [ "$VITE_PORT" = "17180" ]; then
+        pass "translated to 17180"
+    else
+        fail "expected VITE_PORT=17180, got ${VITE_PORT:-unset}"
+    fi
+    case "$err" in
+        *"LUCIDOS_VITE_PORT=5180"*"using 17180"*) pass "the launch says so" ;;
+        *) fail "expected a translation message, got: $err" ;;
+    esac
+}
+
+test_a_pin_below_the_new_base_outside_the_old_range_is_refused() {
+    reset_state
+    echo "test: LUCIDOS_VITE_PORT=8000 is refused"
+    local ws
+    ws="$(make_workspace "$SANDBOX/ws-low-pin")"
+    export LUCIDOS_VITE_PORT=8000
+    if allocate_ports "$ws" >/dev/null 2>&1; then
+        fail "expected a refusal, got VITE_PORT=${VITE_PORT:-unset}"
+    else
+        pass "refused"
+    fi
+}
+
+test_no_port_derives_from_an_old_base() {
+    echo "test: ports.sh derives no port from 3000, 5173 or 5432"
+    local hits
+    hits="$(grep -nE '(3000|5173|5432)[[:space:]]*\+|\+[[:space:]]*(3000|5173|5432)' "$SCRIPT_DIR/ports.sh" || true)"
+    if [ -z "$hits" ]; then
+        pass "no derivation from an old base"
+    else
+        fail "old base still in use: $hits"
+    fi
+}
+
 # ── run all ────────────────────────────────────────────────────────────
 test_kill_shim_refuses_foreign_pid
 test_protects_host_pid_from_env_var
@@ -1731,6 +2006,8 @@ test_a_stale_engine_pidfile_does_not_expose_a_live_engine
 test_a_reclaim_leaves_an_answering_listener_alone
 test_a_silent_listener_is_still_reclaimed
 test_a_timing_out_probe_is_not_a_dead_engine
+test_reclaim_leaves_booting_and_unresponsive_engines_alone
+test_a_generic_503_does_not_protect_a_stale_holder
 test_the_health_probe_is_bounded
 test_a_pinned_port_keeps_its_live_engine
 test_another_workspaces_engine_is_neither_adopted_nor_killed
@@ -1743,9 +2020,19 @@ test_the_walk_skips_an_offset_another_workspace_owns
 test_a_duplicate_offset_keeps_the_running_workspace
 test_a_killed_holder_leaves_nothing_to_reclaim
 test_registry_save_failure_propagates
+test_registry_save_without_directory_write
+test_matching_registry_entry_collapses_duplicates
+test_unchanged_registry_entry_is_not_rewritten
 test_allocating_ports_keeps_the_keys_other_writers_own
 test_setting_a_key_twice_leaves_one_line
 test_setting_a_key_collapses_duplicates_a_previous_writer_left
+test_an_existing_workspace_moves_to_the_new_base_once
+test_a_live_engine_keeps_its_old_port_until_stopped
+test_an_old_range_pin_moves_and_names_the_file
+test_a_new_range_pin_stays_exact
+test_an_old_range_env_pin_is_translated_for_the_launch
+test_a_pin_below_the_new_base_outside_the_old_range_is_refused
+test_no_port_derives_from_an_old_base
 
 # ── final host-safety assertion ────────────────────────────────────────
 # Anything still on the refusal log means a test reached for a pid it doesn't

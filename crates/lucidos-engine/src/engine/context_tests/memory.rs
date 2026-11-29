@@ -22,14 +22,11 @@ fn make_entry(summary: &str, topic: &str, importance: f32, age_days: i64) -> Mem
     }
 }
 
-/// Simulate the dedup + scoring + grouping pipeline from retrieve_context
 fn run_pipeline(entries: Vec<(MemoryEntry, f64)>) -> Vec<(String, Vec<(MemoryEntry, f64)>)> {
-    // Take top-N by relevance score
     let mut scored = entries;
     scored.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
     scored.truncate(MAX_FACTS);
 
-    // Deduplicate near-identical facts
     let mut keep = vec![true; scored.len()];
     for i in 0..scored.len() {
         if !keep[i] {
@@ -53,7 +50,6 @@ fn run_pipeline(entries: Vec<(MemoryEntry, f64)>) -> Vec<(String, Vec<(MemoryEnt
         k
     });
 
-    // Group by topic
     let mut topic_groups: std::collections::HashMap<String, Vec<(MemoryEntry, f64)>> =
         std::collections::HashMap::new();
     for (entry, score) in scored {
@@ -63,12 +59,10 @@ fn run_pipeline(entries: Vec<(MemoryEntry, f64)>) -> Vec<(String, Vec<(MemoryEnt
             .push((entry, score));
     }
 
-    // Sort chronologically within each topic
     for entries in topic_groups.values_mut() {
         entries.sort_by_key(|(e, _)| e.src_created_at);
     }
 
-    // Sort topics by average relevance score
     let mut sorted: Vec<_> = topic_groups.into_iter().collect();
     sorted.sort_by(|(_, a), (_, b)| {
         let avg_a: f64 = a.iter().map(|(_, s)| s).sum::<f64>() / a.len() as f64;
@@ -80,8 +74,6 @@ fn run_pipeline(entries: Vec<(MemoryEntry, f64)>) -> Vec<(String, Vec<(MemoryEnt
     sorted
 }
 
-// --- Bullet formatting tests ---
-
 #[test]
 fn bullet_renders_full_uuid_so_the_agent_can_target_it() {
     let mut entry = make_entry("Config dir is at gws-personal", "Config", 0.8, 3);
@@ -90,8 +82,6 @@ fn bullet_renders_full_uuid_so_the_agent_can_target_it() {
 
     let bullet = format_memory_bullet(&entry);
 
-    // Date + summary preserved, plus a copyable full-UUID id the
-    // correct_memory_by_id tool can parse verbatim.
     assert!(
         bullet.starts_with("- "),
         "bullet keeps its dash prefix: {bullet:?}"
@@ -109,8 +99,6 @@ fn bullet_renders_full_uuid_so_the_agent_can_target_it() {
         "bullet stays newline-terminated: {bullet:?}"
     );
 }
-
-// --- Scoring tests ---
 
 #[test]
 fn higher_similarity_ranks_higher() {
@@ -148,9 +136,6 @@ fn recent_fact_ranks_higher_all_else_equal() {
 fn old_critical_fact_beats_recent_low_importance() {
     let s_old = relevance_score(0.9, 1.0, 500.0);
     let s_new = relevance_score(0.9, 0.3, 1.0);
-    // 500 days: time_factor = 1/(1+500/365) ≈ 0.42
-    // old: 0.9 * 1.0 * 0.42 = 0.38
-    // new: 0.9 * 0.3 * ~1.0 = 0.27
     assert!(
         s_old > s_new,
         "old critical ({}) should beat recent low-importance ({})",
@@ -158,8 +143,6 @@ fn old_critical_fact_beats_recent_low_importance() {
         s_new
     );
 }
-
-// --- Dedup tests ---
 
 #[test]
 fn distinct_facts_same_topic_both_survive_dedup() {
@@ -219,12 +202,6 @@ fn distinct_facts_same_topic_both_survive_dedup() {
 
 #[test]
 fn near_duplicate_gets_deduped_keeps_higher_scored() {
-    // Single word substitution in a 6-word fact: 5/7 = 0.714... wait, let's be precise.
-    // "Works at Acme as a software engineer" (7 words) vs
-    // "Works at Acme as a software developer" (7 words)
-    // Shared: {Works, at, Acme, as, a, software} = 6, Union: + {engineer, developer} = 8
-    // Jaccard = 6/8 = 0.75 — below 0.8. Need higher overlap.
-    // Use verbatim duplicate:
     let entries = vec![
         (
             make_entry("Works at Acme as a software engineer", "Work", 0.8, 5),
@@ -253,7 +230,6 @@ fn near_duplicate_gets_deduped_keeps_higher_scored() {
 
 #[test]
 fn slightly_different_wording_not_deduped() {
-    // 0.8 threshold is strict — adding 2+ words to a 7-word fact drops below it
     let entries = vec![
         (
             make_entry("Works at Acme as a software engineer", "Work", 0.8, 5),
@@ -287,7 +263,6 @@ fn slightly_different_wording_not_deduped() {
 
 #[test]
 fn dedup_works_across_topics() {
-    // Same fact accidentally tagged under different topics — should still dedup
     let entries = vec![
         (
             make_entry("Alex works at Acme as an engineer", "Work", 0.8, 5),
@@ -306,8 +281,6 @@ fn dedup_works_across_topics() {
         "identical facts across topics should be deduped"
     );
 }
-
-// --- Top-N cap tests ---
 
 #[test]
 fn more_than_max_facts_gets_truncated() {
@@ -335,7 +308,7 @@ fn more_than_max_facts_gets_truncated() {
 fn top_n_keeps_highest_scored() {
     let entries: Vec<_> = (0..100)
         .map(|i| {
-            let score = i as f64 / 100.0; // higher index = higher score
+            let score = i as f64 / 100.0;
             (make_entry(&format!("Fact {}", i), "General", 0.5, 1), score)
         })
         .collect();
@@ -346,7 +319,6 @@ fn top_n_keeps_highest_scored() {
         .flat_map(|(_, entries)| entries.iter().map(|(e, _)| e.summary.clone()))
         .collect();
 
-    // The top MAX_FACTS (highest-scored) should survive
     assert!(
         facts.contains(&"Fact 99".to_string()),
         "highest-scored fact should survive"
@@ -356,8 +328,6 @@ fn top_n_keeps_highest_scored() {
         "lowest-scored fact should be truncated"
     );
 }
-
-// --- Topic grouping tests ---
 
 #[test]
 fn entries_grouped_by_topic() {
@@ -417,8 +387,6 @@ fn within_topic_sorted_chronologically() {
     );
 }
 
-// --- Edge cases ---
-
 #[test]
 fn empty_entries_returns_empty() {
     let results = run_pipeline(vec![]);
@@ -457,11 +425,8 @@ fn all_same_score_preserves_all_distinct() {
     );
 }
 
-// --- Relevance score interaction tests ---
-
 #[test]
 fn scoring_formula_components_multiply() {
-    // Verify the three factors interact multiplicatively
     let base = relevance_score(1.0, 1.0, 0.0);
     assert!((base - 1.0).abs() < f64::EPSILON);
 
@@ -474,7 +439,6 @@ fn scoring_formula_components_multiply() {
     let half_time = relevance_score(1.0, 1.0, 365.0);
     assert!((half_time - 0.5).abs() < 1e-10);
 
-    // All halved: 0.5 * 0.5 * 0.5 = 0.125
     let all_half = relevance_score(0.5, 0.5, 365.0);
     assert!(
         (all_half - 0.125).abs() < 1e-6,
@@ -485,29 +449,25 @@ fn scoring_formula_components_multiply() {
 
 #[test]
 fn time_decay_curve_is_gradual() {
-    // Verify decay at key milestones
-    let at_0 = relevance_score(1.0, 1.0, 0.0); // 1.0
-    let at_30 = relevance_score(1.0, 1.0, 30.0); // ~0.924
-    let at_90 = relevance_score(1.0, 1.0, 90.0); // ~0.802
-    let at_180 = relevance_score(1.0, 1.0, 180.0); // ~0.670
-    let at_365 = relevance_score(1.0, 1.0, 365.0); // 0.500
-    let at_730 = relevance_score(1.0, 1.0, 730.0); // ~0.333
+    let at_0 = relevance_score(1.0, 1.0, 0.0);
+    let at_30 = relevance_score(1.0, 1.0, 30.0);
+    let at_90 = relevance_score(1.0, 1.0, 90.0);
+    let at_180 = relevance_score(1.0, 1.0, 180.0);
+    let at_365 = relevance_score(1.0, 1.0, 365.0);
+    let at_730 = relevance_score(1.0, 1.0, 730.0);
 
-    // Verify monotonic decrease
     assert!(at_0 > at_30, "0d > 30d");
     assert!(at_30 > at_90, "30d > 90d");
     assert!(at_90 > at_180, "90d > 180d");
     assert!(at_180 > at_365, "180d > 365d");
     assert!(at_365 > at_730, "365d > 730d");
 
-    // Verify 30-day-old fact retains >90% (gentle decay)
     assert!(
         at_30 > 0.9,
         "30-day-old should retain >90%, got {:.3}",
         at_30
     );
 
-    // Verify 2-year-old fact still has ~33%
     assert!(
         (at_730 - 1.0 / 3.0).abs() < 0.01,
         "730-day-old should be ~0.333, got {:.3}",

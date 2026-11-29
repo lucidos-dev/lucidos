@@ -1,7 +1,7 @@
 use lucidos_gateway_constants::{
     DEVICE_PAIRING_SECRET_PREFIX, GATEWAY_PAIRING_SECRET_PREFIX, OAUTH_WEB_CALLBACK_PATH,
     PAIRING_CODE_DIGITS, PAIRING_SECRET_CHARS, PAIR_PARAM, REMOTE_GATEWAY_NAME_MAX_LEN,
-    REMOTE_ROUTE_SEPARATOR, SIGIL,
+    REMOTE_ROUTE_SEPARATOR, RETURN_ADDRESS_UNPROVED, SIGIL,
 };
 
 use super::{quoted, REGENERATE};
@@ -49,6 +49,11 @@ pub(super) fn render() -> String {
     out.push_str(&format!(
         "export const OAUTH_WEB_CALLBACK_PATH = {};\n\n",
         quoted(OAUTH_WEB_CALLBACK_PATH)
+    ));
+    out.push_str("/** `RETURN_ADDRESS_UNPROVED` in `lucidos-gateway-constants`. */\n");
+    out.push_str(&format!(
+        "export const RETURN_ADDRESS_UNPROVED = {};\n\n",
+        quoted(RETURN_ADDRESS_UNPROVED)
     ));
     out.push_str("/** `SIGIL` in `lucidos-gateway-constants`. */\n");
     out.push_str(&format!(

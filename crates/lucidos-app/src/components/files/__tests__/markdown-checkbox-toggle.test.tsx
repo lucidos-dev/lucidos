@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render } from 'preact';
 import { MarkdownDocument } from '../MarkdownDocument';
+import { toggleTaskListCheckbox } from '../../../utils/taskListToggle';
 
 const NOTES = { kind: 'workspace', path: 'artifacts/notes.md' } as const;
 
@@ -72,6 +73,17 @@ describe('MarkdownDocument task-list checkboxes', () => {
     expect(onToggleCheckbox).toHaveBeenCalledExactlyOnceWith(1);
   });
 
+  it('writes to the rendered task in document order across a fenced block', () => {
+    const content = '- [ ] Parent\n  - [ ] Child\n\n```md\n- [ ] Example\n```\n\n- [ ] Last\n';
+    const onToggleCheckbox = vi.fn(async (_index: number) => true);
+    const boxes = checkboxes(mount(content, { editable: true, onToggleCheckbox }));
+    expect(boxes).toHaveLength(3);
+    boxes[2].click();
+    expect(onToggleCheckbox).toHaveBeenCalledExactlyOnceWith(2);
+    expect(toggleTaskListCheckbox(content, onToggleCheckbox.mock.calls[0][0]))
+      .toBe(content.replace('- [ ] Last', '- [x] Last'));
+  });
+
   it('keeps the browser\'s optimistic check and disables the box during the save', async () => {
     const { promise } = deferred<boolean>();
     const boxes = checkboxes(mount('- [ ] One\n', { editable: true, onToggleCheckbox: () => promise }));
@@ -95,16 +107,28 @@ describe('MarkdownDocument task-list checkboxes', () => {
   });
 
   it('does not re-enable a box mid-save when the parent re-renders with a fresh callback', async () => {
-    const { promise } = deferred<boolean>();
+    const { promise, resolve } = deferred<boolean>();
     const content = '- [ ] One\n';
-    const boxes = checkboxes(mount(content, { editable: true, onToggleCheckbox: () => promise }));
+    const original = vi.fn(() => promise);
+    const replacement = vi.fn(async () => true);
+    const boxes = checkboxes(mount(content, { editable: true, onToggleCheckbox: original }));
     await flushEffects(() => !boxes[0].disabled);
     boxes[0].click();
     expect(boxes[0].disabled).toBe(true);
 
-    render(<MarkdownDocument content={content} location={NOTES} editable onToggleCheckbox={() => Promise.resolve(true)} />, host);
+    render(<MarkdownDocument content={content} location={NOTES} editable onToggleCheckbox={replacement} />, host);
 
     expect(boxes[0].disabled).toBe(true);
+    boxes[0].click();
+    expect(original).toHaveBeenCalledExactlyOnceWith(0);
+    expect(replacement).not.toHaveBeenCalled();
+
+    resolve(true);
+    await promise;
+    expect(boxes[0].disabled).toBe(false);
+    boxes[0].click();
+    expect(original).toHaveBeenCalledExactlyOnceWith(0);
+    expect(replacement).toHaveBeenCalledExactlyOnceWith(0);
   });
 
   it('shows a raw authored <input type=checkbox> as text, and keeps indices correct around it', async () => {

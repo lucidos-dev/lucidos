@@ -11,6 +11,8 @@ mod disposable_tests;
 
 pub const HOME_DIR_NAME: &str = ".lucidos";
 
+pub const E2E_ROOT_DIR_NAME: &str = "e2e-root";
+
 pub const STORAGE_ROOT_MODE: u32 = 0o700;
 
 pub const GATEWAY_DATA_ENV: &str = "LUCIDOS_GATEWAY_DATA";
@@ -28,6 +30,20 @@ pub fn path_in(home: &Path) -> PathBuf {
 fn path_from(home: Option<OsString>) -> Option<PathBuf> {
     let home = home.filter(|h| !h.is_empty())?;
     Some(path_in(Path::new(&home)))
+}
+
+/// Shared engine-managed executable tree; readable but never writable by agents.
+pub fn managed_pi_dir_in(lucidos_home: &Path) -> PathBuf {
+    lucidos_home.join("pi")
+}
+
+/// The folder in a managed pi tree that holds one profile per pi process.
+pub const MANAGED_PI_PROFILES_DIR: &str = "profiles";
+
+/// Every pi process's profile, each with a live session key. Hidden from agents:
+/// a pi process is shown its own profile and no other.
+pub fn managed_pi_profiles_dir_in(lucidos_home: &Path) -> PathBuf {
+    managed_pi_dir_in(lucidos_home).join(MANAGED_PI_PROFILES_DIR)
 }
 
 pub fn private_entry(name: &str) -> Option<PathBuf> {
@@ -240,6 +256,17 @@ mod tests {
     const STORAGE_ROOT_SH: &str = include_str!("../../../scripts/lib/storage_root.sh");
     const INSTALL_SH: &str = include_str!("../../../install.sh");
     const SERVICE_SH: &str = include_str!("../../../scripts/lib/service.sh");
+
+    #[test]
+    fn the_shell_twin_names_the_same_e2e_root() {
+        let line = format!("E2E_ROOT_HOME_SUBPATH=\"{HOME_DIR_NAME}/{E2E_ROOT_DIR_NAME}\"");
+        assert!(
+            include_str!("../../../scripts/lib/e2e_root.sh")
+                .lines()
+                .any(|candidate| candidate == line),
+            "e2e_root.sh: {line}"
+        );
+    }
 
     fn shell_function_body<'a>(script: &'a str, name: &str) -> &'a str {
         let head = format!("\n{name}() {{\n");

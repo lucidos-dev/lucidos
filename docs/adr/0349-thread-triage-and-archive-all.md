@@ -13,7 +13,7 @@ which threads are safe to put away?
 
 Three facts shaped the design:
 
-- An agent may archive only its own thread or a direct child (ADR 0310).
+- At the time, an agent could archive only its own thread or a direct child (see the 2026-11-26 amendment to ADR 0310 for current authority).
 - Delete is owner-only, hard and not recoverable inside Lucidos (ADR 0192).
 - Archive had no undo. Nothing moved an archived thread back on request.
 

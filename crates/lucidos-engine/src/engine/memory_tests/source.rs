@@ -30,7 +30,6 @@ fn message_received_produces_indexable_content() {
 
 #[test]
 fn trigger_channel_events_not_indexed() {
-    // Events with channel="trigger" should be skipped regardless of type
     let msg = EventRow::new(
         "MessageReceived",
         serde_json::json!({
@@ -43,19 +42,16 @@ fn trigger_channel_events_not_indexed() {
         "MessageReceived in trigger channel should not be indexed"
     );
 
-    // Regular chat messages should still be indexed
     let regular = EventRow::new("MessageReceived", serde_json::json!({"text": "Hello"}));
     assert!(LucidosEngine::memory_content_for_event(&regular).is_some());
 }
 
 #[test]
 fn canonicalize_artifact_path_strips_prefix() {
-    // Event rows python.rs stored before it stripped the prefix look like this.
     assert_eq!(
         LucidosEngine::canonicalize_artifact_path("artifacts/output.csv"),
         "output.csv"
     );
-    // Nested under artifacts/ also strips just the leading "artifacts/".
     assert_eq!(
         LucidosEngine::canonicalize_artifact_path("artifacts/subfolder/notes.md"),
         "subfolder/notes.md"
@@ -64,8 +60,6 @@ fn canonicalize_artifact_path_strips_prefix() {
 
 #[test]
 fn canonicalize_artifact_path_passes_through_already_canonical() {
-    // Every writer strips the prefix at the emit site now, so the consumer
-    // must accept already-canonical paths unchanged.
     assert_eq!(
         LucidosEngine::canonicalize_artifact_path("notes.md"),
         "notes.md"
@@ -78,10 +72,6 @@ fn canonicalize_artifact_path_passes_through_already_canonical() {
 
 #[test]
 fn canonicalize_artifact_path_leaves_non_artifact_paths_alone() {
-    // An old python.rs row for a write under data/apps/ carries this path.
-    // The caller's read then looks under data/artifacts/apps/
-    // and fails, which is the desired behavior (apps aren't memory-indexed,
-    // matching what walk_artifact_history reports).
     assert_eq!(
         LucidosEngine::canonicalize_artifact_path("apps/foo/bar.txt"),
         "apps/foo/bar.txt"

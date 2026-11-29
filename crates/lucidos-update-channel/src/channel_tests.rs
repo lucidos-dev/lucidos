@@ -39,13 +39,25 @@ fn channel_availability_covers_every_install_shape() {
         for name in ["stable", "custom:Test"] {
             assert!(Channel::parse(name).unwrap().serves(shape));
         }
-        assert!(!Channel::Nightly.serves(shape));
         for channel in [Channel::Beta, Channel::Local] {
             assert_eq!(
                 channel.serves(shape),
                 shape == Some(InstallShape::DesktopApp)
             );
         }
+    }
+}
+
+#[test]
+fn nightly_is_reserved_but_never_served() {
+    let nightly = Channel::parse("nightly").unwrap();
+    assert_eq!(nightly, Channel::Nightly);
+    for shape in [
+        None,
+        Some(InstallShape::DesktopApp),
+        Some(InstallShape::InstallerRerun),
+    ] {
+        assert!(!nightly.serves(shape), "{shape:?}");
     }
 }
 

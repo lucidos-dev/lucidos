@@ -3,9 +3,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// Pull `N` out of a rendered pgvector column type, e.g. `vector(384)`.
-/// `None` for anything else, including a width-less `vector` (pgvector allows
-/// an unconstrained column, which imposes no width to disagree with).
 fn parse_vector_dimensions(rendered: &str) -> Option<usize> {
     let inner = rendered.trim().strip_prefix("vector")?.trim();
     inner
@@ -16,8 +13,6 @@ fn parse_vector_dimensions(rendered: &str) -> Option<usize> {
         .ok()
 }
 
-/// Format a vector as a pgvector literal — `[1.0,2.0,...]`.
-/// pgvector accepts this string form via the `::vector` cast in queries.
 fn to_pgvector_literal(v: &[f32]) -> String {
     format!(
         "[{}]",
@@ -67,27 +62,18 @@ pub struct MemoryStats {
     pub top_topics: Vec<TopicCount>,
 }
 
-/// PostgreSQL + pgvector backed memory index
-/// Stores embeddings and summaries directly in PostgreSQL
 #[derive(Clone)]
 pub struct PgVectorIndex {
     pool: PgPool,
 }
 
 impl PgVectorIndex {
-    /// Create a new pgvector index, initializing the schema.
     pub async fn new(pool: PgPool) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let index = Self { pool };
         index.init_schema().await?;
         Ok(index)
     }
 
-    /// Does this workspace have a `memory_entries` table at all?
-    ///
-    /// [`Self::new`] creates it at runtime, not a migration, and that call may
-    /// fail. A workspace whose pgvector extension will not load boots with no
-    /// table. A query naming a missing relation fails outright, and inside a
-    /// transaction it aborts every statement after it.
     pub async fn table_exists<'e, E>(executor: E) -> Result<bool, sqlx::Error>
     where
         E: sqlx::Executor<'e, Database = sqlx::Postgres>,
@@ -95,7 +81,7 @@ impl PgVectorIndex {
         crate::core::store::memory_table_exists(executor).await
     }
 
-    /// The width `memory_entries.embedding` ACTUALLY has, read from the live
+    /// INVARIANT: The width `memory_entries.embedding` ACTUALLY has, read from the live
     /// table rather than assumed from the provisioned default.
     ///
     /// This is what a loaded model has to agree with. The table is created
@@ -129,14 +115,9 @@ impl PgVectorIndex {
         Ok(rendered.and_then(|t| parse_vector_dimensions(&t)))
     }
 
-    /// Initialize the pgvector extension and create tables.
     async fn init_schema(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         crate::core::store::ensure_memory_entries_table(&self.pool).await?;
 
-        // HNSW index with tuned build parameters for better recall.
-        // m=24 (default 16): more connections per node = better recall, slightly more storage.
-        // ef_construction=200 (default 64): more candidates during build = higher quality graph.
-        // Drop the old default-params index if it exists (one-time migration to tuned params).
         sqlx::query("DROP INDEX IF EXISTS memory_entries_embedding_idx")
             .execute(&self.pool)
             .await?;
@@ -152,7 +133,6 @@ impl PgVectorIndex {
         .execute(&self.pool)
         .await?;
 
-        // Create B-tree index on topic for filtering
         sqlx::query(
             r#"
             CREATE INDEX IF NOT EXISTS memory_entries_topic_idx
@@ -171,7 +151,6 @@ impl PgVectorIndex {
         .execute(&self.pool)
         .await?;
 
-        // Create B-tree index on importance for filtering
         sqlx::query(
             r#"
             CREATE INDEX IF NOT EXISTS memory_entries_importance_idx
@@ -181,7 +160,6 @@ impl PgVectorIndex {
         .execute(&self.pool)
         .await?;
 
-        // Index on src_created_at for chronological queries (source time)
         sqlx::query(
             r#"
             CREATE INDEX IF NOT EXISTS memory_entries_src_created_at_idx
@@ -191,7 +169,7 @@ impl PgVectorIndex {
         .execute(&self.pool)
         .await?;
 
-        // Partial expression index on source->>'id' for event-source rows.
+        // INVARIANT: Partial expression index on source->>'id' for event-source rows.
         // Thread delete (`api/threads/delete.rs`) finds a thread's memory
         // entries by their source event ids through it. Partial (WHERE
         // source->>'type' = 'event') keeps it small, since artifact-source rows
@@ -206,7 +184,6 @@ impl PgVectorIndex {
         .execute(&self.pool)
         .await?;
 
-        // Trigram index on summary for fast ILIKE keyword search
         sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm")
             .execute(&self.pool)
             .await?;
@@ -223,9 +200,6 @@ impl PgVectorIndex {
         Ok(())
     }
 
-    // One arg per indexed column (id, source, topic, summary, importance, entities,
-    // embedding, embedding_model, src_created_at, extractor_version) — a struct
-    // wrapper would mirror the row shape with no readability gain.
     #[allow(clippy::too_many_arguments)]
     pub async fn index_entry(
         &self,
@@ -245,7 +219,6 @@ impl PgVectorIndex {
         let created_at = Utc::now();
         let embedding_str = to_pgvector_literal(embedding);
 
-        // Upsert: insert or update on conflict
         sqlx::query(
             r#"
             INSERT INTO memory_entries (id, source, topic, summary, importance, entities, embedding, embedding_model, src_created_at, created_at, extractor_version)
@@ -325,7 +298,7 @@ impl PgVectorIndex {
         Ok(rows)
     }
 
-    /// Search by embedding and return cosine similarity scores alongside entries.
+    /// INVARIANT: Search by embedding and return cosine similarity scores alongside entries.
     /// Similarity is 1.0 - cosine_distance (1.0 = identical, 0.0 = orthogonal).
     ///
     /// `embedding_model` is the model that produced `query_embedding`, and rows
@@ -375,16 +348,12 @@ impl PgVectorIndex {
         Ok(results)
     }
 
-    /// Search by keyword — matches against entities JSONB array and summary text (ILIKE)
     pub async fn search_by_keyword(
         &self,
         keyword: &str,
         min_importance: f32,
         limit: usize,
     ) -> Result<SearchResult, Box<dyn std::error::Error + Send + Sync>> {
-        // The keyword is model-supplied, so its metacharacters must match
-        // literally: a bare `%` otherwise matches every row above the
-        // importance floor.
         let like_pattern = format!("%{}%", crate::core::store::escape_like(keyword));
 
         let rows = sqlx::query(
@@ -417,7 +386,6 @@ impl PgVectorIndex {
         Ok(SearchResult { entries })
     }
 
-    /// Get entry count
     pub async fn len(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
         let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM memory_entries")
             .fetch_one(&self.pool)
@@ -425,9 +393,6 @@ impl PgVectorIndex {
         Ok(count.0 as usize)
     }
 
-    /// Cheap emptiness check — `SELECT EXISTS` short-circuits on the first
-    /// row, so this stays O(1) on a populated table rather than scanning to
-    /// compute `COUNT(*)` like [`Self::len`].
     pub async fn is_empty(&self) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let exists: (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM memory_entries)")
             .fetch_one(&self.pool)
@@ -435,9 +400,6 @@ impl PgVectorIndex {
         Ok(!exists.0)
     }
 
-    /// Fetch a single entry by its primary key, or `None` if it doesn't exist.
-    /// The `correct_memory_by_id` tool uses this to confirm the target exists
-    /// (and to echo what was removed) before deleting it.
     pub async fn get_by_id(
         &self,
         id: Uuid,
@@ -459,7 +421,6 @@ impl PgVectorIndex {
         }
     }
 
-    /// Delete an entry
     pub async fn delete(&self, id: Uuid) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let result = sqlx::query("DELETE FROM memory_entries WHERE id = $1")
             .bind(id)
@@ -469,7 +430,7 @@ impl PgVectorIndex {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Find entries similar to the given embedding above a similarity threshold.
+    /// INVARIANT: Find entries similar to the given embedding above a similarity threshold.
     /// Uses the existing HNSW index for fast approximate nearest-neighbor search.
     ///
     /// `embedding_model` scopes the comparison to one embedding space, for the
@@ -522,7 +483,6 @@ impl PgVectorIndex {
         Ok(entries)
     }
 
-    /// Delete multiple entries by ID in a single query (for batch supersession).
     pub async fn delete_many(
         &self,
         ids: &[Uuid],
@@ -537,7 +497,6 @@ impl PgVectorIndex {
         Ok(result.rows_affected())
     }
 
-    /// Delete all memory entries (for full rebuild from scratch)
     pub async fn clear(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
         let result = sqlx::query("DELETE FROM memory_entries")
             .execute(&self.pool)
@@ -545,7 +504,7 @@ impl PgVectorIndex {
         Ok(result.rows_affected() as usize)
     }
 
-    /// Delete entries whose extractor_version is below `min_version`.
+    /// INVARIANT: Delete entries whose extractor_version is below `min_version`.
     /// Returns the number of rows deleted. After this, `sources_indexed`
     /// will report the affected sources as un-indexed, so the normal
     /// incremental rebuild loop re-extracts them with the current extractor.
@@ -560,9 +519,6 @@ impl PgVectorIndex {
         Ok(result.rows_affected())
     }
 
-    /// Batch-check which sources are already indexed in memory_entries.
-    /// Returns the set of source JSON values that already have entries.
-    /// Values are re-serialized via serde_json to normalize key order for comparison.
     pub async fn sources_indexed(
         &self,
         sources: &[serde_json::Value],
@@ -577,18 +533,11 @@ impl PgVectorIndex {
                 .fetch_all(&self.pool)
                 .await?;
 
-        // Re-serialize through serde_json to get consistent key ordering.
-        // Propagate (rather than swallow to "") a serialize failure: it can't
-        // happen for well-formed JSONB, but surfacing it beats silently
-        // inserting an empty source into the indexed set.
         rows.into_iter()
             .map(|(v,)| serde_json::to_string(&v).map_err(Into::into))
             .collect()
     }
 
-    /// Paginated list of memory entries with optional source type filter.
-    /// `source_type` can be "event" or "artifact" to filter, or None for all.
-    /// `sort` can be "importance" to sort by importance desc, otherwise sorts by created_at desc.
     pub async fn paginated_entries(
         &self,
         limit: i64,
@@ -665,7 +614,6 @@ impl PgVectorIndex {
         Ok((entries, total.0))
     }
 
-    /// Get all memory entries extracted from a given source (by JSONB match).
     pub async fn entries_for_source(
         &self,
         source: &serde_json::Value,
@@ -690,7 +638,6 @@ impl PgVectorIndex {
         Ok(entries)
     }
 
-    /// Aggregate stats about memory entries.
     pub async fn stats(&self) -> Result<MemoryStats, Box<dyn std::error::Error + Send + Sync>> {
         use sqlx::Row;
 
@@ -709,7 +656,6 @@ impl PgVectorIndex {
         .fetch_one(&self.pool)
         .await?;
 
-        // Importance distribution buckets
         let importance_rows = sqlx::query(
             r#"
             SELECT
@@ -730,7 +676,6 @@ impl PgVectorIndex {
             critical: importance_rows.try_get::<i64, _>("critical")?,
         };
 
-        // Top 10 topics by count
         let topic_rows = sqlx::query(
             "SELECT topic, COUNT(*) as count FROM memory_entries GROUP BY topic ORDER BY count DESC LIMIT 10"
         )
@@ -757,7 +702,6 @@ impl PgVectorIndex {
     }
 }
 
-/// Extract a MemoryEntry from a sqlx Row using manual column access
 fn row_to_memory_entry(
     row: &sqlx::postgres::PgRow,
 ) -> Result<MemoryEntry, Box<dyn std::error::Error + Send + Sync>> {
@@ -792,9 +736,6 @@ mod extractor_version_tests {
     use super::*;
     use crate::test_support::{setup_test_db, teardown_test_db};
 
-    /// `index_entry` must persist whatever extractor_version it was given —
-    /// otherwise `delete_below_extractor_version` is looking at a column that
-    /// always reads 0.
     #[tokio::test]
     async fn index_entry_persists_extractor_version() {
         let (pool, db_name) = setup_test_db().await;
@@ -828,9 +769,6 @@ mod extractor_version_tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// `delete_below_extractor_version(N)` must drop rows with version < N
-    /// and leave rows with version >= N alone — that is the whole contract
-    /// the rebuild relies on for re_extract_stale.
     #[tokio::test]
     async fn delete_below_extractor_version_only_touches_old_rows() {
         let (pool, db_name) = setup_test_db().await;
@@ -868,7 +806,6 @@ mod extractor_version_tests {
                 .unwrap();
         assert_eq!(remaining, vec![current_id, future_id]);
 
-        // Re-running the same delete is a no-op now that no rows are below 1.
         let deleted_again = index.delete_below_extractor_version(1).await.unwrap();
         assert_eq!(deleted_again, 0);
 
@@ -901,20 +838,12 @@ mod embedding_space_tests {
         id
     }
 
-    /// Both vector queries rank inside ONE embedding space.
-    ///
-    /// A model swap leaves every row stamped with the old id until
-    /// `reembed_stale` rewrites it, and the slot serves the new model the whole
-    /// time. The old rows are then not far-away neighbours, they are
-    /// meaningless ones: here they sit at distance zero and would win.
     #[tokio::test]
     async fn vector_search_never_ranks_rows_from_another_embedding_model() {
         let (pool, db_name) = setup_test_db().await;
         let index = PgVectorIndex::new(pool.clone()).await.unwrap();
 
         let query = vec![0.1f32; 384];
-        // Same vector, different space. Identical scores, so an unfiltered
-        // query cannot prefer the right one by accident.
         let current = seed(&index, "current space", &query, "new-model").await;
         let stale = seed(&index, "stale space", &query, "old-model").await;
 
@@ -940,8 +869,6 @@ mod embedding_space_tests {
             "the supersede path deletes what this returns, so {stale} must be invisible"
         );
 
-        // And the sweep's own model still sees its own rows, so nothing is
-        // hidden from a workspace that has not swapped models.
         let old_space = index
             .search_with_scores(&query, 0.0, 10, "old-model")
             .await
@@ -958,9 +885,6 @@ mod get_by_id_tests {
     use super::*;
     use crate::test_support::{setup_test_db, teardown_test_db};
 
-    /// `get_by_id` round-trips an inserted entry and returns `None` for an
-    /// unknown id — the lookup the `correct_memory_by_id` tool relies on to
-    /// distinguish "deleted that one" from "no such id" (a safe no-op).
     #[tokio::test]
     async fn get_by_id_round_trips_and_misses_cleanly() {
         let (pool, db_name) = setup_test_db().await;
@@ -1008,29 +932,21 @@ mod embedding_dimension_tests {
     use super::*;
     use crate::test_support::{setup_test_db, teardown_test_db};
 
-    /// The parse has to survive whatever `format_type` renders, and must not
-    /// invent a width for an unconstrained column (which imposes none).
     #[test]
     fn parses_only_a_width_constrained_vector_type() {
         assert_eq!(parse_vector_dimensions("vector(384)"), Some(384));
         assert_eq!(parse_vector_dimensions("vector(1024)"), Some(1024));
         assert_eq!(parse_vector_dimensions(" vector(768) "), Some(768));
-        // pgvector allows a width-less column; nothing to disagree with.
         assert_eq!(parse_vector_dimensions("vector"), None);
-        // Never guess from a different type.
         assert_eq!(parse_vector_dimensions("halfvec(384)"), None);
         assert_eq!(parse_vector_dimensions("text"), None);
         assert_eq!(parse_vector_dimensions("vector(oops)"), None);
     }
 
-    /// Read the width from the LIVE table, not from the provisioned default: an existing
-    /// workspace keeps whatever width its column was created with, and the
-    /// dimension guard has to judge a model against that.
     #[tokio::test]
     async fn reports_the_live_columns_width() {
         let (pool, db_name) = setup_test_db().await;
 
-        // Before the table exists there is no column, which is not a mismatch.
         let bare = PgVectorIndex { pool: pool.clone() };
         assert_eq!(bare.embedding_column_dimensions().await.unwrap(), None);
 
@@ -1041,8 +957,6 @@ mod embedding_dimension_tests {
             "a freshly created table reports the width this build creates"
         );
 
-        // A workspace whose column was created at a different width must
-        // report THAT, which is the whole point of asking the table.
         sqlx::query("ALTER TABLE memory_entries ALTER COLUMN embedding TYPE vector(7)")
             .execute(&pool)
             .await

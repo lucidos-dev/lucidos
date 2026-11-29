@@ -59,11 +59,13 @@ describe('the restore admission watchdog', () => {
     expect(restart).toHaveBeenCalledTimes(2);
   });
 
-  it('reports the total wait once admission opens after a stall', async () => {
+  it('includes disconnected time in the total wait once admission opens after a stall', async () => {
     watchRestoreAdmission(vi.fn());
     await vi.advanceTimersByTimeAsync(RESTORE_ADMISSION_STALL_MS);
+    stopWatchingRestoreAdmission();
+    await vi.advanceTimersByTimeAsync(1_000);
     watchRestoreAdmission(vi.fn());
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(1_000);
     phase = 'admitted';
     noteRestoreAdmitted();
     expect(postClientLog).toHaveBeenLastCalledWith('restore-admission', 'admitted_after_stall',

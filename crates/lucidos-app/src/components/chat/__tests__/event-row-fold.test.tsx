@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 
-import { EventRowFoldView } from '../EventRow';
+import { eventRowBody, EventRowFoldView } from '../EventRow';
 
 let host: HTMLElement;
 
@@ -19,6 +19,13 @@ afterEach(() => {
 
 const toggle = () => host.querySelector<HTMLButtonElement>('.event-row-fold-toggle')!;
 const body = () => host.querySelector('.disclosure > .disclosure-body > .event-row-fold-body');
+
+it('names the verdict in text even when the row has a tinted glyph', () => {
+  render(eventRowBody({ kind: 'wait', subject: 'Build', stateLabel: 'Failed', tone: 'bad' }), host);
+  const state = host.querySelector('.event-row-state');
+  expect(state?.textContent).toBe('Failed');
+  expect(state?.querySelector('.event-row-state-glyph')?.getAttribute('aria-hidden')).toBe('true');
+});
 
 describe('EventRowFoldView', () => {
   it('starts folded and unfolds the body inside a Disclosure', async () => {

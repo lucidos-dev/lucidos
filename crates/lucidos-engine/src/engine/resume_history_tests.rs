@@ -15,10 +15,6 @@ fn make_event(event_type: &str, payload: serde_json::Value, secs: i64) -> EventR
     }
 }
 
-/// Regression: orchestrator turns whose entire output was tool calls had
-/// `steps` on the SessionMessage but no surviving content for the LLM to
-/// see on resume. End-to-end check: events → build_session_messages →
-/// format_history_steps surfaces the tool names.
 #[test]
 fn orchestrator_resume_history_preserves_tool_calls() {
     let events = vec![
@@ -66,7 +62,6 @@ fn orchestrator_resume_history_preserves_tool_calls() {
         ),
     ];
     let msgs = build_session_messages(&events);
-    // user (trigger), assistant (step 2 reply with 3 tool steps), user (callback)
     assert_eq!(msgs.len(), 3);
     let assistant = &msgs[1];
     assert_eq!(assistant.role, "assistant");
@@ -76,8 +71,6 @@ fn orchestrator_resume_history_preserves_tool_calls() {
         "all three tool calls should be attached as steps"
     );
 
-    // The fix: format_history_steps must surface a non-empty summary for an
-    // assistant turn whose entire output was tool calls.
     let summary =
         crate::engine::format_history_steps(&assistant.steps, &std::collections::HashSet::new())
             .expect("orchestrator turn with tool calls must produce a history summary");

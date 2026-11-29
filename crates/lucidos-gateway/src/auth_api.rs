@@ -22,6 +22,7 @@ pub fn router() -> Router<GatewayState> {
         .merge(device_routes())
         .merge(crate::users_api::routes())
         .merge(crate::users_api::legacy_routes())
+        .merge(crate::device_names_api::import_routes())
         .merge(crate::pairing_requests::routes())
         .route_layer(middleware::from_fn(crate::control::control_authz))
         .route("/session", get(session))
@@ -32,6 +33,7 @@ pub(crate) fn device_routes() -> Router<GatewayState> {
     Router::new()
         .route("/devices", get(list_devices))
         .route("/devices/:id", axum::routing::delete(revoke_device))
+        .merge(crate::device_names_api::routes())
 }
 
 pub fn is_public_path(path: &str) -> bool {
@@ -480,6 +482,8 @@ struct DeviceRow {
     id: String,
     label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     // See "User rename wire aliases" in docs/temporary-measures.md.
@@ -500,6 +504,7 @@ async fn list_devices(State(state): State<GatewayState>) -> Result<Json<Vec<Devi
             .map(|d| DeviceRow {
                 user_id: directory.user_of_device(&d.id).map(str::to_string),
                 operator_id: directory.user_of_device(&d.id).map(str::to_string),
+                name: directory.device_names.get(&d.id).cloned(),
                 id: d.id,
                 label: d.label,
                 paired_at: d.paired_at,

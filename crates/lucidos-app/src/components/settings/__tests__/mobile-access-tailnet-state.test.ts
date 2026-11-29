@@ -3,8 +3,10 @@ import {
   deviceSetupState,
   hostTailnetState,
   isTailnetHostname,
+  tailnetAddressIsServed,
   tailnetHttpUrl,
   tailnetIsServed,
+  tailnetServesThisReader,
 } from '../MobileAccessPage';
 import { isLoopbackHostname } from '../../../utils/loopbackHostname';
 
@@ -54,6 +56,15 @@ describe('tailnetIsServed', () => {
   });
 });
 
+
+describe('plain HTTP reachability', () => {
+  it.each(['', 'loopback'])('does not imply an HTTP listener from a MagicDNS reader with bind %j', bind => {
+    const reader = 'gateway.example.ts.net';
+    expect(tailnetServesThisReader(bind, HOST_IP, reader)).toBe(true);
+    expect(tailnetAddressIsServed(bind, HOST_IP, reader)).toBe(false);
+    expect(tailnetAddressIsServed(bind, HOST_IP, HOST_IP)).toBe(true);
+  });
+});
 
 describe('isTailnetHostname', () => {
   it('accepts a MagicDNS name, which only resolves on the tailnet that owns it', () => {

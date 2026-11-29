@@ -11,6 +11,7 @@ import { makeThreadState } from '../../../store/actions/threads-test-helpers';
 import { _resetComposeDraftsForTesting, patchDraft } from '../../../store/composeDrafts';
 import { archiveAllPhase, handleArchiveAll } from '../../../store/actions/archive-all';
 import { ThreadGroupingButton } from '../../layout/ThreadsHeaderControls';
+import { orderedVisibleThreadIds } from '../drawerOrder';
 
 vi.mock('../../../store/actions/thread-loading', () => ({
     loadThreadEvents: vi.fn(),
@@ -353,11 +354,12 @@ describe('the Ongoing grouping', () => {
         expect(highlighted()).toBe('In flight');
     });
 
-    it('lists a thread the thread-type filter hides under Folders', () => {
+    it('lists and can hand off focus to a thread the thread-type filter hides under Folders', () => {
         setThreadChannelFilter(new Set(['chat']));
         setSelectedOngoingGroup('in-flight');
         mount();
         expect(rowIds()).toEqual(['run']);
+        expect(orderedVisibleThreadIds()).toEqual(rowIds());
     });
 
     it('names the In flight split in words on its tile, and shimmers only while a row runs', () => {

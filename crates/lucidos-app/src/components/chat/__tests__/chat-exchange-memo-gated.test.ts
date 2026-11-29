@@ -18,6 +18,19 @@ const props = (ex: Exchange) => ({ exchange: ex, revision: 0 } as never);
 
 const equal = (a: Exchange, b: Exchange) => chatExchangePropsEqual(props(a), props(b));
 
+describe('the memo sees edits that do not append a step', () => {
+  it('redraws a revised exchange even when both props hold the same object', () => {
+    const shared = exchange();
+    const before = { exchange: shared, revision: 1 } as Parameters<typeof chatExchangePropsEqual>[0];
+    shared.liveReplyText = 'updated';
+    expect(chatExchangePropsEqual(before, { ...before, revision: 2 })).toBe(false);
+  });
+
+  it('redraws a growing spoken reply before a new step lands', () => {
+    expect(equal(exchange({ liveReplyText: 'first' }), exchange({ liveReplyText: 'first words' }))).toBe(false);
+  });
+});
+
 describe('the memo sees a permission decision on a call it owns', () => {
   it('re-renders when a card holds the call, with no revision to help', () => {
     const before = exchange();

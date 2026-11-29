@@ -1,23 +1,15 @@
-//! The cycle's threading: what it announces, and what it reads back.
-//!
-//! `plan` is pure, so the announcements are asserted against hand-built rows
-//! with no engine and no socket. `declared_refusals` runs against a real
-//! database, because its whole job is one SQL window.
-
 use super::*;
 use crate::core::webhooks::{DeliveryRefusal, RefusalRun, WebhookConfig, WebhookStore};
 use crate::engine::event_bus::EventBus;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-/// How old every hand-built run is, in seconds. Well past both floors.
 const RUN_SECS: i64 = 90_000;
 
 fn ago(secs: i64) -> chrono::DateTime<chrono::Utc> {
     chrono::Utc::now() - chrono::Duration::seconds(secs)
 }
 
-/// A hook with a refusal run old enough to be judged.
 fn hook(id: Uuid, name: &str, enabled: bool, reasons: &[(DeliveryRefusal, i64)]) -> Webhook {
     let refusals: i64 = reasons.iter().map(|(_, n)| *n).sum();
     let running = refusals > 0;
@@ -49,7 +41,6 @@ fn hook(id: Uuid, name: &str, enabled: bool, reasons: &[(DeliveryRefusal, i64)])
     }
 }
 
-/// A hook that verified something, so its run is over.
 fn accepting(id: Uuid, name: &str) -> Webhook {
     Webhook {
         last_accepted_at: Some(ago(30)),
@@ -72,12 +63,6 @@ fn nothing_declared() -> HashMap<String, StandingRefusal> {
     HashMap::new()
 }
 
-/// The 18-day case, and the reason this check is its own scheduler job.
-///
-/// The ingress prober stops at "no webhook is enabled" and retracts whatever
-/// stands. With one hook, switching it off IS that condition, so the prober
-/// cannot see this by construction. Here the workspace holds exactly one hook,
-/// disabled, still taking deliveries, and it is announced.
 #[test]
 fn a_workspace_whose_only_hook_is_switched_off_is_still_judged() {
     let id = Uuid::new_v4();
@@ -117,7 +102,6 @@ fn a_workspace_whose_only_hook_is_switched_off_is_still_judged() {
     );
 }
 
-/// Edge-triggered: the second cycle over the same state says nothing.
 #[test]
 fn a_standing_declaration_is_announced_once() {
     let id = Uuid::new_v4();
@@ -131,7 +115,6 @@ fn a_standing_declaration_is_announced_once() {
     assert!(plan(&hooks, &declared).is_empty());
 }
 
-/// One refusal is not an outage, so nothing is announced for it.
 #[test]
 fn one_isolated_refusal_announces_nothing() {
     let id = Uuid::new_v4();
@@ -144,7 +127,6 @@ fn one_isolated_refusal_announces_nothing() {
     assert!(plan(&hooks, &nothing_declared()).is_empty());
 }
 
-/// A delivery that verified ends the run, which is what retracts the bar.
 #[test]
 fn an_acceptance_retracts_the_declaration() {
     let id = Uuid::new_v4();
@@ -167,14 +149,9 @@ fn an_acceptance_retracts_the_declaration() {
     assert_eq!(webhook_id, &id.to_string());
     assert_eq!(*cause, RefusalCause::Verification);
     assert_eq!(*resolution, Resolution::Accepted);
-    // The run ended at the acceptance 30 seconds ago, not at this cycle. The
-    // check runs every 15 minutes, so dating it to now would overstate by up
-    // to that long.
     assert_eq!(*refusing_secs, RUN_SECS - 30);
 }
 
-/// A deleted hook's declaration has nothing left to judge it, so the sweep
-/// retracts it. Without this the bar would name a hook that no longer exists.
 #[test]
 fn a_declaration_whose_hook_is_gone_is_retracted() {
     let gone = Uuid::new_v4();
@@ -201,7 +178,6 @@ fn a_declaration_whose_hook_is_gone_is_retracted() {
     assert_eq!(*resolution, Resolution::Removed);
 }
 
-/// One hook's fault is its own. Fixing A must not clear B.
 #[test]
 fn each_hook_is_judged_on_its_own_record() {
     let broken = Uuid::new_v4();
@@ -231,7 +207,6 @@ fn each_hook_is_judged_on_its_own_record() {
     }
 }
 
-/// Two hooks retracting in one cycle land in a reproducible order.
 #[test]
 fn a_cycle_announcing_several_orphans_orders_them() {
     let ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
@@ -252,9 +227,6 @@ fn a_cycle_announcing_several_orphans_orders_them() {
     assert_eq!(announced, sorted);
 }
 
-// ── Reading the declaration back, against a real database ────────────────
-
-/// A `WebhookDeliveriesRefused` as the cycle would have written it.
 fn refused_event(id: Uuid, name: &str, cause: RefusalCause, secs: i64) -> SystemEvent {
     SystemEvent::WebhookDeliveriesRefused {
         webhook_id: id.to_string(),
@@ -282,7 +254,6 @@ async fn seed_hook(pool: &sqlx::PgPool, bus: &EventBus, name: &str) -> Webhook {
     .0
 }
 
-/// The window is per hook and newest-first, and only a declaration declares.
 #[tokio::test]
 async fn the_newest_event_per_hook_decides_what_stands() {
     let (pool, db) = crate::test_support::setup_test_db().await;
@@ -297,7 +268,6 @@ async fn the_newest_event_per_hook_decides_what_stands() {
     ] {
         bus.emit(BusEvent::System(event)).await.unwrap();
     }
-    // Stripe's fault ended, so its newest event retracts. GitHub's stands.
     bus.emit(BusEvent::System(SystemEvent::WebhookDeliveriesRecovered {
         webhook_id: recovered.id.to_string(),
         webhook_name: "stripe".into(),
@@ -322,18 +292,12 @@ async fn the_newest_event_per_hook_decides_what_stands() {
     crate::test_support::teardown_test_db(&db).await;
 }
 
-/// A retraction reports the WHOLE run, not the part since it was declared.
-///
-/// Nothing is declared before the 30-minute floor, and a quiet hook can take a
-/// week to reach the count. Measuring from the declaring event's own row
-/// understates every outage, which is the number a reader acts on.
 #[tokio::test]
 async fn the_age_of_a_retraction_spans_the_run_and_not_the_declaration() {
     let (pool, db) = crate::test_support::setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
     let created = seed_hook(&pool, &bus, "github").await;
 
-    // The run had already been going four days when the cycle declared it.
     let four_days = 4 * 86_400;
     bus.emit(BusEvent::System(refused_event(
         created.id,
@@ -355,16 +319,12 @@ async fn the_age_of_a_retraction_spans_the_run_and_not_the_declaration() {
     crate::test_support::teardown_test_db(&db).await;
 }
 
-/// A declaration this engine cannot read pins nothing, and the row it was
-/// written for is re-judged from scratch next cycle.
 #[tokio::test]
 async fn a_payload_this_engine_cannot_read_declares_nothing() {
     let (pool, db) = crate::test_support::setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
     let created = seed_hook(&pool, &bus, "github").await;
 
-    /// Store one hand-written declaration, replacing any before it, and read
-    /// back what the cycle would make of it.
     async fn stored(
         pool: &sqlx::PgPool,
         webhook_id: Uuid,
@@ -387,8 +347,6 @@ async fn a_payload_this_engine_cannot_read_declares_nothing() {
         declared_refusals(pool).await.unwrap()
     }
 
-    // A cause a newer engine wrote. Guessing one would name a fault the user
-    // has no way to act on.
     assert!(stored(
         &pool,
         created.id,
@@ -402,7 +360,6 @@ async fn a_payload_this_engine_cannot_read_declares_nothing() {
     .await
     .is_empty());
 
-    // A start nothing can date. The retraction's own age rests on it.
     assert!(stored(
         &pool,
         created.id,

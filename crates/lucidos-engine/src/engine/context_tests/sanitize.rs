@@ -39,7 +39,6 @@ fn offset_past_end_returns_clear_error() {
 fn offset_chunk_continuation_hint_uses_absolute_offset() {
     let big = "z".repeat(READ_FILE_MAX_BYTES * 3);
     let out = sanitize_file_content_for_llm(big, "big.md", READ_FILE_MAX_BYTES);
-    // Next chunk should start at 2 * READ_FILE_MAX_BYTES, not READ_FILE_MAX_BYTES.
     assert!(
         out.contains(&format!("offset={}", READ_FILE_MAX_BYTES * 2)),
         "continuation must point past current chunk:\n{out}"
@@ -48,7 +47,6 @@ fn offset_chunk_continuation_hint_uses_absolute_offset() {
 
 #[test]
 fn offset_exactly_at_end_returns_empty_not_error() {
-    // The previous chunk's continuation hint for an exact-multiple file lands here.
     let out = sanitize_file_content_for_llm("hello".to_string(), "x.md", 5);
     assert_eq!(out, "", "EOF sentinel must return empty, not error: {out}");
 }

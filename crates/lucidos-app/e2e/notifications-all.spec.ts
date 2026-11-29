@@ -213,6 +213,52 @@ test.describe('Notification deep-link to an event in an unfocused thread', () =>
     seeded = null;
   });
 
+  for (const launch of ['warm', 'cold'] as const) {
+    test(`notification tap keeps the cover up through ${launch} event landing`, async ({ page }) => {
+      const reduced = launch === 'cold';
+      await page.emulateMedia({ reducedMotion: reduced ? 'reduce' : 'no-preference' });
+      if (launch === 'warm') await navigateToApp(page);
+      seeded = seedTallChatThread(8);
+      const { threadId, firstEventId } = seeded;
+      const params = new URLSearchParams({
+        notification: randomUUID(),
+        tap: JSON.stringify({
+          kind: 'navigate',
+          to: { target: 'thread', id: threadId, event_id: firstEventId },
+        }),
+      });
+      let release: () => void = () => {};
+      const delayed = new Promise<void>(resolve => { release = resolve; });
+      await page.route(
+        url => url.pathname.endsWith(`/threads/${threadId}/events`),
+        async route => {
+          await delayed;
+          await route.continue();
+        },
+      );
+      const cover = page.locator('[data-notification-progress]');
+      try {
+        if (launch === 'warm') {
+          await page.evaluate(target => {
+            navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+              data: { type: 'lucidos:deep-link', target },
+            }));
+          }, { notification_id: params.get('notification'), tap: JSON.parse(params.get('tap')!) });
+        } else {
+          await page.goto(`/?${params}`, { waitUntil: 'domcontentloaded' });
+        }
+        await expect(cover).toBeVisible();
+        const status = cover.getByRole('status');
+        await expect(status).toHaveText('Opening notification…');
+        await expect(status).toHaveCSS('animation-name', reduced ? 'none' : 'notification-progress-shimmer');
+      } finally {
+        release();
+      }
+      await expect(cover).toHaveCount(0, { timeout: 12_000 });
+      await expect(page.locator(`[data-event-id="${firstEventId}"]:visible`).first()).toBeInViewport();
+    });
+  }
+
   test('Open thread from the notifications panel lands on the source event, not the thread bottom', async ({ page }) => {
     seeded = seedTallChatThread(8);
     const { threadId, firstEventId } = seeded;
@@ -482,8 +528,8 @@ test.describe('Declarative Web Push payload', () => {
 
     const deviceId = `e2e-declarative-${Date.now()}`;
     psql(
-      `INSERT INTO devices (id, name, user_agent, push_enabled) ` +
-        `VALUES ('${deviceId}', 'e2e-declarative', 'e2e-test-ua', true)`,
+      `INSERT INTO devices (id, user_agent, push_enabled) ` +
+        `VALUES ('${deviceId}', 'e2e-test-ua', true)`,
     );
     psql(`DELETE FROM device_presence`);
     expect(baseURL, 'Playwright baseURL is needed to seed the subscription scope').toBeTruthy();

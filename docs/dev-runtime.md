@@ -43,6 +43,20 @@ it instead of spawning a second one on the same database.
 Callers are `adopt_into_gateway` (`scripts/lib/workspace.sh`) and
 `crates/lucidos-engine-bin/src/bin/lucidos-eval/gateway.rs`, which logs every failure as one line.
 
+### Who owns a registered workspace's port
+
+The gateway does: it spawns the engine on its registry's `port`. A launch only
+proposes one, from `allocate_ports`. Between the two, the gateway may start the
+engine on the old port: a boot autostart after `-b`, or a lazy start from an
+open tab. The gateway moves a stopped legacy-range entry before it spawns
+(ADR 0821), but a pin change or a port walk can still disagree.
+
+So `adopt_into_gateway` follows a refusal. When the gateway already runs the
+engine on its own port, the launch adopts that engine and rewrites
+`.lucidos/ports` (ADR 0219). The next launch that finds it stopped moves it.
+The gateway's adopt checks and moves under its own locks, so either order ends
+with both sides naming one port.
+
 ### Disposable harness workspaces
 
 A harness authenticates control calls with the machine-local token in
@@ -165,7 +179,10 @@ helpers, since ADR 0014 forbids linking the engine. Keep the two in step.
 
 `POST /~/api/v1/control/gateway/reload` makes the gateway re-exec itself onto
 the on-disk binary. The picker shows a reload icon, badged on
-`update_available`.
+`update_available`. A workspace restart also re-execs first when
+`update_available` is true. The new image then restarts the workspace, or
+starts it if it was stopped (ADR 0461). So `restart.sh` lands on the new
+gateway too.
 
 ## Engine build delivery and Switch
 

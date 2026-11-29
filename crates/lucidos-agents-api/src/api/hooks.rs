@@ -21,7 +21,7 @@
 //! about an act Lucidos would refuse. No hook can name an arming event, so no
 //! hook stops these.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -35,7 +35,10 @@ use crate::api::permission_requests::{
 };
 use crate::api::secret_reveal::{reveal_request_allowed, RefererRule};
 use crate::api::AppState;
-use crate::core::event_hooks::{armed_hooks, ArmState, ArmedHook, HookListing, HOOKS_DIR};
+use crate::core::event_hooks::{
+    armed_hooks, effective_timeout, ArmState, ArmedHook, HookListing, FIRST_MESSAGE_EVENT_TYPE,
+    HOOKS_DIR,
+};
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::permission::Action;
 use crate::engine::thread_events::MessageOrigin;
@@ -44,6 +47,10 @@ pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/hooks", get(list_hooks))
         .route("/hooks/:slug", delete(remove_hook))
+        .route(
+            "/hooks/:slug/arguments/:argument/choices",
+            get(hook_choices),
+        )
         .route("/hooks/:slug/arm", post(arm_hook))
         .route("/hooks/:slug/disarm", post(disarm_hook))
 }
@@ -61,6 +68,8 @@ struct HookRow {
     remove_refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choices_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,6 +98,16 @@ impl HookRow {
             Folder::Missing(_) => None,
         };
         let arm_state = ArmState::of(armed.as_ref(), listing);
+        let choices_timeout_secs = match listing {
+            Some(HookListing::Valid { definition, .. })
+                if arm_state == ArmState::Armed
+                    && definition.event_type == FIRST_MESSAGE_EVENT_TYPE
+                    && !definition.arguments.is_empty() =>
+            {
+                Some(effective_timeout(definition.timeout_secs).as_secs())
+            }
+            _ => None,
+        };
         let mut row = Self {
             folder,
             arm_state,
@@ -96,6 +115,7 @@ impl HookRow {
             arm_refusal: None,
             remove_refusal,
             plugin_id: None,
+            choices_timeout_secs,
         };
         row.arm_refusal = row.armable(asked).err();
         row
@@ -211,6 +231,26 @@ async fn list_hooks(State(state): State<AppState>) -> Result<Json<serde_json::Va
     Ok(Json(
         serde_json::json!({ "hooks": read_rows(&state).await? }),
     ))
+}
+
+#[derive(Deserialize)]
+struct HookChoiceQuery {
+    #[serde(default)]
+    query: String,
+}
+
+async fn hook_choices(
+    State(state): State<AppState>,
+    Path((slug, argument)): Path<(String, String)>,
+    Query(query): Query<HookChoiceQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let choices = state
+        .engine
+        .event_bus
+        .hook_argument_choices(&slug, &argument, &query.query)
+        .await
+        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
+    Ok(Json(serde_json::json!({ "choices": choices })))
 }
 
 #[derive(Deserialize)]
@@ -549,10 +589,10 @@ async fn delete_folder(
 }
 
 /// The hook feature for a test router: a workspace with no hooks.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct NoEventHooks;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl crate::core::event_hooks::EventHooks for NoEventHooks {
     fn list_definitions(&self, _workspace: &std::path::Path) -> Result<Vec<HookListing>, String> {
         Ok(Vec::new())

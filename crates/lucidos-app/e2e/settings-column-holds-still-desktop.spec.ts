@@ -19,9 +19,9 @@ test('the settings column holds still as the page grows past the pane', async ({
     return box ? box.x + box.width : null;
   };
 
-  await openSettingsView(page, 'system');
-  await expect(page.locator('.settings-nav-row').first()).toBeVisible();
-  await expect.poll(overflows, { message: 'the System list outgrew the pane' }).toBe(false);
+  await openSettingsView(page, 'locale');
+  await expect(page.locator('[data-search-anchor="locale:timezone"]')).toBeVisible();
+  await expect.poll(overflows, { message: 'the Locale page outgrew the pane' }).toBe(false);
   const fits = await rightEdge();
 
   await openSettingsView(page, 'appearance');

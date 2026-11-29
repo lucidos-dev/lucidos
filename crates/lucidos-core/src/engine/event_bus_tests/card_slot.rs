@@ -11,6 +11,7 @@ fn question(tool_use_id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 

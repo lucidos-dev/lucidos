@@ -239,14 +239,9 @@ async fn every_owner_only_door_refuses_an_unattested_caller() {
     let doomed = Uuid::new_v4();
     seed_chat_thread_summary(&pool, doomed, "idle").await;
     let trigger_name = unique_marker("e2e-unattested-grant");
-    let engine_bind = "100.64.0.99";
     let granted_tool = "Bash(e2e-unattested:*)";
     let landings = [
         Landing::Preference(prefs::COMMAND_GUARD_JUDGE.key()),
-        Landing::Mentions {
-            read: "/network-config",
-            value: engine_bind.to_owned(),
-        },
         Landing::Mentions {
             read: "/cc-allowed-tools",
             value: granted_tool.to_owned(),
@@ -269,13 +264,6 @@ async fn every_owner_only_door_refuses_an_unattested_caller() {
             &marker(),
         )
         .body(json!({ "value": "false" })),
-        Door::new(
-            "the network bind",
-            Method::PUT,
-            "/network-config",
-            &marker(),
-        )
-        .body(json!({ "engine_bind": engine_bind })),
         Door::new(
             "a permission grant",
             Method::PUT,

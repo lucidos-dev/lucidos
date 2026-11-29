@@ -2084,23 +2084,32 @@ mod tests {
 
     #[test]
     fn trash_restore_refuses_occupied_target_without_mutation() {
-        let mut sql = Vec::new();
-        let result = super::cleanup_restore_with(
-            "lucidos_sample",
-            "0123456789abcdef0123456789abcdef",
-            |query| {
-                sql.push(query.to_owned());
-                Ok(if query.starts_with("SELECT 1") {
-                    "1"
-                } else {
-                    "unrelated"
-                }
-                .into())
-            },
-            |_| panic!("must not restore over an existing database"),
-        );
-        assert!(result.is_err());
-        assert!(sql.iter().all(|q| q.starts_with("SELECT")));
+        for comment in ["unrelated", ""] {
+            let mut sql = Vec::new();
+            let result = super::cleanup_restore_with(
+                "lucidos_sample",
+                "0123456789abcdef0123456789abcdef",
+                |query| {
+                    sql.push(query.to_owned());
+                    Ok(if query.contains("datname='lucidos_sample'")
+                        && query.starts_with("SELECT 1")
+                    {
+                        "1"
+                    } else if query.contains("datname='lucidos_sample'") {
+                        comment
+                    } else {
+                        ""
+                    }
+                    .into())
+                },
+                |_| panic!("must not restore over an existing database"),
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "restore destination database is occupied"
+            );
+            assert!(sql.iter().all(|q| q.starts_with("SELECT")));
+        }
     }
 
     #[test]
@@ -2169,8 +2178,12 @@ mod tests {
         )
         .unwrap();
         let calls = calls.into_inner();
-        assert!(calls[3].starts_with("DROP DATABASE \"lucidos_restore_"));
-        assert!(calls[4].starts_with("CREATE DATABASE"));
+        let staging = format!("lucidos_restore_{operation}");
+        assert_eq!(calls[3], format!("DROP DATABASE \"{staging}\""));
+        assert_eq!(
+            calls[4],
+            format!("CREATE DATABASE \"{staging}\" OWNER {PG_USER}")
+        );
         assert!(calls[5].contains(":preparing"));
         assert_eq!(calls[6], "RESTORE");
         assert!(calls[7].contains(":ready"));
@@ -2419,6 +2432,16 @@ mod tests {
         assert_eq!(password_args, ["POSTGRES_PASSWORD"]);
         assert!(args.contains(&"127.0.0.1:5435:5432".to_string()));
         assert!(args.contains(&format!("{SHARED_DOCKER_VOLUME}:/var/lib/postgresql")));
+    }
+
+    #[test]
+    fn docker_run_reserves_shared_memory_for_parallel_index_builds() {
+        let args = docker_run_args(SHARED_DOCKER_CONTAINER, 5435);
+        let shm: Vec<_> = args
+            .iter()
+            .filter(|a| a.starts_with("--shm-size"))
+            .collect();
+        assert_eq!(shm, ["--shm-size=1g"]);
     }
 
     #[test]

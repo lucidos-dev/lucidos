@@ -118,7 +118,9 @@ function RungShell({ folded, rowAttrs, shown, step, disabledReason, lockedReason
   );
 }
 
-function CodingAgentRungControl({ folded, rowAttrs, threadId, composeThreadId, codingAgent, disabledReason }: RungControlProps) {
+function CodingAgentRungControl({
+  folded, rowAttrs, threadId, composeThreadId, codingAgent, disabledReason,
+}: RungControlProps & { codingAgent: NonNullable<RungControlProps['codingAgent']> }) {
   const rung = useRungState({ threadId, composeThreadId, codingAgent });
   return (
     <RungShell
@@ -187,5 +189,5 @@ function ChatRungControl({ folded, rowAttrs, threadId, composeContext, disabledR
 }
 
 export function RungControl(props: RungControlProps) {
-  return props.codingAgent ? <CodingAgentRungControl {...props} /> : <ChatRungControl {...props} />;
+  return props.codingAgent ? <CodingAgentRungControl {...props} codingAgent={props.codingAgent} /> : <ChatRungControl {...props} />;
 }

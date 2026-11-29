@@ -11,7 +11,9 @@
 # the hardening (alone, two, before a merge and after one). Then integrated
 # children's reviewed heads (ADR 0465): a child merge under its head, a child
 # that moved past it, an unknown head, the overlap of a child merge, and a
-# branch with no marker of its own, merging or fast-forwarding.
+# branch with no marker of its own, merging or fast-forwarding. Then a lane
+# batch on its members' certified heads (ADR 0829), its --suite-paths, an
+# uncertified member, and a clean batch with nothing resolved.
 #
 # Run: ./scripts/lib/harden_scope_test.sh
 set -u
@@ -305,6 +307,58 @@ CH=$(git rev-parse HEAD)
 g checkout -q parent && g merge -q --ff-only child
 expect_eq "nothing is the branch's own" "MERGE_ONLY
 fork-point $FORK" "$(HARDEN_REVIEWED_HEADS="$CH" scope "")"
+
+echo "a lane batch whose members carry full markers at their snapshots"
+mkdir -p "$TMP/lanebatch" && cd "$TMP/lanebatch" || exit 1
+g init -q -b main
+commit_file index.txt base "main: init"
+FORK=$(git rev-parse HEAD)
+for member in one two; do
+    g checkout -q -b "member-$member" main
+    commit_file "$member.txt" "$member" "$member: work"
+    commit_file index.txt "$member" "$member: claims the index entry"
+done
+ONE=$(git rev-parse member-one)
+TWO=$(git rev-parse member-two)
+g checkout -q -b lane/batch main
+g merge -q --no-ff --no-edit member-one
+M1=$(git rev-parse HEAD)
+g merge -q --no-ff --no-edit member-two
+printf 'one\ntwo\n' > index.txt
+g add index.txt && g commit --no-edit
+M2=$(git rev-parse HEAD)
+expect_eq "certified members: only the landing merges are new" "MERGE_ONLY
+merge $M1
+merge $M2
+overlap index.txt
+fork-point $FORK" "$(HARDEN_REVIEWED_HEADS="$ONE $TWO" scope "")"
+expect_eq "suites read only the resolution and the overlap" "index.txt" \
+    "$(HARDEN_REVIEWED_HEADS="$ONE $TWO" scope --suite-paths main)"
+expect_has "an uncertified member forces FULL" "FULL a merge brought in commits no hardening reviewed" \
+    "$(HARDEN_REVIEWED_HEADS="$ONE" scope "")"
+if HARDEN_REVIEWED_HEADS="$ONE" scope --suite-paths main >/dev/null; then
+    fail "an uncertified member must widen suites"
+else
+    pass "an uncertified member widens suites"
+fi
+commit_file fix.txt f "lane: fix a failing suite"
+expect_eq "a lane fix joins the suite paths" "fix.txt
+index.txt" "$(HARDEN_REVIEWED_HEADS="$ONE $TWO" scope --suite-paths main)"
+
+echo "a clean lane batch resolves nothing, so suites widen"
+mkdir -p "$TMP/lanecleanbatch" && cd "$TMP/lanecleanbatch" || exit 1
+g init -q -b main
+commit_file a.txt a "main: init"
+g checkout -q -b member main
+commit_file m.txt m "member: work"
+MEMBER=$(git rev-parse HEAD)
+g checkout -q -b lane/clean main
+g merge -q --no-ff --no-edit member
+if HARDEN_REVIEWED_HEADS="$MEMBER" scope --suite-paths main >/dev/null; then
+    fail "an empty path set must widen suites"
+else
+    pass "an empty path set widens suites"
+fi
 
 echo "an iteration successor retains its review head"
 new_repo successor

@@ -122,6 +122,21 @@ describe('exportThread', () => {
   });
 
   describe('in a browser', () => {
+    it('leaves the object URL valid through the download click and releases it on a later task', async () => {
+      vi.useFakeTimers();
+      try {
+        const revokeObjectURL = vi.fn();
+        vi.stubGlobal('URL', { createObjectURL: () => 'blob:x', revokeObjectURL });
+        await exportThread(THREAD_ID, 'My thread');
+        expect(anchors[0].click).toHaveBeenCalledOnce();
+        expect(revokeObjectURL).not.toHaveBeenCalled();
+        await vi.runAllTimersAsync();
+        expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:x');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps the blob download and names the downloads folder', async () => {
       await exportThread(THREAD_ID, 'My thread');
 

@@ -1,12 +1,9 @@
-//! The join and restart rules over a stub build that runs until released.
-
 use super::{join_or_start, restart, BackgroundBuild, BuildHost, FinishedBuild};
 use crate::engine::engine_version::{BuildFailure, BuildState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// A host whose every build blocks until the test hands it a permit.
 struct StubHost {
     build: BackgroundBuild,
     state: Mutex<BuildState>,
@@ -65,7 +62,6 @@ impl StubHost {
     }
 }
 
-/// Counts a build whose future was dropped before it finished: a kill.
 struct KillProbe<'a>(Option<&'a AtomicUsize>);
 
 impl Drop for KillProbe<'_> {
@@ -140,7 +136,6 @@ impl BuildHost for StubHost {
     }
 }
 
-/// Wait, yielding to the build task, until `done` holds. Panics after 5s.
 async fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !done() {
@@ -167,7 +162,6 @@ async fn a_join_leaves_the_build_in_flight_running_to_completion() {
     until("the first build to start", || host.started() == 1).await;
 
     join_or_start(&host);
-    // Give a wrongly restarted build every chance to show up.
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(host.started(), 1, "a join must not start a second build");
     assert_eq!(host.killed.load(Ordering::SeqCst), 0);
@@ -207,7 +201,6 @@ async fn a_burst_of_joins_behind_head_costs_one_follow_up_build() {
 
     host.release_one();
     until("the follow-up build to start", || host.started() == 2).await;
-    // The follow-up runs inside the same build: still Building, no new poke.
     assert!(matches!(host.build_state(), BuildState::Building { .. }));
     assert_eq!(host.emitted(), ["building"]);
 
@@ -282,7 +275,6 @@ async fn an_explicit_restart_kills_the_build_in_flight_and_starts_over() {
     host.release_one();
     until_settled(&host).await;
     assert_eq!(host.finished.load(Ordering::SeqCst), 1);
-    // The killed build never reports a result of its own.
     assert_eq!(host.emitted(), ["building", "building", "ready"]);
 }
 
@@ -390,7 +382,6 @@ async fn restart_overrides_a_hold_and_failed_follow_up_keeps_diagnostics() {
     until_settled(&host).await;
 }
 
-/// Production preference/query + scheduler, with only the compiler substituted.
 #[tokio::test]
 async fn workspace_activity_holds_coalesces_and_releases_on_one_tick() {
     use crate::core::prefs;
@@ -400,7 +391,6 @@ async fn workspace_activity_holds_coalesces_and_releases_on_one_tick() {
     sqlx::query("INSERT INTO thread_summaries(thread_id, title, status, is_coding_agent) VALUES ($1, 'Worker', 'waiting_for_user_answer', true)")
         .bind(thread).execute(&pool).await.unwrap();
 
-    // Default workspaces still build with a blocked coding thread.
     let default_host = StubHost::with_pool(Some(pool.clone()));
     assert_eq!(
         super::automatic(&default_host).await,
@@ -425,7 +415,6 @@ async fn workspace_activity_holds_coalesces_and_releases_on_one_tick() {
     super::start_deferred_build_if_admitted(&host).await;
     assert_eq!(host.started(), 0);
 
-    // A fresh host derives the same hold from durable workspace state.
     let fresh = StubHost::with_pool(Some(pool.clone()));
     super::automatic(&fresh).await;
     assert_eq!(fresh.build_state().as_wire(), "deferred");
@@ -441,7 +430,6 @@ async fn workspace_activity_holds_coalesces_and_releases_on_one_tick() {
     assert_eq!(*host.snapshots.lock().unwrap(), vec![3]);
     assert!(host.build_state().deferred().is_none());
 
-    // Activity that begins during a build must leave that build alone.
     sqlx::query("UPDATE thread_summaries SET status='running' WHERE thread_id=$1")
         .bind(thread)
         .execute(&pool)
@@ -462,12 +450,10 @@ fn automatic_paths_use_admission_and_explicit_api_bypasses_it() {
     let follow = include_str!("follow_main.rs");
     let apply = include_str!("change_ops_emitters.rs");
     let api = include_str!("../../../lucidos-agents-api/src/api/history.rs");
-    let tick = include_str!("frontend_refresh.rs");
     assert!(follow.contains("self.automatic_background_rebuild().await"));
     assert!(apply.contains("engine.automatic_background_rebuild().await.into()"));
     assert!(api.contains("RebuildMode::Join => state.engine.join_or_start_background_rebuild()"));
     assert!(api.contains("RebuildMode::Restart => state.engine.restart_background_rebuild()"));
-    assert!(tick.contains("engine.start_deferred_build_if_admitted().await"));
 }
 
 #[tokio::test]

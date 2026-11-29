@@ -31,6 +31,7 @@ mod external_address;
 mod frontend_preview;
 mod gateway;
 mod gateway_request;
+mod github_copilot;
 mod intelligence_ladder;
 mod routing;
 mod workspaces;
@@ -48,6 +49,7 @@ mod model_prices;
 mod notify;
 mod pair;
 mod permission_request;
+mod pi_gate;
 mod planned;
 mod proxy;
 mod ps;
@@ -221,7 +223,7 @@ enum Command {
         program: Vec<String>,
         /// Why you need it, in a sentence or two. The owner reads it on the
         /// card, quoted as yours.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Mint a one-time code that pairs a device with this machine's gateway.
@@ -237,7 +239,7 @@ enum Command {
         #[arg(long)]
         port: Option<u16>,
         /// What to call the device, or the gateway, in the paired list.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         label: Option<String>,
         /// Also draw the code as a QR, so a phone scans instead of typing.
         ///
@@ -265,6 +267,12 @@ enum Command {
         /// Settings, Access, Paired gateways turns it on or off later.
         #[arg(long, requires = "gateway")]
         control: bool,
+        /// With `--gateway`: let devices on the other gateway manage this
+        /// gateway as a device paired with it would. Implies `--manage` and
+        /// `--control`. Off unless asked. Only a device paired with this
+        /// gateway turns it on or off later.
+        #[arg(long, requires = "gateway")]
+        admin: bool,
     },
     /// List or revoke the devices paired with this machine's gateway.
     ///
@@ -397,7 +405,7 @@ enum Command {
         #[arg(value_parser = expect_wake::parse_duration_secs)]
         duration: u64,
         /// What you wait for, and why it should come by then.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Decide whether this turn's report wakes your parent thread.
@@ -451,7 +459,7 @@ enum Command {
         /// Select the target thread's backend and current rung explicitly.
         #[arg(long, conflicts_with = "surface")]
         thread: Option<String>,
-        /// The surface whose ladder to print: chat, claude-code or codex.
+        /// The surface whose ladder to print: chat, claude-code, codex or pi.
         /// Defaults to this thread's backend, else Claude Code.
         #[arg(long, value_enum, alias = "coding-agent")]
         surface: Option<CliLadderSurface>,
@@ -540,12 +548,18 @@ enum Command {
     #[command(name = "cc-question-guard", hide = true)]
     CcQuestionGuard {
         /// The reason the agent reads when a call is refused.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         refusal: String,
         /// A tool name that asks the owner a question. Repeatable.
         #[arg(long = "question-tool")]
         question_tools: Vec<String>,
     },
+    /// The Lucidos gate extension inside pi runs this for every tool call and
+    /// every question. Reads one JSON request from stdin and prints one JSON
+    /// answer. Any outcome but an explicit allow blocks the call (ADR 0831).
+    /// Hidden; not for direct invocation.
+    #[command(name = "pi-gate", hide = true)]
+    PiGate,
     /// Git merge driver for a path whose `.gitattributes` names
     /// `merge=lucidos-<kind>`. Writes the merge over OURS and exits 0 (clean),
     /// 1 (conflict) or 2 (not merged, so merge as plain text). Hidden; git runs
@@ -618,6 +632,13 @@ enum Command {
     /// page to open, in a browser on the computer running Lucidos.
     #[command(name = "chatgpt-plan")]
     ChatGptPlan(ChatGptPlanCliArgs),
+    /// Sign Lucidos in with GitHub Copilot, sign it out, or show where it stands.
+    ///
+    /// The GitHub Copilot provider runs models through your GitHub Copilot
+    /// subscription. The engine keeps the tokens; this shows only the device
+    /// code to enter on GitHub.
+    #[command(name = "github-copilot")]
+    GitHubCopilot(GitHubCopilotCliArgs),
     /// Send a push notification via the parent workspace. Persists to the
     /// inbox AND pushes to subscribed devices, identical to the
     /// `send_notification` LLM tool. Use from scripts that need to nudge the
@@ -846,6 +867,13 @@ enum Command {
         #[command(subcommand)]
         action: generated::BrowserCmd,
     },
+    /// `suggest --command <line> [--label <text>]` offers a command on your
+    /// own thread with a Run in terminal button. A tap types it and never
+    /// presses Enter. Generated from the capability parity manifest.
+    Terminal {
+        #[command(subcommand)]
+        action: generated::TerminalCmd,
+    },
     /// `show` prints the *workspace prompt footprint* as JSON: each
     /// workspace-grown prompt section's chars against its ceiling, its items,
     /// clipped descriptions and items unused for the window, plus the system
@@ -887,21 +915,21 @@ enum WorkspacesCmd {
         #[arg(long)]
         autostart: bool,
         /// Why, in a sentence. The owner reads it on the permission card.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Stop a workspace's engine. Not your own workspace.
     Stop {
         /// Workspace slug.
         workspace: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Start a stopped workspace's engine.
     Start {
         /// Workspace slug.
         workspace: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Grant a direct-port page a device session. Needs Allow once on every call.
@@ -909,7 +937,7 @@ enum WorkspacesCmd {
         workspace: String,
         #[arg(long)]
         device: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
         /// Private output file. The credential is never printed.
         #[arg(long)]
@@ -926,7 +954,7 @@ enum WorkspacesCmd {
         on: bool,
         #[arg(long)]
         off: bool,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Rename a workspace's display name. The slug stays.
@@ -935,7 +963,7 @@ enum WorkspacesCmd {
         workspace: String,
         /// New display name.
         name: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Ask once to move the named machine-made workspaces to Trash.
@@ -944,7 +972,7 @@ enum WorkspacesCmd {
         #[arg(required = true)]
         workspaces: Vec<String>,
         /// Use the existing single-workspace permission flow with this reason.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: Option<String>,
     },
     /// List the Trash as JSON, with each entry's id for `restore`.
@@ -953,7 +981,7 @@ enum WorkspacesCmd {
     Restore {
         /// Trash entry id, from `lucidos workspaces trash`.
         trash_id: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Ask the owner, on one batch card, to record who made workspaces that
@@ -966,7 +994,7 @@ enum WorkspacesCmd {
         #[arg(long)]
         origin: String,
         /// What shows it, in a sentence. The owner reads it on the card.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         evidence: String,
     },
     /// List registered workspaces and discovered cleanup candidates as JSON.
@@ -1061,8 +1089,11 @@ enum ThreadsCmd {
     },
     /// Read a thread's live state as JSON.
     Liveness {
-        #[arg(long)]
-        thread: String,
+        #[arg(long, required_unless_present = "ids")]
+        thread: Option<String>,
+        /// Read up to 100 comma-separated thread UUIDs as a JSON map.
+        #[arg(long, conflicts_with = "thread")]
+        ids: Option<String>,
     },
     /// List thread summaries as JSON. Newest-first.
     ///
@@ -1087,6 +1118,9 @@ enum ThreadsCmd {
         /// Restrict to the direct children of this thread (not grandchildren).
         #[arg(long)]
         parent: Option<String>,
+        /// Restrict to direct children of up to 100 comma-separated parent UUIDs.
+        #[arg(long, conflicts_with_all = ["parent", "my_children"])]
+        parents: Option<String>,
         /// Restrict to the direct children of THIS thread. Shorthand for
         /// `--parent` with the calling thread's own id, so it only works from
         /// inside a Lucidos thread.
@@ -1120,6 +1154,9 @@ enum ThreadsCmd {
         /// Restrict to the direct children of this thread (not grandchildren).
         #[arg(long)]
         parent: Option<String>,
+        /// Restrict to direct children of up to 100 comma-separated parent UUIDs.
+        #[arg(long, conflicts_with_all = ["parent", "my_children"])]
+        parents: Option<String>,
         /// Restrict to the direct children of THIS thread. Shorthand for
         /// `--parent` with the calling thread's own id.
         #[arg(long)]
@@ -1182,7 +1219,7 @@ enum ThreadsCmd {
         thread: String,
         /// What to say. Lands in the child's conversation as a message from
         /// this thread.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         message: String,
         /// The originating event, for the child's message-route panel.
         /// Defaults to `$LUCIDOS_EVENT_ID`.
@@ -1239,7 +1276,7 @@ enum ThreadsCmd {
     #[command(alias = "pause-automation")]
     Hold {
         /// Why it is on hold, shown to the owner on the hold strip.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
         /// The thread's uuid. Defaults to this thread (`LUCIDOS_THREAD_ID`).
         #[arg(long)]
@@ -1261,7 +1298,7 @@ enum ThreadsCmd {
     /// back, as the owner may have edited it, instead of a second one.
     CreateDraft {
         /// The message the owner will send.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         text: String,
         /// An image under data/, such as `artifacts/chart.png`. Repeat for
         /// more; the order is kept.
@@ -1277,7 +1314,7 @@ enum ThreadsCmd {
         /// A coding-agent draft's app id, for an app under data/apps/.
         #[arg(long)]
         app: Option<String>,
-        /// A coding-agent draft's backend: `claude-code` or `codex`.
+        /// A coding-agent draft's backend: `claude-code`, `codex` or `pi`.
         /// Defaults to the owner's default backend.
         #[arg(long)]
         coding_agent: Option<String>,
@@ -1317,20 +1354,17 @@ enum ThreadsCmd {
         #[arg(long)]
         retry_key: Option<String>,
     },
-    /// Archive this thread, or one of its own direct children.
+    /// Archive this thread or another thread you have authority to archive.
     ///
-    /// `--thread current` archives THIS thread once its turn ends and it has
-    /// settled; a new message into it before then keeps it open. A child's
-    /// uuid archives that child now, with its own sub-threads. Refused while
-    /// the target runs, waits on the user, or holds a pending change.
+    /// `--thread current` archives this thread once its turn ends and it has
+    /// settled. A new message before then keeps it open. A different target
+    /// archives with its sub-threads if eligible.
     ///
-    /// From inside a Lucidos thread you can only archive yourself and your
-    /// own DIRECT children: the engine reads the calling thread from the
-    /// origin token this subprocess was spawned with. Outside a thread, it
-    /// archives any thread, as the Archive button does.
+    /// An agent may archive within its subtree, on the owner's standing
+    /// instruction, or with a matching permission. The engine verifies the
+    /// caller from the origin token.
     Archive {
-        /// `current`, or a direct child's uuid from
-        /// `threads list --my-children`.
+        /// `current` or a thread UUID.
         #[arg(long)]
         thread: String,
     },
@@ -1383,7 +1417,7 @@ enum BackgroundTaskCmd {
         /// What the task is, as a short noun phrase in the user's language
         /// ("the nightly e2e sweep"). The thread's waiting row shows it as
         /// "<description> to finish". Without it the row shows the command.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         description: Option<String>,
         /// Kill the task if it is still running after this many seconds
         /// (default 3600, maximum 14400).
@@ -1435,6 +1469,13 @@ enum EventWaitsCmd {
     /// Call it before telling the user whether you are still watching for
     /// something, and to get the id `cancel` takes.
     List,
+    /// Read the next page of still-open sub-thread cards from an arming report.
+    PendingCards {
+        #[arg(long)]
+        wait_id: uuid::Uuid,
+        #[arg(long)]
+        after: i64,
+    },
     /// Stop watching. Pass `--wait-id <id>` for one subscription, `--on
     /// <EventType>` for the ones watching an event type, or `--all` for every
     /// one on this thread; exactly one of the three.
@@ -1470,7 +1511,7 @@ pub(crate) struct AwaitEventArgs {
     /// `lucidos events query` prints, plus `thread_id`: the engine supplies
     /// that one for every thread event, so `{"thread_id": "<uuid>"}` scopes the
     /// wait to one thread.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) condition: Option<String>,
     /// How long to wait before giving up, in seconds (1 to 86400). Required:
     /// there is no unbounded subscription. You get a timeout notice if nothing
@@ -1480,7 +1521,7 @@ pub(crate) struct AwaitEventArgs {
     /// What you are waiting for, as a short noun phrase in the user's language
     /// ("the release build to finish"). The user reads it after "Waiting for",
     /// and it is how they tell a sleeping thread from a stalled one.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) reason: String,
 }
 
@@ -1501,7 +1542,7 @@ pub(crate) struct BuildSlotArgs {
     pub(crate) max_wait: Option<u64>,
     /// What to call this build in the slot listing and its events. Defaults
     /// to the program name alone, never its arguments.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) label: Option<String>,
     /// Hold a slot for the calling shell.
     #[arg(long, hide = true, conflicts_with_all = ["command", "status", "set_capacity"])]
@@ -1518,10 +1559,10 @@ pub(crate) struct BuildSlotArgs {
 #[derive(Args)]
 pub(crate) struct NotifyArgs {
     /// Notification title (required, non-empty).
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) title: String,
     /// Notification message body (required, non-empty).
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) message: String,
     /// Optional deep-link target. Set only when tapping the notification
     /// should open that app to act on it — same rule the LLM tool follows.
@@ -1609,6 +1650,32 @@ pub(crate) enum ChatGptPlanAction {
 }
 
 #[derive(Args)]
+pub(crate) struct GitHubCopilotCliArgs {
+    #[command(subcommand)]
+    pub(crate) action: GitHubCopilotAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GitHubCopilotAction {
+    /// Who is signed in and any device sign-in in progress.
+    Status {
+        /// Print the engine's own JSON instead of sentences.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start GitHub device sign-in, show the code to enter, and wait for approval.
+    #[command(name = "sign-in")]
+    SignIn {
+        /// Optional GitHub Enterprise Cloud data-residency domain, e.g. `company.ghe.com`.
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    /// Sign out of GitHub Copilot and cancel any pending device sign-in.
+    #[command(name = "sign-out")]
+    SignOut,
+}
+
+#[derive(Args)]
 pub(crate) struct CredentialsCliArgs {
     #[command(subcommand)]
     pub(crate) action: CredentialsAction,
@@ -1684,7 +1751,7 @@ pub(crate) enum CredentialsAction {
     /// the variable names a command names to get it.
     List {
         /// Only the credential with this service name.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         name: Option<String>,
         /// Print the engine's own JSON array instead of one line per row.
         #[arg(long)]
@@ -1698,7 +1765,7 @@ pub(crate) enum CredentialsAction {
     #[command(name = "set-base-urls")]
     SetBaseUrls {
         /// The credential's service name, as Settings shows it.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         name: String,
         /// Which row, when an OAuth client registration shares the name with an
         /// API key. Omit unless the CLI asks for it.
@@ -1739,10 +1806,20 @@ pub(crate) struct ProxyCliArgs {
     #[arg(short = 'X', long = "request", default_value = "GET")]
     pub(crate) method: String,
     /// Repeated header (e.g. `-H "Content-Type: application/json"`).
-    #[arg(short = 'H', long = "header", value_name = "HEADER")]
+    #[arg(
+        short = 'H',
+        long = "header",
+        value_name = "HEADER",
+        allow_hyphen_values = true
+    )]
     pub(crate) headers: Vec<String>,
     /// Request body (inline string).
-    #[arg(short = 'd', long = "data", value_name = "BODY")]
+    #[arg(
+        short = 'd',
+        long = "data",
+        value_name = "BODY",
+        allow_hyphen_values = true
+    )]
     pub(crate) data: Option<String>,
     /// Read request body from stdin.
     #[arg(long = "data-stdin", conflicts_with = "data")]
@@ -1792,6 +1869,7 @@ pub(crate) enum CliCodingAgent {
     #[value(alias = "claude_code")]
     ClaudeCode,
     Codex,
+    Pi,
 }
 
 impl CliCodingAgent {
@@ -1799,6 +1877,7 @@ impl CliCodingAgent {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::Pi => "pi",
         }
     }
 }
@@ -1810,6 +1889,7 @@ pub(crate) enum CliLadderSurface {
     #[value(alias = "claude_code")]
     ClaudeCode,
     Codex,
+    Pi,
 }
 
 impl CliLadderSurface {
@@ -1818,31 +1898,40 @@ impl CliLadderSurface {
             Self::Chat => "chat",
             Self::ClaudeCode => CliCodingAgent::ClaudeCode.as_wire(),
             Self::Codex => CliCodingAgent::Codex.as_wire(),
+            Self::Pi => CliCodingAgent::Pi.as_wire(),
         }
     }
 }
 
 #[derive(Args)]
 pub(crate) struct SpawnThreadArgs {
-    /// Route through an available gateway; the caller's own engine authenticates it.
+    /// Return route: a gateway that granted this one agent return access, as
+    /// listed under "via" by `lucidos workspaces targets`. Not how to go out
+    /// through an outgoing pairing: for that, use `--to <workspace>@<pairing>`
+    /// without --via.
     #[arg(long)]
     pub(crate) via: Option<String>,
-    /// Target workspace name (e.g. "dev", "myws"). Resolved against
-    /// $LUCIDOS_WORKSPACES_ROOT when set, else the directory holding your own
-    /// workspace, so a sibling is always reachable by name. Falls back to
-    /// `~/workspaces`. Pass an absolute path to bypass the lookup.
+    /// Target workspace. `<workspace>@<pairing>` goes out through an outgoing
+    /// pairing named under "outgoing" by `lucidos workspaces targets` (e.g.
+    /// "dev@dev-local"); use it for a workspace on another gateway. A bare name
+    /// (e.g. "dev") is a workspace on this gateway, or a sibling directory
+    /// under $LUCIDOS_WORKSPACES_ROOT, your own workspace's parent, or
+    /// `~/workspaces`. An absolute path skips both lookups and pairings.
     #[arg(long)]
     pub(crate) to: String,
     /// Task prompt for the new thread. Must be self-contained.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) message: String,
     /// Image file to attach to the message. Repeat for several. The target
     /// engine checks each one's format and fits its size exactly as it does
     /// for an image attached in the app.
     #[arg(long = "image", value_name = "PATH")]
     pub(crate) images: Vec<PathBuf>,
+    /// A declared event hook argument. Repeat for several.
+    #[arg(long = "hook-arg", value_name = "NAME=VALUE")]
+    pub(crate) hook_args: Vec<String>,
     /// Optional thread title (shown in the target workspace's UI).
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) title: Option<String>,
     /// Legacy shorthand for `--coding-agent claude-code`. Prefer that spelling.
     #[arg(long)]
@@ -1955,11 +2044,12 @@ enum HardenedCmd {
     /// integrated sub-thread, `full` for every other branch.
     #[command(name = "expected-tier")]
     ExpectedTier,
-    /// Print the heads the current branch's integrated children hardened, one
-    /// per line. `/harden` Phase 0.4 passes them to `harden-scope.sh` as
-    /// already reviewed.
-    #[command(name = "integrated-heads")]
-    IntegratedHeads,
+    /// Print the heads other `/harden` runs certified for the current branch,
+    /// one per line: its integrated children's, and on a lane branch each
+    /// member's full marker at the snapshot the lane merged. `/harden` Phase
+    /// 0.4 passes them to `harden-scope.sh` as already reviewed.
+    #[command(name = "reviewed-heads")]
+    ReviewedHeads,
 }
 
 #[derive(Subcommand)]
@@ -2081,14 +2171,14 @@ pub(crate) struct PlannedMarkArgs {
     pub(crate) kind: Option<String>,
     /// One-line reason this change is a local fix needing no plan. Records
     /// state `acknowledged_simple`.
-    #[arg(long, conflicts_with_all = ["plan", "security_fix"])]
+    #[arg(long, conflicts_with_all = ["plan", "security_fix"], allow_hyphen_values = true)]
     pub(crate) simple: Option<String>,
     /// One-line reason an UNATTENDED run is committing this security fix with
     /// no prior plan decision. Name the finding and the regression test that
     /// proves the fix. Records state `bounded_security_fix` and requires
     /// `--files`. Never use it in a session that can ask the user, and never
     /// for non-security work.
-    #[arg(long, requires = "files", conflicts_with_all = ["plan", "simple"])]
+    #[arg(long, requires = "files", conflicts_with_all = ["plan", "simple"], allow_hyphen_values = true)]
     pub(crate) security_fix: Option<String>,
     /// Repo-relative paths the bounded security fix is confined to, comma
     /// separated. Apply refuses the branch if it touched anything else, so
@@ -2149,13 +2239,13 @@ enum DiagnosticLogCmd {
         /// Relative to the SSH home; the parent directory must already exist.
         #[arg(long)]
         directory: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Spend the exact once-only approval and transfer. Never retry an uncertain result.
     TransferHostLogs {
         operation: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: String,
     },
     /// Read metadata and durable status only, without spending consent.
@@ -2174,13 +2264,13 @@ enum DiagnosticLogCmd {
         #[arg(long)]
         until: Option<String>,
         /// A literal substring. Repeat it, up to 4 times; every one must match.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         contains: Vec<String>,
         /// One Rust regex pattern, at most 256 bytes.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         regex: Option<String>,
         /// The auto label, or the message's leading `[Tag]`, case-insensitive.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         label: Option<String>,
         /// One process id.
         #[arg(long)]
@@ -2207,10 +2297,10 @@ enum EventsCmd {
         /// PascalCase past-tense event type (e.g. `AnalysisCompleted`).
         event_type: String,
         /// JSON object payload. Must include `summary` or pass --summary.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         payload: String,
         /// Optional summary string. Replaces or injects `payload.summary`.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         summary: Option<String>,
     },
     /// GET events from the parent workspace's event store. Outputs JSON.
@@ -2218,6 +2308,9 @@ enum EventsCmd {
         /// Filter by event type.
         #[arg(long = "type", value_name = "TYPE")]
         event_type: Option<String>,
+        /// Filter by up to 100 comma-separated event types.
+        #[arg(long, conflicts_with = "event_type")]
+        types: Option<String>,
         /// ISO 8601 lower bound (exclusive).
         #[arg(long)]
         since: Option<String>,
@@ -2238,6 +2331,9 @@ enum EventsCmd {
         /// thread's entire transcript including every streamed token.
         #[arg(long, value_name = "UUID")]
         thread_id: Option<String>,
+        /// Restrict to up to 100 comma-separated thread UUIDs.
+        #[arg(long, conflicts_with = "thread_id")]
+        thread_ids: Option<String>,
         /// Max events to return (server clamps to 1..=1000).
         #[arg(long)]
         limit: Option<u32>,
@@ -2365,6 +2461,8 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     summary,
                 } => events::cmd_emit(&ws, &event_type, &payload, summary.as_deref())?,
                 EventsCmd::Query {
+                    types,
+                    thread_ids,
                     event_type,
                     since,
                     until,
@@ -2375,6 +2473,8 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                 } => events::cmd_query(
                     &ws,
                     events::QueryFilters {
+                        event_types: types.as_deref(),
+                        thread_ids: thread_ids.as_deref(),
                         event_type: event_type.as_deref(),
                         since: since.as_deref(),
                         until: until.as_deref(),
@@ -2409,7 +2509,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                 HardenedCmd::Sha => hardened::cmd_sha(&ws)?,
                 HardenedCmd::Tier => hardened::cmd_tier(&ws)?,
                 HardenedCmd::ExpectedTier => hardened::cmd_expected_tier(&ws)?,
-                HardenedCmd::IntegratedHeads => hardened::cmd_integrated_heads(&ws)?,
+                HardenedCmd::ReviewedHeads => hardened::cmd_reviewed_heads(&ws)?,
             }
             Ok(0)
         }
@@ -2544,6 +2644,10 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             cc_question_guard::run(&refusal, &question_tools)?;
             Ok(0)
         }
+        Command::PiGate => {
+            pi_gate::run()?;
+            Ok(0)
+        }
         Command::MergeDriver {
             kind,
             base,
@@ -2611,6 +2715,17 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             }
             Ok(0)
         }
+        Command::GitHubCopilot(args) => {
+            let ws = resolve_from_env()?;
+            match args.action {
+                GitHubCopilotAction::Status { json } => github_copilot::cmd_status(&ws, json)?,
+                GitHubCopilotAction::SignIn { domain } => {
+                    github_copilot::cmd_sign_in(&ws, domain.as_deref())?
+                }
+                GitHubCopilotAction::SignOut => github_copilot::cmd_sign_out(&ws)?,
+            }
+            Ok(0)
+        }
         Command::Credentials(args) => {
             let ws = resolve_from_env()?;
             match args.action {
@@ -2631,9 +2746,18 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             gateway: true,
             manage,
             control,
+            admin,
             ..
         } => {
-            pair::cmd_pair_gateway(port, label.as_deref(), pair::Grants { manage, control })?;
+            pair::cmd_pair_gateway(
+                port,
+                label.as_deref(),
+                pair::Grants {
+                    manage,
+                    control,
+                    admin,
+                },
+            )?;
             Ok(0)
         }
         Command::Pair {
@@ -2792,6 +2916,9 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             let ws = resolve_from_env()?;
             match action {
                 EventWaitsCmd::List => event_waits::cmd_event_waits_list(&ws)?,
+                EventWaitsCmd::PendingCards { wait_id, after } => {
+                    event_waits::cmd_event_waits_pending_cards(&ws, wait_id, after)?
+                }
                 EventWaitsCmd::Cancel { wait_id, on, all } => event_waits::cmd_event_waits_cancel(
                     &ws,
                     wait_id.as_deref(),
@@ -2833,6 +2960,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     source,
                     limit,
                     parent,
+                    parents,
                     my_children,
                     has_draft,
                     change_state,
@@ -2843,6 +2971,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                         status: &status,
                         source: source.as_deref(),
                         limit,
+                        parents: parents.as_deref(),
                         parent: threads::resolve_parent_filter(
                             parent,
                             my_children,
@@ -2857,6 +2986,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                     status,
                     source,
                     parent,
+                    parents,
                     my_children,
                     has_draft,
                     change_state,
@@ -2867,6 +2997,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                         status: &status,
                         source: source.as_deref(),
                         limit: None,
+                        parents: parents.as_deref(),
                         parent: threads::resolve_parent_filter(
                             parent,
                             my_children,
@@ -3098,6 +3229,10 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             let ws = resolve_from_env()?;
             generated::dispatch_browser(&ws, action)
         }
+        Command::Terminal { action } => {
+            let ws = resolve_from_env()?;
+            generated::dispatch_terminal(&ws, action)
+        }
         Command::Permissions { action } => {
             let ws = resolve_from_env()?;
             match action {
@@ -3233,6 +3368,117 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notify_accepts_hyphen_led_title_and_message() {
+        for message in ["- bullet", "-5"] {
+            let cli = Cli::try_parse_from([
+                "lucidos",
+                "notify",
+                "--message",
+                message,
+                "--title",
+                "--weird",
+            ])
+            .unwrap();
+            let Command::Notify(args) = cli.command else {
+                panic!("expected notify");
+            };
+            assert_eq!(args.message, message);
+            assert_eq!(args.title, "--weird");
+        }
+    }
+
+    #[test]
+    fn notify_rejects_unknown_flags_after_free_text() {
+        let Err(error) = Cli::try_parse_from([
+            "lucidos",
+            "notify",
+            "--title",
+            "t",
+            "--message",
+            "- bullet",
+            "--unknown",
+        ]) else {
+            panic!("expected unknown argument error");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        assert!(error.to_string().contains("--unknown"));
+    }
+
+    #[test]
+    fn terminal_suggest_accepts_hyphen_led_command_and_label() {
+        let cli = Cli::try_parse_from([
+            "lucidos",
+            "terminal",
+            "suggest",
+            "--command",
+            "-tool",
+            "--label",
+            "- run it",
+        ])
+        .unwrap();
+        let Command::Terminal {
+            action: generated::TerminalCmd::Suggest { command, label },
+        } = cli.command
+        else {
+            panic!("expected terminal suggest");
+        };
+        assert_eq!(command, "-tool");
+        assert_eq!(label.as_deref(), Some("- run it"));
+    }
+
+    #[test]
+    fn events_emit_accepts_hyphen_led_payload_and_summary() {
+        let cli = Cli::try_parse_from([
+            "lucidos",
+            "events",
+            "emit",
+            "WorkCompleted",
+            "--payload",
+            "-5",
+            "--summary",
+            "- completed",
+        ])
+        .unwrap();
+        let Command::Events {
+            action: EventsCmd::Emit {
+                payload, summary, ..
+            },
+            ..
+        } = cli.command
+        else {
+            panic!("expected events emit");
+        };
+        assert_eq!(payload, "-5");
+        assert_eq!(summary.as_deref(), Some("- completed"));
+    }
+
+    #[test]
+    fn spawn_thread_accepts_pi_with_a_model_and_effort() {
+        let cli = Cli::try_parse_from([
+            "lucidos",
+            "spawn-thread",
+            "--to",
+            "demo",
+            "--message",
+            "- work",
+            "--coding-agent",
+            "pi",
+            "--coding-agent-model",
+            "gemini-4-neon",
+            "--reasoning-effort",
+            "medium",
+        ])
+        .unwrap();
+        let Command::SpawnThread(args) = cli.command else {
+            panic!("expected spawn-thread");
+        };
+        assert_eq!(args.coding_agent.map(CliCodingAgent::as_wire), Some("pi"));
+        assert_eq!(args.coding_agent_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(args.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(args.message, "- work");
+    }
+
+    #[test]
     fn update_channel_commands_replace_update_address() {
         for args in [
             vec!["show"],
@@ -3350,6 +3596,49 @@ mod tests {
     }
 
     #[test]
+    fn read_commands_accept_batch_flags_and_reject_conflicts() {
+        for args in [
+            &["threads", "liveness", "--thread", "a"][..],
+            &["threads", "liveness", "--ids", "a,b"],
+            &["threads", "list", "--parents", "a,b"],
+            &["threads", "count", "--parents", "a,b"],
+            &[
+                "events",
+                "query",
+                "--types",
+                "First,Second",
+                "--thread-ids",
+                "a,b",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(["lucidos"].into_iter().chain(args.iter().copied())).is_ok(),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["threads", "liveness"][..],
+            &["threads", "liveness", "--ids", "a,b", "--thread", "a"],
+            &["threads", "list", "--parents", "a,b", "--my-children"],
+            &["threads", "count", "--parents", "a,b", "--parent", "a"],
+            &[
+                "events",
+                "query",
+                "--types",
+                "First,Second",
+                "--type",
+                "First",
+            ],
+            &["events", "query", "--thread-ids", "a,b", "--thread-id", "a"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["lucidos"].into_iter().chain(args.iter().copied())).is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn create_draft_keeps_image_order_and_needs_text() {
         let cli = Cli::try_parse_from([
             "lucidos",
@@ -3430,6 +3719,28 @@ mod tests {
             assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?}");
         }
         assert!(Cli::try_parse_from(["lucidos", "chatgpt-plan", "sign-in", "--url", "x"]).is_err());
+    }
+
+    #[test]
+    fn github_copilot_takes_status_sign_in_and_sign_out() {
+        for argv in [
+            &["lucidos", "github-copilot", "status"][..],
+            &["lucidos", "github-copilot", "status", "--json"],
+            &["lucidos", "github-copilot", "sign-in"],
+            &[
+                "lucidos",
+                "github-copilot",
+                "sign-in",
+                "--domain",
+                "company.ghe.com",
+            ],
+            &["lucidos", "github-copilot", "sign-out"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?}");
+        }
+        assert!(
+            Cli::try_parse_from(["lucidos", "github-copilot", "sign-in", "--url", "x"]).is_err()
+        );
     }
 
     #[test]

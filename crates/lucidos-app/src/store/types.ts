@@ -18,6 +18,7 @@ import type {
   PluginSetupOccasion,
   RecalledMemory,
   SideEffectCategory,
+  ThreadEvent,
 } from '../generated/thread-event-wire';
 import type { Tap } from '@lucidos/sdk';
 
@@ -130,6 +131,7 @@ export interface ContextAssembledData {
 }
 
 type ResponseEventKind =
+  | { type: 'child_note'; note: ChildNoteEvent }
   | {
       type: 'text';
       md: string;
@@ -191,6 +193,18 @@ type ResponseEventKind =
   | {
       type: 'cache_keep_alive';
       status: CacheKeepAliveStatus;
+    }
+  | {
+      type: 'coding_agent_command_answer';
+      answer: Extract<ThreadEvent, { type: 'CodingAgentCommandAnswered' }>;
+    }
+  | {
+      type: 'agent_sign_in_needed';
+      notice: Extract<ThreadEvent, { type: 'AgentSignInNeeded' }>;
+    }
+  | {
+      type: 'terminal_suggestion';
+      suggestion: Extract<ThreadEvent, { type: 'TerminalCommandSuggested' }>;
     }
   | {
       type: 'form_request';
@@ -261,6 +275,11 @@ export interface StepRecall {
   memories: RecalledMemory[];
   queries: string[];
 }
+
+export type ChildNoteEvent = Extract<
+  ThreadEvent,
+  { type: 'ChildReportFiled' | 'ChildThreadStopped' | 'ChildThreadDetached' }
+>;
 
 export type ResponseEvent = ResponseEventKind & {
   seq?: number;

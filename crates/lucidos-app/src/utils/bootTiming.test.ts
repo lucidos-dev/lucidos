@@ -6,7 +6,9 @@ vi.mock('./perfQueue', () => ({ recordPerfSample: (...args: unknown[]) => record
 import {
   LANDING_GRACE_MS,
   _resetBootTimingForTesting,
+  bootDeepLinkLanded,
   markBoot,
+  noteBootPreloadHit,
   urlCarriesDeepLink,
 } from './bootTiming';
 
@@ -42,6 +44,14 @@ describe('boot timing', () => {
     expect(urlCarriesDeepLink('', '')).toBe(false);
   });
 
+  it('honours routes and empty hash values that take precedence over a notification query', () => {
+    expect(urlCarriesDeepLink('?notification=n1', '#thread=1e6a2f14-0000-4000-8000-000000000000')).toBe(false);
+    expect(urlCarriesDeepLink('?notification=n1', '#notifications')).toBe(false);
+    expect(urlCarriesDeepLink('?notification=n1', '#app=demo')).toBe(false);
+    expect(urlCarriesDeepLink('?notification=n1', '#notification=')).toBe(false);
+    expect(urlCarriesDeepLink('?notification=n1', '#notification=n2')).toBe(true);
+  });
+
   it('sends one sample once a push tap has landed under a lifted splash', () => {
     boot('https://host/myws/?notification=n1&thread=t1');
     now = 410;
@@ -75,6 +85,7 @@ describe('boot timing', () => {
     markBoot('connected');
     markBoot('splashLifted');
     markBoot('landed');
+    vi.advanceTimersByTime(LANDING_GRACE_MS);
     expect(recordPerfSample.mock.calls[0][1].connectedMs).toBe(100);
   });
 
@@ -92,7 +103,25 @@ describe('boot timing', () => {
     boot('https://host/myws/');
     markBoot('splashLifted');
     markBoot('landed');
+    expect(bootDeepLinkLanded.value).toBe(false);
     expect(recordPerfSample).not.toHaveBeenCalled();
+  });
+
+  it('signals a notification landing and still measures a later thread list', () => {
+    boot('https://host/myws/?notification=n1');
+    expect(bootDeepLinkLanded.value).toBe(false);
+    now = 100;
+    markBoot('landed');
+    expect(bootDeepLinkLanded.value).toBe(true);
+    markBoot('splashLifted');
+    expect(recordPerfSample).not.toHaveBeenCalled();
+    now = 200;
+    markBoot('threadsLoaded');
+    expect(recordPerfSample.mock.calls[0][1]).toMatchObject({
+      landedMs: 100,
+      splashLiftedMs: 100,
+      threadsLoadedMs: 200,
+    });
   });
 
   it('reports nothing for a document that never started a workspace client', () => {
@@ -108,5 +137,53 @@ describe('boot timing', () => {
     vi.advanceTimersByTime(LANDING_GRACE_MS);
     markBoot('connected');
     expect(recordPerfSample).toHaveBeenCalledTimes(1);
+  });
+
+  it('emits performance.mark entries and deep-link phase timings with preloadHit', () => {
+    const markSpy = vi.spyOn(performance, 'mark');
+    boot('https://host/myws/?notification=n1&thread=t1');
+    noteBootPreloadHit(true);
+    now = 5;
+    markBoot('deeplinkDispatched');
+    now = 25;
+    markBoot('threadFetchDone');
+    now = 60;
+    markBoot('targetRendered');
+    now = 61;
+    markBoot('landed');
+    now = 90;
+    markBoot('connected');
+    now = 120;
+    markBoot('threadsLoaded');
+    now = 125;
+    markBoot('splashLifted');
+
+    expect(markSpy).toHaveBeenCalledWith('lucidos:boot:clientStarted');
+    expect(markSpy).toHaveBeenCalledWith('lucidos:boot:deeplinkDispatched');
+    expect(markSpy).toHaveBeenCalledWith('lucidos:boot:threadFetchDone');
+    expect(markSpy).toHaveBeenCalledWith('lucidos:boot:targetRendered');
+    expect(markSpy).toHaveBeenCalledWith('lucidos:boot:landed');
+    expect(recordPerfSample).toHaveBeenCalledTimes(1);
+    expect(recordPerfSample.mock.calls[0][1]).toMatchObject({
+      deepLink: true,
+      preloadHit: true,
+      deeplinkDispatchedMs: 5,
+      threadFetchDoneMs: 25,
+      targetRenderedMs: 60,
+      landedMs: 61,
+    });
+  });
+
+  it('ignores deep-link-only phase milestones on ordinary boots', () => {
+    boot('https://host/myws/');
+    now = 20;
+    markBoot('deeplinkDispatched');
+    markBoot('threadFetchDone');
+    markBoot('targetRendered');
+    markBoot('splashLifted');
+    vi.advanceTimersByTime(LANDING_GRACE_MS);
+    expect(recordPerfSample.mock.calls[0][1].deeplinkDispatchedMs).toBeUndefined();
+    expect(recordPerfSample.mock.calls[0][1].threadFetchDoneMs).toBeUndefined();
+    expect(recordPerfSample.mock.calls[0][1].targetRenderedMs).toBeUndefined();
   });
 });

@@ -36,7 +36,7 @@ One line saying what a multi-commit *change* does, written by a background model
 The model is set under **Settings → Models → Background tasks → Change summary**, and follows the title model until you set it.
 
 ### Claude Code
-Anthropic's coding-agent CLI; the default *coding agent* Lucidos integrates (the other is *Codex*). Often abbreviated **CC**. Modeled in code as `CodingAgent::ClaudeCode` (enum, wire value `"claude-code"`). The thread channel value `"claude_code"` is historical and shared by every coding-agent thread: it means "coding-agent channel", not "runs Claude Code". The per-thread backend lives in the `coding_agent` column / event field.
+Anthropic's coding-agent CLI; the default *coding agent* Lucidos integrates. Often abbreviated **CC**. Modeled in code as `CodingAgent::ClaudeCode` (enum, wire value `"claude-code"`). The thread channel value `"claude_code"` is historical and shared by every coding-agent thread: it means "coding-agent channel", not "runs Claude Code". The per-thread backend lives in the `coding_agent` column / event field.
 
 ### Codex
 OpenAI's coding-agent CLI; the second *coding agent* Lucidos integrates. Modeled in code as `CodingAgent::Codex` (enum, wire value `"codex"`). Picked per thread via the coding-agent chip on the *compose destination* picker. The default is *Claude Code*, remembered per workspace via the `coding_agent_default` preference. The choice locks at the thread's first message. Only a handoff to a successor session may switch it.
@@ -45,13 +45,39 @@ Codex sessions run in an OS sandbox scoped to the thread's *worktree*, with two 
 
 User questions work as for Claude Code: Codex asks via the `ask_user_question` tool, and the answer renders as the usual question card. Under the default protocol, a permission card appears when a command or file change must escalate past the sandbox. The `exec` escape-hatch protocol runs non-interactively, with the sandbox as the only guard. The Apply / Discard flow, *changes*, and *hardening* work as for Claude Code. Lucidos classifies an escalated command first, and a plain read it recognises raises no card (see *coding-agent permission card*).
 
+### Pi
+
+A *coding agent*: the open-source pi harness, run by Lucidos on a *managed pi* by default.
+Pi runs Gemini 4 models through the workspace's Vertex *provider*.
+Install it from Settings → Coding Agents.
+Question cards, permission cards, *Apply* and *hardening* work as for Claude Code.
+
+### Managed pi
+
+The copy of pi that Lucidos downloads, verifies and keeps at the version Lucidos was tested against.
+It runs with a Lucidos-managed profile and leaves the user's own `~/.pi` untouched.
+
 ### Coding agent
-Role: a subprocess driving a *thread* to make code changes inside an isolated git *worktree* (dev). Lucidos integrates two: *Claude Code* (default) and *Codex*. Modeled in code as `CodingAgent` (enum). The thread it drives is a *coding-agent thread*. Its backend stays fixed within a session; a successor session can choose another.
+Role: a subprocess driving a *thread* to make code changes inside an isolated git *worktree* (dev). Lucidos integrates three: *Claude Code* (default), *Codex* and *Pi*. Modeled in code as `CodingAgent` (enum). The thread it drives is a *coding-agent thread*. Its backend stays fixed within a session; a successor session can choose another.
 
 ### Coding-agent branch
 The git branch a *coding-agent thread* works on, named after the thread so `git branch -a` reads as a list of work: `lucidos-<coding-agent>-<app|repo>-<name>-<slug>-<id>`. Examples: `lucidos-claude-code-repo-lucidos-fix-auth-timeout-401a2d19`, `lucidos-claude-code-app-habit-tracker-add-streaks-401a2d19`, `lucidos-codex-repo-example-repo-fix-auth-401a2d19`. The `lucidos-` prefix marks it as Lucidos-made, which matters most in an *external repo* among your own branches. The short id at the end is the thread's own, as in its *worktree* folder name. It keeps threads started together apart, even when their prompts open alike.
 
 The name is fixed when the branch is created. Renaming the thread does not move it, and a continued thread keeps its branch. *Apply* merges this branch into `main`. Older branches (`claude-code/…`) keep their names and keep working.
+
+### Coding-agent sign-in
+
+A *terminal suggestion* that signs a *coding-agent thread*'s CLI in: an MCP
+server for Claude Code or Codex, or a Claude Code account login. An MCP one
+appears when the agent calls a tool on a server that needs a sign-in, and says
+so. Codex hides such a server's tools, so its one appears when Codex reports
+the server signed out. A login one appears when a turn fails because the CLI is signed out. Type
+`/mcp` or `/login` to get one on request.
+**Run in terminal** types the CLI's own login command into the *thread
+terminal*, which carries the thread's account profile, so the login reaches the
+agent. After a tap, your next message starts the agent afresh so it sees the
+login. While Terminal is off, the suggestion says where to turn it on, and
+offers Copy.
 
 ### Coding-agent permission card
 The approval card a *coding-agent thread* shows when its agent wants something the engine won't wave through: Deny, Allow once, and a **Remember** menu holding Allow for this thread and Always allow. The thread waits until answered. Anything the agent writes **inside its own worktree** is allowed automatically, since the worktree is disposable and you review every diff before Apply. A card appears for a shell command the agent's own gate escalates, or a write **outside** the worktree. It also appears for a write into the worktree's hidden `.git` folder, the one in-worktree place the diff does not show.
@@ -82,7 +108,7 @@ A *background task* started with `lucidos background-task run --poll`, the usual
 No *event wait* is armed while the agent's turn runs. If the turn ends cleanly first, Lucidos arms one, and the thread re-opens when the task finishes. A task that already finished while the agent never read its result re-opens the thread at once, a single time. A Stop arms nothing.
 
 ### Cache keep-alive
-Lucidos pinging the model of a waiting thread, only to keep its prompt cache warm. For a Claude Code agent it runs about every 4 minutes on a 5-minute cache and every 55 on a 1-hour one. It covers an agent waiting on a background task, a lock, a change, or a working child thread not spawned `no-wake`. Lucidos resumes that idle agent with a hidden ping. Each ping leaves no trace: the thread keeps showing Waiting, and no parent, wait or trigger hears of it. A message sent meanwhile waits the few seconds until it ends, and Codex agents get none.
+Lucidos pinging the model of a waiting thread, only to keep its prompt cache warm. For a Claude Code agent it runs about every 4 minutes on a 5-minute cache and every 55 on a 1-hour one. It covers an agent waiting on a background task, a lock, a change, or a working child thread not spawned `no-wake`. Lucidos resumes that idle agent with a hidden ping. Each ping leaves no trace: the thread keeps showing Waiting, and no parent, wait or trigger hears of it. A message sent meanwhile waits the few seconds until it ends, and Codex and Pi agents get none.
 
 It also covers an agent waiting on your answer to a question card or a permission prompt. That agent is busy mid-turn, so Lucidos asks a copy of its session instead. The agent and its card never notice. The run leaves a card under the question, inside the turn, and the question keeps its buttons.
 
@@ -113,9 +139,9 @@ The background call that fills in an *expected wake* when a turn leaves its thre
 The background call that reads your spoken words against an open *permission request* and says which option they choose. Spoken words also answer a tool's permission card (a command, an MCP tool or a coding agent's): it stores what its button stores. Only a clear pick counts: an unsure answer or a failed call picks nothing, and a tap still works. A tap is the only answer to a request an agent asked for. Your words still reach the thread as a message either way. Its model is the Permission answer row in Settings → Models (Background tasks), and only you set it.
 
 ### Coding-agent thread
-A *thread* driven by a *coding agent* (Claude Code or Codex) inside an isolated git worktree. Marked by `is_coding_agent = true` on `thread_summaries`. A `SessionStarted` opening an agent session sets it, as does another event on the `claude_code` channel. A *resume boundary* alone never does: `ContinuationStarted` fires on chat and trigger threads too.
+A *thread* driven by a *coding agent* (Claude Code, Codex or Pi) inside an isolated git worktree. Marked by `is_coding_agent = true` on `thread_summaries`. A `SessionStarted` opening an agent session sets it, as does another event on the `claude_code` channel. A *resume boundary* alone never does: `ContinuationStarted` fires on chat and trigger threads too.
 
-The persisted `source` is `"claude_code"` for every coding-agent thread (the historical, backend-agnostic channel name). Public source filters use `coding-agent`, accepting `claude_code` only as a legacy alias. The `coding_agent` column names the product (`'claude-code' | 'codex'`, NULL = legacy Claude Code row). The `coding_agent_kind` column names the worktree flavor (`'lucidos' | 'app' | 'external'`). It emits `CodingAgent*` events instead of chat `Response*` events. Three flavors:
+The persisted `source` is `"claude_code"` for every coding-agent thread (the historical, backend-agnostic channel name). Public source filters use `coding-agent`, accepting `claude_code` only as a legacy alias. The `coding_agent` column names the product (`'claude-code' | 'codex' | 'pi'`, NULL = legacy Claude Code row). The `coding_agent_kind` column names the worktree flavor (`'lucidos' | 'app' | 'external'`). It emits `CodingAgent*` events instead of chat `Response*` events. Three flavors:
 
 - **Lucidos-internal coding-agent thread**: works on the Lucidos workspace repo itself. Produces *changes* surfaced via the Apply / Discard UI on completion.
 - **App coding-agent thread**: works on one app folder (`data/apps/<id>/`) via a sparse-checkout *worktree* of the workspace git. Produces *changes* with the same Apply / Discard UI; Apply does **not** restart the engine, and Lucidos's `/harden` does **not** run.
@@ -126,7 +152,7 @@ See also: `system-knowhow/coding-agent-events.md`.
 ### Side question
 A quick question put to a thread from *side-question mode*: type it, then press the round Ask button or Enter. A typed `/btw` is ordinary text. It may carry images.
 
-The thread's agent answers from the thread's full context, beside any running turn, with no tools. A Claude Code thread asks a copy of its session; a Codex thread asks an ephemeral fork. A Lucidos Agent thread asks its own model once. The answer shows on a card at the moment it was asked, with later output below it.
+The thread's agent answers from the thread's full context, beside any running turn, with no tools. A Claude Code or Pi thread asks a copy of its session; a Codex thread asks an ephemeral fork. A Lucidos Agent thread asks its own model once. The answer shows on a card at the moment it was asked, with later output below it.
 
 It is kept as events **no agent ever sees** (ADR 0320), so the card survives reloads and shows on every device. A tap on its head folds it to one line; a second tap unfolds it. Coding-agent threads need a saved session first. An older Codex CLI that cannot fork ephemerally shows update instructions.
 See also: `system-knowhow/coding-agent-events/billing-evidence.md` § Side questions are recorded, and hidden from every agent.

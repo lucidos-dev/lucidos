@@ -154,10 +154,13 @@ describe('per-thread send serialization', () => {
     mockedSubmitChat.mockReturnValueOnce(first.promise);
     for (const epoch of [8, 9]) mockedSubmitChat.mockImplementationOnce(async (body) => {
       expect(body.compose_epoch).toBe(epoch);
+      expect(liveUnsentMessageRecords().find(record => record.eventId === body.event_id)?.body).toEqual(body);
       return { event_id: body.event_id!, compose: { summary_version: epoch + 1, compose_epoch: epoch + 1 } };
     });
     const sends = ['first', 'second', 'third'].map(message => sendMessage(message, undefined, { threadId: THREAD_A, focus: false }));
     expect(mockedSubmitChat.mock.calls[0][0].compose_epoch).toBe(7);
+    expect(liveUnsentMessageRecords().filter(record => record.threadId === THREAD_A).map(record => record.body.message))
+      .toEqual(expect.arrayContaining(['first', 'second', 'third']));
     first.resolve({ event_id: mockedSubmitChat.mock.calls[0][0].event_id!, compose: { summary_version: 8, compose_epoch: 8 } });
     expect(await Promise.all(sends)).toEqual(['sent', 'sent', 'sent']);
   });
@@ -458,6 +461,56 @@ describe('per-thread send serialization', () => {
     await Promise.all([p1, p2]);
 
     expect(sentMessages()).toEqual(['first', 'second']);
+  });
+
+  it('keeps the URL it read when the preview closes during page extraction', async () => {
+    seedActiveThread(THREAD_A);
+    panelOverlay.value = { type: 'url-preview', url: 'https://example.com/page' };
+    mockedIsTauri.mockReturnValue(true);
+    const slowExtract = deferred<{ title: string; content: string }>();
+    mockedGetWebviewContent.mockReturnValueOnce(slowExtract.promise);
+    mockedSubmitChat.mockResolvedValue({ event_id: 'e' });
+
+    const sent = sendMessage('about this page', undefined, { threadId: THREAD_A, focus: false });
+    await flush();
+    panelOverlay.value = null;
+    slowExtract.resolve({ title: 'Page', content: 'body' });
+    await sent;
+
+    expect(mockedSubmitChat.mock.calls[0][0].url_context).toEqual({
+      url: 'https://example.com/page', title: 'Page', content: 'body',
+    });
+  });
+
+  it('journals a first send before waiting for its thread and posts only after the start', async () => {
+    seedActiveThread(THREAD_A);
+    const start = deferred<void>();
+    const sent = sendMessage('before start', ['image'], {
+      threadId: THREAD_A, focus: false, threadStarted: () => start.promise,
+    });
+    expect(mockedSubmitChat).not.toHaveBeenCalled();
+    expect(liveUnsentMessageRecords().find(record => record.threadId === THREAD_A)?.body)
+      .toMatchObject({ message: 'before start', image_hashes: ['image'] });
+
+    mockedSubmitChat.mockImplementation(async body => ({ event_id: body.event_id! }));
+    start.resolve(undefined);
+    await sent;
+    expect(mockedSubmitChat.mock.calls[0][0]).toMatchObject({ message: 'before start', image_hashes: ['image'] });
+    expect(mockedSubmitChat.mock.calls[0][0].new_thread).toBeUndefined();
+  });
+
+  it.each(['chat', 'claude_code'] as const)('leaves the model and effort to engine memory on a %s follow-up', async channel => {
+    seedActiveThread(THREAD_A);
+    threadMap.value.get(THREAD_A)!.meta.channel = channel;
+    mockedSubmitChat.mockImplementation(async body => ({ event_id: body.event_id! }));
+
+    await sendMessage('follow-up', undefined, { threadId: THREAD_A, focus: false });
+
+    const body = JSON.parse(JSON.stringify(mockedSubmitChat.mock.calls[0][0]));
+    expect(!!body.use_coding_agent).toBe(channel === 'claude_code');
+    expect(body).not.toHaveProperty('model');
+    expect(body).not.toHaveProperty('cc_model');
+    expect(body).not.toHaveProperty('reasoning_effort');
   });
 
   it('dispatches a lone send synchronously, without deferring a microtask', async () => {

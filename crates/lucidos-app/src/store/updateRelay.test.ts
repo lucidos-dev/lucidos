@@ -85,6 +85,15 @@ describe('settleRelay', () => {
     expect(settleRelay(MARKER, status('1.4.0', null), 2_000)).toEqual({ kind: 'succeeded', version: '1.4.0' });
   });
 
+  it('keeps reporting a slow download until the 15-minute deadline', () => {
+    const frame = { version: '1.3.0', phase: 'downloading' as const, downloaded: 5, total: 10 };
+    const downloading = status('1.2.0', relay('running', frame));
+    const deadline = MARKER.since + 15 * 60_000;
+
+    expect(settleRelay(MARKER, downloading, deadline - 1)).toEqual({ kind: 'progress', frame });
+    expect(settleRelay(MARKER, downloading, deadline)).toEqual({ kind: 'did-not-run' });
+  });
+
   it('gives up on a run whose last frame never moves on', () => {
     const frame = { version: '1.3.0', phase: 'relaunching' as const };
     expect(settleRelay(MARKER, status('1.2.0', relay('running', frame)), MARKER.since + RELAY_GIVE_UP_MS))

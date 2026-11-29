@@ -1,3 +1,4 @@
+import { openPiSettings } from '../../store/actions/menu';
 import { turnDeviceName } from '../../store/actions/devices';
 import { spendCapResetLabel } from '../../utils/spendCap';
 import { providerLabel } from '../../store/modelProviders';
@@ -27,16 +28,19 @@ import { teammateName } from '../../store/actions/gatewayUsers';
 import { originPopoverHasContent, resolveOrigin } from './messageOrigin';
 import { pendingAnswers, unsentPicks } from '../../store/pendingDecisions';
 import { CommandPermissionBody, EnginePermissionBody, McpPermissionBody, PermissionBody, engineResolutionNote, pendingVerdicts } from './PermissionCard';
-import { ChildCompletionRow, ChildMovedOutRow, ChildStoppedRow } from './ChildCompletionRow';
+import { ChildCompletionRow, ChildNoteRow } from './ChildCompletionRow';
 import { KeepAliveRow } from './CacheKeepAlive';
 import { drawsResponseRow, liveStepInBody, responseBody, type BodyRow } from '../../store/event-rendering';
 import { Disclosure } from '../shared/Disclosure';
 import { HELD_CALLBACK_NOTE, QUEUED_BEHIND_CARD_LABEL, statusLabel as getStatusLabel, isActive as isStatusActive, isTerminated } from '../../store/exchange-status';
 import type { ExchangeStatus } from '../../store/exchange-status';
+import { piInstallProgress } from '../../store/piInstall';
 import { formatMessageTimestamp } from '../../utils/formatTime';
 import { markdownEngine, renderMarkdown } from '../../utils/renderMarkdown';
 import { linkifyPaths } from '../../utils/linkifyPaths';
 import { handleMarkdownLinkClick } from '../shared/markdownLinkClick';
+import { AgentSignInNotice, CodingAgentCommandAnswer } from './AgentSignInRow';
+import { TerminalSuggestionRow } from './TerminalSuggestionRow';
 import { FormRequestRow } from './FormRequestRow';
 import { NO_SIDE_QUESTIONS, SideQuestionGroup, placeInBody } from './SideQuestionCard';
 import type { SideQuestion } from '../../store/sideQuestions';
@@ -45,6 +49,7 @@ import type { BoundaryTurn } from './chat-exchange-parts';
 import { EditIcon, TrashIcon, PowerIcon, UserIcon, ApiPlugIcon, TriggerFiredIcon, WarningIcon, ContinuedIcon } from '../shared/icons';
 import { useOnScreenInTranscript } from '../../hooks/useOnScreenInTranscript';
 import { engineReasonHeadline } from '../../utils/engineEventExplainers';
+
 
 const NO_ARTIFACTS: string[] = [];
 const NO_APPS: App[] = [];
@@ -62,7 +67,7 @@ interface Props {
   isQueued?: boolean;
   readMarker?: ReadMarker;
   threadIsCC: boolean;
-  sessionCodingAgent: CodingAgent;
+  sessionCodingAgent?: CodingAgent;
   threadIdle: boolean;
   threadAwaitingAnswer: boolean;
   behindOpenQuestion?: boolean;
@@ -96,6 +101,12 @@ function heldOnThePress(fn: () => void): (e: MouseEvent) => void {
 
 const NO_EVENTS: readonly ResponseEvent[] = [];
 
+const TAKE_BACK_STEERED: Record<CodingAgent, boolean> = {
+  'claude-code': true,
+  codex: false,
+  pi: false,
+};
+
 function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMarker, threadId, hasPriorActive, priorModel, priorEffort, isContinuableAbort, threadIsCC, sessionCodingAgent, threadIdle, threadAwaitingAnswer, behindOpenQuestion, threadCanceling, rowsHidden = 0, proposedChangeDesc, proposedChangeFileCount, proposedChangeSummary, matchedEventType, matchedEventId, matchedPayloadJson, pausedBy, sideQuestions = NO_SIDE_QUESTIONS, cacheCards }: ImplProps) {
   const showDetails = detailsExpanded.value;
   const showSteps = stepsExpanded.value;
@@ -119,7 +130,8 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const providerBlockCard = error?.providerError && providerBlockCopy(error.providerError);
   const providerCode = error?.providerError && providerCodeLine(error.providerError);
   const unsentEventId = unsentMessageOf(exchange);
-  const unsentText = unsentEventId ? unsentMessages.value.get(unsentEventId)?.body.message.trim() : undefined;
+  const unsent = unsentEventId ? unsentMessages.value.get(unsentEventId) : undefined;
+  const unsentText = unsent?.body.message.trim();
 
   const engineLimitDetail = !streamingBuffer ? exchangeEngineLimitDetail(exchange) : '';
   const isEngineLimit = !!engineLimitDetail;
@@ -157,7 +169,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const isCanceling = exchangeActive && threadCanceling;
   const sl = isCanceling
     ? { label: 'Canceling', className: 'working' }
-    : getStatusLabel(status, hasSteps);
+    : getStatusLabel(status, hasSteps, sessionCodingAgent === 'pi' && piInstallProgress.value?.updating ? 'Pi' : undefined);
   const statusLabelText = sl.label;
   const statusClass = sl.className;
   const showStatus = exchangeActive || hasResponse || hasEvents || status === 'queued' || status === 'interrupted' || status === 'canceled' || status === 'error' || status === 'aborted';
@@ -256,7 +268,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const isQueuedUserMessage = !!isQueued && isUserMessageBubble;
   const panelHeld = isQueuedUserMessage && threadAwaitingAnswer ? {}
     : heldNote && !initiator.heldNoteInCard ? { note: heldNote } : undefined;
-  const canTakeBack = !threadIsCC || sessionCodingAgent === 'claude-code' || exchange.userEvent.queued_for_permission;
+  const canTakeBack = !threadIsCC || (sessionCodingAgent && TAKE_BACK_STEERED[sessionCodingAgent]) || exchange.userEvent.queued_for_permission;
   const queuedMessageId = isQueuedUserMessage && canTakeBack ? exchange.userEvent._eventId : undefined;
   const isLiveRow = liveRowDrawsNoPanel(exchange.userEvent);
   const queuedStatus = (
@@ -312,11 +324,18 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const isChangeContinuation = isChangePanel && changePanelHasContinuation(exchange);
   const isTerminatedContinuation = (isAbortPanel || isCancelPanel)
     && (hasResponse || hasRenderableResponseContent(events));
-  const isTurnlessPanel = isTurnlessBoundary(exchange.userEvent);
+  const isSignInPanel = exchange.userEvent.type === 'CodingAgentCommandReceived'
+    || exchange.userEvent.type === 'AgentSignInRequested';
+  const isTurnlessPanel = isTurnlessBoundary(exchange.userEvent) && !isSignInPanel;
   const speechOnlyHasWords = !isSpeechOnly || canCollapse;
   const showResponsePanel = status !== 'held' && (isResume || (!isChangePanel || isChangeContinuation) && (!isAbortPanel || isTerminatedContinuation) && (!isCancelPanel || isTerminatedContinuation) && !isTurnlessPanel && !isUnansweredDivider && !isEmptyContinued && !isQueuedUserMessage && !isLiveRow && speechOnlyHasWords && (hasResponse || hasEvents || showStatus));
   const bodyTakesCards = showResponsePanel && canCollapse && !bodyFolded;
   const executor = describeExecutor(threadIsCC, sessionCodingAgent);
+  const streamedReply = (
+    <div class="response-content markdown-content" key="streamed" onClick={handleLinkClick}>
+      <ReplyHtml html={responseHtmlLinkified} final={!streamingBuffer} threadId={threadId} eventId={starterId} />
+    </div>
+  );
 
   function renderRow(row: BodyRow) {
     switch (row.kind) {
@@ -371,13 +390,17 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
       );
     }
     if (evt.type === 'spoken_reply') return <SpokenReply key={`sr${k}`} event={evt} />;
+    if (evt.type === 'child_note') return <ChildNoteRow key={`cn${k}`} note={evt.note} />;
     if (evt.type === 'restart') return <RestartRow key={`rs${k}`} event={evt} />;
     if (evt.type === 'fresh_session') return <FreshSessionRow key={`fs${k}`} event={evt} />;
     if (evt.type === 'handoff_session') return <HandoffSessionRow key={`hs${k}`} event={evt} />;
     if (evt.type === 'event_wait') return <EventWaitRow key={`ew${k}`} event={evt} />;
     if (evt.type === 'held_message') return <HeldMessageRow key={`hm${k}`} event={evt} />;
     if (evt.type === 'cache_keep_alive') return <KeepAliveRow key={`ka${k}`} threadId={threadId} status={evt.status} />;
-    if (evt.type === 'form_request') return <FormRequestRow key={`fr${k}`} row={evt} threadId={threadId} />;
+    if (evt.type === 'coding_agent_command_answer') return <CodingAgentCommandAnswer key={`ac${k}`} answer={evt.answer} />;
+    if (evt.type === 'agent_sign_in_needed') return <AgentSignInNotice key={`as${k}`} notice={evt.notice} />;
+    if (evt.type === 'terminal_suggestion') return <TerminalSuggestionRow key={evt.suggestion.suggestion_id} suggestion={evt.suggestion} threadId={threadId} />;
+    if (evt.type === 'form_request') return <FormRequestRow key={evt.request.request_id} row={evt} threadId={threadId} />;
     if (evt.type === 'empty') return <div key={`e${k}`} class="response-empty-note">{'The agent finished without writing a reply. Ask it to sum up what it did.'}</div>;
     return null;
   }
@@ -427,7 +450,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
           executor={executor}
           onExecutorClick={(e) => openInfoPanel('executor', e)}
           controls={turnControlsSlot}
-          headerless={isSpeechOnly}
+          headerless={isSpeechOnly || isSignInPanel}
           hasBody={canCollapse}
           status={showStatus && shouldShowResponseStatusBadge(exchange.userEvent, statusClass) ? (
             <span class={`exchange-status-label exchange-status-${statusClass}`} data-tooltip={sl.tooltip}>
@@ -446,11 +469,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
         >
           {[
             ...(isResume ? [<div class="response-content" key="resume"><ResumeCard exchange={exchange} /></div>] : []),
-            ...(hasEvents ? [] : [
-              <div class="response-content markdown-content" key="streamed" onClick={handleLinkClick}>
-                <ReplyHtml html={responseHtmlLinkified} final={!streamingBuffer} threadId={threadId} eventId={starterId} />
-              </div>,
-            ]),
+            ...(hasEvents ? [] : [streamedReply]),
             ...bodyPieces.map((piece) => (piece.kind === 'cards'
               ? <SideQuestionGroup key={piece.key} items={piece.items} />
               : (
@@ -458,6 +477,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
                   {piece.rows.map(renderRow)}
                 </div>
               ))),
+            ...(streamingBuffer && events.some(event => event.type === 'child_note') ? [streamedReply] : []),
           ]}
           {isEngineLimit && (
             <div class="exchange-engine-limit" role="status" onClick={handleLinkClick}>
@@ -476,8 +496,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
         <div class="exchange-error" data-event-id={error.eventId || undefined}>
           <strong>{unsentEventId ? 'Not sent' : error.spendCap ? 'Spend cap reached' : providerBlockCard?.heading ?? agentExitCard?.heading ?? 'The reply failed'}</strong>
           {unsentText && <blockquote class="exchange-error-quote">{unsentText}</blockquote>}
-          {unsentEventId
-            ? (
+          {unsentEventId ? (
               <>
                 <p>{error.message}</p>
                 <div class="exchange-error-actions">
@@ -509,6 +528,9 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
                   {isLast && (
                     <div class="exchange-error-actions">
                       <ContinueButton threadId={threadId} label="Try again" />
+                      {sessionCodingAgent === 'pi' && error.agentExit?.stage === 'startup' && (
+                        <button class="action-btn" onClick={openPiSettings}>Open Pi settings</button>
+                      )}
                     </div>
                   )}
                 </>
@@ -790,7 +812,7 @@ export function describeInitiator(
   threadId: string,
   responseTerminated: boolean = false,
   threadIsCC: boolean = false,
-  sessionCodingAgent: CodingAgent = 'claude-code',
+  sessionCodingAgent?: CodingAgent,
   proposedChange: ProposedChangeSeed = {},
   matched?: { eventType?: string; eventId?: string; payloadJson?: string },
   heldNote?: string,
@@ -930,22 +952,14 @@ export function describeInitiator(
         ),
       };
     case 'ChildReportFiled':
+    case 'ChildThreadStopped':
+    case 'ChildThreadDetached':
       return {
         variant: 'system',
         icon: <LucidosGlyph />,
         label: ENGINE_LABEL,
         actorClickable: false,
-        details: (
-          <ChildCompletionRow
-            childThreadId={ev.child_thread_id}
-            childThreadTitle={ev.child_thread_title}
-            status={ev.status}
-            summary={ev.summary}
-            pendingChangeIds={ev.pending_change_ids}
-            subThreadPendingChanges={ev.sub_thread_pending_changes}
-            filed
-          />
-        ),
+        details: <ChildNoteRow note={ev} />,
       };
     case 'CacheKeepAliveStatusChanged':
       return {
@@ -955,40 +969,14 @@ export function describeInitiator(
         actorClickable: false,
         details: <KeepAliveRow threadId={threadId} status={ev.status} />,
       };
-    case 'ChildThreadStopped':
-      return {
-        variant: 'system',
-        icon: <LucidosGlyph />,
-        label: ENGINE_LABEL,
-        actorClickable: false,
-        details: (
-          <ChildStoppedRow
-            childThreadId={ev.child_thread_id}
-            childThreadTitle={ev.child_thread_title}
-          />
-        ),
-      };
-    case 'ChildThreadDetached':
-      return {
-        variant: 'system',
-        icon: <LucidosGlyph />,
-        label: ENGINE_LABEL,
-        actorClickable: false,
-        details: (
-          <ChildMovedOutRow
-            childThreadId={ev.child_thread_id}
-            childThreadTitle={ev.child_thread_title}
-          />
-        ),
-      };
     case 'UserQuestionAsked': {
       const answered = findQuestionAnswer(exchange, ev.tool_use_id);
       const unanswered = questionDividerResolution(exchange);
       const agent = describeExecutor(threadIsCC, sessionCodingAgent);
       return {
         variant: 'lucidos',
-        icon: agent.icon,
-        label: agent.label,
+        icon: ev.hook_input ? <LucidosGlyph /> : agent.icon,
+        label: ev.hook_input ? ENGINE_LABEL : agent.label,
         status: dividerStatus(
           !!answered && !unanswered,
           'Answered',
@@ -1014,7 +1002,13 @@ export function describeInitiator(
             eventId={exchangeStarterId(exchange)}
             toolUseId={ev.tool_use_id}
             question={ev.question}
-            options={ev.options ?? []}
+            options={ev.options?.length ? ev.options : ev.hook_input ? [
+              ...ev.hook_input.choices.map((choice, index) => ({
+                id: `hook-choice-${index}`, label: choice.label, description: choice.description,
+              })),
+              ...(ev.hook_input.create_label ? [{ id: 'hook-create', label: ev.hook_input.create_label }] : []),
+              { id: 'hook-cancel', label: 'Cancel' },
+            ] : []}
             multiSelect={ev.multi_select}
             grantSelection={isTriggerGrantSelection(ev)}
             resolved={answered?.answer}
@@ -1100,6 +1094,7 @@ export function describeInitiator(
         ),
       };
     }
+    case 'CodingAgentCommandReceived':
     case 'UserOnlyMessagePosted':
       return youInitiator({
         details: userMessageHtml || userImageHashes.length > 0

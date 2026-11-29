@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use lucidos_engine::llm::model_registry::{self, ProviderKind};
-use lucidos_engine::llm::provider_build::{build_active_provider, ProviderBuildOutcome};
+use lucidos_engine::llm::provider_factory::{ProviderBuildOutcome, ProviderFactory};
 use lucidos_engine::llm::LlmProvider;
+use lucidos_llm_providers::engine::provider_adapters::ProviderAdapters;
 
 use crate::judge::{judge_context, provider_override, resolve_provider, route_to};
 use crate::Fallible;
@@ -45,7 +46,9 @@ pub(crate) async fn provider_for(
         route_to(&registry, candidate.model, provider)?;
     }
     let context = judge_context(candidate.model, &registry);
-    let ProviderBuildOutcome { llm: provider, .. } = build_active_provider(None, &context).await?;
+    let ProviderBuildOutcome { llm: provider, .. } = ProviderAdapters::default()
+        .build_active(None, &context)
+        .await?;
     if !provider.is_configured() {
         return Err("no provider is configured here".into());
     }

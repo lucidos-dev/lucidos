@@ -184,32 +184,36 @@ async fn local_feed_and_bundle_follow_each_routers_port() {
 }
 
 #[tokio::test]
-async fn mapped_ipv4_loopback_uses_the_canonical_local_origin() {
+async fn feed_origin_uses_the_socket_and_transport_not_the_host_header() {
+    use lucidos_gateway_tls::Connection;
+
     let temp = tempfile::tempdir().unwrap();
     let state = GatewayState::for_tests_with_static_dir(Some(temp.path().into()));
     staged(&state);
-    let mut req = request(
-        "/~/updates/local/latest.json",
-        "test-local-token",
-        "127.0.0.1",
-        12345,
-    );
-    *req.extensions_mut().get_mut::<pairing::Peer>().unwrap() = pairing::Peer {
-        remote: "[::ffff:127.0.0.1]:4321".parse().unwrap(),
-        local: "[::ffff:127.0.0.1]:12345".parse().unwrap(),
-        public_listener: false,
-    };
-    let response = crate::server::gateway_router(state)
-        .oneshot(req)
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), 4096).await.unwrap();
-    let feed: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        feed["platforms"]["darwin-aarch64"]["url"],
-        "http://127.0.0.1:12345/~/updates/local/Lucidos.tar.gz"
-    );
+    let app = crate::server::gateway_router(state);
+    for (transport, scheme) in [(Connection::Plain, "http"), (Connection::Tls, "https")] {
+        let mut req = request(
+            "/~/updates/local/latest.json",
+            "test-local-token",
+            "127.0.0.1",
+            12345,
+        );
+        req.extensions_mut().insert(transport.clone());
+        *req.extensions_mut().get_mut::<pairing::Peer>().unwrap() = pairing::Peer {
+            remote: "[::ffff:127.0.0.1]:4321".parse().unwrap(),
+            local: "[::ffff:127.0.0.1]:12345".parse().unwrap(),
+            public_listener: false,
+        };
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{transport:?}");
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let feed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            feed["platforms"]["darwin-aarch64"]["url"],
+            format!("{scheme}://127.0.0.1:12345/~/updates/local/Lucidos.tar.gz"),
+            "{transport:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -91,9 +91,9 @@ $ lucidos threads child-reports
 - **Nothing interrupts your turn.** The report waits for one of your calls.
 - Only the thread's own agent can take its reports.
 
-### `lucidos threads archive --thread <current|child-uuid>`
+### `lucidos threads archive --thread <current|uuid>`
 
-Archive this thread, or one of its own direct children (ADR 0310). Wraps `POST /api/v1/threads/<id>/archive`, which runs the same cascade as the Archive button.
+Archive this thread or another thread you have authority to archive (ADR 0310). Wraps `POST /api/v1/threads/<id>/archive`, which runs the same cascade as the Archive button.
 
 ```bash
 $ lucidos threads archive --thread 9c1f2b40-...
@@ -105,8 +105,8 @@ $ lucidos threads archive --thread current
 
 `summary_versions` gives each archived thread's row version once its archive landed. A client that moved the row early holds it until the row reaches that version.
 
-- **From inside a thread you can archive only yourself and your own DIRECT children.** The engine reads the calling thread off the origin token, and resolves `current` to it. Anything else is a 403 with `not_your_thread`, an unknown id a 404, and a discarded thread a 409. Outside a thread, with no origin token, it archives any thread, as the Archive button does.
-- **A child is archived now**, with its own sub-threads. **`current` is archived once this turn ends** and the thread has settled. A new message into it before then keeps it open.
+- The engine verifies the caller from the origin token and resolves `current` to the calling thread. An agent may archive within its subtree, on the owner's standing instruction, or with a matching permission. A caller outside its reach with no instruction or permission gets a 403 with `out_of_reach`. For authorized agents, an unknown target is a 404 and a discarded target is a 409.
+- **An eligible target is archived now**, with its own sub-threads. **`current` is archived once this turn ends** and the thread has settled. A new message into it before then keeps it open.
 - **The home thread is never archived**, by anyone: a 409 with `home_thread`.
 - **The Archive button's refusals apply.** A running target or one waiting on the user is a 409 with `parent_not_archivable`. A pending change is `parent_has_pending_changes`, and a blocking sub-thread is `descendants_blocking`. A target parked on an event wait with unproposed work is `parent_holds_held_proposal`: stop waiting first. Each body carries a `message` saying what to do.
 - **A pinned target is a 409 with `thread_pinned`**: only the user archives a pinned thread. A pinned sub-thread of the target stays open and is listed under `skipped`.

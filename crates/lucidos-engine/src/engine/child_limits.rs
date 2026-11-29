@@ -3,11 +3,9 @@ use uuid::Uuid;
 use crate::engine::thread_lifecycle::ThreadStatus;
 use crate::engine::LucidosEngine;
 
-/// Maximum thread nesting depth. Root threads are depth 0, first children are
-/// depth 1, etc. Spawning is rejected when child_depth would exceed this limit.
 pub const MAX_THREAD_DEPTH: i32 = 3;
 
-/// A *live child*: a `thread_summaries` row that has not finished its turn, so
+/// INVARIANT: A *live child*: a `thread_summaries` row that has not finished its turn, so
 /// its parent is still owed a result. Running, parked on a question, paused
 /// for a resume the engine promised, or holding an event wait. An idle or
 /// failed child has reported, and frees its slot.
@@ -22,15 +20,6 @@ pub static LIVE_CHILD_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
     )
 });
 
-/// The ids of the live children `$1` is still owed a result by, from two
-/// sources:
-/// - children on the edge;
-/// - spawns the Thread Queue holds: admitted with no row yet, or queued while
-///   any row they have is still on the edge.
-///
-/// A child moved to top level is on neither: its result never reaches the
-/// former parent (ADR 0278). Its queue entry keeps the old parent in its
-/// request, so the row decides.
 pub(crate) static OWED_CHILDREN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT thread_id FROM thread_summaries \
@@ -46,12 +35,6 @@ pub(crate) static OWED_CHILDREN_SQL: std::sync::LazyLock<String> = std::sync::La
     )
 });
 
-/// How many live children `$1` has, each counted once: the children it is
-/// owed a result by, plus the live ones it moved to top level. A move frees
-/// no live slot (ADR 0278).
-///
-/// One branch per source, so each reads an index: an `OR` across the edge and
-/// the detached children would scan every row.
 static LIVE_CHILD_COUNT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT COUNT(*) FROM ( \
@@ -70,15 +53,6 @@ static LIVE_CHILD_COUNT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::
 });
 
 impl LucidosEngine {
-    /// Check recursion guard before spawning a child thread.
-    ///
-    /// Enforces:
-    /// 1. Max depth (MAX_THREAD_DEPTH): prevents unbounded nesting.
-    /// 2. Max live children (`max_live_children`, the capacity policy's
-    ///    `max_concurrent_children_per_thread`): limits fan-out at one moment.
-    ///    A child that finishes frees its slot.
-    ///
-    /// Returns the child's depth on success, or an error message on violation.
     pub async fn check_thread_recursion_guard(
         pool: &sqlx::PgPool,
         parent_thread_id: Uuid,
@@ -118,8 +92,6 @@ impl LucidosEngine {
     }
 }
 
-/// The refusal at the child cap. It names the limit as one on children
-/// running at the same time, and offers only ways that stay in this family.
 fn live_child_cap_refusal(max_live_children: usize, live_children: i64) -> String {
     format!(
         "This thread already has {live_children} child threads running, and at most \

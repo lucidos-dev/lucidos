@@ -288,11 +288,11 @@ pub(crate) enum EditCmd {
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct EditArgs {
-    /// The ladder to edit: chat, claude-code or codex.
+    /// The ladder to edit: chat, claude-code, codex or pi.
     #[arg(long, value_enum)]
     surface: crate::CliLadderSurface,
     /// Why you edit it. An agent's permission card quotes it to the owner.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     reason: String,
 }
 
@@ -373,6 +373,8 @@ mod tests {
         assert_eq!((path, &body["model"]), ("remove-model", &"m".into()));
         let (path, body) = parse(&["x", "set-default", "--surface", "codex", "m=low"]).unwrap();
         assert_eq!((path, &body["effort"]), ("default", &"low".into()));
+        let (path, body) = parse(&["x", "set-default", "--surface", "pi", "m=low"]).unwrap();
+        assert_eq!((path, &body["surface"]), ("default", &"pi".into()));
         assert_eq!(
             parse(&["x", "sort", "--surface", "codex"]).unwrap().0,
             "sort"
@@ -431,7 +433,7 @@ mod tests {
 
     #[test]
     fn off_ladder_current_is_reported_without_becoming_a_choice() {
-        for surface in ["chat", "claude-code", "codex"] {
+        for surface in ["chat", "claude-code", "codex", "pi"] {
             for (model, effort, position) in [
                 ("custom-model", "high", serde_json::Value::Null),
                 ("claude-sonnet-5-5", "low", serde_json::json!(1)),

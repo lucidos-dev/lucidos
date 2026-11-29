@@ -1,5 +1,3 @@
-//! Read and settle the persisted checklist of a thread.
-
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -7,7 +5,7 @@ use crate::engine::child_limits::OWED_CHILDREN_SQL;
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::thread_events::{EventMeta, ThreadEvent, TodoItem, TodoStatus};
 
-/// Was this thread holding an unresolved *event wait* as of `as_of_seq`?
+/// INVARIANT: Was this thread holding an unresolved *event wait* as of `as_of_seq`?
 ///
 /// Read live waits from events at the terminator sequence. A wait can resolve
 /// before the async consumer runs, so the current projected count would lose
@@ -44,19 +42,17 @@ async fn thread_held_event_wait(
     .await
 }
 
-/// The cards on a parent that resolve a child and start no turn behind them.
-/// `todo_consumer` settles on each one.
 pub(crate) const CHILD_UNPARK_EVENT_TYPES: [&str; 3] = [
     "ChildReportFiled",
     "ChildThreadStopped",
     "ChildThreadDetached",
 ];
 
-/// The card on a parent that resolves a child AND wakes the parent. The woken
+/// INVARIANT: The card on a parent that resolves a child AND wakes the parent. The woken
 /// turn's terminator settles the list, so the consumer leaves this one alone.
 const CHILD_WAKE_EVENT_TYPE: &str = "ChildThreadCompleted";
 
-/// Was this thread owed a result by a live direct child as of `as_of_seq`?
+/// INVARIANT: Was this thread owed a result by a live direct child as of `as_of_seq`?
 ///
 /// No event records when a child became owed: a queued spawn has no events at
 /// all, and a child's start lives on the child's own thread. So the answer is
@@ -93,10 +89,6 @@ async fn thread_held_live_child(
     .await
 }
 
-/// Is this thread owed a result by a live direct child right now?
-///
-/// The *wake check*'s reader. It runs inside the turn, where no terminator
-/// exists to be as-of, so the current state is the answer.
 pub async fn holds_live_child(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(&format!("SELECT EXISTS ({})", *OWED_CHILDREN_SQL))
         .bind(thread_id)
@@ -104,7 +96,7 @@ pub async fn holds_live_child(pool: &PgPool, thread_id: Uuid) -> Result<bool, sq
         .await
 }
 
-/// The thread's newest todo list: its items, its *todo notes*, and the sequence
+/// INVARIANT: The thread's newest todo list: its items, its *todo notes*, and the sequence
 /// it was written at.
 ///
 /// An EMPTY list is a real snapshot here and is returned as one, because the
@@ -119,7 +111,7 @@ pub struct TodoSnapshot {
 }
 
 impl TodoSnapshot {
-    /// Is every item `completed`, so there is nothing left to reconcile?
+    /// INVARIANT: Is every item `completed`, so there is nothing left to reconcile?
     ///
     /// The gate on `turn_start_block`, and deliberately NOT
     /// `TodoStatus::is_open`. That predicate answers a different question, one
@@ -137,7 +129,7 @@ impl TodoSnapshot {
     }
 }
 
-/// The thread's newest todo list, or `None` when there is nothing to read.
+/// INVARIANT: The thread's newest todo list, or `None` when there is nothing to read.
 ///
 /// `Ok(None)` folds two cases every caller treats alike: no list was ever
 /// written, and the row's payload is malformed. A coding-agent thread is always
@@ -192,22 +184,6 @@ pub async fn latest_todo_list(
     }))
 }
 
-/// Settle open items in the thread's latest todo list. Keep completed items
-/// visible.
-///
-/// A live wait or direct child makes open items `Waiting`. Otherwise they
-/// become `Abandoned`. Waiting items can settle again when the thread unparks.
-/// Abandoned items are terminal.
-///
-/// The consumer calls this on chat terminators and unparks that wake no turn. A
-/// repeated outcome emits nothing. When an archive cancels several waits, only
-/// the last cancel can abandon the list.
-///
-/// `terminator_seq` bounds the list, wait and child reads. Skip settlement if a
-/// newer list already exists because it belongs to a later turn.
-///
-/// Coding-agent threads use their own todo tool and produce no
-/// `TodoListWritten` rows.
 pub async fn settle_open_todos(
     event_bus: &EventBus,
     pool: &PgPool,
@@ -215,9 +191,6 @@ pub async fn settle_open_todos(
     terminator_seq: i64,
     holds_background_work: bool,
 ) {
-    // The list is read at-or-before nothing: `latest_todo_list` takes the
-    // newest row whatever its sequence, and the race check below is what scopes
-    // it to this terminator.
     let TodoSnapshot {
         items,
         notes,
@@ -236,19 +209,14 @@ pub async fn settle_open_todos(
     };
 
     if latest_seq > terminator_seq {
-        // Race: a fresh turn already wrote a new list after this terminator
-        // landed but before we got to it. Leave the new list alone, since its
-        // own terminator will trigger a fresh cleanup pass.
         return;
     }
 
-    // Nothing to do when no item is still open: everything is completed, or
-    // already settled by an earlier terminator.
     if !items.iter().any(|item| item.status.is_open()) {
         return;
     }
 
-    // Check in-memory background work first. The turn tail can arm its event
+    // INVARIANT: Check in-memory background work first. The turn tail can arm its event
     // wait after the terminator, outside the sequence window. The registry
     // still recognizes the thread as parked while the build runs.
     if holds_background_work {
@@ -256,8 +224,6 @@ pub async fn settle_open_todos(
         return;
     }
 
-    // Only asked once there is something to settle, so an all-completed list
-    // (the common case) never pays for it.
     let settled_status = match thread_was_parked(pool, thread_id, terminator_seq).await {
         Ok(true) => TodoStatus::Waiting,
         Ok(false) => TodoStatus::Abandoned,
@@ -275,11 +241,6 @@ pub async fn settle_open_todos(
     settle_to(event_bus, thread_id, items, notes, settled_status).await;
 }
 
-/// Will something re-open this thread, as of `as_of_seq`: a live event wait,
-/// or a live direct child that still owes it a result?
-///
-/// The wait is asked first because it is the cheaper query and the commoner
-/// park.
 async fn thread_was_parked(
     pool: &PgPool,
     thread_id: Uuid,
@@ -291,7 +252,7 @@ async fn thread_was_parked(
     thread_held_live_child(pool, thread_id, as_of_seq).await
 }
 
-/// Rewrite every OPEN item to `settled_status` and re-emit the list.
+/// INVARIANT: Rewrite every OPEN item to `settled_status` and re-emit the list.
 ///
 /// Extracted so every way a thread can be parked reaches one writer: an
 /// unresolved *event wait* or live child at the terminator, and unfinished
@@ -307,7 +268,7 @@ async fn settle_to(
     notes: Option<String>,
     settled_status: TodoStatus,
 ) {
-    // A list already settled to this exact status is left alone. Without this
+    // INVARIANT: A list already settled to this exact status is left alone. Without this
     // the two terminators of one turn (e.g. ResponseAborted then the safety
     // net's ResponseCanceled) would each re-emit an identical list.
     if items

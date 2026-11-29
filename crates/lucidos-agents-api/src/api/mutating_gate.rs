@@ -18,7 +18,7 @@ pub(super) fn mounted_route(matched: &str) -> &str {
 /// INVARIANT: Routes that must answer a caller holding none of the four credentials.
 ///
 /// Matched on the ROUTE, never the request URI, so `/webhooks/:id/deliver` is
-/// one entry rather than a prefix comparison a real path could slip past. Four
+/// one entry rather than a prefix comparison a real path could slip past. Five
 /// classes, each stating the credential it cannot present:
 ///
 /// - **Identity arrives in the body.** `caller_workspace` names another
@@ -28,6 +28,8 @@ pub(super) fn mounted_route(matched: &str) -> &str {
 /// - **Third-party ingress.** A sender that is not Lucidos holds no Lucidos
 ///   credential. Webhook delivery authenticates by HMAC over the body, and the
 ///   proxy forwards elsewhere and emits no actor-bearing event.
+/// - **A session key.** pi presents only the key of its own session, in Vertex's
+///   API-key header. The route checks it and emits no actor-bearing event.
 /// - **A worker caller.** Two conditions together: no device id is reachable
 ///   where it runs, AND the route already works with no actor. A service worker
 ///   and the SSE worker have no `localStorage`. `sw.js` is the only caller of
@@ -51,13 +53,18 @@ pub(super) const EXEMPT_ROUTES: &[&str] = &[
     "/internal/client-logs",
     "/presence-pong",
     "/notification/read",
+    crate::runtime::pi_session_keys::VERTEX_CALL_ROUTE,
+    crate::runtime::pi_session_keys::ANTHROPIC_CALL_ROUTE,
+    crate::runtime::pi_session_keys::OPENAI_RESPONSES_CALL_ROUTE,
+    crate::runtime::pi_session_keys::OPENAI_COMPLETIONS_CALL_ROUTE,
 ];
 
 fn is_exempt(route: &str) -> bool {
     EXEMPT_ROUTES.contains(&route)
 }
 
-pub(super) const MUTATING_SOCKET_ROUTES: &[&str] = &["/voice"];
+pub(super) const MUTATING_SOCKET_ROUTES: &[&str] =
+    &["/voice", "/threads/:thread_id/terminal/:terminal_id/socket"];
 
 pub(super) fn request_mutates(method: &Method, route: &str) -> bool {
     method_mutates(method) || MUTATING_SOCKET_ROUTES.contains(&route)
@@ -65,7 +72,7 @@ pub(super) fn request_mutates(method: &Method, route: &str) -> bool {
 
 async fn refuse_unidentified(
     pool: &sqlx::PgPool,
-    tickets: &super::voice_ticket::CallTickets,
+    tickets: &super::socket_ticket::SocketTickets,
     method: &Method,
     matched: Option<&str>,
     headers: &axum::http::HeaderMap,
@@ -88,7 +95,7 @@ async fn refuse_unidentified(
     };
     let socket_claim = (MUTATING_SOCKET_ROUTES.contains(&route)
         && !headers.contains_key(crate::core::subprocess_origin::HEADER_DEVICE_ID))
-    .then(|| super::voice_ticket::ticket_in(uri))
+    .then(|| super::socket_ticket::ticket_in(uri))
     .flatten()
     .and_then(|ticket| tickets.peek_device(&ticket, generation));
     if let Err(refusal) =
@@ -127,7 +134,7 @@ pub(crate) async fn enforce_caller_identified(
         .map(|p| p.as_str().to_string());
     if let Err(refusal) = refuse_unidentified(
         &state.pool,
-        &state.call_tickets,
+        &state.socket_tickets,
         request.method(),
         matched.as_deref(),
         request.headers(),

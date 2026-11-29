@@ -428,6 +428,7 @@ mod db {
         hand_off(&bus, old, None).await;
         let hold = crate::engine::change_ops::read_proposal_hold(
             &pool,
+            &bus,
             old,
             std::path::Path::new("/nonexistent"),
             "claude-code/x",

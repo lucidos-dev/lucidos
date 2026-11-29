@@ -14,6 +14,7 @@ import {
 import { isReducedMotion } from '../../utils/motion';
 import { honourLanding } from './scrollLanding';
 import { clearPendingEventScroll } from './scrollLink';
+import { rereadReadingLine } from './scrollHold';
 import { isMobile } from '../../utils/viewport';
 import { isElementVisible } from '../../utils/elementVisibility';
 import { navFocusElement, applyNavFocus } from '../shared/focusMarker';
@@ -77,12 +78,15 @@ export function cancelScrollAnim() {
 }
 
 export function markNavigationScroll(el: HTMLElement, top: number) {
+  const before = el.scrollTop;
   const owner = scrollPosition.owner();
   if (owner.kind === 'reader' || owner.kind === 'ride') {
     scrollPosition.withWriter({ kind: 'navigation' }, () => writeLedgerScroll(el, top, 'placement'));
   } else {
     writeLedgerScroll(el, top, 'placement');
   }
+  const firesNoScrollEvent = el.scrollTop === before;
+  if (firesNoScrollEvent) rereadReadingLine(el);
 }
 
 export function markAnchorScroll(el: HTMLElement, top: number): void {
@@ -134,12 +138,18 @@ function snapToLiveEdge(el: HTMLElement, frozenTop = liveEdgeTop(el)): void {
   syncAwayFromBottom();
 }
 
-export function glideToLiveEdge(el: HTMLElement, owner: HeldGlide, freezeAt?: number, ridePace = NAVIGATION_PACE): void {
+export function glideToLiveEdge(
+  el: HTMLElement,
+  owner: HeldGlide,
+  freezeAt?: number,
+  ridePace = NAVIGATION_PACE,
+  instant = false,
+): void {
   if (heldGlide.value === owner) {
     if (freezeAt !== undefined) freezeLandingGlide(freezeAt);
     return;
   }
-  if (isReducedMotion()) {
+  if (instant || isReducedMotion()) {
     if (owner === 'landing') {
       scrollPosition.withWriter({ kind: 'landing' }, () => snapToLiveEdge(el, freezeAt));
     } else {
@@ -232,9 +242,14 @@ export function landingTargetOf(el: HTMLElement): (c: HTMLElement) => number {
       : 0;
 }
 
-export function smoothScrollToElement(el: HTMLElement, writer: Extract<TemporaryOwner, { kind: 'link' }>, onDone?: () => void): void {
+export function smoothScrollToElement(
+  el: HTMLElement,
+  writer: Extract<TemporaryOwner, { kind: 'link' }>,
+  onDone?: () => void,
+  opts?: { instant?: boolean },
+): void {
   const targetOf = landingTargetOf(el);
-  if (isReducedMotion()) {
+  if (opts?.instant || isReducedMotion()) {
     cancelScrollAnim();
     const c = resolveTarget();
     if (c) {

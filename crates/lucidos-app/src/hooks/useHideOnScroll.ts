@@ -487,6 +487,9 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
       if (active && opensSoftwareKeyboard(active)) return;
       keyboardOpen = false;
       updateHeaderVar();
+      if (currentContainer && currentContainer.scrollTop > 0) {
+        holdAcrossRelayout(currentContainer as HTMLElement, currentContainer.scrollTop + cachedHeight - cachedControlsTop);
+      }
       syncToScroll(currentContainer);
     }
 
@@ -604,10 +607,15 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
     });
     if (headerRef.current) headerResizeObserver.observe(headerRef.current, { box: 'border-box' });
 
+    function onVisualViewportResize() {
+      refreshHeight();
+      recoverKeyboardState();
+    }
     window.addEventListener('resize', refreshHeight);
-    window.visualViewport?.addEventListener('resize', refreshHeight);
+    window.visualViewport?.addEventListener('resize', onVisualViewportResize);
     function onResume() {
       if (document.visibilityState !== 'visible') return;
+      recoverKeyboardState();
       const scroller = threadScroller;
       const top = scroller?.scrollTop ?? 0;
       const before = spacerHeightPx({ cachedHeight, controlsTop: cachedControlsTop, keyboardOpen, disabled }) + titleBarHeight;
@@ -631,6 +639,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
     coldStartPollId = requestAnimationFrame(coldStartPoll);
 
     function onRevealBars(e: Event) {
+      recoverKeyboardState();
       revealBars();
       prevScrollTop = currentContainer ? clampedScrollTop(currentContainer) : 0;
       applyTransform();
@@ -702,7 +711,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
       document.removeEventListener('reveal-mobile-bars', onRevealBars);
       window.removeEventListener('message', onAppMessage);
       window.removeEventListener('resize', refreshHeight);
-      window.visualViewport?.removeEventListener('resize', refreshHeight);
+      window.visualViewport?.removeEventListener('resize', onVisualViewportResize);
       window.removeEventListener('pageshow', onResume);
       document.removeEventListener('visibilitychange', onResume);
       if (coldStartPollId !== null) cancelAnimationFrame(coldStartPollId);

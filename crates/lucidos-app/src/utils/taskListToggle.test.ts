@@ -120,9 +120,9 @@ describe('toggleTaskListCheckbox', () => {
   });
 
   it('preserves CRLF line endings exactly, touching only the flipped char', () => {
-    const src = '- [ ] One\r\n- [ ] Two\r\n';
+    const src = '\uFEFF# Notes\r\n\r\n- [ ] One\n- [ ] Two\r\n';
     const updated = toggleTaskListCheckbox(src, 1);
-    expect(updated).toBe('- [ ] One\r\n- [x] Two\r\n');
+    expect(updated).toBe('\uFEFF# Notes\r\n\r\n- [ ] One\n- [x] Two\r\n');
   });
 
   it('preserves a missing trailing newline', () => {

@@ -102,6 +102,13 @@ export type AgentPauseCause =
   | 'mention'
   | 'chip';
 
+export type AgentSignInTarget =
+  | {
+      kind: 'mcp-server';
+      name: string;
+    }
+  | { kind: 'model-login' };
+
 export type AllowScope =
   | 'narrow'
   | 'broad'
@@ -122,6 +129,11 @@ export type AnswerKind =
       option_ids: string[];
       text?: string;
       image_hashes?: string[];
+    }
+  | {
+      kind: 'HookInput';
+      value?: string;
+      create?: boolean;
     }
   | { kind: 'Canceled' }
   /** INVARIANT: A follow-up arrived that could not be the answer, so it replaced the
@@ -300,6 +312,7 @@ export type BillingAttribution =
 export type BillingEvidenceSource =
   | 'claude-initialize'
   | 'codex-account'
+  | 'pi-model-route'
   | 'unavailable';
 
 export type BillingMode =
@@ -315,11 +328,13 @@ export type BillingProvider =
   | 'anthropic'
   | 'anthropic-subscription'
   | 'openai'
-  | 'chatgpt-plan';
+  | 'chatgpt-plan'
+  | 'github-copilot';
 
 /** Why a waiting thread gets no keep-alive. */
 export type CacheKeepAliveNotKeptReason =
   | 'codex'
+  | 'pi'
   | 'off'
   | 'no_wake_children'
   | 'children_awaiting_user'
@@ -571,7 +586,8 @@ export type ClassifiedOrigin =
 
 export type CodingAgent =
   | 'claude-code'
-  | 'codex';
+  | 'codex'
+  | 'pi';
 
 export interface CodingAgentExit {
   stage: CodingAgentExitStage;
@@ -586,6 +602,12 @@ export type CodingAgentKind =
   | 'lucidos'
   | 'app'
   | 'external';
+
+export interface CodingAgentMcpServerStatus {
+  name: string;
+  status: string;
+  needs_sign_in: boolean;
+}
 
 export interface ComposeReport {
   summary_version: number;
@@ -607,6 +629,7 @@ export type ContextProducer =
   | 'main_llm'
   | 'claude_code'
   | 'codex'
+  | 'pi'
   | 'auxiliary';
 
 export type ContextPurpose =
@@ -819,6 +842,7 @@ export type FormRequestOutcome =
   | 'canceled'
   | 'superseded'
   | 'expired'
+  | 'failed'
   | 'unknown';
 
 /** Why a session on a thread that had one before started fresh. */
@@ -899,6 +923,23 @@ export type Holder =
       trigger_id: string;
     }
   | { kind: 'workspace' };
+
+export interface HookChoice {
+  value: string;
+  label: string;
+  description?: string;
+  create?: boolean;
+}
+
+export interface HookInputCard {
+  starter_id?: string;
+  hook: string;
+  argument: string;
+  label: string;
+  create_label?: string;
+  choices_timeout_secs: number;
+  choices: HookChoice[];
+}
 
 /** The branch an integrated sub-thread hands up to its parent, named on the
  *  child's report. Set only when the child's work is hardened and waits for
@@ -1379,6 +1420,17 @@ export interface SubThreadPendingChange {
    *  working on the change when the card was sent. */
   thread_unsettled: boolean;
 }
+
+/** Why a thread terminal ended. */
+export type TerminalExitCause =
+  | 'exited'
+  | 'killed'
+  | 'archived'
+  | 'discarded'
+  | 'deleted'
+  | 'idle-timeout'
+  | 'disabled'
+  | 'engine-stopped';
 
 /** Direction of a `ThreadLink` origin: which end of the parent⇄child
  *  relationship the linked thread sits on relative to the receiving thread.
@@ -2244,6 +2296,18 @@ export type ThreadEvent =
       /** Who initiated. Absent when an internal state machine acted. */
       actor?: MessageOrigin;
     }
+  /** A visible starter awaiting admission through an event hook. */
+  | {
+      type: 'HookStartParked';
+      starter_id: string;
+      starter: unknown;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
   | {
       type: 'ThreadTitleGenerated';
       title: string;
@@ -3063,6 +3127,92 @@ export type ThreadEvent =
       actor?: MessageOrigin;
     }
   | {
+      type: 'CodingAgentCommandReceived';
+      text: string;
+      agent: CodingAgent;
+      user_image_hashes?: string[];
+      app_folder?: string;
+      repo_id?: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'CodingAgentCommandAnswered';
+      agent: CodingAgent;
+      message: string;
+      servers?: CodingAgentMcpServerStatus[];
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'CodingAgentMcpStatusesReported';
+      agent: CodingAgent;
+      servers: CodingAgentMcpServerStatus[];
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  /** No longer emitted: a sign-in need posts a terminal suggestion (ADR
+   *  0820). Kept so recorded events still load. */
+  | {
+      type: 'AgentSignInNeeded';
+      agent: CodingAgent;
+      target: AgentSignInTarget;
+      gateway?: boolean;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'TerminalOpened';
+      terminal_id: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'TerminalExited';
+      terminal_id: string;
+      cause: TerminalExitCause;
+      exit_code?: number;
+      duration_secs: number;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
+      type: 'TerminalCommandSuggested';
+      suggestion_id: string;
+      command: string;
+      label?: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
+  | {
       type: 'CredentialRequested';
       request_id: string;
       payload: string;
@@ -3117,6 +3267,19 @@ export type ThreadEvent =
       /** Who initiated. Absent when an internal state machine acted. */
       actor?: MessageOrigin;
     }
+  /** No longer emitted: sign-in is a terminal suggestion (ADR 0820). Kept
+   *  so recorded events still load, and render as ended rows. */
+  | {
+      type: 'AgentSignInRequested';
+      request_id: string;
+      payload: string;
+      /** Links this event back to the request that opened the turn. */
+      request_event_id?: string;
+      /** Source channel. Always set on an origin event. */
+      channel?: EventChannel;
+      /** Who initiated. Absent when an internal state machine acted. */
+      actor?: MessageOrigin;
+    }
   | {
       type: 'FormRequestResolved';
       request_id: string;
@@ -3149,6 +3312,7 @@ export type ThreadEvent =
       multi_select?: boolean;
       owner_approval?: OwnerApproval;
       permission_request?: PermissionRequest;
+      hook_input?: HookInputCard;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -3171,6 +3335,7 @@ export type ThreadEvent =
       multi_select?: boolean;
       owner_approval?: OwnerApproval;
       permission_request?: PermissionRequest;
+      hook_input?: HookInputCard;
       /** Links this event back to the request that opened the turn. */
       request_event_id?: string;
       /** Source channel. Always set on an origin event. */
@@ -4027,6 +4192,7 @@ const THREAD_EVENT_TYPE_FLAGS = {
   MissingHardeningDetected: true,
   CodingAgentIdled: true,
   ContinuationRequested: true,
+  HookStartParked: true,
   ThreadTitleGenerated: true,
   ThreadTitleRenamed: true,
   ThreadSaved: true,
@@ -4093,11 +4259,19 @@ const THREAD_EVENT_TYPE_FLAGS = {
   ChatSettingsChanged: true,
   ChatTurnSettingsResolved: true,
   PromptInjected: true,
+  CodingAgentCommandReceived: true,
+  CodingAgentCommandAnswered: true,
+  CodingAgentMcpStatusesReported: true,
+  AgentSignInNeeded: true,
+  TerminalOpened: true,
+  TerminalExited: true,
+  TerminalCommandSuggested: true,
   CredentialRequested: true,
   PluginInstallRequested: true,
   PluginUninstallRequested: true,
   EmailConfirmRequested: true,
   OAuthAuthorizationRequested: true,
+  AgentSignInRequested: true,
   FormRequestResolved: true,
   McpConsentRequested: true,
   UserQuestionAsked: true,

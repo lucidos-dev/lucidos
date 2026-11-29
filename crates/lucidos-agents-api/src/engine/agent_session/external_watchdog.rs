@@ -12,7 +12,7 @@ use crate::engine::types::AgentSession;
 use super::lifecycle::{watchdog_gate, WatchdogGate, WATCHDOG_HUNG_TOOL_CEILING_MS};
 use crate::engine::thread_lifecycle::ThreadStatus;
 
-pub(crate) const EXTERNAL_WATCHDOG_LIMIT_MS: i64 = 12 * 60 * 1000;
+pub const EXTERNAL_WATCHDOG_LIMIT_MS: i64 = 12 * 60 * 1000;
 
 pub(super) const EXTERNAL_WATCHDOG_TICK_SECS: u64 = 30;
 

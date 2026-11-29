@@ -1,25 +1,4 @@
-//! Registration: what happens when the model calls `await_event`.
-//!
-//! Everything here runs synchronously inside the tool call, which is the whole
-//! reason a refusal is worth having. A trigger that subscribes to `TextStreamed`
-//! validates, persists and then never fires, and the user finds out days later;
-//! `await_event` hands the model an error in the same turn and it picks another
-//! event.
-//!
-//! # Four refusals, three of them caps
-//!
-//! * **The subscribability gate** (S3), via `validate_subscribable_event_type`.
-//! * **The recent-subscription cap** (S8): 20 registrations inside one hour
-//!   with no human action in between, counting only waits no other thread
-//!   ended. Catches a thread awaiting an event kind its own re-entry emits, and
-//!   a model stuck re-arming for something that never comes. Waiting on other
-//!   threads' work is progress and never counts (ADR 0280).
-//! * **The live-wait cap** (S6b): 25 simultaneous waits per thread. It bounds
-//!   how many separate re-entries one burst of events can start on one thread,
-//!   not what a sleeping subscription costs, which is nothing.
-//! * **The duplicate refusal** (S6b): the same `on` list twice on one thread.
-//!   One event would then be delivered twice.
-
+use crate::engine::event_bus::SystemEvent;
 use chrono::{Duration, Utc};
 use serde_json::Value;
 use uuid::Uuid;
@@ -40,42 +19,9 @@ pub(crate) use crate::core::event_subscription::limits::{
     MAX_RECENT_SUBSCRIPTIONS, RECENT_SUBSCRIPTION_WINDOW_SECS,
 };
 
-/// How many waits one thread may hold at once (S6b).
-///
-/// **It bounds outstanding RE-ENTRIES, not accumulated watchers.** A sleeping wait
-/// is not a running anything: it costs one entry in the live cache, one
-/// `EventWaitStarted` row, and one name compare plus a condition eval per
-/// emitted event. What the number actually limits is how many separate turns
-/// one burst of events can start on a single thread, because every wait that
-/// fires opens one.
-///
-/// It is NOT the guard against a runaway thread.
-/// [`MAX_RECENT_SUBSCRIPTIONS`] is, and that one bounds a *loop*: a thread
-/// re-opening itself spends a turn per iteration with no human in it. This cap adds
-/// exactly one thing that one does not. The recent counter resets on a
-/// human message, so the standing set a thread carries ACROSS many messages is
-/// bounded here and nowhere else.
-///
-/// Raised from 5 on 2026-08-12. Five was sized for a shape that no longer
-/// exists: it arrived with the *attached wait*, where "at most one of them is
-/// attached; the rest are background subscriptions that survived an
-/// interruption", so the number bounded how many leftovers could pile up behind
-/// the one holding the turn. ADR 0049 retired attachment and every wait became
-/// an ordinary background subscription, which left the number without its
-/// reason.
-///
-/// It was also refusing the case the mechanism exists for. "Wait until the
-/// running coding agents finish" wants one wait per live session, so six
-/// running agents hit the limit, and the workaround (one wait whose `on` names
-/// every session) is only available because that list is itself uncapped. Which
-/// is the other reason five was wrong: it never bounded what a thread WATCHES,
-/// since one wait can name twenty event/condition pairs. Nor is it the lever on
-/// matching cost, which is workspace-wide: the dispatcher matches every live
-/// wait in the workspace against every event, and nothing bounds how many
-/// threads there are.
 pub const MAX_LIVE_WAITS_PER_THREAD: usize = 25;
 
-/// How far back registration looks for a match that landed while the model was
+/// INVARIANT: How far back registration looks for a match that landed while the model was
 /// still working towards this call (the **arming lookback**, see
 /// `docs/plans/2026-08-06-await-event-covers-the-observe-then-arm-gap.md`).
 ///
@@ -94,26 +40,30 @@ pub const MAX_LIVE_WAITS_PER_THREAD: usize = 25;
 /// window starts surfacing work the model did earlier in the same stretch.
 pub(crate) const ARMING_LOOKBACK_SECS: i64 = 3 * 60;
 
-/// How many lookback matches the report names before it just says there were
-/// more. A tool result is read in full by the model, so a busy window must not
-/// turn one registration into a wall of payloads.
 pub(crate) const ARMING_LOOKBACK_MAX_REPORTED: usize = 3;
 
-/// What `await_event` did.
-///
-/// Both arms carry the tool result the model reads, and in both the turn
-/// carries on: `await_event` registers a subscription and returns, it does not
-/// end the turn. The delivery arrives later, normally as its own turn, so
-/// nothing is left dangling here.
 pub enum AwaitEventOutcome {
-    /// The wait is registered.
-    Registered(String),
-    /// Nothing was registered.
+    Registered(RegisteredEventWait),
     Refused(String),
 }
 
+pub struct RegisteredEventWait {
+    pub message: String,
+    pub pending_cards: Option<super::PendingCardPage>,
+}
+
+impl RegisteredEventWait {
+    pub fn tool_text(self) -> String {
+        match self.pending_cards {
+            Some(page) if !page.cards.is_empty() => {
+                format!("{}\n\n{}", self.message, page.tool_text())
+            }
+            _ => self.message,
+        }
+    }
+}
+
 impl LucidosEngine {
-    /// Validate an `await_event` call, and register the wait if it passes.
     pub async fn register_event_wait(
         &self,
         thread_id: Uuid,
@@ -124,9 +74,6 @@ impl LucidosEngine {
             Ok(on) => on,
             Err(msg) => return AwaitEventOutcome::Refused(msg),
         };
-        // The half of validation that needs the event store. Refusing here
-        // costs the model one turn. The alternative is an armed wait that
-        // cannot match, silent until the deadline up to 24h later.
         let warnings = match crate::core::event_subscription::check_subscriptions(
             &self.pool,
             &on,
@@ -173,10 +120,21 @@ impl LucidosEngine {
             }
         };
 
-        // The arming lookback. Bounded at `sequence <= watermark`, so it cannot
-        // see anything this registration is about to write and its position
-        // relative to the emit below is not load-bearing. It sits here so a
-        // refused call (the caps above) does no lookback work.
+        let pending_cards = if wait.watches(SystemEvent::SUB_THREAD_CARD_OPENED) {
+            match super::pending_cards::pending_cards(&self.pool, &wait, 0).await {
+                Ok(page) => Some(page),
+                Err(e) => {
+                    crate::log_legacy!(
+                        "[EventWait] Pending card read for thread {thread_id} failed: {e}"
+                    );
+                    return AwaitEventOutcome::Refused(
+                        "Could not read the open sub-thread cards. The wait was not armed. Try again.".into(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         let lookback = self.arming_lookback(&wait).await;
 
         if let Err(e) = self.commit_wait(&wait).await {
@@ -187,16 +145,15 @@ impl LucidosEngine {
         }
 
         let text = registered_tool_result_text(&wait, lookback.as_ref(), &warnings);
-        AwaitEventOutcome::Registered(match self.expected_wake_request(&wait).await {
-            Some(request) => format!("{text}\n\n{request}"),
-            None => text,
+        AwaitEventOutcome::Registered(RegisteredEventWait {
+            message: match self.expected_wake_request(&wait).await {
+                Some(request) => format!("{text}\n\n{request}"),
+                None => text,
+            },
+            pending_cards,
         })
     }
 
-    /// What a registration adds when the keep-alive could keep this wait warm:
-    /// a request for the expected wake, with the history to estimate it from.
-    /// `None` with the keep-alive off, for a kind it never keeps warm, and for
-    /// a Codex thread.
     async fn expected_wake_request(&self, wait: &LiveWait) -> Option<String> {
         if self.keep_alive_mode().await != CacheKeepAliveMode::On {
             return None;
@@ -210,8 +167,6 @@ impl LucidosEngine {
         Some(expected_wake_request_text(agent, history.as_ref()))
     }
 
-    /// The agent that runs `thread_id`, as the wait durations key it. `None`
-    /// for a Codex thread, and when the read fails: the request is advisory.
     async fn wait_agent_of(&self, thread_id: Uuid) -> Option<WaitAgent> {
         let row: Option<(bool, Option<String>)> = sqlx::query_as(
             "SELECT is_coding_agent, coding_agent FROM thread_summaries WHERE thread_id = $1",
@@ -225,12 +180,14 @@ impl LucidosEngine {
         .ok()?;
         match row? {
             (false, _) => Some(WaitAgent::Lucidos),
-            (true, Some(agent)) if agent == CodingAgent::Codex.as_str() => None,
-            (true, _) => Some(WaitAgent::ClaudeCode),
+            (true, agent) => match CodingAgent::parse_stored(agent.as_deref()) {
+                Ok(CodingAgent::ClaudeCode) => Some(WaitAgent::ClaudeCode),
+                Ok(CodingAgent::Codex | CodingAgent::Pi) | Err(_) => None,
+            },
         }
     }
 
-    /// Read the watermark and build the [`LiveWait`]. Nothing is emitted or
+    /// INVARIANT: Read the watermark and build the [`LiveWait`]. Nothing is emitted or
     /// cached yet, so a caller may still abandon it.
     ///
     /// The watermark is read BEFORE the emit in [`Self::commit_wait`], so the
@@ -257,7 +214,7 @@ impl LucidosEngine {
         ))
     }
 
-    /// Persist a built wait and make it live: emit `EventWaitStarted`, insert
+    /// INVARIANT: Persist a built wait and make it live: emit `EventWaitStarted`, insert
     /// it into the cache, then run the catch-up scan.
     ///
     /// The scan is the same one the boot rebuild runs, and here it closes the
@@ -277,8 +234,6 @@ impl LucidosEngine {
         Ok(())
     }
 
-    /// The three caps, in the order that gives the model the most useful
-    /// message when several would fire.
     async fn event_wait_caps_refusal(
         &self,
         thread_id: Uuid,
@@ -316,7 +271,7 @@ impl LucidosEngine {
             )),
             Ok(_) => None,
             Err(e) => {
-                // A cap that cannot be evaluated must not silently become no
+                // INVARIANT: A cap that cannot be evaluated must not silently become no
                 // cap: an unreadable event store is exactly when a runaway
                 // loop would do the most damage.
                 crate::log_legacy!(
@@ -330,18 +285,18 @@ impl LucidosEngine {
         }
     }
 
-    /// Run the **arming lookback** for a wait about to be registered.
-    ///
-    /// Returns `None` when there is nothing to report AND when the probe could
-    /// not run. Collapsing those two is deliberate and is the fail-open half of
-    /// `.claude/rules/rust.md`'s unknown-state rule: the report is advisory, so
-    /// a database hiccup must cost the model a note, never the subscription it
-    /// asked for. The failure is logged rather than swallowed.
     async fn arming_lookback(
         &self,
         wait: &LiveWait,
     ) -> Option<crate::engine::event_wait::ArmingLookback> {
-        // Both halves are given the WINDOW, and each resolves it against the
+        if wait
+            .on
+            .iter()
+            .all(|sub| sub.event_type == SystemEvent::SUB_THREAD_CARD_OPENED)
+        {
+            return None;
+        }
+        // INVARIANT: Both halves are given the WINDOW, and each resolves it against the
         // database clock, because `created` is written by the database (see
         // `arming_lookback_matches`). The exclusion set is read FIRST on
         // purpose: its `now()` is therefore the earlier of the two, so its
@@ -352,7 +307,7 @@ impl LucidosEngine {
             match delivered_event_ids(&self.pool, wait.thread_id, ARMING_LOOKBACK_SECS).await {
                 Ok(ids) => ids,
                 Err(e) => {
-                    // Not an empty set: without the exclusion the lookback would
+                    // INVARIANT: Not an empty set: without the exclusion the lookback would
                     // re-report an event this thread was already handed, so an
                     // unreadable exclusion means no report at all.
                     crate::log_legacy!(
@@ -384,21 +339,11 @@ impl LucidosEngine {
         }
     }
 
-    /// Has this workspace ever emitted an event by this name? Drives the
-    /// never-seen note on an unknown name (S3): accepted, because it may be a
-    /// domain event nobody has emitted yet, but worth saying out loud so the
-    /// model does not watch for 24 hours for a typo.
     pub(crate) async fn event_type_seen_before(&self, event_type: &str) -> bool {
         crate::core::event_subscription::event_type_ever_emitted(&self.pool, event_type).await
     }
 }
 
-/// A wait's watermark: the event store's *committed horizon*, so no event
-/// at or below it can still commit after this read (ADR 0364). The read may
-/// wait out appends already in flight, for milliseconds.
-///
-/// Separate from [`LucidosEngine::build_wait`] for the ONE caller that must
-/// read it earlier than the rest of its own inputs: see [`build_wait_at`].
 pub(super) async fn read_watermark(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -408,7 +353,7 @@ pub(super) async fn read_watermark(
     })?)
 }
 
-/// [`LucidosEngine::build_wait`] with the watermark supplied rather than read here.
+/// INVARIANT: [`LucidosEngine::build_wait`] with the watermark supplied rather than read here.
 ///
 /// **The watermark must be read before whatever state decided the `on`
 /// list.** The catch-up scan is `sequence > watermark`, so any matching
@@ -446,9 +391,6 @@ pub(super) fn build_wait_at(
     }
 }
 
-/// The first half of [`LucidosEngine::commit_wait`]: emit `EventWaitStarted`
-/// and insert the wait into the cache. The catch-up scan it still owes needs
-/// the engine, because a hit re-enters the thread.
 pub(super) async fn persist_wait(
     bus: &crate::engine::event_bus::EventBus,
     live_waits: &super::LiveWaits,
@@ -487,21 +429,6 @@ pub(super) async fn persist_wait(
     Ok(())
 }
 
-/// The `ToolResult` text a successful registration returns.
-///
-/// It has one job beyond confirming the subscription: telling the model that
-/// nothing is blocking, so it finishes the turn instead of stalling for a
-/// delivery that will arrive as its own turn much later. Naming the
-/// re-registration ban here is the cheap half of the duplicate refusal in
-/// `event_wait_caps_refusal`.
-///
-/// The **arming lookback** leads when there is one, because it is the only part
-/// of this result the model has to act on within this turn: the subscription
-/// watches forward, so a match from before it was armed will never be delivered
-/// and reading past it is how the 2026-08-06 change went unapplied.
-/// A `warnings` entry leads the result, ahead of even the lookback. It names a
-/// type nobody here has emitted, so it is the one line that says this wait may
-/// be watching for nothing.
 pub(super) fn registered_tool_result_text(
     wait: &LiveWait,
     lookback: Option<&crate::engine::event_wait::ArmingLookback>,
@@ -523,7 +450,6 @@ pub(super) fn registered_tool_result_text(
     format!("WARNING: {}\n\n{body}", warnings.join("\nWARNING: "))
 }
 
-/// The expected wake request, in the words each agent acts on.
 pub(super) fn expected_wake_request_text(
     agent: WaitAgent,
     history: Option<&WaitHistory>,
@@ -544,7 +470,7 @@ pub(super) fn expected_wake_request_text(
     format!("{ask} {figures}")
 }
 
-/// The report itself: what already happened, how long ago, and what the model
+/// INVARIANT: The report itself: what already happened, how long ago, and what the model
 /// owes it.
 ///
 /// Written as an instruction rather than a fact because the fact alone is what
@@ -575,7 +501,7 @@ fn arming_lookback_notice(found: &crate::engine::event_wait::ArmingLookback) -> 
     text
 }
 
-/// One reported payload, pretty-printed and bounded.
+/// INVARIANT: One reported payload, pretty-printed and bounded.
 ///
 /// The notice rides on a call the model made only to REGISTER, so its whole
 /// budget is a couple of sentences plus enough of each payload to recognise the
@@ -599,11 +525,6 @@ fn capped_payload(payload: &Value) -> String {
     format!("{}{MARKER}", &pretty[..cut])
 }
 
-/// How long ago, at the granularity the lookback window makes meaningful.
-///
-/// Whole seconds up to a minute, then minutes and seconds. The window is a few
-/// minutes wide, so anything coarser would render every match as "0m" and the
-/// age is the whole basis on which the model tells a miss from its own work.
 fn humanize_age(age_secs: i64) -> String {
     let secs = age_secs.max(0);
     if secs < 60 {
@@ -613,7 +534,7 @@ fn humanize_age(age_secs: i64) -> String {
     }
 }
 
-/// Events this thread has already been **handed** by an earlier wait, among
+/// INVARIANT: Events this thread has already been **handed** by an earlier wait, among
 /// those recent enough for the arming lookback to consider.
 ///
 /// The lookback's one suppression, and the only sound one. A delivery names an
@@ -656,34 +577,11 @@ pub(crate) async fn delivered_event_ids(
         .collect())
 }
 
-/// The S8 counter: `EventWaitStarted` events on this thread since its last
-/// **human action**, inside [`RECENT_SUBSCRIPTION_WINDOW_SECS`], that no OTHER
-/// thread ended (ADR 0280). Derived from events, with no new state. The window
-/// is resolved on the database clock, which stamps `created` (ADR 0053).
-///
-/// A human action is a human `MessageReceived`, or a question card a human
-/// answered. Agent- and engine-authored traffic (a child callback, a trigger
-/// fire, an event delivery) never resets it. A ping-pong loop is made of
-/// exactly that traffic.
-///
-/// A wait is exempt only when its delivered event is positively attributed to
-/// another thread. Waiting for seven sessions one by one is progress, however
-/// fast it re-arms. Anything unattributed counts, because the `emit_event` tool
-/// records the Lucidos Agent and names no thread. Reading "unknown" as "someone
-/// else" would let a thread waiting on its own domain event loop unchecked.
-///
-/// `payload.actor` is the engine's, never the emitter's: `to_payload` drops a
-/// caller-written one. So a thread cannot name another thread there to escape
-/// this count.
-///
-/// A free function on the pool rather than a method, so the SQL that carries
-/// the whole cap can be tested against a real database without standing up an
-/// engine.
 pub(crate) async fn recent_subscriptions(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
 ) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
-    // The `CASE` guarding the uuid cast keeps one malformed delivery row from
+    // INVARIANT: The `CASE` guarding the uuid cast keeps one malformed delivery row from
     // failing the read, which would refuse every wait on this thread forever.
     // A `ChildThreadCompleted` or `ChildReportFiled` lands on the waiting
     // parent, so its source is the child it names, not the row's own thread.
@@ -716,6 +614,8 @@ pub(crate) async fn recent_subscriptions(
                  AND (CASE \
                      WHEN src.event_type IN ('ChildThreadCompleted', 'ChildReportFiled') \
                          THEN src.payload->>'child_thread_id' \
+                     WHEN src.aggregate = 'sub_thread_card'
+                         THEN src.payload#>>'{data,source_thread_id}'
                      WHEN src.aggregate = 'thread' THEN src.aggregate_id \
                      ELSE src.payload->'actor'->>'source_thread_id' \
                  END) <> $1 \
@@ -728,14 +628,6 @@ pub(crate) async fn recent_subscriptions(
     Ok(count)
 }
 
-/// Parse and validate the `on:` array. Every entry is checked against the
-/// shared subscribability gate, and the first failure refuses the whole call:
-/// a partially-registered wait would watch for less than the model asked for
-/// while reading as a success.
-///
-/// This is the structural half only. The half that needs the event store runs
-/// in [`crate::core::event_subscription::check_subscriptions`],
-/// which the caller runs next.
 fn parse_subscriptions(args: &Value) -> Result<Vec<EventSubscription>, String> {
     let Some(entries) = args.get("on").and_then(|v| v.as_array()) else {
         return Err(
@@ -769,7 +661,6 @@ fn parse_subscriptions(args: &Value) -> Result<Vec<EventSubscription>, String> {
     Ok(subs)
 }
 
-/// Parse `timeout_secs`. Required, and bounded at both ends.
 fn parse_timeout_secs(args: &Value) -> Result<i64, String> {
     let Some(raw) = args.get("timeout_secs") else {
         return Err(format!(
@@ -798,7 +689,6 @@ fn parse_timeout_secs(args: &Value) -> Result<i64, String> {
     Ok(secs)
 }
 
-/// Human-readable form of an `on:` list, for a refusal the model has to act on.
 pub(crate) fn describe_subscriptions(on: &[EventSubscription]) -> String {
     on.iter()
         .map(|s| match &s.condition {

@@ -5,7 +5,7 @@
 // crates/lucidos-engine/src.
 
 /** `VERSION` in `../../lucidos-gateway-stamp/src/workspace_client.rs`. */
-export const WORKSPACE_CLIENT_VERSION = 1;
+export const WORKSPACE_CLIENT_VERSION = 3;
 
 /** `CLIENT_LOG_MAX_BATCH` in `api/internal.rs`. */
 export const CLIENT_LOG_MAX_BATCH = 100;
@@ -40,11 +40,20 @@ export const SIDE_QUESTION_TIMEOUT_MS = 120000;
 /** `CLIENT_WAIT_SECS` in `api/proxy_timeout.rs`. */
 export const PROXY_CLIENT_WAIT_SECS = 660;
 
-/** `HEADER_DEVICE_ID` in `api/actor.rs`. */
+/** `DATA_MUTATION_RESPONSE_DEADLINE` in `../../lucidos-gateway-constants/src/lib.rs`. */
+export const DATA_MUTATION_RESPONSE_DEADLINE_MS = 60000;
+
+/** `HEADER_DEVICE_ID` in `core/subprocess_origin.rs`. */
 export const HEADER_DEVICE_ID = "x-lucidos-device-id";
 
-/** `QUERY_CALL_TICKET` in `api/voice_ticket.rs`. */
-export const QUERY_CALL_TICKET = "ticket";
+/** `QUERY_SOCKET_TICKET` in `core/subprocess_origin.rs`. */
+export const QUERY_SOCKET_TICKET = "ticket";
+
+/** `DISABLED_REASON` in `engine/terminal/lifecycle.rs`. */
+export const TERMINAL_DISABLED_REASON = "terminal-disabled";
+
+/** `BUSY_REASON` in `engine/terminal/suggestion.rs`. */
+export const TERMINAL_BUSY_REASON = "terminal-busy";
 
 /** `MEMORY_MODULE_WHILE_UNSET` in `core/preference_catalog.rs`. */
 export const MEMORY_MODULE_WHILE_UNSET = "classic" as const;

@@ -21,10 +21,16 @@ const { CodingAgentControlMenu } = await import('../CodingAgentControlMenu');
 const { controlMenuParts } = await import('../controlMenuParts');
 
 beforeAll(() => controlMenuParts.preload());
-const { codingAgentSessionVersion } = await import('../../../store/store');
+const { codingAgentSessionVersion, engineRestarting } = await import('../../../store/store');
 const { composeSelections } = await import('../../../store/composeSelections');
 
 let host: HTMLDivElement;
+
+function deferredCommands() {
+  let resolve!: (value: CodingAgentCommandsResponse) => void;
+  const promise = new Promise<CodingAgentCommandsResponse>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 async function settle(): Promise<void> {
   for (let i = 0; i < 80; i++) await new Promise(r => setTimeout(r, 0));
@@ -40,6 +46,7 @@ afterEach(() => {
   render(null, host);
   host.remove();
   codingAgentSessionVersion.value = 0;
+  engineRestarting.value = false;
 });
 
 describe('the coding-agent commands read', () => {
@@ -51,15 +58,26 @@ describe('the coding-agent commands read', () => {
     expect(host.querySelector('.commands-btn-active')).not.toBeNull();
   });
 
-  it('runs once per session cue on an active thread', async () => {
-    codingAgentSessionVersion.value = 1;
+  it('refetches once when a mounted thread gets a new session cue', async () => {
     render(<CodingAgentControlMenu threadId="t1" codingAgent="claude-code" />, host);
     await settle();
-    const afterMount = fetchCodingAgentCommands.mock.calls.length;
-    expect(afterMount).toBeGreaterThan(0);
+    expect(fetchCodingAgentCommands).toHaveBeenCalledTimes(1);
 
+    codingAgentSessionVersion.value = 1;
     await settle();
-    expect(fetchCodingAgentCommands.mock.calls.length).toBe(afterMount);
+    expect(fetchCodingAgentCommands).toHaveBeenCalledTimes(2);
+  });
+
+  it('restarts the compose command read once the engine becomes ready', async () => {
+    engineRestarting.value = true;
+    render(<CodingAgentControlMenu codingAgent="claude-code" />, host);
+    await settle();
+    expect(fetchCodingAgentCommands).not.toHaveBeenCalled();
+
+    engineRestarting.value = false;
+    await settle();
+    expect(fetchCodingAgentCommands).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('.commands-btn-active')).not.toBeNull();
   });
 });
 
@@ -86,6 +104,30 @@ describe('the compose commands follow the focused context', () => {
     render(<CodingAgentControlMenu composeThreadId="draft-b" />, host);
     await settle();
     expect(lastRequest()).toEqual({ repoId: 'repo-b', codingAgent: 'codex' });
+  });
+
+  it('does not expose commands from a draft after switching to another repo', async () => {
+    composeSelections.value = new Map([
+      ['draft-a', { scope: { kind: 'external', repoId: 'repo-a' }, codingAgent: 'claude-code' }],
+      ['draft-b', { scope: { kind: 'external', repoId: 'repo-b' }, codingAgent: 'claude-code' }],
+    ]);
+    const stale = deferredCommands();
+    const current = deferredCommands();
+    fetchCodingAgentCommands.mockReturnValueOnce(stale.promise).mockReturnValueOnce(current.promise);
+
+    render(<CodingAgentControlMenu composeThreadId="draft-a" />, host);
+    await settle();
+    render(<CodingAgentControlMenu composeThreadId="draft-b" />, host);
+    await settle();
+    expect(lastRequest().repoId).toBe('repo-b');
+
+    stale.resolve(response);
+    await settle();
+    expect(host.querySelector('.commands-btn-active')).toBeNull();
+
+    current.resolve(response);
+    await settle();
+    expect(host.querySelector('.commands-btn-active')).not.toBeNull();
   });
 
   it('refetches for compose when an active thread hands over to a new thread', async () => {

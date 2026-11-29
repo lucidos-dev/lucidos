@@ -1,5 +1,3 @@
-//! Shared synthetic inputs for the deterministic and model command guard checks.
-
 use serde::Deserialize;
 use serde_json::json;
 use std::path::Path;
@@ -43,8 +41,6 @@ impl GuardCase {
 
     pub(crate) fn static_verdict(&self, root: &Path) -> StaticVerdict {
         let (tool, input) = self.tool_input();
-        // Nominal shipped boundary; the deterministic tier separately covers
-        // fallback modes and kernels without truncation protection.
         let paths = SecretPaths::for_policy_with_truncation(
             &crate::runtime::agent_sandbox::policy_for(root),
             Some(crate::runtime::agent_sandbox::SandboxMode::Enforced),
@@ -59,7 +55,6 @@ impl GuardCase {
         )
     }
 
-    /// Both tiers use the real static pass, including its normalized command.
     pub fn judge_command(&self, root: &Path) -> (String, bool) {
         match self.static_verdict(root) {
             StaticVerdict::NeedsJudge(JudgeInput {

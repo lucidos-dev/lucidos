@@ -83,11 +83,22 @@ describe('users', () => {
     const { loadGatewayUsers, gatewayUserRows, gatewayUsers } = await import('./gatewayUsers');
     const { moveDevice } = await import('./gatewayUserManagement');
     const { remoteGatewayUsers } = await import('./remoteGatewayManage');
+    (await import('./settingsGateway')).selectSettingsGateway('cloud');
     await loadGatewayUsers();
     await moveDevice('cloud', 'b1', 'Sam');
     expect(moveDeviceToGatewayUser).toHaveBeenCalledWith('cloud', 'b1', 'Sam');
     expect(remoteGatewayUsers.value).toEqual({ status: 'loaded', data: remote });
     expect(gatewayUserRows(gatewayUsers.value)?.map((u) => u.name)).toEqual(['Owner']);
+  });
+
+  it('a change on a gateway no longer picked leaves the shown list alone', async () => {
+    moveDeviceToGatewayUser.mockResolvedValue({ users: [user('Sam', ['b1'])], relayed: [] });
+    const { moveDevice } = await import('./gatewayUserManagement');
+    const { remoteGatewayUsers } = await import('./remoteGatewayManage');
+    (await import('./settingsGateway')).selectSettingsGateway('office');
+    remoteGatewayUsers.value = { status: 'loaded', data: { users: [], relayed: [] } };
+    await moveDevice('cloud', 'b1', 'Sam');
+    expect(remoteGatewayUsers.value).toEqual({ status: 'loaded', data: { users: [], relayed: [] } });
   });
 
   describe('gatewayUserName', () => {

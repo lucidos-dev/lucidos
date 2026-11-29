@@ -11,6 +11,7 @@ One part of `system-knowhow/js-sdk`, which lists every part.
 lucidos.threads.list(opts?: ThreadsListOptions): Promise<ThreadSummary[]>
 lucidos.threads.count(opts?: Omit<ThreadsListOptions, 'limit'>): Promise<number>
 lucidos.threads.liveness(threadId: string): Promise<ThreadLiveness>
+lucidos.threads.livenessBatch(threadIds: string[]): Promise<Record<string, ThreadLiveness>>
 lucidos.threads.users  // driver and watchers, see § lucidos.threads.users
 ```
 
@@ -40,11 +41,15 @@ interface ThreadLiveness {
 }
 ```
 
+`livenessBatch()` calls `GET /api/v1/threads/liveness?ids=...` for up to 100 thread UUIDs. It returns liveness keyed by UUID and omits unknown threads. `list()` and `count()` accept up to 100 UUIDs in `parents` for direct children, in place of `parent`.
+
 The CLI equivalents are `lucidos threads list` and `lucidos threads count`.
 The LLM uses the grouped `threads` tool with `list` or `count`.
 Use these for thread metadata without subscribing to the full SSE stream.
 
 **`active` is a union, `status` is precise.** `active: true` selects `running` OR `waiting_for_user_answer`, which are opposites: the workspace working, or waiting on a person. "Is anything busy?" wants `status: 'running'`. "N threads I have something invested in" wants `active: true`. Passing both is a 400.
+
+An event hook can put a thread in `waiting_for_user_answer` before its first message or trigger start records. Open the thread in Lucidos so the owner can answer the card.
 
 A *held* thread parked on a question matches neither `status: 'waiting_for_user_answer'` nor `active: true`, and its `liveness.state` reads `held`. Its row's `status` still says `waiting_for_user_answer`, so count what needs the owner with the filter, never from `status`.
 
@@ -75,6 +80,7 @@ interface ThreadsListOptions {
    *  `threads` tool's `my_children` on its `list` action, except an app names the thread.
    *  A malformed uuid is a 400, never a silently unfiltered list. */
   parent?: string;
+  parents?: string[];
 }
 
 /** Why a turn end left a coding agent's work unproposed. */
@@ -167,7 +173,7 @@ interface ThreadSummary {
   /** Canonical folder the coding agent operates on: `<ws>/data/apps/<id>/` for
    *  an app thread, the repo root otherwise. Omitted for non-coding-agent threads. */
   coding_agent_folder?: string;
-  /** Which backend drives the thread: `'claude-code' | 'codex'`. Omitted for
+  /** Which backend drives the thread: `'claude-code' | 'codex' | 'pi'`. Omitted for
    *  non-coding-agent threads (legacy rows default to `'claude-code'`). */
   coding_agent?: string;
   /** Compose state machine: `composing` | `active` | `discarded`. The
@@ -281,7 +287,7 @@ lucidos.ui.applyPreferences(): Promise<void>
 lucidos.ui.watchPreferences(): void
 lucidos.ui.navigate(target: NavigateTarget, params?: NavigateParams): Promise<void>
 lucidos.ui.openExternal(url: string): Promise<void>
-lucidos.ui.startThread(opts?: { prompt?: string; coding_agent?: 'claude-code' | 'codex'; folder?: string }): Promise<void>
+lucidos.ui.startThread(opts?: { prompt?: string; coding_agent?: 'claude-code' | 'codex' | 'pi'; folder?: string }): Promise<void>
 lucidos.ui.previewFile(params: FilePreviewParams): Promise<void>
 lucidos.ui.confirm(options: ConfirmOptions): Promise<boolean>
 lucidos.ui.toast(message: string, type?: ToastType, opts?: ToastOptions): void

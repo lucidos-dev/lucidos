@@ -15,7 +15,6 @@ import {
 import { SYSTEM_ONE_PROVIDERS } from '../settings/judgmentBackend';
 import { PROVIDERS_SETTINGS_PATH, providerAnchor } from '../../store/modelProviders';
 import { rankByTitle } from './titleMatch';
-import { voiceReachable } from '../../voice/socketUrl';
 
 type Subview = Exclude<SettingsSubview, 'main'>;
 
@@ -47,18 +46,19 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'accounts', label: 'Accounts', subview: 'accounts', path: 'Settings' },
   { id: 'locale', label: 'Locale', subview: 'locale', path: 'Settings', keywords: 'language timezone region locale time zone' },
   { id: 'marketplaces', label: 'Marketplaces', subview: 'marketplaces', path: 'Settings', keywords: 'marketplace plugin catalog install source registry' },
-  { id: 'access', label: 'Access', subview: 'access', path: 'Settings', keywords: 'mobile access remote phone tailscale tailnet connect url network bind lan pairing code pair device add' },
+  { id: 'access', label: 'Access', subview: 'access', path: 'Settings', keywords: 'mobile access remote phone tailscale tailnet connect url lan pairing code pair device add' },
   { id: 'webhooks', label: 'Webhooks', subview: 'webhooks', path: 'Settings', keywords: 'webhook inbound hook endpoint github stripe slack signature hmac token funnel event' },
   { id: 'event-hooks', label: 'Event Hooks', subview: 'event-hooks', path: 'Settings', keywords: 'event hook hooks arm disarm armed changed remove gate guard stop refuse block script hook.toml' },
   { id: 'devices', label: 'Devices', subview: 'devices', path: 'Settings', keywords: 'device phone laptop push notifications rename remove last seen' },
   { id: 'users', label: 'Users', subview: 'users', path: 'Settings', keywords: 'people person operator team member teammate user email add remove offboard whose device', gatewayOnly: true },
   { id: 'devices:paired', label: 'Paired devices', subview: 'devices', path: 'Settings → Devices', anchor: 'devices:list', keywords: 'paired pairing device revoke unpair sign out cut off network access', gatewayOnly: true },
   { id: 'system', label: 'System', subview: 'system', path: 'Settings' },
+  { id: 'updates', label: 'Updates & Installs', subview: 'updates', path: 'Settings', keywords: 'update updates upgrade new version release channel install installs desktop app' },
   { id: 'appearance', label: 'Appearance & Behavior', subview: 'appearance', path: 'Settings', keywords: 'appearance interface behavior theme font scale links browser' },
   { id: 'keyboard-shortcuts', label: 'Keyboard Shortcuts', subview: 'keyboard-shortcuts', path: 'Settings', keywords: 'keybindings hotkeys shortcut' },
   { id: 'keyboard-shortcuts:composer-enter-key', label: 'Enter key', subview: 'keyboard-shortcuts', path: 'Settings → Keyboard Shortcuts → Composer', anchor: 'keyboard-shortcuts:composer-enter-key', keywords: 'enter return key send message new line newline shift enter multi-line multiline prompt composer accidentally sent half-finished' },
 
-  { id: 'system-overview', label: 'Overview', subview: 'system-overview', path: 'Settings → System', keywords: 'connection status workspace path api versions build uptime restart refresh update' },
+  { id: 'system-overview', label: 'Overview', subview: 'system-overview', path: 'Settings → System', keywords: 'connection status workspace path api versions build uptime restart refresh' },
   { id: 'release-notices', label: 'Release Notices', subview: 'release-notices', path: 'Settings → System', anchor: 'release-notices:list', keywords: 'release notice notices after upgrade to do action needed workspace audit drift got it answered' },
   { id: 'whats-new', label: "What's New", subview: 'whats-new', path: 'Settings → System', keywords: 'changelog release notes version history whats new updates changes released' },
   { id: 'thread-queue', label: 'Thread Queue', subview: 'thread-queue', path: 'Settings → System', keywords: 'thread queue concurrency capacity running queued' },
@@ -71,6 +71,8 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'environment-variables', label: 'Environment Variables', subview: 'environment-variables', path: 'Settings → System', keywords: 'env var environment variable config' },
   { id: 'debugging', label: 'Debugging', subview: 'debugging', path: 'Settings → System', keywords: 'debug developer diagnostics perf performance instrumentation telemetry lag latency profiling capture context' },
 
+  { id: 'developer', label: 'Developer', subview: 'developer', path: 'Settings → System', keywords: 'developer terminal shell console command line' },
+  { id: 'developer:terminal', label: 'Terminal', subview: 'developer', path: 'Settings → System → Developer', anchor: 'developer:terminal', keywords: 'terminal shell console command line bash zsh pty' },
   { id: 'debugging:capture-context', label: 'Capture context per step', subview: 'debugging', path: 'Settings → System → Debugging', anchor: 'debugging:capture-context', keywords: 'capture context step debug llm prompt' },
   { id: 'debugging:perf', label: 'Perf instrumentation', subview: 'debugging', path: 'Settings → System → Debugging', anchor: 'debugging:perf', keywords: 'perf performance instrumentation telemetry lag latency profiling thread open render linkify' },
   { id: 'debugging:animation-speed', label: 'Animation speed', subview: 'debugging', path: 'Settings → System → Debugging', anchor: 'debugging:animation-speed', keywords: 'animation speed transition duration slow motion multiplier' },
@@ -80,9 +82,11 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'system:connection', label: 'Connection', subview: 'system-overview', path: 'Settings → System → Overview', anchor: 'system:connection', keywords: 'status workspace path api url' },
   { id: 'system:versions', label: 'Versions', subview: 'system-overview', path: 'Settings → System → Overview', anchor: 'system:versions', keywords: 'lucidos engine client build release uptime' },
   { id: 'system:maintenance', label: 'Maintenance', subview: 'system-overview', path: 'Settings → System → Overview', anchor: 'system:maintenance', keywords: 'restart rebuild refresh update client engine' },
-  { id: 'system:update-check', label: 'Check for updates automatically', subview: 'system-overview', path: 'Settings → System → Overview → Maintenance', anchor: 'system:update-check', keywords: 'update check automatic new version release', when: () => releaseCheck.value?.supported === true },
-  { id: 'system:update-channel', label: 'Update channel', subview: 'system-overview', path: 'Settings → System → Overview → Maintenance', anchor: 'system:update-channel', keywords: 'update channel stable beta local custom address url latest.json release candidate staged test', when: () => hasUpdateChannelChoice(releaseCheck.value) },
-  { id: 'system:installs', label: 'Installs', subview: 'system-overview', path: 'Settings → System → Overview', anchor: 'system:installs', keywords: 'installs install machines desktop app versions' },
+  { id: 'updates:updates', label: 'Updates', subview: 'updates', path: 'Settings → Updates & Installs', anchor: 'updates:updates', keywords: 'update check install new version release' },
+  { id: 'updates:update-check', label: 'Check for updates automatically', subview: 'updates', path: 'Settings → Updates & Installs', anchor: 'updates:update-check', keywords: 'update check automatic new version release', when: () => releaseCheck.value?.supported === true },
+  { id: 'updates:update-channel', label: 'Update channel', subview: 'updates', path: 'Settings → Updates & Installs', anchor: 'updates:update-channel', keywords: 'update channel stable beta local custom address url latest.json release candidate staged test', when: () => hasUpdateChannelChoice(releaseCheck.value) },
+  { id: 'updates:workspace-builds', label: 'Workspace builds', subview: 'updates', path: 'Settings → Updates & Installs', anchor: 'updates:workspace-builds', keywords: 'workspace builds engine build version switch all running restart' },
+  { id: 'updates:installs', label: 'Installs', subview: 'updates', path: 'Settings → Updates & Installs', anchor: 'updates:installs', keywords: 'installs install machines desktop app versions' },
 
   { id: 'whats-new:releases', label: 'Releases', subview: 'whats-new', path: "Settings → System → What's New", anchor: 'whats-new:releases', keywords: 'releases release notes changelog versions' },
   { id: 'debugging:communication-surfaces', label: 'Communication surfaces', subview: 'debugging', path: 'Settings → System → Debugging', anchor: 'debugging:communication-surfaces', keywords: 'communication surfaces toast banner popover dialog samples gallery' },
@@ -95,6 +99,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'locale:timezone', label: 'Timezone', subview: 'locale', path: 'Settings → Locale', anchor: 'locale:timezone', keywords: 'timezone time zone iana triggers schedule' },
 
   { id: 'coding-agents:binaries', label: 'Binaries', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:binaries', keywords: 'coding agent claude codex binary path cli override auto-detect' },
+  { id: 'coding-agents:pi', label: 'Pi', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:pi', keywords: 'pi managed binary install remove vertex override path' },
   { id: 'coding-agents:permissions', label: 'Permissions', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:permissions', keywords: 'permission mode claude code auto accept edits classifier approve prompt card ask' },
   { id: 'coding-agents:context-ceiling', label: 'Context ceiling', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:context-ceiling', keywords: 'context ceiling hand off handoff fresh session successor size tokens 300k window' },
   { id: 'coding-agents:landing', label: 'Land changes', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:landing', keywords: 'landing lander here another host repository origin' },
@@ -105,6 +110,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'intelligence:prices', label: 'Prices', subview: 'intelligence', path: 'Settings → Intelligence', anchor: 'intelligence:prices', keywords: 'price prices price table checked keep prices current trigger daily weekly cost' },
   { id: 'intelligence:ladder-chat', label: 'Intelligence ladder · Lucidos Agent', subview: 'intelligence', path: 'Settings → Intelligence', anchor: 'intelligence:ladder-chat', keywords: 'intelligence ladder rung model effort default picker chat lucidos agent trigger cost time band opus sonnet haiku gpt gemini grok enable disable list customised reset sort order' },
   { id: 'intelligence:ladder-claude-code', label: 'Intelligence ladder · Claude Code', subview: 'intelligence', path: 'Settings → Intelligence', anchor: 'intelligence:ladder-claude-code', keywords: 'intelligence ladder rung model effort default implementer cost time band claude code opus sonnet haiku copy customised reset sort order' },
+  { id: 'intelligence:ladder-pi', label: 'Intelligence ladder · Pi', subview: 'intelligence', path: 'Settings → Intelligence', anchor: 'intelligence:ladder-pi', keywords: 'intelligence ladder rung model effort pi gemini vertex' },
   { id: 'intelligence:ladder-codex', label: 'Intelligence ladder · Codex', subview: 'intelligence', path: 'Settings → Intelligence', anchor: 'intelligence:ladder-codex', keywords: 'intelligence ladder rung model effort default implementer cost time band codex gpt copy customised reset sort order' },
   { id: 'intelligence:long-prompt-share', label: 'Share of long-prompt calls', subview: 'intelligence', path: 'Settings → Intelligence', anchor: 'intelligence:long-prompt-share', keywords: 'long prompt share 100k tokens slider haiku cost band measured' },
   { id: 'coding-agents:repositories', label: 'Repositories', subview: 'coding-agents', path: 'Settings → Coding Agents', anchor: 'coding-agents:repositories', keywords: 'repository repositories git local clone register external repo' },
@@ -114,7 +120,6 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'access:pair-gateway', label: 'Pair a gateway', subview: 'access', path: 'Settings → Access', anchor: 'access:pair-gateway', keywords: 'pair gateway code another gateway let in unpair relay remote' },
   { id: 'access:remote-gateways', label: 'Remote gateways', subview: 'access', path: 'Settings → Access', anchor: 'access:remote-gateways', keywords: 'remote gateway add another machine cloud server workspaces elsewhere pair' },
   { id: 'access:tailscale', label: 'Tailscale', subview: 'access', path: 'Settings → Access', anchor: 'access:tailscale', keywords: 'tailscale tailnet vpn magicdns serve https sign in' },
-  { id: 'access:network', label: 'Network access', subview: 'access', path: 'Settings → Access', anchor: 'access:network', keywords: 'network bind loopback lan address listen expose engine' },
   { id: 'access:external-address', label: 'External address', subview: 'access', path: 'Settings → Access', anchor: 'access:external-address', keywords: 'external address pairing qr vpn wireguard zerotier netbird headscale reverse proxy domain origin' },
   { id: 'access:steps', label: 'Getting Lucidos onto a device', subview: 'access', path: 'Settings → Access', anchor: 'access:steps', keywords: 'install set up setup steps another device this device home screen' },
   { id: 'access:machine', label: 'The machine running Lucidos', subview: 'access', path: 'Settings → Access', anchor: 'access:machine', keywords: 'host machine tailscale tailnet serve https' },
@@ -139,12 +144,12 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: 'models:expected-wake-decision', label: 'Expected wake', subview: 'models', path: 'Settings → Models → Background tasks', anchor: 'models:expected-wake-decision', keywords: 'expected wake decision cache keep-alive waiting estimate when the thread wakes typesafe jev openai decisions openrouter system one judgment' },
   { id: 'models:permission-answer', label: 'Permission answer', subview: 'models', path: 'Settings → Models → Background tasks', anchor: 'models:permission-answer', keywords: 'permission answer words voice spoken typed grant allow request judgment typesafe jev openai decisions openrouter system one' },
   { id: 'models:voice', label: 'Voice', subview: 'models', path: 'Settings → Models', anchor: 'models:voice', keywords: 'voice call talk speak speech audio microphone realtime talker transcriber experimental' },
-  { id: 'models:voice-enabled', label: 'Voice (experimental)', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'voice call enable turn on off home thread', when: voiceReachable },
-  { id: 'models:voice-talker', label: 'Talker model', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'talker speech to speech realtime voice model', when: voiceReachable },
-  { id: 'models:voice-transcriber', label: 'Transcriber model', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'transcriber transcription speech to text whisper voice model', when: voiceReachable },
-  { id: 'models:voice-talker-voice', label: 'Spoken voice', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'spoken voice sounds like speaker persona', when: voiceReachable },
-  { id: 'models:voice-resident-sections', label: 'Resident context', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'resident context call knows voice sections', when: voiceReachable },
-  ...VOICE_RESIDENT_SECTIONS.map((s): SettingsSearchEntry => ({ id: `models:voice-section-${s.id}`, label: s.title, subview: 'models', path: 'Settings → Models → Voice → Resident context', anchor: 'models:voice-enabled', keywords: 'voice resident context call knows', when: voiceReachable })),
+  { id: 'models:voice-enabled', label: 'Voice (experimental)', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'voice call enable turn on off home thread' },
+  { id: 'models:voice-talker', label: 'Talker model', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'talker speech to speech realtime voice model' },
+  { id: 'models:voice-transcriber', label: 'Transcriber model', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'transcriber transcription speech to text whisper voice model' },
+  { id: 'models:voice-talker-voice', label: 'Spoken voice', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'spoken voice sounds like speaker persona' },
+  { id: 'models:voice-resident-sections', label: 'Resident context', subview: 'models', path: 'Settings → Models → Voice', anchor: 'models:voice-enabled', keywords: 'resident context call knows voice sections' },
+  ...VOICE_RESIDENT_SECTIONS.map((s): SettingsSearchEntry => ({ id: `models:voice-section-${s.id}`, label: s.title, subview: 'models', path: 'Settings → Models → Voice → Resident context', anchor: 'models:voice-enabled', keywords: 'voice resident context call knows' })),
   { id: 'models:title-style', label: 'Title style', subview: 'models', path: 'Settings → Models → Background tasks', anchor: 'models:title-style', keywords: 'title style thread name naming kebab case format reset' },
   { id: 'models:change-summary', label: 'Change summary', subview: 'models', path: 'Settings → Models → Background tasks', anchor: 'models:change-summary', keywords: 'change summary pending change diff describe' },
   { id: 'models:summary-compaction', label: 'Summary compaction', subview: 'models', path: 'Settings → Models → Background tasks', anchor: 'models:summary-compaction', keywords: 'summary compaction compactor tree memory', when: () => currentMemoryModule() === 'tree' },
@@ -161,6 +166,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: providerAnchor('local'), label: 'Local (OpenAI-compatible)', subview: 'providers', path: PROVIDERS_SETTINGS_PATH, anchor: providerAnchor('local'), keywords: 'local ollama lm studio llama vllm openai compatible base url self-hosted' },
   { id: providerAnchor('claude-gateway'), label: 'Claude gateway', subview: 'providers', path: PROVIDERS_SETTINGS_PATH, anchor: providerAnchor('claude-gateway'), keywords: 'claude gateway organisation organization company sign in device code anthropic' },
   { id: providerAnchor('chatgpt-plan'), label: 'ChatGPT plan', subview: 'providers', path: PROVIDERS_SETTINGS_PATH, anchor: providerAnchor('chatgpt-plan'), keywords: 'chatgpt plan subscription plus pro sign in with chatgpt openai gpt usage limit' },
+  { id: providerAnchor('github-copilot'), label: 'GitHub Copilot', subview: 'providers', path: PROVIDERS_SETTINGS_PATH, anchor: providerAnchor('github-copilot'), keywords: 'github copilot subscription enterprise ghe sign in device code claude gpt gemini grok' },
   ...Object.values(SYSTEM_ONE_PROVIDERS).flatMap((p): SettingsSearchEntry[] => [
     ...(p.chatProvider ? [] : [{ id: p.anchor, label: p.label, subview: 'providers', path: PROVIDERS_SETTINGS_PATH, anchor: p.anchor, keywords: 'system one judgment provider api key' } satisfies SettingsSearchEntry]),
     { id: providerAnchor(p.id, 'usage'), label: `${p.label}: in use by`, subview: 'providers', path: `${PROVIDERS_SETTINGS_PATH} → ${p.label}`, anchor: p.anchor, keywords: 'in use by sites command guard query classification read decision judgment system one' },

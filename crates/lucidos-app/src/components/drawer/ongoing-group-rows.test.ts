@@ -12,8 +12,10 @@ import type { Change } from '../../api/client';
 
 type ThreadOpts = {
     section?: ArchiveState;
+    channel?: ThreadMeta['channel'];
     status?: ThreadStatus;
     saved?: boolean;
+    codingAgentIntegrated?: boolean;
     codingAgentChangeState?: CodingAgentChangeState;
     state?: ThreadMeta['state'];
     createdAt?: string;
@@ -31,7 +33,7 @@ function makeThread(id: string, opts: ThreadOpts = {}): ThreadState {
     const meta: ThreadMeta = {
         id,
         title: id,
-        channel: 'chat',
+        channel: opts.channel ?? 'chat',
         initiator: 'user',
         saved: opts.saved ?? false,
         createdAt: opts.createdAt ?? opts.updatedAt ?? '2026-05-01T00:00:00Z',
@@ -48,6 +50,7 @@ function makeThread(id: string, opts: ThreadOpts = {}): ThreadState {
         attentionDescendantCount: 0,
         archivableSubThreadCount: 0,
         codingAgentChangeState: opts.codingAgentChangeState ?? { kind: 'none' },
+        codingAgentIntegrated: opts.codingAgentIntegrated,
         codingAgentIsExternalRepo: false,
         lastRevivedAt: '',
         state: opts.state ?? 'active',
@@ -594,6 +597,20 @@ describe('threadIsBlocked', () => {
     it('is true for an awaiting-answer thread and a failed thread', () => {
         expect(threadIsBlocked(makeThread('a', { status: 'waiting_for_user_answer' }))).toBe(true);
         expect(threadIsBlocked(makeThread('b', { status: 'failed' }))).toBe(true);
+    });
+
+    it('leaves integrated hardening holds with the parent', () => {
+        const child: ThreadOpts = {
+            channel: 'claude_code',
+            parentThreadId: 'parent',
+            codingAgentChangeState: { kind: 'unproposed', reason: 'hardening_missing' },
+        };
+        const integrated = { ...child, codingAgentIntegrated: true };
+        expect(threadIsBlocked(makeThread('child', child))).toBe(true);
+        expect(threadIsBlocked(makeThread('child', integrated))).toBe(false);
+        expect(threadIsBlocked(makeThread('child', {
+            ...integrated, status: 'waiting_for_user_answer',
+        }))).toBe(true);
     });
 
     it('is false for a running thread', () => {

@@ -1,13 +1,8 @@
-//! The periodic ingress check: probe the public path, judge it, report it.
+//! INVARIANT: The periodic ingress check: probe the public path, judge it, report it.
 //!
-//! Three gates decide whether a cycle runs. There has to be a hook socket, an
-//! enabled webhook, and a funnel carrying that socket's port. A closed gate
-//! means no probe. A workspace expecting no deliveries has nothing to warn
-//! about, so a gate that closes also retracts any warning standing at the time.
-//!
-//! A gate that closes is not the same as a question we could not ask. Only a
-//! completed cycle can emit. So a wedged daemon leaves a live warning exactly
-//! as it is, rather than retracting it.
+//! With a hook socket and an enabled webhook, probe the stated public URL or
+//! discover Funnel. Declare when neither route is available. If a setting or
+//! Funnel status could not be read, hold the standing declarations.
 //!
 //! What a cycle emits is edge-triggered. The declared state is read back from
 //! the events table every cycle. A restarted engine therefore cannot announce
@@ -26,6 +21,7 @@
 mod dns;
 mod funnel;
 mod probe;
+mod route;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -35,6 +31,7 @@ use serde::Deserialize;
 use sqlx::PgPool;
 
 use crate::core::host_sleep::{self, ClockReading, RoundClocks};
+use crate::core::preference_catalog::WEBHOOK_PUBLIC_URL;
 use crate::core::webhook_ingress::{
     decide, degraded_families, judge, recovers, AddressProbe, Decision, Family, FamilyVerdict,
     Stage, STRIKES_BEFORE_DEGRADED,
@@ -44,38 +41,32 @@ use crate::core::WebhookStore;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::types::SharedEngine;
 
-/// Every 15 minutes. Two consecutive failures declare an outage, so the worst
-/// case is half an hour of silence before the workspace is told.
 pub(crate) const WEBHOOK_INGRESS_CRON: &str = "0 */15 * * * *";
 
-/// The period [`WEBHOOK_INGRESS_CRON`] fires on, so a late tick can be told.
+/// INVARIANT: The period [`WEBHOOK_INGRESS_CRON`] fires on, so a late tick can be told.
 const CHECK_PERIOD: Duration = Duration::from_secs(15 * 60);
 
-/// A sleep this long is reported once it ends. It is the time an awake host
-/// needs to declare an outage.
 const SLEEP_WORTH_REPORTING: Duration =
     Duration::from_secs(CHECK_PERIOD.as_secs() * STRIKES_BEFORE_DEGRADED as u64);
 
-/// How long one DNS over HTTPS request gets.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 static CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
 
 static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
 
-/// What the check carries from one round to the next.
+/// INVARIANT: What the check carries from one round to the next.
 ///
 /// Memory only, which the statelessness rule allows for a cache. Losing it on
 /// restart costs one extra round before a real outage is declared, and starts a
 /// new sleep spell. Whether an outage stands is read from the events table.
 #[derive(Debug)]
 struct Watch {
-    /// The two-strike debounce. `None` breaks the chain.
     last_cycle: Option<CycleMemory>,
-    /// Where the previous round ended, whatever it did. The sleep sign between
+    last_target: Option<(route::Route, String)>,
+    /// INVARIANT: Where the previous round ended, whatever it did. The sleep sign between
     /// rounds reads it, so breaking the debounce chain leaves it alone.
     last_round_end: Option<ClockReading>,
-    /// Sleep summed since the last awake round that probed: the sleep spell.
     spell: Duration,
 }
 
@@ -85,18 +76,15 @@ struct CycleMemory {
     strikes: u32,
 }
 
-/// One tick, as the two clocks see it.
 struct Round {
     previous_end: Option<ClockReading>,
     start: ClockReading,
-    /// Where [`Round::measure`] read the clocks. The next round measures from
+    /// INVARIANT: Where [`Round::measure`] read the clocks. The next round measures from
     /// here, so a sleep after it, during an emit, still shows there.
     measured_end: Option<ClockReading>,
 }
 
 impl Round {
-    /// How long the computer slept during this round so far, or since the
-    /// round before it.
     fn measure(&mut self) -> Option<Duration> {
         let end = ClockReading::now();
         self.measured_end = Some(end);
@@ -126,7 +114,6 @@ impl Drop for CheckGuard {
     }
 }
 
-/// One ingress check, registered on [`WEBHOOK_INGRESS_CRON`].
 pub(crate) async fn run_webhook_ingress_check(engine: SharedEngine, pool: PgPool) {
     let Some(_guard) = CheckGuard::try_acquire() else {
         log_legacy!("[WebhookIngress] Skipping run; the previous cycle is still going");
@@ -142,18 +129,17 @@ pub(crate) async fn run_webhook_ingress_check(engine: SharedEngine, pool: PgPool
     watch().last_round_end = Some(round.measured_end.unwrap_or_else(ClockReading::now));
 }
 
-/// The cycle proper. Returns the reason it stopped early, if it stopped early.
 async fn run_cycle(
     engine: &SharedEngine,
     pool: &PgPool,
     round: &mut Round,
 ) -> Option<&'static str> {
     let Some(hook_port) = configured_hook_port() else {
-        return out_of_service(engine, pool, "this engine has no hook socket").await;
+        return stand_down(engine, pool, None, "this engine has no hook socket").await;
     };
     let Some(slug) = crate::core::base_path::workspace_id() else {
         let reason = "this engine has no gateway slug, so no public delivery path";
-        return out_of_service(engine, pool, reason).await;
+        return stand_down(engine, pool, None, reason).await;
     };
     let hooks = match WebhookStore::list(pool).await {
         Ok(hooks) => hooks,
@@ -162,28 +148,19 @@ async fn run_cycle(
             return undetermined(round, "the webhook list could not be read");
         }
     };
-    // The list is ordered by creation, so every cycle picks the same hook.
+    // INVARIANT: The list is ordered by creation, so every cycle picks the same hook.
     let Some(hook) = hooks.into_iter().find(|hook| hook.enabled) else {
-        return out_of_service(engine, pool, "no webhook is enabled").await;
+        return stand_down(engine, pool, None, "no webhook is enabled").await;
     };
-    let ingress = match funnel::public_ingress(hook_port).await {
-        funnel::FunnelState::Serving(ingress) => ingress,
-        funnel::FunnelState::NotServed => {
-            return out_of_service(engine, pool, "no funnel carries the hook port").await;
+    let stated = WEBHOOK_PUBLIC_URL.try_stored(pool).await;
+    let has_stated_url = matches!(&stated, Ok(Some(_)));
+    let ingress = match route::select_route(stated, || funnel::public_ingress(hook_port)).await {
+        Ok(Some(ingress)) => ingress,
+        Ok(None) => {
+            let reason = "no public webhook URL or funnel carries the hook port";
+            return stand_down(engine, pool, Some(&hook), reason).await;
         }
-        funnel::FunnelState::Unknown => {
-            return undetermined(round, "the funnel could not be read");
-        }
-    };
-
-    let declared = match declared_outage(pool).await {
-        Ok(declared) => declared,
-        Err(e) => {
-            // Unknown is neither healthy nor degraded. Emitting on a guess would
-            // duplicate a live warning or retract one that still holds.
-            log_legacy!("[WebhookIngress] The declared state could not be read: {e}");
-            return undetermined(round, "the declared state could not be read");
-        }
+        Err(reason) => return undetermined(round, reason),
     };
 
     let resolver = match resolver_client() {
@@ -194,11 +171,34 @@ async fn run_cycle(
         }
     };
 
-    let path = format!("/{slug}/{}", hook.id);
-    let found = match addresses_to_probe(dns::public_addresses(&resolver, &ingress.host).await) {
-        Ok(found) => found,
+    let found = match addresses_to_probe(
+        dns::public_addresses(&resolver, &ingress.host).await,
+        has_stated_url,
+    ) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let reason = "the public webhook URL has no public address";
+            return stand_down(engine, pool, Some(&hook), reason).await;
+        }
         Err(reason) => return undetermined(round, reason),
     };
+
+    let unverified = match declared_unverified(pool).await {
+        Ok(standing) => standing,
+        Err(e) => {
+            log_legacy!("[WebhookIngress] The unverified state could not be read: {e}");
+            return undetermined(round, "the unverified state could not be read");
+        }
+    };
+    let declared = match declared_outage(pool).await {
+        Ok(declared) => declared,
+        Err(e) => {
+            log_legacy!("[WebhookIngress] The declared state could not be read: {e}");
+            return undetermined(round, "the declared state could not be read");
+        }
+    };
+
+    let path = ingress.delivery_path(&slug, hook.id);
     let Some(addresses) = probe_each(&ingress, &path, &found).await else {
         return undetermined(round, "no probe token could be minted");
     };
@@ -224,9 +224,12 @@ async fn run_cycle(
     }
     let (decision, spell) = {
         let mut watch = watch();
+        watch.set_target(&ingress, &path);
         let decision = watch.record_cycle(&families, declared.as_ref(), slept);
         (decision, watch.record_sleep(slept))
     };
+
+    report_verification(&engine.event_bus, unverified, None).await;
 
     if let Some(spell) = spell {
         log_legacy!(
@@ -275,8 +278,6 @@ async fn run_cycle(
                 .await;
         }
         Decision::Recover => {
-            // `Recover` is only reached with a declaration in hand, and the
-            // recovered set is whatever that declaration named.
             let down = declared?;
             log_legacy!(
                 "[WebhookIngress] {}:{} recovered after {} seconds",
@@ -306,29 +307,22 @@ async fn run_cycle(
     None
 }
 
-/// The addresses this cycle can knock on, or the reason it can judge nothing.
-///
-/// Only `Found` yields a verdict. A hostname every resolver answered with no
-/// record, and a lookup nobody answered, are different facts, and neither one
-/// is a measurement of the ingress. So both stop the cycle.
-///
-/// They keep separate reasons, because a log has to name which one happened.
-fn addresses_to_probe(answer: dns::PublicAddresses) -> Result<Vec<std::net::IpAddr>, &'static str> {
+fn addresses_to_probe(
+    answer: dns::PublicAddresses,
+    has_stated_url: bool,
+) -> Result<Option<Vec<std::net::IpAddr>>, &'static str> {
     match answer {
-        dns::PublicAddresses::Found(found) => Ok(found),
+        dns::PublicAddresses::Found(found) => Ok(Some(found)),
+        dns::PublicAddresses::NoRecord if has_stated_url => Ok(None),
         dns::PublicAddresses::NoRecord => {
-            Err("the resolvers named no public address for the funnel host")
+            Err("the resolvers named no public address for the public webhook host")
         }
-        dns::PublicAddresses::Unknown => Err("the funnel hostname could not be resolved"),
+        dns::PublicAddresses::Unknown => Err("the public webhook hostname could not be resolved"),
     }
 }
 
-/// Probe every address, under a bearer minted for this cycle alone.
-///
-/// The token is minted here rather than at the top of the cycle, so it is live
-/// only while requests are in flight. `None` means none could be minted.
 async fn probe_each(
-    ingress: &funnel::PublicIngress,
+    ingress: &route::Route,
     path: &str,
     addresses: &[std::net::IpAddr],
 ) -> Option<Vec<AddressProbe>> {
@@ -348,7 +342,7 @@ async fn probe_each(
     Some(probe::probe_all(&target, addresses, probe::LocalRoutes::detect()).await)
 }
 
-/// This cycle measured nothing, so it pronounces nothing.
+/// INVARIANT: This cycle measured nothing, so it pronounces nothing.
 ///
 /// A health check must not call a path unreachable when it never reached for
 /// it. Every reason that lands here left the probe with no address to knock on.
@@ -361,14 +355,10 @@ fn undetermined(round: &mut Round, reason: &'static str) -> Option<&'static str>
     Some(reason)
 }
 
-/// The ingress is out of service, so no outage of it can still stand.
-///
-/// Emission is edge-triggered and only a completed cycle emits. Without this, a
-/// workspace that switched its funnel off would carry a red warning for good,
-/// with the outage age climbing behind it.
-async fn out_of_service(
+async fn stand_down(
     engine: &SharedEngine,
     pool: &PgPool,
+    unverified_hook: Option<&crate::core::webhooks::Webhook>,
     reason: &'static str,
 ) -> Option<&'static str> {
     watch().stand_down();
@@ -379,6 +369,15 @@ async fn out_of_service(
             return Some(reason);
         }
     };
+    let unverified = match declared_unverified(pool).await {
+        Ok(standing) => standing,
+        Err(e) => {
+            log_legacy!("[WebhookIngress] The unverified state could not be read: {e}");
+            return Some(reason);
+        }
+    };
+    report_verification(&engine.event_bus, unverified, unverified_hook).await;
+
     let Some(down) = declared else {
         return Some(reason);
     };
@@ -397,7 +396,6 @@ async fn out_of_service(
                 host: down.host,
                 port: down.port,
                 recovered_families: down.families,
-                // Nothing was probed, so both families read not-probed.
                 families: judge(&[]),
                 addresses: Vec::new(),
                 down_since: down.down_since.to_rfc3339(),
@@ -409,7 +407,54 @@ async fn out_of_service(
     Some(reason)
 }
 
-/// The check's memory. Hold the guard for an update alone, never across an
+/// The hook named by the standing workspace-wide declaration.
+#[derive(Debug, Deserialize)]
+pub struct UnverifiedIngress {
+    webhook_id: String,
+    webhook_name: String,
+}
+
+pub async fn declared_unverified(pool: &PgPool) -> Result<Option<UnverifiedIngress>, sqlx::Error> {
+    let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT event_type, payload->'data' FROM events \
+         WHERE event_type IN ('WebhookIngressUnverified', 'WebhookIngressVerified') \
+         ORDER BY created DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    match row {
+        Some((kind, data)) if kind == "WebhookIngressUnverified" => serde_json::from_value(data)
+            .map(Some)
+            .map_err(|e| sqlx::Error::Decode(Box::new(e))),
+        _ => Ok(None),
+    }
+}
+
+async fn report_verification(
+    bus: &crate::engine::event_bus::EventBus,
+    standing: Option<UnverifiedIngress>,
+    missing_route: Option<&crate::core::webhooks::Webhook>,
+) {
+    let event = match (standing, missing_route) {
+        (None, Some(hook)) => SystemEvent::WebhookIngressUnverified {
+            webhook_id: hook.id.to_string(),
+            webhook_name: hook.name.clone(),
+        },
+        (Some(declared), None) => SystemEvent::WebhookIngressVerified {
+            webhook_id: declared.webhook_id,
+            webhook_name: declared.webhook_name,
+        },
+        _ => return,
+    };
+    bus.emit_or_log(
+        BusEvent::System(event),
+        "[WebhookIngress] verification edge",
+    )
+    .await;
+}
+
+/// INVARIANT: The check's memory. Hold the guard for an update alone, never across an
 /// await.
 fn watch() -> MutexGuard<'static, Watch> {
     WATCH.lock().unwrap_or_else(|e| e.into_inner())
@@ -419,12 +464,12 @@ impl Watch {
     const fn new() -> Self {
         Self {
             last_cycle: None,
+            last_target: None,
             last_round_end: None,
             spell: Duration::ZERO,
         }
     }
 
-    /// Start a tick, measured from where the last one ended.
     fn begin_round(&self) -> Round {
         Round {
             previous_end: self.last_round_end,
@@ -433,7 +478,19 @@ impl Watch {
         }
     }
 
-    /// Fold a probed round's reading into the debounce, and decide.
+    fn set_target(&mut self, ingress: &route::Route, path: &str) {
+        if self
+            .last_target
+            .as_ref()
+            .is_some_and(|(last, last_path)| last == ingress && last_path == path)
+        {
+            return;
+        }
+        self.last_cycle = None;
+        self.last_target = Some((ingress.clone(), path.to_string()));
+    }
+
+    /// INVARIANT: Fold a probed round's reading into the debounce, and decide.
     ///
     /// A round the computer slept through breaks the chain and can only
     /// recover. Its failures are the sleep's, not the ingress's.
@@ -461,10 +518,6 @@ impl Watch {
         decision
     }
 
-    /// Fold a probed round's sleep into the spell.
-    ///
-    /// An awake round closes the spell. It returns the spell when that was long
-    /// enough to report, so a night of dark wakes is said once, in the morning.
     fn record_sleep(&mut self, slept: Option<Duration>) -> Option<Duration> {
         match slept {
             Some(slept) => {
@@ -476,27 +529,23 @@ impl Watch {
         }
     }
 
-    /// A round that could not probe breaks the chain, and carries the spell
-    /// on without closing it.
     fn measured_nothing(&mut self, slept: Option<Duration>) {
         self.last_cycle = None;
         self.carry_sleep(slept);
     }
 
-    /// Add a round's sleep to the spell without closing it.
     fn carry_sleep(&mut self, slept: Option<Duration>) {
         self.spell = self.spell.saturating_add(slept.unwrap_or_default());
     }
 
-    /// Nothing is being protected, so nothing is debounced and no delivery
-    /// was lost to a sleep.
     fn stand_down(&mut self) {
         self.last_cycle = None;
+        self.last_target = None;
         self.spell = Duration::ZERO;
     }
 }
 
-/// The current outage, as the timeline records it.
+/// INVARIANT: The current outage, as the timeline records it.
 ///
 /// The scheduler reads the families to debounce against. The read route behind
 /// the Webhooks page reads the rest, so both surfaces describe one declaration.
@@ -511,14 +560,11 @@ pub struct DeclaredOutage {
     pub host: String,
     pub port: u16,
     pub families: Vec<Family>,
-    /// What each address answered when the outage was declared. This is the
-    /// diagnosis, so the page can hand a reader more than "it is down".
     pub addresses: Vec<AddressProbe>,
     pub down_since: chrono::DateTime<chrono::Utc>,
     pub down_secs: i64,
 }
 
-/// The `WebhookIngressDegraded` fields this engine reads back off the timeline.
 #[derive(Debug, Deserialize)]
 struct DegradedPayload {
     webhook_id: String,
@@ -526,7 +572,7 @@ struct DegradedPayload {
     host: String,
     port: u16,
     degraded_families: Vec<Family>,
-    /// Filled by `parse_declaration`, never by this derive.
+    /// INVARIANT: Filled by `parse_declaration`, never by this derive.
     ///
     /// It is the only descriptive field here, and the rest decide whether an
     /// outage stands. A payload this engine cannot fully read must therefore
@@ -536,13 +582,6 @@ struct DegradedPayload {
     addresses: Vec<AddressProbe>,
 }
 
-/// Read the newest ingress declaration, whichever webhook it named.
-///
-/// Global on purpose. The ingress is one funnel, and the hook is only the probe
-/// target. A declaration therefore survives the probed hook being deleted.
-///
-/// Postgres computes the age, per ADR 0053. Subtracting a host clock from a
-/// database timestamp is how a drifting dev clock reports a negative outage.
 pub async fn declared_outage(pool: &PgPool) -> Result<Option<DeclaredOutage>, sqlx::Error> {
     type Row = (
         String,
@@ -578,7 +617,7 @@ pub async fn declared_outage(pool: &PgPool) -> Result<Option<DeclaredOutage>, sq
     )
 }
 
-/// The outage a stored payload declares.
+/// INVARIANT: The outage a stored payload declares.
 ///
 /// A recovery declares nothing. So does a degraded event naming no family,
 /// which cannot happen but would otherwise pin an outage nothing can retract.
@@ -594,8 +633,6 @@ fn parse_declaration(event_type: &str, data: &serde_json::Value) -> Option<Degra
     if payload.degraded_families.is_empty() {
         return None;
     }
-    // All or nothing, on purpose. A half-read list would name two of three
-    // addresses under a heading promising every one of them.
     payload.addresses = data
         .get("addresses")
         .and_then(|addresses| serde_json::from_value(addresses.clone()).ok())
@@ -603,10 +640,6 @@ fn parse_declaration(event_type: &str, data: &serde_json::Value) -> Option<Degra
     Some(payload)
 }
 
-/// The client that asks the public resolvers.
-///
-/// No pinned address, because both endpoints are IP literals already. Proxies
-/// are off, so nothing local can answer for them.
 fn resolver_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
@@ -614,7 +647,7 @@ fn resolver_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-/// The port the gateway's hook socket listens on.
+/// INVARIANT: The port the gateway's hook socket listens on.
 ///
 /// The gateway hands it over in `LUCIDOS_HOOK_PORT` when it spawns this engine,
 /// so the two cannot disagree about it.
@@ -622,7 +655,6 @@ fn configured_hook_port() -> Option<u16> {
     hook_port_from(std::env::var("LUCIDOS_HOOK_PORT").ok().as_deref())
 }
 
-/// Read the handed-over port. Anything unusable means there is no hook socket.
 fn hook_port_from(configured: Option<&str>) -> Option<u16> {
     match configured?.trim().parse::<u16>() {
         Ok(0) | Err(_) => None,
@@ -630,7 +662,7 @@ fn hook_port_from(configured: Option<&str>) -> Option<u16> {
     }
 }
 
-/// The families this host could not send for, in canonical order.
+/// INVARIANT: The families this host could not send for, in canonical order.
 ///
 /// They earn a log line because nothing else reports them. Such a family reads
 /// `not-probed`, so no event carries it and the page draws nothing. Without the
@@ -646,7 +678,6 @@ fn local_egress_families(addresses: &[AddressProbe]) -> Vec<Family> {
     out
 }
 
-/// The degraded families, for a log line.
 fn family_list(families: &[Family]) -> String {
     families
         .iter()
@@ -664,16 +695,62 @@ mod tests {
     use crate::core::webhook_ingress::Verdict;
     use std::time::Instant;
 
+    #[tokio::test]
+    async fn unverified_edges_read_back_after_the_watch_is_recreated() {
+        use crate::engine::event_bus::EventBus;
+        use crate::test_support::{setup_test_db, teardown_test_db};
+
+        let (pool, db) = setup_test_db().await;
+        let (bus, _) = EventBus::new(pool.clone());
+        let (hook, _) = WebhookStore::create(
+            &pool,
+            &bus,
+            "Delivery",
+            "DeliveryArrived",
+            crate::core::webhooks::WebhookConfig::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..2 {
+            let mut watch = Watch::new();
+            watch.stand_down();
+            report_verification(&bus, declared_unverified(&pool).await.unwrap(), Some(&hook)).await;
+        }
+        let standing = declared_unverified(&pool).await.unwrap().unwrap();
+        assert_eq!(standing.webhook_id, hook.id.to_string());
+        assert_eq!(standing.webhook_name, hook.name);
+        report_verification(&bus, Some(standing), None).await;
+        assert!(declared_unverified(&pool).await.unwrap().is_none());
+
+        let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM events WHERE event_type IN \
+             ('WebhookIngressUnverified', 'WebhookIngressVerified') ORDER BY created",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            ["WebhookIngressUnverified", "WebhookIngressVerified"].map(|kind| {
+                serde_json::json!({
+                    "type": kind,
+                    "data": { "webhook_id": hook.id.to_string(), "webhook_name": hook.name },
+                })
+            }),
+        );
+        teardown_test_db(&db).await;
+    }
+
     #[test]
     fn the_check_runs_every_fifteen_minutes() {
-        // Six fields, seconds first.
         assert_eq!(WEBHOOK_INGRESS_CRON, "0 */15 * * * *");
         assert_eq!(WEBHOOK_INGRESS_CRON.split_whitespace().count(), 6);
     }
 
     #[test]
     fn a_port_this_engine_cannot_use_means_there_is_nothing_to_probe() {
-        // Zero is what the gateway hands over when it runs no hook socket.
         assert_eq!(hook_port_from(Some("5261")), Some(5261));
         assert_eq!(hook_port_from(Some(" 5261 ")), Some(5261));
         assert_eq!(hook_port_from(Some("0")), None);
@@ -685,8 +762,6 @@ mod tests {
 
     #[test]
     fn a_family_this_host_could_not_send_for_still_reaches_the_log() {
-        // The one reading nothing else reports. It emits no event and draws no
-        // bar, so a silent cycle would look identical to a healthy one.
         let blocked = |address: &str, family| AddressProbe {
             address: address.into(),
             family,
@@ -700,7 +775,6 @@ mod tests {
             blocked("203.0.113.8", Family::Ipv4),
         ];
 
-        // Canonical order and one entry per family, because the line names them.
         assert_eq!(
             local_egress_families(&addresses),
             vec![Family::Ipv4, Family::Ipv6]
@@ -710,7 +784,6 @@ mod tests {
             "IPv4 and IPv6"
         );
 
-        // A cycle that measured something says nothing about local egress.
         let healthy = vec![AddressProbe {
             address: "203.0.113.7".into(),
             family: Family::Ipv4,
@@ -721,7 +794,6 @@ mod tests {
         assert!(local_egress_families(&healthy).is_empty());
     }
 
-    /// A stored payload, with the families under test.
     fn stored(families: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "webhook_id": "6f1c0f3e-0000-4000-8000-000000000001",
@@ -737,20 +809,12 @@ mod tests {
         let degraded = stored(serde_json::json!(["ipv4"]));
         let parsed = parse_declaration("WebhookIngressDegraded", &degraded).expect("an outage");
         assert_eq!(parsed.degraded_families, vec![Family::Ipv4]);
-        // `stored` carries no `addresses` key, which is what a declaration made
-        // before this engine read that field looks like. It must still parse: a
-        // whole-payload failure would strand a live outage nothing can retract.
         assert!(parsed.addresses.is_empty());
-        // A recovery retracts, so it declares nothing.
         assert!(parse_declaration("WebhookIngressRecovered", &degraded).is_none());
     }
 
     #[test]
     fn an_unreadable_address_costs_the_diagnosis_and_not_the_outage() {
-        // A stage a later engine added, read back after a downgrade. The events
-        // table is append-only, so that row outlives the version that wrote it.
-        // Dropping the declaration over it would clear the bar on a path that
-        // is still down, and no later cycle would ever retract it.
         let mut data = stored(serde_json::json!(["ipv4"]));
         data["addresses"] = serde_json::json!([
             { "address": "203.0.113.7", "family": "ipv4", "stage": "from-the-future",
@@ -780,8 +844,6 @@ mod tests {
 
     #[test]
     fn a_declaration_reads_back_off_its_own_wire_shape() {
-        // The debounce compares the two family sets for equality, so a payload
-        // that did not round trip would re-declare the same outage every cycle.
         let probed = AddressProbe {
             address: "203.0.113.7".into(),
             family: Family::Ipv4,
@@ -810,12 +872,9 @@ mod tests {
         assert_eq!(parsed.host, "node.tailnet.ts.net");
         assert_eq!(parsed.port, 8443);
         assert_eq!(parsed.webhook_name, "github-ci");
-        // The diagnosis survives the round trip, so the page and the Discuss
-        // prompt can state what each address answered.
         assert_eq!(parsed.addresses, vec![probed]);
     }
 
-    /// What one cycle read, in the order every payload lists the families.
     fn reading(ipv4: Verdict, ipv6: Verdict) -> Vec<FamilyVerdict> {
         Family::BOTH
             .iter()
@@ -830,26 +889,23 @@ mod tests {
     }
 
     #[test]
-    fn a_resolution_that_measured_nothing_judges_nothing() {
-        // The false alarm this replaced: an empty address list became a verdict
-        // of degraded over both families, for a funnel that was answering.
-        // Nothing was sent, so there is nothing to pronounce on.
-        assert!(addresses_to_probe(dns::PublicAddresses::NoRecord).is_err());
-        assert!(addresses_to_probe(dns::PublicAddresses::Unknown).is_err());
-        // The two stay apart, so a log says which of them happened.
+    fn a_stated_route_without_a_public_address_is_unverified() {
+        use dns::PublicAddresses::{Found, NoRecord, Unknown};
+
+        assert_eq!(addresses_to_probe(NoRecord, true), Ok(None));
         assert_ne!(
-            addresses_to_probe(dns::PublicAddresses::NoRecord).unwrap_err(),
-            addresses_to_probe(dns::PublicAddresses::Unknown).unwrap_err()
+            addresses_to_probe(NoRecord, false).unwrap_err(),
+            addresses_to_probe(Unknown, false).unwrap_err(),
         );
+        assert!(addresses_to_probe(Unknown, true).is_err());
 
         let found = vec!["203.0.113.7".parse().expect("test address parses")];
         assert_eq!(
-            addresses_to_probe(dns::PublicAddresses::Found(found.clone())),
-            Ok(found)
+            addresses_to_probe(Found(found.clone()), true),
+            Ok(Some(found))
         );
     }
 
-    /// A standing declaration over the given families.
     fn standing(families: Vec<Family>) -> DeclaredOutage {
         DeclaredOutage {
             webhook_id: "6f1c0f3e-0000-4000-8000-000000000001".into(),
@@ -865,13 +921,10 @@ mod tests {
 
     const AWAKE: Option<Duration> = None;
 
-    /// A sleep, as `host_sleep::slept` reports one.
     fn asleep(minutes: u64) -> Option<Duration> {
         Some(Duration::from_secs(minutes * 60))
     }
 
-    /// Both clocks at `wall` (UTC), with `awake_secs` of monotonic time since
-    /// `origin`.
     fn clock(origin: Instant, wall: &str, awake_secs: u64) -> ClockReading {
         let wall = chrono::DateTime::parse_from_rfc3339(wall).expect("test time parses");
         ClockReading {
@@ -880,7 +933,6 @@ mod tests {
         }
     }
 
-    /// What a round between these readings slept, on this check's schedule.
     fn slept_through(
         previous_end: Option<ClockReading>,
         start: ClockReading,
@@ -901,8 +953,6 @@ mod tests {
         assert_eq!(SLEEP_WORTH_REPORTING, Duration::from_secs(30 * 60));
     }
 
-    /// The debounce on an awake timeline. What each reading means is settled in
-    /// `core::webhook_ingress`; this covers the threading.
     #[test]
     fn two_failures_declare_an_outage_and_one_success_retracts_it() {
         let down = reading(Verdict::Degraded, Verdict::Healthy);
@@ -912,7 +962,6 @@ mod tests {
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Nothing);
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Declare);
         let ipv4_down = standing(vec![Family::Ipv4]);
-        // Still down, and already said so.
         assert_eq!(
             watch.record_cycle(&down, Some(&ipv4_down), AWAKE),
             Decision::Nothing
@@ -921,19 +970,13 @@ mod tests {
             watch.record_cycle(&up, Some(&ipv4_down), AWAKE),
             Decision::Recover
         );
-        // Nothing is retracted twice.
         assert_eq!(watch.record_cycle(&up, None, AWAKE), Decision::Nothing);
 
-        // A cycle nobody could read breaks the chain, so two failures either
-        // side of it are not consecutive.
         let mut watch = Watch::new();
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Nothing);
         watch.measured_nothing(AWAKE);
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Nothing);
 
-        // The same cycle while an outage stands. `run_cycle` returns before
-        // `record_cycle` is reached, so the declaration is neither repeated nor
-        // retracted, and the cycle after it re-declares nothing.
         let mut watch = Watch::new();
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Nothing);
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Declare);
@@ -946,8 +989,6 @@ mod tests {
 
     #[test]
     fn a_round_that_slept_mid_probe_declares_nothing() {
-        // The probe failed because the lid closed under it, not because the
-        // funnel died.
         let down = reading(Verdict::Degraded, Verdict::Healthy);
         let mut watch = Watch::new();
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Nothing);
@@ -955,26 +996,20 @@ mod tests {
             watch.record_cycle(&down, None, asleep(14)),
             Decision::Nothing
         );
-        // Awake again, the count starts over, and two clean failures declare.
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Nothing);
         assert_eq!(watch.record_cycle(&down, None, AWAKE), Decision::Declare);
     }
 
     #[test]
     fn the_two_false_outages_of_that_night_are_not_declared() {
-        // A Mac with `pmset sleep 1`, waking for about 45 seconds every quarter
-        // hour. Times are UTC, two hours behind the Oslo times in the report.
         let origin = Instant::now();
         let down = reading(Verdict::Degraded, Verdict::Healthy);
 
-        // A dark-wake round fails as the network drops under it.
         let mut watch = Watch::new();
         let first_end = clock(origin, "2026-10-05T02:30:40Z", 35);
         let first = slept_through(None, clock(origin, "2026-10-05T02:30:05Z", 0), first_end);
         assert_eq!(first, AWAKE);
         assert_eq!(watch.record_cycle(&down, None, first), Decision::Nothing);
-        // The next dark wake's round fails too. It declared at 04:49:26 Oslo,
-        // eight seconds after sleep entered.
         let second = slept_through(
             Some(first_end),
             clock(origin, "2026-10-05T02:48:50Z", 75),
@@ -983,8 +1018,6 @@ mod tests {
         assert!(second.is_some(), "the two rounds sit in different wakes");
         assert_eq!(watch.record_cycle(&down, None, second), Decision::Nothing);
 
-        // A failure in one wake, then the missed 07:15 tick fired by the
-        // 07:25:04 DarkWake. It declared at 07:25:51 Oslo.
         let mut watch = Watch::new();
         let first_end = clock(origin, "2026-10-05T05:00:40Z", 35);
         let first = slept_through(None, clock(origin, "2026-10-05T05:00:05Z", 0), first_end);
@@ -1008,7 +1041,6 @@ mod tests {
         let one = slept_through(None, clock(origin, "2026-10-05T10:00:00Z", 0), one_end);
         assert_eq!(watch.record_cycle(&down, None, one), Decision::Nothing);
 
-        // On time, but the machine slept for most of the quarter hour before.
         let two_end = clock(origin, "2026-10-05T10:15:20Z", 80);
         let two = slept_through(
             Some(one_end),
@@ -1018,7 +1050,6 @@ mod tests {
         assert!(two.is_some());
         assert_eq!(watch.record_cycle(&down, None, two), Decision::Nothing);
 
-        // Awake since: round three is strike one, round four declares.
         let three_end = clock(origin, "2026-10-05T10:30:20Z", 980);
         let three = slept_through(
             Some(two_end),
@@ -1038,7 +1069,6 @@ mod tests {
 
     #[test]
     fn a_round_that_slept_still_recovers_on_an_answer() {
-        // Sleep can only take answers away, so a 401 is proof whenever it came.
         let ipv4_down = standing(vec![Family::Ipv4]);
         let mut watch = Watch::new();
         assert_eq!(
@@ -1049,7 +1079,6 @@ mod tests {
             ),
             Decision::Recover
         );
-        // A failure in a round that slept neither repeats nor retracts.
         assert_eq!(
             watch.record_cycle(
                 &reading(Verdict::Degraded, Verdict::Healthy),
@@ -1066,7 +1095,6 @@ mod tests {
         for _ in 0..30 {
             assert_eq!(watch.record_sleep(asleep(14)), None);
         }
-        // A wake where the funnel could not be read still adds to the spell.
         watch.measured_nothing(asleep(14));
 
         assert_eq!(
@@ -1087,7 +1115,6 @@ mod tests {
 
     #[test]
     fn nothing_to_protect_forgets_the_spell() {
-        // No hook or no funnel, so no delivery could have been lost.
         let mut watch = Watch::new();
         assert_eq!(watch.record_sleep(asleep(120)), None);
         watch.stand_down();

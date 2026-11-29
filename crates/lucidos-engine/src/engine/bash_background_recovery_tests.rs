@@ -5,8 +5,6 @@ use crate::engine::event_wait::{catch_up_from_watermark, LiveWait};
 use crate::engine::thread_events::ActorMode;
 use crate::test_support::{seed_thread_event, setup_test_db, teardown_test_db};
 
-/// A thread the projection knows about. The sweep inner-joins
-/// `thread_summaries`, and `BackgroundBashStarted` creates no row of its own.
 async fn seed_thread(bus: &EventBus, thread_id: Uuid) {
     seed_thread_event(
         bus,
@@ -30,11 +28,6 @@ async fn seed_thread(bus: &EventBus, thread_id: Uuid) {
     .await;
 }
 
-/// Spawn a background task, as the event store records it.
-///
-/// `timeout_secs` doubles as the watchdog bound the sweep tests against: a `0`
-/// budget puts the row past its own deadline the instant it is written, with no
-/// clock to manipulate and nothing to sleep through.
 async fn seed_started(
     bus: &EventBus,
     thread_id: Uuid,
@@ -56,9 +49,6 @@ async fn seed_started(
     started_at
 }
 
-/// The lookup `execute_bash_output_tool` falls back to when the registry has
-/// nothing. Written out rather than called, because the point of the assertion
-/// is that the emitted row satisfies those exact predicates.
 async fn bash_output_fallback_finds(pool: &sqlx::PgPool, thread_id: Uuid, task_id: &str) -> bool {
     let row: Option<(serde_json::Value,)> = sqlx::query_as(
         "SELECT payload FROM events \
@@ -75,11 +65,6 @@ async fn bash_output_fallback_finds(pool: &sqlx::PgPool, thread_id: Uuid, task_i
     row.is_some()
 }
 
-// ── selection ───────────────────────────────────────────────────────
-
-/// THE regression, as the event store shows it. A release thread spawned a
-/// watcher, the engine restarted 15 minutes in, and that `task_id` kept a
-/// `BackgroundBashStarted` row and nothing else forever.
 #[tokio::test]
 async fn a_started_task_with_no_completion_is_abandoned() {
     let (pool, db_name) = setup_test_db().await;
@@ -94,8 +79,6 @@ async fn a_started_task_with_no_completion_is_abandoned() {
     assert_eq!(found[0].thread_id, thread_id);
     assert_eq!(found[0].task_id, "task-alive");
     assert_eq!(found[0].command, "./scripts/release.sh -y 0.31.0");
-    // Read off the payload, not synthesized, so the settled event reports the
-    // task's real start rather than the boot it was discovered at.
     assert_eq!(
         found[0].started_at.timestamp_millis(),
         started_at.timestamp_millis(),
@@ -138,15 +121,6 @@ async fn a_task_that_reached_its_completion_is_not_abandoned() {
     teardown_test_db(&db_name).await;
 }
 
-/// **A task past its own watchdog deadline is settled too**, and the ordering
-/// pins it: `task-expired` was written with a zero budget, so it is already
-/// past its deadline when the sweep looks.
-///
-/// An earlier draft bounded the sweep at that deadline, to keep the first boot
-/// after this shipped from writing rows onto long-finished threads. It bought
-/// a one-time tidiness with a permanent hole: an engine down longer than the
-/// budget left the task unsettled forever, and its wait then expired blaming
-/// the deadline. That is the stall the whole module removes.
 #[tokio::test]
 async fn a_task_past_its_own_watchdog_deadline_is_settled_too() {
     let (pool, db_name) = setup_test_db().await;
@@ -165,8 +139,6 @@ async fn a_task_past_its_own_watchdog_deadline_is_settled_too() {
     teardown_test_db(&db_name).await;
 }
 
-/// Same exclusion as `lost_wait_reentries`. Reviving a thread the user threw away
-/// is the archive-curtain problem in another costume.
 #[tokio::test]
 async fn a_discarded_threads_task_is_left_alone() {
     let (pool, db_name) = setup_test_db().await;
@@ -187,15 +159,6 @@ async fn a_discarded_threads_task_is_left_alone() {
     teardown_test_db(&db_name).await;
 }
 
-// ── what the settled event buys ─────────────────────────────────────
-
-/// The two things the emit has to earn, plus the guard against doing it twice.
-///
-/// `bash_output`'s persisted fallback binds `aggregate_id` to the thread and
-/// `payload->>'task_id'` to the id. A row missing either is one the drain still
-/// calls `unknown task_id`. And the anti-join is the whole idempotency story
-/// between the boot sweep and the teardown emit: once the completion exists, a
-/// second pass must see nothing.
 #[tokio::test]
 async fn the_settled_completion_is_found_by_the_drain_and_settles_the_task() {
     let (pool, db_name) = setup_test_db().await;
@@ -231,11 +194,6 @@ async fn the_settled_completion_is_found_by_the_drain_and_settles_the_task() {
     teardown_test_db(&db_name).await;
 }
 
-/// The stall itself. A wait armed by `arm_wait_for_running_background_tasks`
-/// is conditioned on `BackgroundBashCompleted{task_id}`, and until the sweep
-/// existed nothing could ever satisfy it. The boot rebuild runs this exact
-/// catch-up scan over every wait it re-derives. A match here is the thread
-/// re-opening at boot rather than at its deadline.
 #[tokio::test]
 async fn the_settled_completion_resolves_the_wait_armed_on_that_task() {
     let (pool, db_name) = setup_test_db().await;
@@ -298,9 +256,6 @@ async fn the_settled_completion_resolves_the_wait_armed_on_that_task() {
     teardown_test_db(&db_name).await;
 }
 
-/// A wait scoped to a DIFFERENT task must not be spent by this one. The whole
-/// reason the engine conditions on `task_id` is that an unconditioned
-/// subscription fires on any background task finishing anywhere.
 #[tokio::test]
 async fn a_settled_completion_does_not_resolve_another_tasks_wait() {
     let (pool, db_name) = setup_test_db().await;
@@ -348,15 +303,6 @@ async fn a_settled_completion_does_not_resolve_another_tasks_wait() {
     teardown_test_db(&db_name).await;
 }
 
-// ── the live-task guard ─────────────────────────────────────────────
-
-/// **The sweep must never settle a task this process is still running.** Doing
-/// so resolves its wait mid-flight and makes the next drain report a finished
-/// task that is still building.
-///
-/// Unreachable at boot, where the registry starts empty. So it is tested here
-/// rather than left inline in the engine method. There it could be deleted
-/// with the whole suite still green.
 #[tokio::test]
 async fn a_task_this_process_is_running_is_not_settleable() {
     let reg = crate::engine::bash_background::BackgroundBashRegistry::new();
@@ -394,8 +340,6 @@ async fn a_task_this_process_is_running_is_not_settleable() {
     reg.kill(&live).await;
 }
 
-/// A task the registry holds but has FINISHED is settleable. It is not running,
-/// so the guard has nothing to protect, and its own watcher may never have run.
 #[tokio::test]
 async fn a_finished_task_in_the_registry_is_still_settleable() {
     let reg = crate::engine::bash_background::BackgroundBashRegistry::new();
@@ -424,10 +368,6 @@ async fn a_finished_task_in_the_registry_is_still_settleable() {
     assert_eq!(settleable(&reg, candidates).await.len(), 1);
 }
 
-// ── the event's own shape ───────────────────────────────────────────
-
-/// No status was reaped, so none is invented. `exit_code: 0` on a task the
-/// engine killed would read as a clean success to every consumer.
 #[test]
 fn an_abandoned_completion_claims_no_exit_status() {
     let event = abandoned_completion(
@@ -459,16 +399,8 @@ fn an_abandoned_completion_claims_no_exit_status() {
     assert_eq!(stderr, ENGINE_CRASHED_NOTE);
 }
 
-/// **Neither note promises the work stopped**, and that restraint is the
-/// point. After a crash no destructor ran at all. After a teardown the kill
-/// reached the task's process group, but not a process that detached into its
-/// own session. Telling an agent "nothing is running, re-run it" in either
-/// case starts a second release beside the first.
 #[test]
 fn neither_note_promises_the_work_stopped() {
-    // Neither promises the work stopped, and for different reasons. The crash
-    // path ran no destructor at all; the teardown's SIGKILL reaches the task's
-    // process group but not a process that detached into its own session.
     assert!(ENGINE_STOPPED_NOTE.contains("it killed this task"));
     assert!(
         ENGINE_STOPPED_NOTE.contains("may still be running"),

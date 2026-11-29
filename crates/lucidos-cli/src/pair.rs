@@ -112,8 +112,11 @@ pub fn cmd_pair(args: PairArgs<'_>) -> Result<(), BoxError> {
 fn awaiting_owner_note(kind: &str) -> String {
     format!(
         "\n  A device is already paired here, so the new {kind} waits until you tap\n  \
-         Allow under Settings -> Access on a paired device. If no paired device\n  \
-         works any more, run `lucidos devices revoke --all` and pair again.\n"
+         Allow under Settings -> Access on any paired device, such as a browser\n  \
+         paired on this computer. A code started from a paired device's own\n  \
+         Settings -> Access needs no Allow at all. Never move or edit the\n  \
+         gateway's files to skip this. If no paired device works any more, run\n  \
+         `lucidos devices revoke --all` and pair again.\n"
     )
 }
 
@@ -121,6 +124,7 @@ fn awaiting_owner_note(kind: &str) -> String {
 pub struct Grants {
     pub manage: bool,
     pub control: bool,
+    pub admin: bool,
 }
 
 pub fn cmd_pair_gateway(
@@ -156,14 +160,19 @@ pub fn cmd_pair_gateway(
     if grants.control {
         request = request.query(&[("control", "true")]);
     }
+    if grants.admin {
+        request = request.query(&[("admin", "true")]);
+    }
     let Minted { code, minutes, .. } = mint(request)?;
 
     println!();
     println!("  Gateway pairing secret: {code}");
-    if grants.manage {
+    if grants.admin {
+        println!("  Devices on the other gateway may manage this gateway as a device paired here.");
+    } else if grants.manage {
         println!("  Devices on the other gateway may manage this gateway's users and devices.");
     }
-    if grants.control {
+    if grants.control && !grants.admin {
         println!(
             "  Devices on the other gateway may create, start, stop and restore this \
              gateway's workspaces."
@@ -674,6 +683,8 @@ mod tests {
         let note = awaiting_owner_note("gateway");
         assert!(note.contains("the new gateway waits"), "{note}");
         assert!(note.contains("lucidos devices revoke --all"), "{note}");
+        assert!(note.contains("any paired device"), "{note}");
+        assert!(note.contains("Never move or edit"), "{note}");
         assert!(note.lines().all(|l| l.chars().count() <= 80), "{note}");
     }
 }

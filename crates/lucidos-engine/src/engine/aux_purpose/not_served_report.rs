@@ -1,7 +1,3 @@
-//! Turns a provider's not-found answer into what the user sees: a
-//! `ModelNotServedObserved` event, which also moves later defaults, and a
-//! notification when a stored pick failed for good (ADR 0403).
-
 use async_trait::async_trait;
 use sqlx::PgPool;
 
@@ -14,12 +10,11 @@ use crate::llm::not_served::NOT_SERVED_WINDOW;
 use crate::llm::{ModelNotServed, NotServedReport};
 use crate::scheduler::notifications::{NavigateTarget, NavigateUi, Tap};
 
-/// Serializes the check and the emit, so two calls failing at once record one
+/// INVARIANT: Serializes the check and the emit, so two calls failing at once record one
 /// event and one notification. One engine serves a workspace, so a process
 /// lock is enough, and only a failure takes it.
 static REPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Reports one auxiliary call's not-found answers.
 pub(crate) struct NotServedRecorder {
     pub(crate) bus: EventBus,
     pub(crate) pool: PgPool,
@@ -30,7 +25,7 @@ pub(crate) struct NotServedRecorder {
 }
 
 impl NotServedRecorder {
-    /// Whether this provider, model and purpose already have a row inside the
+    /// INVARIANT: Whether this provider, model and purpose already have a row inside the
     /// window, with the same outcome. A call that moved on and one that failed
     /// count apart. So a failed stored pick still notifies after a default
     /// moved past the same model.
@@ -59,9 +54,6 @@ impl NotServedRecorder {
         })
     }
 
-    /// Who refused: the provider and model the router stamped, which differ
-    /// from `requested` when the router sent another generation. An unstamped
-    /// refusal falls back to the route `requested` takes.
     fn refused_by<'a>(
         &self,
         requested: &'a str,
@@ -146,9 +138,6 @@ impl NotServedReport for NotServedRecorder {
     }
 }
 
-/// The task `purpose` names in prose: its capture's section name, lower-cased
-/// and without the "Request" suffix ("Command Judge Request" reads "command
-/// judge").
 fn task_name(purpose: ContextPurpose) -> String {
     let section = purpose.section_name();
     section

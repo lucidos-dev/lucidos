@@ -91,6 +91,16 @@ describe('a late image above an unarmed reader', () => {
     detachGestures();
   });
 
+  it('leaves a small drag alone: a 2px scroll is a scroll, not growth', () => {
+    const { el, onScroll, detachGestures } = readerRestsAt(1320);
+
+    el.scrollTop = 1322;
+    onScroll();
+
+    expect(el.scrollTop).toBe(1322);
+    detachGestures();
+  });
+
   it('holds the line when an image grows in an earlier turn', () => {
     const { el, onResize, detachGestures } = readerRestsAt(1320);
     const lineBefore = el.blockRelTop('t2', READ_BLOCK);
@@ -135,6 +145,57 @@ describe('a late image above an unarmed reader', () => {
     onResize();
 
     expect(el.scrollTop).toBe(0);
+    detachGestures();
+  });
+
+  it('keeps Scroll to top at the top when WebKit settles the placement one pixel down', () => {
+    const viewport = mockContainer({ scrollHeight: 2400 });
+    let inserted = false;
+    const turn = (offset: () => number) => ({
+      getBoundingClientRect: () => ({
+        top: viewport.getBoundingClientRect().top + offset() - viewport.scrollTop,
+        height: 400,
+      }),
+    });
+    const older = turn(() => 0);
+    const first = turn(() => inserted ? 400 : 0);
+    const el = Object.assign(viewport, { children: [first] });
+    const scroller = el as unknown as HTMLElement;
+    const { onResize, detachGestures } = makeScrollObservers(scroller);
+    onResize();
+
+    markNavigationScroll(scroller, 1);
+    inserted = true;
+    el.children.unshift(older);
+    onResize();
+
+    expect(el.scrollTop).toBe(1);
+    detachGestures();
+  });
+
+  it('keeps Scroll to top at the top when a small scroll follows a same-offset placement over new turns', () => {
+    const viewport = mockContainer({ scrollHeight: 2400 });
+    let inserted = false;
+    const turn = (offset: () => number) => ({
+      getBoundingClientRect: () => ({
+        top: viewport.getBoundingClientRect().top + offset() - viewport.scrollTop,
+        height: 400,
+      }),
+    });
+    const older = turn(() => 0);
+    const first = turn(() => inserted ? 400 : 0);
+    const el = Object.assign(viewport, { children: [first] });
+    const scroller = el as unknown as HTMLElement;
+    const { onScroll, onResize, detachGestures } = makeScrollObservers(scroller);
+    onResize();
+
+    inserted = true;
+    el.children.unshift(older);
+    markNavigationScroll(scroller, 0);
+    el.scrollTop = 2;
+    onScroll();
+
+    expect(el.scrollTop).toBe(2);
     detachGestures();
   });
 

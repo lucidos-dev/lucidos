@@ -1,9 +1,3 @@
-//! DB-backed tests for the command-guard permission lane (ADR 0002, Phase 2):
-//! the projection status flips, the new-message supersede path, and the
-//! restart orphan-recovery sweep. The pure classifier / allow-pattern /
-//! allowlist-file logic is unit-tested in `engine::command_guard` and
-//! `engine::command_permission`.
-
 use super::*;
 use crate::engine::cc_permission::{DedupKey, PermissionAnswer, PermissionEntry, PermissionState};
 use crate::engine::command_permission::{
@@ -12,8 +6,6 @@ use crate::engine::command_permission::{
 };
 use std::sync::Mutex;
 
-/// Seed a chat thread by emitting a `MessageReceived`, so a `thread_summaries`
-/// row exists for the projection assertions below.
 async fn seed_chat_thread(bus: &EventBus, thread_id: Uuid) {
     emit_thread_message(bus, thread_id, None, "run a command").await;
 }
@@ -60,8 +52,6 @@ async fn command_resolved_count(pool: &PgPool, request_id: &str) -> i64 {
     .unwrap()
 }
 
-/// The request flips the chat thread to `waiting_for_user_answer`; the
-/// resolution flips it back to `running`. Mirrors the CC permission projection.
 #[tokio::test]
 async fn command_permission_request_waits_then_resolution_clears() {
     let (pool, db_name) = setup_test_db().await;
@@ -102,8 +92,6 @@ async fn command_permission_request_waits_then_resolution_clears() {
     teardown_test_db(&db_name).await;
 }
 
-/// Engine restart with an unresolved `CommandPermissionRequested`: the recovery
-/// sweep emits exactly one paired resolution and clears the waiting status.
 #[tokio::test]
 async fn startup_resolves_orphan_command_permission_request() {
     let (pool, db_name) = setup_test_db().await;
@@ -144,7 +132,6 @@ async fn startup_resolves_orphan_command_permission_request() {
     teardown_test_db(&db_name).await;
 }
 
-/// Already-resolved requests are not re-resolved on restart (no duplicate log).
 #[tokio::test]
 async fn startup_skips_already_resolved_command_permission() {
     let (pool, db_name) = setup_test_db().await;
@@ -181,8 +168,6 @@ async fn startup_skips_already_resolved_command_permission() {
     teardown_test_db(&db_name).await;
 }
 
-/// Typing a new message while parked on a command card supersedes it: the
-/// in-process waiter is unblocked as withdrawn and a Resolved is emitted.
 #[tokio::test]
 async fn superseded_resolves_pending_command_permission_and_unblocks_waiter() {
     let (pool, db_name) = setup_test_db().await;
@@ -191,7 +176,6 @@ async fn superseded_resolves_pending_command_permission_and_unblocks_waiter() {
     seed_chat_thread(&bus, thread_id).await;
     emit_command_request(&bus, thread_id, "req-super").await;
 
-    // Register a matching in-memory waiter, as the agentic loop would.
     let pending = Mutex::new(PermissionState::default());
     let mut waiter = {
         let mut state = pending.lock().unwrap();
@@ -214,13 +198,11 @@ async fn superseded_resolves_pending_command_permission_and_unblocks_waiter() {
 
     resolve_pending_command_permissions_as_superseded(&pool, &bus, &pending, thread_id, None).await;
 
-    // Waiter woken, and told nobody decided.
     assert_eq!(
         waiter.recv().await.unwrap(),
         PermissionAnswer::Withdrawn(SUPERSEDED_REASON),
         "supersede must unblock the parked loop without reading as a user deny"
     );
-    // Resolution persisted; status cleared.
     assert_eq!(command_resolved_count(&pool, "req-super").await, 1);
     assert_eq!(status_of(&pool, thread_id).await, "running");
 

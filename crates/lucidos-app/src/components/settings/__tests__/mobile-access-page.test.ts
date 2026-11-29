@@ -19,8 +19,7 @@ describe('Mobile Access reachability', () => {
   const page = stripComments(PAGE);
 
   it('still lists the entry, rather than having quietly lost it', () => {
-    expect(nav).toContain(`case 'access': return accessSection();`);
-    expect(nav).toContain('<MobileAccessPage />');
+    expect(nav).toContain(`case 'access': return <GatewayAccessPage />;`);
   });
 
   it('gates the native-only CONTROLS inside the page instead', () => {
@@ -32,7 +31,7 @@ describe('Mobile Access reachability', () => {
     expect(page).toContain('{otherAddressesSection()}');
     expect(page).not.toContain('{showMachineHalf && otherAddressesSection()}');
     expect(page).toContain('tailnetConnectRows({');
-    expect(page).toContain('workspaceServeUrl: status.workspace_serve_url');
+    expect(page).toContain('workspaceUrlAt(status.serve_origin, SCOPE_PATH)');
   });
 
   it('renders the Other addresses anchor in every state, not only when loaded', () => {
@@ -59,8 +58,8 @@ describe('Mobile Access reachability', () => {
 
   it('skips only the BRIDGE fetch off the desktop app, never the HTTP one', () => {
     const guard = page.indexOf('if (!showMachineHalf) return');
-    const httpFetch = page.indexOf('getNetworkConfig()');
-    const tailnetFetch = page.indexOf('getTailnetStatus()');
+    const httpFetch = page.indexOf('getGatewayNetworkConfig()');
+    const tailnetFetch = page.indexOf('getGatewayTailnetStatus()');
     const bridgeFetch = page.indexOf('getConnectInfo()');
     expect(httpFetch).toBeGreaterThan(-1);
     expect(tailnetFetch).toBeGreaterThan(-1);
@@ -83,6 +82,28 @@ describe('Mobile Access reachability', () => {
     expect(page).toContain('isStandalone()');
     expect(page).toContain('hostTailnetState(netConfig, ');
     expect(page).toContain('secureContext: window.isSecureContext');
+  });
+
+  it('displays the device install row and setup steps outside the explainer and native-only controls', () => {
+    const device = page.indexOf('<DeviceTailscaleRow state={device} />');
+    const steps = page.indexOf('<DeviceStepsSection state={device} />');
+    expect(device).toBeGreaterThan(page.indexOf('</Explainer>', page.indexOf('data-search-anchor="access:tailscale"')));
+    expect(steps).toBeGreaterThan(device);
+    expect(page).toMatch(/2\. This device\s*<\/div>\s*<DeviceTailscaleRow state=\{device\} \/>\s*<\/div>\s*<DeviceStepsSection state=\{device\} \/>/);
+  });
+
+  it('opens the address fold in a layout effect before the search target clears', () => {
+    expect(page).toMatch(/useLayoutEffect\(\(\) => \{\s*if \(addressesHit \|\| addressesFailed\) setAddressesOpen\(true\);/);
+  });
+
+  it('shows the bare Serve endpoint in the machine section, not the workspace link', () => {
+    expect(page).toMatch(/Serving at <strong>\{row\.url\}<\/strong>[\s\S]*?address to open is under Other addresses/);
+    expect(page).toContain('url: ts.serve_url');
+    expect(page).toContain('workspaceServeUrl: status.serve_origin === null ? null : workspaceUrlAt(status.serve_origin, SCOPE_PATH)');
+  });
+
+  it('puts pending pairing requests before the code and address sections', () => {
+    expect(page).toMatch(/return \(\s*<>\s*<PairingRequestsSection available=\{gatewayIsOurOrigin\} \/>\s*<PairDeviceSection/);
   });
 
   it('never calls the reading device a phone', () => {

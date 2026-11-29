@@ -67,14 +67,15 @@ The SW push handler (`sw.js`, `push` event) branches on `data.wake === true`. It
     - The shell branch is gated on `IS_BUILT` + `mode === 'navigate'` + `path === '/'`. The Vite dev server stays network-fresh for HMR. App-UI iframe navigations under `/app/<id>/` are excluded, being their own server-rendered HTML.
     - The `/assets/*` branch self-gates by path. A Vite dev install serves unhashed modules under `/src`,`/@vite`,`/node_modules/.vite`, never `/assets/*`, and those must not be cached. So dev gets no shell or asset cache.
     - The windowed thread-list GET is deliberately NOT cached. `loadAllThreadsInner` only upserts and SSE has no resume cursor, so a stale list would strand threads deleted while away.
-  - **(2) Dispatch on the next macrotask.** The page-side router dispatches the deep link right after boot (`setTimeout(handleHashLocation, 0)`), not after a fixed 500 ms delay.
+  - **(2) Dispatch on the next macrotask.** The page-side router dispatches a detected notification link as soon as it is installed.
   - **(3) The reload does not present as a launch.** A tap is a navigation inside a session the user never left. One captured `[Client/lifecycle] startup` line reads `dead_ms: 182`: the previous document was still heartbeating. So a document whose URL carries a `notification` key gets no launch ceremony.
     - An inline script in the `<head>` of `index.html` sets `data-boot-splash-quiet` on `<html>`, so the cover holds from the first frame. A user-requested refresh gets the same cover, via the one-shot `lucidos-splash-quiet` flag `refreshClient` stamps.
     - The decision cannot sit in the body. Every body script waits for the bundle stylesheet, and WebKit paints a frame the moment that lands. A body-side decision therefore shows one frame of the blue launch splash on every tap.
     - The quiet cover drops the brand mark and the gradient, clears the baked "Opening your workspace…", and shortens the leaving fade.
     - It paints the app's own `--bg-primary` on the splash AND both canvas layers. A fixed `inset:0` element never reaches the iOS standalone bottom safe-area strip.
     - `bootSplashPlaysNoReveal()` makes `useBootSplashReady` skip the `BOOT_SPLASH_MIN_REVEAL_MS` floor, as the gateway handover does.
-    - The readiness gate (`connected && threadsLoaded`) is unchanged. The DELAYED status still writes past `STATUS_DELAY_MS`, so a stuck tap is quiet but not silent.
+    - The quiet cover shows “Opening notification…” with a text shimmer. It uses a static label with reduced motion.
+    - The notification dispatcher keeps that status visible through destination paint and event scroll. Failure or a newer tap releases the cover.
     - Measured on the reporting iPhone (iOS 18.7 / Safari 26.5, `reload_ms` 335-1132). It cut about 2.2-2.7 s of brand splash per tap to a flat hold of the real boot.
     - The gate mirrors `hasDeepLinkParams` exactly (a `notification` key, in query or hash), so the cover is quiet precisely when the router will dispatch.
     - A bare `thread=`/`event=` pair no-ops page-side and stays a launch.
@@ -87,7 +88,7 @@ The SW push handler (`sw.js`, `push` event) branches on `data.wake === true`. It
   - The router fires on cold start, warm `hashchange`, **and** every resume signal (`visibilitychange → visible`, `focus`, `pageshow`). A warm tap is a cross-document load caught by cold start. The resume signals catch iOS updating the URL while JS is suspended.
   - The dispatcher is idempotent: it strips consumed params after dispatch. See `crates/lucidos-app/src/store/actions/hash-deeplink-router.ts`.
 - **Chrome on macOS today.** Chrome ignores `web_push: 8030`. The SW `push` handler parses the same envelope and dispatches via `showNotification` + `notificationclick`.
-  - On tap, `routeToDeepLink` focuses the open **same-workspace shell** tab and `postMessage`s the deep link to it (see warm-tab routing above). With no shell tab open it `clients.openWindow()`s the scope-resolved hash URL.
+  - On tap, `routeToDeepLink` `postMessage`s the deep link to the open **same-workspace shell** tab before focusing it (see warm-tab routing above). With no shell tab open it `clients.openWindow()`s the scope-resolved hash URL.
   - Layer 2 catches the full wedge. Layer 3 sends an engine-side wake-push 3 s after every notification, so a wedged tap opens the right page about 3 s late.
 - **Chrome the day [#382298314](https://issues.chromium.org/issues/382298314) ships.** Layer 1 takes over with no code change, since the declarative envelope is already on the wire. Layers 2-3 become defense-in-depth.
 

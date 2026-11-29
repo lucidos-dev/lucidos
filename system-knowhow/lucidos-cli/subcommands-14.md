@@ -58,6 +58,36 @@ lucidos chatgpt-plan sign-out --forget-account
   Both need a person's
   credential, and an app cannot reach either.
 
+### `lucidos github-copilot status [--json]` / `sign-in [--domain <host>]` / `sign-out`
+
+Sign Lucidos in with GitHub, for the *GitHub Copilot provider*: registered
+Claude, GPT, Gemini, and Grok models on the user's GitHub Copilot subscription,
+for both chat and Pi threads. Settings → Providers uses the same routes, so a
+sign-in started here shows there too.
+
+```bash
+lucidos github-copilot sign-in
+# Open https://github.com/login/device and enter the code ABCD-1234.
+# Waiting for approval. Press Ctrl-C to stop waiting.
+# Signed in to GitHub Copilot as octocat.
+
+lucidos github-copilot sign-in --domain company.ghe.com
+lucidos github-copilot status
+lucidos github-copilot sign-out
+```
+
+- Pass `--domain <host>` only for a dedicated GitHub Enterprise Cloud domain.
+  Leave it out for `github.com` (including SAML SSO and EMU accounts).
+- The engine verifies an active Copilot seat before saving the encrypted OAuth
+  token. No command prints a token, and no token enters Pi's environment.
+- `status --json` prints `GET /api/v1/providers/github-copilot/status`:
+  `account` (`enterprise_domain`, `github_login`, `signed_in_at`) and
+  `sign_in`.
+- Device start is `POST /api/v1/providers/github-copilot/device/start`, poll is
+  `POST /api/v1/providers/github-copilot/device/poll`, and sign-out is
+  `POST /api/v1/providers/github-copilot/sign-out`. All three require a
+  person's credential, and an app cannot reach them.
+
 ### `lucidos pair` (mint a code that lets a device in)
 
 Lucidos authenticates every caller that reaches it over the network. A device is
@@ -72,6 +102,7 @@ lucidos pair --port 5300            # a gateway on an unusual port.
 lucidos pair --gateway              # a secret for another gateway instead.
 lucidos pair --gateway --manage     # ...that may also manage users and devices here.
 lucidos pair --gateway --control    # ...that may also create and restore workspaces here.
+lucidos pair --gateway --admin      # ...that may manage this gateway as a device paired here.
 ```
 
 Run it in a terminal on the machine Lucidos runs on, then type the code into the
@@ -95,8 +126,8 @@ address it says what to set up: `tailscale serve`, or an external address.
 *manage grant* on, so devices on the other gateway may manage this gateway's
 users and devices (ADR 0656). `--control` starts it with the *control grant*
 on, so they may create, start, stop and restore this gateway's workspaces (ADR
-0811). Without a flag its grant is off, and the Paired gateways row turns it
-on later.
+0811). `--admin` starts it with the *admin grant* on, which includes both.
+Without a flag its grant is off, and the Paired gateways row turns it on later.
 
 **With two gateways running it refuses rather than guessing.** A device pairs to
 a gateway, so a code only works on the one that minted it (ADR 0132). This

@@ -2,7 +2,7 @@ use super::super::LucidosEngine;
 use crate::core::events::{walk_thread_images, HasEventPayload};
 use crate::core::WriteAnnouncement;
 use crate::engine::types::ChatImage;
-use crate::llm::image::ImageSize;
+use crate::llm::ImageSize;
 use base64::Engine as _;
 use std::path::Path;
 
@@ -112,14 +112,15 @@ pub(crate) impl LucidosEngine {
     async fn current_image_provider(
         &self,
     ) -> Option<std::sync::Arc<dyn crate::llm::ImageProvider>> {
-        crate::llm::image::build_image_provider(
-            &self.pool,
-            self.openai_api_key.as_deref(),
-            &self.vertex_project_id,
-            &self.vertex_location,
-            &self.vertex_token_cache,
-        )
-        .await
+        self.workspace_providers
+            .build_image(
+                &self.pool,
+                self.openai_api_key.as_deref(),
+                &self.vertex_project_id,
+                &self.vertex_location,
+                &self.vertex_token_cache,
+            )
+            .await
     }
 
     async fn execute_generate_image(

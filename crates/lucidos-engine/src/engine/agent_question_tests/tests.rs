@@ -50,7 +50,6 @@ fn only_quiet_picks_with_nothing_typed_are_quiet() {
 #[test]
 fn validate_answer_accepts_selected_and_freetext_and_canceled() {
     let opts = vec![opt("opt-0", "A"), opt("opt-1", "B")];
-    // Single-select question accepts Selected/FreeText/Canceled.
     assert!(validate_answer(
         &AnswerKind::Selected {
             option_id: "opt-0".into()
@@ -70,8 +69,6 @@ fn validate_answer_accepts_selected_and_freetext_and_canceled() {
     .is_ok());
     assert!(validate_answer(&AnswerKind::Canceled, &opts, false).is_ok());
 
-    // Multi-select question accepts the same fall-throughs (single Selected
-    // is allowed — equivalent to MultiSelected with one id).
     assert!(validate_answer(
         &AnswerKind::Selected {
             option_id: "opt-0".into()
@@ -96,8 +93,6 @@ fn validate_answer_accepts_multi_selected_with_known_ids() {
 
 #[test]
 fn validate_answer_accepts_multi_selected_with_only_text() {
-    // Prompt-row Submit folds typed text into MultiSelected even when
-    // no toggles are active. Empty option_ids + non-empty text is valid.
     let opts = vec![opt("opt-0", "A")];
     let answer = AnswerKind::MultiSelected {
         option_ids: vec![],
@@ -135,7 +130,6 @@ fn validate_answer_rejects_empty_multi_selected() {
 
 #[test]
 fn validate_answer_rejects_multi_selected_with_only_empty_text() {
-    // Empty string is still empty — must be rejected like no text at all.
     let opts = vec![opt("opt-0", "A")];
     let answer = AnswerKind::MultiSelected {
         option_ids: vec![],
@@ -175,8 +169,6 @@ fn validate_answer_rejects_multi_selected_for_single_select_question() {
     );
 }
 
-/// No `agent_sessions` entry means `notify()` cannot reach a hook; the
-/// answer would silently strand without a `ContinuationRequested`.
 #[tokio::test]
 async fn ensure_resume_emits_continuation_requested_when_no_live_session() {
     let (pool, db_name) = setup_test_db().await;
@@ -207,8 +199,6 @@ async fn ensure_resume_emits_continuation_requested_when_no_live_session() {
     teardown_test_db(&db_name).await;
 }
 
-/// `process_exited == true` means the hook went down with the
-/// subprocess; `notify()` can't wake it, so we still need a Continue spawn.
 #[tokio::test]
 async fn ensure_resume_emits_continuation_requested_when_session_exited() {
     let (pool, db_name) = setup_test_db().await;
@@ -242,8 +232,6 @@ async fn ensure_resume_emits_continuation_requested_when_session_exited() {
     teardown_test_db(&db_name).await;
 }
 
-/// Live subprocess: `notify()` already woke the in-flight hook. A
-/// `ContinuationRequested` would race that and could spawn a duplicate.
 #[tokio::test]
 async fn ensure_resume_skips_emit_when_session_is_alive() {
     let (pool, db_name) = setup_test_db().await;
@@ -277,10 +265,6 @@ async fn ensure_resume_skips_emit_when_session_is_alive() {
     teardown_test_db(&db_name).await;
 }
 
-/// `archive_thread` calls `answer_pending_question(.., Canceled)` to
-/// resolve the question card right before `stop_agent`.
-/// A `ContinuationRequested` here would race the imminent SessionEnded and
-/// spawn a fresh subprocess for a thread the user just archived.
 #[tokio::test]
 async fn ensure_resume_skips_emit_for_canceled_answer() {
     let (pool, db_name) = setup_test_db().await;
@@ -302,9 +286,6 @@ async fn ensure_resume_skips_emit_for_canceled_answer() {
     teardown_test_db(&db_name).await;
 }
 
-/// The follow-up that superseded the question is itself mid-flight through
-/// `process_message_with_steps_internal`, and it spawns its own `--resume` when
-/// the subprocess is dead. A `ContinuationRequested` here would race that.
 #[tokio::test]
 async fn ensure_resume_skips_emit_for_superseded_answer() {
     let (pool, db_name) = setup_test_db().await;
@@ -326,15 +307,12 @@ async fn ensure_resume_skips_emit_for_superseded_answer() {
     teardown_test_db(&db_name).await;
 }
 
-/// Live subprocess answer: arm the run-loop resume signal so the turn CC
-/// continues (via the PreToolUse hook, off the `msg_tx` path) re-arms emission
-/// instead of dropping its output as post-terminal stragglers.
 #[tokio::test]
 async fn arm_question_resume_sets_flag_on_live_session() {
     let thread_id = Uuid::new_v4();
     let mut map = HashMap::new();
     let (session, _msg_rx) = make_session(false);
-    map.insert(thread_id, session); // process_exited=false → live
+    map.insert(thread_id, session);
     let sessions = Arc::new(tokio::sync::Mutex::new(map));
 
     let armed = arm_question_resume_if_live(
@@ -359,14 +337,12 @@ async fn arm_question_resume_sets_flag_on_live_session() {
     );
 }
 
-/// Exited subprocess: nothing to re-arm in-place — the no-live path spawns a
-/// fresh `--resume` turn (new run loop, clean flags), so leave the signal off.
 #[tokio::test]
 async fn arm_question_resume_skips_exited_session() {
     let thread_id = Uuid::new_v4();
     let mut map = HashMap::new();
     let (session, _msg_rx) = make_session(true);
-    map.insert(thread_id, session); // process_exited=true
+    map.insert(thread_id, session);
     let sessions = Arc::new(tokio::sync::Mutex::new(map));
 
     let armed = arm_question_resume_if_live(
@@ -391,7 +367,6 @@ async fn arm_question_resume_skips_exited_session() {
     );
 }
 
-/// Absent session: nothing to arm.
 #[tokio::test]
 async fn arm_question_resume_skips_absent_session() {
     let thread_id = Uuid::new_v4();
@@ -410,14 +385,12 @@ async fn arm_question_resume_skips_absent_session() {
     assert!(!armed, "an absent session must not be armed");
 }
 
-/// Canceled is the archive/teardown sentinel — never arm a resume, mirroring
-/// `ensure_resume_after_answer` / `emit_resume_marker_for_cc_answer`.
 #[tokio::test]
 async fn arm_question_resume_skips_canceled_even_when_live() {
     let thread_id = Uuid::new_v4();
     let mut map = HashMap::new();
     let (session, _msg_rx) = make_session(false);
-    map.insert(thread_id, session); // live
+    map.insert(thread_id, session);
     let sessions = Arc::new(tokio::sync::Mutex::new(map));
 
     let armed =
@@ -434,16 +407,12 @@ async fn arm_question_resume_skips_canceled_even_when_live() {
     );
 }
 
-/// Superseded is the one ending kind that DOES arm. The session is not being
-/// torn down: it wakes, finishes the turn it was in, and reads the follow-up
-/// after that. Its post-answer events need the same re-arming a real answer's
-/// do, or the run loop drops them as post-terminal stragglers.
 #[tokio::test]
 async fn arm_question_resume_arms_superseded_on_live_session() {
     let thread_id = Uuid::new_v4();
     let mut map = HashMap::new();
     let (session, _msg_rx) = make_session(false);
-    map.insert(thread_id, session); // live
+    map.insert(thread_id, session);
     let sessions = Arc::new(tokio::sync::Mutex::new(map));
 
     let armed =
@@ -463,15 +432,12 @@ async fn arm_question_resume_arms_superseded_on_live_session() {
     );
 }
 
-/// A quiet pick ends the live turn with no reply. The session records it, so
-/// the run loop reads the empty `Result` as finished rather than as a killed
-/// tool. A later loud answer clears it, so a real empty reply still fails.
 #[tokio::test]
 async fn arm_question_resume_records_a_quiet_answer_on_a_live_session() {
     let thread_id = Uuid::new_v4();
     let mut map = HashMap::new();
     let (session, _msg_rx) = make_session(false);
-    map.insert(thread_id, session); // live
+    map.insert(thread_id, session);
     let sessions = Arc::new(tokio::sync::Mutex::new(map));
     let pick = AnswerKind::Selected {
         option_id: "leave-it".into(),
@@ -504,13 +470,6 @@ async fn arm_question_resume_records_a_quiet_answer_on_a_live_session() {
     );
 }
 
-/// Cancel-stamp path (HTTP `claude_code_stop`, `archive_thread`) always
-/// follows the Canceled answer with `stop_agent`, so the marker would
-/// strand on the timeline as an empty `Thinking ✓` placeholder under
-/// the QuestionCard's own ✓ Cancel disabled-red state. The frontend
-/// guard (`isCanceledQuestionDivider` in `thread-events.ts`) hides the
-/// CC panel for the same reason; this engine guard keeps the underlying
-/// event store clean of the useless emit.
 #[tokio::test]
 async fn emit_resume_marker_skips_emit_for_canceled_answer() {
     let (pool, db_name) = setup_test_db().await;
@@ -537,9 +496,6 @@ async fn emit_resume_marker_skips_emit_for_canceled_answer() {
     teardown_test_db(&db_name).await;
 }
 
-/// The follow-up that superseded the question emits its own
-/// `CodingAgentPromptSent` moments later, and that is the Thinking placeholder.
-/// A marker here would leave two of them for one turn.
 #[tokio::test]
 async fn emit_resume_marker_skips_emit_for_superseded_answer() {
     let (pool, db_name) = setup_test_db().await;
@@ -566,10 +522,6 @@ async fn emit_resume_marker_skips_emit_for_superseded_answer() {
     teardown_test_db(&db_name).await;
 }
 
-/// Active answers (Selected / FreeText / MultiSelected) MUST keep the
-/// marker — CC is about to process the synthetic AskUserQuestion
-/// tool_result and produce its next assistant message; without the
-/// Thinking placeholder, the steps area sits empty during that round-trip.
 #[tokio::test]
 async fn emit_resume_marker_emits_for_selected_answer() {
     let (pool, db_name) = setup_test_db().await;
@@ -621,8 +573,6 @@ async fn emit_resume_marker_emits_for_free_text_answer() {
     teardown_test_db(&db_name).await;
 }
 
-/// Baseline: an unanswered question with nothing after it is returned by
-/// both lookup variants — the turn is still in flight.
 #[tokio::test]
 async fn both_lookups_return_question_when_unanswered_and_no_terminator() {
     let (pool, db_name) = setup_test_db().await;
@@ -651,19 +601,12 @@ async fn both_lookups_return_question_when_unanswered_and_no_terminator() {
     teardown_test_db(&db_name).await;
 }
 
-/// The chat-side `ask_user_question` tool emits `UserQuestionAsked` with
-/// `meta.channel = Chat`. `answer_pending_question` must be able to read
-/// that back so it knows to skip the CC-specific resume side-effects
-/// (`CodingAgentPromptSent` marker, `ContinuationRequested` spawn). This helper
-/// is the lookup primitive.
 #[tokio::test]
 async fn lookup_question_channel_returns_chat_for_chat_emitter() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
 
     let thread_id = Uuid::new_v4();
-    // Chat threads bootstrap on `MessageReceived`; `SessionStarted` is
-    // CC-only per the lifecycle validator.
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::MessageReceived {
@@ -701,6 +644,7 @@ async fn lookup_question_channel_returns_chat_for_chat_emitter() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::Chat),
@@ -724,8 +668,6 @@ async fn lookup_question_channel_returns_chat_for_chat_emitter() {
     teardown_test_db(&db_name).await;
 }
 
-/// CC's hook continues to emit `channel = ClaudeCode`. The lookup must
-/// surface that unchanged so the existing CC resume path still fires.
 #[tokio::test]
 async fn lookup_question_channel_returns_claude_code_for_cc_emitter() {
     let (pool, db_name) = setup_test_db().await;
@@ -745,18 +687,12 @@ async fn lookup_question_channel_returns_claude_code_for_cc_emitter() {
     teardown_test_db(&db_name).await;
 }
 
-/// Legacy rows persisted before the channel field was always written can
-/// return `None`. `answer_pending_question` must treat `None` as
-/// "default to today's CC behaviour" so the upgrade is backward-compat.
 #[tokio::test]
 async fn lookup_question_channel_returns_none_when_channel_absent() {
     let (pool, db_name) = setup_test_db().await;
 
     let thread_id = Uuid::new_v4();
     let tool_use_id = "toolu-legacy";
-    // Insert a row whose payload predates the channel field. We bypass
-    // the bus to avoid having to construct a `SessionStarted` lineage
-    // for a synthetic legacy event.
     sqlx::query(
         "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id) \
          VALUES ($1, 'thread', $2::text, 'UserQuestionAsked', $3, NOW(), $2)"
@@ -785,9 +721,6 @@ async fn lookup_question_channel_returns_none_when_channel_absent() {
     teardown_test_db(&db_name).await;
 }
 
-/// Pure-function decision: which channels trigger the CC-specific resume
-/// side-effects? `ClaudeCode` (and absent, for back-compat) → yes; `Chat`
-/// → no; trigger or other → no.
 #[test]
 fn should_emit_cc_resume_side_effects_only_for_claude_code_channel() {
     assert!(should_emit_cc_resume_side_effects(Some(
@@ -805,8 +738,6 @@ fn should_emit_cc_resume_side_effects_only_for_claude_code_channel() {
     )));
 }
 
-/// Engine-restart-style abort: the user's "Paused by restart" exchange in the UI
-/// is paired with this `ResponseAborted` row in the DB.
 #[tokio::test]
 async fn response_aborted_orphans_only_active_lookup() {
     assert_terminator_orphans_only_active_lookup(
@@ -846,13 +777,9 @@ fn free_text_passes_through_with_the_typed_reply_note() {
     );
 }
 
-/// Users often type a new request into a card instead of answering it. An
-/// agent that reads that as the answer never asks its question again.
 #[test]
 fn a_typed_reply_that_picks_no_option_tells_the_agent_to_re_ask() {
     assert!(TYPED_REPLY_NOTE.contains("ask the question again"));
-    // The card gate lets a re-ask after a typed answer through, even after
-    // a mere note. So the note itself routes the response onto the card.
     assert!(TYPED_REPLY_NOTE.contains("in the card's `message` field"));
     let typed = [
         serde_json::json!({"kind": "FreeText", "text": "can it also do X?"}),
@@ -873,7 +800,6 @@ fn a_typed_reply_that_picks_no_option_tells_the_agent_to_re_ask() {
     }
 }
 
-/// A picked option answers the question, and so does text typed beside one.
 #[test]
 fn a_reply_that_picks_an_option_carries_no_typed_reply_note() {
     let answers = [
@@ -892,12 +818,9 @@ fn a_reply_that_picks_an_option_carries_no_typed_reply_note() {
     }
 }
 
-/// A coding agent opens an answer's image itself, so the relayed text names
-/// the blob's absolute path after the typed text.
 #[test]
 fn free_text_images_name_their_blob_paths_for_a_coding_agent() {
     let workspace = tempfile::tempdir().unwrap();
-    // Only the leading bytes are sniffed, so a PNG header is enough.
     let png = [
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D,
     ];
@@ -921,8 +844,6 @@ fn free_text_images_name_their_blob_paths_for_a_coding_agent() {
     );
 }
 
-/// The Lucidos Agent sees the images as blocks, so its text only says so.
-/// An image-only answer is still never empty, which CC reads as unanswered.
 #[test]
 fn image_only_answer_announces_attached_blocks() {
     let answer = serde_json::json!({
@@ -978,16 +899,11 @@ fn multi_selected_accepts_images_alone() {
 
 #[test]
 fn canceled_returns_explicit_marker_not_empty_object() {
-    // Empty `{}` would be read as "unanswered" by CC's model, causing an
-    // infinite re-invocation loop. The marker terminates the call.
     let answer = serde_json::json!({"kind": "Canceled"});
     let out = build_hook_answers(&[answer], &questions(), AnswerImages::AttachedBlocks);
     assert_eq!(out, serde_json::json!({"Fav color?": "(canceled)"}));
 }
 
-/// A superseded question must not read as canceled, and must not read as empty.
-/// The model has to learn two things from one string: nobody answered, and the
-/// reply it should work from is arriving as its next input.
 #[test]
 fn superseded_tells_the_model_the_reply_arrives_as_its_next_input() {
     let answer = serde_json::json!({"kind": "Superseded"});
@@ -1004,10 +920,6 @@ fn superseded_tells_the_model_the_reply_arrives_as_its_next_input() {
     assert_ne!(value, "(canceled)");
 }
 
-/// The trailing cards of a superseded batch are resolved by padding rows, and
-/// `walk_question_batch` carries that padding into the returned kinds. So the
-/// agent reads "superseded" for every card, never `build_hook_answers`'
-/// `(canceled)` gap-filler, which would say the user abandoned them.
 #[test]
 fn a_superseded_batch_reads_superseded_for_every_card() {
     let two = serde_json::json!([
@@ -1096,8 +1008,6 @@ fn multi_selected_with_only_text_yields_the_text_and_the_typed_reply_note() {
 
 #[test]
 fn multi_selected_with_empty_text_omits_trailing_separator() {
-    // Empty `text` must NOT add a trailing ", " — the separator only
-    // appears between non-empty parts.
     let answer = serde_json::json!({
         "kind": "MultiSelected",
         "option_ids": ["opt-0"],
@@ -1109,8 +1019,6 @@ fn multi_selected_with_empty_text_omits_trailing_separator() {
 
 #[test]
 fn build_hook_answers_pairs_each_question_with_its_own_options() {
-    // Per-question option ids restart at opt-0; the lookup must consult
-    // the matching question's options array, not always questions[0].
     let answers = vec![
         serde_json::json!({"kind": "Selected", "option_id": "opt-1"}),
         serde_json::json!({"kind": "Selected", "option_id": "opt-0"}),
@@ -1132,9 +1040,6 @@ fn build_hook_answers_pairs_each_question_with_its_own_options() {
 
 #[test]
 fn build_hook_answers_pads_missing_answers_with_canceled_marker() {
-    // Loop short-circuited on cancel after Q1 answered. Q2 + Q3 must
-    // surface as `(canceled)` — never empty/missing keys, which CC reads
-    // as "unanswered" and retries the whole tool call.
     let answers = vec![serde_json::json!({"kind": "Selected", "option_id": "opt-0"})];
     let out = build_hook_answers(&answers, &three_questions(), AnswerImages::AttachedBlocks);
     assert_eq!(
@@ -1155,9 +1060,6 @@ fn build_hook_answers_handles_zero_questions() {
 
 #[test]
 fn build_hook_answers_keys_on_question_field_ignoring_header() {
-    // Strict contract: the answer-map key is the `question` field; `header`
-    // is never used as a substitute (walk_question_batch rejects a missing
-    // question upstream, so build_hook_answers only ever sees real questions).
     let questions = serde_json::json!([
         {"question": "Real question?", "header": "Chip", "options": [{"label": "Go"}, {"label": "Stop"}]},
     ]);
@@ -1166,9 +1068,6 @@ fn build_hook_answers_keys_on_question_field_ignoring_header() {
     assert_eq!(out, serde_json::json!({ "Real question?": "Go" }));
 }
 
-/// Claude Code looks each answer up with `Object.hasOwn(answers, question)` on
-/// the exact string it sent. A trimmed key misses, and the agent reads "The
-/// user did not answer the questions."
 #[test]
 fn build_hook_answers_keys_by_the_exact_question_string() {
     let raw = ["Ends in a newline?\n", "  Starts with spaces?", "Plain?"];
@@ -1206,9 +1105,6 @@ fn lookup_option_label_uses_question_index_not_first() {
 
 #[test]
 fn synth_question_id_format_is_outer_hash_q_index() {
-    // The hash separator + `q` prefix must stay stable — the wait
-    // registry, the per-question UserQuestionAsked emit, and the
-    // crash-recovery answer lookup all key on this exact string.
     assert_eq!(synth_question_id("toolu_xyz", 0), "toolu_xyz#q0");
     assert_eq!(synth_question_id("toolu_xyz", 12), "toolu_xyz#q12");
 }
@@ -1234,11 +1130,6 @@ fn batch_ending_answer_matches_only_the_two_ending_kinds() {
 
 #[test]
 fn build_hook_answers_disambiguates_duplicate_question_texts() {
-    // CC's hook output is keyed by question text. If CC sends two
-    // questions with identical text, a naive `Map::insert` would
-    // overwrite the first answer — same UX failure as the bug this
-    // feature fixes. Disambiguate with `" (#i)"` so every answer is
-    // carried back to CC.
     let dupe_questions = serde_json::json!([
         {"question": "Pick one", "options": [{"label": "A"}]},
         {"question": "Pick one", "options": [{"label": "B"}]},
@@ -1254,10 +1145,6 @@ fn build_hook_answers_disambiguates_duplicate_question_texts() {
     assert_eq!(obj.get("Pick one (#2)"), Some(&serde_json::json!("B")));
 }
 
-/// `CodingAgentIdled` boundary: the synthetic idle the engine-restart
-/// sweep emits alongside the abort. Filtering on idled too means an
-/// unanswered question can't intercept follow-ups even if only the idle
-/// boundary made it to the DB.
 #[tokio::test]
 async fn coding_agent_idled_orphans_only_active_lookup() {
     assert_terminator_orphans_only_active_lookup(
@@ -1286,14 +1173,6 @@ async fn coding_agent_idled_orphans_only_active_lookup() {
     )
     .await;
 }
-
-// -- Progression-overtaken regression tests --------------------------------
-// CC's parallel-tool-call race: AskUserQuestion is emitted alongside
-// sibling tool_uses in one assistant message; the hook blocks the
-// question, but the siblings dispatch concurrently and emit
-// CodingAgent{TextStreamed,ToolCalled,…} while the question
-// is still unanswered. Without progression-event filtering, the user's
-// next typed text is absorbed as a FreeText answer to the dead question.
 
 #[tokio::test]
 async fn coding_agent_text_streamed_orphans_only_active_lookup() {
@@ -1369,8 +1248,6 @@ async fn the_questions_own_tool_result_orphans_only_active_lookup() {
     .await;
 }
 
-/// A call issued before the question finishes after it. The agent is still
-/// blocked on the card, so typed text must still answer it.
 #[tokio::test]
 async fn a_late_result_of_an_earlier_call_keeps_the_question_active() {
     let (pool, db_name) = setup_test_db().await;
@@ -1422,8 +1299,6 @@ async fn a_late_result_of_an_earlier_call_keeps_the_question_active() {
 
 #[tokio::test]
 async fn a_second_question_queues_and_the_first_stays_active() {
-    // One open card per thread: a second question queues behind the first,
-    // so the owner's typed text still answers the card on screen.
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
 
@@ -1446,16 +1321,10 @@ async fn a_second_question_queues_and_the_first_stays_active() {
 
 #[tokio::test]
 async fn chat_text_streamed_orphans_active_lookup_on_chat_thread() {
-    // Chat symmetry: `TextStreamed` is the chat-agent variant. Today's
-    // chat path can't actually emit progression past a question (the
-    // agentic loop blocks sequentially on `ask_user_question`), but the
-    // overtaken set is uniform across agents so a future regression
-    // can't reintroduce the bug shape.
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
 
     let thread_id = Uuid::new_v4();
-    // Chat threads bootstrap on MessageReceived, not SessionStarted.
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::MessageReceived {
@@ -1494,6 +1363,7 @@ async fn chat_text_streamed_orphans_active_lookup_on_chat_thread() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::Chat),
@@ -1536,22 +1406,6 @@ async fn chat_text_streamed_orphans_active_lookup_on_chat_thread() {
     teardown_test_db(&db_name).await;
 }
 
-// ---------------------------------------------------------------------------
-// Answer-after-restart resume: no stale reminder.
-//
-// A chat thread parked on `ask_user_question` survives a restart WITHOUT an
-// abort (the preserve guard). When the user then answers, the engine re-enters
-// the dead loop. It used to do that through the manual-Continue machinery,
-// which emitted `ContinuationStarted` + an engine-note `PromptInjected` —
-// rendering a "Continued the response" boundary plus a "Reminded the model that
-// no actions had completed" note under a card the user had just answered. The
-// resume now continues the turn that asked, so nothing is surfaced; the
-// boundary + reminder stay reserved for a thread that genuinely still needs the
-// user to revive it (the Continue button).
-// ---------------------------------------------------------------------------
-
-/// Case 1: the question WAS answered after the restart. The resume anchors on
-/// the interrupted turn and emits no boundary — no stale reminder appears.
 #[tokio::test]
 async fn answered_after_restart_resume_emits_no_boundary_or_reminder() {
     let (pool, db_name) = setup_test_db().await;
@@ -1604,10 +1458,6 @@ async fn answered_after_restart_resume_emits_no_boundary_or_reminder() {
     teardown_test_db(&db_name).await;
 }
 
-/// Case 2: the response was genuinely interrupted and still needs reviving —
-/// the user clicks Continue (`ChatResumeAnchor::NewBoundary`). The boundary AND
-/// its side-effect reminder must still appear: that note is how the user sees
-/// what the engine told the model about the aborted run.
 #[tokio::test]
 async fn interrupted_response_continue_still_emits_boundary_and_reminder() {
     let (pool, db_name) = setup_test_db().await;
@@ -1659,10 +1509,6 @@ async fn interrupted_response_continue_still_emits_boundary_and_reminder() {
     teardown_test_db(&db_name).await;
 }
 
-/// Legacy fallback: a `ToolCalled` persisted before the loop stamped
-/// `request_event_id` has no turn to continue. Anchoring on nothing would
-/// strand the resumed events outside every exchange, so that case keeps the
-/// boundary form.
 #[tokio::test]
 async fn ask_call_without_request_event_id_falls_back_to_boundary() {
     let (pool, db_name) = setup_test_db().await;
@@ -1677,9 +1523,6 @@ async fn ask_call_without_request_event_id_falls_back_to_boundary() {
         ask.as_ref().is_some_and(|a| a.request_event_id.is_none()),
         "legacy row must read back with no turn anchor"
     );
-    // `interrupted_turn: None` is the same missing field, so the resume also
-    // recovers no queued message: with no lower bound the recovery would sweep
-    // the whole thread.
     assert_eq!(
         resume_anchor_for_ask(ask.as_ref(), thread_id),
         ChatResumeAnchor::NewBoundary {
@@ -1688,7 +1531,6 @@ async fn ask_call_without_request_event_id_falls_back_to_boundary() {
         },
     );
 
-    // Same fallback when the thread has no `ask_user_question` call at all.
     assert_eq!(
         resume_anchor_for_ask(None, thread_id),
         ChatResumeAnchor::NewBoundary {
@@ -1701,17 +1543,6 @@ async fn ask_call_without_request_event_id_falls_back_to_boundary() {
     teardown_test_db(&db_name).await;
 }
 
-// ---------------------------------------------------------------------------
-// answered_question_recap: the answer the resumed agent would otherwise never
-// see. Regression suite for 2026-08-10 (thread 728de3cc), where a typed answer
-// given after the subprocess was torn down reached the model nowhere at all and
-// the model read the teardown's rejection stamp as approval.
-// ---------------------------------------------------------------------------
-
-/// The load-bearing distinction. A typed reply is NOT a selection, and the
-/// recap has to say so in words: an agent resumed next to a "the tool use was
-/// rejected" stamp will otherwise read "the user said something that was not
-/// Approve" as approval, which is exactly what happened.
 #[test]
 fn answer_kind_note_separates_a_typed_reply_from_a_picked_option() {
     let typed = answer_kind_note(&serde_json::json!({"kind": "FreeText", "text": "hmm"}));
@@ -1727,13 +1558,11 @@ fn answer_kind_note_separates_a_typed_reply_from_a_picked_option() {
     );
     assert_ne!(typed, picked, "the two must never render identically");
 
-    // Text submitted with no toggle on is a typed reply too.
     let typed_multi = answer_kind_note(&serde_json::json!({
         "kind": "MultiSelected", "option_ids": [], "text": "hmm"
     }));
     assert_eq!(typed_multi, typed);
 
-    // MultiSelected splits on whether freetext rode along with the toggles.
     let multi = answer_kind_note(&serde_json::json!({
         "kind": "MultiSelected", "option_ids": ["opt-0"], "text": "and this"
     }));
@@ -1784,8 +1613,6 @@ async fn recap_carries_a_typed_answer_verbatim_and_marks_it_as_no_option() {
     teardown_test_db(&db_name).await;
 }
 
-/// A clicked option is dropped by the same hole as a typed one, so it recaps
-/// too, resolved from the persisted `opt-N` back to the label the user saw.
 #[tokio::test]
 async fn recap_resolves_a_selected_option_back_to_its_label() {
     let (pool, db_name) = setup_test_db().await;
@@ -1821,9 +1648,6 @@ async fn recap_resolves_a_selected_option_back_to_its_label() {
     teardown_test_db(&db_name).await;
 }
 
-/// A batch asks one card at a time under one outer `tool_use_id`, so the recap
-/// must gather every `{outer}#q{i}` and keep ask order. Reporting only the
-/// newest sub-answer would silently drop the rest of the user's input.
 #[tokio::test]
 async fn recap_carries_every_sub_question_of_a_batch_in_ask_order() {
     let (pool, db_name) = setup_test_db().await;
@@ -1873,8 +1697,6 @@ async fn recap_carries_every_sub_question_of_a_batch_in_ask_order() {
     teardown_test_db(&db_name).await;
 }
 
-/// An unanswered (or absent) question recaps as `None`, so the caller falls
-/// back to the bare continue message instead of resuming with an empty prompt.
 #[tokio::test]
 async fn recap_is_none_when_nothing_has_been_answered() {
     let (pool, db_name) = setup_test_db().await;
@@ -1900,10 +1722,6 @@ async fn recap_is_none_when_nothing_has_been_answered() {
     pool.close().await;
     teardown_test_db(&db_name).await;
 }
-
-// ---------------------------------------------------------------------------
-// A card that carries its own answer in `message`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn card_message_reads_only_a_non_blank_string() {
@@ -1947,9 +1765,6 @@ async fn a_card_message_lands_as_agent_text_in_the_asking_turn() {
     teardown_test_db(&db).await;
 }
 
-/// The walk has no engine-free harness, so pin its order in the source: the
-/// message goes out once, for the first card, only when that card is first
-/// asked, and before it. A `TextStreamed` after the card would overtake it.
 #[test]
 fn the_walk_shows_the_message_just_before_the_first_card() {
     let src = include_str!("../agent_question.rs");
@@ -1961,8 +1776,6 @@ fn the_walk_shows_the_message_just_before_the_first_card() {
     let card = walk.find("ThreadEvent::UserQuestionAsked {").unwrap();
     assert!(asked < message && message < card);
 }
-
-// ---- Option widgets (ADR 0415) ----
 
 fn one_option(description: &str) -> Vec<crate::engine::question_parsing::ParsedQuestion> {
     crate::engine::question_parsing::parse_ask_user_question_inputs(&serde_json::json!({
@@ -1990,8 +1803,6 @@ fn an_option_embed_lifts_into_its_widget_and_leaves_the_text() {
     assert!(parsed[0].options[1].widget.is_none());
 }
 
-/// The check runs before the first card is asked, so a refusal writes no
-/// `UserQuestionAsked`. Pinned in the source, as the message order is above.
 #[test]
 fn the_walk_checks_option_widgets_before_any_card() {
     let src = include_str!("../agent_question.rs");
@@ -2008,8 +1819,6 @@ fn the_walk_checks_option_widgets_before_any_card() {
     }
 }
 
-/// A sample drawn above the card, named like an option, belongs in that
-/// option: the user then hears it where they pick it.
 #[test]
 fn a_message_embed_named_like_an_option_refuses_the_card() {
     let parsed = one_option("Bright and quick.");
@@ -2021,7 +1830,6 @@ fn a_message_embed_named_like_an_option_refuses_the_card() {
     assert!(err.contains("into that option"), "{err}");
 }
 
-/// One sample to judge, above a card whose options name no sample, stands.
 #[test]
 fn a_message_embed_no_option_names_passes() {
     let parsed = one_option("Bright and quick.");
@@ -2041,8 +1849,6 @@ fn stop_card(labels: &[&str]) -> Vec<crate::engine::question_parsing::ParsedQues
     }))
 }
 
-/// Every pick on an all-quiet card ends the turn, so "Save progress and
-/// stop" could never save anything. The card is refused before it is asked.
 #[test]
 fn a_card_whose_every_option_is_quiet_is_refused() {
     let parsed = stop_card(&["[quiet] Save progress and stop", "[quiet] Just stop"]);
@@ -2073,7 +1879,6 @@ fn a_quiet_reply_on_a_working_option_is_refused() {
     assert!(err.contains("\"Save it\" has a quiet reply"), "{err}");
 }
 
-/// The reply is read from the stored options, so the answer carries none.
 #[test]
 fn a_quiet_pick_shows_the_reply_of_each_picked_option_in_option_order() {
     let reply = |id: &str, text: Option<&str>| QuestionOption {
@@ -2108,8 +1913,6 @@ fn a_quiet_pick_shows_the_reply_of_each_picked_option_in_option_order() {
     assert_eq!(quiet_reply(&selected("opt-3"), &options), None);
 }
 
-/// The restore settle closes a card before it marks the thread settled. A
-/// lookup that could not run must stop it, never read as "no card".
 #[tokio::test]
 async fn a_failed_pending_question_lookup_is_an_error_not_no_card() {
     let (pool, db_name) = setup_test_db().await;
@@ -2125,8 +1928,6 @@ async fn a_failed_pending_question_lookup_is_an_error_not_no_card() {
 mod guard_tests {
     use super::*;
 
-    /// A workspace with the shipped sound player plus one non-reusable widget
-    /// made in `origin`.
     fn widgets_workspace(origin: Uuid) -> (tempfile::TempDir, crate::core::AppManager) {
         let ws = tempfile::tempdir().unwrap();
         let mine = ws.path().join("data/apps/fare-grid");
@@ -2157,7 +1958,6 @@ mod guard_tests {
         check_option_widgets(&apps, &own, thread).expect("the thread's own widget passes");
     }
 
-    /// Each bad embed refuses the batch, and the reason names the option.
     #[test]
     fn a_bad_option_widget_refuses_the_card() {
         let thread = Uuid::new_v4();

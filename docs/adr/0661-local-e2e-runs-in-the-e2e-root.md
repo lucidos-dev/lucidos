@@ -23,6 +23,8 @@ Every local run, sandboxed or not, uses the *e2e root*
    `private/`.
 2. The two e2e slots live in the root's `workspaces/`. No gateway registers it,
    so the sandbox leaves it writable.
+   On Linux, the engine creates the default e2e root before Landlock builds its
+   grants. Landlock needs the directory to exist at that point.
 3. A run reaches its own `lucidos-pg-e2e` cluster on `LUCIDOS_E2E_PG_PORT`
    (default 5511), minted into the root's `private/`. GitHub's macOS runners
    keep their native Postgres and mint the same way.

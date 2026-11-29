@@ -1,8 +1,3 @@
-//! What is open on a thread, and the ids that settle it.
-//!
-//! The reads run against a real database. The choice sets are pure, so they are
-//! stated without one.
-
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -14,9 +9,6 @@ use crate::engine::thread_events::GrantOffer;
 use crate::engine::thread_events::ThreadEvent;
 use crate::test_support::{seed_pre_gate_card, seed_thread_event, setup_test_db, teardown_test_db};
 
-/// Whether anything parks this thread's doer, which is what most cases here
-/// assert. Defined on the reader rather than beside it, so the two cannot
-/// disagree about what parked means.
 async fn is_parked(pool: &PgPool, thread_id: Uuid) -> bool {
     parked_on(pool, thread_id).await.is_some()
 }
@@ -50,14 +42,6 @@ fn ids(open: &[OpenDecision]) -> Vec<String> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// The choice sets
-// ---------------------------------------------------------------------------
-
-/// A *permission request* is read back whole, but no choice settles it: only
-/// the caller's own transcript does (ADR 0664). One the engine raised parks no
-/// doer, since no agent waits on it. It offers no "their words" choice that
-/// would close it without a pick.
 #[test]
 fn a_permission_request_is_read_back_but_never_picked() {
     let request = OpenRequest {
@@ -87,9 +71,6 @@ fn a_permission_request_is_read_back_but_never_picked() {
     assert_eq!(act, Act::Heard);
 }
 
-/// A permission request an agent prepared parks the doer: the agent's
-/// question tool waits on the answer, so no new turn may start under it.
-/// Its choices are still read back only, Allow once included.
 #[test]
 fn a_prepared_permission_request_parks_the_doer_and_is_never_picked() {
     let options = vec![
@@ -111,8 +92,6 @@ fn a_prepared_permission_request_parks_the_doer_and_is_never_picked() {
     assert_eq!(decision.their_words_choice(), None);
 }
 
-/// The card's own options, plus the one the screen's prompt textarea stands in
-/// for. A free-text answer needs a choice, because the tool takes only an id.
 #[test]
 fn a_question_offers_its_options_and_one_for_their_own_words() {
     let decision = OpenDecision::question("toolu_q0", "Do something now?", &two_options(), false);
@@ -128,17 +107,12 @@ fn a_question_offers_its_options_and_one_for_their_own_words() {
     assert_eq!(decision.prompt, "Do something now?");
 }
 
-/// A question with no options is answered by the caller's own words, and by
-/// nothing else. One choice, not zero: a decision nothing can settle is not
-/// worth reading out.
 #[test]
 fn a_free_text_question_offers_only_their_own_words() {
     let decision = OpenDecision::question("toolu_q1", "What should I call it?", &[], false);
     assert_eq!(labels(&decision), vec![THEIR_WORDS_LABEL]);
 }
 
-/// Every choice id starts with its decision's, so an id says which card it
-/// belongs to before anything looks it up.
 #[test]
 fn every_choice_id_is_rooted_in_its_decisions_id() {
     let decision = OpenDecision::question("toolu_q0", "Now?", &two_options(), false);
@@ -148,9 +122,6 @@ fn every_choice_id_is_rooted_in_its_decisions_id() {
     }
 }
 
-/// The option's OWN id is what the answer carries, and the choice id numbers
-/// by position. An agent writing `#` into an option id cannot then collide two
-/// choices of one card.
 #[test]
 fn a_choice_id_numbers_by_position_and_the_answer_carries_the_real_option_id() {
     let awkward = vec![option("weird#id", "Ship it", None)];
@@ -167,8 +138,6 @@ fn a_choice_id_numbers_by_position_and_the_answer_carries_the_real_option_id() {
     );
 }
 
-/// A multi-select card is answered one option at a time out loud, because the
-/// tool takes one id. Its answer still carries the shape that card accepts.
 #[test]
 fn a_multi_select_option_answers_in_the_shape_that_card_takes() {
     let decision = OpenDecision::question("toolu_q0", "Which?", &two_options(), true);
@@ -185,8 +154,6 @@ fn a_multi_select_option_answers_in_the_shape_that_card_takes() {
     );
 }
 
-/// Picking more than one is what the caller's own words are for, and the
-/// choice says so. Nothing promises a second id.
 #[test]
 fn picking_more_than_one_is_routed_through_their_own_words() {
     let decision = OpenDecision::question("toolu_q0", "Which?", &two_options(), true);
@@ -201,8 +168,6 @@ fn picking_more_than_one_is_routed_through_their_own_words() {
     assert!(detail.contains("more than one"), "{}", detail);
 }
 
-/// The question is never cut, because a truncated question is a different
-/// question. An option's description is, like everything else read aloud.
 #[test]
 fn the_question_survives_whole_and_a_long_description_does_not() {
     let long = "x".repeat(READ_ALOUD_CHARS * 2);
@@ -220,8 +185,6 @@ fn the_question_survives_whole_and_a_long_description_does_not() {
         .ends_with('…'));
 }
 
-/// Each lane offers every button its card draws (ADR 0664). The caller
-/// hears both Always-allow grants, each naming the line it stores.
 #[test]
 fn a_permission_offers_every_button_its_card_draws() {
     let lanes = [
@@ -248,9 +211,6 @@ fn a_permission_offers_every_button_its_card_draws() {
     }
 }
 
-/// A pick settles Allow once, Allow for this thread and Deny. An Always allow
-/// widens what every future session may do, so it is read back but never
-/// picked: only the caller's own words settle it.
 #[test]
 fn an_always_allow_is_heard_and_never_picked() {
     let decision = OpenDecision::tool_permission(&stamped_command("r1", "git push", "Pushes."));
@@ -274,8 +234,6 @@ fn an_always_allow_is_heard_and_never_picked() {
     assert_eq!(decision.their_words_choice(), None);
 }
 
-/// The first line of a card is its fixed risk phrase and stays whole. The
-/// command after it is cut like everything else read aloud.
 #[test]
 fn a_cards_risk_phrase_stays_whole_and_its_command_is_cut() {
     let long = "x".repeat(READ_ALOUD_CHARS * 2);
@@ -286,10 +244,6 @@ fn a_cards_risk_phrase_stays_whole_and_its_command_is_cut() {
     assert!(rest.ends_with('…'), "{rest}");
 }
 
-/// A card whose "Allow for this thread" would record nothing does not offer
-/// it. The screen hides that button for the same reason, and a caller cannot
-/// see which buttons are there. `file_change` is the case: every one of its
-/// approvals renders its own card.
 #[test]
 fn a_card_that_cannot_be_granted_for_the_thread_does_not_offer_it() {
     let decision = OpenDecision::tool_permission(&LegacyCard::coding_agent(
@@ -300,8 +254,6 @@ fn a_card_that_cannot_be_granted_for_the_thread_does_not_offer_it() {
     assert_eq!(labels(&decision), vec!["Allow once", "Deny"]);
 }
 
-/// Two lanes cannot issue one string, even for the same underlying id. The
-/// lane is the first half of every id.
 #[test]
 fn two_lanes_never_issue_the_same_id() {
     let command =
@@ -315,10 +267,6 @@ fn two_lanes_never_issue_the_same_id() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Reading a thread
-// ---------------------------------------------------------------------------
-
 async fn a_chat_thread(pool: &PgPool) -> Uuid {
     let thread_id = Uuid::new_v4();
     sqlx::query("INSERT INTO thread_summaries (thread_id, source) VALUES ($1, 'chat')")
@@ -329,11 +277,6 @@ async fn a_chat_thread(pool: &PgPool) -> Uuid {
     thread_id
 }
 
-/// A coding-agent thread, the only kind its permission lane fires on.
-///
-/// The lifecycle validator refuses a `CodingAgentPermissionRequest` anywhere
-/// else. A call is refused on one of these at admission (ADR 0165), so voice
-/// meets that lane only after a destination flip mid-call.
 async fn a_coding_agent_thread(bus: &EventBus) -> Uuid {
     let thread_id = Uuid::new_v4();
     bus.emit(crate::engine::event_bus::BusEvent::Thread {
@@ -373,6 +316,7 @@ fn asks_the_caller(tool_use_id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 
@@ -411,7 +355,6 @@ fn asks_the_coding_agent(request_id: &str) -> ThreadEvent {
     }
 }
 
-/// What the engine stamps on a Claude Code `git push` card.
 fn git_offer() -> GrantOffer {
     GrantOffer {
         deny: None,
@@ -422,8 +365,6 @@ fn git_offer() -> GrantOffer {
     }
 }
 
-/// A command card as the engine stamps it, with the scopes its Always allow
-/// buttons store. An unstamped card draws none (ADR 0664).
 fn stamped_command(request_id: &str, command: &str, summary: &str) -> LegacyCard {
     let mut card = LegacyCard::command(request_id, "run_bash", command, summary);
     card.offer = git_offer();
@@ -440,7 +381,6 @@ fn a_command_answer(request_id: &str) -> ThreadEvent {
     }
 }
 
-/// A turn on this thread, so the events below are legal to emit.
 async fn a_turn_starts(bus: &EventBus, thread_id: Uuid) {
     seed_thread_event(
         bus,
@@ -464,9 +404,6 @@ async fn a_turn_starts(bus: &EventBus, thread_id: Uuid) {
     .await;
 }
 
-/// The chat surfaces at once, in lane order, each carrying the id that settles
-/// it. Only a thread upgraded with several open cards holds them all, and the
-/// reader must not care.
 #[tokio::test]
 async fn the_reader_covers_every_chat_lane_at_once() {
     let (pool, db_name) = setup_test_db().await;
@@ -495,7 +432,6 @@ async fn the_reader_covers_every_chat_lane_at_once() {
     teardown_test_db(&db_name).await;
 }
 
-/// The fourth lane, on the only thread kind it fires on.
 #[tokio::test]
 async fn the_reader_covers_the_coding_agent_lane_too() {
     let (pool, db_name) = setup_test_db().await;
@@ -515,7 +451,6 @@ async fn the_reader_covers_the_coding_agent_lane_too() {
     teardown_test_db(&db_name).await;
 }
 
-/// A resolved card is not waiting on anybody, so it is not read.
 #[tokio::test]
 async fn a_resolved_card_stops_being_open() {
     let (pool, db_name) = setup_test_db().await;
@@ -532,9 +467,6 @@ async fn a_resolved_card_stops_being_open() {
     teardown_test_db(&db_name).await;
 }
 
-/// The invariant the whole id scheme exists for. Read across a settled card and
-/// no id repeats. An id the talker still holds can then never resolve a
-/// decision it was not issued for.
 #[tokio::test]
 async fn no_id_is_ever_reused_across_a_settled_card() {
     let (pool, db_name) = setup_test_db().await;
@@ -563,8 +495,6 @@ async fn no_id_is_ever_reused_across_a_settled_card() {
     teardown_test_db(&db_name).await;
 }
 
-/// Reading the same live card twice issues the same ids. A talker holding one
-/// from the opening block can still use it a minute later.
 #[tokio::test]
 async fn reading_one_live_card_twice_issues_the_same_ids() {
     let (pool, db_name) = setup_test_db().await;
@@ -581,8 +511,6 @@ async fn reading_one_live_card_twice_issues_the_same_ids() {
     teardown_test_db(&db_name).await;
 }
 
-/// Both refusals, in one rule. An id nobody issued is not among what is open,
-/// and neither is one whose card has settled.
 #[tokio::test]
 async fn an_id_the_engine_never_issued_and_a_spent_one_both_find_nothing() {
     let (pool, db_name) = setup_test_db().await;
@@ -595,11 +523,9 @@ async fn an_id_the_engine_never_issued_and_a_spent_one_both_find_nothing() {
     let issued = open[0].choices[0].id.clone();
     assert!(choice_in(&open, &issued).is_some());
 
-    // A string the talker could have composed.
     assert!(choice_in(&open, "command:req-cmd#always").is_none());
     assert!(choice_in(&open, "allow").is_none());
 
-    // The same id, once the card has settled.
     seed_thread_event(&bus, thread_id, a_command_answer("req-cmd")).await;
     let after = open_on(&pool, thread_id).await;
     assert!(choice_in(&after, &issued).is_none());
@@ -607,8 +533,6 @@ async fn an_id_the_engine_never_issued_and_a_spent_one_both_find_nothing() {
     teardown_test_db(&db_name).await;
 }
 
-/// A question with no `tool_use_id` cannot be answered by anybody, so reading
-/// it aloud would offer the caller a dead end.
 #[tokio::test]
 async fn a_question_nothing_could_answer_is_not_read() {
     let (pool, db_name) = setup_test_db().await;
@@ -622,8 +546,6 @@ async fn a_question_nothing_could_answer_is_not_read() {
     teardown_test_db(&db_name).await;
 }
 
-/// The refusal's own question, in one read. Every lane parks the doer, and a
-/// thread with nothing open does not.
 #[tokio::test]
 async fn a_thread_is_parked_by_any_lane_and_by_nothing_else() {
     let (pool, db_name) = setup_test_db().await;
@@ -633,8 +555,6 @@ async fn a_thread_is_parked_by_any_lane_and_by_nothing_else() {
     a_turn_starts(&bus, quiet).await;
     assert!(!is_parked(&pool, quiet).await);
 
-    // The coding-agent lane has its own case above: its event is legal on a
-    // coding-agent thread and nowhere else.
     for (index, card) in [
         asks_the_caller("toolu_q0"),
         asks_to_run("req-cmd"),
@@ -653,7 +573,6 @@ async fn a_thread_is_parked_by_any_lane_and_by_nothing_else() {
     teardown_test_db(&db_name).await;
 }
 
-/// A card answered on screen frees the doer, so the next delegation runs.
 #[tokio::test]
 async fn answering_the_card_unparks_the_thread() {
     let (pool, db_name) = setup_test_db().await;
@@ -669,8 +588,6 @@ async fn answering_the_card_unparks_the_thread() {
     teardown_test_db(&db_name).await;
 }
 
-/// Nothing on another thread reaches this one. The reader takes a thread id and
-/// reads only that thread.
 #[tokio::test]
 async fn another_threads_card_is_not_this_threads_decision() {
     let (pool, db_name) = setup_test_db().await;

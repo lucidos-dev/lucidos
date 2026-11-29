@@ -180,14 +180,12 @@ const ASK_USER_QUESTION_RULE: &str =
      card already allows. `Approve` stays first beside a fork. Tapping a fork is still an \
      approval: it approves that variant of the plan, and is not a rejection.\n\n\
      A DANGLING ITEM IS A DECISION IN A STATEMENT'S CLOTHES. Naming something outstanding, \
-     unstarted, parked, or newly unblocked hands the user a fork in prose and gives them no way \
-     to take it. \"The only thing still pending is X\", \"X is still open\", \"the blocker on X \
-     just cleared\" all carry a decision, and none of them is a question, so a report that ends \
-     on one reads as finished. This is NOT the finished-work confirmation the rule below \
-     forbids: an outstanding item is a real fork, not a \"does this look good?\". Write the \
-     sentence, then put the decision on a card in the SAME turn, with the options you would \
-     have accepted as a typed reply. The tell is that you can predict what the user will say \
-     next.\n\n\
+     parked, or unblocked, OR listing concrete recommendations, a diagnosed fix, or an offer \
+     (\"I can plan that\", \"ready when you are\") hands the user a fork with no question mark. \
+     Proposed next steps are a real fork, not finished-work confirmation: with no ready change \
+     or parent thread acting on your report, put the answer and choices on a card in the SAME \
+     turn (with a `[quiet]` opt-out if sensible) instead of `request-read yes` (which parks it \
+     in Review). The tell: you can predict their next reply.\n\n\
      NEVER AUTHOR AN \"OTHER\" OPTION: do not add an option meaning \"Other\", \"Something \
      else\", \"Let me type it\" or \"I'll write my own answer\". Your tool description says an \
      \"Other\" option is provided automatically. In Lucidos it is NOT: the card renders exactly \
@@ -285,22 +283,22 @@ const APP_KNOWHOW_RULE: &str = "APP-BUILDING KNOWHOW: This workspace's engine sh
     code rather than guessing.";
 
 const CODEX_CLI_RULE: &str = "\n\n\
-    LUCIDOS CLI: The `lucidos` CLI is on your PATH. Your sandbox only permits writes inside \
-    this worktree, but the CLI talks HTTP to the parent Lucidos engine (network is enabled), \
-    so it works where direct writes are blocked. Use it whenever output belongs in the parent \
-    workspace rather than in this worktree's source tree:\n\
+    LUCIDOS CLI: The `lucidos` CLI is on your PATH. Your sandbox blocks writes outside this \
+    worktree, but the CLI talks HTTP to the parent Lucidos engine, so it still works. Use it \
+    when output belongs in the parent workspace, not this worktree's source tree:\n\
     - `lucidos data write <relative> [--from <file>|-]` — write a file under the workspace's \
     `data/` tree (artifacts/, knowhow/, apps/, triggers/). Writing such files with your editor \
     tools or scripts puts them inside the worktree, where the engine cannot serve them and \
     links 404. `lucidos data path <relative> --mkdir` prints the resolved absolute path.\n\
     - `lucidos events emit <EventType> --summary \"...\" --payload '{...}'` — emit a domain \
-    event (PascalCase past tense, e.g. `AnalysisCompleted`) to the workspace event store; \
+    event (PascalCase past tense, e.g. `AnalysisCompleted`); \
     `lucidos events query [--type T] [--limit N]` reads prior events.\n\
     - `lucidos changes list` / `lucidos changes apply <id>` — list / apply a pending change. \
     Never hand-roll the HTTP call with curl — the CLI forwards the subprocess-origin headers \
     so the action is attributed to the agent, not the user.\n\
-    - `lucidos spawn-thread --to <workspace> [--coding-agent claude-code|codex] --message ... \
-    --title ...`: spawn a thread (always ask the user first). \
+    - `lucidos spawn-thread --to <workspace> [--coding-agent claude-code|codex|pi] --message ... \
+    --title ...`: spawn a thread (always ask the user first). Another gateway: `--to \
+    <ws>@<pairing>` (see `lucidos workspaces targets`); `--via` only picks a return route. \
     `--reasoning-effort low|medium|high|xhigh|max` pins its effort. Add `--relation child` \
     only to act on its result.\n\
     - `lucidos await-event --on <EventType> --timeout-secs <n> --reason \"...\"`: subscribe \
@@ -315,7 +313,7 @@ const CODEX_CLI_RULE: &str = "\n\n\
     thread's subscriptions. Nothing tells you when one ends, so `list` before claiming you \
     are still watching; `cancel` when they say stop, since saying it does not stop it.";
 
-const CODEX_SLASH_COMMANDS_RULE: &str = "\n\n\
+const SLASH_COMMANDS_RULE: &str = "\n\n\
     SLASH COMMANDS: Prompts here may tell you to run a slash command such as `/harden`. That \
     is Claude Code skill syntax; you have no slash-command runtime — each one is a repo-owned \
     playbook file you execute by reading it and following its steps: `/harden` = \
@@ -324,12 +322,18 @@ const CODEX_SLASH_COMMANDS_RULE: &str = "\n\n\
     `/harden` to completion is what records the hardened marker (the playbook uses the \
     `lucidos hardened` CLI; check state with `lucidos hardened query`) — never claim hardening \
     is done while that marker is missing. Skip a playbook step \
-    only when the playbook itself says it does not apply to a Codex-backed run.";
+    only when the playbook itself says it does not apply to your backend.";
 
-const CODEX_ASK_USER_QUESTION_RULE: &str = "\
+/// The question rule for a backend whose question tool is `ask_user_question`.
+/// `$tool` names where that backend finds the tool.
+macro_rules! tool_question_rule {
+    ($tool:literal) => {
+        concat!(
+            "\
     ASKING USERS: When you need the user's decision — a yes/no, picking between approaches, \
-    choosing from a short list — call the `ask_user_question` tool (on the `lucidos` MCP \
-    server) instead of guessing or asking in plain text. The Lucidos UI renders the options \
+    choosing from a short list — call the ",
+            $tool,
+            " instead of guessing or asking in plain text. The Lucidos UI renders the options \
     as clickable buttons and the call blocks until the user answers, so you get a real answer \
     mid-turn. Arguments: `question` (required, the full question text), `options` (2-4 short \
     answer labels; omit for free-text), `multi_select` (allow picking several). One question \
@@ -339,11 +343,12 @@ const CODEX_ASK_USER_QUESTION_RULE: &str = "\
     complete?\" question about a change you've already made. A held-open question just parks \
     the thread and stalls hand-off, and the user can't judge a visual result until it's \
     landed and running — finish and hand it off instead so they can review it. \
-    A DANGLING ITEM IS A DECISION IN DISGUISE: naming something outstanding, parked, or newly \
-    unblocked (\"the only thing still pending is X\", \"the blocker on X just cleared\") hands the \
-    user a fork with no way to act, and reads as finished because it is not a question. That is a \
-    real decision, not the finished-work confirmation above, so put it on a card in the same turn \
-    with the options you would have accepted as a reply. \
+    A DANGLING ITEM IS A DECISION IN DISGUISE: naming something outstanding, parked, or \
+    unblocked, OR listing concrete recommendations, a diagnosed fix, or an offer (\"I can plan \
+    that\", \"ready when you are\") hands the user a fork with no question mark. That is a real \
+    fork, not finished-work confirmation: with no ready change or parent thread acting on your \
+    report, put answer and choices on a card in the same turn (with a `quiet: true` opt-out if \
+    sensible) instead of `request-read yes`. \
     Approving a plan BEFORE you implement it is the opposite case: a DECISION you cannot \
     proceed without, about work you have NOT done. Always ask for plan approval through this \
     tool, with `Approve` and `Request changes` as the options, never in plain prose. That pair \
@@ -377,7 +382,22 @@ const CODEX_ASK_USER_QUESTION_RULE: &str = "\
     for a human, so a dummy question costs the user an interruption they have to clear. \
     NEVER parallel-call `ask_user_question` alongside other tools — if you're asking a \
     question, stop the assistant message after the `ask_user_question` tool call and do not \
-    include any sibling tool calls.";
+    include any sibling tool calls."
+        )
+    };
+}
+
+const CODEX_ASK_USER_QUESTION_RULE: &str =
+    tool_question_rule!("`ask_user_question` tool (on the `lucidos` MCP server)");
+
+const PI_ASK_USER_QUESTION_RULE: &str = tool_question_rule!("`ask_user_question` tool");
+
+const PI_TOOLS_RULE: &str = "\n\n\
+    PI TOOLS: Your tools are `read`, `bash`, `edit`, `write` and `ask_user_question`. Lucidos \
+    checks every tool call before it runs, and a refused call returns the reason as its \
+    result. Never repeat a refused call unchanged: change the call, or ask the user. You have \
+    no sub-agents and no web search tool. Where a rule here names a Claude Code tool, use \
+    yours: `Read` is `read`, `Bash` is `bash`, `Edit` is `edit` and `Write` is `write`.";
 
 const NOTES_REACH_USER_SENTENCE: &str = notes_reach_user_sentence!();
 
@@ -450,7 +470,7 @@ const HTML_ARTIFACT_TYPE_SCALE_RULE: &str = "\n\n\
 /// rendering detail goes stale the next time one moves. It then teaches the
 /// agent a test that no longer distinguishes anything.
 ///
-/// Mirrored for the chat agent by the FILE REFERENCES section of
+/// Mirrored for the chat agent by SHOWING IMAGES in
 /// `chat::process::system_prompt`, which made the same mistake for the same
 /// reason: it taught that a path becomes a link and stopped there. It is
 /// phrased differently because that agent writes `data/` directly and needs no
@@ -471,62 +491,19 @@ const SHOWING_AN_IMAGE_RULE: &str = "\n\n\
     one combined sheet on every option. The `!` on an `app:` link draws a live widget the same \
     way (see Widget embeds).";
 
-/// INVARIANT: How a coding agent links a line it cites, so a click opens the file
-/// preview modal there. It names the session's own repository id, which the
-/// agent cannot look up from inside its worktree, and its branch: the agent
-/// mostly cites its own work, which the clone's `HEAD` does not have yet.
-/// Empty for an unregistered Lucidos checkout, whose files have no link form.
-///
-/// Mirrored for the chat agent by the FILE REFERENCES section of
-/// `chat::process::system_prompt`. Change both together.
-pub(super) fn file_link_rule(repo_id: Option<&str>, app_id: Option<&str>, branch: &str) -> String {
-    let example = match (app_id, repo_id) {
-        (Some(app), _) => format!("[app.js:5-9](apps/{app}/app.js#L5-L9)"),
-        (None, Some(repo)) => {
-            format!("[main.rs:5-9](repo:{repo}:file#{branch}:src/main.rs#L5-L9)")
+/// Supplies the session's file location for the shared link rule. The
+/// registered clone's HEAD may not contain the worktree's pending work.
+fn file_link_context(repo_id: Option<&str>, app_id: Option<&str>, branch: &str) -> String {
+    match (app_id, repo_id) {
+        (Some(app), _) => {
+            format!("\n\nTHIS SESSION'S APP FILES: use the workspace path under `apps/{app}/`.")
         }
-        (None, None) => return String::new(),
-    };
-    format!(
-        "\n\nLINK A FILE YOU CITE, or it is not clickable: `{example}`, with the path from the \
-         repository root. The `#L` suffix opens it at those lines; `#L5` is one line."
-    )
+        (None, Some(repo)) => format!(
+            "\n\nTHIS SESSION'S REPO FILES: cite as `[Path](repo:{repo}:file#{branch}:<path>)`."
+        ),
+        (None, None) => String::new(),
+    }
 }
-
-/// INVARIANT: Backend-INDEPENDENT teaching appended to every coding-agent prompt by
-/// [`append_backend_rules`], the same chokepoint [`REASONING_NOT_VISIBLE_RULE`]
-/// rides.
-///
-/// A coding agent swims in identifiers: commit shas from `git log`, the change
-/// id and short sha in the turn-gap note (`turn_gap::change_label` falls back
-/// to `change abc12345` when a change has no description), its own branch name,
-/// background task ids. None of them name anything the user can see. The
-/// Lucidos UI labels a change by its thread title and its Diff, never by id, so
-/// an assistant message built around one is unreadable: the user cannot tell
-/// which change is meant, let alone decide about it.
-///
-/// Two carve-outs keep the rule presentation-only, and both are load-bearing.
-/// Ids stay legal in git commands and tool arguments, or the agent stops using
-/// them where they are required. And a **markdown link target** is not prose:
-/// `lucidos spawn-thread` prints `[title](thread:<ws>/<uuid>)` for the agent to
-/// paste (see `system-knowhow/lucidos-cli.md`), and that link is the user's
-/// only way to open the thread it just started.
-///
-/// Mirrored for the chat agent by
-/// `chat::process::system_prompt::NAMES_NOT_IDS_RULE` (same rule, tuned to
-/// changes and the `changes` tool). Change both together.
-const NAMES_NOT_IDS_RULE: &str = "\n\n\
-    NAME THINGS THE WAY THE USER SEES THEM, NEVER A RAW ID OR SHA: Identifiers belong in \
-    commands, not in prose. A commit sha, change id, thread id, task id, branch name, or any \
-    other uuid/hex string is meaningless to the user: no screen in Lucidos is labelled with it, \
-    so they cannot look it up and cannot act on it. NEVER put one in an assistant message, in a \
-    question, or in an option label. Refer to the work by what it is: a commit by its subject \
-    line, a change by what it does and which files it touches, a thread by its title, a file by \
-    its path. Your session summary lists commit subjects and file paths, never shas. Ids stay \
-    in git commands, tool arguments, and CLI calls. A markdown link TARGET is not prose \
-    either, so keep pasting `[title](thread:<ws>/<uuid>)` exactly as `lucidos spawn-thread` \
-    prints it: without the link the user cannot open the thread you started. The only other exception is a raw value the user asked for, or one they have to \
-    paste somewhere.";
 
 /// INVARIANT: One-line mirror of the chat agent's
 /// `chat::process::system_prompt::NO_IMPERSONATION_RULE`, which carries the
@@ -536,21 +513,28 @@ const NAMES_NOT_IDS_RULE: &str = "\n\n\
 /// because a coding-agent session's own scope makes the temptation rarer.
 /// Change both together.
 const NO_IMPERSONATION_RULE: &str = "\n\n\
-    NEVER POST TO THE LUCIDOS ENGINE API AS THE USER: Do not curl (or otherwise hand-roll HTTP \
-    to) the engine's own `/api/v1` surface to do something a tool or the `lucidos` CLI refuses \
-    you, and never record a message as though the user typed it. When you are blocked, say so \
-    and offer what you CAN do. A refusal reported honestly is a good turn; a refusal worked \
-    around is a broken one, however well it appears to succeed.";
+    NEVER POST TO THE LUCIDOS ENGINE API AS THE USER: Do not bypass tool or CLI refusals \
+    with direct `/api/v1` calls. Never record a message as though the user typed it. \
+    If blocked, state the refusal and what you can still do.";
 
 const PERMISSION_ASK_RULE: &str = "\n\n\
     SAY WHAT A COMMAND DOES AND WHY: A permission card shows a command's description as its \
     question (Codex: your escalation justification). Write it for the user: what it does and \
     why, like \"Read the triggers doc, to see how triggers install\", not \"Run sed\".";
 
+/// The chat agent's `THREAD TERMINAL` line in `system_prompt.rs` says the
+/// same with its tool. Change both together.
+const THREAD_TERMINAL_RULE: &str = "\n\n\
+    THREAD TERMINAL: Only the user can enable Settings > System > Developer > Terminal. Read \
+    `terminal_enabled` in the user preferences context. You cannot see or type into the shell. \
+    For commands the user must run, always use `lucidos terminal suggest --command <line>`. \
+    A tap types without Enter.";
+
 const READ_DECISION_RULE: &str = "\n\n\
     READ DECISION: End every turn asking no question: run `lucidos request-read yes|no` \
-    as a prose-free tool call, then answer once. Yes for an answer and no change (investigation, \
-    review), or one read later. Else no. \
+    as a prose-free tool call, then answer once. Yes for a pure answer (no next-step fork) \
+    or later read; proposed fixes/offers ask. Else no. No if you only point at an open card in this \
+    workspace: Blocked lists it. \
     A SUB-THREAD READ DECISION in your session context replaces this rule.";
 
 const READ_NARROWLY_RULE: &str = "\n\n\
@@ -565,8 +549,9 @@ const THREAD_VERDICT_RULE: &str = "\n\n\
     prints on stderr. Say the state it reports. Your own earlier message is history.";
 
 const SUCCESSOR_SESSION_RULE: &str = "\n\n\
-    SUCCESSOR SESSIONS: When the user says \"handoff this session\", commit your work, write a \
-    handoff narrative and run `lucidos successor start --narrative <file>` (see --help). In a \
+    SUCCESSOR SESSIONS: When the user says \"handoff this session\", commit your work, write the \
+    handoff narrative to `.lucidos/handoff.md` and run `lucidos successor start --narrative \
+    .lucidos/handoff.md` (see --help). In a \
     Lucidos thread, advice to run `/clear` or write a handoff file means the same. A HANDOFF \
     CHECKPOINT is a `lucidos successor offer --at <name>` step in a repo flow: run it and follow \
     it. Setup: `lucidos knowhow read system-knowhow/coding-agent-flows`.";
@@ -631,7 +616,9 @@ fn integrated_rule(parent_title: Option<&str>) -> String {
          the frontend checks, with no engine suite, and it skips merging main. Your parent's \
          own /harden runs every suite once over the merged work. Commit everything, and do not \
          merge main yourself. End with `lucidos wake-parent yes`: your report names your \
-         branch, and your parent's agent merges it. For any ordinary decision, including plan \
+         branch, and your parent's agent merges it. Your parent carries the read request for \
+         agent-opened turns and receives a failed handoff if your work is held for missing \
+         hardening. For any ordinary decision, including plan \
          approval, run `lucidos wake-parent yes` and end your turn with the decision and options \
          in your report. Your parent's agent can reply by messaging this thread. If a new plan \
          needs implementation approval, commit it and include its path in the report. The parent can bring \
@@ -711,7 +698,7 @@ pub(super) fn prompt_cache_section(
 ) -> String {
     let lifetime = match coding_agent {
         crate::runtime::CodingAgent::ClaudeCode => repo_ttl.lifetime(),
-        crate::runtime::CodingAgent::Codex => None,
+        crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => None,
     };
     match lifetime {
         Some(lifetime) => format!(
@@ -757,7 +744,7 @@ pub(super) fn spawn_prompts(inputs: SpawnPromptInputs<'_>) -> (String, SessionCo
     }
     let mut context = SessionContext::default();
     context.push(&branch_section(inputs.branch, inputs.base_ref));
-    context.push(&file_link_rule(
+    context.push(&file_link_context(
         inputs.repo_id,
         inputs.app_id,
         inputs.branch,
@@ -770,11 +757,12 @@ pub(super) fn spawn_prompts(inputs: SpawnPromptInputs<'_>) -> (String, SessionCo
 /// INVARIANT: Append backend-specific rules — plus the backend-independent
 /// [`REASONING_NOT_VISIBLE_RULE`], which rides every prompt here — to a finished
 /// system prompt — the single
-/// point where the two coding-agent backends diverge. Claude Code prompts gain
+/// point where the coding-agent backends diverge. Claude Code prompts gain
 /// [`PERMISSION_CONFIG_RULE`] (the `--allowedTools` / standing grants
 /// mechanics are CC-only); Codex prompts replace [`ASK_USER_QUESTION_RULE`]
 /// with [`CODEX_ASK_USER_QUESTION_RULE`] and append [`codex_exec_question_rule`]
-/// and [`CODEX_CLI_RULE`]. Each
+/// and [`CODEX_CLI_RULE`]. Pi prompts take [`PI_ASK_USER_QUESTION_RULE`] and
+/// [`PI_TOOLS_RULE`], and find the CLI through the lucidos-cli skill. Each
 /// backend gets ONLY its own section: the CC permission-config rule would be
 /// misleading noise on a Codex session, which surfaces permissions through its
 /// sandbox + approval-policy model (approval cards raised by the app-server),
@@ -787,16 +775,22 @@ pub(super) fn append_backend_rules(
 ) -> String {
     let prompt = format!(
         "{prompt}{REASONING_NOT_VISIBLE_RULE}{SHOWING_AN_IMAGE_RULE}\
-         {HTML_ARTIFACT_TYPE_SCALE_RULE}{NAMES_NOT_IDS_RULE}{NO_IMPERSONATION_RULE}\
-         {PERMISSION_ASK_RULE}{READ_DECISION_RULE}{READ_NARROWLY_RULE}{THREAD_VERDICT_RULE}\
-         {SUCCESSOR_SESSION_RULE}{CHECKPOINT_AND_PAUSE_RULE}"
+         {HTML_ARTIFACT_TYPE_SCALE_RULE}\n\n{user_facing_links}{NO_IMPERSONATION_RULE}\
+         {PERMISSION_ASK_RULE}{THREAD_TERMINAL_RULE}{READ_DECISION_RULE}{READ_NARROWLY_RULE}\
+         {THREAD_VERDICT_RULE}\
+         {SUCCESSOR_SESSION_RULE}{CHECKPOINT_AND_PAUSE_RULE}",
+        user_facing_links = crate::engine::user_facing_links::USER_FACING_LINKS
     );
     match coding_agent {
         crate::runtime::CodingAgent::ClaudeCode => format!("{prompt}{PERMISSION_CONFIG_RULE}"),
+        crate::runtime::CodingAgent::Pi => {
+            let prompt = prompt.replace(ASK_USER_QUESTION_RULE, PI_ASK_USER_QUESTION_RULE);
+            format!("{prompt}{PI_TOOLS_RULE}{SLASH_COMMANDS_RULE}")
+        }
         crate::runtime::CodingAgent::Codex => {
             let prompt = prompt.replace(ASK_USER_QUESTION_RULE, CODEX_ASK_USER_QUESTION_RULE);
             let exec_question_rule = codex_exec_question_rule();
-            format!("{prompt}{exec_question_rule}{CODEX_CLI_RULE}{CODEX_SLASH_COMMANDS_RULE}")
+            format!("{prompt}{exec_question_rule}{CODEX_CLI_RULE}{SLASH_COMMANDS_RULE}")
         }
     }
 }
@@ -1163,8 +1157,39 @@ mod tests {
     }
 
     #[test]
+    fn pi_asks_through_its_own_tool_and_gets_no_other_backends_rules() {
+        use crate::runtime::CodingAgent::{ClaudeCode, Codex, Pi};
+        let base = worktree_system_prompt("dev");
+        let pi = append_backend_rules(base.clone(), Pi);
+        assert!(pi.contains(PI_ASK_USER_QUESTION_RULE));
+        assert!(pi.contains(PI_TOOLS_RULE));
+        assert!(pi.contains(SLASH_COMMANDS_RULE));
+        assert!(
+            !pi.contains(ASK_USER_QUESTION_RULE),
+            "Pi has no AskUserQuestion"
+        );
+        assert!(!pi.contains("MCP server"), "Pi's question tool is its own");
+        assert!(!pi.contains(PERMISSION_CONFIG_RULE));
+        assert!(!pi.contains(CODEX_CLI_RULE));
+        assert!(!pi.contains("@exec"));
+        for other in [ClaudeCode, Codex] {
+            assert!(!append_backend_rules(base.clone(), other).contains(PI_TOOLS_RULE));
+        }
+        assert_eq!(
+            PI_ASK_USER_QUESTION_RULE.replacen(
+                "`ask_user_question` tool",
+                "`ask_user_question` tool (on the `lucidos` MCP server)",
+                1
+            ),
+            CODEX_ASK_USER_QUESTION_RULE,
+            "the two rules differ only in where the tool lives"
+        );
+    }
+
+    #[test]
     fn the_read_decision_command_is_allowed_without_a_card() {
         assert!(READ_DECISION_RULE.contains("`lucidos request-read yes|no`"));
+        assert!(READ_DECISION_RULE.contains("No if you only point at an open card in this"));
         assert!(crate::engine::claude_code::ENGINE_ALLOWED_TOOLS
             .contains(&"Bash(lucidos request-read:*)"));
     }
@@ -1307,15 +1332,15 @@ mod tests {
     }
 
     #[test]
-    fn file_link_rule_names_the_sessions_own_locator() {
-        let repo = file_link_rule(Some("3f9c1b2e"), None, "feature/x");
+    fn file_link_context_names_the_sessions_own_locator() {
+        let repo = file_link_context(Some("3f9c1b2e"), None, "feature/x");
         assert!(
-            repo.contains("(repo:3f9c1b2e:file#feature/x:src/main.rs#L5-L9)"),
+            repo.contains("repo:3f9c1b2e:file#feature/x:<path>"),
             "{repo}"
         );
-        let app = file_link_rule(None, Some("habit-tracker"), "feature/x");
-        assert!(app.contains("(apps/habit-tracker/app.js#L5-L9)"), "{app}");
-        assert_eq!(file_link_rule(None, None, "feature/x"), "");
+        let app = file_link_context(None, Some("habit-tracker"), "feature/x");
+        assert!(app.contains("`apps/habit-tracker/`"), "{app}");
+        assert_eq!(file_link_context(None, None, "feature/x"), "");
     }
 
     #[test]
@@ -1350,10 +1375,11 @@ mod tests {
                 let one_context = one_context.render().text;
                 assert!(one_context.starts_with(SESSION_CONTEXT_HEADER));
                 assert!(one_context.contains("on branch `lucidos-one`."));
-                assert!(one_context.contains("(repo:3f9c1b2e:file#lucidos-one:src/main.rs#L5-L9)"));
+                assert!(one_context.contains("[Path](repo:3f9c1b2e:file#lucidos-one:<path>)"));
                 assert!(!one_context.contains("WAKE DECISION"), "{one_context}");
                 let two_context = two_context.render().text;
                 assert!(two_context.contains("`lucidos-two`, based on origin/release."));
+                assert!(two_context.contains("[Path](repo:3f9c1b2e:file#lucidos-two:<path>)"));
                 assert!(two_context.contains("WAKE DECISION"), "{two_context}");
                 for context in [&one_context, &two_context] {
                     assert!(context.contains("PROMPT CACHE:"), "{flavor}/{label}");
@@ -1869,20 +1895,20 @@ mod tests {
     }
 
     const PROMPT_FLAVOR_CEILINGS: &[(&str, &str, usize)] = &[
-        ("worktree", "claude-code", 26187),
-        ("worktree", "codex", 26371),
-        ("external_repo", "claude-code", 19000),
-        ("external_repo", "codex", 19185),
-        ("recovery", "claude-code", 24904),
-        ("recovery", "codex", 25088),
-        ("external_repo_recovery", "claude-code", 18902),
-        ("external_repo_recovery", "codex", 19087),
-        ("app_worktree", "claude-code", 21563),
-        ("app_worktree", "codex", 21792),
-        ("app_worktree_recovery", "claude-code", 20123),
-        ("app_worktree_recovery", "codex", 20352),
-        ("conflict_resolution", "claude-code", 7691),
-        ("conflict_resolution", "codex", 10018),
+        ("worktree", "claude-code", 26485),
+        ("worktree", "codex", 26907),
+        ("external_repo", "claude-code", 19299),
+        ("external_repo", "codex", 19721),
+        ("recovery", "claude-code", 25202),
+        ("recovery", "codex", 25624),
+        ("external_repo_recovery", "claude-code", 19201),
+        ("external_repo_recovery", "codex", 19623),
+        ("app_worktree", "claude-code", 21906),
+        ("app_worktree", "codex", 22328),
+        ("app_worktree_recovery", "claude-code", 20466),
+        ("app_worktree_recovery", "codex", 20888),
+        ("conflict_resolution", "claude-code", 8107),
+        ("conflict_resolution", "codex", 10490),
     ];
 
     fn all_backends() -> [(crate::runtime::CodingAgent, &'static str); 2] {
@@ -2011,7 +2037,8 @@ mod tests {
                 );
             }
         }
-        assert!(SUCCESSOR_SESSION_RULE.contains("lucidos successor start"));
+        assert!(SUCCESSOR_SESSION_RULE
+            .contains("lucidos successor start --narrative .lucidos/handoff.md"));
         assert!(SUCCESSOR_SESSION_RULE.contains("`/clear`"));
         assert!(SUCCESSOR_SESSION_RULE.contains("HANDOFF CHECKPOINT"));
         assert!(SUCCESSOR_SESSION_RULE.contains("`lucidos successor offer --at <name>`"));
@@ -2274,39 +2301,6 @@ mod tests {
                 assert!(
                     !full.contains("without that line in the same message"),
                     "{label} ({agent:?}) must not send a picture into the words before a card",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn coding_agent_prompts_forbid_raw_ids_and_shas_in_user_facing_text() {
-        let flavors = all_prompt_flavors();
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
-            for (label, base) in &flavors {
-                let full = append_backend_rules(base.clone(), agent);
-                for needle in [
-                    "NAME THINGS THE WAY THE USER SEES THEM, NEVER A RAW ID OR SHA",
-                    "NEVER put one in an assistant message, in a question, or in an option label",
-                    "a commit by its subject line",
-                    "never shas",
-                ] {
-                    assert!(
-                        full.contains(needle),
-                        "{label} ({agent:?}) must forbid raw ids in user-facing text (`{needle}`)",
-                    );
-                }
-                assert!(
-                    full.contains("git commands, tool arguments"),
-                    "{label} ({agent:?}) must keep ids legal where they are required",
-                );
-                assert!(
-                    full.contains("markdown link TARGET is not prose")
-                        && full.contains("[title](thread:<ws>/<uuid>)"),
-                    "{label} ({agent:?}) must exempt markdown link targets",
                 );
             }
         }
@@ -2977,16 +2971,34 @@ mod tests {
 
     #[test]
     fn the_ask_rules_name_no_fresh_session_option_and_keep_the_dangling_item_paragraph() {
-        for rule in [ASK_USER_QUESTION_RULE, CODEX_ASK_USER_QUESTION_RULE] {
+        for rule in [
+            ASK_USER_QUESTION_RULE,
+            CODEX_ASK_USER_QUESTION_RULE,
+            PI_ASK_USER_QUESTION_RULE,
+        ] {
             assert!(
                 !rule.contains("fresh session"),
                 "external-repo sessions share this rule and have no plan marker"
             );
             assert!(rule.contains("A DANGLING ITEM IS A DECISION IN"));
+            assert!(
+                rule.contains("outstanding")
+                    && rule.contains("concrete recommendations")
+                    && rule.contains("request-read yes")
+                    && rule.contains("not finished-work confirmation")
+                    && rule.contains("no ready change or parent thread"),
+                "dangling-item rule must route actionable recommendations away from request-read yes without contradicting finished-work confirmation, ready changes, or parent-acting sub-threads"
+            );
         }
+        assert!(
+            READ_DECISION_RULE.contains("no next-step fork")
+                && READ_DECISION_RULE.contains("proposed fixes/offers ask"),
+            "READ_DECISION_RULE must steer proposed fixes/options to the question tool"
+        );
         for agent in [
             crate::runtime::CodingAgent::ClaudeCode,
             crate::runtime::CodingAgent::Codex,
+            crate::runtime::CodingAgent::Pi,
         ] {
             let full = append_backend_rules(external_repo_system_prompt("Acme"), agent);
             assert!(full.contains("A DANGLING ITEM IS A DECISION IN"));
@@ -2996,16 +3008,20 @@ mod tests {
 
     #[test]
     fn every_shared_rule_rides_the_chokepoint_for_every_flavor_and_backend() {
-        let shared: [(&str, &str); 11] = [
+        let shared: [(&str, &str); 12] = [
             ("REASONING_NOT_VISIBLE_RULE", REASONING_NOT_VISIBLE_RULE),
             ("SHOWING_AN_IMAGE_RULE", SHOWING_AN_IMAGE_RULE),
             (
                 "HTML_ARTIFACT_TYPE_SCALE_RULE",
                 HTML_ARTIFACT_TYPE_SCALE_RULE,
             ),
-            ("NAMES_NOT_IDS_RULE", NAMES_NOT_IDS_RULE),
+            (
+                "USER_FACING_LINKS",
+                crate::engine::user_facing_links::USER_FACING_LINKS,
+            ),
             ("NO_IMPERSONATION_RULE", NO_IMPERSONATION_RULE),
             ("PERMISSION_ASK_RULE", PERMISSION_ASK_RULE),
+            ("THREAD_TERMINAL_RULE", THREAD_TERMINAL_RULE),
             ("READ_DECISION_RULE", READ_DECISION_RULE),
             ("READ_NARROWLY_RULE", READ_NARROWLY_RULE),
             ("THREAD_VERDICT_RULE", THREAD_VERDICT_RULE),
@@ -3016,7 +3032,30 @@ mod tests {
             for (agent, agent_label) in all_backends() {
                 let full = append_backend_rules(base.clone(), agent);
                 for (name, rule) in shared {
-                    assert!(full.contains(rule), "{label}/{agent_label} lost {name}");
+                    assert_eq!(
+                        full.matches(rule).count(),
+                        1,
+                        "{label}/{agent_label} needs one {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coding_agent_prompts_teach_the_terminal_switch() {
+        for (label, base) in all_prompt_flavors() {
+            for (agent, agent_label) in all_backends() {
+                let full = append_backend_rules(base.clone(), agent);
+                for needle in [
+                    "Only the user can enable Settings > System > Developer > Terminal.",
+                    "For commands the user must run, always use `lucidos terminal suggest --command",
+                    "Read `terminal_enabled` in the user preferences context.",
+                ] {
+                    assert!(
+                        full.contains(needle),
+                        "{label}/{agent_label} lacks {needle}"
+                    );
                 }
             }
         }

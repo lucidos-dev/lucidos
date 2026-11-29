@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// JSON-RPC 2.0 request.
 #[derive(Debug, Serialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: &'static str,
@@ -21,8 +20,6 @@ impl JsonRpcRequest {
     }
 }
 
-/// JSON-RPC 2.0 notification (no id, no params — Lucidos only sends
-/// `notifications/initialized` which has no parameters).
 #[derive(Debug, Serialize)]
 pub struct JsonRpcNotification {
     pub jsonrpc: &'static str,
@@ -38,7 +35,6 @@ impl JsonRpcNotification {
     }
 }
 
-/// JSON-RPC 2.0 response (success or error).
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcResponse {
     pub id: Option<u64>,
@@ -52,7 +48,6 @@ pub struct JsonRpcError {
     pub message: String,
 }
 
-/// MCP `initialize` request params.
 #[derive(Debug, Serialize)]
 pub struct InitializeParams {
     #[serde(rename = "protocolVersion")]
@@ -71,7 +66,6 @@ pub struct ClientInfo {
     pub version: String,
 }
 
-/// MCP `initialize` response result.
 #[derive(Debug, Deserialize)]
 pub struct InitializeResult {
     #[serde(rename = "protocolVersion")]
@@ -88,20 +82,17 @@ pub struct ServerInfo {
 
 pub use crate::engine::thread_events::McpTool;
 
-/// MCP `tools/list` response result.
 #[derive(Debug, Deserialize)]
 pub struct ToolsListResult {
     pub tools: Vec<McpTool>,
 }
 
-/// MCP `tools/call` request params.
 #[derive(Debug, Serialize)]
 pub struct ToolCallParams {
     pub name: String,
     pub arguments: serde_json::Value,
 }
 
-/// MCP `tools/call` response result.
 #[derive(Debug, Deserialize)]
 pub struct ToolCallResult {
     pub content: Vec<ToolCallContent>,
@@ -122,7 +113,7 @@ pub enum ToolCallContent {
     },
     #[serde(rename = "resource")]
     Resource { resource: serde_json::Value },
-    /// Any block type this build does not know, such as `audio` or
+    /// INVARIANT: Any block type this build does not know, such as `audio` or
     /// `resource_link` from a later MCP revision. We advertise one revision but
     /// never refuse a newer server, so these arrive. Without this arm, a single
     /// unknown block fails the result and discards the usable text beside it.
@@ -182,9 +173,6 @@ mod tests {
         }
     }
 
-    /// A block type from a later MCP revision must not fail the whole result.
-    /// Before the catch-all arm, the text beside it was discarded and the tool
-    /// call reported a parse error.
     #[test]
     fn an_unknown_content_block_keeps_the_text_beside_it() {
         let json = r#"{"content":[

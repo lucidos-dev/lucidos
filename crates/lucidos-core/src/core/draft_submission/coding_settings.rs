@@ -69,13 +69,23 @@ mod tests {
 
     #[test]
     fn explicit_default_model_stays_explicit() {
-        for backend in CodingAgent::ALL {
+        for backend in [CodingAgent::ClaudeCode, CodingAgent::Codex] {
             let resolved = snapshot(json!({"ccModel":"default"}))
                 .resolve_coding_selection(None, backend)
                 .unwrap();
             assert_eq!(resolved.model.as_deref(), Some("default"));
             assert_eq!(resolved.effort, None);
         }
+    }
+
+    #[test]
+    fn pi_refuses_the_default_model_it_does_not_offer() {
+        let error = snapshot(json!({"ccModel":"default"}))
+            .resolve_coding_selection(None, CodingAgent::Pi)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .starts_with("draft_coding_model_unsupported"));
     }
 
     #[test]

@@ -35,15 +35,7 @@ pub(in crate::api) async fn get_switch_estimate(
     .await
     .map_err(ApiError::db)?
     .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} does not exist")))?;
-    let subject = if is_coding_agent {
-        SwitchSubject::CodingAgent(
-            coding_agent
-                .as_deref()
-                .map_or(CodingAgent::ClaudeCode, CodingAgent::parse),
-        )
-    } else {
-        SwitchSubject::LucidosAgent
-    };
+    let subject = switch_subject(is_coding_agent, coding_agent.as_deref())?;
     let target = SwitchTarget {
         model: query.model.filter(|m| !m.is_empty()),
         effort: query.effort.filter(|e| !e.is_empty()),
@@ -62,4 +54,31 @@ pub(in crate::api) async fn get_switch_estimate(
         .await
         .map(Json)
         .map_err(ApiError::db)
+}
+
+fn switch_subject(
+    is_coding_agent: bool,
+    recorded: Option<&str>,
+) -> Result<SwitchSubject, ApiError> {
+    if is_coding_agent {
+        CodingAgent::parse_stored(recorded)
+            .map(SwitchSubject::CodingAgent)
+            .map_err(ApiError::bad_request)
+    } else {
+        Ok(SwitchSubject::LucidosAgent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_next_has_no_switch_estimate() {
+        assert!(matches!(
+            switch_subject(true, None).unwrap(),
+            SwitchSubject::CodingAgent(CodingAgent::ClaudeCode)
+        ));
+        assert!(switch_subject(true, Some("pi-next")).is_err());
+    }
 }

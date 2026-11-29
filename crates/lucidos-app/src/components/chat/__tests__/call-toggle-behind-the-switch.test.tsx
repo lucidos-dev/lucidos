@@ -6,10 +6,9 @@ import { preferences } from '../../../store/store';
 import { voiceCall } from '../../../store/voiceCall';
 import { CALL_IDLE } from '../../../voice/callState';
 
-const reach = vi.hoisted(() => ({ reachable: true }));
-vi.mock('../../../voice/socketUrl', async (original) => ({
-  ...(await original<typeof import('../../../voice/socketUrl')>()),
-  voiceReachable: () => reach.reachable,
+vi.mock('../../../utils/basePath', async (original) => ({
+  ...(await original<typeof import('../../../utils/basePath')>()),
+  REMOTE_GATEWAY: 'cloud',
 }));
 
 let host: HTMLDivElement;
@@ -33,7 +32,6 @@ afterEach(() => {
   host.remove();
   preferences.value = { status: 'not-loaded' };
   voiceCall.value = CALL_IDLE;
-  reach.reachable = true;
 });
 
 describe('the call toggle behind the voice switch', () => {
@@ -78,9 +76,8 @@ describe('the call toggle behind the destination', () => {
 });
 
 describe('the call toggle in a workspace opened through another gateway', () => {
-  it('renders nothing, voice on or not', () => {
+  it('offers calls with the voice switch on', () => {
     voiceIsOn();
-    reach.reachable = false;
-    expect(toggle()).toBeNull();
+    expect(toggle()).not.toBeNull();
   });
 });

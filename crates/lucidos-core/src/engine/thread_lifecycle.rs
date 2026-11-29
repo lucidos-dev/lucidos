@@ -251,7 +251,7 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         "CodingAgentInputDiscarded" => EventClass::Metadata,
         "ChildReportTaken" => EventClass::Metadata,
         "ThreadStarted" | "ThreadDiscarded" | "HomeThreadCreated" => EventClass::Metadata,
-        "ImageUploaded" => EventClass::Metadata,
+        "ImageUploaded" | "HookStartParked" => EventClass::Metadata,
         "MessageReceived" | "TriggerStarted" => EventClass::Start,
         "CodingAgentUserMessageSent" | "PromptInjected" => EventClass::Start,
         "SessionStarted"
@@ -316,7 +316,13 @@ pub fn classify_event(event_type: &str) -> Option<EventClass> {
         | "PluginUninstallRequested"
         | "EmailConfirmRequested"
         | "OAuthAuthorizationRequested" => EventClass::Activity,
-        "FormRequestResolved" => EventClass::Metadata,
+        "CodingAgentCommandReceived"
+        | "CodingAgentCommandAnswered"
+        | "CodingAgentMcpStatusesReported" => EventClass::Metadata,
+        "AgentSignInNeeded" | "AgentSignInRequested" | "FormRequestResolved" => {
+            EventClass::Metadata
+        }
+        "TerminalOpened" | "TerminalExited" | "TerminalCommandSuggested" => EventClass::Metadata,
         "UserQuestionQueued" => EventClass::Metadata,
         "ResponseGenerated" | "ResponseCanceled" | "ResponseAborted" => EventClass::Terminal,
         "SessionEnded" | "ThreadArchived" | "TriggerCompleted" => EventClass::Terminal,
@@ -460,6 +466,7 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "ThreadDiscarded",
         "HomeThreadCreated",
         "ImageUploaded",
+        "HookStartParked",
         "TriggerStarted",
         "TriggerRunInterrupted",
         "TriggerCompleted",
@@ -485,6 +492,14 @@ pub fn all_persisted_event_types() -> Vec<&'static str> {
         "PluginInstallRequested",
         "PluginUninstallRequested",
         "EmailConfirmRequested",
+        "CodingAgentCommandReceived",
+        "CodingAgentCommandAnswered",
+        "CodingAgentMcpStatusesReported",
+        "AgentSignInNeeded",
+        "TerminalOpened",
+        "TerminalExited",
+        "TerminalCommandSuggested",
+        "AgentSignInRequested",
         "OAuthAuthorizationRequested",
         "FormRequestResolved",
         "McpConsentRequested",
@@ -797,6 +812,14 @@ pub fn resolve_transition(
         | "PluginUninstallRequested"
         | "EmailConfirmRequested"
         | "OAuthAuthorizationRequested"
+        | "CodingAgentCommandReceived"
+        | "CodingAgentCommandAnswered"
+        | "CodingAgentMcpStatusesReported"
+        | "AgentSignInNeeded"
+        | "TerminalOpened"
+        | "TerminalExited"
+        | "TerminalCommandSuggested"
+        | "AgentSignInRequested"
         // INVARIANT: A form request resolves whenever the user answers, often long after
         // the turn, and in whatever section the thread sits by then.
         | "FormRequestResolved"
@@ -806,6 +829,7 @@ pub fn resolve_transition(
         | "ThreadDiscarded"
         | "HomeThreadCreated"
         | "ImageUploaded"
+        | "HookStartParked"
         | "WorktreeCleaned"
         // INVARIANT: Phase 4 fan-in events — typed callback emitted onto the parent
         // when a child thread completes, plus the two curation records: the
@@ -917,6 +941,19 @@ pub fn display_section(
 
 pub fn awaits_owner_answer(status: ThreadStatus, is_held: bool) -> bool {
     status == ThreadStatus::WaitingForUserAnswer && !is_held
+}
+
+/// SQL mirror of [`awaits_owner_answer`] against a `thread_summaries` row.
+pub fn awaits_owner_answer_sql(alias: &str) -> String {
+    let prefix = if alias.is_empty() {
+        String::new()
+    } else {
+        format!("{alias}.")
+    };
+    format!(
+        "({prefix}status = {} AND {prefix}hold IS NULL)",
+        ThreadStatus::WaitingForUserAnswer.sql_literal()
+    )
 }
 
 /// INVARIANT: A thread is "blocking" iff archiving its ancestor would silently strand
@@ -1258,7 +1295,7 @@ pub fn is_attention_needing(
     if has_pending_changes && thread_type == ThreadType::CodingAgent && !is_external_repo {
         return true;
     }
-    is_stopped_child
+    is_stopped_child && !is_held
 }
 
 #[allow(clippy::too_many_arguments)]

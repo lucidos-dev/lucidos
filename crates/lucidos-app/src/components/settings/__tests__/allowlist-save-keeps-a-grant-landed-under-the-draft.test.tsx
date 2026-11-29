@@ -110,6 +110,28 @@ describe('AllowlistEditor save over a file that moved', () => {
     expect(buttonSaying('Save').disabled).toBe(true);
   });
 
+  it('does not replace a draft typed after a clean editor started refreshing', async () => {
+    const pendingRead = deferred();
+    const initial = onDisk;
+    const load = vi.fn()
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(async () => {
+        await pendingRead.promise;
+        return `${initial}Bash(git status)\n`;
+      });
+    await mount(async () => {}, load);
+
+    permissionGrantsVersion.value++;
+    await settled();
+    expect(load).toHaveBeenCalledTimes(2);
+    await editDraft();
+    pendingRead.resolve();
+    await settled();
+
+    expect(rows()).toEqual(['Bash(git:*)', 'Bash(ls:*)']);
+    expect(buttonSaying('Save').disabled).toBe(false);
+  });
+
   it('refuses to write when the file cannot be re-read', async () => {
     let loads = 0;
     await mount(

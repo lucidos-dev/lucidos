@@ -30,6 +30,10 @@ interface DropdownProps {
   restoreFocusOnSelect?: boolean;
   markCurrent?: boolean;
   onOpen?: () => void;
+  onClose?: () => void;
+  onSearch?: (query: string) => void;
+  searchStatus?: string | null;
+  ariaLabel?: string;
 }
 
 export function filterDropdownOptions(options: DropdownOption[], query: string): DropdownOption[] {
@@ -74,6 +78,10 @@ export function Dropdown({
   restoreFocusOnSelect = true,
   markCurrent = true,
   onOpen,
+  onClose,
+  onSearch,
+  searchStatus,
+  ariaLabel,
 }: DropdownProps) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const [focusedIndex, setFocusedIndex] = useState(-1);
@@ -91,7 +99,14 @@ export function Dropdown({
   const listFilter = useListFilter({
     enabled: !freeText,
     escape: open && !freeText,
-    onChange: (query) => setFocusedIndex(nextEnabledIndex(filterDropdownOptions(options, query), -1, +1)),
+    onChange: (query) => {
+      if (onSearch) {
+        setFocusedIndex(-1);
+        onSearch(query);
+      } else {
+        setFocusedIndex(nextEnabledIndex(filterDropdownOptions(options, query), -1, +1));
+      }
+    },
   });
   const { query, inputRef: filterRef, searching, setQuery: setFilter } = listFilter;
   const filter = query.value;
@@ -138,11 +153,11 @@ export function Dropdown({
 
   useEffect(() => {
     if (!open || focusedIndex < 0 || !menuRef.current) return;
-    const el = menuRef.current.querySelectorAll('.dropdown-option')[focusedIndex] as HTMLElement | undefined;
+    const el = menuRef.current.querySelectorAll<HTMLElement>('.dropdown-option:not(.dropdown-no-results)')[focusedIndex];
     el?.scrollIntoView({ block: 'nearest' });
   }, [focusedIndex, open]);
 
-  const filterOptions = (query: string) => filterDropdownOptions(options, query);
+  const filterOptions = (query: string) => onSearch ? options : filterDropdownOptions(options, query);
   const filtered = filterOptions(filter);
 
   function closeDropdown(): void {
@@ -154,6 +169,7 @@ export function Dropdown({
     setAnchor(null);
     setFilter('');
     setFocusedIndex(-1);
+    onClose?.();
   }
 
   function restoreKeyboardHolder(): boolean {
@@ -186,6 +202,7 @@ export function Dropdown({
     if (!ref.current) return;
     setAnchor(ref.current);
     onOpen?.();
+    onSearch?.(query.value);
   }
 
   function openDropdown() {
@@ -274,6 +291,7 @@ export function Dropdown({
           type="button"
           class="dropdown-trigger"
           disabled={disabled}
+          aria-label={ariaLabel}
           aria-haspopup="listbox"
           aria-expanded={open}
           onMouseDown={keepFocusOnPress}
@@ -304,7 +322,7 @@ export function Dropdown({
         panelRef={menuRef}
         panelStyle={dropdownPanelStyle(anchor ? anchor.getBoundingClientRect().width : null, pos)}
       >
-          {!freeText && listFilter.visible && (
+          {!freeText && (onSearch || listFilter.visible) && (
             <div class="dropdown-filter-bar">
               <SearchField
                 inputRef={filterRef}
@@ -316,8 +334,8 @@ export function Dropdown({
               />
             </div>
           )}
-          {filtered.length === 0 && (
-            <div class="dropdown-option dropdown-no-results">No matches</div>
+          {searchStatus !== null && (searchStatus || filtered.length === 0) && (
+            <div class="dropdown-option dropdown-no-results" role={onSearch ? 'status' : undefined}>{searchStatus ?? 'No matches'}</div>
           )}
           {filtered.map((o, i) => (
             <div

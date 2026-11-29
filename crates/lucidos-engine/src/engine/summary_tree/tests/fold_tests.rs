@@ -1,11 +1,3 @@
-//! The fold over synthetic logs: I4 (a stable fold), I6 (budgets hold), the
-//! fold's half of I7, and the spec fold's own promises from the ADR 0362
-//! amendments:
-//! - it makes the rollback push's merges, in batches;
-//! - a replay equals the view kept live;
-//! - consecutive turns read most of the view from cache;
-//! - each level keeps about as many lines.
-
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::summary_tree::fold::{built_cover, built_prefix_end, fold, Budget, Fold};
@@ -19,7 +11,6 @@ fn addr(start: u64, span: u64) -> NodeAddr {
     NodeAddr { start, span }
 }
 
-/// Every node of a complete tree over `len`, each `line` bytes.
 fn complete(len: u64, line: usize) -> HashMap<NodeAddr, usize> {
     complete_addresses(len)
         .into_iter()
@@ -27,7 +18,6 @@ fn complete(len: u64, line: usize) -> HashMap<NodeAddr, usize> {
         .collect()
 }
 
-/// The view over whatever `sizes` holds, with no reserve.
 fn view(len: u64, sizes: &HashMap<NodeAddr, usize>, budget: usize) -> Vec<NodeAddr> {
     let prefix = built_prefix_end(len, |a| sizes.contains_key(&a));
     fold(len, prefix, |a| sizes.get(&a).copied(), budget, 0)
@@ -37,7 +27,6 @@ fn bytes(tiles: &[NodeAddr], size: impl Fn(NodeAddr) -> Option<usize>) -> usize 
     tiles.iter().map(|t| size(*t).unwrap_or(0)).sum()
 }
 
-/// The view tiles its log: no gap, no overlap, oldest first.
 fn assert_tiles(tiles: &[NodeAddr], from: u64, len: u64) {
     let mut at = from;
     for t in tiles {
@@ -47,9 +36,6 @@ fn assert_tiles(tiles: &[NodeAddr], from: u64, len: u64) {
     assert_eq!(at, len, "{tiles:?} stops short of {len}");
 }
 
-/// A rendered line's bytes for a fully built synthetic tree, a pure function
-/// of the address. Leaves mix short verbatim messages with near-full
-/// summaries; merges are dense summaries. The `[id] ` prefix is counted.
 pub(super) fn synthetic(a: NodeAddr) -> usize {
     let mut h = a.start.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ a.span.wrapping_mul(0xC2B2_AE3D);
     h ^= h >> 29;
@@ -77,10 +63,6 @@ fn a_roomy_budget_shows_every_entry_verbatim() {
     );
 }
 
-/// The most due pair goes first: the longest ago for its size. Between pairs
-/// as due as each other, the older one goes. So each level keeps about as
-/// many lines, rather than the oldest lines all folding into one. Driven at an
-/// exact budget, since the sawtooth changes when merges happen, not which.
 #[test]
 fn a_tight_budget_merges_the_most_due_pairs() {
     let sizes = complete(8, 10);
@@ -94,9 +76,6 @@ fn a_tight_budget_merges_the_most_due_pairs() {
     );
 }
 
-/// Taelin's rollback push, quoted in OptChat §3.1, without `life`: under push
-/// alone it stays 0. `list` is newest first, each state with its keep bit. A
-/// 0 bit absorbs the pushed state, and a 1 bit carries the old one further.
 fn rollback_push(list: &mut Vec<(bool, u64)>, mut state: u64) {
     for entry in list.iter_mut() {
         if !entry.0 {
@@ -109,8 +88,6 @@ fn rollback_push(list: &mut Vec<(bool, u64)>, mut state: u64) {
     list.push((false, state));
 }
 
-/// Push's list as view lines: each state runs to the next newer one, and the
-/// newest runs to `len`.
 fn rollback_lines(list: &[(bool, u64)], len: u64) -> Vec<NodeAddr> {
     let starts: Vec<u64> = list.iter().rev().map(|e| e.1).collect();
     let ends = starts.iter().skip(1).copied().chain([len]);
@@ -121,9 +98,6 @@ fn rollback_lines(list: &[(bool, u64)], len: u64) -> Vec<NodeAddr> {
         .collect()
 }
 
-/// With push's list length as the budget, the fold makes exactly push's
-/// merges at every step (OptChat §3.2). Measuring a pair's age from its first
-/// entry instead matches at 481 of these steps.
 #[test]
 fn the_fold_makes_the_rollback_push_merges() {
     let mut list = Vec::new();
@@ -135,7 +109,6 @@ fn the_fold_makes_the_rollback_push_merges() {
     }
 }
 
-/// I6: no view is over its budget, for every log length and budget tried.
 #[test]
 fn no_view_exceeds_its_budget() {
     for len in 0..140 {
@@ -150,8 +123,6 @@ fn no_view_exceeds_its_budget() {
     }
 }
 
-/// I4: as the log grows, a merged node never splits, and the view's first
-/// difference from the shorter log's is a merge or the newest entry.
 #[test]
 fn the_fold_is_stable_as_the_log_grows() {
     let mut previous: Vec<NodeAddr> = Vec::new();
@@ -185,9 +156,6 @@ fn the_fold_is_stable_as_the_log_grows() {
     }
 }
 
-/// The sawtooth: a view only appends until it passes its budget, then one
-/// batch merges it down to half. With every node built, a batch always gets
-/// there.
 #[test]
 fn the_view_appends_until_a_batch_halves_it() {
     let budget = BUDGET - RESERVE;
@@ -217,9 +185,6 @@ fn the_view_appends_until_a_batch_halves_it() {
     assert!(batches >= 5, "only {batches} batches");
 }
 
-/// A view kept live, one entry at a time, is byte for byte the view a replay
-/// from entry 0 gives. Checked with the compactor caught up, and with it a
-/// turn behind, where the unbuilt tail rides in the reserve.
 #[test]
 fn a_replay_from_zero_equals_the_live_view() {
     let mut live = Fold::default();
@@ -229,8 +194,6 @@ fn a_replay_from_zero_equals_the_live_view() {
         assert_eq!(live.addrs(), replay, "caught up, len {len}");
     }
 
-    // Each turn adds `turn` entries. The compactor has not reached them yet:
-    // their leaves are raw lines and no merge ending past them is built.
     let turn = 6;
     let mut live = Fold::default();
     let mut replayed = 0;
@@ -254,12 +217,6 @@ fn a_replay_from_zero_equals_the_live_view() {
     }
 }
 
-/// The share of a view's bytes a turn re-sends at full price, averaged over
-/// `samples` turns of `turn` entries each, from a log of `entries`.
-///
-/// It models Anthropic's cache. The last turn wrote an entry at each of its
-/// cache rungs. This turn reads the longest of those its view still starts
-/// with, if one of its own lies at most a lookback after it.
 fn uncached_share(entries: u64, turn: u64, samples: u64) -> f64 {
     let size = |a: NodeAddr| Some(synthetic(a));
     let mut live = Fold::default();
@@ -295,10 +252,6 @@ fn uncached_share(entries: u64, turn: u64, samples: u64) -> f64 {
     uncached as f64 / sent as f64
 }
 
-/// Consecutive turns read most of the view from the prompt cache. Between
-/// batches a view only appends, and a cache rung a few blocks on finds the last
-/// turn's entry. A batch rewrites the view once. The table goes to the log;
-/// the plan for OptChat revision 3c190e06 holds the numbers it replaced.
 #[test]
 fn consecutive_turns_read_most_of_the_view_from_cache() {
     let mut report = String::new();
@@ -318,11 +271,6 @@ fn consecutive_turns_read_most_of_the_view_from_cache() {
     assert!(shares[&(10_000, 30)] <= 0.40, "{report}");
 }
 
-/// No cliff: each level between the leaves and the coarsest holds within a
-/// factor of two of the median level's lines, so detail fades with age in
-/// steps. Read as the last batch before 10k entries left the view: after it,
-/// every new entry is one more leaf. The leaves hold the newest pairs still
-/// filling in, so they get a factor of three.
 #[test]
 fn each_level_keeps_about_as_many_lines() {
     let size = |a: NodeAddr| Some(synthetic(a));
@@ -359,7 +307,6 @@ fn each_level_keeps_about_as_many_lines() {
     }
 }
 
-/// The built prefix ends at the first entry some node covering it waits on.
 #[test]
 fn the_built_prefix_stops_at_the_first_unbuilt_node() {
     let mut sizes = complete(8, 10);
@@ -371,8 +318,6 @@ fn the_built_prefix_stops_at_the_first_unbuilt_node() {
     assert_eq!(built_prefix_end(0, |_| false), 0);
 }
 
-/// I7: an unbuilt merge leaves its built children in the view. The view
-/// still tiles the log, and it waits on nothing.
 #[test]
 fn an_unbuilt_merge_leaves_its_children_in_the_view() {
     let mut sizes = complete(8, 10);
@@ -384,8 +329,6 @@ fn an_unbuilt_merge_leaves_its_children_in_the_view() {
     assert!(bytes(&tiles, |a| sizes.get(&a).copied()) <= 50);
 }
 
-/// With nothing above the leaves built, the oldest lines give way to keep the
-/// budget, and the newest entries stay.
 #[test]
 fn a_stalled_compactor_drops_the_oldest_lines_to_keep_the_budget() {
     let sizes: HashMap<NodeAddr, usize> = (0..20).map(|i| (NodeAddr::leaf(i), 10)).collect();

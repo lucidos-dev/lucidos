@@ -4,7 +4,7 @@ import { formatChannel, formatThreadChannelLabel } from './formatChannel';
 describe('formatChannel', () => {
   it('formats known channels', () => {
     expect(formatChannel('chat')).toBe('Lucidos');
-    expect(formatChannel('claude_code')).toBe('Claude Code');
+    expect(formatChannel('claude_code')).toBe('Coding agent');
     expect(formatChannel('trigger')).toBe('Trigger');
   });
 
@@ -26,9 +26,9 @@ describe('formatThreadChannelLabel', () => {
     expect(formatThreadChannelLabel('claude_code', 'claude-code')).toBe('Claude Code');
   });
 
-  it('defaults a coding-agent thread with no backend to Claude Code', () => {
-    expect(formatThreadChannelLabel('claude_code')).toBe('Claude Code');
-    expect(formatThreadChannelLabel('claude_code', null)).toBe('Claude Code');
+  it('uses the coding-agent label when backend identity is absent', () => {
+    expect(formatThreadChannelLabel('claude_code')).toBe('Coding agent');
+    expect(formatThreadChannelLabel('claude_code', null)).toBe('Coding agent');
   });
 
   it('reads "Lucidos Agent" for plain chat / Lucidos threads', () => {

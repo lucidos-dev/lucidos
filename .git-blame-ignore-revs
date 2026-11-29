@@ -43,3 +43,4 @@ ca8ad68b8d725d6fc19dd7c0aef45bc0446d8cc6 # refactor(comment-strip): re-strip cor
 4fda123d5225862d62cd4b941122f36bc3f0592f # refactor(comment-strip): re-strip event hooks after merging main
 b26061d1b4bed3ab74c5fda3b6bd5cf750a0cb4a # refactor(comment-strip): strip comments from lucidos-agents-api
 5df6a1723c965710a398da8b942ce5e0185556fe # fix(comment-strip): preserve snapshot admission test boundary
+2f74de80e2406960b74f0ae17036600d71675c91 # refactor(comment-strip): strip comments from lucidos-engine

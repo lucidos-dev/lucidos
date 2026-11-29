@@ -4,6 +4,7 @@ import { useEffect, useRef } from 'preact/hooks';
 import { showToast, codingAgentSessionVersion, scopeToRepoId, engineRestarting } from '../../store/store';
 import { resolveScope } from '../../store/composeSelections';
 import { sendMessage } from '../../store/actions/chat';
+import { hasNativeSlashMenu } from './promptToggleMode';
 import { fetchCodingAgentCommands, type CodingAgentCommandsResponse } from '../../api/client';
 import { isTextInput, keepFocusOnPress } from '../../utils/dom';
 import { hasCoarsePointer, viewportIsMobile } from '../../utils/viewport';
@@ -50,7 +51,14 @@ function hasAnyCommands(builtin: string[], skill: string[]): boolean {
 
 type ListItem = { name: string };
 
-export function CodingAgentControlMenu({ threadId, composeThreadId, codingAgent, folded = false, rowAttrs }: CodingAgentMenuProps) {
+export function CodingAgentControlMenu(props: CodingAgentMenuProps) {
+  const codingAgent = menuCodingAgent(props.codingAgent, props.threadId, props.composeThreadId);
+  return codingAgent ? <KnownCodingAgentControlMenu {...props} codingAgent={codingAgent} /> : null;
+}
+
+function KnownCodingAgentControlMenu({
+  threadId, composeThreadId, codingAgent: resolvedCodingAgent, folded = false, rowAttrs,
+}: CodingAgentMenuProps & { codingAgent: NonNullable<CodingAgentMenuProps['codingAgent']> }) {
   const menuRef = useRef<HTMLDivElement>(null);
   const foldAnchorRef = useRef<HTMLElement | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -68,8 +76,7 @@ export function CodingAgentControlMenu({ threadId, composeThreadId, codingAgent,
   const filter = useSignal('');
   const highlightIndex = useSignal(-1);
   const inCompose = !threadId;
-  const resolvedCodingAgent = menuCodingAgent(codingAgent, threadId, composeThreadId);
-  const isClaudeCode = resolvedCodingAgent === 'claude-code';
+  const isClaudeCode = hasNativeSlashMenu(resolvedCodingAgent);
   const effectiveBuiltinCommands = isClaudeCode ? builtinCommands.value : [];
   const effectiveSkillCommands = isClaudeCode ? skillCommands.value : [];
   const commandsReady = hasAnyCommands(effectiveBuiltinCommands, effectiveSkillCommands);

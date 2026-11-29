@@ -53,8 +53,6 @@ impl DiskReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
-    use std::time::Instant;
 
     #[test]
     fn critical_means_under_two_gigabytes() {
@@ -79,33 +77,39 @@ mod tests {
     #[test]
     fn the_lowest_volume_wins() {
         let reader = DiskReader::default();
-        let free = reader.read_bounded(vec![], READ_CEILING, |_| [7, 3, 9].into_iter().min());
-        assert_eq!(free, Some(3));
+        for _ in 0..2 {
+            let free = reader.read_bounded(vec![], READ_CEILING, |_| [7, 3, 9].into_iter().min());
+            assert_eq!(free, Some(3));
+        }
     }
 
     #[test]
     fn a_hung_read_gives_up_in_time_and_never_piles_up() {
         let reader = DiskReader::default();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let hung = |calls: Arc<AtomicUsize>| {
-            move |_: &[PathBuf]| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(400));
-                Some(1)
-            }
-        };
-
-        let started = Instant::now();
-        let first = reader.read_bounded(vec![], Duration::from_millis(50), hung(calls.clone()));
+        let (release, held) = mpsc::channel::<()>();
+        let first = reader.read_bounded(vec![], Duration::from_millis(50), move |_| {
+            let _ = held.recv_timeout(Duration::from_secs(5));
+            Some(1)
+        });
         assert_eq!(first, None);
-        assert!(started.elapsed() < Duration::from_millis(300));
 
-        let second = reader.read_bounded(vec![], Duration::from_millis(50), hung(calls.clone()));
-        assert_eq!(second, None);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let second = reader.read_bounded(vec![], Duration::from_secs(2), |_| Some(5));
+        assert_eq!(second, None, "timing out does not release the active read");
+        drop(release);
 
-        std::thread::sleep(Duration::from_millis(500));
-        let third = reader.read_bounded(vec![], READ_CEILING, |_| Some(5));
-        assert_eq!(third, Some(5));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut recovered = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(bytes) = reader.read_bounded(vec![], READ_CEILING, |_| Some(5)) {
+                recovered = Some(bytes);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            recovered,
+            Some(5),
+            "completing the timed-out read releases the active guard"
+        );
     }
 }

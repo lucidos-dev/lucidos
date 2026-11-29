@@ -1,6 +1,3 @@
-//! Each tool-permission card, read as a permission request, offers exactly the
-//! buttons the card draws and maps each to its typed choice (I9).
-
 use super::*;
 use crate::engine::event_bus::EventBus;
 use crate::engine::permission::{Action, Holder, Lifetime, PermissionChoice};
@@ -85,8 +82,6 @@ fn an_unproven_floor_match_offers_no_grant_and_says_why() {
     );
 }
 
-/// A bash command with a head draws all five buttons, as `PermissionCard.tsx`
-/// does. Each Always allow names the line the card's resolver stores.
 #[test]
 fn a_bash_card_offers_every_button_and_names_its_lines() {
     let offer = stamped_card("run_bash", "git push origin main", bash_offer()).offer;
@@ -108,8 +103,6 @@ fn a_bash_card_offers_every_button_and_names_its_lines() {
     );
 }
 
-/// Python has one line, so it draws no narrow button. MCP draws all five, and
-/// a coding-agent card draws only what its offer stamped.
 #[test]
 fn each_lane_offers_the_buttons_its_card_draws() {
     assert_eq!(
@@ -149,8 +142,6 @@ fn each_lane_offers_the_buttons_its_card_draws() {
     );
 }
 
-/// Each pick maps to the choice its lifetime names. Once and this thread
-/// stay with the thread, and an Always allow stands for the workspace.
 #[test]
 fn each_pick_maps_to_its_typed_choice() {
     let thread_id = Uuid::new_v4();
@@ -201,8 +192,6 @@ fn each_pick_maps_to_its_typed_choice() {
     }
 }
 
-/// The reader finds every open card on the thread, newest first, and drops a
-/// resolved one.
 #[tokio::test]
 async fn the_reader_finds_each_open_card_newest_first() {
     let (pool, db) = setup_test_db().await;

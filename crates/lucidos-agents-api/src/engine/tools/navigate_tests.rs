@@ -87,6 +87,7 @@ async fn answer_from(bus: &EventBus, thread_id: Uuid, from: &str) {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: chat_meta(None),
     })

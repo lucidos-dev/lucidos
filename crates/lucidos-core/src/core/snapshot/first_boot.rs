@@ -436,10 +436,11 @@ mod tests {
         let workspace = tree.path().join("workspace");
         let store = Store::at(tree.path().join("store"), "demo").unwrap();
         let journal = pending_fixture(&workspace, &store);
-        sqlx::query("INSERT INTO devices (id, name) VALUES ('test-device', 'Test phone')")
+        sqlx::query("INSERT INTO devices (id) VALUES ('test-device')")
             .execute(&pool)
             .await
             .unwrap();
+        crate::gateway_devices::seed_for_test("test-device", Some("Test phone"), None);
         let trees = workspace.join(crate::paths::WORKTREES_SUBPATH);
         std::fs::create_dir_all(trees.join("retained-thread")).unwrap();
         worktree_exemptions::preserve(store.root(), &workspace).unwrap();
@@ -460,10 +461,7 @@ mod tests {
             evidence.actor_label.as_deref(),
             Some("owner device Test phone")
         );
-        sqlx::query("UPDATE devices SET name = 'Renamed phone' WHERE id = 'test-device'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        crate::gateway_devices::seed_for_test("test-device", Some("Renamed phone"), None);
         std::fs::create_dir_all(trees.join("later-thread")).unwrap();
         worktree_exemptions::preserve(verified.guard.store.root(), &workspace).unwrap();
         sqlx::query("DROP TRIGGER refuse_event ON events")

@@ -112,7 +112,7 @@ export function InstallsSection() {
 
   return (
     <div class="settings-section">
-      <div class="settings-section-title" data-search-anchor="system:installs">
+      <div class="settings-section-title" data-search-anchor="updates:installs">
         Installs
         <Explainer title="Installs">
           <p>

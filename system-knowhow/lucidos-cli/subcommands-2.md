@@ -137,13 +137,13 @@ Read the full persisted conversation as JSON, rather than the thread summary.
 Use `--via` and `--to` for a routed target. Large replies fail with paging guidance;
 use event queries with explicit page boundaries for those threads.
 
-### `lucidos threads liveness --thread <uuid>`
+### `lucidos threads liveness (--thread <uuid> | --ids <list>)`
 
-Read the thread's current liveness as JSON. Use `--via` and `--to` for a routed target.
+Read current liveness as JSON. `--ids` accepts up to 100 comma-separated UUIDs and returns an object keyed by UUID. Unknown IDs are omitted. Use `--via` and `--to` for a routed target.
 
-### `lucidos threads list [--active | --status <list>] [--source <list>] [--limit N] [--parent <uuid> | --my-children] [--has-draft [false]] [--change-state <state>]`
+### `lucidos threads list [--active | --status <list>] [--source <list>] [--limit N] [--parent <uuid> | --parents <list> | --my-children] [--has-draft [false]] [--change-state <state>]`
 
-List thread summaries from the parent workspace. Outputs the raw JSON array on stdout, newest-first by `last_activity`. Each row is a full `ThreadSummary`, the shape `lucidos.threads.list()` returns in the JS SDK, plus the *reader fields*:
+List thread summaries from the parent workspace. `--parents` filters direct children of up to 100 comma-separated parent UUIDs. Outputs the raw JSON array on stdout, newest-first by `last_activity`. Each row is a full `ThreadSummary`, the shape `lucidos.threads.list()` returns in the JS SDK, plus the *reader fields*:
 
 - `has_draft`: whether the thread holds an unsent *draft*.
 - `draft_preview` and `draft_length`: its first 200 characters and its length in characters, present only when it does.
@@ -188,7 +188,7 @@ Every row carries `pending_sub_thread_change_count`: the pending changes held by
 
 Use this when a script reacts to thread state ("is anything still running before I fire this trigger?"). It reads the projection's per-thread status, so never rebuild that from raw `events(action="query")`.
 
-### `lucidos threads count [--active | --status <list>] [--source <list>] [--parent <uuid> | --my-children] [--has-draft [false]] [--change-state <state>]`
+### `lucidos threads count [--active | --status <list>] [--source <list>] [--parent <uuid> | --parents <list> | --my-children] [--has-draft [false]] [--change-state <state>]`
 
 Count thread summaries matching the same filters as `list`, including `--status`, the two child filters, `--has-draft` and `--change-state`. Outputs `{"count": N}` on stdout.
 

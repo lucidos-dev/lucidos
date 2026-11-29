@@ -1,4 +1,4 @@
-//! Atomic create / rename helpers for trigger groups. They acquire
+//! INVARIANT: Atomic create / rename helpers for trigger groups. They acquire
 //! [`LucidosEngine::trigger_group_write_lock`] across read-dedup + emit +
 //! projection apply, so the case-insensitive unique-name invariant survives
 //! parallel HTTP POSTs and back-to-back LLM tool calls. See the field's
@@ -16,7 +16,7 @@ use crate::engine::LucidosEngine;
 use crate::triggers::{find_group_by_name_ci, TriggerGroupEventRow, TriggerGroupProjection};
 use uuid::Uuid;
 
-/// Persist before applying, using the receipt's sequence for causal ordering.
+/// INVARIANT: Persist before applying, using the receipt's sequence for causal ordering.
 pub async fn emit_and_apply_group_event(
     groups: &Arc<std::sync::RwLock<TriggerGroupProjection>>,
     bus: &EventBus,
@@ -41,7 +41,6 @@ pub async fn emit_and_apply_group_event(
     Ok(())
 }
 
-/// Successful outcome of [`create_trigger_group_locked`].
 pub struct CreatedTriggerGroup {
     pub group_id: String,
     pub name: String,
@@ -49,21 +48,13 @@ pub struct CreatedTriggerGroup {
     pub created: chrono::DateTime<chrono::Utc>,
 }
 
-/// Failure modes for create. Callers translate these to their own response
-/// shape (HTTP status code + JSON, or LLM-tool error string).
 #[derive(Debug)]
 pub enum CreateTriggerGroupError {
-    /// Trimmed name was empty.
     EmptyName,
-    /// A group whose name matches case-insensitively already exists. Carries
-    /// the canonical existing name so the caller can echo it back in a 409
-    /// instead of the requested-but-rejected casing.
     DuplicateName { existing_name: String },
-    /// EventBus.emit returned an error; the string is the formatted source.
     EmitFailed(String),
 }
 
-/// Failure modes for rename.
 #[derive(Debug)]
 pub enum RenameTriggerGroupError {
     EmptyName,
@@ -72,7 +63,7 @@ pub enum RenameTriggerGroupError {
     EmitFailed(String),
 }
 
-/// Atomic create. Trims the name, holds `write_lock` across the dedup check,
+/// INVARIANT: Atomic create. Trims the name, holds `write_lock` across the dedup check,
 /// the event emission, and the synchronous projection apply — so two
 /// concurrent callers with the same name can't both observe an empty slot.
 pub(crate) async fn create_trigger_group_locked(
@@ -131,7 +122,7 @@ pub(crate) async fn create_trigger_group_locked(
     })
 }
 
-/// Atomic rename. Same locking discipline as create; closes the
+/// INVARIANT: Atomic rename. Same locking discipline as create; closes the
 /// create-vs-rename and rename-vs-rename races where two writers could
 /// converge on the same name.
 pub(crate) async fn rename_trigger_group_locked(
@@ -153,9 +144,6 @@ pub(crate) async fn rename_trigger_group_locked(
         let g = trigger_groups.read().unwrap();
         let existing = g.get(group_id).ok_or(RenameTriggerGroupError::NotFound)?;
         let existing_name = existing.name.clone();
-        // A pure case-flip on the same id is a legitimate rename, not a
-        // self-conflict, so dedup only fires when the names differ
-        // case-insensitively.
         if !new_name.eq_ignore_ascii_case(&existing_name) {
             if let Some(conflict_id) = find_group_by_name_ci(&g, &new_name) {
                 if conflict_id != group_id {
@@ -194,8 +182,6 @@ pub(crate) async fn rename_trigger_group_locked(
 }
 
 impl LucidosEngine {
-    /// Sugar over [`create_trigger_group_locked`] that wires up the engine's
-    /// own registry, bus, and write lock.
     pub async fn create_trigger_group_serialized(
         &self,
         raw_name: &str,
@@ -213,7 +199,6 @@ impl LucidosEngine {
         .await
     }
 
-    /// Sugar over [`rename_trigger_group_locked`].
     pub async fn rename_trigger_group_serialized(
         &self,
         group_id: &str,
@@ -234,8 +219,6 @@ impl LucidosEngine {
 
 #[cfg(test)]
 mod tests {
-    //! Concurrency tests against the locked helpers. The HTTP-level twin
-    //! lives in `crates/lucidos-e2e/tests/api_support/trigger_groups_test.rs`.
 
     use super::*;
     use crate::test_support::setup_test_db;
@@ -351,10 +334,6 @@ mod tests {
             .await
             .expect("create Gamma");
 
-        // Beta and Gamma both race to rename themselves to "Target". Exactly
-        // one must succeed; the other must conflict. Alpha is the canary —
-        // a buggy lock might let two writes interleave and rename Alpha by
-        // mistake.
         let beta_id = beta.group_id.clone();
         let gamma_id = gamma.group_id.clone();
         let g1 = groups.clone();
@@ -379,7 +358,6 @@ mod tests {
         );
 
         let registry_snapshot = groups.read().unwrap();
-        // Alpha unchanged, exactly one "Target", loser still has its old name.
         assert!(
             registry_snapshot
                 .values()

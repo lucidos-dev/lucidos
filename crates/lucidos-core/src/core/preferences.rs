@@ -989,6 +989,30 @@ impl Pref<Text> {
             .to_string()
     }
 
+    /// Resolve a preference validated against a caller-supplied list of
+    /// registered coding-agent ids, falling back to `fallback` when unset or
+    /// invalid.
+    pub fn resolve_with_agents(
+        &self,
+        stored: Option<&str>,
+        registered_agents: &[&str],
+        fallback: &str,
+    ) -> String {
+        stored
+            .map(str::trim)
+            .filter(|v| {
+                !v.is_empty()
+                    && prefs::validate_with_registered_agents(
+                        &self.spec,
+                        v,
+                        Some(registered_agents),
+                    )
+                    .is_ok()
+            })
+            .unwrap_or(fallback)
+            .to_string()
+    }
+
     pub async fn try_read(&self, pool: &PgPool) -> Result<String, sqlx::Error> {
         resolve_text(pool, &self.spec).await
     }
@@ -2513,5 +2537,30 @@ mod tests {
         assert_eq!(back.provider.as_deref(), Some("vertex"));
         pool.close().await;
         teardown_test_db(&db_name).await;
+    }
+
+    #[test]
+    fn resolve_with_agents_accepts_registered_ids_and_falls_back_to_registry_default() {
+        let agents = ["alpha-agent", "beta-agent"];
+        assert_eq!(
+            prefs::CODING_AGENT_DEFAULT.resolve_with_agents(
+                Some("beta-agent"),
+                &agents,
+                "alpha-agent"
+            ),
+            "beta-agent"
+        );
+        assert_eq!(
+            prefs::CODING_AGENT_DEFAULT.resolve_with_agents(
+                Some("unknown"),
+                &agents,
+                "alpha-agent"
+            ),
+            "alpha-agent"
+        );
+        assert_eq!(
+            prefs::CODING_AGENT_DEFAULT.resolve_with_agents(None, &agents, "alpha-agent"),
+            "alpha-agent"
+        );
     }
 }

@@ -60,6 +60,13 @@ afterEach(() => {
   localStorage.removeItem(RECENTS_KEY);
 });
 
+it.each(['settings', 'menu'])('hides a retired %s id instead of showing a dead-end recent', category => {
+  const retired = { ...THREAD_RECENT, category, id: 'retired-entry-with-no-alias', title: 'Retired entry' };
+  localStorage.setItem(RECENTS_KEY, JSON.stringify([retired, THREAD_RECENT]));
+  openPalette();
+  expect(shownTitles()).toEqual([THREAD_RECENT.title]);
+});
+
 describe('thread recents', () => {
   it('keeps a thread recent when the palette opens before the thread list loads', () => {
     threadsLoaded.value = false;

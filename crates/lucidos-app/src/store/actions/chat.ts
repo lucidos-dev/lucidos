@@ -332,7 +332,9 @@ async function buildAndPostSend({ message, imageHashes, options, eventId, thread
   persistSendingMessage({ eventId, threadId, body, settlement, sentAt, answersQuestion });
   if (options?.threadStarted) await options.threadStarted();
 
-  if (panelUrl.value && !body.use_coding_agent) {
+  const url = panelUrl.value;
+  const fallbackTitle = panelTitle.value;
+  if (url && !body.use_coding_agent) {
     let extractedTitle: string | undefined;
     let extractedContent = '';
     if (isTauri()) {
@@ -343,8 +345,8 @@ async function buildAndPostSend({ message, imageHashes, options, eventId, thread
       } catch {  }
     }
     body.url_context = {
-      url: panelUrl.value,
-      title: extractedTitle || panelTitle.value || undefined,
+      url,
+      title: extractedTitle || fallbackTitle || undefined,
       content: extractedContent,
     };
   }
@@ -378,7 +380,7 @@ async function postSend(send: {
     persistSendingMessage({ eventId, threadId, body, settlement: send.settlement,
       sentAt: new Date().toISOString(), answersQuestion });
   }
-  const result = await withQuietRetries(() => submitChat(body), {
+  const result = await withQuietRetries(() => send.settlement.kind === 'first-send' ? submitChat(body, true) : submitChat(body), {
     path: 'message',
     landed: () => engineRecordedMessage(threadId, eventId, answerToMatch),
   });
@@ -395,7 +397,7 @@ async function postSend(send: {
       return 'shown-as-failed';
     case 'refused':
       const refusal = inputRefusalOf(result.error);
-      if (!body.new_thread && refusal) {
+      if (refusal && !body.new_thread) {
         showUnsentExchange({ ...send, refusal, copy: `Not sent: ${refusal.message}` });
         markUnsentMessageRecordUnsent(eventId, send.failedRetries, refusal);
         return 'shown-as-failed';
@@ -545,7 +547,7 @@ export function discardUnsentMessage(eventId: string): void {
   if (!unsent) return;
   const thread = threadMap.value.get(unsent.threadId);
   if (!thread || !retireUnsentExchange(thread, eventId)) return;
-  const nothingElseSent = thread.events.size === 0 && thread.pendingUserMessages.length === 0;
+  const nothingElseSent = thread.meta.messageCount === 0 && thread.events.size === 0 && thread.pendingUserMessages.length === 0;
   if (unsent.settlement.kind === 'raw-new' && nothingElseSent) {
     dropNeverMadeThread(unsent.threadId);
     return;

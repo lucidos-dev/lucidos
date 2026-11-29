@@ -1,8 +1,10 @@
 use super::*;
 use crate::core::codegen::{quoted, REGENERATE};
 
-fn client_specs() -> impl Iterator<Item = &'static PrefSpec> {
-    CATALOG
+fn client_specs<'a>(
+    catalog: &'a [&'static PrefSpec],
+) -> impl Iterator<Item = &'static PrefSpec> + 'a {
+    catalog
         .iter()
         .copied()
         .filter(|spec| !matches!(spec.access, PrefAccess::Engine { .. }))
@@ -16,10 +18,11 @@ fn type_name(value: PrefValue) -> &'static str {
     match value {
         PrefValue::Bool => "flag",
         PrefValue::Number { .. } => "number",
-        PrefValue::Enum(_) => "enum",
-        PrefValue::CodingAgentModel(_) => "coding-agent-model",
+        PrefValue::Enum(_) | PrefValue::DynamicEnum(_) | PrefValue::RegisteredAgent => "enum",
+        PrefValue::AgentModel { .. } => "coding-agent-model",
         PrefValue::IanaTimezone
         | PrefValue::Text
+        | PrefValue::PublicHttpsUrl
         | PrefValue::Instruction { .. }
         | PrefValue::ThemeId
         | PrefValue::ModelBytes
@@ -31,6 +34,11 @@ fn type_name(value: PrefValue) -> &'static str {
 }
 
 pub fn render() -> String {
+    render_with_agents(&[], &crate::core::coding_agent::CodingAgent::WIRE_VALUES)
+}
+
+pub fn render_with_agents(agent_specs: &[&'static PrefSpec], registered_agents: &[&str]) -> String {
+    let merged = merge_catalog(agent_specs).expect("agent preference specs have unique keys");
     let mut out = String::new();
     out.push_str("// AUTO-GENERATED. Do not edit by hand.\n");
     out.push_str(&format!("// Regenerate: {REGENERATE}\n"));
@@ -67,7 +75,7 @@ pub fn render() -> String {
         "}\n\n",
     ));
     out.push_str("// One export per key, so a bundle imports only what it reads.\n\n");
-    for spec in client_specs() {
+    for spec in client_specs(&merged) {
         out.push_str(&format!("export const {} = {{\n", export_name(spec.key)));
         out.push_str(&format!("  key: {},\n", quoted(spec.key)));
         out.push_str(&format!(
@@ -78,11 +86,17 @@ pub fn render() -> String {
             })
         ));
         out.push_str(&format!("  type: {},\n", quoted(type_name(spec.value))));
+        let enum_values: Option<&[&str]> = match spec.value {
+            PrefValue::Enum(values) => Some(values),
+            PrefValue::DynamicEnum(values_fn) => Some(values_fn()),
+            PrefValue::RegisteredAgent => Some(registered_agents),
+            _ => None,
+        };
+        if let Some(values) = enum_values {
+            let list: Vec<String> = values.iter().map(|v| quoted(v)).collect();
+            out.push_str(&format!("  values: [{}],\n", list.join(", ")));
+        }
         match spec.value {
-            PrefValue::Enum(values) => {
-                let list: Vec<String> = values.iter().map(|v| quoted(v)).collect();
-                out.push_str(&format!("  values: [{}],\n", list.join(", ")));
-            }
             PrefValue::Number { min, max } => {
                 out.push_str(&format!("  min: {min},\n  max: {max},\n"));
             }
@@ -110,7 +124,7 @@ pub fn render() -> String {
         out.push_str("} as const;\n\n");
     }
     out.push_str("export const PREFERENCE_CATALOG = {\n");
-    for spec in client_specs() {
+    for spec in client_specs(&merged) {
         out.push_str(&format!(
             "  {}: {},\n",
             quoted(spec.key),

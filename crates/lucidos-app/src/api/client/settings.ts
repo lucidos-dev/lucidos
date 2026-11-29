@@ -10,7 +10,7 @@ import type {
   Notification,
   OAuthAccountInfo,
 } from '../../store/types';
-import type { AgentBinariesResponse, ApiResult, CodingAgent, CodingAgentLadder, IntelligenceLadder, IntelligenceRung, LadderSurface, BackgroundModels, CredentialsListResponse, DeviceInfo, EmbeddingModelStatus, EnvVarsListResponse, RecallDateResponse, RecallZoomResponse, SummaryTreeThreadsResponse, SummaryTreeTop, TreeBackfill, TreeBackfillEstimate, MemoryEntriesResponse, MemorySourceResponse, MemoryStatsResponse, NetworkConfigResponse, NotificationsResponse, TailnetStatusResponse } from '../types';
+import type { AgentBinariesResponse, ApiResult, CodingAgentLadder, CodingAgentLadderSurface, IntelligenceLadder, IntelligenceRung, LadderSurface, BackgroundModels, CredentialsListResponse, DeviceInfo, EmbeddingModelStatus, EnvVarsListResponse, RecallDateResponse, RecallZoomResponse, SummaryTreeThreadsResponse, SummaryTreeTop, TreeBackfill, TreeBackfillEstimate, MemoryEntriesResponse, MemorySourceResponse, MemoryStatsResponse, NotificationsResponse } from '../types';
 
 export function getNotifications(params?: {
   limit?: number;
@@ -103,11 +103,37 @@ export function deleteEnvVarApi(name: string): Promise<ApiResult> {
   });
 }
 
+export interface PiInstallStatus {
+  state: 'not-installed' | 'installing' | 'installed' | 'unavailable-on-this-platform' | 'provider-missing';
+  pinned_version: string;
+  archive_size_bytes: number | null;
+  source_host: string;
+  installed_version: string | null;
+  last_error: string | null;
+  unmanaged: boolean;
+  path: string | null;
+  update_pending: boolean;
+}
+
+const PI_INSTALL_API = `${API}/coding-agents/pi`;
+
+export function getPiInstallStatus(): Promise<PiInstallStatus> {
+  return json(`${PI_INSTALL_API}/status`);
+}
+
+export function installPi(): Promise<PiInstallStatus> {
+  return json(`${PI_INSTALL_API}/install`, { method: 'POST' }, 600_000);
+}
+
+export function removePi(): Promise<PiInstallStatus> {
+  return json(`${PI_INSTALL_API}/remove`, { method: 'POST' });
+}
+
 export function getCodingAgentBinaries(): Promise<AgentBinariesResponse> {
   return json(`${API}/coding-agents/binaries`);
 }
 
-export function getCodingAgentLadder(agent: CodingAgent): Promise<CodingAgentLadder> {
+export function getCodingAgentLadder(agent: CodingAgentLadderSurface): Promise<CodingAgentLadder> {
   return json(`${API}/intelligence-ladder?surface=${agent}`);
 }
 
@@ -115,7 +141,7 @@ export function getChatLadder(): Promise<IntelligenceLadder> {
   return json(`${API}/intelligence-ladder?surface=chat`);
 }
 
-export function copyLadderFromChat(surface: CodingAgent): Promise<{ rungs: IntelligenceRung[] }> {
+export function copyLadderFromChat(surface: CodingAgentLadderSurface): Promise<{ rungs: IntelligenceRung[] }> {
   return json(`${API}/intelligence-ladder/copy-from-chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -147,21 +173,6 @@ export function deletePreference(key: string): Promise<ApiResult> {
   return json(`${API}/preferences?key=${encodeURIComponent(key)}`, { method: 'DELETE' });
 }
 
-export function getNetworkConfig(): Promise<NetworkConfigResponse> {
-  return json(`${API}/network-config`);
-}
-
-export function setNetworkConfig(body: { engine_bind: string }): Promise<ApiResult> {
-  return json(`${API}/network-config`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-}
-
-export function getTailnetStatus(): Promise<TailnetStatusResponse> {
-  return json(`${API}/tailnet-status`);
-}
 
 export interface EmailAccountSettings {
   email_address: string;

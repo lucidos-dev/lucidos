@@ -69,8 +69,21 @@ pub(in crate::api) async fn archive_thread_as_caller(
                 axum::Json(serde_json::json!({ "reason": "bad_request", "message": m })),
             )
         })?;
+    crate::api::thread_reach::refuse_without_authority(
+        &state.engine.event_bus,
+        &headers,
+        Some(target),
+        crate::engine::permission::Action::Archive,
+    )
+    .await
+    .map_err(reach_rejection)?;
+    let actor = crate::api::actor::user_actor(&headers, None);
     match caller {
-        Some(caller_thread) => match state.engine.archive_as_agent(caller_thread, target).await {
+        Some(caller_thread) => match state
+            .engine
+            .archive_as_agent(caller_thread, target, actor)
+            .await
+        {
             Ok(ack) => Ok(agent_ack_body(ack)),
             Err(AgentArchiveError::Refused(rejection)) => Err(rejection),
             Err(e) => Err((
@@ -78,12 +91,9 @@ pub(in crate::api) async fn archive_thread_as_caller(
                 axum::Json(serde_json::json!({ "reason": e.reason(), "message": e.to_string() })),
             )),
         },
-        None => {
-            let actor = crate::api::actor::user_actor(&headers, None);
-            archive_family(&state.engine, target, actor, PinnedMembers::ByActor)
-                .await
-                .map(ArchiveOutcome::into_body)
-        }
+        None => archive_family(&state.engine, target, actor, PinnedMembers::ByActor)
+            .await
+            .map(ArchiveOutcome::into_body),
     }
 }
 

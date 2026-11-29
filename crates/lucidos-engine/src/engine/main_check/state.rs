@@ -1,16 +1,5 @@
-//! The main check's pure scheduler: at most one check runs, at most one red is
-//! open, and nothing waits on a clock.
-//!
-//! The driver feeds it what happened (a landing, a verdict, a Close) together
-//! with `main` as it stands and a fresh check id. It answers with the effects
-//! to carry out, in order, and has already moved its own state past them.
-//!
-//! `main` is `None` when no check can start: git could not read it, or this
-//! checkout cannot run one. That starts nothing and forgets no landing.
-
 use uuid::Uuid;
 
-/// A check of `to_sha`, covering what landed since `from_sha`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CheckRange {
     pub(crate) check_id: Uuid,
@@ -20,7 +9,6 @@ pub(crate) struct CheckRange {
 
 pub use crate::engine::thread_events::main_check::FailedTest;
 
-/// The red check: the last verdict was a failure, and its fix thread owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RedCheck {
     pub(crate) range: CheckRange,
@@ -31,7 +19,6 @@ pub(crate) struct RedCheck {
     pub(crate) fix_thread_id: Uuid,
 }
 
-/// Flaky findings owned by one main repair. They block no check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FlakyFix {
     pub(crate) range: CheckRange,
@@ -40,11 +27,9 @@ pub(crate) struct FlakyFix {
     pub(crate) fix_thread_id: Uuid,
 }
 
-/// How a check ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Passed,
-    /// A pass attaches flaky findings to the current repair or schedules one.
     PassedWithFlakyFix {
         run_url: Option<String>,
         flaky: Vec<FailedTest>,
@@ -57,43 +42,33 @@ pub(crate) enum Verdict {
         run_url: Option<String>,
         fix_thread_id: Uuid,
     },
-    /// No verdict: GitHub was down, the push was refused, or the run never
-    /// finished.
     Abandoned,
-    /// A failed run predating a fix landing; recorded, but cannot reopen red.
     SupersededFailure,
-    /// A newer `main` cancelled the check before its tests started. No
+    /// INVARIANT: A newer `main` cancelled the check before its tests started. No
     /// verdict, and the next check starts at once from the same base.
     Superseded,
 }
 
-/// Why a red closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RedCloseCause {
-    /// A change from its fix thread landed.
     FixLanded,
-    /// The maintainer closed it.
     Closed,
     PassedOnNewerMain,
 }
 
-/// What the driver carries out after a transition, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Effect {
     CloseRed {
         check_id: Uuid,
         cause: RedCloseCause,
-        /// The repair that owned the red.
         fix_thread_id: Uuid,
     },
     Start(CheckRange),
 }
 
-/// Why Close was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseRefusal {
     NoRed,
-    /// The scheduler could not read its state back after a restart.
     StateUnread,
 }
 
@@ -103,24 +78,17 @@ struct PredatesFix {
     fix_thread_id: Uuid,
 }
 
-/// The scheduler's whole state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MainCheck {
-    /// Where the next check's range starts: `main` as the last check with a
-    /// verdict saw it. Before any verdict, the first landing's base.
     base: Option<String>,
     running: Option<CheckRange>,
     predates_fix: Option<PredatesFix>,
-    /// A change landed while a check ran or while no check could start.
     dirty: bool,
     red: Option<RedCheck>,
     red_opening_check_id: Option<Uuid>,
-    /// The last verdict, when it passed and nothing has started since.
     passed: Option<CheckRange>,
-    /// Flaky findings share the red repair owner when one exists.
+    /// INVARIANT: Flaky findings share the red repair owner when one exists.
     flaky: Option<FlakyFix>,
-    /// The main-check setting keeps checks from starting here. A landing
-    /// meanwhile is owed to the first start after the hold.
     starts_held: bool,
 }
 
@@ -150,9 +118,6 @@ impl MainCheck {
         self.dirty
     }
 
-    /// A Lucidos-source change landed on `main`. `pre_sha` is `main` just
-    /// before it, `from_fix` says whether the red's fix thread proposed it,
-    /// and `main` is the tip now.
     pub(crate) fn landed(
         &mut self,
         pre_sha: Option<&str>,
@@ -220,8 +185,6 @@ impl MainCheck {
             .or_else(|| self.flaky.as_ref().map(|f| f.fix_thread_id))
     }
 
-    /// The running check `check_id` ended. A verdict for any other check is
-    /// stale and changes nothing.
     pub(crate) fn ended(
         &mut self,
         check_id: Uuid,
@@ -258,9 +221,6 @@ impl MainCheck {
         effects
     }
 
-    /// Record a verdict. Live transitions reuse the repair owner; replay trusts
-    /// the recorded owner, including independent repair threads in older logs.
-    /// True when a follow-up check is due.
     fn finish(&mut self, check_id: Uuid, verdict: Verdict, reuse_owner: bool) -> bool {
         let Some(range) = self.running.take_if(|r| r.check_id == check_id) else {
             return false;
@@ -326,7 +286,6 @@ impl MainCheck {
                 self.dirty = false;
                 true
             }
-            // No verdict starts nothing by itself: the next landing does.
             Verdict::Abandoned => {
                 self.dirty = false;
                 false
@@ -334,8 +293,6 @@ impl MainCheck {
         }
     }
 
-    /// A pass cleared `range`. True when changes landed meanwhile, so the next
-    /// check is due now.
     fn pass(&mut self, range: CheckRange) -> bool {
         self.base = Some(range.to_sha.clone());
         self.passed = Some(range);
@@ -344,21 +301,16 @@ impl MainCheck {
         std::mem::take(&mut self.dirty)
     }
 
-    /// A change from `thread_id` landed: that closes the flaky fix thread, if
-    /// it is the one. True when it closed.
     pub(crate) fn close_flaky_for(&mut self, thread_id: Uuid) -> bool {
         self.flaky
             .take_if(|flaky| flaky.fix_thread_id == thread_id)
             .is_some()
     }
 
-    /// The flaky fix thread is gone: deleted, or archived by the maintainer.
     pub(crate) fn forget_flaky(&mut self) {
         self.flaky = None;
     }
 
-    /// Hold or release starts, as the main-check setting says. Lifting a hold
-    /// starts what landed during it.
     pub(crate) fn hold_starts(
         &mut self,
         held: bool,
@@ -373,7 +325,6 @@ impl MainCheck {
         self.start(main, next_id)
     }
 
-    /// Close red without dropping a running check or its owed landings.
     pub(crate) fn close(
         &mut self,
         main: Option<&str>,
@@ -392,9 +343,6 @@ impl MainCheck {
         Ok(effects)
     }
 
-    /// Start a check of `main` from the base, unless nothing new is there. An
-    /// unknown `main` or a held start starts nothing, and keeps what landed
-    /// owed to the next start.
     fn start(&mut self, main: Option<&str>, check_id: Uuid) -> Option<Effect> {
         if self.running.is_some() {
             return None;
@@ -419,9 +367,6 @@ impl MainCheck {
         Some(Effect::Start(range))
     }
 
-    // ── Replay, for recovery. These rebuild the state from its events and
-    // never decide anything: what was decided is already in the log. ──
-
     pub(super) fn replay_started(&mut self, range: CheckRange) {
         self.running = Some(range);
         self.predates_fix = None;
@@ -429,7 +374,7 @@ impl MainCheck {
         self.dirty = false;
     }
 
-    /// A pass with landings behind it started the next check at once, and its
+    /// INVARIANT: A pass with landings behind it started the next check at once, and its
     /// own `MainCheckStarted` follows in the log.
     pub(super) fn replay_ended(&mut self, check_id: Uuid, verdict: Verdict) {
         if self.finish(check_id, verdict, false) {
@@ -461,7 +406,6 @@ impl MainCheck {
         self.dirty = false;
     }
 
-    /// The check a restart cut off, taken out of the state.
     pub(super) fn take_interrupted(&mut self) -> Option<CheckRange> {
         let range = self.running.take()?;
         self.predates_fix = None;

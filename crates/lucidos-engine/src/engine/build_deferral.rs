@@ -1,10 +1,23 @@
-//! Workspace-local admission for automatic new-version builds.
 use crate::core::prefs;
+use crate::engine::thread_lifecycle::awaits_owner_answer_sql;
 use serde::Serialize;
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 
-pub(crate) const ACTIVE_CODING_THREADS_SQL: &str = "SELECT thread_id AS id, COALESCE(title, 'Coding thread') AS title, status AS state, COUNT(*) OVER () AS total FROM thread_summaries WHERE is_coding_agent AND ((status = 'running' AND NOT keep_alive_turn) OR status IN ('paused', 'waiting_for_user_answer') OR live_event_wait_count > 0) ORDER BY thread_id LIMIT 3";
+pub(crate) static ACTIVE_CODING_THREADS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT thread_id AS id, COALESCE(title, 'Coding thread') AS title, status AS state, \
+         COUNT(*) OVER () AS total FROM thread_summaries \
+         WHERE is_coding_agent \
+           AND ((status = 'running' AND NOT keep_alive_turn) \
+                OR status = 'paused' \
+                OR {awaits_answer} \
+                OR live_event_wait_count > 0) \
+         ORDER BY thread_id LIMIT 3",
+        awaits_answer = awaits_owner_answer_sql(""),
+    )
+});
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct ActiveThread {
@@ -22,7 +35,7 @@ pub struct ActiveThreads {
 }
 
 pub(crate) async fn active_coding_threads(pool: &PgPool) -> Result<ActiveThreads, sqlx::Error> {
-    let threads: Vec<ActiveThread> = sqlx::query_as(ACTIVE_CODING_THREADS_SQL)
+    let threads: Vec<ActiveThread> = sqlx::query_as(&ACTIVE_CODING_THREADS_SQL)
         .fetch_all(pool)
         .await?;
     Ok(ActiveThreads {
@@ -74,7 +87,6 @@ pub(crate) fn log_unreadable_once(error: &sqlx::Error) {
     }
 }
 
-/// Outcome returned by the request itself, so Apply reports the same decision.
 #[derive(Clone, Debug, Default)]
 pub enum BuildRequest {
     #[default]
@@ -148,6 +160,44 @@ mod tests {
                 "{status}, keep_alive={keep_alive}, waits={waits}"
             );
         }
+        sqlx::query(
+            "UPDATE thread_summaries SET status='waiting_for_user_answer', keep_alive_turn=false, \
+             live_event_wait_count=0, hold = jsonb_build_object(\
+                'reason', 'Paused', 'hold_id', gen_random_uuid(), \
+                'root_thread_id', $1, 'placed_at', now()) \
+             WHERE thread_id=$1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            active_coding_threads(&pool).await.unwrap().count,
+            0,
+            "held thread waiting for answer must not defer builds"
+        );
+        sqlx::query("UPDATE thread_summaries SET status='running' WHERE thread_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            active_coding_threads(&pool).await.unwrap().count,
+            1,
+            "held thread that is still running must keep deferring builds"
+        );
+        sqlx::query(
+            "UPDATE thread_summaries SET status='waiting_for_user_answer', hold=NULL WHERE thread_id=$1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            active_coding_threads(&pool).await.unwrap().count,
+            1,
+            "lifting the hold restores active coding thread deferral"
+        );
         sqlx::query("UPDATE thread_summaries SET is_coding_agent=false, status='running', live_event_wait_count=1 WHERE thread_id=$1").bind(id).execute(&pool).await.unwrap();
         assert_eq!(active_coding_threads(&pool).await.unwrap().count, 0);
         pool.close().await;

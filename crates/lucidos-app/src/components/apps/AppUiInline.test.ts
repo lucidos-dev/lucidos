@@ -38,7 +38,14 @@ describe('app frame load cover', () => {
     expect(src).toMatch(
       /useLingeringFlag\(!revealed, scaledDurationMs\(COVER_FADE_MS\) \+ COVER_FADE_SLACK_MS\)/,
     );
-    expect(src).toMatch(/const COVER_FADE_MS = 200;/);
+    const coverRule = css.match(/\.app-ui-cover\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(coverRule).toMatch(/transition:\s*opacity\s+var\(--duration-normal\)/);
+    const baseCss = readFileSync(resolve(here, '../../styles/global/base.css'), 'utf-8');
+    const defaultSeconds = baseCss.match(/--duration-normal:\s*calc\(([\d.]+)s\s*\*\s*var\(--duration-scale\)\)/)?.[1];
+    const lingerMs = src.match(/const COVER_FADE_MS = (\d+);/)?.[1];
+    expect(defaultSeconds).toBeDefined();
+    expect(lingerMs).toBeDefined();
+    expect(Number(lingerMs)).toBeCloseTo(Number(defaultSeconds) * 1000);
   });
 
   it('re-covers the frame on an app switch', () => {

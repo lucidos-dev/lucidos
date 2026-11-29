@@ -36,6 +36,7 @@ const RepoFilePreviewWithSidebar = lazyComponent(() => import('../files/RepoFile
 const UrlPreviewInline = lazyComponent(() => import('../files/UrlPreviewInline').then(m => m.UrlPreviewInline));
 const AppUiInline = lazyComponent(() => import('../apps/AppUiInline').then(m => m.AppUiInline));
 const InlineForm = lazyComponent(() => import('./InlineForm').then(m => m.InlineForm));
+const TerminalView = lazyComponent(() => import('../terminal/TerminalView').then(m => m.TerminalView));
 const PluginDetailPage = lazyComponent(() => import('../plugins/PluginDetailPage').then(m => m.PluginDetailPage));
 
 for (const view of [
@@ -119,6 +120,7 @@ export function ContentPane({ layout }: { layout: 'desktop' | 'mobile' }) {
         })()}
         {overlay?.type === 'url-preview' && <UrlPreviewInline url={overlay.url} layout={layout} />}
         {overlay?.type === 'notification-detail' && <NotificationDetailInline />}
+        {overlay?.type === 'terminal' && <TerminalView threadId={overlay.threadId} layout={layout} />}
         {overlay?.type === 'plugin-detail' && (
           <PluginDetailPage marketplaceId={overlay.marketplaceId} pluginId={overlay.pluginId} name={overlay.name} />
         )}

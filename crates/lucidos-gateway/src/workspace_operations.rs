@@ -170,6 +170,15 @@ async fn forward(
         })
         .collect();
     let [route] = routes.as_slice() else {
+        if routes.is_empty() {
+            if let Some(pairing) = outgoing_pairing_named(&state, selector) {
+                return Err(via_names_an_outgoing_pairing(
+                    selector,
+                    &pairing,
+                    envelope.request.to.as_deref(),
+                ));
+            }
+        }
         return Err(no_single_route(selector, routes.len()));
     };
     let metadata = route.return_route.as_ref().expect("filtered route");
@@ -218,6 +227,26 @@ async fn forward(
         .map_err(|_| ApiError::bad_gateway("The return operation did not finish. Its outcome may be uncertain; it was not retried."))?;
     drop(lease);
     Ok(crate::relay::streamed_response(response))
+}
+
+fn outgoing_pairing_named(state: &GatewayState, selector: &str) -> Option<String> {
+    state
+        .remote_gateways()
+        .list()
+        .into_iter()
+        .find(|g| g.name == selector || g.gateway_id.as_deref() == Some(selector))
+        .map(|g| g.name)
+}
+
+fn via_names_an_outgoing_pairing(selector: &str, pairing: &str, to: Option<&str>) -> ApiError {
+    let workspace = to
+        .map(|to| to.split_once('@').map_or(to, |(workspace, _)| workspace))
+        .unwrap_or("<workspace>");
+    ApiError::conflict(format!(
+        "--via picks a return route, and \"{selector}\" is this gateway's outgoing pairing \
+         \"{pairing}\", not a return route. To start or read through that pairing, \
+         drop --via and use --to {workspace}@{pairing}."
+    ))
 }
 
 fn no_single_route(selector: &str, matching_routes: usize) -> ApiError {
@@ -373,6 +402,40 @@ pub(crate) async fn receive_peer(
     dispatch(&state, signed.envelope, RoutingAuthority::Peer(headers)).await
 }
 
+async fn outgoing_target(
+    state: &GatewayState,
+    gateway: crate::remote_gateways::RemoteGateway,
+) -> serde_json::Value {
+    use crate::remote_workspaces::ReasonKind;
+    let mut target = json!({
+        "name": gateway.name,
+        "gateway_id": gateway.gateway_id,
+        "gateway_protocol": gateway.gateway_protocol,
+    });
+    let contract = match state
+        .peer_connection()
+        .client_health(&gateway.address, &gateway.headers)
+        .await
+    {
+        Ok(health) => health
+            .get("workspace_client")
+            .and_then(|v| {
+                serde_json::from_value::<crate::remote_browser::ClientContract>(v.clone()).ok()
+            })
+            .ok_or("it publishes no workspace-client contract"),
+        Err((ReasonKind::Timeout, _)) => Err("its health check timed out"),
+        Err((ReasonKind::Refused, _)) => Err("could not reach it"),
+        Err((ReasonKind::Tls, _)) => Err("its TLS certificate was refused"),
+        Err((ReasonKind::Revoked, _)) => Err("it revoked this pairing"),
+        Err((ReasonKind::Incompatible, _)) => Err("it did not answer with Lucidos health"),
+    };
+    match contract {
+        Ok(contract) => target["workspace_client"] = json!(contract),
+        Err(error) => target["workspace_client_error"] = error.into(),
+    }
+    target
+}
+
 async fn dispatch(
     state: &GatewayState,
     mut envelope: OperationEnvelope,
@@ -389,9 +452,14 @@ async fn dispatch(
                 .map(|w| json!({"id":w.id, "name":w.name}))
                 .collect();
             let outgoing: Vec<_> = if may_route {
-                state.remote_gateways().list().into_iter().map(|g|
-                json!({"name":g.name, "gateway_id":g.gateway_id, "gateway_protocol":g.gateway_protocol})
-            ).collect()
+                futures::future::join_all(
+                    state
+                        .remote_gateways()
+                        .list()
+                        .into_iter()
+                        .map(|g| outgoing_target(state, g)),
+                )
+                .await
             } else {
                 Vec::new()
             };
@@ -409,7 +477,7 @@ async fn dispatch(
                 Vec::new()
             };
             authority.recheck(state)?;
-            return Ok(Json(json!({"gateway_id":state.gateway_id(), "workspaces":workspaces, "outgoing":outgoing, "via":routes})).into_response());
+            return Ok(Json(json!({"gateway_id":state.gateway_id(), "workspace_client":crate::remote_browser::contract(), "workspaces":workspaces, "outgoing":outgoing, "via":routes})).into_response());
         }
     }
     let target = envelope
@@ -439,7 +507,9 @@ async fn dispatch(
         envelope.request.to = Some(workspace.into());
         return send_peer(state, remote, envelope, authority).await;
     }
-    let id = state.workspace_call_target(&target).ok_or_else(|| ApiError::not_found("This gateway does not serve that workspace. Select workspace@remote for an outgoing pairing."))?;
+    let workspace = state.workspace_call_target_record(&target).ok_or_else(|| ApiError::not_found("This gateway does not serve that workspace. Select workspace@remote for an outgoing pairing."))?;
+    let workspace_dir = workspace.resolve_dir(state.app_data());
+    let id = workspace.id;
     let key = state
         .stamp_key(&id)
         .ok_or_else(|| ApiError::conflict("The target engine has no gateway signing key."))?;
@@ -452,8 +522,15 @@ async fn dispatch(
     let start = authority.recheck(state)?;
     let kind = envelope.request.operation.kind();
     let mut request = Request::post(format!("/api/v1{}", receive_route(kind)))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("x-lucidos-target-workspace", &id);
+        .header(header::CONTENT_TYPE, "application/json");
+    // The engine's HTTP guard compares against its directory basename.
+    // The signed envelope binds the canonical workspace ID.
+    if let Some(basename) = workspace_dir.file_name() {
+        request = request.header(
+            "x-lucidos-target-workspace",
+            basename.to_string_lossy().as_ref(),
+        );
+    }
     if kind == OperationKind::Spawn {
         if start.setting == RemoteStartSetting::Deny {
             return Err(remote_start_denied(state, start.pairing.as_ref()));

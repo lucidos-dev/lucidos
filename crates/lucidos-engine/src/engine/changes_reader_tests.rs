@@ -1,6 +1,3 @@
-/// Every surface that serves a pending list reads it through
-/// `list_pending_for_readers`. A behavioural test cannot catch a new
-/// reader that forgets: it has no flags to assert against, only `false`.
 #[test]
 fn every_pending_reader_goes_through_the_loader() {
     let readers = [
@@ -23,9 +20,6 @@ fn every_pending_reader_goes_through_the_loader() {
             "{path} serves pending changes without the loader"
         );
     }
-    // These two serve nothing but readers, so a bare list is always a
-    // list with every flag false. `api/changes.rs` keeps one for Discard
-    // All, which filters by the gate itself and serves no list.
     for (path, source) in &readers[1..] {
         assert!(
             !source.contains(".list_pending()"),

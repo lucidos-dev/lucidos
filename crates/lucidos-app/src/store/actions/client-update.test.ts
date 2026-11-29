@@ -108,7 +108,7 @@ describe('syncClientUpdateFromBuild — badge ⟺ toast (arrival coupled; dismis
     expect(hasUpdateToast()).toBe(false);
   });
 
-  it('removes the toast (and clears the badge) when the client is no longer stale', async () => {
+  it('removes the toast and badge without recording a dismissal when the client is current', async () => {
     mockGetServedBuildId.mockResolvedValue('server999');
     await syncClientUpdateFromBuild();
     expect(hasUpdateToast()).toBe(true);
@@ -117,6 +117,7 @@ describe('syncClientUpdateFromBuild — badge ⟺ toast (arrival coupled; dismis
     await syncClientUpdateFromBuild();
     expect(hasUpdateToast()).toBe(false);
     expect(updateAvailable.value).toBe(false);
+    expect(mockMarkDismissed).not.toHaveBeenCalled();
   });
 
   it('dismissing defers: removes the toast, keeps the badge lit, remembers the build', async () => {

@@ -10,7 +10,6 @@ fn lockfile(version: &str) -> String {
     )
 }
 
-/// A worktree that reads as a Lucidos source tree, with a lockfile.
 fn lucidos_tree(root: &Path) -> PathBuf {
     let tree = root.join("worktree");
     std::fs::create_dir_all(tree.join("crates/lucidos-engine")).unwrap();
@@ -107,8 +106,6 @@ fn a_fresh_worktree_vendors_and_seeds_when_no_prebuilt_exists() {
     );
 }
 
-/// A worktree built before pins existed already holds vendored artifacts.
-/// Switching it to the prebuilt would rebuild its whole tree.
 #[test]
 fn an_unpinned_target_with_vendored_output_stays_vendored() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -120,8 +117,6 @@ fn an_unpinned_target_with_vendored_output_stays_vendored() {
     assert_eq!(r.pin_to_write, Some(CompileMode::vendored().to_pin()));
 }
 
-/// After `cargo clean` and a prebuilt-mode rebuild, the target has no pin and
-/// no vendored output. Reading it as legacy would flip the next build.
 #[test]
 fn an_unpinned_target_without_vendored_output_takes_the_prebuilt() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -156,8 +151,6 @@ fn a_prebuilt_pin_holds_while_its_library_exists() {
     assert_eq!(r.pin_to_write, None);
 }
 
-/// Pointing a build at a deleted library fails it, so a lost prebuilt is the
-/// one case that flips, once, to vendoring.
 #[test]
 fn a_prebuilt_pin_whose_library_is_gone_falls_back_to_vendoring() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -168,8 +161,6 @@ fn a_prebuilt_pin_whose_library_is_gone_falls_back_to_vendoring() {
     assert_eq!(r.pin_to_write, Some(CompileMode::vendored().to_pin()));
 }
 
-/// A pin to the old version's library would link an OpenSSL the lockfile no
-/// longer names. The bump rebuilds every OpenSSL dependent anyway.
 #[test]
 fn a_prebuilt_pin_follows_the_lockfile_to_a_new_version() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -228,8 +219,6 @@ fn the_prebuilt_mode_links_it_statically_and_vendoring_sets_nothing() {
     assert!(CompileMode::vendored().env().is_empty());
 }
 
-/// External-repo and app worktrees share the agent compile env. They must
-/// get no OpenSSL variables and no pin in their tree.
 #[test]
 fn a_tree_that_is_not_lucidos_source_gets_no_mode_and_no_pin() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -266,8 +255,6 @@ fn with_no_cache_root_there_is_no_mode() {
 mod guard_tests {
     use super::*;
 
-    /// Pins the wire contract with the seed script, which shell cannot import:
-    /// the marker it writes, the lock beside the destination, and its arguments.
     #[test]
     fn the_seed_script_writes_the_marker_and_lock_this_module_reads() {
         let script = std::fs::read_to_string(

@@ -7,6 +7,7 @@ import { APP_SCROLL_MESSAGE_TYPE, APP_TOUCH_MESSAGE_TYPE } from '@lucidos/app-sc
 import { mobileView, preferences } from '../../store/store';
 import { viewportIsMobile } from '../../utils/viewport';
 import { findSurface } from '../../store/actions/find-bar';
+import { notePressOwesClick } from '../../utils/pointerPress';
 
 const HEADER_PX = 100;
 let headerPx = HEADER_PX;
@@ -348,5 +349,106 @@ describe('the bars over an app', () => {
     reportScroll(frame, 40, 380);
     expect(writes).toBe(0);
     expect(value).toBe(`0 ${-HEADER_PX / 16}rem`);
+  });
+});
+
+describe('keyboard close restores the mobile header and title bar', () => {
+  const headerTranslate = () => document.querySelector<HTMLElement>('.app-header')!.style.translate;
+
+  it('restores the header when the page hides while a press was still pending at blur', async () => {
+    const tree = mountMobileTree();
+    render(<Header />, host);
+    await frames();
+
+    const textarea = tree.querySelector<HTMLTextAreaElement>('textarea')!;
+    const title = tree.querySelector<HTMLElement>('.mobile-thread-title-row')!;
+    textarea.focus();
+    await frames();
+    expect(headerTranslate()).toBe(`0 ${-HEADER_PX / 16}rem`);
+    expect(parseFloat(title.style.getPropertyValue('--mobile-header-offset'))).toBeLessThan(0);
+
+    notePressOwesClick();
+    textarea.blur();
+    await frames();
+    expect(headerTranslate()).toBe(`0 ${-HEADER_PX / 16}rem`);
+
+    window.dispatchEvent(new Event('pagehide'));
+    await frames();
+
+    expect(headerTranslate()).toBe('');
+    expect(parseFloat(title.style.getPropertyValue('--mobile-header-offset'))).toBe(0);
+  });
+
+  it('recovers stale keyboardOpen on visualViewport resize when focusout was missed', async () => {
+    const vv = new EventTarget();
+    vi.stubGlobal('visualViewport', vv);
+    const tree = mountMobileTree();
+    render(<Header />, host);
+    await frames();
+
+    const textarea = tree.querySelector<HTMLTextAreaElement>('textarea')!;
+    textarea.focus();
+    await frames();
+    expect(headerTranslate()).toBe(`0 ${-HEADER_PX / 16}rem`);
+
+    textarea.remove();
+    expect(document.activeElement).toBe(document.body);
+    expect(headerTranslate()).toBe(`0 ${-HEADER_PX / 16}rem`);
+
+    vv.dispatchEvent(new Event('resize'));
+    expect(headerTranslate()).toBe('');
+  });
+
+  it('holds scroll position when recovering stale keyboardOpen on a scrolled thread', async () => {
+    const vv = new EventTarget();
+    vi.stubGlobal('visualViewport', vv);
+    const tree = mountMobileTree();
+    render(<Header />, host);
+    await frames();
+
+    const scroller = tree.querySelector<HTMLElement>('.thread-content')!;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+    const textarea = tree.querySelector<HTMLTextAreaElement>('textarea')!;
+    textarea.focus();
+    await frames();
+    expect(headerTranslate()).toBe(`0 ${-HEADER_PX / 16}rem`);
+
+    scroller.scrollTop = 200;
+    textarea.remove();
+    vv.dispatchEvent(new Event('resize'));
+
+    expect(headerTranslate()).toBe('');
+    expect(scroller.scrollTop).toBe(200 + HEADER_PX);
+  });
+
+  it('recovers stale keyboardOpen on visibilitychange resume when focusout was missed', async () => {
+    const tree = mountMobileTree();
+    render(<Header />, host);
+    await frames();
+
+    const textarea = tree.querySelector<HTMLTextAreaElement>('textarea')!;
+    textarea.focus();
+    await frames();
+    expect(headerTranslate()).toBe(`0 ${-HEADER_PX / 16}rem`);
+
+    textarea.remove();
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(headerTranslate()).toBe('');
+  });
+
+  it('recovers stale keyboardOpen on reveal-mobile-bars when focusout was missed', async () => {
+    const tree = mountMobileTree();
+    render(<Header />, host);
+    await frames();
+
+    const textarea = tree.querySelector<HTMLTextAreaElement>('textarea')!;
+    textarea.focus();
+    await frames();
+    expect(headerTranslate()).toBe(`0 ${-HEADER_PX / 16}rem`);
+
+    textarea.remove();
+    document.dispatchEvent(new CustomEvent('reveal-mobile-bars'));
+    expect(headerTranslate()).toBe('');
   });
 });

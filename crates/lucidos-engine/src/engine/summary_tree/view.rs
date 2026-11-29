@@ -1,4 +1,4 @@
-//! *Memory views*: what a Tree turn preloads of the two summary trees.
+//! INVARIANT: *Memory views*: what a Tree turn preloads of the two summary trees.
 //!
 //! The workspace view is shared as a *view snapshot*: a fold frozen at one
 //! log length, byte for byte the same for every thread of one budget (I5).
@@ -28,26 +28,16 @@ use crate::llm::provider::ContentBlock;
 
 type StoreResult<T> = Result<T, sqlx::Error>;
 
-/// The recent block's cap. A workspace view of `budget` bytes gives the
-/// recent block at most half of it. A thread view keeps as much free for the
-/// entries its built prefix does not reach yet.
 pub(crate) const RECENT_BYTES: usize = 8 * 1024;
 
-/// Lines per view block. The next turn can read the cache up to any block end.
-/// So an unchanged view re-sends fewer lines than this.
 pub(crate) const BLOCK_LINES: usize = 4;
 
-/// How many content blocks back Anthropic looks from a cache mark for an entry
+/// INVARIANT: How many content blocks back Anthropic looks from a cache mark for an entry
 /// an earlier request wrote.
 pub(crate) const LOOKBACK_BLOCKS: usize = 20;
 
-/// The recent block's cap in lines. A rollover with no batch appends the
-/// recent lines to the snapshot. Fewer than a lookback of blocks keeps the new
-/// snapshot's cache rung within reach of the old one.
 pub(crate) const RECENT_LINES: usize = (LOOKBACK_BLOCKS - 1) * BLOCK_LINES;
 
-/// Cache marks per view. The snapshot is frozen per epoch and needs one. A
-/// thread view takes two, so one turn may add twice the lookback.
 const SNAPSHOT_CACHE_RUNGS: usize = 1;
 pub(crate) const THREAD_CACHE_RUNGS: usize = 2;
 
@@ -63,9 +53,6 @@ This thread so far, oldest first: recent entries verbatim, older ones as summary
 An id here names a node of this thread's tree.\n";
 const THREAD_VIEW_CLOSE: &str = "[END THREAD MEMORY VIEW]";
 
-/// A node's address across trees: `w/start+span` for the workspace tree,
-/// `<thread id>/start+span` for a thread's. A bare `start+span` names the
-/// calling thread's tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeId {
     pub scope: SummaryScope,
@@ -118,13 +105,10 @@ impl std::fmt::Display for NodeId {
     }
 }
 
-/// One view line: `[id] text`, continuation lines indented by two spaces, so
-/// every line of a view ends at a line end.
 pub(crate) fn render_line(id: &str, text: &str) -> String {
     format!("[{id}] {}\n", text.trim_end().replace('\n', "\n  "))
 }
 
-/// What [`render_line`] costs, from the text's indented size.
 fn line_bytes(id: &str, indented_text: usize) -> usize {
     id.len() + 3 + indented_text + 1
 }
@@ -134,19 +118,14 @@ fn indented_len(text: &str) -> usize {
     text.len() + 2 * text.matches('\n').count()
 }
 
-/// A framed view, cut into blocks of [`BLOCK_LINES`] lines.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewBlocks {
     pub text: String,
-    /// Byte offsets into `text` where each whole block ends, ascending.
     pub ends: Vec<usize>,
-    /// The ends that take a cache mark, ascending: see [`cache_rungs`].
     pub marks: Vec<usize>,
 }
 
 impl ViewBlocks {
-    /// `lines` framed by `open` and `close`, or empty when there are none.
-    /// `cache_rungs` names the marked prefixes from the count of whole blocks.
     pub(crate) fn render(
         open: &str,
         lines: impl IntoIterator<Item = String>,
@@ -174,8 +153,6 @@ impl ViewBlocks {
         view
     }
 
-    /// The text cut at every block end, each piece with whether it is marked,
-    /// then the rest.
     pub(crate) fn pieces(&self) -> Vec<(&str, bool)> {
         let mut pieces = Vec::with_capacity(self.ends.len() + 1);
         let mut from = 0;
@@ -187,8 +164,6 @@ impl ViewBlocks {
         pieces
     }
 
-    /// One content block per piece: a marked piece is a memory view block,
-    /// which every wire marks for its cache, and the rest plain text.
     pub fn blocks(&self) -> impl Iterator<Item = ContentBlock> + '_ {
         self.pieces()
             .into_iter()
@@ -204,10 +179,6 @@ impl ViewBlocks {
     }
 }
 
-/// Which prefixes of a view's `blocks` whole blocks take a cache mark,
-/// ascending, as block counts: the last block, then every
-/// [`LOOKBACK_BLOCKS`]th before it, `count` at most. The last turn's mark sits
-/// a few blocks back, where some cache rung's lookback finds it.
 pub(crate) fn cache_rungs(blocks: usize, count: usize) -> Vec<usize> {
     let mut cache_rungs: Vec<usize> = (0..count)
         .map_while(|i| blocks.checked_sub(i * LOOKBACK_BLOCKS))
@@ -217,7 +188,7 @@ pub(crate) fn cache_rungs(blocks: usize, count: usize) -> Vec<usize> {
     cache_rungs
 }
 
-/// Which prefixes take a cache mark where a read needs a mark at the very
+/// INVARIANT: Which prefixes take a cache mark where a read needs a mark at the very
 /// same place: the last `count` block ends, ascending. A request that grew
 /// the view by fewer blocks still marks an earlier request's last end. So it
 /// reads what that request wrote there.
@@ -225,29 +196,21 @@ pub(crate) fn trailing_cache_rungs(blocks: usize, count: usize) -> Vec<usize> {
     (blocks.saturating_sub(count) + 1..=blocks).collect()
 }
 
-/// One turn's workspace view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceView {
-    /// The snapshot, framed. Shared byte for byte within its epoch.
     pub snapshot: ViewBlocks,
-    /// Leaves newer than the snapshot, framed, or empty.
     pub recent: String,
 }
 
 struct Snapshot {
     epoch: u64,
-    /// The log length the snapshot folds.
     end: u64,
-    /// Leaf `end - 1`'s event. A delete before `end` moves it, which retires
+    /// INVARIANT: Leaf `end - 1`'s event. A delete before `end` moves it, which retires
     /// the snapshot.
     last_event: Option<Uuid>,
     text: ViewBlocks,
 }
 
-/// The live view snapshots, one per workspace view budget.
-///
-/// Held in memory as a cache: a restart folds afresh, which costs one cache
-/// miss and loses nothing a turn needs.
 #[derive(Default)]
 pub struct ViewSnapshots {
     snapshots: tokio::sync::Mutex<HashMap<usize, Snapshot>>,
@@ -255,9 +218,6 @@ pub struct ViewSnapshots {
 }
 
 impl ViewSnapshots {
-    /// The workspace view at `budget` bytes, snapshot and recent block
-    /// together. Only built leaves show, in order, so a line the compactor has
-    /// not written yet waits for the next turn rather than holding this one.
     pub async fn workspace_view(&self, pool: &PgPool, budget: usize) -> StoreResult<WorkspaceView> {
         if budget == 0 {
             return Ok(WorkspaceView::default());
@@ -341,7 +301,6 @@ impl ViewSnapshots {
     }
 }
 
-/// The built workspace leaves from `from` on, contiguous, each rendered.
 async fn recent_lines(pool: &PgPool, from: u64) -> StoreResult<Vec<String>> {
     let mut out = Vec::new();
     let mut expect = from;
@@ -355,8 +314,6 @@ async fn recent_lines(pool: &PgPool, from: u64) -> StoreResult<Vec<String>> {
     Ok(out)
 }
 
-/// A coding agent's view section: the workspace view, then how to open it
-/// through the `lucidos` CLI. Empty when the view is.
 pub fn coding_agent_section(view: &WorkspaceView) -> String {
     if view.snapshot.text.is_empty() && view.recent.is_empty() {
         return String::new();
@@ -383,9 +340,6 @@ fn frame_recent(lines: &str) -> String {
     format!("{RECENT_OPEN}{lines}{RECENT_CLOSE}")
 }
 
-/// A Lucidos Agent thread's memory view at `budget` bytes, or empty for a
-/// thread with no past. `current_message` is the turn's own message, already
-/// in the log, which the view leaves to the request line.
 pub async fn thread_view(
     pool: &PgPool,
     thread_id: Uuid,
@@ -396,9 +350,6 @@ pub async fn thread_view(
         return Ok(ViewBlocks::default());
     }
     let mut log = store::load_thread_log_now(pool, thread_id, ThreadKind::LucidosAgent).await?;
-    // The turn's own message, with its image count, or a trigger's `[name
-    // fired] prompt`. Matched whole, so a side question never hides an entry
-    // it only resembles.
     let current = current_message.trim();
     if !current.is_empty()
         && log.entries.last().is_some_and(|e| {
@@ -415,7 +366,6 @@ pub async fn thread_view(
     Ok(render_thread_view(&log.entries, &nodes, budget))
 }
 
-/// [`thread_view`] over a loaded log and tree.
 pub(crate) fn render_thread_view(
     entries: &[super::log::LogEntry],
     nodes: &HashMap<NodeAddr, StoredNode>,
@@ -446,13 +396,12 @@ pub(crate) fn render_thread_view(
     )
 }
 
-/// A thread view's fold budget and the reserve it keeps for entries past the built prefix.
 fn thread_budgets(budget: usize) -> (usize, usize) {
     let fold_budget = budget.saturating_sub(THREAD_VIEW_OPEN.len() + THREAD_VIEW_CLOSE.len());
     (fold_budget, RECENT_BYTES.min(fold_budget / 2))
 }
 
-/// The lines a thread view may show: each built node whose leaves still
+/// INVARIANT: The lines a thread view may show: each built node whose leaves still
 /// match the log, and every leaf, read from its event when no node matches.
 ///
 /// A node built before a position shift is trusted only below the first leaf
@@ -475,8 +424,6 @@ pub(crate) fn thread_lines(
     lines
 }
 
-/// The first leaf whose built node no longer matches its event, or the log's
-/// length when every built leaf does.
 fn trusted_end(entries: &[super::log::LogEntry], nodes: &HashMap<NodeAddr, StoredNode>) -> u64 {
     (0..entries.len())
         .find(|&i| {

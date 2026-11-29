@@ -836,17 +836,25 @@ pub fn launch(app: &AppHandle, nudge_rx: std::sync::mpsc::Receiver<()>) {
             let port = engine_port();
             let mut last: Option<u64> = None;
             loop {
-                if let Some(total) = fetch_unread_total(port) {
-                    if last != Some(total) {
-                        let h = handle.clone();
-                        let applied = handle.run_on_main_thread(move || {
-                            crate::activation::apply_unread_indicator(&h, total);
-                        });
-                        match applied {
-                            Ok(()) => last = Some(total),
-                            Err(e) => eprintln!("[Tauri] unread indicator not applied: {e}"),
+                let has_app_window = handle
+                    .windows()
+                    .keys()
+                    .any(|label| crate::app_window::is_app_window(label));
+                if !has_app_window {
+                    if let Some(total) = fetch_unread_total(port) {
+                        if last != Some(total) {
+                            let h = handle.clone();
+                            let applied = handle.run_on_main_thread(move || {
+                                crate::activation::apply_unread_indicator(&h, total);
+                            });
+                            match applied {
+                                Ok(()) => last = Some(total),
+                                Err(e) => eprintln!("[Tauri] unread indicator not applied: {e}"),
+                            }
                         }
                     }
+                } else {
+                    last = None;
                 }
                 match nudge_rx.recv_timeout(DOCK_BADGE_POLL_INTERVAL) {
                     Ok(()) => while nudge_rx.try_recv().is_ok() {},
@@ -1051,7 +1059,7 @@ pub(crate) fn launch_plan(
             let (_, window) = wanted.remove(0);
             crate::window_target::workspace_url(origin, &window.workspace)
         }
-        None => origin.to_string(),
+        None => crate::window_target::picker_url(origin),
     };
     LaunchPlan {
         main,
@@ -1067,6 +1075,7 @@ pub(crate) struct LiveWindow {
     pub label: String,
     pub url: String,
     pub visible: bool,
+    pub dismissed: bool,
     pub minimized: bool,
     pub last_focused: Option<u64>,
 }
@@ -1077,6 +1086,18 @@ pub(crate) struct ReopenPlan {
     pub navigate_main: Option<PlannedWindow>,
     pub build: Vec<PlannedWindow>,
     pub front: Option<String>,
+}
+
+pub(crate) fn retained_picker<'a>(live: &'a [LiveWindow], origin: &str) -> Option<&'a str> {
+    live.iter()
+        .find(|window| {
+            window
+                .url
+                .strip_prefix(origin)
+                .and_then(|suffix| suffix.split(['?', '#']).next())
+                == Some("/~/")
+        })
+        .map(|window| window.label.as_str())
 }
 
 pub(crate) fn reopen_plan(
@@ -1092,7 +1113,7 @@ pub(crate) fn reopen_plan(
 
     let show: Vec<String> = ordered
         .iter()
-        .filter(|w| !w.visible)
+        .filter(|w| !w.visible && !w.dismissed)
         .map(|w| w.label.clone())
         .collect();
 
@@ -1120,7 +1141,8 @@ pub(crate) fn reopen_plan(
         }
     }
 
-    let adrift = main.is_some_and(|w| crate::window_target::window_workspace(&w.url).is_none());
+    let adrift = main
+        .is_some_and(|w| !w.dismissed && crate::window_target::window_workspace(&w.url).is_none());
     let navigate_main = adrift
         .then(|| {
             recorded_main.or_else(|| {
@@ -1137,8 +1159,15 @@ pub(crate) fn reopen_plan(
 
     ReopenPlan {
         front: main
+            .filter(|w| !w.dismissed)
             .map(|w| w.label.clone())
-            .or_else(|| show.first().cloned()),
+            .or_else(|| show.first().cloned())
+            .or_else(|| {
+                ordered
+                    .iter()
+                    .find(|w| !w.dismissed)
+                    .map(|w| w.label.clone())
+            }),
         show,
         navigate_main,
         build: owed
@@ -2353,7 +2382,6 @@ fn spawn_gateway_in_scope(
                 .arg(scope.root())
                 .process_group(0)
                 .env("LUCIDOS_GATEWAY_BIND_ADDR", "127.0.0.1")
-                .env("LUCIDOS_GATEWAY_ENGINE_LOOPBACK", "1")
                 .env("LUCIDOS_HOOK_PORT", "0")
                 .env("LUCIDOS_PUBLIC_PORT", "0");
             cmd
@@ -2642,9 +2670,9 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_session_leaves_main_on_the_picker() {
+    fn an_empty_session_keeps_main_on_the_picker_without_auto_opening() {
         let plan = launch_plan(None, &[], ORIGIN);
-        assert_eq!(plan.main, ORIGIN);
+        assert_eq!(plan.main, "http://localhost:3210/~/?pick");
         assert!(plan.extra.is_empty());
     }
 
@@ -2844,7 +2872,7 @@ mod tests {
     #[test]
     fn main_never_takes_a_labelled_window_at_launch() {
         let plan = launch_plan(None, &[labelled(WINDOW_A, "dev", None)], ORIGIN);
-        assert_eq!(plan.main, ORIGIN);
+        assert_eq!(plan.main, "http://localhost:3210/~/?pick");
         assert_eq!(plan.extra.len(), 1);
         assert_eq!(plan.extra[0].label.as_deref(), Some(WINDOW_A));
     }
@@ -2854,6 +2882,7 @@ mod tests {
             label: label.to_string(),
             url: url.to_string(),
             visible,
+            dismissed: false,
             minimized: false,
             last_focused: None,
         }
@@ -2895,6 +2924,40 @@ mod tests {
         assert_eq!(plan.front.as_deref(), Some("main"));
         assert!(plan.build.is_empty());
         assert_eq!(plan.navigate_main, None);
+    }
+
+    #[test]
+    fn the_empty_arrangement_reuses_a_picker_on_its_gateway() {
+        let windows = [
+            live("main", "http://localhost:3210/dev/", false),
+            live(WINDOW_A, "https://example.com/~/?pick", false),
+            live(WINDOW_B, "http://localhost:3210/~/?pick", false),
+        ];
+        assert_eq!(retained_picker(&windows, ORIGIN), Some(WINDOW_B));
+        assert_eq!(retained_picker(&windows[..2], ORIGIN), None);
+    }
+
+    #[test]
+    fn reopening_skips_dismissed_windows_even_with_a_stale_record() {
+        let mut main = live("main", "http://localhost:3210/myws/", false);
+        main.dismissed = true;
+        let mut closed = live(WINDOW_A, "http://localhost:3210/dev/", false);
+        closed.dismissed = true;
+        let parked = live(WINDOW_B, "http://localhost:3210/other/", false);
+        let record = labelled_session(&[("main", "myws"), (WINDOW_A, "dev"), (WINDOW_B, "other")]);
+
+        let plan = reopen_plan(&[main.clone(), closed.clone(), parked], &record, ORIGIN);
+        assert_eq!(plan.show, vec![WINDOW_B]);
+        assert_eq!(plan.front.as_deref(), Some(WINDOW_B));
+        assert!(plan.build.is_empty());
+        assert_eq!(plan.navigate_main, None);
+
+        let plan = reopen_plan(
+            &[main, closed],
+            &labelled_session(&[("main", "myws"), (WINDOW_A, "dev")]),
+            ORIGIN,
+        );
+        assert_eq!(plan, ReopenPlan::default());
     }
 
     #[test]

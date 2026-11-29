@@ -51,9 +51,12 @@ function inkReach(component: string): number {
   return Math.max(...points.map(([px, py]) => Math.hypot(px - half, py - half) + stroke / 2)) / view;
 }
 
+const SPINNER = 'mini-spinner';
+const SPINNER_RING_REACH = 0.5;
+
 const BADGE_ICON_REACH: Record<string, number> = {
   HourglassIcon: inkReach('HourglassIcon'),
-  ReloadIcon: inkReach('ReloadIcon'),
+  [SPINNER]: SPINNER_RING_REACH,
 };
 
 const GLYPH_BADGES = [
@@ -147,9 +150,11 @@ describe('one rule centres the glyph in every badge that has one', () => {
     for (const path of styleSheetPaths(stylesDir)) {
       if (path.endsWith('/badges.css')) continue;
       const css: string = readFileSync(path, 'utf-8');
-      const iconHosts = cssRules(css).filter(r => /\.brand-badge-(spinner|queued)\b/.test(r.selector));
+      const iconHosts = cssRules(css)
+        .filter(r => /\.brand-badge-queued\b|\.badge-icon\b.*\.mini-spinner\b/.test(r.selector));
       for (const rule of iconHosts) {
-        expect(rule.props.has('width') || rule.props.has('height'), `${path}: ${rule.selector}`).toBe(false);
+        const sized = ['width', 'height', '--spinner-size'].some(prop => rule.props.has(prop));
+        expect(sized, `${path}: ${rule.selector}`).toBe(false);
       }
       expect(css, path).not.toContain('--badge-icon-');
     }
@@ -158,9 +163,18 @@ describe('one rule centres the glyph in every badge that has one', () => {
   it('checks clearance for every icon the brand badge can draw', () => {
     const badgeTsx: string = readFileSync(
       resolve(stylesDir, '..', 'components', 'layout', 'BrandBadge.tsx'), 'utf-8');
-    const drawn = [...badgeTsx.matchAll(/class="(brand-badge-[a-z]+)"><([A-Z]\w*Icon) \/>/g)];
-    expect(drawn.map(m => m[1]).sort()).toEqual(['brand-badge-queued', 'brand-badge-spinner']);
-    expect(drawn.map(m => m[2]).sort()).toEqual(Object.keys(BADGE_ICON_REACH).sort());
+    const glyphs = [...badgeTsx.matchAll(/class="(brand-badge-[a-z]+)"><([A-Z]\w*Icon) \/>/g)];
+    expect(glyphs.map(m => m[1])).toEqual(['brand-badge-queued']);
+    const spinners = [...badgeTsx.matchAll(/class="([a-z-]+)" \/>/g)].map(m => m[1]);
+    expect(spinners).toEqual([SPINNER]);
+    expect([...glyphs.map(m => m[2]), ...spinners].sort()).toEqual(Object.keys(BADGE_ICON_REACH).sort());
+  });
+
+  it('fits the spinner inside the badge padding, from the badge box itself', () => {
+    const spinner = cssRules(badgesCss).find(r => r.selector === `.badge-icon > .${SPINNER}`);
+    expect(spinner?.props.get('--spinner-size'))
+      .toBe('calc(var(--badge-icon-box) - 2 * var(--badge-icon-inset))');
+    expect(spinner?.props.get('--spinner-color')).toBe('currentColor');
   });
 });
 

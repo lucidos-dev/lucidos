@@ -1,11 +1,3 @@
-//! The *agent pause* and the route of a typed message on a team gateway
-//! (ADR 0649).
-//!
-//! A message either wakes the thread's agent or stays between users: a
-//! *user-only message*. Mentions decide it, together with the pause, which
-//! is shared thread state. The pause lives only in events: the last
-//! `AgentPaused` or `AgentResumed` on the thread wins.
-
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -14,30 +6,25 @@ use crate::engine::thread_events::{AgentPauseCause, EventMeta, MessageOrigin, Th
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A flip of the agent pause that a message makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseChange {
     Pause,
     Resume,
 }
 
-/// Who a typed message is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageAudience {
-    /// The thread's agent, which starts a turn as any message does.
     Agent,
-    /// Only the users in the thread. No turn starts.
     UserOnly,
 }
 
-/// What one typed message does on a team gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserOnlyMessageRoute {
     pub pause_change: Option<PauseChange>,
     pub audience: MessageAudience,
 }
 
-/// The one definition of a typed message's route.
+/// INVARIANT: The one definition of a typed message's route.
 ///
 /// - The agent mentioned: it wakes, and resumes if paused.
 /// - Only users mentioned: it pauses the agent and stays user-only.
@@ -63,8 +50,6 @@ pub fn user_only_message_route(
     }
 }
 
-/// Whether the thread's agent is paused: its last pause event was
-/// `AgentPaused`. A thread with neither event listens.
 pub async fn agent_paused(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
     let last: Option<String> = sqlx::query_scalar(
         "SELECT event_type FROM events \
@@ -77,7 +62,6 @@ pub async fn agent_paused(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::
     Ok(last.as_deref() == Some("AgentPaused"))
 }
 
-/// Record a pause flip on the thread, as `actor`.
 pub async fn record_pause_change(
     bus: &EventBus,
     thread_id: Uuid,
@@ -98,8 +82,6 @@ pub async fn record_pause_change(
     .map(|_| ())
 }
 
-/// Set the pause by hand, from the chip. A repeat that changes nothing
-/// records nothing. Answers the pause after the call.
 pub async fn set_agent_paused(
     pool: &PgPool,
     bus: &EventBus,

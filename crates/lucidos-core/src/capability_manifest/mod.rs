@@ -3,12 +3,37 @@ pub use lucidos_capabilities::*;
 use crate::llm::provider::ToolDefinition;
 use serde_json::{Map, Value};
 
+fn expand_schema_tokens(value: &mut Value) {
+    match value {
+        Value::String(s) if s == MODEL_PROVIDER_ENUM_TOKEN => {
+            *value = serde_json::json!(MODEL_PROVIDER_ENUM);
+        }
+        Value::Array(items) => {
+            for item in items {
+                expand_schema_tokens(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                expand_schema_tokens(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_llm_schema(op: &Operation) -> Map<String, Value> {
     let raw = op
         .llm_schema
         .expect("parse_llm_schema called without llm_schema");
     match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(m)) => m,
+        Ok(mut val @ Value::Object(_)) => {
+            expand_schema_tokens(&mut val);
+            match val {
+                Value::Object(m) => m,
+                _ => unreachable!(),
+            }
+        }
         Ok(_) => panic!("llm_schema for action '{}' is not a JSON object", op.action),
         Err(e) => panic!(
             "llm_schema for action '{}' is invalid JSON: {}",
@@ -848,15 +873,44 @@ mod tests {
             .map(|k| k.as_str())
             .collect();
         assert_eq!(MODEL_PROVIDER_ENUM, names.as_slice());
-        let spelled = serde_json::to_string(MODEL_PROVIDER_ENUM).unwrap();
+        assert!(MODEL_PROVIDER_ENUM.contains(&"github-copilot"));
+
+        // Raw schemas derive their provider enum from the token instead of restating it.
         for schema in [TRIGGER_CREATE_LLM_SCHEMA, MODELS_ADD_LLM_SCHEMA] {
-            assert!(schema.contains("\"vertex\""), "the schema names providers");
-            for (i, _) in schema.match_indices("\"vertex\"") {
-                assert!(
-                    schema[..i].ends_with('[') && schema[i..].starts_with(&spelled[1..]),
-                    "a provider enum drifted from ProviderKind::ALL"
-                );
-            }
+            assert!(
+                schema.contains(MODEL_PROVIDER_ENUM_TOKEN),
+                "schema must reference MODEL_PROVIDER_ENUM_TOKEN"
+            );
+            assert!(
+                !schema.contains("\"vertex\""),
+                "schema must not hardcode provider names"
+            );
+        }
+
+        // Built LLM tools expand the token to ProviderKind::ALL with no leftover tokens.
+        let expected = serde_json::json!(names);
+        let triggers = domains().iter().find(|d| d.name == "triggers").unwrap();
+        let triggers_tool = build_llm_tool(triggers);
+        assert_eq!(
+            triggers_tool.parameters["properties"]["provider"]["anyOf"][1]["enum"],
+            expected
+        );
+
+        let models = domains().iter().find(|d| d.name == "models").unwrap();
+        let models_tool = build_llm_tool(models);
+        assert_eq!(
+            models_tool.parameters["properties"]["provider"]["enum"],
+            expected
+        );
+
+        for domain in domains().iter().filter(|d| d.llm) {
+            let tool = build_llm_tool(domain);
+            let serialized = serde_json::to_string(&tool.parameters).unwrap();
+            assert!(
+                !serialized.contains(MODEL_PROVIDER_ENUM_TOKEN),
+                "unexpanded provider enum token in tool `{}`",
+                tool.name
+            );
         }
     }
 }

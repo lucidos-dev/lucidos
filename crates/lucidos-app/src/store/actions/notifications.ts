@@ -273,11 +273,10 @@ function reloadNotificationLists(): void {
   }
 }
 
-let _lastViewedId: string | null = null;
-let _lastViewedAt = 0;
+let lastView: { id: string; at: number; signal?: AbortSignal } | null = null;
 
 export function resetViewDedup(): void {
-  _lastViewedId = null;
+  lastView = null;
 }
 
 function notificationName(id: string): string {
@@ -306,11 +305,22 @@ export function markReadOptimistic(id: string, generation = sourceGeneration() ?
     });
 }
 
-export async function viewNotification(id: string, generation = sourceGeneration() ?? 'none'): Promise<void> {
+export async function viewNotification(
+  id: string,
+  generation = sourceGeneration() ?? 'none',
+  signal?: AbortSignal,
+): Promise<void> {
   const now = Date.now();
-  if (id === _lastViewedId && now - _lastViewedAt < 10_000) return;
-  _lastViewedId = id;
-  _lastViewedAt = now;
+  if (signal?.aborted) return;
+  if (id === lastView?.id && !lastView.signal?.aborted && now - lastView.at < 10_000) return;
+  const view = { id, at: now, signal };
+  lastView = view;
+  const clearPending = () => {
+    if ((lastView === view || lastView?.id !== id) && notificationDetailPending.value === id) {
+      notificationDetailPending.value = null;
+    }
+  };
+  signal?.addEventListener('abort', clearPending, { once: true });
 
   try {
     let notification = findLoadedNotification(id);
@@ -319,8 +329,9 @@ export async function viewNotification(id: string, generation = sourceGeneration
       revealContentPane();
       notification = await getNotification(id);
     }
+    if (signal?.aborted) return;
     if (!notification) {
-      _lastViewedId = null;
+      if (lastView === view) lastView = null;
       showToast('Notification not found', 'error');
       return;
     }
@@ -328,10 +339,11 @@ export async function viewNotification(id: string, generation = sourceGeneration
     if (!browseListHas(id)) await loadNotifications();
     markReadOptimistic(id, generation);
   } catch (error) {
-    _lastViewedId = null;
-    showToast('Failed to load notification: ' + errorDetail(error), 'error');
+    if (lastView === view) lastView = null;
+    if (!signal?.aborted) showToast('Failed to load notification: ' + errorDetail(error), 'error');
   } finally {
-    if (notificationDetailPending.value === id) notificationDetailPending.value = null;
+    signal?.removeEventListener('abort', clearPending);
+    clearPending();
   }
 }
 

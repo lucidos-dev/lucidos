@@ -1,5 +1,3 @@
-//! The widget fit check: what it renders, where, and what the agent reads.
-
 use super::*;
 use crate::core::apps::WidgetSize::{Large, Medium, Small, Xl};
 use crate::core::DevicePresenceStore;
@@ -62,8 +60,6 @@ fn findings_of(note: &str) -> Vec<&str> {
     note.lines().filter(|line| line.starts_with("- ")).collect()
 }
 
-// ---- The size list ----
-
 #[test]
 fn checks_the_declared_sizes_smallest_first() {
     assert_eq!(fit_sizes(&[Large, Small]), vec![Small, Large]);
@@ -77,8 +73,6 @@ fn checks_the_undeclared_sizes_for_a_widget_that_declares_none() {
         vec![Small, Medium, Large]
     );
 }
-
-// ---- The scale ----
 
 #[test]
 fn renders_at_the_workspace_scale_when_no_device_has_its_own() {
@@ -115,8 +109,6 @@ fn skips_a_device_value_that_is_no_scale() {
     assert_eq!(largest_scale(100.0, &devices).device_id, None);
 }
 
-// ---- The note ----
-
 #[test]
 fn a_pass_names_every_size_both_surfaces_and_the_scale() {
     let sizes = [Small, Medium, Large];
@@ -128,8 +120,6 @@ fn a_pass_names_every_size_both_surfaces_and_the_scale() {
     );
 }
 
-/// Invariant: an unknown is never a pass. Without the params it requires,
-/// the check measured a face the widget never shows a user.
 #[test]
 fn a_widget_that_requires_a_param_never_reads_as_a_plain_pass() {
     let sizes = [Small, Large];
@@ -217,7 +207,6 @@ fn a_quote_keeps_whole_characters() {
     );
 }
 
-/// Invariant: an unknown is never a pass.
 #[test]
 fn a_box_the_page_did_not_report_is_never_a_pass() {
     let sizes = [Small, Medium];
@@ -270,7 +259,6 @@ fn a_long_note_counts_the_lines_it_leaves_out() {
     assert!(fit_note(APP, &sizes, 100.0, &[], &boxes).contains("- 5 more lines not shown"));
 }
 
-/// Pins the page's wire shape (`widgetFitCheck.ts`).
 #[test]
 fn reads_the_report_a_page_posts() {
     let boxes: Vec<FitBoxReport> = serde_json::from_value(json!([
@@ -288,8 +276,6 @@ fn reads_the_report_a_page_posts() {
         matches!(&boxes[1].outcome, FitOutcome::Failed { error } if error == "the widget did not answer")
     );
 }
-
-// ---- The round trip ----
 
 #[tokio::test]
 async fn agent_renderer_round_trip_retains_measurements_and_source_without_device_authority() {
@@ -426,7 +412,6 @@ async fn visible(pool: &PgPool, device: &str) {
         .unwrap();
 }
 
-/// Run the check on its own task, as a tool call would, so the test can answer.
 fn start(
     b: &Bench,
     app_id: &'static str,
@@ -451,7 +436,6 @@ fn start(
     })
 }
 
-/// The next `WidgetFitRequested`: its request id, device, sizes and scale.
 async fn next_request(
     rx: &mut Receiver<EmittedEvent>,
 ) -> (String, Option<String>, Vec<WidgetSize>, f64, Option<String>) {
@@ -491,7 +475,6 @@ fn no_request_sent(rx: &mut Receiver<EmittedEvent>) -> bool {
     })
 }
 
-/// Invariant: every size on both surfaces, at the largest scale any device uses.
 #[tokio::test]
 async fn resolves_the_largest_scale_among_registered_devices() {
     let b = bench().await;
@@ -521,8 +504,6 @@ async fn resolves_the_largest_scale_among_registered_devices() {
     teardown_test_db(&b.db).await;
 }
 
-/// A device whose scale row predates `ui-scale` paints at it, so the check
-/// renders at it too. Its rows sit over the workspace's, as the shell reads.
 #[tokio::test]
 async fn reads_a_device_scale_stored_under_a_pre_grid_key() {
     let b = bench().await;
@@ -554,7 +535,6 @@ async fn reads_a_device_scale_stored_under_a_pre_grid_key() {
     teardown_test_db(&b.db).await;
 }
 
-/// Invariant: an unknown is never a pass, and nothing waits for nobody.
 #[tokio::test]
 async fn with_no_visible_window_it_says_not_checked_and_sends_nothing() {
     let mut b = bench().await;
@@ -571,7 +551,6 @@ async fn with_no_visible_window_it_says_not_checked_and_sends_nothing() {
     teardown_test_db(&b.db).await;
 }
 
-/// Invariant: only the routed device's page answers, and the engine takes only that answer.
 #[tokio::test]
 async fn takes_only_the_routed_device_answer() {
     let mut b = bench().await;
@@ -609,8 +588,6 @@ async fn renders_on_a_visible_window_when_the_preferred_device_has_none() {
     teardown_test_db(&b.db).await;
 }
 
-/// Invariant: the engine outwaits the page. Each surface walks its sizes in
-/// turn, so four sizes need four budgets before the round trip's.
 #[test]
 fn the_wait_gives_each_declared_size_a_budget_plus_the_round_trip() {
     let budget = WIDGET_FIT_BOX_BUDGET;
@@ -618,7 +595,6 @@ fn the_wait_gives_each_declared_size_a_budget_plus_the_round_trip() {
     assert_eq!(fit_wait(budget, WidgetSize::ALL.len()), budget * 5);
 }
 
-/// Invariant: a check is bounded, and a silent page is not checked.
 #[tokio::test]
 async fn a_page_that_never_answers_is_not_checked_at_the_timeout() {
     let mut b = bench().await;
@@ -653,13 +629,10 @@ async fn a_plain_app_is_not_checked() {
     teardown_test_db(&b.db).await;
 }
 
-// ---- What a write checks ----
-
 fn bench_apps(b: &Bench) -> AppManager {
     AppManager::new(b.workspace.path()).unwrap()
 }
 
-/// Invariant: only widget apps, only their own files, once per widget per call.
 #[tokio::test]
 async fn a_write_checks_each_widget_it_touches_once() {
     let b = bench().await;
@@ -692,8 +665,6 @@ async fn a_write_outside_a_widgets_own_files_checks_nothing() {
     teardown_test_db(&b.db).await;
 }
 
-/// Invariant: the check never refuses a write. A check that cannot run is a
-/// note, one per widget, after a blank line.
 #[tokio::test]
 async fn a_check_that_cannot_run_is_one_not_checked_note() {
     let mut b = bench().await;
@@ -749,7 +720,6 @@ async fn a_write_with_no_widget_file_adds_no_note() {
 mod guard_tests {
     use super::*;
 
-    /// The pre-grid names paint what the SDK paints for them.
     #[test]
     fn reads_a_pre_grid_scale_name_as_the_sdk_does() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

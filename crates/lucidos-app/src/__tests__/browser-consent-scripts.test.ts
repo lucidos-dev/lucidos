@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const RUNTIME_DIR = resolve(here, '../../../lucidos-engine/src/runtime');
+const RUNTIME_DIR = resolve(here, '../../../lucidos-runtime/src/runtime');
 const read = (file: string): string => readFileSync(resolve(RUNTIME_DIR, file), 'utf-8');
 
 const CONTEXT_JS = read('browser_consent_context.js');

@@ -1,11 +1,7 @@
-//! Durable branch classification for recovery and the landing lane.
-
 use uuid::Uuid;
 
 use crate::engine::continuation_reason::AUTO_RESUME_AFTER_SWITCH_REASON;
 
-/// SQL shared by branch discovery and classification: automatic recovery never
-/// certifies its own admission after a restore.
 fn restore_request_after_sql(id: &str, floor: &str, automatic_reason: &str) -> String {
     format!("EXISTS (SELECT 1 FROM events r WHERE r.aggregate_id = {id} \
         AND r.sequence > {floor} \
@@ -13,8 +9,6 @@ fn restore_request_after_sql(id: &str, floor: &str, automatic_reason: &str) -> S
           OR (r.event_type = 'ContinuationStarted' AND r.payload->>'reason' IS DISTINCT FROM {automatic_reason})))")
 }
 
-/// Only a fresh request can admit branch recovery after a restore. `None`
-/// preserves the normal (non-restore) orphan recovery behaviour.
 pub async fn restored_recovery_branches(
     pool: &sqlx::PgPool,
 ) -> Result<Option<std::collections::HashMap<String, Uuid>>, sqlx::Error> {
@@ -37,28 +31,10 @@ pub async fn restored_recovery_branches(
     Ok(Some(branches.into_iter().collect()))
 }
 
-/// Coding-agent lifecycle events that mean **the turn is over**: the engine was
-/// not mid-response when it died, so a restart must NOT re-open that turn with a
-/// "Response interrupted" boundary and a Continue button.
-///
-/// This is the whole list of terminals a coding-agent turn can end on, minus two
-/// deliberate absences:
-///
-/// * **`ResponseAborted`** IS the interrupted boundary, and an `EngineShutdown`
-///   one carrying a device actor is the *Switch to new version* fingerprint
-///   [`switch_was_user_initiated`] keys on. Counting it as turn-ended would
-///   classify every switched-away session as idle and kill auto-resume.
-/// * **`SessionEnded`** is listed, but only for the reasons that really end a
-///   turn. The mid-turn ones are subtracted separately by
-///   [`SESSION_ENDED_MID_TURN_REASONS_SQL`].
-///
-/// **`ThreadArchived`** is listed because the thread lifecycle classes it
-/// `Terminal` and settles the thread `Idle`. `archive_family` emits it as the
-/// terminator of a turn it ends, such as one parked on a card it cancels.
 const TURN_ENDED_EVENT_TYPES_SQL: &str = "'CodingAgentIdled','ResponseGenerated',\
     'ResponseCanceled','ResponseFailed','SessionEnded','ThreadArchived'";
 
-/// [`crate::engine::thread_events::SessionEndReason`] values that do NOT end the
+/// INVARIANT: [`crate::engine::thread_events::SessionEndReason`] values that do NOT end the
 /// turn. A `SessionEnded` carrying one is dropped from the lifecycle scan, so
 /// the preceding `SessionStarted` becomes the newest lifecycle event again and
 /// the branch classifies `running`.
@@ -78,13 +54,11 @@ const TURN_ENDED_EVENT_TYPES_SQL: &str = "'CodingAgentIdled','ResponseGenerated'
 /// interrupt panel this classifier exists to prevent.
 const SESSION_ENDED_MID_TURN_REASONS_SQL: &str = "'stale_resume','shutdown'";
 
-/// Events proving a new turn began after the last turn-ended event, so the
-/// session was live again when the engine died.
 const TURN_PROGRESSION_EVENT_TYPES_SQL: &str = "'SessionStarted','CodingAgentUserMessageSent',\
     'MessageReceived','CodingAgentPromptSent','CodingAgentToolCalled',\
     'CodingAgentTextStreamed','ContinuationStarted'";
 
-/// Classify every coding-agent branch as `running` or `idle`, one row per thread
+/// INVARIANT: Classify every coding-agent branch as `running` or `idle`, one row per thread
 /// that ever emitted a `SessionStarted` with a branch. `running` means a turn was
 /// in flight when the engine died, so resume it or offer Continue. `idle` means
 /// the turn ended, so leave the worktree to the cleanup worker.
@@ -140,8 +114,6 @@ pub static BRANCH_CLASSIFICATION_SQL: std::sync::LazyLock<String> =
         )
     });
 
-/// Whether the turn on `branch` was in flight when the engine stopped, by
-/// [`BRANCH_CLASSIFICATION_SQL`]. `None` when no session ever ran on it.
 pub async fn branch_turn_in_flight(
     pool: &sqlx::PgPool,
     branch: &str,

@@ -1338,6 +1338,25 @@ describe('viewNotification dedup stamp', () => {
     expect(getNotification).toHaveBeenCalledTimes(1);
   });
 
+  it('reopens the same notification after its pending tap was superseded', async () => {
+    const controller = new AbortController();
+    const pending = deferred<ReturnType<typeof makeNotification>>();
+    (getNotification as Mock)
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(makeNotification('z', true));
+
+    const first = viewNotification('z', undefined, controller.signal);
+    expect(notificationDetailPending.value).toBe('z');
+    controller.abort();
+    expect(notificationDetailPending.value).toBeNull();
+    await viewNotification('z');
+    pending.resolve(makeNotification('z', false));
+    await first;
+
+    expect(getNotification).toHaveBeenCalledTimes(2);
+    expect(panelOverlay.value).toMatchObject({ notification: { id: 'z', read: true } });
+  });
+
   it('a failed detail fetch clears the stamp, so a re-tap fetches again', async () => {
     (getNotification as Mock)
       .mockRejectedValueOnce(new Error('offline'))

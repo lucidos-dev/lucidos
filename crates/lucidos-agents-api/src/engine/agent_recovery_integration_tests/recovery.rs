@@ -1936,6 +1936,7 @@ async fn a_parked_question_survives_a_restart_on_an_app_coding_agent_thread() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: cc_meta.clone(),
     })

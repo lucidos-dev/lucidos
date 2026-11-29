@@ -13,12 +13,10 @@ use crate::engine::in_place_merge::InPlaceMergeStart;
 use crate::engine::landing_lane::{queued_snapshot, takes_landing_lane, Submission};
 use crate::engine::{ApplyResult, ApplyStatus};
 
-/// A Tier-2 apply that found a coding agent starting on the thread. Resetting
-/// the worktree under it would lose the agent's first turn.
 const THREAD_AGENT_STARTING_MESSAGE: &str =
     "A coding agent is starting on this thread. Apply again once it reaches a stopping point.";
 
-/// Pick the worktree the hardening session runs in, given what git said about
+/// INVARIANT: Pick the worktree the hardening session runs in, given what git said about
 /// `branch_name`.
 ///
 /// Reuse an existing worktree when one is on disk: the producing Claude Code
@@ -67,8 +65,6 @@ pub(crate) async fn resolve_harden_worktree(
     }
 }
 
-/// Which repository's `main` a merge moved, where it left it, and the commit
-/// subjects it brought in.
 struct MergedMain<'a> {
     repo_root: &'a Path,
     pre_sha: String,
@@ -77,30 +73,7 @@ struct MergedMain<'a> {
 }
 
 impl LucidosEngine {
-    /// Why a `BoundedSecurityFix` branch may not apply, or `None` when
-    /// everything it puts on main is inside the files it named.
-    ///
-    /// Three reads, then [`bounded_fix_refusal_for`] decides. The decision is a
-    /// pure function so its arms are testable without an engine, and this stays
-    /// the plumbing that fetches its inputs.
-    ///
-    /// `dirty` is passed in because callers know their worktree differently:
-    /// `apply_now` holds the path, while `apply_change` has to look it up and
-    /// must turn an unanswerable lookup into `Err` rather than "nothing dirty".
-    pub async fn bounded_fix_refusal(
-        &self,
-        repo_root: &Path,
-        dirty: Result<Vec<String>, String>,
-        branch_name: &str,
-    ) -> Option<String> {
-        bounded_fix_refusal_for(BoundedFixInputs {
-            bound: self.plan_marker_files(repo_root, branch_name).await,
-            committed: branch_changed_files_checked(repo_root, branch_name).await,
-            dirty,
-        })
-    }
-
-    /// The bound check for a conflict-resolution merge, `None` when the branch
+    /// INVARIANT: The bound check for a conflict-resolution merge, `None` when the branch
     /// is not in the lane or kept inside it.
     ///
     /// This is the one route the entry-point check cannot cover. A resolution
@@ -133,7 +106,7 @@ impl LucidosEngine {
         })
     }
 
-    /// What is uncommitted on `branch_name`, for the bound check, when the
+    /// INVARIANT: What is uncommitted on `branch_name`, for the bound check, when the
     /// caller does not already hold the worktree path.
     ///
     /// A lookup that could not answer is `Err`, never "nothing dirty". Reading
@@ -147,7 +120,6 @@ impl LucidosEngine {
     ) -> Result<Vec<String>, String> {
         match find_worktree_for_branch(repo_root, branch_name).await {
             WorktreeLookup::Found(wt) => worktree_dirty_files(&wt).await,
-            // No worktree on disk, so there is nothing for Apply to commit.
             WorktreeLookup::NotFound => Ok(Vec::new()),
             WorktreeLookup::Unknown => {
                 Err("git worktree list gave no answer, so its uncommitted files are unknown".into())
@@ -155,9 +127,26 @@ impl LucidosEngine {
         }
     }
 
-    /// The files an Apply of `branch_name` would land: its commits ahead of
-    /// `main`, plus its worktree's uncommitted files. `None` when git could not
-    /// answer either half.
+    pub async fn bounded_plan_candidate(
+        &self,
+        repo_root: &Path,
+        branch_name: &str,
+        file_bound: Option<&[String]>,
+        dirty: Result<Vec<String>, String>,
+    ) -> (Option<Vec<String>>, Option<String>) {
+        let committed = branch_changed_files_checked(repo_root, branch_name).await;
+        let landing = match (&committed, &dirty) {
+            (Ok(committed), Ok(dirty)) => Some(committed.iter().chain(dirty).cloned().collect()),
+            _ => None,
+        };
+        let refusal = bounded_fix_refusal_for(BoundedFixInputs {
+            bound: Ok(file_bound.unwrap_or_default().to_vec()),
+            committed,
+            dirty,
+        });
+        (landing, refusal)
+    }
+
     pub async fn landing_files(&self, repo_root: &Path, branch_name: &str) -> Option<Vec<String>> {
         let committed = branch_changed_files_checked(repo_root, branch_name).await;
         let dirty = self.dirty_files_for_bound(repo_root, branch_name).await;
@@ -177,15 +166,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Mark a change applied without merging anything: delete the branch ref,
-    /// emit `ChangeApplied`, broadcast the projection, return `ApplyResult::noop`.
-    /// Shared by the two `apply_change` recovery paths that resolve to a no-op
-    /// (`LegitimateNoOp`, `AlreadyApplied`).
-    ///
-    /// The delete is logged either way, because `git branch -D` force-deletes
-    /// unmerged commits and every destructive git call has to leave a trace
-    /// (`.claude/rules/rust.md`). A failure is not fatal: the change still
-    /// resolves, and the cleanup worker collects the leftover ref.
     async fn finalize_change_as_noop(
         &self,
         change: &crate::core::changes::Change,
@@ -223,9 +203,6 @@ impl LucidosEngine {
         ))
     }
 
-    /// The success tail every merge path shares once `main` has moved: push
-    /// it, announce the apply, refresh what caches the change's files, and
-    /// build the result.
     async fn finish_merged_apply(
         &self,
         change: &crate::core::changes::Change,
@@ -242,7 +219,6 @@ impl LucidosEngine {
             post_sha,
             commits,
         } = merged;
-        // An app thread merges into the workspace git, whose `main` stays local.
         if !kind_ctx.is_app() {
             push_main_in_background(repo_root, &self.event_bus);
         }
@@ -281,7 +257,7 @@ impl LucidosEngine {
         .with_version_build(build_request))
     }
 
-    /// Apply a single pending change: merge its branch into main.
+    /// INVARIANT: Apply a single pending change: merge its branch into main.
     /// `actor` identifies who initiated the apply. HTTP callers construct via
     /// `api::actor::build_message_origin`; engine-internal callers pass `None`.
     ///
@@ -335,16 +311,12 @@ impl LucidosEngine {
         Ok(result)
     }
 
-    /// Inner apply implementation — see `apply_change` for the apply-time orphan
-    /// reconcile. `actor` identifies who initiated the apply. HTTP callers
-    /// construct via `api::actor::build_message_origin`; engine-internal callers
-    /// pass `None`.
     async fn apply_change_inner(
         self: &Arc<Self>,
         change_id: Uuid,
         actor: Option<MessageOrigin>,
     ) -> Result<ApplyResult, Box<dyn std::error::Error + Send + Sync>> {
-        // Claimed before the row is read, so the read and every act below sit
+        // INVARIANT: Claimed before the row is read, so the read and every act below sit
         // inside one claim. The apply that holds it announces the outcome.
         let Some(claim) = self.apply_claims.try_claim(change_id) else {
             return Ok(ApplyResult {
@@ -380,22 +352,10 @@ impl LucidosEngine {
             }
         }
 
-        // Resolve coding-agent-kind context up front so every branch below
-        // (hardening gate, restart gating, post-success refresh) reads the
-        // same value. App threads:
-        //   - skip the /harden gate (apps own their hardening),
-        //   - force requires_restart=false (data-tree changes never
-        //     restart the engine),
-        //   - emit AppUiRefreshRequested when iframe-bundled files change
-        //     so open iframes reload.
         let kind_ctx = load_apply_kind_context(&self.pool, change.thread_id).await;
         let effective_requires_restart = change.requires_restart && !kind_ctx.is_app();
 
         if let ChangeStatusData::Applied(shas) = &change.state {
-            // Echo the stored merge SHAs so a re-apply still gives callers
-            // a verifiable reference to the original merge. Use the
-            // effective restart flag here too — an app re-apply must never
-            // claim it needs a restart even if a stale row says otherwise.
             return Ok(ApplyResult {
                 status: ApplyStatus::Noop,
                 change_id,
@@ -409,7 +369,7 @@ impl LucidosEngine {
                 ..ApplyResult::default()
             });
         }
-        // Announced like every other refusal below, so `apply_change`'s contract
+        // INVARIANT: Announced like every other refusal below, so `apply_change`'s contract
         // holds for the whole function: a caller never has to guess whether this
         // one reached the thread. It also gives the Apply spinner the terminal
         // event it waits on. And it advances an Apply All batch past a member
@@ -429,7 +389,7 @@ impl LucidosEngine {
             return Err(msg.into());
         }
 
-        // Idempotency fast-path: when the branch ref is gone, check if it was
+        // INVARIANT: Idempotency fast-path: when the branch ref is gone, check if it was
         // already merged into main out-of-band (e.g. by an agentic loop calling
         // `git merge` directly). Only kicks in when the live branch is missing,
         // so live-branch flows (Tier 1/2/3) keep ownership of the merge.
@@ -461,12 +421,6 @@ impl LucidosEngine {
                         &post_sha[..post_sha.floor_char_boundary(8)],
                         change_id);
                     let commits = commits_in_range(&repo_root, &pre_sha, &post_sha).await;
-                    // Phase 6.2: branch was already deleted out-of-band, but
-                    // the worktree may still be on disk. Keep it — the thread
-                    // is still alive and the next user message will reuse it.
-                    // We can't reset to main here because the branch ref is
-                    // gone, so the worktree is effectively detached at the
-                    // pre-merge SHA; the spawn dispatcher handles that case.
                     return self
                         .finish_merged_apply(
                             &change,
@@ -486,7 +440,6 @@ impl LucidosEngine {
             }
         }
 
-        // Clear stale merge worktree metadata if the directory no longer exists
         if let Some(merge) = change.merge_worktree() {
             let wt = &merge.path;
             if !std::path::Path::new(wt).exists() {
@@ -505,35 +458,6 @@ impl LucidosEngine {
             }
         }
 
-        // An in-flight conflict resolution owns this change's merge.
-        //
-        // Placement is load-bearing, and this is the FIRST thing after the
-        // stale-merge-worktree self-heal above (which closes a dead Tier-3
-        // pairing by emitting `MergeResolutionCleared`, so a pruned temp
-        // worktree cannot refuse forever). Everything below this point has a
-        // side effect a refused apply must not have: the plan gate and the
-        // harden gate emit events and can spawn a session, the dirty-tree check
-        // auto-commits the workspace repo, and the tiers move `main`.
-        //
-        // 2026-08-11: without this, a second `apply_change` for a change whose
-        // Tier-2 resolution was mid-turn took the Tier-1 path (the resolver's
-        // own session is a live session), fast-forwarded `main` at step 2 of
-        // the resolver's 5-step merge prompt, and then `apply_now_success` ran
-        // `reset --hard main` + `clean -fd` inside the resolver's worktree
-        // while it was still working. `change_claim` did not catch it:
-        // only `apply_now` and the Tier-1 path set that flag, never the
-        // detached Tier-2 / Tier-3 merge spawns.
-        //
-        // `Conflict`, not `Err`: the frontend, the Apply-All driver and the
-        // `apply_change` LLM tool all already read `Conflict` as "an agent is
-        // resolving it", and the change really does apply on its own when the
-        // resolver's completion (`finalize_direct_agent`) lands its terminal.
-        //
-        // The apply claim above closes the Tier-2 / Tier-3 startup window, where
-        // the pairing is open but no resolver is named yet. The merge session
-        // holds the claim for its whole run (ADR 0442).
-        // This guard still covers a resolver that went idle holding its pairing
-        // while it waits for a continuation, when nothing holds the claim.
         if let Some(tid) = change.thread_id {
             if self.merge_ownership_for_change(tid, change_id).await
                 == MergeOwnership::ResolverOwnsIt
@@ -552,23 +476,46 @@ impl LucidosEngine {
             }
         }
 
-        // The implementation-plan floor. The propose path asks the same
+        // INVARIANT: The implementation-plan floor. The propose path asks the same
         // question, so a change held there never reaches this point. This
         // stays the backstop for a row proposed before that gate existed.
         // Both it and the hardening gate below judge what will land,
         // re-derived from git as the bound check is. An unanswered read keeps
         // the hold and the hardening.
         let plan_repo_root = std::path::PathBuf::from(&change.repo_root);
-        let landing = if kind_ctx.is_app() {
-            None
-        } else {
-            self.landing_files(&plan_repo_root, &change.branch_name)
-                .await
-        };
-        let floor = self
+        let (floor, marker) = self
             .plan_floor(&kind_ctx, &plan_repo_root, &change.branch_name)
+            .await;
+        let (landing, bound_refusal) = if matches!(floor, PlanFloor::Clear(kind) if kind.is_file_bounded())
+        {
+            let dirty = self
+                .dirty_files_for_bound(&plan_repo_root, &change.branch_name)
+                .await;
+            self.bounded_plan_candidate(
+                &plan_repo_root,
+                &change.branch_name,
+                marker.file_bound.as_deref(),
+                dirty,
+            )
             .await
-            .with_landing(landing.as_deref().unwrap_or_default());
+        } else if kind_ctx.is_app() {
+            (None, None)
+        } else {
+            (
+                self.landing_files(&plan_repo_root, &change.branch_name)
+                    .await,
+                None,
+            )
+        };
+        let floor = floor.with_landing(landing.as_deref().unwrap_or_default());
+        self.observe_apply_plan(
+            change.thread_id.unwrap_or(change_id),
+            kind_ctx.kind,
+            &marker,
+            landing.as_deref(),
+            matches!(floor, PlanFloor::Held(_)) || bound_refusal.is_some(),
+        )
+        .await;
         match floor {
             PlanFloor::Exempt => {}
             PlanFloor::Held(hold) => {
@@ -588,50 +535,24 @@ impl LucidosEngine {
                 .await;
                 return Err(msg.into());
             }
-            // The bounded-security-fix lane clears the floor on a promise: an
-            // unattended run may commit a security fix WITHOUT a human plan
-            // decision, provided the branch stays inside the files it named.
-            // It refuses BEFORE the apply starts any merge, which is the only
-            // place a refusal reads as a refusal. An `Err` out of the merge
-            // helpers means "main diverged, escalate to a slower route". A
-            // bound enforced there would send the branch down the conflict
-            // tiers instead of stopping it. The boundary that leaves is
-            // recorded in ADR 0154.
-            //
-            // The list is re-derived from git rather than read off
-            // `change.files`: the recorded list is a projection a later commit
-            // can outrun, and the question here is what will land NOW. The
-            // worktree goes in for the same reason, since this function
-            // auto-commits it further down and merges the result.
-            PlanFloor::Clear(kind) if kind.is_file_bounded() => {
-                let dirty = self
-                    .dirty_files_for_bound(&plan_repo_root, &change.branch_name)
-                    .await;
-                if let Some(msg) = self
-                    .bounded_fix_refusal(&plan_repo_root, dirty, &change.branch_name)
-                    .await
-                {
-                    log_legacy!(
+            PlanFloor::Clear(_) => {}
+        }
+        if let Some(msg) = bound_refusal {
+            log_legacy!(
                         "[Changes] Apply blocked: bounded security fix left its bound on branch {} (change {})",
                         change.branch_name,
                         change_id
                     );
-                    self.emit_apply_failed(
-                        change.thread_id.unwrap_or(change_id),
-                        change_id,
-                        &msg,
-                        actor.clone(),
-                    )
-                    .await;
-                    return Err(msg.into());
-                }
-            }
-            PlanFloor::Clear(_) => {}
+            self.emit_apply_failed(
+                change.thread_id.unwrap_or(change_id),
+                change_id,
+                &msg,
+                actor.clone(),
+            )
+            .await;
+            return Err(msg.into());
         }
 
-        // The propose path holds unhardened work, so this is the backstop for
-        // a row proposed before that hold existed. `apply_must_harden` skips
-        // apps, which own their hardening, and a branch that lands only plans.
         let marker_hardened = !kind_ctx.is_app()
             && has_full_harden_marker(&self.pool, &plan_repo_root, &change.branch_name).await;
         if marker_hardened && !change.hardened {
@@ -656,9 +577,6 @@ impl LucidosEngine {
                 }
             };
 
-            // Live session: route harden through it (emit + send). If send fails
-            // the boundary is already up — fall through to the worktree spawn
-            // without re-emitting. No live session: emit boundary now.
             if let Some(session) = self.live_session_info(thread_id).await {
                 match self
                     .request_hardening_in_session(thread_id, &session.msg_tx)
@@ -669,7 +587,7 @@ impl LucidosEngine {
                             "[Changes] Reusing existing session on thread {} for hardening",
                             thread_id
                         );
-                        // The session's turn end never applies, so this apply
+                        // INVARIANT: The session's turn end never applies, so this apply
                         // owes its own outcome once hardening settles.
                         self.agent_host().spawn_apply_after_session_harden(
                             self,
@@ -738,7 +656,7 @@ impl LucidosEngine {
 
         let repo_root = std::path::PathBuf::from(&change.repo_root);
 
-        // Validate branch exists — don't auto-discard, let the user decide
+        // INVARIANT: Validate branch exists — don't auto-discard, let the user decide
         //
         // `or_unknown(true)` (branch assumed PRESENT when git could not be
         // asked): the `!branch_exists` arm tells the user the branch is gone and
@@ -767,10 +685,6 @@ impl LucidosEngine {
             return Err(msg.into());
         }
 
-        // When the branch ref looks empty, the worktree may still hold uncommitted
-        // CC work (multi-draft compose, never auto-committed). Rescue it before
-        // taking any destructive action; refuse to silently apply when files are
-        // declared but the branch has nothing to merge.
         if !has_branch_commits(&repo_root, &change.branch_name).await {
             match recover_no_commits_branch(&repo_root, &change.branch_name, &change.files).await {
                 Ok(NoCommitsRecovery::AutoCommitted) => {
@@ -825,7 +739,7 @@ impl LucidosEngine {
             }
         }
 
-        // Auto-commit safe files (docs) if they're the only dirty files, then
+        // INVARIANT: Auto-commit safe files (docs) if they're the only dirty files, then
         // reject if the workspace tree still has genuine uncommitted changes.
         //
         // Both of `main`'s locks, since a safe-file commit moves `main`. They
@@ -849,24 +763,10 @@ impl LucidosEngine {
             }
         }
 
-        // Only the landing lane moves `main` for Lucidos source (ADR 0463).
-        // Everything below is the app path.
         if takes_landing_lane(&kind_ctx, &repo_root, self.repo_root()) {
             return self.queue_in_landing_lane(change, claim, actor).await;
         }
 
-        // Tier 1: If a live agent session exists for this thread, merge main
-        // into its worktree instead of creating a temp worktree. The original
-        // agent has full context and can resolve conflicts intelligently.
-        //
-        // A clean fast-forward merge runs inline (sub-second) and returns
-        // `applied`. When `main` has diverged and CC-assisted conflict
-        // resolution is needed, that runs in a background task and we return
-        // `Conflict` immediately — the caller's turn (the parent chat thread's
-        // `apply_change` tool call) is not held open for the potentially
-        // many-minute resolution. The eventual `ChangeApplied` plus the EventBus
-        // parent-callback fan-out's `ChildThreadCompleted` give the parent a
-        // fresh follow-up turn instead of one turn frozen the whole time.
         if let Some(thread_id) = change.thread_id {
             match self.begin_in_place_merge(thread_id).await {
                 InPlaceMergeStart::Ready(session) => {
@@ -875,7 +775,7 @@ impl LucidosEngine {
                         thread_id
                     );
 
-                    // A commit that does not land fails the apply before `main`
+                    // INVARIANT: A commit that does not land fails the apply before `main`
                     // moves, as in Tier 2. A live agent can hold `index.lock`,
                     // and merging anyway publishes only the committed part.
                     if let Err(e) = commit_worktree_or_err(
@@ -895,7 +795,6 @@ impl LucidosEngine {
                         return Err(msg.into());
                     }
 
-                    // Fast path: clean fast-forward — finalize synchronously.
                     if let Ok((pre_sha, post_sha)) = catchup_and_ff_to_main(
                         &repo_root,
                         &session.worktree_path,
@@ -907,12 +806,7 @@ impl LucidosEngine {
                             "[Changes] Fast-forward merge succeeded for {} (Tier 1)",
                             change.branch_name
                         );
-                        // We claimed the in-progress flag in `begin_in_place_merge`;
-                        // clear it since we're finalizing inline (no spawned task).
                         self.clear_change_claim(thread_id, &session.msg_tx).await;
-                        // apply_now_success emits ChangeApplied, the entity-cache
-                        // events (App*/Artifact*), AND AppUiRefreshRequested (for
-                        // app threads) internally — no sibling emit needed here.
                         let (commits, build_request) = self
                             .agent_host()
                             .apply_now_success(
@@ -941,9 +835,6 @@ impl LucidosEngine {
                         .with_version_build(build_request));
                     }
 
-                    // `main` diverged — hand the CC-assisted resolution to a
-                    // background task and return immediately. The task clears
-                    // the in-progress flag and emits the terminal event.
                     log_legacy!(
                         "[Changes] main diverged for {} — spawning async in-place conflict recovery",
                         change.branch_name
@@ -993,17 +884,12 @@ impl LucidosEngine {
                         crate::engine::session_claim_refusal::SESSION_STOPPING_MESSAGE,
                     ));
                 }
-                // No live session — fall through to the dead-session tiers below.
                 InPlaceMergeStart::NoLiveSession => {}
             }
         }
 
-        // Tier 2: dead session with worktree on disk — try ff, else resume CC for merge
         if let Some(thread_id) = change.thread_id {
             let lookup = find_worktree_for_branch(&repo_root, &change.branch_name).await;
-            // An unknown lookup must not silently downgrade the tier. Tier 3
-            // force-removes its temp tree and can fast-forward main without ever
-            // running the auto-commit below over the real worktree.
             if matches!(lookup, WorktreeLookup::Unknown) {
                 let msg = format!(
                     "Could not determine which worktree holds branch {} (git worktree list gave \
@@ -1015,11 +901,8 @@ impl LucidosEngine {
                 return Err(msg.into());
             }
             if let WorktreeLookup::Found(wt_path) = lookup {
-                // Held from here until the merge is done with the worktree: no
-                // spawn or wake starts a turn in it while it is reset (ADR 0442).
                 let thread_hold = match self.hold_thread_for_worktree_reset(thread_id).await {
                     Ok(Some(hold)) => hold,
-                    // Announced, so a spinner clears and Apply All moves on.
                     Ok(None) => {
                         self.emit_apply_failed(
                             thread_id,
@@ -1037,7 +920,7 @@ impl LucidosEngine {
                         return Err(msg.into());
                     }
                 };
-                // A commit that does not land fails the apply before `main`
+                // INVARIANT: A commit that does not land fails the apply before `main`
                 // moves. Merging anyway publishes only the committed part, and
                 // the reset below then refuses the dirty tree after the fact.
                 if let Err(e) =
@@ -1053,7 +936,6 @@ impl LucidosEngine {
                     return Err(msg.into());
                 }
 
-                // Fast path: try ff directly
                 match catchup_and_ff_to_main(&repo_root, &wt_path, &change.branch_name).await {
                     Ok((pre_sha, post_sha)) => {
                         log_legacy!(
@@ -1061,7 +943,7 @@ impl LucidosEngine {
                             change.branch_name
                         );
                         let commits = commits_in_range(&repo_root, &pre_sha, &post_sha).await;
-                        // Phase 6.2: keep worktree on disk; reset to main HEAD
+                        // INVARIANT: Phase 6.2: keep worktree on disk; reset to main HEAD
                         // so the next user message resumes CC at a clean state.
                         // The branch ref is still alive (catchup_and_ff_to_main
                         // tries `branch -D` against repo_root, which fails
@@ -1076,7 +958,7 @@ impl LucidosEngine {
                             .await;
                             return Err(e);
                         }
-                        // Phase 4: Apply no longer terminates the thread —
+                        // INVARIANT: Phase 4: Apply no longer terminates the thread —
                         // SessionEnded is terminal-only. Phase 6.2: the
                         // worktree and branch are preserved above so the
                         // next user message resumes the same Claude Code session.
@@ -1098,8 +980,6 @@ impl LucidosEngine {
                             .await;
                     }
                     Err(_) => {
-                        // ff failed — CC needs to merge main into the branch,
-                        // in a detached task (see the spawn below).
                         log_legacy!(
                             "[Changes] Fast path failed for {} — spawning a detached CC merge (Tier 2)",
                             change.branch_name
@@ -1107,14 +987,13 @@ impl LucidosEngine {
                     }
                 }
 
-                // Look up resume token for potential resume
                 let resume_token = crate::engine::session_queries::lookup_latest_cc_session_id(
                     self.pool(),
                     thread_id,
                 )
                 .await;
 
-                // Park the actor by change_id so the conflict-recovery cleanup
+                // INVARIANT: Park the actor by change_id so the conflict-recovery cleanup
                 // in `run_session.rs` (the `if let Some(change) = conflict_change`
                 // branch — grep for `pending_apply_actors.take`) stamps the
                 // resulting ChangeApplied / ChangeApplyFailed with the device
@@ -1127,7 +1006,7 @@ impl LucidosEngine {
                     self.pending_apply_actors.stash(change_id, a.clone());
                 }
 
-                // Detach. `run_merge_session_tier2` drives an entire
+                // INVARIANT: Detach. `run_merge_session_tier2` drives an entire
                 // coding-agent session, and awaiting it here would tie that
                 // session's lifetime to the caller's future — for the HTTP
                 // handlers that means an iOS PWA backgrounding itself kills a
@@ -1177,7 +1056,7 @@ impl LucidosEngine {
                         .await
                     {
                         Ok(_) => {
-                            // The cleanup already emitted the terminal and, on
+                            // INVARIANT: The cleanup already emitted the terminal and, on
                             // success, ff'd main.
                             //
                             // Reconcile orphaned sibling pending changes here,
@@ -1217,9 +1096,6 @@ impl LucidosEngine {
                                 change_id,
                                 e
                             );
-                            // Tier 3 spawns its own merge session and re-stashes
-                            // the actor with its own scope; clear this Tier-2
-                            // stash so the fallback doesn't double-park.
                             engine.pending_apply_actors.take(change_id);
                             let _ = git_cmd(&["merge", "--abort"], &merge_wt).await;
                             if let Err(e) = engine
@@ -1264,9 +1140,6 @@ impl LucidosEngine {
         .await
     }
 
-    /// Hand a Lucidos-source change to the landing lane and return its answer.
-    /// A failure to read the snapshot is announced here, like every refusal
-    /// above it.
     pub async fn queue_in_landing_lane(
         &self,
         change: crate::core::changes::Change,
@@ -1292,10 +1165,6 @@ impl LucidosEngine {
         .map_err(Into::into)
     }
 
-    /// The commit the lane lands for `change`. A change already queued keeps
-    /// its snapshot: a queued change is frozen. Otherwise uncommitted work in
-    /// its worktree is committed first, as Tier 2 does, unless a run holds the
-    /// thread. That run's uncommitted files are its own work in progress.
     async fn landing_snapshot(
         &self,
         change: &crate::core::changes::Change,
@@ -1350,7 +1219,7 @@ impl LucidosEngine {
             })
     }
 
-    /// Tier 3: no live session and no worktree for the branch — fast-forward
+    /// INVARIANT: Tier 3: no live session and no worktree for the branch — fast-forward
     /// `main` directly when the branch is already a descendant, else try a
     /// throwaway catchup worktree, else hand the merge to a coding agent in a
     /// temp worktree and return `Conflict` so the caller stops waiting.
@@ -1369,9 +1238,10 @@ impl LucidosEngine {
         effective_requires_restart: bool,
     ) -> Result<ApplyResult, Box<dyn std::error::Error + Send + Sync>> {
         let change_id = claim.change_id();
+
+        // INVARIANT: The next heading separates Tier 2 from Tier 3; a test uses it to delimit the source region.
         // Tier 3: No worktree — try ff directly, spawn CC in temp worktree if needed
 
-        // Fast path: branch may already be a descendant of main
         {
             let _merge_guard = MAIN_LOCKS.lock_merge().await;
             let held = self.lock_workspace_repo().await;
@@ -1383,10 +1253,6 @@ impl LucidosEngine {
                     change.branch_name
                 );
                 let commits = commits_in_range(repo_root, &shas.0, &shas.1).await;
-                // Phase 6.2: keep the branch alive — it's at the same SHA as
-                // main now, and the thread may resume CC against it later. No
-                // worktree exists for this branch in Tier 3, so there's
-                // nothing to reset.
                 return self
                     .finish_merged_apply(
                         change,
@@ -1405,9 +1271,6 @@ impl LucidosEngine {
             }
         }
 
-        // Auto-merge path: main moved forward — try a worktree-based catchup-and-ff
-        // before falling back to spawning CC. Handles the common race where a parallel
-        // commit on main left this branch behind, but the merge is conflict-free.
         {
             let temp_wt = worktrees_dir(self.workspace_path())
                 .join(format!("apply-{}", change_id.as_simple()));
@@ -1424,7 +1287,7 @@ impl LucidosEngine {
                 let _ = git_cmd(&["worktree", "remove", "--force", &temp_wt_str], repo_root).await;
 
                 if let Ok((pre_sha, post_sha)) = result {
-                    // `catchup_and_ff_to_main` deletes change.branch_name on success.
+                    // INVARIANT: `catchup_and_ff_to_main` deletes change.branch_name on success.
                     // On failure, leave it intact so the CC slow path below can still merge from it.
                     log_legacy!(
                         "[Changes] Auto-merge path succeeded for {} (Tier 3)",
@@ -1450,14 +1313,13 @@ impl LucidosEngine {
             }
         }
 
-        // Slow path: create temp worktree and spawn CC to handle the merge
         let thread_id = change.thread_id.unwrap_or_else(Uuid::new_v4);
         let temp_branch = format!("merge-tmp/{}", change_id.as_simple());
         let wt_path =
             worktrees_dir(self.workspace_path()).join(format!("merge-{}", change_id.as_simple()));
         let wt_path_str = wt_path.to_string_lossy().into_owned();
 
-        // The in-flight guard sees only a LIVE resolver, so one whose turn
+        // INVARIANT: The in-flight guard sees only a LIVE resolver, so one whose turn
         // ended can leave its half-done merge in this pair.
         if let Err(msg) = clear_temp_merge_state(
             repo_root,
@@ -1523,12 +1385,6 @@ impl LucidosEngine {
             )
             .await;
 
-        // Park the actor by change_id so the cleanup in `run_session` can
-        // stamp ChangeApplied / ChangeApplyFailed with the device that clicked
-        // Apply, instead of falling through to the "Lucidos Engine" chip.
-        // The HTTP call returns immediately below — by the time the spawned
-        // CC merges and idles, this scope is long gone, so the stash is the
-        // only way to keep the actor available for the eventual emit.
         if let Some(a) = actor.as_ref() {
             self.pending_apply_actors.stash(change_id, a.clone());
         }

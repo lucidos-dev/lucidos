@@ -1,13 +1,26 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render } from 'preact';
+import { act } from 'preact/test-utils';
 
 vi.mock('../../../api/client', async () => {
   const actual = await vi.importActual<Record<string, unknown>>('../../../api/client');
   return { ...actual, fetchEventTypes: vi.fn(async () => ['DeployFinished']) };
 });
 
+vi.mock('../../../store/actions/triggers', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../store/actions/triggers')>(),
+  closeTriggerForm: vi.fn(),
+}));
+
+vi.mock('../../../store/actions/models', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../store/actions/models')>(),
+  loadChatModels: vi.fn(),
+}));
+
 import { TriggerDetails } from '../TriggerDetails';
+import { closeTriggerForm } from '../../../store/actions/triggers';
+import { loadChatModels } from '../../../store/actions/models';
 import { triggers, triggerGroups, panelOverlay, chatModels } from '../../../store/store';
 import type { TriggerInfo, TriggerGroup } from '../../../store/types';
 
@@ -87,6 +100,25 @@ describe('the open trigger detail page repaints from the TriggerUpdated frame', 
     triggerGroups.value = { status: 'not-loaded' };
     chatModels.value = { status: 'not-loaded' };
     vi.restoreAllMocks();
+  });
+
+  it('closes for each missing edit target without requiring the view to unmount', () => {
+    vi.mocked(closeTriggerForm).mockClear();
+    const open = (id: string) => act(() => {
+      panelOverlay.value = { type: 'form', form: { type: 'trigger', triggerId: id } };
+      render(<TriggerDetails />, host);
+    });
+    open('missing-first');
+    expect(closeTriggerForm).toHaveBeenCalledTimes(1);
+    open('missing-second');
+    expect(closeTriggerForm).toHaveBeenCalledTimes(2);
+  });
+
+  it('loads the model registry on a cold open', () => {
+    vi.mocked(loadChatModels).mockClear();
+    chatModels.value = { status: 'not-loaded' };
+    act(() => { render(<TriggerDetails />, host); });
+    expect(loadChatModels).toHaveBeenCalledOnce();
   });
 
   it('moves the group picker when the frame assigns a group', async () => {

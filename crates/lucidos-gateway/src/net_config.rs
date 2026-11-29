@@ -11,27 +11,15 @@ pub enum BindChoice {
     Address(IpAddr),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkToml {
     pub gateway_bind: Option<String>,
-    pub engine_inherit: bool,
     pub external_addresses: BTreeMap<u16, String>,
-}
-
-impl Default for NetworkToml {
-    fn default() -> Self {
-        NetworkToml {
-            gateway_bind: None,
-            engine_inherit: true,
-            external_addresses: BTreeMap::new(),
-        }
-    }
 }
 
 #[derive(Deserialize, Default)]
 struct RawNetworkToml {
     gateway: Option<RawGateway>,
-    engine: Option<RawEngine>,
     external_address: Option<BTreeMap<String, toml::Value>>,
 }
 
@@ -40,22 +28,8 @@ struct RawGateway {
     bind: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct RawEngine {
-    #[serde(default = "default_true")]
-    inherit: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
 pub fn network_toml_path() -> Option<PathBuf> {
     lucidos_home::private_entry(NETWORK_TOML)
-}
-
-pub fn network_toml_exists() -> bool {
-    network_toml_path().map(|p| p.exists()).unwrap_or(false)
 }
 
 pub fn read_network_toml() -> NetworkToml {
@@ -91,7 +65,6 @@ pub fn parse_network_toml(contents: &str) -> NetworkToml {
     match toml::from_str::<RawNetworkToml>(contents) {
         Ok(raw) => NetworkToml {
             gateway_bind: raw.gateway.and_then(|g| g.bind),
-            engine_inherit: raw.engine.map(|e| e.inherit).unwrap_or(true),
             external_addresses: raw
                 .external_address
                 .unwrap_or_default()
@@ -110,7 +83,6 @@ pub fn parse_network_toml(contents: &str) -> NetworkToml {
 
 pub fn render_network_toml(net: &NetworkToml) -> String {
     let gateway_bind = net.gateway_bind.as_deref().unwrap_or("loopback");
-    let engine_inherit = net.engine_inherit;
     let external_table = if net.external_addresses.is_empty() {
         String::new()
     } else {
@@ -123,16 +95,13 @@ pub fn render_network_toml(net: &NetworkToml) -> String {
     };
     format!(
         "# Lucidos machine-level network bind configuration.\n\
-         # Read at process start by the gateway AND every directly-launched\n\
-         # engine. Environment variables override this file. Changes take effect\n\
-         # only after a gateway / engine restart (a live socket cannot re-bind).\n\
+         # Read at process start by the gateway. Every engine binds loopback.\n\
+         # Environment variables override this file. A bind change takes effect\n\
+         # only after a gateway restart (a live socket cannot re-bind).\n\
          #\n\
          # [gateway].bind   \"loopback\" (default, most secure) | \"all\" (LAN +\n\
          #                  tailnet) | a literal IP to bind exactly, e.g. your\n\
          #                  Tailscale 100.x address.\n\
-         # [engine].inherit  true  = every workspace engine binds the gateway's\n\
-         #                          bind; false = each engine reads its own\n\
-         #                          per-workspace bind (Settings -> Network access).\n\
          # [external_address]  optional, per gateway port: the origin other\n\
          #                  devices reach that gateway at, such as\n\
          #                  5252 = \"https://lucidos.example.com\". It goes in\n\
@@ -140,9 +109,6 @@ pub fn render_network_toml(net: &NetworkToml) -> String {
          \n\
          [gateway]\n\
          bind = \"{gateway_bind}\"\n\
-         \n\
-         [engine]\n\
-         inherit = {engine_inherit}\n\
          {external_table}"
     )
 }
@@ -509,12 +475,10 @@ mod tests {
         let configs = [
             NetworkToml {
                 gateway_bind: Some(TAILNET.to_string()),
-                engine_inherit: false,
                 external_addresses: BTreeMap::new(),
             },
             NetworkToml {
                 gateway_bind: Some("loopback".to_string()),
-                engine_inherit: true,
                 external_addresses: BTreeMap::from([(
                     5252,
                     "https://lucidos.example.com".to_string(),
@@ -522,7 +486,6 @@ mod tests {
             },
             NetworkToml {
                 gateway_bind: Some("all".to_string()),
-                engine_inherit: true,
                 external_addresses: BTreeMap::from([
                     (5251, "http://[2001:db8::2]:5251".to_string()),
                     (5252, "http://10.8.0.2:5252".to_string()),
@@ -532,6 +495,14 @@ mod tests {
         for net in configs {
             assert_eq!(parse_network_toml(&render_network_toml(&net)), net);
         }
+    }
+
+    #[test]
+    fn legacy_engine_inherit_table_parses_and_rerender_drops_it() {
+        let legacy = format!("[gateway]\nbind = \"{TAILNET}\"\n\n[engine]\ninherit = true\n");
+        let net = parse_network_toml(&legacy);
+        assert_eq!(net.gateway_bind.as_deref(), Some(TAILNET));
+        assert!(!render_network_toml(&net).contains("[engine]"));
     }
 
     #[test]

@@ -1,6 +1,3 @@
-//! The lane against the events table: what is queued, what recovery rebuilds,
-//! and which apply path takes the lane.
-
 use super::driver::load_lane_records;
 use super::recovery::{fold, LaneRecord};
 use super::state::Place;
@@ -14,8 +11,6 @@ fn kind(kind: CodingAgentKind) -> ApplyKindContext {
     ApplyKindContext { kind, app_id: None }
 }
 
-/// Only Lucidos source in the engine's own repository takes the lane. An app
-/// change keeps the Apply tiers, and so does any other repository.
 #[test]
 fn only_lucidos_source_in_the_engine_repo_takes_the_lane() {
     let engine_repo = tempfile::tempdir().unwrap();
@@ -99,7 +94,6 @@ fn applied(change_id: Uuid, landing: Option<&str>) -> ThreadEvent {
     }
 }
 
-/// A change is queued from its `ChangeQueued` until it lands or leaves.
 #[tokio::test]
 async fn a_change_is_queued_until_it_lands_or_leaves() {
     let (pool, db) = setup_test_db().await;
@@ -146,9 +140,6 @@ async fn a_change_is_queued_until_it_lands_or_leaves() {
     teardown_test_db(&db).await;
 }
 
-/// Apply All reads lane membership from events, for any thread: a queued
-/// pending change is held, and one that was unqueued, landed or never queued
-/// is not.
 #[tokio::test]
 async fn lane_held_changes_names_the_queued_pending_changes_only() {
     let (pool, db) = setup_test_db().await;
@@ -193,8 +184,6 @@ async fn lane_held_changes_names_the_queued_pending_changes_only() {
     teardown_test_db(&db).await;
 }
 
-/// Remove takes a waiting change out with `ChangeUnqueued { removed }`. The
-/// change is queued nowhere after it, and recovery does not rebuild it.
 #[tokio::test]
 async fn a_removed_change_leaves_the_queue_and_is_not_rebuilt() {
     let (pool, db) = setup_test_db().await;
@@ -225,12 +214,10 @@ async fn a_removed_change_leaves_the_queue_and_is_not_rebuilt() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    // Pins the wire value `thread-event-wire.ts` carries.
     assert_eq!(reason.as_deref(), Some("removed"));
     teardown_test_db(&db).await;
 }
 
-/// An app change, and every apply before the lane, recorded no landing merge.
 #[tokio::test]
 async fn an_apply_without_a_landing_merge_reverts_as_before() {
     let (pool, db) = setup_test_db().await;
@@ -244,8 +231,6 @@ async fn an_apply_without_a_landing_merge_reverts_as_before() {
     teardown_test_db(&db).await;
 }
 
-/// Recovery reads the lane back from the events the lane wrote: the queue,
-/// the resolving batch and its members, in order.
 #[tokio::test]
 async fn recovery_rebuilds_the_lane_from_stored_events() {
     let (pool, db) = setup_test_db().await;
@@ -301,9 +286,6 @@ async fn recovery_rebuilds_the_lane_from_stored_events() {
     teardown_test_db(&db).await;
 }
 
-/// I11 against stored events. A restart during a hold holds the same two
-/// arrivals in order, and counts the cap from the stored hold. The pass after
-/// the batch lands takes both, in order.
 #[tokio::test]
 async fn a_restart_during_a_hold_lands_its_arrivals_in_order_after_the_batch() {
     use super::recovery::LaneRestore;
@@ -366,7 +348,6 @@ async fn a_restart_during_a_hold_lands_its_arrivals_in_order_after_the_batch() {
     teardown_test_db(&db).await;
 }
 
-/// A call, not a definition or a mention in a comment.
 fn calls(source: &str, primitive: &str) -> bool {
     source.lines().any(|line| {
         let code = line.split("//").next().unwrap_or("");
@@ -387,10 +368,6 @@ fn started(batch_id: Uuid, lane_thread_id: Uuid, members: Vec<LaneMember>) -> Sy
     }
 }
 
-/// A failed batch, by a lane-thread abort or a Cancel, writes one
-/// `LaneBatchFailed` and a `ChangeUnqueued { batch_failed }` per member.
-/// After them every member is pending, apply-ready, and queued nowhere: the
-/// lane rebuilds no batch and no queue from them.
 #[tokio::test]
 async fn a_failed_batch_leaves_every_member_pending_apply_ready_and_unqueued() {
     let (pool, db) = setup_test_db().await;
@@ -481,8 +458,6 @@ async fn a_failed_batch_leaves_every_member_pending_apply_ready_and_unqueued() {
     teardown_test_db(&db).await;
 }
 
-/// The body of the first `fn {name}(` in `source`, braces included, with its
-/// whole-line comments dropped.
 fn fn_body(source: &str, name: &str) -> String {
     let start = source
         .find(&format!("fn {name}("))
@@ -508,8 +483,6 @@ fn fn_body(source: &str, name: &str) -> String {
     panic!("fn {name} never closes");
 }
 
-/// Every run carries the open batch. A closed lane thread refuses ordinary
-/// duty even after its integration branch is gone.
 #[tokio::test]
 async fn a_run_on_the_lane_thread_carries_the_open_batch() {
     let (pool, db) = setup_test_db().await;
@@ -542,7 +515,6 @@ async fn a_run_on_the_lane_thread_carries_the_open_batch() {
 
     let lane_thread = Uuid::new_v4();
     let batch_id = Uuid::new_v4();
-    // A follow-up the user typed, not a turn the lane sent.
     let user_turn = Uuid::new_v4();
     let duty_for_run =
         || lane_duty_for_run(&pool, workspace.path(), repo.path(), lane_thread, user_turn);
@@ -577,7 +549,6 @@ async fn a_run_on_the_lane_thread_carries_the_open_batch() {
             .await
         }
     };
-    // Another tree holds the branch, so git refuses to delete it.
     let holder = workspace.path().join("holder");
     let holder_str = holder.to_string_lossy().to_string();
     let out = crate::engine::git_ops::git_cmd(
@@ -597,7 +568,6 @@ async fn a_run_on_the_lane_thread_carries_the_open_batch() {
         crate::engine::git_ops::GitAnswer::Yes
     );
 
-    // A later request retries cleanup but never gains ordinary duty.
     let out = crate::engine::git_ops::git_cmd(
         &["worktree", "remove", "--force", &holder_str],
         repo.path(),
@@ -613,8 +583,6 @@ async fn a_run_on_the_lane_thread_carries_the_open_batch() {
     teardown_test_db(&db).await;
 }
 
-/// A run that carries a batch answers the lane however it ends. These are
-/// the exits before its completion, which answers for itself.
 #[test]
 fn every_lane_run_exit_answers_the_lane() {
     use super::lane_thread::{unanswered_run_end, LaneThreadEnd};
@@ -652,8 +620,6 @@ fn every_lane_run_exit_answers_the_lane() {
     }
 }
 
-/// A waiting change something else resolved leaves the lane with the reason
-/// its status gives, so no restart queues it again. A landed one already left.
 #[test]
 fn a_resolved_waiting_change_leaves_with_its_reason() {
     use super::driver::unqueue_reason_for;
@@ -678,8 +644,6 @@ fn a_resolved_waiting_change_leaves_with_its_reason() {
     }
 }
 
-/// Every member a clean pass takes out of the lane settles its source
-/// thread, including one already on `main` and one whose landing failed.
 #[test]
 fn every_member_leaving_a_pass_settles_its_source_thread() {
     use super::driver::PassOutcome;
@@ -706,9 +670,6 @@ fn every_member_leaving_a_pass_settles_its_source_thread() {
     }
 }
 
-/// Recovery reads where the lane thread stood. Killed at batch open, it was
-/// never prompted. Killed mid-resolution, or by a shutdown boundary, its turn
-/// is unfinished. Killed after a clean finish, it is finished and lands.
 #[tokio::test]
 async fn recovery_reads_where_the_lane_thread_stood() {
     use super::recovery::{batch_recovery, BatchRecovery, LaneThreadState};
@@ -808,7 +769,6 @@ async fn recovery_reads_where_the_lane_thread_stood() {
     teardown_test_db(&db).await;
 }
 
-/// The device that archived or deleted a thread, in these tests.
 fn closing_device() -> crate::engine::thread_events::MessageOrigin {
     crate::engine::thread_events::MessageOrigin::Device {
         device_id: "test-device".into(),
@@ -860,9 +820,6 @@ async fn main_followed_reaches_the_landing_lane_feed() {
     teardown_test_db(&db).await;
 }
 
-/// An archive or a delete reaches the lane on the bus, naming who closed the
-/// thread, and a lag drops neither. An idle lane thread has no run whose end
-/// would report it, so this feed is the only way the lane hears of it.
 #[tokio::test]
 async fn an_archived_or_deleted_thread_reaches_the_lane_through_a_lag() {
     use super::driver::{forward_lane_events, LaneMsg};
@@ -920,8 +877,6 @@ async fn an_archived_or_deleted_thread_reaches_the_lane_through_a_lag() {
     teardown_test_db(&db).await;
 }
 
-/// The feed's replay list gates live frames too, so an event the lane acts on
-/// but the list omits would never reach it.
 #[test]
 fn the_lane_replays_every_event_that_closes_a_thread() {
     use super::lane_thread::{lane_thread_closures, LANE_THREAD_CLOSING_EVENT_TYPES};
@@ -958,9 +913,6 @@ fn the_lane_replays_every_event_that_closes_a_thread() {
     assert!(lane_thread_closures(&saved).is_empty());
 }
 
-/// A lane thread archived or deleted before the lane heard of it reads as
-/// closed at the next start. The restart then fails its batch, and neither
-/// opens the thread again nor waits on it.
 #[tokio::test]
 async fn a_restart_reads_an_archived_or_deleted_lane_thread_as_closed() {
     use super::recovery::{batch_recovery, BatchRecovery, LaneThreadState};
@@ -1004,7 +956,6 @@ async fn a_restart_reads_an_archived_or_deleted_lane_thread_as_closed() {
     teardown_test_db(&db).await;
 }
 
-/// Stale cleanup retains lane identity even for historical ordinary sessions.
 #[tokio::test]
 async fn a_stale_lane_session_never_gets_ordinary_teardown() {
     let (pool, db) = setup_test_db().await;
@@ -1090,9 +1041,6 @@ async fn a_stale_lane_session_never_gets_ordinary_teardown() {
     teardown_test_db(&db).await;
 }
 
-/// A Cancel can end a batch while the lane's first turn still waits on its
-/// worktree. That turn then never runs, not even as an ordinary thread: it
-/// would merge every member and propose them again. Typed turns are fenced too.
 #[tokio::test]
 async fn a_turn_the_lane_sent_never_outlives_its_batch() {
     use crate::engine::thread_events::{ActorMode, MessageOrigin};
@@ -1158,9 +1106,6 @@ async fn a_turn_the_lane_sent_never_outlives_its_batch() {
     teardown_test_db(&db).await;
 }
 
-/// A crash between `LaneBatchFailed` and a member's `ChangeUnqueued` leaves
-/// the member reading as queued on its thread. The restart names it, and
-/// finds the thread its `ChangeQueued` went on even without its row.
 #[tokio::test]
 async fn a_restart_finds_a_member_its_failed_batch_left_queued() {
     use super::recovery::LaneRestore;
@@ -1276,7 +1221,6 @@ async fn restored_lane_settlement_is_durable_retryable_and_preserves_fresh_apply
         assert!(settle_restored_lane(&pool, &bus).await.is_err());
         assert_eq!(queued_changes(&pool, thread).await.unwrap().len(), 1);
     }
-    // Failure after the batch announcement must not duplicate it on retry.
     sqlx::query("DROP TRIGGER refuse_event ON events")
         .execute(&pool)
         .await
@@ -1310,8 +1254,6 @@ async fn restored_lane_settlement_is_durable_retryable_and_preserves_fresh_apply
     teardown_test_db(&db).await;
 }
 
-/// Releasing failed members must fence the conversation that still holds
-/// their merge instructions, even after its integration branch disappeared.
 #[tokio::test]
 async fn a_failed_lane_continue_cannot_become_an_ordinary_merge_worker() {
     let (pool, db) = setup_test_db().await;
@@ -1355,9 +1297,6 @@ async fn a_failed_lane_continue_cannot_become_an_ordinary_merge_worker() {
 mod guard_tests {
     use super::*;
 
-    /// Only the lane moves `main` for Lucidos source. This test names each
-    /// production caller of a primitive that moves `main`, with its reason. A new
-    /// caller fails it until someone decides it may.
     #[test]
     fn only_the_lane_and_the_app_path_move_main() {
         use crate::test_support::source_scan::production_sources;
@@ -1370,7 +1309,6 @@ mod guard_tests {
             "follow_origin_main(",
             "follow_source_main(",
         ];
-        // (file, why it may move `main`)
         const ALLOWED: &[(&str, &str)] = &[
             ("engine/git_ops/merge.rs", "the primitives themselves"),
             ("engine/landing_lane/landing.rs", "the landing lane"),
@@ -1408,13 +1346,6 @@ mod guard_tests {
         read_production_source(&engine_source(rel))
     }
 
-    /// The lane holds each resolving member's apply claim until the batch lands
-    /// or fails. Apply, Discard and Set aside each take the claim before anything
-    /// else, so the lane's claim refuses each with its reason before it acts.
-    ///
-    /// No in-process harness builds a whole engine: its repo root is the source
-    /// checkout, so a test engine would land on the real `main`. So this pins the
-    /// order in each surface's source, and the claim itself below.
     #[test]
     fn a_landing_member_refuses_apply_discard_and_set_aside() {
         use crate::engine::change_ops::apply_claim::{ApplyClaims, APPLY_IN_PROGRESS_MESSAGE};
@@ -1456,13 +1387,6 @@ mod guard_tests {
         );
     }
 
-    /// Every Apply surface hands a Lucidos-source change to the lane before any
-    /// app-path tier can move `main`, and only the lane announces a queued change.
-    /// So an app change, which `takes_landing_lane` refuses, keeps the old tiers
-    /// and never reads `ChangeQueued`.
-    ///
-    /// Pinned in the source for the reason the claim test gives: no test engine
-    /// can run these surfaces without landing on the real `main`.
     #[test]
     fn every_apply_surface_queues_lucidos_source_before_any_tier() {
         use crate::test_support::source_scan::production_sources;
@@ -1472,7 +1396,6 @@ mod guard_tests {
             "ff_main_to_locked(",
             "ff_merge_to_main(",
         ];
-        // (file, function, the call that queues, the tier calls it must precede)
         let routes: [(&str, &str, &str, &[&str]); 2] = [
             (
                 "engine/change_ops/apply.rs",
@@ -1514,7 +1437,6 @@ mod guard_tests {
             }
         }
 
-        // Apply Now with no live session, and Apply All, go through `apply_change`.
         assert!(fn_body(
             &production("engine/agent_session/apply_now.rs"),
             "apply_pending_now"
@@ -1550,8 +1472,6 @@ mod guard_tests {
         );
     }
 
-    /// Every arrival tries `main` in a clean pass, whatever batch resolves. Only
-    /// the pass sets a change aside: nothing queues one before it (ADR 0480).
     #[test]
     fn every_arrival_gets_a_clean_pass() {
         let arrive = fn_body(&production("engine/landing_lane/driver.rs"), "arrive");
@@ -1565,10 +1485,6 @@ mod guard_tests {
         );
     }
 
-    /// Apply All opens its press in the lane before the first member applies,
-    /// and submits it wherever the press can start nothing more: an advance that
-    /// leaves it submitted, and Cancel. A press left open would hold every
-    /// conflict back for good (ADR 0480).
     #[test]
     fn apply_all_opens_its_press_first_and_always_submits_it() {
         let driver = production("engine/apply_all_driver.rs");
@@ -1603,10 +1519,6 @@ mod guard_tests {
         );
     }
 
-    /// A restart never hands the lane's member back to `apply_change`: recovery
-    /// asks the lane before it drives anything, and a laned member only waits.
-    /// Applying it would take the claim the restored lane needs, and fail the
-    /// lane batch with "being applied elsewhere".
     #[test]
     fn recovery_leaves_a_laned_member_to_the_lane() {
         let driver = production("engine/apply_all_driver.rs");
@@ -1620,10 +1532,6 @@ mod guard_tests {
         assert!(asked < restored && restored < owner && owner < driven);
     }
 
-    /// A change the lane queues tells its Apply All press, whoever handed it
-    /// over. The auto-apply after hardening is such a caller. Without it the press
-    /// would wait for the member to land, and the lane would wait for the press
-    /// (ADR 0480).
     #[test]
     fn a_queued_answer_tells_apply_all_whoever_queued_the_change() {
         let submit = fn_body(
@@ -1648,8 +1556,6 @@ mod guard_tests {
         );
     }
 
-    /// The lane branch prefix has one definition, in `git_ops`. The lane reads
-    /// it rather than spelling the prefix again.
     #[test]
     fn the_lane_branch_prefix_is_written_once() {
         use crate::test_support::source_scan::production_sources;
@@ -1664,12 +1570,6 @@ mod guard_tests {
         assert!(respelled.is_empty(), "{respelled:?}");
     }
 
-    /// A failed batch's member leaves with `ChangeUnqueued` whatever its row read
-    /// gives: a failed read once skipped it, and it read as queued for good. Only
-    /// the Apply All answer and the settle wait on a pending row. The restart
-    /// repairs a member a crash left queued the same way.
-    ///
-    /// Pinned in the source: no test engine can run the driver.
     #[test]
     fn a_failed_batch_unqueues_every_member_before_reading_its_status() {
         let driver = production("engine/landing_lane/driver.rs");
@@ -1692,9 +1592,6 @@ mod guard_tests {
         }
     }
 
-    /// A pass that finds a waiting member's claim held keeps it queued. The
-    /// holder may be refused before it reaches the lane. So the lane waits on
-    /// that claim's release, not on a message from the holder.
     #[test]
     fn a_waiting_member_held_elsewhere_is_tried_again_when_its_claim_goes() {
         let driver = production("engine/landing_lane/driver.rs");
@@ -1719,9 +1616,6 @@ mod guard_tests {
         );
     }
 
-    /// A turn cut off at boot past a queued change keeps that change, and its
-    /// newer work is still re-decided. That re-decide withholds the work as
-    /// awaiting landing, so the thread shows why it waits.
     #[test]
     fn recovery_redecides_the_work_past_a_queued_change() {
         let recovery = production("engine/agent_recovery/recovery.rs");

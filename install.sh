@@ -41,7 +41,7 @@
 # copy the user actually piped in (see the piped branch below). release.sh
 # rewrites this line in the same step that bumps RELEASE; install_test.sh and
 # version_sources_test.sh assert the two match.
-LUCIDOS_DEFAULT_VERSION="0.61.0"
+LUCIDOS_DEFAULT_VERSION="0.62.0"
 # Where a PIPED dash run re-fetches itself from. A mirror that serves this script
 # under its own domain (lucidos.dev) rewrites this line at publish time so the
 # re-fetch pulls THE SAME copy, not whatever github main happens to hold.
@@ -1566,14 +1566,12 @@ launch() {
 print_done() {
     # Resolve the user-facing URL from the workspace ports file the dev script wrote.
     local ports_file="$LUCIDOS_WORKSPACE/.lucidos/ports"
-    local url="http://localhost:5173" proto="http" port="5173"
+    local url="the URL scripts/run.sh printed above" proto="" port=""
     if [ -f "$ports_file" ]; then
-        # shellcheck disable=SC1090
         port="$(awk -F= '/^VITE_PORT=/{print $2}' "$ports_file" | tail -1)"
         proto="$(awk -F= '/^PROTO=/{print $2}' "$ports_file" | tail -1)"
         [ -n "$proto" ] || proto="http"
-        [ -n "$port" ] || port="5173"
-        url="$proto://localhost:$port"
+        [ -z "$port" ] || url="$proto://localhost:$port"
     fi
 
     printf '\n%s========================================%s\n' "$C_GREEN" "$C_RESET"

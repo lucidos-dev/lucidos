@@ -76,6 +76,7 @@ async fn seed_question_canceled_after_agent_died(bus: &EventBus, thread_id: Uuid
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: cc_meta(),
     })

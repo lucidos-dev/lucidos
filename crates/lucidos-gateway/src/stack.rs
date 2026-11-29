@@ -70,6 +70,7 @@ impl StackRuntime {
         event_filter: bool,
         stack: &std::sync::Arc<tokio::sync::Mutex<StackRuntime>>,
         engine: &EngineAddress,
+        badge_events: Option<crate::badge_events::BadgeEvents>,
     ) {
         if self.row_subscription.note_engine_stream(event_filter) {
             crate::log!(
@@ -82,8 +83,11 @@ impl StackRuntime {
             self.stop_row_subscription();
         } else if !self.row_subscription.is_live() {
             self.blank_row();
-            self.row_subscription
-                .start(std::sync::Arc::downgrade(stack), engine.clone());
+            self.row_subscription.start(
+                std::sync::Arc::downgrade(stack),
+                engine.clone(),
+                badge_events,
+            );
         }
     }
 }
@@ -197,43 +201,25 @@ fn engine_env_overrides(
     ]
 }
 
-fn preview_tls_handoff(
-    leaf: Option<&lucidos_loopback_ca::PreviewLeaf>,
-    user_cert: Option<&str>,
-    user_key: Option<&str>,
-) -> [(&'static str, Option<String>); 4] {
-    use lucidos_local_token::loopback_cert::{
-        PREVIEW_TLS_CERT_ENV, PREVIEW_TLS_KEY_ENV, PREVIEW_USER_TLS_CERT_ENV,
-        PREVIEW_USER_TLS_KEY_ENV,
-    };
-    let user = match (user_cert, user_key) {
-        (Some(c), Some(k)) if crate::net_config::serves_tls(user_cert, user_key) => {
-            Some((c.trim().to_string(), k.trim().to_string()))
-        }
-        _ => None,
-    };
-    let (user_cert, user_key) = user.unzip();
-    let path = |p: &Path| p.display().to_string();
-    [
-        (PREVIEW_TLS_CERT_ENV, leaf.map(|l| path(&l.cert))),
-        (PREVIEW_TLS_KEY_ENV, leaf.map(|l| path(&l.key))),
-        (PREVIEW_USER_TLS_CERT_ENV, user_cert),
-        (PREVIEW_USER_TLS_KEY_ENV, user_key),
-    ]
-}
-
 pub struct EngineLaunch<'a> {
-    pub loopback: bool,
     pub proto: &'a str,
     pub disposable: bool,
     pub managed_database: bool,
-    pub preview_leaf: Option<&'a lucidos_loopback_ca::PreviewLeaf>,
+    pub preview_key: Option<&'a str>,
 }
 
 fn managed_database_handoff(cmd: &mut Command, managed: bool) {
     cmd.env_remove("LUCIDOS_MANAGED_DATABASE");
     if managed {
         cmd.env("LUCIDOS_MANAGED_DATABASE", "1");
+    }
+}
+
+fn preview_key_handoff(cmd: &mut Command, key: Option<&str>) {
+    let name = lucidos_gateway_stamp::frontend_preview::ENV_PREVIEW_KEY;
+    cmd.env_remove(name);
+    if let Some(key) = key {
+        cmd.env(name, key);
     }
 }
 
@@ -246,11 +232,10 @@ pub fn spawn_engine(
     launch: EngineLaunch<'_>,
 ) -> std::io::Result<SpawnedEngine> {
     let EngineLaunch {
-        loopback,
         proto,
         disposable,
         managed_database,
-        preview_leaf,
+        preview_key,
     } = launch;
     let stamp_key = StampKey::generate()?;
     crate::diagnostic_log::secret(stamp_key.handover_line().trim().to_owned());
@@ -261,22 +246,13 @@ pub fn spawn_engine(
 
     let mut cmd = Command::new(engine_bin);
     managed_database_handoff(&mut cmd, managed_database);
+    preview_key_handoff(&mut cmd, preview_key);
     cmd.current_dir(resolved_dir).envs(engine_env_overrides(
         ws,
         resolved_dir,
         database_url,
         gateway_port,
     ));
-    for (name, value) in preview_tls_handoff(
-        preview_leaf,
-        std::env::var("LUCIDOS_TLS_CERT").ok().as_deref(),
-        std::env::var("LUCIDOS_TLS_KEY").ok().as_deref(),
-    ) {
-        match value {
-            Some(v) => cmd.env(name, v),
-            None => cmd.env_remove(name),
-        };
-    }
 
     if let Some(dir) = std::env::var_os("LUCIDOS_STATIC_DIR") {
         if !disposable && path_is_in_cc_worktree(Path::new(&dir)) {
@@ -290,19 +266,12 @@ pub fn spawn_engine(
             cmd.env_remove("LUCIDOS_STATIC_DIR");
         }
     }
-    if loopback {
-        cmd.env("LUCIDOS_BIND_LOOPBACK", "1")
-            .env_remove("LUCIDOS_BIND_ALL")
-            .env_remove("LUCIDOS_TLS_CERT")
-            .env_remove("LUCIDOS_TLS_KEY");
-    } else {
-        cmd.env_remove("LUCIDOS_BIND_LOOPBACK");
-        if crate::net_config::network_toml_exists() {
-            cmd.env_remove("LUCIDOS_BIND_ALL");
-        } else {
-            cmd.env("LUCIDOS_BIND_ALL", "1");
-        }
-    }
+    // INVARIANT: the engine binds loopback whatever it is told (ADR 0826).
+    // `LUCIDOS_BIND_LOOPBACK` keeps its name because it now means "behind a
+    // gateway", and an engine from another build still reads that name.
+    cmd.env("LUCIDOS_BIND_LOOPBACK", "1")
+        .env_remove("LUCIDOS_TLS_CERT")
+        .env_remove("LUCIDOS_TLS_KEY");
 
     #[cfg(unix)]
     if !disposable {
@@ -772,6 +741,30 @@ mod tests {
     use super::*;
     use crate::engine_hop::test_engine;
     use crate::registry::Workspace;
+
+    #[test]
+    fn preview_identity_handoff_overrides_or_removes_inherited_values() {
+        let name = lucidos_gateway_stamp::frontend_preview::ENV_PREVIEW_KEY;
+        let mut command = Command::new("unused");
+        command.env(name, "inherited");
+        preview_key_handoff(&mut command, Some("0123456789abcdef"));
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .unwrap()
+                .1
+                .unwrap(),
+            "0123456789abcdef"
+        );
+        preview_key_handoff(&mut command, None);
+        assert!(command
+            .get_envs()
+            .find(|(key, _)| *key == name)
+            .unwrap()
+            .1
+            .is_none());
+    }
 
     #[test]
     fn only_an_explicit_false_reads_as_an_unreachable_database() {
@@ -1569,58 +1562,6 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_gets_its_leaf_and_the_user_cert_under_names_the_engine_never_serves_with() {
-        let leaf = lucidos_loopback_ca::PreviewLeaf {
-            cert: PathBuf::from("/home/user/.lucidos/preview-tls/dev/preview-cert.pem"),
-            key: PathBuf::from("/home/user/.lucidos/preview-tls/dev/preview-key.pem"),
-        };
-        let handed = preview_tls_handoff(
-            Some(&leaf),
-            Some(" /certs/cert.pem "),
-            Some("/certs/key.pem\n"),
-        );
-        assert_eq!(
-            handed,
-            [
-                (
-                    "LUCIDOS_PREVIEW_TLS_CERT",
-                    Some("/home/user/.lucidos/preview-tls/dev/preview-cert.pem".to_string())
-                ),
-                (
-                    "LUCIDOS_PREVIEW_TLS_KEY",
-                    Some("/home/user/.lucidos/preview-tls/dev/preview-key.pem".to_string())
-                ),
-                (
-                    "LUCIDOS_PREVIEW_USER_TLS_CERT",
-                    Some("/certs/cert.pem".to_string())
-                ),
-                (
-                    "LUCIDOS_PREVIEW_USER_TLS_KEY",
-                    Some("/certs/key.pem".to_string())
-                ),
-            ]
-        );
-        assert!(handed.iter().all(|(k, _)| !k.starts_with("LUCIDOS_TLS_")));
-    }
-
-    #[test]
-    fn a_missing_leaf_or_user_cert_clears_its_names() {
-        for (cert, key) in [
-            (None, None),
-            (Some("/certs/cert.pem"), None),
-            (Some("/certs/cert.pem"), Some("  ")),
-            (Some(""), Some("/certs/key.pem")),
-        ] {
-            assert!(
-                preview_tls_handoff(None, cert, key)
-                    .iter()
-                    .all(|(_, value)| value.is_none()),
-                "{cert:?} / {key:?}"
-            );
-        }
-    }
-
-    #[test]
     fn publishing_ports_keeps_the_keys_the_dev_scripts_own() {
         let merged = merge_ports_file(
             Some("API_PORT=5173\nVITE_PORT=5173\nPG_PORT=5432\nDATABASE_URL=postgres://x\n"),
@@ -1664,11 +1605,10 @@ mod tests {
             "postgres://local/smoke",
             5252,
             EngineLaunch {
-                loopback: true,
                 proto: "http",
                 disposable: true,
                 managed_database: false,
-                preview_leaf: None,
+                preview_key: None,
             },
         )
         .unwrap();
@@ -1707,11 +1647,10 @@ mod tests {
                 "postgres://local/fixture",
                 5252,
                 EngineLaunch {
-                    loopback: true,
                     proto: "http",
                     disposable: true,
                     managed_database: managed,
-                    preview_leaf: None,
+                    preview_key: None,
                 },
             )
             .unwrap();
@@ -1744,11 +1683,10 @@ mod tests {
             "postgres://local/smoke",
             5252,
             EngineLaunch {
-                loopback: true,
                 proto: "http",
                 disposable: false,
                 managed_database: false,
-                preview_leaf: None,
+                preview_key: None,
             },
         )
         .expect("stand-in engine spawns");
@@ -1794,11 +1732,10 @@ mod tests {
             "postgres://local/stamped",
             5252,
             EngineLaunch {
-                loopback: true,
                 proto: "http",
                 disposable: false,
                 managed_database: false,
-                preview_leaf: None,
+                preview_key: None,
             },
         )
         .expect("stand-in engine spawns");

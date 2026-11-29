@@ -1,12 +1,7 @@
-//! Shared helpers for locating the bundled `lucidos` CLI binary, installing
-//! it as a workspace-relative symlink, and building env vars for spawned
-//! scripts so they can call `lucidos data write` / `lucidos events emit` /
-//! `lucidos events query` without knowing where the binary lives.
-
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 
-pub(crate) use crate::core::agent_sandbox::LUCIDOS_BIN_NAME;
+pub use crate::core::agent_sandbox::LUCIDOS_BIN_NAME;
 
 static CLI_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     let exe = std::env::current_exe().ok();
@@ -14,13 +9,8 @@ static CLI_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     resolve_cli_dir(std::env::var_os("LUCIDOS_CLI_BIN"), exe_parent)
 });
 
-/// The workspace's pinned CLI directory, set once by `pin_cli_for_workspace`.
 static PINNED_CLI_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Directory containing the `lucidos` binary that spawned processes run. It is
-/// the engine's pinned copy when startup made one, else the resolved
-/// directory. Both are fixed for the process lifetime.
-/// Returns None when the binary isn't reachable — caller skips CLI wiring.
 pub fn lucidos_cli_dir() -> Option<&'static Path> {
     PINNED_CLI_DIR
         .get()
@@ -28,12 +18,10 @@ pub fn lucidos_cli_dir() -> Option<&'static Path> {
         .or(CLI_DIR.as_deref())
 }
 
-/// Where a workspace keeps the CLI its engine pinned.
 pub(crate) fn pinned_cli_dir(workspace: &Path) -> PathBuf {
     workspace.join(".lucidos").join("cli")
 }
 
-/// Identity of a file on disk: it changes when a rename replaces the path.
 pub type FileId = (u64, u64);
 
 #[cfg(unix)]
@@ -48,21 +36,12 @@ fn file_id(_path: &Path) -> Option<FileId> {
     None
 }
 
-/// The identity of the file this engine was launched from. Take it as the
+/// INVARIANT: The identity of the file this engine was launched from. Take it as the
 /// first act of `main`, before any wait, so it names the binary that started.
 pub fn launch_file_id() -> Option<FileId> {
     std::env::current_exe().ok().and_then(|exe| file_id(&exe))
 }
 
-/// Pin the CLI this engine was published with. A later publish into the launch
-/// directory then cannot hand its subprocesses a newer CLI than the engine.
-/// Call once at startup, after the workspace is known. `launched_as` is
-/// `launch_file_id()` as taken at the start of `main`.
-///
-/// A pin failure never blocks startup: it logs and leaves `lucidos_cli_dir`
-/// on the resolved directory. Packaged builds name their CLI through
-/// `LUCIDOS_CLI_BIN` and are not pinned, because an update replaces the bundle
-/// and restarts the engine together.
 pub fn pin_cli_for_workspace(workspace: &Path, launched_as: Option<FileId>) {
     if std::env::var_os("LUCIDOS_CLI_BIN").is_some_and(|bin| Path::new(&bin).is_file()) {
         return;
@@ -82,7 +61,6 @@ pub fn pin_cli_for_workspace(workspace: &Path, launched_as: Option<FileId>) {
     match pinned {
         Ok(pin_dir) => {
             crate::log_legacy!("[LucidosCLI] pinned the CLI into {}", pin_dir.display());
-            // A second call keeps the first pin, the one already handed out.
             let _ = PINNED_CLI_DIR.set(pin_dir);
         }
         Err(e) => crate::log_legacy!(
@@ -93,7 +71,7 @@ pub fn pin_cli_for_workspace(workspace: &Path, launched_as: Option<FileId>) {
     }
 }
 
-/// Put `source_dir/lucidos` at `pin_dir/lucidos` through a hardlink, or a copy
+/// INVARIANT: Put `source_dir/lucidos` at `pin_dir/lucidos` through a hardlink, or a copy
 /// when the two sit on different filesystems. The write goes to a temp name,
 /// then a rename, so a CLI process already running from the old pin keeps its
 /// inode.
@@ -112,8 +90,6 @@ pub(crate) fn pin_cli(
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let source = source_dir.join(LUCIDOS_BIN_NAME);
     let pin = pin_dir.join(LUCIDOS_BIN_NAME);
-    // One fixed name: a crash between the link and the rename leaves a file
-    // the next start overwrites, so none accumulates.
     let temp = pin_dir.join(format!("{LUCIDOS_BIN_NAME}.pin-tmp"));
     std::fs::create_dir_all(pin_dir)?;
 
@@ -126,22 +102,10 @@ pub(crate) fn pin_cli(
         return Err("a publish replaced the engine before the CLI was pinned".into());
     }
     std::fs::rename(&temp, &pin)?;
-    // Renaming onto a hardlink of the same inode does nothing, and leaves the
-    // temp name behind.
     let _ = std::fs::remove_file(&temp);
     Ok(pin_dir.to_path_buf())
 }
 
-/// Resolve the directory containing the bundled `lucidos` CLI.
-///
-/// Packaged builds (the macOS `.app` / headless tarball / install service) stamp
-/// `LUCIDOS_CLI_BIN` with the absolute path of the staged binary — checked FIRST
-/// because the packaged engine lives at `<resources>/lucidos-engine` with the
-/// CLI as a flat sibling `<resources>/lucidos`, and the launchd PATH never
-/// carries it. Dev / `cargo` / test builds have no such env and fall back to the
-/// sibling-walk up from the engine's exe dir. `env_bin` is `LUCIDOS_CLI_BIN`,
-/// `exe_parent` is `current_exe().parent()`; both are injected so the resolution
-/// is unit-testable without touching process env / `current_exe`.
 pub(crate) fn resolve_cli_dir(
     env_bin: Option<std::ffi::OsString>,
     exe_parent: Option<&Path>,
@@ -151,19 +115,10 @@ pub(crate) fn resolve_cli_dir(
         if path.is_file() {
             return path.parent().map(Path::to_path_buf);
         }
-        // Set but the file is gone (mis-staged / quarantined): fall through to
-        // the sibling-walk rather than returning a dir without `lucidos`.
     }
     exe_parent.and_then(find_lucidos_cli_dir)
 }
 
-/// Walk up from `start` looking for a directory containing the `lucidos`
-/// binary. Returns the first such directory, or None.
-///
-/// Why walk up: production engine binary lives at `target/release/lucidos-engine`
-/// (sibling to `lucidos`), but `cargo test` binaries live at
-/// `target/debug/deps/<test-hash>` — one level deeper than `lucidos`. Both must
-/// resolve correctly.
 pub(crate) fn find_lucidos_cli_dir(start: &Path) -> Option<PathBuf> {
     let mut dir = Some(start);
     for _ in 0..3 {
@@ -176,34 +131,19 @@ pub(crate) fn find_lucidos_cli_dir(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The workspace-relative directory where the `lucidos` symlink is installed.
-/// Stable path scripts and docs can reference regardless of how the engine
-/// was packaged (cargo build, system install, Tauri bundle).
 pub(crate) fn workspace_bin_dir(workspace: &Path) -> PathBuf {
     workspace.join(".lucidos").join("bin")
 }
 
-/// Ensure `<workspace>/.lucidos/bin/lucidos` is a symlink to the bundled
-/// `lucidos` binary in `cli_dir`. Replaces stale symlinks. Returns the bin dir
-/// on success so callers can prepend it to `PATH`. Returns None when
-/// `cli_dir` is None, when the binary isn't actually there, when symlink
-/// creation fails, or on Windows (symlinks need elevated perms there).
 #[cfg(not(unix))]
-pub(crate) fn ensure_workspace_bin_symlink(
-    _workspace: &Path,
-    _cli_dir: Option<&Path>,
-) -> Option<PathBuf> {
+pub fn ensure_workspace_bin_symlink(_workspace: &Path, _cli_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
 #[cfg(unix)]
-pub(crate) fn ensure_workspace_bin_symlink(
-    workspace: &Path,
-    cli_dir: Option<&Path>,
-) -> Option<PathBuf> {
+pub fn ensure_workspace_bin_symlink(workspace: &Path, cli_dir: Option<&Path>) -> Option<PathBuf> {
     let cli_dir = cli_dir?;
     let target = cli_dir.join(LUCIDOS_BIN_NAME);
-    // Guard against creating a dangling symlink if the engine binary moved.
     if !target.is_file() {
         return None;
     }
@@ -219,8 +159,6 @@ pub(crate) fn ensure_workspace_bin_symlink(
         }
         let _ = std::fs::remove_file(&link);
     } else if link.exists() {
-        // Pre-existing real file (user/script copied the binary in). Don't
-        // clobber — trust it's a working `lucidos` and let PATH pick it up.
         return Some(bin_dir);
     }
     if let Err(e) = std::os::unix::fs::symlink(&target, &link) {
@@ -235,9 +173,6 @@ pub(crate) fn ensure_workspace_bin_symlink(
     Some(bin_dir)
 }
 
-/// Build a `PATH` value with `extra_dirs` prepended (in order) to the engine's
-/// inherited PATH. Uses `join_paths` so the OS-correct separator is used and
-/// entries containing the separator get quoted.
 pub(crate) fn path_with_prefixes(
     extra_dirs: &[PathBuf],
 ) -> Result<std::ffi::OsString, std::env::JoinPathsError> {
@@ -250,18 +185,6 @@ pub(crate) fn path_with_prefixes(
     )
 }
 
-/// Env vars to inject into every Lucidos-spawned script (Python, bash,
-/// scheduled tasks). Always sets `LUCIDOS_WORKSPACE`; prepends to `PATH`
-/// `<workspace>/.lucidos/bin` (when the bundled CLI is reachable, so scripts
-/// resolve bare `lucidos …`), then `ps_shim_dir` (a macOS sandbox's `ps`
-/// stand-in), AND `pg_bin_dir` (when given + present, so
-/// `psql "$LUCIDOS_DATABASE_URL"` resolves — in a packaged build psql lives at
-/// `<resources>/postgres/bin` = `LUCIDOS_PG_BIN_DIR`, which is not on the
-/// launchd minimal PATH). `pg_bin_dir` is passed in (from the caller's
-/// `LUCIDOS_PG_BIN_DIR` read) so this stays pure/testable.
-///
-/// Side effect: ensures the workspace bin symlink exists so the prepended
-/// PATH actually resolves `lucidos`.
 pub(crate) fn workspace_script_env_vars(
     workspace: &Path,
     cli_dir: Option<&Path>,
@@ -291,24 +214,25 @@ pub(crate) fn workspace_script_env_vars(
     vars
 }
 
-/// Skill content embedded at compile time, so CC discovers the CLI workflow in
-/// app and external repos. It is the Lucidos repo's own tracked copy, as of the
-/// commit the engine was built from.
-pub(crate) const LUCIDOS_CLI_SKILL: &str =
-    include_str!("../../../../.claude/skills/lucidos-cli/SKILL.md");
+pub const LUCIDOS_CLI_SKILL: &str = include_str!("../../../../.claude/skills/lucidos-cli/SKILL.md");
 
-/// Where the skill lives, relative to CC's cwd: the app folder for app
-/// coding-agent threads, the worktree root otherwise.
-pub(crate) const LUCIDOS_CLI_SKILL_REL_PATH: &str = ".claude/skills/lucidos-cli/SKILL.md";
+pub const LUCIDOS_CLI_SKILL_REL_PATH: &str = ".claude/skills/lucidos-cli/SKILL.md";
 
-/// Give a CC session the lucidos-cli skill. Who owns the file decides how.
+/// The folder that holds a worktree's skills, the lucidos-cli skill among them.
+pub fn skills_dir(worktree: &Path) -> Option<PathBuf> {
+    let dir = worktree.join(LUCIDOS_CLI_SKILL_REL_PATH);
+    let dir = dir.ancestors().nth(2)?;
+    dir.is_dir().then(|| dir.to_path_buf())
+}
+
+/// INVARIANT: Give a CC session the lucidos-cli skill. Who owns the file decides how.
 ///
 /// - **Lucidos source repo:** the branch's tracked copy owns it, and `main`
 ///   edits it. The engine never writes or hides it. An engine built from
 ///   another commit would otherwise block every merge of `main` that changes it.
 /// - **App and external repos:** the engine owns it and writes `engine_copy`,
 ///   then hides a tracked stale copy (`hide_phantom_tracked_skill`).
-pub(crate) async fn place_lucidos_cli_skill(
+pub async fn place_lucidos_cli_skill(
     cwd: &Path,
     kind: crate::engine::thread_events::CodingAgentKind,
     engine_copy: &str,
@@ -331,8 +255,6 @@ pub(crate) async fn place_lucidos_cli_skill(
     }
 }
 
-/// Idempotent: skips rewriting if the on-disk content already matches, which
-/// avoids mtime churn that would invalidate CC's skill cache on every spawn.
 fn write_lucidos_cli_skill(worktree: &Path, content: &str) -> std::io::Result<()> {
     let skill_file = worktree.join(LUCIDOS_CLI_SKILL_REL_PATH);
     let skill_dir = skill_file

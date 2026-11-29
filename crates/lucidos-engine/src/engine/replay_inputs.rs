@@ -1,23 +1,15 @@
-//! Reconstruct durable input for redelivery.
-
 use crate::core::store::{
     format_child_report_filed_block, format_child_thread_completed_block, EventStore,
 };
 use crate::core::EventRow;
 use crate::engine::types::RedeliveredInput;
 
-/// An owed input's row, with its kind and the text to send the agent again.
 pub struct RebuiltInput {
     pub row: EventRow,
     pub input: RedeliveredInput,
     pub text: String,
 }
 
-/// Rebuild what each owed row told the agent, oldest first as given.
-///
-/// A message or an engine prompt sends its payload `text`. A child report
-/// sends its card again, with each change's status as it is now, so a change
-/// that moved on since says so.
 pub async fn rebuilt_inputs(pool: &sqlx::PgPool, rows: Vec<EventRow>) -> Vec<RebuiltInput> {
     let statuses = EventStore::new(pool.clone())
         .reported_change_statuses(&rows)

@@ -1,17 +1,9 @@
-//! Guards the two rung vocabularies (docs/glossary.md § Cache rung). A cache
-//! rung marks the prompt cache in a memory view, and an intelligence rung is a
-//! step on an intelligence ladder. A bare `rung` identifier would blur them, so
-//! every identifier naming one carries its qualifier. A string stays free: the
-//! wire and the UI still say "rungs".
-
 mod guard_tests {
     use std::path::{Path, PathBuf};
 
     use crate::test_support::source_scan::engine_source;
 
     const CACHE_RUNG: &[&str] = &["cache_rung", "CACHE_RUNG"];
-    /// The *rung estimates* name the file of every pair's bands, a concept of
-    /// its own.
     const INTELLIGENCE_RUNG: &[&str] = &[
         "intelligence_rung",
         "IntelligenceRung",
@@ -21,8 +13,6 @@ mod guard_tests {
         "RUNG_ESTIMATES",
     ];
 
-    /// Each guarded area, relative to the engine's `src/`, with the qualifiers
-    /// every rung identifier there carries. An area is a directory or one file.
     const AREAS: &[(&str, &[&str])] = &[
         ("engine/summary_tree", CACHE_RUNG),
         ("runtime/chat_ladder_policy.rs", INTELLIGENCE_RUNG),
@@ -36,7 +26,6 @@ mod guard_tests {
         ),
     ];
 
-    /// Every `.rs` file in `area`, tests included.
     fn rust_files(area: &Path) -> Vec<PathBuf> {
         if area.is_file() {
             return vec![area.to_path_buf()];
@@ -56,8 +45,6 @@ mod guard_tests {
         out
     }
 
-    /// `text` with its `//` comments and string literals blanked. A string is
-    /// prose or a wire name, never an identifier, and it may span lines.
     fn code_of(text: &str) -> String {
         let mut code = String::new();
         let (mut in_string, mut in_comment, mut escaped) = (false, false, false);
@@ -94,7 +81,6 @@ mod guard_tests {
         code
     }
 
-    /// The rung identifiers in `text` that lack every one of `qualifiers`.
     fn bare_rungs(text: &str, qualifiers: &[&str]) -> Vec<String> {
         code_of(text)
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))

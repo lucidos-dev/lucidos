@@ -539,8 +539,8 @@ async fn prepare_trigger_grant(
         .is_none()
     {
         return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Request trigger grants from a work thread outside Home.",
+            StatusCode::NOT_FOUND,
+            crate::engine::trigger_writes::GRANTS_NEED_A_THREAD,
         ));
     }
     let requested = RequestedTriggerGrants {
@@ -743,6 +743,10 @@ pub(super) fn router() -> axum::Router<AppState> {
         axum::routing::post(prepare_permission_request),
     )
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "permission_request_fixtures.rs"]
+pub(crate) mod test_fixtures;
 
 #[cfg(test)]
 #[path = "permission_requests_tests.rs"]

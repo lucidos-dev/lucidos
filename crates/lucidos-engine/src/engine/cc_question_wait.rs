@@ -1,4 +1,4 @@
-//! Rendezvous between a blocked agent waiting for the user's answer and
+//! INVARIANT: Rendezvous between a blocked agent waiting for the user's answer and
 //! the answer-submission API (POST /api/v1/threads/{thread_id}/answer-question).
 //! One broadcast channel per pending tool_use_id: the waiter subscribes;
 //! the answer handler sends. Three waiters today: CC's PreToolUse hook and
@@ -29,16 +29,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
-/// Payload broadcast to a waiting hook when the user answers.
 #[derive(Clone, Debug)]
 pub struct AnswerPayload {
-    /// JSON object: question text → chosen label. Embedded verbatim into
-    /// the hook's `updatedInput.answers` field.
     pub answers: serde_json::Value,
 }
 
-/// In-memory map of `tool_use_id → broadcast sender`. Cloning the registry
-/// is cheap (Arc bump); shared by the engine and the API handlers.
 #[derive(Clone, Default)]
 pub struct QuestionWaitRegistry {
     inner: Arc<RwLock<HashMap<String, broadcast::Sender<AnswerPayload>>>>,
@@ -49,10 +44,6 @@ impl QuestionWaitRegistry {
         Self::default()
     }
 
-    /// Register interest in `tool_use_id`. Returns a receiver. Multiple
-    /// callers for the same id share the same broadcast channel — second
-    /// hook re-fires (e.g. crash recovery) gets the same answer the first
-    /// would have.
     pub async fn register(&self, tool_use_id: &str) -> broadcast::Receiver<AnswerPayload> {
         let mut map = self.inner.write().await;
         map.entry(tool_use_id.to_string())
@@ -60,7 +51,7 @@ impl QuestionWaitRegistry {
             .subscribe()
     }
 
-    /// Wake every waiter on `tool_use_id`. Returns whether a LIVE in-process
+    /// INVARIANT: Wake every waiter on `tool_use_id`. Returns whether a LIVE in-process
     /// waiter actually received the payload. `false` means no live loop is
     /// blocked on this id — either nothing is registered (the answer arrived
     /// before the hook re-subscribed after a crash) or the registered channel
@@ -73,14 +64,11 @@ impl QuestionWaitRegistry {
     pub async fn notify(&self, tool_use_id: &str, payload: AnswerPayload) -> bool {
         let map = self.inner.read().await;
         match map.get(tool_use_id) {
-            // `send` is Ok(n) with n = receivers that got it; Err when zero.
             Some(tx) => tx.send(payload).is_ok(),
             None => false,
         }
     }
 
-    /// Whether a live waiter is blocked on `tool_use_id`, so a `notify` now
-    /// would wake it.
     pub async fn has_waiter(&self, tool_use_id: &str) -> bool {
         self.inner
             .read()
@@ -89,7 +77,6 @@ impl QuestionWaitRegistry {
             .is_some_and(|tx| tx.receiver_count() > 0)
     }
 
-    /// Drop the channel for `tool_use_id` after the hook completes its turn.
     pub async fn forget(&self, tool_use_id: &str) {
         self.inner.write().await.remove(tool_use_id);
     }
@@ -153,10 +140,6 @@ mod tests {
             .await;
     }
 
-    /// `notify` reports whether a LIVE in-process waiter received the wake — the
-    /// signal the chat answer path uses to decide it must re-enter the agentic
-    /// loop (a restart drops the in-memory waiter, so a post-restart answer sees
-    /// `false` and triggers `resume_chat_after_answer`).
     #[tokio::test]
     async fn notify_reports_live_waiter_presence() {
         let registry = QuestionWaitRegistry::new();
@@ -164,21 +147,17 @@ mod tests {
             answers: serde_json::json!({"q?": "A"}),
         };
 
-        // Nothing registered (the post-restart shape: the map died with the
-        // process) → false.
         assert!(
             !registry.notify("toolu_gone", payload()).await,
             "no registered waiter must report no live loop"
         );
 
-        // A live waiter (loop blocked in-process) → true.
         let waiter = registry.register("toolu_live").await;
         assert!(
             registry.notify("toolu_live", payload()).await,
             "a live in-process waiter must be reported"
         );
 
-        // Receiver dropped (loop gone but entry not yet forgotten) → false.
         drop(waiter);
         assert!(
             !registry.notify("toolu_live", payload()).await,

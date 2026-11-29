@@ -1,5 +1,3 @@
-//! Agent operations requested by the engine. The host owns no engine handle.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,39 +21,34 @@ use super::{
     FollowUpUrgency, InjectedPrompt, InputTurn, LucidosEngine, PreEmittedOrigin,
 };
 
-/// Which terminal event to emit when settling a stuck thread. The caller
+/// INVARIANT: Which terminal event to emit when settling a stuck thread. The caller
 /// knows what ended the turn. The shapes look identical in the projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettleTerminal {
-    /// Nothing this request did explains the `running` row: it was already
+    /// INVARIANT: Nothing this request did explains the `running` row: it was already
     /// wedged when the button was pressed. A spawn that errored before
     /// `SessionStarted`, a client that raced a terminal broadcast, the startup
     /// sweep, the zombie watchdog. Engine cleanup, so `ResponseAborted`.
     StuckProjection,
-    /// This request cancel-stamped a pending question. That
-    /// `UserQuestionAnswered` is what set the row to `running` milliseconds
-    /// ago. The status table maps the event to `Running` whatever the answer
-    /// kind. So there is no wedge to clean up: the user ended the turn.
-    ///
-    /// On a child thread this makes a *stopped child*, exactly as a live
-    /// child's cancel does: its parent gets a `ChildThreadStopped` note and no
-    /// turn (ADR 0252).
     CanceledQuestion,
-    /// A user clicked Stop. Under the spawn claim, cancel an owed successor
-    /// or settle a stuck projection when no successor is pending.
     UserStop,
 }
 
 #[async_trait::async_trait]
 pub trait AgentHost: Send + Sync {
-    /// Schedule delivery of messages held behind an answered question.
+    async fn answer_coding_agent_command(
+        &self,
+        engine: &Arc<LucidosEngine>,
+        thread_id: Uuid,
+        request_id: Uuid,
+        command: crate::engine::thread_events::CodingAgentCommand,
+        agent: crate::runtime::CodingAgent,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
     fn spawn_held_message_release(&self, engine: &Arc<LucidosEngine>, thread_id: Uuid);
 
-    /// Start the thread's pending *successor session*, if a hold kept it
-    /// waiting. Does nothing when no handoff is pending.
     fn spawn_successor_start(&self, engine: &Arc<LucidosEngine>, thread_id: Uuid);
 
-    /// Re-enter the chat turn whose question was answered after recovery.
     fn spawn_chat_resume(
         &self,
         engine: &Arc<LucidosEngine>,
@@ -66,7 +59,7 @@ pub trait AgentHost: Send + Sync {
         anchor: ChatResumeAnchor,
     ) -> ChatResumeFuture;
 
-    /// Resume a chat or trigger thread: after an abort, or once the card its
+    /// INVARIANT: Resume a chat or trigger thread: after an abort, or once the card its
     /// run parked on is answered. `grants` hold for that one trigger run.
     async fn continue_chat(
         &self,
@@ -76,8 +69,8 @@ pub trait AgentHost: Send + Sync {
         grants: crate::scheduler::user_tasks::TriggerRunGrants,
     ) -> Result<ContinueChatOutcome, Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Act on the owner's answer to a remote start card, in the background.
-    /// `choice` is `None` when Stop closed the card.
+    fn spawn_hook_input_answer(&self, engine: &Arc<LucidosEngine>, thread_id: Uuid);
+
     fn spawn_remote_start_answer(
         &self,
         engine: &Arc<LucidosEngine>,
@@ -86,7 +79,6 @@ pub trait AgentHost: Send + Sync {
         actor: Option<MessageOrigin>,
     );
 
-    /// Spawn the hardening session for a pending apply, carrying its actor.
     fn spawn_hardening(
         &self,
         engine: &LucidosEngine,
@@ -97,7 +89,6 @@ pub trait AgentHost: Send + Sync {
         actor: Option<MessageOrigin>,
     );
 
-    /// Run a merge session that owns the apply claim for the whole turn.
     fn spawn_merge_session(
         &self,
         engine: &LucidosEngine,
@@ -106,7 +97,6 @@ pub trait AgentHost: Send + Sync {
         description: &str,
     );
 
-    /// Resume an in-progress merge. The host interprets the resume token.
     #[allow(clippy::too_many_arguments)]
     async fn run_merge_session_tier2(
         &self,
@@ -120,7 +110,6 @@ pub trait AgentHost: Send + Sync {
         resume_token: Option<String>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Stop a coding-agent session and finish its turn.
     async fn stop_agent(
         &self,
         engine: &Arc<LucidosEngine>,
@@ -129,7 +118,6 @@ pub trait AgentHost: Send + Sync {
         actor: Option<MessageOrigin>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Interrupt a coding-agent session or settle its stale running projection.
     async fn interrupt_agent(
         &self,
         engine: &LucidosEngine,
@@ -138,8 +126,6 @@ pub trait AgentHost: Send + Sync {
         terminal: SettleTerminal,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
 
-    /// End a running turn because a Hold reached its thread. `true` when a
-    /// live turn took the cancel.
     async fn stop_turn_for_hold(
         &self,
         engine: &LucidosEngine,
@@ -177,6 +163,7 @@ pub trait AgentHost: Send + Sync {
         voice_session_id: Option<Uuid>,
         urgency: FollowUpUrgency,
         input_turn: Option<InputTurn>,
+        hook_args: Option<&crate::core::event_hooks::HookArgs>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>>;
 
     #[allow(clippy::too_many_arguments)]
@@ -206,13 +193,10 @@ pub trait AgentHost: Send + Sync {
         initial_orphans: Vec<InjectedPrompt>,
     );
 
-    /// Stop the background tasks that belong to a discarded thread.
     async fn abandon_background_tasks(&self, engine: &LucidosEngine, thread_id: Uuid, why: &str);
 
-    /// Refresh the expected wake for a parked turn.
     async fn re_estimate_expected_wake(&self, engine: &LucidosEngine, thread_id: Uuid);
 
-    /// Apply the change proposed by a turn that requested auto-apply.
     async fn auto_apply_proposed_change(
         &self,
         engine: &Arc<LucidosEngine>,
@@ -220,7 +204,6 @@ pub trait AgentHost: Send + Sync {
         actor: Option<MessageOrigin>,
     );
 
-    /// Resume an Apply after the live session has finished hardening.
     fn spawn_apply_after_session_harden(
         &self,
         engine: &LucidosEngine,
@@ -230,7 +213,6 @@ pub trait AgentHost: Send + Sync {
         actor: Option<MessageOrigin>,
     );
 
-    /// Decide whether the branch should have a proposal after its turn.
     async fn redecide_branch_work(
         &self,
         engine: &LucidosEngine,
@@ -241,7 +223,6 @@ pub trait AgentHost: Send + Sync {
         finished: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Spawn a Lucidos Agent child for the queued request.
     #[allow(clippy::too_many_arguments)]
     fn spawn_thread(
         &self,
@@ -255,9 +236,9 @@ pub trait AgentHost: Send + Sync {
         caller_title: Option<&str>,
         route: ResolvedModelSelection,
         origin: Option<MessageOrigin>,
+        hook_args: crate::core::event_hooks::HookArgs,
     ) -> Result<(Uuid, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Run the queued coding-agent spawn.
     async fn run_agent_thread_spawn(
         &self,
         engine: &Arc<LucidosEngine>,
@@ -265,7 +246,6 @@ pub trait AgentHost: Send + Sync {
         thread_id: Uuid,
     );
 
-    /// Open the lane thread on the coding-agent route.
     fn spawn_engine_coding_turn_or_else(
         &self,
         engine: &Arc<LucidosEngine>,
@@ -276,7 +256,6 @@ pub trait AgentHost: Send + Sync {
         on_failure: Box<dyn FnOnce(&str) + Send + 'static>,
     );
 
-    /// Open a coding-agent thread with the selected implementer.
     #[allow(clippy::too_many_arguments)]
     fn spawn_engine_coding_turn_as(
         &self,
@@ -289,7 +268,6 @@ pub trait AgentHost: Send + Sync {
         on_failure: Box<dyn FnOnce(&str) + Send + 'static>,
     );
 
-    /// Finish an in-place apply and reset its live session.
     #[allow(clippy::too_many_arguments)]
     async fn apply_now_success(
         &self,
@@ -306,7 +284,6 @@ pub trait AgentHost: Send + Sync {
         actor: Option<MessageOrigin>,
     ) -> Result<(Vec<String>, crate::engine::BuildRequest), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Run the merge-conflict turn using the apply claim.
     #[allow(clippy::too_many_arguments)]
     fn spawn_in_place_conflict_recovery(
         &self,
@@ -321,14 +298,12 @@ pub trait AgentHost: Send + Sync {
         actor: Option<MessageOrigin>,
     );
 
-    /// Prepare a copy of the session for the keep-alive.
     async fn session_copy(
         &self,
         engine: &LucidosEngine,
         thread_id: Uuid,
     ) -> Result<SessionCopy, SideQuestionFailure>;
 
-    /// End a running projection if there is no session holding its thread.
     async fn settle_unclaimed_running_thread(
         &self,
         engine: &LucidosEngine,
@@ -337,7 +312,6 @@ pub trait AgentHost: Send + Sync {
         terminal: SettleTerminal,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Actuate a coding-agent continuation on its existing claim.
     #[allow(clippy::too_many_arguments)]
     async fn run_direct_agent(
         &self,
@@ -360,7 +334,6 @@ pub trait AgentHost: Send + Sync {
         resume_worktree_path: Option<PathBuf>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Render the input for a coding-agent continuation.
     async fn continue_input_for_reason(
         &self,
         engine: &LucidosEngine,
@@ -368,7 +341,6 @@ pub trait AgentHost: Send + Sync {
         reason: Option<&str>,
     ) -> String;
 
-    /// Render the same continuation for a fresh session after a stale resume.
     async fn continue_retry_input(
         &self,
         engine: &LucidosEngine,
@@ -376,7 +348,6 @@ pub trait AgentHost: Send + Sync {
         reason: Option<&str>,
     ) -> String;
 
-    /// Reconstruct the prefix a fresh session needs after a stale resume.
     async fn resume_failed_input(
         &self,
         engine: &LucidosEngine,
@@ -384,7 +355,6 @@ pub trait AgentHost: Send + Sync {
         message: &str,
     ) -> String;
 
-    /// Read plugin installation state for marketplace scans.
     async fn installed_plugin_summaries(
         &self,
         engine: &LucidosEngine,
@@ -395,8 +365,6 @@ pub trait AgentHost: Send + Sync {
     >;
 }
 
-/// Host for lower-layer tests that do not execute agent operations, here and
-/// in the crates below the agent crate.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct NoAgentHost {
@@ -406,6 +374,17 @@ pub struct NoAgentHost {
 #[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl AgentHost for NoAgentHost {
+    async fn answer_coding_agent_command(
+        &self,
+        _: &Arc<LucidosEngine>,
+        _: Uuid,
+        _: Uuid,
+        _: crate::engine::thread_events::CodingAgentCommand,
+        _: crate::runtime::CodingAgent,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("coding agent commands are unavailable".into())
+    }
+
     fn spawn_hardening(
         &self,
         _: &LucidosEngine,
@@ -468,6 +447,8 @@ impl AgentHost for NoAgentHost {
     ) -> Result<ContinueChatOutcome, Box<dyn std::error::Error + Send + Sync>> {
         panic!("move this test to the agent crate");
     }
+
+    fn spawn_hook_input_answer(&self, _: &Arc<LucidosEngine>, _: Uuid) {}
 
     fn spawn_remote_start_answer(
         &self,
@@ -538,6 +519,7 @@ impl AgentHost for NoAgentHost {
         _: Option<Uuid>,
         _: FollowUpUrgency,
         _: Option<InputTurn>,
+        _: Option<&crate::core::event_hooks::HookArgs>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
         panic!("move this test to the agent crate");
     }
@@ -621,6 +603,7 @@ impl AgentHost for NoAgentHost {
         _: Option<&str>,
         _: ResolvedModelSelection,
         _: Option<MessageOrigin>,
+        _: crate::core::event_hooks::HookArgs,
     ) -> Result<(Uuid, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
         panic!("move this test to the agent crate");
     }

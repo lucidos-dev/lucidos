@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -222,8 +222,9 @@ impl Registry {
 
     pub fn allocate_port(&self) -> Result<u16, BoxError> {
         let taken: Vec<u16> = self.workspaces.iter().map(|w| w.port).collect();
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         for _ in 0..50 {
-            let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+            let port = lucidos_loopback_listener::bind(&[loopback])?.port()?;
             if !taken.contains(&port) {
                 return Ok(port);
             }
@@ -679,5 +680,12 @@ mod tests {
         let reg = Registry::default();
         let p = reg.allocate_port().unwrap();
         assert!(p > 0);
+    }
+
+    #[test]
+    fn an_allocated_port_is_free_on_both_halves_of_loopback() {
+        let port = Registry::default().allocate_port().unwrap();
+        lucidos_loopback_listener::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, port))])
+            .expect("the engine can hold 127.0.0.1 and [::1] on the picked port");
     }
 }

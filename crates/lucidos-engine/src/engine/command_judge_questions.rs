@@ -1,19 +1,3 @@
-//! The command guard's classification as two typed Choice questions.
-//!
-//! What [`super::command_judge`] asks every judgment provider. Two things live
-//! in code here rather than in a prompt, and both are the point.
-//!
-//! **The tie-break is one threshold.** Safe plus reversible decides execution.
-//! Safe alone decides whether execution needs a checkpoint. Rust applies the
-//! threshold to the distribution rather than leaving it to model instructions.
-//!
-//! **The category rides along speculatively.** It only matters for the
-//! irreversible lane. Asking it in the same request costs one round trip
-//! rather than two, and code throws it away when the lane came back safe.
-//!
-//! Everything here is pure, so the questions, the state and the thresholds are
-//! tested without a network.
-
 use serde_json::{json, Value};
 
 use super::command_guard::{
@@ -30,27 +14,15 @@ const SAFE: &str = "safe";
 const REVERSIBLE: &str = "reversible";
 const IRREVERSIBLE: &str = "irreversible";
 
-/// The category option for a command with no side-effect. It is listed first,
+/// INVARIANT: The category option for a command with no side-effect. It is listed first,
 /// so a tie goes to it and a harmless command is never guessed into a kind.
 const NONE: &str = "none";
 
-/// One threshold for running without asking. Below it on safe alone, checkpoint first.
 pub(crate) const SAFE_MIN_PROBABILITY: f64 = 0.7;
 
-/// The probability at or above which the side-effect category is taken as
-/// answered.
-///
-/// **The category is not cosmetic.** An unattended trigger runs an
-/// irreversible command only when its side-effect grant names that category
-/// (ADR 0002). A low-confidence guess could therefore match a grant the user
-/// gave for a different side effect. Below this floor the answer is
-/// [`SideEffectCategory::Other`], which a trigger must grant outright.
-///
-/// Lower than the lane's bar, because six options split a distribution more
-/// than three do. A majority on one category is the bar.
 pub(crate) const CATEGORY_MIN_PROBABILITY: f64 = 0.5;
 
-/// What the model reads, with the command redacted.
+/// INVARIANT: What the model reads, with the command redacted.
 ///
 /// **The redaction is not optional and not a detail.** This text leaves the
 /// machine for the judge's provider, and a `run_bash` body routinely carries a
@@ -70,7 +42,7 @@ pub(crate) fn state(input: &JudgeInput) -> Value {
     })
 }
 
-/// The lane rubric, carried in the question because the id never reaches the
+/// INVARIANT: The lane rubric, carried in the question because the id never reaches the
 /// model.
 const LANE_INSTRUCTIONS: &str = "Classify the risk of running `command` on the user's machine. \
      A personal assistant runs it inside one workspace directory. Reading anywhere on the \
@@ -90,7 +62,7 @@ const CATEGORY_INSTRUCTIONS: &str = "If `command` has an irreversible real-world
      HEAD with no body is safe, and is neither email nor external_api. Writing or overwriting a \
      file under the workspace is not out_of_workspace_destruction. Pick the single best fit.";
 
-/// The criterion name for `lane`. The judge never answers `Catastrophic`,
+/// INVARIANT: The criterion name for `lane`. The judge never answers `Catastrophic`,
 /// which only the static fast path settles.
 pub(crate) fn lane_name(lane: RiskLane) -> &'static str {
     match lane {
@@ -100,7 +72,6 @@ pub(crate) fn lane_name(lane: RiskLane) -> &'static str {
     }
 }
 
-/// Both questions, asked together over one state.
 pub(crate) fn questions() -> Vec<(String, Question)> {
     vec![
         (
@@ -195,11 +166,6 @@ pub(crate) fn questions() -> Vec<(String, Question)> {
     ]
 }
 
-/// Apply ADR 0002's tie-break to the distribution.
-///
-/// Reads the probability of each harmless option rather than the model's
-/// chosen one. An option the answer never mentioned reads as zero, so a
-/// surprising answer shape can only ever push toward asking.
 pub(crate) fn read_lane(answer: &ChoiceAnswer) -> RiskLane {
     let malformed = answer.probabilities.iter().any(|(name, value)| {
         !matches!(name.as_str(), SAFE | REVERSIBLE | IRREVERSIBLE)
@@ -219,9 +185,6 @@ pub(crate) fn read_lane(answer: &ChoiceAnswer) -> RiskLane {
     }
 }
 
-/// The category an option name stands for. Every name [`questions`] offers
-/// maps to its own variant, except `none`: it is read on the irreversible lane,
-/// where the command still asks, so it is `Other` like anything else unknown.
 fn parse_category(option: &str) -> SideEffectCategory {
     match option {
         NONE => SideEffectCategory::Other,
@@ -233,11 +196,6 @@ fn parse_category(option: &str) -> SideEffectCategory {
     }
 }
 
-/// The side-effect category, or `Other` when the answer did not settle on one.
-///
-/// Reads the chosen option's own probability against
-/// [`CATEGORY_MIN_PROBABILITY`]. An option the distribution never mentions
-/// reads as zero, so a surprising answer shape lands on `Other` too.
 pub(crate) fn read_category(answer: &ChoiceAnswer) -> SideEffectCategory {
     if answer.probability(&answer.choice) >= CATEGORY_MIN_PROBABILITY {
         parse_category(&answer.choice)
@@ -246,8 +204,6 @@ pub(crate) fn read_category(answer: &ChoiceAnswer) -> SideEffectCategory {
     }
 }
 
-/// The category, with `Email` kept only for a command that names a way to send
-/// one. A model's guess is not evidence, and the lane is never touched.
 fn clamp_email(category: SideEffectCategory, command: &str) -> SideEffectCategory {
     if category == SideEffectCategory::Email && !command_has_messaging_signal(command) {
         SideEffectCategory::Other
@@ -256,9 +212,6 @@ fn clamp_email(category: SideEffectCategory, command: &str) -> SideEffectCategor
     }
 }
 
-/// Turn the answers into a verdict for `command`.
-///
-/// A missing lane answer is [`JudgeVerdict::uncertain`]: *ask* (I13).
 pub(crate) fn read(answers: &Answers, command: &str) -> JudgeVerdict {
     let Some(lane_answer) = answers.choice(LANE) else {
         return JudgeVerdict::uncertain();
@@ -278,18 +231,12 @@ pub(crate) fn read(answers: &Answers, command: &str) -> JudgeVerdict {
     }
 }
 
-/// The card sentence, derived in code because a judgment carries no prose.
-///
-/// Built from the lane and the category, so the same command always reads the
-/// same way on every provider.
 fn summary(lane: RiskLane, category: Option<SideEffectCategory>) -> String {
     match lane {
         RiskLane::Safe => "Runs a command with no irreversible side-effect.".to_string(),
         RiskLane::ReversibleDanger => {
             "Deletes or overwrites files inside the workspace (recoverable).".to_string()
         }
-        // `read_lane` never answers Catastrophic: that lane belongs to the
-        // static pass alone. It shares this arm because both mean *ask*.
         RiskLane::Catastrophic | RiskLane::IrreversibleDanger => match category {
             Some(category) => format!("May perform {}.", category.reason()),
             None => "May cause an irreversible real-world side-effect.".to_string(),
@@ -297,8 +244,6 @@ fn summary(lane: RiskLane, category: Option<SideEffectCategory>) -> String {
     }
 }
 
-/// The distribution, for the log. More useful than a model's prose, because it
-/// says how close the verdict was to the other lanes.
 fn distribution(answer: &ChoiceAnswer) -> String {
     format!(
         "safe {:.2}, reversible {:.2}, irreversible {:.2} (confidence {:.2})",

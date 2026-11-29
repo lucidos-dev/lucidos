@@ -2,7 +2,6 @@ use super::*;
 use crate::engine::event_bus::{Asked, EventBus, HookRefusal};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 
-/// Hold kinds this caller will send the agent back for.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HoldReentry {
     pub(crate) plan: bool,
@@ -21,61 +20,36 @@ impl HoldReentry {
     }
 }
 
-/// What a turn end did with the branch's work.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProposeOutcome {
-    /// The change is pending under this id.
     Proposed(Uuid),
-    /// The proposal hold keeps the branch, so nothing was proposed. The
-    /// commits stay on the branch for the turn end that clears the hold.
     Held(ProposalHold),
-    /// The turn did not finish, so its work stays unproposed (ADR 0400).
     Unfinished,
-    /// The thread's change waits in the landing lane under this id. It is
-    /// frozen, so the turn's work stays unproposed until it lands or fails.
     AwaitingLanding(Uuid),
-    /// An event hook refused the proposal, so the work stays unproposed as
-    /// `hook_refused` (ADR 0746).
     Refused(HookRefusal),
 }
 
-/// A proposal read against the branch's open change, before it is asked about.
 enum Proposal {
-    /// Nothing to record: the open change under this id already says it, or
-    /// it is set aside and no new work arrived.
     Unchanged(Uuid),
     Record(Box<ProposalRecord>),
 }
 
 struct ProposalRecord {
     change_id: Uuid,
-    /// The open change is set aside: bring it back, then record.
     brought_back: Option<(ThreadEvent, EventMeta)>,
-    /// An open change already existed, so the changes list must refresh.
     reproposed: bool,
     event: ThreadEvent,
     meta: EventMeta,
 }
 
-/// What withholding a turn end's work did with the branch's open change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenChangeAfterHold {
-    /// The turn committed past it, so it went back to unproposed work.
     Withdrawn,
-    /// It still carries all the work, so it stands as the branch's proposal.
     StillCarries(Uuid),
-    /// The branch had none, or it could not be read.
+    /// INVARIANT: The branch had none, or it could not be read.
     None,
 }
 
-/// Withhold a turn end's work, announcing `reason` when there is one (ADR
-/// 0400). An open change the turn committed past goes back to unproposed work
-/// first, set aside or not, or Apply would merge commits it never covered. One
-/// that still carries all the work stays, and nothing is announced. A failed
-/// withdrawal is an error, announced as nothing.
-///
-/// `branch_moved` is [`branch_moved_since_last_idle`]: an amend or an
-/// auto-commit can leave the files and the description unchanged.
 async fn withhold_work(
     bus: &EventBus,
     input: &ProposeChangeInput<'_>,
@@ -121,8 +95,6 @@ async fn withhold_work(
     Ok(open)
 }
 
-/// Announce an unfinished turn's work as withheld. Returns whether it
-/// withdrew an open change (see [`withhold_work`]).
 pub(crate) async fn withhold_unfinished_work(
     bus: &EventBus,
     input: &ProposeChangeInput<'_>,
@@ -133,7 +105,7 @@ pub(crate) async fn withhold_unfinished_work(
     Ok(open == OpenChangeAfterHold::Withdrawn)
 }
 
-/// Withdraw the open change of a turn that handed off, unannounced, and say
+/// INVARIANT: Withdraw the open change of a turn that handed off, unannounced, and say
 /// whether it withdrew one. The successor session carries the work, and its own
 /// turn end decides it. So a pending change goes back to unproposed work even
 /// when it still carries everything: nothing may offer Apply before that
@@ -169,7 +141,7 @@ pub async fn withhold_handed_off_work(
     Ok(true)
 }
 
-/// Whether the branch head moved since the thread's last idle recorded it. An
+/// INVARIANT: Whether the branch head moved since the thread's last idle recorded it. An
 /// open change covers the head of the idle that last proposed it. Engine idles
 /// that record no head are skipped. An unreadable head on either side counts
 /// as moved: that direction never lets Apply merge a stopped turn's commits.
@@ -200,13 +172,6 @@ pub(crate) async fn branch_moved_since_last_idle(
     }
 }
 
-/// The change the thread has waiting in the landing lane, if any. Its work is
-/// then withheld as `awaiting_landing`, and the change is neither withdrawn nor
-/// re-proposed: the lane lands exactly the snapshot it queued (ADR 0463). The
-/// withheld card is drawn only when the branch moved past that snapshot.
-///
-/// An unanswered read is an error. Proposing then could withdraw a queued
-/// change, so the turn end proposes nothing and the next one asks again.
 pub(crate) async fn withhold_for_landing(
     pool: &sqlx::PgPool,
     bus: &EventBus,
@@ -235,17 +200,12 @@ pub(crate) async fn withhold_for_landing(
     Ok(Some(member.change_id))
 }
 
-/// What the proposal hold did with a turn end's work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HoldOutcome {
-    /// Nothing holds the work, so it may be proposed.
     Clear,
-    /// The hold keeps the work, as [`withhold_work`] did it.
     Held(ProposalHold, OpenChangeAfterHold),
 }
 
-/// The proposal hold's verdict, announced when it keeps the branch: Apply
-/// would refuse such a change or harden it first, so it is never offered.
 pub(crate) async fn withhold_unready(
     pool: &sqlx::PgPool,
     bus: &EventBus,
@@ -255,6 +215,7 @@ pub(crate) async fn withhold_unready(
     let repo_root = Path::new(input.repo_root);
     let Some(hold) = read_proposal_hold(
         pool,
+        bus,
         input.thread_id,
         repo_root,
         input.branch_name,
@@ -276,7 +237,7 @@ pub(crate) async fn withhold_unready(
     Ok(HoldOutcome::Held(hold, open))
 }
 
-/// Send a pending or set-aside change back to unproposed work. Its branch
+/// INVARIANT: Send a pending or set-aside change back to unproposed work. Its branch
 /// keeps every commit.
 ///
 /// A failed emit is an error: the change would stay applicable over work it
@@ -300,7 +261,6 @@ pub async fn emit_change_withdrawn(
     Ok(())
 }
 
-/// Announce work a turn end left on the branch and did not propose.
 pub async fn emit_proposal_withheld(
     bus: &EventBus,
     thread_id: Uuid,
@@ -329,8 +289,6 @@ pub async fn emit_proposal_withheld(
     .await;
 }
 
-/// A lane batch's integration branch lands through the landing lane, whole,
-/// and is never anybody's change (ADR 0463).
 pub(crate) use crate::core::git::LANE_BRANCH_IS_NOT_A_CHANGE;
 
 fn refuse_lane_branch(
@@ -343,8 +301,6 @@ fn refuse_lane_branch(
 }
 
 impl LucidosEngine {
-    /// What a turn end does with its branch work (ADR 0400). A finished turn
-    /// proposes it; an unfinished one never does, and says so.
     pub async fn propose_turn_work(
         &self,
         input: ProposeChangeInput<'_>,
@@ -371,9 +327,6 @@ impl LucidosEngine {
         Ok(ProposeOutcome::Unfinished)
     }
 
-    /// Propose the branch's work, unless the proposal hold keeps it
-    /// ([`withhold_unready`]). If an open change already exists for this
-    /// branch, reuses its id instead of creating a duplicate.
     pub async fn propose_change(
         &self,
         input: ProposeChangeInput<'_>,
@@ -385,7 +338,6 @@ impl LucidosEngine {
         }
         match withhold_unready(&self.pool, &self.event_bus, &input, reentry).await? {
             HoldOutcome::Clear => {}
-            // Nothing new since it was proposed, so the open change stands.
             HoldOutcome::Held(_, OpenChangeAfterHold::StillCarries(id)) => {
                 return Ok(ProposeOutcome::Proposed(id));
             }
@@ -397,8 +349,6 @@ impl LucidosEngine {
             }
         }
 
-        // Asked before anything moves: a refusal must not discard a sibling
-        // change or bring back a set-aside one (ADR 0746).
         let proposal = self.prepare_proposal(&input).await?;
         let asked = match &proposal {
             Proposal::Unchanged(_) => None,
@@ -412,7 +362,7 @@ impl LucidosEngine {
             },
         };
 
-        // Reconcile the "a coding-agent thread has at most one open change"
+        // INVARIANT: Reconcile the "a coding-agent thread has at most one open change"
         // invariant BEFORE proposing on this branch: discard any open change
         // the thread still holds on a DIFFERENT branch (e.g. a merge-conflict
         // recovery re-ran on a fresh branch). Doing this *before* the
@@ -433,8 +383,6 @@ impl LucidosEngine {
         Ok(ProposeOutcome::Proposed(change_id))
     }
 
-    /// Withhold work an event hook refused to see proposed, as a proposal hold
-    /// withholds it: an open change the branch moved past is withdrawn.
     async fn withhold_refused_proposal(
         &self,
         input: &ProposeChangeInput<'_>,
@@ -462,18 +410,6 @@ impl LucidosEngine {
         Ok(ProposeOutcome::Refused(refusal))
     }
 
-    /// Record a correction to the branch's open change, WITHOUT the sibling
-    /// discard or the hook ask of [`propose_change`]. A correction proposes
-    /// nothing new, so it is a recording site (ADR 0746).
-    ///
-    /// Split out because `reconcile_emptied_pending_change` must correct a row
-    /// without resolving anything: routing it through `propose_change` would
-    /// first discard every OTHER pending change the thread holds — so
-    /// re-syncing an emptied change on branch A could silently discard a
-    /// sibling pending change on branch B that still holds real work, which is
-    /// exactly the "engine never resolves a change on the user's behalf" rule
-    /// (`cca058432`) this feature is built around. The sibling discard belongs
-    /// to a genuinely NEW proposal, not to a correction.
     async fn emit_change_correction(
         &self,
         input: ProposeChangeInput<'_>,
@@ -484,14 +420,6 @@ impl LucidosEngine {
         })
     }
 
-    /// Read `input` against the branch's open change. Reuse its `change_id`
-    /// when there is one, otherwise mint a new one. New work on a set-aside
-    /// change brings it back first (ADR 0328).
-    ///
-    /// Unchanged when no field differs. Without that, every CC end-of-turn
-    /// would re-emit identical events and inflate history. A proposal is always
-    /// finished work, so it clears an `incomplete` mark a row from before ADR
-    /// 0400 still carries.
     async fn prepare_proposal(
         &self,
         input: &ProposeChangeInput<'_>,
@@ -527,8 +455,6 @@ impl LucidosEngine {
                 || e.incomplete
         });
 
-        // Only new work brings a set-aside change back. A proposal that
-        // differs in its flags alone leaves the change where the user put it.
         let set_aside = existing
             .as_ref()
             .is_some_and(|e| e.status() == ChangeStatus::SetAside);
@@ -569,8 +495,6 @@ impl LucidosEngine {
         })))
     }
 
-    /// Record a prepared proposal. `asked` is the hooks' leave, `None` only for
-    /// a correction. A failed record is logged, as a lost re-emit always was.
     async fn record_proposal(
         &self,
         thread_id: Uuid,
@@ -620,9 +544,6 @@ impl LucidosEngine {
         record.change_id
     }
 
-    /// Whether an open change already names `branch_name`. An unanswered read
-    /// counts as no: a held idle then creates nothing, and the next idle asks
-    /// again.
     pub async fn branch_has_open_change(&self, branch_name: &str) -> bool {
         match self.changes().get_open_by_branch(branch_name).await {
             Ok(row) => row.is_some(),
@@ -637,24 +558,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Re-sync a pending change whose branch diff has since gone empty.
-    ///
-    /// The propose path keeps a pending change's `files` in step with git on
-    /// every clean idle — except when the list becomes EMPTY, because the
-    /// propose gate gives up before it gets there. The row then keeps claiming
-    /// files (and a restart) that the branch no longer has, so the Changes card
-    /// says "1 file · Requires engine restart" while the Diff button, which
-    /// runs a live `git diff`, renders "No changes" (real change `2cc8391f`: a
-    /// stray file was auto-committed on shutdown and a later commit on the same
-    /// branch deleted it). This closes that one-directional sync.
-    ///
-    /// Deliberately NOT a discard: the engine never resolves a change on the
-    /// user's behalf (commit `cca058432`). The change stays `pending` under its
-    /// original id, keeps its Diff/Discard buttons, and is simply honest about
-    /// containing nothing.
-    ///
-    /// The decision itself is [`should_reconcile_emptied_change`] — see its
-    /// truth table for the refusals and why each one is load-bearing.
     pub async fn reconcile_emptied_pending_change(
         &self,
         thread_id: Uuid,
@@ -711,10 +614,6 @@ impl LucidosEngine {
             existing.id,
             existing.file_count
         );
-        // `emit_change_correction`, NOT `propose_change`: the latter first
-        // discards every other pending change the thread holds, which would
-        // turn this correction into a resolution of a sibling change that may
-        // still hold real work. It broadcasts the corrected row itself.
         if let Err(e) = self
             .emit_change_correction(ProposeChangeInput {
                 thread_id,
@@ -737,13 +636,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Emit the harden boundary event then queue AUTO_HARDEN_MESSAGE on a live
-    /// agent session. Emit-before-send guarantees the panel sits above any
-    /// CodingAgentTextStreamed events CC produces in response. The receiver is
-    /// answered when the turn that reads the message ends.
-    ///
-    /// The boundary event is stamped engine-origin internally (see
-    /// `emit_missing_hardening_detected`), so callers don't pass an actor.
     pub async fn request_hardening_in_session(
         &self,
         thread_id: Uuid,
@@ -759,12 +651,6 @@ impl LucidosEngine {
         )
     }
 
-    /// Start the hardening run for work held for `hardening_missing`, which
-    /// the Not ready strip's **Harden** asks for. A live session gets the
-    /// hold's nudge. Otherwise the thread resumes with the harden message, as
-    /// Continue resumes one. Either way its turn end proposes through the
-    /// normal floor. No apply runs, so it emits no `MissingHardeningDetected`,
-    /// which marks an apply's hardening phase.
     pub async fn harden_held_work(
         &self,
         thread_id: Uuid,
@@ -795,9 +681,6 @@ impl LucidosEngine {
         Ok(())
     }
 
-    /// Tell a live agent why its turn-end proposal was held, and how to clear
-    /// the hold. The `PromptInjected` anchor starts the exchange its reply
-    /// groups under, as an event-wait re-entry does.
     pub async fn nudge_held_proposal_in_session(
         &self,
         thread_id: Uuid,
@@ -810,8 +693,6 @@ impl LucidosEngine {
         };
 
         let origin = MessageOrigin::engine(match hold {
-            // Handed-up or carried work is finished, and a plan-only branch
-            // awaits the user: nothing to send the agent back for.
             ProposalHold::Plan(PlanHold::PlanOnlyAwaitingApproval)
             | ProposalHold::IntegratedIntoParent
             | ProposalHold::CarriedBySuccessor => return Ok(()),
@@ -859,7 +740,7 @@ impl LucidosEngine {
     }
 }
 
-/// Should an existing pending change be re-synced to zero files?
+/// INVARIANT: Should an existing pending change be re-synced to zero files?
 ///
 /// `existing_row` is the pending row's `(file_count, requires_restart)` — the
 /// two fields the reconcile rewrites. `branch_diff` is
@@ -897,8 +778,6 @@ pub(crate) fn should_reconcile_emptied_change(
 mod tests {
     use super::should_reconcile_emptied_change;
 
-    /// A lane thread's integration branch is never proposed: not by its own
-    /// turn end, an Apply Now on it, or a recovery sweep.
     #[test]
     fn a_lane_branch_is_never_proposed() {
         let input = |branch| super::ProposeChangeInput {
@@ -922,31 +801,22 @@ mod tests {
         paths.iter().map(|p| p.to_string()).collect()
     }
 
-    /// The incident shape: the row claims a file (and a restart), git says the
-    /// branch's commits cancel out.
     #[test]
     fn reconciles_a_row_that_still_claims_files() {
         assert!(should_reconcile_emptied_change((1, true), Ok(&[])));
         assert!(should_reconcile_emptied_change((3, false), Ok(&[])));
     }
 
-    /// A restart flag with no files is just as much of a lie as a file count —
-    /// the card renders "Requires engine restart" and Apply reads "Apply*".
     #[test]
     fn reconciles_a_zero_file_row_that_still_demands_a_restart() {
         assert!(should_reconcile_emptied_change((0, true), Ok(&[])));
     }
 
-    /// Idempotence: an already-reconciled row must not re-emit
-    /// `ChangeProposed` on every subsequent idle of the same diffless branch.
     #[test]
     fn already_reconciled_row_is_left_alone() {
         assert!(!should_reconcile_emptied_change((0, false), Ok(&[])));
     }
 
-    /// Zeroing on a git failure would destroy the file list of work that is
-    /// still on the branch — a missing ref, a timeout, and a spawn failure all
-    /// arrive here as `Err`.
     #[test]
     fn git_failure_never_zeroes_the_row() {
         assert!(!should_reconcile_emptied_change(
@@ -955,8 +825,6 @@ mod tests {
         ));
     }
 
-    /// A branch that still has a diff belongs to the ordinary propose path,
-    /// which rewrites the row with the real list.
     #[test]
     fn branch_with_files_is_left_to_the_propose_path() {
         assert!(!should_reconcile_emptied_change(

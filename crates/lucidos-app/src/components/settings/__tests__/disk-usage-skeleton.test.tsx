@@ -72,3 +72,20 @@ it('clears the worktree slots when the inventory lands, while the summary still 
   expect(host.textContent).toContain('No worktrees on disk');
   expect(host.querySelector('.disk-usage-row')).toBeNull();
 });
+
+it('checks whether cleanup is still running when revisiting a cached inventory', async () => {
+  const summary = {
+    free_bytes: 1, total_bytes: 2, workspace_data_bytes: 0,
+    soft_threshold_bytes: 0, hard_threshold_bytes: 0, recommended_cleanup_running: true,
+  };
+  await answer('worktrees', { worktrees: [] });
+  await answer('summary', summary);
+  expect(host.textContent).toContain('Cleanup in progress');
+
+  act(() => render(null, host));
+  answers.clear();
+  act(() => render(<DiskUsagePage />, host));
+  expect([...answers.keys()]).toEqual(['summary']);
+  await answer('summary', { ...summary, recommended_cleanup_running: false });
+  expect(host.textContent).not.toContain('Cleanup in progress');
+});

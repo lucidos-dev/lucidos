@@ -215,6 +215,7 @@ pub struct ListThreadSummariesQuery {
     pub limit: Option<i64>,
     #[serde(default)]
     pub parent: Option<String>,
+    pub parents: Option<String>,
     #[serde(default)]
     pub has_draft: Option<bool>,
     #[serde(default)]
@@ -285,6 +286,18 @@ fn parse_thread_id_param(
     }
 }
 
+fn parse_parents(
+    q: &ListThreadSummariesQuery,
+) -> Result<Option<Vec<uuid::Uuid>>, (StatusCode, String)> {
+    use crate::api::batch_query::{exclusive, parse_ids};
+
+    exclusive("parent", q.parent.is_some(), "parents", q.parents.is_some())?;
+    match q.parents.as_deref() {
+        Some(raw) => parse_ids("parents", raw).map(Some),
+        None => parse_thread_id_param(&q.parent, "parent").map(|id| id.map(|id| vec![id])),
+    }
+}
+
 fn canonical_source_filter_value(value: String) -> String {
     match value.as_str() {
         "coding-agent" => "claude_code".to_string(),
@@ -310,7 +323,7 @@ pub(in crate::api) async fn list_thread_summaries(
     Query(q): Query<ListThreadSummariesQuery>,
 ) -> Result<Json<Vec<ThreadSummary>>, (StatusCode, String)> {
     let sources = parse_source_filter(&q.source);
-    let parent = parse_thread_id_param(&q.parent, "parent")?;
+    let parents = parse_parents(&q)?;
     refuse_retired_filters(&q)?;
     let statuses = parse_status_filter(&q)?;
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
@@ -320,7 +333,7 @@ pub(in crate::api) async fn list_thread_summaries(
         .list_thread_summaries(ThreadSummaryFilters {
             status: status_filter(q.active, &statuses),
             sources: sources.as_deref(),
-            parent,
+            parents: parents.as_deref(),
             has_draft: q.has_draft,
             change_state: q.change_state,
             limit,
@@ -440,7 +453,7 @@ pub(in crate::api) async fn count_thread_summaries(
     Query(q): Query<ListThreadSummariesQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let sources = parse_source_filter(&q.source);
-    let parent = parse_thread_id_param(&q.parent, "parent")?;
+    let parents = parse_parents(&q)?;
     refuse_retired_filters(&q)?;
     let statuses = parse_status_filter(&q)?;
     let count = state
@@ -449,7 +462,7 @@ pub(in crate::api) async fn count_thread_summaries(
         .count_thread_summaries(ThreadSummaryFilters {
             status: status_filter(q.active, &statuses),
             sources: sources.as_deref(),
-            parent,
+            parents: parents.as_deref(),
             has_draft: q.has_draft,
             change_state: q.change_state,
             limit: 0,
@@ -612,6 +625,7 @@ mod tests {
             source: None,
             limit: None,
             parent: None,
+            parents: None,
             has_draft: None,
             change_state: None,
             has_diff: None,

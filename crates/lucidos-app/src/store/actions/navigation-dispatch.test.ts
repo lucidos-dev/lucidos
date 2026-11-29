@@ -13,7 +13,7 @@ it('preserves browser activation for URL opening and new-chat focus while cold',
   handleNavigationRequest(url, { source: 'a thread' });
   handleNavigationRequest(compose);
   expect(m.url).toHaveBeenCalledWith(url, 'a thread');
-  expect(m.compose).toHaveBeenCalledWith(compose, undefined);
+  expect(m.compose).toHaveBeenCalledWith(compose, undefined, undefined);
   expect(m.preload).not.toHaveBeenCalled();
 });
 
@@ -32,4 +32,13 @@ it('forwards a warm destination synchronously', () => {
   handleNavigationRequest({ target: 'files' });
   expect(m.navigate).toHaveBeenCalledOnce();
   expect(m.preload).not.toHaveBeenCalled();
+});
+
+it('ignores a superseded OS notification after the navigation code loads', async () => {
+  const controller = new AbortController();
+  const navigation = handleNavigationRequest({ target: 'triggers' }, { notificationSignal: controller.signal });
+  controller.abort();
+  await navigation;
+  expect(m.navigate).not.toHaveBeenCalled();
+  expect(m.toast).not.toHaveBeenCalled();
 });

@@ -49,6 +49,22 @@ fn unreachable(policy: &Policy, env: &BTreeMap<String, String>) -> Vec<String> {
     failures
 }
 
+fn strip_outer_pi_profile(
+    env: &mut BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+    agent_dir: &Path,
+) {
+    if !overrides.contains_key("PI_CODING_AGENT_DIR") {
+        env.remove("PI_CODING_AGENT_DIR");
+    }
+    if let Some(path) = env.get_mut("PATH") {
+        let kept = std::env::split_paths(path).filter(|entry| !entry.starts_with(agent_dir));
+        if let Ok(joined) = std::env::join_paths(kept) {
+            *path = joined.to_string_lossy().into_owned();
+        }
+    }
+}
+
 pub fn assert_spawn_env_reachable(
     workspace: &Path,
     overrides: impl IntoIterator<Item = (String, String)>,
@@ -56,7 +72,10 @@ pub fn assert_spawn_env_reachable(
     let overrides: BTreeMap<_, _> = overrides.into_iter().collect();
     assert!(overrides.contains_key(crate::core::LUCIDOS_DATABASE_URL));
     let mut env: BTreeMap<_, _> = std::env::vars().collect();
-    env.extend(overrides);
+    env.extend(overrides.clone());
+    if let Some(agent_dir) = std::env::var_os("PI_CODING_AGENT_DIR") {
+        strip_outer_pi_profile(&mut env, &overrides, Path::new(&agent_dir));
+    }
     let url = &env[crate::core::LUCIDOS_DATABASE_URL];
     let policy = policy_for_database(
         workspace,
@@ -92,4 +111,28 @@ pub fn assert_spawn_env_reachable(
         hidden.join("new-handle").to_string_lossy().into_owned(),
     );
     assert!(unreachable(&policy, &env).contains(&"LUCIDOS_NEW_HANDLE".to_string()));
+}
+
+#[test]
+fn strip_outer_pi_profile_removes_only_pi_profile_handles() {
+    let profile = PathBuf::from("/tmp/home/.lucidos/pi/profiles/thread/agent");
+    let pi_bin = profile.join("bin");
+    let other_bin = PathBuf::from("/usr/local/bin");
+    let mut env = BTreeMap::from([
+        (
+            "PI_CODING_AGENT_DIR".to_string(),
+            profile.to_string_lossy().into_owned(),
+        ),
+        (
+            "PATH".to_string(),
+            std::env::join_paths([&pi_bin, &other_bin])
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ]);
+    strip_outer_pi_profile(&mut env, &BTreeMap::new(), &profile);
+    assert!(!env.contains_key("PI_CODING_AGENT_DIR"));
+    let paths: Vec<_> = std::env::split_paths(&env["PATH"]).collect();
+    assert_eq!(paths, vec![other_bin]);
 }

@@ -3,7 +3,9 @@ export { isTransportError, retryTransportRead } from '../../../../../packages/lu
 import { bindSourceGeneration, sourceGeneration } from '../../utils/restoreSourceGeneration';
 import { effect } from '@preact/signals';
 import { engineRestarting } from '../../store/store';
-import { BASE_PATH } from '../../utils/basePath';
+import { BASE_PATH, REMOTE_GATEWAY, WORKSPACE_ID, workspaceRouteSegment } from '../../utils/basePath';
+import { replaceDocument } from '../../utils/documentNavigation';
+import { mismatchPickerHref, readWorkspaceClientMismatch } from '../../utils/workspaceClientMismatch';
 import { deviceIdHeader } from '../../utils/deviceIdHeader';
 import { registrationToAwait } from '../../utils/deviceRegistration';
 import { clampText } from '../../utils/clampText';
@@ -170,7 +172,9 @@ function errorReason(res: Response, text: string, json: unknown): string {
   return statusPhrase(res);
 }
 
-export async function throwIfNotOk(res: Response): Promise<void> {
+let routingToMismatch = false;
+
+export async function throwIfNotOk(res: Response, { routeMismatch = true } = {}): Promise<void> {
   if (res.ok) return;
   const text = await res.text().catch(() => '');
   let json: unknown;
@@ -178,6 +182,13 @@ export async function throwIfNotOk(res: Response): Promise<void> {
     try {
       json = JSON.parse(text);
     } catch {  }
+  }
+  if (routeMismatch && res.status === 426 && REMOTE_GATEWAY && !routingToMismatch) {
+    const mismatch = readWorkspaceClientMismatch(json);
+    if (mismatch && workspaceRouteSegment(mismatch.route) === WORKSPACE_ID) {
+      routingToMismatch = true;
+      replaceDocument(mismatchPickerHref(mismatch));
+    }
   }
   throw new ApiError(
     res.status,

@@ -1,16 +1,3 @@
-//! The *main check* (ADR 0464): after a landing moves `main`, the engine runs
-//! the engine suite and every e2e suite on GitHub against a stripped copy
-//! of `main`. It gates nothing. One check runs at a time, and the next covers
-//! everything that landed meanwhile, including while red. One repair owns the
-//! findings and waits for idle capacity before its first prompt.
-//!
-//! - `state`: the pure scheduler.
-//! - `runner`: the child that runs `scripts/main-check.sh`.
-//! - `fix_thread`: the red check's fix thread, its title and prompt.
-//! - `recovery`: the check rebuilt from events after a restart.
-//! - `snapshot`: the check as clients see it.
-//! - `driver`: the task that runs it all, one message at a time.
-
 mod admission;
 mod driver;
 mod fix_thread;
@@ -41,16 +28,12 @@ pub use crate::engine::thread_events::main_check::{
     MainCheckSetting, MainRepairStartedBy, RedCloseReason,
 };
 
-/// The check script, relative to the repository root.
 const MAIN_CHECK_SCRIPT: &str = "scripts/main-check.sh";
 
-/// The event types [`landing_of`] reads a landing from. The landing feed
+/// INVARIANT: The event types [`landing_of`] reads a landing from. The landing feed
 /// replays only these after a lag.
 const LANDING_EVENT_TYPES: [&str; 3] = ["ChangeApplied", "MainFollowed", "RemoteChangesLanded"];
 
-/// What a bus event tells the main check: a `ChangeApplied` with a landing
-/// merge is a Lucidos-source change that moved `main`, and only the landing
-/// lane records one. A `MainFollowed` is another gateway's landing.
 pub(crate) fn landing_of(event: &BusEvent) -> Option<MainCheckMsg> {
     match event {
         BusEvent::Thread {
@@ -77,8 +60,6 @@ pub(crate) fn landing_of(event: &BusEvent) -> Option<MainCheckMsg> {
     }
 }
 
-/// Hand `notify` every landing one read of the bus carries, including what a
-/// lag dropped. `false` once the bus closes.
 async fn forward_landings(
     received: Result<EmittedEvent, RecvError>,
     replay: &mut LagReplay,
@@ -95,15 +76,13 @@ async fn forward_landings(
 }
 
 impl LucidosEngine {
-    /// Hand a message to the main check. A closed channel drops it: recovery
-    /// rebuilds the check from events at the next start.
     pub(crate) fn notify_main_check(&self, msg: MainCheckMsg) {
         if self.main_check_tx.send(msg).is_err() {
             log_legacy!("[MainCheck] driver gone, dropping a message");
         }
     }
 
-    /// Evaluate coverage before carrying a certificate into a landing.
+    /// INVARIANT: Evaluate coverage before carrying a certificate into a landing.
     pub(crate) async fn main_check_covers_landing(&self) -> bool {
         match crate::core::prefs::MAIN_CHECK.try_read(self.pool()).await {
             Ok(Some(setting)) if setting == "another-host" => true,
@@ -121,7 +100,6 @@ impl LucidosEngine {
         }
     }
 
-    /// The main check as clients see it, as the driver last published it.
     pub fn main_check_snapshot(&self) -> MainCheckSnapshot {
         match self.main_check_snapshot.read() {
             Ok(snapshot) => snapshot.clone(),
@@ -129,8 +107,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Close the red check for the maintainer. `Err` when the driver stopped
-    /// before it answered; the inner `Err` when no red is open.
     pub async fn close_main_check_red(
         &self,
         actor: Option<MessageOrigin>,
@@ -153,8 +129,6 @@ impl LucidosEngine {
             .map_err(|_| "The main check stopped before it answered.".to_string())
     }
 
-    /// Start the main check's driver and the bus subscriber that feeds it
-    /// landings. Spawned once at engine startup.
     pub fn start_main_check_driver(self: &Arc<Self>) {
         let rx = crate::engine::MAIN_CHECK_RX.with(|cell| cell.borrow_mut().take());
         let Some(mut rx) = rx else {
@@ -246,7 +220,7 @@ impl LucidosEngine {
                             engine.notify_main_check(MainCheckMsg::SampleWork);
                         }
                     }
-                    // A dropped frame may have been a setting change, and a
+                    // INVARIANT: A dropped frame may have been a setting change, and a
                     // re-read of an unchanged setting does nothing.
                     Err(RecvError::Lagged(_)) => {
                         engine.notify_main_check(MainCheckMsg::SettingChanged);
@@ -258,8 +232,6 @@ impl LucidosEngine {
         });
     }
 
-    /// Feed the driver every landing the bus announces. A lag replays the
-    /// landings it dropped, so a fix landing still reaches its red.
     fn start_main_check_landing_feed(self: &Arc<Self>) {
         let (mut rx, mut replay) = LagReplay::subscribe(
             &self.event_bus,
@@ -276,13 +248,10 @@ impl LucidosEngine {
         });
     }
 
-    /// Rebuild the main check from events after a restart.
     pub fn recover_main_check(&self) {
         self.notify_main_check(MainCheckMsg::Restore);
     }
 
-    /// Stop the running check's child at shutdown. The next start reattaches
-    /// to a run on record, and abandons a check whose run is not.
     pub async fn stop_main_check(&self) {
         self.main_check_runner.stop().await;
     }
@@ -292,7 +261,6 @@ impl LucidosEngine {
 #[path = "integration_tests.rs"]
 mod integration_tests;
 
-/// Resumes, successors and child work inherit the durable repair's build class.
 pub async fn repair_build_class(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,

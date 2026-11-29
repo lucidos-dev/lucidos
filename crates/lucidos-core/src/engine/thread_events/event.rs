@@ -24,6 +24,51 @@ pub enum BackgroundWaitTiming {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodingAgentCommand {
+    Mcp,
+    Login,
+}
+
+impl CodingAgentCommand {
+    pub fn from_prompt(text: &str) -> Option<Self> {
+        match text.trim_end() {
+            "/mcp" => Some(Self::Mcp),
+            "/login" => Some(Self::Login),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodingAgentMcpServerStatus {
+    pub name: String,
+    pub status: String,
+    pub needs_sign_in: bool,
+}
+
+/// Why a thread terminal ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalExitCause {
+    Exited,
+    Killed,
+    Archived,
+    Discarded,
+    Deleted,
+    IdleTimeout,
+    Disabled,
+    EngineStopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum AgentSignInTarget {
+    McpServer { name: String },
+    ModelLogin,
+}
+
 /// INVARIANT: Initial restored composer, inserted only when its fresh destination is absent.
 /// The generation fences requests delayed across another workspace restore.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -674,6 +719,12 @@ pub enum ThreadEvent {
         reason: String,
     },
 
+    /// A visible starter awaiting admission through an event hook.
+    HookStartParked {
+        starter_id: uuid::Uuid,
+        starter: Value,
+    },
+
     ThreadTitleGenerated {
         title: String,
     },
@@ -1159,6 +1210,55 @@ pub enum ThreadEvent {
         delivered_event_id: Option<uuid::Uuid>,
     },
 
+    CodingAgentCommandReceived {
+        text: String,
+        agent: CodingAgent,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        user_image_hashes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_id: Option<String>,
+    },
+    CodingAgentCommandAnswered {
+        agent: CodingAgent,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        servers: Option<Vec<CodingAgentMcpServerStatus>>,
+    },
+    CodingAgentMcpStatusesReported {
+        agent: CodingAgent,
+        servers: Vec<CodingAgentMcpServerStatus>,
+    },
+    /// No longer emitted: a sign-in need posts a terminal suggestion (ADR
+    /// 0820). Kept so recorded events still load.
+    AgentSignInNeeded {
+        agent: CodingAgent,
+        target: AgentSignInTarget,
+        #[serde(default, skip_serializing_if = "is_false")]
+        gateway: bool,
+    },
+    // INVARIANT: Thread terminal lifecycle (ADR 0820). Metadata only: no
+    // event ever holds a byte of terminal input or output.
+    TerminalOpened {
+        terminal_id: uuid::Uuid,
+    },
+    TerminalExited {
+        terminal_id: uuid::Uuid,
+        cause: TerminalExitCause,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        duration_secs: u64,
+    },
+    // INVARIANT: A terminal suggestion (ADR 0820). `command` is one line of
+    // printable text, validated by `terminal_suggestion::validate` before emit.
+    TerminalCommandSuggested {
+        suggestion_id: uuid::Uuid,
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+
     // INVARIANT: Interactive (persisted)
     //
     // *Form requests*: the agent asked the user to act on something it put in
@@ -1187,6 +1287,12 @@ pub enum ThreadEvent {
         payload: String,
     },
     OAuthAuthorizationRequested {
+        request_id: uuid::Uuid,
+        payload: String,
+    },
+    /// No longer emitted: sign-in is a terminal suggestion (ADR 0820). Kept
+    /// so recorded events still load, and render as ended rows.
+    AgentSignInRequested {
         request_id: uuid::Uuid,
         payload: String,
     },
@@ -1235,6 +1341,8 @@ pub enum ThreadEvent {
         owner_approval: Option<OwnerApproval>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_request: Option<crate::engine::thread_events::permission::PermissionRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_input: Option<Box<crate::core::event_hooks::HookInputCard>>,
     },
     /// INVARIANT: A *queued card*: a `UserQuestionAsked` that arrived while the thread
     /// already had an open card. The EventBus records it under this type, so
@@ -1255,6 +1363,8 @@ pub enum ThreadEvent {
         owner_approval: Option<OwnerApproval>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_request: Option<crate::engine::thread_events::permission::PermissionRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_input: Option<Box<crate::core::event_hooks::HookInputCard>>,
     },
     UserQuestionAnswered {
         #[serde(default, skip_serializing_if = "Option::is_none")]

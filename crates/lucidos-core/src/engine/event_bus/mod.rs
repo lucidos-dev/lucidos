@@ -20,7 +20,11 @@ enum ThreadAppendEffect {
     Mutation(ThreadMutation),
     TriggerWrite(Box<SystemEvent>),
     /// The domain events an allowing *event hook* returned (ADR 0746).
-    HookReturned(Vec<SystemEvent>),
+    HookReturned {
+        events: Vec<SystemEvent>,
+        parked: Option<parked_hook_start::ParkedHookDisposition>,
+    },
+    ParkHookStart(Box<ParkHookStart>),
 }
 
 use async_trait::async_trait;
@@ -404,7 +408,7 @@ pub enum BusEvent {
 
 #[path = "../event_bus_system_event.rs"]
 mod system_event;
-pub use system_event::{ArtifactWriter, SystemEvent};
+pub use system_event::{ArtifactWriter, SubThreadCardKind, SystemEvent};
 
 mod auto_resume_hold;
 pub(crate) use auto_resume_hold::AutoResumeHolds;
@@ -419,13 +423,17 @@ pub use {
 };
 
 mod append_horizon;
+const CARD_TOPOLOGY_LOCK: i64 = i64::from_be_bytes(*b"cardtree");
+
 pub(crate) mod card_slot;
 pub use card_slot::{prompt_resolution_id, CardSlotTaken};
 mod diagnostic_bundles;
 mod domain_events;
 mod draft_submission;
 mod hook_gate;
+mod parked_hook_start;
 pub use hook_gate::{Asked, HookRefusal};
+pub use parked_hook_start::ParkHookStart;
 mod internal_faults;
 mod ordinary_submission;
 pub mod spend_cap;
@@ -1812,12 +1820,45 @@ impl EventBus {
         // Validate's row locks must never be held by a transaction waiting here.
         Self::lock_thread_append(&mut tx, thread_id).await?;
 
+        if events
+            .iter()
+            .any(|(event, _)| matches!(event, ThreadEvent::ChildThreadDetached { .. }))
+        {
+            Self::lock_card_topology_for_removal(&mut tx).await?;
+        } else if events
+            .iter()
+            .any(|(event, _)| card_slot::can_open_card(event))
+        {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+                .bind(CARD_TOPOLOGY_LOCK)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        match &effect {
+            Some(ThreadAppendEffect::ParkHookStart(start)) => {
+                if !start.save(&mut tx, thread_id).await? {
+                    return Ok(None);
+                }
+            }
+            Some(ThreadAppendEffect::HookReturned {
+                parked: Some(parked),
+                ..
+            }) => {
+                if !parked.commit(&mut tx, thread_id).await? {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+
         // A prompt resolved in the same atomic emit is a record, not a card.
         let resolved_in_batch: Vec<String> = events
             .iter()
             .filter_map(|(te, _)| card_slot::prompt_resolution_id(te).map(str::to_string))
             .collect();
         let mut staged = Vec::with_capacity(events.len());
+        let mut card_openings = Vec::new();
         for (mut te, meta) in events {
             let event_id = meta.event_id.unwrap_or_else(Uuid::new_v4);
 
@@ -1906,21 +1947,49 @@ impl EventBus {
 
             // A human message is taken back or consumed, never both.
             crate::engine::consumption_claim::check(&mut tx, thread_id, &te, &meta).await?;
+            if matches!(
+                te,
+                ThreadEvent::MessageReceived { .. } | ThreadEvent::TriggerStarted { .. }
+            ) {
+                parked_hook_start::check_starter(&mut tx, thread_id, event_id).await?;
+            }
 
             if let ThreadEvent::QueuedMessageRemoved {
                 removed_message_id,
-                restore_to_compose: true,
+                restore_to_compose,
                 compose,
             } = &mut te
             {
-                *compose = Some(Box::new(
-                    crate::engine::consumption_claim::restore_accepted_input(
-                        &mut tx,
-                        thread_id,
-                        *removed_message_id,
-                    )
-                    .await?,
-                ));
+                if crate::engine::consumption_claim::was_removed(
+                    &mut *tx,
+                    thread_id,
+                    *removed_message_id,
+                )
+                .await?
+                {
+                    // A Stop may have restored the input before the hook settled it.
+                    if matches!(
+                        &effect,
+                        Some(ThreadAppendEffect::HookReturned {
+                            parked: Some(parked_hook_start::ParkedHookDisposition::Fail(_)),
+                            ..
+                        })
+                    ) {
+                        continue;
+                    }
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                if *restore_to_compose {
+                    *compose = Some(Box::new(
+                        crate::engine::consumption_claim::restore_accepted_input(
+                            &mut tx,
+                            thread_id,
+                            *removed_message_id,
+                        )
+                        .await?,
+                    ));
+                }
             }
 
             // A sighting counts only for the request the client saw
@@ -2195,6 +2264,13 @@ impl EventBus {
                     }
                 }
             }
+            if let Some(kind) =
+                card_slot::first_opening(&mut tx, thread_id, event_id, &te, &resolved_in_batch)
+                    .await?
+            {
+                card_openings.push((event_id, kind));
+            }
+
             staged.push(StagedThreadEvent {
                 event_id,
                 seq,
@@ -2207,14 +2283,53 @@ impl EventBus {
             });
         }
 
-        let system_events = match effect {
-            Some(ThreadAppendEffect::TriggerWrite(event)) => vec![*event],
-            Some(ThreadAppendEffect::HookReturned(events)) => events,
-            Some(ThreadAppendEffect::Mutation(mutation)) => {
-                mutation(&mut tx).await?;
-                Vec::new()
+        let mut system_events = Vec::new();
+        if !card_openings.is_empty() {
+            use crate::engine::question_park_sql::{
+                open_posted_card_sql, unresolved_permission_prompt_sql,
+            };
+            // Read the final state of the atomic batch. This excludes questions
+            // answered or overtaken within the batch as well as settled prompts.
+            let ancestors =
+                projection::propagation::card_ancestor_edges(&mut tx, thread_id).await?;
+            if !ancestors.is_empty() {
+                let open: Vec<Uuid> = sqlx::query_scalar(&format!(
+                    "SELECT c.id FROM events c WHERE c.id = ANY($1)
+                     AND ({} OR {})",
+                    open_posted_card_sql("c", "c.aggregate_id"),
+                    unresolved_permission_prompt_sql("c"),
+                ))
+                .bind(card_openings.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+                .fetch_all(&mut *tx)
+                .await?;
+                for (source_event_id, card_kind) in card_openings {
+                    if open.contains(&source_event_id) {
+                        system_events.extend(ancestors.iter().map(
+                            |&(ancestor_thread_id, child_thread_id)| {
+                                SystemEvent::SubThreadCardOpened {
+                                    ancestor_thread_id,
+                                    child_thread_id,
+                                    source_thread_id: thread_id,
+                                    source_event_id,
+                                    card_kind,
+                                }
+                            },
+                        ));
+                    }
+                }
             }
-            None => Vec::new(),
+        }
+        let mutation = match effect {
+            Some(ThreadAppendEffect::TriggerWrite(event)) => {
+                system_events.push(*event);
+                None
+            }
+            Some(ThreadAppendEffect::HookReturned { events, .. }) => {
+                system_events.extend(events);
+                None
+            }
+            Some(ThreadAppendEffect::Mutation(mutation)) => Some(mutation),
+            Some(ThreadAppendEffect::ParkHookStart(_)) | None => None,
         };
         let mut system_rows = Vec::with_capacity(system_events.len());
         for event in system_events {
@@ -2230,6 +2345,9 @@ impl EventBus {
                 )
                 .await?;
             system_rows.push((event_id, seq, event));
+        }
+        if let Some(mutation) = mutation {
+            mutation(&mut tx).await?;
         }
 
         // === Phase: PostCommit ===
@@ -2255,10 +2373,15 @@ impl EventBus {
             // an acceptance envelope never releases a recording barrier. A
             // removal releases it too: that input will never record.
             let settled_input = match &s.event {
+                ThreadEvent::UserQuestionAsked {
+                    hook_input: Some(input),
+                    ..
+                } => input.starter_id,
                 ThreadEvent::MessageReceived { .. }
                 | ThreadEvent::UserQuestionAnswered { .. }
                 | ThreadEvent::CodingAgentUserMessageSent { .. }
                 | ThreadEvent::PromptInjected { .. }
+                | ThreadEvent::CodingAgentCommandReceived { .. }
                 | ThreadEvent::UserOnlyMessagePosted { .. } => Some(s.event_id),
                 ThreadEvent::QueuedMessageRemoved {
                     removed_message_id, ..
@@ -2512,6 +2635,18 @@ impl EventBus {
         .fetch_optional(&mut **tx)
         .await?;
         Ok(row.is_some_and(|parent| parent != Some(parent_id)))
+    }
+
+    /// Serialize edge removal with card admission before either path locks
+    /// summary rows. Concurrent card openings share the lock.
+    pub async fn lock_card_topology_for_removal(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(CARD_TOPOLOGY_LOCK)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
     }
 
     /// Lock what a move to top level writes, and report whether `child_id`

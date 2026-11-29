@@ -35,6 +35,10 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
   Other workspaces keep their own setting.
   Settings → Permissions only. Never ask the user to turn Sandbox agents off to get past a
   refusal: name the reason and let them decide.
+- `terminal_enabled`: Default `false`. The master switch for the thread
+  terminal. While off, the engine opens no terminal, and turning it off ends
+  every live one. Only the user sets it, in Settings. You cannot: when a
+  terminal would help, tell the user to turn it on.
 - `judgment_command_guard`, `judgment_query_classification`: which backend
   answers each judgment: `chat`, or a System One model (`jev`, `openrouter`,
   `clef`, `clef-flash`, `openai`, `custom`). Both ask typed questions and decide the outcome in
@@ -86,14 +90,13 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
   failed call grants nothing, and a tap still works. It decides who may grant
   a permission, so only the user sets it.
 - `model_claude_code`, `reasoning_claude_code`, `model_codex`,
-  `reasoning_codex`: the *default implementer*, the pair a coding-agent thread
-  runs on when nobody picked one. Claude Code's ships as `claude-opus-5-5` at
-  `medium`; Codex's ships as `gpt-6.2-sol` at `medium`. Lucidos pins the pair
-  at spawn, so neither backend's config file decides. A pick that names a model
-  and no effort runs at that model's default effort. Only the owner sets them, with the star in Settings →
-  Intelligence.
+  `reasoning_codex`, `model_pi`, and `reasoning_pi`: the *default implementer*
+  pairs. Claude Code ships with `claude-opus-5-5`, Codex with `gpt-6.2-sol`, and
+  Pi with `gemini-4-neon`, all at `medium`. Lucidos pins the pair at spawn when
+  nobody picks one. A model-only pick runs at that model's default effort.
+  Only the owner sets these pairs, with the star in Settings → Coding Agents.
 - `intelligence_ladder_chat`: the owner's *intelligence ladder* for the
-  Lucidos Agent, the same shape as the two below. It is the only switch for
+  Lucidos Agent, the same shape as the coding-agent ladders below. It is the only switch for
   what the model picker lists: a model with a rung that is on. It also binds an agent's chat
   pick: `run_thread`'s `model` and a trigger's `model`. Its rungs may name
   `none`, which no coding agent takes.
@@ -107,14 +110,14 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
   behind that permission. A
   workspace upgraded from the old per-model on switch starts with the models it
   had on. `lucidos intelligence-ladder --surface chat` prints the effective one.
-- `intelligence_ladder_claude_code`, `intelligence_ladder_codex`: the owner's
+- `intelligence_ladder_claude_code`, `intelligence_ladder_codex`, and
+  `intelligence_ladder_pi`: the owner's
   *intelligence ladder* for each backend, as ordered `model=effort` rungs, least
   to most intelligent. Unset means the shipped ladder's rungs that are on. Set
   means exactly that list, minus pairs the backend no longer offers. Lucidos
   refuses an agent's pick off the ladder.
 
-  The owner sets it in Settings →
-  Intelligence, and an agent edits it only with the owner's
+  The owner sets it in Settings → Coding Agents, and an agent edits it only with the owner's
   `edit-intelligence-ladder` permission. The editor writes unset when the list equals the
   shipped one. **Copy from Lucidos Agent** there writes it once from the Lucidos
   Agent's ladder: the pairs this backend runs, keeping their on and off state, in the
@@ -153,11 +156,10 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
   a browser's own opaque handle, meaningless in another browser or on another
   machine. The user picks it by holding the call control in the composer. You
   cannot know what the ids stand for, so never write one.
-- `network_bind`: this workspace's engine network bind (`loopback` / `all` / a
-  specific tailnet IP). A security setting, changed in Settings → Access →
-  Network access, never via `preferences(action="set")`. Takes effect on the next engine
-  restart. The machine-global gateway bind and the engine-inherit toggle live in
-  `~/.lucidos/private/network.toml` (`~/.lucidos/network.toml` in a home an older release created), not here.
+- `network_bind`: removed. Every engine binds loopback. The only network
+  setting is the machine-global gateway bind in
+  `~/.lucidos/private/network.toml` (`~/.lucidos/network.toml` in a home an
+  older release created). A write of the key is refused.
 - `engine_switch_dismissed_build`, `client_refresh_dismissed_build`: internal UI
   state. Each holds the build id the user deferred a "new version" toast for.
   The first holds the on-disk engine binary's id (the *Switch to new version*
@@ -184,7 +186,8 @@ and `preferences(action="set")` refuses every one with a hint naming the right s
 - `provider_enabled_vertex`, `provider_enabled_anthropic`,
   `provider_enabled_openai`, `provider_enabled_openrouter`,
   `provider_enabled_xai`, `provider_enabled_local`,
-  `provider_enabled_claude_gateway`, `provider_enabled_chatgpt_plan`: the
+  `provider_enabled_claude_gateway`, `provider_enabled_chatgpt_plan`,
+  `provider_enabled_github_copilot`: the
   per-provider switches on Settings → Providers. Absent means **on**; only an explicit `false`
   switches a provider off. Off drops it from the model picker and from web
   search, with no restart, and leaves the stored key untouched for later. Never

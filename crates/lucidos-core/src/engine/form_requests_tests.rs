@@ -275,11 +275,22 @@ async fn boot_expires_only_requests_whose_state_died_with_the_engine() {
     seed_thread_event(&bus, thread_id, event).await;
     let (authorization, event) = oauth_request();
     seed_thread_event(&bus, thread_id, event).await;
+    let agent_sign_in = Uuid::new_v4();
+    seed_thread_event(
+        &bus,
+        thread_id,
+        ThreadEvent::AgentSignInRequested {
+            request_id: agent_sign_in,
+            payload: "{}".into(),
+        },
+    )
+    .await;
 
     expire_memory_backed_requests(&pool, &bus).await;
 
     assert_eq!(outcomes(&pool, install).await, ["expired"]);
     assert_eq!(outcomes(&pool, authorization).await, ["expired"]);
+    assert_eq!(outcomes(&pool, agent_sign_in).await, ["expired"]);
     assert!(
         outcomes(&pool, credential).await.is_empty(),
         "a credential request holds no engine state, so a restart leaves it open"

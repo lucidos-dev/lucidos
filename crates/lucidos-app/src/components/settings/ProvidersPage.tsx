@@ -6,6 +6,7 @@ import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { loadChatGptPlanStatus } from '../../store/actions/chatgptPlan';
 import { loadClaudeGatewayStatus } from '../../store/actions/claudeGateway';
 import { loadCredentials } from '../../store/actions/credentials';
+import { loadGitHubCopilotStatus } from '../../store/actions/githubCopilot';
 import { currentVertexRegion, loadPreferences, setVertexRegion } from '../../store/actions/preferences';
 import { preferences } from '../../store/store';
 import { providerAnchor } from '../../store/modelProviders';
@@ -15,6 +16,7 @@ import { ChatGptPlanSettings } from './ChatGptPlanSettings';
 import { ClaudeGatewaySettings } from './ClaudeGatewaySettings';
 import { CloudflareWorkersAiSettings } from './CloudflareWorkersAiSettings';
 import { CustomSystemOneSettings } from './CustomSystemOneSettings';
+import { GitHubCopilotSettings } from './GitHubCopilotSettings';
 import { LocalProviderSettings } from './LocalProviderSettings';
 import { OpenAiProviderSettings } from './OpenAiProviderSettings';
 import { OpenCodeFreeSettings } from './OpenCodeFreeSettings';
@@ -84,6 +86,7 @@ export function ProvidersPage() {
     loadCredentials(),
     loadClaudeGatewayStatus(),
     loadChatGptPlanStatus(),
+    loadGitHubCopilotStatus(),
   ]));
 
   return (
@@ -100,6 +103,7 @@ export function ProvidersPage() {
         <LocalProviderSettings />
         <ClaudeGatewaySettings />
         <ChatGptPlanSettings />
+        <GitHubCopilotSettings />
       </div>
       <div class="settings-section">
         <div class="settings-section-title">System One</div>

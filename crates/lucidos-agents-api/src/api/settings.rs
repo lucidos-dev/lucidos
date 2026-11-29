@@ -1134,6 +1134,7 @@ pub(super) async fn set_preference(
     Json(request): Json<SetPreferenceRequest>,
 ) -> Result<Json<ApiResult>, ApiError> {
     require_owner_for_human_only_preference(&headers, &query.key)?;
+    require_app_document_to_enable_terminal(&headers, &query.key, &request.value)?;
     let actor = preference_write_actor(
         &headers,
         &state.pool,
@@ -1200,6 +1201,27 @@ pub(in crate::api) async fn preference_write_actor(
     }
 }
 
+fn require_app_document_to_enable_terminal(
+    headers: &HeaderMap,
+    key: &str,
+    value: &str,
+) -> Result<(), ApiError> {
+    let terminal = &crate::core::prefs::TERMINAL_ENABLED;
+    if key != terminal.key()
+        || !terminal.resolve(Some(value))
+        || super::secret_reveal::reveal_request_allowed(
+            headers,
+            super::secret_reveal::RefererRule::Required,
+        )
+    {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "Turn the terminal on from Settings in the Lucidos app.",
+    ))
+}
+
 pub(in crate::api) fn require_owner_for_human_only_preference(
     headers: &HeaderMap,
     key: &str,
@@ -1211,219 +1233,6 @@ pub(in crate::api) fn require_owner_for_human_only_preference(
         ),
         None => Ok(()),
     }
-}
-
-#[derive(Serialize)]
-pub(super) struct NetworkConfigResponse {
-    engine_bind: String,
-    inherit: bool,
-    gateway_bind: String,
-    detected_tailscale_ip: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct SetNetworkConfigRequest {
-    engine_bind: String,
-}
-
-pub(super) async fn get_network_config(
-    State(state): State<AppState>,
-) -> Result<Json<NetworkConfigResponse>, (StatusCode, String)> {
-    let engine_bind = crate::core::prefs::NETWORK_BIND
-        .try_stored(&state.pool)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to read network bind preference: {}", e),
-            )
-        })?
-        .unwrap_or_else(|| "loopback".to_string());
-    let net = crate::net_config::read_network_toml();
-    Ok(Json(NetworkConfigResponse {
-        engine_bind,
-        inherit: net.engine_inherit,
-        gateway_bind: net.gateway_bind.unwrap_or_else(|| "loopback".to_string()),
-        detected_tailscale_ip: crate::net_config::detect_tailscale_ipv4().await,
-    }))
-}
-
-pub(super) async fn put_network_config(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<SetNetworkConfigRequest>,
-) -> Result<Json<ApiResult>, (StatusCode, String)> {
-    let key = crate::core::prefs::NETWORK_BIND.key();
-    require_owner_for_human_only_preference(&headers, key).map_err(|e| (e.status, e.message))?;
-    if let Err(msg) = crate::net_config::validate_bind_input(&request.engine_bind) {
-        return Err((StatusCode::BAD_REQUEST, msg));
-    }
-    let value = match request.engine_bind.trim().to_ascii_lowercase().as_str() {
-        "loopback" => "loopback".to_string(),
-        "all" => "all".to_string(),
-        _ => request.engine_bind.trim().to_string(),
-    };
-    let actor = super::actor::user_actor(&headers, None);
-    match state
-        .engine
-        .apply_preference_write(crate::core::prefs::NETWORK_BIND.key(), &value, None, actor)
-        .await
-    {
-        Ok(_) => Ok(ApiResult::ok()),
-        Err(e) => Ok(ApiResult::err(format!("Failed to set network bind: {}", e))),
-    }
-}
-
-const SERVE_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// INVARIANT: How long an answer is reused before the probes run again.
-///
-/// The endpoint needs no auth, like every other one here. Each miss asks
-/// Tailscale, which can mean a bounded `lsof` or CLI run, plus one outbound TLS
-/// connection per [`SERVE_PORTS`] entry. An app iframe with a polling bug could
-/// otherwise run those in a loop. This caps that at one sweep per window.
-///
-/// Short on purpose. The Access page refetches right after an Expose run, and
-/// that run takes far longer than this, so the refetch still sees the new URL.
-const TAILNET_STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// INVARIANT: The last answer and when it was produced. One engine serves one workspace,
-/// so a process-wide slot is per-workspace by construction. In-memory cache,
-/// which `CLAUDE.md` § Engine Statelessness allows: it is rebuilt by the next
-/// miss and holds nothing a restart would lose.
-static TAILNET_STATUS_CACHE: std::sync::Mutex<Option<(std::time::Instant, TailnetStatusResponse)>> =
-    std::sync::Mutex::new(None);
-
-#[derive(Serialize, Clone)]
-pub(super) struct TailnetStatusResponse {
-    magic_dns_name: Option<String>,
-    workspace_serve_url: Option<String>,
-    reason: Option<String>,
-}
-
-pub(super) async fn get_tailnet_status() -> Json<TailnetStatusResponse> {
-    if let Some(fresh) = cached_tailnet_status() {
-        return Json(fresh);
-    }
-    let tailnet = tokio::task::spawn_blocking(lucidos_tailscale::tailnet_state)
-        .await
-        .unwrap_or(lucidos_tailscale::TailnetState::NotRunning);
-    let node = tailnet.node();
-    let workspace_serve_url = match (
-        node.and_then(|n| n.https_name()),
-        crate::core::base_path::workspace_id(),
-        crate::core::base_path::gateway_port(),
-    ) {
-        (Some(name), Some(slug), Some(gateway_port)) => {
-            verified_workspace_serve_url(name, &slug, &gateway_port).await
-        }
-        _ => None,
-    };
-    let answer = TailnetStatusResponse {
-        magic_dns_name: node.and_then(|n| n.magic_dns_name.clone()),
-        workspace_serve_url,
-        reason: tailnet.reason(),
-    };
-    *lock_tailnet_cache() = Some((std::time::Instant::now(), answer.clone()));
-    Json(answer)
-}
-
-fn cached_tailnet_status() -> Option<TailnetStatusResponse> {
-    lock_tailnet_cache()
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < TAILNET_STATUS_TTL)
-        .map(|(_, answer)| answer.clone())
-}
-
-fn lock_tailnet_cache(
-) -> std::sync::MutexGuard<'static, Option<(std::time::Instant, TailnetStatusResponse)>> {
-    TAILNET_STATUS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-const SERVE_PORTS: [u16; 3] = [443, 8443, 10000];
-
-const OWN_GATEWAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-
-fn serve_origin(magic_dns_name: &str, port: u16) -> String {
-    match port {
-        443 => format!("https://{magic_dns_name}"),
-        p => format!("https://{magic_dns_name}:{p}"),
-    }
-}
-
-fn serve_candidate_url(magic_dns_name: &str, slug: &str, port: u16) -> String {
-    format!("{}/{slug}/", serve_origin(magic_dns_name, port))
-}
-
-async fn verified_workspace_serve_url(
-    magic_dns_name: &str,
-    slug: &str,
-    gateway_port: &str,
-) -> Option<String> {
-    let Some(ours) = own_gateway_instance(gateway_port).await else {
-        crate::log_legacy!(
-            "[TailnetStatus] gateway on :{} did not name its instance; no serve URL is published",
-            gateway_port
-        );
-        return None;
-    };
-    let client = tailnet_probe_client()?;
-    let probe = |port| {
-        let client = &client;
-        let ours = &ours;
-        async move {
-            reaches_our_gateway(client, &serve_origin(magic_dns_name, port), ours)
-                .await
-                .then(|| serve_candidate_url(magic_dns_name, slug, port))
-        }
-    };
-    let (first, second, third) = tokio::join!(
-        probe(SERVE_PORTS[0]),
-        probe(SERVE_PORTS[1]),
-        probe(SERVE_PORTS[2])
-    );
-    [first, second, third].into_iter().flatten().next()
-}
-
-fn tailnet_probe_client() -> Option<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(SERVE_VERIFY_TIMEOUT)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()
-}
-
-async fn reaches_our_gateway(client: &reqwest::Client, origin: &str, ours: &str) -> bool {
-    gateway_instance(client, origin).await.as_deref() == Some(ours)
-}
-
-async fn gateway_instance(client: &reqwest::Client, origin: &str) -> Option<String> {
-    let path = lucidos_gateway_constants::GATEWAY_HEALTH_PATH;
-    let response = client.get(format!("{origin}{path}")).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    instance_id_of(&response.text().await.ok()?)
-}
-
-fn instance_id_of(body: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()?
-        .get("instance_id")?
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-}
-
-async fn own_gateway_instance(gateway_port: &str) -> Option<String> {
-    let client = lucidos_local_token::client::client_builder()
-        .timeout(OWN_GATEWAY_TIMEOUT)
-        .build()
-        .ok()?;
-    gateway_instance(&client, &lucidos_local_token::client::origin(gateway_port)).await
 }
 
 #[derive(Deserialize)]
@@ -1556,7 +1365,6 @@ pub(super) async fn register_device(
         &state.engine.event_bus,
         &request.device_id,
         request.user_agent.as_deref(),
-        super::actor::pairing_label_for(&headers, &request.device_id).as_deref(),
         actor,
     )
     .await
@@ -2095,11 +1903,6 @@ pub(super) fn router() -> Router<AppState> {
                 .delete(delete_env_var),
         )
         .route(
-            "/network-config",
-            get(get_network_config).put(put_network_config),
-        )
-        .route("/tailnet-status", get(get_tailnet_status))
-        .route(
             "/models",
             get(list_models)
                 .post(create_model)
@@ -2261,171 +2064,6 @@ mod model_picker_metadata_tests {
             route.proxy.as_ref().unwrap().protocol,
             ModelProxyProtocol::OpenaiResponses
         );
-    }
-}
-
-#[cfg(test)]
-mod tailnet_status_tests {
-    use super::*;
-
-    use axum::http::StatusCode;
-    use axum::routing::any;
-
-    fn gateway_health(instance_id: &str) -> String {
-        serde_json::json!({
-            "status": "ok",
-            "role": "gateway",
-            "instance_id": instance_id,
-        })
-        .to_string()
-    }
-
-    fn stand_in_app(health: String) -> Router {
-        Router::<()>::new()
-            .route(
-                lucidos_gateway_constants::GATEWAY_HEALTH_PATH,
-                get(move || async move { (StatusCode::OK, health) }),
-            )
-            .fallback(any(|| async {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    "this device is not paired with Lucidos",
-                )
-            }))
-    }
-
-    async fn stand_in_gateway(health: String) -> String {
-        let app = stand_in_app(health);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let port = listener.local_addr().expect("local addr").port();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://127.0.0.1:{port}")
-    }
-
-    fn client() -> reqwest::Client {
-        tailnet_probe_client().expect("the probe client builds")
-    }
-
-    #[tokio::test]
-    async fn an_authenticating_gateway_still_proves_it_is_ours() {
-        let origin = stand_in_gateway(gateway_health("ours")).await;
-        let refused = client()
-            .get(format!("{origin}/dev/api/v1/health"))
-            .send()
-            .await
-            .expect("the stand-in answers");
-        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
-        assert!(reaches_our_gateway(&client(), &origin, "ours").await);
-    }
-
-    #[tokio::test]
-    async fn another_gateway_is_never_ours() {
-        let origin = stand_in_gateway(gateway_health("theirs")).await;
-        assert!(!reaches_our_gateway(&client(), &origin, "ours").await);
-    }
-
-    #[tokio::test]
-    async fn a_health_without_an_id_or_unreadable_is_never_ours() {
-        for body in [
-            r#"{"status":"ok","role":"gateway"}"#.to_string(),
-            "<html>not found</html>".to_string(),
-            gateway_health(""),
-        ] {
-            let origin = stand_in_gateway(body.clone()).await;
-            assert!(
-                !reaches_our_gateway(&client(), &origin, "ours").await,
-                "body: {body}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn nothing_answering_is_never_ours() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
-        let origin = format!("http://127.0.0.1:{port}");
-        assert!(!reaches_our_gateway(&client(), &origin, "ours").await);
-    }
-
-    #[tokio::test]
-    async fn our_own_gateway_names_its_instance_over_loopback() {
-        let port =
-            lucidos_local_token::test_support::serve_https(stand_in_app(gateway_health("ours")))
-                .port()
-                .to_string();
-        assert_eq!(own_gateway_instance(&port).await.as_deref(), Some("ours"));
-    }
-
-    #[test]
-    fn an_id_is_read_only_from_a_gateway_health_body() {
-        assert_eq!(
-            instance_id_of(&gateway_health("abc")).as_deref(),
-            Some("abc")
-        );
-        for body in ["", "{}", r#"{"instance_id": 42}"#, r#"{"instance_id": ""}"#] {
-            assert_eq!(instance_id_of(body), None, "body: {body}");
-        }
-    }
-
-    #[test]
-    fn a_serve_route_off_443_carries_its_port_into_the_url() {
-        assert_eq!(
-            serve_candidate_url("mymac.tailnet-name.ts.net", "dev", 10000),
-            "https://mymac.tailnet-name.ts.net:10000/dev/"
-        );
-        assert_eq!(
-            serve_candidate_url("mymac.tailnet-name.ts.net", "dev", 8443),
-            "https://mymac.tailnet-name.ts.net:8443/dev/"
-        );
-    }
-
-    #[test]
-    fn the_443_url_keeps_the_bare_form_it_always_had() {
-        assert_eq!(
-            serve_candidate_url("mymac.tailnet-name.ts.net", "dev", 443),
-            "https://mymac.tailnet-name.ts.net/dev/"
-        );
-    }
-
-    #[test]
-    fn every_port_tailscale_serve_can_bind_is_a_candidate() {
-        assert_eq!(SERVE_PORTS, [443, 8443, 10000]);
-    }
-
-    #[test]
-    fn the_tailnet_probe_validates_tls_and_presents_no_credential() {
-        let source = include_str!("settings.rs");
-        let tailnet_probe = [
-            "async fn verified_workspace_serve_url",
-            "fn tailnet_probe_client",
-            "async fn reaches_our_gateway",
-            "async fn gateway_instance(",
-        ];
-        let forbidden = [
-            "danger_accept_invalid_certs",
-            "HEADER_LOCAL_TOKEN",
-            "gateway_auth",
-            "default_headers",
-            "bearer_auth",
-        ];
-        for signature in tailnet_probe {
-            let start = source.find(signature).expect("the prober must exist");
-            let body = &source[start..];
-            let end = body.find("\n}\n").expect("the prober must end");
-            for word in forbidden {
-                assert!(
-                    !body[..end].contains(word),
-                    "`{signature}` must not use `{word}`"
-                );
-            }
-        }
     }
 }
 
@@ -2851,32 +2489,6 @@ mod credential_and_grant_rule_tests {
         assert!(roots.contains(&PathBuf::from("/ws").join(crate::core::DATA_DIR)));
     }
 
-    #[tokio::test]
-    async fn the_tailnet_probe_never_follows_a_redirect() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut request = [0u8; 1024];
-                let _ = socket.read(&mut request).await;
-                let _ = socket
-                    .write_all(
-                        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\n\
-                          Content-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-            }
-        });
-        let response = tailnet_probe_client()
-            .unwrap()
-            .get(format!("http://127.0.0.1:{port}/"))
-            .send()
-            .await
-            .expect("the redirect itself is the answer");
-        assert_eq!(response.status(), StatusCode::FOUND);
-    }
-
     const SOURCE: &str = include_str!("settings.rs");
 
     fn body_of(signature: &str) -> &'static str {
@@ -3004,16 +2616,50 @@ mod credential_and_grant_rule_tests {
             assert!(!styles.contains(verb), "{styles}");
         }
     }
+}
+
+#[cfg(test)]
+mod terminal_switch_tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, value.parse().unwrap());
+        }
+        map
+    }
+
+    fn allowed(pairs: &[(&'static str, &str)], key: &str, value: &str) -> bool {
+        require_app_document_to_enable_terminal(&headers(pairs), key, value).is_ok()
+    }
 
     #[test]
-    fn the_serve_url_is_verified_against_our_gateway_over_every_serve_port() {
-        let verify = body_of("async fn verified_workspace_serve_url(");
-        before(verify, "own_gateway_instance(", "reaches_our_gateway(");
-        for index in ["SERVE_PORTS[0]", "SERVE_PORTS[1]", "SERVE_PORTS[2]"] {
-            assert!(verify.contains(index), "{index}");
-        }
-        assert!(!verify.contains("TcpStream"));
-        assert!(body_of("pub(super) async fn get_tailnet_status(").contains("https_name()"));
-        assert!(body_of("fn tailnet_probe_client(").contains(".no_proxy()"));
+    fn only_the_app_shell_turns_the_terminal_on() {
+        let key = crate::core::prefs::TERMINAL_ENABLED.key();
+        let app = [
+            ("sec-fetch-site", "same-origin"),
+            ("referer", "https://localhost/app/habit-tracker/"),
+        ];
+        let unnamed = [("sec-fetch-site", "same-origin")];
+        let shell = [
+            ("sec-fetch-site", "same-origin"),
+            ("referer", "https://localhost/"),
+        ];
+        assert!(!allowed(&app, key, "true"), "an app document");
+        assert!(
+            !allowed(&unnamed, key, "1"),
+            "a browser page that names no referer"
+        );
+        assert!(allowed(&shell, key, "true"), "the shell");
+        assert!(
+            allowed(&[], key, "true"),
+            "a non-browser caller, as the CLI"
+        );
+        assert!(
+            allowed(&app, key, "false"),
+            "turning it off is never refused"
+        );
+        assert!(allowed(&app, "theme", "dark"), "other keys are untouched");
     }
 }

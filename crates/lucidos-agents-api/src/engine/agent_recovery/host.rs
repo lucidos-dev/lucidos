@@ -40,6 +40,18 @@ pub struct EngineAgentHost;
 
 #[async_trait::async_trait]
 impl AgentHost for EngineAgentHost {
+    async fn answer_coding_agent_command(
+        &self,
+        engine: &Arc<LucidosEngine>,
+        thread_id: Uuid,
+        request_id: Uuid,
+        command: crate::engine::thread_events::CodingAgentCommand,
+        agent: crate::runtime::CodingAgent,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        crate::engine::agent_sign_in::answer_command(engine, thread_id, request_id, command, agent)
+            .await
+    }
+
     fn spawn_successor_start(&self, engine: &Arc<LucidosEngine>, thread_id: Uuid) {
         use crate::engine::successor::SuccessorExt;
         engine.start_successor_session(thread_id);
@@ -112,6 +124,10 @@ impl AgentHost for EngineAgentHost {
         anchor: ChatResumeAnchor,
     ) -> ChatResumeFuture {
         engine.spawn_chat_resume(thread_id, engine_note, channel, actor, anchor)
+    }
+
+    fn spawn_hook_input_answer(&self, engine: &Arc<LucidosEngine>, thread_id: Uuid) {
+        crate::engine::chat::process::parked_hook_starts::spawn_answer(engine.clone(), thread_id);
     }
 
     fn spawn_remote_start_answer(
@@ -194,6 +210,7 @@ impl AgentHost for EngineAgentHost {
         voice_session_id: Option<Uuid>,
         urgency: FollowUpUrgency,
         input_turn: Option<InputTurn>,
+        hook_args: Option<&crate::core::event_hooks::HookArgs>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
         engine
             .process_message_with_steps(
@@ -223,6 +240,7 @@ impl AgentHost for EngineAgentHost {
                 voice_session_id,
                 urgency,
                 input_turn,
+                hook_args,
             )
             .await
     }
@@ -331,6 +349,7 @@ impl AgentHost for EngineAgentHost {
         caller_title: Option<&str>,
         route: ResolvedModelSelection,
         origin: Option<MessageOrigin>,
+        hook_args: crate::core::event_hooks::HookArgs,
     ) -> Result<(Uuid, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
         engine.spawn_thread(
             prompt,
@@ -342,6 +361,7 @@ impl AgentHost for EngineAgentHost {
             caller_title,
             route,
             origin,
+            hook_args,
         )
     }
 

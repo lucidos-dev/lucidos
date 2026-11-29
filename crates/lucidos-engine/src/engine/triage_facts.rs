@@ -1,9 +1,3 @@
-//! Read [`TriageFacts`] for inbox root threads in one query.
-//!
-//! A root is an inbox thread whose parent is absent or not in the inbox, the
-//! row the drawer shows at top level. Its inbox sub-threads roll up into it,
-//! because an archive of the root takes them too.
-
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -11,57 +5,34 @@ use crate::core::store::HAS_DRAFT_SQL;
 use crate::engine::thread_lifecycle::{ChangeStateKind, ThreadStatus};
 use crate::engine::triage_policy::{NeedFact, TriageFacts, TriggerRun};
 
-/// One root as triage reports it: the facts, plus what a reader needs to find
-/// it. The title rides beside the facts, never inside them.
 #[derive(Debug, Clone)]
 pub struct TriageRow {
     pub facts: TriageFacts,
     pub title: String,
-    /// `inbox`, or `archived` for an id that left the inbox since it was read.
     pub section: String,
-    /// Inbox sub-threads reached through inbox members only, so an inbox
-    /// thread below an archived one counts under its own root. The drawer's
-    /// badge counts the same threads.
     pub inbox_sub_threads: usize,
-    /// The pinned ones among `inbox_sub_threads`: an archive leaves them open.
     pub pinned_sub_threads: usize,
-    /// The drawer's family root: the topmost ancestor below the home thread.
+    /// INVARIANT: The drawer's family root: the topmost ancestor below the home thread.
     /// An archived thread between the two does not split the family, because
     /// the drawer walks through it. Triage's own root stops at it.
     pub family_root: Uuid,
-    /// The family root is pinned, so the drawer lists this row under Pinned.
-    /// `facts.is_pinned` includes it.
     pub family_pinned: bool,
-    /// The user pinned this thread itself.
     pub pinned_itself: bool,
 }
 
 impl TriageRow {
-    /// The threads this family counts: the root, wherever it sits, and its
-    /// inbox sub-threads. A root archived since the confirm still counts once,
-    /// so the result names it under `archived`.
     pub fn counted_threads(&self) -> usize {
         1 + self.inbox_sub_threads
     }
 }
 
-/// Which roots to read.
 pub enum TriageScope<'a> {
-    /// Every inbox root except the caller's own thread.
     Inbox { except: Option<Uuid> },
-    /// Exactly these ids, wherever they sit now, for an apply-time re-check.
     Ids(&'a [Uuid]),
-    /// Counted completed candidates, excluding discarded and home rows.
     CompletedIds(&'a [Uuid]),
-    /// All descendants, including those below archived or busy ancestors.
     Descendants(Uuid),
 }
 
-/// The row filter for a root, over `thread_summaries r`.
-///
-/// The home thread is never one: it is never archived, and no drawer section
-/// lists it (ADR 0362). Its sub-threads count as roots instead, as the drawer
-/// shows them.
 const INBOX_ROOT_SQL: &str = "r.archive_state = 'inbox' AND r.state <> 'discarded' \
      AND NOT r.is_home \
      AND (r.parent_thread_id IS NULL OR NOT EXISTS ( \
@@ -69,14 +40,10 @@ const INBOX_ROOT_SQL: &str = "r.archive_state = 'inbox' AND r.state <> 'discarde
          WHERE p.thread_id = r.parent_thread_id AND p.archive_state = 'inbox' \
            AND NOT p.is_home))";
 
-/// The row filter for a root, over `thread_summaries t`. The drawer shows a
-/// thread still being composed only when it holds a draft.
 fn shown_root_sql() -> String {
     format!("(t.state <> 'composing' OR {HAS_DRAFT_SQL})")
 }
 
-/// A question card the thread asked and nobody answered, live or orphaned.
-/// A held thread asks the owner nothing, as `thread_lifecycle::awaits_owner_answer` says.
 const PENDING_QUESTION_SQL: &str =
     "(t.hold IS NULL AND (t.status = 'waiting_for_user_answer' OR EXISTS ( \
      SELECT 1 FROM events q WHERE q.thread_id = t.thread_id \
@@ -85,8 +52,6 @@ const PENDING_QUESTION_SQL: &str =
          AND a.event_type = 'UserQuestionAnswered' \
          AND a.payload->>'tool_use_id' = q.payload->>'tool_use_id'))))";
 
-/// One member's flags, read only while it is open: an archived member holds
-/// nothing the user must act on, and the scans behind these are the costly part.
 fn member_flags_sql() -> String {
     format!(
         "CASE WHEN t.archive_state = 'inbox' THEN {PENDING_QUESTION_SQL} ELSE FALSE END AS question, \
@@ -179,7 +144,6 @@ fn query_sql(root_filter: &str, shown_filter: &str) -> String {
     )
 }
 
-/// Read the roots `scope` names, newest activity first.
 pub async fn load(pool: &PgPool, scope: TriageScope<'_>) -> Result<Vec<TriageRow>, sqlx::Error> {
     let rows: Vec<sqlx::postgres::PgRow> = match scope {
         TriageScope::Inbox { except } => {
@@ -215,7 +179,7 @@ pub async fn load(pool: &PgPool, scope: TriageScope<'_>) -> Result<Vec<TriageRow
 const COMPLETED_ROOT_SQL: &str =
     "r.thread_id = ANY($1) AND r.state <> 'discarded' AND NOT r.is_home";
 
-/// Recursive scope independent of inbox boundaries. UNION deduplicates members.
+/// INVARIANT: Recursive scope independent of inbox boundaries. UNION deduplicates members.
 pub(crate) async fn descendant_ids(pool: &PgPool, parent: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
         "WITH RECURSIVE descendants AS ( \

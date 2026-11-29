@@ -363,26 +363,22 @@ pub(super) fn volume_space(path: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 #[cfg(all(not(test), feature = "test-support"))]
-static ROOMY_FIXTURE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static ROOMY_VOLUMES_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(all(not(test), any(debug_assertions, feature = "e2e-test-hooks")))]
 pub const ROOMY_FIXTURE_ROOT_ENV: &str = "LUCIDOS_TEST_ROOMY_SNAPSHOT_ROOT";
 
 #[cfg(all(not(test), feature = "test-support"))]
 #[doc(hidden)]
-pub fn install_roomy_volume_for_test(root: PathBuf) {
-    ROOMY_FIXTURE_ROOT
-        .set(root)
-        .expect("one snapshot fixture root");
+pub fn install_roomy_volumes_for_test() {
+    ROOMY_VOLUMES_INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(not(test))]
 fn roomy_fixture_covers(path: &Path) -> bool {
     #[cfg(feature = "test-support")]
-    if ROOMY_FIXTURE_ROOT
-        .get()
-        .is_some_and(|root| path.starts_with(root))
-    {
+    if ROOMY_VOLUMES_INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
         return true;
     }
     #[cfg(any(debug_assertions, feature = "e2e-test-hooks"))]

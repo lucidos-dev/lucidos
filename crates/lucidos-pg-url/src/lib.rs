@@ -322,6 +322,16 @@ mod tests {
         assert_ne!(agent_role(&longest), agent_role(&sibling));
     }
 
+    #[test]
+    fn existing_agent_roles_and_hba_group_keep_their_names() {
+        let database = format!("lucidos_{}", "a".repeat(55));
+        assert_eq!(
+            agent_role(&database),
+            "lucidos_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_be06d8964f88fece_agent"
+        );
+        assert_eq!(AGENT_ROLE_GROUP, "lucidos_agents");
+    }
+
     fn env_map(url: &str) -> std::collections::HashMap<&'static str, String> {
         PgUrl::parse(url).unwrap().env().into_iter().collect()
     }
@@ -359,10 +369,18 @@ mod tests {
 
     #[test]
     fn a_missing_password_is_none_and_an_empty_one_is_kept() {
-        let none = env_map("postgres://lucidos@127.0.0.1:5599/lucidos");
-        assert!(!none.contains_key("PGPASSWORD"));
-        let empty = env_map("postgres://u:@host:5432/db");
-        assert_eq!(empty.get("PGPASSWORD").map(String::as_str), Some(""));
+        for (raw, expected) in [
+            ("postgres://u@host/db", None),
+            ("postgres://u:@host/db", Some("")),
+        ] {
+            let url = PgUrl::parse(raw).unwrap();
+            assert_eq!(url.password.as_deref(), expected, "{raw}");
+            assert_eq!(
+                env_map(raw).get("PGPASSWORD").map(String::as_str),
+                expected,
+                "{raw}"
+            );
+        }
     }
 
     #[test]
@@ -454,14 +472,13 @@ mod tests {
 
     #[test]
     fn a_socket_url_renders_read_only_and_parses_back() {
-        let source =
-            "postgres:///lucidos_myws?host=%2FUsers%2Fme.x%40example.com%2Frun%2Fpg%20x&user=lucidos";
+        let source = "postgres:///db?host=%2Frun%2Fpg%20x&user=u&password=p%40ss&port=5444\
+                      &sslmode=require&options=-c%20search_path%3Dapp";
         let rendered = PgUrl::parse(source).unwrap().read_only_url();
         assert_eq!(
             rendered,
-            "postgresql:///lucidos_myws\
-             ?host=%2FUsers%2Fme.x%40example.com%2Frun%2Fpg%20x&port=5432&user=lucidos\
-             &options=-c%20default_transaction_read_only%3Don"
+            "postgresql:///db?host=%2Frun%2Fpg%20x&port=5444&user=u&password=p%40ss\
+             &sslmode=require&options=-c%20search_path%3Dapp%20-c%20default_transaction_read_only%3Don"
         );
         assert_round_trips(source, &rendered);
     }
@@ -491,29 +508,42 @@ mod tests {
     fn connection_parameters_reach_the_libpq_environment() {
         let env = env_map(
             "postgres://u@db.example:5432/x?sslmode=require&sslrootcert=%2Fetc%2Fca.pem\
-             &options=-c%20search_path%3Dapp&unknown=1",
+             &sslcert=%2Fetc%2Fclient.pem&sslkey=%2Fetc%2Fclient.key&sslcrl=%2Fetc%2Fcrl.pem\
+             &options=-c%20search_path%3Dapp&application_name=test%20client&connect_timeout=4\
+             &target_session_attrs=read-write&passfile=%2Fetc%2Fpgpass&unknown=1",
         );
-        assert_eq!(env.get("PGSSLMODE").map(String::as_str), Some("require"));
-        assert_eq!(
-            env.get("PGSSLROOTCERT").map(String::as_str),
-            Some("/etc/ca.pem")
-        );
-        assert_eq!(
-            env.get("PGOPTIONS").map(String::as_str),
-            Some("-c search_path=app")
-        );
-        assert_eq!(env.len(), 7, "an unknown parameter sets nothing: {env:?}");
+        let expected = [
+            ("PGUSER", "u"),
+            ("PGHOST", "db.example"),
+            ("PGPORT", "5432"),
+            ("PGDATABASE", "x"),
+            ("PGSSLMODE", "require"),
+            ("PGSSLROOTCERT", "/etc/ca.pem"),
+            ("PGSSLCERT", "/etc/client.pem"),
+            ("PGSSLKEY", "/etc/client.key"),
+            ("PGSSLCRL", "/etc/crl.pem"),
+            ("PGOPTIONS", "-c search_path=app"),
+            ("PGAPPNAME", "test client"),
+            ("PGCONNECT_TIMEOUT", "4"),
+            ("PGTARGETSESSIONATTRS", "read-write"),
+            ("PGPASSFILE", "/etc/pgpass"),
+        ];
+        assert_eq!(env.len(), expected.len(), "{env:?}");
+        for (key, value) in expected {
+            assert_eq!(env.get(key).map(String::as_str), Some(value), "{key}");
+        }
     }
 
     #[test]
-    fn a_raw_slash_or_at_in_a_password_stays_in_the_userinfo() {
-        let url = PgUrl::parse("postgres://u:pa/ss@word@db:5432/x").unwrap();
-        assert_eq!(url.password.as_deref(), Some("pa/ss@word"));
-        assert_eq!(url.host, Host::Tcp("db".into()));
-        assert_eq!(
-            redact("postgres://u:pa/ss@db:5432/x"),
-            "postgres://***@db:5432/x"
-        );
+    fn raw_url_delimiters_in_a_password_stay_in_the_userinfo() {
+        for password in ["pa/ss", "pa@ss", "pa?ss", "pa/ss@wo?rd"] {
+            let raw = format!("postgres://u:{password}@db:5432/x");
+            let url = PgUrl::parse(&raw).unwrap();
+            assert_eq!(url.password.as_deref(), Some(password));
+            assert_eq!(url.host, Host::Tcp("db".into()));
+            assert_eq!(redact(&raw), "postgres://***@db:5432/x");
+        }
+        assert_eq!(redact("postgres://u:pa@ss@db"), "postgres://***@db");
     }
 
     #[test]
@@ -577,10 +607,14 @@ mod tests {
 
     #[test]
     fn a_passfile_reaches_a_child_as_a_path_never_as_a_password() {
-        let url = "postgres:///db?host=/run/pg&user=lucidos&password=pw&passfile=%2Frun%2Fpg%2Fp";
-        let env = env_map(url);
-        assert_eq!(env.get("PGPASSFILE").map(String::as_str), Some("/run/pg/p"));
-        assert!(!env.contains_key("PGPASSWORD"), "{env:?}");
+        for url in [
+            "postgres:///db?host=/run/pg&user=u&password=pw&passfile=%2Frun%2Fpg%2Fp",
+            "postgres://u:pw@db.example/db?passfile=%2Frun%2Fpg%2Fp",
+        ] {
+            let env = env_map(url);
+            assert_eq!(env.get("PGPASSFILE").map(String::as_str), Some("/run/pg/p"));
+            assert!(!env.contains_key("PGPASSWORD"), "{env:?}");
+        }
     }
 
     #[test]

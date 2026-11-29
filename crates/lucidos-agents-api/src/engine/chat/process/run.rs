@@ -12,6 +12,7 @@ use crate::engine::chat::process::system_prompt::SystemPromptExt;
 use crate::engine::chat::process::titles::TitlesExt;
 use crate::engine::chat::process::turn_clock::TurnClockExt;
 use crate::engine::chat::process::turn_tail::TurnTailExt;
+use crate::engine::chat::process::StartHookContextExt;
 use crate::engine::chat::process_cc::ProcessCcExt;
 use crate::engine::chat::rung::RungExt;
 use crate::engine::context::trim_history_from_oldest;
@@ -255,6 +256,61 @@ pub(crate) async fn resolve_available_route_overrides(
 
 #[easy_ext::ext(ProcessRunExt)]
 pub(crate) impl LucidosEngine {
+    async fn add_hook_argument_names(&self, tools: &mut [crate::llm::provider::ToolDefinition]) {
+        use crate::core::event_hooks::{ArmState, HookListing, FIRST_MESSAGE_EVENT_TYPE};
+        if !matches!(
+            self.event_bus
+                .hooks_armed_on(FIRST_MESSAGE_EVENT_TYPE)
+                .await,
+            Ok(true)
+        ) {
+            return;
+        }
+        let Some(catalog) = self.event_hook_catalog.get() else {
+            return;
+        };
+        let Ok(armed) = crate::core::event_hooks::armed_hooks(&self.pool).await else {
+            return;
+        };
+        let Ok(listings) = catalog.list_definitions(self.workspace_path()) else {
+            return;
+        };
+        let mut names = Vec::new();
+        for listing in &listings {
+            let HookListing::Valid {
+                slug, definition, ..
+            } = listing
+            else {
+                continue;
+            };
+            let hook = armed
+                .iter()
+                .find(|hook| hook.slug == *slug && hook.event_type == FIRST_MESSAGE_EVENT_TYPE);
+            if ArmState::of(hook, Some(listing)) == ArmState::Armed {
+                names.extend(
+                    definition
+                        .arguments
+                        .keys()
+                        .map(|name| format!("{name} ({slug})")),
+                );
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let names = names.join(", ");
+        for tool in tools {
+            if let Some(description) = tool
+                .parameters
+                .pointer_mut("/properties/hook_args/description")
+            {
+                *description = serde_json::json!(format!(
+                    "Declared arguments in this workspace: {names}. Use lucidos hooks choices to find values. For a different workspace, use that target's declared arguments."
+                ));
+            }
+        }
+    }
+
     async fn chat_turn_tools(
         &self,
         thread_id: Uuid,
@@ -263,6 +319,7 @@ pub(crate) impl LucidosEngine {
         model: &str,
     ) -> crate::engine::agentic_loop::TurnTools {
         let mut tools = super::system_prompt::chat_tools(gates);
+        self.add_hook_argument_names(&mut tools).await;
         if crate::engine::turn_end::wake_decision::WakeDuty::owes_a_decision(&self.pool, thread_id)
             .await
         {
@@ -325,6 +382,7 @@ async fn refused_start(
     mode: ActorMode,
     request_id: Uuid,
     thread_id: Uuid,
+    message_id: Option<&str>,
 ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
     log_legacy!("[Chat] Thread {thread_id} does not start: {refusal}");
     if is_trigger {
@@ -341,6 +399,11 @@ async fn refused_start(
             "[Chat] refused start Toast",
         )
         .await;
+    }
+    if let Some(id) = message_id {
+        if crate::engine::consumption_claim::has_accepted_input(bus.pool(), thread_id, id).await? {
+            return Err(Box::new(refusal));
+        }
     }
     Ok(terminal_result(
         String::new(),
@@ -418,12 +481,16 @@ pub(super) impl LucidosEngine {
         input_turn: Option<crate::engine::InputTurn>,
         pre_admission: Option<crate::engine::PreAdmission>,
         coding_agent_followups: Vec<AgentUserInput>,
+        hook_args: Option<&crate::core::event_hooks::HookArgs>,
+        resumed_hook_card: Option<Uuid>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
         let mut coding_agent_followups = CodingAgentFollowups {
             engine: self,
             thread_id,
             inputs: coding_agent_followups,
         };
+        let empty_args = crate::core::event_hooks::HookArgs::new();
+        let hook_args = hook_args.unwrap_or(&empty_args);
         let mut input_turn = input_turn;
         if let Some(turn) = input_turn.as_mut() {
             turn.wait_for_predecessor().await;
@@ -971,7 +1038,7 @@ pub(super) impl LucidosEngine {
                     (Some(pre.event_id()), kind)
                 } else {
                     use crate::engine::thread_events::EventMeta;
-                    let coding_agent = self.thread_coding_agent(thread_id).await;
+                    let coding_agent = self.thread_coding_agent(thread_id).await?;
                     let (rung_model, rung_effort) = self
                         .coding_agent_rung(thread_id, coding_agent, None, None)
                         .await;
@@ -995,7 +1062,11 @@ pub(super) impl LucidosEngine {
                         channel: Some(EventChannel::ClaudeCode),
                         ..EventMeta::NONE
                     };
-                    let asked = match self.event_bus.ask_hooks(thread_id, &message, &meta).await {
+                    let asked = match self
+                        .event_bus
+                        .ask_hooks_with_args(thread_id, &message, &meta, hook_args)
+                        .await
+                    {
                         Ok(asked) => asked,
                         Err(refusal) => {
                             return refused_start(
@@ -1005,6 +1076,7 @@ pub(super) impl LucidosEngine {
                                 mode,
                                 request_id,
                                 thread_id,
+                                event_id,
                             )
                             .await;
                         }
@@ -1326,15 +1398,17 @@ pub(super) impl LucidosEngine {
             let started = trigger
                 .as_ref()
                 .and_then(|tc| build_trigger_started_event(tc, user_message, &resolved));
-            let (user_thread_event, user_meta) = if let Some(started) = started {
+            let (user_thread_event, mut user_meta) = if let Some(started) = started {
                 started
             } else {
                 let is_cc = use_coding_agent == Some(true);
-                let (req_model, req_effort) = match spawn_claim.as_ref().filter(|_| is_cc) {
-                    Some(claim) => {
+                let initial_coding_agent =
+                    spawn_claim.as_ref().map(|claim| claim.entry.coding_agent);
+                let (req_model, req_effort) = match initial_coding_agent {
+                    Some(agent) => {
                         self.coding_agent_rung(
                             thread_id,
-                            claim.entry.coding_agent,
+                            agent,
                             cc_model.map(String::from),
                             reasoning_effort.map(String::from),
                         )
@@ -1368,6 +1442,7 @@ pub(super) impl LucidosEngine {
                         } else {
                             EventChannel::Chat
                         }),
+                        initial_coding_agent,
                         ..EventMeta::NONE
                     },
                 )
@@ -1375,13 +1450,92 @@ pub(super) impl LucidosEngine {
 
             let asked = self
                 .event_bus
-                .ask_hooks(thread_id, &user_thread_event, &user_meta)
+                .ask_start_hooks(thread_id, &user_thread_event, &user_meta, hook_args, true)
                 .await;
             let emitted = match asked {
                 Ok(asked) => {
                     self.event_bus
                         .emit_asked(asked, thread_id, user_thread_event, user_meta)
                         .await
+                }
+                Err(refusal) if refusal.input.is_some() => {
+                    use super::parked_hook_starts::ParkedStart;
+                    use crate::engine::thread_queue::ThreadQueueRequest;
+                    let starter_id = *user_meta.event_id.get_or_insert_with(Uuid::new_v4);
+                    let app_id = self
+                        .pending_app_spawn
+                        .lock()
+                        .ok()
+                        .and_then(|pending| pending.get(&thread_id).cloned());
+                    let image_hashes = self.queued_image_hashes(user_images);
+                    if image_hashes.len() != user_images.map_or(0, <[_]>::len) {
+                        return Err("The hook start's attachments could not be stored.".into());
+                    }
+                    let state = ParkedStart::new(
+                        {
+                            let mut payload = user_thread_event.to_payload(&user_meta);
+                            payload["type"] = serde_json::json!(user_thread_event.event_type());
+                            payload
+                        },
+                        ThreadQueueRequest::AgentChat {
+                            hook_args: hook_args.clone(),
+                            message: user_message.to_owned(),
+                            user_addressing: None,
+                            thread_id,
+                            depth: crate::scheduler::user_tasks::current_event_trigger_depth(),
+                            event_id: Some(starter_id.to_string()),
+                            image_hashes,
+                            device_id: device_id.map(str::to_owned),
+                            app_context,
+                            file_context,
+                            url_context: url_context.map(Box::new),
+                            conflict_change_id,
+                            model: model_override.map(str::to_owned),
+                            reasoning_effort: reasoning_effort.map(str::to_owned),
+                            provider: provider_override.map(str::to_owned),
+                            use_coding_agent,
+                            repo_id: repo_id.map(str::to_owned),
+                            cc_model: cc_model.map(str::to_owned),
+                            coding_agent: user_meta.initial_coding_agent.or(coding_agent),
+                            title: title.map(str::to_owned),
+                            mode,
+                            origin,
+                            parent_thread_id,
+                            spawning_event_id,
+                            wake_mode,
+                            app_id,
+                            integrated: false,
+                            spawning_trigger_id: crate::scheduler::user_tasks::current_trigger_id(),
+                        },
+                        trigger,
+                        voice_session_id,
+                        crate::scheduler::user_tasks::current_trigger_definition_digest(),
+                    );
+                    let parked = state
+                        .park(
+                            self,
+                            thread_id,
+                            user_thread_event,
+                            user_meta,
+                            None,
+                            refusal.input.expect("needs-input has a card"),
+                        )
+                        .await;
+                    let orphans = self
+                        .drain_turn_orphans(thread_id, guard, &mut injection_rx)
+                        .await;
+                    self.resubmit_orphans_of_failed_turn(thread_id, orphans);
+                    return match parked {
+                        Ok(true) => Err(Box::new(crate::engine::start_failure::StartAwaitsOwner)),
+                        Ok(false) => Ok(terminal_result(
+                            String::new(),
+                            vec![],
+                            request_id,
+                            thread_id,
+                            false,
+                        )),
+                        Err(error) => withdrawn_or(error, request_id, thread_id),
+                    };
                 }
                 Err(refusal) => {
                     let orphans = self
@@ -1395,6 +1549,7 @@ pub(super) impl LucidosEngine {
                         mode,
                         request_id,
                         thread_id,
+                        event_id,
                     )
                     .await;
                 }
@@ -1418,6 +1573,19 @@ pub(super) impl LucidosEngine {
             emit_result.event_id
         };
         let response_channel = is_trigger.then_some(EventChannel::Trigger);
+        if let Some(card_id) = resumed_hook_card {
+            let removed = sqlx::query(
+                "DELETE FROM parked_hook_starts
+                 WHERE thread_id=$1 AND card_id=$2 AND starter_recorded",
+            )
+            .bind(thread_id)
+            .bind(card_id)
+            .execute(self.pool())
+            .await?;
+            if removed.rows_affected() == 0 {
+                return Err("The parked start was already dispatched.".into());
+            }
+        }
         self.set_thread_request_event_id(thread_id, guard.generation(), origin_id);
         if use_coding_agent != Some(true) && !keep_alive {
             if let Err(error) = self
@@ -1999,6 +2167,13 @@ pub(super) impl LucidosEngine {
             }
         };
 
+        let Some(start_hook_knowhow) =
+            until_canceled(&cancel_token, self.start_hook_knowhow(thread_id, origin_id)).await
+        else {
+            return Ok(self
+                .cancel_during_setup(&cancel_exit, guard, &mut injection_rx)
+                .await);
+        };
         let fixed_size = profile_context.len()
             + device_preferences_context.len()
             + file_list_context.len()
@@ -2017,6 +2192,7 @@ pub(super) impl LucidosEngine {
             + current_time_block.len()
             + tools.mcp_dropped_notice().map_or(0, str::len)
             + trigger_knowhow_context.len()
+            + start_hook_knowhow.len()
             + user_message.len()
             + memory_views.bytes()
             + 500;
@@ -2075,6 +2251,7 @@ pub(super) impl LucidosEngine {
             mcp_servers: &mcp_servers_context,
             mcp_dropped_notice: tools.mcp_dropped_notice().unwrap_or_default(),
             trigger_knowhow: &trigger_knowhow_context,
+            start_hook_knowhow: &start_hook_knowhow,
             setup_reminder: &setup_reminder,
             request: user_message,
             tail: super::turn_tail::TurnTail {
@@ -2113,6 +2290,7 @@ pub(super) impl LucidosEngine {
             &mcp_servers_context,
             tools.mcp_dropped_notice().unwrap_or_default(),
             &trigger_knowhow_context,
+            &start_hook_knowhow,
             &setup_reminder,
             &thread_depth_context,
             &todo_list_block,

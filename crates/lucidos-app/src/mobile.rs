@@ -82,7 +82,7 @@ const DRAIN_SETTLE: Duration = Duration::from_millis(500);
 ///
 /// The LAN *URL* is deliberately not pre-built here. Whether a LAN address is
 /// reachable at all depends on the gateway's network bind. The frontend reads
-/// that from `GET /api/v1/network-config` and combines it with `lan_ip` and
+/// that from `GET /~/api/v1/control/network-config` and combines it with `lan_ip` and
 /// `port`.
 #[derive(Serialize)]
 pub struct ConnectInfo {

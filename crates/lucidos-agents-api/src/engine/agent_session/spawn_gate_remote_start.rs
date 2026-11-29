@@ -365,6 +365,7 @@ pub(crate) impl LucidosEngine {
             None,
             crate::engine::FollowUpUrgency::Normal,
             None,
+            None,
         )
         .await
         .map(|_| ())

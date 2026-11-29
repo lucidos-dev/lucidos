@@ -759,7 +759,7 @@ struct QueryHardenedResponse {
 }
 
 #[derive(Serialize)]
-struct IntegratedHeadsResponse {
+struct ReviewedHeadsResponse {
     heads: Vec<String>,
 }
 
@@ -1138,21 +1138,19 @@ pub(super) async fn query_hardened(
     .into_response()
 }
 
-/// INVARIANT: GET /api/v1/internal/integrated-heads?repo_root=...&branch_name=..., invoked
-/// by `lucidos hardened integrated-heads`. Lists the heads the `/harden` runs
-/// of the branch's integrated children certified, which `/harden` Phase 0.4
-/// hands to `scripts/harden-scope.sh` as already reviewed.
-pub(super) async fn query_integrated_heads(
+/// INVARIANT: GET /api/v1/internal/reviewed-heads?repo_root=...&branch_name=..., invoked
+/// by `lucidos hardened reviewed-heads`. Lists the heads other `/harden` runs
+/// certified for the branch (`engine::reviewed_heads`), which `/harden` Phase
+/// 0.4 hands to `scripts/harden-scope.sh` as already reviewed.
+pub(super) async fn query_reviewed_heads(
     State(state): State<AppState>,
     Query(q): Query<QueryHardenedQuery>,
 ) -> impl IntoResponse {
-    match crate::engine::integrated::integrated_child_heads(state.engine.pool(), &q.branch_name)
-        .await
-    {
-        Ok(heads) => Json(IntegratedHeadsResponse { heads }).into_response(),
+    match crate::engine::reviewed_heads::reviewed_heads(state.engine.pool(), &q.branch_name).await {
+        Ok(heads) => Json(ReviewedHeadsResponse { heads }).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("integrated_child_heads: {e}"),
+            format!("reviewed_heads: {e}"),
         )
             .into_response(),
     }
@@ -1526,7 +1524,7 @@ pub(super) fn router() -> Router<AppState> {
             post(coding_agent_diff_refresh),
         )
         .route("/internal/hardened-state", get(query_hardened))
-        .route("/internal/integrated-heads", get(query_integrated_heads))
+        .route("/internal/reviewed-heads", get(query_reviewed_heads))
         .route("/internal/start-plan", post(start_plan))
         .route("/internal/mark-planned", post(mark_planned))
         .route("/internal/planned-state", get(query_planned))

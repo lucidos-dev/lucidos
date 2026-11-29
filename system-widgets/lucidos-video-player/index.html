@@ -61,6 +61,24 @@
     .poster { position: absolute; inset: 0; pointer-events: none; }
     .poster[hidden] { display: none; }
     .has-frame .poster { visibility: hidden; }
+    /* Full screen takes the whole player, so its own bar comes along. */
+    .player:fullscreen {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      border: none;
+      border-radius: 0;
+    }
+    .player:fullscreen .stage {
+      flex: 1;
+      min-height: 0;
+      aspect-ratio: auto;
+      max-height: none;
+      background: none;
+    }
+    .player:fullscreen .bar { background: var(--bg-primary); }
+    .player:fullscreen .poster, .player:fullscreen .big-play { display: none; }
     /* The SDK's own `button` and `input` rules pad and fill every control.
        Override them all here: their padding squeezes the icon to zero width,
        and their hover fill sticks grey after a tap. */
@@ -264,7 +282,7 @@
 
     function isInline() {
       return !video.webkitDisplayingFullscreen
-        && document.fullscreenElement !== video
+        && document.fullscreenElement !== player
         && document.pictureInPictureElement !== video
         && (!video.webkitPresentationMode || video.webkitPresentationMode === 'inline');
     }
@@ -413,22 +431,77 @@
 
     // A pause before the clip starts, by a tap or by another frame's sound,
     // rejects with AbortError. That is not a failure.
-    function toggle() {
-      if (!video.paused) return video.pause();
-      attach();
+    function playClip() {
       video.play().catch((e) => {
         if (e.name !== 'AbortError') fail(`Could not play the clip: ${e.message}`);
       });
     }
 
-    // Idle clips use standard full screen within the tap where available.
-    // iPhone needs Safari's own player. A request that stalls reports failure
-    // after a timeout and leaves the player available in place.
+    function toggle() {
+      if (frozen) return thaw();
+      if (!video.paused) return inFullScreen() ? freeze() : video.pause();
+      attach();
+      playClip();
+    }
+
+    // INVARIANT: in standard full screen the clip never pauses. It freezes at
+    // rate 0 instead (docs/temporary-measures.md § Paused full screen video
+    // overlay). On macOS, WebKit covers a paused full screen video with an
+    // image analysis overlay that swallows every click.
+    let frozen = false;
+    // A clip that ends pauses, so it freezes this close to its end.
+    const END_MARGIN_SECONDS = 0.5;
+
+    function inFullScreen() {
+      return document.fullscreenElement === player;
+    }
+
+    function showPlaying() {
+      const playing = !video.paused && !frozen;
+      player.classList.toggle('playing', playing);
+      const label = playing ? 'Pause' : 'Play';
+      play.setAttribute('aria-label', label);
+      play.dataset.tooltip = label;
+    }
+
+    function freeze() {
+      frozen = true;
+      video.playbackRate = 0;
+      showPlaying();
+    }
+
+    function thaw() {
+      frozen = false;
+      if (video.duration - video.currentTime < END_MARGIN_SECONDS) video.currentTime = 0;
+      video.playbackRate = video.defaultPlaybackRate;
+      if (video.paused) playClip();
+      showPlaying();
+    }
+
+    function stopFreezing() {
+      if (!frozen) return;
+      frozen = false;
+      video.pause();
+      video.playbackRate = video.defaultPlaybackRate;
+      showPlaying();
+    }
+
+    // Standard full screen takes the player, within the tap, wherever the
+    // browser offers it. Never the video itself or Safari's own player there:
+    // WebKit swaps either for its native player, with no way past the overlay.
+    // iPhone has no standard full screen, so it needs Safari's own player. A
+    // request that stalls reports failure after a timeout and leaves the
+    // player available in place.
     const FULL_SCREEN_WAIT_MS = 2000;
 
+    function toggleFullScreen() {
+      if (!inFullScreen()) return enterFullScreen();
+      document.exitFullscreen().catch((e) => lucidos.ui.toast(`Could not leave full screen: ${e.message}`, 'error'));
+    }
+
     function enterFullScreen() {
-      const standardIdle = video.readyState === 0 && document.fullscreenEnabled && video.requestFullscreen;
-      const idleSafari = video.webkitEnterFullscreen && video.readyState === 0 && !standardIdle;
+      const standard = document.fullscreenEnabled && player.requestFullscreen;
+      const idleSafari = !standard && video.webkitEnterFullscreen && video.readyState === 0;
       attach();
       let answered = false;
       let triedFallback = false;
@@ -445,6 +518,7 @@
       const refused = (reason) => {
         if (answered) return;
         settle();
+        stopFreezing();
         video.setAttribute('playsinline', '');
         lucidos.ui.toast(`Could not go full screen: ${reason}`, 'error');
         releaseIfHidden();
@@ -461,18 +535,21 @@
       function open() {
         if (answered) return;
         try {
-          if (standardIdle) {
-            video.requestFullscreen().catch((e) => refused(e.message));
+          if (standard) {
+            // Start frozen playback within the tap, before full screen consumes it.
+            if (video.paused) {
+              freeze();
+              playClip();
+            }
+            player.requestFullscreen().catch((e) => refused(e.message));
           } else if (video.webkitEnterFullscreen) {
             neverOpened = 'it never opened. iOS may be stuck: close and reopen Lucidos';
             video.webkitEnterFullscreen();
-          } else if (document.fullscreenEnabled && video.requestFullscreen) {
-            video.requestFullscreen().catch((e) => refused(e.message));
           } else {
             return refused('this browser has no full screen for video');
           }
         } catch (e) {
-          if (video.webkitEnterFullscreen && !standardIdle) fallback();
+          if (video.webkitEnterFullscreen && !standard) fallback();
           else refused(e.message);
         }
       }
@@ -495,14 +572,16 @@
       fail('No clip to play.');
     } else {
       url = clipUrl(clip.trim());
-      stage.addEventListener('click', () => {
-        if (!video.controls) toggle();
-      });
+      stage.addEventListener('click', toggle);
       play.addEventListener('click', toggle);
-      full.addEventListener('click', enterFullScreen);
-      // Full screen shows the video alone, so it takes the browser's controls.
+      full.addEventListener('click', toggleFullScreen);
+      // Looping is the fallback for a clip that reaches its end unfrozen.
       document.addEventListener('fullscreenchange', () => {
-        video.controls = document.fullscreenElement === video;
+        const label = inFullScreen() ? 'Leave full screen' : 'Full screen';
+        full.setAttribute('aria-label', label);
+        full.dataset.tooltip = label;
+        video.loop = inFullScreen();
+        if (!inFullScreen()) stopFreezing();
         releaseIfHidden();
       });
       video.addEventListener('webkitendfullscreen', () => video.setAttribute('playsinline', ''));
@@ -513,15 +592,10 @@
         video.addEventListener(event, releaseIfHidden);
       }
       video.addEventListener('play', () => {
-        player.classList.add('playing', 'started');
-        play.setAttribute('aria-label', 'Pause');
-        play.dataset.tooltip = 'Pause';
+        player.classList.add('started');
+        showPlaying();
       });
-      video.addEventListener('pause', () => {
-        player.classList.remove('playing');
-        play.setAttribute('aria-label', 'Play');
-        play.dataset.tooltip = 'Play';
-      });
+      video.addEventListener('pause', showPlaying);
       video.addEventListener('ended', () => player.classList.remove('started'));
       video.addEventListener('loadedmetadata', () => {
         if (video.videoWidth && video.videoHeight) {
@@ -537,6 +611,8 @@
       });
       video.addEventListener('timeupdate', () => {
         showPosition();
+        const nearEnd = video.duration - video.currentTime < END_MARGIN_SECONDS;
+        if (inFullScreen() && !frozen && !video.paused && nearEnd) freeze();
       });
       if ('requestVideoFrameCallback' in video) {
         watchFrames();

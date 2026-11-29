@@ -46,7 +46,7 @@ async fn voice(
         &state.pool,
         &state.engine.event_bus,
         &state.engine.voice_sessions,
-        &state.call_tickets,
+        &state.socket_tickets,
         &headers,
         &uri,
         thread_id,
@@ -107,7 +107,7 @@ async fn admit(
     pool: &sqlx::PgPool,
     event_bus: &crate::engine::event_bus::EventBus,
     sessions: &crate::voice::registry::LiveVoiceSessions,
-    tickets: &super::voice_ticket::CallTickets,
+    tickets: &super::socket_ticket::SocketTickets,
     headers: &HeaderMap,
     uri: &Uri,
     thread_id: Uuid,
@@ -116,14 +116,17 @@ async fn admit(
         .await
         .map_err(ApiError::db)?
         .map(|boundary| boundary.restore_id);
-    let device_id = super::voice_ticket::ticket_in(uri)
-        .and_then(|ticket| tickets.redeem(&ticket, thread_id, generation))
+    let device_id = super::socket_ticket::ticket_in(uri)
+        .and_then(|ticket| {
+            tickets.redeem(
+                &ticket,
+                super::socket_ticket::SocketTarget::Call { thread_id },
+                generation,
+            )
+        })
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, NO_LIVE_TICKET))?;
 
-    let header_device = headers
-        .get(crate::core::subprocess_origin::HEADER_DEVICE_ID)
-        .and_then(|v| v.to_str().ok());
-    if header_device.is_some_and(|header| header != device_id) {
+    if !super::socket_ticket::header_agrees(headers, &device_id) {
         crate::log_legacy!(
             "[Voice] Refusing a call: the ticket names another device than the header"
         );

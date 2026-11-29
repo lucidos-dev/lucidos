@@ -1,7 +1,9 @@
 use super::*;
 use crate::core::contained_path::join_data_contained;
 use crate::core::data_prefixes::MUTABLE_PREFIXES;
+use crate::core::repository_lock::{WorkspaceRepoLock, MAIN_LOCKS};
 use crate::engine::tools::files::DataFileEditExt;
+use lucidos_gateway_constants::{DATA_MUTATION_REPO_WAIT, WORKSPACE_REPO_BUSY};
 use std::sync::LazyLock;
 
 static READ_PREFIX_ERR: LazyLock<String> = LazyLock::new(|| {
@@ -331,6 +333,21 @@ async fn delete_artifact_data(
     Ok(commit)
 }
 
+fn workspace_repo_busy() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Another commit or merge holds the workspace repository. Nothing was written. It is safe to retry.",
+    )
+    .with_reason(WORKSPACE_REPO_BUSY)
+}
+
+async fn lock_data_mutation() -> Result<WorkspaceRepoLock, ApiError> {
+    MAIN_LOCKS
+        .lock_repo_with_timeout(DATA_MUTATION_REPO_WAIT)
+        .await
+        .ok_or_else(workspace_repo_busy)
+}
+
 pub(super) async fn write_data(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -358,12 +375,14 @@ pub(super) async fn write_data(
         Err(resp) => return resp,
     };
 
+    let held = match lock_data_mutation().await {
+        Ok(held) => held,
+        Err(error) => return error.into_response(),
+    };
     let am = match make_artifact_manager(&state.workspace_path) {
         Ok(am) => am,
         Err(resp) => return *resp,
     };
-
-    let held = state.engine.lock_workspace_repo().await;
 
     let (commit_opt, response) = if let Some(artifact_path) = path.strip_prefix("artifacts/") {
         match write_artifact_data(
@@ -486,12 +505,14 @@ pub(super) async fn delete_data(
         Err(resp) => return resp,
     };
 
+    let held = match lock_data_mutation().await {
+        Ok(held) => held,
+        Err(error) => return error.into_response(),
+    };
     let am = match make_artifact_manager(&state.workspace_path) {
         Ok(am) => am,
         Err(resp) => return *resp,
     };
-
-    let held = state.engine.lock_workspace_repo().await;
 
     let (commit_opt, response) = if let Some(artifact_path) = path.strip_prefix("artifacts/") {
         match delete_artifact_data(
@@ -735,6 +756,21 @@ pub(super) fn router() -> Router<AppState> {
 mod tests {
     use super::*;
     use crate::engine::user_profile::UserProfileCache;
+
+    #[tokio::test]
+    async fn a_busy_workspace_repo_refuses_the_mutation_with_a_retryable_reason() {
+        let response = workspace_repo_busy().into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["reason"], "workspace_repo_busy");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("workspace repository"));
+        assert!(message.contains("Nothing was written"));
+        assert!(message.contains("safe to retry"));
+    }
 
     fn pat(p: &str) -> glob::Pattern {
         glob::Pattern::new(p).expect("valid pattern")

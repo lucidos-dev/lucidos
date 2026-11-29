@@ -1,5 +1,3 @@
-//! Intelligence ladder selection, estimates and pick validation.
-
 use serde::Serialize;
 
 use super::CodingAgent;
@@ -11,18 +9,16 @@ use crate::llm::model_preferences::parse_intelligence_ladder;
 use crate::llm::model_prices::{self, ModelPrice};
 use crate::llm::model_registry::{self, ModelRegistry};
 
-/// Whether `pick` is the model `current` runs, minus the *context variant*
-/// `current` runs. A rung names a bare model, so such a pick means `current`
-/// exactly: the variant is part of the prompt cache's key.
 pub(crate) fn drops_context_variant(agent: CodingAgent, pick: &str, current: &str) -> bool {
+    let Ok(surface) = LadderSurface::try_from(agent) else {
+        return false;
+    };
     let runs_variant = |id: &str| model_run_by(agent, id).ends_with(CONTEXT_VARIANT);
     runs_variant(current)
         && !runs_variant(pick)
-        && canonical_model(agent.into(), pick) == canonical_model(agent.into(), current)
+        && canonical_model(surface, pick) == canonical_model(surface, current)
 }
 
-/// The concrete model `model` runs on `agent`: an alias row the backend
-/// resolved (`opus` running `claude-opus-5-5`) answers with that model.
 pub(crate) fn model_run_by(agent: CodingAgent, model: &str) -> String {
     let options = super::coding_agent_model_options(agent);
     crate::llm::coding_agent_models::offered_row(&options, model)
@@ -31,7 +27,7 @@ pub(crate) fn model_run_by(agent: CodingAgent, model: &str) -> String {
         .to_string()
 }
 
-/// Whether `a` and `b` run the same concrete model on `agent`, *context
+/// INVARIANT: Whether `a` and `b` run the same concrete model on `agent`, *context
 /// variant* included: the variant is part of the prompt cache's key.
 pub(crate) fn runs_same_model(agent: CodingAgent, a: &str, b: &str) -> bool {
     let run =
@@ -39,8 +35,6 @@ pub(crate) fn runs_same_model(agent: CodingAgent, a: &str, b: &str) -> bool {
     run(a) == run(b)
 }
 
-/// The model `model` runs on `surface`, as the rung estimates name it. Chat
-/// picks name registry ids, so only the decorations come off.
 fn canonical_model(surface: LadderSurface, model: &str) -> String {
     match surface.coding_agent() {
         Some(agent) => intelligence_rung_model_base(&model_run_by(agent, model)),
@@ -56,33 +50,23 @@ fn same_intelligence_rung(
     a.effort == b.effort && canonical_model(surface, &a.model) == canonical_model(surface, &b.model)
 }
 
-/// Whether `agent` offers `model` at `effort` to a new spawn.
 pub fn is_offered(agent: CodingAgent, model: &str, effort: &str) -> bool {
-    super::validate_coding_agent_model(agent, Some(model)).is_ok()
+    super::validate_coding_agent_model_id(agent, model).is_ok()
         && super::validate_coding_agent_effort(agent, Some(model), Some(effort)).is_ok()
 }
 
-/// What a surface reads from the world to serve its ladder.
 pub trait SurfaceOffer {
-    /// Whether the surface offers `model` at `effort` to a new pick.
     fn offers(&self, model: &str, effort: &str) -> bool;
-    /// The model's picker label, else its id.
     fn label(&self, model: &str) -> String;
-    /// Availability controls defaults, while offers controls catalogue and overrides.
     fn available(&self, model: &str, effort: &str) -> bool {
         self.offers(model, effort)
     }
-    /// Whether the route in force for `model` bills nobody, so its cost reads
-    /// "included".
     fn is_free(&self, model: &str) -> bool;
-    /// The rung each offered model joins the ladder at, in display order. A
-    /// model the ladder names nowhere else lists off on it, unbanded.
     fn joining_intelligence_rungs(&self) -> Vec<IntelligenceRung> {
         Vec::new()
     }
 }
 
-/// A coding agent's offer: its menu. Its cost reads at list price.
 pub struct CodingAgentOffer(pub CodingAgent);
 
 impl SurfaceOffer for CodingAgentOffer {
@@ -102,9 +86,6 @@ impl SurfaceOffer for CodingAgentOffer {
     }
 }
 
-/// The rungs `surface` binds agents to, least to most intelligent: the
-/// owner's override when one is stored, else the shipped rungs that are on.
-/// Either way only offered pairs survive, in the stored order.
 pub fn effective_ladder(
     surface: LadderSurface,
     override_value: Option<&str>,
@@ -128,9 +109,6 @@ fn shipped_pair(pair: &SurfacePair) -> IntelligenceRung {
     IntelligenceRung::new(&pair.model, &pair.effort)
 }
 
-/// The rungs Copy from Lucidos Agent turns on for `target`: the chat rungs that
-/// are on and that `target` offers, least to most intelligent on `target`'s
-/// profile. A pair with no estimate follows the banded ones, in chat order.
 pub fn copied_from_chat(
     target: LadderSurface,
     chat_on: &[IntelligenceRung],
@@ -157,7 +135,6 @@ pub fn copied_from_chat(
     kept
 }
 
-/// The frontier of the offered subset, including its available shipped default.
 pub(crate) fn shipped_on(
     surface: LadderSurface,
     offered: impl Fn(&str, &str) -> bool,
@@ -173,8 +150,6 @@ pub(crate) fn shipped_on(
         .collect()
 }
 
-/// `on` plus every other offered shipped pair. An off pair follows the
-/// shipped pair before it, so it keeps its place in the shipped order.
 fn with_off_pairs(
     surface: LadderSurface,
     on: Vec<IntelligenceRung>,
@@ -199,8 +174,6 @@ fn with_off_pairs(
     all
 }
 
-/// The estimate for `pair`, seeing through an alias, a `[1m]` twin and a
-/// version pin.
 pub(super) fn estimate_for(
     surface: LadderSurface,
     pair: &IntelligenceRung,
@@ -210,23 +183,16 @@ pub(super) fn estimate_for(
     })
 }
 
-/// `pair`'s band on `surface`'s intelligence profile. `None` without an
-/// estimate.
 fn intelligence_band(surface: LadderSurface, pair: &IntelligenceRung) -> Option<i32> {
     estimate_for(surface, pair).map(|e| surface.profile_band(e))
 }
 
-/// Whether `on` climbs: every estimated rung sits no lower on `surface`'s
-/// intelligence profile than the estimated rung before it. A rung with no
-/// estimate has no place to be out of.
 pub fn climbs(surface: LadderSurface, on: &[IntelligenceRung]) -> bool {
     on.iter()
         .filter_map(|pair| intelligence_band(surface, pair))
         .is_sorted()
 }
 
-/// `on` ordered least to most intelligent on `surface`'s profile. Equal bands
-/// keep their order, and a rung with no estimate follows the banded ones.
 pub fn sorted_by_intelligence(
     surface: LadderSurface,
     on: &[IntelligenceRung],
@@ -236,37 +202,25 @@ pub fn sorted_by_intelligence(
     sorted
 }
 
-/// Whether `pair` has an estimate, whatever the reference rung is.
 pub(crate) fn is_estimated(surface: LadderSurface, pair: &IntelligenceRung) -> bool {
     estimate_for(surface, pair).is_some()
 }
 
-/// An intelligence, cost or time per task as a multiple of the reference
-/// rung's.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Band {
     pub multiple: f64,
-    /// How a person reads it: `2.5×`, `1.0×`, `0.02×`, or `included`.
     pub label: String,
 }
 
-/// The steps per doubling a token or cost band counts in.
 pub(crate) const COST_STEPS_PER_DOUBLING: i32 = 6;
 
-/// The steps per doubling a time band counts in.
 pub(crate) const TIME_STEPS_PER_DOUBLING: i32 = 3;
 
 impl Band {
-    /// The one label rule. From half the reference up a band reads to
-    /// `decimals`. Below that it takes two decimals, or more where two would
-    /// round it to zero. Trailing zeros go, but one decimal always stays, so
-    /// the reference reads `1.0×` and never a bare `1×`.
     fn from_multiple(multiple: f64, decimals: usize) -> Self {
         let decimals = if multiple >= 0.5 {
             decimals
         } else {
-            // A multiple below 0.5 has a small positive -log10, so the cast
-            // never truncates or wraps.
             let first_digit = (-multiple.log10()).ceil() as usize;
             first_digit.max(2)
         };
@@ -283,12 +237,10 @@ impl Band {
         }
     }
 
-    /// A cost band: `steps` above the reference, read in tenths.
     pub fn from_cost_steps(steps: i32) -> Self {
         Self::from_steps(steps, COST_STEPS_PER_DOUBLING)
     }
 
-    /// A time band: `steps` above the reference, read in tenths.
     pub fn from_time_steps(steps: i32) -> Self {
         Self::from_steps(steps, TIME_STEPS_PER_DOUBLING)
     }
@@ -297,15 +249,11 @@ impl Band {
         Self::from_multiple(2f64.powf(f64::from(steps) / f64::from(per_doubling)), 1)
     }
 
-    /// An intelligence band: the rung's score steps over the reference's.
-    /// It reads in hundredths, since one step near the reference is 0.04×.
-    /// A non-positive score has no multiple, so it ships no band.
     pub fn from_intelligence(band: i32, reference: i32) -> Option<Self> {
         (band > 0 && reference > 0)
             .then(|| Self::from_multiple(f64::from(band) / f64::from(reference), 2))
     }
 
-    /// The cost on a free route: a task adds nothing to anybody's bill.
     pub fn included() -> Self {
         Self {
             multiple: 0.0,
@@ -314,7 +262,6 @@ impl Band {
     }
 }
 
-/// The model and optional effort a surface runs when nobody picked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultImplementer {
     pub model: String,
@@ -329,8 +276,6 @@ impl DefaultImplementer {
     }
 }
 
-/// The effort a pick naming only `model` runs at: the model registry's answer
-/// for Claude Code, the menu file's for Codex.
 pub(crate) fn model_default_effort(
     agent: CodingAgent,
     registry: &ModelRegistry,
@@ -341,6 +286,7 @@ pub(crate) fn model_default_effort(
             registry,
             &crate::llm::intelligence_rungs::strip_version_pin(&model_run_by(agent, model)),
         ),
+        CodingAgent::Pi => model_registry::default_effort(registry, model),
         CodingAgent::Codex => super::codex::codex_model_options()
             .iter()
             .find(|row| row.value == model)
@@ -348,7 +294,7 @@ pub(crate) fn model_default_effort(
     }
 }
 
-/// Fill what a pick left out, after the thread's own memory had its say.
+/// INVARIANT: Fill what a pick left out, after the thread's own memory had its say.
 ///
 /// No model takes the default implementer whole, or its model beside a
 /// picked effort. A model with no effort runs at its *default effort*
@@ -378,10 +324,6 @@ pub fn fill_pick(
     }
 }
 
-/// The effort a *model swap* records beside `served`, the model the backend
-/// ran in place of the pick. The pick's effort suited another model, so the
-/// served model runs at its own configured effort: the default implementer's
-/// when that runs `served`, else the model's default effort.
 pub fn fallback_effort(
     agent: CodingAgent,
     served: &str,
@@ -394,29 +336,19 @@ pub fn fallback_effort(
     }
 }
 
-/// One intelligence rung as the route and the CLI show it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ServedIntelligenceRung {
     pub model: String,
     pub effort: String,
-    /// The model's picker label, else its id.
     pub label: String,
-    /// On the effective ladder, so an agent may pick it.
     pub on: bool,
-    /// The pair has an estimate, whatever the reference rung is.
     pub estimated: bool,
-    /// Cost per task against the reference rung, or `included` on a route
-    /// that bills nobody. Absent without an estimate or a price.
     pub cost: Option<Band>,
-    /// Intelligence against the reference rung. Absent without an estimate.
     pub intelligence: Option<Band>,
-    /// Time per task against the reference rung. Absent without an estimate.
     pub time: Option<Band>,
     pub is_default: bool,
 }
 
-/// One intelligence rung that is on, as the rung control lists it: the pair
-/// an agent may run on and its model's picker label.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OnIntelligenceRung {
     pub model: String,
@@ -428,40 +360,26 @@ pub struct OnIntelligenceRung {
     pub time: Option<Band>,
 }
 
-/// One surface's ladder, served by `GET /api/v1/intelligence-ladder`. The
-/// wire keeps the UI's word, `rungs`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IntelligenceLadder {
     pub surface: LadderSurface,
-    /// The backend of a coding-agent surface. Absent for chat.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coding_agent: Option<CodingAgent>,
     pub source: String,
     pub estimated: String,
-    /// True when the owner's override replaced the shipped rungs.
     pub customised: bool,
-    /// The rungs that are on climb on this surface's intelligence profile.
-    /// False offers the owner Sort by intelligence.
     pub climbs: bool,
-    /// The shipped rungs that are on and offered, which an override equal to
-    /// them only restates.
     #[serde(rename = "shipped_rungs")]
     pub shipped_intelligence_rungs: Vec<IntelligenceRung>,
     #[serde(rename = "default_rung")]
     pub default_intelligence_rung: Option<IntelligenceRung>,
-    /// The rung the bands compare against. Absent without an estimate.
     pub reference: Option<IntelligenceRung>,
-    /// The long-prompt share Claude Code's bands price in. Absent for chat,
-    /// whose calls it does not measure.
     pub long_prompt_share: Option<LongPromptShare>,
-    /// The rungs that are on, in order, with every other offered shipped pair
-    /// in its shipped place.
     #[serde(rename = "rungs")]
     pub intelligence_rungs: Vec<ServedIntelligenceRung>,
 }
 
 impl IntelligenceLadder {
-    /// The rungs an agent may pick, in order.
     pub fn pairs(&self) -> Vec<IntelligenceRung> {
         self.intelligence_rungs
             .iter()
@@ -470,7 +388,6 @@ impl IntelligenceLadder {
             .collect()
     }
 
-    /// The rungs that are on, in order, for the rung control's list.
     pub fn on_intelligence_rungs(&self) -> Vec<OnIntelligenceRung> {
         self.intelligence_rungs
             .iter()
@@ -487,8 +404,6 @@ impl IntelligenceLadder {
             .collect()
     }
 
-    /// Where `pick` sits in the served rungs, on or off, seeing through a
-    /// `[1m]` twin and an alias.
     pub fn position_of(&self, pick: &IntelligenceRung) -> Option<usize> {
         self.intelligence_rungs.iter().position(|r| {
             same_intelligence_rung(
@@ -499,8 +414,6 @@ impl IntelligenceLadder {
         })
     }
 
-    /// Where `pick` sits among the rungs that are on, as [`Self::pairs`]
-    /// lists them. `None` when `pick` is not on.
     pub fn on_position_of(&self, pick: &IntelligenceRung) -> Option<usize> {
         let at = self
             .position_of(pick)
@@ -513,8 +426,6 @@ impl IntelligenceLadder {
         )
     }
 
-    /// Whether a rung that is on runs `model`, seeing through a `[1m]` twin
-    /// and an alias. The chat picker lists exactly these models.
     pub fn lists_model(&self, model: &str) -> bool {
         let model = canonical_model(self.surface, model);
         self.intelligence_rungs
@@ -522,8 +433,6 @@ impl IntelligenceLadder {
             .any(|r| r.on && canonical_model(self.surface, &r.model) == model)
     }
 
-    /// The rungs that are on with `pair` turned on too, in served order.
-    /// `None` when `pair` is not a served rung, which means it is not offered.
     pub fn on_with(&self, pair: &IntelligenceRung) -> Option<Vec<IntelligenceRung>> {
         let at = self.position_of(pair)?;
         Some(
@@ -536,7 +445,6 @@ impl IntelligenceLadder {
         )
     }
 
-    /// The rungs that are on, less every one that runs `model`.
     pub fn on_without_model(&self, model: &str) -> Vec<IntelligenceRung> {
         let model = canonical_model(self.surface, model);
         self.pairs()
@@ -545,10 +453,6 @@ impl IntelligenceLadder {
             .collect()
     }
 
-    /// The rungs that are on once an edit turns on exactly `asked`, in its
-    /// order, named as the served rungs name them. Refuses an empty list, a
-    /// pair this surface does not offer, a repeat, and leaving the default off.
-    /// With no default rung, `default_model` must still run on some rung.
     pub fn intelligence_rungs_set_to(
         &self,
         asked: &[IntelligenceRung],
@@ -599,8 +503,6 @@ impl IntelligenceLadder {
             .collect())
     }
 
-    /// The rungs that are on, less every one that runs `model`. Refuses a
-    /// model no rung that is on runs, the default's model, and the last model.
     pub fn intelligence_rungs_without(
         &self,
         model: &str,
@@ -620,8 +522,6 @@ impl IntelligenceLadder {
         Ok(pairs)
     }
 
-    /// Refuses `model` when it is the default's model, whether or not a rung
-    /// that is on runs it.
     pub fn refuse_the_default(
         &self,
         model: &str,
@@ -642,12 +542,6 @@ impl IntelligenceLadder {
         format!("the {} intelligence ladder", self.surface.display_name())
     }
 
-    /// The rungs to offer in place of `refused` after a swap: at most four
-    /// that are on, run another model, and sit nearest it in served order.
-    /// Up to two sit above it and two below, and the other side fills a
-    /// shortfall. Nearest first, the higher rung first on a tie. An effort
-    /// no rung offers sits at the model's lowest rung. A model the backend
-    /// also refused is never offered.
     pub fn swap_suggestions(
         &self,
         refused: &IntelligenceRung,
@@ -693,7 +587,6 @@ impl IntelligenceLadder {
             .collect()
     }
 
-    /// Refuse a pick that is not a rung that is on, naming every such rung.
     pub fn check_pick(&self, pick: &IntelligenceRung) -> Result<(), String> {
         if self
             .position_of(pick)
@@ -708,9 +601,6 @@ impl IntelligenceLadder {
         ))
     }
 
-    /// Refuse an agent's pick that is not a rung that is on, or that runs a
-    /// model the backend `refused`: it substituted another model, and the
-    /// owner has not answered yet. The refusal names the swap.
     pub fn check_runnable_pick(
         &self,
         pick: &IntelligenceRung,
@@ -729,12 +619,10 @@ impl IntelligenceLadder {
         }
     }
 
-    /// Every rung that is on, as a refusal names them.
     pub(super) fn intelligence_rung_list(&self) -> String {
         self.intelligence_rung_list_where(|_| true)
     }
 
-    /// The rungs that are on and `keep` holds, as a refusal names them.
     fn intelligence_rung_list_where(&self, keep: impl Fn(&IntelligenceRung) -> bool) -> String {
         let on = self
             .pairs()
@@ -751,21 +639,15 @@ impl IntelligenceLadder {
     }
 }
 
-/// The share of calls whose prompt passes the long-prompt line, 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct LongPromptShare {
-    /// What the bands use: the owner's setting, else the measured share.
     pub effective: f64,
-    /// The owner's `long_prompt_share`, when set.
     pub set: Option<f64>,
-    /// Measured from the workspace's recent Claude Code calls. Absent
-    /// without any.
     pub measured: Option<f64>,
-    /// The prompt size past which a call counts as long.
     pub line_tokens: i64,
 }
 
-/// How much a model's average call costs at `share` over the long-prompt
+/// INVARIANT: How much a model's average call costs at `share` over the long-prompt
 /// line, as a multiple of its base-tier cost. Only a long tier that starts at
 /// [`LONG_PROMPT_TOKENS`] counts, since `share` is measured against that line.
 fn long_prompt_weight(price: &ModelPrice, share: f64) -> f64 {
@@ -775,14 +657,10 @@ fn long_prompt_weight(price: &ModelPrice, share: f64) -> f64 {
         .map_or(1.0, |long| 1.0 - share + share * long.factor)
 }
 
-/// `ratio` in cost band steps.
 pub(super) fn steps_of(ratio: f64) -> f64 {
     f64::from(COST_STEPS_PER_DOUBLING) * ratio.log2()
 }
 
-/// Cost per task at list price, in band steps of an absolute scale: the
-/// token band plus the output price, weighted by the long-prompt share.
-/// Only a difference of two of them means anything. `None` without a price.
 fn list_cost_steps(estimate: &EstimatedPair, share: f64) -> Option<f64> {
     let price = model_prices::price_of(&estimate.model)?;
     Some(
@@ -792,14 +670,10 @@ fn list_cost_steps(estimate: &EstimatedPair, share: f64) -> Option<f64> {
     )
 }
 
-/// Snap a step difference onto the band grid.
 fn grid_steps(steps: f64) -> i32 {
-    // Cost steps between two priced pairs stay within a few dozen, so the
-    // cast never truncates.
     steps.round() as i32
 }
 
-/// The reference rung's bands, in the units each band divides by.
 struct ReferenceBands {
     pair: IntelligenceRung,
     intelligence: i32,
@@ -807,10 +681,6 @@ struct ReferenceBands {
     time: i32,
 }
 
-/// Assemble the served ladder from what the caller resolved.
-///
-/// `reference` is the surface's own default rung when it has an estimate,
-/// else Claude Code's: every band counts from the same estimates.
 pub fn assemble(
     surface: LadderSurface,
     offer: &impl SurfaceOffer,
@@ -918,15 +788,13 @@ pub fn assemble(
     }
 }
 
-/// Where a Claude Code prompt starts billing at the long-prompt tier.
 pub(crate) const LONG_PROMPT_TOKENS: i64 = 100_000;
 
-/// Other installed backends, with the spawn's binary probe supplied by the caller.
 pub(crate) fn other_coding_agents(
     current: CodingAgent,
     installed: impl Fn(CodingAgent) -> bool,
 ) -> Vec<CodingAgent> {
-    [CodingAgent::ClaudeCode, CodingAgent::Codex]
+    CodingAgent::ALL
         .into_iter()
         .filter(|a| *a != current && installed(*a))
         .collect()

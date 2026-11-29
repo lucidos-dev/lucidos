@@ -173,3 +173,41 @@ fn resolve(
         Ok(quote!(&#capture))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checked_values(input: Input) -> Vec<String> {
+        let block: syn::ExprBlock = syn::parse2(expand(input).unwrap()).unwrap();
+        block
+            .block
+            .stmts
+            .iter()
+            .filter_map(|stmt| {
+                let syn::Stmt::Expr(Expr::Call(call), _) = stmt else {
+                    return None;
+                };
+                let Expr::Path(path) = &*call.func else {
+                    return None;
+                };
+                (path.path.segments.last()?.ident == "check_value").then(|| {
+                    let arg = &call.args[0];
+                    quote!(#arg).to_string()
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn captured_width_and_precision_are_checked_even_without_value_fields() {
+        let checked = checked_values(syn::parse_quote!("{item:width$.precision$}"));
+        assert_eq!(checked, ["& width", "& precision"]);
+    }
+
+    #[test]
+    fn positional_precision_is_checked_even_without_its_own_value_field() {
+        let checked = checked_values(syn::parse_quote!("{:.*}", 2_usize, 3.25_f64));
+        assert_eq!(checked, ["__diagnostic_arg_0", "__diagnostic_arg_1"]);
+    }
+}

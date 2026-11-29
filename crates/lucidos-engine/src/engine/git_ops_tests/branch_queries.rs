@@ -3,11 +3,9 @@ use super::*;
 
 #[tokio::test]
 async fn detect_origin_returns_none_for_repo_without_remote() {
-    // Create a temporary git repo with no remotes
     let tmp = tempfile::tempdir().unwrap();
     let repo_path = tmp.path();
 
-    // git init
     let init = std::process::Command::new("git")
         .args(["init"])
         .current_dir(repo_path)
@@ -15,14 +13,12 @@ async fn detect_origin_returns_none_for_repo_without_remote() {
         .unwrap();
     assert!(init.status.success(), "git init failed");
 
-    // Create an initial commit so HEAD exists
     std::process::Command::new("git")
         .args(["commit", "--allow-empty", "-m", "init"])
         .current_dir(repo_path)
         .output()
         .unwrap();
 
-    // No remote -> should return None (branch from HEAD)
     let result = detect_origin_default_branch(repo_path).await;
     assert_eq!(
         result, None,
@@ -30,7 +26,6 @@ async fn detect_origin_returns_none_for_repo_without_remote() {
     );
 }
 
-/// Run git in `dir`, asserting success, and return its trimmed stdout.
 fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(args)
@@ -45,7 +40,6 @@ fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A clone of a fresh bare origin, with one pushed commit on `main`.
 fn clone_with_origin() -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().join("work");
@@ -62,8 +56,6 @@ fn clone_with_origin() -> (tempfile::TempDir, std::path::PathBuf) {
     (tmp, work)
 }
 
-/// Standing on another branch, a spawn must never rewind a local default
-/// branch that holds commits origin lacks.
 #[tokio::test]
 async fn detect_origin_keeps_unpushed_commits_on_the_local_default_branch() {
     let (_tmp, work) = clone_with_origin();
@@ -82,8 +74,6 @@ async fn detect_origin_keeps_unpushed_commits_on_the_local_default_branch() {
     );
 }
 
-/// The control: a local default branch that is merely behind origin still
-/// fast-forwards.
 #[tokio::test]
 async fn detect_origin_fast_forwards_a_local_default_branch_that_is_behind() {
     let (tmp, work) = clone_with_origin();
@@ -105,7 +95,6 @@ async fn detect_origin_fast_forwards_a_local_default_branch_that_is_behind() {
 
 #[tokio::test]
 async fn worktree_creation_succeeds_for_repo_without_remote() {
-    // Create a temporary git repo with no remotes
     let tmp = tempfile::tempdir().unwrap();
     let repo_path = tmp.path();
 
@@ -123,7 +112,6 @@ async fn worktree_creation_succeeds_for_repo_without_remote() {
     let origin_default = detect_origin_default_branch(repo_path).await;
     assert_eq!(origin_default, None);
 
-    // Now create a worktree -- should succeed by branching from HEAD
     let wt_dir = tempfile::tempdir().unwrap();
     let wt_path = wt_dir.path().join("test-worktree");
     let branch_name = "claude-code/test-branch";
@@ -152,7 +140,6 @@ async fn worktree_creation_succeeds_for_repo_without_remote() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Cleanup worktree
     let _ = git_cmd(
         &["worktree", "remove", "--force", wt_path.to_str().unwrap()],
         repo_path,
@@ -181,19 +168,12 @@ async fn worktree_add_works_without_git_crypt() {
     assert!(wt_path.join(".git").exists(), "worktree .git missing");
 }
 
-/// A worktree directory deleted without `git worktree remove` leaves a stale
-/// entry in `$GIT_DIR/worktrees`. git then refuses to re-add at the same path
-/// with "missing but already registered worktree". `worktree_add` must
-/// self-heal by pruning the stale registration before adding — otherwise a
-/// Claude Code spawn that reuses the deterministic `thread-<id>` path dies with
-/// an Event stream error (the reported PR-1076 follow-up regression).
 #[tokio::test]
 async fn worktree_add_recovers_from_missing_but_registered_path() {
     let (_tmp, repo) = make_test_repo().await;
     let wt_dir = tempfile::tempdir().unwrap();
     let wt_path = wt_dir.path().join("thread-stale");
 
-    // First spawn: create the worktree.
     let out = worktree_add(&repo, &wt_path, &["-b", "claude-code/old"])
         .await
         .expect("first worktree_add returned Err");
@@ -203,15 +183,12 @@ async fn worktree_add_recovers_from_missing_but_registered_path() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Simulate the residue: the directory is wiped but `git worktree remove`
-    // was never run, so git keeps the registration as "missing".
     tokio::fs::remove_dir_all(&wt_path).await.unwrap();
     assert!(
         !wt_path.exists(),
         "precondition: worktree dir should be gone"
     );
 
-    // Second spawn reuses the same deterministic path with a fresh branch.
     let out = worktree_add(&repo, &wt_path, &["-b", "claude-code/new"])
         .await
         .expect("second worktree_add returned Err");
@@ -270,8 +247,6 @@ async fn worktree_add_links_git_crypt_dir_when_present() {
         "git-crypt entry is not a symlink"
     );
 
-    // macOS resolves /var/folders/... → /private/var/folders/..., so
-    // read_link's raw output won't compare equal to the source path.
     let resolved = std::fs::canonicalize(tokio::fs::read_link(&link).await.unwrap()).unwrap();
     let expected = std::fs::canonicalize(&parent_gc).unwrap();
     assert_eq!(
@@ -280,15 +255,10 @@ async fn worktree_add_links_git_crypt_dir_when_present() {
     );
 }
 
-/// A branch with commit + revert has zero net diff but non-zero commits.
-/// `branch_changed_files` must return empty (no actual changes),
-/// even though `has_branch_commits` returns true (commits exist).
-/// This mismatch caused the "Apply" button to appear for no-op changes.
 #[tokio::test]
 async fn commit_plus_revert_branch_has_no_changed_files() {
     let (_tmp, repo) = make_test_repo().await;
 
-    // Create a feature branch, commit a file, then revert
     let o = git_cmd(&["checkout", "-b", "feature"], &repo)
         .await
         .unwrap();
@@ -305,13 +275,11 @@ async fn commit_plus_revert_branch_has_no_changed_files() {
         .unwrap();
     assert!(o.status.success(), "git revert failed");
 
-    // Branch has commits (commit + revert = 2 commits ahead of main)
     assert!(
         has_branch_commits(&repo, "feature").await,
         "Branch should have commits even after revert"
     );
 
-    // But branch_changed_files must be empty (zero net diff)
     let files = branch_changed_files(&repo, "feature").await;
     assert!(
         files.is_empty(),
@@ -320,17 +288,6 @@ async fn commit_plus_revert_branch_has_no_changed_files() {
     );
 }
 
-/// `branch_changed_files` must diff against the SAME base the Diff button uses
-/// (`default_diff_base`), so the branch-work gate it feeds can never
-/// disagree with the diff the button renders.
-///
-/// Regression for the `example-repo` migration report: a migration tool
-/// rewrote the user's local default branch so `origin/<default>` (the PR
-/// branch's true fork point) is no longer an ancestor of local `main`. Diffing
-/// against local `main` reported 53 changed files; the Diff button (diffing
-/// against `origin/main`) showed 0 — the button lit up on an empty diff. With
-/// the base aligned, `branch_changed_files` returns empty in this scenario,
-/// matching the button.
 #[tokio::test]
 async fn branch_changed_files_uses_origin_base_when_local_default_diverged() {
     let origin_tmp = tempfile::tempdir().unwrap();
@@ -343,8 +300,6 @@ async fn branch_changed_files_uses_origin_base_when_local_default_diverged() {
             .trim()
             .to_string();
 
-    // A commit on main that the PR branch forks from, then publish so
-    // `origin/main` holds that fork point.
     tokio::fs::write(repo.join("fork-point.txt"), "shipped before the branch\n")
         .await
         .unwrap();
@@ -362,12 +317,8 @@ async fn branch_changed_files_uses_origin_base_when_local_default_diverged() {
     let _ = git_cmd(&["push", "-q", "origin", "main"], &repo).await;
     let _ = git_cmd(&["remote", "set-head", "origin", "main"], &repo).await;
 
-    // The CC branch forks from the fork point and adds nothing of its own —
-    // its commits are exactly what already lives on origin/main.
     let _ = git_cmd(&["branch", "feature", "main"], &repo).await;
 
-    // A migration rewrites local `main`: reset to the root, commit a notice.
-    // `origin/main` is no longer an ancestor of local `main` — they diverge.
     let _ = git_cmd(&["reset", "-q", "--hard", &c_root], &repo).await;
     tokio::fs::write(repo.join("MIGRATION.md"), "moved to new-org\n")
         .await
@@ -379,9 +330,6 @@ async fn branch_changed_files_uses_origin_base_when_local_default_diverged() {
     )
     .await;
 
-    // Against local `main` the three-dot diff would surface `fork-point.txt`
-    // (and miss `MIGRATION.md`); against `origin/main` (the branch's true fork
-    // point) the branch has zero net diff.
     let files = branch_changed_files(&repo, "feature").await;
     assert!(
         files.is_empty(),
@@ -395,10 +343,6 @@ async fn branch_changed_files_uses_origin_base_when_local_default_diverged() {
     );
 }
 
-/// Recovery must NOT propose a Change when the branch has commits but zero net
-/// diff. Without this gate, `propose_branch_changes` creates a `changes` row
-/// with `file_count=0`, which renders Apply/Discard buttons that do nothing
-/// useful.
 #[tokio::test]
 async fn proposal_files_for_branch_rejects_commit_plus_revert() {
     let (_tmp, repo) = make_test_repo().await;
@@ -451,22 +395,10 @@ async fn proposal_files_for_branch_rejects_no_commits() {
     );
 }
 
-/// Regression for real thread `bb9e68d6` ("Codex vs Claude Code for UI"): the
-/// branch's work was applied (merged into main), then the engine back-merged
-/// main *into* the branch at an earlier main tip (conflict recovery). That
-/// criss-cross leaves the branch with only a *merge* commit ahead of main and
-/// TWO merge bases, which regresses the three-dot `branch_changed_files` base to
-/// the original fork point — re-surfacing the already-applied file as a phantom
-/// diff. `has_branch_commits` (two-dot existence) is fooled by the merge commit,
-/// so the startup recovery sweep re-proposed the already-applied change as a new
-/// pending change (and the change state reconciled to unproposed work). A branch
-/// whose only commits ahead of main are merge commits has no authored work left
-/// to propose — `proposal_files_for_branch` must return `None`.
 #[tokio::test]
 async fn proposal_files_for_branch_rejects_already_applied_after_criss_cross_back_merge() {
     let (_tmp, repo) = make_test_repo().await;
 
-    // The branch authors real work.
     let _ = git_cmd(&["checkout", "-b", "claude-code/feature"], &repo).await;
     tokio::fs::write(repo.join("work.rs"), "fn work() {}")
         .await
@@ -474,7 +406,6 @@ async fn proposal_files_for_branch_rejects_already_applied_after_criss_cross_bac
     let _ = git_cmd(&["add", "."], &repo).await;
     let _ = git_cmd(&["commit", "-m", "branch authored work"], &repo).await;
 
-    // main advances independently.
     let _ = git_cmd(&["checkout", "main"], &repo).await;
     tokio::fs::write(repo.join("other.rs"), "fn other() {}")
         .await
@@ -486,7 +417,6 @@ async fn proposal_files_for_branch_rejects_already_applied_after_criss_cross_bac
             .trim()
             .to_string();
 
-    // Apply (main side): main merges the branch, so `work.rs` is now on main.
     let _ = git_cmd(
         &[
             "merge",
@@ -499,8 +429,6 @@ async fn proposal_files_for_branch_rejects_already_applied_after_criss_cross_bac
     )
     .await;
 
-    // Back-merge main's PRE-apply tip into the branch — the criss-cross that
-    // gives main and the branch two merge bases.
     let _ = git_cmd(&["checkout", "claude-code/feature"], &repo).await;
     let _ = git_cmd(
         &[
@@ -514,13 +442,10 @@ async fn proposal_files_for_branch_rejects_already_applied_after_criss_cross_bac
     )
     .await;
 
-    // Precondition: a merge commit ahead of main fools the loose existence check.
     assert!(
         has_branch_commits(&repo, "claude-code/feature").await,
         "precondition: the back-merge leaves a merge commit ahead of main"
     );
-    // Precondition: the criss-cross regresses the three-dot base, so the
-    // already-applied file re-surfaces in `branch_changed_files`.
     assert!(
         !branch_changed_files(&repo, "claude-code/feature")
             .await
@@ -528,8 +453,6 @@ async fn proposal_files_for_branch_rejects_already_applied_after_criss_cross_bac
         "precondition: criss-cross regresses the 3-dot base, re-surfacing the applied file"
     );
 
-    // But the branch has zero authored (non-merge) commits that aren't already
-    // in main, so it must NOT warrant a fresh Change proposal.
     assert_eq!(
         proposal_files_for_branch(&repo, "claude-code/feature").await,
         None,
@@ -558,8 +481,6 @@ fn files_have_client_update_detects_bundle_inputs() {
     }
 }
 
-/// An Apply touching only an e2e spec must not wait for a rebuild. The
-/// build-watch never runs one, so the wait ends in a false warning.
 #[test]
 fn files_have_client_update_ignores_files_outside_the_bundle() {
     for f in [
@@ -581,8 +502,6 @@ fn files_have_client_update_ignores_files_outside_the_bundle() {
     assert!(!files_have_client_update(&[]));
 }
 
-/// The classifier must agree with what the build-watch watches, or an Apply
-/// either waits for a build that never runs or skips one that does.
 #[test]
 fn files_have_client_update_matches_the_build_watch_inputs() {
     let watcher = include_str!("../../../../lucidos-app/dev-build-watch.mjs");
@@ -611,25 +530,17 @@ fn files_have_client_update_matches_the_build_watch_inputs() {
     );
 }
 
-/// External repos with non-`main`/`master` default branches must be detected
-/// via `origin/HEAD`. Without this, Tier 0 cleanup would never fire on
-/// external-repo worktrees (defensive `has_branch_commits` returns true on
-/// `git rev-list main..branch` failure when `main` doesn't exist), and
-/// applied worktrees would linger until Tier 2 (30d).
 #[tokio::test]
 async fn default_local_branch_reads_origin_head_for_non_main_repos() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().to_path_buf();
 
-    // Build a fake "remote" repo with `develop` as its default branch
     let remote_tmp = tempfile::tempdir().unwrap();
     let remote = remote_tmp.path().to_path_buf();
     let _ = git_cmd(&["init", "--bare", "-b", "develop"], &remote)
         .await
         .unwrap();
 
-    // Init local repo on `develop`, set up origin, commit, push so
-    // `origin/develop` exists, then `set-head -a` to populate `origin/HEAD`
     let _ = git_cmd(&["init", "-b", "develop"], &repo).await.unwrap();
     let _ = git_cmd(
         &["remote", "add", "origin", remote.to_str().unwrap()],
@@ -659,20 +570,12 @@ async fn default_local_branch_reads_origin_head_for_non_main_repos() {
     );
 }
 
-/// Repos without a configured `origin/HEAD` (test fixtures, fresh clones
-/// before push, etc.) must still resolve to `main` via the heuristic
-/// fallback. This locks in backwards compatibility with the previous
-/// implementation.
 #[tokio::test]
 async fn default_local_branch_falls_back_to_main_without_origin() {
     let (_tmp, repo) = make_test_repo().await;
     assert_eq!(default_local_branch(&repo).await, "main");
 }
 
-/// The cache must actually return cached values within its TTL — proven by
-/// renaming the underlying branch between calls and asserting the second
-/// call returns the original (cached) name, not the live one. Without the
-/// cache, the second call would re-resolve and return `"renamed-main"`.
 #[tokio::test]
 async fn default_local_branch_returns_cached_value_within_ttl() {
     let (_tmp, repo) = make_test_repo().await;
@@ -694,9 +597,6 @@ async fn default_local_branch_returns_cached_value_within_ttl() {
     );
 }
 
-/// The cache must key on `repo_root` so two different repos don't share
-/// each other's cached values. Regression guard for a future
-/// "simplification" that drops the path key.
 #[tokio::test]
 async fn default_local_branch_cache_separates_per_repo_root() {
     let (_tmp_main, repo_main) = make_test_repo().await;
@@ -724,19 +624,8 @@ async fn default_local_branch_cache_separates_per_repo_root() {
     );
 }
 
-/// The reported external-repo bug: an external repo whose default branch is
-/// neither `main` nor `master` (e.g. `develop`) and whose canonical branch was
-/// never checked out locally — the coding-agent worktree branched straight off
-/// `origin/develop`. `default_local_branch` can't find a *local* default and
-/// falls through to the hardcoded `"main"` guess; since `origin/main` doesn't
-/// exist either, `default_diff_base` returned bare `main` and the Diff button's
-/// `main...<branch>` range died with `fatal: unknown revision 'main'`.
-///
-/// `default_diff_base` must fall back to `origin/<default>` (the ref the branch
-/// was actually cut from — its true fork point), so the diff range resolves.
 #[tokio::test]
 async fn default_diff_base_falls_back_to_origin_when_local_default_branch_missing() {
-    // A "remote" whose default branch is `develop`, seeded with one commit.
     let remote_tmp = tempfile::tempdir().unwrap();
     let remote = remote_tmp.path().to_path_buf();
     let _ = git_cmd(&["init", "-q", "--bare", "-b", "develop"], &remote).await;
@@ -756,8 +645,6 @@ async fn default_diff_base_falls_back_to_origin_when_local_default_branch_missin
     .await;
     let _ = git_cmd(&["push", "-q", "origin", "develop"], &seed).await;
 
-    // The repo-under-test: has `origin` + `origin/HEAD` -> origin/develop, but
-    // NO local `develop` branch (never checked out).
     let repo_tmp = tempfile::tempdir().unwrap();
     let repo = repo_tmp.path().to_path_buf();
     let _ = git_cmd(&["init", "-q"], &repo).await;
@@ -776,9 +663,6 @@ async fn default_diff_base_falls_back_to_origin_when_local_default_branch_missin
         String::from_utf8_lossy(&o.stderr)
     );
 
-    // The CC worktree branch forks straight off origin/develop (mirrors
-    // `resolve_worktree_base` for an external repo) and adds a commit — WITHOUT
-    // ever creating a local `develop` branch.
     let branch = "claude-code/20260701-083109-27b2c5";
     let _ = git_cmd(&["checkout", "-q", "-b", branch, "origin/develop"], &repo).await;
     tokio::fs::write(repo.join("feature.txt"), "feature\n")
@@ -787,8 +671,6 @@ async fn default_diff_base_falls_back_to_origin_when_local_default_branch_missin
     let _ = git_cmd(&["add", "."], &repo).await;
     let _ = git_cmd(&["commit", "-q", "-m", "cc work"], &repo).await;
 
-    // Precondition: there is genuinely no local `develop`/`main`/`master` to
-    // diff against — the hardcoded `main` fallback is a phantom ref here.
     for phantom in ["develop", "main", "master"] {
         assert!(
             !git_cmd(&["rev-parse", "--verify", "--quiet", phantom], &repo)
@@ -806,8 +688,6 @@ async fn default_diff_base_falls_back_to_origin_when_local_default_branch_missin
         "must fall back to origin/<default> when the local default branch is absent, got `{base}`"
     );
 
-    // The user-visible symptom: the three-dot diff range must resolve (this is
-    // the exact command the Diff button runs).
     let range = format!("{base}...{branch}");
     let diff = git_cmd(&["diff", &range, "--no-color"], &repo)
         .await
@@ -823,12 +703,6 @@ async fn default_diff_base_falls_back_to_origin_when_local_default_branch_missin
     );
 }
 
-/// Belt-and-suspenders: a repo with NO `origin` remote whose default branch is
-/// neither `main` nor `master` (e.g. `trunk`). `default_local_branch` still
-/// hands back the `"main"` guess, and there's no `origin/<default>` to fall back
-/// to — so `default_diff_base` must degrade to the primary worktree's tip commit
-/// (a ref that always resolves) rather than erroring the diff with a phantom
-/// `main`.
 #[tokio::test]
 async fn default_diff_base_falls_back_to_primary_worktree_head_when_no_default_resolves() {
     let tmp = tempfile::tempdir().unwrap();
@@ -840,8 +714,6 @@ async fn default_diff_base_falls_back_to_primary_worktree_head_when_no_default_r
     let _ = git_cmd(&["add", "."], &repo).await;
     let _ = git_cmd(&["commit", "-q", "-m", "base"], &repo).await;
 
-    // CC branch off HEAD (mirrors an external repo with no `origin`), add work,
-    // then return the primary checkout to `trunk` so the diff base != branch tip.
     let branch = "claude-code/20260701-090000-abcdef";
     let _ = git_cmd(&["checkout", "-q", "-b", branch], &repo).await;
     tokio::fs::write(repo.join("feature.txt"), "feature\n")
@@ -876,12 +748,6 @@ async fn default_diff_base_falls_back_to_primary_worktree_head_when_no_default_r
     );
 }
 
-/// Regression guard for the empty-diff trap: when `default_diff_base` runs
-/// inside a LINKED coding-agent worktree (as `diff_via_worktree` calls it) for a
-/// no-origin, non-main/master-default repo, the last-resort base must NOT be the
-/// worktree's own `HEAD` — that is the thread's branch, so `HEAD...HEAD` renders
-/// an empty diff even though the branch has real changes. It must resolve to the
-/// PRIMARY worktree's tip so the branch's work shows up.
 #[tokio::test]
 async fn default_diff_base_in_linked_worktree_never_uses_own_head() {
     let tmp = tempfile::tempdir().unwrap();
@@ -893,8 +759,6 @@ async fn default_diff_base_in_linked_worktree_never_uses_own_head() {
     let _ = git_cmd(&["add", "."], &repo).await;
     let _ = git_cmd(&["commit", "-q", "-m", "base"], &repo).await;
 
-    // Linked worktree on a CC branch off trunk (mirrors an external-repo spawn
-    // with no origin), with an authored commit.
     let branch = "claude-code/20260701-091500-fedcba";
     let wt_dir = tempfile::tempdir().unwrap();
     let wt_path = wt_dir.path().join("wt");
@@ -922,7 +786,6 @@ async fn default_diff_base_in_linked_worktree_never_uses_own_head() {
     let _ = git_cmd(&["add", "."], &wt_path).await;
     let _ = git_cmd(&["commit", "-q", "-m", "cc work"], &wt_path).await;
 
-    // Resolve the base FROM the worktree, exactly as diff_via_worktree does.
     let base = default_diff_base(&wt_path).await;
     assert_ne!(
         base, "HEAD",
@@ -968,7 +831,6 @@ fn files_require_restart_detects_rust_and_migrations() {
     ]));
 }
 
-/// The dev window moves to its config only at a switch (ADR 0461).
 #[test]
 fn files_require_restart_for_engine_binary_inputs() {
     assert!(files_require_restart(&[
@@ -990,7 +852,6 @@ fn files_require_restart_for_the_desktop_apps_compile_inputs() {
     ] {
         assert!(files_require_restart(&[input.into()]), "{input}");
     }
-    // Only `cargo tauri build` reads the entitlements.
     assert!(!files_require_restart(&[
         "crates/lucidos-app/Entitlements.plist".into()
     ]));
@@ -1008,7 +869,6 @@ fn files_require_restart_ignores_tests_and_docs() {
     assert!(!files_require_restart(&[
         "crates/lucidos-app/src/global.css".into()
     ]));
-    // SDK docs and SDK tests don't affect the bundle
     assert!(!files_require_restart(&[
         "packages/lucidos-sdk/README.md".into()
     ]));
@@ -1018,19 +878,14 @@ fn files_require_restart_ignores_tests_and_docs() {
     assert!(!files_require_restart(&[]));
 }
 
-/// Bundle-served paths require restart: edits don't take effect until the
-/// engine restarts because `web-dev.sh -b` rebuilds the SDK bundle and the
-/// engine re-loads compiled-in static assets.
 #[test]
 fn files_require_restart_for_sdk_bundle_sources() {
-    // packages/lucidos-sdk/src — TS bundled into /api/v1/sdk.js
     assert!(files_require_restart(&[
         "packages/lucidos-sdk/src/preferences.ts".into()
     ]));
     assert!(files_require_restart(&[
         "packages/lucidos-sdk/src/index.ts".into()
     ]));
-    // packages/lucidos-sdk root — build script + tsconfig + package.json
     assert!(files_require_restart(&[
         "packages/lucidos-sdk/build.mjs".into()
     ]));
@@ -1039,8 +894,6 @@ fn files_require_restart_for_sdk_bundle_sources() {
     ]));
 }
 
-/// Engine-bundled iframe assets are include_str!'d into the binary,
-/// so a Cargo rebuild + restart is required for the served bytes to refresh.
 #[test]
 fn files_require_restart_for_engine_bundled_iframe_assets() {
     assert!(files_require_restart(&[
@@ -1051,11 +904,6 @@ fn files_require_restart_for_engine_bundled_iframe_assets() {
     ]));
 }
 
-/// The vendored fonts are the sharpest case of "an engine-bundled asset is not
-/// always an engine FILE". They live in the app crate, because the host's
-/// `@font-face` resolves them through Vite, so by path alone they read as a
-/// frontend-only change. But `core::fonts` `include_bytes!`s the same files to
-/// serve app iframes, so a running engine serves the copy it was BUILT with.
 #[test]
 fn files_require_restart_for_the_engine_bundled_fonts() {
     assert!(files_require_restart(&[
@@ -1064,15 +912,11 @@ fn files_require_restart_for_the_engine_bundled_fonts() {
     assert!(files_require_restart(&[
         "crates/lucidos-app/src/assets/fonts/Geist-latin.woff2".into()
     ]));
-    // The license text beside the font is not served by anything.
     assert!(!files_require_restart(&[
         "crates/lucidos-app/src/assets/fonts/LICENSE-FiraCode.txt".into()
     ]));
 }
 
-/// A Rust file's source without its inline test modules. Each one is a
-/// column-0 `#[cfg(test)]` over `mod <name> {`, closed by the next column-0
-/// `}`, which rustfmt guarantees. A bodiless `mod x;` is only a declaration.
 fn production_source(source: &str) -> String {
     let mut production = String::new();
     let mut rest = source;
@@ -1115,8 +959,6 @@ fn production_source_drops_test_bodies_and_keeps_what_follows() {
     assert!(!production.contains("fn u()"));
 }
 
-/// The two shapes the embed guard exists for: a built-in theme is an engine data
-/// file, and the app-iframe stylesheet lives in the frontend tree.
 #[test]
 fn files_require_restart_for_embedded_data_and_the_iframe_stylesheet() {
     assert!(files_require_restart(&[
@@ -1133,56 +975,31 @@ fn files_require_restart_for_embedded_data_and_the_iframe_stylesheet() {
     ]));
 }
 
-/// The changelog is the exception to "docs never restart". It is
-/// `include_str!`'d by `engine::changelog` and served to the What's New panel,
-/// so a running engine serves the copy it was BUILT with. Without the restart an
-/// Apply that adds a release would leave the panel on the previous text, with
-/// the button having promised nothing was needed. Other `.md` files are
-/// unaffected, which is exactly why this one has to be named.
 #[test]
 fn files_require_restart_for_the_engine_bundled_changelog() {
     assert!(files_require_restart(&["CHANGELOG.md".into()]));
     assert!(!files_require_restart(&["docs/glossary.md".into()]));
 }
 
-/// The release notices are the changelog's sibling, `include_str!`'d by
-/// `engine::release_notices`. Missing the restart costs more here: the changelog
-/// merely reads stale, while an authored notice that never reaches a modal is an
-/// instruction the user is never given at all.
 #[test]
 fn files_require_restart_for_the_engine_bundled_release_notices() {
     assert!(files_require_restart(&["release-notices.toml".into()]));
-    // Other TOML is not bundled into the binary.
     assert!(!files_require_restart(&["rust-toolchain.toml".into()]));
 }
 
-/// The app document is the exception to "frontend files never restart": the
-/// gateway `include_str!`s it and lifts the boot-splash stylesheet + mark out at
-/// compile time (crates/lucidos-gateway/src/proxy.rs), so a running gateway
-/// serves the splash it was BUILT with. Without the rebuild its splash and the
-/// app's would drift apart, which is the whole thing sharing the file prevents.
 #[test]
 fn files_require_restart_for_the_gateway_bundled_app_document() {
     assert!(files_require_restart(&[
         "crates/lucidos-app/index.html".into()
     ]));
-    // Other frontend HTML is still frontend-only.
     assert!(!files_require_restart(&[
         "crates/lucidos-app/e2e/fixture.html".into()
     ]));
 }
 
-/// Creating an isolation branch (`-b`) must NOT write upstream-tracking config.
-/// That write — triggered by `branch.autoSetupMerge` — is the ONLY thing
-/// `git worktree add` puts in the SHARED `.git/config`, and under several
-/// near-simultaneous coding-agent spawns it raced on `.git/config.lock`, failing
-/// the spawn with "could not lock config file .git/config / unable to write
-/// upstream branch configuration". `worktree_add` now passes `--no-track`, so no
-/// tracking config is written and there is nothing to collide on.
 #[tokio::test]
 async fn worktree_add_creates_branch_without_upstream_tracking() {
     let (_tmp, repo) = make_test_repo().await;
-    // Reproduce the workspace config that made branch creation write tracking.
     let o = git_cmd(&["config", "branch.autoSetupMerge", "always"], &repo)
         .await
         .unwrap();
@@ -1205,7 +1022,6 @@ async fn worktree_add_creates_branch_without_upstream_tracking() {
     )
     .await
     .unwrap();
-    // `--get-regexp` exits non-zero with empty stdout when nothing matches.
     assert!(
         !cfg.status.success() && String::from_utf8_lossy(&cfg.stdout).trim().is_empty(),
         "branch must have no upstream tracking config, got: {}",
@@ -1213,11 +1029,6 @@ async fn worktree_add_creates_branch_without_upstream_tracking() {
     );
 }
 
-/// The reported failure, reproduced directly: a concurrent git process holds the
-/// shared `.git/config.lock` while a coding-agent spawn creates its worktree.
-/// Because `worktree_add` no longer writes the shared config (see `--no-track`
-/// above), the add must succeed even while the lock is held — the prior code
-/// died here with "could not lock config file .git/config: File exists".
 #[tokio::test]
 async fn worktree_add_succeeds_while_config_lock_is_held() {
     let (_tmp, repo) = make_test_repo().await;
@@ -1226,7 +1037,6 @@ async fn worktree_add_succeeds_while_config_lock_is_held() {
         .unwrap();
     assert!(o.status.success(), "set autoSetupMerge failed");
 
-    // Stand in for another git process mid-config-write.
     let lock = repo.join(".git/config.lock");
     tokio::fs::write(&lock, b"").await.unwrap();
 
@@ -1234,7 +1044,6 @@ async fn worktree_add_succeeds_while_config_lock_is_held() {
     let wt_path = wt_dir.path().join("wt");
     let result = worktree_add(&repo, &wt_path, &["-b", "claude-code/locked", "main"]).await;
 
-    // Release the lock regardless of outcome so nothing is left behind.
     let _ = tokio::fs::remove_file(&lock).await;
 
     let out = result.expect("worktree_add returned Err");
@@ -1249,15 +1058,6 @@ async fn worktree_add_succeeds_while_config_lock_is_held() {
     );
 }
 
-/// The third concurrent-spawn hazard: `worktree_add` prunes before it adds, and
-/// a prune deletes any `worktrees/<id>` holding no `gitdir` file yet. That is
-/// what a sibling's add looks like for a few syscalls, so no add may run while
-/// another spawn holds the admin lock. Held here the way `prune_worktrees`
-/// holds it.
-///
-/// Structural, because the real window is a few syscalls wide and only opens
-/// under load. It fails when the lock leaves `worktree_add_pruning_stale`, and
-/// cannot tell the prune's half of that pair from the add's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_add_waits_for_a_prune_holding_the_admin_lock() {
     let (_tmp, repo) = make_test_repo().await;
@@ -1288,7 +1088,6 @@ async fn worktree_add_waits_for_a_prune_holding_the_admin_lock() {
     );
 }
 
-/// `for-each-ref` output in the shape [`RefFacts::read`] asks for.
 fn ref_facts(refs: &[(&str, &str, &str)]) -> RefFacts {
     let stdout: String = refs
         .iter()
@@ -1372,8 +1171,6 @@ fn diff_base_uses_origin_main_when_local_main_is_missing() {
     );
 }
 
-/// A `for-each-ref` that could not run reads as no refs at all, which lands
-/// on the primary worktree's tip rather than a phantom branch name.
 #[test]
 fn diff_base_with_no_ref_facts_asks_the_primary_worktree() {
     assert_eq!(
@@ -1389,8 +1186,6 @@ async fn ref_facts_read_parses_real_for_each_ref_output() {
     assert_eq!(diff_base_from(&facts), DiffBase::Settled("main".into()));
 }
 
-/// An `origin/HEAD` naming a branch the remote deleted names no default. A
-/// local branch left behind by that name must not become the merge target.
 #[tokio::test]
 async fn a_dangling_origin_head_names_no_default() {
     let (_tmp, repo) = make_test_repo().await;
@@ -1412,15 +1207,12 @@ async fn a_dangling_origin_head_names_no_default() {
 mod guard_tests {
     use super::*;
 
-    /// Every file a binary embeds needs a restart. Otherwise an Apply that edits
-    /// one offers no restart, and the running process keeps the old copy.
     #[test]
     fn a_file_a_binary_embeds_requires_a_restart() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
             .unwrap();
-        // Built into none of the binaries an Apply rebuilds and restarts onto.
         const NOT_IN_A_RESTARTED_BINARY: &[&str] = &["lucidos-app", "lucidos-e2e"];
         let include = regex::Regex::new(r#"include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)"#).unwrap();
         let mut embedded = Vec::new();
@@ -1438,7 +1230,6 @@ mod guard_tests {
                 for entry in entries {
                     let path = entry.unwrap().path();
                     let file_name = path.file_name().unwrap().to_string_lossy().to_string();
-                    // A whole file or directory of tests, mounted under `#[cfg(test)]`.
                     if file_name.ends_with("tests") || file_name.ends_with("tests.rs") {
                         continue;
                     }
@@ -1474,8 +1265,6 @@ mod guard_tests {
             "a binary embeds these, but an Apply that edits one offers no restart: {missed:?}. \
          Add each to EMBEDDED_FILES in restart_detection.rs."
         );
-        // A generated file is a build output that a clean clone lacks, so no
-        // binary may embed one. Render it at runtime instead.
         let generated: Vec<&String> = embedded
             .iter()
             .filter(|f| {

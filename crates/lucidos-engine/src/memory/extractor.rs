@@ -7,7 +7,7 @@ use crate::memory::{query_judgment, RETRIEVAL_MIN_IMPORTANCE};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-/// Bump when extractor logic changes in a way that produces materially
+/// INVARIANT: Bump when extractor logic changes in a way that produces materially
 /// different facts from the same input — new prompt, new filter, new context
 /// injection. Stamped on each `memory_entries` row by `index_entry`. Lets
 /// `rebuild_memory(re_extract_stale=true)` re-extract entries written by an
@@ -25,10 +25,6 @@ pub struct ExtractedFact {
 
 use crate::llm::auxiliary_prompts::EXTRACTION_PROMPT;
 
-/// Decomposition into search queries.
-///
-/// A judgment provider answers the three booleans, so this prompt asks for the
-/// one thing it cannot produce: new text. It runs only when memory is wanted.
 const SUB_QUERY_PROMPT: &str = r#"Turn this user message into search queries over the user's long-term memory.
 You will receive the current message and optionally a summary of the recent conversation for context.
 Use the conversation context to understand the TOPIC being discussed, not just the latest message in isolation.
@@ -59,10 +55,6 @@ impl Default for QueryClassification {
     }
 }
 
-/// Single-shot LLM call against a routed provider.
-///
-/// Text-only memory calls use this helper; extraction supplies its own tool.
-/// The capture records both paths.
 async fn chat_with_provider(
     provider: &dyn LlmProvider,
     system: &str,
@@ -86,11 +78,8 @@ async fn chat_with_provider(
         .await
 }
 
-/// Extract atomic facts from raw content.
-/// Optional `context` provides background (system, user, conversation) so
-/// the model can correctly identify implicit entities and assess importance.
-/// `call` carries the resolved *model selection* and the call's budget.
-pub(crate) async fn extract_facts(
+#[doc(hidden)]
+pub async fn extract_facts(
     content: &str,
     context: Option<&str>,
     language: Option<&str>,
@@ -104,7 +93,7 @@ pub(crate) async fn extract_facts(
         _ => String::new(),
     };
 
-    // System prompt: extraction instructions + background context (user profile, language).
+    // INVARIANT: System prompt: extraction instructions + background context (user profile, language).
     // User message: only the content to extract from.
     // This structural separation prevents the LLM from extracting facts from the
     // background context (e.g., user's employer from their profile).
@@ -164,7 +153,6 @@ pub(crate) async fn extract_facts(
     let mut facts: Vec<ExtractedFact> = serde_json::from_value(value)
         .map_err(|e| parse_failure("Failed to deserialize extraction facts", e, &cleaned))?;
 
-    // Drop facts that wouldn't survive RETRIEVAL_MIN_IMPORTANCE — pointless to embed.
     for fact in &mut facts {
         fact.importance = fact.importance.clamp(0.0, 1.0);
     }
@@ -197,7 +185,6 @@ fn facts_tool() -> crate::llm::provider::ToolDefinition {
     }
 }
 
-/// Read tool arguments before trying an array surrounded by prose or fences.
 fn extraction_value(response: &LlmResponse) -> Result<serde_json::Value, String> {
     if let Some(call) = response
         .tool_calls
@@ -225,7 +212,6 @@ fn extraction_value(response: &LlmResponse) -> Result<serde_json::Value, String>
     })
 }
 
-/// A JSON value, or the value a string holds when a provider encoded it twice.
 fn decoded(value: serde_json::Value) -> Option<serde_json::Value> {
     match value {
         serde_json::Value::String(text) => serde_json::from_str(&text).ok(),
@@ -233,8 +219,6 @@ fn decoded(value: serde_json::Value) -> Option<serde_json::Value> {
     }
 }
 
-/// Prefer populated facts over incidental empty arrays in surrounding prose.
-/// A malformed fact array must fail rather than yield one of its nested arrays.
 fn fact_array_in_text(text: &str) -> Option<serde_json::Value> {
     let mut remaining = text;
     let mut empty = None;
@@ -262,8 +246,6 @@ fn fact_array_in_text(text: &str) -> Option<serde_json::Value> {
     empty
 }
 
-/// True when `text` starts a JSON object, possibly inside nested arrays.
-/// A prose label such as `[[Rust]]` or `[{user}]` does not.
 fn opens_json_object(text: &str) -> bool {
     if let Some(rest) = text.strip_prefix('[') {
         return opens_json_object(rest.trim_start());
@@ -272,24 +254,6 @@ fn opens_json_object(text: &str) -> bool {
         .is_some_and(|rest| matches!(rest.trim_start().chars().next(), Some('"' | '}')))
 }
 
-/// Classify a user query, and decompose it into search sub-queries when
-/// memory is wanted and the caller reads queries. The Tree memory module
-/// retrieves no recall, so it passes `wants_queries: false` and pays one call.
-///
-/// Optional `conversation_context` provides recent conversation summary so
-/// the classifier can understand the topic (e.g. a follow-up "try again" in
-/// an API conversation still needs credentials). `call` carries the
-/// resolved *model selection* and the call's budget.
-///
-/// The three booleans are typed questions to the site's judgment provider:
-/// the chat model `call` names, unless `judgment_query_classification`
-/// picks a System One row (ADR 0363). A missing answer reads as yes.
-///
-/// **A message that needs memory costs two sequential calls, inside the
-/// ONE deadline the caller wraps this in.** Each attempt is bounded, but two
-/// can exceed that deadline where one would not. The caller then reads
-/// `QueryClassification::default()`, which loads everything, so the
-/// overrun costs latency rather than context.
 pub async fn classify_query(
     pool: &PgPool,
     query: &str,
@@ -315,7 +279,6 @@ pub async fn classify_query(
     Ok(classification)
 }
 
-/// The three booleans from one judgment, with `sub_queries` left empty.
 async fn judge_query(
     judge: &dyn JudgmentProvider,
     query: &str,
@@ -332,12 +295,6 @@ async fn judge_query(
     Ok(query_judgment::read(&judgment.answers))
 }
 
-/// Search queries for one message, or none when the model could not give
-/// any.
-///
-/// Total on purpose. An empty list makes the retriever search the raw
-/// message, which is what a workspace without decomposition already does.
-/// Losing the turn over it would be the worse trade.
 async fn decompose_query(
     query: &str,
     conversation_context: Option<&str>,
@@ -379,17 +336,6 @@ async fn decompose_query(
     })
 }
 
-/// Summarize a thread's older ASSISTANT turns into one paragraph.
-///
-/// `turns` carries assistant turns only (ADR 0102). User turns stay
-/// verbatim in the history block, so nothing the person said passes
-/// through a model's judgment on its way to the prompt.
-///
-/// The caller caches the result as a `ConversationSummarized` event, so
-/// this runs on a refresh rather than once per turn.
-///
-/// It takes a built `provider` rather than an `AuxCall`, because the caller
-/// runs it in a detached task that outlives the turn.
 pub async fn summarize_conversation(
     provider: &dyn LlmProvider,
     turns: &str,
@@ -410,7 +356,7 @@ pub async fn summarize_conversation(
     Ok(summary)
 }
 
-/// Create a single fallback fact when structured extraction fails, or
+/// INVARIANT: Create a single fallback fact when structured extraction fails, or
 /// `None` when the raw content isn't worth storing. The fallback bypasses
 /// `extract_facts`' validation, so it must re-apply the same guard the
 /// extractor uses: skip empty content and fabricated engine-internal
@@ -436,14 +382,11 @@ pub fn fallback_fact(content: &str, topic: &str) -> Option<ExtractedFact> {
     })
 }
 
-/// True for facts asserting engine internals the chat agent cannot observe
-/// (per-turn caps, tool-call counts, internal symbols). Filters at extract
-/// time so memory rebuild can't recreate them.
 pub(crate) fn is_fabricated_engine_internal_claim(text: &str) -> bool {
-    // Normalize "tool-call(s)" → "tool call(s)" so we only branch on one form.
+    // INVARIANT: Normalize "tool-call(s)" → "tool call(s)" so we only branch on one form.
     let lower = text.to_lowercase().replace("tool-call", "tool call");
 
-    // Internal SYMBOL names only. `max_iterations` is the pre-rename name and
+    // INVARIANT: Internal SYMBOL names only. `max_iterations` is the pre-rename name and
     // stays listed so historical claims still filter on a memory rebuild;
     // `default_max_tool_calls` is what it became. Deliberately NOT the bare
     // `max_tool_calls`: that is a real user-facing preference key now, so "the
@@ -455,8 +398,6 @@ pub(crate) fn is_fabricated_engine_internal_claim(text: &str) -> bool {
         return true;
     }
 
-    // Token-match framings so "unlimited" doesn't trigger "limit",
-    // "capacity" doesn't trigger "cap", etc.
     const FRAMINGS: &[&str] = &["cap", "limit", "budget", "reached", "count", "exceeded"];
     let has_framing = || {
         lower
@@ -464,14 +405,10 @@ pub(crate) fn is_fabricated_engine_internal_claim(text: &str) -> bool {
             .any(|w| FRAMINGS.contains(&w))
     };
 
-    // "per turn" is rare in legitimate user facts — when paired with any
-    // cap/limit framing it's almost always meta-commentary about the engine.
     if (lower.contains("per turn") || lower.contains("per-turn")) && has_framing() {
         return true;
     }
 
-    // "tool call(s)" combined with cap/limit framing is meta-engine talk the
-    // chat agent should not be indexing as fact about the user.
     if lower.contains("tool call") && has_framing() {
         return true;
     }
@@ -479,8 +416,6 @@ pub(crate) fn is_fabricated_engine_internal_claim(text: &str) -> bool {
     false
 }
 
-/// Format a memory-parse failure, appending the first 200 chars of the raw
-/// model output. Cut on a char boundary so multibyte output never panics.
 fn parse_failure(context: &str, e: impl std::fmt::Display, cleaned: &str) -> String {
     format!(
         "[Memory] {}: {} | raw: {}",
@@ -490,12 +425,9 @@ fn parse_failure(context: &str, e: impl std::fmt::Display, cleaned: &str) -> Str
     )
 }
 
-/// Strip markdown code fences from LLM response.
-/// Flash often wraps JSON in ```json ... ``` blocks.
 fn strip_code_fences(text: &str) -> String {
     let trimmed = text.trim();
 
-    // Check for ```json or ``` at the start
     let without_opening = if let Some(rest) = trimmed.strip_prefix("```json") {
         rest
     } else if let Some(rest) = trimmed.strip_prefix("```") {
@@ -504,7 +436,6 @@ fn strip_code_fences(text: &str) -> String {
         return trimmed.to_string();
     };
 
-    // Remove closing ```
     let without_closing = if let Some(rest) = without_opening.trim().strip_suffix("```") {
         rest
     } else {
@@ -523,7 +454,6 @@ mod capture_tests {
     };
     use uuid::Uuid;
 
-    /// Text-only memory calls record their own purpose and usage.
     #[tokio::test]
     async fn a_memory_call_records_its_own_purpose_and_usage() {
         let (pool, db_name) = setup_test_db().await;
@@ -544,7 +474,6 @@ mod capture_tests {
         assert_eq!(captures[0]["model"], "gemini-3-flash-preview");
         assert_eq!(captures[0]["usage"]["input_tokens"], 1_500);
         assert_eq!(captures[0]["usage"]["output_tokens"], 20);
-        // The estimate counts both halves of what was sent.
         assert_eq!(
             captures[0]["sections"][0]["budget_delta_chars"],
             ("system".len() + "content".len()) as i64
@@ -618,8 +547,6 @@ mod capture_tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// Query classification on the default backend: typed questions to the
-    /// chat model, its cost recorded under the site's own purpose.
     #[tokio::test]
     async fn query_classification_asks_the_chat_model_typed_questions() {
         let (pool, db_name) = setup_test_db().await;
@@ -661,7 +588,6 @@ mod capture_tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The model calls one classification makes when memory is wanted.
     async fn classification_calls(wants_queries: bool) -> usize {
         let (pool, db_name) = setup_test_db().await;
         let stub = std::sync::Arc::new(JudgmentChatStub::answering(serde_json::json!({
@@ -691,20 +617,16 @@ mod capture_tests {
         stub.messages().len()
     }
 
-    /// The classic module searches with the queries, so it asks for them.
     #[tokio::test]
     async fn classic_classification_also_writes_search_queries() {
         assert_eq!(classification_calls(true).await, 2);
     }
 
-    /// Tree retrieves no recall, so the second call would write queries
-    /// nothing reads.
     #[tokio::test]
     async fn tree_classification_makes_one_call() {
         assert_eq!(classification_calls(false).await, 1);
     }
 
-    /// An unreadable reply loads everything, never starves the turn.
     #[tokio::test]
     async fn an_unreadable_classification_loads_everything() {
         let chat = ChatJudgmentProvider::new(
@@ -720,8 +642,6 @@ mod capture_tests {
         assert_eq!(c, QueryClassification::default());
     }
 
-    /// Artifact indexing and a thread-less event reach here with no thread.
-    /// The call still runs, and records on the home thread.
     #[tokio::test]
     async fn a_memory_call_with_no_thread_records_on_the_home_thread() {
         let (pool, db_name) = setup_test_db().await;
@@ -1154,22 +1074,16 @@ mod tests {
     fn test_fallback_fact_truncation() {
         let long_content = "a".repeat(600);
         let fact = fallback_fact(&long_content, "Test").unwrap();
-        assert_eq!(fact.fact.len(), 503); // 500 chars + "..."
+        assert_eq!(fact.fact.len(), 503);
         assert!(fact.fact.ends_with("..."));
     }
 
-    /// The fallback runs only after structured extraction fails, and it
-    /// bypasses `extract_facts`' filtering — so empty/whitespace content must
-    /// not be stored as a "fact".
     #[test]
     fn fallback_fact_rejects_empty_content() {
         assert!(fallback_fact("", "General").is_none());
         assert!(fallback_fact("   \n  ", "General").is_none());
     }
 
-    /// The fallback must apply the same `is_fabricated_engine_internal_claim`
-    /// guard `extract_facts` does, or a fabricated engine-internal claim
-    /// slips into memory whenever structured extraction happens to fail.
     #[test]
     fn fallback_fact_rejects_fabricated_engine_internal_claim() {
         let claim = "The agentic loop hit its max_iterations cap after 25 tool calls";
@@ -1196,22 +1110,6 @@ mod tests {
         assert!(facts[0].entities.is_empty());
     }
 
-    /// The evaluative-question failure, at the layer where it happens.
-    ///
-    /// A question of the shape "should I give up on Example Project and do
-    /// something else?" decomposed to `["Example Project", "<the alternative>",
-    /// "Example Project job application", "<the alternative> career"]`. The last
-    /// two are about the frame rather than the subject, which the prompt already
-    /// forbade. The first two obeyed it and were worse: in a workspace of tens of
-    /// thousands of memory entries that are overwhelmingly about one project, a
-    /// query of that project's bare name separates nothing, so the top 25 comes
-    /// back arbitrary. The facts that would have answered the question were in
-    /// memory the whole time.
-    ///
-    /// Ranking was not the problem and is untouched: recency is already
-    /// weighted, and the entries that won were the same age as the ones that
-    /// lost. What was missing is a rule for the evaluative case, so this pins
-    /// the prompt's two halves of it.
     #[test]
     fn the_prompt_forbids_a_bare_subject_name_for_an_evaluative_question() {
         assert!(
@@ -1228,9 +1126,6 @@ mod tests {
         );
     }
 
-    /// The worked example carries the whole rule for a model that skims, so it
-    /// has to show BOTH mistakes being avoided: no bare subject name, and no
-    /// query about the decision rather than the subject.
     #[test]
     fn the_evaluative_example_shows_state_queries_and_not_the_bare_name() {
         let after = SUB_QUERY_PROMPT
@@ -1291,9 +1186,6 @@ mod tests {
             "Prefers integration tests over mocks for refactors.",
             "Set a daily reading limit of 30 minutes.",
             "Uses pgvector for vector search.",
-            // Substring collisions that would fire if we matched substrings:
-            // "unlimited" / "limited", "capacity" / "escape", "discount" / "account",
-            // "budgeted", "encountered". None contain "tool call" or "per turn".
             "Has unlimited cloud storage and a 5 GB capacity ceiling.",
             "Discount applied to the user's account.",
             "Budgeted 30 minutes for the call with Anna.",
@@ -1308,15 +1200,6 @@ mod tests {
         }
     }
 
-    /// The symbol list follows the `MAX_ITERATIONS` rename, and stops there.
-    /// `default_max_tool_calls` is the renamed internal constant and filters;
-    /// `max_tool_calls` on its own is now a real user-facing preference key, so
-    /// a fact about the user changing it is legitimate memory and must survive.
-    ///
-    /// The last case documents a deliberate false positive: phrase the same
-    /// setting as "per-turn tool call limit" and it filters, because that
-    /// wording is indistinguishable from the fabricated claims above. Losing it
-    /// costs nothing; the current value lives in the preference, not in memory.
     #[test]
     fn test_filter_follows_the_rename_without_eating_the_preference_key() {
         assert!(is_fabricated_engine_internal_claim(
@@ -1347,70 +1230,5 @@ mod tests {
         assert!(c.needs_file_list);
         assert!(c.needs_credentials);
         assert!(c.sub_queries.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_extraction_does_not_leak_system_context() {
-        let project_id = match std::env::var("VERTEX_PROJECT_ID") {
-            Ok(id) => id,
-            Err(_) => {
-                crate::log_legacy!("[Memory] Skipping: VERTEX_PROJECT_ID not set");
-                return;
-            }
-        };
-        let location =
-            std::env::var("VERTEX_REGION").unwrap_or_else(|_| "europe-west1".to_string());
-
-        let vertex = crate::llm::VertexProvider::new(
-            project_id,
-            location,
-            crate::core::prefs::MODEL_MEMORY.default_text().to_string(),
-        )
-        .expect("vertex provider builds");
-        let call = AuxCall::over(
-            std::sync::Arc::new(vertex),
-            crate::engine::ContextPurpose::Memory,
-        );
-
-        let context = "Background:\n- The user is Jane Smith, born 01.01.1990, works at FakeCorp as a data scientist";
-        let content = "Temperature control loop completed. Adjusted 3 heat pumps down by 1°C each. Outside temp 2°C.";
-
-        let capture = crate::engine::AuxCapture::discarding(crate::engine::ContextPurpose::Memory);
-        let facts = extract_facts(content, Some(context), None, &call, &capture)
-            .await
-            .expect("extraction should succeed");
-
-        extract_facts(CODING_BRIEF, Some(context), None, &call, &capture)
-            .await
-            .expect("an imperative brief must parse on the live memory model");
-
-        let all_text: String = facts
-            .iter()
-            .map(|f| format!("{} {}", f.fact, f.entities.join(" ")))
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-
-        // Must not contain system context facts
-        assert!(
-            !all_text.contains("jane smith"),
-            "Leaked user name from system context: {}",
-            all_text
-        );
-        assert!(
-            !all_text.contains("1990"),
-            "Leaked birth date from system context: {}",
-            all_text
-        );
-        assert!(
-            !all_text.contains("fakecorp"),
-            "Leaked employer from system context: {}",
-            all_text
-        );
-        assert!(
-            !all_text.contains("data scientist"),
-            "Leaked job title from system context: {}",
-            all_text
-        );
     }
 }

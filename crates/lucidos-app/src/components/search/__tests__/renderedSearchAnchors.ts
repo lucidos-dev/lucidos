@@ -4,6 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error: same
 import { dirname, resolve, join, relative } from 'node:path';
+import { AGENT_CATALOG } from '@lucidos/agent-catalog';
 import { VOICE_RESIDENT_SECTIONS } from '../../../store/actions/preferences';
 import { providerAnchor } from '../../../store/modelProviders';
 import { SYSTEM_ONE_PROVIDERS } from '../../settings/judgmentBackend';
@@ -52,6 +53,12 @@ const DYNAMIC_ANCHORS: Record<string, DynamicAnchor> = {
   'settings/IntelligencePage.tsx ladderAnchor(surface)': {
     kind: 'expands',
     anchors: () => LADDER_SURFACES.map(({ surface }) => ladderAnchor(surface)),
+  },
+  'settings/PiBinaryRow.tsx `coding-agents:${agent.id}`': {
+    kind: 'expands',
+    anchors: () => AGENT_CATALOG
+      .filter((a) => a.capabilities.supports_managed_install)
+      .map((a) => `coding-agents:${a.id}`),
   },
   'settings/KeyboardShortcutsSection.tsx shortcutSearchAnchor(def.id)': {
     kind: 'expands',

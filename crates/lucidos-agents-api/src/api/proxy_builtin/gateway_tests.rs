@@ -2,17 +2,20 @@ use super::*;
 
 #[tokio::test]
 async fn discovery_requires_a_matching_issuer_without_minting_tokens() {
-    use crate::test_support::{
-        seed_claude_gateway_sign_in, seed_preference, setup_test_db, teardown_test_db,
-    };
+    use crate::test_support::{seed_preference, setup_test_db, teardown_test_db};
     let (pool, db) = setup_test_db().await;
-    let factory: crate::llm::claude_gateway::GatewayAccessFactory = Arc::new(|_| {
+    let providers = TestProviders::default();
+    let factory = |_| -> Arc<dyn GatewayProxyAccess> {
         Arc::new(Access {
             renewals: AtomicUsize::new(0),
         })
-    });
+    };
     assert_eq!(
-        resolve_for(&pool, &factory).await.err().unwrap().0,
+        resolve_for(&pool, &providers, factory)
+            .await
+            .err()
+            .unwrap()
+            .0,
         StatusCode::NOT_FOUND
     );
     seed_preference(
@@ -23,12 +26,22 @@ async fn discovery_requires_a_matching_issuer_without_minting_tokens() {
     .await
     .unwrap();
     assert_eq!(
-        resolve_for(&pool, &factory).await.err().unwrap().0,
+        resolve_for(&pool, &providers, factory)
+            .await
+            .err()
+            .unwrap()
+            .0,
         StatusCode::NOT_FOUND
     );
-    seed_claude_gateway_sign_in(&pool, "https://other.example").await;
+    let providers = TestProviders {
+        gateway_issuer: Some(GatewayOrigin::parse("https://other.example").unwrap()),
+    };
     assert_eq!(
-        resolve_for(&pool, &factory).await.err().unwrap().0,
+        resolve_for(&pool, &providers, factory)
+            .await
+            .err()
+            .unwrap()
+            .0,
         StatusCode::NOT_FOUND
     );
     seed_preference(
@@ -38,7 +51,7 @@ async fn discovery_requires_a_matching_issuer_without_minting_tokens() {
     )
     .await
     .unwrap();
-    let (base, layers) = resolve_for(&pool, &factory).await.unwrap();
+    let (base, layers) = resolve_for(&pool, &providers, factory).await.unwrap();
     assert_eq!(base, "https://other.example/v1");
     assert_eq!(
         layers[0].scope_bindings(),
@@ -72,8 +85,8 @@ async fn policy_inspects_large_messages_too() {
 use crate::api::proxy_pipeline::{
     pipeline_invalidate_for_retry, pipeline_should_retry, run_pipeline,
 };
+use crate::engine::provider_test_support::TestProviders;
 use crate::llm::anthropic_wire::ANTHROPIC_BETA_1M_CONTEXT;
-use crate::llm::claude_gateway::gateway_managed_settings::GatewayManagedSettings;
 use axum::http::Method;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -201,31 +214,31 @@ struct Access {
     renewals: AtomicUsize,
 }
 #[async_trait]
-impl GatewayAccess for Access {
-    async fn bearer(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(if self.renewals.load(Ordering::SeqCst) == 0 {
-            "first-token"
-        } else {
-            "renewed-token"
-        }
-        .into())
-    }
+impl GatewayProxyAccess for Access {
     async fn renew_rejected(
         &self,
         rejected: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         assert_eq!(rejected, "first-token");
         self.renewals.fetch_add(1, Ordering::SeqCst);
-        Ok("renewed-token".into())
+        Ok(())
     }
-    async fn managed_settings(
+
+    async fn wire_id_and_bearer(
         &self,
-    ) -> Result<Option<GatewayManagedSettings>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Some(GatewayManagedSettings::from_document(
-            &serde_json::json!({
-                "availableModels": ["claude-haiku-5-5-20261001"]
-            }),
-        )))
+        model: &str,
+    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+        let (base, long_context) = parse_context_suffix(model);
+        if base != "claude-haiku-5-5" {
+            return Err(crate::llm::ModelNotServed::new(model).into());
+        }
+        let suffix = if long_context { "[1m]" } else { "" };
+        let token = if self.renewals.load(Ordering::SeqCst) == 0 {
+            "first-token"
+        } else {
+            "renewed-token"
+        };
+        Ok((format!("claude-haiku-5-5-20261001{suffix}"), token.into()))
     }
 }
 
@@ -341,19 +354,18 @@ async fn refuses_other_origins_paths_methods_and_models() {
 
 struct UntouchableAccess;
 #[async_trait]
-impl GatewayAccess for UntouchableAccess {
-    async fn bearer(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        panic!("the sign-in was spent");
-    }
+impl GatewayProxyAccess for UntouchableAccess {
     async fn renew_rejected(
         &self,
         _rejected: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         panic!("the sign-in was refreshed");
     }
-    async fn managed_settings(
+
+    async fn wire_id_and_bearer(
         &self,
-    ) -> Result<Option<GatewayManagedSettings>, Box<dyn std::error::Error + Send + Sync>> {
+        _model: &str,
+    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
         panic!("the sign-in was spent");
     }
 }
@@ -400,12 +412,12 @@ async fn requests_that_are_not_messages_never_touch_the_sign_in() {
 
 #[tokio::test]
 async fn discovery_never_touches_the_sign_in_credential() {
-    use crate::test_support::{
-        seed_claude_gateway_sign_in, seed_preference, setup_test_db, teardown_test_db,
-    };
+    use crate::test_support::{seed_preference, setup_test_db, teardown_test_db};
     let (pool, db) = setup_test_db().await;
-    let factory: crate::llm::claude_gateway::GatewayAccessFactory =
-        Arc::new(|_| Arc::new(UntouchableAccess));
+    let providers = TestProviders {
+        gateway_issuer: Some(GatewayOrigin::parse("https://gateway.example").unwrap()),
+    };
+    let factory = |_| -> Arc<dyn GatewayProxyAccess> { Arc::new(UntouchableAccess) };
     seed_preference(
         &pool,
         prefs::CLAUDE_GATEWAY_URL.key(),
@@ -413,24 +425,21 @@ async fn discovery_never_touches_the_sign_in_credential() {
     )
     .await
     .unwrap();
-    seed_claude_gateway_sign_in(&pool, "https://gateway.example").await;
-    resolve_for(&pool, &factory).await.unwrap();
+    resolve_for(&pool, &providers, factory).await.unwrap();
     teardown_test_db(&db).await;
 }
 
 #[tokio::test]
 async fn each_resolution_builds_a_layer_with_its_own_token_state() {
-    use crate::test_support::{
-        seed_claude_gateway_sign_in, seed_preference, setup_test_db, teardown_test_db,
-    };
+    use crate::test_support::{seed_preference, setup_test_db, teardown_test_db};
     let (pool, db) = setup_test_db().await;
     let shared = Arc::new(Access {
         renewals: AtomicUsize::new(0),
     });
-    let factory: crate::llm::claude_gateway::GatewayAccessFactory = {
-        let access: Arc<dyn GatewayAccess> = shared.clone();
-        Arc::new(move |_| access.clone())
+    let providers = TestProviders {
+        gateway_issuer: Some(GatewayOrigin::parse("https://gateway.example").unwrap()),
     };
+    let factory = |_| -> Arc<dyn GatewayProxyAccess> { shared.clone() };
     seed_preference(
         &pool,
         prefs::CLAUDE_GATEWAY_URL.key(),
@@ -438,18 +447,17 @@ async fn each_resolution_builds_a_layer_with_its_own_token_state() {
     )
     .await
     .unwrap();
-    seed_claude_gateway_sign_in(&pool, "https://gateway.example").await;
     let body =
         bytes::Bytes::from_static(br#"{"model":"claude-haiku-5-5","max_tokens":8,"messages":[]}"#);
     let url = "https://gateway.example/v1/messages";
 
-    let (_, first) = resolve_for(&pool, &factory).await.unwrap();
+    let (_, first) = resolve_for(&pool, &providers, factory).await.unwrap();
     let result = run_pipeline(&first, &Method::POST, url, &[], &body)
         .await
         .unwrap();
     pipeline_invalidate_for_retry(&first, &result).await;
 
-    let (_, second) = resolve_for(&pool, &factory).await.unwrap();
+    let (_, second) = resolve_for(&pool, &providers, factory).await.unwrap();
     run_pipeline(&second, &Method::POST, url, &[], &body)
         .await
         .unwrap();

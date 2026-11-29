@@ -10,6 +10,9 @@ mod ws_echo_test;
 #[path = "api_support/voice_ticket_test.rs"]
 mod voice_ticket_test;
 
+#[path = "api_support/terminal_test.rs"]
+mod terminal_test;
+
 #[path = "api_support/engine_build_log_test.rs"]
 mod engine_build_log_test;
 
@@ -187,6 +190,9 @@ mod snapshot_compression_test;
 #[path = "api_support/events_paging_test.rs"]
 mod events_paging_test;
 
+#[path = "api_support/batch_reads_test.rs"]
+mod batch_reads_test;
+
 #[path = "api_support/events_count_test.rs"]
 mod events_count_test;
 
@@ -278,12 +284,6 @@ mod backup_schedule_test;
 #[path = "api_support/backup_last_successful_test.rs"]
 mod backup_last_successful_test;
 
-#[path = "api_support/network_config_test.rs"]
-mod network_config_test;
-
-#[path = "api_support/tailnet_status_test.rs"]
-mod tailnet_status_test;
-
 #[path = "api_support/embedding_model_status_test.rs"]
 mod embedding_model_status_test;
 
@@ -355,3 +355,6 @@ mod intelligence_ladder_test;
 
 #[path = "api_support/workspace_snapshots_test.rs"]
 mod workspace_snapshots_test;
+
+#[path = "api_support/pi_install_test.rs"]
+mod pi_install_test;

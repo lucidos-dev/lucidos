@@ -473,6 +473,22 @@ describe('refreshThreadEvents: its claim, coalescing and verdicts', () => {
     expect(toasts.value).toEqual([]);
   });
 
+  it('reports an older refresh failure when the newer one settled without a verdict', async () => {
+    putThreads([['t1', loaded('t1')]]);
+    let failOld!: (reason: unknown) => void;
+    fetchEvents
+      .mockReturnValueOnce(new Promise((_, reject) => { failOld = reject; }))
+      .mockRejectedValue(new TypeError('Load failed'));
+    const old = refreshThreadEvents('t1');
+
+    expect(await refreshThreadEvents('t1')).toBe(false);
+    expect(toasts.value).toEqual([]);
+
+    failOld(new Error('older request refused'));
+    expect(await old).toBe(false);
+    expect(toasts.value).toHaveLength(1);
+  });
+
   it('a superseded refresh settling does not release the claim a newer refresh holds', async () => {
     putThreads([['t1', loaded('t1')]]);
     markLoadedThreadsStale();

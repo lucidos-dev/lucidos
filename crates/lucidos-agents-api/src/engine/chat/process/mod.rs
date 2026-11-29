@@ -15,6 +15,7 @@ mod context_sections;
 pub(crate) mod footprint_sections;
 mod history;
 mod memory_views;
+pub(crate) mod parked_hook_starts;
 mod run;
 pub(crate) mod side_question;
 mod system_prompt;
@@ -24,6 +25,7 @@ mod turn_tail;
 pub(crate) mod working_understanding;
 pub(crate) mod workspace_prompt_footprint;
 
+pub(crate) use context_build::StartHookContextExt;
 pub(crate) use run::resolve_available_route_overrides;
 
 #[cfg(test)]
@@ -72,6 +74,21 @@ pub(crate) impl LucidosEngine {
                 (Some(thread_id), None, Some(origin), ActorMode::Engine)
             }
         };
+        let (same_fire, occupied): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT FROM parked_hook_starts
+                 WHERE start #>> '{trigger,turn,Fire,queue_entry_id}' = $1),
+                    EXISTS (SELECT FROM parked_hook_starts WHERE thread_id=$2)",
+        )
+        .bind(queue_entry_id.to_string())
+        .bind(thread_id)
+        .fetch_one(self.pool())
+        .await?;
+        if same_fire {
+            return Err(Box::new(crate::engine::start_failure::StartAwaitsOwner));
+        }
+        if occupied {
+            return Err("The trigger's thread is waiting for an earlier event hook answer.".into());
+        }
         // INVARIANT: The trigger's own model when it pinned one, else the account's
         // trigger model, so a fire never starts on the chat default. The
         // resolver in `process_message_with_steps_internal` takes an explicit
@@ -129,6 +146,8 @@ pub(crate) impl LucidosEngine {
                 None,
                 None,
                 Vec::new(),
+                None,
+                None,
             )
             .await?;
         // INVARIANT: A continuing fire may coalesce into a live turn. Then the thread's
@@ -191,6 +210,8 @@ pub(crate) impl LucidosEngine {
             None,
             None,
             Vec::new(),
+            None,
+            None,
         )
         .await
     }
@@ -224,6 +245,7 @@ pub(crate) impl LucidosEngine {
         voice_session_id: Option<Uuid>,
         urgency: crate::engine::FollowUpUrgency,
         input_turn: Option<crate::engine::InputTurn>,
+        hook_args: Option<&crate::core::event_hooks::HookArgs>,
     ) -> Result<ProcessResult, Box<dyn std::error::Error + Send + Sync>> {
         self.process_message_with_steps_internal(
             user_message,
@@ -255,6 +277,8 @@ pub(crate) impl LucidosEngine {
             input_turn,
             None,
             Vec::new(),
+            hook_args,
+            None,
         )
         .await
     }
@@ -304,6 +328,8 @@ pub(crate) impl LucidosEngine {
             None,
             admission,
             followups,
+            None,
+            None,
         )
         .await
     }

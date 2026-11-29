@@ -1,9 +1,3 @@
-//! Prompts for applying a change or resolving a landing lane.
-
-/// Build a merge prompt for coding-agent sessions.
-/// `merge_target` is the branch to merge (e.g. "main" or a feature branch name).
-/// `context` is an optional prefix (e.g. "You are running in a temporary merge worktree.").
-/// `description` is an optional change description appended at the end.
 pub fn build_merge_prompt(
     merge_target: &str,
     context: Option<&str>,
@@ -16,9 +10,6 @@ pub fn build_merge_prompt(
         prompt.push_str(ctx);
         prompt.push('\n');
     }
-    // App coding-agent threads own their hardening and lack the Lucidos test
-    // tooling. The source-repo prompt asks for `/harden`, which selects the
-    // relevant suites.
     if is_app {
         prompt.push_str(&format!(
             "\n\
@@ -50,23 +41,15 @@ pub fn build_merge_prompt(
     prompt
 }
 
-/// What a lane thread's prompt says about one member of its batch.
 pub struct LaneMemberBrief<'a> {
-    /// The member's thread title. It names the landing merge.
     pub title: &'a str,
-    /// What the change does, from its description.
     pub summary: &'a str,
     pub branch: &'a str,
-    /// The exact commit the lane lands for it.
     pub snapshot_sha: &'a str,
 }
 
-/// Longest member summary a lane prompt quotes. The thread title already says
-/// what the change is, so the summary only adds intent.
 const LANE_SUMMARY_CHARS: usize = 400;
 
-/// The first prompt of a lane thread: one landing merge per member, in lane
-/// order, then one `/harden`.
 pub fn build_lane_thread_prompt(members: &[LaneMemberBrief<'_>]) -> String {
     let mut prompt = match members.len() {
         1 => "This change would not merge cleanly onto main, so it lands through a lane \
@@ -105,12 +88,8 @@ pub fn build_lane_thread_prompt(members: &[LaneMemberBrief<'_>]) -> String {
     prompt
 }
 
-/// How many of `main`'s new commits a catch-up prompt lists.
 const LANE_CATCH_UP_COMMITS: usize = 20;
 
-/// The follow-up turn a lane thread gets when `main` moved while it resolved,
-/// and the catch-up merge conflicted with its resolution. `commits` are
-/// one-line summaries of what `main` gained.
 pub fn build_lane_catch_up_prompt(main_sha: &str, commits: &[String]) -> String {
     let mut prompt =
         "main gained these commits while you resolved, and they conflict with the batch:\n"
@@ -132,7 +111,6 @@ pub fn build_lane_catch_up_prompt(main_sha: &str, commits: &[String]) -> String 
     prompt
 }
 
-/// `text` as one single-quoted shell word.
 fn shell_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }

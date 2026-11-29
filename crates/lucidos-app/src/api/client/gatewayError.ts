@@ -6,7 +6,8 @@ export async function gatewayErrorBody(res: Response): Promise<{ reason: string;
   try {
     const body = await res.json();
     if (body?.error) {
-      return { reason: String(body.error), reasonKind: body.reason_kind ? String(body.reason_kind) : null };
+      const reasonKind = body.reason_kind ?? body.reason;
+      return { reason: String(body.error), reasonKind: typeof reasonKind === 'string' ? reasonKind : null };
     }
   } catch {
   }

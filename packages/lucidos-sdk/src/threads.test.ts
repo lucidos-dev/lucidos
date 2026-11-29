@@ -21,3 +21,21 @@ describe('threads.liveness', () => {
     expect(got.state).toBe('working');
   });
 });
+
+it('sends liveness ids as a comma-separated query', async () => {
+  await threads.livenessBatch(['a', 'b']);
+  expect(asked).toEqual(['/threads/liveness?ids=a%2Cb']);
+});
+
+it('uses the same parents filter for list and count', async () => {
+  await threads.list({ parents: ['a', 'b'] });
+  await threads.count({ parents: ['a', 'b'] });
+  expect(asked).toEqual(['/threads/list?parents=a%2Cb', '/threads/count?parents=a%2Cb']);
+});
+
+it('forwards a blank status for validation but leaves a blank source unset', async () => {
+  const filters = { status: '', source: '' };
+  await threads.list(filters);
+  await threads.count(filters);
+  expect(asked).toEqual(['/threads/list?status=', '/threads/count?status=']);
+});

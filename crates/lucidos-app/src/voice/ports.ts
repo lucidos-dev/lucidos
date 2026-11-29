@@ -1,4 +1,4 @@
-import { ApiError, isTransportError, mintCallTicket as postCallTicket } from '../api/client';
+import { ApiError, isTransportError, mintSocketTicket as postSocketTicket } from '../api/client';
 import { CAPTURE_WORKLET_NAME, captureWorkletUrl } from './captureWorklet';
 import { microphoneConstraints, openWithFallback } from './microphone';
 import { CHANNELS, SAMPLE_RATE_HZ, pcm16DurationSeconds, pcm16ToFloat } from './pcm';
@@ -11,7 +11,8 @@ import {
   wrongAudioRate,
 } from './refusals';
 import { PLAYBACK_START, type Playback, placeChunk, restartPlayback } from './schedule';
-import { voiceSocketUrl, wsEchoUrl } from './socketUrl';
+import { voiceSocketUrl } from '../utils/socketUrl';
+import { blockedRelayGateway, probeUpgrade, relayBlockedText } from '../utils/socketProbe';
 
 export interface CallSocket {
   sendText(text: string): void;
@@ -47,7 +48,7 @@ export interface CallPorts {
     onFrame: (samples: Float32Array) => void,
     deviceId: string | null,
   ): Promise<AudioDevice>;
-  mintCallTicket(threadId: string): Promise<string>;
+  mintSocketTicket(threadId: string): Promise<string>;
   openSocket(threadId: string, ticket: string, handlers: SocketHandlers): CallSocket;
   probeUpgrade(): Promise<boolean>;
 }
@@ -207,9 +208,11 @@ async function openAudio(
   };
 }
 
-async function mintCallTicket(threadId: string): Promise<string> {
+async function mintSocketTicket(threadId: string): Promise<string> {
+  const gateway = await blockedRelayGateway();
+  if (gateway) throw new CallSetupError(relayBlockedText(gateway));
   try {
-    return await postCallTicket(threadId);
+    return await postSocketTicket(threadId);
   } catch (err) {
     if (err instanceof ApiError) throw new CallSetupError(err.reason);
     if (isTransportError(err)) throw new CallSetupError(NO_ROUTE_FOR_A_CALL);
@@ -247,40 +250,11 @@ function openSocket(threadId: string, ticket: string, handlers: SocketHandlers):
   };
 }
 
-const UPGRADE_PROBE_MS = 3_000;
-
-function probeUpgrade(): Promise<boolean> {
-  return new Promise((resolve) => {
-    let socket: WebSocket;
-    try {
-      socket = new WebSocket(wsEchoUrl());
-    } catch {
-      resolve(true);
-      return;
-    }
-    let settled = false;
-    const finish = (carried: boolean): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.onopen = null;
-      socket.onclose = null;
-      socket.onerror = null;
-      socket.close();
-      resolve(carried);
-    };
-    const timer = setTimeout(() => finish(false), UPGRADE_PROBE_MS);
-    socket.onopen = () => finish(true);
-    socket.onclose = () => finish(false);
-    socket.onerror = () => finish(false);
-  });
-}
-
 export const browserPorts: CallPorts = {
   prime: primeContext,
   release: releaseContext,
   openAudio,
-  mintCallTicket,
+  mintSocketTicket,
   openSocket,
   probeUpgrade,
 };

@@ -1,4 +1,4 @@
-//! The workspace log: one leaf per settled thread turn and per artifact write,
+//! INVARIANT: The workspace log: one leaf per settled thread turn and per artifact write,
 //! in event sequence order.
 //!
 //! A turn leaf exists for a turn-end event of an in-scope thread whose turn
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::log::{ENTRY_EVENT_TYPES, TURN_END_EVENT_TYPES};
 use super::HORIZON_SECS;
 
-/// Every event type a workspace leaf comes from. The partial index
+/// INVARIANT: Every event type a workspace leaf comes from. The partial index
 /// `idx_events_summary_tree_workspace_leaves` lists the same names, and the
 /// query spells them as literals so the planner can use it.
 pub(crate) const WORKSPACE_LEAF_EVENT_TYPES: &[&str] = &[
@@ -27,12 +27,9 @@ pub(crate) const WORKSPACE_LEAF_EVENT_TYPES: &[&str] = &[
     "ArtifactImported",
 ];
 
-/// The events that announce an artifact write, each able to name its writer
-/// thread.
 pub(crate) const ARTIFACT_WRITE_EVENT_TYPES: &[&str] =
     &["ArtifactCreated", "ArtifactUpdated", "ArtifactImported"];
 
-/// One workspace leaf, by the event it stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WorkspaceLeaf {
     Turn {
@@ -41,11 +38,9 @@ pub(crate) enum WorkspaceLeaf {
     },
     Artifact {
         event_id: Uuid,
-        /// Relative to `data/artifacts/`.
         path: String,
         commit: String,
         verb: &'static str,
-        /// The thread whose turn wrote it, while that thread still exists.
         writer_thread_id: Option<Uuid>,
     },
 }
@@ -57,7 +52,6 @@ impl WorkspaceLeaf {
         }
     }
 
-    /// The thread this leaf belongs to. Deleting that thread removes it.
     pub(crate) fn thread_id(&self) -> Option<Uuid> {
         match self {
             Self::Turn { thread_id, .. } => Some(*thread_id),
@@ -65,8 +59,6 @@ impl WorkspaceLeaf {
         }
     }
 
-    /// The thread a model call about this leaf is recorded on: a turn's own
-    /// thread, or the thread that wrote an artifact.
     pub(crate) fn capture_thread(&self) -> Option<Uuid> {
         match self {
             Self::Turn { thread_id, .. } => Some(*thread_id),
@@ -76,7 +68,6 @@ impl WorkspaceLeaf {
         }
     }
 
-    /// Drop a writer that was deleted, so no call is recorded on it.
     pub(crate) fn forget_writer_in(&mut self, deleted: &std::collections::HashSet<Uuid>) {
         if let Self::Artifact {
             writer_thread_id, ..
@@ -89,11 +80,9 @@ impl WorkspaceLeaf {
     }
 }
 
-/// The workspace log as far as it has been read.
 #[derive(Debug, Default)]
 pub(crate) struct WorkspaceLog {
     pub(crate) leaves: Vec<WorkspaceLeaf>,
-    /// The newest event sequence read.
     pub(crate) through: i64,
 }
 
@@ -106,12 +95,8 @@ pub(crate) fn sql_list(names: &[&str]) -> String {
 }
 
 impl WorkspaceLog {
-    /// Read the leaves past `through`, up to the horizon. Returns whether
-    /// leaf events newer than the horizon wait, so the caller comes back.
     pub(crate) async fn extend(&mut self, pool: &PgPool) -> Result<bool, sqlx::Error> {
         let leaf_types = sql_list(WORKSPACE_LEAF_EVENT_TYPES);
-        // The cursor moves past every leaf-type event older than the horizon,
-        // including those the filter below drops, so none is read twice.
         let (horizon, has_newer): (Option<i64>, Option<bool>) = sqlx::query_as(&format!(
             "SELECT max(sequence) FILTER (WHERE created < now() - make_interval(secs => $2)), \
                     bool_or(created >= now() - make_interval(secs => $2)) \
@@ -127,7 +112,7 @@ impl WorkspaceLog {
         let turn_ends = sql_list(TURN_END_EVENT_TYPES);
         let artifact_writes = sql_list(ARTIFACT_WRITE_EVENT_TYPES);
         let first_human = crate::core::artifact_writer::first_human_message_sql("b.thread_id");
-        // A system event keeps its fields under `data`; a few early artifact
+        // INVARIANT: A system event keeps its fields under `data`; a few early artifact
         // rows were written flat. A writer that was since deleted reads as none.
         let sql = format!(
             "SELECT b.id, b.event_type, b.thread_id, \
@@ -213,8 +198,6 @@ fn leaf_for(
         return None;
     }
     let path = crate::engine::LucidosEngine::canonicalize_artifact_path(&path?).to_string();
-    // The memory indexer's filter: binaries and engine bookkeeping files say
-    // nothing a summary line could use.
     if crate::engine::LucidosEngine::should_skip_artifact_for_memory(&path) {
         return None;
     }

@@ -43,8 +43,6 @@ fn the_model_reads_the_commits_oldest_first() {
     );
 }
 
-/// On a long branch the oldest subjects name the main work, so the cap keeps
-/// them and drops the newest, whole lines only.
 #[test]
 fn a_long_commit_list_keeps_its_oldest_subjects() {
     let newest_first: Vec<String> = (0..200)
@@ -103,8 +101,6 @@ async fn a_summary_is_emitted_for_the_commit_list_it_read() {
     teardown_test_db(&db).await;
 }
 
-/// A resample is a second call that spent a second set of tokens, so both
-/// attempts are recorded, the rejected one included.
 #[tokio::test]
 async fn every_attempt_records_its_cost() {
     let (pool, db) = setup_test_db().await;
@@ -132,8 +128,6 @@ async fn every_attempt_records_its_cost() {
     teardown_test_db(&db).await;
 }
 
-/// A failed summary costs the change nothing but its headline: no event, and
-/// the spend still on record.
 #[tokio::test]
 async fn a_summary_that_never_validates_emits_nothing() {
     let (pool, db) = setup_test_db().await;
@@ -186,8 +180,6 @@ fn change(
     }
 }
 
-/// A restart backfills what the panel lists without a summary: several
-/// commits, no summary, and a thread to record the model call on.
 #[test]
 fn the_backfill_picks_only_changes_that_still_need_a_summary() {
     let thread = Uuid::new_v4();
@@ -201,8 +193,6 @@ fn the_backfill_picks_only_changes_that_still_need_a_summary() {
     assert_eq!(backfill_targets(changes.iter()), vec![(thread, wanted.id)]);
 }
 
-/// A proposal lost to a broadcast lag must still reach the summarizer, or the
-/// change never gets its line.
 #[tokio::test]
 async fn a_proposal_lost_to_a_lag_still_reaches_the_summarizer() {
     use crate::engine::event_bus::{LagReplay, ReplayScope};

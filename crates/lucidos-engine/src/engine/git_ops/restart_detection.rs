@@ -1,7 +1,5 @@
 use std::path::Path;
 
-/// True if `repo_path` doesn't canonicalize to `dev_root`. Falls back to raw
-/// equality when canonicalization fails (test-only paths, repos missing on disk).
 pub fn is_external_repo_path(repo_path: &Path, dev_root: &Path) -> bool {
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     canon(repo_path) != canon(dev_root)
@@ -12,7 +10,7 @@ mod engine_crate_paths;
 
 const FRONT_DOOR_CRATES: &[&str] = &["lucidos-gateway", "lucidos-cli"];
 
-/// Files outside the binary crates that a binary `include_str!`s or
+/// INVARIANT: Files outside the binary crates that a binary `include_str!`s or
 /// `include_bytes!`s. A running process serves the copy it was BUILT with, so
 /// only a rebuild picks up an edit. Some read as docs or frontend files by
 /// path: the changelog, the CLI skill, the stylesheet served to app iframes.
@@ -32,8 +30,6 @@ const EMBEDDED_FILES: &[&str] = &[
     "crates/lucidos-app/src/styles/global/text-input.css",
 ];
 
-/// The desktop app's compile inputs besides its Rust code. The dev window moves
-/// to a new build only at a switch (ADR 0461), so an edit to one needs a switch.
 const APP_COMPILE_INPUTS: &[&str] = &[
     "crates/lucidos-app/tauri.conf.json",
     "crates/lucidos-app/Info.plist",
@@ -42,10 +38,6 @@ const APP_COMPILE_INPUTS: &[&str] = &[
     "crates/lucidos-app/icons/",
 ];
 
-/// Check whether any of the given file paths would require an engine restart.
-/// Rust source files (excluding tests/docs), SQL migrations, the SDK bundle
-/// sources, the desktop app's compile inputs, and every file a binary embeds
-/// all trigger a restart.
 pub fn files_require_restart(files: &[String]) -> bool {
     files.iter().any(|f| {
         let is_rust_source = f.ends_with(".rs")
@@ -55,7 +47,7 @@ pub fn files_require_restart(files: &[String]) -> bool {
         let is_test_or_doc = f.contains("/tests/") || f.starts_with("tests/") || f.ends_with(".md");
         let is_migration =
             f.ends_with(".sql") && (f.contains("/migrations/") || f.starts_with("migrations/"));
-        // packages/lucidos-sdk → /api/v1/sdk.js. The bundle is rebuilt by
+        // INVARIANT: packages/lucidos-sdk → /api/v1/sdk.js. The bundle is rebuilt by
         // `web-dev.sh -b` on engine restart; without restart the previously-
         // built dist/sdk.js keeps being served.
         let is_sdk_bundle_source = f.starts_with("packages/lucidos-sdk/") && !is_test_or_doc;
@@ -68,7 +60,7 @@ pub fn files_require_restart(files: &[String]) -> bool {
                 FRONT_DOOR_CRATES.contains(&name)
                     || engine_crate_paths::engine_crates().any(|engine_crate| engine_crate == name)
             });
-        // The host's @font-face resolves the vendored fonts through Vite, and
+        // INVARIANT: The host's @font-face resolves the vendored fonts through Vite, and
         // `core::fonts` embeds the same files to serve app iframes.
         let is_vendored_font =
             f.starts_with("crates/lucidos-app/src/assets/fonts/") && f.ends_with(".woff2");
@@ -84,28 +76,18 @@ pub fn files_require_restart(files: &[String]) -> bool {
     })
 }
 
-/// File extensions an app's iframe directly serves (HTML / CSS / JS / static
-/// assets). Matches what `/api/v1/app/<id>/...` streams in `crates/lucidos-agents-api/src/api/apps.rs`.
 const APP_IFRAME_BUNDLED_EXTENSIONS: &[&str] = &[
     "html", "htm", "css", "js", "svg", "png", "jpg", "jpeg", "gif", "webp", "ico", "woff", "woff2",
     "ttf", "otf", "json",
 ];
 
-/// True if any of `files` is a path inside `data/apps/<app_id>/` that the
-/// app's iframe would actually load. Used by the app coding-agent thread
-/// Apply path to decide whether to emit `AppUiRefreshRequested`.
-///
-/// `index.html` and `manifest.json` ALWAYS trigger. For other extensions,
-/// matches the iframe-bundled allow-list above. Files outside the app folder
-/// (e.g. a workspace-wide knowhow file the agent accidentally touched) do
-/// not trigger the refresh — they couldn't affect this app's iframe anyway.
 pub(crate) fn any_iframe_bundled_file_changed(files: &[String], app_id: &str) -> bool {
     let prefix = format!("data/apps/{}/", app_id);
     files.iter().any(|f| {
         if !f.starts_with(&prefix) {
             return false;
         }
-        // index.html and manifest.json are always iframe-bundled even if a
+        // INVARIANT: index.html and manifest.json are always iframe-bundled even if a
         // future ext-list edit forgets them.
         if f == &format!("{prefix}index.html") || f == &format!("{prefix}manifest.json") {
             return true;

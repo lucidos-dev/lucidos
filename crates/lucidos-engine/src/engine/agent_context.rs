@@ -21,29 +21,18 @@ const SAFE_PREFERENCE_KEYS: &[&str] = &[
     prefs::IMAGE_MODEL.key(),
 ];
 
-/// The facts the user environment block states, before they are worded.
-///
-/// The chat agent renders it into every request. A coding agent keeps each
-/// message in its transcript, so it gets a block only when the conversation
-/// does not already hold this one ([`SentDeviceContexts`]).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DeviceContext {
-    /// The last used device's lines, empty when no device is known.
     device_lines: Vec<String>,
     known_devices: Vec<SeenDevice>,
     preference_lines: Vec<String>,
     has_device_id: bool,
 }
 
-/// What a block says apart from how fresh it is. Two blocks with an equal
-/// fingerprint tell the agent the same thing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextFingerprint(String);
 
 impl DeviceContext {
-    /// The last used device is the one when the block is built. A later answer
-    /// in the same live turn can move it, so the header says when.
-    /// `navigate_ui` resolves it again at call time.
     pub fn render(&self) -> String {
         if self.device_lines.is_empty()
             && self.known_devices.is_empty()
@@ -90,9 +79,6 @@ impl DeviceContext {
         out
     }
 
-    /// Covers the last used device, the preferences and the set of known
-    /// devices. Leaves out ages, "visible now" and list order, which move
-    /// without telling the agent anything new.
     pub(crate) fn fingerprint(&self) -> ContextFingerprint {
         let mut known: Vec<(&str, &str, Option<&str>)> = self
             .known_devices
@@ -112,26 +98,16 @@ impl DeviceContext {
     }
 }
 
-/// A block the next message carries, with what to remember once the agent
-/// has read it.
 pub struct DeviceBlock {
     pub text: String,
     pub fingerprint: ContextFingerprint,
 }
 
-/// The block one coding-agent conversation last read.
 struct SentDeviceContext {
-    /// The backend session id the block went to, as `Init` reported it.
     conversation: String,
     fingerprint: ContextFingerprint,
 }
 
-/// What each coding-agent thread's conversation last read, so an unchanged
-/// block is not sent again.
-///
-/// The transcript is the truth and this map only remembers what it holds, so
-/// losing it costs one extra block and never a missing one. An engine restart
-/// empties it.
 #[derive(Default)]
 pub struct SentDeviceContexts(std::sync::Mutex<HashMap<Uuid, SentDeviceContext>>);
 
@@ -140,11 +116,6 @@ impl SentDeviceContexts {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The block to put in front of the next message, or `None` when the
-    /// conversation already holds an equal one. A conversation the engine has
-    /// not seen `Init` name (`None`) always gets the block. `unread` lists
-    /// blocks queued but not yet read: one that differs would be the agent's
-    /// latest, so it forces a send.
     pub fn block_for(
         &self,
         thread_id: Uuid,
@@ -163,7 +134,7 @@ impl SentDeviceContexts {
         (!held).then_some(DeviceBlock { text, fingerprint })
     }
 
-    /// Call once the agent has read an input carrying the block.
+    /// INVARIANT: Call once the agent has read an input carrying the block.
     pub fn record(&self, thread_id: Uuid, conversation: &str, fingerprint: ContextFingerprint) {
         self.entries().insert(
             thread_id,
@@ -174,13 +145,13 @@ impl SentDeviceContexts {
         );
     }
 
-    /// Compaction can drop the block from the agent's summary.
+    /// INVARIANT: Compaction can drop the block from the agent's summary.
     pub fn forget(&self, thread_id: Uuid) {
         self.entries().remove(&thread_id);
     }
 }
 
-/// Build the user environment block shared by the chat agent and coding-agent
+/// INVARIANT: Build the user environment block shared by the chat agent and coding-agent
 /// sessions, for an already resolved device. It is intentionally compact and
 /// allowlisted: `preferences` also stores the engine's own bookkeeping. Callers go through [`build_user_device_preferences_context_for_turn`].
 async fn build_user_device_preferences_context(
@@ -195,12 +166,10 @@ async fn build_user_device_preferences_context(
     }
 }
 
-/// The events a user acts through inside a turn. Each carries the device it
-/// came from, as an `actor`, an `origin`, or a bare `device_id`.
 const USER_ACTION_EVENT_TYPES: &[&str] =
     &["MessageReceived", "PromptInjected", "UserQuestionAnswered"];
 
-/// The *last used device*: the device of the user's newest action in the
+/// INVARIANT: The *last used device*: the device of the user's newest action in the
 /// current turn, from `turn_anchor` (the event that started it) on.
 ///
 /// A question answered from the laptop after the turn started on the phone
@@ -227,7 +196,6 @@ pub async fn last_used_device(
     }
 }
 
-/// [`last_used_device`] as the events recorded it, before any hand-over.
 async fn recorded_last_used_device(
     pool: &PgPool,
     thread_id: Uuid,
@@ -269,8 +237,6 @@ async fn recorded_last_used_device(
     }
 }
 
-/// The block for one turn, about its last used device. `turn_device` is the
-/// device the turn's own event names.
 pub async fn build_user_device_preferences_context_for_turn(
     pool: &PgPool,
     thread_id: Uuid,
@@ -281,13 +247,9 @@ pub async fn build_user_device_preferences_context_for_turn(
     build_user_device_preferences_context(pool, device.as_deref()).await
 }
 
-/// At most this many devices are listed, most recently seen first.
 const KNOWN_DEVICES_LIMIT: i64 = 5;
-/// A device unseen for longer than this is left out of the list.
 const KNOWN_DEVICES_WITHIN_DAYS: i32 = 30;
 
-/// Build context for a coding-agent input from the persisted event that caused
-/// it. That event anchors the turn.
 pub async fn build_user_device_preferences_context_for_origin(
     pool: &PgPool,
     event_store: &EventStore,
@@ -342,8 +304,6 @@ fn device_from_event_row(row: &EventRow) -> Option<String> {
         })
 }
 
-/// The last used device's lines, read from its `devices` row. A device with no
-/// row still gets its short-id name.
 async fn build_device_lines(pool: &PgPool, device_id: Option<&str>) -> Vec<String> {
     let Some(device_id) = device_id else {
         return Vec::new();
@@ -360,8 +320,6 @@ async fn build_device_lines(pool: &PgPool, device_id: Option<&str>) -> Vec<Strin
     lines
 }
 
-/// A failed read leaves the list out rather than failing the turn. The last
-/// used device above still stands, and `navigate_ui` defaults to it.
 async fn build_known_devices(pool: &PgPool) -> Vec<SeenDevice> {
     match DeviceStore::recently_seen(pool, KNOWN_DEVICES_LIMIT, KNOWN_DEVICES_WITHIN_DAYS).await {
         Ok(devices) => devices,
@@ -430,6 +388,12 @@ async fn build_preference_lines(pool: &PgPool, device_id: Option<&str>) -> Vec<S
     format_preference_lines(&prefs)
 }
 
+fn terminal_preference_line(values: &HashMap<String, String>) -> String {
+    let pref = prefs::TERMINAL_ENABLED;
+    let enabled = pref.resolve(values.get(pref.key()).map(String::as_str));
+    format!("- {}: {enabled}", pref.key())
+}
+
 fn format_preference_lines(prefs: &HashMap<String, String>) -> Vec<String> {
     SAFE_PREFERENCE_KEYS
         .iter()
@@ -439,6 +403,7 @@ fn format_preference_lines(prefs: &HashMap<String, String>) -> Vec<String> {
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| format!("- {key}: {value}"))
         })
+        .chain(std::iter::once(terminal_preference_line(prefs)))
         .collect()
 }
 
@@ -447,8 +412,6 @@ mod tests {
     use super::*;
     use crate::test_support::{setup_test_db, teardown_test_db};
 
-    /// A device the table does not hold still gets a line, named by its id:
-    /// no event carries a name to fall back on.
     #[tokio::test]
     async fn a_device_with_no_row_is_named_by_its_short_id() {
         let (pool, db_name) = setup_test_db().await;
@@ -486,8 +449,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Written through the guarded silent door, matching production:
-        // engine bookkeeping is not a setting, so it must not announce.
         PreferenceStore::set_silent(
             &pool,
             prefs::BACKUP_LAST_RUN.key(),
@@ -516,8 +477,32 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// An agent debugging a UI report needs the theme the user actually sees.
-    /// So a device's own `theme` wins over the global one, like every entry.
+    #[tokio::test]
+    async fn terminal_preference_is_present_by_default_and_changes_the_fingerprint() {
+        let (pool, db_name) = setup_test_db().await;
+        let before = build_user_device_preferences_context(&pool, None).await;
+        let default = prefs::TERMINAL_ENABLED.resolve(None);
+        assert!(before
+            .render()
+            .contains(&format!("- terminal_enabled: {default}")));
+
+        crate::test_support::seed_preference(
+            &pool,
+            prefs::TERMINAL_ENABLED.key(),
+            &(!default).to_string(),
+        )
+        .await
+        .unwrap();
+        let after = build_user_device_preferences_context(&pool, None).await;
+        assert!(after
+            .render()
+            .contains(&format!("- terminal_enabled: {}", !default)));
+        assert_ne!(before.fingerprint(), after.fingerprint());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
     #[tokio::test]
     async fn context_names_the_effective_theme_with_the_device_override_winning() {
         let (pool, db_name) = setup_test_db().await;
@@ -561,9 +546,10 @@ mod tests {
         assert_eq!(
             format_preference_lines(&prefs),
             [
-                "- theme-mode: dark",
-                "- theme: nord",
-                "- font-family: theme"
+                "- theme-mode: dark".to_string(),
+                "- theme: nord".to_string(),
+                "- font-family: theme".to_string(),
+                terminal_preference_line(&prefs),
             ]
         );
     }
@@ -582,9 +568,6 @@ mod tests {
         );
     }
 
-    /// A coding agent lives across many user messages. Each one the user sent
-    /// gets a block built when it is forwarded, so the device and the ages are
-    /// current. Engine-made inputs carry none: no user acted.
     #[test]
     fn only_a_user_input_with_an_origin_gets_a_fresh_block() {
         use crate::engine::{AgentInputKind, AgentUserInput};
@@ -612,8 +595,6 @@ mod tests {
         );
     }
 
-    /// A Continue routed into a live run forwards and renders as a user input
-    /// did before it had a kind of its own.
     #[test]
     fn a_routed_continue_renders_like_a_user_input() {
         use crate::engine::{AgentInputKind, AgentUserInput};
@@ -624,8 +605,6 @@ mod tests {
         assert!(input.kind.writes_prompt_sent());
     }
 
-    /// The agent picks a device on purpose from this list. So each row carries
-    /// the id to pass, the label to tell the user, and how fresh it is.
     #[test]
     fn a_known_device_line_carries_id_label_details_and_freshness() {
         let laptop = SeenDevice {
@@ -662,9 +641,6 @@ mod tests {
         assert_eq!(format_age(3 * 86_400), "3 days ago");
     }
 
-    /// "Request device" hid the incident: the user answered from the laptop,
-    /// and the turn still counted the phone. The block names the concept the
-    /// navigate actually uses.
     #[test]
     fn the_block_names_the_last_used_device_and_lists_known_devices() {
         let context = DeviceContext {
@@ -683,8 +659,6 @@ mod tests {
         assert!(!context.contains("request device"), "{context}");
     }
 
-    /// A trigger turn has no device and may have no preferences. It still needs
-    /// the list, or it cannot aim `navigate_ui` at any device on purpose.
     #[test]
     fn a_turn_with_no_device_still_lists_known_devices() {
         let context = DeviceContext {
@@ -819,7 +793,6 @@ mod tests {
         }
     }
 
-    /// I3: only a change the agent could act on re-sends the block.
     #[test]
     fn a_fingerprint_ignores_ages_visibility_and_list_order() {
         let before = dark_on_laptop();
@@ -839,7 +812,6 @@ mod tests {
         assert_eq!(before.fingerprint(), later.fingerprint());
     }
 
-    /// I3: each fact the agent reads aloud or acts on moves the fingerprint.
     #[test]
     fn a_fingerprint_moves_with_every_fact_the_agent_acts_on() {
         let base = dark_on_laptop().fingerprint();
@@ -920,8 +892,6 @@ mod tests {
 
     const FIRST: &str = "session-1";
 
-    /// I1: a conversation the engine has not seen `Init` name always gets the
-    /// block, even when the thread remembers an equal one for another.
     #[test]
     fn a_new_conversation_always_gets_the_block() {
         let sent = SentDeviceContexts::default();
@@ -943,7 +913,6 @@ mod tests {
         );
     }
 
-    /// I2: the one case that omits the block.
     #[test]
     fn an_unchanged_block_is_not_sent_again_to_the_same_conversation() {
         let sent = SentDeviceContexts::default();
@@ -991,7 +960,6 @@ mod tests {
         );
     }
 
-    /// I4: compaction may drop the block from the agent's summary.
     #[test]
     fn compaction_makes_the_next_message_carry_the_block_again() {
         let sent = SentDeviceContexts::default();
@@ -1004,8 +972,6 @@ mod tests {
         assert!(sent.block_for(thread, Some(FIRST), &[], &context).is_some());
     }
 
-    /// I2: a queued block that differs becomes the agent's latest, so the
-    /// next message restates its own.
     #[test]
     fn a_differing_unread_block_makes_the_next_message_carry_its_own() {
         let sent = SentDeviceContexts::default();

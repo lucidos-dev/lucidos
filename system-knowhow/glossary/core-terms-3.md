@@ -69,7 +69,11 @@ its own origin when it first backs up.
 ### Cross-gateway link
 A link to a *thread* in a *workspace* your OTHER Lucidos install serves. Most machines run one install, where no link is cross-gateway. A machine running the packaged app beside a dev checkout runs two, each with its own workspaces.
 
-It opens in a tab on that install's own address, port and all. Pairing is per gateway (see *paired device*), so a browser that install has never met lands on its pairing screen. You reach it from the machine, or wherever you reach Lucidos on its own port. A forwarded address (`tailscale serve`, an ssh tunnel) has only one install on the far end. There the link says where the workspace lives instead of opening a tab that cannot load. A workspace neither install knows still says it is not available.
+When this gateway has a *gateway pairing* with the other one, the link opens through it, as `/<workspace>@<pairing>/` on this address. Your device needs no pairing there. An agent writes such a link as `thread:dev@my-pairing/<uuid>`.
+
+With no gateway pairing, the link stays on the page and says which install serves the workspace, on which port. **Open anyway** opens a tab on that install's own address, port and all.
+
+Pairing is per gateway (see *paired device*), so a browser that install has never met lands on its pairing screen. You reach it from the machine, or wherever you reach Lucidos on its own port. A forwarded address (`tailscale serve`, an ssh tunnel) has only one install on the far end. There the link says where the workspace lives instead of opening a tab that cannot load. A workspace neither install knows still says it is not available.
 
 ### Dashboard
 A grid of live *widget* tiles and *app shortcuts* in square cells. **There are two dashboards, `phone` and `desktop`, and each has its own tiles.** A screen in the phone's swipe layout shows the phone dashboard, and one in the split layout shows the desktop dashboard, a tablet included. A widget tile is a *widget instance* at one of its *widget sizes*, live like any widget frame. An app shortcut is a quarter-size tile that opens its app, and both kinds sync across devices. Before ADR 0496 this was the "Home board": one tile set, the widgets pinned to Home.

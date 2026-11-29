@@ -22,8 +22,12 @@ export function drawsResponseRow(event: ResponseEvent, showSteps: boolean): bool
     case 'event_wait':
     case 'held_message':
     case 'cache_keep_alive':
+    case 'agent_sign_in_needed':
+    case 'terminal_suggestion':
+    case 'coding_agent_command_answer':
     case 'form_request':
     case 'spoken_reply':
+    case 'child_note':
     case 'restart':
     case 'fresh_session':
     case 'handoff_session':
@@ -125,8 +129,12 @@ export function responseBody(
       case 'event_wait':
       case 'held_message':
       case 'cache_keep_alive':
+      case 'agent_sign_in_needed':
+      case 'terminal_suggestion':
+      case 'coding_agent_command_answer':
       case 'form_request':
       case 'spoken_reply':
+      case 'child_note':
       case 'restart':
       case 'fresh_session':
       case 'handoff_session':

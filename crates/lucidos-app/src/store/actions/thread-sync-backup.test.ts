@@ -102,6 +102,20 @@ describe('handleGlobalEvent — Backup terminal events', () => {
     );
   });
 
+  it('keeps a follow-up backup visible after the first reaches 100%', () => {
+    vi.useFakeTimers();
+    try {
+      handleGlobalEvent('BackupProgress', { phase: 'uploading', progress: 100, total: 100 });
+      expect(backupProgress.value).toEqual({ phase: 'uploading', progress: 100, total: 100 });
+      handleGlobalEvent('BackupCompleted', {});
+      handleGlobalEvent('BackupProgress', { phase: 'encrypting', progress: 1, total: 100 });
+      vi.advanceTimersByTime(2_000);
+      expect(backupProgress.value).toEqual({ phase: 'encrypting', progress: 1, total: 100 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('BackupFailed clears progress, toasts the error, and bumps the status version', () => {
     handleGlobalEvent('BackupFailed', {
       error: 'Token refresh failed (invalid_grant)',

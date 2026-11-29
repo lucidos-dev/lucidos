@@ -298,10 +298,13 @@ async fn the_control_hop_serves_exactly_the_allow_list() {
         ("GET", "/gateway/status"),
         ("POST", "/gateway/reload"),
         ("POST", "/gateway/check-updates"),
+        ("GET", "/engine-builds"),
+        ("POST", "/engine-builds/switch-running"),
         ("PUT", "/release-check"),
         ("GET", "/network-config"),
         ("PUT", "/external-address"),
         ("GET", "/tls"),
+        ("GET", "/tailnet-status"),
         ("GET", "/diagnostic-log"),
         ("GET", "/unread-total"),
         ("GET", "/installs"),
@@ -586,6 +589,7 @@ fn a_secret_minted_with_the_control_grant_pairs_with_it() {
         HopGrants {
             manage: false,
             control: true,
+            admin: false,
         },
         HopGrants::default(),
     ] {

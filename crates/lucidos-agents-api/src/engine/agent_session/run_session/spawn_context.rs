@@ -592,7 +592,10 @@ pub(crate) impl LucidosEngine {
             (crate::runtime::CodingAgent::ClaudeCode, None) => {
                 crate::engine::cache_ttl::repo_cache_ttl(&self.pool, repo_id.as_deref()).await
             }
-            _ => crate::engine::cache_ttl::CacheTtl::Unknown,
+            (crate::runtime::CodingAgent::ClaudeCode, Some(_))
+            | (crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi, _) => {
+                crate::engine::cache_ttl::CacheTtl::Unknown
+            }
         };
         let (system_prompt, session_context) = spawn_prompts(SpawnPromptInputs {
             flavor: system_prompt,

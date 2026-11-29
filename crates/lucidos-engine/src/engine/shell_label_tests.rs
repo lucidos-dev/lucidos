@@ -5,8 +5,6 @@ fn label(command: &str) -> String {
     )
 }
 
-/// The label must unwrap every shell the permission guard unwraps.
-/// Otherwise the row can hide the command the decision was made about.
 #[test]
 fn every_shell_the_guard_scans_is_one_the_label_can_name() {
     for shell in crate::engine::command_guard::GUARD_SHELLS {
@@ -23,8 +21,6 @@ fn every_shell_the_guard_scans_is_one_the_label_can_name() {
     }
 }
 
-/// POSIX `sh -c` runs `git` here and sets `$0=status`.
-/// The guard may scan more text, but the label must name what actually ran.
 #[test]
 fn the_label_declines_the_unquoted_operand_the_guard_over_reads() {
     let unquoted = "zsh -lc git status";

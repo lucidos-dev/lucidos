@@ -94,27 +94,54 @@ fn the_condition_filters_before_any_script() {
 
 #[test]
 fn each_answer_maps_to_its_verdict() {
-    assert_eq!(
-        verdict_of(SLUG, HookAnswer::Allow { events: vec![] }),
-        HookVerdict::Allowed(vec![])
-    );
-    let HookVerdict::Refused(missing) = verdict_of(
-        SLUG,
-        HookAnswer::NeedsInput {
-            argument: "ticket".to_string(),
+    let mut definition = crate::parse_definition(DEFINITION).unwrap();
+    definition.arguments.insert(
+        "ticket".into(),
+        lucidos_core::core::event_hooks::HookArgument {
+            label: "Ticket".into(),
+            choices_script: Some("choices.sh".into()),
+            create_label: None,
         },
-    ) else {
-        panic!("a needs-input answer refuses");
+    );
+    assert_eq!(
+        verdict_of(
+            &definition,
+            HookAnswer::Allow {
+                events: vec![],
+                knowhow: None
+            }
+        ),
+        HookVerdict::allowed(vec![])
+    );
+    let answer = HookAnswer::NeedsInput {
+        argument: "ticket".into(),
+        choices: None,
     };
-    assert_eq!(missing.cause, RefusalCause::MissingInput);
-    assert!(missing.reason.contains("ticket"), "{missing:?}");
+    assert_eq!(
+        verdict_of(&definition, answer.clone()),
+        HookVerdict::NeedsInput {
+            argument: "ticket".into(),
+            label: "Ticket".into(),
+            create_label: None,
+            choices_timeout_secs: effective_timeout(definition.timeout_secs).as_secs(),
+            choices: Vec::new(),
+        },
+    );
+    definition.arguments.clear();
+    assert!(matches!(
+        verdict_of(&definition, answer),
+        HookVerdict::Refused(Refusal {
+            cause: RefusalCause::InvalidAnswer,
+            ..
+        })
+    ));
     let refused = Refusal {
         cause: RefusalCause::Refused,
         reason: "No plan.".to_string(),
         detail: None,
     };
     assert_eq!(
-        verdict_of(SLUG, HookAnswer::Refuse(refused.clone())),
+        verdict_of(&definition, HookAnswer::Refuse(refused.clone())),
         HookVerdict::Refused(refused)
     );
 }
@@ -132,10 +159,25 @@ async fn an_armed_hook_stops_a_threads_first_message_as_itself() {
     let workspace = engine.workspace_path().to_path_buf();
     write_hook(
         &workspace,
-        DEFINITION,
-        "printf '{\"answer\": \"refuse\", \"reason\": \"token %s thread %s\"}' \
-         \"${LUCIDOS_AGENT_ORIGIN_TOKEN%%.*}\" \"${LUCIDOS_THREAD_ID:-none}\"\n",
+        &format!(
+            "{DEFINITION}[arguments.ticket]\nlabel = \"Ticket\"\nchoices_script = \"choices.sh\"\n"
+        ),
+        r#"case "$(cat)" in
+             *'"arguments":{"ticket":"TK-42"}'*) ;;
+             *) exit 1 ;;
+           esac
+           printf '{"answer": "refuse", "reason": "token %s thread %s"}' \
+             "${LUCIDOS_AGENT_ORIGIN_TOKEN%%.*}" "${LUCIDOS_THREAD_ID:-none}""#,
     );
+    std::fs::write(
+        workspace
+            .join(DATA_DIR)
+            .join(HOOKS_DIR)
+            .join(SLUG)
+            .join("choices.sh"),
+        "echo '[]'\n",
+    )
+    .unwrap();
     let armed = armed(&workspace);
     engine
         .event_bus
@@ -158,10 +200,14 @@ async fn an_armed_hook_stops_a_threads_first_message_as_itself() {
     let mut ask = tokio::spawn(async move {
         asking
             .event_bus
-            .ask_hooks(
+            .ask_hooks_with_args(
                 uuid::Uuid::new_v4(),
                 &lucidos_core::test_support::message_received("hello"),
                 &EventMeta::NONE,
+                &lucidos_core::core::event_hooks::HookArgs::from([
+                    ("ticket".into(), "TK-42".into()),
+                    ("unrelated".into(), "skip".into()),
+                ]),
             )
             .await
     });
@@ -187,5 +233,62 @@ async fn an_armed_hook_stops_a_threads_first_message_as_itself() {
     let copies = workspace.join(crate::staged::HOOK_RUNS_SUBPATH);
     assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 0, "{copies:?}");
 
+    lucidos_core::test_support::teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn change_hook_reads_marker_and_landing_facts_in_its_script() {
+    let (_pool, db) = lucidos_core::test_support::setup_test_db().await;
+    lucidos_core::core::secret_store::key_store::install_test_key_store();
+    let (engine, _workspace) = lucidos_engine::test_support::boot_mock_engine_with_host(
+        &db,
+        Arc::new(lucidos_engine::engine::agent_host::NoAgentHost::default()),
+    )
+    .await;
+    let workspace = engine.workspace_path();
+    write_hook(
+        workspace,
+        &DEFINITION.replace("MessageReceived", "ChangeApplyRequested"),
+        r#"case "$(cat)" in
+             *'"change_context":{'*'"landing_files":null'*'"state":"missing"'*) ;;
+             *) exit 1 ;;
+           esac
+           printf '{"answer":"refuse","reason":"marker and unknown landing checked"}'"#,
+    );
+    let armed = armed(workspace);
+    engine
+        .event_bus
+        .emit(BusEvent::System(SystemEvent::EventHookArmed {
+            slug: armed.slug,
+            event_type: "ChangeApplyRequested".into(),
+            content_hash: armed.content_hash,
+            actor: None,
+        }))
+        .await
+        .unwrap();
+    let (_serving, serving_rx) = tokio::sync::watch::channel(true);
+    engine
+        .event_bus
+        .install_event_hook_asker(Arc::new(WorkspaceHookAsker::new(&engine, serving_rx)))
+        .await
+        .unwrap();
+
+    let refusal = engine
+        .event_bus
+        .ask_hooks(
+            uuid::Uuid::new_v4(),
+            &lucidos_core::engine::thread_events::ThreadEvent::ChangeApplyRequested {
+                change_id: uuid::Uuid::new_v4().to_string(),
+                branch_name: "missing-branch".into(),
+                repo_root: workspace.to_string_lossy().into_owned(),
+            },
+            &EventMeta::NONE,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.cause, RefusalCause::Refused);
+    assert_eq!(refusal.reason, "marker and unknown landing checked");
+
+    drop(engine);
     lucidos_core::test_support::teardown_test_db(&db).await;
 }

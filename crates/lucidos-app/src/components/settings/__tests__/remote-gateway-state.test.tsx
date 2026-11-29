@@ -12,6 +12,7 @@ vi.mock('../../../api/client/control', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../api/client/control')>()),
   listRemoteGateways: vi.fn(),
   listRemoteWorkspaces: vi.fn(),
+  updateRemoteGatewayHeaders: vi.fn(),
 }));
 
 const cloud: control.RemoteGateway = {
@@ -90,6 +91,41 @@ describe('RemoteGatewaysSection', () => {
     expect(buttons()).not.toContain('Save headers');
     await act(() => { toggle.click(); });
     expect(buttons()).toContain('Save headers');
+  });
+
+  it('shows only saved header names and sends the whole replacement set', async () => {
+    vi.mocked(control.listRemoteGateways).mockResolvedValue([{ ...cloud, header_names: ['x-first', 'x-second'] }]);
+    vi.mocked(control.listRemoteWorkspaces).mockResolvedValue([]);
+    await mount();
+    await act(() => openFold(host, 'Edit'));
+    await act(() => openFold(host, 'Extra request headers'));
+    expect(host.textContent).toContain('x-first: set');
+    expect(host.textContent).toContain('x-second: set');
+    expect(host.textContent).toContain('Saving replaces the entire set');
+    expect(host.querySelector('input[aria-label^="Header"]')).toBeNull();
+
+    function button(text: string) {
+      const target = Array.from(host.querySelectorAll('button')).find(node => node.textContent === text);
+      if (!target) throw new Error(`Missing button: ${text}`);
+      return target;
+    }
+    function type(label: string, value: string) {
+      const input = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
+      if (!input) throw new Error(`Missing input: ${label}`);
+      act(() => {
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    for (const [index, name] of [[1, 'x-first'], [2, 'x-second']] as const) {
+      act(() => button('Add header').click());
+      type(`Header ${index} name`, name);
+      type(`Header ${index} value`, `example-${index}`);
+    }
+    await act(async () => button('Save headers').click());
+    expect(control.updateRemoteGatewayHeaders).toHaveBeenCalledExactlyOnceWith('cloud', {
+      'x-first': 'example-1', 'x-second': 'example-2',
+    });
   });
 
   it('shows a failed listing as an error beside the rows', async () => {

@@ -1,5 +1,59 @@
 # Changelog
 
+## v0.62.0 — 2026-11-29
+
+### Added
+
+- **Pi coding agent.** Pi joins Claude Code and Codex as a coding agent. Install it under Settings > Coding Agents, then run Gemini, Claude or GPT models through the providers you have set up.
+- **GitHub Copilot as a model source.** Sign in with your Copilot account under Settings > Providers, and chat and Pi can use the models it serves.
+- **Thread terminal.** Open a shell beside any thread. Turn it on under Settings > System > Developer > Terminal, then open it with Cmd/Ctrl+J. Links in the terminal open on click, and the terminal works through a relayed gateway.
+- **Terminal suggestions.** The agent can post a command with a Run in terminal button. A tap types the command at the prompt, and you press Enter yourself.
+- **Coding-agent sign-in in the thread.** When Claude Code, Codex or one of their MCP servers needs a sign-in, the thread shows a card with the sign-in command. Run it in the thread terminal, and the agent picks up the new sign-in without a restart.
+- **Gateway settings group.** Settings has a Gateway group with Access, Devices, Users and Updates. The gateway switcher sits at the top of it.
+- **Switch all running.** Settings > Updates lists the build each workspace runs and switches every running workspace to the newest build in one step.
+- **Event hooks can ask for input.** A hook can hold a first message and ask you to pick its arguments in the composer, instead of only refusing it.
+- **Public webhook URL.** Set the public URL for incoming webhooks in Settings. Settings warns when a webhook route has no verified public address.
+- **First-edit plan gate.** Turn on a plan gate per repository in its settings, so a coding agent needs an approved plan before its first edit.
+- **Coding agents across paired gateways.** The agent can start a coding-agent session in a workspace on a paired gateway.
+- **Model shorthand for coding agents.** Name a model by a short unique part of its id or label, and Lucidos picks the matching model.
+- **Batched reads in the SDK and CLI.** Apps and scripts can read events for up to 100 event types or threads, and thread liveness for up to 100 threads, in one call.
+- **Folder grants for trigger scripts.** When the sandbox refuses a trigger script a write, the trigger asks you to grant that folder.
+
+### Changed
+
+- The engine binds to loopback only and holds both IPv4 and IPv6 loopback on its port. The gateway picks ports that are free on both.
+- Dev ports moved off the defaults that Vite and other common tools use.
+- Device names live on the gateway, so every workspace shows the same name for a device.
+- Frontend previews run on private sockets and open through the gateway, with storage kept apart from the main client.
+- The spinner is a still ring with a solid, round-ended arc turning on it, sized to match the other status glyphs.
+- Card relays reach only the thread wait they address.
+- Lucidos frees idle coding-agent worktrees sooner when the disk runs low.
+- The workspace switcher shows a shimmering Opening label while a workspace opens.
+- Unread badges update live across workspaces and paired gateways, and the menu bar, web icon, picker and desktop app show the same total.
+- The picker and switcher check that a remote workspace can open before they switch to it.
+
+### Fixed
+
+- The app no longer runs out of browser storage after many windows. Lucidos caps saved window state and scroll positions, sweeps old keys and recovers from a full quota by itself.
+- Dismissed windows stay hidden when you reopen the desktop app.
+- The launch picker no longer reopens the last workspace on its own.
+- Keyboard shortcuts with punctuation or digits work on every keyboard layout.
+- The video player's full screen button works after a pause.
+- Lucidos links in question cards open.
+- Settings links open on the page that holds their section.
+- No tooltip shows over an open popup toggle.
+- The toast spinner sits inside its icon slot.
+- Child thread notes show inside the parent's running turn and no longer change its state.
+- On a phone, the thread title sits centered beside the Users badge, and the Users panel opens below the title.
+- On a phone, the terminal's extra key row stays above the on-screen keyboard.
+- On a phone, the header comes back when the keyboard closes.
+- On a phone, three-column tables stack, and inline code no longer squeezes the columns.
+- A notification tap covers the screen until its destination has loaded.
+- Home screen installs reached through a relayed gateway show the right badge count.
+- Apply no longer shows Load failed when the connection drops. Lucidos checks the change state again instead.
+- Event hook questions show as ordinary question cards and keep their order.
+- Pairing a gateway proves the return address first, and Settings lists every address it tried.
+- Update errors no longer show credentials from the update URL.
 ## v0.61.0 — 2026-11-26
 
 ### Added

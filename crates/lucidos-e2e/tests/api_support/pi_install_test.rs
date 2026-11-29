@@ -1,0 +1,362 @@
+use crate::support::{
+    base_url, http_client, remove_data_fixtures, unique_marker, user_client, workspace_path,
+    workspace_tree_lock, write_data_fixture,
+};
+use axum::{http::StatusCode, routing::get, Router};
+use lucidos_engine::core::prefs::CODING_AGENT_PI_PATH;
+use lucidos_engine::engine::pi_install::pin;
+use serde_json::{json, Value};
+use std::{fs, io, path::PathBuf, process::Command, time::Duration};
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+
+static PI_SETTINGS: Mutex<()> = Mutex::const_new(());
+
+fn endpoint(action: &str) -> String {
+    format!("{}/api/v1/coding-agents/pi/{action}", base_url())
+}
+
+async fn fetch_status() -> reqwest::Result<Value> {
+    http_client()
+        .get(endpoint("status"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+}
+
+async fn status() -> Value {
+    fetch_status().await.unwrap()
+}
+
+struct Fixture {
+    root: PathBuf,
+    server: Option<JoinHandle<()>>,
+}
+
+impl Fixture {
+    fn new(vertex_ready: bool) -> Self {
+        let root = workspace_path().join(".lucidos/e2e-pi-install");
+        match fs::remove_dir_all(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => panic!("clear stale Pi fixture at {}: {error}", root.display()),
+        }
+        fs::create_dir(&root).unwrap();
+        let fixture = Self { root, server: None };
+        if vertex_ready {
+            fs::write(fixture.root.join("fixture-provider-ready"), "").unwrap();
+        }
+        fixture
+    }
+
+    async fn stub(&mut self, status: StatusCode, body: &'static str) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let archive = pin::for_target().unwrap().file_name;
+        let app = Router::new().route(
+            &format!("/{archive}"),
+            get(move || async move { (status, body) }),
+        );
+        self.server = Some(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        fs::write(
+            self.root.join("fixture-source"),
+            format!("http://{address}"),
+        )
+        .unwrap();
+    }
+
+    fn assert_no_install(&self) {
+        assert!(lucidos_engine::engine::pi_install::installed(&self.root)
+            .unwrap()
+            .is_none());
+        let releases = self.root.join("releases");
+        assert!(!releases.exists() || fs::read_dir(releases).unwrap().next().is_none());
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.abort();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn pi_settings_reports_the_pin_when_not_installed() {
+    let _lock = PI_SETTINGS.lock().await;
+    let _fixture = Fixture::new(true);
+    let status = status().await;
+    assert_eq!(status["state"], "not-installed", "{status}");
+    assert_eq!(status["pinned_version"], pin::VERSION);
+    assert_eq!(
+        status["archive_size_bytes"],
+        pin::for_target().unwrap().size_bytes
+    );
+    let source = reqwest::Url::parse(&pin::download_base_url()).unwrap();
+    assert_eq!(status["source_host"], source.host_str().unwrap());
+    assert_eq!(status["unmanaged"], false);
+}
+
+#[tokio::test]
+async fn pi_settings_reports_missing_provider() {
+    let _lock = PI_SETTINGS.lock().await;
+    let _fixture = Fixture::new(false);
+    let status = status().await;
+    assert_eq!(status["state"], "provider-missing", "{status}");
+}
+
+async fn require_fixture_ready() {
+    let status = status().await;
+    assert_eq!(
+        status["state"], "not-installed",
+        "Pi fixture is inactive: {status}"
+    );
+}
+
+async fn rejected_install(client: &reqwest::Client, expected: &str) {
+    require_fixture_ready().await;
+    let response = client.post(endpoint("install")).send().await.unwrap();
+    let code = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains(expected), "{body}");
+    let status = status().await;
+    assert_eq!(status["state"], "not-installed", "{status}");
+    assert!(
+        status["last_error"].as_str().unwrap().contains(expected),
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn pi_settings_reports_download_failure_and_allows_retry() {
+    let _lock = PI_SETTINGS.lock().await;
+    let mut fixture = Fixture::new(true);
+    fixture.stub(StatusCode::SERVICE_UNAVAILABLE, "").await;
+    let client = user_client().await;
+    rejected_install(&client, "503").await;
+    rejected_install(&client, "503").await;
+    fixture.assert_no_install();
+}
+
+#[tokio::test]
+async fn pi_settings_refuses_a_wrong_hash_before_unpacking() {
+    let _lock = PI_SETTINGS.lock().await;
+    let mut fixture = Fixture::new(true);
+    fixture.stub(StatusCode::OK, "wrong archive").await;
+    rejected_install(&user_client().await, "SHA-256 mismatch").await;
+    fixture.assert_no_install();
+}
+
+#[tokio::test]
+async fn pi_settings_marks_an_override_as_unmanaged() {
+    let _lock = PI_SETTINGS.lock().await;
+    let _fixture = Fixture::new(true);
+    let client = user_client().await;
+    let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../lucidos-app/e2e/fake-pi/pi.mjs")
+        .canonicalize()
+        .unwrap();
+    let version = Command::new(&fake).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    let version = std::str::from_utf8(&version.stdout).unwrap().trim();
+    let url = format!(
+        "{}/api/v1/preferences?key={}",
+        base_url(),
+        CODING_AGENT_PI_PATH.key()
+    );
+    client
+        .put(&url)
+        .json(&json!({ "value": fake }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let status = fetch_status().await;
+    client
+        .delete(&url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let status = status.unwrap();
+    assert_eq!(status["state"], "installed", "{status}");
+    assert_eq!(status["unmanaged"], true);
+    assert_eq!(status["path"], json!(fake));
+    assert_eq!(status["installed_version"], version);
+}
+
+#[tokio::test]
+async fn pi_settings_recovers_an_interrupted_install_and_remove_clears_it() {
+    let _lock = PI_SETTINGS.lock().await;
+    let fixture = Fixture::new(true);
+    fs::create_dir(fixture.root.join("profiles")).unwrap();
+    fs::write(
+        fixture.root.join("attempt.json"),
+        r#"{"in_progress":true,"error":null}"#,
+    )
+    .unwrap();
+    let interrupted = status().await;
+    assert_eq!(interrupted["state"], "not-installed", "{interrupted}");
+    assert!(interrupted["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("interrupted"));
+    let removed: Value = user_client()
+        .await
+        .post(endpoint("remove"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(removed["state"], "not-installed", "{removed}");
+    assert!(removed["last_error"].is_null(), "{removed}");
+    assert_eq!(status().await, removed);
+    assert!(!fixture.root.join("profiles").exists());
+    fixture.assert_no_install();
+}
+
+#[tokio::test]
+async fn pi_settings_refuses_install_and_remove_from_a_subprocess() {
+    let _lock = PI_SETTINGS.lock().await;
+    let fixture = Fixture::new(true);
+    let client = user_client().await;
+    let slug = unique_marker("pi-settings-origin");
+    let dir = format!("triggers/{slug}");
+    let script = format!("{dir}/probe.py");
+    let result_path = format!("{dir}/origin-probe.json");
+    let output = workspace_path().join("data").join(&result_path);
+    let event_type = format!("E2ePiSettings{}", slug.replace('-', ""));
+    let probe = format!(
+        r#"import json, os, pathlib, urllib.error, urllib.request
+
+token = os.environ["LUCIDOS_AGENT_ORIGIN_TOKEN"]
+results = []
+for url in [{install:?}, {remove:?}]:
+    request = urllib.request.Request(url, method="POST", headers={{"x-lucidos-agent-origin-token": token}})
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            results.append([response.status, response.read().decode()])
+    except urllib.error.HTTPError as error:
+        results.append([error.code, error.read().decode()])
+path = pathlib.Path(__file__).with_name("origin-probe.json")
+staged = path.with_suffix(".tmp")
+staged.write_text(json.dumps(results))
+staged.replace(path)
+"#,
+        install = endpoint("install"),
+        remove = endpoint("remove"),
+    );
+    fs::write(fixture.root.join("fixture-source"), "invalid fixture URL").unwrap();
+    {
+        let _tree = workspace_tree_lock().read().await;
+        write_data_fixture(&client, &script, &probe).await.unwrap();
+    }
+    let created: Value = client
+        .post(format!("{}/api/v1/triggers", base_url()))
+        .json(&json!({
+            "name": slug, "slug": slug, "on": [{ "event_type": event_type }],
+            "run": { "type": "script", "path": script },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let event = client
+        .post(format!("{}/api/v1/events/emit", base_url()))
+        .json(&json!({ "event_type": event_type, "payload": { "summary": "probe" } }))
+        .send()
+        .await
+        .unwrap();
+    let verdict = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(data) = fs::read_to_string(&output) {
+                break serde_json::from_str::<Value>(&data).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let triggers: Value = client
+        .get(format!("{}/api/v1/triggers", base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    if let Some(trigger) = triggers["triggers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|trigger| trigger["slug"] == slug)
+    {
+        client
+            .delete(format!("{}/api/v1/triggers", base_url()))
+            .query(&[("id", trigger["id"].as_str().unwrap())])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    remove_data_fixtures(&client, &dir, &[script, result_path]).await;
+    assert_eq!(created["success"], true, "{created}");
+    assert!(event.status().is_success());
+    let results = verdict.expect("the script did not report its origin probe");
+    for result in results.as_array().unwrap() {
+        assert_eq!(result[0], 403, "{result}");
+        assert!(result[1]
+            .as_str()
+            .unwrap()
+            .contains("An agent cannot do this"));
+    }
+    assert_eq!(results.as_array().unwrap().len(), 2);
+    assert!(!fixture.root.join("attempt.json").exists());
+}
+
+#[tokio::test]
+async fn the_commands_route_offers_the_pi_menu() {
+    let commands: Value = http_client()
+        .get(format!(
+            "{}/api/v1/claude-code/commands?coding_agent=pi",
+            base_url()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let models = commands["control_commands"][0]["params"][0]["options"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no model options in {commands}"));
+    for id in [
+        "gemini-4-neon",
+        "claude-opus-5-5",
+        "gpt-6.2-sol",
+        "z-ai/glm-5.2",
+    ] {
+        assert!(
+            models.iter().any(|row| row["value"] == id),
+            "Pi model menu is missing {id}: {commands}"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   GLOBAL_KEYS,
   isGlobalKey,
@@ -6,7 +6,9 @@ import {
   shouldSeed,
   migrateUnprefixedKeys,
   installWorkspaceStorage,
+  markSplashQuiet,
   rawStorageKey,
+  scopedKeys,
   storageUsage,
 } from './workspaceStorage';
 
@@ -40,6 +42,19 @@ function rawKeys(storage: Storage): string[] {
 }
 
 describe('pure helpers', () => {
+  it('lists only the keys of its own workspace and peer, without their prefix', () => {
+    const storage = makeStorage({
+      'peer:current:ws:alpha:lucidos-nav@window:a': '1',
+      'peer:other:ws:alpha:lucidos-nav@window:b': '1',
+      'ws:alpha:lucidos-nav@window:c': '1',
+      'peer:current:ws:alpha-two:lucidos-nav@window:d': '1',
+      'lucidos-nav@window:e': '1',
+    });
+    expect(scopedKeys(storage, 'alpha', 'current')).toEqual(['lucidos-nav@window:a']);
+    expect(scopedKeys(storage, 'alpha', null)).toEqual(['lucidos-nav@window:c']);
+    expect(scopedKeys(storage, null, null)).toEqual(['lucidos-nav@window:e']);
+  });
+
   it('counts raw entries across peers without returning keys or values', () => {
     const appKey = 'peer:another:ws:alpha:appbridge:private-app:app:private-key';
     const sdkKey = 'peer:current:ws:alpha:appbridge:private-app:sdk:private-key';
@@ -295,6 +310,21 @@ describe('one-time migration (seed appearance, never adopt, fresh device id)', (
 });
 
 describe('installWorkspaceStorage with a peer-served client', () => {
+  it('writes the quiet handoff to the local destination and keeps refreshes in the peer', () => {
+    const storage = makeStorage();
+    installWorkspaceStorage(storage, 'dev@cloud', 'cloud');
+    vi.stubGlobal('sessionStorage', storage);
+    try {
+      markSplashQuiet('beta');
+      markSplashQuiet();
+      expect(rawKeys(storage)).toContain('ws:beta:lucidos-splash-quiet');
+      expect(rawKeys(storage)).toContain('peer:cloud:ws:dev@cloud:lucidos-splash-quiet');
+      expect(rawKeys(storage)).not.toContain('peer:cloud:ws:beta:lucidos-splash-quiet');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('scopes workspace and global keys under the peer, apart from the own client', () => {
     const storage = makeStorage({ 'lucidos-theme': 'own-theme', 'ws:dev@cloud:lucidos-theme': 'own' });
     installWorkspaceStorage(storage, 'dev@cloud', 'cloud');
@@ -329,5 +359,33 @@ describe('installWorkspaceStorage with a peer-served client', () => {
     const prefix = rawStorageKey('lucidos-app:habit-tracker:', 'dev@cloud', 'cloud');
     storage.setItem(`${prefix}streak`, '3');
     expect(rawKeys(storage)).toContain(`${prefix}streak`);
+  });
+});
+
+
+describe('preview storage', () => {
+  it('writes and removes only preview values, preserving ordinary and peer drafts', () => {
+    vi.stubGlobal('document', { querySelector: (selector: string) => selector === 'meta[name="lucidos-frontend-preview"]' ? {} : null });
+    try {
+      const storage = makeStorage({
+        'ws:demo:lucidos-draft': 'ordinary',
+        'peer:cloud:ws:demo:lucidos-draft': 'peer',
+      });
+      installWorkspaceStorage(storage, 'demo');
+      expect(storage.getItem('lucidos-draft')).toBeNull();
+      storage.setItem('lucidos-draft', 'preview');
+      expect(storage.getItem('lucidos-draft')).toBe('preview');
+      expect(rawKeys(storage)).toContain('preview:ws:demo:lucidos-draft');
+      storage.removeItem('lucidos-draft');
+      expect(rawKeys(storage)).toContain('ws:demo:lucidos-draft');
+      expect(rawKeys(storage)).toContain('peer:cloud:ws:demo:lucidos-draft');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not enumerate preview keys in the ordinary picker', () => {
+    expect(scopedKeys(makeStorage({ 'preview:lucidos-last-workspace': 'demo', 'lucidos-last-workspace': 'ordinary' }), null, null))
+      .toEqual(['lucidos-last-workspace']);
   });
 });

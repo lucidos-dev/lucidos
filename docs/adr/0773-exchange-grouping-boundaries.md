@@ -35,6 +35,8 @@ the code.
   handoff.
 - An effort restart resume under `ContinuationStarted` is a step of the turn it
   interrupted. It draws as a restart row and opens no turn.
+- A filed report, stopped child or moved-out child note joins a running turn
+  as a step. It opens its own turnless card when no turn is running.
 - A spoken boundary is turnless by default and holds no turn. It holds one only
   when a running turn continued into it, which is `Exchange.tookTheTurn`. A
   delegated utterance is a turn.

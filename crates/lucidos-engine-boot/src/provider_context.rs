@@ -6,7 +6,7 @@ pub async fn build_provider_context(database_url: &str) -> ProviderBuildContext 
     let project_id = std::env::var("VERTEX_PROJECT_ID")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(lucidos_engine::llm::vertex::adc::project_from_files)
+        .or_else(lucidos_engine::llm::vertex_auth::adc::project_from_files)
         .or_else(get_gcloud_project)
         .unwrap_or_default();
 
@@ -22,7 +22,8 @@ pub async fn build_provider_context(database_url: &str) -> ProviderBuildContext 
             vertex_region_from_env_or_default()
         }
     };
-    let vertex_region = lucidos_engine::llm::vertex::location_handle(initial_region.clone());
+    let vertex_region =
+        lucidos_engine::llm::vertex_defaults::location_handle(initial_region.clone());
 
     let model = std::env::var("LUCIDOS_MODEL").unwrap_or_else(|_| {
         lucidos_engine::core::prefs::CHAT_MODEL
@@ -49,7 +50,7 @@ pub async fn build_provider_context(database_url: &str) -> ProviderBuildContext 
         }
     }
 
-    let vertex_token_cache: Option<lucidos_engine::llm::vertex::TokenCache> = (!model_is_mock
+    let vertex_token_cache: Option<lucidos_engine::llm::vertex_auth::TokenCache> = (!model_is_mock
         && !project_id.is_empty())
     .then(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
 
@@ -63,6 +64,7 @@ pub async fn build_provider_context(database_url: &str) -> ProviderBuildContext 
         not_served: Default::default(),
         claude_gateway_access: None,
         chatgpt_plan_access: None,
+        github_copilot_token_cache: None,
     }
 }
 

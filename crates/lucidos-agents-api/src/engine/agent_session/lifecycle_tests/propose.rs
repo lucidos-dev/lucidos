@@ -90,10 +90,12 @@ fn every_idle_exit_refreshes_the_handoff_flag() {
         "self.idle_exit_ends_session(",
     ] {
         for (at, _) in RUN_SRC.match_indices(call) {
-            let line = &RUN_SRC[at..at + RUN_SRC[at..].find('\n').unwrap()];
+            let (invocation, _) = RUN_SRC[at..]
+                .split_once(".await")
+                .expect("the idle exit is awaited");
             assert!(
-                line.contains("&mut input_gate"),
-                "an idle exit must refresh the loop's flag: {line}"
+                invocation.contains("&mut input_gate"),
+                "an idle exit must refresh the loop's flag: {invocation}"
             );
         }
     }

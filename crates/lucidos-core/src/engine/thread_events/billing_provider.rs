@@ -18,6 +18,7 @@ pub enum BillingProvider {
     AnthropicSubscription,
     Openai,
     ChatgptPlan,
+    GithubCopilot,
 }
 
 impl BillingProvider {
@@ -31,11 +32,15 @@ impl BillingProvider {
             Self::AnthropicSubscription => "anthropic-subscription",
             Self::Openai => "openai",
             Self::ChatgptPlan => "chatgpt-plan",
+            Self::GithubCopilot => "github-copilot",
         }
     }
 
     pub fn is_plan(self) -> bool {
-        matches!(self, Self::AnthropicSubscription | Self::ChatgptPlan)
+        matches!(
+            self,
+            Self::AnthropicSubscription | Self::ChatgptPlan | Self::GithubCopilot
+        )
     }
 }
 
@@ -53,6 +58,8 @@ pub enum BillingMode {
 pub enum BillingEvidenceSource {
     ClaudeInitialize,
     CodexAccount,
+    #[serde(alias = "pi-vertex-route")]
+    PiModelRoute,
     Unavailable,
 }
 

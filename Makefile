@@ -176,14 +176,11 @@ test-eval:
 test-gateway:
 	cargo test --locked -p lucidos-gateway
 
-# The small crates' own unit tests. Each one's tests are hermetic
-# (a throwaway $HOME, pool or lock dir, no Postgres). Most finish in about a
-# second; `lucidos-diagnostic-log`'s trybuild cases compile crates and take
-# longer on a cold cache. `make lint` compiles them under `--all-targets` and runs none, so
-# without this target a broken token check or capability check still passes.
+# The small crate suite includes the executable's constructor test.
+# Run it with the disposable Postgres instance from test-engine.sh.
 TEST_CRATES = $(shell awk '/^lucidos-/ && $$1 != "lucidos-app" && $$1 != "lucidos-cli" && $$1 != "lucidos-e2e" && $$1 != "lucidos-gateway" && (NF == 2 || $$1 == "lucidos-engine-bin") {print $$1}' crates/crate-tiers.tsv)
 test-crates:
-	cargo test --locked $(addprefix -p ,$(TEST_CRATES))
+	./scripts/test-engine.sh --package-targets $(addprefix --package ,$(TEST_CRATES))
 
 # Clean build artifacts (preserves workspace artifacts)
 #

@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{AgentParticipant, EventChannel, MessageOrigin};
+use super::{AgentParticipant, CodingAgent, EventChannel, MessageOrigin};
 
 #[derive(Clone, Debug, Default)]
 pub struct EventMeta {
@@ -9,6 +9,9 @@ pub struct EventMeta {
     pub event_id: Option<uuid::Uuid>,
     pub actor: Option<MessageOrigin>,
     pub queued_for_permission: bool,
+    /// Backend resolved for a message that launches a coding-agent session.
+    pub initial_coding_agent: Option<CodingAgent>,
+    pub start_hook_knowhow: Vec<String>,
 }
 
 impl EventMeta {
@@ -18,6 +21,8 @@ impl EventMeta {
         event_id: None,
         actor: None,
         queued_for_permission: false,
+        initial_coding_agent: None,
+        start_hook_knowhow: Vec::new(),
     };
 
     pub fn with_actor(actor: Option<MessageOrigin>) -> Self {
@@ -47,6 +52,18 @@ impl EventMeta {
         if self.queued_for_permission {
             obj.insert("queued_for_permission".into(), Value::Bool(true));
         }
+        if let Some(agent) = self.initial_coding_agent {
+            obj.insert(
+                INITIAL_CODING_AGENT_KEY.into(),
+                Value::String(agent.as_str().into()),
+            );
+        }
+        if !self.start_hook_knowhow.is_empty() {
+            obj.insert(
+                START_HOOK_KNOWHOW_KEY.into(),
+                serde_json::json!(self.start_hook_knowhow),
+            );
+        }
         if let Some(actor) = &self.actor {
             obj.insert(
                 ACTOR_KEY.into(),
@@ -62,15 +79,22 @@ impl EventMeta {
                 .and_then(|v| serde_json::from_value(v).ok()),
             channel: field(CHANNEL_KEY).and_then(|v| serde_json::from_value(v).ok()),
             event_id: None,
+            start_hook_knowhow: field(START_HOOK_KNOWHOW_KEY)
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
             actor: field(ACTOR_KEY).and_then(|v| serde_json::from_value(v).ok()),
             queued_for_permission: payload["queued_for_permission"].as_bool().unwrap_or(false),
+            initial_coding_agent: field(INITIAL_CODING_AGENT_KEY)
+                .and_then(|v| serde_json::from_value(v).ok()),
         }
     }
 }
 
+pub const START_HOOK_KNOWHOW_KEY: &str = "start_hook_knowhow";
 const REQUEST_EVENT_ID_KEY: &str = "request_event_id";
 const CHANNEL_KEY: &str = "channel";
 const ACTOR_KEY: &str = "actor";
+const INITIAL_CODING_AGENT_KEY: &str = "initial_coding_agent";
 
 #[cfg(test)]
 mod tests {
@@ -87,6 +111,8 @@ mod tests {
                 device_id: "test-device".into(),
             }),
             queued_for_permission: true,
+            initial_coding_agent: Some(CodingAgent::Pi),
+            start_hook_knowhow: vec!["work/items".into()],
         };
         let payload = ThreadEvent::ThreadArchived.to_payload(&meta);
 
@@ -96,6 +122,8 @@ mod tests {
         assert_eq!(read.actor, meta.actor);
         assert_eq!(read.event_id, None);
         assert!(read.queued_for_permission);
+        assert_eq!(read.initial_coding_agent, meta.initial_coding_agent);
+        assert_eq!(read.start_hook_knowhow, meta.start_hook_knowhow);
     }
 
     #[test]

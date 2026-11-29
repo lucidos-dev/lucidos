@@ -324,8 +324,8 @@ Archive a child by its id with the `threads` tool's `archive` action (or
   user (`parent_not_archivable`), one holding a pending change, one parked on
   an event wait with unproposed work (`parent_holds_held_proposal`), or one
   with a blocking sub-thread.
-- **You reach only your own direct children.** A grandchild is its own
-  parent's to archive. Anything else is refused with `not_your_thread`.
+- **Archive authority includes your whole subtree.** Outside it, you need the
+  owner's standing instruction or a matching permission.
 - **The home thread is never archived**, by anyone, and is refused with
   `home_thread`.
 - **A pinned thread is the user's to archive, never yours.** A pinned child,

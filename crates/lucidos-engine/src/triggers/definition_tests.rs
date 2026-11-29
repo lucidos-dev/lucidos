@@ -6,8 +6,6 @@ use crate::engine::command_guard::SideEffectCategory;
 use crate::triggers::config::{TriggerConfig, TriggerRun};
 use crate::triggers::EventSubscription;
 
-/// A private fixture workspace, removed when the guard drops. Hold the guard
-/// for as long as the test reads the tree: dropping it deletes the directory.
 fn tmpdir(name: &str) -> tempfile::TempDir {
     let prefix = format!("lucidos_trigger_defn_{name}_");
     tempfile::Builder::new()
@@ -75,7 +73,6 @@ fn roundtrips_an_event_trigger_with_condition_and_grant() {
         condition: Some(serde_json::json!({ "sleep_score": { "$lt": 70 } })),
     }];
     c.side_effect_grant = vec![SideEffectCategory::Email, SideEffectCategory::ExternalApi];
-    // A scalar array, so it must serialise above `on` and `run` too.
     c.mcp_servers = vec!["oura".to_string(), "slack".to_string()];
     c.app_id = Some("sleep".to_string());
     c.go_to_review = true;
@@ -90,10 +87,6 @@ fn roundtrips_an_event_trigger_with_condition_and_grant() {
     assert_eq!(parsed.mcp_servers, ["oura", "slack"]);
 }
 
-/// `model` / `reasoning_effort` are scalars, so they must serialise ABOVE the
-/// `on` array-of-tables and the `run` table. Emitted after either, the `toml`
-/// crate rejects the whole document and the projection silently stops being
-/// written (see the ordering note at the top of `definition.rs`).
 #[test]
 fn roundtrips_a_trigger_pinned_to_a_model_and_effort() {
     let mut c = config(
@@ -117,7 +110,6 @@ fn roundtrips_a_trigger_pinned_to_a_model_and_effort() {
     assert_eq!(parsed.reasoning_effort.as_deref(), Some("low"));
 }
 
-/// `provider` is a scalar too, so the same ordering rule binds it.
 #[test]
 fn roundtrips_a_trigger_pinned_to_a_provider() {
     let mut c = config(
@@ -140,8 +132,6 @@ fn roundtrips_a_trigger_pinned_to_a_provider() {
     assert_eq!(parsed.provider.as_deref(), Some("anthropic"));
 }
 
-/// A trigger on the account default writes no model keys at all, so an existing
-/// workspace's projected files are byte-identical after this change.
 #[test]
 fn default_model_is_omitted_from_the_projection() {
     let c = config(
@@ -156,9 +146,6 @@ fn default_model_is_omitted_from_the_projection() {
     assert!(!toml.contains("provider"));
 }
 
-/// An update stored before the `null` rule carried `"model": "null"`, which
-/// the projection wrote as `model = "null"`. Rebuilt from those same events, it
-/// now writes no pin at all.
 #[test]
 fn a_stored_null_string_projects_no_pin() {
     let mut c = TriggerConfig::from_created_payload(&serde_json::json!({
@@ -173,8 +160,6 @@ fn a_stored_null_string_projects_no_pin() {
     assert!(!toml.contains("reasoning_effort"), "{toml}");
 }
 
-/// A shipped definition's provider pin survives the trip into the payload the
-/// scheduler parses, like its model pin.
 #[test]
 fn to_trigger_payload_carries_the_provider_pin() {
     let mut c = config(
@@ -190,8 +175,6 @@ fn to_trigger_payload_carries_the_provider_pin() {
     assert_eq!(parsed.provider.as_deref(), Some("anthropic"));
 }
 
-/// A `trigger.toml` written with the retired permission wait key still
-/// parses. The key is ignored.
 #[test]
 fn a_retired_permission_wait_key_is_ignored() {
     let c = config(
@@ -220,13 +203,10 @@ fn to_trigger_payload_stamps_provenance_and_forces_event_driven() {
         event_type: "X".to_string(),
         condition: None,
     }];
-    // Even a (hypothetical) cron schedule on the def is dropped — plugin
-    // triggers register event-driven only.
     c.schedule = vec!["0 0 3 * * *".to_string()];
     let def = TriggerDefinition::from_config(&c);
     let payload = def.to_trigger_payload("new-id", "my-plugin");
 
-    // Round-trip through the same parser the scheduler uses.
     let parsed = TriggerConfig::from_created_payload(&payload).expect("payload parses");
     assert_eq!(parsed.id, "new-id");
     assert_eq!(parsed.plugin_id.as_deref(), Some("my-plugin"));
@@ -234,9 +214,6 @@ fn to_trigger_payload_stamps_provenance_and_forces_event_driven() {
     assert_eq!(parsed.on.len(), 1);
 }
 
-/// The projection shows a granted trigger, but a plugin can never ship a
-/// grant: the payload omits both, so install creates it ungranted and an
-/// update leaves the owner's own answer alone.
 #[test]
 fn a_shipped_grant_never_reaches_the_payload() {
     let mut c = config(
@@ -258,7 +235,6 @@ fn a_shipped_grant_never_reaches_the_payload() {
     let mut created = TriggerConfig::from_created_payload(&payload).expect("payload parses");
     assert!(!created.holds_a_grant());
 
-    // The owner grants it, and the plugin's next update keeps that answer.
     created.coding_agent_grant = true;
     created.side_effect_grant = vec![SideEffectCategory::CloudCli];
     created.apply_update(&payload);
@@ -277,7 +253,6 @@ fn from_config_drops_runtime_state() {
     c.paused = true;
     c.last_run = Some(chrono::Utc::now());
     let toml = TriggerDefinition::from_config(&c).to_toml().unwrap();
-    // Runtime/identity state must NOT appear in the on-disk definition.
     assert!(!toml.contains("paused"));
     assert!(!toml.contains("last_run"));
     assert!(!toml.contains(&c.id));
@@ -322,7 +297,6 @@ fn remove_keeps_dir_with_sibling_knowhow() {
 
     remove_trigger_definition(ws, "keeper");
     assert!(!ws.join("data/triggers/keeper/trigger.toml").exists());
-    // Sibling knowhow → the dir must survive (only trigger.toml is pruned).
     assert!(
         knowhow.join("notes.md").exists(),
         "sibling knowhow must remain"
@@ -333,7 +307,6 @@ fn remove_keeps_dir_with_sibling_knowhow() {
 fn rebuild_writes_live_and_prunes_orphans() {
     let tmp = tmpdir("rebuild");
     let ws = tmp.path();
-    // Seed an orphan trigger.toml that is NOT in the live set.
     let orphan = ws.join("data/triggers/gone/trigger.toml");
     std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
     std::fs::write(&orphan, "name = \"stale\"\n").unwrap();
@@ -384,18 +357,12 @@ fn ensure_gitignored_appends_to_the_users_existing_patterns() {
     assert!(text.contains("data/triggers/*/trigger.toml"));
 }
 
-/// An unreadable exclude file is left exactly as it was.
-///
-/// The read used to `unwrap_or_default`. A non-UTF-8 byte then read as an
-/// empty file, and the write replaced every pattern the user had.
 #[test]
 fn ensure_gitignored_leaves_an_unreadable_exclude_untouched() {
     let tmp = tmpdir("gitignore_unreadable");
     let ws = tmp.path();
     let exclude = ws.join(".git/info/exclude");
     std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
-    // A lone 0xFF byte is not valid UTF-8, so `read_to_string` fails with
-    // `InvalidData` rather than reporting a missing file.
     let original: Vec<u8> = b"# keep me\nsecrets.env\n\xFF\n".to_vec();
     std::fs::write(&exclude, &original).unwrap();
 
@@ -408,8 +375,6 @@ fn ensure_gitignored_leaves_an_unreadable_exclude_untouched() {
     );
 }
 
-/// `context_ceiling` is a scalar too. Each form survives the file and the
-/// payload, and a trigger with none writes no key.
 #[test]
 fn roundtrips_each_context_ceiling() {
     use crate::engine::context_ceiling::ContextCeiling;

@@ -1281,7 +1281,7 @@ async fn thread_search_and_list_show_wait_evidence_in_liveness() {
         .list_thread_summaries(crate::core::store::ThreadSummaryFilters {
             status: StatusFilter::OneOf(&[ThreadStatus::Idle]),
             sources: None,
-            parent: None,
+            parents: None,
             has_draft: None,
             change_state: None,
             limit: 1,

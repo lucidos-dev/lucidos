@@ -45,6 +45,7 @@ mod serialization_sse;
 mod session_lifecycle;
 mod side_question_projection;
 mod stopped_child;
+mod sub_thread_card;
 mod trigger_provenance;
 mod voice_session_projection;
 mod waiting_child;

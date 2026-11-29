@@ -25,29 +25,29 @@ pub struct PrefillBody {
     pub reasoning_effort: Option<String>,
     pub stable_prefix_fingerprint: Option<String>,
     pub output_cap: Option<u32>,
-    pub(crate) reply: ReplyShape,
-    pub(crate) wire_model: String,
-    pub(crate) betas: Vec<&'static str>,
-    pub(crate) body: bytes::Bytes,
+    pub reply: ReplyShape,
+    pub wire_model: String,
+    pub betas: Vec<&'static str>,
+    pub body: bytes::Bytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ReplyShape {
+pub enum ReplyShape {
     Json,
     MessageStart,
 }
 
-pub(crate) struct BeatShape {
-    pub(crate) output_cap: Option<u32>,
-    pub(crate) reply: ReplyShape,
+pub struct BeatShape {
+    pub output_cap: Option<u32>,
+    pub reply: ReplyShape,
     /// INVARIANT: A content part appended after the last marker of both cuts, so it is
     /// part of no cache key. It goes to the last item, which must be the
     /// user's.
-    pub(crate) closing_part: Option<serde_json::Value>,
+    pub closing_part: Option<serde_json::Value>,
 }
 
 impl BeatShape {
-    pub(crate) fn json_reply(output_cap: u32) -> Self {
+    pub fn json_reply(output_cap: u32) -> Self {
         Self {
             output_cap: Some(output_cap),
             reply: ReplyShape::Json,
@@ -89,22 +89,40 @@ impl std::fmt::Debug for PrefillBody {
     }
 }
 
-pub(crate) struct TurnRoute<'a> {
-    pub(crate) wire_model: &'a str,
-    pub(crate) reasoning_effort: Option<&'a str>,
-    pub(crate) betas: &'a [&'static str],
+pub struct TurnRoute<'a> {
+    pub wire_model: &'a str,
+    pub reasoning_effort: Option<&'a str>,
+    pub betas: &'a [&'static str],
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum StableEnd {
+pub enum StableEnd {
     Part { item: usize, part: usize },
     Placeholder { keep: usize },
 }
 
-pub(crate) trait CutItem {
+pub trait CutItem {
     fn role(&self) -> Option<&str>;
     fn content_mut(&mut self) -> Option<&mut serde_json::Value>;
     fn placeholder() -> Self;
+}
+
+impl CutItem for super::anthropic_wire::ClaudeMessage {
+    fn role(&self) -> Option<&str> {
+        Some(&self.role)
+    }
+
+    fn content_mut(&mut self) -> Option<&mut serde_json::Value> {
+        Some(&mut self.content)
+    }
+
+    fn placeholder() -> Self {
+        Self {
+            role: "user".into(),
+            content: serde_json::Value::String(".".into()),
+            cache_anchor: None,
+        }
+    }
 }
 
 impl CutItem for serde_json::Value {
@@ -121,7 +139,7 @@ impl CutItem for serde_json::Value {
     }
 }
 
-pub(crate) fn pair_of<R, I>(
+pub fn pair_of<R, I>(
     request: &R,
     items: impl Fn(&mut R) -> Option<&mut Vec<I>>,
     end: StableEnd,
@@ -214,7 +232,7 @@ const PREFILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 ///
 /// A [`ReplyShape::MessageStart`] beat streams like the turn did. This reads
 /// until `message_start` and drops the response, so it reads no content block.
-pub(crate) async fn send(
+pub async fn send(
     builder: reqwest::RequestBuilder,
     body: &PrefillBody,
     label: &str,
@@ -312,7 +330,7 @@ impl std::fmt::Display for PrefillRefused {
 
 impl std::error::Error for PrefillRefused {}
 
-pub(crate) fn cannot_prefill(provider: Option<ProviderKind>) -> BoxError {
+pub fn cannot_prefill(provider: Option<ProviderKind>) -> BoxError {
     match provider {
         Some(kind) => format!("{} cannot prefill a request", kind.as_str()).into(),
         None => "this provider cannot prefill a request".into(),

@@ -1,7 +1,22 @@
 import type { CodingAgent } from '../../api/types';
-import { ClaudeIcon, CodexIcon } from './icons';
+import { ClaudeIcon, CodexIcon, PiIcon } from './icons';
 import { LucidosGlyph } from './LucidosMark';
 import { CategoryIcon } from './CategoryIcon';
+import type { ComponentChild } from 'preact';
+
+const AGENT_ICONS: Record<CodingAgent, () => ComponentChild> = {
+  'claude-code': () => <ClaudeIcon />,
+  codex: () => <CodexIcon />,
+  pi: () => <PiIcon />,
+};
+
+export function codingAgentIcon(agent: CodingAgent): ComponentChild {
+  return AGENT_ICONS[agent]();
+}
+
+export function CodingAgentIcon({ agent }: { agent: CodingAgent }) {
+  return codingAgentIcon(agent);
+}
 
 export function ThreadTypeIcon({ channel, codingAgent, size = '1rem' }: {
   channel: string;
@@ -9,7 +24,7 @@ export function ThreadTypeIcon({ channel, codingAgent, size = '1rem' }: {
   size?: string;
 }) {
   if (channel === 'claude_code') {
-    return codingAgent === 'codex' ? <CodexIcon /> : <ClaudeIcon />;
+    return codingAgent ? <CodingAgentIcon agent={codingAgent} /> : null;
   }
   if (channel === 'trigger') return <CategoryIcon category="triggers" />;
   return <LucidosGlyph size={size} />;

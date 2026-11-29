@@ -10,7 +10,8 @@ use uuid::Uuid;
 /// the connection and never responds would otherwise pin the calling thread
 /// until the surrounding turn is canceled. Generous enough to cover a peer
 /// under load setting up a `/api/v1/chat/stream` response, but bounded.
-const CROSS_WORKSPACE_TIMEOUT: Duration = Duration::from_secs(30);
+const CROSS_WORKSPACE_TIMEOUT: Duration =
+    Duration::from_secs(crate::core::event_hooks::TIMEOUT_CEILING_SECS + 10);
 
 pub(crate) fn build_cross_workspace_client(timeout: Duration) -> reqwest::Result<Client> {
     lucidos_local_token::client::client_builder()
@@ -76,6 +77,7 @@ pub async fn workspace_post<B: serde::Serialize>(
 pub(crate) struct GatewayReply {
     pub(crate) status: reqwest::StatusCode,
     pub(crate) content_type: Option<reqwest::header::HeaderValue>,
+    pub(crate) spawn_workspace: Option<reqwest::header::HeaderValue>,
     pub(crate) body: bytes::Bytes,
 }
 
@@ -151,6 +153,10 @@ async fn post_signed_call(
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .cloned();
+    let spawn_workspace = response
+        .headers()
+        .get(lucidos_gateway_stamp::workspace_operation::HEADER_SPAWN_WORKSPACE)
+        .cloned();
     let body = response
         .bytes()
         .await
@@ -167,11 +173,13 @@ async fn post_signed_call(
     Ok(ThroughGateway::Replied(GatewayReply {
         status,
         content_type,
+        spawn_workspace,
         body,
     }))
 }
 
 pub struct CrossWorkspaceSpawn<'a> {
+    pub hook_args: &'a crate::core::event_hooks::HookArgs,
     pub prompt: &'a str,
     pub title: Option<&'a str>,
     pub folder: Option<&'a str>,
@@ -206,6 +214,9 @@ pub(crate) fn build_cross_workspace_coding_agent_body(
         if let Some(v) = value.filter(|s| !s.is_empty()) {
             obj.insert(key.into(), Value::String(v.to_string()));
         }
+    }
+    if !spawn.hook_args.is_empty() {
+        obj.insert("hook_args".into(), serde_json::json!(spawn.hook_args));
     }
     if let Some(agent) = spawn.coding_agent {
         obj.insert(
@@ -251,12 +262,11 @@ pub async fn spawn_coding_agent_in_workspace(
     match post_through_gateway(gateway_port, &target_workspace, body.clone(), ctx, verdict).await? {
         ThroughGateway::Replied(reply) if reply.status.is_success() => return Ok(cc_thread_id),
         ThroughGateway::Replied(reply) => {
+            let text = String::from_utf8_lossy(&reply.body);
             return Err(format!(
                 "cross-workspace call to {} through the gateway returned HTTP {}: {}",
-                target_workspace,
-                reply.status,
-                String::from_utf8_lossy(&reply.body)
-            ))
+                target_workspace, reply.status, text
+            ));
         }
         ThroughGateway::Unavailable { reason } => crate::log_legacy!(
             "[WorkspaceClient] No gateway carries the call to {} ({}): posting directly, \
@@ -266,8 +276,8 @@ pub async fn spawn_coding_agent_in_workspace(
         ),
     }
     let url = format!(
-        "{}://localhost:{}/api/v1/chat/stream",
-        scheme, target.api_port
+        "{}/api/v1/chat/stream",
+        lucidos_local_token::client::engine_origin(scheme, target.api_port)
     );
     let resp = workspace_post(client, &url, &body, ctx, &target_workspace)
         .await
@@ -419,6 +429,7 @@ mod tests {
         let body = build_cross_workspace_coding_agent_body(
             tid,
             &CrossWorkspaceSpawn {
+                hook_args: &Default::default(),
                 prompt: "do the thing",
                 title: Some("My title"),
                 folder: None,
@@ -446,6 +457,7 @@ mod tests {
         let body = build_cross_workspace_coding_agent_body(
             tid,
             &CrossWorkspaceSpawn {
+                hook_args: &Default::default(),
                 prompt: "do the thing",
                 title: None,
                 folder: Some("data/apps/habit-tracker"),
@@ -474,6 +486,7 @@ mod tests {
         let body = build_cross_workspace_coding_agent_body(
             tid,
             &CrossWorkspaceSpawn {
+                hook_args: &Default::default(),
                 prompt: "x",
                 title: None,
                 folder: None,
@@ -505,6 +518,7 @@ mod tests {
         let body = build_cross_workspace_coding_agent_body(
             tid,
             &CrossWorkspaceSpawn {
+                hook_args: &Default::default(),
                 prompt: "x",
                 title: Some(""),
                 folder: Some(""),
@@ -571,6 +585,7 @@ mod tests {
             client,
             &target,
             &CrossWorkspaceSpawn {
+                hook_args: &Default::default(),
                 prompt: "build the feature",
                 title: Some("Add feature X"),
                 folder: Some("data/apps/habit-tracker"),
@@ -646,6 +661,7 @@ mod tests {
             cross_workspace_http_client(),
             &target,
             &CrossWorkspaceSpawn {
+                hook_args: &Default::default(),
                 prompt: "build the feature",
                 title: None,
                 folder: None,
@@ -666,6 +682,56 @@ mod tests {
             Some("myws"),
             "the target workspace assertion must name the TARGET, not the caller"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_coding_agent_in_workspace_reaches_the_engine_past_an_ipv6_impostor() {
+        let engine = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = engine.local_addr().unwrap().port();
+        let Ok(impostor) = tokio::net::TcpListener::bind(("::1", port)).await else {
+            crate::log!(
+                "[WorkspaceClient] Test skipped: this host cannot bind [::1]:{}",
+                port
+            );
+            return;
+        };
+        let answer = |status| axum::Router::new().fallback(move || async move { status });
+        let engine_app = answer(axum::http::StatusCode::OK);
+        let impostor_app = answer(axum::http::StatusCode::NOT_FOUND);
+        tokio::spawn(async move { axum::serve(engine, engine_app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(impostor, impostor_app).await.unwrap() });
+
+        let target = CrossWorkspaceTarget {
+            workspace_path: std::path::PathBuf::from("/tmp/workspaces/myws"),
+            api_port: port,
+            proto: "http".to_string(),
+            proto_assumed: false,
+        };
+        let ctx = WorkspaceCallCtx {
+            self_workspace: "dev".into(),
+            source_thread_id: None,
+            source_event_id: None,
+            mode: ActorMode::Agent,
+        };
+        spawn_coding_agent_in_workspace(
+            cross_workspace_http_client(),
+            &target,
+            &CrossWorkspaceSpawn {
+                hook_args: &Default::default(),
+                prompt: "build the feature",
+                title: None,
+                folder: None,
+                coding_agent: None,
+                model: None,
+                reasoning_effort: None,
+            },
+            &ctx,
+            "http",
+            None,
+            &SpawnVerdict::Allowed,
+        )
+        .await
+        .expect("the spawn reaches the engine on 127.0.0.1");
     }
 
     #[tokio::test]
@@ -696,6 +762,7 @@ mod tests {
             client,
             &target,
             &CrossWorkspaceSpawn {
+                hook_args: &Default::default(),
                 prompt: "x",
                 title: None,
                 folder: None,

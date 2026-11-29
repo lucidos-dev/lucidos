@@ -878,7 +878,7 @@ fn web_redirect_uris(client_config: &serde_json::Value) -> Vec<String> {
 ///
 /// The verifier is a one-time secret: it is the only thing standing between an
 /// intercepted authorization code and a token, so it must never be logged.
-pub(crate) struct Pkce {
+pub struct Pkce {
     verifier: String,
     challenge: String,
 }
@@ -893,7 +893,7 @@ impl std::fmt::Debug for Pkce {
 }
 
 impl Pkce {
-    pub(crate) fn generate() -> Self {
+    pub fn generate() -> Self {
         let verifier = random_url_token();
         let challenge = Self::challenge_for(&verifier);
         Self {
@@ -902,16 +902,16 @@ impl Pkce {
         }
     }
 
-    pub(crate) fn challenge_for(verifier: &str) -> String {
+    pub fn challenge_for(verifier: &str) -> String {
         use sha2::{Digest, Sha256};
         base64_url_nopad(&Sha256::digest(verifier.as_bytes()))
     }
 
-    pub(crate) fn verifier(&self) -> &str {
+    pub fn verifier(&self) -> &str {
         &self.verifier
     }
 
-    pub(crate) fn challenge(&self) -> &str {
+    pub fn challenge(&self) -> &str {
         &self.challenge
     }
 }
@@ -921,7 +921,7 @@ fn base64_url_nopad(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub(crate) fn random_url_token() -> String {
+pub fn random_url_token() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);

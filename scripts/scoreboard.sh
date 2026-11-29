@@ -27,7 +27,17 @@ for tool in node psql; do
 done
 
 # Older rounds recorded the cargo lint suite as lint and shell-lint.
+cargo_suites="$HS_CARGO_SUITES lint shell-lint"
+slot_labels() {
+    local suite label
+    for suite in $cargo_suites; do
+        while IFS= read -r label; do
+            printf '%s\t%s\n' "$suite" "$label"
+        done < <(hs_slot_labels "$suite")
+    done
+}
 exec node "$SCRIPT_DIR/scoreboard/report.mjs" \
     --timings-log "$(e2e_github_timings_log)" \
-    --cargo-suites "$HS_CARGO_SUITES lint shell-lint" \
+    --cargo-suites "$cargo_suites" \
+    --slot-labels "$(slot_labels)" \
     "$@"

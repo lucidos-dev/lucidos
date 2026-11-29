@@ -1,3 +1,4 @@
+import { effect } from '@preact/signals';
 import { showToast, showConfirm, threadMap, applyingNowThreadIds, discardingCCThreadIds, revealOnFocus, setFocusedThread, focusedThreadId, awaitedThreadId } from '../store';
 import { closeDashboardPanel } from '../dashboards';
 import { revealThreadPane } from './pane';
@@ -9,7 +10,7 @@ import { saveThread, unsaveThread, archiveThread, unarchiveThreads, type Archive
 import { ApiError, putComposeOnThread } from '../../api/client';
 import { threadQueueHolds } from './threadQueue';
 import { abandonRowIntent, acknowledgeRowIntent, archiveRequestInFlight, holdRowIntent, rowRequestInFlight, type RowFields, type RowIntent } from '../rowIntents';
-import { loadThreadEvents, ensureThreadByIdInMap, refreshStaleThreadEvents, threadEventsStillArriving } from './thread-loading';
+import { loadThreadEvents, ensureThreadByIdInMap, prefetchThreadEvents, discardPrefetchedThreadEvents, refreshStaleThreadEvents, threadEventsStillArriving } from './thread-loading';
 import { clearDraft, draftPresentThreadIds, getDraft, setDraft, type ComposeDraft } from '../composeDrafts';
 import { acknowledgeComposeEdits, knownComposeEpoch, noteLocalComposeEdit, type ParsedComposeReport } from '../composeSync';
 import { scrollToEventAndPulse, scrollToChangeAndPulse, clearPendingEventScroll, stopFollowingBottom } from '../../components/chat/scrollStateHandle';
@@ -21,6 +22,7 @@ import { pruneRecents } from './searchRecents';
 import { BLOCKER_REASON, blockedRefusal, type BlockedRefusal } from './blockerCopy';
 import { collectThreadFamily } from './threadFamily';
 import { openListedThread } from './event-navigation';
+import { currentCacheCards } from './preferences';
 
 
 export interface FocusThreadOptions {
@@ -28,6 +30,7 @@ export interface FocusThreadOptions {
   targetChangeId?: string | null;
   revealPane?: boolean;
   source?: string;
+  signal?: AbortSignal;
 }
 
 export function focusThread(threadId: string, options?: FocusThreadOptions): void {
@@ -69,14 +72,17 @@ export function focusThread(threadId: string, options?: FocusThreadOptions): voi
 
 }
 
-export function landOnEvent(threadId: string, eventId: string): void {
+export function landOnEvent(threadId: string, eventId: string, onSettled?: () => void, signal?: AbortSignal): void {
   scrollToEventAndPulse(eventId, {
-    anchorFor: () => deepLinkAnchorInThread(threadMap.value.get(threadId), eventId),
+    anchorFor: () => deepLinkAnchorInThread(threadMap.value.get(threadId), eventId, currentCacheCards()),
     stillArriving: () => threadEventsStillArriving(threadId),
-    onUnresolved: () => showToast(
-      'That event is not shown in this thread.',
-      'warning',
-    ),
+    onLanded: onSettled,
+    onSuperseded: onSettled,
+    signal,
+    onUnresolved: () => {
+      showToast('That event is not shown in this thread.', 'warning');
+      onSettled?.();
+    },
   });
 }
 
@@ -104,49 +110,101 @@ export async function focusThreadOrBootstrapResult(
   setFocusedThread(threadId);
   if (previousFocus !== threadId) stopFollowingBottom();
   if (options?.revealPane !== false) revealThreadPane();
-  let found: boolean;
+  prefetchThreadEvents(threadId);
+  const signal = options?.signal;
+  const cancel = () => {
+    if (awaitedThreadId.value === threadId) releaseAwait(threadId, previousFocus);
+  };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
-    found = await ensureThreadByIdInMap(threadId);
-  } catch (error) {
-    releaseAwait(threadId, previousFocus);
-    return { kind: 'failed', error };
-  }
-  if (!found) {
+    let found: boolean;
     try {
-      if (await threadQueueHolds(threadId)) return { kind: 'awaiting' };
       found = await ensureThreadByIdInMap(threadId);
     } catch (error) {
-      releaseAwait(threadId, previousFocus);
+      if (!signal?.aborted) releaseAwait(threadId, previousFocus);
       return { kind: 'failed', error };
     }
+    if (signal?.aborted) return { kind: 'awaiting' };
+    if (!found) {
+      discardPrefetchedThreadEvents(threadId);
+      try {
+        const queued = await threadQueueHolds(threadId);
+        if (queued || signal?.aborted) return { kind: 'awaiting' };
+        found = await ensureThreadByIdInMap(threadId);
+      } catch (error) {
+        if (!signal?.aborted) releaseAwait(threadId, previousFocus);
+        return { kind: 'failed', error };
+      }
+    }
+    if (signal?.aborted) return { kind: 'awaiting' };
+    if (!found) {
+      releaseAwait(threadId, previousFocus);
+      pruneRecents(threadId, 'threads');
+      return { kind: 'not-found' };
+    }
+    if (awaitedThreadId.value === threadId) awaitedThreadId.value = null;
+    focusThread(threadId, options);
+    return { kind: 'focused' };
+  } finally {
+    signal?.removeEventListener('abort', cancel);
   }
-  if (!found) {
-    releaseAwait(threadId, previousFocus);
-    pruneRecents(threadId, 'threads');
-    return { kind: 'not-found' };
-  }
-  if (awaitedThreadId.value === threadId) awaitedThreadId.value = null;
-  focusThread(threadId, options);
-  return { kind: 'focused' };
 }
 
 function releaseAwait(threadId: string, previousFocus: string | null): void {
+  discardPrefetchedThreadEvents(threadId);
   if (awaitedThreadId.value !== threadId) return;
   awaitedThreadId.value = null;
   if (focusedThreadId.value === threadId) setFocusedThread(previousFocus);
 }
 
 export function focusThreadOrBootstrap(threadId: string, options?: FocusThreadOptions): void {
+  void focusWithFeedback(threadId, options);
+}
+
+function focusWithFeedback(threadId: string, options?: FocusThreadOptions): Promise<FocusBootstrapOutcome | void> {
   const from = options?.source ? ` (requested by ${options.source})` : '';
-  void focusThreadOrBootstrapResult(threadId, options).then(outcome => {
+  return focusThreadOrBootstrapResult(threadId, options).then(outcome => {
+    if (options?.signal?.aborted) return;
     if (outcome.kind === 'not-found') {
       showToast(`Thread "${threadId}" no longer exists${from}`, 'error');
     } else if (outcome.kind === 'failed') {
       showToast(`Couldn't open thread "${threadId}"${from}: ${errorDetail(outcome.error)}`, 'error');
     }
+    return outcome;
   }).catch(err => {
+    if (options?.signal?.aborted) return;
     showToast(`Couldn't open thread "${threadId}"${from}: ${errorDetail(err)}`, 'error');
   });
+}
+
+export async function focusNotificationThread(
+  threadId: string,
+  eventId: string | undefined,
+  source: string | undefined,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return;
+  const outcome = await focusWithFeedback(threadId, { source, signal });
+  if (signal.aborted || outcome?.kind !== 'focused') return;
+
+  let stopWatching: (() => void) | undefined;
+  let settle: () => void = () => {};
+  const landed = new Promise<void>(resolve => { settle = resolve; });
+  signal.addEventListener('abort', settle, { once: true });
+  try {
+    if (eventId) {
+      landOnEvent(threadId, eventId, settle, signal);
+    } else {
+      stopWatching = effect(() => {
+        const thread = threadMap.value.get(threadId);
+        if (focusedThreadId.value !== threadId || thread?.eventsLoaded || thread?.eventsLoadFailed) settle();
+      });
+    }
+    await landed;
+  } finally {
+    signal.removeEventListener('abort', settle);
+    stopWatching?.();
+  }
 }
 
 export function unfocusThread(opts?: { revealPane?: boolean }): void {

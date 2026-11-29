@@ -1,16 +1,7 @@
-//! Read + delete the `engine.last-death.json` sidecar the bash
-//! supervisor (`scripts/lib/engine_supervisor.sh`) writes when an
-//! engine instance dies unexpectedly. The new engine reads it at
-//! startup, emits one `EngineSupervisorRespawned` system event, and
-//! deletes the file so the next clean startup doesn't re-emit.
-//!
-//! The pure parser is testable without a filesystem; the read-emit-
-//! delete glue runs once at startup from `main.rs`.
-
 use serde::Deserialize;
 use std::path::Path;
 
-/// Wire shape the bash supervisor writes. Plain JSON object so the
+/// INVARIANT: Wire shape the bash supervisor writes. Plain JSON object so the
 /// supervisor (bash + `printf`) doesn't need a JSON encoder, just
 /// formatted string interpolation. New fields MUST be optional so an
 /// older supervisor + newer engine still parses.
@@ -32,9 +23,6 @@ fn sidecar_path(workspace: &Path) -> std::path::PathBuf {
     workspace.join(".lucidos").join(SIDECAR_FILENAME)
 }
 
-/// Read + remove the sidecar. Returns `None` if absent (the common
-/// case — clean restart). Logs and returns `None` on read or parse
-/// failure so a malformed sidecar doesn't block startup.
 fn take_sidecar(workspace: &Path) -> Option<RespawnInfo> {
     let path = sidecar_path(workspace);
     let bytes = match std::fs::read(&path) {
@@ -49,9 +37,6 @@ fn take_sidecar(workspace: &Path) -> Option<RespawnInfo> {
             return None;
         }
     };
-    // Best-effort delete BEFORE parsing so a malformed file doesn't get
-    // re-processed on every startup. Logged at info-level — losing the
-    // file is not fatal.
     if let Err(e) = std::fs::remove_file(&path) {
         crate::log_legacy!(
             "[SupervisorRespawn] failed to remove {}: {}",
@@ -72,10 +57,6 @@ fn take_sidecar(workspace: &Path) -> Option<RespawnInfo> {
     }
 }
 
-/// One-shot startup glue: read + delete the sidecar, emit
-/// `EngineSupervisorRespawned` if it was present. Called from `main.rs`
-/// after the EventBus is wired but before recovery / spawn-dispatcher
-/// kick in, so the respawn event lands first in the audit timeline.
 pub async fn emit_if_present(workspace: &Path, bus: &crate::engine::event_bus::EventBus) {
     let Some(info) = take_sidecar(workspace) else {
         return;
@@ -87,7 +68,6 @@ pub async fn emit_if_present(workspace: &Path, bus: &crate::engine::event_bus::E
         info.died_at.to_rfc3339(),
         info.supervisor_pid,
     );
-    // Exit 1 can be a returned dependency failure, not a Lucidos crash.
     if lucidos_diagnostic_log::fault::is_internal_engine_exit(info.exit_code) {
         crate::internal_faults::record_pending(crate::internal_faults::FaultKind::EngineCrash);
     }
@@ -126,7 +106,6 @@ mod tests {
 
     #[test]
     fn parse_sidecar_rejects_missing_field() {
-        // No exit_code — required for the audit event to be meaningful.
         let json = r#"{"old_pid":1,"died_at":"2026-05-21T02:34:37Z","supervisor_pid":2}"#;
         assert!(parse_sidecar(json).is_err());
     }
@@ -134,9 +113,6 @@ mod tests {
     #[test]
     fn take_sidecar_absent_returns_none() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        // .lucidos/ doesn't exist either — the supervisor only writes the
-        // file once an engine has been spawned at least once, so a fresh
-        // workspace skips this path entirely.
         assert!(take_sidecar(dir.path()).is_none());
     }
 
@@ -155,7 +131,6 @@ mod tests {
         let info = take_sidecar(dir.path()).expect("must parse");
         assert_eq!(info.old_pid, 42);
         assert_eq!(info.exit_code, 137);
-        // File must be gone — otherwise a second startup would re-emit.
         assert!(!path.exists(), "sidecar must be deleted after read");
     }
 
@@ -168,8 +143,6 @@ mod tests {
         std::fs::write(&path, "{not json").expect("write");
 
         assert!(take_sidecar(dir.path()).is_none());
-        // Still deleted — malformed file must not block subsequent
-        // startups by being re-processed each time.
         assert!(!path.exists(), "malformed sidecar must still be deleted");
     }
 }

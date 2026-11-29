@@ -328,13 +328,19 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
 - **`POST /api/v1/threads/:thread_id/archive` gives a caller with no origin
   token the user's reach, as every thread route does.** A reviewer reports an
-  agent unsetting its token to escape the self-or-direct-child ladder. That is
+  agent unsetting its token to escape the shared authority check. That is
   the residual `api/thread_reach.rs` documents under "A caller presenting no
   token keeps its reach": the mutating gate refuses a caller with no credential
   at all (ADR 0169), and the detach and archive routes answer the rest the same
   way. The new route adds no reach the existing archive route did not have.
   Re-flag only with a way to present the token-less credential that the other
   thread routes refuse.
+
+- **The archive authority check spends an Allow once grant before checking
+  eligibility.** The shared gate spends at the attempt (ADR 0688). The
+  archive cascade can still refuse a running or pinned target. Saved draft
+  submission has a separate rule that spends inside acceptance (ADR 0651).
+  Re-flag if archive changes its spending contract or hides the refusal.
 
 - **`ThreadQueue::submit` `debug_assert!`s that a spawn is attributed, and that
   panic is the point.** A reviewer reads it as crashing on "supported" shapes,
@@ -1558,8 +1564,8 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
 - **Ordinary closes retain every packaged app window.** Cmd-W and red-button
   closes hide pages; New Window can therefore grow the retained session.
-  Reopen and relaunch restore that arrangement. A retention cap or discarding
-  closed pages contradicts the approved contract (ADR 0718 and
+  ADR 0816 removes individually closed windows from the arrangement. A retention
+  cap or discarding closed pages contradicts the approved contract (ADR 0718 and
   `docs/plans/2026-11-16-consistent-desktop-window-close.md`).
   Re-flag only if deliberate teardown or development stops genuinely closing.
 - **Native notification taps may reuse a retained hidden window.** Native tap
@@ -4069,7 +4075,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   `the_git_root_is_canonicalized_too_not_just_the_data_root`. Re-flag only if
   the git root ever starts coming from somewhere other than git's own
   resolution (e.g. a config-supplied path).
-  (`crates/lucidos-engine/src/runtime/codex.rs`.)
+  (`crates/lucidos-runtime/src/runtime/codex.rs`.)
 
 - **`TriggerRunHistory.created_at` is DB-clock on purpose, and its
   fail-open case is accepted.** A reviewer who has just read the clock-skew

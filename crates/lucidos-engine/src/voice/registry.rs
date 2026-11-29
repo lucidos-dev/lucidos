@@ -1,21 +1,8 @@
-//! Which threads have a live voice session right now.
-//!
-//! One session per thread. A second upgrade against a busy thread is refused,
-//! which is what keeps every `VoiceSessionStarted` paired with exactly one
-//! `VoiceSessionEnded`. Without the rule, two overlapping calls on one thread
-//! write two starts and the pair stops meaning anything.
-//!
-//! Transient by design, and reset to zero on restart. A live call cannot
-//! survive the process holding its socket, so a slot that outlived one would be
-//! a lie. The boot sweep settles the events those dead sessions left behind.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
-/// Shared, cloneable handle to the live-session map. Held on `LucidosEngine`,
-/// the same way `SseConnectionCounter` is.
 #[derive(Default, Clone)]
 pub struct LiveVoiceSessions {
     live: Arc<Mutex<HashMap<Uuid, Uuid>>>,
@@ -26,10 +13,6 @@ impl LiveVoiceSessions {
         Self::default()
     }
 
-    /// Take this thread's one slot, or `None` when a session already holds it.
-    ///
-    /// The returned guard frees the slot on drop, so a panicking handler
-    /// cannot strand a thread as permanently busy.
     #[must_use]
     pub fn claim(&self, thread_id: Uuid, session_id: Uuid) -> Option<VoiceSessionSlot> {
         let mut live = self.live.lock().expect("voice session registry lock");
@@ -43,8 +26,6 @@ impl LiveVoiceSessions {
         })
     }
 
-    /// Whether a session holds this thread's slot. A ticket mint asks, so a
-    /// busy thread is refused where the caller can read why.
     pub fn is_busy(&self, thread_id: Uuid) -> bool {
         self.live
             .lock()
@@ -52,15 +33,11 @@ impl LiveVoiceSessions {
             .contains_key(&thread_id)
     }
 
-    /// How many threads hold a slot. `api/voice.rs` asserts on this to prove a
-    /// refusal claimed nothing, which a `claim` return cannot show: the refusal
-    /// paths never reach `claim` at all.
     pub fn count(&self) -> usize {
         self.live.lock().expect("voice session registry lock").len()
     }
 }
 
-/// A held slot. Dropping it frees the thread for the next call.
 pub struct VoiceSessionSlot {
     live: Arc<Mutex<HashMap<Uuid, Uuid>>>,
     thread_id: Uuid,

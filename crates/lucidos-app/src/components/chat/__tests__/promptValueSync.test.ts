@@ -89,6 +89,11 @@ describe('the sync effect shows the draft unconditionally', () => {
     expect(source).not.toMatch(/shouldSkipSyncWhileEditing|resolveEmptyDraftSync|typedSinceComposerWrote|adoptComposerText/);
   });
 
+  it('stores the recalled draft before notifying the caret sync', () => {
+    const recall = source.match(/function recallPromptHistory\(e: KeyboardEvent\)[\s\S]*?\n {2}\}/)?.[0];
+    expect(recall).toMatch(/updateCompose\(threadId, \{ text \}\);[\s\S]*?requestPromptCaret\(/);
+  });
+
   it('never reads the box where it should read the draft', () => {
     const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
     const submit = code.match(/async function submit\(\)[\s\S]*?\n {2}\}/)![0];
@@ -100,6 +105,13 @@ describe('the sync effect shows the draft unconditionally', () => {
 
 describe('requestPromptCaret', () => {
   it('bumps the ticket the sync effect compares against, end by default', () => {
+    const before = promptCaretRequest.value.seq;
+    requestPromptCaretToEnd();
+    expect(promptCaretRequest.value).toEqual({ seq: before + 1, side: 'end' });
+  });
+
+  it('notifies even when the same caret side is requested twice', () => {
+    requestPromptCaretToEnd();
     const before = promptCaretRequest.value.seq;
     requestPromptCaretToEnd();
     expect(promptCaretRequest.value).toEqual({ seq: before + 1, side: 'end' });

@@ -770,6 +770,7 @@ fn delivery_payload(
 #[derive(Serialize)]
 pub(super) struct IngressStatus {
     degraded: Option<IngressOutage>,
+    unverified: bool,
 }
 
 #[derive(Serialize)]
@@ -791,19 +792,28 @@ pub(super) async fn read_ingress_status(state: &AppState) -> Result<IngressStatu
     let declared = crate::scheduler::webhook_ingress::declared_outage(&state.pool)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let Some(outage) = declared else {
-        return Ok(IngressStatus { degraded: None });
+    let unverified = crate::scheduler::webhook_ingress::declared_unverified(&state.pool)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .is_some();
+    let clear = IngressStatus {
+        degraded: None,
+        unverified: false,
     };
+    if declared.is_none() && !unverified {
+        return Ok(clear);
+    }
 
     let hooks = WebhookStore::list(&state.pool)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if !hooks.iter().any(|hook| hook.enabled) {
-        return Ok(IngressStatus { degraded: None });
+        return Ok(clear);
     }
 
     Ok(IngressStatus {
-        degraded: Some(IngressOutage {
+        unverified,
+        degraded: declared.map(|outage| IngressOutage {
             webhook_name: outage.webhook_name,
             host: outage.host,
             port: outage.port,
@@ -1564,8 +1574,22 @@ mod tests {
         .await
         .unwrap();
 
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, created, aggregate_id, aggregate) \
+             VALUES ($1, 'WebhookIngressUnverified', $2, now(), 'hook', 'webhook')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(serde_json::json!({
+            "type": "WebhookIngressUnverified",
+            "data": { "webhook_id": "hook", "webhook_name": "probe" },
+        }))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
         let none_left = read_ingress_status(&state).await.ok().unwrap();
         assert!(none_left.degraded.is_none(), "no webhook, so no retraction");
+        assert!(!none_left.unverified);
 
         let (hook, _) = WebhookStore::create(
             &state.pool,
@@ -1579,6 +1603,7 @@ mod tests {
         .unwrap();
         let standing = read_ingress_status(&state).await.ok().unwrap();
         assert!(standing.degraded.is_some(), "an enabled hook keeps it");
+        assert!(standing.unverified);
 
         WebhookStore::update(
             &state.pool,
@@ -1595,6 +1620,7 @@ mod tests {
         .expect("the hook exists");
         let disabled = read_ingress_status(&state).await.ok().unwrap();
         assert!(disabled.degraded.is_none(), "only disabled hooks are left");
+        assert!(!disabled.unverified);
 
         let pool = state.pool.clone();
         drop(state);

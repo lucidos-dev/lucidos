@@ -13,12 +13,14 @@ pub const FORM_REQUEST_EVENT_TYPES: &[&str] = &[
     "PluginUninstallRequested",
     "EmailConfirmRequested",
     "OAuthAuthorizationRequested",
+    "AgentSignInRequested",
 ];
 
 const MEMORY_BACKED_EVENT_TYPES: &[&str] = &[
     "PluginInstallRequested",
     "PluginUninstallRequested",
     "OAuthAuthorizationRequested",
+    "AgentSignInRequested",
 ];
 
 /// INVARIANT: Serializes every resolve, so a check and its emit cannot interleave with

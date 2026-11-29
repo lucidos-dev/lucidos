@@ -564,7 +564,7 @@ pub async fn collect(
 mod tests {
     use super::*;
 
-    const NOT_RECOVERY_DOMAINS: [&str; 11] = [
+    const NOT_RECOVERY_DOMAINS: [&str; 12] = [
         "changes",
         "env_vars",
         "mcp",
@@ -573,6 +573,7 @@ mod tests {
         "plugins",
         "preferences",
         "repositories",
+        "terminal",
         "thread_queue",
         "trigger_groups",
         "widgets",

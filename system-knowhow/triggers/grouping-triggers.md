@@ -57,7 +57,9 @@ Only the owner can revoke a folder grant. Through the trigger update API, send `
 Ask for grants when you create or edit a trigger, before its first run needs them.
 Pass `folder_grants` and `program_grants` as lists of absolute folder paths and
 program names on the trigger create or update call. Lucidos posts one permission
-card in the thread doing the work and saves only the listed access on approval.
+card in the thread you are working in, Home included, and saves only the listed
+access when the owner taps Allow. When the owner asks in Home, ask in Home: the
+card appears inline there, so never open another thread just to host it.
 A folder path must name an existing directory. Lucidos refuses relative paths,
 paths with `..`, the filesystem root and the home directory itself.
 
@@ -95,7 +97,13 @@ Metadata changes then stay open, and Settings → Permissions → Agent sandbox 
 
 A hard link gap remains on both systems: a file in a writable folder that shares its contents with
 an outside name still accepts writes. Sandbox off, inherited mode and earlier Landlock retain the
-static scope check. A refusal a script hides can stay silent.
+static scope check.
+
+A script that catches a refused write and exits 0 still gets the card. The run
+records as completed, and its card says the script finished without that write.
+Lucidos finds the refusal in the script's output, and on macOS also in the
+sandbox log. On Linux, a script that hides the error and prints nothing stays
+silent, so let a refused write print its error.
 
 Category grants ended on upgrade. In an affected workspace, **Check my workspace** includes
 “Help me review my trigger grants” in its Lucidos Agent thread. When you receive that request, use `lucidos triggers list` to find triggers with a nonempty `side_effect_grant`.

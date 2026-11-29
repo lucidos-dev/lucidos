@@ -122,6 +122,11 @@ pub struct SavedDraftSelection {
     pub cc_model: Option<String>,
     pub cc_reasoning_effort: Option<String>,
     pub side_question_mode: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::core::event_hooks::HookArgs::is_empty"
+    )]
+    pub hook_args: crate::core::event_hooks::HookArgs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

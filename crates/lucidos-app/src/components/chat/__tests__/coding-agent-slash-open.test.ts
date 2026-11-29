@@ -35,7 +35,11 @@ describe('slash detection in handleInput', () => {
   });
 
   it('opens on a lone "/"', () => {
-    expect(detectSlash('/', active('claude_code'))).toBe(true);
+    expect(detectSlash('/', activeCodingAgent('claude-code'))).toBe(true);
+  });
+
+  it('waits for backend identity on an active coding-agent thread', () => {
+    expect(detectSlash('/', active('claude_code'))).toBe(false);
   });
 
   it('keeps a pasted path as text', () => {

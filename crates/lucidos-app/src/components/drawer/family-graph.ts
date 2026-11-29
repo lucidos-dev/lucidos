@@ -1,5 +1,5 @@
 import { computed } from '@preact/signals';
-import { effectiveThreadStatus, getThreadDisplaySection, listsInOngoing, threadMap, threadIsBlocked, threadInReview, changeAwaitsApply, ONGOING_GROUPS, selectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, ONGOING_PARTS, isSplitOngoingGroup, type OngoingFilter, type OngoingGroup, type OngoingPart, type SplitOngoingGroup, type ThreadChannel } from '../../store/store';
+import { effectiveThreadStatus, getThreadDisplaySection, listsInOngoing, threadMap, threadIsBlocked, threadIsHeld, threadInReview, changeAwaitsApply, ONGOING_GROUPS, selectedOngoingGroup, ongoingFilterChoice, setOngoingFilterChoice, ONGOING_PARTS, isSplitOngoingGroup, type OngoingFilter, type OngoingGroup, type OngoingPart, type SplitOngoingGroup, type ThreadChannel } from '../../store/store';
 import { visualStatusFor } from '../shared/threadVisualStatus';
 import { byRecent, byCreated, recencyKey, reviewTier, isExcludedFromSections } from '../../store/thread-events';
 import type { ThreadState } from '../../store/thread-events';
@@ -29,6 +29,7 @@ function rootAncestorId(start: ThreadState, byId: ReadonlyMap<string, ThreadStat
         if (isHoldRoot(current)) return current.meta.id;
         const parent = byId.get(current.meta.parentThreadId);
         if (!parent || parent.meta.home) return current.meta.id;
+        if (threadIsHeld(current) && !threadIsHeld(parent)) return current.meta.id;
         if (visited.has(parent.meta.id)) {
             let min = current.meta.id;
             for (const id of visited) if (id < min) min = id;
@@ -168,7 +169,8 @@ export function filterHiddenArchived(
 }
 
 export function holdRootCount(threads: readonly ThreadState[]): number {
-    return threads.filter(isHoldRoot).length;
+    const ids = new Set(threads.map(t => t.meta.id));
+    return threads.filter(t => isHoldRoot(t) || !t.meta.parentThreadId || !ids.has(t.meta.parentThreadId)).length;
 }
 
 export function inboxThreadCount(threads: readonly ThreadState[]): number {
@@ -213,7 +215,7 @@ export function computeFamilySections(threads: ThreadState[], graph: FamilyGraph
     for (const root of familySection.keys()) {
         const rootThread = graph.byId.get(root);
         if (rootThread?.meta.saved) familySection.set(root, 'saved');
-        else if (rootThread && isHoldRoot(rootThread)) familySection.set(root, 'on_hold');
+        else if (rootThread && threadIsHeld(rootThread)) familySection.set(root, 'on_hold');
     }
     return familySection;
 }

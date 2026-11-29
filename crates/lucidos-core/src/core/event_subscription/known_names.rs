@@ -17,7 +17,10 @@ pub fn subscribable_event_type_names(surface: SubscriptionSurface) -> Vec<&'stat
     names.retain(|name| {
         !PER_TOKEN_STREAMING_EVENT_TYPES.contains(name)
             && !crate::engine::thread_events::ThreadEvent::SIDE_QUESTION_EVENT_TYPES.contains(name)
-            && (surface == SubscriptionSurface::Trigger || !EVENT_WAIT_EVENT_TYPES.contains(name))
+            && match surface {
+                SubscriptionSurface::Wait => !EVENT_WAIT_EVENT_TYPES.contains(name),
+                SubscriptionSurface::Trigger => !super::is_wait_only_event_type(name),
+            }
     });
     names.sort_unstable();
     names.dedup();
@@ -88,8 +91,7 @@ fn subject(tokens: &[String]) -> Option<String> {
 /// caught by exact lookup against `ThreadEvent::LEGACY_TYPE_NAME_ALIASES`. No
 /// name-only heuristic can separate it from a domain event.
 ///
-/// **Surface-free, and the wait corpus is why.** A trigger accepts everything a
-/// wait does, so a verdict reached over the narrower set holds at both.
+/// The wait catalog is the spelling reference for both surfaces.
 pub fn is_near_miss(name: &str) -> bool {
     let tokens = pascal_tokens(name);
     let name_subject = subject(&tokens);
@@ -201,14 +203,20 @@ mod tests {
     }
 
     #[test]
-    fn the_trigger_corpus_is_the_wait_corpus_plus_the_event_wait_family() {
+    fn the_catalogs_respect_each_surfaces_event_types() {
         let wait = subscribable_event_type_names(SubscriptionSurface::Wait);
         let trigger = subscribable_event_type_names(SubscriptionSurface::Trigger);
 
         assert!(!wait.contains(&"EventWaitStarted"), "a wait self-satisfies");
         assert!(trigger.contains(&"EventWaitStarted"), "a trigger does not");
-        assert!(wait.iter().all(|n| trigger.contains(n)), "trigger ⊇ wait");
-        assert_eq!(trigger.len(), wait.len() + EVENT_WAIT_EVENT_TYPES.len());
+        let card = crate::engine::event_bus::SystemEvent::SUB_THREAD_CARD_OPENED;
+        assert!(wait.contains(&card));
+        assert!(!trigger.contains(&card));
+        assert!(wait
+            .iter()
+            .filter(|&&n| n != card)
+            .all(|n| trigger.contains(n)));
+        assert_eq!(trigger.len() + 1, wait.len() + EVENT_WAIT_EVENT_TYPES.len());
     }
 
     #[test]

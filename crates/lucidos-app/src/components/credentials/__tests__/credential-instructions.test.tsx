@@ -28,6 +28,9 @@ describe('the credential prompt links its URL', () => {
   });
 
   it('keeps the rest of the prompt as text, newlines included', () => {
-    expect(textOf(CredentialInstructions({ text: PROMPT }))).toBe(PROMPT);
+    const text = `${PROMPT}\n<strong>Not markup</strong>`;
+    const instructions = CredentialInstructions({ text });
+    expect(textOf(instructions)).toBe(text);
+    expect(findByType(instructions, 'strong')).toEqual([]);
   });
 });

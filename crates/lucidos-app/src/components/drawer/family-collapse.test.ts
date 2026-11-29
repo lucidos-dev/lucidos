@@ -39,7 +39,16 @@ function makeThread(id: string, parentId?: string): ThreadState {
     };
 }
 
+it('routes every member of a parent cycle through its smallest id', () => {
+    const graph = computeFamilyGraph([makeThread('z', 'a'), makeThread('a', 'm'), makeThread('m', 'z')]);
+    expect([...graph.rootByThread.values()]).toEqual(['a', 'a', 'a']);
+});
+
 describe('hasCollapsedAncestor', () => {
+    it('can match a collapsed parent that is paginated out', () => {
+        const graph = computeFamilyGraph([makeThread('child', 'absent-parent')]);
+        expect(hasCollapsedAncestor('child', new Set(['absent-parent']), graph)).toBe(true);
+    });
     it('returns false when no ancestor is collapsed', () => {
         const root = makeThread('root');
         const child = makeThread('child', 'root');

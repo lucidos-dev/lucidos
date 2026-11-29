@@ -43,7 +43,7 @@
 //! OAuth credential auth types.
 //!
 //! That is safe, and not merely tolerated. `sqlx::migrate!()` runs inside
-//! `LucidosEngine::new` **before the `EventBus` is constructed** (both are in
+//! `LucidosEngine::new_inner` **before the `EventBus` is constructed** (both are in
 //! `engine_impl/construction.rs`, migrator first) and long before the API
 //! serves, so there is no bus to emit on and no client to tell. Every consumer
 //! reads the post-migration state on its first load. A backup restore does not
@@ -230,7 +230,7 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "browser_logins",
-        owners: &["runtime/browser/mod.rs"],
+        owners: &["runtime/browser_state.rs"],
         announcement: Announcement::Silent {
             reason: "A record of which domains the headless browser has an \
                      authenticated session for. Engine-internal: no list \
@@ -286,6 +286,16 @@ pub const TABLES: &[TableRule] = &[
             of: "DeviceHandedOver: DeviceStore::hand_over files the old id in \
                  the same transaction that moves the row, and its migration \
                  backfills every earlier hand-over from the events table",
+        },
+    },
+    TableRule {
+        table: "device_name_imports",
+        owners: &["gateway_devices.rs"],
+        announcement: Announcement::Silent {
+            reason: "A one-time holding table for names the gateway now owns (ADR \
+                     0825). The migration fills it and the boot hand-over empties \
+                     it. The gateway logs the import, and the name a device shows \
+                     does not change, so there is nothing to announce.",
         },
     },
     TableRule {
@@ -368,7 +378,7 @@ pub const TABLES: &[TableRule] = &[
     },
     TableRule {
         table: "headless_blocked",
-        owners: &["runtime/browser/mod.rs"],
+        owners: &["runtime/browser_state.rs"],
         announcement: Announcement::Silent {
             reason: "Domains the headless browser is blocked from. \
                      Engine-internal, same shape as browser_logins.",
@@ -544,6 +554,14 @@ pub const TABLES: &[TableRule] = &[
         },
     },
     TableRule {
+        table: "github_copilot_accounts",
+        owners: &["llm/github_copilot/account.rs"],
+        announcement: Announcement::Announced {
+            events: &["GitHubCopilotSignedIn", "GitHubCopilotSignedOut"],
+            exempt: &[],
+        },
+    },
+    TableRule {
         table: "claude_gateway_telemetry_cursor",
         owners: &["llm/claude_gateway/telemetry/exporter.rs"],
         announcement: Announcement::Silent {
@@ -711,6 +729,17 @@ pub const TABLES: &[TableRule] = &[
         },
     },
     TableRule {
+        table: "parked_hook_starts",
+        owners: &[
+            "engine/event_bus/parked_hook_start.rs",
+            "engine/chat/process/run.rs",
+            "engine/chat/process/parked_hook_starts.rs",
+        ],
+        announcement: Announcement::Silent {
+            reason: "Continuation state for a hook card. The shared question and starter events announce the user's changes.",
+        },
+    },
+    TableRule {
         table: "draft_submissions",
         owners: &["engine/event_bus_projection_system.rs"],
         announcement: Announcement::Projection {
@@ -741,6 +770,7 @@ pub const TABLES: &[TableRule] = &[
             "engine/agent_recovery/recovery.rs",
             "engine/event_bus/mod.rs",
             "engine/event_bus/parent_callback.rs",
+            "engine/event_bus/parked_hook_start.rs",
             "engine/event_bus_projection_keep_alive.rs",
             "engine/event_bus_projection_propagation.rs",
             "engine/event_bus_projection_system.rs",

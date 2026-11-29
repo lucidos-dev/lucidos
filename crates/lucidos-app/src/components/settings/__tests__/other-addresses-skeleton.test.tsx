@@ -3,11 +3,19 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 
-vi.mock('../../../api/client', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../../api/client')>()),
-  getNetworkConfig: () => new Promise(() => {}),
-  getTailnetStatus: () => new Promise(() => {}),
+vi.mock('../../../utils/basePath', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../utils/basePath')>()),
+  WORKSPACE_ID: 'dev',
 }));
+
+vi.mock('../../../api/client/control', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../api/client/control')>()),
+  getGatewayNetworkConfig: () => new Promise(() => {}),
+  getGatewayTailnetStatus: () => new Promise(() => {}),
+  getExternalAddress: () => new Promise(() => {}),
+  getGatewayTls: () => new Promise(() => {}),
+}));
+
 
 import { MobileAccessPage } from '../MobileAccessPage';
 import { SPINNER_DELAY_MS } from '../../../hooks/useDelayedLoading';

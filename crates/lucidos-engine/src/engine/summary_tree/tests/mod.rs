@@ -1,7 +1,3 @@
-//! Summary tree tests. The pure halves (the log projection, the tree
-//! arithmetic, the prompt) run without a database. The compactor's invariants
-//! (I1, I3, I8, I9) run against a real Postgres on a scripted model.
-
 mod browse_tests;
 mod compaction_view_tests;
 mod compactor_breaker_tests;
@@ -26,13 +22,10 @@ use crate::engine::thread_events::{EventChannel, EventMeta, ThreadEvent};
 use crate::llm::provider::{LlmProvider, LlmResponse, Message};
 use crate::llm::ServiceTier;
 
-/// A thread event from its wire JSON, so a fixture names only the fields it
-/// cares about.
 pub(super) fn event(value: serde_json::Value) -> ThreadEvent {
     serde_json::from_value(value).expect("fixture is a valid ThreadEvent")
 }
 
-/// Emit `events` on `thread_id` under `channel`, returning each row's id.
 pub(super) async fn seed(
     bus: &EventBus,
     thread_id: Uuid,
@@ -58,21 +51,18 @@ pub(super) async fn seed(
     ids
 }
 
-/// An artifact write, by `writer` when a thread's turn made it.
 pub(super) async fn seed_artifact(bus: &EventBus, path: &str, commit: &str, writer: Option<Uuid>) {
     bus.emit(BusEvent::System(SystemEvent::ArtifactCreated {
         artifact_path: path.to_string(),
         commit: commit.to_string(),
         source: None,
         writer_thread_id: writer,
-        writer: None, // Legacy event fixture.
+        writer: None,
     }))
     .await
     .expect("seed artifact");
 }
 
-/// Store `memory_module`. A fresh test database stores none, so it runs
-/// Classic.
 pub(super) async fn choose_module(pool: &PgPool, bus: &EventBus, value: &str) {
     crate::core::PreferenceStore::set(
         pool,
@@ -85,7 +75,6 @@ pub(super) async fn choose_module(pool: &PgPool, bus: &EventBus, value: &str) {
     .unwrap();
 }
 
-/// Push every event past the compactor's horizon.
 pub(super) async fn age_events(pool: &PgPool) {
     sqlx::query("UPDATE events SET created = created - interval '1 hour'")
         .execute(pool)
@@ -93,24 +82,12 @@ pub(super) async fn age_events(pool: &PgPool) {
         .expect("age events");
 }
 
-/// A deterministic model. It answers with a short line built from the step it
-/// was asked, so two builds of one log write the same text.
-///
-/// A step containing `POISON` always fails. One containing `OVERSHOOT` gets a
-/// line over the limit first, to drive the size loop. The calls in `failing`
-/// fail, which is how a test stops the compactor mid-build.
-/// With `refuse_flex`, a Flex call fails as OpenAI's capacity refusal does.
-/// A call that asked for a tier is answered as served on it.
 pub(super) struct EchoProvider {
     pub(super) calls: AtomicUsize,
-    /// The calls, by index, that fail.
     pub(super) failing: Option<std::ops::Range<usize>>,
     pub(super) refuse_flex: bool,
-    /// The model and effort each call named.
     pub(super) selections: std::sync::Mutex<Vec<(Option<String>, Option<String>)>>,
-    /// The service tier each call asked for.
     pub(super) tiers: std::sync::Mutex<Vec<Option<ServiceTier>>>,
-    /// The cache mode each call asked for.
     pub(super) cache_modes: std::sync::Mutex<Vec<crate::llm::CacheMode>>,
 }
 
@@ -126,8 +103,6 @@ impl EchoProvider {
         }
     }
 
-    /// Fails the calls at these indexes and answers the rest. A run of fewer
-    /// than the breaker's trip count stops a build part way without opening a breaker.
     pub(super) fn failing_calls(calls: std::ops::Range<usize>) -> Self {
         Self {
             failing: Some(calls),
@@ -193,7 +168,6 @@ impl LlmProvider for EchoProvider {
     }
 }
 
-/// A scripted model's answer: one line, with token counts to record.
 pub(super) fn line_response(line: String) -> LlmResponse {
     LlmResponse {
         content: Some(line),
@@ -216,18 +190,12 @@ pub(super) fn line_response(line: String) -> LlmResponse {
     }
 }
 
-/// The model and effort [`TestDeps`] select. Distinct from
-/// [`EchoProvider`]'s own default, so a test can tell which one ran.
 pub(super) const COMPACTOR_MODEL: &str = "compactor-model";
 pub(super) const COMPACTOR_EFFORT: &str = "low";
-/// The lane [`TestDeps`] calls through.
 pub(super) const TEST_LANE: &str = "test/compactor-model";
 
-/// What a deps with no estimate answers, so its backfill opens no episode.
 pub(super) const NO_ESTIMATE: &str = "this test sets no estimate";
 
-/// Engine stand-ins: a model, artifacts held in a map, and the estimate a
-/// backfill opens its episode with.
 pub(super) struct TestDeps {
     pub(super) provider: Option<Arc<EchoProvider>>,
     pub(super) artifacts: Vec<(String, String)>,
@@ -266,7 +234,6 @@ pub(super) fn deps(provider: EchoProvider) -> Arc<TestDeps> {
     deps_with(Arc::new(provider))
 }
 
-/// [`deps`], keeping a handle on the model so a test can count its calls.
 pub(super) fn deps_with(provider: Arc<EchoProvider>) -> Arc<TestDeps> {
     Arc::new(TestDeps {
         provider: Some(provider),
@@ -278,7 +245,6 @@ pub(super) fn deps_with(provider: Arc<EchoProvider>) -> Arc<TestDeps> {
     })
 }
 
-/// The size is shown by a ruler with nothing on it to copy, beside the input.
 #[test]
 fn the_ruler_is_exactly_the_node_size() {
     let ruler = super::prompt::ruler();
@@ -288,7 +254,6 @@ fn the_ruler_is_exactly_the_node_size() {
     assert!(super::prompt::merge_step("a", "b").contains(&ruler));
 }
 
-/// The partial index only serves a query whose literal list matches it.
 #[test]
 fn the_workspace_leaf_index_lists_every_leaf_event_type() {
     let migration = include_str!(
@@ -307,8 +272,6 @@ fn the_workspace_leaf_index_lists_every_leaf_event_type() {
     );
 }
 
-/// A turn end is a workspace leaf type, so the partial index serves the
-/// workspace log's turn query.
 #[test]
 fn every_turn_end_also_ends_a_workspace_turn() {
     for name in super::log::TURN_END_EVENT_TYPES {

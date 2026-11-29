@@ -439,10 +439,18 @@ pub(crate) impl LucidosEngine {
         let kind_ctx =
             crate::engine::change_ops::load_apply_kind_context(&self.pool, Some(thread_id)).await;
         let landing = self.landing_files(repo_root, branch_name).await;
-        let floor = self
-            .plan_floor(&kind_ctx, repo_root, branch_name)
-            .await
-            .with_landing(landing.as_deref().unwrap_or_default());
+        let (floor, marker) = self.plan_floor(&kind_ctx, repo_root, branch_name).await;
+        let floor = floor.with_landing(landing.as_deref().unwrap_or_default());
+        if !matches!(floor, PlanFloor::Clear(kind) if kind.is_file_bounded()) {
+            self.observe_apply_plan(
+                thread_id,
+                kind_ctx.kind,
+                &marker,
+                landing.as_deref(),
+                matches!(floor, PlanFloor::Held(_)),
+            )
+            .await;
+        }
         if let PlanFloor::Held(hold) = floor {
             self.refuse_apply_now_for_hold(
                 thread_id,
@@ -708,15 +716,29 @@ pub(crate) impl LucidosEngine {
             return Ok(());
         }
 
-        if let crate::engine::git_ops::PlanMarkerState::Present(kind) =
-            self.plan_marker_state(repo_root, branch_name).await
-        {
+        let marker = self.plan_marker_snapshot(repo_root, branch_name).await;
+        if let crate::engine::git_ops::PlanMarkerState::Present(kind) = marker.state {
             if kind.is_file_bounded() {
                 let dirty = crate::engine::git_ops::worktree_dirty_files(worktree_path).await;
-                if let Some(msg) = self
-                    .bounded_fix_refusal(repo_root, dirty, branch_name)
-                    .await
-                {
+                let (landing, refusal) = self
+                    .bounded_plan_candidate(
+                        repo_root,
+                        branch_name,
+                        marker.file_bound.as_deref(),
+                        dirty,
+                    )
+                    .await;
+                if kind_ctx.is_lucidos_source() {
+                    self.observe_apply_plan(
+                        thread_id,
+                        kind_ctx.kind,
+                        &marker,
+                        landing.as_deref(),
+                        refusal.is_some(),
+                    )
+                    .await;
+                }
+                if let Some(msg) = refusal {
                     log_legacy!(
                         "[ApplyNow] Apply blocked: bounded security fix left its bound on branch {}",
                         branch_name
@@ -1175,7 +1197,13 @@ pub(crate) impl LucidosEngine {
             .get(&thread_id)
             .and_then(|s| s.backend_session_id.clone());
 
-        let coding_agent = self.thread_coding_agent(thread_id).await;
+        let Ok(coding_agent) = self
+            .thread_coding_agent(thread_id)
+            .await
+            .inspect_err(|error| log_legacy!("[Apply] Backend lookup for {thread_id}: {error}"))
+        else {
+            return;
+        };
         self.event_bus
             .emit_or_log(
                 BusEvent::Thread {
@@ -1739,8 +1767,8 @@ mod tests {
             "async fn apply_now_inner(",
             "async fn apply_now_through_lane(",
         );
-        let marker = position(body, "self.plan_marker_state(repo_root, branch_name)");
-        let check = position(body, ".bounded_fix_refusal(repo_root, dirty, branch_name)");
+        let marker = position(body, "self.plan_marker_snapshot(repo_root, branch_name)");
+        let check = position(body, ".bounded_plan_candidate(");
         let lane = position(body, "takes_landing_lane(");
         let merge = position(body, "merge_via_cc_session(");
         assert!(marker < check && check < lane && lane < merge);
@@ -1818,14 +1846,16 @@ mod tests {
                 default_model: "mock".into(),
                 model_is_mock: true,
                 vertex_project_id: String::new(),
-                vertex_location: crate::llm::vertex::location_handle(String::new()),
+                vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
                 vertex_token_cache: None,
                 model_registry: Default::default(),
                 not_served: Default::default(),
                 claude_gateway_access: None,
                 chatgpt_plan_access: None,
+                github_copilot_token_cache: None,
             },
             Arc::new(crate::engine::agent_recovery::EngineAgentHost),
+            Box::new(crate::engine::provider_test_support::TestProviders::default()),
         )
         .await
         .unwrap();

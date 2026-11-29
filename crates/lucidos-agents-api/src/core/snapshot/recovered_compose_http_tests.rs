@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::api::gateway_stamp::test_support::stamp_for;
 use uuid::Uuid;
 
-pub(super) async fn verify(engine: Arc<crate::engine::LucidosEngine>, generation: Uuid) {
+pub async fn verify_recovered_compose(engine: Arc<crate::engine::LucidosEngine>, generation: Uuid) {
     let pool = engine.pool().clone();
     let device = "recovery-test-device";
     let mut headers = crate::api::gateway_stamp::test_support::stamped_device_headers(device);
@@ -43,7 +43,6 @@ pub(super) async fn verify(engine: Arc<crate::engine::LucidosEngine>, generation
         engine.workspace_path().to_path_buf(),
         Arc::new(tokio::sync::Mutex::new(scheduler)),
         chrono::Utc::now(),
-        &crate::net_config::BindChoice::Loopback,
         std::sync::Arc::new(crate::api::hooks::NoEventHooks),
     );
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))

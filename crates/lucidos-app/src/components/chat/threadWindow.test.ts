@@ -463,9 +463,9 @@ describe('clamping the floor turn', () => {
             expect(next.rowsHidden).toBe(683 - ROW_BUDGET);
         });
 
-        it('reports no move when the thread is rendered whole', () => {
+        it('returns the original edge when the thread is rendered whole', () => {
             const edge = WHOLE_THREAD;
-            expect(expandWindowEdge(edge, VOICE_LOOP, voiceRows)).toEqual(edge);
+            expect(expandWindowEdge(edge, VOICE_LOOP, voiceRows)).toBe(edge);
         });
 
         it('converges on the whole thread, one bounded round at a time', () => {

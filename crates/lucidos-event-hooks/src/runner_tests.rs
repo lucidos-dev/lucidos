@@ -1,24 +1,81 @@
 use super::*;
 use lucidos_core::core::agent_sandbox::SANDBOXED_ENV;
-use lucidos_core::core::event_hooks::{PendingEvent, HOOKS_DIR, HOOK_DEFINITION_FILE};
+use lucidos_core::core::event_hooks::{
+    PendingEvent, DEFAULT_TIMEOUT_SECS, HOOKS_DIR, HOOK_DEFINITION_FILE, TIMEOUT_CEILING_SECS,
+};
 use lucidos_core::core::{DATA_DIR, LUCIDOS_DATABASE_URL};
+use lucidos_engine::runtime::agent_sandbox::Sandbox;
+use lucidos_engine::runtime::PythonBackend;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const SLUG: &str = "gate";
 const ALLOW: &str = r#"echo '{"answer": "allow"}'"#;
 
+struct TestPythonBackend {
+    python_bin: PathBuf,
+}
+
+impl TestPythonBackend {
+    fn system() -> Self {
+        let output = std::process::Command::new("which")
+            .arg("python3")
+            .output()
+            .expect("locate python3");
+        assert!(
+            output.status.success(),
+            "python3 must be on PATH for hook tests"
+        );
+        let python_bin = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        Self { python_bin }
+    }
+}
+
+#[async_trait::async_trait]
+impl PythonBackend for TestPythonBackend {
+    fn python_bin(&self) -> &Path {
+        &self.python_bin
+    }
+
+    async fn ensure_venv(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn ensure_packages(&self, _sandbox: &Sandbox, _packages: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn execute_file_with_env(
+        &self,
+        _sandbox: &Sandbox,
+        _script_path: &Path,
+        _env_vars: Vec<(String, String)>,
+    ) -> Result<lucidos_core::core::script_output::ScriptSuccess, String> {
+        Err("unused in runner_tests".into())
+    }
+
+    async fn execute_staged(
+        &self,
+        _sandbox: &Sandbox,
+        _code: &str,
+        _env_vars: Vec<(String, String)>,
+        _staging_dir: &Path,
+    ) -> Result<String, String> {
+        Err("unused in runner_tests".into())
+    }
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     workspace: PathBuf,
-    python: PythonRuntime,
+    python: TestPythonBackend,
 }
 
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().canonicalize().unwrap();
-    let python = PythonRuntime::new(workspace.clone()).unwrap();
+    let python = TestPythonBackend::system();
     Fixture {
         _dir: dir,
         workspace,
@@ -106,7 +163,10 @@ async fn a_hook_allows() {
     let definition = hooks.hook("check.sh", ALLOW, None);
     assert_eq!(
         hooks.run(&definition).await,
-        HookAnswer::Allow { events: Vec::new() }
+        HookAnswer::Allow {
+            events: Vec::new(),
+            knowhow: None
+        }
     );
 }
 
@@ -164,7 +224,8 @@ async fn a_hook_asks_for_input() {
     assert_eq!(
         hooks.run(&definition).await,
         HookAnswer::NeedsInput {
-            argument: "ticket".to_string()
+            argument: "ticket".to_string(),
+            choices: None,
         }
     );
 }
@@ -177,7 +238,7 @@ async fn a_hook_returns_domain_events() {
         r#"echo '{"answer": "allow", "events": [{"event_type": "TicketLinked", "payload": {"summary": "Linked"}}]}'"#,
         None,
     );
-    let HookAnswer::Allow { events } = hooks.run(&definition).await else {
+    let HookAnswer::Allow { events, .. } = hooks.run(&definition).await else {
         panic!("expected allow");
     };
     assert_eq!(events.len(), 1);
@@ -282,7 +343,13 @@ async fn a_process_left_holding_stdout_does_not_hold_the_answer() {
     let definition = hooks.hook("check.sh", &format!("sleep 5 &\n{ALLOW}\n"), Some(4));
     let started = Instant::now();
     let answer = hooks.run(&definition).await;
-    assert_eq!(answer, HookAnswer::Allow { events: Vec::new() });
+    assert_eq!(
+        answer,
+        HookAnswer::Allow {
+            events: Vec::new(),
+            knowhow: None
+        }
+    );
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "{:?}",
@@ -412,7 +479,7 @@ async fn a_secret_in_a_returned_event_is_masked() {
     let answer = hooks
         .run_with(&definition, &input(), &Sandbox::unsandboxed(), &env)
         .await;
-    let HookAnswer::Allow { events } = answer else {
+    let HookAnswer::Allow { events, .. } = answer else {
         panic!("expected allow, got {answer:?}");
     };
     let payload = Value::Object(events[0].payload.clone()).to_string();
@@ -460,4 +527,119 @@ async fn a_python_hook_answers() {
     );
     let refusal = refusal(hooks.run(&definition).await, RefusalCause::Refused);
     assert_eq!(refusal.reason, "gate saw ChangeProposed");
+}
+
+#[tokio::test]
+async fn choices_script_reads_the_query_and_returns_labeled_values() {
+    let hooks = fixture();
+    hooks.hook(
+        "choices.sh",
+        r#"input="$(cat)"
+           case "$input" in *private-credential*) exit 1 ;; esac
+           case "$input" in
+             *'"context":'*'"event_type":"MessageReceived"'*'"query":"login"'*) echo '[{"value":"TK-42","label":"Login timeout"}]' ;;
+             *) exit 1 ;;
+           esac"#,
+        None,
+    );
+    let confinement = Confinement {
+        sandbox: &Sandbox::unsandboxed(),
+        python: &hooks.python,
+        env: &[],
+    };
+    let input = serde_json::json!({
+        "query": "login", "limit": 40,
+        "context": {"event_type":"MessageReceived","text":"login private-credential","thread_id":"thread"}
+    });
+    let choices = run_choices(
+        &hooks.workspace,
+        &hooks.hook_dir(),
+        "choices.sh",
+        None,
+        input,
+        &confinement,
+        &["private-credential".into()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        choices,
+        vec![HookChoice {
+            value: "TK-42".into(),
+            label: "Login timeout".into(),
+            description: None,
+            create: false,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn choices_start_error_keeps_the_cause_and_masks_secrets() {
+    let hooks = fixture();
+    let confinement = Confinement {
+        sandbox: &Sandbox::unsandboxed(),
+        python: &hooks.python,
+        env: &[],
+    };
+    let error = run_choices(
+        &hooks.workspace,
+        &hooks.hook_dir(),
+        "hidden-value.sh",
+        None,
+        json!({}),
+        &confinement,
+        &["hidden-value".into()],
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("could not start"), "{error}");
+    assert!(!error.contains("hidden-value"), "{error}");
+}
+
+#[test]
+fn choices_reject_duplicate_values_and_hide_secrets() {
+    let duplicate = br#"[{"value":"a","label":"one"},{"value":"a","label":"two"}]"#;
+    assert!(parse_choices(duplicate, &[]).is_err());
+    let rows =
+        br#"[{"value":"hidden-value","label":"Skip"},{"value":"b","label":"Read hidden-value"}]"#;
+    let choices = parse_choices(rows, &["hidden-value".into()]).unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].value, "b");
+    assert!(!choices[0].label.contains("hidden-value"));
+}
+
+#[test]
+fn choices_reject_creation_values_beyond_the_input_limit() {
+    let rows = serde_json::json!([{
+        "value": "x".repeat(HOOK_CREATION_VALUE_LIMIT + 1),
+        "label": "Create project",
+        "create": true,
+    }]);
+    let error = parse_choices(&serde_json::to_vec(&rows).unwrap(), &[]).unwrap_err();
+    assert!(error.contains("Creation choice values"), "{error}");
+}
+
+#[test]
+fn hook_suggestions_mask_labels_and_drop_secret_values() {
+    let answer = crate::answer::parse(
+        r#"{"answer":"needs-input","argument":"ticket","choices":[
+            {"value":"TK-42","label":"Ticket","description":"contains private-credential","create":true},
+            {"value":"private-credential","label":"Secret"}
+        ]}"#,
+    ).unwrap();
+    let HookAnswer::NeedsInput {
+        choices: Some(choices),
+        ..
+    } = crate::runner::masked_answer("gate", answer, &["private-credential".into()])
+    else {
+        panic!("expected suggestions");
+    };
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].value, "TK-42");
+    assert!(choices[0].create);
+    assert!(!choices[0]
+        .description
+        .as_deref()
+        .unwrap()
+        .contains("private-credential"));
 }

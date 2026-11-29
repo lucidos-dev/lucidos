@@ -1118,6 +1118,7 @@ async fn a_wake_never_overwrites_a_parent_parked_on_a_question() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta::NONE,
     })

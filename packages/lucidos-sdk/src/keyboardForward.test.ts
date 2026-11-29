@@ -8,6 +8,7 @@ import {
   FORWARD_KEYDOWN_TYPE,
   KEYBINDINGS_CHANNEL,
 } from './keyboardForward';
+import { SHORTCUT_MATCH_CASES } from './shortcutMatchCases';
 
 const SEARCH_FILES = { mod: true, shift: false, alt: false, key: 'p' };
 
@@ -18,6 +19,12 @@ describe('matchesHostBinding', () => {
     expect(matchesHostBinding({ metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, key: 'p' }, [SEARCH_FILES])).toBe(true);
     expect(matchesHostBinding({ metaKey: false, ctrlKey: true, shiftKey: false, altKey: false, key: 'P' }, [SEARCH_FILES])).toBe(true);
     expect(matchesHostBinding({ metaKey: true, ctrlKey: false, shiftKey: true, altKey: false, key: 'p' }, [SEARCH_FILES])).toBe(false);
+  });
+});
+
+describe('matchesHostBinding across keyboard layouts', () => {
+  it.each(SHORTCUT_MATCH_CASES)('$name', ({ binding, event, matches }) => {
+    expect(matchesHostBinding(event, [binding])).toBe(matches);
   });
 });
 
@@ -60,10 +67,11 @@ describe('isForwardableKeydown', () => {
 
 describe('toForwardedKeydown', () => {
   it('captures the chord shape the host matcher needs', () => {
-    const e = { key: '3', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false } as KeyboardEvent;
+    const e = { key: '#', code: 'Digit3', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false } as KeyboardEvent;
     expect(toForwardedKeydown(e)).toEqual({
       type: FORWARD_KEYDOWN_TYPE,
-      key: '3',
+      key: '#',
+      code: 'Digit3',
       metaKey: true,
       ctrlKey: false,
       shiftKey: true,

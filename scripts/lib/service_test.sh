@@ -216,28 +216,25 @@ for bad_b in "" lan yes 256.1.1.1 1.2.3 "192.168.1.7 evil" "all;rm"; do
 done
 
 echo ""
-echo "test: network.toml render mirrors the gateway writer; bind/inherit parse back out"
-NT="$(service_render_network_toml all true)"
+echo "test: network.toml render mirrors the gateway writer; bind parses back out"
+NT="$(service_render_network_toml all)"
 if has "$NT" '[gateway]' && has "$NT" 'bind = "all"'; then pass "render carries [gateway] bind"; else fail "render: $NT"; fi
-if has "$NT" '[engine]' && has "$NT" 'inherit = true'; then pass "render carries [engine] inherit"; else fail "render inherit: $NT"; fi
+if has "$NT" '[engine]'; then fail "render still carries the retired [engine] table: $NT"; else pass "render drops the retired [engine] table"; fi
 if [ "$(service_network_toml_bind "$NT")" = "all" ]; then pass "bind parses back out"; else fail "bind parse: $(service_network_toml_bind "$NT")"; fi
-if [ "$(service_network_toml_engine_inherit "$NT")" = "true" ]; then pass "inherit parses back out"; else fail "inherit parse"; fi
-NT2="$(service_render_network_toml 100.64.0.1 false)"
+NT2="$(service_render_network_toml 100.64.0.1)"
 if [ "$(service_network_toml_bind "$NT2")" = "100.64.0.1" ]; then pass "IP bind round-trips"; else fail "IP bind: $(service_network_toml_bind "$NT2")"; fi
-if [ "$(service_network_toml_engine_inherit "$NT2")" = "false" ]; then pass "inherit=false round-trips"; else fail "inherit=false parse"; fi
-if [ "$(service_network_toml_engine_inherit "")" = "true" ]; then pass "absent file defaults inherit=true"; else fail "empty-contents inherit default"; fi
 
-# ── OFFLINE FS: service_write_network_toml writes + preserves inherit ─────────
+# ── OFFLINE FS: service_write_network_toml drops a legacy [engine] table ──
 echo ""
-echo "test: service_write_network_toml writes fresh + preserves an existing inherit=false"
+echo "test: service_write_network_toml writes fresh + drops a legacy [engine] table"
 NTH="$(mktemp -d)"
 service_write_network_toml "$NTH" all || fail "fresh network.toml write failed"
 if [ "$(service_network_toml_bind "$(cat "$NTH/.lucidos/private/network.toml")")" = "all" ]; then pass "fresh write records bind=all"; else fail "fresh write: $(cat "$NTH/.lucidos/private/network.toml" 2>/dev/null)"; fi
-service_render_network_toml loopback false > "$NTH/.lucidos/private/network.toml"
+printf '[gateway]\nbind = "loopback"\n\n[engine]\ninherit = false\n' > "$NTH/.lucidos/private/network.toml"
 service_write_network_toml "$NTH" 192.168.1.7 || fail "rewrite failed"
 NTC="$(cat "$NTH/.lucidos/private/network.toml")"
 if [ "$(service_network_toml_bind "$NTC")" = "192.168.1.7" ]; then pass "rewrite updates bind"; else fail "rewrite bind: $NTC"; fi
-if [ "$(service_network_toml_engine_inherit "$NTC")" = "false" ]; then pass "rewrite preserves inherit=false"; else fail "rewrite lost inherit: $NTC"; fi
+if has "$NTC" '[engine]'; then fail "rewrite kept the retired [engine] table: $NTC"; else pass "rewrite drops the retired [engine] table"; fi
 rm -rf "$NTH"
 
 # ── external address (ADR 0550): shape pre-check, render, preserve, clear ────
@@ -299,7 +296,7 @@ if grep -q "NETWORK_TOML_LOCK: &str = \"$SERVICE_NETWORK_TOML_LOCK\"" "$SCRIPT_D
     pass "the shell and the gateway take the same lock"; else fail "lock name differs from lucidos_home::private::NETWORK_TOML_LOCK"; fi
 NTO="$(mktemp -d)"
 mkdir -p "$NTO/.lucidos"
-service_render_network_toml all true > "$NTO/.lucidos/network.toml"
+service_render_network_toml all > "$NTO/.lucidos/network.toml"
 service_write_network_toml "$NTO" 192.168.1.7 || fail "write over an older copy failed"
 if [ "$(service_network_toml_bind "$(cat "$NTO/.lucidos/network.toml")")" = "192.168.1.7" ] \
     && [ ! -e "$NTO/.lucidos/private/network.toml" ]; then

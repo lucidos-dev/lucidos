@@ -118,7 +118,7 @@ fn write_fixture(workspace: &Path) {
 }
 
 async fn serve_gateway(engine: &LiveEngine, slug: &str, token: &str) -> String {
-    let state = GatewayState::for_tests_with(None, token, engine.tls).with_live_engine_sockets();
+    let state = GatewayState::for_tests_with(None, token).with_live_engine_sockets();
     state.register_for_test(Workspace {
         id: slug.to_string(),
         name: slug.to_string(),

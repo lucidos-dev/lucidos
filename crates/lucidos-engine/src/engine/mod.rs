@@ -22,6 +22,9 @@ pub mod bash_background_recovery;
 pub mod branch_recovery_queries;
 pub(crate) mod build_deferral;
 pub mod model_swap;
+pub mod pi_install;
+pub mod sign_in_contexts;
+pub mod terminal;
 pub mod thread_hold;
 pub use build_deferral::BuildRequest;
 pub mod cache_ttl;
@@ -36,7 +39,6 @@ pub mod card_queue;
 pub mod card_retirement;
 pub mod change_summary_consumer;
 pub mod changelog;
-pub mod chatgpt_plan_sign_in;
 pub mod child_limits;
 pub mod child_report_channel;
 pub mod coding_command_grants;
@@ -51,8 +53,11 @@ pub mod thread_stop;
 pub mod turn_start_gate;
 // Scheduler boot recovery shares the turn boundary list with chat sweeps.
 pub(crate) use restore_boot::turn_terminal_events;
-pub mod claude_gateway_sign_in;
 pub mod command_guard;
+pub mod provider_host;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod provider_test_support;
 pub use command_guard::SideEffectCategory;
 #[doc(hidden)]
 pub mod command_guard_corpus;
@@ -79,7 +84,7 @@ pub mod follow_main;
 pub mod frontend_preview;
 pub(crate) mod frontend_refresh;
 pub mod frontend_snapshot;
-pub use frontend_refresh::register_as_build_watch_consumer;
+pub use frontend_refresh::{register_as_build_watch_consumer, BuildWatchTracker};
 pub mod dashboard;
 pub mod gateway_control;
 pub mod git_ops;
@@ -119,6 +124,7 @@ pub mod question_flushes;
 pub mod read_request;
 pub mod release_notices;
 pub mod repo_directory_grants;
+pub mod reviewed_heads;
 pub(crate) mod session_capture_sql;
 pub mod session_claim;
 pub mod session_claim_refusal;
@@ -202,9 +208,7 @@ pub use types::*;
 use crate::core::{AppManager, ArtifactManager, EventStore};
 use crate::llm::LlmProvider;
 use crate::memory::{EmbedderSlot, PgVectorIndex};
-use crate::runtime::{
-    AgentRuntime, BrowserRuntime, ClaudeCodeRuntime, CodexRuntime, CodingAgent, PythonRuntime,
-};
+use crate::runtime::{AgentBackend, AgentRuntime, BrowserBackend, CodingAgent, PythonBackend};
 use git_ops::auto_commit_safe_files_if_dirty;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -529,10 +533,11 @@ static THREAD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 pub struct LucidosEngine {
     agent_host: Arc<dyn agent_host::AgentHost>,
+    pub agent_backend: Arc<dyn AgentBackend>,
     pub artifact_manager: ArtifactManager,
     pub event_store: EventStore,
-    pub python_runtime: PythonRuntime,
-    pub browser_runtime: BrowserRuntime,
+    pub python_runtime: Arc<dyn PythonBackend>,
+    pub browser_runtime: Arc<dyn BrowserBackend>,
     pub app_manager: Arc<AppManager>,
     /// Active LLM provider behind a swappable handle. The config subscriber
     /// (`spawn_provider_config_subscriber`) hot-swaps it when a provider is
@@ -560,10 +565,11 @@ pub struct LucidosEngine {
     /// Vertex project ID — used to build image providers on demand.
     pub vertex_project_id: String,
     /// Shared region handle, updated in place when `vertex_region` changes.
-    pub vertex_location: crate::llm::vertex::LocationHandle,
-    pub vertex_token_cache: Option<crate::llm::vertex::TokenCache>,
-    /// Shared with chat and proxy callers, including rotating-token refreshes.
-    pub claude_gateway_access: crate::llm::claude_gateway::GatewayAccessFactory,
+    pub vertex_location: crate::llm::vertex_defaults::LocationHandle,
+    pub vertex_token_cache: Option<crate::llm::vertex_auth::TokenCache>,
+    /// INVARIANT: Boot, rebuilds and provider endpoints share the bound context.
+    pub provider_context: Arc<crate::llm::ProviderBuildContext>,
+    pub workspace_providers: Arc<dyn provider_host::WorkspaceProviders>,
     /// Shared model routing map (provider + declared context window), reloaded
     /// in place by `spawn_models_registry_subscriber` on any `Model*` event.
     /// The engine holds it — not just `RoutingProvider` — because the context
@@ -648,6 +654,7 @@ pub struct LucidosEngine {
     /// The in-flight background rebuild task (dev): a later Apply joins it, an
     /// explicit Rebuild restarts it. See `background_build`.
     background_build: background_build::BackgroundBuild,
+    engine_build_runner: Box<dyn engine_version::EngineBuildRunner>,
     /// Process group of THIS engine's in-flight rebuild, or 0 when none runs.
     /// Published only while the build's `BuildProcessGroupGuard` is armed, so
     /// it never names a group whose leader has been reaped.
@@ -802,15 +809,6 @@ pub struct LucidosEngine {
     /// one; `POST /api/v1/widgets/fit-report` resolves it.
     pub pending_widget_fits: Arc<widget_fit::PendingWidgetFits>,
     pub widget_fit_sessions: Arc<widget_fit_sessions::FitSessions>,
-    /// The Claude gateway sign-in in progress, if any. Allowed-ephemeral: a
-    /// restart mid-sign-in only means starting again.
-    pub claude_gateway_sign_in: Arc<claude_gateway_sign_in::ClaudeGatewaySignIn>,
-    /// The Sign in with ChatGPT attempt in progress, if any. Allowed-ephemeral
-    /// like the gateway slot above.
-    pub chatgpt_plan_sign_in: Arc<chatgpt_plan_sign_in::ChatGptPlanSignIn>,
-    /// The ChatGPT plan access every provider build shares, held here so the
-    /// status route reads the same limit pause the provider observes.
-    pub chatgpt_plan_access: crate::llm::chatgpt_plan::ChatGptPlanAccess,
     pub event_hook_catalog: std::sync::OnceLock<Arc<dyn crate::core::event_hooks::EventHooks>>,
     /// Plugin installs awaiting user confirmation in the install panel.
     /// Key: install_id (UUID). Value: staged plugin tree + manifest. Inserted
@@ -831,6 +829,7 @@ pub struct LucidosEngine {
     pub frontend_origin: std::sync::Mutex<Option<String>>,
     /// Active coding-agent sessions keyed by thread_id.
     pub agent_sessions: Arc<tokio::sync::Mutex<HashMap<Uuid, AgentSession>>>,
+    pub sign_in_contexts: sign_in_contexts::SignInContexts,
     /// The device and preferences block each coding-agent conversation last
     /// read. A cache: an empty map only costs one repeated block.
     pub sent_device_contexts: Arc<agent_context::SentDeviceContexts>,
@@ -844,6 +843,10 @@ pub struct LucidosEngine {
     /// Registered coding-agent backends (Claude Code, Codex, …).
     /// Engine code spawns agents via this registry instead of naming a concrete runtime.
     pub agent_runtimes: HashMap<CodingAgent, Arc<dyn AgentRuntime>>,
+    /// Generic coding-agent driver registry keyed by opaque `AgentId`.
+    pub agent_registry: crate::runtime::AgentRegistry,
+    /// The keys live Pi sessions present to the engine's model route.
+    pub(crate) pi_session_keys: crate::runtime::pi_session_keys::PiSessionKeys,
     pub session_spawn_gate: session_spawn_gate::SessionSpawnGate,
     /// The system prompt each thread's latest Claude Code spawn appended. A
     /// side question's session copy appends the same one, so its prompt prefix
@@ -1014,6 +1017,8 @@ pub struct LucidosEngine {
     /// a drain after the retention window closes. See
     /// `bash_background.rs`.
     pub bash_background: bash_background::BackgroundBashRegistry,
+    /// Each thread's live terminal (ADRs 0356 and 0820). See `terminal/mod.rs`.
+    pub terminals: terminal::TerminalRegistry,
     /// The *Thread Queue* — system-wide admission control for background
     /// spawns (event-trigger fires, cron fires, agent-driven sub-thread /
     /// coding-agent spawns). User-initiated chat never routes through it.
@@ -1143,7 +1148,7 @@ enum MirrorRead<T> {
 
 fn spawn_vertex_region_subscriber(
     mut rx: tokio::sync::broadcast::Receiver<event_bus::EmittedEvent>,
-    location: crate::llm::vertex::LocationHandle,
+    location: crate::llm::vertex_defaults::LocationHandle,
     pool: sqlx::PgPool,
 ) {
     tokio::spawn(
@@ -1155,7 +1160,7 @@ fn spawn_vertex_region_subscriber(
 /// the bus closes.
 async fn follow_vertex_region(
     received: Result<event_bus::EmittedEvent, tokio::sync::broadcast::error::RecvError>,
-    location: &crate::llm::vertex::LocationHandle,
+    location: &crate::llm::vertex_defaults::LocationHandle,
     pool: &sqlx::PgPool,
 ) -> bool {
     use event_bus::{BusEvent, SystemEvent};
@@ -1304,6 +1309,9 @@ fn provider_config_trigger(event: &event_bus::BusEvent) -> Option<String> {
         BusEvent::System(
             SystemEvent::ChatGptPlanSignedIn { .. } | SystemEvent::ChatGptPlanSignedOut { .. },
         ) => Some("the ChatGPT plan sign-in".to_string()),
+        BusEvent::System(
+            SystemEvent::GitHubCopilotSignedIn { .. } | SystemEvent::GitHubCopilotSignedOut { .. },
+        ) => Some("the GitHub Copilot sign-in".to_string()),
         _ => None,
     }
 }
@@ -1332,13 +1340,13 @@ fn provider_config_read(
 /// all, so a credential-only watch would leave its toggle needing a restart.
 ///
 /// Each way, re-resolve `select_provider` against current DB state via
-/// [`crate::llm::build_active_provider`] and swap the shared provider handle in
+/// [`crate::llm::provider_factory::ProviderFactory::build_active`] and swap the shared provider handle in
 /// place. A first-run user who configures a provider in Settings →
 /// Providers then gets a working chat with NO restart. Removing the last one
 /// swaps back to the unconfigured sentinel. Mirrors `spawn_models_registry_subscriber`.
 ///
 /// **Mock isolation:** the caller does not spawn this under `LUCIDOS_MODEL=mock`,
-/// and `ctx.model_is_mock` is `false`, so `build_active_provider` can never
+/// and `ctx.model_is_mock` is `false`, so `build_active` can never
 /// return `MockProvider` here — the mock stays reachable only via the explicit
 /// env opt-in.
 fn spawn_provider_config_subscriber(
@@ -1346,7 +1354,8 @@ fn spawn_provider_config_subscriber(
     llm_handle: Arc<std::sync::RwLock<Arc<dyn crate::llm::LlmProvider>>>,
     web_search_handle: Arc<std::sync::RwLock<Arc<crate::llm::WebSearchChain>>>,
     pool: sqlx::PgPool,
-    ctx: crate::llm::ProviderBuildContext,
+    ctx: Arc<crate::llm::ProviderBuildContext>,
+    workspace_providers: Arc<dyn provider_host::WorkspaceProviders>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -1355,59 +1364,31 @@ fn spawn_provider_config_subscriber(
                 MirrorRead::Stop => break,
                 MirrorRead::Refresh(trigger) => trigger,
             };
-            swap_in_rebuilt_providers(&pool, &ctx, &llm_handle, &web_search_handle, &trigger).await;
+            swap_in_rebuilt_providers(
+                workspace_providers.as_ref(),
+                &pool,
+                &ctx,
+                &llm_handle,
+                &web_search_handle,
+                &trigger,
+            )
+            .await;
         }
     });
-}
-
-/// Makes the Claude gateway access. Each one reads the stored sign-in
-/// from `pool`, and announces a sign-in the gateway rejected on `event_bus`.
-pub(crate) fn claude_gateway_access_factory(
-    pool: sqlx::PgPool,
-    event_bus: event_bus::EventBus,
-) -> crate::llm::claude_gateway::GatewayAccessFactory {
-    let refresh_lock = Arc::new(crate::llm::claude_gateway::tokens::RefreshLock::default());
-    Arc::new(move |origin| {
-        Arc::new(
-            crate::llm::claude_gateway::tokens::StoredGatewayAccess::new(
-                pool.clone(),
-                event_bus.clone(),
-                origin,
-                refresh_lock.clone(),
-            ),
-        )
-    })
-}
-
-/// The ChatGPT plan's token source and limit pause, made once so every
-/// provider build shares one refresh lock and one pause.
-pub(crate) fn chatgpt_plan_access(
-    pool: sqlx::PgPool,
-    event_bus: event_bus::EventBus,
-) -> crate::llm::chatgpt_plan::ChatGptPlanAccess {
-    use crate::llm::chatgpt_plan::{AuthServer, LimitPause, StoredChatGptPlanTokens};
-    crate::llm::chatgpt_plan::ChatGptPlanAccess {
-        pause: Arc::new(LimitPause::new(event_bus.clone())),
-        tokens: Arc::new(StoredChatGptPlanTokens::new(
-            pool,
-            event_bus,
-            AuthServer::openai(),
-            Arc::default(),
-        )),
-    }
 }
 
 /// Rebuild the active LLM provider and search chain, and swap both in place.
 /// `trigger` names what changed, for the log. A failed rebuild
 /// keeps the current providers.
 pub(crate) async fn swap_in_rebuilt_providers(
+    factory: &dyn crate::llm::provider_factory::ProviderFactory,
     pool: &sqlx::PgPool,
     ctx: &crate::llm::ProviderBuildContext,
     llm_handle: &std::sync::RwLock<Arc<dyn crate::llm::LlmProvider>>,
     web_search_handle: &std::sync::RwLock<Arc<crate::llm::WebSearchChain>>,
     trigger: &str,
 ) {
-    match crate::llm::build_active_provider(Some(pool), ctx).await {
+    match factory.build_active(Some(pool), ctx).await {
         Ok(crate::llm::ProviderBuildOutcome {
             llm,
             web_search,
@@ -1506,7 +1487,7 @@ pub(crate) fn migrate_legacy_auth_modules_dir(workspace_path: &Path) {
 
 pub mod engine_impl;
 pub mod restore_boot;
-pub use engine_impl::mask_stored_events;
+pub use engine_impl::{mask_stored_events, ScriptRun};
 
 /// `processing_thread_ids - all_cc_thread_ids`. Idle coding-agent sessions stay in
 /// `active_threads` between turns, so the exclusion set must cover them or
@@ -2066,9 +2047,6 @@ mod rest_of_sentence_tests;
 
 #[cfg(test)]
 mod event_bus_engine_tests;
-
-#[cfg(test)]
-mod restore_boot_engine_tests;
 
 #[cfg(test)]
 mod changes_reader_tests;

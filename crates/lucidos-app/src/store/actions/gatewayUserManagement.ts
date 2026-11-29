@@ -7,6 +7,7 @@ import { showConfirm, showPrompt, showToast } from '../store';
 import { gatewayUsers } from './gatewayUsers';
 import { loadPairedDevices } from './pairedDevices';
 import { loadRemoteGatewayDevices, remoteGatewayUsers } from './remoteGatewayManage';
+import { settingsGateway } from './settingsGateway';
 
 async function change(
   gateway: string | null,
@@ -16,7 +17,7 @@ async function change(
   try {
     const data = await call();
     if (gateway === null) gatewayUsers.value = { status: 'loaded', data };
-    else remoteGatewayUsers.value = { status: 'loaded', data };
+    else if (settingsGateway.value === gateway) remoteGatewayUsers.value = { status: 'loaded', data };
     return true;
   } catch (e) {
     showToast(`Could not ${what}: ${e instanceof Error ? e.message : String(e)}`, 'error');

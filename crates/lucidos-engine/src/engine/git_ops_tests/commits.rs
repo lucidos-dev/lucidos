@@ -9,8 +9,6 @@ async fn root_commit_sha_is_the_initial_commit_and_stable() {
         .expect("root commit resolvable");
     assert_eq!(first.len(), 40, "full SHA-1 hex");
 
-    // A later commit must NOT change the root-commit SHA — repo identity is
-    // intrinsic to the FIRST commit, so it survives ongoing history.
     tokio::fs::write(repo.join("more.txt"), "more")
         .await
         .unwrap();
@@ -28,11 +26,9 @@ async fn root_commit_sha_is_none_without_commits() {
     let repo = tmp.path().to_path_buf();
     let _ = git_cmd(&["init"], &repo).await;
     let _ = git_cmd(&["checkout", "-b", "main"], &repo).await;
-    // No commits yet → no root commit → None; callers fall back to a path-derived id.
     assert!(root_commit_sha(&repo).await.is_none());
 }
 
-/// Commit a file on a fresh branch cut from main, then return to main.
 async fn commit_on_branch(repo: &std::path::Path, branch: &str, file: &str, body: &str) {
     let _ = git_cmd(&["checkout", "-b", branch], repo).await;
     tokio::fs::write(repo.join(file), body).await.unwrap();
@@ -55,9 +51,6 @@ async fn branch_changed_files_checked_lists_the_branch_diff() {
 #[tokio::test]
 async fn branch_changed_files_checked_reports_empty_for_a_commit_and_revert() {
     let (_tmp, repo) = make_test_repo().await;
-    // The incident shape: a file is committed on the branch and a later commit
-    // on the SAME branch deletes it, so the net diff against main is empty
-    // while the branch still carries two commits.
     let _ = git_cmd(&["checkout", "-b", "feature"], &repo).await;
     tokio::fs::write(repo.join("stray.txt"), "").await.unwrap();
     let _ = git_cmd(&["add", "."], &repo).await;
@@ -81,9 +74,6 @@ async fn branch_changed_files_checked_reports_empty_for_a_commit_and_revert() {
 #[tokio::test]
 async fn branch_changed_files_checked_errors_on_a_missing_branch() {
     let (_tmp, repo) = make_test_repo().await;
-    // "git could not answer" must NOT be reported as "the diff is empty" —
-    // `reconcile_emptied_pending_change` zeroes a change's file list from this
-    // answer, and doing that on a git failure would wipe a real file list.
     let err = branch_changed_files_checked(&repo, "no-such-branch")
         .await
         .expect_err("a missing ref is a git failure, not an empty diff");
@@ -91,14 +81,10 @@ async fn branch_changed_files_checked_errors_on_a_missing_branch() {
         err.contains("no-such-branch"),
         "error should name the failing range, got: {err}"
     );
-    // The forgiving wrapper still degrades to empty for the "is there anything
-    // to propose?" callers.
     assert!(branch_changed_files(&repo, "no-such-branch")
         .await
         .is_empty());
 }
-
-// -------------------- local_branch_exists / sole_branch_containing --------------------
 
 #[tokio::test]
 async fn local_branch_exists_answers_yes_and_no() {
@@ -115,8 +101,6 @@ async fn local_branch_exists_answers_yes_and_no() {
 
 #[tokio::test]
 async fn sole_branch_containing_finds_the_renamed_branch() {
-    // The reported shape: the branch was renamed in place, so the recorded
-    // name is gone but the thread's commit is still on the new one.
     let (_tmp, repo) = make_test_repo().await;
     commit_on_branch(&repo, "tracked", "added.txt", "body").await;
     let work = {
@@ -135,8 +119,6 @@ async fn sole_branch_containing_finds_the_renamed_branch() {
 
 #[tokio::test]
 async fn sole_branch_containing_ignores_the_base_branch() {
-    // Once the work is merged, the base contains the commit too. The base is
-    // never the answer to "where is this thread's branch".
     let (_tmp, repo) = make_test_repo().await;
     commit_on_branch(&repo, "feature", "added.txt", "body").await;
     let work = {
@@ -162,7 +144,6 @@ async fn sole_branch_containing_refuses_when_several_branches_qualify() {
         let out = git_cmd(&["rev-parse", "feature"], &repo).await.unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
-    // Somebody branched off the work: which one the thread meant is ambiguous.
     let _ = git_cmd(&["branch", "spin-off", "feature"], &repo).await;
 
     assert!(
@@ -190,9 +171,6 @@ async fn sole_branch_containing_is_none_when_the_work_was_deleted() {
 
 #[tokio::test]
 async fn sole_branch_containing_ignores_the_local_default_too() {
-    // `default_diff_base` resolves to `origin/<default>` when the local default
-    // has diverged, and for-each-ref lists local refs only, so excluding the
-    // base alone would leave local `main` eligible for merged-and-deleted work.
     let (_tmp, repo) = make_test_repo().await;
     commit_on_branch(&repo, "feature", "added.txt", "body").await;
     let work = {
@@ -210,9 +188,6 @@ async fn sole_branch_containing_ignores_the_local_default_too() {
     );
 }
 
-/// The dirty list is what the bounded security-fix bound is checked against,
-/// alongside the committed diff, because every apply path `git add -A`s the
-/// worktree before merging.
 #[tokio::test]
 async fn worktree_dirty_files_reports_every_shape_that_would_be_committed() {
     let (_tmp, repo) = make_test_repo().await;
@@ -224,8 +199,6 @@ async fn worktree_dirty_files_reports_every_shape_that_would_be_committed() {
         "a clean tree has nothing that would land",
     );
 
-    // Untracked, modified and staged all get swept up by `git add -A`, so all
-    // three have to show. A quoted path proves the -z parse needs no unquoting.
     tokio::fs::write(repo.join("untracked.rs"), "u")
         .await
         .unwrap();
@@ -253,13 +226,6 @@ async fn worktree_dirty_files_reports_every_shape_that_would_be_committed() {
     );
 }
 
-/// A rename emits its ORIGIN as a second `-z` record carrying NO status
-/// prefix. Stripping three bytes off that record mangles the path, and on a
-/// multi-byte boundary it panics.
-///
-/// Both halves land on main, so both belong in the answer. Getting the origin
-/// wrong is not a cosmetic slip: an unattended bounded fix would be refused
-/// against a path that does not exist, with nobody there to re-mark it.
 #[tokio::test]
 async fn worktree_dirty_files_reads_a_rename_origin_whole() {
     let (_tmp, repo) = make_test_repo().await;
@@ -267,7 +233,6 @@ async fn worktree_dirty_files_reads_a_rename_origin_whole() {
     tokio::fs::write(repo.join("src/alpha.rs"), "a")
         .await
         .unwrap();
-    // A leading multi-byte char, so a three-byte strip would land mid-char.
     tokio::fs::write(repo.join("ünïcödé.rs"), "u")
         .await
         .unwrap();
@@ -301,7 +266,6 @@ async fn landing_content_uses_the_landed_trees_not_the_proposal_files() {
     commit_on_branch(&repo, "plan", "docs/plans/example.md", "plan").await;
     let files = changed_files_in_range(&repo, "main..plan").await.unwrap();
     assert_eq!(ChangeContent::from_files(&files), ChangeContent::PlanOnly);
-    // The proposal was plan-only; a later code commit changes what lands.
     git_cmd(&["checkout", "plan"], &repo).await.unwrap();
     tokio::fs::write(repo.join("code.rs"), "fn example() {}")
         .await

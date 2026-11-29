@@ -20,6 +20,7 @@ function overlaysEqual(a: PanelOverlay, b: PanelOverlay): boolean {
     case 'url-preview': return a.url === (b as typeof a).url;
     case 'notification-detail': return a.notification.id === (b as typeof a).notification.id;
     case 'plugin-detail': return a.marketplaceId === (b as typeof a).marketplaceId && a.pluginId === (b as typeof a).pluginId;
+    case 'terminal': return a.threadId === (b as typeof a).threadId;
   }
 }
 

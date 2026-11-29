@@ -7,7 +7,7 @@ import { DEVICE_PAIRING_SECRET_PREFIX, PAIRING_CODE_DIGITS, PAIRING_SECRET_CHARS
 
 const html: string = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-const capture = scripts.find((s) => s.includes('var hasFragment'))!;
+const capture = 'var previewStoragePrefix = "";\n' + scripts.find((s) => s.includes('var hasFragment'))!;
 const manifest = scripts.find((s) => s.includes('var template'))!;
 
 describe('pairing head bootstrap', () => {
@@ -45,7 +45,7 @@ describe('pairing head bootstrap', () => {
     expect(window.lucidosPairingSeed).toBe(seed);
     expect(window.lucidosPairingLaunch).toBe(true);
     expect(location.search + location.hash).toBe(cleaned);
-    expect(html.indexOf(capture)).toBeLessThan(html.indexOf('<link'));
+    expect(html.indexOf('var hasFragment')).toBeLessThan(html.indexOf('<link'));
   });
 
   it('creates an install manifest with absolute references and a fragment launch URL', async () => {

@@ -4,7 +4,6 @@ use crate::test_support::{seed_coding_thread, seed_handoff, setup_test_db, teard
 
 const OPUS: &str = "claude-opus-5-5";
 
-/// Insert one event on `thread_id` and return its sequence.
 async fn insert(
     pool: &PgPool,
     thread_id: Uuid,
@@ -35,13 +34,11 @@ async fn calls(pool: &PgPool, thread_id: Uuid, n: usize) {
     }
 }
 
-/// A finished turn: its `ResponseGenerated`, then its idle.
 async fn idle(pool: &PgPool, thread_id: Uuid) {
     insert(pool, thread_id, "ResponseGenerated", serde_json::json!({})).await;
     insert(pool, thread_id, "CodingAgentIdled", serde_json::json!({})).await;
 }
 
-/// A checkpoint run on `thread_id`, as `record_checkpoint` writes one.
 async fn checkpoint(
     pool: &PgPool,
     thread_id: Uuid,
@@ -62,9 +59,6 @@ async fn checkpoint(
         .1
 }
 
-/// I5: a question card, an event wait or an unread message holds the turn
-/// end open, and so does a turn that did not finish. A wait armed before the
-/// checkpoint counts too. The sample runs to the first idle with none.
 #[tokio::test]
 async fn a_sample_ends_at_the_first_clean_turn_end() {
     let (pool, db) = setup_test_db().await;
@@ -158,9 +152,6 @@ async fn a_sample_ends_at_the_first_clean_turn_end() {
 
 const KEEP_ALIVE: &str = crate::engine::thread_events::KEEP_ALIVE_IDLE_REASON;
 
-/// I5: a thread that hands off before its turn ends counts its successor's
-/// calls, up to the successor's own clean turn end. The old thread counts up
-/// to the spawn: what it does after is not the work.
 #[tokio::test]
 async fn a_sample_follows_the_handoff() {
     let (pool, db) = setup_test_db().await;
@@ -183,9 +174,6 @@ async fn a_sample_follows_the_handoff() {
     teardown_test_db(&db).await;
 }
 
-/// Sample continuity: a handoff inside a sample leaves it whole. The old
-/// session's idle is no clean turn end, so the sample runs on into the
-/// successor session up to its own.
 #[tokio::test]
 async fn a_sample_runs_on_across_a_successor_session() {
     let (pool, db) = setup_test_db().await;
@@ -214,8 +202,6 @@ async fn a_sample_runs_on_across_a_successor_session() {
     teardown_test_db(&db).await;
 }
 
-/// One finished run of `name` on a fresh thread, entering at `tokens`, that
-/// took `n` calls for its units.
 async fn finished_run(
     pool: &PgPool,
     bus: &EventBus,
@@ -241,8 +227,6 @@ fn key(name: &str, effort: Option<&str>) -> HistoryKey {
     }
 }
 
-/// I6: the size band first, all sizes under 3 band samples, `None` under 3
-/// samples of any size. Progress divides each sample by its units.
 #[tokio::test]
 async fn the_median_reads_the_band_then_all_sizes() {
     let (pool, db) = setup_test_db().await;
@@ -291,7 +275,6 @@ async fn the_median_reads_the_band_then_all_sizes() {
 
 const APP_FOLDER: &str = "/home/user/workspaces/myws/data/apps/habit-tracker";
 
-/// I6: another repository, app, name, model or effort never joins the pool.
 #[tokio::test]
 async fn the_median_pools_only_on_its_own_key() {
     let (pool, db) = setup_test_db().await;
@@ -357,7 +340,6 @@ async fn the_median_pools_only_on_its_own_key() {
     teardown_test_db(&db).await;
 }
 
-/// The fresh median reads each successor's tenth main-session call.
 #[tokio::test]
 async fn the_fresh_median_reads_the_tenth_call_of_recent_successors() {
     let (pool, db) = setup_test_db().await;
@@ -390,8 +372,6 @@ async fn the_fresh_median_reads_the_tenth_call_of_recent_successors() {
     teardown_test_db(&db).await;
 }
 
-/// A successor session's fresh context counts from its own start, never from
-/// the calls of the session that handed off.
 #[tokio::test]
 async fn the_fresh_median_reads_the_tenth_call_of_a_successor_session() {
     let (pool, db) = setup_test_db().await;

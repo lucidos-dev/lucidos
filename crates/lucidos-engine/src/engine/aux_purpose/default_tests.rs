@@ -5,7 +5,6 @@ use crate::core::preference_catalog::{BACKGROUND_MODEL, COMMAND_JUDGE_MODEL};
 use crate::llm::model_registry::{load_from_db, resolve_route, Generation, ProviderKind};
 use crate::test_support::{setup_test_db, teardown_test_db};
 
-/// Every purpose that runs on a chat model through [`super::super::AuxCall`].
 const CHAT_MODEL_PURPOSES: &[ContextPurpose] = &[
     ContextPurpose::Title,
     ContextPurpose::ChangeSummary,
@@ -21,14 +20,12 @@ const CHAT_MODEL_PURPOSES: &[ContextPurpose] = &[
 
 const CHAT_MODEL: &str = "claude-opus-5-5";
 
-/// A model and the provider that serves it.
 type Served = (&'static str, ProviderKind);
 
 fn only(kinds: &[ProviderKind]) -> impl Fn(ProviderKind) -> bool + '_ {
     move |kind| kinds.contains(&kind)
 }
 
-/// The unset model and the provider serving it, for `purpose` on `kinds`.
 fn resolved(
     registry: &ModelRegistry,
     purpose: ContextPurpose,
@@ -47,9 +44,6 @@ fn resolved(
     (model, source, provider)
 }
 
-/// The plan's table, against the registry the migrations leave. A shipped
-/// workspace resolves exactly this, so the seeded routes and the list are
-/// pinned together.
 #[tokio::test]
 async fn the_default_follows_the_configured_providers() {
     use ProviderKind::*;
@@ -61,9 +55,6 @@ async fn the_default_follows_the_configured_providers() {
     let sol = "gpt-6.1-sol";
     let flash38 = "gemini-3.8-flash";
     let sonnet = "claude-sonnet-5-5";
-    // Per install: most purposes, the judge, extraction, the summary, the read
-    // decision, and the wake decision. `None` means the chat model: no model
-    // the wake decision may run on is reachable.
     type Row<'a> = (
         &'a [ProviderKind],
         Served,
@@ -83,15 +74,14 @@ async fn the_default_follows_the_configured_providers() {
             (flash38, Vertex),
             Some((flash38, Vertex)),
         ),
-        // A signed-in ChatGPT plan leads every GPT row, background work too.
         (
             &ProviderKind::ALL,
-            (haiku, Vertex),
+            (haiku, ClaudeGateway),
             Some((lite, Vertex)),
             (luna, ChatGptPlan),
             (sol, ChatGptPlan),
-            (flash38, Vertex),
-            Some((flash38, Vertex)),
+            (flash38, GitHubCopilot),
+            Some((flash38, GitHubCopilot)),
         ),
         (
             &[Vertex, Anthropic],
@@ -168,8 +158,6 @@ async fn the_default_follows_the_configured_providers() {
     teardown_test_db(&db_name).await;
 }
 
-/// Every provider family reaches a measured judge model, the ChatGPT plan
-/// and the Claude gateway included.
 #[tokio::test]
 async fn every_provider_family_reaches_a_measured_judge_model() {
     use ProviderKind::*;
@@ -190,8 +178,6 @@ async fn every_provider_family_reaches_a_measured_judge_model() {
     teardown_test_db(&db_name).await;
 }
 
-/// With nothing on the list reachable, the call runs on whatever the
-/// workspace chats with. Any install that can chat can run these calls.
 #[tokio::test]
 async fn with_no_recommended_model_reachable_the_chat_model_runs() {
     use ProviderKind::*;
@@ -211,8 +197,6 @@ async fn with_no_recommended_model_reachable_the_chat_model_runs() {
     teardown_test_db(&db_name).await;
 }
 
-/// A pick is honoured or refused, never substituted: a stored model nothing
-/// serves stays the model, and reads as unreachable.
 #[tokio::test]
 async fn a_stored_pick_is_never_substituted() {
     let (pool, db_name) = setup_test_db().await;
@@ -234,8 +218,6 @@ async fn a_stored_pick_is_never_substituted() {
     teardown_test_db(&db_name).await;
 }
 
-/// When a Vertex project does not serve the background default, a title moves
-/// to the next model Vertex serves. The failing call retries on it (I4).
 #[tokio::test]
 async fn a_not_served_default_moves_to_the_next_reachable_model() {
     let (pool, db_name) = setup_test_db().await;
@@ -247,7 +229,6 @@ async fn a_not_served_default_moves_to_the_next_reachable_model() {
     let fresh = Reach::configured(&[ProviderKind::Vertex]);
     let refused = Reach::refusing(&[ProviderKind::Vertex], &[(ProviderKind::Vertex, haiku)]);
     assert_eq!(list[0], haiku);
-    // GPT-6 Luna comes between them, but Vertex does not serve it.
     assert_eq!(
         next_reachable(haiku, &list, &registry, &fresh).as_deref(),
         Some(lite)
@@ -262,9 +243,6 @@ async fn a_not_served_default_moves_to_the_next_reachable_model() {
     teardown_test_db(&db_name).await;
 }
 
-/// A stored pick its provider refuses stays the pick. It reaches only within
-/// its own lineage: Haiku 5.5 refused runs the Haiku 4.5 it was retired
-/// from, never another vendor (I2).
 #[tokio::test]
 async fn a_not_served_stored_pick_stays_the_pick() {
     let (pool, db_name) = setup_test_db().await;
@@ -295,8 +273,6 @@ async fn a_not_served_stored_pick_stays_the_pick() {
     teardown_test_db(&db_name).await;
 }
 
-/// Image description skips a candidate that cannot read images, and moves on
-/// to the next one a configured provider serves. Other purposes keep it.
 #[tokio::test]
 async fn image_description_skips_a_candidate_that_cannot_read_images() {
     let (pool, db_name) = setup_test_db().await;
@@ -320,8 +296,6 @@ async fn image_description_skips_a_candidate_that_cannot_read_images() {
     teardown_test_db(&db_name).await;
 }
 
-/// A text-only env override leads every other list, but never image
-/// description's.
 #[tokio::test]
 async fn a_text_only_override_never_leads_image_description() {
     let (pool, db_name) = setup_test_db().await;
@@ -341,8 +315,6 @@ async fn a_text_only_override_never_leads_image_description() {
     teardown_test_db(&db_name).await;
 }
 
-/// A stored pick that cannot read images stays the pick. The call is refused,
-/// not moved to a model the user did not choose.
 #[tokio::test]
 async fn a_stored_text_only_pick_stays_the_pick() {
     let (pool, db_name) = setup_test_db().await;
@@ -363,9 +335,6 @@ async fn a_stored_text_only_pick_stays_the_pick() {
     teardown_test_db(&db_name).await;
 }
 
-/// The env override leads every purpose but the command judge and the wake
-/// decision, which run only on measured models. It goes ahead of a purpose's
-/// measured lead too.
 #[test]
 fn the_extraction_override_leads_all_but_the_judge_and_the_wake_decision() {
     let with_env = |purpose| recommended_with(purpose, Some("gemini-3.8-flash"));
@@ -387,9 +356,6 @@ fn the_extraction_override_leads_all_but_the_judge_and_the_wake_decision() {
     );
 }
 
-/// Each purpose's measured lead heads its list, then its catalog default, and
-/// no model appears twice. The shared fallbacks follow, except on a purpose
-/// that runs only on measured models.
 #[test]
 fn the_lead_then_the_catalog_default_head_the_list_and_nothing_repeats() {
     for purpose in CHAT_MODEL_PURPOSES {
@@ -424,9 +390,6 @@ fn the_lead_then_the_catalog_default_head_the_list_and_nothing_repeats() {
     }
 }
 
-/// Only a measured-only purpose that fell to the chat model asks no model. A
-/// pin and a measured default both run, and every other purpose runs on the
-/// chat model as before.
 #[test]
 fn only_a_measured_only_purpose_on_the_chat_model_asks_no_model() {
     for purpose in CHAT_MODEL_PURPOSES {
@@ -447,8 +410,6 @@ fn only_a_measured_only_purpose_on_the_chat_model_asks_no_model() {
     }
 }
 
-/// Every fallback has a registry row, so the router can serve it on every
-/// backend the row names, and every picker can list it.
 #[tokio::test]
 async fn every_fallback_has_a_registry_row() {
     let (pool, db_name) = setup_test_db().await;
@@ -460,9 +421,6 @@ async fn every_fallback_has_a_registry_row() {
     teardown_test_db(&db_name).await;
 }
 
-/// The catalog describes the list in prose for the agent and Settings, which
-/// cannot import it. Every background row whose model key carries a literal
-/// default names its lead, and every fallback it can reach.
 #[test]
 fn the_description_names_the_lead_and_every_fallback() {
     use crate::core::preference_catalog::PrefDefault;
@@ -488,7 +446,6 @@ fn the_description_names_the_lead_and_every_fallback() {
     }
 }
 
-/// Every lead names a model the registry can route.
 #[tokio::test]
 async fn every_lead_has_a_registry_row() {
     let (pool, db_name) = setup_test_db().await;
@@ -505,10 +462,6 @@ async fn every_lead_has_a_registry_row() {
     teardown_test_db(&db_name).await;
 }
 
-/// No default names a superseded model: every model a catalog default, a lead,
-/// a fallback, the compactor or grounded search names is unretired and
-/// routable. Whether the chat ladder lists it has no bearing on a background
-/// purpose.
 #[tokio::test]
 async fn every_default_names_a_current_model() {
     let (pool, db_name) = setup_test_db().await;
@@ -519,7 +472,7 @@ async fn every_default_names_a_current_model() {
     let named: Vec<&str> = catalog
         .chain([
             crate::core::prefs::CHAT_MODEL.default_text(),
-            crate::llm::vertex::GROUNDING_MODEL,
+            crate::llm::vertex_defaults::GROUNDING_MODEL,
         ])
         .chain(AUX_FALLBACKS.iter().copied())
         .chain(CHAT_MODEL_PURPOSES.iter().flat_map(|p| purpose_lead(*p)))

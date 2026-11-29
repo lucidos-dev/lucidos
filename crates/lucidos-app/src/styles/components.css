@@ -643,16 +643,14 @@
     justify-content: flex-end;
 }
 
-.mini-spinner.toast-icon {
-    --toast-spinner-size: 0.75rem;
-    width: var(--toast-spinner-size);
-    height: var(--toast-spinner-size);
-    margin: calc((var(--toast-icon-size) - var(--toast-spinner-size)) / 2);
-    --spinner-color: var(--toast-accent);
+.toast-icon > .mini-spinner {
+    --spinner-color: currentColor;
+    display: block;
+    margin: calc((var(--toast-icon-size) - var(--spinner-size)) / 2);
 }
 
-.toast-inline .mini-spinner.toast-icon {
-    margin-top: calc((var(--toast-close-size) - var(--toast-spinner-size)) / 2);
+.toast-inline .toast-icon > .mini-spinner {
+    margin-block: 0;
 }
 
 @media (--desktop-layout) {
@@ -1197,4 +1195,16 @@
 
 :root:is([data-agent-icon-colors="theme"], [data-agent-icon-colors="muted"]) .lucidos-agent-tile {
     display: none;
+}
+
+.pi-icon {
+    --pi-mark: initial;
+}
+
+:root[data-agent-icon-colors="theme"] .pi-icon {
+    --pi-mark: var(--agent-icon-theme);
+}
+
+:root[data-agent-icon-colors="muted"] .pi-icon {
+    --pi-mark: var(--agent-icon-muted);
 }

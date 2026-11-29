@@ -45,6 +45,12 @@ pub enum AnswerKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         image_hashes: Vec<String>,
     },
+    HookInput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        create: bool,
+    },
     Canceled,
     /// INVARIANT: A follow-up arrived that could not be the answer, so it replaced the
     /// question instead. Two shapes reach here, both on coding-agent threads.
@@ -80,7 +86,10 @@ impl AnswerKind {
         match self {
             AnswerKind::FreeText { image_hashes, .. }
             | AnswerKind::MultiSelected { image_hashes, .. } => image_hashes,
-            AnswerKind::Selected { .. } | AnswerKind::Canceled | AnswerKind::Superseded => &[],
+            AnswerKind::Selected { .. }
+            | AnswerKind::HookInput { .. }
+            | AnswerKind::Canceled
+            | AnswerKind::Superseded => &[],
         }
     }
 
@@ -107,6 +116,9 @@ impl AnswerKind {
                 }
                 Some(with_image_note(&parts.join("; "), image_hashes.len()))
             }
+            AnswerKind::HookInput { value, create } => value
+                .clone()
+                .or_else(|| create.then(|| "Create".to_string())),
             AnswerKind::Canceled | AnswerKind::Superseded => None,
         }
     }

@@ -117,6 +117,7 @@ async fn teardown_skips_abort_for_question_parked_chat_thread() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta::NONE,
     })

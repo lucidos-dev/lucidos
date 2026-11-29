@@ -29,7 +29,9 @@ import { renderMarkdown } from '../../utils/renderMarkdown';
 import { EventRowFoldView, eventNameChip, eventRowBody } from './EventRow';
 import type { EventRowChip, EventRowFact, EventRowTone } from './EventRow';
 import { contextPercent, formatTokens } from '../../utils/formatTokens';
-import { CallIcon, ClaudeIcon, CodexIcon, CollapseTurnIcon, FullResponseIcon, StepLogIcon, StepOutcomeIcon } from '../shared/icons';
+import { codingAgentIcon } from '../shared/ThreadTypeIcon';
+import { CODING_AGENT_LABEL, CODING_AGENT_NAME } from '../../utils/formatChannel';
+import { CallIcon, CollapseTurnIcon, FullResponseIcon, StepLogIcon, StepOutcomeIcon } from '../shared/icons';
 import { highlightEllipsis } from './highlightEllipsis';
 import { getSessionBlobUrlForHash } from './pastedImages';
 import { useSignal } from '@preact/signals';
@@ -691,12 +693,17 @@ export function InitiatorPanel({ initiator, timestamp, onActorClick, collapsible
 }
 
 
+const EXECUTOR_LABEL = { ...CODING_AGENT_NAME, 'claude-code': 'Claude' };
+
 export function describeExecutor(
   isCC: boolean,
-  codingAgent: CodingAgent = 'claude-code',
+  codingAgent?: CodingAgent,
 ): { icon: ComponentChildren; label: string } {
-  if (isCC && codingAgent === 'codex') return { icon: <CodexIcon />, label: 'Codex' };
-  if (isCC) return { icon: <ClaudeIcon />, label: 'Claude' };
+  if (isCC) {
+    return codingAgent
+      ? { icon: codingAgentIcon(codingAgent), label: EXECUTOR_LABEL[codingAgent] }
+      : { icon: null, label: CODING_AGENT_LABEL };
+  }
   return { icon: <LucidosGlyph />, label: LUCIDOS_AGENT_LABEL };
 }
 
@@ -768,7 +775,7 @@ export function ResponsePanel({
             onClick={onExecutorClick}
             aria-label="Show who answered"
           >
-            <span class="response-executor-icon">{executor.icon}</span>
+            {executor.icon && <span class="response-executor-icon">{executor.icon}</span>}
             <span class="response-executor-label">{executor.label}</span>
           </button>
           {controls}

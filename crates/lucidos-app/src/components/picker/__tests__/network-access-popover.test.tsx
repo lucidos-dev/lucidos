@@ -22,10 +22,10 @@ function vnodeToText(node: ComponentChildren): string {
 
 const NOOP = () => {};
 
-function editor(bind: string, inherit = true, detected: string | null = null): NetworkEditor {
+function editor(bind: string, detected: string | null = null): NetworkEditor {
   return {
-    config: { gateway_bind: bind, inherit, detected_tailscale_ip: detected },
-    draft: draftFromBind(bind, inherit),
+    config: { gateway_bind: bind, detected_tailscale_ip: detected },
+    draft: draftFromBind(bind),
   };
 }
 
@@ -37,7 +37,6 @@ function render(state: Loadable<NetworkEditor>, saving = false, busy = false) {
       busy,
       onMode: NOOP,
       onAddress: NOOP,
-      onInherit: NOOP,
       onFillDetected: NOOP,
       onRetry: NOOP,
       onCancel: NOOP,
@@ -117,16 +116,16 @@ describe('networkAccessBody: save is explained, never mutely grey', () => {
 
   it('says what is missing when address mode has no usable address', () => {
     const empty: NetworkEditor = {
-      config: { gateway_bind: 'all', inherit: true, detected_tailscale_ip: null },
-      draft: { mode: 'address', address: '', inherit: true },
+      config: { gateway_bind: 'all', detected_tailscale_ip: null },
+      draft: { mode: 'address', address: '' },
     };
     expect(render({ status: 'loaded', data: empty })).toContain('Enter an IP address');
   });
 
   it('offers Save with no reason line once the draft is a valid change', () => {
     const changed: NetworkEditor = {
-      config: { gateway_bind: 'all', inherit: true, detected_tailscale_ip: null },
-      draft: { mode: 'address', address: '100.64.0.1', inherit: true },
+      config: { gateway_bind: 'all', detected_tailscale_ip: null },
+      draft: { mode: 'address', address: '100.64.0.1' },
     };
     const text = render({ status: 'loaded', data: changed });
     expect(text).not.toContain('ws-picker-net-blocked');
@@ -154,7 +153,7 @@ describe('networkAccessBody: save affordance', () => {
   it('offers the detected Tailscale address as click-to-fill when there is one', () => {
     const withIp = render({
       status: 'loaded',
-      data: editor('100.64.0.1', true, '100.64.0.1'),
+      data: editor('100.64.0.1', '100.64.0.1'),
     });
     expect(withIp).toContain('ws-picker-net-detected');
     expect(withIp).toContain('Detected Tailscale');

@@ -60,12 +60,18 @@ import { MarketplacesSection } from './MarketplacesSection';
 import { McpServersPage } from './McpServersPage';
 import { WebhooksPage } from './WebhooksPage';
 import { EventHooksPage } from './EventHooksPage';
-import { MobileAccessPage } from './MobileAccessPage';
+import { GatewayAccessPage, GatewayUpdatesPage, GatewayUsersPage } from './GatewayGroupPages';
 import { usePairedDevices, revokePaired } from './pairedDevices';
 import { pairedRows, pairingIsKnown } from '../../store/actions/pairedDevices';
 import { SectionHeader } from '../shared/SectionHeader';
-import { DeviceUserPicker, UsersPage } from './UsersSection';
-import { RemoteGatewayDevicesSection, useRemoteGatewayLists } from './remoteGatewaySections';
+import { DeviceUserPicker } from './UsersSection';
+import {
+  RemoteGatewayDevicesSection,
+  SettingsGatewaySwitcher,
+  ThisGatewayDevicesSection,
+  useRemoteGatewayLists,
+} from './remoteGatewaySections';
+import { remoteGatewaysPaired, settingsGateway } from '../../store/actions/settingsGateway';
 import { REMOTE_GATEWAY } from '../../utils/basePath';
 import { buildDeviceRows, isUnusedDevice, deviceRowName, deviceRowSummary, submittedDeviceName, type DeviceRowModel } from './deviceList';
 import { LocaleSection } from './LocaleSection';
@@ -738,14 +744,26 @@ export function SettingsView() {
   }
 
   function devicesPage() {
-    if (REMOTE_GATEWAY === null) return devicesSection();
-    return (
-      <>
-        <RemoteGatewayDevicesSection gateway={REMOTE_GATEWAY} />
+    const gateway = settingsGateway.value;
+    if (gateway === REMOTE_GATEWAY && gateway === null) {
+      if (!remoteGatewaysPaired.value) return devicesSection();
+      return (
         <div class="settings-section">
-          <div class="settings-section-title">In this workspace</div>
+          <div class="settings-section-title">On this gateway</div>
           {devicesSection()}
         </div>
+      );
+    }
+    if (gateway === null) return <ThisGatewayDevicesSection />;
+    return (
+      <>
+        <RemoteGatewayDevicesSection gateway={gateway} />
+        {gateway === REMOTE_GATEWAY && (
+          <div class="settings-section">
+            <div class="settings-section-title">In this workspace</div>
+            {devicesSection()}
+          </div>
+        )}
       </>
     );
   }
@@ -809,15 +827,11 @@ export function SettingsView() {
         <CacheKeepAlivePointer />
         <div class="settings-section">
           <div class="settings-section-title" data-search-anchor="coding-agents:intelligence">Intelligence ladders</div>
-          <IntelligenceLinkRow>Which model and effort an agent may pick for Claude Code and Codex</IntelligenceLinkRow>
+          <IntelligenceLinkRow>Which model and effort each coding agent can use</IntelligenceLinkRow>
         </div>
         {repositoriesSection()}
       </>
     );
-  }
-
-  function accessSection() {
-    return <MobileAccessPage />;
   }
 
   function commandSafetySection() {
@@ -1631,14 +1645,14 @@ export function SettingsView() {
       case 'intelligence': return <IntelligencePage />;
       case 'appearance': return appearanceSection();
       case 'memory': return <SystemPage panel="memory" />;
-      case 'devices': return devicesPage();
-      case 'users': return <UsersPage />;
+      case 'devices': return <><SettingsGatewaySwitcher />{devicesPage()}</>;
+      case 'users': return <GatewayUsersPage />;
       case 'accounts': return accountsSection();
       case 'backup': return <SystemPage panel="backup" />;
       case 'coding-agents': return codingAgentsSection();
       case 'locale': return <LocaleSection />;
       case 'marketplaces': return <MarketplacesSection />;
-      case 'access': return accessSection();
+      case 'access': return <GatewayAccessPage />;
       case 'permissions': return permissionsSection();
       case 'mcp': return <McpServersPage />;
       case 'webhooks': return <WebhooksPage />;
@@ -1648,7 +1662,9 @@ export function SettingsView() {
       case 'prompt-footprint': return <SystemPage panel="prompt-footprint" />;
       case 'environment-variables': return <SystemPage panel="environment-variables" />;
       case 'debugging': return <SystemPage panel="debugging" />;
+      case 'developer': return <SystemPage panel="developer" />;
       case 'communication-surfaces': return <SystemPage panel="communication-surfaces" />;
+      case 'updates': return <GatewayUpdatesPage />;
       default: return null;
     }
   }

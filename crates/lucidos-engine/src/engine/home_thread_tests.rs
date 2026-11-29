@@ -1,6 +1,3 @@
-//! One home thread per workspace (ADR 0362, ADR 0411): created once,
-//! unique in the database, and never archived or auto-titled by any emitter.
-
 use super::*;
 use crate::engine::thread_lifecycle::LifecycleViolation;
 use crate::test_support::{setup_test_db, teardown_test_db};
@@ -12,14 +9,11 @@ async fn home_rows(pool: &sqlx::PgPool) -> i64 {
         .unwrap()
 }
 
-/// The key the migration retires, as it was stored: a wire contract.
 const RETIRED_SWITCH: &str = "home_thread_enabled";
 
-/// The migration that retires the switch, run against a seeded workspace.
 const RETIRE_SWITCH_MIGRATION: &str =
     include_str!("../../../lucidos-core/migrations/20261010082810_retire_home_thread_switch.sql");
 
-/// What boot does in a fresh workspace: one Home, and the lookup finds it.
 #[tokio::test]
 async fn boot_creates_the_home_thread_in_a_fresh_workspace() {
     let (pool, db) = setup_test_db().await;
@@ -34,9 +28,6 @@ async fn boot_creates_the_home_thread_in_a_fresh_workspace() {
     teardown_test_db(&db).await;
 }
 
-/// A workspace upgraded from a release with the switch: Home was made hidden
-/// by a threadless call, and the switch was stored off. The migration drops
-/// the switch, and boot then finds the same Home, history and all.
 #[tokio::test]
 async fn the_migration_keeps_an_upgraded_home_and_its_history() {
     let (pool, db) = setup_test_db().await;
@@ -86,7 +77,6 @@ async fn the_migration_keeps_an_upgraded_home_and_its_history() {
     teardown_test_db(&db).await;
 }
 
-/// The id and type of every event on `thread_id`, in order.
 async fn events_on(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<(Uuid, String)> {
     sqlx::query_as("SELECT id, event_type FROM events WHERE thread_id = $1 ORDER BY sequence")
         .bind(thread_id)
@@ -95,7 +85,6 @@ async fn events_on(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<(Uuid, String)> 
         .unwrap()
 }
 
-/// The summary columns a turn or a badge would move.
 async fn summary_of(pool: &sqlx::PgPool, thread_id: Uuid) -> (String, String, i64, bool, String) {
     sqlx::query_as(
         "SELECT status, archive_state, message_count::bigint, has_response, \
@@ -108,10 +97,6 @@ async fn summary_of(pool: &sqlx::PgPool, thread_id: Uuid) -> (String, String, i6
     .unwrap()
 }
 
-/// An unused Home costs nothing (ADR 0411). The calls no thread made still
-/// record on it. But they start no turn and move nothing in its summary. They
-/// give the summary tree nothing to build, so the compactor never calls a
-/// model for it.
 #[tokio::test]
 async fn an_unused_home_costs_nothing() {
     let (pool, db) = setup_test_db().await;
@@ -154,7 +139,6 @@ async fn an_unused_home_costs_nothing() {
     teardown_test_db(&db).await;
 }
 
-/// Boot calls this every time. Only the first call creates a thread.
 #[tokio::test]
 async fn ensuring_the_home_thread_twice_creates_one() {
     let (pool, db) = setup_test_db().await;
@@ -181,8 +165,6 @@ async fn ensuring_the_home_thread_twice_creates_one() {
     teardown_test_db(&db).await;
 }
 
-/// A second `HomeThreadCreated` is refused by the database marker, and the
-/// refusal leaves no event behind: the log never records two homes.
 #[tokio::test]
 async fn a_second_home_thread_is_refused_and_leaves_no_event() {
     let (pool, db) = setup_test_db().await;
@@ -214,8 +196,6 @@ async fn a_second_home_thread_is_refused_and_leaves_no_event() {
     teardown_test_db(&db).await;
 }
 
-/// Every archive path ends in a `ThreadArchived` emit, and the bus refuses
-/// that emit on the home thread. The row stays in the inbox.
 #[tokio::test]
 async fn the_bus_refuses_to_archive_the_home_thread() {
     let (pool, db) = setup_test_db().await;
@@ -255,9 +235,6 @@ async fn title_of(pool: &sqlx::PgPool, thread_id: Uuid) -> String {
         .unwrap()
 }
 
-/// Only the user names the home thread. The bus refuses a generated title,
-/// whoever emits it, and a rename by hand lands and stays. A generated title
-/// after the rename is refused too, so the user's name survives.
 #[tokio::test]
 async fn the_home_thread_takes_a_rename_and_refuses_a_generated_title() {
     let (pool, db) = setup_test_db().await;

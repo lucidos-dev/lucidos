@@ -1,6 +1,3 @@
-//! The keep-alive selection (I5), its keep-warm filter, and the schedule read
-//! back from persisted events alone (I10).
-
 use super::super::wait_durations::{LocalStart, WaitSample};
 use super::*;
 use crate::core::event_subscription::EventSubscription;
@@ -18,8 +15,6 @@ fn now() -> DateTime<Utc> {
 
 const MINUTE: f64 = 60.0;
 
-/// A thread the selection beats: idle Claude Code on a 5-minute cache, a
-/// keep-warm wait armed ten minutes ago, the last request 240 s ago, no beat.
 fn due() -> Candidate {
     Candidate {
         agent: Agent::ClaudeCode,
@@ -46,7 +41,6 @@ fn due() -> Candidate {
     }
 }
 
-/// [`due`] on a 1-hour cache, its last request 3310 s ago.
 fn due_on_the_hour() -> Candidate {
     Candidate {
         cache_ttl: CacheTtl::Reported(CacheLifetime::OneHour),
@@ -55,8 +49,6 @@ fn due_on_the_hour() -> Candidate {
     }
 }
 
-/// A session parked on a question card it asked about with the request 240 s
-/// ago. Its session still holds the thread, and a copy would share its prefix.
 fn parked() -> Candidate {
     Candidate {
         claim: ThreadClaim::Busy,
@@ -77,7 +69,6 @@ fn kinds(kinds: &[&str]) -> KeepWarmKinds {
     KeepWarmKinds::of(kinds.iter().copied()).expect("keep-warm kinds")
 }
 
-/// Where a TTL's beat window starts, in seconds.
 fn window_start(ttl: CacheLifetime) -> f64 {
     *ttl.beat_window(BeatStart::Cold).start()
 }
@@ -86,12 +77,10 @@ fn skip(reason: SkipReason) -> Beat {
     Beat::Skip(reason)
 }
 
-/// The verdict under the reread cap, which most cases here pin.
 fn decide(c: &Candidate) -> Beat {
     super::decide(c, GiveUpRule::PingPlan)
 }
 
-/// The status under the reread cap.
 fn status(c: &Candidate, at: &Anchors, spent: Spent) -> CacheKeepAliveStatus {
     super::status(
         c,
@@ -106,8 +95,6 @@ fn after_secs(at: DateTime<Utc>, secs: f64) -> DateTime<Utc> {
     at + Duration::milliseconds((secs * 1000.0).round() as i64)
 }
 
-/// `c` with the agent's expected wake, stated `stated` seconds into its wait,
-/// of a wake `expected` seconds after that.
 fn expecting(c: Candidate, stated: f64, expected: f64, asked_again: ReEstimate) -> Candidate {
     let wait_began = secs_before_now(waiting_secs(&c).expect("a wait"));
     let stated_at = after_secs(wait_began, stated);
@@ -125,7 +112,6 @@ fn expecting(c: Candidate, stated: f64, expected: f64, asked_again: ReEstimate) 
     }
 }
 
-/// How long after the wait began a run gives up under `rule`.
 fn give_up_after_secs(c: &Candidate, rule: GiveUpRule) -> Option<f64> {
     super::plan(c, rule).map(|plan| plan.give_up_after_secs)
 }
@@ -156,8 +142,6 @@ fn a_changed_model_or_effort_stops_every_route() {
     }
 }
 
-/// No route beats a trigger thread nobody has written in: not a resume, a
-/// session copy, nor either Lucidos Agent prefill.
 #[test]
 fn an_unattended_trigger_gets_no_beat_on_any_route() {
     for (route, candidate) in [
@@ -272,7 +256,6 @@ fn every_condition_can_stop_a_beat() {
     }
 }
 
-/// The window's edges and the cut-off's edge, each just inside and just out.
 #[test]
 fn the_window_and_the_cut_off_hold_at_their_boundaries() {
     let at = |secs: f64| Candidate {
@@ -292,9 +275,6 @@ fn the_window_and_the_cut_off_hold_at_their_boundaries() {
     assert!(decide(&beaten(230.0)) == Beat::Send(BeatRoute::Resume));
 }
 
-/// The budget in beats is the write rate over the read rate of the session's
-/// model and TTL. The engine gives up that many beat windows after the wait
-/// began.
 #[test]
 fn the_budget_is_the_rewrite_cost_in_beats() {
     let secs = |model: &str, ttl: CacheLifetime| {
@@ -330,7 +310,6 @@ fn the_budget_is_the_rewrite_cost_in_beats() {
     }
 }
 
-/// An unknown model gives the shortest budget there is.
 #[test]
 fn an_unknown_model_gets_the_shortest_budget() {
     let unknown = Candidate {
@@ -346,8 +325,6 @@ fn an_unknown_model_gets_the_shortest_budget() {
     assert_eq!(decide(&waiting(budget + 0.1)), skip(SkipReason::PastCutOff));
 }
 
-/// The cut-off's edge for each TTL, just inside and just out. Each budget is
-/// beats times the window start.
 #[test]
 fn the_cut_off_holds_at_the_budget() {
     let cases = [
@@ -383,8 +360,6 @@ fn the_cut_off_holds_at_the_budget() {
     }
 }
 
-/// A session whose model pays a higher rewrite share beats for longer, and
-/// the same session gives up sooner at standard prices.
 #[test]
 fn the_budget_follows_the_sessions_model() {
     let waiting = |model: &str| Candidate {
@@ -401,8 +376,6 @@ fn the_budget_follows_the_sessions_model() {
     );
 }
 
-/// A 1-hour cache beats once, just under the hour, and never in the 5-minute
-/// window. An unknown TTL never beats: no window can be timed.
 #[test]
 fn the_window_follows_the_reported_ttl() {
     let hour = |secs: f64| Candidate {
@@ -451,7 +424,6 @@ fn the_window_follows_the_reported_ttl() {
     assert!(decide(&beaten(3300.0)) == Beat::Send(BeatRoute::Resume));
 }
 
-/// Working children are the second trigger, and the later start wins.
 #[test]
 fn children_keep_a_parent_warm_and_the_later_start_wins() {
     let parent = Candidate {
@@ -485,11 +457,6 @@ fn children_keep_a_parent_warm_and_the_later_start_wins() {
     );
 }
 
-/// A child parked on the user stops its parent's beats. Its answer restarts
-/// them only while the parent's last request is young enough to reach the
-/// window. Otherwise the cache has expired and the final wake pays the one
-/// re-write. Each case is when the answer arrives, in seconds after the
-/// parent's last request started, and the tick that beats first.
 #[test]
 fn an_answer_restarts_the_beats_only_while_the_parents_cache_is_warm() {
     for ttl in [CacheLifetime::FiveMinutes, CacheLifetime::OneHour] {
@@ -525,8 +492,6 @@ fn an_answer_restarts_the_beats_only_while_the_parents_cache_is_warm() {
     }
 }
 
-// --- A session parked on a card (I1, I2) ---
-
 fn parked_for(secs: f64) -> Candidate {
     Candidate {
         parked: parked().parked.map(|p| Parked { secs, ..p }),
@@ -547,8 +512,6 @@ fn a_parked_session_beats_through_a_copy() {
     assert_eq!(decide(&permission), Beat::Send(BeatRoute::SessionCopy));
 }
 
-/// Whatever its ages, a parked session is never resumed: a turn would
-/// supersede its card (ADR 0082).
 #[test]
 fn a_parked_session_is_never_resumed() {
     for parked_secs in (0..=200).map(|m| f64::from(m) * MINUTE) {
@@ -622,9 +585,6 @@ fn every_condition_can_stop_a_parked_beat() {
     }
 }
 
-/// A parked wait gives up at half the reread cap, timed from the
-/// request that asked. Human answers thin out with time, so later beats mostly
-/// pay for cards nobody answers.
 #[test]
 fn a_parked_wait_gives_up_at_half_the_reread_cap() {
     let cases = [
@@ -648,8 +608,6 @@ fn a_parked_wait_gives_up_at_half_the_reread_cap() {
     }
 }
 
-/// A parked plan reports its own cap source, and never ends at an estimate,
-/// so no card waits on a re-estimate (I11).
 #[test]
 fn a_parked_plan_names_half_the_reread_cap_and_never_an_estimate() {
     for c in [parked(), lucidos_on_its_card()] {
@@ -669,7 +627,6 @@ fn a_parked_plan_names_half_the_reread_cap_and_never_an_estimate() {
     assert!(!awaits_re_estimate(&learning, plan), "a learned cap");
 }
 
-/// A learned cap of `pings`, from 40 cards asked 10:00 to 15:00.
 fn learned_cap(pings: u32) -> LearnedCap {
     LearnedCap {
         pings,
@@ -679,8 +636,6 @@ fn learned_cap(pings: u32) -> LearnedCap {
     }
 }
 
-/// The kinds the frozen-cap lookup matches are the stored `kind` of exactly
-/// the sources [`ParkedCap::of_source`] accepts.
 #[test]
 fn the_parked_cap_kinds_are_the_parked_sources() {
     let kind = |source: CapSource| serde_json::to_value(source).unwrap()["kind"].clone();
@@ -707,7 +662,6 @@ fn the_parked_cap_kinds_are_the_parked_sources() {
     }
 }
 
-/// [`parked`] on a learned cap of `pings`, none sent yet.
 fn parked_learning(pings: u32) -> Candidate {
     Candidate {
         parked: parked().parked.map(|p| Parked {
@@ -718,8 +672,6 @@ fn parked_learning(pings: u32) -> Candidate {
     }
 }
 
-/// [`parked_learning`] with `sent` pings out, `secs` into its wait and
-/// `since_request` after the last refresh.
 fn learning_at(pings: u32, sent: u32, secs: f64, since_request: f64) -> Candidate {
     let c = parked_learning(pings);
     Candidate {
@@ -733,9 +685,6 @@ fn learning_at(pings: u32, sent: u32, secs: f64, since_request: f64) -> Candidat
     }
 }
 
-/// A learned plan gives up a window's width after its last ping is due,
-/// counted from the last refresh. One of two pings out, refreshed 250 s into
-/// the wait: one more beat, then the window's width.
 #[test]
 fn a_learned_plan_gives_up_a_window_after_its_last_ping_is_due() {
     let plan = plan(&learning_at(2, 1, 300.0, 50.0), GiveUpRule::PingPlan).expect("a plan");
@@ -752,10 +701,6 @@ fn a_learned_plan_gives_up_a_window_after_its_last_ping_is_due() {
     );
 }
 
-/// A learned cap of c sends exactly c pings (I6), however late each beat
-/// lands. Beat k comes with k - 1 sent, early or late in its window, after
-/// earlier beats that each drifted 26 s. With c sent, the next window opens
-/// past the give-up time.
 #[test]
 fn a_learned_cap_of_c_sends_c_pings() {
     let every = window_start(CacheLifetime::FiveMinutes);
@@ -785,9 +730,6 @@ fn a_learned_cap_of_c_sends_c_pings() {
     }
 }
 
-/// [`decide`] and [`status`] read one learned plan (I1): the card's give-up
-/// time is the tick's cut-off, and the stopped run names its cap. Two of three
-/// pings are out, the last refresh 500 s into the wait.
 #[test]
 fn a_learned_runs_give_up_time_is_the_time_decide_stops_at() {
     let at = |secs: f64| learning_at(3, 2, secs, secs - 500.0);
@@ -819,9 +761,6 @@ fn a_learned_runs_give_up_time_is_the_time_decide_stops_at() {
     assert_eq!(cap_source, source);
 }
 
-/// The last ping may land after the cut-off it was sent under. Once it
-/// counts, the give-up time is its own refresh, already past, so the stopped
-/// run stays stopped (I5).
 #[test]
 fn a_late_last_ping_never_reopens_a_stopped_run() {
     let in_flight = learning_at(3, 2, 500.0 + 270.0, 270.0);
@@ -838,8 +777,6 @@ fn a_late_last_ping_never_reopens_a_stopped_run() {
     ));
 }
 
-/// A learned cap of none sends no ping, and the card says the plan, not a
-/// fault, stopped it (I9).
 #[test]
 fn a_learned_cap_of_none_reads_past_give_up_time() {
     let c = learning_at(0, 0, 80.0, 80.0);
@@ -853,8 +790,6 @@ fn a_learned_cap_of_none_reads_past_give_up_time() {
     );
 }
 
-/// Once a parked wait's status recorded its odds, a rebuilt history never
-/// recounts them (I8), on a learned cap or half the reread cap.
 #[test]
 fn a_parked_waits_recorded_odds_stay_as_recorded() {
     let recorded = CapOdds {
@@ -883,8 +818,6 @@ fn a_parked_waits_recorded_odds_stay_as_recorded() {
     }
 }
 
-/// A learned cap's odds count the cards of the hours that set it, not the
-/// whole history (I8).
 #[test]
 fn a_learned_caps_odds_count_its_own_hours() {
     let evening = |secs: f64| WaitSample {
@@ -924,7 +857,6 @@ fn a_learned_caps_odds_count_its_own_hours() {
     );
 }
 
-/// `off` beats nothing, on any wait.
 #[test]
 fn off_beats_nothing() {
     let working = Candidate {
@@ -943,8 +875,6 @@ fn off_beats_nothing() {
     }
 }
 
-/// The type is the one of the wait the clock measures: the card when parked,
-/// else the newer of the event wait and the working children.
 #[test]
 fn the_wait_type_is_the_measured_waits() {
     let bash = WaitType::Events(kinds(&["BackgroundBashCompleted"]));
@@ -1015,8 +945,6 @@ fn the_catalog_default_is_off() {
     assert_eq!(CacheKeepAliveMode::parse(value), CacheKeepAliveMode::Off);
 }
 
-/// The intermediate mode merge converts retired values to on before the later
-/// upgrade reset turns them off. Replay only that intermediate step here.
 #[tokio::test]
 async fn the_intermediate_merge_converts_retired_modes_to_on() {
     const MERGE: &str = include_str!(
@@ -1054,7 +982,6 @@ async fn the_intermediate_merge_converts_retired_modes_to_on() {
     teardown_test_db(&db_name).await;
 }
 
-/// Pins the stored values, a wire contract the migration writes.
 #[test]
 fn the_catalog_lists_off_and_on() {
     assert_eq!(CACHE_KEEP_ALIVE_MODES, ["on", "off"]);
@@ -1110,8 +1037,6 @@ fn only_a_wait_on_keep_warm_kinds_alone_counts() {
     );
 }
 
-/// The newest keep-warm wait names the wait type, whatever the older ones
-/// watch. Two waits on the same kinds share a type, in any order.
 #[test]
 fn the_newest_keep_warm_wait_names_the_kinds() {
     let lock = wait_on(&["E2ELockReleased"], 9);
@@ -1123,9 +1048,6 @@ fn the_newest_keep_warm_wait_names_the_kinds() {
     assert_eq!(KeepWarmKinds::of([]), None, "a wait on nothing");
 }
 
-/// Each kind must be one a wait can hold. The two lock releases are domain
-/// events the e2e and suite scripts emit, which the validator accepts as names
-/// it does not own.
 #[test]
 fn every_keep_warm_kind_is_one_a_wait_can_hold() {
     use crate::core::event_subscription::{validate_subscribable_event_type, SubscriptionSurface};
@@ -1135,7 +1057,6 @@ fn every_keep_warm_kind_is_one_a_wait_can_hold() {
     }
 }
 
-/// SQL reads a keep-alive anchor by this constant, so it must be the tag.
 #[test]
 fn the_reason_kind_constant_is_the_serde_tag() {
     let tagged = serde_json::to_value(EngineReason::CacheKeepAlive).expect("serializes");
@@ -1177,7 +1098,6 @@ fn capture(
     }
 }
 
-/// A main-session turn capture that reports an input size, as every real one does.
 fn turn_capture(duration_ms: u64) -> ThreadEvent {
     let usage = crate::engine::ApiUsage {
         input_tokens: 1,
@@ -1186,8 +1106,6 @@ fn turn_capture(duration_ms: u64) -> ThreadEvent {
     capture("claude-opus-5-5", duration_ms, Some(usage), None)
 }
 
-/// A turn capture that wrote `written` tokens to the cache, `written_1h` of
-/// them to the 1-hour cache, for the session or for a sub-agent.
 fn capture_writing(written: u32, written_1h: u32, sub_agent: bool) -> ThreadEvent {
     capture_writing_on("claude-opus-5-5", written, written_1h, sub_agent)
 }
@@ -1208,9 +1126,6 @@ fn capture_writing_on(model: &str, written: u32, written_1h: u32, sub_agent: boo
     )
 }
 
-/// The TTL is the latest session write's, read back from the events alone. A
-/// read-only request and a sub-agent's write leave it as it was. A write
-/// with no split makes it Unknown.
 #[tokio::test]
 async fn the_ttl_comes_from_the_latest_session_write() {
     let (pool, db_name) = setup_test_db().await;
@@ -1287,9 +1202,6 @@ async fn the_ttl_comes_from_the_latest_session_write() {
     teardown_test_db(&db_name).await;
 }
 
-/// The model is the one that wrote the decisive cache entry: the latest
-/// session write, whatever model wrote the earlier ones. A read-only request
-/// and a sub-agent's write leave it as it was.
 #[tokio::test]
 async fn the_model_comes_from_the_latest_session_write() {
     let (pool, db_name) = setup_test_db().await;
@@ -1400,9 +1312,6 @@ async fn a_persisted_model_switch_cannot_beat_the_previous_models_cache() {
     teardown_test_db(&db_name).await;
 }
 
-/// After a restart the in-memory beat map is empty, so the schedule must come
-/// back from the events alone: the request's start is the capture's `created`
-/// minus its duration, and the real idle is the latest `CodingAgentIdled`.
 #[tokio::test]
 async fn the_schedule_comes_back_from_persisted_events() {
     let (pool, db_name) = setup_test_db().await;
@@ -1454,8 +1363,6 @@ async fn set_status(pool: &sqlx::PgPool, thread_id: Uuid, status: ThreadStatus) 
         .unwrap();
 }
 
-/// A parent's children read back as parked while every active one waits on
-/// the user, and as working the moment one of them runs again.
 #[tokio::test]
 async fn a_child_counts_as_working_only_while_it_runs() {
     let (pool, db_name) = setup_test_db().await;
@@ -1501,9 +1408,6 @@ async fn a_child_counts_as_working_only_while_it_runs() {
     teardown_test_db(&db_name).await;
 }
 
-/// A child idles for a few seconds between two successor sessions. The
-/// parent's wait goes on through that gap, so its status is neither cleared
-/// nor written again at every handoff.
 #[tokio::test]
 async fn a_child_between_successor_sessions_still_works() {
     let (pool, db_name) = setup_test_db().await;
@@ -1563,8 +1467,6 @@ async fn a_child_between_successor_sessions_still_works() {
     teardown_test_db(&db_name).await;
 }
 
-/// A wait on children began at the parent's first real idle after the newest
-/// working child was spawned. A later real turn moves the run, not the wait.
 #[tokio::test]
 async fn a_real_turn_mid_wait_moves_no_wait_on_children() {
     let (pool, db_name) = setup_test_db().await;
@@ -1615,8 +1517,6 @@ async fn a_real_turn_mid_wait_moves_no_wait_on_children() {
     teardown_test_db(&db_name).await;
 }
 
-/// A `no-wake` child's clean finish never wakes its parent, so it keeps
-/// nobody warm.
 #[tokio::test]
 async fn a_no_wake_child_keeps_nobody_warm() {
     let (pool, db_name) = setup_test_db().await;
@@ -1678,13 +1578,10 @@ async fn a_no_wake_child_keeps_nobody_warm() {
     teardown_test_db(&db_name).await;
 }
 
-// --- The cache keep-alive status (I3, I4, I6) ---
-
 fn secs_before_now(secs: f64) -> DateTime<Utc> {
     now() - Duration::milliseconds((secs * 1000.0) as i64)
 }
 
-/// The anchors a candidate's ages were measured from, at [`now`].
 fn anchors_of(c: &Candidate) -> Anchors {
     let children_wait_began_at = match c.children {
         ActiveChildren::Working { wait_secs } => Some(secs_before_now(wait_secs)),
@@ -1699,7 +1596,6 @@ fn anchors_of(c: &Candidate) -> Anchors {
     }
 }
 
-/// What a status says, without its numbers.
 #[derive(Debug, PartialEq)]
 enum StatusKind {
     Warming,
@@ -1718,10 +1614,6 @@ fn kind_of(status: &CacheKeepAliveStatus) -> StatusKind {
     }
 }
 
-/// The status each verdict must come with. A skip that only waits for the
-/// next beat keeps the thread warming. A claim hides the rest of the verdict,
-/// so a busy thread takes the status of its free twin, unless a parked session
-/// holds it.
 fn status_kind_for(rule: GiveUpRule, c: &Candidate, beat: &Beat) -> StatusKind {
     use CacheKeepAliveNotKeptReason as Reason;
     if matches!(rule, GiveUpRule::Off) {
@@ -1742,10 +1634,7 @@ fn status_kind_for(rule: GiveUpRule, c: &Candidate, beat: &Beat) -> StatusKind {
         | Beat::Skip(
             SkipReason::NoRequestYet | SkipReason::OutsideWindow | SkipReason::BeatInFlight,
         ) => StatusKind::Warming,
-        // The agreement test spends no beat, and a run that never pinged
-        // never reads stopped.
         Beat::Skip(SkipReason::PastCutOff) => StatusKind::NotKept(Reason::PastGiveUpTime),
-        // The run warms on while its one re-estimate is due or under way.
         Beat::Skip(SkipReason::PlanRanOut) => StatusKind::Warming,
         Beat::Skip(SkipReason::WakePastCap) => StatusKind::NotKept(Reason::WakePastRereadCap),
         Beat::Skip(SkipReason::ChildrenAwaitingUser) => {
@@ -1766,6 +1655,7 @@ fn status_kind_for(rule: GiveUpRule, c: &Candidate, beat: &Beat) -> StatusKind {
             StatusKind::NotKept(Reason::Restarted)
         }
         Beat::Skip(SkipReason::Codex) => StatusKind::NotKept(Reason::Codex),
+        Beat::Skip(SkipReason::Pi) => StatusKind::NotKept(Reason::Pi),
         Beat::Skip(SkipReason::UnattendedTrigger) => StatusKind::NotKept(Reason::UnattendedTrigger),
         Beat::Skip(SkipReason::Disabled) => StatusKind::NotKept(Reason::Off),
         Beat::Skip(SkipReason::AwaitingUser | SkipReason::NothingToWaitFor) => {
@@ -1774,7 +1664,6 @@ fn status_kind_for(rule: GiveUpRule, c: &Candidate, beat: &Beat) -> StatusKind {
     }
 }
 
-/// One candidate per verdict `decide` can reach.
 fn one_candidate_per_verdict() -> Vec<Candidate> {
     let working = ActiveChildren::Working {
         wait_secs: 20.0 * MINUTE,
@@ -1891,8 +1780,6 @@ fn one_candidate_per_verdict() -> Vec<Candidate> {
     ]
 }
 
-/// The status and the beat read the same inputs, so they agree on every
-/// verdict: the panel never says "kept warm" once the engine stopped (I3).
 #[test]
 fn the_status_agrees_with_the_beat_on_every_verdict() {
     let mut reached = Vec::new();
@@ -1916,8 +1803,6 @@ fn the_status_agrees_with_the_beat_on_every_verdict() {
     assert_eq!(reached.len(), 28, "every verdict is covered: {reached:?}");
 }
 
-/// A warming status dates everything from the database's own stamps: the wait
-/// start, the stop at the reread cap, and the next beat's window.
 #[test]
 fn a_warming_status_dates_the_run_from_its_anchors() {
     let c = due();
@@ -1954,7 +1839,6 @@ fn a_warming_status_dates_the_run_from_its_anchors() {
     );
 }
 
-/// Past the budget the status says when the engine stopped, with what it spent.
 #[test]
 fn a_stopped_status_says_when_the_budget_ran_out() {
     let c = Candidate {
@@ -1984,8 +1868,6 @@ fn a_stopped_status_says_when_the_budget_ran_out() {
     );
 }
 
-/// The ages drift between ticks, the anchors do not, so a second tick builds
-/// the same status and the sync writes nothing new (I4).
 #[test]
 fn the_status_does_not_move_with_the_clock() {
     let c = due();
@@ -2010,9 +1892,6 @@ fn since_and_give_up(status: &CacheKeepAliveStatus) -> (DateTime<Utc>, DateTime<
     (since, give_up_at)
 }
 
-/// A real idle after the wait began starts a new run, but leaves the give-up
-/// time where the wait put it. An idle before the wait began changes nothing.
-/// Both hold for a wait on events and a wait on children.
 #[test]
 fn a_real_idle_mid_wait_starts_a_run_but_keeps_the_give_up_time() {
     let on_children = Candidate {
@@ -2067,7 +1946,6 @@ fn keep_alive_anchor() -> ThreadEvent {
     }
 }
 
-/// A ping's call: Opus 5.5 rereading `read` cached tokens.
 fn ping_capture(read: u32, api_call_id: &str) -> ThreadEvent {
     let ThreadEvent::ContextCaptured {
         producer,
@@ -2140,8 +2018,6 @@ async fn seed_ping(bus: &EventBus, thread_id: Uuid, read: u32, frames: usize) ->
     anchor
 }
 
-/// The spend counts the pings since the wait began and prices each call once,
-/// however many frames it recorded.
 #[tokio::test]
 async fn the_spend_counts_the_pings_since_the_wait_began() {
     let (pool, db_name) = setup_test_db().await;
@@ -2206,9 +2082,6 @@ async fn status_events(pool: &sqlx::PgPool, thread_id: Uuid) -> i64 {
     .unwrap()
 }
 
-/// The sync writes a status once, writes nothing while it holds, and ends it
-/// when the thread stops being a candidate. None of it moves
-/// the thread's recency (I1, I6).
 #[tokio::test]
 async fn the_status_is_written_on_change_and_cleared_when_the_wait_ends() {
     let (pool, db_name) = setup_test_db().await;
@@ -2309,8 +2182,6 @@ async fn the_status_is_written_on_change_and_cleared_when_the_wait_ends() {
     teardown_test_db(&db_name).await;
 }
 
-/// A tick that read a parked card opens no run once the card is answered.
-/// No warming status lands under the turn that resumed.
 #[tokio::test]
 async fn an_answered_card_opens_no_run() {
     let (pool, db_name) = setup_test_db().await;
@@ -2356,18 +2227,12 @@ async fn an_answered_card_opens_no_run() {
     teardown_test_db(&db_name).await;
 }
 
-// --- How a run ends (I6, I7) ---
-
-/// A run that pinged ends with its span and its price. A run that never pinged
-/// ends at once, with no saving. An ended status is closed: the next tick
-/// leaves it alone.
 #[tokio::test]
 async fn a_run_that_pinged_ends_and_stays_ended() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let thread_id = Uuid::new_v4();
     start_cc_session(&bus, thread_id, "claude-code/ends", None).await;
-    // Idle, so the close owes no wake in flight.
     set_status(&pool, thread_id, ThreadStatus::Idle).await;
     let c = due();
     let warming = |beats| {
@@ -2440,8 +2305,6 @@ async fn a_run_that_pinged_ends_and_stays_ended() {
     teardown_test_db(&db_name).await;
 }
 
-/// Place the thread's keep-alive anchors and captures, in the order they were
-/// written, at these ages in seconds.
 async fn place_pings_and_captures(pool: &sqlx::PgPool, thread_id: Uuid, ages_secs: &[f64]) {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM events WHERE thread_id = $1 \
@@ -2452,7 +2315,6 @@ async fn place_pings_and_captures(pool: &sqlx::PgPool, thread_id: Uuid, ages_sec
     .await
     .unwrap();
     assert_eq!(ids.len(), ages_secs.len(), "one age per event");
-    // One statement reads one `now()`, so a gap between two ages is exact.
     sqlx::query(
         "UPDATE events e SET created = now() - make_interval(secs => a.secs) \
            FROM unnest($1::uuid[], $2::float8[]) AS a(id, secs) WHERE e.id = a.id",
@@ -2464,8 +2326,6 @@ async fn place_pings_and_captures(pool: &sqlx::PgPool, thread_id: Uuid, ages_sec
     .unwrap();
 }
 
-/// What the run that began `began_secs` ago ended with, once its events sit at
-/// `ages_secs`.
 async fn run_end_of(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -2481,19 +2341,14 @@ async fn run_end_of(
     read_run_end(pool, thread_id, since, 118_000).await.unwrap()
 }
 
-/// The saving is claimed only for a warm wake that read the cache. It is zero
-/// when the cache would not have expired without the pings. A ping's own turn
-/// is no real request, and a frame of the wake's own call is no refresh (I7).
 #[tokio::test]
 async fn the_saving_is_claimed_only_for_a_warm_wake() {
     let priced =
         reread_usd(118_000, "claude-opus-5-5", CacheLifetime::FiveMinutes).expect("priced");
     struct Case {
         label: &'static str,
-        /// The last real request's age, then the first ping's anchor and capture.
         before_pings: [f64; 3],
         last_ping_age: f64,
-        /// The wake's frames as (cache read, age).
         frames: &'static [(u32, f64)],
         input_tokens: u32,
         saved: Option<f64>,
@@ -2600,8 +2455,6 @@ async fn the_saving_is_claimed_only_for_a_warm_wake() {
     teardown_test_db(&db_name).await;
 }
 
-/// A run that pinged ends when its thread waits on nothing, or starts another
-/// wait, though it never stopped being a candidate. The ended status stays.
 #[tokio::test]
 async fn a_run_ends_when_its_thread_moves_on_without_leaving_the_selection() {
     let (pool, db_name) = setup_test_db().await;
@@ -2665,7 +2518,6 @@ async fn a_run_ends_when_its_thread_moves_on_without_leaving_the_selection() {
         "an ended status stays"
     );
 
-    // Another wait of the same thread: the old run ends, then the new one warms.
     let newer = Candidate {
         keep_warm_wait_secs: Some(60.0),
         ..due()
@@ -2699,9 +2551,6 @@ async fn a_run_ends_when_its_thread_moves_on_without_leaving_the_selection() {
     teardown_test_db(&db_name).await;
 }
 
-/// A run that pinged ends whenever the engine stops keeping its wait warm,
-/// though the wait goes on: the workspace mode turned off, or a recorded
-/// `not_kept`. A recorded reason follows the ended status (ADR 0563).
 #[tokio::test]
 async fn a_run_that_pinged_ends_when_its_pings_stop_mid_wait() {
     let restarted = Candidate {
@@ -2783,8 +2632,6 @@ async fn a_run_that_pinged_ends_when_its_pings_stop_mid_wait() {
     }
 }
 
-/// A run whose thread left the selection for its wake stays open until the
-/// wake's capture lands, so its end carries the wake's start (I7).
 #[tokio::test]
 async fn a_close_waits_for_the_wake_capture_while_the_thread_runs() {
     let (pool, db_name) = setup_test_db().await;
@@ -2849,9 +2696,6 @@ fn beat_idle() -> ThreadEvent {
     idle
 }
 
-/// A real turn mid-wait ends the run with what it spent, and the agent's next
-/// idle opens a new run that has spent nothing. A beat's own idle never opens
-/// one.
 #[tokio::test]
 async fn a_real_turn_mid_wait_ends_the_run_and_opens_the_next() {
     let (pool, db_name) = setup_test_db().await;
@@ -2914,8 +2758,6 @@ async fn a_real_turn_mid_wait_ends_the_run_and_opens_the_next() {
         "the run starts at the arming turn's idle, and the beats' idles move nothing: {first:?}"
     );
 
-    // The user writes: a real turn reads the warm cache, then the agent idles
-    // with the wait still armed.
     seed_thread_event(&bus, thread_id, turn_capture(1_000)).await;
     place_pings_and_captures(&pool, thread_id, &[480.0, 479.0, 240.0, 239.0, 60.0]).await;
     let user_idle = seed_thread_event(&bus, thread_id, real_idle()).await;
@@ -2944,8 +2786,6 @@ async fn a_real_turn_mid_wait_ends_the_run_and_opens_the_next() {
     teardown_test_db(&db_name).await;
 }
 
-/// A thread whose warming run of 2 pings ended because its only child asked
-/// the user, so the wait was on nobody.
 struct EndedByChild {
     pool: sqlx::PgPool,
     db_name: String,
@@ -3037,7 +2877,6 @@ impl EndedByChild {
     }
 }
 
-/// The only child asks the user, so the wait is on nobody.
 fn on_the_user() -> Candidate {
     Candidate {
         keep_warm_wait_secs: None,
@@ -3046,13 +2885,9 @@ fn on_the_user() -> Candidate {
     }
 }
 
-/// A run that ended keeps its pings. When the same wait resumes past its
-/// budget, with no real turn between, nothing reopens it as stopped: its pings
-/// were reported once, in the ended status.
 #[tokio::test]
 async fn a_resumed_wait_never_reopens_an_ended_run_as_stopped() {
     let fixture = EndedByChild::new().await;
-    // The user answers long after the budget, and the child works again.
     let resumed = Candidate {
         keep_warm_wait_secs: Some(10.0 * 60.0 * MINUTE),
         ..due()
@@ -3073,8 +2908,6 @@ async fn a_resumed_wait_never_reopens_an_ended_run_as_stopped() {
     fixture.teardown().await;
 }
 
-/// When the same wait resumes within its budget, the run it opens reports
-/// only its own pings, while warming and when it ends.
 #[tokio::test]
 async fn a_resumed_run_ends_with_only_its_own_pings() {
     let fixture = EndedByChild::new().await;
@@ -3109,15 +2942,10 @@ fn kind_of_warming_or_ended(status: &Option<CacheKeepAliveStatus>) -> &'static s
     }
 }
 
-// --- The migration to one grammar (I2) ---
-
-/// The shipped file, so there is no second copy that can drift.
 const ONE_GRAMMAR_MIGRATION: &str = include_str!(
     "../../../../lucidos-core/migrations/20261023203722_keep_alive_status_one_grammar.sql"
 );
 
-/// One stored status event in the shape the engine wrote before the one
-/// grammar, `null` for a clear.
 async fn insert_old_status(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -3147,8 +2975,6 @@ fn old_warming(since: &str, beats: u32) -> serde_json::Value {
     })
 }
 
-/// The statuses of a thread's events, oldest first, each read back as the
-/// engine reads it.
 async fn status_history(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<Option<CacheKeepAliveStatus>> {
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(
         "SELECT payload->'status' FROM events \
@@ -3164,10 +2990,6 @@ async fn status_history(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<Option<Cach
         .collect()
 }
 
-/// A turned-off run, an ended run and a swapped run take the new shape. A clear
-/// after a run that never pinged, a stopped or turned-off run, or with no run
-/// before it stays a clear. The projection follows the newest event, and a second run
-/// of the file changes nothing.
 #[tokio::test]
 async fn the_migration_says_what_the_old_events_meant() {
     let (pool, db_name) = setup_test_db().await;
@@ -3312,13 +3134,9 @@ async fn the_migration_says_what_the_old_events_meant() {
     teardown_test_db(&db_name).await;
 }
 
-/// The follow-up migration, the shipped file.
 const TURNED_OFF_NEVER_ENDS_MIGRATION: &str =
     include_str!("../../../../lucidos-core/migrations/20261024061334_keep_alive_status_turned_off_never_ends.sql");
 
-/// A turn-off followed by other `not_kept` rows before the clear stays a clear
-/// once both migrations ran. A run that lost its warmth for another reason
-/// still ends. A second run of the follow-up changes nothing.
 #[tokio::test]
 async fn a_turned_off_run_never_ends_after_both_migrations() {
     let (pool, db_name) = setup_test_db().await;
@@ -3367,8 +3185,6 @@ async fn a_turned_off_run_never_ends_after_both_migrations() {
     teardown_test_db(&db_name).await;
 }
 
-// --- A parked session, read back from events ---
-
 async fn age(pool: &sqlx::PgPool, event_id: Uuid, secs: f64) {
     sqlx::query("UPDATE events SET created = now() - make_interval(secs => $2) WHERE id = $1")
         .bind(event_id)
@@ -3378,7 +3194,6 @@ async fn age(pool: &sqlx::PgPool, event_id: Uuid, secs: f64) {
         .unwrap();
 }
 
-/// What a copy beat records: a capture under its own purpose.
 fn copy_capture(duration_ms: u64) -> ThreadEvent {
     let mut event = turn_capture(duration_ms);
     if let ThreadEvent::ContextCaptured { purpose, .. } = &mut event {
@@ -3397,6 +3212,7 @@ fn question_asked() -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 
@@ -3422,8 +3238,6 @@ fn permission_requested() -> ThreadEvent {
     }
 }
 
-/// A copy beat refreshes the cache, so the next beat times from it. The
-/// parked wait still counts from the turn request that asked (I5).
 #[tokio::test]
 async fn a_copy_beat_moves_the_request_anchor_but_not_the_parked_clock() {
     let (pool, db_name) = setup_test_db().await;
@@ -3474,9 +3288,6 @@ async fn a_copy_beat_moves_the_request_anchor_but_not_the_parked_clock() {
     teardown_test_db(&db_name).await;
 }
 
-/// The candidate read and the cache-warm line share one definition of the last
-/// refresh. A fresh copy beat over an old turn is warm to both. A sub-agent's
-/// call over an old turn is cold to both.
 #[tokio::test]
 async fn the_candidate_and_the_cache_warm_line_agree_on_the_last_refresh() {
     let (pool, db_name) = setup_test_db().await;
@@ -3527,8 +3338,6 @@ async fn the_candidate_and_the_cache_warm_line_agree_on_the_last_refresh() {
     teardown_test_db(&db_name).await;
 }
 
-/// A Claude Code thread parked on a card is a candidate with no wait and no
-/// children, and its card is its latest parking. A Codex one is not.
 #[tokio::test]
 async fn a_parked_session_is_a_candidate_with_its_card() {
     let (pool, db_name) = setup_test_db().await;
@@ -3555,7 +3364,6 @@ async fn a_parked_session_is_a_candidate_with_its_card() {
     assert_eq!(row.parked_card(), Some(ParkedCard::Question));
     assert!(row.secs_since_turn_request.is_some());
 
-    // One open card per thread: the question closes before the prompt shows.
     seed_thread_event(&bus, thread_id, question_answered()).await;
     seed_thread_event(&bus, thread_id, permission_requested()).await;
     set_status(&pool, thread_id, ThreadStatus::WaitingForUserAnswer).await;
@@ -3579,8 +3387,6 @@ async fn a_parked_session_is_a_candidate_with_its_card() {
     teardown_test_db(&db_name).await;
 }
 
-/// A thread on hold is never kept warm, even parked on a card. The hold is read
-/// from the database, so a restart keeps it out too (I10).
 #[tokio::test]
 async fn a_held_parked_session_is_not_a_candidate() {
     let (pool, db_name) = setup_test_db().await;
@@ -3606,9 +3412,6 @@ async fn a_held_parked_session_is_not_a_candidate() {
     teardown_test_db(&db_name).await;
 }
 
-/// A parked thread keeps a status of its own, dated from the turn request that
-/// asked. A busy thread that is not parked keeps the status it has (ADR 0540,
-/// amended).
 #[tokio::test]
 async fn a_parked_session_writes_its_status() {
     let (pool, db_name) = setup_test_db().await;
@@ -3641,8 +3444,6 @@ async fn a_parked_session_writes_its_status() {
     teardown_test_db(&db_name).await;
 }
 
-/// The row counts the pings sent since the parking, one per call however
-/// many frames it records. A beat of an earlier wait does not count.
 #[tokio::test]
 async fn the_row_counts_the_pings_since_the_parking() {
     let (pool, db_name) = setup_test_db().await;
@@ -3676,8 +3477,6 @@ async fn the_row_counts_the_pings_since_the_parking() {
     teardown_test_db(&db_name).await;
 }
 
-/// Question cards at every hour, each needing one 230 s beat: enough to learn
-/// a cap of one ping for an ask at any hour, from 50 cards.
 fn one_ping_history() -> WaitDurations {
     let question = WaitType::Parked(ParkedCard::Question);
     WaitDurations::from_samples((0..24u8).flat_map(|hour| {
@@ -3695,7 +3494,6 @@ fn one_ping_history() -> WaitDurations {
     }))
 }
 
-/// A run that stopped at a learned cap of `pings`.
 fn stopped_at(pings: u32) -> CacheKeepAliveStatus {
     CacheKeepAliveStatus::Stopped {
         at: now(),
@@ -3710,8 +3508,6 @@ fn stopped_at(pings: u32) -> CacheKeepAliveStatus {
     }
 }
 
-/// The cap of a Claude Code question card the thread's row resolves against
-/// `history`.
 async fn question_cap(pool: &sqlx::PgPool, thread_id: Uuid, history: &WaitDurations) -> ParkedCap {
     candidate_row(pool, thread_id)
         .await
@@ -3719,10 +3515,6 @@ async fn question_cap(pool: &sqlx::PgPool, thread_id: Uuid, history: &WaitDurati
         .parked_cap(Agent::ClaudeCode, ParkedCard::Question, history)
 }
 
-/// The first status of a parked wait that names a parked cap freezes it
-/// (I5). No rebuild moves it, nor the empty history after a restart (I12). A
-/// status of an earlier wait, an ended one, or one naming another source never
-/// counts.
 #[tokio::test]
 async fn a_parked_waits_cap_is_read_back_from_its_own_status() {
     let (pool, db_name) = setup_test_db().await;
@@ -3799,8 +3591,6 @@ async fn a_parked_waits_cap_is_read_back_from_its_own_status() {
     teardown_test_db(&db_name).await;
 }
 
-// --- The status on the cache-warm line (I1) ---
-
 fn not_kept(reason: CacheKeepAliveNotKeptReason) -> CacheKeepAliveStatus {
     CacheKeepAliveStatus::not_kept(reason)
 }
@@ -3815,8 +3605,6 @@ fn restarted() -> Candidate {
     }
 }
 
-/// One row per reason nothing keeps a thread warm, each agreeing with the
-/// tick: a candidate the status calls `NotKept` is one `decide` never beats.
 #[test]
 fn the_status_names_why_nothing_keeps_a_thread_warm() {
     use CacheKeepAliveNotKeptReason as Reason;
@@ -3898,7 +3686,6 @@ fn the_status_names_why_nothing_keeps_a_thread_warm() {
     }
 }
 
-/// No row records a reason that names no wait: the cache-warmth route says it.
 #[test]
 fn a_reason_that_names_no_wait_records_nothing() {
     use CacheKeepAliveNotKeptReason as Reason;
@@ -3924,10 +3711,6 @@ fn a_reason_that_names_no_wait_records_nothing() {
     }
 }
 
-/// A parked wait gives up at the time `decide` stops at: a second before it the
-/// tick still beats by copy and the status says `Warming`. A second after it
-/// the tick is past its cut-off and the status says `Stopped`, at the same
-/// time.
 #[test]
 fn a_parked_runs_give_up_time_is_the_time_decide_stops_at() {
     let give_up_after = give_up_after_secs(&parked(), GiveUpRule::PingPlan).expect("a budget");
@@ -4007,12 +3790,10 @@ fn a_parked_runs_give_up_time_is_the_time_decide_stops_at() {
     );
 }
 
-/// A copy beat's capture under its own purpose, rereading `read` cached tokens.
 fn copy_ping(read: u32) -> ThreadEvent {
     copy_frame(read, &Uuid::new_v4().to_string())
 }
 
-/// One frame of the copy beat's API call `api_call_id`.
 fn copy_frame(read: u32, api_call_id: &str) -> ThreadEvent {
     let mut event = ping_capture(read, api_call_id);
     if let ThreadEvent::ContextCaptured { purpose, .. } = &mut event {
@@ -4021,8 +3802,6 @@ fn copy_frame(read: u32, api_call_id: &str) -> ThreadEvent {
     event
 }
 
-/// The line's spend counts the copy beats since the parked turn began, each
-/// priced once, and ignores the ones before and the turn's own calls.
 #[tokio::test]
 async fn the_copy_spend_counts_the_beats_since_the_turn_began() {
     let (pool, db_name) = setup_test_db().await;
@@ -4060,8 +3839,6 @@ async fn the_copy_spend_counts_the_beats_since_the_turn_began() {
     teardown_test_db(&db_name).await;
 }
 
-/// A copy beat's call may record several frames of growing usage. The line
-/// counts the call once, at its last frame.
 #[tokio::test]
 async fn the_copy_spend_counts_a_multi_frame_beat_once() {
     let (pool, db_name) = setup_test_db().await;
@@ -4095,7 +3872,6 @@ async fn the_copy_spend_counts_a_multi_frame_beat_once() {
     teardown_test_db(&db_name).await;
 }
 
-/// Only a thread that does not exist has no candidate row.
 #[tokio::test]
 async fn a_thread_that_does_not_exist_is_not_a_candidate() {
     let (pool, db_name) = setup_test_db().await;
@@ -4105,10 +3881,6 @@ async fn a_thread_that_does_not_exist_is_not_a_candidate() {
     teardown_test_db(&db_name).await;
 }
 
-// --- The per-thread switch (ADR 0554) ---
-
-/// `c` with the switch in force: turned off a minute ago, and no real request
-/// started since.
 fn turned_off(c: Candidate) -> Candidate {
     Candidate {
         turned_off_at: Some(secs_before_now(MINUTE)),
@@ -4116,8 +3888,6 @@ fn turned_off(c: Candidate) -> Candidate {
     }
 }
 
-/// The switch stops the resume and the copy route alike. Without it, the same
-/// threads beat: the SQL drops it once a newer real request started.
 #[test]
 fn the_switch_stops_every_route() {
     for (label, c, route) in [
@@ -4137,8 +3907,6 @@ fn the_switch_stops_every_route() {
     }
 }
 
-/// The switch changes no other verdict: a thread that would not beat anyway
-/// keeps its own reason.
 #[test]
 fn the_switch_leaves_the_other_skips_alone() {
     let cases = [
@@ -4177,9 +3945,6 @@ fn the_switch_leaves_the_other_skips_alone() {
     }
 }
 
-/// Once the user turned it off, the status says when. It also carries what the
-/// run spent and the context a cold reply rereads. An event wait, a parked card
-/// and an idle thread all say it.
 #[test]
 fn the_switch_shows_on_the_status() {
     let spent = Spent {
@@ -4235,8 +4000,6 @@ fn the_switch_shows_on_the_status() {
     );
 }
 
-/// A warming status prices its context with the formula the saving uses,
-/// and carries no price for an unpriced model.
 #[test]
 fn a_warming_status_carries_the_reread_price() {
     let spent = Spent {
@@ -4267,8 +4030,6 @@ fn a_warming_status_carries_the_reread_price() {
     assert_eq!(prices("no-such-model"), (None, None));
 }
 
-/// A warming status counts the past waits of its agent and type against the
-/// cap it shows, whatever rule set that cap.
 #[test]
 fn a_warming_status_carries_the_odds_of_its_cap() {
     let c = due();
@@ -4298,8 +4059,6 @@ fn a_warming_status_carries_the_odds_of_its_cap() {
     assert_eq!(odds.after_cap, 1, "50000 s outlasts the cap");
 }
 
-/// A closed run keeps the odds and the ping interval its warming status
-/// showed, so the table of its math reads the same.
 #[test]
 fn a_closed_status_carries_the_odds_and_interval_of_its_cap() {
     let c = due();
@@ -4350,7 +4109,6 @@ fn a_closed_status_carries_the_odds_and_interval_of_its_cap() {
     }
 }
 
-/// A status stored before prices, odds and the ended context still reads.
 #[test]
 fn a_status_stored_before_prices_still_deserializes() {
     for stored in [
@@ -4367,8 +4125,6 @@ fn a_status_stored_before_prices_still_deserializes() {
     }
 }
 
-/// A reread is a cache write of the whole context, dearer on a 1-hour cache,
-/// and unknown for an unpriced model.
 #[test]
 fn the_reread_is_priced_as_a_cache_write() {
     let five = reread_usd(118_000, "claude-opus-5-5", CacheLifetime::FiveMinutes).expect("priced");
@@ -4380,8 +4136,6 @@ fn the_reread_is_priced_as_a_cache_write() {
     );
 }
 
-/// A ping is a cache read of the whole context, so it costs a fraction of the
-/// reread, and is unknown for an unpriced model.
 #[test]
 fn a_ping_is_priced_as_a_cache_read() {
     let ping = ping_usd(118_000, "claude-opus-5-5").expect("priced");
@@ -4406,8 +4160,6 @@ async fn off_at(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<DateTime<Utc>> {
         .unwrap()
 }
 
-/// The column is a projection of the two events alone: off stamps the event's
-/// own time, on clears it, and the events read back the same answer.
 #[tokio::test]
 async fn the_switch_projects_from_its_events() {
     let (pool, db_name) = setup_test_db().await;
@@ -4443,8 +4195,6 @@ async fn the_switch_projects_from_its_events() {
     teardown_test_db(&db_name).await;
 }
 
-/// The real request leaves out a resume beat's hidden turn and a copy beat,
-/// and counts a real turn.
 #[tokio::test]
 async fn a_beat_is_never_a_real_request() {
     let (pool, db_name) = setup_test_db().await;
@@ -4500,8 +4250,6 @@ async fn candidate_row(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<Candidate
         .find(|r| r.thread_id == thread_id)
 }
 
-/// A trigger thread is unattended until a human-mode message lands in it. A
-/// prompt a fire injected and an agent-mode message do not count.
 #[tokio::test]
 async fn a_trigger_thread_is_unattended_until_a_human_writes() {
     let (pool, db_name) = setup_test_db().await;
@@ -4549,8 +4297,6 @@ async fn a_trigger_thread_is_unattended_until_a_human_writes() {
     teardown_test_db(&db_name).await;
 }
 
-/// A parked card, switched off, reads back off on the next tick. The answer's
-/// next request re-arms it with no event.
 #[tokio::test]
 async fn the_switch_holds_until_the_next_real_request() {
     let (pool, db_name) = setup_test_db().await;
@@ -4589,8 +4335,6 @@ async fn the_switch_holds_until_the_next_real_request() {
     teardown_test_db(&db_name).await;
 }
 
-/// A switch a real request re-armed stays re-armed when a new session opens,
-/// before that session's first request.
 #[tokio::test]
 async fn a_new_session_never_turns_a_re_armed_switch_off_again() {
     let (pool, db_name) = setup_test_db().await;
@@ -4632,7 +4376,6 @@ async fn a_new_session_never_turns_a_re_armed_switch_off_again() {
     teardown_test_db(&db_name).await;
 }
 
-/// A thread with a pending handoff is no candidate: its session is ending.
 #[tokio::test]
 async fn a_pending_handoff_leaves_the_selection() {
     let (pool, db_name) = setup_test_db().await;
@@ -4671,8 +4414,6 @@ async fn a_pending_handoff_leaves_the_selection() {
     teardown_test_db(&db_name).await;
 }
 
-/// The switch acts on its own thread only: off on a parent leaves its working
-/// child's role alone, and off on the child leaves the parent's beats alone.
 #[tokio::test]
 async fn the_switch_never_reaches_another_thread() {
     let (pool, db_name) = setup_test_db().await;
@@ -4714,11 +4455,6 @@ async fn the_switch_never_reaches_another_thread() {
     teardown_test_db(&db_name).await;
 }
 
-// --- The Lucidos Agent (ADR 0556) ---
-
-/// A Lucidos Agent thread the selection beats: a remembered request on a
-/// 5-minute cache, a keep-warm wait armed ten minutes ago, the last request
-/// 265 s ago, no beat.
 fn lucidos() -> Candidate {
     Candidate {
         agent: Agent::Lucidos(Remembered::Pair),
@@ -4727,7 +4463,6 @@ fn lucidos() -> Candidate {
     }
 }
 
-/// [`lucidos`] remembering `remembered` instead.
 fn remembering(remembered: Remembered) -> Candidate {
     Candidate {
         agent: Agent::Lucidos(remembered),
@@ -4735,7 +4470,6 @@ fn remembering(remembered: Remembered) -> Candidate {
     }
 }
 
-/// A provider whose beats pause until a fixed time.
 fn paused() -> Remembered {
     Remembered::Paused {
         until: chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap(),
@@ -4757,8 +4491,6 @@ fn a_provider_pause_has_its_own_durable_reason() {
     assert_eq!(state.clone().recorded(), Some(state));
 }
 
-/// A Lucidos Agent turn parked on its own question card. The turn holds the
-/// thread while it waits for the answer.
 fn lucidos_on_its_card() -> Candidate {
     Candidate {
         claim: ThreadClaim::Busy,
@@ -4792,8 +4524,6 @@ fn a_waiting_lucidos_agent_thread_beats_its_stable_prefix() {
     assert_eq!(decide(&children), prefill(PrefillCut::Stable));
 }
 
-/// The thread's own card beats the whole request, beside the turn that waits.
-/// Any other parking has no bound, so it never beats.
 #[test]
 fn only_its_own_card_beats_the_whole_request() {
     assert_eq!(decide(&lucidos_on_its_card()), prefill(PrefillCut::Whole));
@@ -4814,8 +4544,6 @@ fn only_its_own_card_beats_the_whole_request() {
     assert_eq!(decide(&turning), skip(SkipReason::Busy));
 }
 
-/// A prefill has no cold start, so its window sits later than a Claude Code
-/// beat's: 260 to 280 s on a 5-minute cache, 1560 to 1620 s on 30 minutes.
 #[test]
 fn a_prefill_beats_in_the_direct_window() {
     for (ttl, start, end) in [
@@ -4850,9 +4578,6 @@ fn a_prefill_beats_in_the_direct_window() {
     }
 }
 
-/// A remembered pair whose thread's latest write reported no lifetime, as an
-/// OpenRouter non-Claude model's does, never beats, and its status says why.
-/// The provider names no TTL of its own.
 #[test]
 fn a_lucidos_agent_pair_with_an_unknown_ttl_never_beats() {
     let unknown = |secs: f64| Candidate {
@@ -4884,7 +4609,6 @@ fn a_lucidos_agent_pair_with_an_unknown_ttl_never_beats() {
     assert_eq!(decide(&on_its_card), skip(SkipReason::UnknownTtl));
 }
 
-/// The budget counts beats at the direct window, and a card gets half.
 #[test]
 fn a_lucidos_agent_card_gives_up_at_half_the_budget() {
     let event = give_up_after_secs(&lucidos(), GiveUpRule::PingPlan).expect("a budget");
@@ -4901,8 +4625,6 @@ fn a_lucidos_agent_card_gives_up_at_half_the_budget() {
     assert_eq!(decide(&past), skip(SkipReason::PastCutOff));
 }
 
-/// An OpenAI pair beats once per 30-minute window, so its budget counts beats
-/// at the 1560 s pace, and a card still gets half.
 #[test]
 fn an_openai_pair_spends_its_budget_at_the_thirty_minute_pace() {
     let gpt = |base: Candidate| Candidate {
@@ -4929,7 +4651,6 @@ fn an_openai_pair_spends_its_budget_at_the_thirty_minute_pace() {
     assert_eq!(decide(&waiting(event + 0.1)), skip(SkipReason::PastCutOff));
 }
 
-/// `off` beats nothing on a Lucidos Agent thread either.
 #[test]
 fn off_beats_no_lucidos_agent_thread() {
     assert_eq!(
@@ -4938,7 +4659,6 @@ fn off_beats_no_lucidos_agent_thread() {
     );
 }
 
-/// One row per wait that never beats, and per request the engine cannot send.
 #[test]
 fn every_exception_keeps_a_lucidos_agent_thread_cold() {
     let cases: Vec<(&str, Candidate, SkipReason)> = vec![
@@ -5014,8 +4734,6 @@ fn every_exception_keeps_a_lucidos_agent_thread_cold() {
     }
 }
 
-/// A restart leaves no request in memory, so no thread beats in the first
-/// tick after boot, and each shows why.
 #[test]
 fn a_restart_causes_no_beat_burst() {
     let store = super::super::RememberedRequests::default();
@@ -5028,8 +4746,6 @@ fn a_restart_causes_no_beat_burst() {
     );
 }
 
-/// A run that pinged and ran out of budget shows it stopped, even once give-up
-/// has let its request go.
 #[test]
 fn a_stopped_run_stays_stopped_after_its_request_is_forgotten() {
     let past = Candidate {
@@ -5043,8 +4759,6 @@ fn a_stopped_run_stays_stopped_after_its_request_is_forgotten() {
     );
 }
 
-/// A run that never pinged never reads stopped: past its give-up time it says
-/// why no ping went out.
 #[test]
 fn a_run_that_never_pinged_never_reads_stopped() {
     use CacheKeepAliveNotKeptReason as Reason;
@@ -5071,8 +4785,6 @@ fn a_run_that_never_pinged_never_reads_stopped() {
     );
 }
 
-/// Under a budget shorter than one beat, a run past its give-up time never had
-/// a ping due, whatever the forgotten request says.
 #[test]
 fn a_budget_under_one_beat_reads_past_give_up_time() {
     let c = Candidate {
@@ -5113,8 +4825,6 @@ fn a_lucidos_agent_status_beats_every_direct_window() {
     );
 }
 
-/// The status of a Lucidos Agent card: warming while its request is
-/// remembered, and why not otherwise.
 #[test]
 fn the_status_covers_a_lucidos_agent_card() {
     use CacheKeepAliveNotKeptReason as Reason;
@@ -5158,8 +4868,6 @@ fn the_status_covers_a_lucidos_agent_card() {
     );
 }
 
-/// The tick forgets the pair at give-up. The status then still says a run that
-/// pinged stopped, never that Lucidos restarted.
 #[test]
 fn a_lucidos_agent_card_past_its_budget_reads_stopped() {
     let card = give_up_after_secs(&lucidos_on_its_card(), GiveUpRule::PingPlan).expect("a budget");
@@ -5177,7 +4885,6 @@ fn a_lucidos_agent_card_past_its_budget_reads_stopped() {
     );
 }
 
-/// A run that sent one beat.
 fn pinged() -> Spent {
     Spent {
         beats: 1,
@@ -5262,8 +4969,6 @@ fn a_beat_is_judged_by_its_usage_block() {
     }
 }
 
-/// A Lucidos Agent thread with a keep-warm wait is a candidate. Its idle
-/// anchor is its latest `ResponseGenerated`, and its own card parks it.
 #[tokio::test]
 async fn a_lucidos_agent_thread_is_a_candidate() {
     let (pool, db_name) = setup_test_db().await;
@@ -5308,10 +5013,6 @@ async fn a_lucidos_agent_thread_is_a_candidate() {
     teardown_test_db(&db_name).await;
 }
 
-// --- A prefill beat, sent (ADR 0556) ---
-
-/// A provider whose every prefill answers with one reply: a usage block, or
-/// a refusal.
 struct PrefillStub(Result<crate::llm::provider::LlmResponse, &'static str>);
 
 #[async_trait::async_trait]
@@ -5393,8 +5094,6 @@ async fn summary_row(pool: &sqlx::PgPool, thread_id: Uuid) -> serde_json::Value 
         .unwrap()
 }
 
-/// A beat writes one event, its auxiliary capture, timed and priced. The
-/// thread's summary does not move, and the next beat times from its start.
 #[tokio::test]
 async fn a_beat_leaves_one_capture_and_moves_the_refresh() {
     let (pool, db_name) = setup_test_db().await;
@@ -5461,9 +5160,6 @@ async fn a_beat_leaves_one_capture_and_moves_the_refresh() {
     teardown_test_db(&db_name).await;
 }
 
-/// A beat that writes over 2% ends its own thread's run, even as the
-/// provider's first beat. Another thread on the provider still beats, and the
-/// beat's thread says its beat missed (ADR 0580 I1, I4).
 #[tokio::test]
 async fn a_writing_beat_ends_only_its_own_run() {
     let (pool, db_name) = setup_test_db().await;
@@ -5511,8 +5207,6 @@ async fn a_writing_beat_ends_only_its_own_run() {
     teardown_test_db(&db_name).await;
 }
 
-/// The beat whose miss ended the run lands after the last tick stored its
-/// warming status. The run still closes counting that beat and its cost.
 #[tokio::test]
 async fn a_run_a_beat_ended_counts_that_beat() {
     let (pool, db_name) = setup_test_db().await;
@@ -5565,8 +5259,6 @@ async fn a_run_a_beat_ended_counts_that_beat() {
     teardown_test_db(&db_name).await;
 }
 
-/// A refused first beat marks the provider. A refusal after a good beat is
-/// not retried, and marks nothing.
 #[tokio::test]
 async fn a_refused_first_beat_marks_its_provider() {
     let (pool, db_name) = setup_test_db().await;
@@ -5609,8 +5301,6 @@ async fn a_refused_first_beat_marks_its_provider() {
     teardown_test_db(&db_name).await;
 }
 
-/// A beat that outputs past its cap was no prefill: its provider beats no
-/// more, whichever beat it was.
 #[tokio::test]
 async fn a_talkative_beat_marks_its_provider() {
     let (pool, db_name) = setup_test_db().await;
@@ -5853,8 +5543,6 @@ fn a_released_request_reports_give_up_instead_of_restart() {
     );
 }
 
-/// A reply to a beat of an older request never ends or extends the request
-/// the thread made since.
 #[tokio::test]
 async fn an_old_prefill_reply_leaves_the_new_request_eligible() {
     let (pool, db_name) = setup_test_db().await;
@@ -5879,8 +5567,6 @@ async fn an_old_prefill_reply_leaves_the_new_request_eligible() {
     teardown_test_db(&db_name).await;
 }
 
-// --- The ping plan follows the expected wake (ADR 0603) ---
-
 fn warming_times(status: CacheKeepAliveStatus) -> (DateTime<Utc>, DateTime<Utc>) {
     let CacheKeepAliveStatus::Warming {
         since, give_up_at, ..
@@ -5891,9 +5577,6 @@ fn warming_times(status: CacheKeepAliveStatus) -> (DateTime<Utc>, DateTime<Utc>)
     (since, give_up_at)
 }
 
-/// A wake expected past what pings may cost sends none, and the status says
-/// why. A run that pinged under an earlier plan stops where the new estimate
-/// came.
 #[test]
 fn a_wake_past_the_cap_sends_no_pings_and_says_why() {
     for base in [due(), lucidos()] {
@@ -5924,12 +5607,8 @@ fn a_wake_past_the_cap_sends_no_pings_and_says_why() {
     assert_eq!(at, c.wake.expect("an estimate").stated_at);
 }
 
-/// A plan that runs out with no wake asks once for a new estimate, and warms
-/// on while that ask is due or under way. Once asked with no new estimate,
-/// the run stops.
 #[test]
 fn a_plan_that_runs_out_asks_again_once_then_stops() {
-    // Five minutes plans to one ping past it, and the wait has run ten.
     let ran_out = |asked| expecting(due(), 0.0, 5.0 * MINUTE, asked);
     for asked in [ReEstimate::NotAsked, ReEstimate::Asking] {
         let c = ran_out(asked);
@@ -5947,13 +5626,10 @@ fn a_plan_that_runs_out_asks_again_once_then_stops() {
         kind_of(&status(&c, &anchors_of(&c), spent)),
         StatusKind::Stopped
     );
-    // A new estimate, stated now, plans forward from here.
     let restated = expecting(due(), 10.0 * MINUTE, 5.0 * MINUTE, ReEstimate::NotAsked);
     assert_eq!(decide(&restated), Beat::Send(BeatRoute::Resume));
 }
 
-/// No run pings past the reread cap from its wait start, whatever a late
-/// estimate says.
 #[test]
 fn no_estimate_moves_a_run_past_the_safety_cap() {
     let safety = 25.0 * window_start(CacheLifetime::FiveMinutes);
@@ -5973,7 +5649,6 @@ fn no_estimate_moves_a_run_past_the_safety_cap() {
     }
 }
 
-/// No ping lands past an event wait's own timeout.
 #[test]
 fn no_ping_lands_past_the_wait_timeout() {
     let expired = Candidate {
@@ -5990,8 +5665,6 @@ fn no_ping_lands_past_the_wait_timeout() {
     assert_eq!(give_up_at, after_secs(since, 12.0 * MINUTE));
 }
 
-/// A user message moves the give-up time only through a new expected wake. A
-/// later idle under the same estimate opens a new run with the same give-up.
 #[test]
 fn a_user_message_moves_the_give_up_only_through_a_new_estimate() {
     let c = expecting(due(), 0.0, 20.0 * MINUTE, ReEstimate::NotAsked);
@@ -6012,8 +5685,6 @@ fn a_user_message_moves_the_give_up_only_through_a_new_estimate() {
     );
 }
 
-/// A warming run shows the expected wake it follows, and counts its plan's
-/// pings as its budget. A parked wait plans from no estimate.
 #[test]
 fn a_warming_status_shows_the_expected_wake() {
     let c = expecting(due(), 0.0, 20.0 * MINUTE, ReEstimate::NotAsked);
@@ -6048,8 +5719,6 @@ fn a_warming_status_shows_the_expected_wake() {
     );
 }
 
-/// The newest expected wake counts for a wait only when the turn that stated
-/// it ended after the wait began. A beat's idle ends no turn.
 #[tokio::test]
 async fn an_expected_wake_counts_for_the_wait_its_turn_covered() {
     let (pool, db_name) = setup_test_db().await;
@@ -6098,8 +5767,6 @@ async fn picked(pool: &sqlx::PgPool, thread: Uuid) -> bool {
         .any(|r| r.thread_id == thread)
 }
 
-/// I3: a session past its context ceiling gets no beat, so nothing resumes it
-/// before its successor starts. A person's raise above its size lifts that.
 #[tokio::test]
 async fn no_beat_past_the_ceiling() {
     use crate::engine::context_ceiling::{CeilingSource, ContextCeiling};
@@ -6149,7 +5816,7 @@ async fn copy_beats_record_billing_even_without_an_answer() {
         })),
         BillingAttribution::default(),
     ] {
-        let reply = crate::runtime::claude_code::SessionCopyReply {
+        let reply = crate::runtime::SessionCopyReply {
             answer: Err("turn cap".into()),
             usage: Some(crate::engine::ApiUsage {
                 input_tokens: 90_000,
@@ -6188,4 +5855,15 @@ async fn copy_beats_record_billing_even_without_an_answer() {
     }
     pool.close().await;
     teardown_test_db(&db).await;
+}
+
+#[test]
+fn pi_and_unknown_backends_never_get_keep_alive() {
+    assert_eq!(Agent::from_stored_backend(None).unwrap(), Agent::ClaudeCode);
+    assert!(Agent::from_stored_backend(Some("pi-next")).is_err());
+    let candidate = Candidate {
+        agent: Agent::from_stored_backend(Some("pi")).unwrap(),
+        ..due()
+    };
+    assert!(matches!(decide(&candidate), Beat::Skip(SkipReason::Pi)));
 }

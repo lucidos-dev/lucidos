@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { queuedMessagesFromExchanges } from './exchange-queue';
+import { queuedFollowupRun, queuedMessagesFromExchanges } from './exchange-queue';
 import type { Exchange } from './exchange';
 import type { SequencedEvent } from './thread-event-types';
 
@@ -28,6 +28,38 @@ function activeStreaming(): Exchange {
     steps: [streamStep()],
   };
 }
+
+describe('queuedFollowupRun', () => {
+  it('does not queue a fresh turn behind an older unclosed question once a later turn settled', () => {
+    const oldQuestion: Exchange = {
+      userEvent: { type: 'UserQuestionAsked' } as Exchange['userEvent'], userSeq: 1, steps: [],
+    };
+    const settled = activeStreaming();
+    settled.steps.push({ seq: 3, event: { type: 'ResponseGenerated' } as SequencedEvent['event'] });
+    const run = queuedFollowupRun([oldQuestion, settled, queued('fresh', 'q1')], true);
+    expect(run.activeIndex).toBe(2);
+    expect(run.queuedOrder).toEqual([]);
+  });
+
+  it('gives the oldest delegated utterance the live turn without making it retractable', () => {
+    const delegated = queued('spoken request', 'voice');
+    delegated.userEvent = { ...delegated.userEvent, voice_session_id: 'call-a' } as Exchange['userEvent'];
+    delegated.steps = [{ seq: 2, event: { type: 'WorkDelegated' } as SequencedEvent['event'] }];
+    const run = queuedFollowupRun([delegated, queued('typed follow-up', 'q1')], true);
+    expect(run.activeIndex).toBe(0);
+    expect(run.queuedOrder).toEqual([1]);
+  });
+
+  it('keeps queued indices on both sides of an interleaved divider', () => {
+    const divider: Exchange = {
+      userEvent: { type: 'UserQuestionAsked' } as Exchange['userEvent'], userSeq: 3, steps: [],
+    };
+    const run = queuedFollowupRun([activeStreaming(), queued('first', 'q1'), divider, queued('second', 'q2')], true);
+    expect(run.activeIndex).toBe(2);
+    expect(run.queuedOrder).toEqual([1, 3]);
+    expect(run.queuedIndices).toEqual(new Set([1, 3]));
+  });
+});
 
 describe('queuedMessagesFromExchanges', () => {
   it('returns queued follow-ups in FIFO order with id, text and images', () => {

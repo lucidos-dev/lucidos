@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 
 export const EXIT_IN_STEP = 0;
 export const EXIT_DRIFT = 1;
@@ -46,7 +47,7 @@ export function signature(line) {
     }
     case 'system':
       return line.subtype === 'init'
-        ? `system/init{${keysOf(line, ['session_id', 'model', 'slash_commands', 'skills', 'claude_code_version'])}}`
+        ? `system/init{${keysOf(line, ['session_id', 'model', 'slash_commands', 'skills', 'mcp_servers', 'claude_code_version'])}}`
         : null;
     case 'user':
       return line.isReplay === true ? `user/replay{${keysOf(line.message, ['content'])}}` : 'user/tool_result';
@@ -113,9 +114,9 @@ function runScenario(binary, args, cwd, inputs) {
     let buffer = '';
     let next = 0;
     let stderr = '';
+    child.stderr.setEncoding('utf8');
     const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`no reply within ${TURN_TIMEOUT_MS / 1000}s. stderr: ${stderr.slice(-300)}`));
+      fail(new Error(`no reply within ${TURN_TIMEOUT_MS / 1000}s`));
     }, TURN_TIMEOUT_MS);
     const send = () => {
       if (next < inputs.length) child.stdin.write(`${JSON.stringify(inputs[next++].line)}\n`);
@@ -134,12 +135,19 @@ function runScenario(binary, args, cwd, inputs) {
         if (inputs[next - 1]?.doneWhen(line)) send();
       }
     });
-    const fail = (e) => { clearTimeout(timer); reject(e); };
+    const fail = (e) => {
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      reject(Object.assign(e, { lines, stderr }));
+    };
     child.on('error', fail);
     child.stdin.on('error', (e) => {
       if (e.code !== 'EPIPE') fail(e);
     });
-    child.on('close', () => { clearTimeout(timer); resolve(lines); });
+    child.on('close', () => { clearTimeout(timer); resolve({ lines, stderr }); });
     send();
   });
 }
@@ -158,6 +166,27 @@ const controlTurn = (subtype, extra = {}) => {
 
 const initialize = controlTurn('initialize');
 const findInit = (lines) => lines.find((l) => l.type === 'system' && l.subtype === 'init');
+
+function diagnosticLines(text) {
+  return stripVTControlCharacters(text)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '')
+    .replace(/-----BEGIN [^\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^\r\n]*PRIVATE KEY-----|$)/g, '[REDACTED]')
+    .replace(/(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/?#@\s]+@/g, '$1[REDACTED]@')
+    .replace(/(\b[\w.-]*(?:key|token|secret|password|passwd|credential|authorization)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|(?:(?:bearer|basic)[ \t]+)?[^ \t\r\n,;&]+)/gi, '$1[REDACTED]')
+    .replace(/(\b(?:bearer|basic)[ \t]+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[a-z]-|glpat-|hf_|AKIA|AIza)[A-Za-z0-9_-]{8,}|\b[A-Za-z0-9_+/%=-]{32,}(?:\.[A-Za-z0-9_+/%=-]+)*/g, '[REDACTED]')
+    .split(/\r\n?|\n|\u2028|\u2029/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function printDiagnostics(lines, stderr) {
+  const result = lines.find((line) => line.type === 'result');
+  const details = [result?.errors, result?.result].flat().filter((value) => typeof value === 'string');
+  for (const line of [...details.flatMap(diagnosticLines), ...diagnosticLines(stderr).slice(-5)]) {
+    console.error('  ' + (line.length > 298 ? line.slice(0, 297) + '…' : line));
+  }
+}
 
 export function incompleteScenario(runs) {
   if (!runs.probe.some(initialize.doneWhen)) {
@@ -182,9 +211,12 @@ export function incompleteScenario(runs) {
 }
 
 async function runAll([command, ...prefix], cwd) {
+  const stderr = {};
   const run = async (scenario, args, inputs) => {
     try {
-      return await runScenario(command, [...prefix, ...SESSION_FLAGS, ...args], cwd, inputs);
+      const completed = await runScenario(command, [...prefix, ...SESSION_FLAGS, ...args], cwd, inputs);
+      stderr[scenario] = completed.stderr;
+      return completed.lines;
     } catch (e) {
       throw new Error(`${scenario}: ${e.message}`, { cause: e });
     }
@@ -192,7 +224,7 @@ async function runAll([command, ...prefix], cwd) {
   const probe = await run('probe', ['--no-session-persistence'], [initialize]);
   const first = await run('first', ['--model', 'haiku'], [userTurn('Say exactly: "drift-one" and nothing else. Do not create any files.')]);
   const sessionId = findInit(first)?.session_id;
-  if (!sessionId) return { probe, first, resumed: [], resumeKeptId: false };
+  if (!sessionId) return { probe, first, resumed: [], stderr, resumeKeptId: false };
   const resumed = await run('resumed', ['--model', 'haiku', '--print', '--resume', sessionId], [
     userTurn('Say exactly: "drift-two" and nothing else. Do not create any files.'),
     controlTurn('set_reasoning_effort', { effort: 'low' }),
@@ -200,7 +232,7 @@ async function runAll([command, ...prefix], cwd) {
     controlTurn('interrupt'),
   ]);
   const resumedId = findInit(resumed)?.session_id;
-  return { probe, first, resumed, resumeKeptId: resumedId === sessionId };
+  return { probe, first, resumed, stderr, resumeKeptId: resumedId === sessionId };
 }
 
 function projectsDir() {
@@ -228,11 +260,13 @@ async function main(argv) {
       realRuns = await runAll([real], work);
     } catch (e) {
       console.log(`UNKNOWN: the real claude did not complete ${e.message}`);
+      printDiagnostics(e.cause?.lines ?? [], e.cause?.stderr ?? '');
       return EXIT_UNKNOWN;
     }
     const incomplete = incompleteScenario(realRuns);
     if (incomplete) {
       console.log(`UNKNOWN: the real claude did not complete ${incomplete.scenario}: ${incomplete.reason}`);
+      printDiagnostics(realRuns[incomplete.scenario], realRuns.stderr[incomplete.scenario]);
       return EXIT_UNKNOWN;
     }
     let fakeRuns;
@@ -240,6 +274,7 @@ async function main(argv) {
       fakeRuns = await runAll([process.execPath, FAKE], work);
     } catch (e) {
       console.log(`DRIFT fake: the fake did not complete the script: ${e.message}`);
+      printDiagnostics(e.cause?.lines ?? [], e.cause?.stderr ?? '');
       return EXIT_DRIFT;
     }
     console.log(`real: ${realpathSync(real)}`);
@@ -270,7 +305,7 @@ async function main(argv) {
 const invokedAs = process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href;
 if (import.meta.url === invokedAs) {
   main(process.argv.slice(2)).then(
-    (code) => process.exit(code),
+    (code) => { process.exitCode = code; },
     (e) => {
       console.log(`UNKNOWN: the drift check failed: ${e.message}`);
       process.exit(EXIT_UNKNOWN);

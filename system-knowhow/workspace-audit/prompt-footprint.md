@@ -39,7 +39,7 @@ release notice cursor records which notice items the workspace has answered.
 ## Checks
 
 Build-deferral settings control build admission, not footprint ceilings.
-Intelligence ladder settings control which rungs an agent may pick, not footprint ceilings.
+Intelligence ladder settings, Pi's included, control which rungs an agent may pick, not footprint ceilings.
 The system prompt footprint includes the held-build reading; use the measured report rather than reconstructing its text.
 
 Background extraction settings, including `reasoning_memory`, do not control this footprint.
@@ -47,6 +47,8 @@ Its forced-Claude thinking exception is documented in `system-knowhow/preference
 Use the measured sections and preferences above when automatic chat selection changes with route availability.
 The selected model's context budget governs request packing. Workspace preferences set this audit's footprint ceilings.
 
+
+The public webhook URL configures ingress monitoring. Footprint ceilings come from the prompt-footprint settings above.
 
 The landing setting controls which source workspace builds landing batches. Read footprint measurements from the workspace the audit covers.
 

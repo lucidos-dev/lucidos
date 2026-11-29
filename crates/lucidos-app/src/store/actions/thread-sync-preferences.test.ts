@@ -129,8 +129,13 @@ describe('handleGlobalEvent: a preference change re-reads the release notices', 
     vi.clearAllMocks();
   });
 
-  it.each(['memory_module', 'theme-mode'])('%s re-reads them', (key) => {
+  it.each(['memory_module', 'theme-mode', 'a-key-only-the-engine-knows'])('%s re-reads them', (key) => {
     handleGlobalEvent('PreferencesChanged', { key, value: 'tree' });
+    expect(loadReleaseNotices).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads the next notice when the current one is resolved', () => {
+    handleGlobalEvent('ReleaseNoticeResolved', {});
     expect(loadReleaseNotices).toHaveBeenCalledTimes(1);
   });
 });

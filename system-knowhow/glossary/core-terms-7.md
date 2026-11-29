@@ -92,9 +92,14 @@ See also: *gateway pairing*, `system-knowhow/remote-access/settings-access-2.md`
 A switch on one *gateway pairing*, on the gateway being opened: devices on the other gateway may create, start, stop and restore workspaces here, from their own Workspaces list. Off by default. It reaches nothing destructive: deleting and renaming stay with this gateway's own devices (ADR 0811). `lucidos pair --gateway --control` starts a pairing with it on.
 See also: *gateway pairing*, *gateway switcher*, `system-knowhow/remote-access/settings-access-2.md` § Control a remote gateway's workspaces.
 
+### Admin grant
+A switch on one *gateway pairing*, on the gateway being opened: devices on the other gateway may use this gateway's Settings **Gateway** group as a device paired here would. It includes the *manage grant* and the *control grant*. Off by default. Only a device paired with this gateway turns it on or off, and nothing reached through the other gateway sets a grant. `lucidos pair --gateway --admin` starts a pairing with it on.
+See also: *gateway pairing*, `system-knowhow/remote-access/settings-access-2.md` § Manage a remote gateway as its own device would.
+
 ### Gateway switcher
 The row of pills above the Workspaces list that picks which gateway the list shows: **This gateway** first, then each *remote gateway* with a dot for whether it answers. **This gateway** keeps the usual list, local and remote rows mixed. Picking a remote lists its workspaces, and **New workspace**, **Restore**, **Start** and **Stop** act there when its *control grant* is on (ADR 0811). It shows only while a remote gateway is paired.
-See also: *control grant*, *remote workspace*.
+The same switcher heads every page of the Settings **Gateway** group (Access, Devices, Users, Updates & Installs) and picks whose pages they show. Inside a *remote workspace* it opens on that workspace's gateway. A remote gateway's Devices and Users need its *manage grant* or *admin grant*. Its Access and Updates & Installs pages do not open from another gateway yet, and the page says to open them on that gateway itself.
+See also: *admin grant*, *control grant*, *manage grant*, *remote workspace*.
 
 ### Restore upload
 How a backup reaches the gateway for **Restore from backup**: in chunks, so any size passes a proxy that caps request bodies, such as a Cloudflare tunnel. The picker shows its progress. A dropped connection or a reload resumes where the gateway stopped, if the same file is picked again within 24 hours (ADR 0810).
@@ -193,10 +198,3 @@ The difference between a *plugin*'s content on disk and what it shipped at your 
 
 ### Plugin media
 A *plugin*'s presentation files in its `media/` folder (icon, screenshots, videos, `README.md`), named by the *plugin manifest*. Lucidos never merges them into the workspace's content, and keeps an installed plugin's media, so it outlives its *marketplace*.
-
-### Plugin detail page
-The page a *Plugins panel* row opens in the *content pane*. It shows every screenshot and video plus the full description from `media/README.md`, and the chips the row leaves out. It carries **Uninstall**, and **Send changes to author** for a modified plugin. No plugin code runs there.
-
-### Plugin widget
-A *reusable widget* a *plugin* ships in its `apps/`, owned by the plugin rather than a thread: its manifest names `origin_plugin_id`. Any thread may embed or pin it. It offers no "Stop reusing", uninstall removes it, and deleting a thread never touches it. See `system-knowhow/plugins/shipping-widgets.md` § Shipping widgets.
-

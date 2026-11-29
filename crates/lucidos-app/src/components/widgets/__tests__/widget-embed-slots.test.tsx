@@ -86,6 +86,15 @@ describe('ReplyHtml', () => {
     expect(new URL(frames()[0].src).searchParams.get(WIDGET_PARAMS_QUERY)).toBe('{"clip":"voices/marin.mp3"}');
   });
 
+  it('mounts only the slot with the renderer nonce, even if an unmarked slot has valid widget data', () => {
+    const trusted = renderMarkdown(EMBED);
+    const unmarked = trusted.replace(`${WIDGET_EMBED_SLOT_ATTR}="${COPY_ID_NONCE}"`, `${WIDGET_EMBED_SLOT_ATTR}="not-the-nonce"`);
+    act(() => { render(<ReplyHtml html={trusted + unmarked} final threadId="t" />, host); });
+    const [trustedSlot, unmarkedSlot] = host.querySelectorAll(`[${WIDGET_EMBED_SLOT_ATTR}]`);
+    expect(trustedSlot.querySelector('iframe')).not.toBeNull();
+    expect(unmarkedSlot.querySelector('iframe')).toBeNull();
+  });
+
   it('keeps its frame across a re-render with the same HTML', () => {
     const html = renderMarkdown(`Listen: ${EMBED}`);
     act(() => { render(<ReplyHtml html={html} final threadId="t" />, host); });

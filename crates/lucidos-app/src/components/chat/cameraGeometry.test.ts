@@ -1,5 +1,21 @@
-import { describe, it, expect } from 'vitest';
-import { computeCaptureGeometry } from './cameraGeometry';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { computeCaptureGeometry, readDeviceAngle } from './cameraGeometry';
+
+describe('readDeviceAngle', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('uses the legacy orientation on Safari without Screen Orientation', () => {
+    vi.stubGlobal('window', { screen: {}, orientation: -90 });
+    const angle = readDeviceAngle();
+    expect(angle).toBe(-90);
+    expect(computeCaptureGeometry(1080, 1920, angle).rotateRadians).toBe(-Math.PI / 2);
+  });
+
+  it('prefers the Screen Orientation angle, even when it is zero', () => {
+    vi.stubGlobal('window', { screen: { orientation: { angle: 0 } }, orientation: -90 });
+    expect(readDeviceAngle()).toBe(0);
+  });
+});
 
 
 describe('computeCaptureGeometry', () => {

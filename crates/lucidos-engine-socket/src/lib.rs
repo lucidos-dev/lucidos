@@ -199,10 +199,6 @@ fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
     require_owner_only_dir(dir)
 }
 
-/// Refuse a socket directory another user could create a socket in.
-///
-/// Refused rather than repaired. A directory that was ever open to others may
-/// already hold their socket, and only a person can say how it got that way.
 fn require_owner_only_dir(dir: &Path) -> io::Result<()> {
     require_owner_only_dir_of(dir, own_uid())
 }
@@ -807,6 +803,39 @@ mod tests {
             assert!(e.to_string().contains(CREDENTIAL_FILE), "{e}");
         }
         assert_eq!(credential_for(&path).expect("read"), first);
+    }
+
+    #[test]
+    fn credential_is_reread_and_an_unreadable_replacement_is_left_in_place() {
+        let root = scratch();
+        let path = root.path().join("run").join("sock");
+        credential_for(&path).expect("mint");
+        let file = path.with_file_name(CREDENTIAL_FILE);
+        let replacement = "a".repeat(lucidos_local_token::TOKEN_BYTES * 2);
+        std::fs::write(&file, &replacement).unwrap();
+        assert_eq!(credential_for(&path).unwrap(), replacement);
+        std::fs::write(&file, [0xff]).unwrap();
+        assert_eq!(
+            credential_for(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn bind_refuses_a_loose_directory_before_touching_its_contents() {
+        let root = scratch();
+        let dir = root.path().join("run");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let path = dir.join("sock");
+        std::fs::write(&path, b"sentinel").unwrap();
+        assert_eq!(
+            bind(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"sentinel");
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o750);
     }
 
     #[test]

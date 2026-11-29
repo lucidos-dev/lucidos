@@ -1,22 +1,3 @@
-//! The *model call service*: the one path every engine model call takes, and
-//! the `ContextCaptured` row it always leaves (ADR 0242).
-//!
-//! **Only the service can call a model.** Each billable provider method takes
-//! a `CallToken`, and only `llm::metered` can make one. Each metered function
-//! hands its cost to a `CostSink`, and the sinks are here. So a model call
-//! that records nothing does not compile, wherever it is written.
-//!
-//! - An auxiliary call goes through [`AuxCapture::chat`], [`AuxCapture::judge`],
-//!   [`AuxCapture::generate`] or [`AuxCapture::search`].
-//! - The agent's own turn goes through [`turn_chat`]. The loop finishes its
-//!   richer row with [`TurnCapture::finish`], where the event order needs it.
-//! - Spend that arrives outside a provider call (a voice talker turn, a coding
-//!   agent's side question, a proxied call) records through
-//!   [`AuxCapture::record_usage`].
-//!
-//! Every row lands on a thread: the caller's, or the home thread when no
-//! thread caused the call. See [`AuxCapture`].
-
 mod capture;
 pub use crate::engine::event_bus::spend_cap;
 
@@ -26,20 +7,18 @@ pub use {capture::AuxCapture, capture::CallDetail};
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 use crate::engine::{ApiUsage, ContextProducer, ContextPurpose};
-use crate::llm::image::{ImageProvider, ImageResult, ImageSize};
 use crate::llm::judgment::{Judgment, JudgmentProvider, Question};
 use crate::llm::metered::{self, CallCost, CallFailed, CostSink, Reported};
 use crate::llm::provider::{
     LlmProvider, LlmResponse, Message, ModelSelection, TokenCallback, ToolDefinition,
 };
+use crate::llm::provider_factory::{ImageProvider, ImageResult, ImageSize};
 use crate::llm::web_search::WebSearchChain;
 use uuid::Uuid;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 impl AuxCapture {
-    /// Make one chat call and record what it cost, with the tier and time it
-    /// took. A failed call records a `ModelCallFailed`, never a capture.
     pub async fn chat<P: LlmProvider + ?Sized>(
         &self,
         provider: &P,
@@ -64,7 +43,6 @@ impl AuxCapture {
         .await
     }
 
-    /// Send one *prefill beat* and record what it cost.
     pub(crate) async fn prefill<P: LlmProvider + ?Sized>(
         &self,
         provider: &P,
@@ -73,7 +51,6 @@ impl AuxCapture {
         metered::prefill(self, provider, body).await
     }
 
-    /// Ask one typed judgment and record what it cost.
     pub async fn judge<J: JudgmentProvider + ?Sized>(
         &self,
         judge: &J,
@@ -83,7 +60,7 @@ impl AuxCapture {
         metered::judge(self, judge, state, questions).await
     }
 
-    /// Generate one image and record what it cost.
+    /// INVARIANT: Generate one image and record what it cost.
     ///
     /// Imagen prices per image and reports no tokens, so its row carries no
     /// usage. The row exists either way: an image the engine paid for must
@@ -99,7 +76,6 @@ impl AuxCapture {
         metered::generate(self, provider, prompt, input_images, size).await
     }
 
-    /// Run one web search and record the backend that answered.
     pub async fn search(
         &self,
         chain: &WebSearchChain,
@@ -110,14 +86,6 @@ impl AuxCapture {
     }
 }
 
-/// Make the agent's own chat call for one round of a turn.
-///
-/// Returns the response and its [`TurnCapture`], which the loop finishes with
-/// the round's context sections once its repairs have run. A failed call
-/// records a `ModelCallFailed` instead. Both rows carry `meta`, so each keeps
-/// the turn's `request_event_id`. `round` counts from 1. Only round 1 keeps
-/// the stable-prefix fingerprint, since every later round of the turn sends
-/// the same prefix.
 #[allow(clippy::too_many_arguments)]
 pub async fn turn_chat(
     bus: &EventBus,
@@ -132,7 +100,7 @@ pub async fn turn_chat(
     on_token: Option<TokenCallback>,
 ) -> Result<(LlmResponse, TurnCapture), BoxError> {
     let slot = TurnSlot::new(bus, thread_id, meta.clone());
-    // The turn's row sizes itself from its context sections, so the size
+    // INVARIANT: The turn's row sizes itself from its context sections, so the size
     // the call reports is not read.
     let response = metered::chat(
         &slot,
@@ -165,7 +133,6 @@ struct TurnCall {
     report: TurnReport,
 }
 
-/// What a turn's call reported, held until [`TurnCapture`] records it.
 #[derive(Default)]
 pub struct TurnReport {
     pub usage: Option<ApiUsage>,
@@ -173,7 +140,6 @@ pub struct TurnReport {
     pub stable_prefix_fingerprint: Option<String>,
 }
 
-/// Holds what a turn round's call reported, and records the call if it fails.
 struct TurnSlot {
     bus: EventBus,
     thread_id: Uuid,
@@ -232,7 +198,7 @@ impl CostSink for TurnSlot {
     }
 }
 
-/// The row one turn round owes.
+/// INVARIANT: The row one turn round owes.
 ///
 /// The loop finishes it with its context sections. One that goes out of scope
 /// unfinished, on an early return or a panic, still records its usage from
@@ -240,21 +206,16 @@ impl CostSink for TurnSlot {
 pub struct TurnCapture {
     bus: EventBus,
     thread_id: Uuid,
-    /// The turn's meta, which the finished row and the `Drop` fallback carry.
     meta: EventMeta,
     model: String,
-    /// Taken by whichever records the row: [`Self::finish`] or `Drop`.
     report: Option<TurnReport>,
 }
 
 impl TurnCapture {
-    /// What the provider reported for this round.
     pub fn usage(&self) -> Option<ApiUsage> {
         self.report.as_ref().and_then(|report| report.usage)
     }
 
-    /// Emit the round's row. `build` receives what the call reported and
-    /// returns the `ContextCaptured` to persist.
     pub async fn finish(mut self, build: impl FnOnce(TurnReport) -> ThreadEvent) {
         let event = build(self.report.take().unwrap_or_default());
         self.bus
@@ -300,7 +261,6 @@ impl Drop for TurnCapture {
             duration_ms: report.detail.duration_ms,
             served_model: report.detail.served_model,
             provider: report.detail.provider,
-            // The round is unknown here, and only round 1 carries one.
             stable_prefix_fingerprint: None,
             ttft_ms: report.detail.ttft_ms,
             request_id: report.detail.request_id,

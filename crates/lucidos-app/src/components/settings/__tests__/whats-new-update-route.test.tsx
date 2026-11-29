@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render } from 'preact';
+import { act } from 'preact/test-utils';
 
 const mocks = vi.hoisted(() => ({
   isTauri: vi.fn(() => false),
@@ -12,6 +13,10 @@ vi.mock('../../../utils/platform', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../utils/platform')>()),
   isTauri: mocks.isTauri,
   thisDeviceIsMobile: mocks.thisDeviceIsMobile,
+}));
+vi.mock('../../../utils/tauri', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../utils/tauri')>()),
+  setTitlebarColor: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../../api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../api/client')>()),
@@ -26,6 +31,7 @@ import {
   lucidosRelease,
   releaseCheck,
   updateRelay,
+  whatsNewSeenRelease,
   whatsNewTargetRelease,
 } from '../../../store/store';
 import { isNewerVersion } from '../../../utils/version';
@@ -70,7 +76,7 @@ describe('What’s New offers a route to every release it marks', () => {
     mocks.isTauri.mockReturnValue(false);
     mocks.thisDeviceIsMobile.mockReturnValue(false);
     updateRelay.value = null;
-    mocks.engineChangelog.mockResolvedValue(RELEASES);
+    mocks.engineChangelog.mockReset().mockResolvedValue(RELEASES);
     changelogReleases.value = { status: 'loaded', data: RELEASES };
     lucidosRelease.value = '0.31.0';
     latestTauriAppNotes.value = null;
@@ -82,6 +88,9 @@ describe('What’s New offers a route to every release it marks', () => {
   afterEach(() => {
     render(null, host);
     host.remove();
+    whatsNewSeenRelease.value = null;
+    localStorage.removeItem('lucidos-whats-new-seen-release');
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -90,9 +99,72 @@ describe('What’s New offers a route to every release it marks', () => {
     await vi.waitFor(() => expect(mocks.engineChangelog).toHaveBeenCalled());
   }
 
-  it('puts a control beside a release the updater has not offered', async () => {
+  it('puts a control beside, not inside, the release toggle', async () => {
     await draw();
     expect(row('0.31.1')).toEqual({ mark: 'Newer', action: 'How to Update' });
+    const action = host.querySelector('button.whats-new-release-action');
+    const toggle = host.querySelector('[data-release="0.31.1"] button.whats-new-release-header');
+    expect(action).not.toBeNull();
+    expect(toggle?.parentElement).toBe(action?.parentElement);
+  });
+
+  it('scrolls to a linked release once it loads and consumes the link for this visit only', async () => {
+    let answer!: (rows: ChangelogRelease[]) => void;
+    mocks.engineChangelog.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    changelogReleases.value = { status: 'not-loaded' };
+    whatsNewTargetRelease.value = '0.31.1';
+    vi.stubGlobal('CSS', { escape: (value: string) => value });
+    const scrolled: (string | null)[] = [];
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value(this: HTMLElement) { scrolled.push(this.getAttribute('data-release')); },
+    });
+    const toggle = () => host.querySelector<HTMLButtonElement>('[data-release="0.31.1"] .whats-new-release-header');
+    try {
+      act(() => { render(<WhatsNewPage />, host); });
+      expect(whatsNewTargetRelease.value).toBeNull();
+      expect(scrolled).toEqual([]);
+      await act(async () => { answer(RELEASES); });
+      expect(scrolled).toEqual(['0.31.1']);
+      expect(toggle()?.getAttribute('aria-expanded')).toBe('true');
+      act(() => { toggle()!.click(); });
+      expect(toggle()?.getAttribute('aria-expanded')).toBe('false');
+      act(() => { render(null, host); });
+      await act(async () => { render(<WhatsNewPage />, host); });
+      expect(toggle()?.getAttribute('aria-expanded')).toBe('false');
+      expect(scrolled).toEqual(['0.31.1']);
+    } finally {
+      if (descriptor) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', descriptor);
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    }
+  });
+
+  it('marks a release read only after both the notes and the running version are known', async () => {
+    whatsNewSeenRelease.value = '0.30.0';
+    changelogReleases.value = { status: 'not-loaded' };
+    mocks.engineChangelog.mockRejectedValueOnce(new Error('offline'));
+    act(() => { render(<WhatsNewPage />, host); });
+    await vi.waitFor(() => expect(host.textContent).toContain('offline'));
+    expect(whatsNewSeenRelease.value).toBe('0.30.0');
+
+    act(() => {
+      lucidosRelease.value = null;
+      changelogReleases.value = { status: 'loaded', data: RELEASES };
+    });
+    expect(whatsNewSeenRelease.value).toBe('0.30.0');
+    act(() => { lucidosRelease.value = '0.31.0'; });
+    expect(whatsNewSeenRelease.value).toBe('0.31.0');
+  });
+
+  it('opens the running release when the version arrives after the notes', async () => {
+    lucidosRelease.value = null;
+    await act(async () => { render(<WhatsNewPage />, host); });
+    const expanded = () => [...host.querySelectorAll('.whats-new-release-header[aria-expanded="true"]')]
+      .map((toggle) => toggle.closest('[data-release]')?.getAttribute('data-release'));
+    expect(expanded()).toEqual([]);
+    act(() => { lucidosRelease.value = '0.31.0'; });
+    expect(expanded()).toEqual(['0.31.0']);
   });
 
   it('installs the release it names, in a client that can', async () => {

@@ -103,7 +103,7 @@ Unlike `push_notifications` the switch is workspace-wide, so one write covers ev
 
 **Reconnection.** Page load hydrates the unread set from `GET /api/v1/notifications?filter=unread`, so a notification that arrived offline shows in the badge. Toasts missed while offline are NOT replayed: the unread set is the durable signal.
 
-**Read marks are global.** Reading a notification on one device clears the badge on all others via the `NotificationRead` broadcast. Auto-read in Row 1 emits the same event as a manual read.
+**Read marks are global.** Reading a notification on one device clears the badge on all others via the `NotificationRead` broadcast. Auto-read in Row 1 emits the same event as a manual read. Resolving a question or permission card also marks its anchored notifications read for everyone and emits `NativePushDismissRequested`.
 
 **Cross-device OS-banner dismiss (macOS desktop only).** A read also removes the *already-delivered OS banner* on other devices, but only on the native macOS desktop client.
 - When a read flips (`NotificationRead`, or `NotificationsAllRead` for mark-all), the engine broadcasts a transient `NativePushDismissRequested`. It carries `notification_id` (`Some(id)` for one, `None` for all) and `sent_at_ms`.

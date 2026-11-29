@@ -67,7 +67,7 @@ pub(crate) impl LucidosEngine {
         let staging_dir = self.workspace_path().join(".lucidos/staging").join(&run_id);
 
         let output = match execute_staged_and_clean_up_on_failure(
-            &self.python_runtime,
+            self.python_runtime.as_ref(),
             sandbox,
             code,
             env.vars.clone(),
@@ -299,8 +299,8 @@ pub(crate) impl LucidosEngine {
     }
 }
 
-async fn execute_staged_and_clean_up_on_failure(
-    python_runtime: &crate::runtime::PythonRuntime,
+pub async fn execute_staged_and_clean_up_on_failure(
+    python_runtime: &dyn crate::runtime::PythonBackend,
     sandbox: &Sandbox,
     code: &str,
     env_vars: Vec<(String, String)>,
@@ -347,7 +347,7 @@ fn sh_quote(path: &std::path::Path) -> String {
     }
 }
 
-fn build_python_background_command(
+pub fn build_python_background_command(
     python_bin: &std::path::Path,
     script_path: &std::path::Path,
 ) -> String {
@@ -358,11 +358,8 @@ fn build_python_background_command(
 mod tests {
     use super::PythonExt;
     use super::{
-        build_python_background_command, commit_staged_file,
-        execute_staged_and_clean_up_on_failure, sh_quote, staged_write_events,
+        build_python_background_command, commit_staged_file, sh_quote, staged_write_events,
     };
-    use crate::core::shell::TaskOutcome;
-    use crate::engine::bash_background::BackgroundBashRegistry;
     use crate::engine::event_bus::SystemEvent;
 
     #[test]
@@ -440,9 +437,7 @@ mod tests {
         assert_eq!(commit.as_deref(), Some("abc123"));
     }
 
-    use crate::runtime::python::PythonRuntime;
     use std::path::PathBuf;
-    use std::time::Duration;
     use tempfile::tempdir;
 
     #[cfg(unix)]
@@ -503,106 +498,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "hello");
     }
 
-    async fn staging_fixture(ws: &std::path::Path, ceiling: Duration) -> PythonRuntime {
-        std::fs::create_dir_all(ws.join("data/artifacts")).unwrap();
-        std::fs::write(ws.join("data/artifacts/report.csv"), "original").unwrap();
-        let runtime = PythonRuntime::new(ws.to_path_buf()).unwrap();
-        runtime
-            .execute(
-                &crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-                "print('warmup')",
-            )
-            .await
-            .expect("warmup");
-        runtime.with_execution_timeout(ceiling)
-    }
-
-    #[tokio::test]
-    async fn a_timed_out_staged_run_commits_nothing_and_cleans_up() {
-        let dir = tempdir().unwrap();
-        let ws = dir.path();
-        let runtime = staging_fixture(ws, Duration::from_secs(1)).await;
-
-        let staging = ws.join(".lucidos/staging").join("timed-out-run");
-        let err = execute_staged_and_clean_up_on_failure(
-            &runtime,
-            &crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-            "open('data/artifacts/report.csv', 'w').write('half written')\n\
-             import time\n\
-             time.sleep(60)",
-            vec![],
-            &staging,
-        )
-        .await
-        .expect_err("the script sleeps past the ceiling");
-
-        assert!(err.contains("timed out"), "got: {err}");
-        assert!(
-            !staging.exists(),
-            "a timed-out run must remove its staging tree: {}",
-            staging.display()
-        );
-        assert_eq!(
-            std::fs::read_to_string(ws.join("data/artifacts/report.csv")).unwrap(),
-            "original",
-            "a timed-out run must not publish its half-written output"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_clean_staged_run_keeps_its_tree_for_the_committer() {
-        let dir = tempdir().unwrap();
-        let ws = dir.path();
-        let runtime = staging_fixture(ws, Duration::from_secs(30)).await;
-
-        let staging = ws.join(".lucidos/staging").join("clean-run");
-        let out = execute_staged_and_clean_up_on_failure(
-            &runtime,
-            &crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-            "open('data/artifacts/report.csv', 'w').write('fresh'); print('done')",
-            vec![],
-            &staging,
-        )
-        .await
-        .expect("a fast script must still succeed");
-
-        assert_eq!(out.trim(), "done");
-        assert_eq!(
-            std::fs::read_to_string(staging.join("data/artifacts/report.csv")).unwrap(),
-            "fresh",
-            "the staged write must survive for the committer to publish"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_crashed_staged_run_also_cleans_up() {
-        let dir = tempdir().unwrap();
-        let ws = dir.path();
-        let runtime = staging_fixture(ws, Duration::from_secs(30)).await;
-
-        let staging = ws.join(".lucidos/staging").join("crashed-run");
-        let err = execute_staged_and_clean_up_on_failure(
-            &runtime,
-            &crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-            "open('data/artifacts/report.csv', 'w').write('half written')\n\
-             raise ValueError('kaboom')",
-            vec![],
-            &staging,
-        )
-        .await
-        .expect_err("the script raises");
-
-        assert!(err.contains("ValueError"), "got: {err}");
-        assert!(
-            !staging.exists(),
-            "a crashed run must remove its staging tree"
-        );
-        assert_eq!(
-            std::fs::read_to_string(ws.join("data/artifacts/report.csv")).unwrap(),
-            "original"
-        );
-    }
-
     #[test]
     fn sh_quote_wraps_plain_path_in_single_quotes() {
         let q = sh_quote(&PathBuf::from("/tmp/foo/bar"));
@@ -630,117 +525,6 @@ mod tests {
         assert_eq!(
             cmd,
             "'/ws/.lucidos/runtime/python/venv/bin/python' '/ws/.lucidos/exhaust/abc/script.py'"
-        );
-    }
-
-    #[tokio::test]
-    async fn python_via_bash_background_runs_stdlib_script_and_drains_output() {
-        let dir = tempdir().unwrap();
-        let runtime = PythonRuntime::new(dir.path().to_path_buf()).unwrap();
-        runtime.ensure_venv().await.expect("ensure_venv");
-
-        let script_dir = dir.path().join(".lucidos/exhaust/test-run");
-        std::fs::create_dir_all(&script_dir).unwrap();
-        let script_path = script_dir.join("script.py");
-        std::fs::write(
-            &script_path,
-            "import sys\n\
-             print('python_ok')\n\
-             print('on stderr', file=sys.stderr)\n",
-        )
-        .unwrap();
-
-        let reg = BackgroundBashRegistry::new();
-        let command = build_python_background_command(runtime.python_bin(), &script_path);
-        let (task_id, _finish_rx) = reg
-            .spawn(&command, 10, dir.path(), &[], None, None)
-            .await
-            .expect("spawn");
-
-        let finished = reg.wait_for_finish(&task_id, Duration::from_secs(8)).await;
-        assert!(finished, "python task did not finish within 8s");
-
-        let snap = reg
-            .read_output_in_memory_wait(&task_id, std::time::Duration::ZERO)
-            .await
-            .expect("snapshot");
-        assert_eq!(
-            snap.outcome,
-            Some(TaskOutcome::Exited(0)),
-            "python invocation failed: stderr={}",
-            snap.stderr
-        );
-        assert!(
-            snap.stdout.contains("python_ok"),
-            "stdout was: {}",
-            snap.stdout
-        );
-        assert!(
-            snap.stderr.contains("on stderr"),
-            "stderr was: {}",
-            snap.stderr
-        );
-        assert!(snap.finished);
-    }
-
-    #[tokio::test]
-    async fn python_via_bash_background_inherits_provided_env_vars() {
-        let dir = tempdir().unwrap();
-        let runtime = PythonRuntime::new(dir.path().to_path_buf()).unwrap();
-        runtime.ensure_venv().await.expect("ensure_venv");
-
-        let script_dir = dir.path().join(".lucidos/exhaust/env-test");
-        std::fs::create_dir_all(&script_dir).unwrap();
-        let script_path = script_dir.join("script.py");
-        std::fs::write(
-            &script_path,
-            "import os\n\
-             print('CRED_TEST=' + os.environ.get('CRED_TEST', '<missing>'))\n\
-             print('LUCIDOS_WORKSPACE=' + os.environ.get('LUCIDOS_WORKSPACE', '<missing>'))\n",
-        )
-        .unwrap();
-
-        let env = vec![
-            ("CRED_TEST".to_string(), "secret-value".to_string()),
-            (
-                "LUCIDOS_WORKSPACE".to_string(),
-                dir.path().to_string_lossy().to_string(),
-            ),
-        ];
-        let reg = BackgroundBashRegistry::new();
-        let command = build_python_background_command(runtime.python_bin(), &script_path);
-        let (task_id, _finish_rx) = reg
-            .spawn(&command, 10, dir.path(), &env, None, None)
-            .await
-            .expect("spawn");
-
-        let finished = reg.wait_for_finish(&task_id, Duration::from_secs(8)).await;
-        assert!(finished);
-
-        let snap = reg
-            .read_output_in_memory_wait(&task_id, std::time::Duration::ZERO)
-            .await
-            .expect("snapshot");
-        assert_eq!(
-            snap.outcome,
-            Some(TaskOutcome::Exited(0)),
-            "stderr: {}",
-            snap.stderr
-        );
-        assert!(
-            snap.stdout.contains("CRED_TEST=[REDACTED]"),
-            "the child must receive CRED_TEST and the drain must mask it: {}",
-            snap.stdout
-        );
-        assert!(
-            !snap.stdout.contains("secret-value"),
-            "the drain handed the model a live credential: {}",
-            snap.stdout
-        );
-        assert!(
-            snap.stdout.contains("LUCIDOS_WORKSPACE="),
-            "stdout did not see LUCIDOS_WORKSPACE: {}",
-            snap.stdout
         );
     }
 

@@ -3,7 +3,6 @@ use crate::llm::tool_names::LOAD_KNOWHOW;
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 
-/// A thread's events, built in order with distinct timestamps.
 #[derive(Default)]
 struct Thread {
     events: Vec<EventRow>,
@@ -57,7 +56,6 @@ impl Thread {
         self.push(TURN_FINISHED_EVENT, json!({"text": "done"}));
     }
 
-    /// One finished turn that touches no knowhow.
     fn idle_turn(&mut self) {
         self.message();
         self.finish_turn();
@@ -79,7 +77,6 @@ impl Thread {
     }
 }
 
-/// A thread whose first turn loaded `alpha`.
 fn loaded_in_first_turn() -> Thread {
     let mut t = Thread::default();
     t.message();
@@ -119,8 +116,6 @@ fn a_full_reload_inside_the_window_keeps_the_doc() {
     assert_eq!(t.doc("alpha").idle_turns, IDLE_TURNS_BEFORE_UNLOAD);
 }
 
-/// The doc in active use stays, however long the task runs, as long as some
-/// turn in each window keeps it.
 #[test]
 fn a_kept_result_keeps_the_doc_and_its_body() {
     let mut t = loaded_in_first_turn();
@@ -143,8 +138,6 @@ fn a_kept_result_for_a_doc_not_loaded_loads_nothing() {
     assert!(t.ids().is_empty());
 }
 
-/// An answered question and a typed injection stay inside the turn. A turn
-/// that did not finish (Stop, abort, failure) ages nothing.
 #[test]
 fn only_a_finished_turn_ages_a_doc() {
     let mut t = loaded_in_first_turn();
@@ -174,7 +167,6 @@ fn unload_drops_the_doc_and_a_reload_brings_it_back() {
     assert_eq!(t.doc("alpha").idle_turns, 1);
 }
 
-/// A re-load works the same way whether the doc was evicted or never loaded.
 #[test]
 fn a_reload_after_eviction_is_a_first_load() {
     let mut t = loaded_in_first_turn();
@@ -225,8 +217,6 @@ fn a_failed_unload_keeps_the_doc() {
     assert_eq!(t.ids(), vec!["alpha".to_string()]);
 }
 
-/// The kept result is only safe when the block really carries the body: one
-/// that arrived in the running turn is in a live tool result instead.
 #[test]
 fn the_body_is_in_the_block_only_after_a_finished_turn() {
     let mut t = Thread::default();
@@ -275,14 +265,12 @@ fn docs_age_independently_and_come_back_sorted_by_id() {
         (3, 1)
     );
 
-    // Alpha passes the limit while beta, two turns younger, is still inside it.
     for _ in 0..IDLE_TURNS_BEFORE_UNLOAD - 2 {
         t.idle_turn();
     }
     assert_eq!(t.ids(), vec!["beta".to_string()]);
 }
 
-/// Legacy rows carry no `tool_called_event_id` and pair by name.
 #[test]
 fn legacy_results_without_a_call_id_still_pair() {
     let mut t = Thread::default();
@@ -300,7 +288,6 @@ fn legacy_results_without_a_call_id_still_pair() {
 }
 
 mod persisted {
-    //! Against a real database: the narrow query, and a restart.
 
     use super::*;
     use crate::core::EventStore;
@@ -369,8 +356,6 @@ mod persisted {
         seed_thread_event(bus, thread, finished()).await;
     }
 
-    /// The set has no home but the events, so an engine restart, which keeps
-    /// the database and nothing else, finds exactly what was there before.
     #[tokio::test]
     async fn eviction_and_unload_survive_a_restart() {
         let (pool, db) = setup_test_db().await;
@@ -417,8 +402,6 @@ mod persisted {
         teardown_test_db(&db).await;
     }
 
-    /// The narrow query must not fold in another thread's loads, nor drop a
-    /// finished turn that has no knowhow call in it.
     #[tokio::test]
     async fn the_narrow_query_reads_only_this_thread() {
         let (pool, db) = setup_test_db().await;

@@ -31,8 +31,88 @@ pub(crate) fn is_plan_artifact(file_path: &str) -> bool {
     file_path.contains("docs/plans/")
 }
 
-pub(crate) fn build_deny_json(file_path: &str) -> String {
-    let reason = format!(
+fn is_symlink_path(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+fn path_matches_canonical_worktree_handoff(path: &Path, cwd: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if file_name != "handoff.md" || parent.file_name() != Some(std::ffi::OsStr::new(".lucidos")) {
+        return false;
+    }
+    let Some(grandparent) = parent.parent() else {
+        return false;
+    };
+    let Ok(canon_cwd) = std::fs::canonicalize(cwd) else {
+        return false;
+    };
+    grandparent == canon_cwd
+        || std::fs::canonicalize(grandparent).is_ok_and(|canon_gp| canon_gp == canon_cwd)
+}
+
+pub(crate) fn is_handoff_narrative(file_path: &str, cwd: &Path) -> bool {
+    let target = Path::new(".lucidos/handoff.md");
+    let path = Path::new(file_path);
+    let normalized = path.strip_prefix(".").unwrap_or(path);
+    let matches_path = normalized == target
+        || path == cwd.join(target)
+        || path_matches_canonical_worktree_handoff(path, cwd);
+    matches_path && !is_symlink_path(&cwd.join(".lucidos")) && !is_symlink_path(&cwd.join(target))
+}
+
+const CC_QUESTION_TOOL: &str = "AskUserQuestion";
+
+const CHANGED_REASON: &str =
+    "Edit blocked: the plan changed after approval. Restore and commit the \
+     approved plan text to reuse the approval. If the plan needs to change, \
+     mark the revision and ask for approval.";
+
+const UNREADABLE_REASON: &str = "Edit blocked: Lucidos could not verify the implementation plan. \
+     Check the branch and committed plan file, then retry `lucidos planned state`.";
+
+pub(crate) fn applies(tool_name: &str, file_path: &str, cwd: &Path) -> bool {
+    is_gated_tool(tool_name)
+        && !file_path.is_empty()
+        && !is_plan_artifact(file_path)
+        && !is_handoff_narrative(file_path, cwd)
+        && plan_skill_available(cwd)
+}
+
+pub(crate) fn state_refusal(
+    state: &PlannedState,
+    file_path: &str,
+    question_tool: &str,
+) -> Option<String> {
+    match state {
+        PlannedState::Satisfied => None,
+        PlannedState::Proposed => Some(awaiting_approval_reason(file_path, question_tool)),
+        PlannedState::Missing => Some(missing_marker_reason(file_path)),
+        PlannedState::Changed => Some(CHANGED_REASON.to_string()),
+        PlannedState::Unreadable => Some(UNREADABLE_REASON.to_string()),
+    }
+}
+
+fn missing_marker_reason(file_path: &str) -> String {
+    format!(
         "Edit blocked: this branch has no implementation-plan marker yet. Before editing source, \
          decide: if this is complex work (cross-layer, or any routing / topology / storage / \
          security / migration / process change, ADR- or design-backed, or anything beyond a local \
@@ -47,15 +127,14 @@ pub(crate) fn build_deny_json(file_path: &str) -> String {
          marker `proposed`, and report that you are blocked on a decision. Then retry your edit to \
          `{path}`.",
         path = file_path,
-    );
-    deny_envelope(&reason)
+    )
 }
 
-pub(crate) fn build_awaiting_approval_json(file_path: &str) -> String {
-    let reason = format!(
+fn awaiting_approval_reason(file_path: &str, question_tool: &str) -> String {
+    format!(
         "Edit blocked: the implementation plan on this branch is awaiting the user's approval. \
          Do NOT re-run the `implementation-plan` skill: the plan is already recorded. ASK FOR \
-         APPROVAL WITH THE `AskUserQuestion` TOOL. Put the plan summary on the card's question \
+         APPROVAL WITH THE `{question_tool}` TOOL. Put the plan summary on the card's question \
          itself, in short markdown with the ask on its last line: the user never sees a message \
          that also calls a tool. Run the approval checkpoint in the `implementation-plan` skill \
          (§ Asking for approval) and offer the options it prints. With no fresh session to offer, \
@@ -73,8 +152,7 @@ pub(crate) fn build_awaiting_approval_json(file_path: &str) -> String {
          re-commit, and ask again: the card carries what changed, and the plan file holds the \
          rest (the marker stays `proposed` until approved).",
         path = file_path,
-    );
-    deny_envelope(&reason)
+    )
 }
 
 fn deny_envelope(reason: &str) -> String {
@@ -101,16 +179,7 @@ pub(crate) fn run() -> Result<(), BoxError> {
             return Ok(());
         }
     };
-    if !is_gated_tool(&payload.tool_name) {
-        return Ok(());
-    }
-    if payload.tool_input.file_path.is_empty() {
-        return Ok(());
-    }
-    if is_plan_artifact(&payload.tool_input.file_path) {
-        return Ok(());
-    }
-
+    let file_path = &payload.tool_input.file_path;
     let cwd = match std::env::current_dir() {
         Ok(c) => c,
         Err(e) => {
@@ -118,7 +187,7 @@ pub(crate) fn run() -> Result<(), BoxError> {
             return Ok(());
         }
     };
-    if !plan_skill_available(&cwd) {
+    if !applies(&payload.tool_name, file_path, &cwd) {
         return Ok(());
     }
 
@@ -131,50 +200,24 @@ pub(crate) fn run() -> Result<(), BoxError> {
     };
 
     match query_state(&ws) {
-        Ok(PlannedState::Satisfied) => Ok(()),
-        Ok(PlannedState::Proposed) => {
-            println!(
-                "{}",
-                build_awaiting_approval_json(&payload.tool_input.file_path)
-            );
-            Ok(())
+        Ok(state) => {
+            if let Some(reason) = state_refusal(&state, file_path, CC_QUESTION_TOOL) {
+                println!("{}", deny_envelope(&reason));
+            }
         }
-        Ok(PlannedState::Missing) => {
-            println!("{}", build_deny_json(&payload.tool_input.file_path));
-            Ok(())
-        }
-        Ok(PlannedState::Changed) => {
-            println!(
-                "{}",
-                deny_envelope(
-                    "Edit blocked: the plan changed after approval. Restore and commit the \
-                     approved plan text to reuse the approval. If the plan needs to change, \
-                     mark the revision and ask for approval."
-                )
-            );
-            Ok(())
-        }
-        Ok(PlannedState::Unreadable) => {
-            println!(
-                "{}",
-                deny_envelope(
-                    "Edit blocked: Lucidos could not verify the implementation plan. \
-                     Check the branch and committed plan file, then retry `lucidos planned state`."
-                )
-            );
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("cc-plan-gate: engine check failed, allowing: {}", e);
-            Ok(())
-        }
+        Err(e) => eprintln!("cc-plan-gate: engine check failed, allowing: {}", e),
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    fn cc_refusal(state: &PlannedState) -> String {
+        state_refusal(state, "/tmp/x.rs", CC_QUESTION_TOOL).unwrap()
+    }
 
     #[test]
     fn is_gated_tool_recognises_edit_and_write_only() {
@@ -197,13 +240,14 @@ mod tests {
 
     #[test]
     fn deny_json_uses_documented_envelope_and_names_recovery() {
-        let out = build_deny_json("/tmp/x.rs");
-        let parsed: Value = serde_json::from_str(&out).expect("valid JSON");
+        let reason = cc_refusal(&PlannedState::Missing);
+        let parsed: Value = serde_json::from_str(&deny_envelope(&reason)).expect("valid JSON");
         assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse");
         assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
-        let reason = parsed["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .expect("reason must be a string");
+        assert_eq!(
+            parsed["hookSpecificOutput"]["permissionDecisionReason"],
+            reason.as_str()
+        );
         assert!(
             reason.contains("/tmp/x.rs"),
             "reason must name the file so the retry targets the same path: {reason}"
@@ -232,13 +276,7 @@ mod tests {
 
     #[test]
     fn awaiting_approval_json_directs_to_approve_not_replan() {
-        let out = build_awaiting_approval_json("/tmp/x.rs");
-        let parsed: Value = serde_json::from_str(&out).expect("valid JSON");
-        assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-        assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
-        let reason = parsed["hookSpecificOutput"]["permissionDecisionReason"]
-            .as_str()
-            .expect("reason must be a string");
+        let reason = cc_refusal(&PlannedState::Proposed);
         assert!(
             reason.contains("/tmp/x.rs"),
             "reason must name the file: {reason}"
@@ -275,9 +313,104 @@ mod tests {
 
     #[test]
     fn awaiting_approval_points_at_the_skills_checkpoint() {
-        let out = build_awaiting_approval_json("/tmp/x.rs");
+        let out = cc_refusal(&PlannedState::Proposed);
         assert!(out.contains("approval checkpoint in the `implementation-plan` skill"));
         assert!(!out.contains("lucidos successor"), "{out}");
+    }
+
+    #[test]
+    fn an_approved_plan_refuses_nothing_and_every_other_state_refuses() {
+        assert_eq!(
+            state_refusal(&PlannedState::Satisfied, "/tmp/x.rs", CC_QUESTION_TOOL),
+            None
+        );
+        for state in [
+            PlannedState::Proposed,
+            PlannedState::Missing,
+            PlannedState::Changed,
+            PlannedState::Unreadable,
+        ] {
+            assert!(cc_refusal(&state).starts_with("Edit blocked: "));
+        }
+    }
+
+    #[test]
+    fn the_approval_reason_names_the_callers_question_tool() {
+        let reason =
+            state_refusal(&PlannedState::Proposed, "/tmp/x.rs", "ask_user_question").unwrap();
+        assert!(
+            reason.contains("WITH THE `ask_user_question` TOOL"),
+            "{reason}"
+        );
+        assert!(!reason.contains(CC_QUESTION_TOOL), "{reason}");
+    }
+
+    #[test]
+    fn the_gate_applies_to_source_edits_in_a_repo_with_the_plan_skill() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(!applies("Edit", "/wt/src/lib.rs", repo.path()));
+        let skill = repo.path().join(".claude/skills/implementation-plan");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "").unwrap();
+        assert!(applies("Edit", "/wt/src/lib.rs", repo.path()));
+        assert!(applies("Write", "/wt/src/lib.rs", repo.path()));
+        assert!(!applies("Read", "/wt/src/lib.rs", repo.path()));
+        assert!(!applies("Edit", "", repo.path()));
+        assert!(!applies("Edit", "/wt/docs/plans/x.md", repo.path()));
+        assert!(!applies("Write", ".lucidos/handoff.md", repo.path()));
+        assert!(!applies("Write", "./.lucidos/handoff.md", repo.path()));
+        let abs_handoff = repo.path().join(".lucidos/handoff.md");
+        assert!(!applies(
+            "Write",
+            abs_handoff.to_str().unwrap(),
+            repo.path()
+        ));
+        let canon_handoff = std::fs::canonicalize(repo.path())
+            .unwrap()
+            .join(".lucidos/handoff.md");
+        assert!(!applies(
+            "Write",
+            canon_handoff.to_str().unwrap(),
+            repo.path()
+        ));
+        assert!(applies("Write", "sub/.lucidos/handoff.md", repo.path()));
+        assert!(applies("Write", "/other/.lucidos/handoff.md", repo.path()));
+        assert!(applies("Write", ".lucidos/other.md", repo.path()));
+        assert!(applies("Write", ".lucidos/../src/lib.rs", repo.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_exemption_handles_symlinked_worktree_root_and_rejects_target_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("real-wt");
+        let skill = repo.join(".claude/skills/implementation-plan");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "").unwrap();
+
+        let alias = base.path().join("alias-wt");
+        symlink(&repo, &alias).unwrap();
+        let canon_repo = std::fs::canonicalize(&repo).unwrap();
+        let via_alias = alias.join(".lucidos/handoff.md");
+        assert!(!applies("Write", via_alias.to_str().unwrap(), &canon_repo));
+
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let src_file = repo.join("src/lib.rs");
+        std::fs::write(&src_file, "").unwrap();
+        std::fs::create_dir_all(repo.join(".lucidos")).unwrap();
+        symlink(&src_file, repo.join(".lucidos/handoff.md")).unwrap();
+        assert!(applies("Write", ".lucidos/handoff.md", &repo));
+        assert!(applies(
+            "Write",
+            repo.join(".lucidos/handoff.md").to_str().unwrap(),
+            &repo
+        ));
+
+        std::fs::remove_dir_all(repo.join(".lucidos")).unwrap();
+        symlink(repo.join("src"), repo.join(".lucidos")).unwrap();
+        assert!(applies("Write", ".lucidos/handoff.md", &repo));
     }
 
     #[test]

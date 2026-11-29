@@ -25,6 +25,11 @@ const MSG_KILL_CLAUDE: &str =
      CC session in this workspace. Stop a session via the engine UI, or run \
      `kill $(cat <workspace>/.lucidos/engine.pid)` from outside.";
 
+const MSG_KILL_PI: &str =
+    "Refusing a kill by the process name `pi`. The Lucidos engine manages every \
+     Pi session, and a kill by that name would end each one running on this \
+     machine. Stop a session in the Lucidos UI.";
+
 const MSG_FULL_CMDLINE_KILL: &str =
     "Refusing `pkill -f`, and `pgrep -f` feeding `kill`. Full-command-line \
      matching is unsafe inside CC: a claude subprocess's arguments can name \
@@ -53,19 +58,33 @@ struct BashToolInput {
     command: String,
 }
 
+fn joined_lines(command: &str) -> String {
+    command.replace("\\\n", " ")
+}
+
 pub(crate) fn decide(command: &str) -> GuardDecision {
-    let command = &command.replace("\\\n", " ");
+    let kill = decide_kill(command);
+    if kill == GuardDecision::Allow && matches_cd_with_redirect(&joined_lines(command)) {
+        return GuardDecision::Block(MSG_CD_WITH_REDIRECT);
+    }
+    kill
+}
+
+/// INVARIANT: The guards every coding agent's shell needs: a kill that would catch
+/// another session's process. The `cd` guard in [`decide`] is Claude Code's own.
+pub(crate) fn decide_kill(command: &str) -> GuardDecision {
+    let command = &joined_lines(command);
     if matches_ps_output_kill(command) {
         return GuardDecision::Block(MSG_PS_OUTPUT_KILL);
     }
-    if matches_kill_claude(command) {
+    if kills_by_name(command, "claude") {
         return GuardDecision::Block(MSG_KILL_CLAUDE);
+    }
+    if kills_the_process_named(command, "pi") {
+        return GuardDecision::Block(MSG_KILL_PI);
     }
     if matches_full_cmdline_kill(command) {
         return GuardDecision::Block(MSG_FULL_CMDLINE_KILL);
-    }
-    if matches_cd_with_redirect(command) {
-        return GuardDecision::Block(MSG_CD_WITH_REDIRECT);
     }
     GuardDecision::Allow
 }
@@ -261,17 +280,57 @@ fn has_single_pipe(s: &str) -> bool {
     })
 }
 
-fn matches_kill_claude(cmd: &str) -> bool {
+fn kills_by_name(cmd: &str, name: &str) -> bool {
     for stmt in split_statements(cmd) {
         for tool in &["pkill", "killall", "pgrep"] {
             if let Some(pos) = find_word(stmt, tool) {
-                if contains_word(&stmt[pos + tool.len()..], "claude") {
+                if contains_word(&stmt[pos + tool.len()..], name) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+const PROCPS_OWNER_FLAGS: [&str; 8] = [
+    "-u", "-U", "-g", "-G", "--euid", "--uid", "--group", "--pgroup",
+];
+const KILLALL_OWNER_FLAGS: [&str; 2] = ["-u", "--user"];
+
+fn owner_flags(tool: &str) -> &'static [&'static str] {
+    if tool == "killall" {
+        &KILLALL_OWNER_FLAGS
+    } else {
+        &PROCPS_OWNER_FLAGS
+    }
+}
+
+fn ends_shell_word(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '(' | ')' | '|' | '&' | '<' | '>' | '`')
+}
+
+/// INVARIANT: A short name is also a user name and a folder name, as `pi` is on
+/// Raspberry Pi OS. So the name counts only as a whole argument that names no owner.
+fn kills_the_process_named(cmd: &str, name: &str) -> bool {
+    split_statements(cmd).into_iter().any(|stmt| {
+        ["pkill", "killall", "pgrep"].iter().any(|tool| {
+            find_word(stmt, tool).is_some_and(|pos| {
+                let mut after_owner_flag = false;
+                stmt[pos + tool.len()..]
+                    .split(ends_shell_word)
+                    .filter(|arg| !arg.is_empty())
+                    .any(|arg| {
+                        let names_owner = std::mem::replace(
+                            &mut after_owner_flag,
+                            owner_flags(tool).contains(&arg),
+                        );
+                        let pattern = arg.trim_matches(|c| matches!(c, '"' | '\'' | '^' | '$'));
+                        !names_owner && pattern == name
+                    })
+            })
+        })
+    })
 }
 
 fn split_statements(cmd: &str) -> Vec<&str> {
@@ -459,6 +518,66 @@ mod tests {
             GuardDecision::Block(_) => {}
             GuardDecision::Allow => panic!("expected Block, got Allow for: {}", cmd),
         }
+    }
+
+    #[test]
+    fn a_kill_by_the_name_pi_is_refused_and_a_longer_name_is_not() {
+        for cmd in ["pkill -x pi", "killall pi", "ls && pkill pi", "pgrep -x pi"] {
+            assert_eq!(decide(cmd), GuardDecision::Block(MSG_KILL_PI), "{cmd}");
+            assert_eq!(decide_kill(cmd), decide(cmd), "{cmd}");
+        }
+        for cmd in ["pkill -x pip", "killall api", "pkill -x cargo; echo pi"] {
+            assert_allowed(cmd);
+        }
+    }
+
+    #[test]
+    fn a_user_or_folder_named_pi_is_not_the_pi_process() {
+        for cmd in [
+            "pkill -x '^pi$'",
+            "killall \"pi\"",
+            "pkill -u pi pi",
+            "killall -g pi",
+        ] {
+            assert_eq!(decide(cmd), GuardDecision::Block(MSG_KILL_PI), "{cmd}");
+        }
+        for cmd in [
+            "pgrep -u pi node",
+            "pkill -U pi node",
+            "killall -u pi node",
+            "killall my-pi-app",
+            "pgrep -a node /opt/pi/app/server.js",
+            "pgrep node > /opt/pi/pids",
+        ] {
+            assert_allowed(cmd);
+        }
+    }
+
+    #[test]
+    fn shell_punctuation_beside_the_name_pi_does_not_hide_it() {
+        for cmd in [
+            "kill $(pgrep pi)",
+            "kill -9 $(pgrep -x pi)",
+            "kill `pgrep pi`",
+            "(pkill pi)",
+            "pkill pi&",
+            "pkill pi|cat",
+            "pkill pi>/dev/null",
+            "pkill pi 2>&1",
+        ] {
+            assert_eq!(decide(cmd), GuardDecision::Block(MSG_KILL_PI), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn the_kill_guards_leave_the_claude_code_cd_guard_out() {
+        let cmd = "cd /tmp/dir && cat > file.html";
+        assert_eq!(decide(cmd), GuardDecision::Block(MSG_CD_WITH_REDIRECT));
+        assert_eq!(decide_kill(cmd), GuardDecision::Allow);
+        assert_eq!(
+            decide_kill("pkill -f cargo"),
+            GuardDecision::Block(MSG_FULL_CMDLINE_KILL)
+        );
     }
 
     fn assert_allowed(cmd: &str) {

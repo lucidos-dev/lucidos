@@ -1,6 +1,3 @@
-//! The thread an artifact extraction bills: the one that wrote the file at
-//! that commit, while it still exists.
-
 use super::artifact_writer_thread;
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::{EventChannel, EventMeta, ThreadEvent};
@@ -32,7 +29,7 @@ async fn write(bus: &EventBus, commit: &str, writer: Option<Uuid>) {
         commit: commit.to_string(),
         source: Some("run_python".to_string()),
         writer_thread_id: writer,
-        writer: None, // Legacy event fixture.
+        writer: None,
     }))
     .await
     .expect("seed the artifact write");

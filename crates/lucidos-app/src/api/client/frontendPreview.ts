@@ -4,11 +4,9 @@ import { API, json, mutatingFetch, throwIfNotOk } from './_core';
 export interface FrontendPreviewStatus {
   running: boolean;
   thread_id?: string;
-  port?: number;
+  path?: string;
   started_at?: string;
   worktree?: string;
-  loopback_only?: boolean;
-  url?: string;
 }
 
 export function getFrontendPreview(): Promise<FrontendPreviewStatus> {

@@ -1,11 +1,3 @@
-//! Landing merges, built without a worktree.
-//!
-//! Each member lands as its own merge commit: `git merge-tree --write-tree`
-//! computes the merged tree in memory, and `git commit-tree` records it with
-//! the tip as first parent and the snapshot as second. The tip then moves on
-//! to that commit, so `git log --first-parent main` reads one landing merge
-//! per change. Merge attributes apply here as in any merge.
-
 use crate::engine::git_ops::{
     branch_head_sha, ff_main_to_locked, git_answer, git_cmd, landing_base, push_to_origin_main,
     BaseRefusal, GitAnswer, LandingBase, LandingOrder, MainLocks, PushOutcome, ORIGIN_MAIN,
@@ -13,38 +5,30 @@ use crate::engine::git_ops::{
 use std::path::Path;
 use uuid::Uuid;
 
-/// One member to land, in lane order.
 #[derive(Debug, Clone)]
 pub(crate) struct LandingInput {
     pub(crate) change_id: Uuid,
     pub(crate) snapshot_sha: String,
-    /// The landing merge's subject line.
     pub(crate) subject: String,
-    /// The landing merge's body: which change and branch it lands.
     pub(crate) body: String,
 }
 
-/// A change's own merge commit on `main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LandingMerge {
-    /// `main` before this change landed.
     pub(crate) first_parent: String,
     pub(crate) merge_sha: String,
 }
 
-/// What a clean pass did with one member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LandingStep {
     Landed(LandingMerge),
-    /// Its snapshot is already in the tip's history, so there is nothing to
+    /// INVARIANT: Its snapshot is already in the tip's history, so there is nothing to
     /// merge. Carries its landing merge when an earlier pass made one: a push
     /// can land on `origin` and still report a failure.
     AlreadyOnMain(Option<LandingMerge>),
-    /// It would not merge cleanly onto the tip, or git could not say.
     SetAside,
 }
 
-/// The tip a pass would move `main` to, and each member's step in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LandingChain {
     pub(crate) tip: String,
@@ -59,9 +43,6 @@ impl LandingChain {
     }
 }
 
-/// Chain one landing merge per member onto `base`, in order. A member that
-/// would conflict is set aside and the chain goes on without it. Nothing
-/// here moves a ref.
 pub(crate) async fn build_landing_chain(
     repo_root: &Path,
     base: &str,
@@ -137,8 +118,6 @@ async fn land_one(repo_root: &Path, tip: &str, input: &LandingInput) -> LandingS
     }
 }
 
-/// The landing merge an earlier pass made for `input`, if any. A git error
-/// reads as none: the member is on `main` either way.
 async fn earlier_landing(repo_root: &Path, input: &LandingInput) -> Option<LandingMerge> {
     find_landing_merge(repo_root, &input.snapshot_sha)
         .await
@@ -152,8 +131,6 @@ async fn earlier_landing(repo_root: &Path, input: &LandingInput) -> Option<Landi
         })
 }
 
-/// The tree a clean merge of `theirs` into `ours` would have. `None` on a
-/// conflict, and when git could not answer.
 async fn merged_tree(repo_root: &Path, ours: &str, theirs: &str) -> Option<String> {
     let out = git_cmd(
         &["merge-tree", "--write-tree", "--no-messages", ours, theirs],
@@ -172,20 +149,14 @@ async fn merged_tree(repo_root: &Path, ours: &str, theirs: &str) -> Option<Strin
         .map(str::to_string)
 }
 
-/// What a clean pass did to `main`.
 #[derive(Debug)]
 pub(crate) struct Publication {
-    /// What the pass built on: `main`, or `origin/main` when it was ahead.
     pub(crate) base: String,
     pub(crate) chain: LandingChain,
-    /// Why `main` stayed at `base` although the chain landed something. Every
-    /// `Landed` step then landed nothing.
     pub(crate) failed: Option<String>,
 }
 
 impl Publication {
-    /// `main` once the pass is done: the chain's tip when the pass moved it,
-    /// else what the pass built on. A batch the pass opens starts here.
     pub(crate) fn main_now(&self) -> &str {
         if self.moved_main() {
             &self.chain.tip
@@ -199,26 +170,14 @@ impl Publication {
     }
 }
 
-/// What a clean pass came to.
 #[derive(Debug)]
 pub(crate) enum CleanPass {
     Published(Publication),
-    /// `origin` could not take the pass, so nothing moved and every member
-    /// waits. The reason is shown to the user.
     WaitingForOrigin(String),
 }
 
-/// How often a pass rebuilds after `origin` refused its push.
 pub(super) const MAX_PUSH_ATTEMPTS: usize = 3;
 
-/// Build the chain onto `main` and move `main` to its tip.
-///
-/// Origin-first, `main` means `origin/main` (ADR 0589). The pass fetches,
-/// builds on the newer line, and pushes before it moves local `main`. A
-/// rejected push rebuilds on the new tip. Local-first, the caller pushes after.
-/// The merge lock is held for the whole pass, and every mover of `main` takes
-/// it first (`MainLocks::lock_main`).
-/// `Err` only when `main` could not be read, and then nothing happened.
 pub(crate) async fn publish_clean_pass(
     remote: &[&super::LaneMember],
     locks: &MainLocks,
@@ -281,9 +240,6 @@ pub(crate) async fn publish_clean_pass(
     )))
 }
 
-/// Fast-forward local `main` to `tip` once `origin` holds it. `Some` only when
-/// the landing did not happen: `origin` does not hold it, and `main` did not
-/// move.
 pub(super) async fn move_local_main(
     locks: &MainLocks,
     repo_root: &Path,
@@ -297,13 +253,11 @@ pub(super) async fn move_local_main(
     let moved = ff_main_to_locked(&held, repo_root, tip, &base.local).await;
     match moved {
         Ok(_) => None,
-        // The ref moved but the repo-root tree did not follow. The landing
-        // happened, so it is reported as one, and the error is logged.
         Err(e) if branch_head_sha(repo_root, "main").await.as_deref() == Some(tip) => {
             log_legacy!("[LandingLane] main moved to {} but: {}", tip, e);
             None
         }
-        // `origin` holds the landing, so it happened. Local `main` follows
+        // INVARIANT: `origin` holds the landing, so it happened. Local `main` follows
         // on the next pass.
         Err(e) if base.origin.origin_first() => {
             log_legacy!(
@@ -317,10 +271,9 @@ pub(super) async fn move_local_main(
     }
 }
 
-/// How far back recovery looks for a landing merge on `main`.
 const LANDING_SEARCH_DEPTH: &str = "2000";
 
-/// The landing merge on `main`'s first-parent line whose second parent is
+/// INVARIANT: The landing merge on `main`'s first-parent line whose second parent is
 /// `snapshot`, for a crash between moving `main` and announcing the landing,
 /// and for a push whose answer was lost.
 /// `origin/main` is searched too: a crash can fall between the push and the
@@ -351,8 +304,6 @@ pub(crate) async fn find_landing_merge(
         .find_map(|line| landing_merge_of(line, snapshot)))
 }
 
-/// Parse one `rev-list --parents` line: the commit, then its parents. A
-/// landing merge of `snapshot` has it as second parent.
 pub(super) fn landing_merge_of(line: &str, snapshot: &str) -> Option<LandingMerge> {
     let mut shas = line.split_whitespace();
     let merge_sha = shas.next()?;

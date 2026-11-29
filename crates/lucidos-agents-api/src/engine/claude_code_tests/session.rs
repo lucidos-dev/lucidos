@@ -807,7 +807,7 @@ mod guard_tests {
 #[test]
 fn every_control_the_picker_offers_parses_as_a_rung_pick() {
     use super::control::RungPick;
-    let definitions = crate::runtime::claude_code::cc_command_definitions();
+    let definitions = crate::runtime::cc_command_definitions();
     let definitions = definitions.as_array().expect("a list of controls");
     assert!(!definitions.is_empty());
     for definition in definitions {

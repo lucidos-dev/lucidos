@@ -1,8 +1,3 @@
-//! `LucidosEngine` event emit helpers for the changes lifecycle. Each
-//! method wraps `event_bus.emit_or_log` for one ChangeProposed-related
-//! `ThreadEvent` (or the `ChangesUpdated` system event), so the call sites
-//! in `change_ops/` stay free of the boilerplate.
-
 use std::collections::BTreeSet;
 
 use uuid::Uuid;
@@ -17,11 +12,9 @@ use crate::engine::thread_events::{
 };
 use crate::engine::LucidosEngine;
 
-/// How many applied changes a `ChangesUpdated` frame carries. The panel pages
-/// the rest through `GET /api/v1/changes/applied`.
 pub(crate) const APPLIED_IN_BROADCAST: i64 = 15;
 
-/// The one window every `ChangesUpdated` frame answers `restart_required`
+/// INVARIANT: The one window every `ChangesUpdated` frame answers `restart_required`
 /// over: has any restart-requiring change been applied at all.
 ///
 /// Don't reach for `DateTime::MIN_UTC`. Its year (-262143) sits outside the
@@ -31,7 +24,7 @@ pub(crate) const APPLIED_IN_BROADCAST: i64 = 15;
 const RESTART_REQUIRED_WINDOW: chrono::DateTime<chrono::Utc> =
     chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
 
-/// Build the `ChangesUpdated` payload every emitter sends, or `None` when a
+/// INVARIANT: Build the `ChangesUpdated` payload every emitter sends, or `None` when a
 /// read failed and the caller should skip the emit.
 ///
 /// One builder, because two of them drifted. The HTTP handler enriched
@@ -111,11 +104,7 @@ async fn changes_updated_payload(
 }
 
 impl LucidosEngine {
-    /// Broadcast the current changes state (pending/applied/restart) to every
-    /// SSE client. The sole `ChangesUpdated` emitter for both the engine's own
-    /// call sites and the `/api/v1/changes` handlers.
     pub async fn broadcast_changes_updated(&self) {
-        // A failed read skips the frame, as `changes_updated_payload` does.
         let estimates = match self.apply_estimates.current(self.pool()).await {
             Ok(estimates) => estimates,
             Err(e) => {
@@ -142,9 +131,6 @@ impl LucidosEngine {
             .await;
     }
 
-    /// Emit `MergeResolutionCleared` for a change whose merge worktree was
-    /// just torn down. The projection updates from the event.
-    /// `log_tag` is forwarded to `emit_or_log` for failure observability.
     pub async fn emit_merge_resolution_cleared(
         &self,
         thread_id: Uuid,
@@ -163,15 +149,9 @@ impl LucidosEngine {
                 log_tag,
             )
             .await;
-        // The event closes the pairing `emit_merge_conflict_detected` opened,
-        // so the panel repaints the row as no longer resolving.
         self.broadcast_changes_updated().await;
     }
 
-    /// Emit `ChangeApplyFailed` with the standard "hardening did not
-    /// complete" message — used by the two post-hardening gates
-    /// (`apply_now_inner` after the in-session run, `spawn_hardening_session`
-    /// after the spawned run) to bail out when the marker never landed.
     pub async fn emit_apply_failed_unhardened(
         &self,
         thread_id: Uuid,
@@ -198,7 +178,7 @@ impl LucidosEngine {
                 log_tag,
             )
             .await;
-        // Feed the Apply-All driver — without this an Apply All batch with
+        // INVARIANT: Feed the Apply-All driver — without this an Apply All batch with
         // an unhardened member would stall when hardening fails.
         if let Ok(id) = Uuid::parse_str(change_id) {
             self.notify_apply_all(crate::engine::apply_all_driver::ApplyAllDriveMsg::Failed(
@@ -208,8 +188,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Emit `ChangeHardened` for a change whose `/harden` marker just
-    /// landed on its branch. The projection updates from the event.
     pub async fn emit_change_hardened(&self, thread_id: Uuid, change_id: Uuid, log_tag: &str) {
         self.event_bus
             .emit_or_log(
@@ -226,13 +204,6 @@ impl LucidosEngine {
             .await;
     }
 
-    /// Emit a ChangeApplied event and mark the change as applied in the database.
-    /// `commits` and `thread_title` are surfaced in the restart-required toast,
-    /// grouped by thread. `actor` identifies who initiated the apply — HTTP
-    /// callers should pass `Some` (built via `api::actor::build_message_origin`);
-    /// engine-internal applies pass `None`. If `thread_title` is `None`,
-    /// looks it up from `thread_summaries` so the persisted event payload
-    /// always carries it.
     #[allow(clippy::too_many_arguments)]
     pub async fn emit_change_applied(
         &self,
@@ -268,7 +239,7 @@ impl LucidosEngine {
             Some(m) => (Some(m.pre), Some(m.post), m.landing),
             None => (None, None, None),
         };
-        // Use the landed trees, not the proposal snapshot or approval marker.
+        // INVARIANT: Use the landed trees, not the proposal snapshot or approval marker.
         // A no-op apply has no landed files, so it cannot claim a plan landing.
         let content = match (&pre_merge_sha, &post_merge_sha) {
             (Some(pre), Some(post)) => {
@@ -341,10 +312,6 @@ impl LucidosEngine {
             .flatten()
             .flatten(),
         };
-        // `emit` rather than `emit_or_log` because the post-apply refresh below
-        // runs only when the event persisted. A second `ChangeApplied` for one
-        // change cannot happen: every emit holds the change's apply claim, and
-        // every apply reads the row under it (ADR 0442).
         let accepted = match self
             .event_bus
             .emit(BusEvent::Thread {
@@ -376,8 +343,6 @@ impl LucidosEngine {
                 Ok(false)
             }
             Err(e) => {
-                // Same message shape `emit_or_log` produced, so the existing
-                // `[EventBus] [Changes] ChangeApplied emit failed: …` stays greppable.
                 log_legacy!("[EventBus] [Changes] ChangeApplied emit failed: {}", e);
                 Err(e.to_string())
             }
@@ -398,7 +363,7 @@ impl LucidosEngine {
                 return Err(error);
             }
         };
-        // Feed the Apply-All driver. Non-member ids are no-ops; batch
+        // INVARIANT: Feed the Apply-All driver. Non-member ids are no-ops; batch
         // members advance the registry and (if more remain) trigger the
         // next apply. Non-blocking — the channel send hands off to the
         // driver task, never holds a lock.
@@ -414,15 +379,6 @@ impl LucidosEngine {
         Ok(BuildRequest::None)
     }
 
-    /// Clear the harden and plan markers of the branch a change landed from.
-    /// The next round of work on that branch must then plan and harden again.
-    ///
-    /// Here because every merge path emits `ChangeApplied` once, and the
-    /// branch outlives the apply: a thread keeps working on it, and a stale
-    /// harden marker still counts as hardened (ADR 0249). Gated on the
-    /// accepted emit, so a suppressed duplicate cannot wipe a marker recorded
-    /// for newer work. Every merge path applies a change it read or proposed,
-    /// so a row exists. One whose proposal never persisted names no branch.
     async fn clear_gate_markers_of_applied_change(&self, change_id: Uuid) {
         let change = match self.changes().get_by_id(change_id).await {
             Ok(Some(change)) => change,
@@ -441,21 +397,6 @@ impl LucidosEngine {
         consume_plan_marker(self.pool(), repo_root, &change.branch_name).await;
     }
 
-    /// Advance what dev serves after a change LANDED on main — the single
-    /// funnel for both halves of the *Switch to new version* flow.
-    ///
-    /// Lives here, next to the `ChangeApplied` emit, because that emit is the
-    /// one thing every merge path performs exactly once: the `apply_change`
-    /// tiers, the already-merged fast path, the live in-place merge
-    /// (`apply_now_success`), the async in-place conflict recovery, and the
-    /// Tier-2/3 conflict-resolution cleanup in `run_session/completion.rs`.
-    /// It used to hang off the `apply_change` wrapper alone, so the three
-    /// paths that bypass that wrapper merged an engine-affecting change
-    /// without ever starting a rebuild — no build, no spinner, and a "Switch
-    /// to new version" pointing at a binary that predates the merge.
-    ///
-    /// No-op when the engine self-reference isn't installed (unit tests) and,
-    /// inside each helper, when packaged (packaged never rebuilds from source).
     async fn post_apply_dev_refresh(
         &self,
         thread_id: Uuid,
@@ -463,7 +404,7 @@ impl LucidosEngine {
         client_update: bool,
     ) -> BuildRequest {
         let Some(engine) = self.try_clone_arc() else {
-            // `main.rs` installs the self-reference immediately after `Arc::new`,
+            // INVARIANT: `main.rs` installs the self-reference immediately after `Arc::new`,
             // long before the HTTP server binds — so in a real engine this is
             // unreachable and only unit tests take it. Log it anyway: a silently
             // skipped rebuild is precisely the failure this funnel exists to
@@ -474,16 +415,10 @@ impl LucidosEngine {
             );
             return BuildRequest::None;
         };
-        // One indexed `thread_summaries` lookup, on a user-initiated action —
-        // and it gates BOTH arms, so it can't be skipped for the restart case.
         let is_lucidos_source =
             crate::engine::change_ops::load_apply_kind_context(self.pool(), Some(thread_id))
                 .await
                 .is_lucidos_source();
-        // Log the DECISION, not just the action. Diagnosing the bug this funnel
-        // fixes meant comparing binary mtimes against merge times, because the
-        // log recorded the merge succeeding and then said nothing about whether
-        // a rebuild had been asked for.
         let decision = post_apply_refresh(requires_restart, client_update, is_lucidos_source);
         log_legacy!(
             "[Changes] post-apply refresh: {:?} (requires_restart={}, client_update={})",
@@ -500,7 +435,7 @@ impl LucidosEngine {
         }
         BuildRequest::None
     }
-    /// Scan files touched by an applied change and emit per-entity events
+    /// INVARIANT: Scan files touched by an applied change and emit per-entity events
     /// (`AppCreated`/`AppUpdated`/`AppDeleted`,
     /// `ArtifactCreated`/`ArtifactUpdated`/`ArtifactDeleted`) so cached
     /// frontend lists refresh.
@@ -604,9 +539,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Emit a ChangeApplyFailed event so the frontend knows the apply didn't succeed
-    /// and can keep the thread in "waiting" state with the Apply/Discard panel visible.
-    /// `actor` carries the same value passed to the originating apply call.
     pub async fn emit_apply_failed(
         &self,
         thread_id: Uuid,
@@ -622,7 +554,6 @@ impl LucidosEngine {
         ));
     }
 
-    /// A retry can recover a landed range after the initial classification failed.
     async fn failed_landing_merge(
         &self,
         change_id: Uuid,
@@ -699,7 +630,7 @@ impl LucidosEngine {
             ),
             _ => {}
         }
-        // Feed the Apply-All driver. Failed members do NOT halt the batch
+        // INVARIANT: Feed the Apply-All driver. Failed members do NOT halt the batch
         // — the driver records the failure and keeps applying the rest.
         self.notify_apply_all(crate::engine::apply_all_driver::ApplyAllDriveMsg::Failed(
             change_id,
@@ -707,13 +638,6 @@ impl LucidosEngine {
         ));
     }
 
-    /// Emit the boundary event that opens a fresh exchange panel for the
-    /// hardening run (so its steps don't attach to the previous CC turn).
-    ///
-    /// The event is always stamped with `MessageOrigin::Engine` because the
-    /// *engine* is what detected the missing harden marker — even when a user
-    /// click was the proximate trigger. This drives the route popover's actor
-    /// chip to "Lucidos Engine".
     pub(crate) async fn emit_missing_hardening_detected(&self, thread_id: Uuid) {
         self.event_bus
             .emit_or_log(
@@ -732,10 +656,6 @@ impl LucidosEngine {
             .await;
     }
 
-    /// Emit the boundary event that opens a fresh panel for a merge run.
-    ///
-    /// Always stamped with `MessageOrigin::Engine` — the engine is what
-    /// detected the conflict, regardless of who triggered the apply.
     pub(crate) async fn emit_merge_conflict_detected(
         &self,
         thread_id: Uuid,
@@ -759,17 +679,15 @@ impl LucidosEngine {
                 "[Changes] MergeConflictDetected",
             )
             .await;
-        // An Apply All member's conflict now belongs to a resolver, so the
-        // batch moves on to its next member (ADR 0314). Non-members no-op.
         self.notify_apply_all(crate::engine::apply_all_driver::ApplyAllDriveMsg::Parked(
             change_id,
         ));
-        // The event opens the pairing that `resolving_conflict` reads, so the
+        // INVARIANT: The event opens the pairing that `resolving_conflict` reads, so the
         // panel repaints the row as an apply in flight.
         self.broadcast_changes_updated().await;
     }
 
-    /// Emit `MergeConflictDetected` AND build the merge prompt to send to CC.
+    /// INVARIANT: Emit `MergeConflictDetected` AND build the merge prompt to send to CC.
     ///
     /// Bundle the emit with the prompt construction so no caller can send a
     /// merge prompt without recording the boundary event first. The three call
@@ -793,9 +711,6 @@ impl LucidosEngine {
     ) -> String {
         self.emit_merge_conflict_detected(thread_id, change_id, files)
             .await;
-        // App threads get an app-appropriate merge prompt (no `/harden`, no
-        // Lucidos-source test suites). Resolved here from the thread so every
-        // merge call site (in-session apply, Tier-2/Tier-3 spawn) inherits it.
         let is_app =
             crate::engine::change_ops::load_apply_kind_context(&self.pool, Some(thread_id))
                 .await
@@ -809,12 +724,6 @@ impl LucidosEngine {
     }
 }
 
-/// Engine-free core of `emit_entity_events_for_change_apply`. Scans the file
-/// list, checks pre/post existence, and returns the set of `SystemEvent`s to
-/// emit. Pure modulo two side effects: reading the on-disk manifest for app
-/// names, and shelling out to `git cat-file -e` against `pre_merge_sha`.
-/// Extracted so tests can drive the logic with a temp git workspace and no
-/// `LucidosEngine`.
 pub(crate) async fn compute_entity_events_for_change_apply(
     workspace_path: &std::path::Path,
     pre_merge_sha: Option<&str>,
@@ -884,7 +793,7 @@ pub(crate) async fn compute_entity_events_for_change_apply(
             Some(sha) => git_path_exists_at(workspace_path, sha, &full).await,
             None => false,
         };
-        // A failed provenance lookup must not invent a writer or suppress
+        // INVARIANT: A failed provenance lookup must not invent a writer or suppress
         // app and deletion events, which need no artifact writer.
         if exists_post && writer.is_none() {
             continue;
@@ -918,7 +827,7 @@ pub(crate) async fn compute_entity_events_for_change_apply(
     events
 }
 
-/// Return true iff `path` exists in the tree at `sha`. Uses `git cat-file -e`
+/// INVARIANT: Return true iff `path` exists in the tree at `sha`. Uses `git cat-file -e`
 /// (exit 0 = present, exit 1 = missing). Any other failure (timeout, repo
 /// error, broken sha) is treated as "missing" so the caller doesn't spuriously
 /// emit `*Deleted` for an Updated path. That miss has a cost in the other
@@ -930,8 +839,6 @@ async fn git_path_exists_at(repo_root: &std::path::Path, sha: &str, path: &str) 
     match git_cmd(&["cat-file", "-e", &spec], repo_root).await {
         Ok(o) if o.status.success() => true,
         Ok(o) => {
-            // exit 1 = "missing" (expected); anything else (timeout from the
-            // 30s wrapper, repo broken, sha unreadable) is suspicious.
             if o.status.code() != Some(1) {
                 log_legacy!(
                     "[Changes] git cat-file -e {} exited {:?} stderr={}",
@@ -949,8 +856,6 @@ async fn git_path_exists_at(repo_root: &std::path::Path, sha: &str, path: &str) 
     }
 }
 
-/// The kind an app's manifest declared at `sha`, for `AppDeleted` (ADR 0404).
-/// `None` when that manifest cannot be read there.
 async fn app_kind_at(repo_root: &std::path::Path, sha: &str, app_id: &str) -> Option<AppKind> {
     let spec = format!("{}:data/apps/{}/manifest.json", sha, app_id);
     let out = match git_cmd(&["show", &spec], repo_root).await {
@@ -976,10 +881,6 @@ async fn app_kind_at(repo_root: &std::path::Path, sha: &str, app_id: &str) -> Op
     ))
 }
 
-/// Read the app's display name from `data/apps/<id>/manifest.json` for the
-/// `name` field on `AppCreated`/`AppUpdated`. Returns `None` if the manifest
-/// can't be read or doesn't have a string `name` — the event payload's `name`
-/// is already `Option<String>`, so consumers handle the missing case.
 fn read_app_name(workspace_path: &std::path::Path, app_id: &str) -> Option<String> {
     let manifest = workspace_path
         .join("data/apps")
@@ -992,22 +893,14 @@ fn read_app_name(workspace_path: &std::path::Path, app_id: &str) -> Option<Strin
         .map(|s| s.to_string())
 }
 
-/// What dev has to do to start serving a change that just merged into main.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostApplyRefresh {
-    /// Engine-affecting change: kick the background `cargo build` so the
-    /// on-disk binary advances and "New version available → Switch to new
-    /// version" surfaces. Apply itself never restarts the engine.
     RebuildEngine,
-    /// Frontend-only Lucidos-source change (engine binary unchanged): the
-    /// switch flow won't run, so re-snapshot the rebuilt `dist/` in-process.
     ReSnapshotFrontend,
-    /// Nothing to advance — an app / external-repo change, or a diff that
-    /// touches neither the engine nor the served client.
     Nothing,
 }
 
-/// Decide the post-apply refresh from the merged change's shape — the pure
+/// INVARIANT: Decide the post-apply refresh from the merged change's shape — the pure
 /// core of [`LucidosEngine::post_apply_dev_refresh`].
 ///
 /// `is_lucidos_source` gates BOTH arms: only Lucidos's own source can rebuild
@@ -1035,8 +928,6 @@ fn post_apply_refresh(
     }
 }
 
-/// The unique index that refuses a second `ChangeApplied` for one change
-/// (migration `20261012130519_change_applied_once_per_change.sql`).
 pub(crate) const CHANGE_APPLIED_ONCE_INDEX: &str = "events_change_applied_once";
 
 #[cfg(test)]
@@ -1109,8 +1000,6 @@ mod tests {
             drop(claim);
             assert!(!engine.apply_claims.is_held(change));
         }
-        // A restart-style retry has no in-memory merge argument. Keep the
-        // actual landed range on the failure so a plan cannot become code.
         let staging = workspace.path().join("staging-repository");
         let restored = workspace.path().join("restored-repository");
         tokio::fs::create_dir_all(&staging).await.unwrap();
@@ -1204,7 +1093,6 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        // An unreadable retry must still fail rather than downgrade to code.
         let claim = engine.apply_claims.try_claim(change).unwrap();
         assert!(engine
             .emit_change_applied(&claim, thread, false, false, Vec::new(), None, None, None,)
@@ -1272,10 +1160,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db).await;
     }
 
-    /// Every `ChangesUpdated` frame carries the gate the Apply button is
-    /// disabled by. The thread-queue executor, standing apply, recovery and
-    /// thread archive all reach this emitter. A frame without the gate
-    /// re-offers an Apply the endpoint then answers 409.
     #[tokio::test]
     async fn a_changes_updated_frame_carries_the_thread_unsettled_gate() {
         use crate::core::changes_projection::ChangesProjection;
@@ -1334,8 +1218,6 @@ mod tests {
         .await
         .expect("propose the change");
 
-        // The thread went straight on into another turn, so Apply is withheld
-        // until it settles.
         sqlx::query("UPDATE thread_summaries SET status = 'running' WHERE thread_id = $1")
             .bind(thread)
             .execute(&pool)
@@ -1366,12 +1248,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// Both halves of the merge-resolution pairing repaint the panel. The
-    /// client reads a change's Apply button off its cached `ChangesUpdated`
-    /// list, and nothing else refreshes it.
-    ///
-    /// This test reads the source text, because no test can build a live
-    /// `LucidosEngine` to observe the emit.
     #[test]
     fn both_halves_of_the_merge_resolution_pairing_broadcast_changes_updated() {
         const SRC: &str = include_str!("change_ops_emitters.rs");
@@ -1392,10 +1268,6 @@ mod tests {
         }
     }
 
-    /// An engine-affecting change ALWAYS rebuilds, whatever else it touched.
-    /// This is the arm that regressed: a mixed Rust+TS Apply from a live
-    /// coding-agent session merged and then sat there with no build running,
-    /// no spinner, and a Switch offer pointing at the pre-merge binary.
     #[test]
     fn restart_requiring_change_rebuilds_the_engine() {
         for client_update in [false, true] {
@@ -1407,8 +1279,6 @@ mod tests {
         }
     }
 
-    /// Frontend-only Lucidos-source change: no new binary to switch onto, so
-    /// the served `dist/` snapshot has to advance in-process instead.
     #[test]
     fn frontend_only_lucidos_source_change_resnapshots_the_served_frontend() {
         assert_eq!(
@@ -1417,8 +1287,6 @@ mod tests {
         );
     }
 
-    /// App / external-repo changes never advance the host's engine binary or
-    /// its served client — their `.ts`/`.css` files live in the data tree.
     #[test]
     fn non_lucidos_source_change_advances_nothing() {
         assert_eq!(
@@ -1427,13 +1295,6 @@ mod tests {
         );
     }
 
-    /// The kind gate binds the RESTART arm too. An *external-repo coding-agent
-    /// thread* derives `requires_restart` from `files_require_restart` run over
-    /// someone else's tree, so a user-registered repo that merely contains Rust
-    /// arrives here flagged restart-requiring — rebuilding Lucidos's own engine
-    /// for it would be plainly wrong. (App changes are forced to `false`
-    /// upstream; external-repo ones are not, which is why this can't lean on
-    /// the caller's kind adjustment.)
     #[test]
     fn external_repo_change_never_rebuilds_the_lucidos_engine() {
         assert_eq!(
@@ -1446,7 +1307,6 @@ mod tests {
         );
     }
 
-    /// A docs-only / data-only Lucidos-source change touches neither surface.
     #[test]
     fn change_touching_neither_surface_advances_nothing() {
         assert_eq!(
@@ -1455,9 +1315,6 @@ mod tests {
         );
     }
 
-    /// Initialise a fresh git repo at `path` and commit an empty `data/.keep`
-    /// so the tree has a root and we can take its SHA. Returns the initial
-    /// commit's SHA.
     async fn init_repo(path: &std::path::Path) -> String {
         std::fs::create_dir_all(path.join("data")).unwrap();
         std::fs::write(path.join("data/.keep"), "").unwrap();
@@ -1540,7 +1397,6 @@ mod tests {
         let ws = tmp.path();
         let pre_sha = init_repo(ws).await;
 
-        // Simulate CC's effect: write the app's files into main post-merge.
         write_app_manifest(ws, "habit-tracker", "Habit Tracker");
         let post_sha = commit_all(ws, "Create app habit-tracker").await;
 
@@ -1577,7 +1433,6 @@ mod tests {
     async fn cc_apply_modifying_existing_app_emits_app_updated() {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path();
-        // Pre-state already has the app.
         write_app_manifest(ws, "habit-tracker", "Habit Tracker");
         git_cmd(&["init", "-q", "-b", "main"], ws).await.unwrap();
         git_cmd(&["config", "user.email", "t@e.com"], ws)
@@ -1591,7 +1446,6 @@ mod tests {
             .trim()
             .to_string();
 
-        // CC rewrote index.html — manifest still present, name unchanged.
         std::fs::write(
             ws.join("data/apps/habit-tracker/index.html"),
             "<html>v2</html>",
@@ -1652,7 +1506,6 @@ mod tests {
         )
         .await;
 
-        // One app touched → one event (not two: dedup on app_id).
         assert_eq!(events.len(), 1, "got {:?}", events);
         assert!(
             matches!(
@@ -1665,8 +1518,6 @@ mod tests {
         );
     }
 
-    /// The manifest is gone after the merge, so the kind is read at the
-    /// pre-merge commit (ADR 0404).
     #[tokio::test]
     async fn cc_apply_removing_a_widget_records_its_kind() {
         let tmp = TempDir::new().unwrap();
@@ -1757,7 +1608,6 @@ mod tests {
         let ws = tmp.path();
         let pre_sha = init_repo(ws).await;
 
-        // Files outside data/apps/ and data/artifacts/ should not produce events.
         std::fs::write(ws.join("README.md"), "hi").unwrap();
         std::fs::create_dir_all(ws.join("data/triggers/some-trigger")).unwrap();
         std::fs::write(ws.join("data/triggers/some-trigger/run.md"), "run").unwrap();

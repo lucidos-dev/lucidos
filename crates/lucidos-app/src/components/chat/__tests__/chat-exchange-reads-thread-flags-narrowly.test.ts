@@ -17,6 +17,16 @@ function readsOf(flag: string): string[] {
     .filter((line) => !line.startsWith(`${flag}:`) && !line.includes(`prev.${flag}`) && !line.startsWith('function ChatExchangeImpl'));
 }
 
+it('passes the exchange revision as a snapshot, not another read of the shared object', () => {
+  const parent = readFileSync(resolve(here, '../CreateThreadView.tsx'), 'utf8');
+  expect(parent).toMatch(/<ChatExchange\b[^>]*\bexchange=\{ex\}\s+revision=\{ex\.revision \?\? 0\}/);
+});
+
+it('takes the resolved delivery from props without subscribing each exchange to the thread map', () => {
+  expect(SOURCE).not.toMatch(/\bthreadMap\b/);
+  expect(SOURCE).toMatch(/function ChatExchangeImpl\(\{[^}]*\bmatchedEventType, matchedEventId, matchedPayloadJson\b/);
+});
+
 describe('ChatExchange reads of the thread flags', () => {
   it('reads threadIdle only through the three compared functions', () => {
     const reads = readsOf('threadIdle');

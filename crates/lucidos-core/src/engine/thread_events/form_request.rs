@@ -7,6 +7,7 @@ pub enum FormRequestOutcome {
     Canceled,
     Superseded,
     Expired,
+    Failed,
     /// INVARIANT: A value a newer engine wrote. Never emit.
     #[serde(other)]
     Unknown,

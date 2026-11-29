@@ -1,9 +1,3 @@
-//! The size of a volume on ZFS, where `statvfs` understates it.
-//!
-//! On a ZFS dataset the OS reports total space as own usage plus pool free
-//! space. So the total shrinks as the pool fills. Only ZFS's own CLI knows the
-//! pool size. Plan: `docs/plans/2026-11-05-disk-thresholds-scale-with-volume.md`.
-
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Where OpenZFS installs its CLI on Linux, NixOS, FreeBSD and macOS. The
+/// INVARIANT: Where OpenZFS installs its CLI on Linux, NixOS, FreeBSD and macOS. The
 /// engine runs under a minimal service PATH, so it never looks up the name.
 const ZFS_CLI_PATHS: &[&str] = &[
     "/usr/sbin/zfs",
@@ -23,18 +17,14 @@ const ZFS_CLI_PATHS: &[&str] = &[
 
 const ZFS_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long an answer, or a failure to get one, stands before the next query.
-/// A quota change or a grown cloud volume shows up within this.
 const SIZE_REFRESH: Duration = Duration::from_secs(600);
 
-/// True when `path` lives on a ZFS dataset.
 #[cfg(target_os = "linux")]
 pub(crate) fn is_zfs(path: &Path) -> bool {
     const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
     statfs(path).is_some_and(|s| u64::try_from(s.f_type).is_ok_and(|t| t == ZFS_SUPER_MAGIC))
 }
 
-/// True when `path` lives on a ZFS dataset.
 #[cfg(target_os = "macos")]
 pub(crate) fn is_zfs(path: &Path) -> bool {
     statfs(path).is_some_and(|s| {
@@ -44,7 +34,6 @@ pub(crate) fn is_zfs(path: &Path) -> bool {
     })
 }
 
-/// True when `path` lives on a ZFS dataset.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn is_zfs(_path: &Path) -> bool {
     false
@@ -69,7 +58,7 @@ struct SizeEntry {
     in_flight: bool,
 }
 
-/// The size the dataset holding `path` can grow to. The last CLI answer
+/// INVARIANT: The size the dataset holding `path` can grow to. The last CLI answer
 /// wins. Before it, or without one, the largest OS total seen stands: it is
 /// exact under a quota, and it does not shrink as the pool fills.
 ///
@@ -98,7 +87,6 @@ pub(crate) fn volume_size_bytes(path: &Path, os_total_bytes: u64) -> u64 {
                         "[WorktreeCleanup] ZFS size unknown for {}: the largest OS total applies",
                         key.display()
                     ),
-                    // A failed refresh keeps the last answer.
                     None => {}
                 }
                 entry.fetched = Some(Instant::now());
@@ -111,7 +99,6 @@ pub(crate) fn volume_size_bytes(path: &Path, os_total_bytes: u64) -> u64 {
 
 fn query_dataset_size(path: &Path) -> Option<u64> {
     let zfs = ZFS_CLI_PATHS.iter().map(Path::new).find(|p| p.is_file())?;
-    // OpenZFS resolves an absolute path argument to the dataset that holds it.
     let path = std::path::absolute(path).ok()?;
     let dataset = run_zfs(zfs, &["list", "-H", "-o", "name", path.to_str()?])?;
     let dataset = dataset.trim();
@@ -120,7 +107,7 @@ fn query_dataset_size(path: &Path) -> Option<u64> {
     size_from_listing(dataset, &run_zfs(zfs, &args)?)
 }
 
-/// Runs `zfs <args>` and returns its stdout, or `None` on a spawn failure, a
+/// INVARIANT: Runs `zfs <args>` and returns its stdout, or `None` on a spawn failure, a
 /// non-zero exit or the timeout. Blocks, so only the query thread calls it.
 fn run_zfs(zfs: &Path, args: &[&str]) -> Option<String> {
     let mut child = Command::new(zfs)
@@ -136,7 +123,6 @@ fn run_zfs(zfs: &Path, args: &[&str]) -> Option<String> {
             break status;
         }
         if Instant::now() >= deadline {
-            // Reaps the timed-out child. Its answer is lost either way.
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -148,7 +134,6 @@ fn run_zfs(zfs: &Path, args: &[&str]) -> Option<String> {
     status.success().then_some(out)
 }
 
-/// `tank/a/b` gives `tank/a/b`, `tank/a` and `tank`.
 pub(crate) fn dataset_and_ancestors(dataset: &str) -> impl Iterator<Item = &str> {
     dataset
         .match_indices('/')
@@ -156,7 +141,7 @@ pub(crate) fn dataset_and_ancestors(dataset: &str) -> impl Iterator<Item = &str>
         .chain(std::iter::once(dataset))
 }
 
-/// The size `dataset` can grow to, from `name quota refquota used available`
+/// INVARIANT: The size `dataset` can grow to, from `name quota refquota used available`
 /// lines for it and its ancestors. The pool root's used plus available is the
 /// pool's usable size. The dataset's own quota and refquota bound it, and so
 /// does each ancestor's quota. ZFS prints 0 for an unset quota.

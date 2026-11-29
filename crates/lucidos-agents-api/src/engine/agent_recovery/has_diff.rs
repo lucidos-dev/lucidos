@@ -542,11 +542,16 @@ async fn propose_one_held_back_change(
 
     let withheld = match turn_end {
         TurnEnd::Unfinished => Some(UnproposedReason::TurnIncomplete),
-        TurnEnd::Finished => {
-            read_proposal_hold(pool, thread_id, repo_root, &branch_name, &changed_files)
-                .await
-                .map(UnproposedReason::from)
-        }
+        TurnEnd::Finished => read_proposal_hold(
+            pool,
+            event_bus,
+            thread_id,
+            repo_root,
+            &branch_name,
+            &changed_files,
+        )
+        .await
+        .map(UnproposedReason::from),
     };
     if let Some(reason) = withheld {
         if projected_reason.as_deref() == Some(reason.as_str()) {

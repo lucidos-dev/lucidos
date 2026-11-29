@@ -86,6 +86,25 @@ pub fn supported_efforts(provider: ProviderKind, model: &str) -> &'static [&'sta
             LOW_THROUGH_HIGH
         }
         ProviderKind::OpenRouter | ProviderKind::XAi | ProviderKind::Local => THROUGH_HIGH,
+        ProviderKind::GitHubCopilot => {
+            if model.starts_with("claude-") {
+                claude_tiers(model)
+            } else if model.starts_with("gpt-") {
+                if always_reasons(model) {
+                    LOW_THROUGH_MAX
+                } else if model.starts_with("gpt-5.6") || model == GPT_6_ASTRA {
+                    ALL_TIERS
+                } else {
+                    THROUGH_XHIGH
+                }
+            } else if model == "gemini-4-neon" {
+                &["low", "medium", "high", "xhigh"]
+            } else if always_reasons(model) {
+                LOW_THROUGH_HIGH
+            } else {
+                THROUGH_HIGH
+            }
+        }
     }
 }
 

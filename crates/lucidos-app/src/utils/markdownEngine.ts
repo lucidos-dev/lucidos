@@ -228,7 +228,7 @@ function resolveCodeBlockCopy(html: string): string {
   });
 }
 
-const STACK_MIN_COLUMNS = 4;
+const STACK_MIN_COLUMNS = 3;
 
 let renderBody: HTMLElement | null | undefined;
 

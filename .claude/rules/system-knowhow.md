@@ -58,7 +58,7 @@ paths:
   # The device LIST, documented in remote-access.md.
   - "crates/lucidos-app/src/components/settings/deviceList.ts"
   - "crates/lucidos-app/src/components/settings/pairedDevices.ts"
-  - "crates/lucidos-engine/src/runtime/python.rs"
+  - "crates/lucidos-runtime/src/runtime/python.rs"
   - "crates/lucidos-engine/src/engine/thread_queue/**"
   - "crates/lucidos-agents-api/src/api/thread_queue.rs"
   # Load this rule when editing its gates.

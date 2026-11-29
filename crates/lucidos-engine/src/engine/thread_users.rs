@@ -1,12 +1,3 @@
-//! The users of a *root thread* and its sub-threads (ADR 0623): its *driver*
-//! and *watchers*, who are users. The fold reads the role events on the family
-//! root with the current user snapshot. So moving a device or an email to
-//! another user re-attributes every role it ever took.
-//!
-//! **A role is never authority.** Anyone can answer any gate, and no handler
-//! may refuse an action because of a role. Roles only decide who a push about
-//! the root thread reaches, and what the factory app shows.
-
 use std::collections::{BTreeSet, HashSet};
 
 use serde::Serialize;
@@ -25,8 +16,6 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub use crate::engine::thread_events::queue::UserAddressing;
 
-/// Route one user's message: flip the pause as the route says, and answer
-/// who the message is for.
 pub async fn route_user_only_message(
     pool: &PgPool,
     bus: &EventBus,
@@ -52,7 +41,6 @@ pub async fn route_user_only_message(
     Ok(route.audience)
 }
 
-/// One user-only message, as the send recorded it.
 pub struct UserOnlyMessage {
     pub text: String,
     pub image_hashes: Vec<String>,
@@ -61,7 +49,6 @@ pub struct UserOnlyMessage {
     pub event_id: Option<Uuid>,
 }
 
-/// Record a user-only message. It starts no turn.
 pub async fn post_user_only_message(
     bus: &EventBus,
     thread_id: Uuid,
@@ -87,14 +74,14 @@ pub async fn post_user_only_message(
         .await
     {
         Ok(_) => Ok(()),
-        // A user Stop or take-back won the delivery claim. Nothing is posted
+        // INVARIANT: A user Stop or take-back won the delivery claim. Nothing is posted
         // and the accepted input finishes normally instead of retrying.
         Err(error) if crate::engine::consumption_claim::is_removed_refusal(&*error) => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-/// Persist notice intent before recording the message. Recovery joins the
+/// INVARIANT: Persist notice intent before recording the message. Recovery joins the
 /// recorded message, so an abandoned send can never notify anyone.
 pub(crate) async fn queue_user_notice(
     engine: &crate::engine::types::SharedEngine,
@@ -120,7 +107,6 @@ pub(crate) async fn queue_user_notice(
     Ok(())
 }
 
-/// Clear abandoned notice intent without removing a recorded message's delivery.
 pub(crate) async fn clear_unrecorded_user_notice(
     pool: &sqlx::PgPool,
     event_id: Uuid,
@@ -137,10 +123,8 @@ use crate::core::store::thread_audience::{audience, fold, RoleEvent};
 pub use crate::core::store::thread_audience::{roles, Audience, ThreadUsers};
 use crate::core::store::thread_audience::{roles_of_many, roots_with_open_escalated_gate};
 
-/// The most root threads one listing returns, newest activity first.
 pub const LIST_LIMIT: i64 = 200;
 
-/// One open root thread, as the factory app lists it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThreadUsersSummary {
     pub root_thread_id: Uuid,
@@ -148,20 +132,12 @@ pub struct ThreadUsersSummary {
     pub last_activity: chrono::DateTime<chrono::Utc>,
     #[serde(flatten)]
     pub roles: ThreadUsers,
-    /// A thread in its family, not held, waits on a question.
     pub gate_open: bool,
-    /// One of its open gates waited past the team's timeout.
     pub escalated: bool,
-    /// The Team view: an open gate that nobody owns, because the root thread
-    /// has no driver or the gate escalated.
     pub needs_team: bool,
-    /// The user `list` was asked for drives or watches it.
     pub yours: bool,
 }
 
-/// The open root threads: sent and not archived, the home thread aside.
-/// An unsent compose draft is not listed.
-/// `yours` marks the ones `user` drives or watches.
 pub async fn list(
     pool: &PgPool,
     snapshot: &UserSnapshot,
@@ -180,11 +156,12 @@ pub async fn list(
     let mut roles = roles_of_many(pool, &roots, snapshot).await?;
     let escalated = roots_with_open_escalated_gate(pool, &roots).await?;
 
-    let waiting: Vec<Uuid> = sqlx::query_scalar(
+    let waiting: Vec<Uuid> = sqlx::query_scalar(&format!(
         "SELECT thread_id FROM thread_summaries \
-         WHERE status = 'waiting_for_user_answer' AND hold IS NULL \
+         WHERE {} \
            AND archive_state <> 'archived'",
-    )
+        crate::engine::thread_lifecycle::awaits_owner_answer_sql(""),
+    ))
     .fetch_all(pool)
     .await?;
     let mut gated = HashSet::new();
@@ -221,7 +198,6 @@ pub async fn list(
 
 pub use crate::core::store::thread_audience::{audience_of_notification, audience_of_thread};
 
-/// Record a role event on a root thread's family root.
 pub async fn record(
     bus: &EventBus,
     root: Uuid,
@@ -237,17 +213,12 @@ pub async fn record(
     .map(|_| ())
 }
 
-/// A driver change one user made on a root thread another user drove.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Takeover {
     pub from: UserRef,
     pub to: UserRef,
 }
 
-/// Answering a gate makes its answerer the driver: a device's holder, or the
-/// user a trigger fire's actor email names. Nobody else becomes one, and
-/// a driver answering again records nothing. Returns the takeover when
-/// someone else drove before.
 pub async fn take_on_answer(
     pool: &PgPool,
     bus: &EventBus,
@@ -273,7 +244,6 @@ pub async fn take_on_answer(
     Ok(current.driver.map(|from| Takeover { from, to: who }))
 }
 
-/// A gate that waited on its driver past the timeout and has not escalated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverdueGate {
     pub root: Uuid,
@@ -283,14 +253,12 @@ pub(crate) struct OverdueGate {
     pub driver: UserRef,
 }
 
-/// Open gates asked more than `hours` ago whose root thread has a driver and
-/// that never escalated. A held thread's gate waits on its hold, not a user.
 pub(crate) async fn overdue_gates(
     pool: &PgPool,
     hours: f64,
     snapshot: &UserSnapshot,
 ) -> Result<Vec<OverdueGate>, sqlx::Error> {
-    let open: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+    let open: Vec<(Uuid, String, Uuid)> = sqlx::query_as(&format!(
         "SELECT q.thread_id, q.payload->>'tool_use_id', q.id FROM events q \
          WHERE q.event_type = 'UserQuestionAsked' \
            AND q.created < now() - make_interval(secs => $1) \
@@ -298,10 +266,10 @@ pub(crate) async fn overdue_gates(
                WHERE a.thread_id = q.thread_id AND a.event_type = 'UserQuestionAnswered' \
                  AND a.payload->>'tool_use_id' = q.payload->>'tool_use_id') \
            AND EXISTS (SELECT 1 FROM thread_summaries s \
-               WHERE s.thread_id = q.thread_id AND s.status = 'waiting_for_user_answer' \
-                 AND s.hold IS NULL) \
+               WHERE s.thread_id = q.thread_id AND {}) \
          ORDER BY q.created",
-    )
+        crate::engine::thread_lifecycle::awaits_owner_answer_sql("s"),
+    ))
     .bind(hours * 3600.0)
     .fetch_all(pool)
     .await?;
@@ -335,12 +303,8 @@ pub(crate) async fn overdue_gates(
     Ok(overdue)
 }
 
-/// How often the scheduler looks for overdue gates: every five minutes.
 pub const GATE_ESCALATION_CRON: &str = "0 */5 * * * *";
 
-/// The scheduler's sweep: escalate every overdue gate once, with a team
-/// notification that opens the question. Off while `driver_timeout_hours`
-/// is 0.
 pub async fn escalate_overdue_gates(engine: &crate::engine::types::SharedEngine) {
     use crate::core::preference_catalog as prefs;
     let hours = prefs::DRIVER_TIMEOUT_HOURS.read(engine.pool()).await;
@@ -367,7 +331,7 @@ pub async fn escalate_overdue_gates(engine: &crate::engine::types::SharedEngine)
     }
 }
 
-/// Record the escalation, then notify. The audience reads the escalation
+/// INVARIANT: Record the escalation, then notify. The audience reads the escalation
 /// back, so it is the whole team.
 async fn escalate(
     engine: &crate::engine::types::SharedEngine,
@@ -401,20 +365,14 @@ async fn escalate(
     .await
 }
 
-/// What a root thread tells its users besides its gates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserNotice {
-    /// `0` answered a gate on a root thread the recipient drove, so now drives it.
     GateAnswered(Takeover),
-    /// `0` tapped Take on a root thread the recipient drove.
     TakenOver(Takeover),
-    /// The root thread was archived, by `by` when a user did it.
     Completed { by: Option<UserRef> },
 }
 
 impl UserNotice {
-    /// Who hears it: the displaced driver, or for a finished root thread its
-    /// driver and watchers, except the user who finished it.
     pub fn recipients(&self, roles: &ThreadUsers) -> Vec<UserRef> {
         match self {
             Self::GateAnswered(t) | Self::TakenOver(t) => vec![t.from.clone()],
@@ -459,9 +417,6 @@ impl UserNotice {
     }
 }
 
-/// Tell the users a notice names about the root thread `root`, on their
-/// devices only. Nothing on a gateway with fewer than two users, and nothing
-/// when they hold no device.
 pub async fn notify(
     engine: &crate::engine::types::SharedEngine,
     root: Uuid,
@@ -501,23 +456,16 @@ pub async fn notify(
     .await
 }
 
-/// A user's message that mentions users, or that stays between users.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UserOnlyMessageNotice {
     pub thread_id: Uuid,
-    /// The recorded message, so a tap lands on it.
     pub event_id: Option<Uuid>,
     pub text: String,
-    /// User ids, as the send checked them.
     pub mentions: Vec<String>,
-    /// A *user-only message*, rather than one that woke the agent.
     pub user_only: bool,
     pub sender: Option<MessageOrigin>,
 }
 
-/// The user ids a user's message reaches: the users it mentions, and
-/// for a user-only message also the root's driver and watchers. Never the
-/// sender's own user, and each user once.
 pub(crate) fn user_only_message_recipients(
     roles: &ThreadUsers,
     mentions: &[String],
@@ -539,7 +487,7 @@ pub(crate) fn user_only_message_recipients(
     recipients
 }
 
-/// After a user's message: its mentioned users watch the root thread, and
+/// INVARIANT: After a user's message: its mentioned users watch the root thread, and
 /// one notification reaches who the message is for, on their devices only.
 /// Recovery honors admitted messages even after team membership changes.
 pub async fn on_user_only_message(
@@ -729,9 +677,6 @@ async fn deliver_message(
     failure.map_or(Ok(()), Err)
 }
 
-/// Write a notification that opens `thread_id`, at `event_id` when given,
-/// and push it. `audience` `None` lets the engine work it out from the root
-/// thread.
 #[allow(clippy::too_many_arguments)]
 async fn announce(
     engine: &crate::engine::types::SharedEngine,

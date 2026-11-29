@@ -13,7 +13,13 @@ Start a new *thread* in another (or this same) workspace: a *chat thread* by def
 
 **Agents keep the default actor mode.** Omit `--mode`: it defaults to `agent`. The flag controls who authored the request. Never choose `--mode human` from an agent: it claims the user authored the request, and the CLI refuses it before resolving a workspace or sending a request. Do not strip the origin token or use a direct API call to bypass the restriction.
 
-A workspace on another install is not a sibling: a packaged app and a dev checkout serve separate workspace sets, so pass its absolute path. That is the only route there, since `run_coding_agent(workspace=…)` takes a basename alone.
+A packaged app and a dev checkout serve separate workspace sets. Reach another install with `--to <workspace>@<pairing>` through an outgoing *gateway pairing*. Find the pairing in topology knowhow or the outgoing list from `lucidos workspaces targets`. The `--via` flag selects a return route.
+
+For a top-level coding-agent thread, `run_coding_agent` accepts the same `<workspace>@<pairing>` target in its `workspace` argument. When using the CLI, preserve the user's backend and model picks with `--coding-agent` and `--coding-agent-model`.
+
+A routed spawn prints a JSON result, not a markdown link. Its `link` field is the thread link to paste, such as `thread:dev@my-pairing/<uuid>`. Keep the `@<pairing>`: the page resolves a bare `thread:dev/<uuid>` against its own gateway's workspaces, and only the pairing route reaches the other gateway. The user's device then needs no pairing with that gateway.
+
+Both output formats use the accepting workspace's ID when it provides one, even when you pass a directory alias. An older engine may omit the ID. If the supplied workspace name cannot appear in a thread link, stdout still reports the accepted thread ID, with `link: null` in routed JSON.
 
 **How the target trusts you.** From a thread, a spawn into another workspace goes to your own engine first. It checks your thread as it checks a coding-agent start, and the gateway carries that verdict to the target. A thread the owner started spawns with no tap. A trigger with no coding-agent grant cannot start a coding agent there either, and the refusal names it.
 
@@ -21,7 +27,7 @@ A workspace on another gateway on this machine works the same way after one *gat
 
 With no gateway between the two workspaces, an unpaired one, or from a plain terminal, the spawn reaches the target unverified. A coding agent it starts there waits for the owner's Allow. From a thread, the CLI names a missing gateway or pairing on stderr. If the workspace name cannot use gateway routing, it prints a generic direct-call note instead.
 
-For pairing, it points to Settings → Access → Pair a gateway on the target, then adding that remote gateway here. The wait is not a failure, so do not send the spawn again. Don't allow closes it as refused. If Lucidos cannot raise the card, the run fails with that cause instead.
+When the name or path matches no gateway, the CLI reads this gateway's outgoing pairings. If there are any, it names `--to <workspace>@<pairing>` for each, and repeats that hint if the direct call then fails. With none, it points to Settings → Access → Pair a gateway on the target, then adding that remote gateway here. The wait is not a failure, so do not send the spawn again. Don't allow closes it as refused. If Lucidos cannot raise the card, the run fails with that cause instead.
 
 `--relation top` (the default) starts an independent thread that does not report back. `--relation child` is a same-workspace spawn with a callback: the child reports to the calling thread when it finishes.
 
@@ -31,6 +37,9 @@ Pick `--relation child` only when the calling thread will act on the result. A c
 
 **A spawn needs something to say.** A blank `--message` with no `--image` exits non-zero before any request, and the target engine refuses one with a 400 too. No thread is created either way. The usual cause is `--message "$(cat brief.md)"` where `brief.md` was never written, so guard it: `test -s brief.md && lucidos spawn-thread … --message "$(cat brief.md)"`.
 
+Pass `--hook-arg <name>=<value>` once per declared event hook argument in the
+destination workspace. See `system-knowhow/event-hooks.md` § Declared arguments.
+
 Neither relation needs the *workspace owner*. Any thread may create a top-thread, in any turn (ADR 0475). A top-thread still sits under the workspace, not under you, so you gain no reach over it.
 
 **Images:** `--image <path>` attaches an image file to the message. Repeat it for several. The target engine judges each one exactly as it judges an image attached in the app. It reads the format from the bytes, takes PNG, JPEG, WebP, GIF and HEIC, and fits a large image to the model's size limit. Any other format fails the whole spawn with a 415 naming it, before any thread starts. The file extension does not matter, and a missing file fails before any request.
@@ -39,19 +48,19 @@ The images travel inside the spawn request as base64, which the engine caps at 1
 
 **Coding-agent backend:**
 
-- `--coding-agent <backend>`: the backend selector, and the spelling to use. Valid values are `claude-code` (alias `claude_code`) and `codex`. Passing it implies coding-agent mode.
-- `--cc` and `--codex` are legacy shorthands for the two backends. They still work, but write `--coding-agent`.
+- `--coding-agent <backend>`: the backend selector, and the spelling to use. Valid values are `claude-code` (alias `claude_code`), `codex` and `pi`. Pi needs a configured Vertex provider and a usable pi binary in the destination workspace. Passing it implies coding-agent mode.
+- `--cc` and `--codex` are legacy shorthands for Claude Code and Codex. They still work, but write `--coding-agent`.
 
-**Model and reasoning level (either backend):**
+**Model and reasoning level:**
 
 - `--coding-agent-model <m>`: the model the coding agent runs on, as the ladder or the picker names it. The engine checks it against the backend's list when it creates the thread, and answers 400 with the valid ids. The CLI prints that answer and holds no list of its own. A follow-up on an existing thread is not checked.
 - `--reasoning-effort <level>`: how hard the coding agent thinks. One of `low`, `medium`, `high`, `xhigh`, `max`. It pins the level for this spawn only. It needs a coding-agent flag, and the CLI refuses an unknown level before sending anything. A chat-thread spawn reads a different ladder and does not take this flag.
 
-**An agent picks an intelligence rung.** From a coding-agent session, whatever `--mode` says, a model or effort you name must be an *intelligence rung* on the backend's *intelligence ladder*. Lucidos refuses any other pick with reason `off-intelligence-ladder`, and the CLI prints the ladder under the refusal. A model with no effort is judged at that model's default effort, on both backends. Naming neither runs on the *default implementer*: Opus 5.5 at `medium` for Claude Code and GPT-6.2 Sol at `medium` for Codex, unless the owner changed it.
+**An agent picks an intelligence rung.** From a coding-agent session, whatever `--mode` says, a model or effort you name must be an *intelligence rung* on the backend's *intelligence ladder*. Lucidos refuses any other pick with reason `off-intelligence-ladder`, and the CLI prints the ladder under the refusal. A model with no effort is judged at that model's default effort. Naming neither runs on the *default implementer*: Opus 5.5 for Claude Code, GPT-6.2 Sol for Codex and Gemini 4 Neon for Pi. All three ship at `medium`.
 
 A chat thread's `--model` must be a rung on the Lucidos Agent's ladder (`lucidos intelligence-ladder --surface chat`). It is judged at the account's tier for that model, else its default effort.
 
-**Codex offers `max` on the GPT-5.6 and GPT-6 models only, so pair the two.** `--reasoning-effort max --coding-agent codex` needs `--coding-agent-model` naming one of those models, or the CLI refuses the spawn. Naming no model counts too: the engine tests against the model in the request, so `max` with no model is dropped before Codex is asked. Every level below `max` is unrestricted on both backends and needs no model.
+**Codex offers `max` on the GPT-5.6 and GPT-6 models only, so pair the two.** `--reasoning-effort max --coding-agent codex` needs `--coding-agent-model` naming one of those models, or the CLI refuses the spawn. Naming no model counts too: the engine tests against the model in the request, so `max` with no model is dropped before Codex is asked. Pi's supported levels come from the chosen Vertex model.
 
 **Worktree targeting for coding-agent threads:**
 
@@ -95,7 +104,7 @@ $ lucidos spawn-thread --relation child --integrated --to "$(basename "$LUCIDOS_
     --message "Make the health probe retry once on a refused connection."
 ```
 
-### `lucidos intelligence-ladder [--thread <thread> | --surface <chat|claude-code|codex>] [--via <gateway>] [--to <workspace[@remote]>] [--json]`
+### `lucidos intelligence-ladder [--thread <thread> | --surface <chat|claude-code|codex|pi>] [--via <gateway>] [--to <workspace[@remote]>] [--json]`
 
 Prints one *ladder surface*'s *intelligence ladder*: the rungs an agent may pick, least to most intelligent. `chat` is the Lucidos Agent's ladder, which binds `run_thread`'s model and a trigger's model. Each line names the rung's picker label, effort and how a pick names it: spawn flags for a coding agent, `model=effort` for chat. It shows the intelligence, cost and time *bands*: rough multiples of the default rung's intelligence, cost and time per task (Claude Code's, for a surface with none). On a free route, such as OpenCode's free tier, cost reads `included`. A paid route reads a price, whoever pays, so a Claude gateway subscription reads one too.
 
@@ -120,11 +129,11 @@ They appear only when the thread can hand off and holds no open change.
 Take another backend only when the user, plan or approval pick named it.
 
 
-The shipped ladder is Lucidos's own estimate. The owner edits all three ladders per workspace in Settings → Intelligence. The preferences are `intelligence_ladder_chat`, `intelligence_ladder_claude_code` and `intelligence_ladder_codex` (see `preferences.md`). A pair with no estimate prints `not estimated`.
+The shipped ladder is Lucidos's own estimate. The owner edits the chat ladder in Settings → Intelligence. Backend ladders are under Settings → Coding Agents. The preferences are `intelligence_ladder_chat`, `intelligence_ladder_claude_code`, `intelligence_ladder_codex` and `intelligence_ladder_pi`. A pair with no estimate prints `not estimated`.
 
 #### Editing a ladder: `lucidos intelligence-ladder set-rungs` / `remove-model` / `sort` / `set-default`
 
-Each verb takes `--surface chat|claude-code|codex` and `--reason <R>`:
+Each verb takes `--surface chat|claude-code|codex|pi` and `--reason <R>`:
 
 | Verb | What it does | Route |
 |---|---|---|

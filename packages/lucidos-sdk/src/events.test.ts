@@ -7,9 +7,11 @@ describe('buildEventQueryString', () => {
     expect(buildEventQueryString({})).toBe('');
   });
 
-  it('forwards every field the engine accepts', () => {
+  it('serializes every declared filter', () => {
     const params: Required<EventQuery> = {
       event_type: 'ContextCaptured',
+      event_types: ['ThreadCreated', 'MessageReceived'],
+      thread_ids: ['a', 'b'],
       since: '2026-08-01T00:00:00Z',
       until: '2026-08-02T00:00:00Z',
       limit: 500,
@@ -22,6 +24,16 @@ describe('buildEventQueryString', () => {
     for (const [key, value] of Object.entries(params)) {
       expect(got.get(key), `${key} was dropped`).toBe(String(value));
     }
+  });
+
+  it('sends comma-separated batches and preserves explicitly empty batches', () => {
+    const got = new URLSearchParams(buildEventQueryString({
+      event_types: ['ThreadCreated', 'MessageReceived'],
+      thread_ids: ['a', 'b'],
+    }));
+    expect(got.get('event_types')).toBe('ThreadCreated,MessageReceived');
+    expect(got.get('thread_ids')).toBe('a,b');
+    expect(buildEventQueryString({ thread_ids: [] })).toBe('thread_ids=');
   });
 
   it('carries the paging cursor and omits the params left unset', () => {

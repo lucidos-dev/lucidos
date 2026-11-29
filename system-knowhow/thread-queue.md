@@ -22,6 +22,14 @@ They retain their original wire intent and resolved execution settings for repla
 Recovered ordinary inputs use the same user-priority gate, after earlier accepted inputs record.
 User-only messages record before agent-capacity admission; only messages routed to the agent take a slot.
 
+In an accepted human coding-agent send routed to the agent, exact `/mcp` and
+`/login` dispatch after input ordering and permission checks. They use the
+accepted input's identity for take-back and recovery. The engine records
+`CodingAgentCommandReceived` and handles the command without a model turn.
+An anchored `CodingAgentCommandAnswered` settles the accepted input, as a
+recorded `AgentSignInRequested` from before ADR 0820 does. Startup can finish an origin that lacks either outcome.
+The command and its answer stay outside agent prompt history.
+
 Provider spend-cap holds gate model sends, separately from Thread Queue admission.
 A refused turn still ends with `ResponseFailed` and releases its running occupancy.
 Optional spend-cap details on that event do not keep a queue slot occupied.
@@ -37,8 +45,8 @@ It changes neither this queue's capacity nor its priority policy (ADR 0682).
 | An event trigger matching a domain/thread event | `event-trigger` | background, via `submit` |
 | A trigger's cron schedule firing (incl. missed-grace catch-up) | `cron` | background, via `submit` |
 | `run_thread` LLM tool (agent-driven sub-thread) | `sub-thread` | background, via `submit` |
-| `run_coding_agent` LLM tool (agent-driven coding-agent thread; `coding_agent` preserves Claude Code vs Codex) | `coding-agent` | background, via `submit` |
-| Agent/Engine-mode `POST /api/v1/chat/stream` that starts a NEW thread (cross-workspace task POSTs, `lucidos spawn-thread`) | `sub-thread` or `coding-agent`, by `use_coding_agent`; `coding_agent` preserves Claude Code vs Codex for coding-agent rows | background, via `submit` |
+| `run_coding_agent` LLM tool (agent-driven coding-agent thread; `coding_agent` preserves Claude Code, Codex or Pi) | `coding-agent` | background, via `submit` |
+| Agent/Engine-mode `POST /api/v1/chat/stream` that starts a NEW thread (cross-workspace task POSTs, `lucidos spawn-thread`) | `sub-thread` or `coding-agent`, by `use_coding_agent`; `coding_agent` preserves Claude Code, Codex or Pi for coding-agent rows | background, via `submit` |
 | User-initiated chat / user-typed coding-agent threads (a person typing, any workspace; follow-ups on existing threads; child→parent callbacks) | `user-chat` | user, via `acquire_user_slot` |
 | Waking a thread parked on an *event wait* (a matching event arrived, or the wait timed out) | none | not gated; a user thread counts while it runs |
 
@@ -47,6 +55,8 @@ Queued chat requests retain the submitting turn's app, resolved file or reposito
 Queued chat dispatch errors release membership only when the exact input and its anchored terminal outcome are durable. Unrecorded or unsettled failures retain membership for recovery. A coding-agent start that the spawn gate parks on the owner's Allow once card completes its entry and sends no recovery notice: the card holds the turn, and Allow resumes the thread outside the queue. For requests with a message identity, startup hands off to thread recovery only after recording that exact input. An existing thread does not prove its follow-up ran. Legacy chat requests without an identity keep the thread-existence fallback.
 
 An admitted sub-thread records its first message at once, so its parent sees it start. The exception is an *event hook* armed on `MessageReceived`. The message then waits for the sub-thread's own turn, which asks the hook first (`system-knowhow/event-hooks`). So the parent's `run_thread` call never waits on a slow hook.
+
+If the hook needs input, the queue releases its entry after the visible starter and question card are durable. The parked start occupies no capacity while it waits. The owner's answer resumes it through normal turn admission, including after a restart.
 
 An agent's message to a thread with any open card waits in the executor until the card closes, including the agent's own question (ADR 0803). Only the owner's typed message supersedes that question. A permission card still holds the owner's typed message. The queue reads that card as open by the card slot's own rule, and admits the message when the card closes.
 
@@ -208,8 +218,12 @@ The persisted lane and admission types live with core thread events.
 `ThreadQueued` / `ThreadQueueAdmitted` / `ThreadQueueDropped` /
 `ThreadQueueCompleted`). Rows also persist:
 
-- **The coding-agent backend** (`claude-code` default, `codex` when requested),
+- **The coding-agent backend** (`claude-code` default, `codex` or `pi` when requested),
   so queue drain and restart requeue never silently fall back to Claude Code.
+- **First-message event hook arguments** (`hook_args`) travel with the request,
+  including ordinary and saved-draft submissions. Admission and recovery use
+  the selected values for the first-message ask. Requests saved before the
+  field existed read as an empty map.
 - **Attribution (`origin`)** for both spawn kinds (`sub-thread`,
   `coding-agent`). A spawn that waited or was re-fired still names who started
   it in the message route popover: its *spawning thread*, or the engine and its

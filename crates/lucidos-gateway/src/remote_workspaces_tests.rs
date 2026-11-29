@@ -335,3 +335,316 @@ async fn removing_gateway_forgets_last_seen() {
     p.a.remote_gateways().remove("cloud").unwrap();
     assert!(p.a.remote_gateways().last_seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn cached_remote_unread_hits_peer_engine_once_until_invalidated() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let p = pair().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = Arc::new(AtomicUsize::new(4));
+    let dir = crate::engine_hop::test_engine::scratch();
+    let key = lucidos_gateway_stamp::StampKey::generate().unwrap();
+    p.b.set_stamp_key_for_test("dev", key);
+    let hits_for_route = Arc::clone(&hits);
+    let count_for_route = Arc::clone(&count);
+    let app = axum::Router::new().route(
+        "/api/v1/notifications",
+        axum::routing::get(move || {
+            let hits = Arc::clone(&hits_for_route);
+            let count = Arc::clone(&count_for_route);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                axum::Json(json!({
+                    "notifications": [],
+                    "unread_count": count.load(Ordering::SeqCst),
+                    "has_more": false
+                }))
+            }
+        }),
+    );
+    p.b.set_route_for_test("dev", crate::engine_hop::test_engine::serve(&dir, app));
+    p.b.install_notification_stack_for_test(dir.path()).await;
+
+    let (status, first) = listed_on_a(&p).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first[0]["workspaces"][0]["unread_count"], 4);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Repeated listings hit B's row_subscription cache with zero engine calls.
+    let (_, second) = listed_on_a(&p).await;
+    let (_, third) = listed_on_a(&p).await;
+    assert_eq!(second[0]["workspaces"][0]["unread_count"], 4);
+    assert_eq!(third[0]["workspaces"][0]["unread_count"], 4);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // After B's row_subscription invalidates, the next listing refills once.
+    count.store(7, Ordering::SeqCst);
+    p.b.forget_device_unread_for_test("dev").await;
+    let (_, fourth) = listed_on_a(&p).await;
+    assert_eq!(fourth[0]["workspaces"][0]["unread_count"], 7);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn tampered_claim_on_peer_workspaces_is_refused_with_401() {
+    let p = pair().await;
+    let req = Request::builder()
+        .uri(format!("{GATEWAY_API_PREFIX}{WORKSPACES_PATH}"))
+        .header(HEADER_GATEWAY_CREDENTIAL, &p.credential)
+        .header(crate::relay::HEADER_RELAY_CLAIM, "not-a-valid-claim")
+        .header(crate::relay::HEADER_RELAY_SIGNATURE, "bad-sig")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = send(&p.b, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn unclaimed_peer_workspaces_preserves_older_gateway_shape() {
+    let p = pair().await;
+    let _engine = crate::notification_count_tests::install_inbox(&p.b, "unused".into()).await;
+    let req = Request::builder()
+        .uri(format!("{GATEWAY_API_PREFIX}{WORKSPACES_PATH}"))
+        .header(HEADER_GATEWAY_CREDENTIAL, &p.credential)
+        .body(Body::empty())
+        .unwrap();
+    let response = crate::server::gateway_router(p.b.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get(HEADER_DEVICE_UNREAD).is_none());
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body[0]["unread_count"], 12);
+}
+
+#[tokio::test]
+async fn older_peer_without_device_unread_header_falls_back_to_inbox_count() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let a = GatewayState::for_tests_with_static_dir(Some(a_dir.path().to_path_buf()));
+    a.seed_device_for_test(auth::PairedDevice {
+        id: "device-1".into(),
+        label: "My iPhone".into(),
+        credential_digest: auth::digest(DEVICE_CREDENTIAL),
+        paired_at: "2020-01-01T00:00:00Z".into(),
+        last_seen_at: None,
+    })
+    .unwrap();
+
+    // Older peer B returns shared unread_count=99 without x-lucidos-device-unread,
+    // and answers the relayed notifications endpoint with device unread_count=5.
+    let older_b = axum::Router::new()
+        .route(
+            &format!("{GATEWAY_API_PREFIX}{WORKSPACES_PATH}"),
+            axum::routing::get(|| async {
+                axum::Json(json!([{
+                    "id": "dev",
+                    "name": "Dev",
+                    "health": "healthy",
+                    "unread_count": 99
+                }]))
+            }),
+        )
+        .route(
+            &format!(
+                "{GATEWAY_API_PREFIX}{}/dev/api/v1/notifications",
+                crate::relay::RELAY_PATH
+            ),
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "notifications": [],
+                    "unread_count": 5,
+                    "has_more": false
+                }))
+            }),
+        );
+    let port = serve_https(crate::remote_gateways::tests::proxy_guard(older_b)).port();
+    add_remote(&a, "legacy", &format!("https://localhost:{port}"), "cred");
+
+    let cookie = format!("{}={DEVICE_CREDENTIAL}", a.device_cookie_name());
+    let req = Request::builder()
+        .uri("/~/api/v1/remote-workspaces")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, rows) = send(&a, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows[0]["workspaces"][0]["unread_count"], 5);
+}
+
+#[tokio::test]
+async fn unread_total_for_device_includes_local_and_reachable_remote_counts() {
+    let p = pair().await;
+    // Local workspace on A: device-1 has 2 unread.
+    let local_dir = crate::engine_hop::test_engine::scratch();
+    let local_key = lucidos_gateway_stamp::StampKey::generate().unwrap();
+    p.a.set_stamp_key_for_test("dev", local_key);
+    let local_app = axum::Router::new().route(
+        "/api/v1/notifications",
+        axum::routing::get(|| async {
+            axum::Json(json!({"notifications": [], "unread_count": 2, "has_more": false}))
+        }),
+    );
+    p.a.set_route_for_test(
+        "dev",
+        crate::engine_hop::test_engine::serve(&local_dir, local_app),
+    );
+    p.a.install_notification_stack_for_test(local_dir.path())
+        .await;
+
+    // Remote workspace on B: device-1 (namespaced) has 3 unread, shared has 12.
+    let _remote_engine = crate::notification_count_tests::install_inbox(&p.b, "other".into()).await;
+
+    // Push caller (local process + recipient-device-id) gets 2 + 3 = 5.
+    let push_req = Request::builder()
+        .uri("/~/api/v1/control/unread-total?recipient-device-id=device-1")
+        .header(crate::auth::HEADER_LOCAL_TOKEN, p.a.local_token())
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send(&p.a, push_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 5);
+
+    // Authenticated device cookie gets the exact same 2 + 3 = 5.
+    let cookie = format!("{}={DEVICE_CREDENTIAL}", p.a.device_cookie_name());
+    let dev_req = Request::builder()
+        .uri("/~/api/v1/control/unread-total")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send(&p.a, dev_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 5);
+}
+
+#[tokio::test]
+async fn claim_refusal_falls_back_to_unclaimed_listing_instead_of_revoked() {
+    use axum::response::IntoResponse as _;
+
+    let a_dir = tempfile::tempdir().unwrap();
+    let a = GatewayState::for_tests_with_static_dir(Some(a_dir.path().to_path_buf()));
+    a.seed_device_for_test(auth::PairedDevice {
+        id: "device-1".into(),
+        label: "My iPhone".into(),
+        credential_digest: auth::digest(DEVICE_CREDENTIAL),
+        paired_at: "2020-01-01T00:00:00Z".into(),
+        last_seen_at: None,
+    })
+    .unwrap();
+
+    // Peer B refuses the signed claim (e.g. clock skew) with x-lucidos-claim-refused,
+    // but accepts the unclaimed /workspaces request and relayed notifications.
+    let skewed_b = axum::Router::new()
+        .route(
+            &format!("{GATEWAY_API_PREFIX}{WORKSPACES_PATH}"),
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                if headers.contains_key(crate::relay::HEADER_RELAY_CLAIM) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(
+                            axum::http::HeaderName::from_static(
+                                crate::gateway_protocol::HEADER_CLAIM_REFUSED,
+                            ),
+                            axum::http::HeaderValue::from_static("1"),
+                        )],
+                        "stale claim",
+                    )
+                        .into_response();
+                }
+                axum::Json(json!([{
+                    "id": "dev",
+                    "name": "Dev",
+                    "health": "healthy",
+                    "unread_count": 99
+                }]))
+                .into_response()
+            }),
+        )
+        .route(
+            &format!(
+                "{GATEWAY_API_PREFIX}{}/dev/api/v1/notifications",
+                crate::relay::RELAY_PATH
+            ),
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "notifications": [],
+                    "unread_count": 6,
+                    "has_more": false
+                }))
+            }),
+        );
+    let port = serve_https(crate::remote_gateways::tests::proxy_guard(skewed_b)).port();
+    add_remote(&a, "skewed", &format!("https://localhost:{port}"), "cred");
+
+    let cookie = format!("{}={DEVICE_CREDENTIAL}", a.device_cookie_name());
+    let req = Request::builder()
+        .uri("/~/api/v1/remote-workspaces")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (status, rows) = send(&a, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows[0]["state"], "reachable");
+    assert_eq!(rows[0]["workspaces"][0]["unread_count"], 6);
+}
+
+#[tokio::test]
+async fn unread_total_for_device_keeps_local_total_when_remote_peer_hangs() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let a = GatewayState::for_tests_with_static_dir(Some(a_dir.path().to_path_buf()));
+    a.seed_device_for_test(auth::PairedDevice {
+        id: "device-1".into(),
+        label: "My iPhone".into(),
+        credential_digest: auth::digest(DEVICE_CREDENTIAL),
+        paired_at: "2020-01-01T00:00:00Z".into(),
+        last_seen_at: None,
+    })
+    .unwrap();
+
+    let local_dir = crate::engine_hop::test_engine::scratch();
+    let local_key = lucidos_gateway_stamp::StampKey::generate().unwrap();
+    a.set_stamp_key_for_test("dev", local_key);
+    let local_app = axum::Router::new().route(
+        "/api/v1/notifications",
+        axum::routing::get(|| async {
+            axum::Json(json!({"notifications": [], "unread_count": 4, "has_more": false}))
+        }),
+    );
+    a.set_route_for_test(
+        "dev",
+        crate::engine_hop::test_engine::serve(&local_dir, local_app),
+    );
+    a.install_notification_stack_for_test(local_dir.path())
+        .await;
+
+    let hanging_b = axum::Router::new().route(
+        &format!("{GATEWAY_API_PREFIX}{WORKSPACES_PATH}"),
+        axum::routing::get(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            axum::Json(json!([]))
+        }),
+    );
+    let port = serve_https(crate::remote_gateways::tests::proxy_guard(hanging_b)).port();
+    add_remote(&a, "asleep", &format!("https://localhost:{port}"), "cred");
+
+    let start = tokio::time::Instant::now();
+    let push_req = Request::builder()
+        .uri("/~/api/v1/control/unread-total?recipient-device-id=device-1")
+        .header(crate::auth::HEADER_LOCAL_TOKEN, a.local_token())
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send(&a, push_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 4);
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1400),
+        "unread-total must return inside the 1.5 s push timeout even when a peer hangs"
+    );
+}

@@ -462,7 +462,7 @@ mod tests {
         };
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-        crate::core::DeviceStore::register(&pool, &bus, "owner-phone", None, None, None)
+        crate::core::DeviceStore::register(&pool, &bus, "owner-phone", None, None)
             .await
             .unwrap();
         let server = McpServerStore::register(

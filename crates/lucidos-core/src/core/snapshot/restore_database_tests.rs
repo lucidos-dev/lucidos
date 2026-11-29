@@ -25,7 +25,7 @@ fn checks_require_counts_and_quote_identifiers() {
 async fn replay_carries_current_access_and_failed_checks_roll_back_everything() {
     let (pool, database) = setup_test_db().await;
     let url = test_db_url(&database);
-    sqlx::raw_sql("ALTER TABLE devices DROP COLUMN pairing_label; ALTER TABLE push_subscriptions DROP COLUMN scope_url; DELETE FROM _sqlx_migrations WHERE version IN (20260926192138, 20260621193600)")
+    sqlx::raw_sql("ALTER TABLE push_subscriptions DROP COLUMN scope_url; DELETE FROM _sqlx_migrations WHERE version = 20260621193600")
         .execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO devices (id) VALUES ('revoked-device')")
         .execute(&pool)
@@ -71,8 +71,10 @@ async fn replay_carries_current_access_and_failed_checks_roll_back_everything() 
         .unwrap();
     sqlx::raw_sql("DELETE FROM devices; INSERT INTO devices (id) VALUES ('current-device'); INSERT INTO device_presence (device_id) VALUES ('current-device'); INSERT INTO push_subscriptions (endpoint, p256dh, auth, device_id) VALUES ('https://push.example.test', 'test-public-key', 'lsec1:test-key:test-ciphertext', 'current-device'); INSERT INTO preferences (key,value) VALUES ('restore-test', 'current')")
         .execute(&pool).await.unwrap();
-    sqlx::raw_sql("UPDATE devices SET pairing_label = 'current label'; UPDATE push_subscriptions SET scope_url = 'https://scope.example.test/'")
-        .execute(&pool).await.unwrap();
+    sqlx::raw_sql("UPDATE push_subscriptions SET scope_url = 'https://scope.example.test/'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let dump = root.path().join(manifest.handle.as_str()).join("db.dump");
     let mut invalid = manifest.table_rows.clone();
     *invalid.get_mut("devices").unwrap() += 1;
@@ -118,11 +120,6 @@ async fn replay_carries_current_access_and_failed_checks_roll_back_everything() 
             .unwrap(),
         Some(origin)
     );
-    let label: String = sqlx::query_scalar("SELECT pairing_label FROM devices")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(label, "current label");
     let scope: String = sqlx::query_scalar("SELECT scope_url FROM push_subscriptions")
         .fetch_one(&pool)
         .await

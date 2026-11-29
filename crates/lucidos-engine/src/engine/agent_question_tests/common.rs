@@ -1,5 +1,3 @@
-//! Shared test helpers for the agent_question test suites.
-
 use super::*;
 #[cfg(test)]
 use crate::engine::AgentUserInput;
@@ -26,9 +24,6 @@ pub fn cc_meta() -> EventMeta {
     }
 }
 
-/// Returns the receiver alongside the session: hold it (`let (s, _rx) = …`) for
-/// the test's lifetime, or the session reads as a phantom and every
-/// `is_live()` check treats it as dead. See `AgentSession::is_live`.
 #[cfg(test)]
 pub(crate) fn make_session(
     process_exited: bool,
@@ -52,9 +47,6 @@ pub async fn count_response_aborted(pool: &sqlx::PgPool, thread_id: Uuid) -> i64
     count_events_of_type(pool, thread_id, "ResponseAborted").await
 }
 
-/// SessionStarted is the lifecycle precondition for any CC-channel event;
-/// the bus projection rejects ContinuationRequested otherwise (mirrors the
-/// pattern in spawn_dispatcher_tests.rs::continuation_requested_produces_spawn_request).
 pub async fn seed_cc_thread(bus: &EventBus, thread_id: Uuid) {
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -95,10 +87,6 @@ pub(crate) async fn count_events_of_type(
     .expect("count query")
 }
 
-/// Bootstrap a chat thread the way the agentic loop does — `MessageReceived`
-/// (chat threads bootstrap on it; `SessionStarted` is CC-only per the lifecycle
-/// validator) — and return its event id, which IS the turn's
-/// `request_event_id`.
 pub async fn seed_chat_thread(bus: &EventBus, thread_id: Uuid, text: &str) -> Uuid {
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -128,10 +116,6 @@ pub async fn seed_chat_thread(bus: &EventBus, thread_id: Uuid, text: &str) -> Uu
     .event_id
 }
 
-/// The chat agentic loop's `ToolCalled{ask_user_question}` — emitted right
-/// before the loop blocks on the wait registry, and stamped with the turn's
-/// `request_event_id`. `turn_request_event_id: None` reproduces a legacy row
-/// from before the loop stamped the field.
 #[cfg(test)]
 pub(crate) async fn emit_ask_user_question_call(
     bus: &EventBus,
@@ -174,6 +158,7 @@ pub async fn emit_user_question(bus: &EventBus, thread_id: Uuid, tool_use_id: &s
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: cc_meta(),
     })
@@ -182,11 +167,6 @@ pub async fn emit_user_question(bus: &EventBus, thread_id: Uuid, tool_use_id: &s
     .expect("UserQuestionAsked persisted");
 }
 
-/// Seed one asked-and-answered sub-question, the pair
-/// `answered_question_recap` rebuilds the resume message from. Options are
-/// synthesized as `opt-0`, `opt-1`, ... from `option_labels`, matching what
-/// the real hook persists, so a `Selected { option_id }` answer resolves back
-/// to its label the same way in the test as in production.
 #[cfg(test)]
 pub(crate) async fn emit_answered_question(
     bus: &EventBus,
@@ -212,6 +192,7 @@ pub(crate) async fn emit_answered_question(
             multi_select: matches!(answer, AnswerKind::MultiSelected { .. }),
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: cc_meta(),
     })
@@ -234,16 +215,6 @@ pub(crate) async fn emit_answered_question(
     .expect("UserQuestionAnswered persisted");
 }
 
-/// Drives both regression tests below. Seeds the question, emits the
-/// caller's chosen terminator, and asserts that:
-///   - the active-only lookup skips the orphaned question (so
-///     `chat::process`'s FreeText fast-path doesn't consume the user's
-///     next typed follow-up as a `FreeText` answer — without this the
-///     typed text vanishes from the timeline);
-///   - the broad lookup STILL returns it (so `archive_thread` and the
-///     CC stop endpoint can still cancel-stamp the QuestionCard, which
-///     otherwise leaves clickable answer buttons dangling on the
-///     archived thread).
 #[cfg(test)]
 pub(crate) async fn assert_terminator_orphans_only_active_lookup<F, Fut>(
     tool_use_id: &str,

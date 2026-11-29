@@ -1,11 +1,3 @@
-//! What a thread waits on as its turn ends, as the *expected wake decision*
-//! reads it (ADR 0603).
-//!
-//! It is read only where the keep-alive could plan pings from the answer: with
-//! the keep-alive on, on a thread it keeps warm, holding a keep-warm wait or a
-//! child that reports to it. Everywhere else it is `None`, so the decision
-//! costs nothing.
-
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -18,45 +10,34 @@ use crate::engine::thread_events::{WakeMode, WakeSource};
 use crate::engine::thread_lifecycle::ThreadStatus;
 use crate::runtime::CodingAgent;
 
-/// The most earlier estimates a decision reads.
 const MISSES_SHOWN: i64 = 5;
 
-/// Everything the thread waits on, with what each has done so far.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingWake {
     pub agent: WaitAgent,
     pub waits: Vec<PendingWait>,
     pub children: Vec<PendingChild>,
     pub tasks: Vec<TaskProgress>,
-    /// How long past waits like these lasted here, one line per wait type.
     pub history: Vec<String>,
-    /// Expected wakes stated since the oldest pending item began, whose time
-    /// passed with no wake.
     pub misses: Vec<MissedEstimate>,
 }
 
-/// One live event wait the keep-alive keeps warm.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingWait {
     pub reason: String,
     pub watches: String,
     pub armed_at: DateTime<Utc>,
-    /// The wait times out here, which wakes the thread too.
     pub expires_at: DateTime<Utc>,
 }
 
-/// One child thread that will report to the thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingChild {
     pub title: String,
-    /// The message the child was started with.
     pub task: String,
-    /// It waits on its own user, so its report waits on a person.
     pub awaiting_user: bool,
     pub started_at: DateTime<Utc>,
 }
 
-/// An earlier expected wake whose time passed while the thread still waited.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct MissedEstimate {
     pub stated_at: DateTime<Utc>,
@@ -65,7 +46,6 @@ pub struct MissedEstimate {
     pub reason: String,
 }
 
-/// The thread itself, as the read needs it.
 #[derive(Debug, sqlx::FromRow)]
 struct ThreadRow {
     is_coding_agent: bool,
@@ -74,13 +54,13 @@ struct ThreadRow {
 }
 
 impl ThreadRow {
-    /// The agent the wait durations key it by. `None` for Codex, which the
-    /// keep-alive never keeps warm.
     fn agent(&self) -> Option<WaitAgent> {
         match (self.is_coding_agent, self.coding_agent.as_deref()) {
             (false, _) => Some(WaitAgent::Lucidos),
-            (true, Some(agent)) if agent == CodingAgent::Codex.as_str() => None,
-            (true, _) => Some(WaitAgent::ClaudeCode),
+            (true, agent) => match CodingAgent::parse_stored(agent) {
+                Ok(CodingAgent::ClaudeCode) => Some(WaitAgent::ClaudeCode),
+                Ok(CodingAgent::Codex | CodingAgent::Pi) | Err(_) => None,
+            },
         }
     }
 }
@@ -93,7 +73,6 @@ struct ChildRow {
     created_at: DateTime<Utc>,
 }
 
-/// The keep-warm waits among `waits`: the only ones the keep-alive pings for.
 pub(super) fn keep_warm_waits(waits: Vec<LiveWait>) -> Vec<PendingWait> {
     waits
         .into_iter()
@@ -107,9 +86,6 @@ pub(super) fn keep_warm_waits(waits: Vec<LiveWait>) -> Vec<PendingWait> {
         .collect()
 }
 
-/// Read what `thread_id` waits on besides its live `waits`, already filtered
-/// to keep-warm ones. `None` for a thread the keep-alive never keeps warm, and
-/// for one with nothing pending. The caller supplies the tasks and history.
 pub(super) async fn read_pending_wake(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -149,7 +125,6 @@ pub(super) async fn read_pending_wake(
         started_at: row.created_at,
     })
     .collect();
-    // Children that all wait on a person keep nobody warm, so no plan needs a wake.
     if waits.is_empty() && children.iter().all(|c| c.awaiting_user) {
         return Ok(None);
     }
@@ -185,8 +160,6 @@ pub(super) async fn read_pending_wake(
 }
 
 impl PendingWake {
-    /// The wait types pending, each once: every wait's kinds, and a child
-    /// finishing while a child still works.
     fn wait_types(&self, waits: &[LiveWait]) -> Vec<(String, WaitType)> {
         let mut types: Vec<(String, WaitType)> = Vec::new();
         let from_waits = waits.iter().filter_map(|w| {
@@ -210,10 +183,6 @@ impl PendingWake {
 }
 
 impl crate::engine::LucidosEngine {
-    /// What `thread_id` waits on as its turn ends, or `None` when no expected
-    /// wake is owed: the keep-alive is off, the thread is Codex or an
-    /// unattended trigger, or nothing keep-warm is pending. An unreadable row
-    /// reads as `None`, and the log records it.
     pub async fn pending_wake(&self, thread_id: Uuid) -> Option<PendingWake> {
         if self.keep_alive_mode().await != CacheKeepAliveMode::On {
             return None;

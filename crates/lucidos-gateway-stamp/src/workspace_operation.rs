@@ -14,6 +14,9 @@ use sha2::{Digest, Sha256};
 pub const PROTOCOL_HEADER: &str = "x-lucidos-workspace-operation-protocol";
 pub const PROTOCOL_VERSION: &str = "1";
 
+pub const HEADER_SPAWN_WORKSPACE: &str = "x-lucidos-spawn-workspace";
+pub const ACK_SPAWN_WORKSPACE: &str = "workspace_id";
+
 /// The engine route, under `/api/v1`, a gateway posts a routed read to.
 pub const RECEIVE_ROUTE: &str = "/workspace-operations/receive";
 
@@ -113,6 +116,7 @@ pub enum ReadKind {
     ThreadSummary,
     ThreadMessages,
     ThreadLiveness,
+    ThreadsLiveness,
     Threads,
     ThreadsCount,
     Events,
@@ -140,17 +144,22 @@ impl ReadRequest {
         let allowed: &[&str] = match self.kind {
             ReadKind::WorkspaceTargets => &[],
             ReadKind::ThreadSummary | ReadKind::ThreadMessages | ReadKind::ThreadLiveness => &[],
+            ReadKind::ThreadsLiveness => &["ids"],
             ReadKind::Threads | ReadKind::ThreadsCount => &[
                 "active",
                 "status",
                 "source",
                 "limit",
                 "parent",
+                "parents",
                 "has_draft",
                 "change_state",
             ],
             ReadKind::Events => &[
                 "type",
+                "event_type",
+                "event_types",
+                "thread_ids",
                 "since",
                 "until",
                 "before_event_id",
@@ -198,6 +207,10 @@ impl ReadRequest {
             ReadKind::Threads | ReadKind::ThreadsCount if self.thread_id.is_some() => {
                 Err("Thread listing uses filters, not a thread id.")
             }
+            ReadKind::ThreadsLiveness if self.thread_id.is_some() => {
+                Err("Batch liveness uses ids, without a thread id path parameter.")
+            }
+            ReadKind::ThreadsLiveness => Ok("/api/v1/threads/liveness".into()),
             ReadKind::Threads => Ok("/api/v1/threads/list".into()),
             ReadKind::ThreadsCount => Ok("/api/v1/threads/count".into()),
             ReadKind::Events => Ok("/api/v1/events/query".into()),

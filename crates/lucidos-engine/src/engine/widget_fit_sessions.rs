@@ -1,4 +1,4 @@
-//! Fit-only renderer credentials. Never an actor or an owner credential.
+//! INVARIANT: Fit-only renderer credentials. Never an actor or an owner credential.
 
 use super::widget_fit::FitBoxReport;
 use rand::{distributions::Alphanumeric, Rng};
@@ -13,7 +13,6 @@ pub const SESSION_TTL: Duration = Duration::from_secs(120);
 const SESSION_LIMIT: usize = 128;
 const SCOPE_TEXT_LIMIT: usize = 256;
 
-/// The workspace is implicit: each engine owns a distinct registry.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FitScope {
     pub thread: Uuid,
@@ -21,7 +20,7 @@ pub struct FitScope {
     pub device: String,
 }
 
-/// Only the registration response carries this secret, directly to the launcher.
+/// INVARIANT: Only the registration response carries this secret, directly to the launcher.
 /// Deliberately neither Debug nor Serialize, so incidental logging cannot leak it.
 pub struct FitGrant {
     pub handle: String,
@@ -40,8 +39,6 @@ struct FitSession {
     selected: Option<SelectedFit>,
 }
 
-/// Allowed-ephemeral: both the waiting render and its credential die on restart.
-/// Unused sessions expire; canceled receivers are purged before every operation.
 #[derive(Default)]
 pub struct FitSessions {
     entries: Mutex<HashMap<String, FitSession>>,
@@ -59,7 +56,7 @@ impl FitSessions {
         });
     }
 
-    /// `source` MUST come from verified subprocess provenance, never a body id.
+    /// INVARIANT: `source` MUST come from verified subprocess provenance, never a body id.
     pub fn register(
         &self,
         source: Option<Uuid>,
@@ -100,7 +97,6 @@ impl FitSessions {
         Ok(FitGrant { handle, credential })
     }
 
-    /// Bind a single check to the public handle and all of its original scope.
     pub fn select(
         &self,
         handle: &str,
@@ -126,7 +122,6 @@ impl FitSessions {
         Ok(rx)
     }
 
-    /// Resolve only this session's selected request. Refusals never consume it.
     pub fn answer(
         &self,
         credential: &str,
@@ -163,7 +158,6 @@ impl FitSessions {
             .map_err(|_| "fit request was canceled")
     }
 
-    /// Drop an unsent or timed-out request and its credential.
     pub(crate) fn forget(&self, handle: &str) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.remove(handle);

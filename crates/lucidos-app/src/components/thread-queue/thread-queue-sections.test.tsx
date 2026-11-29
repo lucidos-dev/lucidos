@@ -14,8 +14,9 @@ vi.mock('../../store/actions/threadQueue', () => ({
 }));
 
 import { ThreadQueueView } from './ThreadQueueView';
-import { threadQueue, collapsedThreadQueueSectionIds } from '../../store/store';
-import type { CapacityPolicy } from '../../store/types';
+import { threadQueue, threadMap, collapsedThreadQueueSectionIds } from '../../store/store';
+import { makeThreadState } from '../../store/actions/threads-test-helpers';
+import type { CapacityPolicy, ThreadQueueEntry } from '../../store/types';
 
 const POLICY: CapacityPolicy = {
   max_concurrent_total: 4,
@@ -32,12 +33,17 @@ const POLICY: CapacityPolicy = {
 };
 
 let host: HTMLDivElement;
+const queuedChat: ThreadQueueEntry = {
+  id: 'q-chat', kind: 'user-chat', status: 'queued', thread_id: 't-chat',
+  summary: 'Queued prompt', queued_at: '2026-01-01T00:00:00Z',
+};
 const header = (label: string) =>
   Array.from(host.querySelectorAll<HTMLElement>('.list-section-title'))
     .find(h => h.querySelector('.section-label')?.textContent === label)!;
 
 beforeEach(() => {
   localStorage.clear();
+  threadMap.value = new Map();
   collapsedThreadQueueSectionIds.value = new Set();
   threadQueue.value = {
     status: 'loaded',
@@ -72,6 +78,31 @@ describe('Thread queue sections', () => {
     await act(() => { header('Queued').querySelector<HTMLButtonElement>('.list-section-toggle')!.click(); });
     expect(header('Queued').classList.contains('collapsed')).toBe(true);
     expect(JSON.parse(localStorage.getItem('lucidos-collapsed-thread-queue-sections')!)).toEqual(['queued']);
+  });
+
+  it('updates a queued title from the live thread without a queue refresh', async () => {
+    threadQueue.value = { status: 'loaded', data: { policy: POLICY, entries: [queuedChat] } };
+    await act(() => { render(<ThreadQueueView />, host); });
+    const title = () => host.querySelector('[data-role="thread-queue-row"] .list-row-name')?.textContent;
+    expect(title()).toBe('Queued prompt');
+
+    await act(() => {
+      threadMap.value = new Map([['t-chat', makeThreadState('t-chat', { meta: { title: 'Generated title' } })]]);
+    });
+    expect(title()).toBe('Generated title');
+  });
+
+  it('omits projection actions on queued user chat but offers them on queued background work', async () => {
+    const scheduled: ThreadQueueEntry = { ...queuedChat, id: 'q-cron', kind: 'cron', summary: 'Scheduled work' };
+    threadQueue.value = { status: 'loaded', data: { policy: POLICY, entries: [queuedChat, scheduled] } };
+    await act(() => { render(<ThreadQueueView />, host); });
+    const actions = (summary: string) => {
+      const row = [...host.querySelectorAll('[data-role="thread-queue-row"]')]
+        .find(el => el.querySelector('.list-row-name')?.textContent === summary)!;
+      return [...row.querySelectorAll('button')].map(button => button.textContent?.trim());
+    };
+    expect(actions('Queued prompt')).toEqual([]);
+    expect(actions('Scheduled work')).toEqual(['Drop', 'Run now']);
   });
 
   it('keeps the policy button beside the Running toggle', async () => {

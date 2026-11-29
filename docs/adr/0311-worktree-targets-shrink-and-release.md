@@ -114,3 +114,17 @@ background task builds in the worktree after its session ended the turn. All
 three sources live in memory and die with the engine, so the probe never waits
 on the database. `EngineActiveThreads` is the one probe, and the Disk Usage
 cleanup asks it too.
+
+## Amendment: reclaim eligible worktrees at soft pressure
+
+See the [implementation plan](../plans/2026-11-29-tighten-disk-pressure-cleanup.md).
+
+The soft threshold is 25% of the volume, capped at 50 GiB.
+The hard threshold is 10% of the volume, capped at 20 GiB.
+A burst of worktree builds can consume tens of GiB before the next cleanup cycle.
+
+Below the soft threshold, Tier 0, Tier 1 and archived removal have no idle wait.
+The worker still checks liveness and restore exemptions before reclaiming.
+Stranded and temporary worktrees keep their fixed grace periods.
+Worktrees without a matching thread keep their grace period until hard pressure.
+Only reclamation under hard pressure triggers the auto-cleanup notification.

@@ -231,6 +231,40 @@ impl Sandbox {
         }
     }
 
+    /// This sandbox with `dir` readable inside a hidden root, and never writable.
+    /// A pi process sees its own profile through it.
+    pub fn opening_read_only(&self, dir: &Path) -> Sandbox {
+        match &self.0 {
+            Mode::Enforced {
+                policy,
+                writes_confined,
+            } => Sandbox(Mode::Enforced {
+                policy: Arc::new(policy.open_read_only(dir)),
+                writes_confined: *writes_confined,
+            }),
+            other => Sandbox(other.clone()),
+        }
+    }
+
+    pub async fn for_hook_choices(&self) -> Option<Sandbox> {
+        let Mode::Enforced { policy, .. } = &self.0 else {
+            return None;
+        };
+        if !lucidos_agent_sandbox::guards_truncation()
+            || !tokio::task::spawn_blocking(lucidos_agent_sandbox::guards_metadata)
+                .await
+                .ok()?
+        {
+            return None;
+        }
+        let mut policy = (**policy).clone();
+        policy.write_scope = Some(vec![PathBuf::from("/dev")]);
+        Some(Sandbox(Mode::Enforced {
+            policy: Arc::new(policy),
+            writes_confined: true,
+        }))
+    }
+
     pub fn for_trigger(&self, workspace: &Path, folders: &[PathBuf]) -> Sandbox {
         self.with_trigger_write_scope(
             workspace,
@@ -279,28 +313,41 @@ impl Sandbox {
         matches!(&self.0, Mode::Enforced { policy, .. } if policy.write_scope.is_some())
     }
 
-    /// Best-effort Seatbelt denial for a failed subprocess, from the stream
+    /// Best-effort Seatbelt denials, one per line, for a trigger subprocess, from the stream
     /// [`Self::command`] started. Only the launch PID and timestamps match.
-    /// A command that succeeded tolerated its refusals, so it never gets one.
     pub async fn seatbelt_write_refusal(
         &self,
         pid: Option<u32>,
         started: chrono::DateTime<chrono::Utc>,
-        outcome: &super::shell::TaskOutcome,
     ) -> Option<String> {
-        if outcome.is_success() {
-            return None;
-        }
         #[cfg(target_os = "macos")]
         {
             let pid = pid.filter(|_| self.has_trigger_write_scope())?;
-            lucidos_agent_sandbox::seatbelt_log::denial(pid, started).await
+            lucidos_agent_sandbox::seatbelt_log::denials(pid, started).await
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (pid, started);
             None
         }
+    }
+
+    /// What a trigger subprocess that exited 0 left about refused writes: its
+    /// output and any Seatbelt denial. A script can catch a refusal and still
+    /// succeed, so its output is the only trace on Linux.
+    pub async fn refusal_evidence(
+        &self,
+        pid: Option<u32>,
+        started: chrono::DateTime<chrono::Utc>,
+        output: String,
+    ) -> Option<String> {
+        if !self.has_trigger_write_scope() {
+            return None;
+        }
+        Some(match self.seatbelt_write_refusal(pid, started).await {
+            Some(denial) => format!("{output}\n{denial}"),
+            None => output,
+        })
     }
 
     /// Whether this sandbox's own policy keeps its children from reading
@@ -591,15 +638,35 @@ async fn notify_refusal(pool: &PgPool, bus: &EventBus, reason: &str) {
 #[cfg(target_os = "linux")]
 const HOME_FOLDERS: [&str; 3] = [".cache", ".config", ".local"];
 
-/// Create [`HOME_FOLDERS`] before a sandboxed child needs them.
+/// Prepare writable home directories before Landlock walks the filesystem.
 fn prepare_home() {
     #[cfg(target_os = "linux")]
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for name in HOME_FOLDERS {
-            if let Err(e) = std::fs::create_dir_all(home.join(name)) {
-                crate::log_legacy!("[AgentSandbox] Could not create ~/{name}: {e}");
-            }
+    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        prepare_home_in(Path::new(&home));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_home_in(home: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for name in HOME_FOLDERS {
+        if let Err(e) = std::fs::create_dir_all(home.join(name)) {
+            crate::log_legacy!("[AgentSandbox] Could not create ~/{name}: {e}");
         }
+    }
+
+    // Landlock only grants list access to the e2e root's parent.
+    let e2e_root = lucidos_home::path_in(home).join(lucidos_home::E2E_ROOT_DIR_NAME);
+    if let Err(e) = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(lucidos_home::STORAGE_ROOT_MODE)
+        .create(&e2e_root)
+    {
+        crate::log_legacy!(
+            "[AgentSandbox] Could not create {}: {e}",
+            e2e_root.display()
+        );
     }
 }
 
@@ -619,6 +686,9 @@ pub fn policy_for(workspace: &Path) -> Policy {
     let mut workspaces = crate::paths::registered_workspace_dirs(&data_dirs);
     workspaces.push(workspace.to_path_buf());
     let mut policy = Policy::for_topology(&data_dirs, &workspaces, &AGENT_WRITABLE_SUBPATHS);
+    if let Some(home) = lucidos_home::path() {
+        guard_managed_pi(&mut policy, &home);
+    }
     match lucidos_home::private::effective_paths(workspace) {
         Ok(paths) => {
             policy.hidden.splice(..0, paths.built_in);
@@ -630,6 +700,17 @@ pub fn policy_for(workspace: &Path) -> Policy {
         }
     }
     policy
+}
+
+/// INVARIANT: The managed pi is read-only, and its profiles are hidden. Each profile
+/// holds a live session key, so only [`Sandbox::opening_read_only`] shows one.
+fn guard_managed_pi(policy: &mut Policy, lucidos_home: &Path) {
+    policy
+        .read_only
+        .push(lucidos_home::managed_pi_dir_in(lucidos_home));
+    policy
+        .hidden
+        .push(lucidos_home::managed_pi_profiles_dir_in(lucidos_home));
 }
 
 /// The same protected paths apply when the engine opens a file for an agent.
@@ -644,10 +725,11 @@ pub fn private_file_check(workspace: &Path) -> impl Fn(&Path) -> Result<(), Stri
     }
 }
 
-/// What an agent writes inside a workspace's `.lucidos/`: its worktrees, the
-/// python venv (`runtime/`), and the scratch trees its tools run in.
-pub const AGENT_WRITABLE_SUBPATHS: [&str; 5] = [
+/// What an agent writes inside a workspace's `.lucidos/`: its worktrees, pi's
+/// sessions, the python venv (`runtime/`), and the scratch trees its tools run in.
+pub const AGENT_WRITABLE_SUBPATHS: [&str; 6] = [
     crate::paths::WORKTREES_SUBPATH,
+    crate::paths::PI_SESSIONS_SUBPATH,
     ".lucidos/runtime",
     ".lucidos/tmp",
     ".lucidos/exhaust",
@@ -709,9 +791,10 @@ pub struct PolicyInputs {
 /// The policy over `inputs`:
 ///
 /// - **Hidden:** the private subtree, each private entry an older home keeps
-///   at its old path, and every gateway data dir.
+///   at its old path, every gateway data dir, and the managed pi's profiles.
 /// - **Open inside a data dir:** its `workspaces/`, where workspaces live.
-/// - **Read-only:** each workspace's `.lucidos/`, which holds its grant files,
+/// - **Read-only:** the machine-wide managed pi and each workspace's `.lucidos/`,
+///   which holds its grant files,
 ///   except [`AGENT_WRITABLE_SUBPATHS`].
 pub fn policy_from(inputs: &PolicyInputs) -> Policy {
     let mut policy = Policy::for_topology(
@@ -719,6 +802,9 @@ pub fn policy_from(inputs: &PolicyInputs) -> Policy {
         &inputs.workspaces,
         &AGENT_WRITABLE_SUBPATHS,
     );
+    if let Some(home) = &inputs.lucidos_home {
+        guard_managed_pi(&mut policy, home);
+    }
     policy.hidden.extend(lucidos_home::private::built_in_paths(
         inputs.lucidos_home.as_deref(),
     ));

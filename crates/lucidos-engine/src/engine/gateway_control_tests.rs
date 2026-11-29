@@ -3,7 +3,6 @@ use axum::{http::HeaderMap, routing::post, Router};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// A gateway that echoes the request's credential into its error body.
 fn echoing_gateway(status: axum::http::StatusCode) -> u16 {
     let app = Router::<()>::new().route(
         "/~/api/v1/control/workspaces/demo/stop",
@@ -88,7 +87,6 @@ fn a_body_without_an_error_field_reads_as_its_status() {
     assert_eq!(message, "the gateway answered 502 Bad Gateway");
 }
 
-/// A stop route that counts the requests it handles.
 fn counting_stop() -> (Router, Arc<AtomicUsize>) {
     let handled = Arc::new(AtomicUsize::new(0));
     let count = handled.clone();
@@ -125,8 +123,6 @@ async fn a_stop_reaches_a_gateway_serving_the_loopback_ca() {
     assert_eq!(handled.load(Ordering::SeqCst), 1);
 }
 
-/// Another process holding the port cannot present a leaf the loopback CA
-/// signed, so the stop reaches nothing and fails loudly.
 #[tokio::test]
 async fn a_squatter_with_another_certificate_gets_no_request() {
     crate::net_config::install_crypto_provider();

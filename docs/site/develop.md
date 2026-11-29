@@ -11,7 +11,7 @@ Only a checkout includes the platform source, so only a checkout can change it.
 To run Lucidos, use the [desktop app or the one-line installer](quickstart.md).
 
 Lucidos is a Rust engine, a TypeScript frontend, and PostgreSQL with pgvector as
-the event store. You pick Claude Code or Codex as the coding agent per thread.
+the event store. You pick Claude Code, Codex or Pi as the coding agent per thread. Pi runs Gemini 4 models through Vertex.
 Lucidos is MIT licensed.
 
 ## What happens when you Apply

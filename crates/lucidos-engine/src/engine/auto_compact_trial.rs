@@ -8,27 +8,19 @@
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-/// The env var Claude Code reads its auto-compact window from.
 pub const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
 pub use crate::engine::thread_events::auto_compact::{
     AutoCompactArm, TrialMode, TRIAL_MODES, TRIAL_WINDOW_TOKENS,
 };
 
-/// What one spawn runs with. The env var and the `SessionStarted` record are
-/// both read from this one value, so they cannot disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoCompactSetting {
     pub arm: AutoCompactArm,
-    /// The window the session runs with. `None` under `control`, and under
-    /// `override` when the workspace value is not a number.
     pub window: Option<u64>,
 }
 
 impl AutoCompactSetting {
-    /// The value the engine itself writes into the spawn env. Only the
-    /// `window` arm writes one: an override already reached the env through
-    /// the workspace's own variables.
     pub fn engine_window(&self) -> Option<u64> {
         match self.arm {
             AutoCompactArm::Window => self.window,
@@ -37,7 +29,7 @@ impl AutoCompactSetting {
     }
 }
 
-/// The arm a thread family runs in under `ab`. The low bit of the first byte
+/// INVARIANT: The arm a thread family runs in under `ab`. The low bit of the first byte
 /// of SHA-256 over the root's uuid bytes: stable across restarts and engines,
 /// unlike `std`'s seeded `Hasher`.
 pub fn arm_for_family(root: Uuid) -> AutoCompactArm {
@@ -49,10 +41,6 @@ pub fn arm_for_family(root: Uuid) -> AutoCompactArm {
     }
 }
 
-/// The setting for a spawn in the family rooted at `root`. `None` when the
-/// trial is off, which leaves the spawn exactly as it was before the trial.
-/// `workspace_value` is a `CLAUDE_CODE_AUTO_COMPACT_WINDOW` the session would
-/// get anyway, and it always wins.
 pub fn decide(
     mode: TrialMode,
     workspace_value: Option<&str>,
@@ -74,8 +62,6 @@ pub fn decide(
     Some(trial_setting(arm))
 }
 
-/// The setting of an engine-chosen arm: `window` runs with
-/// [`TRIAL_WINDOW_TOKENS`], `control` with none.
 fn trial_setting(arm: AutoCompactArm) -> AutoCompactSetting {
     AutoCompactSetting {
         arm,
@@ -83,7 +69,7 @@ fn trial_setting(arm: AutoCompactArm) -> AutoCompactSetting {
     }
 }
 
-/// The engine-chosen arm `thread_id` first ran in under `ab`, from its
+/// INVARIANT: The engine-chosen arm `thread_id` first ran in under `ab`, from its
 /// earliest `SessionStarted`. A detach can move a thread's family root, and
 /// a thread must still keep one arm for its whole life.
 async fn first_trial_arm(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<AutoCompactArm> {
@@ -107,9 +93,6 @@ async fn first_trial_arm(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<AutoCom
     }
 }
 
-/// [`decide`] for a Claude Code spawn on `thread_id`, reading the preference,
-/// the workspace env and the family root. A root that cannot be read leaves
-/// the spawn out of the trial, which the analysis excludes.
 pub async fn resolve(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -163,8 +146,6 @@ mod tests {
         .unwrap();
     }
 
-    /// I1: a thread keeps the arm it first ran in. An override never counts,
-    /// since the engine did not choose it.
     #[tokio::test]
     async fn a_thread_keeps_the_arm_it_first_ran_in() {
         let (pool, db) = crate::test_support::setup_test_db().await;
@@ -185,8 +166,6 @@ mod tests {
         Uuid::parse_str(s).unwrap()
     }
 
-    /// Pinned against an independent SHA-256, so a change of hash or byte
-    /// order cannot move a family to the other arm mid-trial.
     #[test]
     fn the_arm_is_a_pinned_function_of_the_root() {
         use AutoCompactArm::{Control, Window};
@@ -247,8 +226,6 @@ mod tests {
         assert_eq!(TrialMode::parse("sometimes"), TrialMode::Off);
     }
 
-    /// The preference text is a const string, so it cannot read the constant.
-    /// This pins the number it names.
     #[test]
     fn the_preference_names_the_window_the_trial_sets() {
         let window = format!("{}k-token", TRIAL_WINDOW_TOKENS / 1000);

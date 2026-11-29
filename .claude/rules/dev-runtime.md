@@ -1,5 +1,7 @@
 ---
 paths:
+  - "scripts/bump-pi.sh"
+  - "scripts/lib/bump_pi_test.sh"
   - "scripts/web-dev.sh"
   - "scripts/run.sh"
   - "scripts/tauri-dev.sh"
@@ -73,6 +75,10 @@ paths:
   - "scripts/lib/check_retired_terms_test.sh"
   - "scripts/check-default-flows.sh"
   - "scripts/lib/check_default_flows_test.sh"
+  - "scripts/check-plan-sections.sh"
+  - "scripts/lib/check_plan_sections_test.sh"
+  - "scripts/archive-landed-plans.sh"
+  - "scripts/lib/plan_archive*.sh"
   - "scripts/check-workspace-client-contract.sh"
   - "scripts/lib/check_workspace_client_contract_test.sh"
   - "scripts/check-prompt-mirror.sh"
@@ -89,6 +95,7 @@ paths:
   - "scripts/lib/hooks_registered_test.sh"
   - "scripts/e2e*.sh"
   - "scripts/main-check.sh"
+  - "scripts/main-check-shadow/**"
   - "scripts/lib/main_check*.sh"
   - "scripts/lib/workspace*.sh"
   - "scripts/lib/launch_tree*.sh"
@@ -131,7 +138,7 @@ paths:
 
 # Dev Runtime & Workspace Scripts
 
-Build rules: `.claude/rules/build-release.md`; other facts: [runtime notes](../../docs/dev-runtime.md).
+See [build rules](build-release.md) and [runtime notes](../../docs/dev-runtime.md).
 
 Register scripts in either rule’s `paths:`.
 
@@ -176,16 +183,15 @@ Register scripts in either rule’s `paths:`.
 
 | | binds | serves |
 |---|---|---|
-| **engine** (one per workspace) | `ENGINE_PORT` = `VITE_PORT` (5173+offset), loopback only, plain http | the workspace app at `/` |
+| **engine** (one per workspace) | `ENGINE_PORT` = `VITE_PORT` (17173+offset), `127.0.0.1`+`[::1]`, http | the workspace app at `/` |
 | **gateway** (ONE per machine) | fixed **5251** (`LUCIDOS_DEV_GATEWAY_PORT`) | `https://localhost:5251/<slug>/`, the picker at `/~/`, and a proxy to every launched workspace |
 
-Dev uses 5251, so it coexists with the packaged gateway on 5252.
+Packaged uses 5252.
 
 **The gateway is the only network door, in dev as well as packaged.**
 
-- **Dev engines bind loopback**, and the gateway proxies over the engine's Unix socket (ADR 0445). A network-bound engine port walks past pairing (ADR 0094). `LUCIDOS_GATEWAY_ENGINE_LOOPBACK=0` reopens that bypass.
-- **A directly launched engine is not exempt.** `apply_dev_engine_bind` pins `LUCIDOS_BIND_ADDR=127.0.0.1` for e2e and otherwise sets nothing. Widening is deliberate.
-- **A wide engine bind asks for a credential** (`api::local_auth`, ADR 0155), and `api::browser_origin` refuses a cross-origin browser request. `LUCIDOS_PERMISSIVE_CORS` lifts only the second.
+- **Every engine binds loopback**, directly launched ones too, and nothing widens it (ADR 0826). The gateway proxies over the engine's Unix socket (ADR 0445). A network-bound engine port would walk past pairing (ADR 0094).
+- **The engine admits only a loopback Host** (`api::local_auth`), and `api::browser_origin` refuses a cross-origin browser request. `LUCIDOS_PERMISSIVE_CORS` lifts only the second.
 - **Register a directory by POSTing `/~/api/v1/control/workspaces/adopt`**, never by writing `workspaces.json` (ADR 0438). Contract: `docs/dev-runtime.md`.
 - **The shared Postgres password is minted, never `lucidos`.** `~/.lucidos/private/pg-shared-password` (0600; older homes keep it outside `private/`) holds it, never argv.
 - **Probe through the workspace prefix** (`/<slug>/api/v1/...`): `docs/dev-runtime.md`.
@@ -222,7 +228,7 @@ Every cargo variant uplifts there, and the last writer wins. A completed `build_
 
 ### Frontend: the engine serves the built `dist/` directly (ADR 0014)
 
-`start_frontend_built` runs the build-watch (`crates/lucidos-app/dev-build-watch.mjs`): a fresh `vite build` in a clean child process on every change. No Vite sits in the serving path, and there is no HMR. The script header holds the rest.
+`start_frontend_built` runs `vite build` through `dev-build-watch.mjs`. Frontend previews use private Vite sockets behind `/~preview/<key>/<slug>/`, with HMR. Relaying requires trusted pairing (ADR 0828).
 
 - **The running engine serves ONLY a client compatible with itself (INV-A).** At boot it pins a private snapshot of `dist/` (`api/frontend_snapshot.rs`). A *Switch to new version* respawns it, so client and engine advance together.
 - **Exception: a frontend-only Apply advances the served client in-process** (`engine/frontend_refresh.rs`), gated on `frontend_advance_is_safe`.

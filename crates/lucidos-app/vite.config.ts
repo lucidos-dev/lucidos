@@ -4,15 +4,6 @@ import preact from '@preact/preset-vite';
 import { resolve } from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import {
-  previewAuthGate,
-  previewBindHost,
-  previewGatewayFromEnv,
-  previewProxy,
-  previewTlsFromEnv,
-} from './vite/frontendPreviewGateway';
-import { askGatewaySession, loopbackAgent } from './vite/gatewaySession';
-import { previewHttpsOptions } from './vite/previewTls';
 import { chunkBudget, underDevBuildWatch } from './vite/chunkBudget';
 import { smallLazyChunk, smallLazyChunks } from './vite/smallLazyChunks';
 import { shellChunkPreload } from './vite/shellChunkPreload';
@@ -21,19 +12,13 @@ import { layoutMediaPlugin } from './vite/layoutMediaPlugin';
 import { readHeadCommit, sourceCommitStamp } from './vite/sourceCommitStamp';
 import { installedClientInventory } from './vite/installedClientInventory';
 import { ensureGenerated } from './vite/ensureGenerated';
+import { frontendPreviewPath, previewPathFromEnv } from './vite/frontendPreviewPath';
 
 ensureGenerated(resolve(__dirname, '../..'));
 
 const VITE_PORT = parseInt(process.env.VITE_PORT || '5173');
 
-const previewGateway = previewGatewayFromEnv(process.env);
-const previewAgent = previewGateway && loopbackAgent(previewGateway);
-
-const previewTls = previewGateway && previewTlsFromEnv(process.env);
-if (previewGateway && !previewTls) {
-  throw new Error('The frontend preview needs its certificate, and the engine named none.');
-}
-
+const previewPath = previewPathFromEnv(process.env);
 function resolveTlsFile(localName: string, envVar: string | undefined): string | undefined {
   const localPath = resolve(__dirname, '../../.certs', localName);
   if (fs.existsSync(localPath)) return localPath;
@@ -43,14 +28,12 @@ function resolveTlsFile(localName: string, envVar: string | undefined): string |
 const certFile = resolveTlsFile('cert.pem', process.env.LUCIDOS_TLS_CERT);
 const keyFile = resolveTlsFile('key.pem', process.env.LUCIDOS_TLS_KEY);
 
-const serving = previewTls
-  ? { host: previewBindHost(previewTls), https: previewHttpsOptions(previewTls) }
-  : {
-      host: true as const,
-      ...(certFile && keyFile && {
-        https: { cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile) },
-      }),
-    };
+const serving = {
+  host: true as const,
+  ...(!previewPath && certFile && keyFile && {
+    https: { cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile) },
+  }),
+};
 
 function suppressMergeReload(): Plugin {
   const timestamps: number[] = [];
@@ -192,11 +175,9 @@ function atomicDistPublish(): Plugin {
 }
 
 export default defineConfig({
-  base: './',
+  base: previewPath ?? './',
   plugins: [
-    ...(previewGateway && previewAgent
-      ? [previewAuthGate(previewGateway, (cookie) => askGatewaySession(previewGateway, previewAgent, cookie))]
-      : []),
+    ...(previewPath ? [frontendPreviewPath(previewPath, process.env.LUCIDOS_FRONTEND_PREVIEW_WORKSPACE_ID!)] : []),
     buildIdVirtualModule(), suppressMergeReload(), inlineAppearanceBoot(), syncPublicDir(),
     stampServiceWorker(), preact(), smallLazyChunks(underDevBuildWatch(process.env, process.ppid)), chunkBudget(underDevBuildWatch(process.env, process.ppid)),
     shellChunkPreload(),
@@ -220,6 +201,10 @@ export default defineConfig({
         manualChunks(id) {
           const shell = smallLazyChunk(id);
           if (shell) return shell;
+          if (id.endsWith('/src/components/picker/WorkspacePicker.tsx')
+            || id.endsWith('/src/components/shared/WorkspaceClientMismatchDialog.ts')
+            || id.endsWith('/src/utils/remoteWorkspaceOpen.ts')) return 'workspace-picker';
+          if (/\/src\/(?:components\/terminal\/|terminal\/)/.test(id)) return 'terminal';
           if (id.endsWith('/src/utils/highlightLibrary.ts')) return 'highlight';
           if (id.endsWith('/src/utils/markdownLibraries.ts')) return 'marked';
           if (id.includes('commonjsHelpers')) return 'vendor';
@@ -227,6 +212,7 @@ export default defineConfig({
             if (id.includes('highlight.js')) return 'highlight';
             if (id.includes('marked') || id.includes('dompurify')) return 'marked';
             if (id.includes('jsqr')) return 'jsqr';
+            if (id.includes('@xterm')) return 'terminal';
             return 'vendor';
           }
         },
@@ -266,6 +252,7 @@ export default defineConfig({
       '@lucidos/widget-frame': resolve(__dirname, '../../packages/lucidos-sdk/src/widgetFrame.ts'),
       '@lucidos/haptic': resolve(__dirname, '../../packages/lucidos-sdk/src/haptic.ts'),
       '@lucidos/one-sound': resolve(__dirname, '../../packages/lucidos-sdk/src/oneSound.ts'),
+      '@lucidos/agent-catalog': resolve(__dirname, '../../packages/lucidos-sdk/src/generated/agent-catalog.ts'),
       '@lucidos/preference-catalog': resolve(__dirname, '../../packages/lucidos-sdk/src/generated/preference-catalog.ts'),
       '@lucidos/engine-constants': resolve(__dirname, '../../packages/lucidos-sdk/src/generated/engine-constants.ts'),
     },
@@ -274,14 +261,11 @@ export default defineConfig({
     ...serving,
     port: VITE_PORT,
     strictPort: true,
-    hmr: {
+    hmr: previewPath ? {} : {
       port: VITE_PORT,
       protocol: 'https' in serving ? 'wss' : 'ws',
     },
-    ...(previewGateway && previewAgent && {
-      proxy: previewProxy(previewGateway, previewAgent),
-      allowedHosts: true,
-    }),
+    ...(previewPath && { allowedHosts: true }),
   },
   preview: {
     ...serving,

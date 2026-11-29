@@ -60,6 +60,7 @@ async fn start(engine: &LucidosEngine) -> (Uuid, Uuid) {
             None,
             crate::engine::FollowUpUrgency::Normal,
             None,
+            None,
         )
         .await
         .expect_err("an Ask start parks on its card");

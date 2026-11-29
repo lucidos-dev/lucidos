@@ -1,8 +1,6 @@
 use super::*;
 use std::path::Path;
 
-/// `git rev-parse HEAD` in the worktree. Used by `auto_commit_preserving_marker`
-/// to re-stamp the hardening record after an auto-commit moves HEAD.
 pub async fn current_head_sha(worktree_path: &Path) -> Option<String> {
     let output = git_cmd(&["rev-parse", "HEAD"], worktree_path).await.ok()?;
     if !output.status.success() {
@@ -12,9 +10,6 @@ pub async fn current_head_sha(worktree_path: &Path) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
-/// `git rev-parse <branch>` in the main repo — works after the worktree has
-/// been removed, which is the case at apply time and during stale-session
-/// recovery. Returns `None` if the branch ref doesn't exist.
 pub async fn branch_head_sha(repo_root: &Path, branch_name: &str) -> Option<String> {
     let output = git_cmd(&["rev-parse", branch_name], repo_root).await.ok()?;
     if !output.status.success() {
@@ -24,7 +19,7 @@ pub async fn branch_head_sha(repo_root: &Path, branch_name: &str) -> Option<Stri
     (!sha.is_empty()).then_some(sha)
 }
 
-/// The repo's **root-commit SHA** — the hash of its initial (parent-less) commit
+/// INVARIANT: The repo's **root-commit SHA** — the hash of its initial (parent-less) commit
 /// (`git rev-list --max-parents=0 HEAD`). This is intrinsic to the git history:
 /// it survives moving, renaming, and re-cloning the checkout, so it is the basis
 /// of a repository's deterministic identity (see `core::repositories::deterministic_id`).
@@ -55,7 +50,7 @@ pub async fn root_commit_sha(repo_root: &Path) -> Option<String> {
     roots.into_iter().next()
 }
 
-/// Auto-commit harmless dirty files (docs/plans), then return whether the repo
+/// INVARIANT: Auto-commit harmless dirty files (docs/plans), then return whether the repo
 /// is still dirty. This prevents apply/revert from blocking on safe changes.
 /// Also re-attaches HEAD to main if detached (a precondition for accurate
 /// dirty-file detection -- detached HEAD reports false diffs).
@@ -94,12 +89,6 @@ pub async fn auto_commit_safe_files_if_dirty(repo_root: &Path) -> bool {
         }
     };
     let status = String::from_utf8_lossy(&output.stdout);
-    // Porcelain v1 is "XY path", or "XY old -> new" for a rename or a copy.
-    //
-    // Both sides of a rename decide whether the entry is safe to auto-commit,
-    // so both are weighed. Only the destination is handed to `git add`: the
-    // source no longer exists, and ONE unmatched pathspec aborts the whole
-    // invocation, taking every other path in the same call with it.
     let mut dirty_files: Vec<&str> = Vec::new();
     let mut add_paths: Vec<&str> = Vec::new();
     for entry in status
@@ -122,13 +111,12 @@ pub async fn auto_commit_safe_files_if_dirty(repo_root: &Path) -> bool {
     if dirty_files.is_empty() {
         return false;
     }
-    // Auto-commit harmless dirty files that shouldn't block merging Lucidos changes
     let auto_committable = dirty_files.iter().all(|f| is_plan_file(f));
     if auto_committable {
         let mut add_args: Vec<&str> = vec!["add", "--"];
         add_args.extend(add_paths.iter());
         let commit_args = ["commit", "-m", "chore: commit docs changes"];
-        // Try both, then ask git whether the tree is clean. Neither exit code
+        // INVARIANT: Try both, then ask git whether the tree is clean. Neither exit code
         // answers that on its own. A swallowed failure used to report clean
         // while the files were still uncommitted, and the `checkout -f main`
         // downstream discarded them. Trusting the codes instead fails the other
@@ -184,15 +172,10 @@ pub async fn auto_commit_safe_files_if_dirty(repo_root: &Path) -> bool {
     true
 }
 
-/// Whether a porcelain v1 line names something that blocks a merge.
-///
-/// An untracked file does not, and `git merge` is happy to run over it. The
-/// length guard covers the `XY ` prefix every other line carries.
 fn porcelain_line_blocks_merge(line: &str) -> bool {
     line.len() >= 4 && !line.starts_with("??")
 }
 
-/// Subjects we never surface to the user — internal auto-commits.
 fn is_internal_auto_commit(subject: &str) -> bool {
     matches!(
         subject,
@@ -200,10 +183,6 @@ fn is_internal_auto_commit(subject: &str) -> bool {
             | "Coding agent changes (recovered after restart)"
             | "Coding agent changes (pre-merge auto-commit)"
             | "Coding agent changes (post-merge auto-commit)"
-            // Legacy subjects produced before the coding-agent rename. Keep
-            // matching them so internal auto-commits on threads created before
-            // this change stay filtered out of user-facing commit lists
-            // instead of suddenly surfacing as "meaningful" commits.
             | "Claude Code changes (auto-committed)"
             | "Claude Code changes (recovered after restart)"
             | "Claude Code changes (pre-merge auto-commit)"
@@ -211,9 +190,6 @@ fn is_internal_auto_commit(subject: &str) -> bool {
     )
 }
 
-/// Run `git log --format=%s <args>` and return user-meaningful commit subjects.
-/// Merge commits, internal auto-commits and blank lines are filtered out. A
-/// merge is the engine back-merging main, never a commit the agent wrote.
 async fn commit_subjects(repo_root: &Path, log_args: &[&str]) -> Vec<String> {
     let mut args = vec!["log", "--no-merges", "--format=%s"];
     args.extend_from_slice(log_args);
@@ -227,7 +203,6 @@ async fn commit_subjects(repo_root: &Path, log_args: &[&str]) -> Vec<String> {
     }
 }
 
-/// Read meaningful commit subjects in the range `pre_sha..post_sha`, oldest first.
 pub async fn commits_in_range(repo_root: &Path, pre_sha: &str, post_sha: &str) -> Vec<String> {
     if pre_sha == post_sha {
         return Vec::new();
@@ -236,10 +211,6 @@ pub async fn commits_in_range(repo_root: &Path, pre_sha: &str, post_sha: &str) -
     commit_subjects(repo_root, &["--reverse", &range]).await
 }
 
-/// Build a description for a pending change from the commit subjects on a branch.
-/// Reads `git log --format=%s <base>..branch` and summarizes the subjects.
-/// If no meaningful commits found, uses `fallback` as the description.
-/// If `suffix` is provided, it's appended in parentheses (e.g. "recovered").
 pub async fn describe_branch_changes(
     repo_root: &Path,
     range_arg: &str,
@@ -260,11 +231,6 @@ pub async fn describe_branch_changes(
     }
 }
 
-/// Does `refs/heads/<branch_name>` resolve in this repo?
-///
-/// `GitAnswer` rather than a bool so callers can tell "the ref is gone" from
-/// "git could not be asked", which is the distinction that matters to anything
-/// deciding whether to go looking for the branch somewhere else.
 pub async fn local_branch_exists(repo_root: &Path, branch_name: &str) -> GitAnswer {
     git_answer(
         &[
@@ -278,7 +244,7 @@ pub async fn local_branch_exists(repo_root: &Path, branch_name: &str) -> GitAnsw
     .await
 }
 
-/// The one local branch whose history contains `sha`, ignoring `excluded` (the
+/// INVARIANT: The one local branch whose history contains `sha`, ignoring `excluded` (the
 /// default branch, which contains the commit once the work is merged).
 ///
 /// Pass the LOCAL default branch, not just whatever `default_diff_base`
@@ -358,12 +324,6 @@ pub async fn sole_branch_containing(
     }
 }
 
-/// Check if a branch has commits vs main (i.e., the branch has diverged from the default branch).
-/// Returns `true` if there are commits on the branch not on main, or on error (safe default).
-///
-/// Uses `main` as the base ref rather than `HEAD` because the repo's checked-out
-/// branch may differ from `main` (especially for external repos), which would give
-/// wrong results.
 pub async fn has_branch_commits(repo_root: &Path, branch_name: &str) -> bool {
     let base = default_local_branch(repo_root).await;
     let range = format!("{}..{}", base, branch_name);
@@ -384,7 +344,7 @@ pub async fn has_branch_commits(repo_root: &Path, branch_name: &str) -> bool {
     }
 }
 
-/// Get the list of changed files between the branch's diff base and the branch
+/// INVARIANT: Get the list of changed files between the branch's diff base and the branch
 /// (three-dot merge-base diff). The base is `default_diff_base` — the SAME ref
 /// the Diff button diffs against (`origin/<default>` when the local default
 /// branch has diverged, otherwise the local default) — so the
@@ -408,7 +368,7 @@ pub async fn branch_changed_files(repo_root: &Path, branch_name: &str) -> Vec<St
         .unwrap_or_default()
 }
 
-/// [`branch_changed_files`] that distinguishes "git says the diff is empty"
+/// INVARIANT: [`branch_changed_files`] that distinguishes "git says the diff is empty"
 /// from "git could not answer". Fails on spawn failure, the 30s timeout, and a
 /// non-zero exit (a deleted/renamed branch ref is the common one).
 ///
@@ -425,7 +385,6 @@ pub async fn branch_changed_files_checked(
     changed_files_in_range(repo_root, &range).await
 }
 
-/// Read the files changed between the actual pre- and post-landing trees.
 pub(crate) async fn changed_files_in_range(
     repo_root: &Path,
     range: &str,
@@ -445,7 +404,7 @@ pub(crate) async fn changed_files_in_range(
         .collect())
 }
 
-/// Check whether a branch carries authored (non-merge) commits that aren't yet
+/// INVARIANT: Check whether a branch carries authored (non-merge) commits that aren't yet
 /// on main. Stricter than `has_branch_commits`, which counts *all* commits ahead
 /// of main — including merge commits.
 ///
@@ -495,14 +454,6 @@ pub async fn has_unmerged_authored_commits(repo_root: &Path, branch_name: &str) 
     }
 }
 
-/// Files a Change proposal should reference for this branch, or `None` when the
-/// branch isn't proposal-worthy. `None` covers three cases: no authored
-/// (non-merge) commits ahead of main (a bare branch, or one whose only commits
-/// ahead are engine back-merges of already-applied work — see
-/// `has_unmerged_authored_commits`), or authored commits whose changes cancel
-/// out (commit + revert, e.g. CC's `npm install` lockfile rename + restore —
-/// zero net diff). Returning the file list here lets callers skip a second
-/// `branch_changed_files` call inside the proposal flow.
 pub async fn proposal_files_for_branch(repo_root: &Path, branch_name: &str) -> Option<Vec<String>> {
     if !has_unmerged_authored_commits(repo_root, branch_name).await {
         return None;
@@ -515,17 +466,10 @@ pub async fn proposal_files_for_branch(repo_root: &Path, branch_name: &str) -> O
     }
 }
 
-/// Why a git call did not succeed, or `None` when it did.
-///
-/// Kept apart from [`git_ran_ok`] because it keeps STDOUT: `git commit`
-/// announces "nothing to commit" there, and a caller has to tell that apart
-/// from a real failure.
 pub(crate) async fn git_failure_reason(args: &[&str], dir: &Path) -> Option<String> {
     git_failure_reason_env(args, dir, &[]).await
 }
 
-/// [`git_failure_reason`] with extra environment, such as
-/// [`lucidos_identity_env`].
 pub(crate) async fn git_failure_reason_env(
     args: &[&str],
     dir: &Path,
@@ -542,7 +486,7 @@ pub(crate) async fn git_failure_reason_env(
     }
 }
 
-/// Stage everything and commit, logging a failure instead of returning it.
+/// INVARIANT: Stage everything and commit, logging a failure instead of returning it.
 ///
 /// For [`auto_commit_preserving_marker`], which has nowhere to hand an error
 /// back. A dropped commit costs the user the edits their coding agent left
@@ -584,7 +528,7 @@ async fn stage_and_commit_logged(worktree_path: &Path, message: &str) {
     }
 }
 
-/// Stage all changes and commit them with `message`, then confirm it landed.
+/// INVARIANT: Stage all changes and commit them with `message`, then confirm it landed.
 ///
 /// Every apply path commits through this before it merges, because merging
 /// past a dropped commit publishes only part of the change. `Err` means work
@@ -632,8 +576,6 @@ pub async fn commit_worktree_or_err(worktree_path: &Path, message: &str) -> Resu
     ))
 }
 
-/// The porcelain lines `commit_worktree_or_err` must commit, or `Err` when
-/// `git status` cannot answer.
 async fn uncommitted_paths(worktree_path: &Path) -> Result<Vec<String>, String> {
     let status = git_cmd(
         &["status", "--porcelain", "--ignore-submodules=dirty"],
@@ -653,7 +595,7 @@ async fn uncommitted_paths(worktree_path: &Path) -> Result<Vec<String>, String> 
         .collect())
 }
 
-/// The paths an unfinished merge in `worktree_path` leaves holding conflict
+/// INVARIANT: The paths an unfinished merge in `worktree_path` leaves holding conflict
 /// markers, or `Err` when git cannot say. `git add` marks a path resolved with
 /// whatever it holds, so a staged path counts during a merge, not only an
 /// unmerged one.
@@ -704,8 +646,6 @@ async fn conflicted_paths(worktree_path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// The NUL-separated paths a `git ... -z` listing prints, or `Err` when git
-/// cannot answer.
 async fn git_paths(args: &[&str], worktree_path: &Path) -> Result<Vec<String>, String> {
     let out = git_cmd(args, worktree_path).await?;
     if !out.status.success() {
@@ -722,9 +662,6 @@ async fn git_paths(args: &[&str], worktree_path: &Path) -> Result<Vec<String>, S
         .collect())
 }
 
-/// True when `bytes` hold a line opening or closing a git conflict hunk: a
-/// run of at least seven `<` or `>` and then a space or the line's end. The
-/// `conflict-marker-size` attribute lengthens the run past seven.
 fn has_conflict_markers(bytes: &[u8]) -> bool {
     let is_marker = |line: &[u8], marker: u8| {
         let run = line.iter().take_while(|b| **b == marker).count();
@@ -735,7 +672,7 @@ fn has_conflict_markers(bytes: &[u8]) -> bool {
         .any(|line| is_marker(line, b'<') || is_marker(line, b'>'))
 }
 
-/// Repo-relative paths that are dirty in `worktree_path`, from
+/// INVARIANT: Repo-relative paths that are dirty in `worktree_path`, from
 /// `git status --porcelain`. Empty means a clean tree.
 ///
 /// The apply paths `git add -A` before merging, so a dirty file is a file that
@@ -763,17 +700,15 @@ pub async fn worktree_dirty_files(worktree_path: &Path) -> Result<Vec<String>, S
     let mut records = raw.split('\0');
     let mut files = Vec::new();
     while let Some(record) = records.next() {
-        // `get`, not `[3..]`: a non-UTF-8 filename lossily converts to U+FFFD,
+        // INVARIANT: `get`, not `[3..]`: a non-UTF-8 filename lossily converts to U+FFFD,
         // so byte 3 need not be a char boundary and slicing would panic.
         // `.claude/rules/rust.md` bans the index form outright.
         let Some(path) = record.get(3..).filter(|p| !p.is_empty()) else {
-            continue; // the empty trailing record, or a truncated one
+            continue;
         };
         let carries_origin = record.starts_with('R') || record.starts_with('C');
         files.push(path.to_string());
         if carries_origin {
-            // Take the origin whole. Both halves of a rename land on main, so
-            // both belong in the answer.
             if let Some(origin) = records.next().filter(|o| !o.is_empty()) {
                 files.push(origin.to_string());
             }
@@ -782,14 +717,6 @@ pub async fn worktree_dirty_files(worktree_path: &Path) -> Result<Vec<String>, S
     Ok(files)
 }
 
-/// Run `git commit --no-edit` in `worktree_path`, returning `Err` on failure.
-///
-/// Used by the conflict-resolution merge path, which has an in-progress merge
-/// (MERGE_HEAD present) and just needs to finalize the merge commit. Returns
-/// `Err` when the process fails to spawn, times out, or exits non-zero.
-/// The caller decides whether to log or propagate — the conflict-resolution
-/// cleanup path logs and continues so the downstream `ff_merge_to_main` can
-/// surface the real "merge not finalised" error to the user.
 pub async fn git_commit_no_edit(worktree_path: &Path) -> Result<(), String> {
     let out = git_cmd(&["commit", "--no-edit"], worktree_path).await?;
     if !out.status.success() {
@@ -801,7 +728,7 @@ pub async fn git_commit_no_edit(worktree_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Auto-commit changes in a worktree, preserving the harden marker if fresh.
+/// INVARIANT: Auto-commit changes in a worktree, preserving the harden marker if fresh.
 ///
 /// The auto-commit can create a new commit (e.g. .claude/ artifacts CC didn't
 /// commit), advancing HEAD and invalidating the harden marker even though
@@ -824,7 +751,6 @@ pub async fn auto_commit_preserving_marker(
     if !has_changes {
         return;
     }
-    // The re-stamp keeps the tier the run certified.
     let fresh_tier = match harden_marker(pool, repo_root, branch_name).await {
         HardenMarker::Recorded {
             fresh: true, tier, ..
@@ -847,22 +773,14 @@ pub async fn auto_commit_preserving_marker(
     }
 }
 
-/// Outcome of trying to recover from a "branch has no commits" state in `apply_change`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NoCommitsRecovery {
-    /// The branch's worktree had uncommitted work that was just auto-committed,
-    /// so the branch now has commits. The caller should fall through to the merge path.
     AutoCommitted,
-    /// The branch is genuinely empty AND the change has no declared files.
-    /// Safe to mark the change applied as a no-op.
     LegitimateNoOp,
-    /// The branch had work, but main already contains it (sibling apply, fast-forward,
-    /// out-of-band merge, etc.). `git log main..branch` is empty AND main's history
-    /// contains commits touching the change's files. Safe to mark applied as a no-op.
     AlreadyApplied,
 }
 
-/// Does main's history contain any commit touching at least one of `change_files`?
+/// INVARIANT: Does main's history contain any commit touching at least one of `change_files`?
 ///
 /// Used to distinguish "branch's work was already merged into main" (no-op) from
 /// "branch never produced any commits for the referenced files" (corruption).
@@ -896,7 +814,7 @@ pub async fn main_history_touches_files(repo_root: &Path, change_files: &[String
         .or_unknown(false)
 }
 
-/// When `has_branch_commits` returned false, decide what to do about it.
+/// INVARIANT: When `has_branch_commits` returned false, decide what to do about it.
 ///
 /// Behaviour:
 ///   - If a worktree exists for the branch with uncommitted work, auto-commit it.

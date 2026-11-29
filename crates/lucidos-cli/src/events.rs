@@ -49,7 +49,10 @@ fn enforce_summary(
     }
 }
 
+#[derive(Default)]
 pub(crate) struct QueryFilters<'a> {
+    pub event_types: Option<&'a str>,
+    pub thread_ids: Option<&'a str>,
     pub event_type: Option<&'a str>,
     pub since: Option<&'a str>,
     pub until: Option<&'a str>,
@@ -201,6 +204,12 @@ pub(crate) fn build_query_params(filters: &QueryFilters<'_>) -> Vec<(&'static st
     if let Some(id) = filters.thread_id {
         params.push(("thread_id", id.to_string()));
     }
+    if let Some(types) = filters.event_types {
+        params.push(("event_types", types.to_string()));
+    }
+    if let Some(ids) = filters.thread_ids {
+        params.push(("thread_ids", ids.to_string()));
+    }
     if let Some(l) = filters.limit {
         params.push(("limit", l.to_string()));
     }
@@ -330,6 +339,7 @@ mod tests {
             after_event_id: None,
             thread_id: None,
             limit: Some(50),
+            ..Default::default()
         });
         assert!(
             params.iter().any(
@@ -354,6 +364,7 @@ mod tests {
             after_event_id: None,
             thread_id: None,
             limit: None,
+            ..Default::default()
         });
         assert!(params.is_empty(), "expected no params, got {:?}", params);
     }
@@ -368,6 +379,7 @@ mod tests {
             after_event_id: Some("22222222-2222-2222-2222-222222222222"),
             thread_id: None,
             limit: None,
+            ..Default::default()
         });
         assert_eq!(params.len(), 1);
         assert_eq!(params[0].0, "after_event_id");

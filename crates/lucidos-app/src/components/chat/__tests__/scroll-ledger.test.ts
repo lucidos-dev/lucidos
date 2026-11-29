@@ -34,6 +34,33 @@ describe('the write ledger', () => {
     expect(isWhereWeLastScrolledIt(el)).toBe(false);
   });
 
+  it('records kind and time before a scroll event in the setter, then rebases at the settled position', () => {
+    let top = 40;
+    const during = vi.fn();
+    const el = {
+      get scrollTop() { return top; },
+      set scrollTop(value: number) {
+        during(lastWriteKind(el), wroteWithinEventWindow(el), isWhereWeLastScrolledIt(el));
+        top = Math.min(value, 120);
+      },
+    } as HTMLElement;
+    writeLedgerScroll(el, 90, 'placement');
+    during.mockClear();
+    vi.advanceTimersByTime(1000);
+    const rebased = vi.fn((target: HTMLElement, kind: NavScrollKind) => [
+      target.scrollTop, kind, isWhereWeLastScrolledIt(target),
+    ]);
+    const unsubscribe = onRebasedScroll(rebased);
+    try {
+      writeLedgerScroll(el, 500, 'anchor');
+      expect(during).toHaveBeenCalledExactlyOnceWith('anchor', true, true);
+      expect(rebased).toHaveBeenCalledExactlyOnceWith(el, 'anchor');
+      expect(rebased).toHaveReturnedWith([120, 'anchor', true]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('records where the browser settled the write, not what was asked', () => {
     const el = { get scrollTop() { return 90; }, set scrollTop(_top: number) {} } as HTMLElement;
     writeLedgerScroll(el, 500, 'placement');
@@ -59,6 +86,8 @@ describe('the write ledger', () => {
     expect(isWhereWeLastScrolledIt(el)).toBe(true);
     el.scrollTop = 101;
     expect(isWhereWeLastScrolledIt(el)).toBe(true);
+    el.scrollTop = 102;
+    expect(isWhereWeLastScrolledIt(el)).toBe(false);
   });
 
   it('retires a position the container left, so a return onto it is the reader', () => {

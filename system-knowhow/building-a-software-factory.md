@@ -3,6 +3,7 @@ name: Building a Software Factory
 description: Load when the user wants a delivery process for their repository: "set up our dev workflow", "track stages", "show where each change is". Stage events, triggers, hooks, stage maps.
 ---
 
+<!-- domain-event: FactoryMainCheckObserved: The Software Factory compared a hosted main check with the engine verdict during shadow operation. -->
 <!-- domain-event: TestsStarted: Example domain event a repository's test script posts when a test run starts. -->
 <!-- domain-event: TestsPassed: Example domain event a repository's test script posts when a test run passes. -->
 <!-- domain-event: TestsFailed: Example domain event a repository's test script posts when a test run fails. -->
@@ -70,6 +71,12 @@ For example, a hook on `ChangeApplyRequested` can refuse an Apply until
 
 Write the hook's refusal reason for the agent or person who meets it: say
 what to run or fix.
+
+For a rule on a thread's first message, declare an argument with a label
+and a choices script that reads the factory projection. The composer offers
+a searchable picker. Spawning agents pass the selected value in `hook_args`
+or with `lucidos spawn-thread --hook-arg`. The hook can verify the value
+against the projection and return a domain event that links the new thread.
 
 ## 5. Read the stages back through a stage map
 

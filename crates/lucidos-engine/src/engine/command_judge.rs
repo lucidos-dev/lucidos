@@ -1,19 +1,3 @@
-//! Command-guard *judge* (ADR 0002, Phase 3): the fallible half of the hybrid
-//! classifier.
-//!
-//! The static [`static_classify`](crate::engine::command_guard::static_classify)
-//! fast-path settles the catastrophic deny-list and an obviously-safe allowlist.
-//! Everything else is the *ambiguous middle* and lands here. The judge asks two
-//! typed questions ([`command_judge_questions`]) of whichever judgment provider
-//! the user picked: the chat model `model_command_judge` names by default, or a
-//! System One row (ADR 0363).
-//!
-//! **The fail-safe is a Rust threshold** (I13 of
-//! `docs/plans/2026-10-04-tree-memory-module-and-the-home-thread.md`). A
-//! missing, malformed or unsure answer resolves to `IrreversibleDanger`, on
-//! every provider. A call that never answered is an `Err`, and the caller
-//! asks too, through [`JudgeVerdict::judge_failed`] (ADR 0002, last addendum).
-
 use std::time::Duration;
 
 use crate::engine::aux_purpose::{judge_unresolved, recommended};
@@ -25,24 +9,15 @@ use crate::llm::judgment::{
 };
 use crate::llm::ModelNotServed;
 
-/// The judge's classification of one ambiguous command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeVerdict {
     pub lane: RiskLane,
-    /// The side-effect category: `Some` only when `lane == IrreversibleDanger`
-    /// (gates the trigger side-effect grant), `None` for safe/reversible.
     pub category: Option<SideEffectCategory>,
-    /// One-line card text shown to the user when the lane is `IrreversibleDanger`.
     pub summary: String,
-    /// The distribution or failure behind the verdict, carried by the decision trace.
     pub reason: String,
 }
 
 impl JudgeVerdict {
-    /// The verdict for an answer the guard cannot read: err toward *ask*, the
-    /// design's tie-break. An unclassifiable irreversible command is
-    /// [`SideEffectCategory::Other`], so an unattended trigger blocks it
-    /// unless it granted `other`.
     pub(crate) fn uncertain() -> Self {
         Self {
             lane: RiskLane::IrreversibleDanger,
@@ -52,7 +27,7 @@ impl JudgeVerdict {
         }
     }
 
-    /// The verdict when the judge never answered: ask, and say why on the card.
+    /// INVARIANT: The verdict when the judge never answered: ask, and say why on the card.
     /// The reason starts with [`JUDGE_FAILED_REASON`].
     /// Running the command on the static list instead would weaken the guard
     /// the user turned on, with nothing to show for it.
@@ -75,13 +50,11 @@ impl JudgeVerdict {
     }
 }
 
-/// How much of a judge failure the card quotes. The engine log keeps it all.
 const FAILURE_SUMMARY_CHARS: usize = 120;
 
-/// How a failed judge call's reason starts. The decision trace keeps only this.
 pub(crate) const JUDGE_FAILED_REASON: &str = "the judge failed";
 
-/// Run one judge classification as two typed Choice questions, on any
+/// INVARIANT: Run one judge classification as two typed Choice questions, on any
 /// judgment provider.
 ///
 /// Split out of [`LucidosEngine::judge_command`] so a stubbed provider
@@ -111,19 +84,16 @@ pub(crate) async fn judge_with<J: JudgmentProvider + ?Sized>(
     ))
 }
 
-/// What `lucidos-eval`'s command judge check reads from one classification.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalVerdict {
-    /// `safe`, `reversible` or `irreversible`, after ADR 0002's tie-break.
     pub lane: &'static str,
-    /// The side-effect category, snake_case, on the irreversible lane only.
     pub category: Option<String>,
     pub input_tokens: u32,
     pub output_tokens: u32,
 }
 
-/// One classification for `lucidos-eval`'s command judge check: the guard's
+/// INVARIANT: One classification for `lucidos-eval`'s command judge check: the guard's
 /// own questions and thresholds over `provider`, recording nothing. The eval
 /// hands in its own token, since no engine source may mint one.
 #[doc(hidden)]
@@ -168,7 +138,7 @@ pub async fn classify_for_eval(
 }
 
 impl LucidosEngine {
-    /// Ask the picked judgment provider to classify one ambiguous command.
+    /// INVARIANT: Ask the picked judgment provider to classify one ambiguous command.
     ///
     /// Returns `Err` only when nothing answered: no judge model resolves, the
     /// call failed, or it ran out of time. The caller then asks, through
@@ -229,13 +199,10 @@ mod tests {
     use crate::test_support::{aux_captures, setup_test_db, teardown_test_db};
     use uuid::Uuid;
 
-    /// A capture for a judge test that reads no row.
     fn discard() -> AuxCapture {
         AuxCapture::discarding(crate::engine::ContextPurpose::CommandJudge)
     }
 
-    /// A deadline no offline test can reach. The stubs answer instantly, so
-    /// what these tests exercise is the call and its capture, never the bound.
     const TEST_DEADLINE: Duration = Duration::from_secs(30);
 
     fn ji(tool: &str, cmd: &str, oow: bool) -> JudgeInput {
@@ -248,21 +215,13 @@ mod tests {
         }
     }
 
-    /// A stubbed System One [`JudgmentProvider`] that records what it was
-    /// asked, so the glue is exercised offline.
-    ///
-    /// It reports the usage and the model a real response carries, because the
-    /// capture the glue emits is built out of both.
     struct StubJudge {
         answers: Answers,
         asked: std::sync::Mutex<Vec<AskedCall>>,
     }
 
-    /// One recorded call: the state and the questions the glue sent.
     type AskedCall = (serde_json::Value, Vec<(String, Question)>);
 
-    /// What [`StubJudge`] reports having spent. Any non-zero pair does, since
-    /// what the tests assert is that the numbers reach the row unchanged.
     fn stub_usage() -> ApiUsage {
         ApiUsage {
             input_tokens: 312,
@@ -271,7 +230,6 @@ mod tests {
         }
     }
 
-    /// The version a real response names, where the request asks for an alias.
     const STUB_MODEL: &str = "jev-1.13.0";
 
     #[async_trait::async_trait]
@@ -282,8 +240,6 @@ mod tests {
             questions: Vec<(String, Question)>,
             _call: crate::llm::metered::CallToken,
         ) -> Result<Judgment, Box<dyn std::error::Error + Send + Sync>> {
-            // Sized through the real builder, so the stub cannot disagree with
-            // the provider about what one request weighs.
             let request_chars = crate::llm::judgment::system_one::build_request_body(
                 STUB_MODEL, &state, &questions,
             )
@@ -350,8 +306,6 @@ mod tests {
         assert!(v.summary.contains("mutating HTTP request"), "{}", v.summary);
     }
 
-    /// One request carries the state and both questions, and the command
-    /// inside it is already redacted.
     #[tokio::test]
     async fn a_system_one_judge_sends_one_redacted_request() {
         let jev = stub_judge(vec![choice(
@@ -381,7 +335,6 @@ mod tests {
         assert!(body.contains("select 1"), "{body}");
     }
 
-    /// A call that never answered is `Err`, so the caller asks.
     #[tokio::test]
     async fn a_failing_system_one_call_is_an_infra_error() {
         struct Failing;
@@ -406,9 +359,6 @@ mod tests {
         .is_err());
     }
 
-    /// `judge_command` names a timeout in its error, so the two must not
-    /// arrive as the same error. A timeout is a boxed `Elapsed` and nothing
-    /// else is.
     #[tokio::test]
     async fn a_timeout_is_told_apart_from_a_failure() {
         struct Slow;
@@ -461,8 +411,6 @@ mod tests {
         );
     }
 
-    /// An empty answer set is *ask*, not an error. The typed path has no
-    /// "unclear response" to detect, so this is where that tolerance lives.
     #[tokio::test]
     async fn a_system_one_answer_with_no_lane_asks() {
         let v = judge_with(
@@ -476,12 +424,6 @@ mod tests {
         assert_eq!(v, JudgeVerdict::uncertain());
     }
 
-    // --- what the judge spends ----------------------------------------------
-    //
-    // The judge runs in front of every ambiguous command, on whichever backend
-    // the user chose. Both paths reach the cost rollup, under one purpose.
-
-    /// The purpose these rows are filed under, as the wire spells it.
     const CAPTURE_PURPOSE: &str = "command_judge";
 
     #[tokio::test]
@@ -531,11 +473,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    // --- the guard on the chat judgment provider ------------------------------
-    //
-    // The default backend, a chat model answering the typed questions
-    // (ADR 0363, I13).
-
     use crate::llm::judgment::ChatJudgmentProvider;
     use crate::test_support::JudgmentChatStub;
     use std::sync::Arc;
@@ -555,7 +492,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_chat_judgment_classifies_each_lane() {
-        // Mutating POST → ask, tagged external_api.
         let v = verdict_on_chat(
             serde_json::json!({
                 "lane": { "safe": 0.02, "reversible": 0.03, "irreversible": 0.95 },
@@ -568,7 +504,6 @@ mod tests {
         assert_eq!(v.category, Some(SideEffectCategory::ExternalApi));
         assert!(v.summary.contains("mutating HTTP request"), "{}", v.summary);
 
-        // GET → safe, no category.
         let v = verdict_on_chat(
             serde_json::json!({
                 "lane": { "safe": 0.97, "reversible": 0.02, "irreversible": 0.01 },
@@ -580,7 +515,6 @@ mod tests {
         assert_eq!(v.lane, RiskLane::Safe);
         assert_eq!(v.category, None, "non-irreversible lanes carry no category");
 
-        // Irreversible with no category answer → Other.
         let v = verdict_on_chat(
             serde_json::json!({ "lane": { "irreversible": 1 } }),
             &ji(tn::RUN_BASH, "weird-tool --send", false),
@@ -588,7 +522,6 @@ mod tests {
         .await;
         assert_eq!(v.category, Some(SideEffectCategory::Other));
 
-        // In-workspace rm → reversible.
         let v = verdict_on_chat(
             serde_json::json!({ "lane": { "safe": 0.05, "reversible": 0.9, "irreversible": 0.05 } }),
             &ji(tn::RUN_BASH, "rm -rf data/tmp", false),
@@ -597,8 +530,6 @@ mod tests {
         assert_eq!(v.lane, RiskLane::ReversibleDanger);
     }
 
-    /// I13: a reply the guard cannot read asks. That covers prose, an empty
-    /// reply, and an answer naming options the question never offered.
     #[tokio::test]
     async fn an_unreadable_chat_judgment_asks() {
         for reply in ["the model rambled with no json at all", "   ", ""] {
@@ -629,8 +560,6 @@ mod tests {
         assert_eq!(v, JudgeVerdict::uncertain(), "a missing lane asks");
     }
 
-    /// ADR 0002's tie-break is a threshold in Rust, so a chat model leaning
-    /// safe without conviction still gets a card.
     #[tokio::test]
     async fn an_unsure_chat_judgment_picks_the_danger_lane() {
         let v = verdict_on_chat(
@@ -668,9 +597,6 @@ mod tests {
         );
     }
 
-    /// A judge that never answered asks, on every failure, and the card says
-    /// why. A retired model gets its own sentence, since the fix is a pick
-    /// (I7 of the Haiku 4.5 retirement plan).
     #[test]
     fn a_failed_judge_asks_and_says_why() {
         let retired: Box<dyn std::error::Error + Send + Sync> = Box::new(ModelNotServed::new(
@@ -709,8 +635,6 @@ mod tests {
         assert!(v.summary.contains("irreversible"), "{}", v.summary);
     }
 
-    /// A model that skipped the tool and wrote the object in text, fenced, is
-    /// read just the same.
     #[tokio::test]
     async fn a_fenced_chat_judgment_in_text_is_read() {
         let (_, chat) = on_chat(JudgmentChatStub::replying(
@@ -727,8 +651,6 @@ mod tests {
         assert_eq!(v.lane, RiskLane::Safe);
     }
 
-    /// The state leaves the machine for whatever the judge model is. A
-    /// connection string is redacted first, and the rest still reaches it.
     #[tokio::test]
     async fn the_chat_judgment_sees_a_redacted_labelled_command() {
         let (stub, chat) = on_chat(JudgmentChatStub::answering(serde_json::json!({})));
@@ -767,8 +689,6 @@ mod tests {
         assert!(stub.messages()[0].contains("Python code"));
     }
 
-    /// The chat model is the default backend, so its cost must reach the
-    /// rollup under the guard's own purpose.
     #[tokio::test]
     async fn the_chat_judgment_records_what_it_cost() {
         let (pool, db_name) = setup_test_db().await;
@@ -802,7 +722,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// An unreadable reply asks, and it was paid for all the same.
     #[tokio::test]
     async fn an_unreadable_chat_judgment_is_still_recorded() {
         let (pool, db_name) = setup_test_db().await;

@@ -7,9 +7,8 @@ use super::error::ApiError;
 use super::AppState;
 use crate::core::oauth::CallbackRoute;
 use crate::core::oauth_callback::{browser_for_device, BrowserContext};
-use crate::engine::chatgpt_plan_sign_in::{ChatGptPlanStatus, StartedSignIn};
-use crate::llm::chatgpt_plan::account::SignOutOutcome;
-use crate::llm::chatgpt_plan::AuthServer;
+use crate::engine::provider_host::{ChatGptPlanStatus, StartedSignIn};
+use crate::llm::provider_factory::SignOutOutcome;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -21,8 +20,8 @@ pub(super) fn router() -> Router<AppState> {
 async fn status(State(state): State<AppState>) -> Result<Json<ChatGptPlanStatus>, ApiError> {
     state
         .engine
-        .chatgpt_plan_sign_in
-        .status(&state.pool, &state.engine.chatgpt_plan_access.pause)
+        .workspace_providers
+        .chatgpt_plan_status(&state.pool, &state.engine.provider_context)
         .await
         .map(Json)
         .map_err(ApiError::db)
@@ -45,11 +44,10 @@ async fn sign_in(
     let route = CallbackRoute::for_browser(requesting_browser(&headers));
     state
         .engine
-        .chatgpt_plan_sign_in
-        .start(
+        .workspace_providers
+        .chatgpt_plan_sign_in(
             &state.pool,
             &state.engine.event_bus,
-            AuthServer::openai(),
             &state.engine.workspace_name(),
             route,
             Some(actor),
@@ -73,11 +71,10 @@ async fn sign_out(
     let actor = super::actor::require_user_actor(&headers, &state.pool, None).await?;
     state
         .engine
-        .chatgpt_plan_sign_in
-        .sign_out(
+        .workspace_providers
+        .chatgpt_plan_sign_out(
             &state.pool,
             &state.engine.event_bus,
-            &AuthServer::openai(),
             params.forget_account,
             Some(actor),
         )

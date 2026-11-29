@@ -1,10 +1,7 @@
 use super::*;
 
-/// Spelled out: the name is a wire contract `scripts/lib/workspace.sh` relies on.
 const MARKER_ENTRY: &[u8] = b"LUCIDOS_AGENT_RUN=abc";
 
-/// A `KERN_PROCARGS2` buffer: argc, exec path, padding, argv, environment,
-/// the empty string that ends it, then the apple strings macOS appends.
 fn procargs2(argv: &[&str], env: &[&str]) -> Vec<u8> {
     let mut buf = (argv.len() as i32).to_ne_bytes().to_vec();
     buf.extend_from_slice(b"/bin/sleep\0\0\0\0");
@@ -92,16 +89,12 @@ fn the_marker_name_is_the_wire_name() {
     assert!(MARKER_ENTRY.starts_with(format!("{AGENT_RUN_ENV}=").as_bytes()));
 }
 
-/// What a sleeper runs. macOS hides the environment of Apple platform binaries
-/// such as `/bin/sleep`, so the sleeper is this test binary instead.
 #[test]
 #[ignore = "the sweep test spawns it as a sleeper"]
 fn sleeper_body() {
     std::thread::sleep(Duration::from_secs(60));
 }
 
-/// A sleeper leading its own process group, the shape a Claude Code Bash call
-/// takes, with `env` added to its environment.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn sleeper(env: &[(&str, &str)]) -> std::process::Child {
     use std::os::unix::process::CommandExt;
@@ -140,7 +133,6 @@ async fn the_sweep_reaps_its_own_marker_and_nothing_else() {
     let mut escaped = sleeper(&[(AGENT_RUN_ENV, marker.value())]);
     let mut other_session = sleeper(&[(AGENT_RUN_ENV, foreign.value())]);
     let mut unmarked = sleeper(&[]);
-    // sccache's own entry, spelled as sccache writes it.
     let mut daemon = sleeper(&[
         (AGENT_RUN_ENV, marker.value()),
         ("SCCACHE_START_SERVER", "1"),
@@ -166,7 +158,6 @@ async fn the_sweep_reaps_its_own_marker_and_nothing_else() {
     }
 }
 
-/// Write the record an earlier engine process would have left for `thread`.
 fn record_from_another_engine(workspace: &Path, thread: Uuid, marker: &AgentRunMarker) {
     let path = record_path(workspace, thread);
     std::fs::create_dir_all(path.parent().expect("record dir")).expect("create record dir");
@@ -189,8 +180,6 @@ fn a_thread_session_adopts_the_marker_an_earlier_engine_recorded() {
     );
 }
 
-/// Inside one engine the previous session's sweep may still be running, so
-/// adopting its marker would let that sweep kill the new session.
 #[test]
 fn a_thread_session_never_adopts_a_marker_this_engine_recorded() {
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -228,16 +217,12 @@ fn an_unreadable_record_mints_a_fresh_marker() {
     );
 }
 
-/// A failed write leaves the old record in place. Adopting from it would hand
-/// the next session in this engine the same marker, within reach of this
-/// session's sweep.
 #[cfg(unix)]
 #[test]
 fn a_session_that_cannot_record_its_marker_never_adopts_one() {
     use std::os::unix::fs::PermissionsExt;
     // SAFETY: geteuid takes no arguments and cannot fail.
     if unsafe { libc::geteuid() } == 0 {
-        // Root writes through a read-only directory, so no write fails here.
         return;
     }
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -302,8 +287,6 @@ async fn a_run_not_handed_over_reaps_on_finish() {
     assert!(died, "a turn end still reaps (ADR 0391)");
 }
 
-/// The handed-over processes stay bounded: the session that resumes the thread
-/// carries the same marker, so its own end reaps them.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn the_resumed_session_reaps_what_the_handed_over_run_left() {
@@ -315,7 +298,6 @@ async fn the_resumed_session_reaps_what_the_handed_over_run_left() {
     handover.hand_over();
     let marker = before.marker().clone();
     before.finish(Duration::from_millis(200)).await;
-    // What the next engine finds on disk.
     record_from_another_engine(workspace.path(), thread, &marker);
 
     let resumed = AgentRun::for_thread(workspace.path(), thread, TeardownHandover::default());
@@ -333,8 +315,6 @@ async fn the_resumed_session_reaps_what_the_handed_over_run_left() {
 mod guard_tests {
     use super::*;
 
-    /// Only an agent spawn stamps the marker. A background task, a trigger script
-    /// or an MCP server that did would die with the agent's turn (ADR 0257).
     #[test]
     fn only_the_agent_spawn_sets_the_marker() {
         use crate::test_support::source_scan::production_sources;
@@ -354,9 +334,6 @@ mod guard_tests {
         }
     }
 
-    /// The launchers exec the gateway and the shared build-watch without the
-    /// marker. Otherwise an agent that starts them from Bash would reap them, and
-    /// every engine the gateway spawns, at its turn end.
     #[test]
     fn the_daemon_launchers_drop_the_marker() {
         let path =

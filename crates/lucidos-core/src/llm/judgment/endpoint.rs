@@ -110,16 +110,15 @@ impl SystemOneEndpoint {
     ) -> Result<Box<dyn JudgmentProvider>, String> {
         let build_failed = |e| format!("could not build the {} client: {}", self.label(), e);
         if self == Self::OpenAi {
-            let (key, _source) =
-                crate::llm::openai::openai_api_key(pool)
-                    .await
-                    .ok_or_else(|| {
-                        format!(
-                            "no OpenAI key is set. Store one as the 'openai' credential, set {}, \
+            let (key, _source) = crate::llm::provider_credentials::openai_api_key(pool)
+                .await
+                .ok_or_else(|| {
+                    format!(
+                        "no OpenAI key is set. Store one as the 'openai' credential, set {}, \
                          or log the Codex CLI in with an API key",
-                            crate::llm::OPENAI_API_KEY_ENV
-                        )
-                    })?;
+                        crate::llm::OPENAI_API_KEY_ENV
+                    )
+                })?;
             let provider = OpenAiDecisionsProvider::new(key, timeout).map_err(build_failed)?;
             return Ok(Box::new(provider));
         }

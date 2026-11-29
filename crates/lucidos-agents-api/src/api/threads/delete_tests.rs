@@ -112,6 +112,40 @@ async fn memory_rows_are_gone_after_a_delete() {
     teardown_test_db(&db_name).await;
 }
 
+#[tokio::test]
+async fn deleting_a_source_removes_its_card_relays_from_surviving_ancestors() {
+    use crate::engine::event_bus::{SubThreadCardKind, SystemEvent};
+
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (root, _) = seed_thread(&bus, None).await;
+    let (doomed, doomed_event) = seed_thread(&bus, Some(root)).await;
+    let (kept, kept_event) = seed_thread(&bus, Some(root)).await;
+    for (child, source_event_id) in [(doomed, doomed_event), (kept, kept_event)] {
+        bus.emit(BusEvent::System(SystemEvent::SubThreadCardOpened {
+            ancestor_thread_id: root,
+            child_thread_id: child,
+            source_thread_id: child,
+            source_event_id,
+            card_kind: SubThreadCardKind::Question,
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    delete_family(&pool, &[doomed]).await;
+    let sources: Vec<String> = sqlx::query_scalar(
+        "SELECT payload#>>'{data,source_thread_id}' FROM events WHERE aggregate = $1",
+    )
+    .bind(SystemEvent::SUB_THREAD_CARD_AGGREGATE)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sources, vec![kept.to_string()]);
+    teardown_test_db(&db_name).await;
+}
+
 #[test]
 fn the_memory_statement_precedes_the_events_statement() {
     const SRC: &str = include_str!("delete.rs");
@@ -858,15 +892,15 @@ fn the_preflight_reads_the_family_once_under_one_lock() {
 }
 
 #[test]
-fn the_event_id_read_and_the_event_delete_share_one_predicate_over_both_columns() {
+fn the_event_id_read_and_the_event_delete_share_the_family_predicate() {
     const SRC: &str = include_str!("delete.rs");
-    let predicate =
-        "WHERE thread_id = ANY($1) OR (aggregate = 'thread' AND aggregate_id = ANY($2))";
-    assert_eq!(
-        SRC.matches(predicate).count(),
-        2,
-        "the DELETE and the SELECT of event ids must both carry the same two-column predicate"
-    );
+    let predicate = super::FAMILY_EVENT_PREDICATE;
+    assert!(predicate.contains("thread_id = ANY($1)"));
+    assert!(predicate.contains("aggregate = 'thread' AND aggregate_id = ANY($2)"));
+    assert!(function_body(SRC, "async fn delete_family_rows(")
+        .contains("DELETE FROM events WHERE {FAMILY_EVENT_PREDICATE}"));
+    assert!(function_body(SRC, "async fn family_event_ids(")
+        .contains("SELECT id FROM events WHERE {FAMILY_EVENT_PREDICATE}"));
 }
 
 #[test]

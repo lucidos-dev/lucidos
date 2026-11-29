@@ -1,4 +1,4 @@
-//! *Standing denies*: the command rules the owner sets with Always deny.
+//! INVARIANT: *Standing denies*: the command rules the owner sets with Always deny.
 //!
 //! A standing deny is a line of the [`GrantFile::AgentDeniedCommands`] lane:
 //! the line an Always allow would store, held as a workspace `permissions`
@@ -17,12 +17,9 @@ use crate::engine::event_bus::EventBus;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The line that denies every shell command.
 const ANY_SHELL: &str = "Bash";
-/// The line that denies every Python run.
 const ANY_PYTHON: &str = "Python";
 
-/// What a command is written in, which decides the lines that can deny it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {
     Shell,
@@ -33,7 +30,7 @@ fn denied_head(line: &str) -> Option<&str> {
     line.strip_prefix("Bash(")?.strip_suffix(":*)")
 }
 
-/// The deny among `denies` that covers `command`, if any.
+/// INVARIANT: The deny among `denies` that covers `command`, if any.
 ///
 /// A shell command is denied when ANY segment runs a denied program. An allow
 /// needs every segment covered, so the two differ on purpose: one denied
@@ -51,19 +48,16 @@ pub fn matching<'d>(denies: &'d [String], kind: CommandKind, command: &str) -> O
     }
 }
 
-/// Keep a card's derived rule only if it can be stored and covers the call.
 pub fn card_rule(line: String, kind: CommandKind, command: &str) -> Option<String> {
     (GrantFile::AgentDeniedCommands.recognizes(&line)
         && matching(std::slice::from_ref(&line), kind, command).is_some())
     .then_some(line)
 }
 
-/// The workspace's live standing denies.
 pub async fn live(pool: &sqlx::PgPool) -> Result<Vec<String>, BoxError> {
     tool_grants::standing_lines(pool, GrantFile::AgentDeniedCommands).await
 }
 
-/// Record the owner's Always deny, tapped on a card in `thread_id`.
 pub async fn record(
     bus: &EventBus,
     thread_id: Uuid,
@@ -85,7 +79,7 @@ pub async fn record(
     .map(|_| ())
 }
 
-/// Persist the line stamped by the card before releasing its blocked command.
+/// INVARIANT: Persist the line stamped by the card before releasing its blocked command.
 pub async fn record_card_rule(
     engine: &crate::engine::LucidosEngine,
     entry: &crate::engine::cc_permission::PermissionEntry,
@@ -100,8 +94,6 @@ pub async fn record_card_rule(
     Ok(line)
 }
 
-/// What the denied program reads as in a sentence: `Bash(git:*)` is "`git`
-/// commands".
 fn denied_words(line: &str) -> String {
     match (denied_head(line), line) {
         (Some(head), _) => format!("`{head}` commands"),
@@ -111,7 +103,6 @@ fn denied_words(line: &str) -> String {
     }
 }
 
-/// The tool result for a command the standing deny `line` refused.
 pub fn refusal(line: &str) -> String {
     format!(
         "Refused by a standing deny: the user set the command rule `{line}`, which always denies \
@@ -122,8 +113,6 @@ pub fn refusal(line: &str) -> String {
     )
 }
 
-/// The tool result when the standing denies could not be read. An unknown
-/// requires an informed decision on a fallback card or refuses the command.
 pub fn unreadable_refusal(error: &dyn std::fmt::Display) -> String {
     format!(
         "Refused by the command guard: the standing denies could not be read ({error}), so the \
@@ -131,15 +120,12 @@ pub fn unreadable_refusal(error: &dyn std::fmt::Display) -> String {
     )
 }
 
-/// The refusal a standing deny gives `command`, if one covers it. A read that
-/// fails refuses too.
 pub async fn refusal_for(pool: &sqlx::PgPool, kind: CommandKind, command: &str) -> Option<String> {
     check_refusal(pool, kind, command)
         .await
         .unwrap_or_else(|error| Some(unreadable_refusal(&error)))
 }
 
-/// Separate a matching rule from an unavailable check for callers that can ask.
 pub(in crate::engine) async fn check_refusal(
     pool: &sqlx::PgPool,
     kind: CommandKind,

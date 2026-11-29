@@ -113,13 +113,12 @@ mod tests {
     }
 
     #[test]
-    fn a_version_query_never_boots_a_client() {
-        assert_eq!(launch_role(argv(&["--version"])), LaunchRole::Version);
-        assert_eq!(launch_role(argv(&["-V"])), LaunchRole::Version);
-        assert_eq!(
-            launch_role(argv(&["--service", "--version"])),
-            LaunchRole::Version
-        );
+    fn a_version_query_takes_precedence_over_service_in_either_argument_order() {
+        for flag in ["--version", "-V"] {
+            for args in [vec![flag], vec!["--service", flag], vec![flag, "--service"]] {
+                assert_eq!(launch_role(argv(&args)), LaunchRole::Version, "{args:?}");
+            }
+        }
     }
 
     #[test]
@@ -140,13 +139,16 @@ mod tests {
 
     #[test]
     fn the_executable_path_is_never_read_as_a_flag() {
+        for executable in ["--service", "--version", "-V", "--disposable-service"] {
+            assert_eq!(
+                launch_role([OsString::from(executable)]),
+                LaunchRole::Client,
+                "argv[0]: {executable}"
+            );
+        }
         assert_eq!(
-            launch_role(vec![OsString::from("--service")]),
-            LaunchRole::Client
-        );
-        assert_eq!(
-            launch_role(vec![OsString::from("--version")]),
-            LaunchRole::Client
+            launch_role([OsString::from("--version"), OsString::from("--service")]),
+            LaunchRole::Service
         );
     }
 

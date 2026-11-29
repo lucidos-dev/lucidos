@@ -16,7 +16,7 @@ function fastPathSource(): string {
   const open = INDEX_HTML.lastIndexOf('<script>', at);
   const close = INDEX_HTML.indexOf('</script>', at);
   expect(open, 'unterminated script').toBeGreaterThanOrEqual(0);
-  return INDEX_HTML.slice(open + '<script>'.length, close);
+  return 'var previewStoragePrefix = "";\n' + INDEX_HTML.slice(open + '<script>'.length, close);
 }
 
 interface Env {

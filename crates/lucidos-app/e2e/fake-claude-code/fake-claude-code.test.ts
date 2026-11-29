@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -244,6 +244,50 @@ describe('real drift check scenario completion', () => {
     });
   });
 
+  it('prints only the incomplete scenario’s redacted and bounded diagnostics on stderr', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'drift-cli-'));
+    try {
+      const cli = join(dir, 'claude.cjs');
+      writeFileSync(cli, `#!/usr/bin/env node
+process.stdin.once('data', () => {
+  const emit = (line) => console.log(JSON.stringify(line));
+  if (process.argv.includes('--no-session-persistence')) {
+    emit({ type: 'control_response', response: { request_id: 'drift-initialize' } });
+  } else if (process.argv.includes('--resume')) {
+    console.error('discard this line\\nretry started\\n\\nBearer fixture-bearer\\nAPI_KEY="fixture key"\\n' + 'detail '.repeat(60) + '\\nretry failed');
+    emit({
+      type: 'result', subtype: 'error_during_execution',
+      errors: ['  Could not resume  ', 'Rejected sk-ant-' + 'a'.repeat(30)],
+      result: '  Connection closed  ',
+    });
+  } else {
+    console.error('discard first scenario stderr');
+    emit(${JSON.stringify(init)});
+    emit(${JSON.stringify(success)});
+  }
+  process.stdin.destroy();
+});
+`, { mode: 0o700 });
+      const run = spawnSync(process.execPath, [join(__dirname, 'drift-check.mjs'), '--real', cli], {
+        encoding: 'utf8', timeout: 10_000,
+      });
+      expect(run.status).toBe(2);
+      expect(run.stdout).toBe('UNKNOWN: the real claude did not complete resumed: result/error_during_execution before system/init\n');
+      expect(run.stderr.trimEnd().split('\n')).toEqual([
+        '  Could not resume',
+        '  Rejected [REDACTED]',
+        '  Connection closed',
+        '  retry started',
+        '  Bearer [REDACTED]',
+        '  API_KEY=[REDACTED]',
+        '  ' + 'detail '.repeat(60).slice(0, 297) + '…',
+        '  retry failed',
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('requires the initialize reply to match the probe request', () => {
     const probe = [{ type: 'control_response', response: { request_id: 'elsewhere' } }];
     expect(incompleteScenario({ ...complete, probe })?.scenario).toBe('probe');
@@ -317,7 +361,7 @@ describe('the drift check shape diff', () => {
   });
 
   it('places every flag the engine spawns Claude Code with', () => {
-    const source = readFileSync(join(__dirname, '../../../lucidos-engine/src/runtime/claude_code.rs'), 'utf8');
+    const source = readFileSync(join(__dirname, '../../../lucidos-runtime/src/runtime/claude_code.rs'), 'utf8');
     const start = source.indexOf('fn build_command_with_settings(');
     const body = source.slice(start, source.indexOf('\n}\n', start));
     const engineFlags = [...new Set(body.match(/"--[a-z-]+"/g)!.map((f) => f.slice(1, -1)))].sort();

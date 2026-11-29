@@ -4,24 +4,15 @@ export type BindMode = 'loopback' | 'address' | 'all';
 export interface BindDraft {
   mode: BindMode;
   address: string;
-  inherit: boolean;
 }
 
-export function draftFromBind(bind: string, inherit: boolean): BindDraft {
-  const { mode, address } = parseBindValue(bind);
-  return { mode, address, inherit };
+export function draftFromBind(bind: string): BindDraft {
+  return parseBindValue(bind);
 }
 
-export function bindDraftMatchesSaved(
-  draft: BindDraft,
-  savedBind: string,
-  savedInherit: boolean,
-): boolean {
-  const saved = draftFromBind(savedBind, savedInherit);
-  return (
-    draft.inherit === saved.inherit &&
-    toBindValue(draft.mode, draft.address) === toBindValue(saved.mode, saved.address)
-  );
+export function bindDraftMatchesSaved(draft: BindDraft, savedBind: string): boolean {
+  const saved = draftFromBind(savedBind);
+  return toBindValue(draft.mode, draft.address) === toBindValue(saved.mode, saved.address);
 }
 
 export function parseBindValue(value: string): { mode: BindMode; address: string } {

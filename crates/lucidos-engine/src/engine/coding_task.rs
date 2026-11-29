@@ -1,26 +1,19 @@
-//! Guard a coding-agent task and settle its thread if it panics.
-
 use uuid::Uuid;
 
 use super::thread_events::{EventChannel, SessionEndReason};
 use super::LucidosEngine;
 
 impl LucidosEngine {
-    /// Spawn a CC task with a panic guard that emits `ResponseFailed` + `SessionEnded`
-    /// if the task panics. Without this, a panic in a spawned CC task would leave
-    /// the thread stuck in "running" state forever with no frontend notification.
     pub fn spawn_cc_task_guarded(
         engine: std::sync::Arc<LucidosEngine>,
         thread_id: Uuid,
         future: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         let handle = tokio::spawn(future);
-        // Fire-and-forget: the watcher cleans up on panic; nobody awaits it.
-        // Dropping the JoinHandle detaches the already-spawned watcher (it keeps running).
         drop(Self::monitor_cc_task(engine, thread_id, handle));
     }
 
-    /// Monitor the spawned coding task. On panic, emit `ResponseFailed` and
+    /// INVARIANT: Monitor the spawned coding task. On panic, emit `ResponseFailed` and
     /// `SessionEnded`, then clean up its session entry. The returned handle
     /// resolves after the task and any cleanup finish. The Thread Queue awaits
     /// it to hold capacity until completion.
@@ -58,8 +51,6 @@ impl LucidosEngine {
                                     agent_exit: None,
                                     provider_error: None,
                                 },
-                                // The channel lets a reader of the latest
-                                // coding-agent terminal see this one.
                                 meta: crate::engine::thread_events::EventMeta {
                                     channel: Some(EventChannel::ClaudeCode),
                                     ..crate::engine::thread_events::EventMeta::NONE
@@ -88,7 +79,7 @@ impl LucidosEngine {
     }
 }
 
-/// Remove `thread_id`'s entry only when it reads dead.
+/// INVARIANT: Remove `thread_id`'s entry only when it reads dead.
 ///
 /// The panic cleanup has no identity token for the run that panicked. That run's
 /// future is gone, so its entry reads dead. A replacement registered meanwhile

@@ -138,6 +138,20 @@ bare conditional render, or one element swapped for another (a card replaced
 by a row). Every expand and collapse rolls through `<Disclosure>`, per
 `.claude/rules/frontend.md` § Every Expand and Collapse Rolls.
 
+**Journey.** Run this when the branch adds or changes an implementation plan
+under `docs/plans/`. Compare the diff with that plan's *User Journey* and
+*Visual Decisions* sections, and flag:
+
+- A diff that changes what is drawn, or a step the user takes, while a section
+  reads `None`.
+- A built step that departs from the planned journey: an extra step, a typed
+  command where the plan had a tap, or a missing error or empty state.
+- A drawn element no visual decision covers, or one that differs from its
+  picked picture.
+
+Report these as `correctness` findings: the user meets them. A frontend
+refactor that draws nothing is not a finding.
+
 **Prose.** Flag writing in the diff that breaks `.claude/rules/prose.md` in a way
 no script can see. `scripts/check-prose.sh` already covers the four measurable
 limits, so do **not** re-report a long sentence or an over-long comment block.

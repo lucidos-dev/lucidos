@@ -1,15 +1,12 @@
-//! Engine-owned inputs consumed by the contract renderer.
-
 pub const APP: &str = "crates/lucidos-app/src/generated";
 pub const STYLES: &str = "crates/lucidos-app/src/styles/generated";
 pub const SDK: &str = "packages/lucidos-sdk/src/generated";
 pub const DOCS: &str = "docs/generated";
 pub const INTERNAL: &str = ".codegen";
 
-/// The folders the generated files land in, relative to the repo root.
 pub const GENERATED_DIRS: [&str; 5] = [APP, STYLES, SDK, DOCS, INTERNAL];
 
-pub const SOURCE_COMMIT_FILE: &str = crate::engine::frontend_refresh::SOURCE_COMMIT_FILE;
+pub const SOURCE_COMMIT_FILE: &str = "source-commit";
 
 pub mod command_guard {
     use crate::engine::command_guard as guard;

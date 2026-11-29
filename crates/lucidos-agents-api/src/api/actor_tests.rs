@@ -592,7 +592,7 @@ async fn a_current_origin_token_still_passes_the_actor_gate() {
 async fn a_registered_device_passes_the_same_gate() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(&pool, &bus, "gate-device", Some("Mozilla/5.0"), None, None)
+    crate::core::DeviceStore::register(&pool, &bus, "gate-device", Some("Mozilla/5.0"), None)
         .await
         .unwrap();
 
@@ -685,16 +685,9 @@ async fn an_unregistered_device_id_falls_through_to_the_machine_token() {
 async fn a_blank_override_does_not_swallow_a_real_device_header() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(
-        &pool,
-        &bus,
-        "blank-test-device",
-        Some("Mozilla/5.0"),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    crate::core::DeviceStore::register(&pool, &bus, "blank-test-device", Some("Mozilla/5.0"), None)
+        .await
+        .unwrap();
 
     let h = stamped_device_headers("blank-test-device");
     let actor = require_user_actor(&h, &pool, Some("   "))
@@ -1253,7 +1246,7 @@ async fn owner_gate_refusals_name_the_act_and_the_next_step() {
     init_agent_origin_secret("owner-device-gate-secret".into());
     let token = mint_agent_origin_token(Some(Uuid::new_v4()), 0, None).unwrap();
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(&pool, &bus, "owner-app", Some("Mozilla/5.0"), None, None)
+    crate::core::DeviceStore::register(&pool, &bus, "owner-app", Some("Mozilla/5.0"), None)
         .await
         .unwrap();
     let mut app = stamped_device_headers("owner-app");
@@ -1306,7 +1299,7 @@ async fn owner_gate_refusals_name_the_act_and_the_next_step() {
 async fn the_owners_registered_device_may_delete() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(&pool, &bus, "owner-phone", Some("Mozilla/5.0"), None, None)
+    crate::core::DeviceStore::register(&pool, &bus, "owner-phone", Some("Mozilla/5.0"), None)
         .await
         .unwrap();
 
@@ -1352,16 +1345,9 @@ async fn a_verified_agent_origin_token_may_not_delete() {
 async fn an_agent_token_beside_a_real_device_header_is_still_refused() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(
-        &pool,
-        &bus,
-        "owner-laptop",
-        Some("Mozilla/5.0"),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    crate::core::DeviceStore::register(&pool, &bus, "owner-laptop", Some("Mozilla/5.0"), None)
+        .await
+        .unwrap();
     init_agent_origin_secret("owner-device-gate-secret".into());
     let token = mint_agent_origin_token(Some(Uuid::new_v4()), 0, None).unwrap();
 
@@ -1481,7 +1467,7 @@ async fn a_stamped_device_without_a_row_is_registered_and_admitted() {
 async fn a_hand_over_after_the_gate_registered_merges_the_old_row() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(&pool, &bus, "old-window", Some("UA"), None, None)
+    crate::core::DeviceStore::register(&pool, &bus, "old-window", Some("UA"), None)
         .await
         .unwrap();
     let h = stamped_device_headers("new-window");
@@ -1510,16 +1496,9 @@ async fn a_hand_over_after_the_gate_registered_merges_the_old_row() {
 async fn an_app_document_may_not_delete() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(
-        &pool,
-        &bus,
-        "owner-tablet",
-        Some("Mozilla/5.0"),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    crate::core::DeviceStore::register(&pool, &bus, "owner-tablet", Some("Mozilla/5.0"), None)
+        .await
+        .unwrap();
 
     let mut h = headers_with(&[
         ("sec-fetch-site", "same-origin"),
@@ -1557,30 +1536,6 @@ async fn an_app_document_may_not_delete() {
     );
 
     crate::test_support::teardown_test_db(&db_name).await;
-}
-
-#[test]
-fn pairing_label_for_decodes_the_label_of_the_named_device() {
-    let h = headers_with(&[
-        (HEADER_DEVICE_ID, "phone-1"),
-        (HEADER_DEVICE_LABEL, "Caf%C3%A9%20iPhone"),
-    ]);
-    assert_eq!(
-        pairing_label_for(&h, "phone-1").as_deref(),
-        Some("Café iPhone")
-    );
-}
-
-#[test]
-fn pairing_label_for_refuses_a_device_the_header_does_not_name() {
-    let h = headers_with(&[
-        (HEADER_DEVICE_ID, "phone-1"),
-        (HEADER_DEVICE_LABEL, "Safari%20on%20iPhone"),
-    ]);
-    assert_eq!(pairing_label_for(&h, "old-local-id"), None);
-    assert_eq!(pairing_label_for(&headers_with(&[]), "phone-1"), None);
-    let blank = headers_with(&[(HEADER_DEVICE_ID, "phone-1"), (HEADER_DEVICE_LABEL, "%20")]);
-    assert_eq!(pairing_label_for(&blank, "phone-1"), None);
 }
 
 #[test]
@@ -1624,7 +1579,7 @@ fn an_unattested_caller_is_refused_as_not_the_owner() {
 async fn snapshot_policy_write_requires_registered_owner_device() {
     let (pool, name) = crate::test_support::setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(&pool, &bus, "owner-phone", None, None, None)
+    crate::core::DeviceStore::register(&pool, &bus, "owner-phone", None, None)
         .await
         .unwrap();
     let key = crate::core::prefs::SNAPSHOT_RESTORE_BY_AGENTS.key();

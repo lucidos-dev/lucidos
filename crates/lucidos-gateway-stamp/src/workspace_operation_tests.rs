@@ -117,6 +117,52 @@ fn event_filters_are_preserved_but_thread_cannot_be_overridden_in_query() {
 }
 
 #[test]
+fn routed_batch_reads_preserve_only_their_allowed_query_keys() {
+    for (kind, path, pairs) in [
+        (
+            ReadKind::Events,
+            "/api/v1/events/query",
+            &[("thread_ids", "a,b"), ("event_types", "First,Second")][..],
+        ),
+        (
+            ReadKind::Threads,
+            "/api/v1/threads/list",
+            &[("parents", "a,b")][..],
+        ),
+        (
+            ReadKind::ThreadsCount,
+            "/api/v1/threads/count",
+            &[("parents", "a,b")][..],
+        ),
+        (
+            ReadKind::ThreadsLiveness,
+            "/api/v1/threads/liveness",
+            &[("ids", "a,b")][..],
+        ),
+    ] {
+        let mut request = read(kind, None);
+        request.query = pairs
+            .iter()
+            .map(|&(key, value)| (key.into(), value.into()))
+            .collect();
+        assert_eq!(request.path().unwrap(), path);
+        assert_eq!(
+            request
+                .query_pairs()
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
+            request.query
+        );
+        request.query.insert("thread_id".into(), "other".into());
+        assert!(request.path().is_err());
+    }
+    assert!(read(ReadKind::ThreadsLiveness, Some("thread-1"))
+        .path()
+        .is_err());
+}
+
+#[test]
 fn argument_digest_is_canonical_and_covers_nested_values_array_order_and_kind() {
     let operation = |json: &str| serde_json::from_str::<WorkspaceOperation>(json).unwrap();
     let a = operation(

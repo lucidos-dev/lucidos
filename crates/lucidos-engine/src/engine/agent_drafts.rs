@@ -1,12 +1,3 @@
-//! Agent-created drafts (ADR 0665). An agent hands the owner a ready message
-//! as a new composing thread with a seeded draft. Every surface calls
-//! [`AgentDraftService::create`]: `lucidos threads create-draft` and
-//! `POST /api/v1/threads/drafts`.
-//!
-//! Creating a draft emits no navigation and no message, writes no queue row and
-//! starts no session. The owner finds it in the drafts list and sends it, or
-//! not. The draft keeps the exact shape the saved-draft send accepts (ADR 0651).
-
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use uuid::Uuid;
@@ -25,51 +16,38 @@ use crate::engine::thread_events::{AgentDraft, EventMeta, MessageOrigin, ThreadE
 use crate::llm::model_registry::ProviderKind;
 use crate::runtime::CodingAgent;
 
-/// The longest retry key a caller may send.
 const MAX_RETRY_KEY_CHARS: usize = 200;
 
-/// What a caller asks for. Unknown fields fail closed. The engine maps the
-/// picks onto the composer's selection, so no caller writes that shape.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDraftRequest {
     pub text: String,
-    /// Workspace paths under `data/`, such as `artifacts/chart.png`, in order.
     #[serde(default)]
     pub images: Vec<String>,
-    /// `lucidos` or `claude-code`.
     pub mode: String,
-    /// A registered external repository, for a coding-agent draft.
     #[serde(default)]
     pub repo_id: Option<String>,
-    /// An app folder under `data/apps/`, for a coding-agent draft.
     #[serde(default)]
     pub app_id: Option<String>,
     #[serde(default)]
     pub coding_agent: Option<CodingAgent>,
     #[serde(default)]
     pub model: Option<String>,
-    /// A chat draft's provider. A coding-agent draft takes none.
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
-    /// Names this draft for the calling thread. Sending the same key again
-    /// returns the first draft as it now stands.
     pub retry_key: String,
 }
 
-/// The draft as the drafts read reports it, and whether this call created it.
 #[derive(Debug, Clone, Serialize)]
 pub struct CreatedDraft {
     pub created: bool,
-    /// The key that names this draft, for a retry.
     pub retry_key: String,
     #[serde(flatten)]
     pub draft: DraftSummary,
 }
 
-/// A request that passed every check, ready to write.
 struct ValidatedDraft {
     text: String,
     images: Vec<Vec<u8>>,
@@ -88,13 +66,12 @@ pub struct AgentDraftService<'a> {
     pub configured: &'a [ProviderKind],
 }
 
-/// The draft's thread id: the same caller and key always name the same thread.
 pub fn draft_thread_id(caller_thread_id: Uuid, retry_key: &str) -> Uuid {
     Uuid::new_v5(&caller_thread_id, retry_key.as_bytes())
 }
 
 impl AgentDraftService<'_> {
-    /// Validate everything, then write blobs and one `ThreadStarted`. A
+    /// INVARIANT: Validate everything, then write blobs and one `ThreadStarted`. A
     /// refusal writes nothing. A retry returns the existing draft untouched.
     /// `actor` must come from the caller's verified origin token.
     pub async fn create(
@@ -144,7 +121,7 @@ impl AgentDraftService<'_> {
             .map_err(DraftRefusal::internal)?
             .is_some();
         if !created {
-            // A racing retry created it first. Report that one.
+            // INVARIANT: A racing retry created it first. Report that one.
             return self
                 .existing(thread_id, &retry_key)
                 .await?
@@ -168,7 +145,6 @@ impl AgentDraftService<'_> {
         })
     }
 
-    /// A retry's answer: the draft as it stands now, never rewritten.
     async fn existing(
         &self,
         thread_id: Uuid,
@@ -194,7 +170,6 @@ impl AgentDraftService<'_> {
                     retry_key: retry_key.to_string(),
                     draft,
                 })),
-                // The owner sent or cleared it. The key is spent either way.
                 None => Err(DraftRefusal::invalid("draft_already_used")),
             },
         }
@@ -235,7 +210,6 @@ impl AgentDraftService<'_> {
             .iter()
             .map(|bytes| crate::core::blobs::compute_hash(bytes))
             .collect();
-        // The send reads the row through this parser, so the draft must pass it.
         let snapshot = SavedDraftSnapshot::try_from(SavedDraftRow::new(
             0,
             (
@@ -279,8 +253,6 @@ impl AgentDraftService<'_> {
         })
     }
 
-    /// The composer's selection for these picks. A coding-agent draft pins
-    /// its backend now, as the composer does for a new draft.
     async fn selection(
         &self,
         request: &CreateDraftRequest,
@@ -315,9 +287,7 @@ impl AgentDraftService<'_> {
             Some(backend) => backend,
             None => {
                 let stored = prefs::CODING_AGENT_DEFAULT.read(self.pool).await;
-                CodingAgent::ALL
-                    .into_iter()
-                    .find(|backend| backend.as_str() == stored)
+                CodingAgent::parse(&stored)
                     .ok_or_else(|| DraftRefusal::invalid("draft_coding_backend_unsupported"))?
             }
         };
@@ -340,7 +310,6 @@ impl AgentDraftService<'_> {
             .iter()
             .find(|repo| repo.id == id)
             .ok_or_else(|| DraftRefusal::invalid("draft_repo_missing"))?;
-        // The source checkout is the default destination, never an external one.
         if repo
             .name
             .eq_ignore_ascii_case(super::LucidosEngine::DEFAULT_REPO_NAME)
@@ -370,7 +339,7 @@ impl AgentDraftService<'_> {
     }
 }
 
-/// Read every image before any is written, so a bad one writes nothing.
+/// INVARIANT: Read every image before any is written, so a bad one writes nothing.
 fn read_images(workspace: &Path, paths: &[String]) -> Result<Vec<Vec<u8>>, DraftRefusal> {
     let files = crate::core::email::EmailAttachment::read_from_workspace(workspace, paths)
         .map_err(DraftRefusal::invalid)?;
@@ -388,7 +357,6 @@ fn read_images(workspace: &Path, paths: &[String]) -> Result<Vec<Vec<u8>>, Draft
         .collect()
 }
 
-/// The selection the composer stores names only the picks it holds.
 fn without_nulls(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => {
@@ -398,8 +366,6 @@ fn without_nulls(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Why a draft was not created. The route answers `Invalid` with 400 and its
-/// slug, and `Internal` with 500.
 #[derive(Debug)]
 pub enum DraftRefusal {
     Invalid(String),
@@ -427,7 +393,6 @@ impl std::fmt::Display for DraftRefusal {
 impl std::error::Error for DraftRefusal {}
 
 impl super::LucidosEngine {
-    /// The one entry point every draft surface calls.
     pub async fn create_agent_draft(
         &self,
         mut request: CreateDraftRequest,

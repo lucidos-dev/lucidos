@@ -57,6 +57,18 @@ entry's removal condition should name them).
 
 ## 1. Temporary measures & workarounds
 
+### Main check shadow comparison
+
+- **Added:** 2026-11-26
+- **Lives in:** `scripts/main-check-shadow/` and its hardening gate.
+- **Impermanent because:** The reader compares the engine and hosted
+  verdicts while the engine owns dispatch and repair.
+- **Removal / resolution condition:** The Factory owns dispatch and repair.
+  Verify that neither delivery path uses the shadow reader, then remove it
+  and its gate. Keep the historical event declaration queryable.
+- **Status:** `active`.
+- **Investigation:** n/a. The W1.4 main check plan owns it.
+
 ### Manifest tools that run in-process
 
 - **Added:** 2026-11-20
@@ -368,6 +380,29 @@ Diagnostics, scaffolding, and "workaround until upstream fixes X" code.
   line and the removed `translateZ(0)` rule are gone or restored.
 - **Status:** `resolved` 2026-11-08. The SDK now traces full screen in every
   app frame to the engine log. The toast says iOS may be stuck.
+- **Investigation:** none.
+
+### Paused full screen video overlay
+
+- **Added:** 2026-11-26
+- **Lives in:** `frozen`, `freeze`, `thaw`, `stopFreezing` and the end-margin
+  freeze in `system-widgets/lucidos-video-player/index.html`.
+- **Impermanent because:** on macOS, WebKit covers a paused video in element
+  full screen with a VisionKit image analysis overlay
+  (`VKCImageSubjectHighlightView`). It takes every click, so the clip can
+  never start again. That hits the desktop app's WKWebView, with or without
+  our code. So the player never pauses in standard full screen: it freezes
+  at playback rate 0 and stops just before the end.
+
+  Its own bar comes into full screen, because the browser's pause button
+  would really pause. WebKit's `TextRecognitionInVideosEnabled` flag is no way
+  out: turning it off kills the web content process when full screen opens.
+- **Removal / resolution condition:** a macOS WebKit release where a paused
+  video in element full screen still takes clicks. Check it in a WKWebView
+  with element full screen on: full screen a bare `<video>`, pause it, wait
+  five seconds, then click play. If it plays, delete the freeze functions and
+  pause normally.
+- **Status:** `active`.
 - **Investigation:** none.
 
 ### Stale debug object prune
@@ -2075,9 +2110,9 @@ outside the retired probe.
 - **Added:** 2026-08-02
 - **Lives in:** `CC_BYTE_STREAM_IDLE_TIMEOUT_MS` and the
   `CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS` env write in `build_command`
-  (`crates/lucidos-engine/src/runtime/claude_code.rs`); the ordering invariant is
+  (`crates/lucidos-runtime/src/runtime/claude_code.rs`); the ordering invariant is
   asserted against `agent_session::lifecycle::WATCHDOG_INACTIVITY_LIMIT_MS` in
-  `runtime/claude_code_tests/build_command.rs`.
+  `crates/lucidos-engine-bin/tests/runtime_integration_tests.rs`.
 - **Impermanent because:** it works around an upstream client default. Claude Code
   aborts a turn after 300 000 ms of zero bytes on the SSE body and reports
   `API Error: Stream idle timeout - no chunks received`, terminally: no
@@ -2548,7 +2583,7 @@ outside the retired probe.
   `docs/plans/2026-10-16-tell-the-agent-when-its-notes-are-hidden.md` and
   `docs/plans/2026-10-31-claude-code-notes-hidden-until-one-arrives.md`.
 - **Lives in:** four sites.
-  - `crates/lucidos-engine/src/runtime/claude_code_notes.rs`: the spawn verdict
+  - `crates/lucidos-core/src/runtime/claude_code_notes.rs`: the spawn verdict
     from the spawn model.
   - `with_notes_visibility`, `NOTES_HIDDEN_SENTENCE` and the two reminders in
     `engine/agent_session/prompts.rs`, applied in
@@ -2743,8 +2778,8 @@ outside the retired probe.
 ### Claude Code startup instructions ride the system prompt
 
 - **Added:** 2026-10-17
-- **Lives in:** `plan_startup` in `crates/lucidos-engine/src/runtime/claude_code.rs`,
-  and `crates/lucidos-engine/src/runtime/startup_instructions/`.
+- **Lives in:** `plan_startup` in `crates/lucidos-runtime/src/runtime/claude_code.rs`,
+  and `crates/lucidos-runtime/src/runtime/startup_instructions/`.
 - **Impermanent because:** Claude Code puts CLAUDE.md and the unscoped rules into
   its first user message, which names the worktree. Every fresh session rewrites
   about 26k tokens to the prompt cache. The mirror moves them into the shared
@@ -2899,14 +2934,14 @@ condition; fix the condition rather than acting on it.
 ### CC `is_error: true` + `subtype: "success"` contradiction (no fabricated failure)
 
 - **Added:** 2026-07-02
-- **Lives in:** `crates/lucidos-engine/src/runtime/claude_code_parse.rs` (the
+- **Lives in:** `crates/lucidos-runtime/src/runtime/claude_code_parse.rs` (the
   `"result"` arm's error derivation), covered by
   `parse_result_is_error_with_success_subtype_yields_no_error`,
   `parse_result_is_error_with_success_subtype_and_text_yields_no_error`,
   `parse_result_is_error_success_subtype_preserves_api_error_result_text`,
   `parse_result_is_error_success_subtype_ignores_incidental_api_error_mention`,
   and `parse_result_is_error_with_no_subtype_and_no_errors_yields_no_error` in
-  `crates/lucidos-engine/src/runtime/claude_code_tests/parsing.rs`.
+  `crates/lucidos-runtime/src/runtime/claude_code_tests/parsing.rs`.
 - **Impermanent because (tolerates):** Claude Code sometimes stamps its final
   `result` event with `is_error: true` while *also* labelling the turn
   structurally successful (`subtype: "success"`, or an absent subtype) and
@@ -3552,6 +3587,51 @@ Feature flags / kill-switches awaiting cleanup, and back-compat shims/aliases th
 carry a **concrete** removal condition (NOT permanent back-compat — that's OUT). A
 flag belongs here the moment it lands; a shim belongs here only if you can name the
 event that retires it.
+
+### CodingAgent enum-to-AgentRegistry migration bridge
+
+- **Added:** 2026-11-29
+- **Lives in:** `CodingAgent::agent_id`, `CodingAgent::from_agent_id`, and
+  `From`/`TryFrom` impls in `crates/lucidos-core/src/core/coding_agent.rs`;
+  `LegacyCodingAgentDriver` in `crates/lucidos-engine/src/runtime/agent_driver.rs`;
+  `AgentRegistry::from_backend` and `AgentRegistry::get_legacy` in
+  `crates/lucidos-engine/src/runtime/agent_registry.rs`.
+- **What it is:** A Step 1 adapter that wraps the existing `CodingAgent` enum
+  and `AgentBackend` runtimes behind `CodingAgentDriver` and `AgentRegistry`.
+- **Impermanent because:** The engine isolation plan retires `CodingAgent` in
+  engine tiers once each coding agent lives in its own tier-7 leaf crate.
+- **Removal condition:** Steps 6 to 9 of
+  `docs/plans/2026-11-29-engine-coding-agent-interface.md` land on `main`.
+  Verify that `rg -n 'LegacyCodingAgentDriver|get_legacy|from_agent_id' crates/`
+  returns zero matches and `scripts/check-crate-tiers.sh` passes. Then delete
+  the bridge types, methods, and tests.
+- **Status:** `active`.
+- **Investigation:** n/a. The engine coding-agent interface plan owns it.
+
+### Engine tailnet and gateway-bind reads for workspace-client contract 1
+
+- **Added:** 2026-11-26
+- **Lives in:** `crates/lucidos-agents-api/src/api/settings.rs`
+  (`get_tailnet_status` and its probes, plus the `inherit` and `gateway_bind`
+  fields of `get_network_config`), and the shim entry in
+  `only_engine_shims_read_network_toml` (`crates/lucidos-core/src/net_config.rs`).
+- **What it is:** Settings → Gateway → Access now reads tailnet status and the
+  gateway bind from the gateway (`/~/api/v1/control/tailnet-status` and
+  `/network-config`). The engine still serves its old copies, because ADR 0723
+  makes removing a route or field a workspace-client contract bump. A paired
+  gateway on an older build would otherwise lose remote workspaces.
+- **Impermanent because:** no client in this tree calls them. They exist only
+  for a peer-served client on contract 1.
+- **Removal condition:** the next workspace-client contract bump (`VERSION` in
+  `crates/lucidos-gateway-stamp/src/workspace_client.rs`), batched with phase 4
+  or 5 of the gateway and workspace settings split plan. Verify with
+  `grep -rn "tailnet-status\|getNetworkConfig" crates/lucidos-app/src`: only
+  the engine-bind section may remain. Then delete the route, the two fields,
+  their tests and the shim entry, and run
+  `./scripts/check-workspace-client-contract.sh --accept`.
+- **Status:** removed 2026-11-27. Phase 4 of the gateway and workspace settings
+  split bumped the workspace-client contract to 2 and deleted the engine
+  `/api/v1/network-config` and `/api/v1/tailnet-status` routes (ADR 0826).
 
 ### The retired-compressor-cap notice in the e2e memory guard (ADR 0175)
 
@@ -4451,7 +4531,7 @@ measure now eligible for removal** — search this file for the id to find them 
   reasoning summaries into `CodingAgentThoughtStreamed`.
 - **Lives in:** n/a (investigation). The feature code is correct and stays — the
   `CodingAgentThoughtStreamed` capture in
-  `crates/lucidos-engine/src/runtime/claude_code_parse.rs` (`stream_event` arm) and
+  `crates/lucidos-runtime/src/runtime/claude_code_parse.rs` (`stream_event` arm) and
   the timeline render. Nothing here is a removable crutch; the paired parser
   field-name correction (`delta.text` → `delta.thinking`) is a permanent fix.
 - **Impermanent because:** The `CodingAgentThoughtStreamed` feature (surface the

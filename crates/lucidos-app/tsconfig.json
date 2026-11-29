@@ -20,6 +20,7 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["src/*"],
+      "@lucidos/agent-catalog": ["../../packages/lucidos-sdk/src/generated/agent-catalog.ts"],
       "@lucidos/restore-generation": ["../../packages/lucidos-sdk/src/_restoreGeneration.ts"],
       "@lucidos/app-scroll": ["../../packages/lucidos-sdk/src/appScroll.ts"],
       "@lucidos/appearance": ["../../packages/lucidos-sdk/src/appearance.ts"],

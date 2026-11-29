@@ -2,9 +2,11 @@ use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 pub use lucidos_gateway_stamp::workspace_client::ClientContract;
+use lucidos_gateway_stamp::workspace_client::VERSION;
 
 pub enum EngineClientProbe {
     Ready(ClientContract),
+    Incompatible(Option<PeerContractMismatch>),
     Starting(String),
     Stopped,
 }
@@ -49,19 +51,170 @@ pub fn contract() -> ClientContract {
     ClientContract::gateway()
 }
 
-pub fn compatible(health: &serde_json::Value) -> Option<ClientContract> {
+pub fn advertised_contract(health: &serde_json::Value) -> Option<ClientContract> {
     health
         .get("workspace_client")
         .and_then(|v| serde_json::from_value::<ClientContract>(v.clone()).ok())
-        .filter(|c| c.supports_gateway())
 }
 
 pub fn contract_binding(gateway: &ClientContract, engine: &ClientContract) -> String {
     serde_json::to_string(&(gateway, engine)).unwrap_or_default()
 }
 
-pub fn upgrade_required() -> Response {
-    (StatusCode::UPGRADE_REQUIRED, "Remote workspace client is incompatible. Please upgrade the gateways and workspace engine to compatible versions.").into_response()
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PeerContractMismatch {
+    pub gateway: ClientContract,
+    pub engine: Option<ClientContract>,
+    pub binding_changed: bool,
+}
+
+impl PeerContractMismatch {
+    pub fn response(engine: Option<ClientContract>, binding_changed: bool) -> Response {
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::Json(Self {
+                gateway: contract(),
+                engine,
+                binding_changed,
+            }),
+        )
+            .into_response()
+    }
+}
+
+pub struct ContractMismatch<'a> {
+    pub slug: &'a str,
+    pub remote: &'a str,
+    pub gateway: Option<ClientContract>,
+    pub engine: Option<ClientContract>,
+    pub binding_changed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum MismatchAudience {
+    Document,
+    Data,
+    Public,
+}
+
+impl MismatchAudience {
+    pub fn for_request(req: &Request, navigation: bool) -> Self {
+        let extensions = req.extensions();
+        if extensions
+            .get::<crate::auth::AuthenticatedDevice>()
+            .is_none()
+            && extensions
+                .get::<crate::auth::AuthenticatedLocalProcess>()
+                .is_none()
+        {
+            return Self::Public;
+        }
+        if navigation {
+            Self::Document
+        } else {
+            Self::Data
+        }
+    }
+}
+
+impl ContractMismatch<'_> {
+    pub fn response(self, audience: MismatchAudience) -> Response {
+        if matches!(audience, MismatchAudience::Public) {
+            return (
+                StatusCode::UPGRADE_REQUIRED,
+                [(header::CACHE_CONTROL, "no-store")],
+                axum::Json(serde_json::json!({"error": "workspace_client_mismatch"})),
+            )
+                .into_response();
+        }
+        let (side, theirs) = match self.gateway.as_ref().filter(|c| c.supports_gateway()) {
+            Some(_) => ("remote-engine", self.engine.as_ref()),
+            None => ("remote-gateway", self.gateway.as_ref()),
+        };
+        let behind = if theirs.is_some_and(|c| c.min > VERSION) {
+            "this-gateway"
+        } else {
+            side
+        };
+        let binding_changed = self.binding_changed
+            && self
+                .gateway
+                .as_ref()
+                .is_some_and(ClientContract::supports_gateway)
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(ClientContract::supports_engine);
+        let theirs = theirs.map(|c| format!("{}-{}", c.min, c.max));
+        let incompatible = format!("{}@{}", self.slug, self.remote);
+        if matches!(audience, MismatchAudience::Document) {
+            let mut target = reqwest::Url::parse("http://localhost/~/").expect("static picker URL");
+            target.set_query(Some("pick"));
+            target
+                .query_pairs_mut()
+                .append_pair("incompatible", &incompatible)
+                .append_pair("behind", behind)
+                .append_pair("ours", &VERSION.to_string())
+                .append_pair("theirs", theirs.as_deref().unwrap_or(""))
+                .append_pair("release", crate::LUCIDOS_RELEASE);
+            if binding_changed {
+                target.query_pairs_mut().append_pair("binding-changed", "1");
+            }
+            let location = format!("{}?{}", target.path(), target.query().unwrap_or("pick"));
+            return (
+                StatusCode::SEE_OTHER,
+                [
+                    (header::LOCATION, location.as_str()),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+            )
+                .into_response();
+        }
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::Json(serde_json::json!({
+                "error": "workspace_client_mismatch",
+                "incompatible": incompatible,
+                "behind": behind,
+                "ours": VERSION,
+                "theirs": theirs,
+                "release": crate::LUCIDOS_RELEASE,
+                "binding_changed": binding_changed,
+            })),
+        )
+            .into_response()
+    }
+}
+
+pub fn preview_unavailable(peer: Option<&str>, needs_trust: bool) -> Response {
+    // Remote names are validated, but escape here so this page remains inert
+    // if the registry ever admits display labels.
+    let peer = peer
+        .unwrap_or("the remote gateway")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace(char::from(39), "&#39;");
+    let reason = if needs_trust {
+        "Enable trusted pairing for this gateway in Settings → Access → Remote gateways to open its frontend preview."
+    } else {
+        "Please re-pair or update the remote gateway, and check that its frontend preview is running."
+    };
+    let status = if needs_trust {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8"),
+         (header::CACHE_CONTROL, "no-store"),
+         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'")],
+        format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Frontend preview unavailable</title><h1>Frontend preview unavailable</h1><p>Cannot open the frontend preview from {peer}.</p><p>{reason}</p></html>"#),
+    ).into_response()
 }
 
 pub fn is_data_path(path: &str) -> bool {
@@ -255,16 +408,82 @@ mod tests {
     fn contract_negotiates_versions_and_capabilities_not_builds() {
         let mut health =
             serde_json::json!({"workspace_client": contract(), "build": "different-build"});
-        assert!(compatible(&health).is_some());
+        assert!(advertised_contract(&health)
+            .filter(ClientContract::supports_gateway)
+            .is_some());
+        let version = lucidos_gateway_stamp::workspace_client::VERSION;
         health["workspace_client"]["min"] = 0.into();
-        health["workspace_client"]["max"] = 2.into();
-        assert!(compatible(&health).is_some());
-        health["workspace_client"]["min"] = 2.into();
-        assert!(compatible(&health).is_none());
-        health["workspace_client"]["min"] = 1.into();
+        health["workspace_client"]["max"] = (version + 1).into();
+        assert!(advertised_contract(&health)
+            .filter(ClientContract::supports_gateway)
+            .is_some());
+        health["workspace_client"]["min"] = (version + 1).into();
+        assert!(advertised_contract(&health)
+            .filter(ClientContract::supports_gateway)
+            .is_none());
+        health["workspace_client"]["min"] = version.into();
         health["workspace_client"]["capabilities"] = serde_json::json!([]);
-        assert!(compatible(&health).is_none());
-        assert!(compatible(&serde_json::json!({})).is_none());
+        assert!(advertised_contract(&health)
+            .filter(ClientContract::supports_gateway)
+            .is_none());
+        assert!(advertised_contract(&serde_json::json!({})).is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_mismatch_identifies_the_older_side_for_documents_and_data() {
+        let older = ClientContract {
+            min: VERSION - 1,
+            max: VERSION - 1,
+            ..contract()
+        };
+        let newer = ClientContract {
+            min: VERSION + 1,
+            max: VERSION + 2,
+            ..contract()
+        };
+        let missing_capability = ClientContract {
+            capabilities: vec![],
+            ..contract()
+        };
+        for (gateway, behind) in [
+            (Some(older), "remote-gateway"),
+            (Some(newer), "this-gateway"),
+            (Some(missing_capability), "remote-gateway"),
+            (None, "remote-gateway"),
+        ] {
+            let mismatch = || ContractMismatch {
+                slug: "dev",
+                remote: "cloud",
+                gateway: gateway.clone(),
+                engine: None,
+                binding_changed: false,
+            };
+            let data = mismatch().response(MismatchAudience::Data);
+            assert_eq!(data.status(), StatusCode::UPGRADE_REQUIRED);
+            let bytes = axum::body::to_bytes(data.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], "workspace_client_mismatch");
+            assert_eq!(body["incompatible"], "dev@cloud");
+            assert_eq!(body["behind"], behind);
+            assert_eq!(body["ours"], VERSION);
+            assert_eq!(body["release"], crate::LUCIDOS_RELEASE);
+            let theirs = gateway.as_ref().map(|c| format!("{}-{}", c.min, c.max));
+            assert_eq!(body["theirs"], serde_json::json!(theirs));
+
+            let document = mismatch().response(MismatchAudience::Document);
+            assert_eq!(document.status(), StatusCode::SEE_OTHER);
+            let url = reqwest::Url::parse(&format!(
+                "https://local.test{}",
+                document.headers()[header::LOCATION].to_str().unwrap()
+            ))
+            .unwrap();
+            assert_eq!(url.path(), "/~/");
+            let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            assert!(query.contains_key("pick"));
+            assert_eq!(query["incompatible"], "dev@cloud");
+            assert_eq!(query["behind"], behind);
+            assert_eq!(query["theirs"], theirs.as_deref().unwrap_or(""));
+        }
     }
 
     #[test]

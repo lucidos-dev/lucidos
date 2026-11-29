@@ -457,11 +457,12 @@ describe('executorExtras', () => {
     expect(extras.repoId).toBe('550e8400-e29b-41d4-a716-446655440000');
   });
 
-  it('returns repoId undefined when SessionStarted has no repo_id (workspace repo)', () => {
-    const userEvent = stamp(0, { type: 'MessageReceived', text: 'go' });
-    const sessionStarted = stamp(1, { type: 'SessionStarted', session_id: 's1', branch: 'claude-code/x' });
-    const exchange: Exchange = { userEvent, userSeq: 1, steps: [{ seq: 2, event: sessionStarted }] };
-    const events = new Map<number, StoredEvent>([[1, userEvent], [2, sessionStarted]]);
+  it('does not inherit a prior external repo when the new session omits repo_id', () => {
+    const earlier = stamp(0, { type: 'SessionStarted', session_id: 's1', branch: 'external', repo_id: 'repo-uuid-a' });
+    const userEvent = stamp(1, { type: 'MessageReceived', text: 'go' });
+    const sessionStarted = stamp(2, { type: 'SessionStarted', session_id: 's2', branch: 'workspace' });
+    const exchange: Exchange = { userEvent, userSeq: 2, steps: [{ seq: 3, event: sessionStarted }] };
+    const events = new Map<number, StoredEvent>([[1, earlier], [2, userEvent], [3, sessionStarted]]);
     const extras = executorExtras(exchange, events);
     expect(extras.repoId).toBeUndefined();
   });

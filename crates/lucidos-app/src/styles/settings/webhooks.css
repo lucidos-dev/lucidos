@@ -1,4 +1,8 @@
 
+.webhook-delivery-url {
+    overflow-wrap: anywhere;
+}
+
 .webhook-ingress-warning {
     color: var(--accent-red);
 }

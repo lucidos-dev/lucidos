@@ -193,19 +193,17 @@ pub(crate) fn require_input_to_create(
     Err(ApiError::bad_request(NOTHING_TO_START_THE_THREAD_WITH))
 }
 
-pub(crate) fn require_offered_coding_agent_model(
+pub(crate) fn resolve_coding_agent_spawn_model(
     has_started: bool,
     use_coding_agent: Option<bool>,
     coding_agent: Option<crate::runtime::CodingAgent>,
     cc_model: Option<&str>,
-) -> Result<(), ApiError> {
+) -> Result<Option<String>, ApiError> {
     if has_started || use_coding_agent != Some(true) {
-        return Ok(());
+        return Ok(cc_model.map(str::to_string));
     }
     let agent = coding_agent.unwrap_or(crate::runtime::CodingAgent::ClaudeCode);
-    crate::runtime::validate_coding_agent_model(agent, cc_model)
-        .map(drop)
-        .map_err(ApiError::bad_request)
+    crate::runtime::validate_coding_agent_model(agent, cc_model).map_err(ApiError::bad_request)
 }
 
 /// INVARIANT: Announce every orphan in `batch` as `PromptInjected`, anchored on the
@@ -678,10 +676,10 @@ pub(super) fn validate_thread_continuity(
         }
         // INVARIANT: Backend lock: the new backend has no session to resume, so a flip
         // would silently lose the whole conversation context. NULL stored
-        // value = legacy Claude Code thread (CodingAgent::parse semantics).
+        // value = legacy Claude Code thread.
+        let existing_agent = crate::runtime::CodingAgent::parse_stored(existing_coding_agent)
+            .map_err(|error| (StatusCode::CONFLICT, error))?;
         if let Some(req_agent) = requested_coding_agent {
-            let existing_agent =
-                crate::runtime::CodingAgent::parse(existing_coding_agent.unwrap_or("claude-code"));
             if req_agent != existing_agent {
                 return Err((
                     StatusCode::CONFLICT,
@@ -718,6 +716,29 @@ fn already_read(recipient: &str) -> ApiError {
     .with_reason("already_read")
 }
 
+async fn ordinary_submit_replay(
+    engine: &crate::engine::LucidosEngine,
+    intent: &crate::engine::event_bus::OrdinarySubmissionIntent,
+    actor: &MessageOrigin,
+) -> Result<Option<ChatSubmitResponse>, ApiError> {
+    let receipt = engine
+        .event_bus
+        .ordinary_submission_receipt(intent, actor)
+        .await
+        .map_err(|error| {
+            let message = error.to_string();
+            if message == "ordinary_retry_identity_conflict" {
+                ApiError::new(StatusCode::CONFLICT, message)
+            } else {
+                ApiError::internal(format!("Could not read the accepted input: {error}"))
+            }
+        })?;
+    Ok(receipt.map(|receipt| ChatSubmitResponse {
+        event_id: receipt.event_id.to_string(),
+        compose: receipt.compose,
+    }))
+}
+
 async fn remove_queued_message(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -745,10 +766,23 @@ async fn remove_queued_message(
     }
 
     let actor = super::actor::user_actor(&headers, None);
-    if crate::engine::thread_agent(&state.pool, thread_id)
-        .await
-        .map_err(ApiError::db)?
-        == Some(ThreadAgent::CodingAgent)
+    let accepted_request: Option<
+        sqlx::types::Json<crate::engine::thread_queue::ThreadQueueRequest>,
+    > = sqlx::query_scalar(
+        "SELECT request FROM thread_queue WHERE thread_id=$1 AND request->>'event_id'=$2",
+    )
+    .bind(thread_id)
+    .bind(message_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::db)?;
+    let engine_command =
+        accepted_request.is_some_and(|request| request.0.coding_agent_command().is_some());
+    if !engine_command
+        && crate::engine::thread_agent(&state.pool, thread_id)
+            .await
+            .map_err(ApiError::db)?
+            == Some(ThreadAgent::CodingAgent)
     {
         return match state
             .engine
@@ -897,10 +931,7 @@ pub(super) async fn chat_submit(
         };
     let thread_exists = existing_thread_row.is_some();
     if thread_exists && super::workspace_operations::routed_origin().is_some() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "A routed spawn can only start a new thread.",
-        ));
+        return Err(super::workspace_operations::existing_routed_spawn());
     }
 
     let input_position = InputPosition::from_wire(
@@ -1037,24 +1068,8 @@ pub(super) async fn chat_submit(
             let intent =
                 crate::engine::event_bus::OrdinarySubmissionIntent::new(tid, id, &wire_intent)
                     .map_err(|error| ApiError::bad_request(error.to_string()))?;
-            if let Some(receipt) = state
-                .engine
-                .event_bus
-                .ordinary_submission_receipt(&intent, actor)
-                .await
-                .map_err(|error| {
-                    let message = error.to_string();
-                    if message == "ordinary_retry_identity_conflict" {
-                        ApiError::new(StatusCode::CONFLICT, message)
-                    } else {
-                        ApiError::internal(format!("Could not read the accepted input: {error}"))
-                    }
-                })?
-            {
-                return Ok(Json(ChatSubmitResponse {
-                    event_id: receipt.event_id.to_string(),
-                    compose: receipt.compose,
-                }));
+            if let Some(replay) = ordinary_submit_replay(&state.engine, &intent, actor).await? {
+                return Ok(Json(replay));
             }
             // INVARIANT: Inputs recorded before durable receipts existed keep their
             // original idempotency contract. This read claims no new id and
@@ -1158,24 +1173,30 @@ pub(super) async fn chat_submit(
         chat_images.as_deref().unwrap_or_default(),
     )?;
     let use_coding_agent = request.use_coding_agent;
-    let cc_model = request.cc_model;
     let coding_agent = request.coding_agent;
     if coding_agent.is_some() && use_coding_agent != Some(true) {
         log_legacy!("[Chat] chat_submit received `coding_agent` without `use_coding_agent=true` — rejecting");
         return Err(StatusCode::BAD_REQUEST.into());
     }
-    require_offered_coding_agent_model(
+    if let Some(agent) = coding_agent {
+        state
+            .engine
+            .coding_agent_runtime(agent)
+            .map_err(|error| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
+    }
+    let cc_model = resolve_coding_agent_spawn_model(
         has_started,
         use_coding_agent,
         coding_agent,
-        cc_model.as_deref(),
+        request.cc_model.as_deref(),
     )?;
     if !has_started && super::intelligence_ladder::is_agent_caller(&headers, origin.as_ref()) {
         let (surface, picked_model) = match use_coding_agent {
             Some(true) => (
-                coding_agent
-                    .unwrap_or(crate::runtime::CodingAgent::ClaudeCode)
-                    .into(),
+                crate::runtime::intelligence_ladder::LadderSurface::try_from(
+                    coding_agent.unwrap_or(crate::runtime::CodingAgent::ClaudeCode),
+                )
+                .map_err(ApiError::bad_request)?,
                 cc_model.as_deref(),
             ),
             _ => (
@@ -1417,7 +1438,31 @@ pub(super) async fn chat_submit(
         use_coding_agent == Some(true) && !has_started,
     )?;
 
+    if !has_started
+        && matches!(
+            origin,
+            Some(MessageOrigin::Workspace {
+                remote_start: Some(_),
+                ..
+            })
+        )
+        && !matches!(
+            state
+                .engine
+                .event_bus
+                .hooks_armed_on(crate::core::event_hooks::FIRST_MESSAGE_EVENT_TYPE)
+                .await,
+            Ok(false)
+        )
+    {
+        return Err(ApiError::bad_request(
+            "Start this thread from the receiving workspace to run its event hooks.",
+        )
+        .with_reason("hook_refused"));
+    }
+
     let request_title = request.title;
+    let hook_args = request.hook_args;
     let request_integrated = request.integrated;
     let spawning_trigger_id = match crate::core::subprocess_origin::subprocess_origin(&headers) {
         crate::core::subprocess_origin::SubprocessOrigin::Subprocess {
@@ -1435,6 +1480,7 @@ pub(super) async fn chat_submit(
             crate::engine::event_bus::OrdinarySubmissionIntent::new(tid, event_uuid, &wire_intent)
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
         let queue_request = crate::engine::thread_queue::ThreadQueueRequest::AgentChat {
+            hook_args,
             message,
             user_addressing: user_addressing.map(Box::new),
             thread_id: tid,
@@ -1502,17 +1548,55 @@ pub(super) async fn chat_submit(
     let routed_spawn = super::workspace_operations::routed_origin().is_some();
     let dispatch = tokio::spawn(async move {
         let engine = state.engine.clone();
+        let routed_thread = if routed_spawn {
+            Some(thread_id.ok_or_else(|| {
+                ApiError::bad_request("A routed spawn requires a thread identity.")
+            })?)
+        } else {
+            None
+        };
+        let (mut app_ctx, mut file_ctx, mut url_ctx) = (app_ctx, file_ctx, url_ctx);
+        let (mut hook_args, mut app_id_to_stash) = (hook_args, app_id_to_stash);
+        let new_thread = if !thread_exists {
+            let queue_thread_id = thread_id.unwrap_or_else(Uuid::new_v4);
+            let image_hashes = supplied_image_hashes.unwrap_or_default();
+            let queue_request = crate::engine::thread_queue::ThreadQueueRequest::AgentChat {
+                hook_args: std::mem::take(&mut hook_args),
+                user_addressing: None,
+                depth: 0,
+                message: message.clone(),
+                thread_id: queue_thread_id,
+                event_id: Some(event_id.clone()),
+                image_hashes,
+                device_id: device_id.clone(),
+                app_context: app_ctx.take(),
+                file_context: file_ctx.take(),
+                url_context: url_ctx.take().map(Box::new),
+                conflict_change_id,
+                model: model.clone(),
+                reasoning_effort: reasoning_effort.clone(),
+                provider: provider.clone(),
+                use_coding_agent,
+                repo_id: repo_id.clone(),
+                cc_model: cc_model.clone(),
+                coding_agent,
+                title: request_title.clone(),
+                mode,
+                origin: origin.clone(),
+                parent_thread_id,
+                spawning_event_id,
+                wake_mode,
+                app_id: app_id_to_stash.take().map(|(_, app_id)| app_id),
+                integrated: request_integrated,
+                spawning_trigger_id,
+            };
+            Some((queue_thread_id, queue_request))
+        } else {
+            None
+        };
         // INVARIANT: Keep the reservation with detached submission, including on disconnect.
-        let _routed_spawn_guard = if routed_spawn {
-            Some(
-                super::workspace_operations::reserve_spawn(
-                    engine.pool(),
-                    thread_id.ok_or_else(|| {
-                        ApiError::bad_request("A routed spawn requires a thread identity.")
-                    })?,
-                )
-                .await?,
-            )
+        let _routed_spawn_guard = if let Some(thread) = routed_thread {
+            Some(super::workspace_operations::reserve_spawn(engine.pool(), thread).await?)
         } else {
             None
         };
@@ -1561,39 +1645,7 @@ pub(super) async fn chat_submit(
         }
         let accepted_event_id = event_uuid;
 
-        if mode != ActorMode::Human && !thread_exists {
-            let queue_thread_id = thread_id.unwrap_or_else(Uuid::new_v4);
-            let image_hashes = supplied_image_hashes.unwrap_or_default();
-            let response_event_id = event_id;
-            let queue_request = crate::engine::thread_queue::ThreadQueueRequest::AgentChat {
-                user_addressing: None,
-                depth: 0,
-                message: message.clone(),
-                thread_id: queue_thread_id,
-                event_id: Some(response_event_id.clone()),
-                image_hashes,
-                device_id: device_id.clone(),
-                app_context: app_ctx,
-                file_context: file_ctx,
-                url_context: url_ctx.map(Box::new),
-                conflict_change_id,
-                model: model.clone(),
-                reasoning_effort: reasoning_effort.clone(),
-                provider: provider.clone(),
-                use_coding_agent,
-                repo_id: repo_id.clone(),
-                cc_model: cc_model.clone(),
-                coding_agent,
-                title: request_title.clone(),
-                mode,
-                origin: origin.clone(),
-                parent_thread_id,
-                spawning_event_id,
-                wake_mode,
-                app_id: app_id_to_stash.map(|(_, app_id)| app_id),
-                integrated: request_integrated,
-                spawning_trigger_id,
-            };
+        if let Some((queue_thread_id, queue_request)) = new_thread {
             let outcome = engine.thread_queue.submit(queue_request, origin).await;
             if routed_spawn
                 && !super::workspace_operations::has_spawn_record(engine.pool(), queue_thread_id)
@@ -1609,7 +1661,7 @@ pub(super) async fn chat_submit(
                 );
             }
             return Ok(Json(ChatSubmitResponse {
-                event_id: response_event_id,
+                event_id,
                 compose: None,
             }));
         }
@@ -1684,6 +1736,7 @@ pub(super) async fn chat_submit(
                     None,
                     crate::engine::FollowUpUrgency::Normal,
                     input_turn,
+                    Some(&hook_args),
                 )
                 .await;
 
@@ -1973,9 +2026,30 @@ pub(super) async fn cancel_chat(
     }))
 }
 
+async fn attach_spawn_workspace(
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    if response.status().is_success() {
+        if let Some(id) = crate::core::base_path::workspace_id()
+            .filter(|id| lucidos_gateway_constants::is_valid_workspace_id(id))
+        {
+            if let Ok(value) = axum::http::HeaderValue::from_str(&id) {
+                response.headers_mut().insert(
+                    lucidos_gateway_stamp::workspace_operation::HEADER_SPAWN_WORKSPACE,
+                    value,
+                );
+            }
+        }
+    }
+    response
+}
+
 pub(super) fn router() -> Router<AppState> {
     Router::new()
-        .route("/chat/stream", post(chat_submit))
+        .route(
+            "/chat/stream",
+            post(chat_submit).layer(axum::middleware::map_response(attach_spawn_workspace)),
+        )
         .route("/chat/cancel", post(cancel_chat))
         .route("/chat/settings", post(chat_settings))
         .route("/chat/queued-message/remove", post(remove_queued_message))

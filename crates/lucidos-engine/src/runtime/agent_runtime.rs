@@ -16,253 +16,20 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub use crate::engine::thread_events::CodingAgent;
-
-/// A Codex usage notification that is not proven to describe this turn's work.
-/// Counts use the same uncached-input convention as `AgentEvent::Usage`.
-#[derive(Debug, Clone)]
-pub struct CodexUsageSnapshot {
-    pub session_id: String,
-    pub turn_id: Option<String>,
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-    pub cache_read_tokens: u32,
-    pub cache_creation_tokens: u32,
-}
-
-/// Canonical event emitted by a coding agent. Implementors translate their
-/// CLI's output format into this enum before sending it over `events_rx`.
-#[derive(Debug, Clone)]
-pub enum AgentEvent {
-    /// Still recorded as usage, but never billed from this process's account.
-    UsageRestored { snapshot: CodexUsageSnapshot },
-    /// Neither restored identity nor a current turn is proven. Keep the counts.
-    UsageUnscoped { snapshot: CodexUsageSnapshot },
-    /// Allowlisted evidence from this process, never the engine's own router.
-    BillingObserved {
-        attribution: super::billing_provider::BillingAttribution,
-    },
-    /// Initial handshake — session id, model, available commands.
-    Init {
-        session_id: String,
-        model: Option<String>,
-        slash_commands: Vec<String>,
-        skills: Vec<String>,
-        /// The agent CLI's own version, when its handshake names one.
-        agent_version: Option<String>,
-        /// This process can accept ordinary follow-ups during an active turn.
-        can_steer: bool,
-    },
-    /// Streamed assistant text fragment. `opens_block` is true when this text
-    /// starts a new content block rather than continuing the open one. The
-    /// consumer starts a new paragraph there, so two blocks never run together.
-    Message {
-        role: String,
-        text: String,
-        opens_block: bool,
-    },
-    /// A whole block of prose a Claude Code sub-agent wrote, named by the
-    /// `Agent` call that spawned it. Kept apart from `Message` because it is
-    /// the sub-agent's narration, never the session's reply.
-    SubAgentMessage {
-        text: String,
-        parent_tool_use_id: String,
-    },
-    /// A *progress note* the session wrote: the provider's summary of text the
-    /// agent wrote before a tool call. Kept apart from `Message` because the
-    /// user read only this, while the agent read its whole text.
-    ProgressNote { text: String },
-    /// Streamed reasoning/thinking fragment — human-readable extended-thinking
-    /// text the agent emitted before (or between) its visible output. CC sends it
-    /// as a `stream_event` → `content_block_delta` with `delta.type:
-    /// "thinking_delta"`; Codex sends it as `item/reasoning/{textDelta,
-    /// summaryTextDelta}` (app-server) or a `reasoning` item (exec). Surfaced
-    /// separately from `Message` so the consumer can emit
-    /// `CodingAgentThoughtStreamed` and render a live "Thinking" step, instead of
-    /// leaving a long reasoning pass as a silent "Working" gap. The *persisted* CC
-    /// session JSONL keeps only the encrypted thinking signature, so this plaintext
-    /// exists only on the live stream — capture it here or it is lost.
-    Thought { text: String },
-    /// Liveness ping — the agent emitted an intermediate streaming delta (CC's
-    /// `stream_event` wrapper) that carries no content to persist: the complete
-    /// text and tool calls arrive separately as `Message` / `ToolUse`. Its sole
-    /// purpose is to prove the subprocess is alive and actively producing output
-    /// so the watchdog's inactivity clock (`AgentSession::last_event_at`, bumped
-    /// for every received event) can tell a long-but-active step (extended
-    /// thinking, a large generation) apart from a genuinely hung process. Without
-    /// it the clock only ticks at step boundaries (a completed message or tool
-    /// result), and a single step longer than `WATCHDOG_INACTIVITY_LIMIT_MS` is
-    /// killed mid-work. Consumers persist nothing for this variant. Backends
-    /// whose deltas already arrive as `Message` events (Codex) never emit it.
-    StreamActivity,
-    /// Tool invocation. `id` is the agent's tool-use identifier — persisted on
-    /// `UserQuestionAsked` so a reply can be matched back to its question.
-    ToolUse {
-        name: String,
-        input: serde_json::Value,
-        id: String,
-        /// The `Agent` call whose sub-agent this came from. `None` for the
-        /// session's own work, and always `None` from Codex.
-        parent_tool_use_id: Option<String>,
-        /// The API call that produced this tool call, matching its `Usage`.
-        /// Always `None` from Codex, which reports usage per turn.
-        api_call_id: Option<String>,
-    },
-    /// Tool result returned to the agent. `id` matches the originating
-    /// `ToolUse.id` so the engine can pair calls and results across event
-    /// boundaries (e.g. a permission prompt that lands between them).
-    /// Empty when the underlying CLI omits the id (legacy tool_result frames).
-    ToolResult {
-        output: String,
-        status: String,
-        id: String,
-        /// The `Agent` call whose sub-agent this came from. `None` for the
-        /// session's own work, and always `None` from Codex.
-        parent_tool_use_id: Option<String>,
-    },
-    /// The agent took the forwarded input whose [`AgentInput::uuid`] is `input`.
-    ///
-    /// Claude Code reports it by replaying the input under that uuid
-    /// (`--replay-user-messages`): mid-turn when it folds the input in at a tool
-    /// result, and at the next turn's start otherwise. A local command such as
-    /// `/cost` replays too. Codex reports it when the driver starts the turn
-    /// that carries the input or accepts its mid-turn steer.
-    InputRead { input: uuid::Uuid },
-    /// The agent will never take the forwarded input `input`: Codex rejected or
-    /// failed the turn that carried it. The turn's `Result` carries the error.
-    InputRejected { input: uuid::Uuid },
-    /// A steer failed. The input remains queued; the driver interrupts the
-    /// current turn only when it cannot safely leave the input for its end.
-    SteerFallback { can_steer: bool, interrupting: bool },
-    /// Turn-complete marker. The agent is now idle.
-    /// `error` is `Some` when the agent reported the turn ended in failure
-    /// (CC's `subtype: "error_during_execution"` etc., `is_error: true`) —
-    /// the consumer emits `ResponseFailed` instead of `ResponseGenerated` so
-    /// the partial response renders as a failed exchange, not a complete one.
-    ///
-    /// `provider_error` is the structured code the provider attached to the
-    /// failure, when it sent one (Codex's `codexErrorInfo`).
-    ///
-    /// `turn_end` is how the turn ended, stored on the idle that follows.
-    /// Claude Code sends `None`.
-    Result {
-        text: String,
-        duration_ms: u64,
-        error: Option<String>,
-        provider_error: Option<crate::engine::thread_events::ProviderError>,
-        turn_end: Option<crate::engine::thread_events::TurnEndFacts>,
-    },
-    /// Token usage of one API call the agent made, exactly once per call. The
-    /// consumer records it as a `ContextCaptured`, the same event the main-LLM
-    /// agentic loop emits, with the coding agent as producer. Claude Code's
-    /// counts come from the call's `message_delta`, which holds the final
-    /// output count. Cache fields are Anthropic-only and stay zero elsewhere.
-    Usage {
-        model: Option<String>,
-        input_tokens: u32,
-        output_tokens: u32,
-        cache_read_tokens: u32,
-        cache_creation_tokens: u32,
-        /// The 1-hour part of `cache_creation_tokens`. `None` when the usage
-        /// block did not split the write by lifetime, and always from Codex.
-        cache_creation_1h_tokens: Option<u32>,
-        /// The `Agent` call whose sub-agent this came from. `None` for the
-        /// session's own work, and always `None` from Codex.
-        parent_tool_use_id: Option<String>,
-        /// Which API call this was: Claude Code's `message.id`. `None` from
-        /// Codex, and for a Claude Code frame that carries no id.
-        api_call_id: Option<String>,
-        /// How long the call streamed, from its `message_start`. The capture
-        /// lands when the call ends, so this dates when it began. `None` from
-        /// Codex and for a sub-agent's call.
-        duration_ms: Option<u64>,
-        /// The effort Codex's driver sent with this call's turn. `None` when
-        /// it sent none, and always from Claude Code, which takes effort only
-        /// at spawn.
-        reasoning_effort: Option<String>,
-    },
-    /// Claude Code compacted the session's context (its `compact_boundary`
-    /// message). `trigger` is Claude Code's own word, `auto` or `manual`.
-    /// Codex never sends it.
-    Compacted {
-        trigger: String,
-        pre_tokens: Option<u64>,
-        post_tokens: Option<u64>,
-    },
-    /// Claude Code's driver read the last output line and flushed any call
-    /// left open. Only `Exited` can follow, once the process group is torn
-    /// down. A consumer that stopped the agent reads up to here to record a
-    /// cut-off call's usage without waiting out the teardown. Codex reports
-    /// usage per finished turn and holds no open call, so it never sends this.
-    OutputEnded,
-    /// Process exited. Always the last event before `events_rx` closes. The
-    /// facts say how it ended; see [`AgentExitFacts`].
-    Exited { exit: AgentExitFacts },
-}
-
-/// How a coding agent's process ended, as the driver observed it. Drivers
-/// report facts and never judge them: whether this was a start failure, a crash
-/// or a clean close is decided once, in `agent_session::lifecycle`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgentExitFacts {
-    /// True when the agent process died from a signal the engine did NOT
-    /// initiate: a stray `SIGTERM`/`SIGKILL` (the `exit=143` Node-caught-SIGTERM
-    /// case), observed as the process's *natural* exit status, before any
-    /// engine-side teardown kill. A clean exit, an EOF close, or an
-    /// engine-initiated cancel all report `false`.
-    pub killed_by_signal: bool,
-    /// The exit code of the process's natural exit. `None` when a signal ended
-    /// it or the engine tore it down. Also `None` for a driver with no single
-    /// process (Codex exec runs one child per turn).
-    pub code: Option<i32>,
-    /// The last 4 KB of the process's stderr, masked and trimmed. Empty when it
-    /// wrote nothing.
-    pub stderr_tail: String,
-}
-
-/// User input sent to a running agent.
-#[derive(Debug, Clone)]
-pub struct AgentInput {
-    /// Keep this input queued until idle if steering fails; never interrupt for it.
-    pub defer_on_steer_failure: bool,
-    pub text: String,
-    pub images: Vec<crate::engine::types::ChatImage>,
-    /// The name the agent knows this write by, which a withdraw uses. Fresh
-    /// for every write: Claude Code skips a user message whose uuid it has
-    /// already seen, so reusing an event id would drop a resent message.
-    pub uuid: uuid::Uuid,
-}
-
-/// A request to take back a user input the agent has not read yet.
-#[derive(Debug)]
-pub struct WithdrawRequest {
-    /// [`AgentInput::uuid`] of the input to take back.
-    pub input_uuid: uuid::Uuid,
-    /// A dropped `reply` means the process ended before it answered.
-    pub reply: tokio::sync::oneshot::Sender<InputWithdrawal>,
-}
-
-/// How a withdraw ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InputWithdrawal {
-    /// The agent dropped the input. It will never run.
-    Withdrawn,
-    /// The agent read the input into a turn, so it can no longer be taken back.
-    AlreadyRead,
-    /// The withdraw could not be made. The text tells the user why.
-    Refused(String),
-}
-
-/// Runtime control request. Implementors translate it to their CLI's protocol.
-/// A model or effort never travels here: the rung is fixed for a session's
-/// life, and the next spawn reads a pick (ADR 0542).
-#[derive(Debug, Clone)]
-pub enum ControlRequest {
-    /// Stop the turn in flight. The session stays resumable.
-    Interrupt,
-}
+pub use lucidos_core::runtime::{
+    forwards_verbatim, AgentEvent, AgentExitFacts, AgentInput, AgentPermissionRequest,
+    CodexUsageSnapshot, CodingAgent, ControlRequest, InputWithdrawal, McpServerStatus,
+    SessionContextBlock, WithdrawRequest,
+};
 
 pub use crate::llm::coding_agent_models::AccountPin;
+
+pub const CC_PERMISSION_PROMPT_TOOL: &str = "mcp__lucidos_perm__approve";
+pub const CC_MCP_ASK_USER_QUESTION_TOOL: &str = "mcp__lucidos_perm__ask_user_question";
+pub const CC_NATIVE_ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
+pub const CODEX_ASK_USER_QUESTION_TOOL: &str = "mcp__lucidos__ask_user_question";
+pub const UNREQUESTED_INTERRUPT_ERROR: &str =
+    "Codex interrupted this turn. Lucidos did not ask for it. The work is incomplete.";
 
 /// Parameters for spawning an agent. Borrowed for the duration of `spawn`.
 #[derive(Clone)]
@@ -366,14 +133,14 @@ pub struct SpawnArgs<'a> {
 
 impl SpawnArgs<'_> {
     /// The session context this spawn owes its first input.
-    pub(crate) fn owed_session_context(&self) -> SessionContextDue {
+    pub fn owed_session_context(&self) -> SessionContextDue {
         SessionContextDue::for_spawn(self.resume_session_id, self.session_context)
     }
 }
 
 impl SpawnArgs<'_> {
     /// The notes reminder this spawn owes its first input, if any.
-    pub(crate) fn owed_notes_reminder(&self) -> NotesReminderDue {
+    pub fn owed_notes_reminder(&self) -> NotesReminderDue {
         let mut due = NotesReminderDue::for_spawn(self.resume_session_id, self.model);
         if self.keep_alive {
             due.skip_first_input();
@@ -388,7 +155,7 @@ impl SpawnArgs<'_> {
 /// a promotion in its place. Like [`SessionContextDue`], it leads the next
 /// input that takes a prefix.
 #[derive(Debug, Default)]
-pub(crate) struct NotesReminderDue {
+pub struct NotesReminderDue {
     owed: Option<&'static str>,
     /// The input that carried the last reminder, until the agent reads it.
     carried: Option<(uuid::Uuid, &'static str)>,
@@ -396,7 +163,7 @@ pub(crate) struct NotesReminderDue {
 }
 
 impl NotesReminderDue {
-    pub(crate) fn for_spawn(resume_session_id: Option<&str>, model: Option<&str>) -> Self {
+    pub fn for_spawn(resume_session_id: Option<&str>, model: Option<&str>) -> Self {
         use super::claude_code_notes::{notes_visibility, NotesVisibility};
         match (resume_session_id, notes_visibility(model)) {
             (Some(_), NotesVisibility::Hidden) => Self {
@@ -408,19 +175,19 @@ impl NotesReminderDue {
     }
 
     /// The first input goes verbatim, as a keep-alive nudge must.
-    pub(crate) fn skip_first_input(&mut self) {
+    pub fn skip_first_input(&mut self) {
         self.skip_first_input = true;
     }
 
     /// The first note arrived. A reset owed now is stale, so this replaces it.
-    pub(crate) fn promoted(&mut self) {
+    pub fn promoted(&mut self) {
         self.owed = Some(crate::runtime::agent_notes::NOTES_NOW_SHOWN_REMINDER);
         self.carried = None;
     }
 
     /// The agent dropped `input_uuid`. Its reminder is owed again, unless a
     /// newer one is owed already.
-    pub(crate) fn withdrawn(&mut self, input_uuid: uuid::Uuid) {
+    pub fn withdrawn(&mut self, input_uuid: uuid::Uuid) {
         if let Some((uuid, reminder)) = self.carried {
             if uuid == input_uuid {
                 self.carried = None;
@@ -431,7 +198,7 @@ impl NotesReminderDue {
 
     /// `input` behind the reminder when one is owed and `input` takes a
     /// prefix. A verbatim input, such as a slash command, passes it on.
-    pub(crate) fn lead(&mut self, mut input: AgentInput) -> AgentInput {
+    pub fn lead(&mut self, mut input: AgentInput) -> AgentInput {
         if std::mem::take(&mut self.skip_first_input) || forwards_verbatim(&input.text) {
             return input;
         }
@@ -451,12 +218,12 @@ impl NotesReminderDue {
 /// leads the first input that takes a prefix: one that goes verbatim, such as
 /// a slash command, passes it on to the next.
 #[derive(Debug, Default)]
-pub(crate) struct SessionContextDue(Option<SessionContextBlock>);
+pub struct SessionContextDue(Option<SessionContextBlock>);
 
 impl SessionContextDue {
     /// A fresh session owes `context`. A resumed one owes nothing: its
     /// transcript already holds the block.
-    pub(crate) fn for_spawn(
+    pub fn for_spawn(
         resume_session_id: Option<&str>,
         context: Option<&SessionContextBlock>,
     ) -> Self {
@@ -468,7 +235,7 @@ impl SessionContextDue {
 
     /// `input` behind the block, when the block is owed and `input` takes a
     /// prefix. The block stays owed until [`Self::delivered`].
-    pub(crate) fn led(&self, input: AgentInput) -> AgentInput {
+    pub fn led(&self, input: AgentInput) -> AgentInput {
         match &self.0 {
             Some(block) if !forwards_verbatim(&input.text) => block.lead(input),
             _ => input,
@@ -477,7 +244,7 @@ impl SessionContextDue {
 
     /// The agent took `input`, as [`Self::led`] shaped it. A verbatim input
     /// carried no block, so the block stays owed.
-    pub(crate) fn delivered(&mut self, input: &AgentInput) {
+    pub fn delivered(&mut self, input: &AgentInput) {
         if !forwards_verbatim(&input.text) {
             self.0 = None;
         }
@@ -485,69 +252,44 @@ impl SessionContextDue {
 
     /// [`Self::led`], then [`Self::delivered`]: for a driver that hands the
     /// input over as it writes it.
-    pub(crate) fn lead(&mut self, input: AgentInput) -> AgentInput {
+    pub fn lead(&mut self, input: AgentInput) -> AgentInput {
         let input = self.led(input);
         self.delivered(&input);
         input
     }
 }
 
-/// The *session context block* (ADR 0491): the text a fresh session reads
-/// ahead of its first input, and the images of earlier messages it attaches.
-#[derive(Debug, Clone, Default)]
-pub struct SessionContextBlock {
-    pub text: String,
-    pub images: Vec<crate::engine::types::ChatImage>,
-}
-
-impl SessionContextBlock {
-    /// `input` behind the block: the block's text and images come first.
-    pub(crate) fn lead(&self, mut input: AgentInput) -> AgentInput {
-        input.text = if input.text.is_empty() {
-            self.text.clone()
-        } else {
-            format!("{}\n\n{}", self.text, input.text)
-        };
-        input.images.splice(0..0, self.images.iter().cloned());
-        input
-    }
-}
-
-impl From<&str> for SessionContextBlock {
-    fn from(text: &str) -> Self {
-        Self {
-            text: text.to_string(),
-            images: Vec::new(),
-        }
-    }
-}
-
-/// An in-band permission request raised by the agent's own protocol — the
-/// Codex app-server's `item/commandExecution/requestApproval` /
-/// `item/fileChange/requestApproval` JSON-RPC requests. The engine's run
-/// loop consumes these from `RunningAgent::permission_rx`, drives the same
-/// `CodingAgentPermissionRequest` → PermissionCard → broadcast machinery the
-/// CC MCP HTTP path uses, and answers via `respond` (`true` = accept,
-/// `false` = decline); the driver then replies to the JSON-RPC request.
-///
-/// Claude Code does NOT use this channel — its permission prompts arrive
-/// out-of-band over HTTP (`lucidos mcp-permission-server` →
-/// `/api/v1/internal/permission-prompt`), so its `RunningAgent` carries
-/// `permission_rx: None`.
+/// What a session copy answered, with what it cost.
 #[derive(Debug)]
-pub struct AgentPermissionRequest {
-    /// The agent's identifier for the tool call being approved (the Codex
-    /// item id). Becomes `CodingAgentPermissionRequest.tool_use_id`.
-    pub id: String,
-    /// Backend-shaped tool name (`command_execution` / `file_change`) —
-    /// same vocabulary the backend's `CodingAgentToolCalled` events use.
-    pub tool_name: String,
-    /// Tool input for the card's summary line + dedup key (e.g.
-    /// `{"command": "...", "cwd": "..."}`).
-    pub input: serde_json::Value,
-    /// One-shot answer channel. Dropping the receiver (driver death) tells
-    /// the engine-side waiter to abandon the prompt.
-    pub respond: tokio::sync::oneshot::Sender<bool>,
+pub struct SessionCopyReply {
+    /// The answer, or why there is none.
+    pub answer: Result<String, String>,
+    /// The copy's usage, summed over its turns. `None` when it reported none.
+    pub usage: Option<crate::engine::ApiUsage>,
+    /// The model the copy's init line named.
+    pub model: Option<String>,
+    /// Billing evidence from this copy's process, independent of its model.
+    pub billing: super::billing_provider::BillingAttribution,
+}
+
+/// How long a session copy may run, and what its asker reads when it runs out.
+pub struct SessionCopyAsk {
+    /// Model turns the copy may take. A refused tool call costs one.
+    pub max_turns: usize,
+    pub deadline: tokio::time::Instant,
+    pub timeout_message: String,
+}
+
+/// Detection status of a coding-agent CLI binary.
+#[derive(Debug, serde::Serialize)]
+pub struct AgentBinaryStatus {
+    pub path: Option<String>,
+    pub source: &'static str,
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// A spawned agent. The runtime owns the child process and an internal driver
@@ -579,13 +321,6 @@ pub trait AgentRuntime: Send + Sync {
         args: SpawnArgs<'_>,
         cancel: CancellationToken,
     ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>>;
-}
-
-/// Whether the engine forwards `text` exactly as typed, with no note or device
-/// block in front. Claude Code runs a slash command only when the input starts
-/// with `/`, so anything in front turns the command into a model prompt.
-pub fn forwards_verbatim(text: &str) -> bool {
-    text.starts_with('/')
 }
 
 #[cfg(test)]
@@ -798,17 +533,10 @@ mod tests {
     fn coding_agent_as_str_matches_serde_wire_values() {
         // The DB column, event payloads, and HTTP bodies must share one root —
         // as_str() and serde's kebab-case rename are the same contract.
-        for agent in [CodingAgent::ClaudeCode, CodingAgent::Codex] {
+        for agent in CodingAgent::ALL {
             let wire = serde_json::to_value(agent).unwrap();
             assert_eq!(wire, serde_json::Value::String(agent.as_str().to_string()));
-            assert_eq!(CodingAgent::parse(agent.as_str()), agent);
+            assert_eq!(CodingAgent::parse(agent.as_str()), Some(agent));
         }
-    }
-
-    #[test]
-    fn coding_agent_parse_defaults_unknown_to_claude_code() {
-        // Legacy NULL/garbage rows predate the column — all were Claude Code.
-        assert_eq!(CodingAgent::parse(""), CodingAgent::ClaudeCode);
-        assert_eq!(CodingAgent::parse("forgecode"), CodingAgent::ClaudeCode);
     }
 }

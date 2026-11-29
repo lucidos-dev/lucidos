@@ -1,6 +1,3 @@
-//! A subscriber that mirrors a setting re-reads it after a broadcast lag, so a
-//! change carried by a dropped event still lands without a restart.
-
 use std::sync::{Arc, RwLock};
 
 use crate::core::models::{ModelFields, Route};
@@ -60,8 +57,6 @@ async fn a_model_created_during_a_lag_reaches_the_registry() {
     teardown_test_db(&db).await;
 }
 
-/// The provider build reads credentials and preferences itself, so a lag only
-/// has to ask for a rebuild.
 #[tokio::test]
 async fn a_lag_asks_the_provider_subscriber_to_rebuild() {
     let bus = crate::test_support::offline_event_bus();

@@ -2,13 +2,18 @@
 import { currentWindowLabel } from './tauri';
 import { generateUuid } from './uuid';
 import { TAB_WINDOW_ID_KEY } from './windowIdKey';
+import { shellStorageKeys } from './workspaceStorage';
 
 
 export const WINDOW_LAST_SEEN_KEY = 'lucidos-window-last-seen';
 
 export const WINDOW_STATE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+export const MAX_REMEMBERED_WINDOWS = 8;
+
 const SEEN_REFRESH_MS = 60 * 60 * 1000;
+
+export const POSSIBLY_OPEN_MS = 2 * SEEN_REFRESH_MS;
 
 type LastSeen = Record<string, { seen: number; keys: string[] }>;
 
@@ -52,8 +57,10 @@ function tabWindowId(): string {
   }
 }
 
+const WINDOW_KEY_MARKER = '@window:';
+
 function ownKey(key: string, id = windowId()): string {
-  return `${key}@window:${id}`;
+  return `${key}${WINDOW_KEY_MARKER}${id}`;
 }
 
 export function readWindowItem(key: string): string | null {
@@ -68,24 +75,24 @@ export function readWindowItem(key: string): string | null {
 
 export function writeWindowItem(key: string, value: string): void {
   try {
+    noteKey(key);
     localStorage.setItem(ownKey(key), value);
     localStorage.setItem(key, value);
-    noteKey(key);
   } catch {  }
 }
 
 export function removeWindowItem(key: string): void {
   try {
+    noteKey(key);
     localStorage.setItem(ownKey(key), '');
     localStorage.removeItem(key);
-    noteKey(key);
   } catch {  }
 }
 
 export function clearOwnWindowItem(key: string): void {
   try {
-    localStorage.setItem(ownKey(key), '');
     noteKey(key);
+    localStorage.setItem(ownKey(key), '');
   } catch {  }
 }
 
@@ -128,9 +135,15 @@ function stampSeen(now: number): void {
 function noteKey(key: string): void {
   const keys = noted();
   const now = Date.now();
-  if (keys.has(key) && now - seenStampedAt < SEEN_REFRESH_MS) return;
+  const known = keys.has(key);
+  if (known && now - seenStampedAt < SEEN_REFRESH_MS) return;
   keys.add(key);
-  stampSeen(now);
+  try {
+    stampSeen(now);
+  } catch (error) {
+    if (!known) keys.delete(key);
+    throw error;
+  }
 }
 
 export function touchWindowSeen(): void {
@@ -141,19 +154,48 @@ export function touchWindowSeen(): void {
   } catch {  }
 }
 
-export function pruneClosedWindows(now = Date.now()): void {
+export function pruneClosedWindows(
+  now = Date.now(),
+  keep = MAX_REMEMBERED_WINDOWS,
+  open: ReadonlySet<string> = new Set(),
+): number {
+  let pruned = 0;
   try {
     const lastSeen = readLastSeen();
     const self = windowId();
-    for (const [id, entry] of Object.entries(lastSeen)) {
-      if (id === self || now - entry.seen < WINDOW_STATE_TTL_MS) continue;
-      for (const key of entry.keys) localStorage.removeItem(ownKey(key, id));
-      delete lastSeen[id];
-    }
+    const prunedIds = new Set<string>();
+    Object.entries(lastSeen)
+      .filter(([id, entry]) => id !== self && !open.has(id) && now - entry.seen >= POSSIBLY_OPEN_MS)
+      .sort(([, a], [, b]) => b.seen - a.seen)
+      .forEach(([id, entry], rank) => {
+        if (rank < keep - 1 && now - entry.seen < WINDOW_STATE_TTL_MS) return;
+        delete lastSeen[id];
+        prunedIds.add(id);
+      });
     lastSeen[self] = { seen: now, keys: lastSeen[self]?.keys ?? [] };
+    const registered = new Set([
+      ...open,
+      ...[...Object.keys(lastSeen), ...Object.keys(readLastSeen())].filter((id) => !prunedIds.has(id)),
+    ]);
+    pruned = prunedIds.size + removeUnregisteredWindowKeys(registered, prunedIds);
     writeLastSeen(lastSeen);
     seenStampedAt = now;
   } catch {  }
+  return pruned;
+}
+
+function removeUnregisteredWindowKeys(registered: Set<string>, countedAsPruned: ReadonlySet<string>): number {
+  const orphaned = new Set<string>();
+  for (const key of shellStorageKeys(localStorage)) {
+    const at = key.lastIndexOf(WINDOW_KEY_MARKER);
+    if (at < 0) continue;
+    const id = key.slice(at + WINDOW_KEY_MARKER.length);
+    if (registered.has(id)) continue;
+    localStorage.removeItem(key);
+    orphaned.add(id);
+  }
+  for (const id of countedAsPruned) orphaned.delete(id);
+  return orphaned.size;
 }
 
 export function _resetWindowStorageForTests(): void {

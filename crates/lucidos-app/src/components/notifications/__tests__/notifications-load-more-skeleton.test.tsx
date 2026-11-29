@@ -13,10 +13,17 @@ import { notificationsFilter, notificationsHasMore, notificationsLoadingMore, se
 import { SPINNER_DELAY_MS } from '../../../hooks/useDelayedLoading';
 
 let host: HTMLDivElement;
+const observe = vi.fn<(target: Element, root: IntersectionObserverInit['root']) => void>();
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} unobserve() {} });
+  observe.mockClear();
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(_callback: IntersectionObserverCallback, private options?: IntersectionObserverInit) {}
+    observe(target: Element) { observe(target, this.options?.root); }
+    disconnect() {}
+    unobserve() {}
+  });
   notificationsFilter.value = 'all';
   servedNotifications.value = {
     status: 'loaded',
@@ -25,6 +32,7 @@ beforeEach(() => {
   notificationsHasMore.value = true;
   notificationsLoadingMore.value = true;
   host = document.createElement('div');
+  host.className = 'content-pane-body';
   document.body.appendChild(host);
   act(() => { render(<NotificationsView />, host); });
 });
@@ -37,6 +45,22 @@ afterEach(() => {
   notificationsLoadingMore.value = false;
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it('observes the pagination sentinel in the scrolling pane, not in panel-content', () => {
+  const sentinel = host.querySelector('.dropdown-panel-loading-more');
+  expect(sentinel).not.toBeNull();
+  expect(observe).toHaveBeenCalledWith(sentinel, host);
+});
+
+it('draws the list skeleton while the initial notification list is not loaded', () => {
+  act(() => {
+    notificationsLoadingMore.value = false;
+    servedNotifications.value = { status: 'not-loaded' };
+  });
+  act(() => { vi.advanceTimersByTime(SPINNER_DELAY_MS); });
+  expect(host.querySelector('.loading-fade-skeleton .notification-row')).not.toBeNull();
+  expect(host.querySelector('.empty-state')).toBeNull();
 });
 
 it('appends no placeholder before the gate opens', () => {

@@ -159,8 +159,10 @@ impl GatewayState {
         if !self.inner.registry.lock().unwrap().contains(id) {
             return Err(ApiError::not_found("workspace not found"));
         }
+        let held = self.inner.snapshot_restores.lock().unwrap().contains(id);
         self.snapshot_records(id)
             .map(|mut records| {
+                let newest = records.last().map(|s| s.restore_id.clone());
                 let mut selected = if let Some(restore_id) = restore_id {
                     records.into_iter().find(|s| s.restore_id == restore_id)
                 } else {
@@ -172,6 +174,13 @@ impl GatewayState {
                         && self.boot_failure(id) == Some(BootFailure::terminal(RESTORE_FAILURE))
                     {
                         status.phase = Phase::NeedsAttention;
+                    }
+                    // INVARIANT: Completed waits until the gateway releases the workspace after bring-up.
+                    if held
+                        && status.phase == Phase::Completed
+                        && newest.as_deref() == Some(status.restore_id.as_str())
+                    {
+                        status.phase = Phase::FilesRestored;
                     }
                 }
                 selected
@@ -695,6 +704,61 @@ mod lifecycle_tests {
                 .phase,
             Phase::RolledBack
         );
+    }
+
+    #[test]
+    fn a_restore_completes_only_once_the_gateway_serves_the_workspace_again() {
+        let (_temp, state, root) = fixture();
+        let id = write(&root, "completed");
+        let phase = |restore_id: Option<&str>| {
+            state
+                .snapshot_restore_status_for("snapshot-demo", restore_id)
+                .unwrap()
+                .unwrap()
+                .phase
+        };
+        state
+            .inner
+            .snapshot_restores
+            .lock()
+            .unwrap()
+            .insert("snapshot-demo".into());
+        assert_eq!(phase(None), Phase::FilesRestored);
+        assert_eq!(phase(Some(&id)), Phase::FilesRestored);
+        assert!(state.snapshot_restore_blocks("snapshot-demo"));
+        state
+            .inner
+            .snapshot_restores
+            .lock()
+            .unwrap()
+            .remove("snapshot-demo");
+        assert_eq!(phase(None), Phase::Completed);
+        assert_eq!(phase(Some(&id)), Phase::Completed);
+    }
+
+    #[test]
+    fn a_held_workspace_keeps_an_older_restore_completed() {
+        let (_temp, state, root) = fixture();
+        let older = write(&root, "completed");
+        let newer = "22345678-1234-1234-1234-123456789abc";
+        std::fs::write(
+            root.join("journal").join(format!("{newer}.json")),
+            serde_json::json!({"restore_id":newer,"workspace_id":"snapshot-demo",
+                "phase":"requested","updated_at":"2026-01-02T00:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+        state
+            .inner
+            .snapshot_restores
+            .lock()
+            .unwrap()
+            .insert("snapshot-demo".into());
+        let status = state
+            .snapshot_restore_status_for("snapshot-demo", Some(&older))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.phase, Phase::Completed);
     }
 
     #[test]

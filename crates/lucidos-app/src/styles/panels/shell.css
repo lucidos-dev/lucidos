@@ -155,6 +155,10 @@
     background: color-mix(in srgb, var(--accent-red) var(--banner-tint-strength), var(--bg-secondary));
 }
 
+.ingress-banner[data-state='unverified'] {
+    background: var(--bg-secondary);
+}
+
 .sandbox-banner {
     background: color-mix(in srgb, var(--accent-red) var(--banner-tint-strength), var(--bg-secondary));
 }
@@ -323,14 +327,9 @@
     opacity: 0.7;
 }
 
-.recovery-spinner {
-    width: 0.875rem;
-    height: 0.875rem;
-    animation: spin 1.2s linear infinite;
-}
-
-:root[data-motion="reduce"] .recovery-spinner {
-    animation: none;
+.recovery-indicator .mini-spinner {
+    --spinner-color: currentColor;
+    --spinner-size: 0.875rem;
 }
 
 
@@ -945,7 +944,7 @@
         padding-right: calc(var(--header-padding-x) + var(--header-icon-box) + 0.15rem);
     }
 
-    .app-header .content-header-elements:has([data-compact]) > .content-refresh-btn {
+    .app-header .content-header-elements:has([data-compact]):not(:has([data-standalone-refresh])) > .content-refresh-btn {
         width: 0;
         padding-inline: 0;
         margin-inline-end: 0;
@@ -953,7 +952,8 @@
         visibility: hidden;
     }
 
-    .app-header .content-header-elements:has([data-compact]) > .content-refresh-btn:not([data-state="idle"]) {
+    .app-header .content-header-elements:has([data-compact]) > .content-refresh-btn:not([data-state="idle"]),
+    .app-header .content-header-elements:has([data-standalone-refresh]) > .content-refresh-btn {
         position: absolute;
         left: calc(var(--content-leading-inset) + var(--header-icon-box) + 0.15rem);
         width: var(--header-icon-box);
@@ -979,7 +979,7 @@
         margin-left: auto;
     }
 
-    .app-header .content-header-actions[data-compact] > .content-header-more {
+    .app-header .content-header-actions[data-compact] > :is(.content-header-more, [data-compact-action]) {
         position: absolute;
         left: calc(var(--content-leading-inset) + var(--header-icon-box) + 0.15rem);
     }
@@ -1147,16 +1147,6 @@
     line-height: 0;
 }
 
-.brand-badge-spinner {
-    display: inline-flex;
-    animation: spin 1s linear infinite;
-}
-
-:root[data-motion="reduce"] .brand-badge-spinner {
-    animation: none;
-}
-
-.brand-badge-spinner svg,
 .brand-badge-queued svg {
     display: block;
 }

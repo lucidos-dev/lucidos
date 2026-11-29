@@ -2,7 +2,7 @@ mod der;
 mod leaf;
 pub mod trust;
 
-pub use leaf::{Leaf, LeafResolver, PreviewLeaf, LEAF_LIFETIME};
+pub use leaf::{Leaf, LeafResolver, LEAF_LIFETIME};
 
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

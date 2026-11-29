@@ -194,6 +194,7 @@ reset_state() {
     MEMORY_STOPPED=""
     MEMORY_STOP_DETAIL=""
     HOST_MEMORY_BASELINE_GB=""
+    HOST_MEMORY_SWAP_BASELINE_GB=""
     HOST_MEMORY_STOP_COMPRESSOR_GB=""
     HOST_MEMORY_SAMPLER_PID=""
     HOST_MEMORY_RUNNER_PID=""
@@ -239,20 +240,38 @@ test_tonights_reading_runs_on() {
 }
 
 # ── Test 2: swap in use is the real distress stop ───────────────────────────
+test_stale_swap_at_normal_pressure_does_not_stop() {
+    echo "test: unchanged swap above the ceiling passes at normal pressure"
+    local rc
+    reset_state
+    HOST_PRESSURE_LEVEL_OVERRIDE=1 HOST_COMPRESSOR_GB_OVERRIDE=6 HOST_AVAIL_GB_OVERRIDE=30 \
+        HOST_SWAP_USED_GB_OVERRIDE=2.50 HOST_PHYSMEM_GB_OVERRIDE=48 report_host_memory_start >"$OUT/stale-start.out"
+    printf '2 6.00 30.00 0.50\n1 6.00 30.00 2.50\n' > "$HOST_MEMORY_SAMPLES_FILE"
+    HOST_PRESSURE_LEVEL_OVERRIDE=1 HOST_COMPRESSOR_GB_OVERRIDE=6 HOST_AVAIL_GB_OVERRIDE=30 \
+        HOST_SWAP_USED_GB_OVERRIDE=2.50 HOST_PHYSMEM_GB_OVERRIDE=48 \
+        check_host_memory_at_boundary "stale swap" >"$OUT/stale.out" 2>&1
+    rc=$?
+    assert_eq "0" "$rc" "stale swap at normal pressure returns zero"
+    assert_silent_about "$OUT/stale.out" "STOP" "stale swap did not stop the run"
+}
+
 test_swap_over_the_limit_stops() {
     echo "test: swap over the limit stops the run, whatever the compressor says"
     local rc
     reset_state
-    # A modest compressor and ample free memory, so only swap can be what stopped it.
+    HOST_COMPRESSOR_GB_OVERRIDE=6 HOST_AVAIL_GB_OVERRIDE=30 HOST_SWAP_USED_GB_OVERRIDE=2.50 \
+        HOST_PHYSMEM_GB_OVERRIDE=48 report_host_memory_start >"$OUT/growth-start.out"
+    printf '1 6.00 30.00 3.51\n' > "$HOST_MEMORY_SAMPLES_FILE"
+    # The peak crossed the growth limit. The boundary itself is at the limit.
     HOST_COMPRESSOR_GB_OVERRIDE=6.00 HOST_AVAIL_GB_OVERRIDE=30 \
         HOST_SWAP_USED_GB_OVERRIDE=3.50 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 4/32" >"$OUT/swap.out" 2>&1
     rc=$?
     assert_eq "1" "$rc" "swap over the limit returns non-zero"
-    assert_says "$OUT/swap.out" "STOP: 3.50 GB of swap is in use" "the stop names swap as the cause"
-    assert_says "$OUT/swap.out" "over the 1 GB limit" "the stop states the limit it broke"
+    assert_says "$OUT/swap.out" "STOP: swap grew by 1.01 GB from the 2.50 GB baseline to 3.51 GB" "the stop names swap as the cause"
+    assert_says "$OUT/swap.out" "over the 1 GB growth limit" "the stop states the limit it broke"
     case "$MEMORY_STOP_DETAIL" in
-        *"nav chunk 4/32"*"3.50 GB of swap"*)
+        *"nav chunk 4/32"*"3.51 GB"*)
             pass "the recorded detail names the boundary and the reading" ;;
         *) fail "detail did not record the boundary and reading: '$MEMORY_STOP_DETAIL'" ;;
     esac
@@ -263,8 +282,9 @@ test_swap_at_the_limit_does_not_stop() {
     # The comparison is strictly greater, so the limit is the last passing value.
     local rc
     reset_state
+    HOST_MEMORY_SWAP_BASELINE_GB=2.50
     HOST_COMPRESSOR_GB_OVERRIDE=6.00 HOST_AVAIL_GB_OVERRIDE=30 \
-        HOST_SWAP_USED_GB_OVERRIDE=1.00 HOST_PHYSMEM_GB_OVERRIDE=48 LUCIDOS_E2E_SWAP_MAX_GB=1 \
+        HOST_SWAP_USED_GB_OVERRIDE=3.50 HOST_PHYSMEM_GB_OVERRIDE=48 LUCIDOS_E2E_SWAP_MAX_GB=1 \
         check_host_memory_at_boundary "nav chunk 5/32" >"$OUT/swapeq.out" 2>&1
     rc=$?
     assert_eq "0" "$rc" "swap equal to the limit returns 0"
@@ -275,7 +295,7 @@ test_swap_wins_when_all_are_over() {
     local rc
     reset_state
     HOST_COMPRESSOR_GB_OVERRIDE=40.00 HOST_AVAIL_GB_OVERRIDE=1.00 \
-        HOST_SWAP_USED_GB_OVERRIDE=9.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
+        HOST_PRESSURE_LEVEL_OVERRIDE=2 HOST_SWAP_USED_GB_OVERRIDE=9.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "cc chunk 1/4" >"$OUT/both.out" 2>&1
     rc=$?
     assert_eq "1" "$rc" "all over returns non-zero"
@@ -1011,7 +1031,7 @@ test_warn_pressure_is_reported_but_never_stops() {
     rc=$?
     assert_eq "0" "$rc" "warn pressure does not stop the run"
     assert_says "$OUT/warn.out" "WARN pressure" "the warn is stated"
-    assert_says "$OUT/warn.out" "not a stop" "the line says it is not a stop"
+    assert_says "$OUT/warn.out" "Warn alone does not stop the run" "the line says warn alone does not stop"
     assert_silent_about "$OUT/warn.out" "STOP:" "no stop was announced"
 }
 
@@ -1169,7 +1189,7 @@ test_the_window_folds_worst_per_dimension() {
     reset_state
     printf '1 6.00 30.00 0.00\n2 9.50 11.00 0.25\n1 7.00 22.00 0.10\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst)"
-    assert_eq "2 9.50 11.00 0.25 0 1 0 3" "$got" "worst is max level, max compressor, min available, max swap"
+    assert_eq "2 9.50 11.00 0.25 0 1 0 3 0.25" "$got" "worst is max level, max compressor, min available, max swap"
     # Reading TRUNCATES, so the next boundary judges its own chunk rather than
     # inheriting this one's peak forever.
     got="$(_host_mem_window_worst)"
@@ -1185,17 +1205,17 @@ test_the_window_counts_under_floor_samples() {
     reset_state
     printf '1 6.00 30.00 0.00\n1 6.50 9.45 0.00\n1 6.20 9.10 0.00\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst 9.60)"
-    assert_eq "1 6.50 9.10 0.00 0 0 2 3" "$got" "two of three samples are under the 9.60 floor"
+    assert_eq "1 6.50 9.10 0.00 0 0 2 3 -" "$got" "two of three samples are under the 9.60 floor"
 
     reset_state
     printf '1 6.00 30.00 0.00\n1 6.50 9.60 0.00\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst 9.60)"
-    assert_eq "1 6.50 9.60 0.00 0 0 0 2" "$got" "a sample exactly at the floor is not under it"
+    assert_eq "1 6.50 9.60 0.00 0 0 0 2 -" "$got" "a sample exactly at the floor is not under it"
 
     reset_state
     printf '1 6.00 3.00 0.00\n1 6.50 2.00 0.00\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst banana)"
-    assert_eq "1 6.50 2.00 0.00 0 0 0 2" "$got" "an unusable floor counts nothing rather than everything"
+    assert_eq "1 6.50 2.00 0.00 0 0 0 2 -" "$got" "an unusable floor counts nothing rather than everything"
 }
 
 # The corroboration's own sustain evidence, and the counterpart of the critical
@@ -1207,17 +1227,17 @@ test_the_window_counts_warn_or_worse_samples() {
     reset_state
     printf '1 6.00 30.00 0.00\n2 6.50 29.00 0.00\n1 6.20 28.00 0.00\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst)"
-    assert_eq "2 6.50 28.00 0.00 0 1 0 3" "$got" "one of three samples read warn"
+    assert_eq "2 6.50 28.00 0.00 0 1 0 3 0.00" "$got" "one of three samples read warn"
 
     reset_state
     printf '4 6.00 30.00 0.00\n2 6.50 29.00 0.00\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst)"
-    assert_eq "4 6.50 29.00 0.00 1 2 0 2" "$got" "a critical sample counts as warn or worse as well"
+    assert_eq "4 6.50 29.00 0.00 1 2 0 2 0.00" "$got" "a critical sample counts as warn or worse as well"
 
     reset_state
     printf '7 6.00 30.00 0.00\n- 6.50 29.00 0.00\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst)"
-    assert_eq "7 6.50 29.00 0.00 0 0 0 2" "$got" "a garbage level and an unreadable one corroborate nothing"
+    assert_eq "7 6.50 29.00 0.00 0 0 0 2 -" "$got" "a garbage level and an unreadable one corroborate nothing"
 }
 
 # A torn final record leaves $3 empty, which is not the "-" sentinel, and awk
@@ -1229,7 +1249,7 @@ test_a_short_record_is_discarded_rather_than_read_as_zero() {
     reset_state
     printf '1 6.00 30.00 0.00\n\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst)"
-    assert_eq "1 6.00 30.00 0.00 0 0 0 1" "$got" "the blank line is dropped, not folded in as zeros"
+    assert_eq "1 6.00 30.00 0.00 0 0 0 1 -" "$got" "the blank line is dropped, not folded in as zeros"
 
     reset_state
     printf '1 6.00 30.00 0.00\n1 6.10\n' > "$HOST_MEMORY_SAMPLES_FILE"
@@ -1404,7 +1424,7 @@ test_a_zero_reading_in_the_window_is_a_value_not_an_absence() {
     reset_state
     printf '1 0.00 30.00 0.00\n1 0.00 29.00 0.00\n' > "$HOST_MEMORY_SAMPLES_FILE"
     got="$(_host_mem_window_worst)"
-    assert_eq "1 0.00 29.00 0.00 0 0 0 2" "$got" "zero compressor and zero swap survive the fold"
+    assert_eq "1 0.00 29.00 0.00 0 0 0 2 -" "$got" "zero compressor and zero swap survive the fold"
 }
 
 test_an_unreadable_dimension_in_the_window_never_erases_the_direct_read() {
@@ -1942,6 +1962,7 @@ test_garbage_swap_knob_does_not_stop_a_host_with_some_swap() {
     echo "test: an unusable swap knob falls back to 1 GB, not to zero"
     local rc
     reset_state
+    HOST_MEMORY_SWAP_BASELINE_GB=0.00
     HOST_COMPRESSOR_GB_OVERRIDE=5.00 HOST_AVAIL_GB_OVERRIDE=30 \
         HOST_SWAP_USED_GB_OVERRIDE=0.25 HOST_PHYSMEM_GB_OVERRIDE=48 LUCIDOS_E2E_SWAP_MAX_GB=banana \
         check_host_memory_at_boundary "nav chunk 1/32" >"$OUT/swapjunk.out" 2>&1
@@ -1998,7 +2019,7 @@ test_unreadable_ram_drops_the_compressor_backstop_but_keeps_swap() {
     assert_eq "0" "$rc" "no computable compressor backstop means the compressor cannot stop the run"
 
     reset_state
-    HOST_COMPRESSOR_GB_OVERRIDE=99.00 HOST_AVAIL_GB_OVERRIDE=30 HOST_SWAP_USED_GB_OVERRIDE=4.00 \
+    HOST_PRESSURE_LEVEL_OVERRIDE=2 HOST_COMPRESSOR_GB_OVERRIDE=99.00 HOST_AVAIL_GB_OVERRIDE=30 HOST_SWAP_USED_GB_OVERRIDE=4.00 \
         check_host_memory_at_boundary "nav chunk 8/32" >"$OUT/noram2.out" 2>&1
     rc=$?
     unset -f sysctl
@@ -2076,7 +2097,7 @@ test_start_records_the_baseline_and_states_the_thresholds() {
     assert_eq "4.39" "$HOST_MEMORY_BASELINE_GB" "the baseline was recorded"
     assert_says "$OUT/start.out" "browser phase start: pressure normal, compressor 4.39 GB, available 30.00 GB, swap 0.00 GB" "the start line states all four readings"
     assert_says "$OUT/start.out" \
-        "stops at: kernel pressure critical (the freeze signature), swap over 1 GB (distress), available under 9.60 GB WITH a corroborating signal (corroborated scarcity), or compressor over 24.00 GB (runaway backstop)." \
+        "stops at: kernel pressure critical (the freeze signature), swap growth over 1 GB or swap over 1 GB under warn or worse pressure (distress), available under 9.60 GB WITH a corroborating signal (corroborated scarcity), or compressor over 24.00 GB (runaway backstop)." \
         "the four thresholds are stated up front, and labelled"
     assert_says "$OUT/start.out" "The corroborating signals are the kernel at warn or worse, or any swap in use." "the start line names what corroborates the floor"
     assert_says "$OUT/start.out" "Available under the floor on its own is recorded and never stops the run." "the start line says a bare available reading is not a stop"
@@ -2088,11 +2109,13 @@ test_start_records_the_baseline_and_states_the_thresholds() {
 test_the_swap_stop_calls_itself_measured_distress() {
     echo "test: the swap stop says the host is in trouble, in plain words"
     reset_state
+    HOST_MEMORY_SWAP_BASELINE_GB=2.50
     HOST_COMPRESSOR_GB_OVERRIDE=9.00 HOST_AVAIL_GB_OVERRIDE=30 \
-        HOST_SWAP_USED_GB_OVERRIDE=2.40 HOST_PHYSMEM_GB_OVERRIDE=48 \
+        HOST_PRESSURE_LEVEL_OVERRIDE=2 HOST_SWAP_USED_GB_OVERRIDE=2.50 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 12/33" >"$OUT/distress.out" 2>&1
+    assert_says "$OUT/distress.out" "2.50 GB of swap is in use, over the 1 GB limit while pressure is warn or worse" "warn and high swap agree"
     assert_says "$OUT/distress.out" "MEASURED DISTRESS" "the swap stop names itself as distress"
-    assert_says "$OUT/distress.out" "the host is in" "it says the host is in trouble"
+    assert_says "$OUT/distress.out" "The host is in" "it says the host is in trouble"
     assert_silent_about "$OUT/distress.out" "BACKSTOP" "it does not also claim to be the backstop"
     assert_silent_about "$OUT/distress.out" "SURVIVABILITY" "it does not also claim to be the cap"
     assert_silent_about "$OUT/distress.out" "CORROBORATED SCARCITY" "it does not also claim scarcity"
@@ -2102,18 +2125,17 @@ test_the_swap_stop_calls_itself_measured_distress() {
     esac
 }
 
-test_the_compressor_stop_says_the_host_was_never_in_trouble() {
-    echo "test: the runaway stop quotes the swap reading that proves it"
+test_the_compressor_stop_reports_swap() {
+    echo "test: the runaway stop includes the swap reading"
     reset_state
     HOST_COMPRESSOR_GB_OVERRIDE=25.00 HOST_AVAIL_GB_OVERRIDE=20.00 \
         HOST_SWAP_USED_GB_OVERRIDE=0.25 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 30/33" >"$OUT/backstop.out" 2>&1
-    assert_says "$OUT/backstop.out" "RUNAWAY BACKSTOP, NOT distress" "the stop names itself as the backstop"
-    assert_says "$OUT/backstop.out" "Swap is still clear at" "it states the swap reading, not just the word clear"
-    assert_says "$OUT/backstop.out" "0.25 GB, under its 1 GB limit" "the reading and the limit it cleared are both named"
+    assert_says "$OUT/backstop.out" "RUNAWAY BACKSTOP" "the stop names itself as the backstop"
+    assert_says "$OUT/backstop.out" "Swap reading: 0.25 GB" "it states the swap reading"
     assert_silent_about "$OUT/backstop.out" "MEASURED DISTRESS" "it does not also claim distress"
     case "$MEMORY_STOP_DETAIL" in
-        *"not in distress"*) pass "the final-verdict detail carries the classification" ;;
+        *"swap at 0.25 GB"*) pass "the final-verdict detail carries the swap reading" ;;
         *) fail "detail did not classify the stop: '$MEMORY_STOP_DETAIL'" ;;
     esac
 }
@@ -2134,11 +2156,11 @@ test_the_backstop_stop_does_not_clear_a_host_it_could_not_read() {
     rc=$?
     unset -f sysctl
     assert_eq "1" "$rc" "the backstop still stops the run"
-    assert_says "$OUT/blindswap.out" "swap was UNREADABLE" "it says the swap reading is missing"
+    assert_says "$OUT/blindswap.out" "Swap reading: unreadable" "it says the swap reading is missing"
     assert_silent_about "$OUT/blindswap.out" "Swap is still clear" "it does not claim swap was clear"
     assert_silent_about "$OUT/blindswap.out" "never in" "it does not claim the host was never in trouble"
     case "$MEMORY_STOP_DETAIL" in
-        *"could not be ruled out"*) pass "the final-verdict detail withholds the all-clear" ;;
+        *"swap unreadable"*) pass "the final-verdict detail marks swap unreadable" ;;
         *) fail "detail claimed more than it knew: '$MEMORY_STOP_DETAIL'" ;;
     esac
 }
@@ -2336,9 +2358,9 @@ test_attribution_does_not_change_the_stop_decision() {
     setup_attr_workspace 33660
     install_synthetic_attr_seams
     # Swap over the limit stops the run. The attribution block runs first, but the
-    # stop, its wording, and its exit code must be exactly what Test 2 pins.
+    # stop, its wording, and its exit code must be exactly what the warning-pressure arm reports.
     HOST_COMPRESSOR_GB_OVERRIDE=6.00 HOST_AVAIL_GB_OVERRIDE=30 \
-        HOST_SWAP_USED_GB_OVERRIDE=3.50 HOST_PHYSMEM_GB_OVERRIDE=48 \
+        HOST_PRESSURE_LEVEL_OVERRIDE=2 HOST_SWAP_USED_GB_OVERRIDE=3.50 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 4/32" >"$OUT/attr_stop.out" 2>&1
     rc=$?
     assert_eq "1" "$rc" "the swap stop still returns non-zero with attribution active"
@@ -2829,16 +2851,28 @@ test_recovery_waits_out_a_saturated_host() {
     assert_says "$OUT/rw-load.out" "load 80 on 18 cores is over the 1.5x host-load cap" "the load is named"
 }
 
-test_recovery_waits_out_swap_over_its_ceiling() {
-    echo "test: swap over the boundary's ceiling is not a recovered host, whatever else reads fine"
+test_recovery_applies_the_same_swap_rule() {
+    echo "test: recovery accepts stale swap and waits out pressure or growth"
     local rc
     reset_state
     rm -f "$HOST_JETSAM_DIR"/*
     echo "20" > "$RW_AVAIL"
-    drive_recovery "$OUT/rw-swap.out" HOST_SWAP_USED_GB_OVERRIDE=1.50 LUCIDOS_E2E_RECOVERY_WAIT_SECS=60
+    HOST_MEMORY_SWAP_BASELINE_GB=2.50
+
+    drive_recovery "$OUT/rw-stale.out" HOST_SWAP_USED_GB_OVERRIDE=2.50 LUCIDOS_E2E_RECOVERY_WAIT_SECS=60
     rc=$?
-    assert_eq "1" "$rc" "a host the next boundary would stop on swap does not recover"
-    assert_says "$OUT/rw-swap.out" "1.50 GB of swap in use, over the 1 GB limit" "the swap reading is named"
+    assert_eq "0" "$rc" "stale swap at normal pressure does not block recovery"
+
+    drive_recovery "$OUT/rw-swap.out" HOST_SWAP_USED_GB_OVERRIDE=2.50 HOST_PRESSURE_LEVEL_OVERRIDE=2 \
+        LUCIDOS_E2E_RECOVERY_WAIT_SECS=60
+    rc=$?
+    assert_eq "1" "$rc" "high swap under warning pressure blocks recovery"
+    assert_says "$OUT/rw-swap.out" "2.50 GB of swap is in use, over the 1 GB limit while pressure is warn or worse" "the recovery log names the pressure arm"
+
+    drive_recovery "$OUT/rw-growth.out" HOST_SWAP_USED_GB_OVERRIDE=3.51 LUCIDOS_E2E_RECOVERY_WAIT_SECS=60
+    rc=$?
+    assert_eq "1" "$rc" "growth above the run-start ceiling blocks recovery"
+    assert_says "$OUT/rw-growth.out" "swap grew by 1.01 GB" "the recovery log names the growth arm"
 }
 
 test_a_recovery_that_lands_past_the_deadline_does_not_resume() {
@@ -3004,6 +3038,7 @@ test_the_workspace_counts_read_apps_files_and_commits() {
 
 test_the_old_ceiling_no_longer_stops_a_healthy_host
 test_tonights_reading_runs_on
+test_stale_swap_at_normal_pressure_does_not_stop
 test_swap_over_the_limit_stops
 test_swap_at_the_limit_does_not_stop
 test_swap_wins_when_all_are_over
@@ -3084,7 +3119,7 @@ test_compressor_uses_the_reported_page_size
 test_available_sums_free_speculative_purgeable_filebacked
 test_start_records_the_baseline_and_states_the_thresholds
 test_the_swap_stop_calls_itself_measured_distress
-test_the_compressor_stop_says_the_host_was_never_in_trouble
+test_the_compressor_stop_reports_swap
 test_the_backstop_stop_does_not_clear_a_host_it_could_not_read
 test_stop_report_is_silent_on_a_run_that_finished
 test_stop_report_states_what_this_run_itself_cost
@@ -3120,7 +3155,7 @@ test_the_workspace_counts_read_apps_files_and_commits
 
 test_an_unreadable_engine_pid_still_gives_a_baseline
 test_a_label_with_no_value_is_refused
-test_recovery_waits_out_swap_over_its_ceiling
+test_recovery_applies_the_same_swap_rule
 test_a_recovery_that_lands_past_the_deadline_does_not_resume
 echo ""
 echo "Passed: $PASS  Failed: $FAIL  Skipped: $SKIPPED"

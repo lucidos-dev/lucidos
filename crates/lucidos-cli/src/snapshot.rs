@@ -28,7 +28,7 @@ pub(crate) enum Action {
         /// Must equal --workspace; binds admission to the intended workspace.
         #[arg(long)]
         expected_workspace_id: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         reason: Option<String>,
         /// Poll this restore's gateway journal until it reaches a terminal phase.
         #[arg(long)]
@@ -51,7 +51,7 @@ pub(crate) enum Action {
         json: bool,
     },
     Create {
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         label: Option<String>,
         #[arg(long)]
         keep: bool,
@@ -371,10 +371,16 @@ mod tests {
             "example",
             "--expected-workspace-id",
             "example",
+            "--reason",
+            "--wait",
             "--wait",
         ])
         .unwrap();
-        assert!(matches!(probe.action, Action::Restore { wait: true, .. }));
+        let Action::Restore { reason, wait, .. } = probe.action else {
+            panic!("expected snapshot restore");
+        };
+        assert_eq!(reason.as_deref(), Some("--wait"));
+        assert!(wait);
     }
 
     #[test]

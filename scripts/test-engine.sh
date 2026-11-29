@@ -34,8 +34,9 @@
 #   ./scripts/test-engine.sh --engine        # orchestration library only
 #   ./scripts/test-engine.sh --core          # core library only
 #   ./scripts/test-engine.sh --agents        # agent API library only
-#   ./scripts/test-engine.sh --package <name> # only the named libraries (repeatable)
+#   ./scripts/test-engine.sh --package <name> # only the named packages (repeatable)
 #                                             # with a suite flag, adds to that suite
+#   ./scripts/test-engine.sh --package-targets # include executable and integration tests
 #   ./scripts/test-engine.sh --full           # full library and executable package suites
 #   ./scripts/test-engine.sh --fresh          # recreate the test DB container first
 #   ./scripts/test-engine.sh -- <cargo args>  # everything after -- is appended to
@@ -70,9 +71,10 @@ source "$SCRIPT_DIR/lib/pg_ready.sh"
 # only throwaway test databases, and it listens on loopback alone.
 TEST_PG_PASSWORD="lucidos"
 PG_CONTAINER="lucidos-pg-test"
-PG_PORT="${LUCIDOS_TEST_PG_PORT:-5510}"  # off the 5432+ workspace range on purpose
+PG_PORT="${LUCIDOS_TEST_PG_PORT:-5510}"  # apart from the shared workspace Postgres on purpose
 
 FULL=0
+PACKAGE_TARGETS=0
 SUITE=
 FRESH=0
 PASSTHRU=()
@@ -84,6 +86,7 @@ while [ $# -gt 0 ]; do
         --engine) SUITE=engine; shift ;;
         --agents) SUITE=agents; shift ;;
         --full)  FULL=1; shift ;;
+        --package-targets) PACKAGE_TARGETS=1; shift ;;
         --package) EXTRA_PACKAGES+=("${2:?--package needs a package name}"); shift 2 ;;
         --fresh) FRESH=1; shift ;;
         --)      shift; PASSTHRU=("$@"); break ;;
@@ -306,7 +309,9 @@ if [ "${#PACKAGES[@]}" -eq 0 ]; then
     exit 2
 fi
 TEST_ARGS=(--no-fail-fast --lib)
-[ "$FULL" != 1 ] || TEST_ARGS=()
+if [ "$FULL" = 1 ] || [ "$PACKAGE_TARGETS" = 1 ]; then
+    TEST_ARGS=()
+fi
 echo "[test] cargo test --locked ${PACKAGES[*]} ${TEST_ARGS[*]-}"
 "$SLOT" --label "engine test build" -- \
     cargo test --locked --no-run "${PACKAGES[@]}" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"}

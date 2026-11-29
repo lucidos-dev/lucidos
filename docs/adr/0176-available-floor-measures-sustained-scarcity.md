@@ -8,6 +8,8 @@
   here still holds, unweakened.
 - **Date**: 2026-09-08
 
+The standalone swap stop is superseded by [ADR 0839](0839-e2e-swap-growth.md).
+
 ## Context
 
 ADR 0175 replaced the compressor cap with four stops in

@@ -25,11 +25,13 @@ const SHELL_MODULES = [
   '/src/components/chat/EventConditionPopover.tsx',
   '/src/components/chat/FrontendPreviewSection.tsx',
   '/src/components/chat/HandedOffCard.tsx',
+  '/src/components/chat/HookQuestionBody.tsx',
   '/src/components/chat/MentionSuggestions.tsx',
   '/src/components/chat/MessageRoutePanel.tsx',
   '/src/components/chat/MicrophonePicker.tsx',
   '/src/components/chat/RungControl.tsx',
   '/src/components/chat/RungPicker.tsx',
+  '/src/components/chat/SearchableChoiceBody.tsx',
   '/src/components/chat/StepDetailModal.tsx',
   '/src/components/chat/StepRecallList.tsx',
   '/src/components/chat/SuccessorCard.tsx',
@@ -87,6 +89,7 @@ const SHELL_MODULES = [
   '/src/components/layout/Drawer.tsx',
   '/src/components/layout/EngineBuildLogModal.tsx',
   '/src/components/layout/InlineForm.tsx',
+  '/src/components/picker/GatewaySwitcher.tsx',
   '/src/components/picker/PairingGate.tsx',
   '/src/components/picker/PairingScanner.tsx',
   '/src/components/plugins/AddOfficialMarketplaceButton.tsx',
@@ -245,7 +248,7 @@ export function assertSmallLazyChunks(bundle: Record<string, Chunk | { type: 'as
     }
     if (firstPaint.has(chunk.fileName)) {
       const heavy = chunk.moduleIds.filter(id => !id.endsWith('?url')
-        && /\/node_modules\/(?:marked|dompurify|highlight\.js|jsqr|mermaid)\//.test(id));
+        && /\/node_modules\/(?:marked|dompurify|highlight\.js|jsqr|mermaid|@xterm)\//.test(id));
       if (heavy.length) {
         throw new Error(`Heavy library promoted into first paint: ${chunk.fileName}: ${heavy.join(', ')}`);
       }

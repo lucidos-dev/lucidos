@@ -2,6 +2,7 @@
   "description": "Facts missing. Thread A never posted HardeningStarted and no build or activation came after it landed, so Hardening is unknown and the change is not Live. Thread B is Live with no build completion, so its switch wait has no start.",
   "observed_at": "2026-11-02T14:00:00Z",
   "events": [
+    {"seq": 5, "at": "2026-11-02T09:00:00Z", "type": "EngineVersionActivated", "thread": null, "data": {"build_id": "0000000000"}},
     {"seq": 1, "at": "2026-11-02T09:00:00Z", "type": "PlanStarted", "thread": "thread-a", "data": {"kind": "implementation"}},
     {"seq": 2, "at": "2026-11-02T09:10:00Z", "type": "PlanProposed", "thread": "thread-a", "data": {"kind": "implementation"}},
     {"seq": 3, "at": "2026-11-02T09:15:00Z", "type": "PlanApproved", "thread": "thread-a", "data": {"kind": "implementation", "scope": "implement"}},

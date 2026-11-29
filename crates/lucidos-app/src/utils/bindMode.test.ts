@@ -58,22 +58,14 @@ describe('isValidIp', () => {
 
 describe('draftFromBind', () => {
   it('seeds the draft from the saved value, so it opens on what is stored', () => {
-    expect(draftFromBind('all', true)).toEqual({ mode: 'all', address: '', inherit: true });
-    expect(draftFromBind('loopback', false)).toEqual({
-      mode: 'loopback',
-      address: '',
-      inherit: false,
-    });
-    expect(draftFromBind('100.64.0.1', true)).toEqual({
-      mode: 'address',
-      address: '100.64.0.1',
-      inherit: true,
-    });
+    expect(draftFromBind('all')).toEqual({ mode: 'all', address: '' });
+    expect(draftFromBind('loopback')).toEqual({ mode: 'loopback', address: '' });
+    expect(draftFromBind('100.64.0.1')).toEqual({ mode: 'address', address: '100.64.0.1' });
   });
 
   it('round-trips through toBindValue, so an untouched draft saves what it loaded', () => {
     for (const bind of ['loopback', 'all', '100.64.0.1']) {
-      const d = draftFromBind(bind, true);
+      const d = draftFromBind(bind);
       expect(toBindValue(d.mode, d.address)).toBe(bind);
     }
   });
@@ -82,35 +74,24 @@ describe('draftFromBind', () => {
 describe('bindDraftMatchesSaved', () => {
   it('a freshly seeded draft matches, so Save has nothing to offer on open', () => {
     for (const bind of ['loopback', 'all', '100.64.0.1']) {
-      expect(bindDraftMatchesSaved(draftFromBind(bind, true), bind, true)).toBe(true);
+      expect(bindDraftMatchesSaved(draftFromBind(bind), bind)).toBe(true);
     }
   });
 
-  it('detects a changed mode, address, or inherit flag', () => {
-    expect(bindDraftMatchesSaved(draftFromBind('loopback', true), 'all', true)).toBe(false);
-    expect(bindDraftMatchesSaved(draftFromBind('100.64.0.2', true), '100.64.0.1', true)).toBe(
-      false,
-    );
-    expect(bindDraftMatchesSaved(draftFromBind('all', false), 'all', true)).toBe(false);
+  it('detects a changed mode or address', () => {
+    expect(bindDraftMatchesSaved(draftFromBind('loopback'), 'all')).toBe(false);
+    expect(bindDraftMatchesSaved(draftFromBind('100.64.0.2'), '100.64.0.1')).toBe(false);
   });
 
   it('normalizes both sides, so case and whitespace alone are not a change', () => {
-    expect(bindDraftMatchesSaved({ mode: 'all', address: '', inherit: true }, 'ALL', true)).toBe(
+    expect(bindDraftMatchesSaved({ mode: 'all', address: '' }, 'ALL')).toBe(true);
+    expect(bindDraftMatchesSaved({ mode: 'address', address: ' 100.64.0.1 ' }, '100.64.0.1')).toBe(
       true,
     );
-    expect(
-      bindDraftMatchesSaved(
-        { mode: 'address', address: ' 100.64.0.1 ', inherit: true },
-        '100.64.0.1',
-        true,
-      ),
-    ).toBe(true);
   });
 
   it('ignores address text in the modes that do not use it', () => {
-    expect(
-      bindDraftMatchesSaved({ mode: 'all', address: '100.64.0.1', inherit: true }, 'all', true),
-    ).toBe(true);
+    expect(bindDraftMatchesSaved({ mode: 'all', address: '100.64.0.1' }, 'all')).toBe(true);
   });
 });
 

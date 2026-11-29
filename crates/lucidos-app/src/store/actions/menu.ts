@@ -68,6 +68,11 @@ export function landOnAccountsWithOverlay(overlay: PanelOverlay): void {
   revealContentPane();
 }
 
+export function openPiSettings(): void {
+  settingsScrollTarget.value = 'coding-agents:pi';
+  openSettingsSubview('coding-agents');
+}
+
 export function openProviderSettings(): void {
   openSettingsSubview('providers');
 }
@@ -80,6 +85,11 @@ export function openProviderBlock(provider: string): void {
 export function openCodingAgentAutoAnswerSettings(): void {
   settingsScrollTarget.value = 'permissions:coding-agent-auto-answer';
   openSettingsSubview('permissions');
+}
+
+export function openMaintenanceSettings(): void {
+  settingsScrollTarget.value = 'system:maintenance';
+  openSettingsSubview('system-overview');
 }
 
 export function openCommandJudgeModelSettings(): void {

@@ -1,11 +1,3 @@
-//! The *context ceiling* (ADR 0629): the context size at which a coding-agent
-//! session hands off to a *successor session*, whatever its flow says.
-//!
-//! One parser and one wire form for every layer: the workspace preference
-//! `coding_agent_context_ceiling`, a trigger's `context_ceiling`, the
-//! `ContextCeilingSet` event, the HTTP route and the CLI. The wire form is
-//! `off`, a size such as `300k`, or a window share such as `30%`.
-
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -18,13 +10,11 @@ use crate::engine::handoff_state::SessionReading;
 
 pub use crate::engine::thread_events::{CeilingCrossing, CeilingSource, ContextCeiling};
 
-/// What the route answers an agent that tries to raise a ceiling.
 pub const RAISE_NEEDS_A_PERSON: &str = "ceiling-raise-needs-a-person";
 
-/// The longest parent chain [`thread_ceiling`] walks.
 const MAX_ANCESTRY_HOPS: i32 = 16;
 
-/// The thread's own ceiling, else the one its parent held when it spawned the
+/// INVARIANT: The thread's own ceiling, else the one its parent held when it spawned the
 /// thread, and so on up the chain. `None` means the thread follows the
 /// workspace preference. A parent's later change never reaches a child,
 /// because each hop reads only events before the child's first.
@@ -58,7 +48,6 @@ pub async fn thread_ceiling(
     Ok(raw.and_then(|r| ContextCeiling::parse(&r).ok()))
 }
 
-/// The workspace's ceiling for a thread that sets none.
 pub async fn workspace_ceiling(pool: &PgPool) -> ContextCeiling {
     let raw = crate::core::prefs::CODING_AGENT_CONTEXT_CEILING
         .read(pool)
@@ -66,8 +55,6 @@ pub async fn workspace_ceiling(pool: &PgPool) -> ContextCeiling {
     ContextCeiling::parse(&raw).expect("the catalog validates every value it resolves to")
 }
 
-/// The ceiling in force on a thread: its own or inherited one, else the
-/// workspace's.
 pub async fn ceiling_of(pool: &PgPool, thread_id: Uuid) -> Result<ContextCeiling, sqlx::Error> {
     Ok(match thread_ceiling(pool, thread_id).await? {
         Some(ceiling) => ceiling,
@@ -75,24 +62,20 @@ pub async fn ceiling_of(pool: &PgPool, thread_id: Uuid) -> Result<ContextCeiling
     })
 }
 
-/// Who sets a ceiling: a person, or an agent from the thread it runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CeilingSetter {
     Person,
     Agent(Option<Uuid>),
 }
 
-/// Why a setter may not write a ceiling: a reason slug and the words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CeilingRefusal {
     pub reason: &'static str,
     pub message: String,
 }
 
-/// What the setter is told about a thread outside its reach.
 pub const OUT_OF_REACH: &str = "ceiling-thread-out-of-reach";
 
-/// What [`set_ceiling`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CeilingSet {
     Set,
@@ -110,8 +93,6 @@ fn raise_refusal(ceiling: ContextCeiling, over: ContextCeiling, whose: &str) -> 
     }
 }
 
-/// Refuse a ceiling an agent may not write on a trigger: one above the
-/// workspace's. A person's passes.
 pub async fn refuse_trigger_ceiling(
     pool: &PgPool,
     setter: CeilingSetter,
@@ -126,9 +107,6 @@ pub async fn refuse_trigger_ceiling(
         .then(|| raise_refusal(ceiling, workspace, "the workspace's"))
 }
 
-/// Set a thread's ceiling for `setter`. A person may set any value. An agent
-/// may lower its own thread's, and set a direct child's at or below both the
-/// child's and its own.
 pub async fn set_ceiling(
     bus: &super::event_bus::EventBus,
     setter: CeilingSetter,
@@ -194,7 +172,6 @@ async fn refuse_agent(
     Ok(None)
 }
 
-/// Delivery facts for this session's durable crossing.
 pub(crate) async fn ceiling_facts(
     pool: &PgPool,
     thread_id: Uuid,
@@ -224,7 +201,7 @@ pub(crate) async fn ceiling_facts(
     })
 }
 
-/// Record the first crossing after a main-session capture. Delivery waits separately.
+/// INVARIANT: Record the first crossing after a main-session capture. Delivery waits separately.
 /// The caller serializes captures within the session and excludes restored usage.
 pub async fn record_capture_crossing(
     bus: &super::event_bus::EventBus,
@@ -268,7 +245,7 @@ pub async fn record_capture_crossing(
     Ok(())
 }
 
-/// The crossing `thread_id`'s current session recorded, while the session is
+/// INVARIANT: The crossing `thread_id`'s current session recorded, while the session is
 /// still past the ceiling in force now. The size is its newest reading, never
 /// below the crossing, so a raise the session has outgrown still binds. Only a
 /// person raises a ceiling, so `None` after a recorded crossing means a person
@@ -300,7 +277,7 @@ pub async fn past_ceiling(
     Ok(ceiling.is_some_and(|c| size > c).then_some(reached))
 }
 
-/// Whether the latest ceiling re-entry reached this session before its turn ended.
+/// INVARIANT: Whether the latest ceiling re-entry reached this session before its turn ended.
 /// Missing evidence never authorizes starting a successor without input.
 pub async fn reentry_cut_turn_short(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(&format!(
@@ -327,10 +304,6 @@ pub async fn reentry_cut_turn_short(pool: &PgPool, thread_id: Uuid) -> Result<bo
     .await
 }
 
-/// Whether a *handoff checkpoint* run on `thread_id` hands off for its context
-/// ceiling, whatever the estimate says. It does once the current session
-/// recorded a crossing nothing raised, or mid-turn once its reading tops the
-/// ceiling in force. A thread a handoff refuses never does.
 pub(crate) async fn checkpoint_past_ceiling(
     pool: &PgPool,
     thread_id: Uuid,
@@ -351,9 +324,6 @@ pub(crate) async fn checkpoint_past_ceiling(
         .is_some())
 }
 
-/// Record the brief handoff a session past its ceiling owes: it reached the
-/// ceiling, nothing raised it, and no handoff is pending. `false` when none
-/// was owed. The successor session starts on the thread's next input.
 pub(crate) async fn record_ceiling_brief(
     bus: &super::event_bus::EventBus,
     thread_id: Uuid,
@@ -375,7 +345,7 @@ pub(crate) async fn record_ceiling_brief(
     {
         return Ok(false);
     }
-    // The next input always follows the brief into the first message.
+    // INVARIANT: The next input always follows the brief into the first message.
     let brief = handoff_brief(
         thread_id,
         BriefCause::NoNarrative,
@@ -404,32 +374,21 @@ pub(crate) async fn record_ceiling_brief(
     Ok(record == crate::engine::handoff_state::HandoffRecord::Recorded)
 }
 
-/// A ceiling handoff waiting for the thread's next input, as the composer card
-/// shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CeilingHandoff {
     pub opening: super::thread_events::HandoffOpening,
     pub crossing: CeilingCrossing,
-    /// The session's size: its newest reading, never below the crossing.
     #[serde(skip)]
     pub size: u64,
-    /// The ceiling *Return to the old session* sets, in tokens. `None` when
-    /// the window cap keeps every ceiling at or under the session's size.
     pub raises_to: Option<u64>,
 }
 
-/// The ceiling that lets a session of `size` tokens carry on: its size plus
-/// the Successor card's hold, in whole thousands. `None` when the window cap
-/// keeps it at or under `size`.
 fn return_ceiling(size: u64, window: Option<u64>) -> Option<u64> {
     let raised = (size + OFFER_DECLINE_HOLD_TOKENS).div_ceil(1_000) * 1_000;
     let effective = ContextCeiling::Tokens(raised).effective(window)? / 1_000 * 1_000;
     (effective > size).then_some(effective)
 }
 
-/// `thread_id`'s pending handoff, when it is a ceiling handoff that waits for
-/// the next input. The size is the session's newest reading, never below the
-/// crossing.
 pub async fn pending_ceiling_handoff(
     pool: &PgPool,
     thread_id: Uuid,
@@ -452,21 +411,16 @@ pub async fn pending_ceiling_handoff(
     }))
 }
 
-/// What [`withdraw_ceiling_handoff`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Withdrawal {
-    /// The handoff is withdrawn, and the thread's ceiling is now this many
-    /// tokens.
     Withdrawn(u64),
     NeedsAPerson,
     NoCeilingHandoff,
-    /// The window cap keeps every ceiling under the session's size.
     CannotRaise,
-    /// A run holds the thread, so the successor session is already starting.
     Starting,
 }
 
-/// *Return to the old session*: withdraw `thread_id`'s pending ceiling
+/// INVARIANT: *Return to the old session*: withdraw `thread_id`'s pending ceiling
 /// handoff, and raise its ceiling past the session's size first. A person
 /// only. The raise lands first, so a failure between the two leaves a handoff
 /// that still stands.
@@ -512,8 +466,6 @@ pub async fn withdraw_ceiling_handoff(
         meta: meta.clone(),
     })
     .await?;
-    // A return is a *Stay here*: the Successor card holds back until the
-    // session grows past it.
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::SuccessorOfferDeclined {
@@ -533,9 +485,6 @@ pub async fn withdraw_ceiling_handoff(
 }
 
 impl super::LucidosEngine {
-    /// Record the brief handoff `thread_id` owes for its context ceiling, if
-    /// it owes one ([`record_ceiling_brief`]). Runs where a ceiling re-entry
-    /// turn ends, and where a real spawn claims the thread after a restart.
     pub async fn settle_owed_ceiling_handoff(&self, thread_id: Uuid) {
         match past_ceiling(self.pool(), thread_id).await {
             Ok(Some(_)) => {}
@@ -556,8 +505,17 @@ impl super::LucidosEngine {
                 return;
             }
         };
+        let Ok(coding_agent) = self
+            .thread_coding_agent(thread_id)
+            .await
+            .inspect_err(|error| {
+                log_legacy!("[ContextCeiling] Backend lookup for {thread_id}: {error}")
+            })
+        else {
+            return;
+        };
         let implementer = crate::engine::Implementer {
-            coding_agent: self.thread_coding_agent(thread_id).await,
+            coding_agent,
             model,
             reasoning_effort,
         };
@@ -577,7 +535,6 @@ impl super::LucidosEngine {
     }
 }
 
-/// The recorded crossing due for delivery. A failed read sends nothing.
 pub async fn ceiling_crossing(
     pool: &PgPool,
     thread_id: Uuid,
@@ -596,7 +553,6 @@ pub async fn ceiling_crossing(
     }
 }
 
-/// A later hold invalidates an approval still waiting for a safe boundary.
 pub async fn recheck_ceiling_approval(
     bus: &super::event_bus::EventBus,
     thread_id: Uuid,
@@ -607,7 +563,6 @@ pub async fn recheck_ceiling_approval(
     }
 }
 
-/// Prepare a safe steer. A refusal to steer leaves the debt for the turn end.
 pub async fn ceiling_steer(
     bus: &super::event_bus::EventBus,
     thread_id: Uuid,
@@ -650,7 +605,6 @@ pub async fn ceiling_steer(
     }
 }
 
-/// Record the re-entry anchor after the durable crossing, then return its input.
 pub async fn record_ceiling_reentry(
     bus: &super::event_bus::EventBus,
     thread_id: Uuid,
@@ -668,7 +622,6 @@ fn ceiling_meta() -> super::thread_events::EventMeta {
     }
 }
 
-/// Record that the session crossed its ceiling, so it owes a handoff.
 pub async fn record_ceiling_reached(
     bus: &super::event_bus::EventBus,
     thread_id: Uuid,
@@ -689,8 +642,6 @@ pub async fn record_ceiling_reached(
     Ok(())
 }
 
-/// The ceiling re-entry for a live session. Its `PromptInjected` anchor
-/// starts its exchange.
 pub(crate) async fn ceiling_reentry_input(
     bus: &super::event_bus::EventBus,
     thread_id: Uuid,
@@ -722,8 +673,6 @@ pub(crate) async fn ceiling_reentry_input(
 }
 
 impl super::LucidosEngine {
-    /// Copy the firing trigger's ceiling onto its thread, through
-    /// [`copy_trigger_ceiling`].
     pub async fn copy_trigger_ceiling(&self, thread_id: Uuid, trigger_id: &str) {
         let ceiling = self
             .trigger_configs
@@ -742,7 +691,7 @@ impl super::LucidosEngine {
     }
 }
 
-/// Record a trigger's ceiling on a thread it fired, once. A thread that
+/// INVARIANT: Record a trigger's ceiling on a thread it fired, once. A thread that
 /// already holds a `ContextCeilingSet` keeps it, so a continuing fire never
 /// undoes a person's raise.
 pub(crate) async fn copy_trigger_ceiling(
@@ -772,8 +721,6 @@ pub(crate) async fn copy_trigger_ceiling(
     Ok(())
 }
 
-/// The *ceiling re-entry*: what a session past its *context ceiling* is told
-/// at its next safe boundary (ADR 0629).
 pub fn ceiling_reentry_prompt(crossing: crate::engine::context_ceiling::CeilingCrossing) -> String {
     let thousands = |tokens: u64| tokens.div_ceil(1_000);
     let sections = crate::engine::handoff_state::NARRATIVE_SECTIONS.join(", ");
@@ -783,8 +730,9 @@ pub fn ceiling_reentry_prompt(crossing: crate::engine::context_ceiling::CeilingC
          Stop the step you are on at a safe point. Leave running background tasks alone; \
          the successor inherits them.\n\n\
          1. Commit any finished work.\n\
-         2. Write a handoff narrative to a file. Give it these markdown headings: {sections}.\n\
-         3. Run `lucidos successor start --narrative <file>`, then end your turn.\n\n\
+         2. Write the handoff narrative to `.lucidos/handoff.md` in the current worktree.\n\
+         Give it these markdown headings: {sections}.\n\
+         3. Run `lucidos successor start --narrative .lucidos/handoff.md`, then end your turn.\n\n\
          Ask no question in this turn. The fresh session reads your narrative first.",
         thousands(crossing.context_tokens),
         thousands(crossing.ceiling),
@@ -897,7 +845,6 @@ mod tests {
         assert!(!ContextCeiling::Off.raises(ContextCeiling::Off, None));
         assert!(!k(200_000).raises(ContextCeiling::WindowShare(30), WINDOW_1M));
         assert!(k(400_000).raises(ContextCeiling::WindowShare(30), WINDOW_1M));
-        // With no window a mixed comparison is unknown, so it is a raise.
         assert!(k(200_000).raises(ContextCeiling::WindowShare(30), None));
     }
 
@@ -923,7 +870,6 @@ mod tests {
             .expect("emit");
         }
 
-        /// I8: a thread that sets none follows the workspace preference live.
         #[tokio::test]
         async fn unset_thread_follows_the_preference() {
             let (pool, db) = setup_test_db().await;
@@ -957,8 +903,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I8: a child takes the ceiling its parent held at spawn, and a later
-        /// change on the parent never reaches it. A grandchild inherits the same.
         #[tokio::test]
         async fn child_ceiling_frozen_at_spawn() {
             let (pool, db) = setup_test_db().await;
@@ -989,14 +933,10 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// A trigger's ceiling lands on its fired thread once, and never over
-        /// one the thread already holds.
         #[tokio::test]
         async fn trigger_ceiling_copied_at_fire() {
             let (pool, db) = setup_test_db().await;
             let (bus, _rx) = EventBus::new(pool.clone());
-            // A fired thread is a Chat thread; its coding-agent children
-            // inherit the copy at spawn.
             let fired = seed_chat_thread(&bus, "fire").await;
             copy_trigger_ceiling(&bus, fired, ContextCeiling::Tokens(200_000))
                 .await
@@ -1041,7 +981,6 @@ mod tests {
                 .unwrap()
         }
 
-        /// I7: a person sets any value, and an unknown thread is named.
         #[tokio::test]
         async fn ceiling_raise_by_a_person_is_allowed() {
             let (pool, db) = setup_test_db().await;
@@ -1067,8 +1006,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I7: an agent lowers its own ceiling, and never raises it or turns
-        /// it off.
         #[tokio::test]
         async fn an_agent_lowers_its_own_ceiling_and_never_raises_it() {
             let (pool, db) = setup_test_db().await;
@@ -1092,8 +1029,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I7: a child's ceiling goes no higher than the child's or its
-        /// parent's own. Any other thread is out of reach.
         #[tokio::test]
         async fn a_child_ceiling_is_capped_at_the_parent() {
             let (pool, db) = setup_test_db().await;
@@ -1101,7 +1036,6 @@ mod tests {
             let parent = seed_coding_thread(&bus, None).await;
             let child = seed_coding_thread(&bus, Some(parent)).await;
             let stranger = seed_coding_thread(&bus, None).await;
-            // Lowered after the spawn, so the child still holds 300k.
             set(&bus, parent, ContextCeiling::Tokens(200_000)).await;
             let agent = CeilingSetter::Agent(Some(parent));
             refused(
@@ -1298,8 +1232,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I2: a session opened after the crossing starts over: its own first
-        /// turn, and no crossing yet.
         #[tokio::test]
         async fn a_new_session_starts_the_ceiling_over() {
             let (pool, db) = setup_test_db().await;
@@ -1340,8 +1272,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I16: a card this session left open holds the ceiling off. One an
-        /// older session left unanswered does not.
         #[tokio::test]
         async fn only_this_sessions_open_card_holds_the_ceiling_off() {
             let (pool, db) = setup_test_db().await;
@@ -1479,8 +1409,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// A hold keeps the ceiling steer from starting work, and drops an
-        /// approval that waited for a safe boundary. It raises no card.
         #[tokio::test]
         async fn a_hold_withholds_the_ceiling_steer() {
             let (pool, db) = setup_test_db().await;
@@ -1546,7 +1474,6 @@ mod tests {
                         crate::engine::thread_events::SessionStart::OnNextInput
                     }
                 );
-                // The narrative turn ending later does not change the delivery.
                 insert(&pool, thread, "CodingAgentIdled", serde_json::json!({})).await;
                 assert_eq!(reentry_cut_turn_short(&pool, thread).await.unwrap(), cut);
                 insert(
@@ -1561,9 +1488,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// The crossing is recorded before the re-entry, so a session that
-        /// dies unread still owes its handoff. The re-entry is the engine's,
-        /// and names the six narrative sections.
         #[tokio::test]
         async fn the_crossing_is_recorded_before_the_reentry() {
             let (pool, db) = setup_test_db().await;
@@ -1605,7 +1529,9 @@ mod tests {
             assert_eq!(input.user_origin(), None);
             assert!(!input.kind.writes_prompt_sent());
             assert!(input.text.contains("335k") && input.text.contains("300k"));
-            assert!(input.text.contains("lucidos successor start --narrative"));
+            assert!(input
+                .text
+                .contains("lucidos successor start --narrative .lucidos/handoff.md"));
             for section in crate::engine::handoff_state::NARRATIVE_SECTIONS {
                 assert!(input.text.contains(section), "{section}");
             }
@@ -1613,7 +1539,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I7: on a trigger, an agent sets a ceiling up to the workspace's.
         #[tokio::test]
         async fn an_agent_sets_no_trigger_ceiling_above_the_workspace() {
             let (pool, db) = setup_test_db().await;
@@ -1634,8 +1559,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// A coding thread whose current session reached the default 300k
-        /// ceiling at 400k.
         async fn past_the_ceiling(pool: &PgPool, bus: &EventBus) -> Uuid {
             let thread = seed_coding_thread(bus, None).await;
             turn_at(pool, thread, 400_000, None).await;
@@ -1670,8 +1593,6 @@ mod tests {
                 .unwrap()
         }
 
-        /// I3: a session stays past its ceiling until a person raises it
-        /// above its size. A lower value, or one it outgrows, keeps it past.
         #[tokio::test]
         async fn only_a_raise_above_its_size_ends_past_the_ceiling() {
             let (pool, db) = setup_test_db().await;
@@ -1700,9 +1621,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I4, I5, I6: a re-entry that ended without a handoff gets a brief
-        /// one, once. Its successor session waits for the next input, and its
-        /// opening lists the running work.
         #[tokio::test]
         async fn a_reentry_without_a_handoff_ends_in_a_brief() {
             let (pool, db) = setup_test_db().await;
@@ -1728,8 +1646,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I4: a narrative handoff owes no brief. A Stop that withdrew it
-        /// does, and a thread no handoff may leave gets neither.
         #[tokio::test]
         async fn a_brief_only_where_no_handoff_stands_and_one_may() {
             let (pool, db) = setup_test_db().await;
@@ -1785,8 +1701,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I10: a ceiling handoff is no checkpoint run, so the estimate's
-        /// history gains no sample from it.
         #[tokio::test]
         async fn ceiling_handoff_adds_no_sample() {
             let (pool, db) = setup_test_db().await;
@@ -1809,9 +1723,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// Decision 9: a checkpoint run past the ceiling hands off whatever
-        /// `pays` says, mid-turn before any crossing too. Under the ceiling,
-        /// after a raise, or on a thread no handoff may leave, it does not.
         #[tokio::test]
         async fn a_checkpoint_past_the_ceiling_hands_off_whatever_pays() {
             use crate::engine::handoff_estimate::{handoff_verdict, CheckpointRun};
@@ -1875,9 +1786,6 @@ mod tests {
                 .unwrap()
         }
 
-        /// I15: *Return to the old session* withdraws the ceiling handoff. It
-        /// raises the ceiling to the session's size plus 100k, so the session
-        /// is no longer past it. A second tap finds nothing.
         #[tokio::test]
         async fn withdraw_resumes_the_old_session() {
             use crate::engine::thread_events::HandoffOpening;
@@ -1945,8 +1853,6 @@ mod tests {
                 Withdrawal::NoCeilingHandoff
             );
             assert!(!brief(&bus, thread).await, "a raised session owes no brief");
-            // A ceiling handoff read past the ceiling before the return
-            // re-reads it under the lock.
             let stale = crate::engine::handoff_state::NewHandoff {
                 opening: HandoffOpening::Brief,
                 message: "brief".into(),
@@ -1968,8 +1874,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// I15, I7: only a person withdraws, and only a ceiling handoff. An
-        /// agent's attempt leaves the handoff standing.
         #[tokio::test]
         async fn withdraw_needs_a_person() {
             let (pool, db) = setup_test_db().await;
@@ -2001,8 +1905,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// A run that claimed the thread may already be starting the
-        /// successor, so the withdraw refuses and the handoff stands.
         #[tokio::test]
         async fn withdraw_refuses_once_a_run_holds_the_thread() {
             use crate::engine::session_claim::{claim_thread_for, ClaimFor};
@@ -2033,8 +1935,6 @@ mod tests {
             teardown_test_db(&db).await;
         }
 
-        /// A session above the window cap stays past any raise. So *Return to
-        /// the old session* is refused, and the handoff stands.
         #[tokio::test]
         async fn withdraw_refuses_a_session_above_the_window_cap() {
             let (pool, db) = setup_test_db().await;
@@ -2064,8 +1964,6 @@ mod tests {
         }
     }
 
-    /// The return ceiling clears the size by the hold, in whole `k`, and the
-    /// window cap may shorten it. One the cap keeps under the size is none.
     #[test]
     fn the_return_ceiling_clears_the_size() {
         assert_eq!(return_ceiling(352_400, WINDOW_1M), Some(453_000));

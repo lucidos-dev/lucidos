@@ -1,6 +1,14 @@
 const PY_ERROR_LINE_BUDGET: usize = 30;
 pub const PY_ERROR_BYTE_BUDGET: usize = 4096;
 
+/// A script that exited 0. `refusal_evidence` is set only under a trigger
+/// write scope: what the run left that may name a refused write.
+#[derive(Debug)]
+pub struct ScriptSuccess {
+    pub stdout: String,
+    pub refusal_evidence: Option<String>,
+}
+
 pub fn truncate_python_error(stderr: &str) -> String {
     clamp_to_byte_budget(trim_python_error_lines(stderr))
 }

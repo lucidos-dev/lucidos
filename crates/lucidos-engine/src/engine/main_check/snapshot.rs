@@ -1,17 +1,9 @@
-//! The main check as clients see it. `GET /api/v1/changes`, every
-//! `ChangesUpdated` frame and `GET /api/v1/main-check` carry it.
-//!
-//! The driver publishes it whenever it changes, so it is always the driver's
-//! own state. A restart starts it idle until recovery restores the check.
-
 use super::state::MainCheck;
 
 pub use crate::engine::thread_events::main_check::{
     MainCheckSnapshot, MainCheckState, MainRepairSnapshot, RepairState,
 };
 
-/// The snapshot of `check`. `unavailable` is why this checkout cannot run
-/// the check, and `run_url` is the running check's run once known.
 pub(crate) fn snapshot_of(
     check: &MainCheck,
     unavailable: Option<&str>,
@@ -98,7 +90,6 @@ mod tests {
         );
     }
 
-    /// A running check names its range, and its run once the run started.
     #[test]
     fn a_running_check_names_its_range_and_run() {
         let snapshot = snapshot_of(&running(), Some("no remote"), Some("https://r"));
@@ -110,8 +101,6 @@ mod tests {
         assert_eq!(snapshot.summary, None, "running outranks unavailable");
     }
 
-    /// Red names what failed and the thread fixing it. It outranks unavailable,
-    /// which only stops the next check.
     #[test]
     fn a_red_check_names_its_summary_and_fix_thread() {
         let mut check = running();
@@ -150,7 +139,6 @@ mod tests {
         assert_eq!(snapshot.to_sha.as_deref(), Some("b"));
     }
 
-    /// The wire shape clients read: snake_case states, absent empty fields.
     #[test]
     fn the_wire_shape_is_snake_case_and_omits_what_a_state_lacks() {
         let json = serde_json::to_value(MainCheckSnapshot::default()).unwrap();

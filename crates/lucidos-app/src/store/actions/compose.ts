@@ -550,7 +550,7 @@ export function startFreshDraft(source: ThreadMeta): void {
   unfocusThread();
   const scope = threadScope(source);
   if (scope) applyDestination(null, { kind: 'coding', scope });
-  updateComposeSelection(null, { codingAgent: source.codingAgent ?? 'claude-code' });
+  if (source.codingAgent) updateComposeSelection(null, { codingAgent: source.codingAgent });
   if (!carried) return;
   const threadId = prefillCompose(text);
   if (imageHashes.length > 0) updateCompose(threadId, { image_hashes: imageHashes });
@@ -671,6 +671,11 @@ export function rollBackFirstSend(
   threadId: string,
   sent: { text: string; imageHashes: string[]; mode: ComposeMode | null },
 ): void {
+  const thread = threadMap.value.get(threadId);
+  if (thread && thread.meta.messageCount > 0) {
+    appendMessagesToCompose(threadId, [sent]);
+    return;
+  }
   mutateThreadMeta(threadId, { state: 'composing' });
   const current = getDraft(threadId);
   const typedMeanwhile = current.text.trim().length > 0;

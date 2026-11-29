@@ -9,7 +9,7 @@ One part of `system-knowhow/triggers`, which lists every part.
 
 **`triggers(action="run", trigger_id)`.** That is the whole answer for a cron trigger. The CLI is `lucidos triggers run --id <uuid>`, the SDK is `lucidos.triggers.run(id)`, and the trigger's row in the panel has a **Run once** button. (Not to be confused with the Thread Queue panel's **Run now**, which force-admits an entry that is *already queued* and cannot create a fire.)
 
-**When you send the user to that button, link the TRIGGER, not the panel**: `[Nightly digest](trigger:<id>)`, with the id from `triggers(action="list")`. The link lands on the trigger's own row, with **Run once**, the pause toggle and the last-run status. `[Triggers](triggers)` only opens the list.
+Link the trigger itself so the user can reach **Run once** on its row.
 
 It is a real fire. It records `TriggerExecuted` / `TriggerCompleted` and updates the panel's `last_run` and OK/failed status. It runs under the trigger's own identity and program grants, and (for an `intent` run) its *trigger thread* and `go_to_review` routing. Downstream, nothing tells it apart from a scheduled fire. It returns once the run is admitted, not when the run finishes.
 

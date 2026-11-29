@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { DeepLinkTarget } from './notification-deeplink';
 
@@ -50,22 +51,31 @@ describe('a deep link repaints what it landed', () => {
     handleNavigationRequest.mockClear();
   });
 
-  it('repaints after routing a navigate tap', () => {
-    expect(dispatchDeepLink(navigateToApp)).toBe(true);
+  it('repaints after routing a navigate tap', async () => {
+    expect(dispatchDeepLink(navigateToApp, 'os-notification')).toBe(true);
     expect(handleNavigationRequest).toHaveBeenCalledTimes(1);
-    expect(repaintLandedContent).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(repaintLandedContent).toHaveBeenCalledTimes(1));
   });
 
-  it('repaints AFTER the navigation, never before it', () => {
-    dispatchDeepLink(navigateToApp);
+  it('repaints AFTER the navigation, never before it', async () => {
+    dispatchDeepLink(navigateToApp, 'os-notification');
+    expect(repaintLandedContent).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(repaintLandedContent).toHaveBeenCalledTimes(1));
     expect(handleNavigationRequest.mock.invocationCallOrder[0]).toBeLessThan(
       repaintLandedContent.mock.invocationCallOrder[0],
     );
   });
 
-  it('repaints after opening the notification detail', () => {
-    expect(dispatchDeepLink({ notification: NOTIF_ID, tap: { kind: 'modal' } })).toBe(true);
+  it('repaints after opening the notification detail', async () => {
+    expect(dispatchDeepLink({ notification: NOTIF_ID, tap: { kind: 'modal' } }, 'os-notification')).toBe(true);
     expect(viewNotification).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(repaintLandedContent).toHaveBeenCalledTimes(1));
+  });
+
+  it('routes an in-app notification without adding a cover', () => {
+    document.querySelectorAll('[data-notification-progress]').forEach(cover => cover.remove());
+    expect(dispatchDeepLink(navigateToApp)).toBe(true);
+    expect(document.querySelector('[data-notification-progress]')).toBeNull();
     expect(repaintLandedContent).toHaveBeenCalledTimes(1);
   });
 

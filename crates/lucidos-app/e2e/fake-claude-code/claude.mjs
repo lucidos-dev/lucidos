@@ -77,7 +77,7 @@ function flagValue(argv, name) {
   return at >= 0 ? argv[at + 1] : undefined;
 }
 
-export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_EFFORT, answer = replyTo, restricted = new Set()) {
+export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_EFFORT, answer = replyTo, restricted = new Set(), mcpServers = [], toolCallFor = () => undefined) {
   const sessionId = flagValue(argv, '--resume') ?? randomUUID();
   let model;
   let warning;
@@ -125,7 +125,7 @@ export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_E
       out.push({
         type: 'system', subtype: 'init', session_id: sessionId, model, cwd,
         claude_code_version: FAKE_VERSION, slash_commands: SLASH_COMMANDS, skills: [],
-        tools: [], mcp_servers: [], permissionMode: flagValue(argv, '--permission-mode') ?? 'default',
+        tools: [], mcp_servers: mcpServers, permissionMode: flagValue(argv, '--permission-mode') ?? 'default',
         apiKeySource: 'none', uuid: randomUUID(),
       });
     }
@@ -138,7 +138,14 @@ export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_E
     const text = answer(prompt, effort);
     const id = `msg_fake_${randomUUID().replaceAll('-', '')}`;
     const message = { model, id, type: 'message', role: 'assistant', usage };
+    const tool = toolCallFor(prompt);
+    const toolUseId = `toolu_fake_${randomUUID().replaceAll('-', '')}`;
+    const toolCall = tool === undefined ? [] : [
+      { type: 'assistant', session_id: sessionId, parent_tool_use_id: null, message: { ...message, id: `${id}_tool`, content: [{ type: 'tool_use', id: toolUseId, name: tool, input: {} }] } },
+      { type: 'user', session_id: sessionId, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: 'Authentication required', is_error: true }] } },
+    ];
     const reply = [
+      ...toolCall,
       { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'message_start', message: { ...message, content: [] } } },
       { type: 'assistant', session_id: sessionId, parent_tool_use_id: null, message: { ...message, content: [{ type: 'text', text }] } },
       { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage } },
@@ -173,13 +180,21 @@ export function createSession(argv, cwd, turnMs = DEFAULT_TURN_MS, effort = NO_E
   };
 }
 
-function main(argv) {
+export function main(argv, options = {}) {
+  if (argv[0] === 'auth' && argv[1] === 'status' && argv.includes('--json')) {
+    const loggedIn = process.env.FAKE_CLAUDE_LOGGED_OUT !== '1';
+    console.log(JSON.stringify({ loggedIn, apiProvider: 'firstParty' }));
+    process.exitCode = loggedIn ? 0 : 1;
+    return;
+  }
   if (argv.includes('--version')) {
     process.stdout.write(`${FAKE_VERSION} (Claude Code)\n`);
     return;
   }
   const turnMs = Number(process.env.FAKE_CLAUDE_CODE_TURN_MS ?? DEFAULT_TURN_MS);
   const answer = (prompt, effort) => {
+    const override = options.answer?.(prompt);
+    if (override !== undefined) return override;
     const fitRenderer = turnText(prompt).match(/Probe fit renderer: (\{[^\n]*\})/);
     if (fitRenderer) {
       const request = JSON.parse(fitRenderer[1]);
@@ -221,8 +236,9 @@ function main(argv) {
     });
     return result.status === 0 ? result.stdout.trim() : '{"verified":false}';
   };
+  const mcpServers = options.mcpServers ?? JSON.parse(process.env.FAKE_CLAUDE_MCP_SERVERS ?? '[]');
   const session = createSession(argv, process.cwd(), turnMs, process.env.CLAUDE_CODE_EFFORT_LEVEL ?? NO_EFFORT, answer,
-    restrictedModels(process.env.FAKE_CLAUDE_CODE_RESTRICTED_MODELS));
+    restrictedModels(process.env.FAKE_CLAUDE_CODE_RESTRICTED_MODELS), mcpServers, options.toolCall);
   const print = (lines) => { for (const line of lines) process.stdout.write(`${JSON.stringify(line)}\n`); };
   let turns = Promise.resolve();
   let interruptTurn = () => {};

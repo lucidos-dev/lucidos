@@ -1,37 +1,23 @@
-//! How well a search hit's title holds the query. The one definition behind
-//! thread search and every Search Everywhere category. The frontend's
-//! `titleMatch` mirrors it for the categories it answers itself, pinned by the
-//! generated `title-match-fixture.json`.
-
 use std::cmp::Ordering;
 
-/// Declared weakest first, so the derived `Ord` ranks an exact title above
+/// INVARIANT: Declared weakest first, so the derived `Ord` ranks an exact title above
 /// everything else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum TitleMatch {
-    /// The title does not hold the query. The hit matched somewhere else, such
-    /// as a path, a description or by meaning.
     None,
-    /// The query sits inside a word of the title, as in "TimeoutSettings".
     Phrase,
-    /// The query starts a word of the title, as in "Open settings".
     WordStart,
-    /// The title is the query.
     Exact,
 }
 
-/// A [`TitleMatch`] plus the query's share of the title. Within one level, a
-/// short title that is mostly the query beats a long one.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct TitleRank {
     pub(crate) level: TitleMatch,
-    /// Query length over title length, in characters. 0 when `level` is `None`.
     pub(crate) coverage: f64,
 }
 
 impl TitleRank {
-    /// Best first.
     pub fn best_first(a: &Self, b: &Self) -> Ordering {
         b.level
             .cmp(&a.level)
@@ -39,7 +25,6 @@ impl TitleRank {
     }
 }
 
-/// Case-insensitive, with whitespace runs collapsed.
 fn normalize(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -47,7 +32,7 @@ fn normalize(s: &str) -> String {
         .to_lowercase()
 }
 
-/// A word starts at the title's start or after a character that is not a
+/// INVARIANT: A word starts at the title's start or after a character that is not a
 /// letter or a digit. camelCase is deliberately not a word boundary.
 fn starts_a_word(title: &str, at: usize) -> bool {
     title[..at]

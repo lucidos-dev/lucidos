@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { panelOverlay, pinnedApps, credentials, environmentVariables, oauthAccounts, repositories, artifacts, marketplaceCatalog, marketplaceScanning, mcpServersVersion, webhooksVersion, eventHooksVersion, permissionGrantsVersion, memoryEntriesVersion } from '../store';
+import { panelOverlay, pinnedApps, credentials, environmentVariables, oauthAccounts, repositories, artifacts, marketplaceCatalog, marketplaceScanning, mcpServersVersion, webhooksVersion, eventHooksVersion, permissionGrantsVersion, memoryEntriesVersion, llmConfigured, triggerGroups } from '../store';
 import type { App, PluginInstallRequest, PluginInstallReceipt } from '../types';
 
 vi.mock('./apps', () => ({ loadApps: vi.fn() }));
@@ -12,9 +12,11 @@ vi.mock('./oauth', () => ({ loadOAuthAccounts: vi.fn(), handleOAuthAccountConnec
 vi.mock('./repositoriesLoader', () => ({ loadRepositories: vi.fn() }));
 vi.mock('./plugin-marketplaces', () => ({ pluginCatalogScanned: vi.fn(), refreshPluginCatalogAfterMutation: vi.fn() }));
 const mockCheckHealth = vi.fn();
+const mockListTriggerGroups = vi.fn();
 vi.mock('../../api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../api/client')>()),
   checkHealth: (...args: any[]) => mockCheckHealth(...args),
+  listTriggerGroups: () => mockListTriggerGroups(),
 }));
 vi.mock('./devices', async () => {
   const { signal } = await import('@preact/signals');
@@ -77,8 +79,10 @@ describe('processSSEForReferences', () => {
     devices.value = { status: 'not-loaded' };
     artifacts.value = { status: 'not-loaded' };
     marketplaceCatalog.value = { status: 'not-loaded' };
+    triggerGroups.value = { status: 'not-loaded' };
     vi.clearAllMocks();
     mockCheckHealth.mockResolvedValue({ status: 'failed', error: '' });
+    mockListTriggerGroups.mockReset().mockResolvedValue({ groups: [] });
   });
 
 
@@ -89,6 +93,21 @@ describe('processSSEForReferences', () => {
       expect(reloadFilterFacetsIfLoaded).toHaveBeenCalledTimes(1);
     });
   });
+
+  it.each(['TriggerGroupCreated', 'TriggerGroupRenamed', 'TriggerGroupReordered', 'TriggerGroupDeleted'])(
+    '%s refreshes member counts even for groups not named in the event',
+    async (type) => {
+      const other = { id: 'group-b', name: 'Group B', order: 0, created: '2026-01-01T00:00:00Z', member_count: 1 };
+      triggerGroups.value = { status: 'loaded', data: [other] };
+      const groups = [{ ...other, member_count: 2 }];
+      mockListTriggerGroups.mockResolvedValueOnce({ groups });
+
+      processSSEForReferences(type, { group_id: 'group-a' });
+
+      await vi.waitFor(() => expect(triggerGroups.value).toEqual({ status: 'loaded', data: groups }));
+      expect(mockListTriggerGroups).toHaveBeenCalledTimes(1);
+    },
+  );
 
   describe('AppDeleted', () => {
     it('prunes app from recents localStorage', () => {
@@ -654,6 +673,23 @@ describe('processSSEForReferences', () => {
       processSSEForReferences('CredentialDeleted', { service_name: 'openai' });
       expect(mockCheckHealth).toHaveBeenCalledTimes(3);
       vi.useRealTimers();
+    });
+
+    it('rechecks after provider activation and accepts a legacy health response', async () => {
+      vi.useFakeTimers();
+      try {
+        mockCheckHealth
+          .mockResolvedValueOnce({ status: 'loaded', data: { llm_configured: false } })
+          .mockResolvedValueOnce({ status: 'loaded', data: {} });
+        processSSEForReferences('CredentialCreated', { service_name: 'openai' });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(llmConfigured.value).toBe(false);
+        await vi.runAllTimersAsync();
+        expect(mockCheckHealth).toHaveBeenCalledTimes(2);
+        expect(llmConfigured.value).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

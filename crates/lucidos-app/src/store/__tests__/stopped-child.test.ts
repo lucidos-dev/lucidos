@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { getExchanges, getLabel, insertEvents, makeThread, resetSeqCounter } from './thread-flows-helpers';
-import { exchangeStatus, isTurnlessBoundary, type ThreadEvent } from '../thread-events';
+import { exchangeStatus, isTurnlessBoundary, messageReadTimestamp, type ThreadEvent } from '../thread-events';
 import { threadIsBlocked } from '../store';
 
 beforeEach(resetSeqCounter);
@@ -12,6 +12,33 @@ const stoppedNote = {
   child_thread_id: CHILD_ID,
   child_thread_title: 'Fix the ticket',
 } as ThreadEvent;
+
+it.each([false, true])('a note leaves the unread parent pending (coding agent: %s)', (threadIsCC) => {
+  const { map, id } = makeThread('thread-1', 'running');
+  insertEvents(map, id, [{ type: 'MessageReceived', text: 'Check the child' }, stoppedNote]);
+  const [turn] = getExchanges(map, id);
+  expect(turn.steps.map(({ event }) => event.type)).toEqual(['ChildThreadStopped']);
+  expect(messageReadTimestamp(turn)).toBeUndefined();
+  expect(exchangeStatus(turn, '', true, false, threadIsCC)).toBe('pending');
+  if (threadIsCC) {
+    insertEvents(map, id, [{ type: 'CodingAgentUserMessageSent', text: 'Check the child' }]);
+    expect(getExchanges(map, id)).toHaveLength(1);
+  }
+});
+
+it.each(['ResponseAborted', 'ResponseCanceled', 'ChangeApplied', 'MissingHardeningDetected', 'MergeConflictDetected'] as const)(
+  'keeps a note standalone after %s',
+  (type) => {
+    const { map, id } = makeThread();
+    insertEvents(map, id, [
+      { type: 'MessageReceived', text: 'Check the child' },
+      { type, cause: 'user_stop', change_id: 'change-1' } as ThreadEvent,
+      stoppedNote,
+    ]);
+    const exchanges = getExchanges(map, id);
+    expect(exchanges[exchanges.length - 1].userEvent.type).toBe('ChildThreadStopped');
+  },
+);
 
 describe('a ChildThreadStopped note on the parent', () => {
   it('is a turnless boundary, like the Stop waiting row', () => {
@@ -36,22 +63,6 @@ describe('a ChildThreadStopped note on the parent', () => {
     expect(note.userEvent.type).toBe('ChildThreadStopped');
     expect(exchangeStatus(note, '', true, false, false, threadIdle)).toBe('done');
     expect(getLabel(note)).toBe('Done');
-  });
-
-  it('leaves a running parent turn owning its own work', () => {
-    const { map, id } = makeThread('thread-1', 'running');
-    insertEvents(map, id, [
-      { type: 'MessageReceived', text: 'keep an eye on the child' },
-      { type: 'ToolCalled', name: 'read_file', args: { path: 'notes.md' } },
-      stoppedNote,
-      { type: 'TodoListWritten', items: [{ content: 'check', status: 'in_progress' }] },
-    ] as ThreadEvent[]);
-
-    const exchanges = getExchanges(map, id);
-    expect(exchanges).toHaveLength(2);
-    expect(exchanges[1].userEvent.type).toBe('ChildThreadStopped');
-    expect(exchanges[1].steps).toHaveLength(0);
-    expect(exchanges[0].steps.map((s) => s.event.type)).toEqual(['ToolCalled', 'TodoListWritten']);
   });
 });
 
@@ -108,3 +119,24 @@ describe('a ChildReportFiled note on the parent', () => {
     expect(exchangeStatus(exchanges[1], '', true, false, false, true)).toBe('done');
   });
 });
+
+it.each(['ChildReportFiled', 'ChildThreadStopped', 'ChildThreadDetached'] as const)(
+  'keeps %s between the steps of a running parent turn',
+  (type) => {
+    const { map, id } = makeThread('thread-1', 'running');
+    insertEvents(map, id, [
+      { type: 'MessageReceived', text: 'keep an eye on the child', channel: 'claude_code' },
+      { type: 'CodingAgentTextStreamed', text: 'Checking.', channel: 'claude_code' },
+      { ...stoppedNote, type },
+      { type: 'CodingAgentTextStreamed', text: 'Still checking.', channel: 'claude_code' },
+    ] as ThreadEvent[]);
+
+    const exchanges = getExchanges(map, id);
+    expect(exchanges).toHaveLength(1);
+    const [turn] = exchanges;
+    expect(turn.steps.map(({ event }) => event.type)).toEqual([
+      'CodingAgentTextStreamed', type, 'CodingAgentTextStreamed',
+    ]);
+    expect(exchangeStatus(turn, '', true, false, true, false)).toBe('coding-agent-working');
+  },
+);

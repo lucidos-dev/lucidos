@@ -18,7 +18,13 @@ async fn stand_in_gateway() -> (String, Seen) {
         let record = record.clone();
         async move {
             *record.lock().unwrap() = Some(headers);
-            axum::Json(serde_json::json!({ "thread_id": "spawned" }))
+            (
+                [(
+                    lucidos_gateway_stamp::workspace_operation::HEADER_SPAWN_WORKSPACE,
+                    "target-slug",
+                )],
+                axum::Json(serde_json::json!({ "thread_id": "spawned" })),
+            )
         }
     });
     let port = lucidos_local_token::test_support::serve_https(app).port();
@@ -154,6 +160,10 @@ async fn the_call_carries_the_calling_threads_verdict() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[lucidos_gateway_stamp::workspace_operation::HEADER_SPAWN_WORKSPACE],
+        "target-slug"
+    );
     assert_eq!(body_of(response).await["thread_id"], "spawned");
     assert_eq!(verdict_seen(&seen), Some(SpawnVerdict::Allowed));
     let headers = seen.lock().unwrap().clone().unwrap();

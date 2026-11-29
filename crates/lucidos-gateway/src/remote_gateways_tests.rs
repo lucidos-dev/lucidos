@@ -469,6 +469,65 @@ async fn a_re_pair_never_moves_a_name_to_another_gateway() {
 }
 
 #[tokio::test]
+async fn re_pair_closes_local_splices_when_the_peer_cannot_leave() {
+    use axum::http::{Method, StatusCode};
+    use std::time::Duration;
+
+    let mut b = gateway_b().await;
+    let router = router_with_boot(b.state.clone(), "peer-boot").layer(axum::middleware::from_fn(
+        |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            if req.method() == Method::DELETE {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            next.run(req).await
+        },
+    ));
+    b.address = format!("https://localhost:{}", serve_https(router).port());
+
+    let a_dir = tempfile::tempdir().unwrap();
+    let a = GatewayState::for_tests_with_static_dir(Some(a_dir.path().to_path_buf()));
+    paired_as_cloud(&b, a.remote_gateways(), Default::default()).await;
+    let old = a.remote_gateways().list().remove(0);
+    let splice = tokio::spawn(std::future::pending::<()>());
+    let _registration = a.device_splices().register(
+        "device-1",
+        Some((&old.name, &old.pairing_id)),
+        splice.abort_handle(),
+        |_| true,
+    );
+
+    let Json(renewed) = repair_handler(
+        State(a.clone()),
+        axum::extract::Path(old.name),
+        None,
+        axum::http::HeaderMap::new(),
+        Json(RepairRequest {
+            code: fresh_secret(&b),
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_ne!(renewed.pairing_id, old.pairing_id);
+    assert!(b
+        .state
+        .paired_gateways()
+        .list()
+        .iter()
+        .any(|peer| peer.id == old.pairing_id));
+    let ended = tokio::time::timeout(Duration::from_secs(1), splice).await;
+    assert!(ended
+        .expect("the local splice ends")
+        .unwrap_err()
+        .is_cancelled());
+}
+
+fn return_test_origin(state: GatewayState) -> String {
+    let port = serve_https(crate::server::gateway_router(state)).port();
+    format!("https://localhost:{port}")
+}
+
+#[tokio::test]
 async fn re_pair_renews_return_access_only_for_an_own_device() {
     let b = gateway_b().await;
     let a_dir = tempfile::tempdir().unwrap();
@@ -488,7 +547,7 @@ async fn re_pair_renews_return_access_only_for_an_own_device() {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         axum::http::header::ORIGIN,
-        "http://localhost:5400".parse().unwrap(),
+        return_test_origin(a.clone()).parse().unwrap(),
     );
     paired_as_cloud(&b, a.remote_gateways(), Default::default()).await;
     let _ = update_return_access_handler(
@@ -852,8 +911,70 @@ async fn an_own_device_registers_return_access_and_refreshes_an_older_pairing() 
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         axum::http::header::ORIGIN,
-        "http://localhost:5400".parse().unwrap(),
+        return_test_origin(a.clone()).parse().unwrap(),
     );
+    let peer = a.remote_gateways().list().remove(0);
+    let peer_health = a.peer_connection().health(&peer.address).await.unwrap();
+    assert_eq!(peer_health[crate::return_access::PROOF_CAPABILITY], true);
+    let wrong_origin = format!(
+        "https://localhost:{}",
+        serve_https(router_with_boot(a.clone(), "wrong-process")).port()
+    );
+    let mut rejected_headers = headers.clone();
+    rejected_headers.insert(axum::http::header::ORIGIN, wrong_origin.parse().unwrap());
+    let (status, body) = {
+        use axum::body::to_bytes;
+
+        let response = update_return_access_handler(
+            State(a.clone()),
+            axum::extract::Path("cloud".into()),
+            Some(Extension(device.clone())),
+            rejected_headers,
+            Json(ToggleRequest { enabled: true }),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        )
+    };
+    assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        body["reason"],
+        lucidos_gateway_constants::RETURN_ADDRESS_UNPROVED
+    );
+    assert!(
+        body["error"].as_str().unwrap().contains(&wrong_origin),
+        "{body}"
+    );
+    assert!(a.remote_gateways().list()[0].return_access.is_none());
+    assert!(b.state.paired_gateways().list()[0].return_route.is_none());
+
+    register_return_callback(
+        a.peer_connection(),
+        &a.remote_gateways().list()[0],
+        a.gateway_id(),
+        "fallback-grant",
+        vec![
+            wrong_origin,
+            headers[axum::http::header::ORIGIN].to_str().unwrap().into(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        b.state.paired_gateways().list()[0]
+            .return_route
+            .as_ref()
+            .unwrap()
+            .grant_id,
+        "fallback-grant"
+    );
+
     let Json(enabled) = update_return_access_handler(
         State(a.clone()),
         axum::extract::Path("cloud".into()),
@@ -937,6 +1058,90 @@ async fn an_own_device_registers_return_access_and_refreshes_an_older_pairing() 
     assert!(!disabled.return_access);
     assert!(disabled.return_access_warning.is_some());
     assert!(a.remote_gateways().list()[0].return_access.is_none());
+}
+
+#[tokio::test]
+async fn a_legacy_peer_accepts_the_first_candidate_with_the_original_route_body() {
+    use axum::http::StatusCode;
+
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let router = axum::Router::new().route(
+        &format!(
+            "{}/return-route",
+            crate::gateway_protocol::GATEWAY_API_PREFIX
+        ),
+        axum::routing::put(
+            move |Json(route): Json<crate::return_access::ReturnRoute>| {
+                let sent = sent.clone();
+                async move {
+                    sent.send(route).unwrap();
+                    StatusCode::NO_CONTENT
+                }
+            },
+        ),
+    );
+    let mut peer = remote("cloud");
+    peer.address = format!("https://localhost:{}", serve_https(router).port());
+    let registration = register_return_callback(
+        &PeerConnection::new().unwrap(),
+        &peer,
+        "gateway-a",
+        "grant-a",
+        vec![
+            "https://first.example.com".into(),
+            "https://second.example.com".into(),
+        ],
+    )
+    .await;
+    registration.unwrap();
+    assert_eq!(
+        received.try_recv().unwrap().address,
+        "https://first.example.com"
+    );
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_generic_success_page_does_not_acknowledge_registration() {
+    assert_terminal_registration_response(axum::http::StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn an_unprocessable_registration_body_is_a_terminal_refusal() {
+    assert_terminal_registration_response(axum::http::StatusCode::UNPROCESSABLE_ENTITY).await;
+}
+
+async fn assert_terminal_registration_response(status: axum::http::StatusCode) {
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let received = requests.clone();
+    let router = axum::Router::new().fallback(move || async move {
+        received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        status
+    });
+    let mut peer = remote("cloud");
+    peer.address = format!("https://localhost:{}", serve_https(router).port());
+    let error = register_return_callback(
+        &PeerConnection::new().unwrap(),
+        &peer,
+        "gateway-a",
+        "grant-a",
+        vec![
+            "https://first.example.com".into(),
+            "https://second.example.com".into(),
+        ],
+    )
+    .await
+    .unwrap_err()
+    .into_response();
+    assert_eq!(error.status(), axum::http::StatusCode::BAD_GATEWAY);
+    let body = axum::body::to_bytes(error.into_body(), 4096).await.unwrap();
+    let message = std::str::from_utf8(&body).unwrap();
+    assert!(
+        message.contains(&format!("HTTP {}", status.as_u16())),
+        "{message}"
+    );
+    assert!(!message.contains("External address"), "{message}");
+    assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]

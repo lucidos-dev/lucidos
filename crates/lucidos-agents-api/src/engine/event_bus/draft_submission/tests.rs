@@ -2,9 +2,6 @@ use super::*;
 use crate::test_support::{setup_test_db, teardown_test_db};
 use serde_json::json;
 
-#[path = "coding_executor_tests.rs"]
-mod coding_executor_tests;
-
 #[tokio::test]
 async fn accepted_saved_chat_executes_with_original_identity_and_saved_provenance() {
     use crate::engine::thread_queue::ExecutableEntry;
@@ -55,14 +52,16 @@ async fn accepted_saved_chat_executes_with_original_identity_and_saved_provenanc
                 default_model: "mock".into(),
                 model_is_mock: true,
                 vertex_project_id: String::new(),
-                vertex_location: crate::llm::vertex::location_handle(String::new()),
+                vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
                 vertex_token_cache: None,
                 model_registry: Default::default(),
                 not_served: Default::default(),
                 claude_gateway_access: None,
                 chatgpt_plan_access: None,
+                github_copilot_token_cache: None,
             },
             std::sync::Arc::new(crate::engine::agent_recovery::EngineAgentHost),
+            Box::new(crate::engine::provider_test_support::TestProviders::default()),
         )
         .await
         .unwrap(),
@@ -319,7 +318,6 @@ async fn verify_ordinary_http_acceptance(engine: std::sync::Arc<crate::engine::L
         engine.workspace_path().to_path_buf(),
         Arc::new(tokio::sync::Mutex::new(scheduler)),
         chrono::Utc::now(),
-        &crate::net_config::BindChoice::Loopback,
         std::sync::Arc::new(crate::api::hooks::NoEventHooks),
     );
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -570,6 +568,7 @@ async fn verify_urgent_question_http(
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                hook_input: None,
             },
             meta: EventMeta {
                 channel: Some(EventChannel::Chat),
@@ -858,6 +857,7 @@ async fn submission_service_resolves_registered_destinations_and_strict_backend_
     };
     for (scope, stored, active, expected) in [
         (json!({"kind":"lucidos"}), "codex", false, "codex"),
+        (json!({"kind":"lucidos"}), "pi", false, "pi"),
         (
             json!({"kind":"external","repoId":repo.id}),
             "claude-code",
@@ -984,7 +984,7 @@ async fn submission_service_resolves_registered_destinations_and_strict_backend_
         SavedDraftSnapshot::try_from(raw).unwrap(),
         prepared.snapshot
     );
-    assert_eq!(counts(&pool).await, (8, 8, 8));
+    assert_eq!(counts(&pool).await, (9, 9, 9));
     pool.close().await;
     teardown_test_db(&db).await;
 }
@@ -1104,6 +1104,7 @@ async fn active_coding_threads_keep_current_and_legacy_backend_bindings() {
     for (bound, requested) in [
         (Some("codex"), "codex"),
         (Some("claude-code"), "claude-code"),
+        (Some("pi"), "pi"),
         (None, "claude-code"),
     ] {
         let mut prepared = fixture(&pool).await;
@@ -1116,7 +1117,7 @@ async fn active_coding_threads_keep_current_and_legacy_backend_bindings() {
         prepared.queue_request = serde_json::from_value(queue).unwrap();
         bus.accept_saved_draft(prepared).await.unwrap();
     }
-    assert_eq!(counts(&pool).await, (3, 3, 3));
+    assert_eq!(counts(&pool).await, (4, 4, 4));
     pool.close().await;
     teardown_test_db(&db).await;
 }
@@ -1336,6 +1337,7 @@ async fn fixture(pool: &sqlx::PgPool) -> PreparedDraftSubmission {
         emitting_trigger_id: None,
     };
     let queue_request = ThreadQueueRequest::AgentChat {
+        hook_args: Default::default(),
         user_addressing: None,
         message: "saved text".into(),
         thread_id: thread,
@@ -1784,6 +1786,7 @@ async fn agent_card(pool: &sqlx::PgPool, prepared: &mut PreparedDraftSubmission,
                 snapshot_handle: None,
             }),
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta::NONE,
     })

@@ -4,7 +4,8 @@ import { Disclosure } from './Disclosure';
 import type { ComponentChildren } from 'preact';
 import type { OverflowMenuContext } from './OverflowMenu';
 import { FolderPinItems } from './FolderPinItems';
-import { ChevronRightIcon, FolderIcon, CopyIcon, DownloadIcon, ArchiveIcon, CheckIcon, EditIcon, CurrentIcon, LocateIcon, MoveToTopIcon, PinIcon, SearchIcon, HoldIcon, StandingApplyIcon, TrashIcon } from './icons';
+import { ChevronRightIcon, FolderIcon, CopyIcon, DownloadIcon, ArchiveIcon, CheckIcon, EditIcon, CurrentIcon, LocateIcon, MoveToTopIcon, PinIcon, SearchIcon, HoldIcon, StandingApplyIcon, TerminalIcon, TrashIcon } from './icons';
+import { openThreadTerminal } from '../../store/actions/terminal';
 import { canRenameThread, promptRenameThread } from '../../store/actions/threadRename';
 import { copyThreadRef, copyThreadTitle } from '../../utils/threadRef';
 import { exportThread } from '../../utils/exportThread';
@@ -97,6 +98,10 @@ export function ThreadOverflowItems({ threadId, title, run, onShowInFolders, onF
       <button type="button" class="thread-overflow-item" role="menuitem" onClick={run(() => { void exportThread(threadId, title); })}>
         <DownloadIcon />
         Download thread
+      </button>
+      <button type="button" class="thread-overflow-item" role="menuitem" onClick={run(() => openThreadTerminal(threadId))}>
+        <TerminalIcon />
+        Open terminal
       </button>
       {holdAlone && (
         <>

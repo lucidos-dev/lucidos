@@ -12,6 +12,10 @@ use crate::gateway_protocol::{
     AuthenticatedGateway, GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL,
 };
 use crate::relay_timing::{Label, ReceiveClock, RelayClock};
+use crate::remote_browser::{
+    advertised_contract, ClientContract, ContractMismatch, EngineClientProbe, MismatchAudience,
+    PeerContractMismatch, MAX_CLIENT_HEALTH_BYTES,
+};
 use crate::server::GatewayState;
 
 pub const RELAY_PATH: &str = "/relay";
@@ -345,13 +349,6 @@ async fn relay_timed(
         )
             .into_response();
     }
-    if crate::proxy::is_websocket_upgrade(&req) {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            "a workspace on a remote gateway cannot open a WebSocket through this gateway yet",
-        )
-            .into_response();
-    }
     let client = state.peer_connection();
     if crate::remote_browser::worker_request(req.headers()) {
         return (
@@ -364,15 +361,35 @@ async fn relay_timed(
         .then(|| req.extensions().get::<AuthenticatedDevice>().cloned())
         .flatten();
     let probe_key = crate::relay_probe_cache::ProbeKey::new(&remote, slug);
-    let run = || probe(state, client, &remote, slug, navigation, open_device, clock);
-    let verdict = if navigation {
-        run().await
-    } else {
-        let generation = state.remote_gateways().generation();
+    let generation = state.remote_gateways().generation();
+    // Only a picker-initiated open may reuse a signed probe.
+    let reuse_probe = navigation
+        && req.method() == axum::http::Method::GET
+        && rest == "/?preflight=1"
+        && open_device.is_some();
+    let cached = if reuse_probe {
         state
             .relay_probes()
-            .resolve(&probe_key, generation, run)
+            .bound_verdict(&probe_key, generation)
             .await
+    } else {
+        None
+    };
+    let from_cache = cached.is_some();
+    let browser = BrowserRequest {
+        navigation,
+        audience: MismatchAudience::for_request(&req, navigation),
+    };
+    let run = || probe(state, client, &remote, slug, browser, open_device, clock);
+    let verdict = match cached {
+        Some(verdict) => Ok(verdict),
+        None if navigation => run().await,
+        None => {
+            state
+                .relay_probes()
+                .resolve(&probe_key, generation, run)
+                .await
+        }
     };
     let verdict = match verdict {
         Ok(verdict) => verdict,
@@ -389,18 +406,30 @@ async fn relay_timed(
         route,
         binding: verdict.binding.as_deref(),
         probe_key: &probe_key,
+        cached_open: from_cache,
     };
+    let rest = if reuse_probe { "/" } else { rest };
     let data_path = rest.split('?').next().unwrap_or_default();
+    if crate::proxy::is_websocket_upgrade(&req) {
+        clock.kind = Label("websocket");
+        if !crate::remote_browser::is_data_path(data_path) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return peer.upgrade(rest, req, &path_and_query).await;
+    }
     if !crate::remote_browser::is_data_path(data_path) {
         clock.kind = Label("shell");
-        if !remote.trusted_pairing {
-            return crate::server::serve_remote_client(state, route, rest, req, None).await;
+        if remote.trusted_pairing && verdict.peer_client {
+            return serve_peer_client(&peer, rest, req).await;
         }
-        if !verdict.peer_client {
-            let unavailable = Some(remote.name.as_str());
-            return crate::server::serve_remote_client(state, route, rest, req, unavailable).await;
+        if from_cache {
+            let extensions = req.extensions().clone();
+            if let Err(refusal) = peer.validate_cached_open(extensions).await {
+                return refusal;
+            }
         }
-        return serve_peer_client(&peer, rest, req).await;
+        let unavailable = remote.trusted_pairing.then_some(remote.name.as_str());
+        return crate::server::serve_remote_client(state, route, rest, req, unavailable).await;
     }
     clock.kind = Label("data");
     let cors_resource = crate::auth_api::is_public_app_asset(req.uri().path())
@@ -416,6 +445,74 @@ async fn relay_timed(
     }
 }
 
+/// Preview paths are stable across hops; the signed claim still names the
+/// workspace route used by the bundle for data.
+pub(crate) async fn preview(state: &GatewayState, key: &str, slug: &str, req: Request) -> Response {
+    if req.extensions().get::<AuthenticatedDevice>().is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(remote) = state.remote_gateways().list().into_iter().find(|remote| {
+        remote
+            .gateway_id
+            .as_deref()
+            .is_some_and(|id| lucidos_gateway_stamp::frontend_preview::key(id) == key)
+    }) else {
+        return crate::remote_browser::preview_unavailable(None, false);
+    };
+    // INVARIANT: No probe, request or upgrade reaches B before this trust gate.
+    if !remote.trusted_pairing {
+        return crate::remote_browser::preview_unavailable(Some(&remote.name), true);
+    }
+    if crate::auth_api::carries_a_dot_segment(req.uri().path())
+        || crate::remote_browser::foreign_private_request(&req)
+        || crate::remote_browser::worker_request(req.headers())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // Old peers may answer an unknown workspace path with their SPA shell.
+    // Verify route support before asking them to serve executable content.
+    match state
+        .peer_connection()
+        .client_health(&remote.address, &remote.headers)
+        .await
+    {
+        Ok(health) if health.get("frontend_preview_key").and_then(|v| v.as_str()) == Some(key) => {}
+        _ => return crate::remote_browser::preview_unavailable(Some(&remote.name), false),
+    }
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|v| v.as_str())
+        .unwrap_or("/")
+        .to_owned();
+    let route = format!("/{slug}@{}", remote.name);
+    let probe_key = crate::relay_probe_cache::ProbeKey::new(&remote, slug);
+    let peer = Peer {
+        state,
+        remote: &remote,
+        slug,
+        route: &route,
+        binding: None,
+        probe_key: &probe_key,
+        cached_open: false,
+    };
+    if crate::proxy::is_websocket_upgrade(&req) {
+        return peer.upgrade(&path, req, &path).await;
+    }
+    match peer.send(&path, req, &[]).await {
+        Ok(response) if response.status() == StatusCode::NOT_FOUND => {
+            crate::remote_browser::preview_unavailable(Some(&remote.name), false)
+        }
+        Ok(response) => crate::remote_browser::data_response(
+            response,
+            &path,
+            &format!("/~preview/{key}/{slug}"),
+            false,
+        ),
+        Err(response) => response,
+    }
+}
+
 struct Peer<'a> {
     state: &'a GatewayState,
     remote: &'a crate::remote_gateways::RemoteGateway,
@@ -423,9 +520,98 @@ struct Peer<'a> {
     route: &'a str,
     binding: Option<&'a str>,
     probe_key: &'a crate::relay_probe_cache::ProbeKey,
+    cached_open: bool,
 }
 
 impl Peer<'_> {
+    // An installed shell still needs the peer to verify the cached binding.
+    async fn validate_cached_open(
+        &self,
+        extensions: axum::http::Extensions,
+    ) -> Result<(), Response> {
+        let mut check = Request::new(Body::empty());
+        *check.extensions_mut() = extensions;
+        let result = tokio::time::timeout(
+            crate::peer_connection::PEER_TIMEOUT,
+            self.send("/api/v1/health", check, &[]),
+        )
+        .await;
+        match result {
+            Ok(Ok(response)) if response.status().is_success() => Ok(()),
+            Ok(Err(refusal)) if refusal.status().is_redirection() => Err(refusal),
+            _ => Err(redirect(&format!("/{}/?pick", crate::registry::SIGIL))),
+        }
+    }
+
+    async fn upgrade(&self, rest: &str, mut req: Request, path_and_query: &str) -> Response {
+        if crate::proxy::foreign_origin(req.headers()).is_some() {
+            return (
+                StatusCode::FORBIDDEN,
+                "cross-origin websocket handshakes are not allowed",
+            )
+                .into_response();
+        }
+        if req.method() != axum::http::Method::GET {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        let Some(device) = req.extensions().get::<AuthenticatedDevice>().cloned() else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        let Some(browser) = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>() else {
+            return (StatusCode::BAD_REQUEST, "not an upgradeable connection").into_response();
+        };
+        let response = match self.send(rest, req, &[]).await {
+            Ok(response) => response,
+            Err(response) => return response,
+        };
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return crate::remote_browser::data_response(
+                response,
+                path_and_query,
+                self.route,
+                false,
+            );
+        }
+
+        let mut out = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket");
+        for (name, value) in response.headers() {
+            if matches!(
+                name.as_str(),
+                "sec-websocket-accept" | "sec-websocket-protocol" | "sec-websocket-extensions"
+            ) {
+                out = out.header(name, value);
+            }
+        }
+        let splice = tokio::spawn(async move {
+            let (browser, upstream) = tokio::join!(browser, response.upgrade());
+            match (browser, upstream) {
+                (Ok(browser), Ok(mut upstream)) => {
+                    crate::proxy::splice_websocket(
+                        &mut hyper_util::rt::TokioIo::new(browser),
+                        &mut upstream,
+                    )
+                    .await;
+                }
+                _ => crate::log_legacy!("[Gateway] relayed websocket upgrade never completed"),
+            }
+        });
+        crate::proxy::track_websocket(
+            splice,
+            self.state.device_splices(),
+            &device.id,
+            Some((&self.remote.name, &self.remote.pairing_id)),
+            |id| {
+                self.state.device_is_paired(id)
+                    && self.state.remote_gateways().contains_pairing(self.remote)
+            },
+        );
+        out.body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+
     async fn send(
         &self,
         rest: &str,
@@ -439,6 +625,10 @@ impl Peer<'_> {
             route,
             ..
         } = self;
+        let upgrade = crate::proxy::is_websocket_upgrade(&req);
+        let navigation =
+            self.cached_open || crate::auth_api::is_top_level_navigation(req.headers());
+        let audience = MismatchAudience::for_request(&req, navigation);
         let (parts, body) = req.into_parts();
         let device = parts.extensions.get::<AuthenticatedDevice>().cloned();
         let Some((claim, claim_headers)) =
@@ -462,7 +652,7 @@ impl Peer<'_> {
                 || header_name == header::COOKIE
                 || header_name == "sec-fetch-site"
                 || drop.contains(header_name);
-            if !consumed && !crate::proxy::gateway_owns_header(header_name, false) {
+            if !consumed && !crate::proxy::gateway_owns_header(header_name, upgrade) {
                 headers.append(header_name.clone(), value.clone());
             }
         }
@@ -481,15 +671,22 @@ impl Peer<'_> {
         }
 
         let client = state.peer_connection();
-        let upstream = match client.request(remote, parts.method, &path) {
-            Ok(request) => with_body(request.headers(headers), &parts.headers, body),
-            Err(reason) => return Err((StatusCode::INTERNAL_SERVER_ERROR, reason).into_response()),
+        let upstream = if upgrade {
+            client
+                .upgrade_request(remote, &path)
+                .map(|r| r.headers(headers))
+        } else {
+            client
+                .request(remote, parts.method, &path)
+                .map(|r| with_body(r.headers(headers), &parts.headers, body))
         };
+        let upstream = upstream
+            .map_err(|reason| (StatusCode::INTERNAL_SERVER_ERROR, reason).into_response())?;
         let response = upstream.send().await;
         if crate::relay_probe_cache::voids_verdict(response.as_ref().ok().map(|r| r.status())) {
             state.relay_probes().evict(self.probe_key);
         }
-        response.map_err(|e| {
+        let response = response.map_err(|e| {
             let e = e.without_url();
             crate::log_legacy!(
                 "[Gateway] relay {} to remote gateway '{}' failed: {}",
@@ -506,7 +703,35 @@ impl Peer<'_> {
                 })),
             )
                 .into_response()
-        })
+        })?;
+        if self.cached_open
+            && response.status() == StatusCode::SERVICE_UNAVAILABLE
+            && response
+                .headers()
+                .get(crate::server::WORKSPACE_STATE_HEADER)
+                .is_some_and(|value| value == crate::server::WORKSPACE_STOPPED)
+        {
+            return Err(redirect(&format!("{route}/")));
+        }
+        if response.status() == StatusCode::UPGRADE_REQUIRED && self.binding.is_some() {
+            let mismatch =
+                read_peer_mismatch(response)
+                    .await
+                    .unwrap_or_else(|| PeerContractMismatch {
+                        gateway: crate::remote_browser::contract(),
+                        engine: None,
+                        binding_changed: false,
+                    });
+            return Err(ContractMismatch {
+                slug,
+                remote: &remote.name,
+                gateway: Some(mismatch.gateway),
+                engine: mismatch.engine,
+                binding_changed: mismatch.binding_changed,
+            }
+            .response(audience));
+        }
+        Ok(response)
     }
 }
 
@@ -552,8 +777,9 @@ async fn serve_peer_client(peer: &Peer<'_>, rest: &str, req: Request) -> Respons
         return redirect;
     }
     let head = req.method() == axum::http::Method::HEAD;
+    let cached_extensions = peer.cached_open.then(|| req.extensions().clone());
     match peer_shell(peer, rest, req).await {
-        Some(html) => {
+        Ok(Some(html)) => {
             let meta = format!(
                 "<meta name=\"{}\" content=\"{name}\">",
                 crate::server::PEER_CLIENT_META
@@ -568,7 +794,15 @@ async fn serve_peer_client(peer: &Peer<'_>, rest: &str, req: Request) -> Respons
             }
             response
         }
-        None => crate::server::installed_remote_shell(state, route, Some(name)),
+        Ok(None) => {
+            if let Some(extensions) = cached_extensions {
+                if let Err(refusal) = peer.validate_cached_open(extensions).await {
+                    return refusal;
+                }
+            }
+            crate::server::installed_remote_shell(state, route, Some(name))
+        }
+        Err(refusal) => refusal,
     }
 }
 
@@ -579,20 +813,35 @@ async fn own_client_asset(peer: &Peer<'_>, rest: &str, method: axum::http::Metho
     crate::server::serve_remote_client(peer.state, peer.route, rest, req, None).await
 }
 
-async fn peer_shell(peer: &Peer<'_>, rest: &str, req: Request) -> Option<String> {
+async fn peer_shell(peer: &Peer<'_>, rest: &str, req: Request) -> Result<Option<String>, Response> {
     tokio::time::timeout(
         crate::peer_connection::PEER_TIMEOUT,
         read_peer_shell(peer, rest, req),
     )
     .await
-    .ok()
-    .flatten()
+    .unwrap_or(Ok(None))
 }
 
-async fn read_peer_shell(peer: &Peer<'_>, rest: &str, req: Request) -> Option<String> {
-    let mut req = req;
+async fn read_peer_shell(
+    peer: &Peer<'_>,
+    rest: &str,
+    mut req: Request,
+) -> Result<Option<String>, Response> {
     *req.method_mut() = axum::http::Method::GET;
-    let response = peer.send(rest, req, &shell_fetch_drops()).await.ok()?;
+    let response = match peer.send(rest, req, &shell_fetch_drops()).await {
+        Ok(response) => response,
+        Err(refusal)
+            if matches!(
+                refusal.status(),
+                StatusCode::UPGRADE_REQUIRED
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+            ) =>
+        {
+            return Err(refusal)
+        }
+        Err(_) => return Ok(None),
+    };
     let html = response.status() == StatusCode::OK
         && response
             .headers()
@@ -606,17 +855,39 @@ async fn read_peer_shell(peer: &Peer<'_>, rest: &str, req: Request) -> Option<St
             peer.remote.name,
             response.status()
         );
-        return None;
+        return Ok(None);
     }
+    Ok(read_peer_body(response, MAX_PEER_SHELL_BYTES)
+        .await
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok()))
+}
+
+async fn read_peer_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, StatusCode> {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
-    while let Some(chunk) = stream.try_next().await.ok()? {
-        if bytes.len() + chunk.len() > MAX_PEER_SHELL_BYTES {
-            return None;
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+    {
+        if bytes.len() + chunk.len() > limit {
+            return Err(StatusCode::UPGRADE_REQUIRED);
         }
         bytes.extend_from_slice(&chunk);
     }
-    String::from_utf8(bytes).ok()
+    Ok(bytes)
+}
+
+async fn read_peer_mismatch(response: reqwest::Response) -> Option<PeerContractMismatch> {
+    let bytes = tokio::time::timeout(
+        crate::peer_connection::PEER_TIMEOUT,
+        read_peer_body(response, MAX_CLIENT_HEALTH_BYTES),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn peer_client_response(response: reqwest::Response) -> Response {
@@ -636,15 +907,24 @@ fn peer_client_response(response: reqwest::Response) -> Response {
     out
 }
 
+struct BrowserRequest {
+    navigation: bool,
+    audience: MismatchAudience,
+}
+
 async fn probe(
     state: &GatewayState,
     client: &crate::peer_connection::PeerConnection,
     remote: &crate::remote_gateways::RemoteGateway,
     slug: &str,
-    navigation: bool,
+    browser: BrowserRequest,
     open_device: Option<AuthenticatedDevice>,
     clock: &mut RelayClock,
 ) -> Result<crate::relay_probe_cache::Verdict, Response> {
+    let BrowserRequest {
+        navigation,
+        audience,
+    } = browser;
     let to_the_list = || redirect(&format!("/{}/?pick", crate::registry::SIGIL));
     let route = format!("/{slug}@{}", remote.name);
     let health = match client.client_health(&remote.address, &remote.headers).await {
@@ -665,8 +945,19 @@ async fn probe(
         }
     };
     clock.health = clock.mark();
-    let Some(gateway) = crate::remote_browser::compatible(&health) else {
-        return Err(crate::remote_browser::upgrade_required());
+    let mismatch = |gateway, engine, binding_changed| {
+        ContractMismatch {
+            slug,
+            remote: &remote.name,
+            gateway,
+            engine,
+            binding_changed,
+        }
+        .response(audience)
+    };
+    let gateway = match advertised_contract(&health) {
+        Some(gateway) if gateway.supports_gateway() => gateway,
+        unsupported => return Err(mismatch(unsupported, None, false)),
     };
     let open = open_device.is_some();
     let Some((_, contract_headers)) =
@@ -693,29 +984,22 @@ async fn probe(
         {
             return Ok(crate::remote_browser::EngineClientProbe::Stopped);
         }
+        if response.status() == StatusCode::UPGRADE_REQUIRED {
+            return Ok(EngineClientProbe::Incompatible(
+                read_peer_mismatch(response).await,
+            ));
+        }
         if !response.status().is_success() {
             return Err(match response.status() {
                 StatusCode::UNAUTHORIZED
                 | StatusCode::FORBIDDEN
                 | StatusCode::NOT_FOUND
-                | StatusCode::SERVICE_UNAVAILABLE
-                | StatusCode::UPGRADE_REQUIRED => response.status(),
+                | StatusCode::SERVICE_UNAVAILABLE => response.status(),
                 _ => StatusCode::BAD_GATEWAY,
             });
         }
         let starting = response.status() == StatusCode::ACCEPTED;
-        let mut stream = response.bytes_stream();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = stream
-            .try_next()
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?
-        {
-            if bytes.len() + chunk.len() > crate::remote_browser::MAX_CLIENT_HEALTH_BYTES {
-                return Err(StatusCode::UPGRADE_REQUIRED);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_peer_body(response, MAX_CLIENT_HEALTH_BYTES).await?;
         if starting {
             if !open {
                 return Err(StatusCode::BAD_GATEWAY);
@@ -724,7 +1008,7 @@ async fn probe(
                 .map(|startup| crate::remote_browser::EngineClientProbe::Starting(startup.label))
                 .map_err(|_| StatusCode::BAD_GATEWAY);
         }
-        serde_json::from_slice::<crate::remote_browser::ClientContract>(&bytes)
+        serde_json::from_slice::<ClientContract>(&bytes)
             .map(crate::remote_browser::EngineClientProbe::Ready)
             .map_err(|_| StatusCode::UPGRADE_REQUIRED)
     })
@@ -754,8 +1038,12 @@ async fn probe(
                 peer_client: gateway.has(PEER_SERVED_CLIENT),
             });
         }
-        Ok(Ok(_)) | Ok(Err(StatusCode::UPGRADE_REQUIRED)) => {
-            crate::remote_browser::upgrade_required()
+        Ok(Ok(EngineClientProbe::Ready(engine))) => mismatch(Some(gateway), Some(engine), false),
+        Ok(Ok(EngineClientProbe::Incompatible(Some(peer)))) => {
+            mismatch(Some(peer.gateway), peer.engine, peer.binding_changed)
+        }
+        Ok(Ok(EngineClientProbe::Incompatible(None))) | Ok(Err(StatusCode::UPGRADE_REQUIRED)) => {
+            mismatch(Some(gateway), None, false)
         }
         Ok(Err(_)) | Err(_) if navigation => to_the_list(),
         Ok(Err(status)) => (
@@ -967,9 +1255,24 @@ pub async fn receive(
         .await;
     }
 
+    let preview = rest.starts_with("/~preview/");
+    if preview
+        && crate::frontend_preview::route(&rest)
+            != Some((
+                lucidos_gateway_stamp::frontend_preview::key(state.gateway_id()).as_str(),
+                slug,
+            ))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let target_path = if preview {
+        rest.clone()
+    } else {
+        format!("/{slug}{rest}")
+    };
     let local_path = match original.query() {
-        Some(query) => format!("/{slug}{rest}?{query}"),
-        None => format!("/{slug}{rest}"),
+        Some(query) => format!("{target_path}?{query}"),
+        None => target_path,
     };
     let local_browser = stamped_local_browser(req.headers(), credential);
     let user = signed_user(req.headers(), credential);
@@ -997,18 +1300,25 @@ pub async fn receive(
         parts.extensions.insert(device);
     }
     let local = Request::from_parts(parts, body);
+    if !has_device && crate::proxy::is_websocket_upgrade(&local) {
+        return refuse("a relayed websocket requires a device");
+    }
     if !has_device
         && !crate::auth_api::is_public_app_asset(local.uri().path())
         && !crate::auth_api::frame_capability_admits(&state, &local)
     {
         return refuse("a relayed request with no device reaches only public app assets");
     }
-    let response = crate::server::serve_workspace(&state, slug, &claim.prefix, local).await;
+    let response = if preview {
+        crate::server::serve_frontend_preview(&state, slug, &claim.prefix, local).await
+    } else {
+        crate::server::serve_workspace(&state, slug, &claim.prefix, local).await
+    };
     clock.engine_first_byte = clock.mark();
     clock.finish(response)
 }
 
-fn record_relayed_user(
+pub(crate) fn record_relayed_user(
     state: &GatewayState,
     gateway: &AuthenticatedGateway,
     device: &AuthenticatedDevice,
@@ -1020,6 +1330,7 @@ fn record_relayed_user(
         name: user.name,
         via: gateway.label.clone(),
         emails: user.emails,
+        label: device.label.clone(),
     };
     if state.directory().relayed.contains(&seen) {
         return;

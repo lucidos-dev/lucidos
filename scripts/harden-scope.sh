@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
 # harden-scope.sh: decide how much a re-run of `/harden` must review, given
-# what the last hardening already covered (ADR 0295, ADR 0315), and what the
-# branch's integrated sub-threads' runs covered (ADR 0465).
+# what the last hardening already covered (ADR 0295, ADR 0315), and what
+# other runs covered: integrated sub-threads' (ADR 0465) and lane members'.
 #
-#   HARDEN_REVIEWED_HEADS="$(lucidos hardened integrated-heads 2>/dev/null)" \
+#   HARDEN_REVIEWED_HEADS="$(lucidos hardened reviewed-heads 2>/dev/null)" \
 #       ./scripts/harden-scope.sh "$(lucidos hardened sha 2>/dev/null)" [<base>]
 #
 # HARDEN_REVIEWED_HEADS lists commits other `/harden` runs certified, one per
@@ -31,6 +31,10 @@
 #
 # Exit status: 0 for every review answer. --lane-suite-paths <hardened SHA>
 # prints overlap paths on success and fails when full selection is needed.
+# --suite-paths [<base>] answers for a branch with no marker of its own and
+# prints the paths its new lines touch: own commits' files, each merge's
+# resolution files and the overlap. It fails on FULL, an empty set, or a
+# quoted path, so the caller falls back to full selection.
 
 set -uo pipefail
 # comm needs input in its own collation order. Pin both sort and comm to byte
@@ -65,8 +69,36 @@ lane_suite_paths() {
     printf '%s\n' "$paths"
 }
 
+# Each answer line's paths. A failed git call prints a quote, which the
+# caller reads as "needs the full selection".
+answer_paths() {
+    local kind sha
+    while read -r kind sha; do
+        case "$kind" in
+            commit) git show --no-renames --name-only --format= "$sha" -- || echo '"' ;;
+            merge) git show --no-renames --remerge-diff --name-only --format= "$sha" -- || echo '"' ;;
+            overlap) printf '%s\n' "$sha" ;;
+        esac
+    done
+}
+
+# The paths a non-FULL answer's new lines touch, for a branch with no marker.
+suite_paths() { # <base>
+    local answer paths
+    answer=$("${BASH_SOURCE[0]}" "" "$1") || return 1
+    case "$answer" in MERGE_ONLY* | INCREMENTAL*) ;; *) return 1 ;; esac
+    paths=$(printf '%s\n' "$answer" | answer_paths | sed '/^$/d' | sort -u) || return 1
+    [[ "$paths" != *'"'* ]] || return 1
+    [ -n "$paths" ] || return 1
+    printf '%s\n' "$paths"
+}
+
 if [ "${1:-}" = --lane-suite-paths ]; then
     lane_suite_paths "${2:-}"
+    exit $?
+fi
+if [ "${1:-}" = --suite-paths ]; then
+    suite_paths "${2:-main}"
     exit $?
 fi
 

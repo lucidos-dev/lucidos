@@ -1,19 +1,3 @@
-//! The two *dashboards*, `phone` and `desktop`, each with its own tiles
-//! (ADR 0496).
-//!
-//! No column caches them. Each read folds two sources, in order:
-//!
-//! - **The seed**: the home thread's old pins and `HomeBoardArranged`
-//!   snapshots, folded as they were before each dashboard had its own tiles.
-//!   Each dashboard starts with its layout's tiles, minus the hidden ones.
-//!   Nothing writes those events any more, so the seed never moves.
-//! - **The dashboard events**, `DashboardTileAdded`, `DashboardTileRemoved`
-//!   and `DashboardArranged`, applied on top.
-//!
-//! A tile keys on its *widget instance*. An app is a tile
-//! too, shown as an *app shortcut*. The app's manifest says which, at read
-//! time, so no event records it.
-
 use std::sync::LazyLock;
 
 use serde::Serialize;
@@ -30,13 +14,11 @@ use crate::engine::widgets::{self, InstanceKey, WidgetCheckFailed, WidgetInstanc
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// One tile as the events alone say it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoldedTile {
     pub app_id: String,
     pub params: Option<WidgetParams>,
     pub label: Option<String>,
-    /// `None` until an add or an arrange gives one: the widget's default size.
     pub size: Option<TileSize>,
 }
 
@@ -55,7 +37,6 @@ impl FoldedTile {
     }
 }
 
-/// Both dashboards' tiles, in order.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct FoldedDashboards {
     pub phone: Vec<FoldedTile>,
@@ -91,8 +72,6 @@ impl FoldedDashboards {
         self.tiles_mut(dashboard).retain(|t| &t.key() != key);
     }
 
-    /// The snapshot's tiles first, in its order. A tile it leaves out keeps
-    /// its place after them, and an entry naming no tile is ignored.
     fn arrange(&mut self, dashboard: Dashboard, tiles: &[ArrangedTile]) {
         let mut previous = std::mem::take(self.tiles_mut(dashboard));
         let mut next = Vec::with_capacity(previous.len());
@@ -138,9 +117,6 @@ impl FoldedDashboards {
     }
 }
 
-/// The home thread's board as it was before ADR 0496: one tile set, Home's
-/// pins, and an arrangement per layout. The phone copies the desktop until a
-/// phone arrangement exists.
 #[derive(Default)]
 struct LegacyBoard {
     desktop: Vec<(FoldedTile, bool)>,
@@ -197,8 +173,6 @@ impl LegacyBoard {
     }
 }
 
-/// Each dashboard's starting tiles: its layout of the legacy board, minus the
-/// tiles hidden there. `events` are the home thread's, in thread order.
 pub fn seed_dashboards(events: &[ThreadEvent]) -> FoldedDashboards {
     let mut board = LegacyBoard::default();
     for event in events {
@@ -230,7 +204,6 @@ pub fn seed_dashboards(events: &[ThreadEvent]) -> FoldedDashboards {
     }
 }
 
-/// Both dashboards: the seed, then the dashboard events in order.
 pub fn fold_dashboards(seed: &[ThreadEvent], events: &[SystemEvent]) -> FoldedDashboards {
     let mut dashboards = seed_dashboards(seed);
     for event in events {
@@ -239,8 +212,6 @@ pub fn fold_dashboards(seed: &[ThreadEvent], events: &[SystemEvent]) -> FoldedDa
     dashboards
 }
 
-/// Every `event_type` the seed folds: the legacy pin and unpin names, those
-/// their `serde(alias)` still reads, and `HomeBoardArranged`.
 static SEED_EVENT_TYPES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     ThreadEvent::RESERVED_TYPE_NAMES
         .iter()
@@ -256,7 +227,6 @@ static SEED_EVENT_TYPES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
         .collect()
 });
 
-/// The home thread's events the seed folds. None before Home exists.
 async fn seed_events(pool: &PgPool) -> Result<Vec<ThreadEvent>, BoxError> {
     let Some(home) = crate::engine::home_thread::home_thread_id(pool).await? else {
         return Ok(Vec::new());
@@ -283,8 +253,6 @@ async fn seed_events(pool: &PgPool) -> Result<Vec<ThreadEvent>, BoxError> {
         .collect())
 }
 
-/// Every dashboard event, in order. A row that does not parse is logged and
-/// skipped.
 async fn dashboard_events(pool: &PgPool) -> Result<Vec<SystemEvent>, BoxError> {
     let rows: Vec<(uuid::Uuid, Value)> = sqlx::query_as(
         "SELECT id, payload FROM events WHERE aggregate = 'dashboard' ORDER BY sequence",
@@ -303,7 +271,6 @@ async fn dashboard_events(pool: &PgPool) -> Result<Vec<SystemEvent>, BoxError> {
         .collect())
 }
 
-/// Both dashboards, as the events say them.
 pub async fn folded_dashboards(pool: &PgPool) -> Result<FoldedDashboards, BoxError> {
     Ok(fold_dashboards(
         &seed_events(pool).await?,
@@ -311,47 +278,34 @@ pub async fn folded_dashboards(pool: &PgPool) -> Result<FoldedDashboards, BoxErr
     ))
 }
 
-/// One tile on a dashboard: a widget or an app shortcut. The app's manifest
-/// kind picks the variant.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum DashboardTile {
     Widget {
         #[serde(flatten)]
         widget: WidgetTile,
-        /// Always one the widget declares: an undeclared stored size fits the
-        /// nearest smaller declared one, else the nearest larger.
         size: WidgetSize,
     },
     App(AppShortcut),
 }
 
-/// A widget on a dashboard: its instance, as its manifest describes it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WidgetTile {
     pub app_id: String,
-    /// The instance's params. Absent means none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<WidgetParams>,
-    /// The tile's label, newest first. Absent means the name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub name: String,
-    /// The validated `App::icon`, a path inside the widget's folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub reusable: bool,
-    /// The plugin that ships this widget. Such a widget offers no Stop reusing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_plugin_id: Option<String>,
-    /// A *built-in widget*, which no menu may change (ADR 0415).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub built_in: bool,
-    /// When the frame's cover lifts, from the manifest, as for any app.
     pub reveal: AppReveal,
-    /// Its *widget sizes*, first the default (ADR 0432).
     pub sizes: Vec<WidgetSize>,
-    /// Its tile is see-through, so it draws its own shape.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub transparent: bool,
 }
@@ -374,14 +328,12 @@ impl WidgetTile {
     }
 }
 
-/// An app on a dashboard: its icon and name, always a quarter tile.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AppShortcut {
     pub app_id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    /// The shortcut's label, newest first. Absent means the name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     size: TileSize,
@@ -399,14 +351,12 @@ impl AppShortcut {
     }
 }
 
-/// One dashboard's tiles, in order.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DashboardView {
     pub dashboard: Dashboard,
     pub tiles: Vec<DashboardTile>,
 }
 
-/// One dashboard. A tile whose widget or app no longer lists drops off.
 pub async fn dashboard(
     pool: &PgPool,
     app_manager: &AppManager,
@@ -430,14 +380,12 @@ pub async fn dashboard(
         } else if tile.params.is_none() {
             DashboardTile::App(AppShortcut::of(app, tile.label.clone()))
         } else {
-            // An app takes no params. A tile with some is a widget's leftover.
             continue;
         });
     }
     Ok(DashboardView { dashboard, tiles })
 }
 
-/// A dashboard that holds this widget, with any params, or `None`.
 pub async fn dashboard_holding(pool: &PgPool, app_id: &str) -> Result<Option<Dashboard>, BoxError> {
     let folded = folded_dashboards(pool).await?;
     Ok(Dashboard::ALL
@@ -445,23 +393,19 @@ pub async fn dashboard_holding(pool: &PgPool, app_id: &str) -> Result<Option<Das
         .find(|d| folded.tiles(*d).iter().any(|t| t.app_id == app_id)))
 }
 
-/// Adding a tile to a dashboard, or removing one. An add with no size starts
-/// the tile at the widget's default size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardChange {
     Add { size: Option<WidgetSize> },
     Remove,
 }
 
-/// What a checked add must do besides writing its event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DashboardChangePlan {
-    /// A tile outlives the thread that made its widget, so a widget that
+    /// INVARIANT: A tile outlives the thread that made its widget, so a widget that
     /// belongs to a thread becomes reusable first.
     pub make_reusable: bool,
 }
 
-/// Whether a tile can be added or removed, and what an add must do first.
 pub async fn check_dashboard_change(
     pool: &PgPool,
     app_manager: &AppManager,
@@ -515,8 +459,6 @@ pub async fn check_dashboard_change(
     }
 }
 
-/// Carry out a checked change: make the widget reusable when the plan says
-/// so, then write its event. Answers whether it made the widget reusable.
 pub async fn apply_dashboard_change(
     app_manager: &AppManager,
     event_bus: &EventBus,
@@ -526,7 +468,6 @@ pub async fn apply_dashboard_change(
     instance: WidgetInstance,
     actor: Option<MessageOrigin>,
 ) -> Result<bool, BoxError> {
-    // A second add racing the first finds the widget reusable already.
     let make_reusable = plan.make_reusable && !app_manager.get_app(&instance.app_id)?.reusable;
     if make_reusable {
         app_manager
@@ -562,8 +503,6 @@ pub async fn apply_dashboard_change(
     Ok(make_reusable)
 }
 
-/// Whether this arrangement can be written: every tile is on this dashboard,
-/// named once, at a size the widget declares. An app takes only a quarter.
 pub async fn check_arrangement(
     pool: &PgPool,
     app_manager: &AppManager,
@@ -608,7 +547,6 @@ pub async fn check_arrangement(
     Ok(())
 }
 
-/// Write the one event a checked arrangement consists of.
 pub async fn emit_arrangement(
     event_bus: &EventBus,
     dashboard: Dashboard,
@@ -633,8 +571,6 @@ pub async fn emit_arrangement(
     Ok(())
 }
 
-/// The dashboard a caller means when it names none: the one its device
-/// shows. `None` when there is no device, or it is not registered.
 pub async fn device_dashboard(pool: &PgPool, device_id: Option<&str>) -> Option<Dashboard> {
     let device_id = device_id?;
     match crate::core::devices::DeviceStore::user_agent(pool, device_id).await {
@@ -646,7 +582,6 @@ pub async fn device_dashboard(pool: &PgPool, device_id: Option<&str>) -> Option<
     }
 }
 
-/// A caller's `dashboard` argument, else its device's dashboard.
 pub async fn resolve_dashboard(
     pool: &PgPool,
     raw: Option<&str>,

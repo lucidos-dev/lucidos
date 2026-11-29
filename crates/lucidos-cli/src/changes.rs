@@ -82,14 +82,14 @@ mod tests {
         let url = apply_url(&workspace(5173), "00000000-0000-0000-0000-000000000001");
         assert_eq!(
             url,
-            "https://localhost:5173/api/v1/changes/00000000-0000-0000-0000-000000000001/apply"
+            "https://127.0.0.1:5173/api/v1/changes/00000000-0000-0000-0000-000000000001/apply"
         );
     }
 
     #[test]
     fn list_url_targets_changes_endpoint() {
         let url = list_url(&workspace(5173));
-        assert_eq!(url, "https://localhost:5173/api/v1/changes");
+        assert_eq!(url, "https://127.0.0.1:5173/api/v1/changes");
     }
 
     #[test]

@@ -1,5 +1,3 @@
-//! Boot reporting for trigger fires interrupted by an engine restart.
-
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::thread_events::{
     ActorMode, EventMeta, FireRetry, MessageOrigin, RetryOf, RetrySkipReason, ThreadEvent,
@@ -16,8 +14,6 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) const FIRE_RETRY_WINDOW_SECS: i64 = 24 * 60 * 60;
-/// Find graceful-stop cuts and skipped slots even after several days offline,
-/// without reviving history.
 pub(super) const BOOT_REPORT_LOOKBACK_SECS: i64 = 7 * 24 * 60 * 60;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -72,7 +68,6 @@ struct CutFire {
     already_retried: bool,
 }
 
-/// Read the persisted outcome of all boot sweeps, rather than guessing from status.
 async fn find_cut_fires(pool: &PgPool) -> Result<Vec<CutFire>, Error> {
     let sql = CUT_TRIGGER_FIRES_SQL
         .replace("{human_message}", HUMAN_MESSAGE_SQL)
@@ -133,7 +128,7 @@ async fn find_cut_fires(pool: &PgPool) -> Result<Vec<CutFire>, Error> {
     Ok(fires)
 }
 
-/// Failure stamping precedes catch-up; a query or emit error never prevents boot.
+/// INVARIANT: Failure stamping precedes catch-up; a query or emit error never prevents boot.
 pub(super) async fn settle_cut_trigger_fires(engine: &SharedEngine, pool: &PgPool) {
     let fires = match find_cut_fires(pool).await {
         Ok(fires) => fires,
@@ -432,7 +427,6 @@ async fn notify_cut_fire(
     Ok(Some(notice))
 }
 
-/// The last event commits the report and restores the inbox through the lifecycle.
 async fn report_cut_fire(
     pool: &PgPool,
     bus: &EventBus,

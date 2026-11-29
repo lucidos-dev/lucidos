@@ -115,6 +115,8 @@ pub struct ThreadSummary {
     /// Done/Archive instead, and `archive_thread` marks pending changes as
     /// applied so they don't sit forever.
     pub coding_agent_is_external_repo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coding_agent_integrated: bool,
     /// INVARIANT: When the thread last entered the 'running' state (for IN PROGRESS sort order).
     pub last_revived_at: Option<chrono::DateTime<chrono::Utc>>,
     pub parent_thread_id: Option<String>,
@@ -271,6 +273,7 @@ struct ThreadRow {
     coding_agent_unproposed_reason: Option<String>,
     coding_agent_requires_restart: bool,
     coding_agent_is_external_repo: bool,
+    coding_agent_integrated: bool,
     last_revived_at: Option<chrono::DateTime<chrono::Utc>>,
     is_saved: bool,
     pin_folder: Option<String>,
@@ -348,6 +351,8 @@ pub struct ThreadAggregate {
     pub cache_keep_alive_status: Option<CacheKeepAliveStatus>,
     pub coding_agent_change_state: CodingAgentChangeState,
     pub coding_agent_is_external_repo: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coding_agent_integrated: bool,
     pub is_saved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin_folder: Option<String>,
@@ -470,6 +475,7 @@ fn row_to_thread_aggregate(
             r.coding_agent_requires_restart,
         ),
         coding_agent_is_external_repo: r.coding_agent_is_external_repo,
+        coding_agent_integrated: r.coding_agent_integrated,
         is_saved: r.is_saved,
         pin_folder: r.pin_folder,
         home: r.is_home,
@@ -527,7 +533,7 @@ fn thread_cols(alias: &str) -> String {
         {a}.blocking_descendant_count::bigint, {a}.attention_descendant_count::bigint, {a}.archivable_sub_thread_count::bigint, {a}.is_stopped_child, {a}.hold, {a}.read_requested, {a}.reply_seen_devices, {a}.apply_in_flight, \
         {a}.live_event_wait_count::bigint, {a}.live_event_waits, {a}.cache_keep_alive_status, \
         {a}.status, {a}.summary_version, {a}.coding_agent_change_state, {a}.coding_agent_unproposed_reason, {a}.coding_agent_requires_restart, \
-        {a}.coding_agent_is_external_repo, {a}.last_revived_at, \
+        {a}.coding_agent_is_external_repo, {a}.coding_agent_integrated, {a}.last_revived_at, \
         {a}.is_saved, {a}.pin_folder, {a}.is_home, {a}.has_response, \
         {a}.parent_thread_id::text AS parent_thread_id, \
         (SELECT p.title FROM thread_summaries p WHERE p.thread_id = {a}.parent_thread_id) AS parent_thread_title, \
@@ -620,6 +626,7 @@ fn row_to_thread_summary(
             r.coding_agent_requires_restart,
         ),
         coding_agent_is_external_repo: r.coding_agent_is_external_repo,
+        coding_agent_integrated: r.coding_agent_integrated,
         last_revived_at: r.last_revived_at,
         parent_thread_id: r.parent_thread_id,
         parent_thread_title: r.parent_thread_title,
@@ -659,7 +666,7 @@ pub struct ThreadSearchResult {
 pub struct ThreadSummaryFilters<'a> {
     pub status: StatusFilter<'a>,
     pub sources: Option<&'a [String]>,
-    pub parent: Option<uuid::Uuid>,
+    pub parents: Option<&'a [uuid::Uuid]>,
     pub has_draft: Option<bool>,
     pub change_state: Option<ChangeStateKind>,
     pub limit: i64,
@@ -668,7 +675,7 @@ pub struct ThreadSummaryFilters<'a> {
 static SUMMARY_FILTER_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "($3::text[] IS NULL OR t.source = ANY($3)) \
-         AND ($4::uuid IS NULL OR t.parent_thread_id = $4) \
+         AND ($4::uuid[] IS NULL OR t.parent_thread_id = ANY($4)) \
          AND ($5::bool IS NULL OR ({has_draft}) = $5) \
          AND ($6::text IS NULL OR t.coding_agent_change_state = $6)",
         has_draft = HAS_DRAFT_SQL,

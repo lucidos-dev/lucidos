@@ -15,7 +15,6 @@ fn opus_at(effort: &str) -> IntelligenceRung {
     IntelligenceRung::new("claude-opus-5-5", effort)
 }
 
-/// Every pair offered, labelled by id, on routes that bill per token.
 struct OfferAll;
 
 impl SurfaceOffer for OfferAll {
@@ -41,8 +40,6 @@ fn share_of(share: f64) -> LongPromptShare {
     }
 }
 
-/// The served ladder with `reference` as the backend's default effort: Opus
-/// on Claude Code, GPT-6.1 Sol on Codex.
 pub(crate) fn served(
     surface: LadderSurface,
     override_value: Option<&str>,
@@ -91,8 +88,6 @@ fn intelligence_label(ladder: &IntelligenceLadder, model: &str, effort: &str) ->
         .unwrap_or_default()
 }
 
-/// The refresh script writes bands on the grid the engine reads them on.
-/// Python cannot import the constant, so this pins its copy.
 #[test]
 fn the_refresh_script_counts_bands_on_the_engine_grid() {
     let script = include_str!("../../../../.claude/skills/update-lucidos-models/estimate_rungs.py");
@@ -136,7 +131,7 @@ fn every_shipped_coding_pair_is_an_offered_menu_pair_under_a_dated_source() {
     }
 }
 
-fn surfaces() -> [(&'static str, &'static [SurfacePair]); 3] {
+fn surfaces() -> [(&'static str, &'static [SurfacePair]); LadderSurface::ALL.len()] {
     LadderSurface::ALL.map(|surface| (surface.as_wire(), surface.shipped_pairs()))
 }
 
@@ -154,13 +149,11 @@ fn estimate_of(model: &str, effort: &str) -> Option<&'static EstimatedPair> {
         .find(|e| e.model == model && e.effort == effort)
 }
 
-/// The day the estimates were made, which the frontier's prices are read on.
 fn estimate_day() -> chrono::NaiveDate {
     chrono::NaiveDate::parse_from_str(&rung_estimates().estimated, "%Y-%m-%d")
         .expect("a dated estimate")
 }
 
-/// Cost per task at list price on the estimate day, in band steps.
 fn list_cost_on_estimate_day(pair: &EstimatedPair) -> f64 {
     let price = model_prices::price_table()
         .price_on(&pair.model, estimate_day())
@@ -168,10 +161,6 @@ fn list_cost_on_estimate_day(pair: &EstimatedPair) -> f64 {
     f64::from(pair.token_band) + steps_of(price.output)
 }
 
-/// A pair the coding index lacks adds its model's mean measured gap to its
-/// general band. It sits within a band of that model's measured gaps. A model
-/// with no measured pair copies its general band, except that max reads as
-/// xhigh, which may be a band lower.
 fn estimated_gap_is_the_models_own(estimated: &EstimatedPair) -> bool {
     let gap = |e: &EstimatedPair| e.coding_band - e.general_band;
     let measured: Vec<i32> = rung_estimates()
@@ -233,9 +222,6 @@ fn every_surface_pair_has_one_estimate_and_every_estimate_a_surface() {
     }
 }
 
-/// No third-party figure ships. Every number in the file is a band, and every
-/// field is one the engine reads. No Artificial Analysis field name appears
-/// (ADR 0500, ADR 0527).
 #[test]
 fn the_rung_estimates_ship_integer_bands_only() {
     const FIELDS: &[&str] = &[
@@ -247,6 +233,7 @@ fn the_rung_estimates_ship_integer_bands_only() {
         "chat",
         "claude_code",
         "codex",
+        "pi",
         "model",
         "effort",
         "general_band",
@@ -374,13 +361,10 @@ async fn each_surface_s_pairs_that_are_on_form_a_frontier_apart_from_its_shipped
         let cost =
             |p: &SurfacePair| estimate_of(&p.model, &p.effort).map(list_cost_on_estimate_day);
         let on: Vec<&SurfacePair> = pairs.iter().filter(|p| p.on).collect();
-        // A pair the coding index never measured is kept on its general
-        // score, so only measured pairs share the coding order.
         let measured_on_profile = |p: &&SurfacePair| {
             surface == "chat"
                 || estimate_of(&p.model, &p.effort).is_some_and(|e| !e.coding_estimated)
         };
-        // The shipped default stays on even when a cheaper pair beats it.
         let ranked_on: Vec<&SurfacePair> = on
             .iter()
             .copied()
@@ -397,7 +381,6 @@ async fn each_surface_s_pairs_that_are_on_form_a_frontier_apart_from_its_shipped
                 pair[1].effort
             );
         }
-        // An equally smart pair may sort before the pair it beats.
         for off in pairs.iter().filter(|p| !p.on) {
             assert!(
                 on.iter().any(|p| cost(p) <= cost(off)),
@@ -485,8 +468,6 @@ fn an_override_keeps_its_order_and_drops_what_is_not_offered() {
     );
 }
 
-/// Copy from Lucidos Agent keeps only what the backend offers, ranks it on the
-/// coding profile, and puts an unbanded pair last.
 #[test]
 fn a_copy_from_chat_keeps_offered_pairs_in_coding_order() {
     let chat_on = vec![
@@ -508,8 +489,6 @@ fn a_copy_from_chat_keeps_offered_pairs_in_coding_order() {
     );
 }
 
-/// The shipped chat ladder copied onto each coding agent keeps only that
-/// backend's pairs, least to most intelligent on its profile.
 #[test]
 fn the_shipped_chat_ladder_copies_onto_each_coding_agent() {
     let chat_on = effective_ladder(LadderSurface::Chat, None, everything_offered);
@@ -532,7 +511,6 @@ fn haiku_at(effort: &str) -> IntelligenceRung {
     IntelligenceRung::new("claude-haiku-5-5", effort)
 }
 
-/// Coding bands: Haiku low 8, medium 11, high 14, and Sonnet medium 17.
 #[test]
 fn a_ladder_climbs_when_no_estimated_intelligence_rung_sits_below_the_one_before() {
     let climbs_on = |on: &[IntelligenceRung]| climbs(LadderSurface::ClaudeCode, on);
@@ -752,8 +730,6 @@ fn an_off_intelligence_rung_is_served_but_refused_naming_every_one_that_is_on() 
     assert!(err.contains("lucidos intelligence-ladder"), "{err}");
 }
 
-/// A swapped model stays a rung that is on, so the owner can still pick it.
-/// An agent's pick of it is refused, naming the swap and the other rungs.
 #[test]
 fn an_agent_pick_of_a_refused_model_names_the_swap() {
     let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
@@ -779,9 +755,6 @@ fn an_agent_pick_of_a_refused_model_names_the_swap() {
         .contains("is not a rung"));
 }
 
-/// The swap suggestions are rungs that are on, never the refused model, and
-/// nearest the refused rung first: two above and two below when both sides
-/// have them, the other side filling in at an end of the ladder.
 #[test]
 fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
     let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
@@ -808,7 +781,6 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
         }
         suggestions
     };
-    // The top rung that is on has nothing above it, so all four sit below.
     let top = on.last().unwrap().clone();
     let from_top = check(&top);
     let top_others: Vec<_> = on
@@ -819,7 +791,6 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
         .cloned()
         .collect();
     assert_eq!(from_top, top_others);
-    // A middle rung takes the nearest of each side.
     let middle = opus_at("medium");
     let around_middle = check(&middle);
     let middle_at = on_index(&middle);
@@ -831,7 +802,6 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
         around_middle.iter().any(|p| on_index(p) < middle_at),
         "{around_middle:?}"
     );
-    // An effort no rung offers sits at the model's lowest rung, not the top.
     let off_ladder = IntelligenceRung::new("claude-opus-5-5", "no-such-effort");
     let lowest_opus = ladder
         .intelligence_rungs
@@ -843,7 +813,6 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
         ladder.swap_suggestions(&off_ladder, |_| false),
         ladder.swap_suggestions(&lowest_opus, |_| false)
     );
-    // A model the backend also refused is never offered.
     let also = &around_middle[0].model;
     let without = ladder.swap_suggestions(&middle, |m| m == also);
     assert!(without.iter().all(|p| &p.model != also), "{without:?}");
@@ -901,9 +870,6 @@ fn removing_a_model_turns_off_its_intelligence_rungs_but_never_the_default_or_th
     assert!(last.contains("only model"), "{last}");
 }
 
-/// Chat may store no default rung, and its default selection then names the
-/// default model. Both edits keep a rung that runs it, and a ladder with no
-/// default model protects none.
 #[test]
 fn with_no_default_intelligence_rung_the_default_model_still_stays_on() {
     let mut ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
@@ -968,8 +934,6 @@ fn a_cost_band_reads_on_the_finer_grid() {
     assert_eq!(Band::from_cost_steps(6).multiple, 2.0);
 }
 
-/// Astra costs about 15% more per task than Opus at `medium`, and the cost
-/// band shows it.
 #[test]
 fn a_cost_within_a_quarter_of_the_reference_still_shows() {
     let chat = served(LadderSurface::Chat, None, "medium", 0.0);
@@ -1020,8 +984,6 @@ fn the_bands_follow_the_reference_intelligence_rung() {
     assert_eq!(at_high.reference, Some(opus_at("high")));
 }
 
-/// General-profile samples retain their estimated gains. Both profiles also
-/// obey the nondecreasing effort envelope checked across the full data below.
 #[test]
 fn a_models_higher_efforts_read_as_more_intelligent() {
     let ladder = served(LadderSurface::Chat, None, "medium", 0.0);
@@ -1033,8 +995,6 @@ fn a_models_higher_efforts_read_as_more_intelligent() {
     }
 }
 
-/// Index coverage survives smoothing; a coding estimate stays on its own
-/// profile rather than being replaced by the general profile.
 #[test]
 fn covered_coding_scores_keep_their_profile_after_smoothing() {
     let max = estimate_of("claude-haiku-5-5", "max").expect("Haiku max is estimated");
@@ -1045,7 +1005,6 @@ fn covered_coding_scores_keep_their_profile_after_smoothing() {
     );
 }
 
-/// Missing coding measurements use the model gap; the effort envelope permits ties.
 #[test]
 fn the_coding_ladder_keeps_a_models_unmeasured_efforts_rising() {
     let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
@@ -1222,8 +1181,6 @@ fn a_registry_tier_claude_code_does_not_take_is_not_pinned() {
 
 #[test]
 fn a_swap_to_the_default_model_runs_at_the_default_effort() {
-    // Reported case: Fable 5.2 at low asked, Opus 5.5 served, default
-    // Opus 5.5 at medium. The served model must not keep `low`.
     assert_eq!(
         fallback_effort(
             CodingAgent::ClaudeCode,
@@ -1305,7 +1262,7 @@ fn a_codex_model_only_pick_runs_at_the_models_codex_default_effort() {
 
 #[test]
 fn every_codex_model_names_an_effort_it_accepts() {
-    for row in super::super::codex::codex_model_options()
+    for row in crate::llm::coding_agent_models::codex_model_options()
         .iter()
         .filter(|row| row.value != "default")
     {
@@ -1426,7 +1383,6 @@ fn every_estimated_model_has_a_price_card() {
 
 const HAIKU: &str = "claude-haiku-5-5";
 
-/// A registry holding only Haiku 5.5, on four routes.
 fn haiku_registry() -> ModelRegistry {
     let registry = model_registry::empty();
     let routing = model_registry::ModelRouting {
@@ -1447,7 +1403,6 @@ fn haiku_registry() -> ModelRegistry {
     registry
 }
 
-/// The chat ladder with Haiku 5.5 reached through `route` alone.
 fn haiku_chat_ladder(route: ProviderKind) -> IntelligenceLadder {
     let offer = ChatOffer {
         routes: ModelRoutes {
@@ -1536,8 +1491,6 @@ fn chat_ranks_on_the_general_profile_and_coding_on_the_coding_one() {
     );
 }
 
-/// A rung is estimated when its pair has an estimate, with or without a
-/// reference to compare against.
 #[test]
 fn a_served_intelligence_rung_is_estimated_when_its_pair_has_an_estimate() {
     let override_value = Some("claude-haiku-5-5=low, my-model=high");
@@ -1628,7 +1581,6 @@ fn a_chat_refusal_names_the_lucidos_agent_ladder_and_its_surface_flag() {
         .is_ok());
 }
 
-/// The registry the workspace's `models` table seeds, every backend reached.
 async fn seeded_routes(pool: &PgPool) -> ModelRoutes {
     let registry = model_registry::empty();
     model_registry::reload(&registry, pool).await;
@@ -1721,8 +1673,6 @@ async fn a_chat_default_without_an_estimate_counts_from_the_claude_code_default(
     crate::test_support::teardown_test_db(&db_name).await;
 }
 
-/// An operational ladder must never demote a model when its effort increases.
-/// Check the shipped data independently of the generator that writes it.
 #[test]
 fn every_models_effort_bands_are_nondecreasing() {
     let efforts = ["none", "low", "medium", "high", "xhigh", "max"];
@@ -1852,7 +1802,6 @@ fn availability_uses_the_selected_routes_efforts_and_preserves_catalogue_support
         labels: HashMap::new(),
         unavailable_routes: Default::default(),
     };
-    // A user-defined route can send a different wire model with different efforts.
     offer
         .routes
         .registry
@@ -1914,7 +1863,6 @@ async fn every_provider_subset_keeps_only_routes_it_can_serve() {
         }
     }
     routes.configured = vec![ProviderKind::Anthropic];
-    // Refusals use the registry identity, even when the provider sends a snapshot alias.
     routes
         .registry
         .write()
@@ -1929,13 +1877,9 @@ async fn every_provider_subset_keeps_only_routes_it_can_serve() {
     let ledger = crate::llm::not_served::NotServedLedger::default();
     let router = crate::llm::RoutingProvider::new(
         crate::llm::RoutingBackends {
-            anthropic: Some(std::sync::Arc::new(
-                crate::llm::AnthropicProvider::new(
-                    crate::llm::AnthropicAuth::ApiKey("fixture-key".into()),
-                    HAIKU.into(),
-                )
-                .unwrap(),
-            )),
+            anthropic: Some(std::sync::Arc::new(crate::llm::mock::MockProvider::new(
+                HAIKU.into(),
+            ))),
             ..Default::default()
         },
         routes.registry.clone(),
@@ -2215,4 +2159,118 @@ async fn chat_route_checks_overlap_and_each_route_is_checked_once() {
     );
     pool.close().await;
     crate::test_support::teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn pi_menu_and_intelligence_rungs_follow_the_registry_and_catalog_defaults() {
+    use crate::llm::{
+        coding_agent_models::{pi_effort_vocabulary, pi_model_effort_provider, pi_model_options},
+        reasoning::supported_efforts,
+    };
+
+    let (pool, db) = crate::test_support::setup_test_db().await;
+    let models = crate::core::ModelStore::list(&pool).await.unwrap();
+    let menu = pi_model_options();
+    let vocab = pi_effort_vocabulary();
+    assert!(!menu.is_empty());
+    for row in menu.iter() {
+        let model = models
+            .iter()
+            .find(|m| m.id == row.value)
+            .unwrap_or_else(|| panic!("Pi menu model '{}' missing from registry", row.value));
+        assert!(model.is_builtin() && model.successor.is_none());
+        assert!(!model.routes.is_empty());
+        let expected: Vec<_> = supported_efforts(pi_model_effort_provider(&model.id), &model.id)
+            .iter()
+            .filter(|tier| vocab.contains(tier))
+            .map(|tier| tier.to_string())
+            .collect();
+        assert_eq!(row.reasoning_efforts.as_ref(), Some(&expected));
+    }
+
+    let surface = LadderSurface::Pi;
+    let pairs = surface.shipped_pairs();
+    for pair in pairs {
+        assert!(menu.iter().any(|row| row.value == pair.model));
+        assert!(
+            supported_efforts(ProviderKind::Vertex, &pair.model).contains(&pair.effort.as_str())
+        );
+    }
+
+    let default = default_implementer(&pool, CodingAgent::Pi).await.unwrap();
+    assert_eq!(default.model, prefs::MODEL_PI.default_text());
+    assert_eq!(
+        default.effort.as_deref(),
+        Some(prefs::REASONING_PI.default_text())
+    );
+    assert_eq!(
+        surface.override_pref().key(),
+        prefs::INTELLIGENCE_LADDER_PI.key()
+    );
+    assert!(surface.override_pref().read(&pool).await.is_none());
+
+    let default = default.intelligence_rung().unwrap();
+    let ladder = load(&pool, &seeded_routes(&pool).await, surface).await;
+    assert_eq!(
+        ladder.pairs(),
+        pairs
+            .iter()
+            .filter(|pair| pair.on)
+            .map(|pair| IntelligenceRung::new(&pair.model, &pair.effort))
+            .collect::<Vec<_>>()
+    );
+    assert!(served_intelligence_rung(&ladder, &default.model, &default.effort).is_default);
+
+    let mut routes = seeded_routes(&pool).await;
+    routes.configured = vec![ProviderKind::Vertex];
+    assert_eq!(load(&pool, &routes, surface).await.pairs(), ladder.pairs());
+    routes.configured = vec![ProviderKind::GitHubCopilot];
+    assert!(
+        !load(&pool, &routes, surface).await.pairs().is_empty(),
+        "GitHub Copilot serves Gemini 4 rungs on Pi"
+    );
+    routes.configured = vec![ProviderKind::OpenAi];
+    let without_gemini = load(&pool, &routes, surface).await;
+    assert!(without_gemini.pairs().is_empty());
+    assert_eq!(
+        without_gemini.default_intelligence_rung.as_ref(),
+        Some(&default)
+    );
+
+    crate::test_support::teardown_test_db(&db).await;
+}
+
+#[test]
+fn pi_ladder_cost_uses_the_shipped_price_table() {
+    let offer = CodingAgentOffer(CodingAgent::Pi);
+    let surface = LadderSurface::Pi;
+    let reference = IntelligenceRung::new(
+        prefs::MODEL_PI.default_text(),
+        prefs::REASONING_PI.default_text(),
+    );
+    let ladder = assemble(
+        surface,
+        &offer,
+        None,
+        Some(reference.clone()),
+        Some(reference.clone()),
+        None,
+    );
+    let reference_tokens = estimate_for(surface, &reference).unwrap().token_band;
+    let reference_price = model_prices::price_of(&reference.model).unwrap().output;
+    for pair in surface.shipped_pairs() {
+        let estimate =
+            estimate_for(surface, &IntelligenceRung::new(&pair.model, &pair.effort)).unwrap();
+        let price = model_prices::price_of(&pair.model).unwrap().output;
+        let expected = Band::from_cost_steps(
+            (f64::from(estimate.token_band - reference_tokens) + steps_of(price / reference_price))
+                .round() as i32,
+        );
+        assert_eq!(
+            served_intelligence_rung(&ladder, &pair.model, &pair.effort)
+                .cost
+                .as_ref(),
+            Some(&expected)
+        );
+    }
 }

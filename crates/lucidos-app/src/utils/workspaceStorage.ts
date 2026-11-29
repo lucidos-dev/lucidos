@@ -13,6 +13,8 @@ import {
 
 const NAMESPACE_PREFIX = 'ws:';
 
+const APP_STORAGE_ROOT = 'appbridge:';
+
 const MIGRATION_MARKER = '__migrated';
 
 export const GLOBAL_KEYS: ReadonlySet<string> = new Set([
@@ -46,6 +48,25 @@ export function rawStorageKey(key: string, ws: string | null, peer: string | nul
   return peerScopedKey(namespaced, peer);
 }
 
+export function scopedKeys(storage: Storage, ws: string | null, peer: string | null): string[] {
+  const prefix = rawStorageKey('', ws, peer);
+  const keys: string[] = [];
+  for (let index = 0; index < storage.length; index++) {
+    const raw = storage.key(index);
+    if (raw === null || !raw.startsWith(prefix)) continue;
+    const key = raw.slice(prefix.length);
+    if (!key.startsWith(NAMESPACE_PREFIX) && !key.startsWith('peer:') && !key.startsWith('preview:')) keys.push(key);
+  }
+  return keys;
+}
+
+let installedScope: { ws: string | null; peer: string | null } = { ws: null, peer: null };
+
+export function shellStorageKeys(storage: Storage): string[] {
+  return scopedKeys(storage, installedScope.ws, installedScope.peer)
+    .filter((key) => !key.startsWith(APP_STORAGE_ROOT));
+}
+
 export function shouldSeed(key: string): boolean {
   if (key.startsWith(NAMESPACE_PREFIX)) return false;
   return APPEARANCE_SEED_KEYS.includes(key);
@@ -70,6 +91,22 @@ const INSTALLED = Symbol.for('lucidos.workspaceStorage.installed');
 
 const rawReaders = new WeakMap<object, Storage['getItem']>();
 
+const rawWriters = new WeakMap<object, Storage['setItem']>();
+
+export function markSplashQuiet(destinationSlug?: string): void {
+  const key = 'lucidos-splash-quiet';
+  try {
+    const storage = sessionStorage;
+    if (destinationSlug === undefined) {
+      storage.setItem(key, '1');
+      return;
+    }
+    const write = rawWriters.get(Object.getPrototypeOf(storage)) ?? storage.setItem;
+    write.call(storage, namespacedKey(key, destinationSlug), '1');
+  } catch {
+  }
+}
+
 export function storageUsage(storage: Storage) {
   const read = rawReaders.get(Object.getPrototypeOf(storage)) ?? storage.getItem;
   const usage = {
@@ -84,7 +121,9 @@ export function storageUsage(storage: Storage) {
     const value = read.call(storage, key);
     if (value === null) continue;
     const name = key.replace(/^(?:peer:[^:]+:)?(?:ws:[^:]+:)?/, '');
-    const appSpace = /^appbridge:[^:]+:(app|sdk):/.exec(name)?.[1];
+    const appSpace = name.startsWith(APP_STORAGE_ROOT)
+      ? /^[^:]+:(app|sdk):/.exec(name.slice(APP_STORAGE_ROOT.length))?.[1]
+      : undefined;
     const bucket = appSpace === 'app' ? usage.app
       : appSpace === 'sdk' ? usage.sdk
       : name.startsWith('lucidos-') ? usage.shell : usage.other;
@@ -118,7 +157,8 @@ export function installWorkspaceStorage(
   ws: string | null,
   peer: string | null = null,
 ): void {
-  if (!ws && !peer) return;
+  installedScope = { ws, peer };
+  if (!ws && !peerPrefix(peer)) return;
 
   if (ws) {
     try {
@@ -137,6 +177,7 @@ export function installWorkspaceStorage(
     const rawGet = proto.getItem;
     rawReaders.set(proto, rawGet);
     const rawSet = proto.setItem;
+    rawWriters.set(proto, rawSet);
     const rawRemove = proto.removeItem;
     const mapKey = (key: string): string => rawStorageKey(key, ws, peer);
 

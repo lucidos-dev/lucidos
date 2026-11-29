@@ -1,5 +1,3 @@
-//! Chat offer eligibility and model selection for the intelligence ladder.
-
 use std::collections::{HashMap, HashSet};
 
 use super::intelligence_ladder_policy::{is_estimated, SurfaceOffer};
@@ -8,8 +6,6 @@ use crate::llm::intelligence_rungs::{
 };
 use crate::llm::model_registry::{self, ModelRegistry, ProviderKind};
 
-/// The model registry and the backends this engine reaches, which chat's
-/// offer and every surface's pick filling read.
 #[derive(Clone)]
 pub struct ModelRoutes {
     pub registry: ModelRegistry,
@@ -17,13 +13,9 @@ pub struct ModelRoutes {
     pub provider: Option<std::sync::Arc<dyn crate::llm::LlmProvider>>,
 }
 
-/// Chat's offer: the registry's current models at the tiers one of their
-/// routes takes, priced on the route the router would take.
 pub struct ChatOffer {
     pub routes: ModelRoutes,
-    /// Registry labels by model id.
     pub labels: HashMap<String, String>,
-    /// Account exclusions by backend and registry model id, as the refusal ledger keys them.
     pub unavailable_routes: std::collections::HashSet<(ProviderKind, String)>,
 }
 
@@ -70,8 +62,6 @@ impl SurfaceOffer for ChatOffer {
         .is_ok_and(|route| route.provider.is_free())
     }
 
-    /// Every current registry model on the rung it joins at, each base model
-    /// once, ordered by label.
     fn joining_intelligence_rungs(&self) -> Vec<IntelligenceRung> {
         let mut ids: Vec<String> = self
             .routes
@@ -89,10 +79,6 @@ impl SurfaceOffer for ChatOffer {
     }
 }
 
-/// The rung a chat model joins the ladder at: its *default effort*, else the
-/// tier nearest `medium` its first route takes. It names the bare model when
-/// the registry has a row for it, since a `[1m]` twin is the same rung.
-/// `None` without a registry row.
 pub fn chat_joining_intelligence_rung(
     registry: &ModelRegistry,
     model: &str,
@@ -113,13 +99,6 @@ pub fn chat_joining_intelligence_rung(
     Some(IntelligenceRung::new(&named, effort))
 }
 
-/// The chat override a workspace upgrading from `enabled` starts with. `None`
-/// when the models it had on are the shipped ladder's, or none can join.
-///
-/// Each model that was on keeps its shipped rungs that are on, plus the rung
-/// it joins at, in shipped order. A model the shipped pairs never name joins
-/// after them, unbanded. A joining rung with no estimate stays off, and a
-/// model with only such a rung lists nothing.
 pub(crate) fn upgraded_chat_ladder(
     offer: &impl SurfaceOffer,
     enabled: &[String],
@@ -175,9 +154,7 @@ pub(crate) fn upgraded_chat_ladder(
     Some(pairs)
 }
 
-/// Pick a chat model for an account with no pin or provider override.
 pub(super) fn automatic_chat_model(offer: &ChatOffer, shipped_default: &str) -> String {
-    // Defaults are curated by capability and cost, never release recency alone.
     let general_defaults: &[_] = &[
         shipped_default,
         "gpt-6.2-sol",
@@ -217,7 +194,6 @@ pub(super) fn automatic_chat_model(offer: &ChatOffer, shipped_default: &str) -> 
         .unwrap_or_else(|| shipped_default.to_string())
 }
 
-/// Clamp the effort to the route that will serve the model, when known.
 pub(super) fn chat_route_effort(
     offer: &ChatOffer,
     model: &str,

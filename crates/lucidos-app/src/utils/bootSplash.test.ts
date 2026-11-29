@@ -21,7 +21,10 @@ function installFakeSplash(present: boolean, initialClasses: string[] = []) {
   const statusClasses = new Set<string>();
   const statusEl = {
     textContent: '',
-    classList: { toggle: (c: string, on: boolean) => { on ? statusClasses.add(c) : statusClasses.delete(c); } },
+    classList: {
+      toggle: (c: string, on: boolean) => { on ? statusClasses.add(c) : statusClasses.delete(c); },
+      remove: (name: string) => statusClasses.delete(name),
+    },
   };
   const listeners: Record<string, Array<(e: { target: unknown }) => void>> = {};
   let removed = false;
@@ -238,15 +241,18 @@ describe('bootSplash controller', () => {
     expect(fake.isRemoved()).toBe(true);
   });
 
-  it('dismiss removes via the timeout fallback when no animationend fires', async () => {
+  it('keeps the splash through the CSS veil fade, then removes it if animationend never fires', async () => {
+    const html = readFileSync(resolve(__dirname, '../../index.html'), 'utf8');
+    const veilSeconds = /\.boot-splash-leaving\s*\{[^}]*animation:\s*boot-splash-out\s+calc\(([\d.]+)s/.exec(html)?.[1];
+    expect(veilSeconds).toBeDefined();
     vi.useFakeTimers();
     try {
       fake = installFakeSplash(true);
       const c = await freshController();
       c.dismissBootSplash();
-      vi.advanceTimersByTime(700);
+      vi.advanceTimersByTime(Number(veilSeconds) * 1000);
       expect(fake.isRemoved()).toBe(false);
-      vi.advanceTimersByTime(200);
+      vi.runAllTimers();
       expect(fake.isRemoved()).toBe(true);
     } finally {
       vi.useRealTimers();
@@ -386,7 +392,10 @@ describe('index.html inline boot splash', () => {
     const statusClasses = new Set<string>();
     const status = {
       textContent: 'Opening your workspace…',
-      classList: { add: (name: string) => statusClasses.add(name) },
+      classList: {
+        add: (name: string) => statusClasses.add(name),
+        remove: (name: string) => statusClasses.delete(name),
+      },
     };
     let click: (() => void) | undefined;
     const splashClasses = new Set<string>();
@@ -438,7 +447,7 @@ describe('index.html inline boot splash', () => {
       },
     };
     new Function(
-      'window', 'document', 'sessionStorage', 'location', 'history', 'URL', 'caches', 'navigator', source,
+      'window', 'document', 'sessionStorage', 'location', 'history', 'URL', 'caches', 'navigator', 'var previewStoragePrefix = "";\n' + source,
     )(
       fakeWindow, fakeDocument, storage, location, history, URL, doc.caches,
       { onLine: doc.online ?? true },
@@ -952,7 +961,7 @@ describe('index.html inline boot splash', () => {
     const moduleIdx = html.indexOf('<script type="module"');
     expect(redirectIdx).toBeGreaterThan(-1);
     expect(redirectIdx).toBeLessThan(moduleIdx);
-    expect(html).toContain("localStorage.getItem('lucidos-last-workspace')");
+    expect(html).toContain("localStorage.getItem(previewStoragePrefix + 'lucidos-last-workspace')");
     expect(html).toContain("has('pick')");
     expect(html).toContain("baseHref === '/~/'");
   });
@@ -1051,7 +1060,7 @@ describe('index.html inline boot splash', () => {
     function runHandover(flag: string | null) {
       const source = html
         .split('<script>')
-        .find((block: string) => block.includes("removeItem('lucidos-splash-mark-formed')"))
+        .find((block: string) => block.includes("removeItem(previewStoragePrefix + 'lucidos-splash-mark-formed')"))
         ?.split('</script>')[0];
       if (!source) throw new Error('inline splash handover script not found');
       const values = new Map<string, string>();
@@ -1062,7 +1071,7 @@ describe('index.html inline boot splash', () => {
       };
       const classes = new Set<string>();
       const splash = { classList: { add: (name: string) => classes.add(name) } };
-      new Function('document', 'sessionStorage', source)(
+      new Function('document', 'sessionStorage', 'var previewStoragePrefix = "";\n' + source)(
         { querySelector: () => splash },
         storage,
       );
@@ -1111,6 +1120,7 @@ describe('index.html inline boot splash', () => {
         formed?: boolean;
         refreshed?: boolean;
         base?: string | null;
+        stored?: Map<string, string>;
       } = {},
     ) {
       if (!source) throw new Error('inline quiet decision script not found');
@@ -1121,7 +1131,10 @@ describe('index.html inline boot splash', () => {
       const statusClasses = new Set<string>(['boot-splash-status-shown']);
       const status = {
         textContent: 'Opening your workspace…',
-        classList: { remove: (name: string) => statusClasses.delete(name) },
+        classList: {
+          add: (name: string) => statusClasses.add(name),
+          remove: (name: string) => statusClasses.delete(name),
+        },
       };
       const splash = {
         classList: {
@@ -1146,7 +1159,7 @@ describe('index.html inline boot splash', () => {
       const slug = basePath === '' || basePath === '/~' ? null : basePath.slice(1);
       const flagKey = slug ? `ws:${slug}:lucidos-splash-quiet` : 'lucidos-splash-quiet';
       const HANDOVER_KEY = 'lucidos-splash-mark-formed';
-      const stored = new Map<string, string>();
+      const stored = opts.stored ?? new Map<string, string>();
       if (opts.refreshed) stored.set(flagKey, '1');
       if (opts.formed) stored.set(HANDOVER_KEY, '1');
       const sessionStorage = {
@@ -1154,7 +1167,7 @@ describe('index.html inline boot splash', () => {
         removeItem: (key: string) => stored.delete(key),
       };
       const base = opts.base == null ? null : { getAttribute: () => opts.base };
-      new Function('document', 'location', 'sessionStorage', source)(
+      new Function('document', 'location', 'sessionStorage', 'var previewStoragePrefix = "";\n' + source)(
         { querySelector: (sel: string) => (sel === 'base' ? base : null), documentElement },
         { search: parsed.search, hash: parsed.hash },
         sessionStorage,
@@ -1168,6 +1181,7 @@ describe('index.html inline boot splash', () => {
         handoverFlagLeft,
         status,
         statusShown: () => statusClasses.has('boot-splash-status-shown'),
+        statusShimmers: () => statusClasses.has('notification-progress-status'),
         rootBackground: () => documentElement.style.background,
         bodyBackground: () => body.style.background,
         flagLeft: () => stored.has(flagKey),
@@ -1191,8 +1205,9 @@ describe('index.html inline boot splash', () => {
     it('quiets the splash and flattens both canvas layers on a tap', () => {
       const boot = runQuietBoot('https://host/myws/?notification=n1&thread=t1&tap=%7B%7D');
       expect(boot.quiet).toBe(true);
-      expect(boot.status.textContent).toBe('');
-      expect(boot.statusShown()).toBe(false);
+      expect(boot.status.textContent).toBe('Opening notification…');
+      expect(boot.statusShimmers()).toBe(true);
+      expect(boot.statusShown()).toBe(true);
       expect(boot.rootBackground()).toBe('#07172e');
       expect(boot.bodyBackground()).toBe('#07172e');
     });
@@ -1228,6 +1243,16 @@ describe('index.html inline boot splash', () => {
       });
       expect(abs.quiet).toBe(true);
       expect(abs.leftoverKeys()).toEqual([]);
+    });
+
+    it('consumes a switch flag only in its destination workspace', () => {
+      const stored = new Map([['ws:work:lucidos-splash-quiet', '1']]);
+      const boot = (slug: string) =>
+        runQuietBoot(`https://host/${slug}/`, { base: `/${slug}/`, stored });
+
+      expect(boot('dev').quiet).toBe(false);
+      expect(boot('work').quiet).toBe(true);
+      expect(boot('work').quiet).toBe(false);
     });
 
     it('consumes the flag even on a URL the deep-link gate would return early on', () => {

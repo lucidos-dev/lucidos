@@ -13,8 +13,6 @@ fn write(written: u32) -> ApiUsage {
     }
 }
 
-/// Anthropic splits a write into its 1-hour part and the 5-minute rest. The
-/// TTL is the shortest lifetime any written token got: that part expires first.
 #[test]
 fn an_anthropic_split_reports_the_shortest_lifetime_written() {
     let cases = [
@@ -35,7 +33,6 @@ fn an_anthropic_split_reports_the_shortest_lifetime_written() {
     }
 }
 
-/// OpenAI Responses splits a write into its 30-minute and 12-hour parts.
 #[test]
 fn an_openai_split_reports_the_shortest_lifetime_written() {
     let cases = [
@@ -57,8 +54,6 @@ fn an_openai_split_reports_the_shortest_lifetime_written() {
     }
 }
 
-/// OpenAI's parts must cover the write. A rest nobody named a lifetime for
-/// could expire first, so the TTL is not known.
 #[test]
 fn an_openai_split_that_leaves_a_rest_is_unknown() {
     let usage = ApiUsage {
@@ -69,7 +64,6 @@ fn an_openai_split_that_leaves_a_rest_is_unknown() {
     assert_eq!(CacheTtl::of_write(&usage), CacheTtl::Unknown);
 }
 
-/// Parts that add up to more than the write are no evidence.
 #[test]
 fn a_split_claiming_more_than_the_write_is_unknown() {
     let usage = ApiUsage {
@@ -80,7 +74,6 @@ fn a_split_claiming_more_than_the_write_is_unknown() {
     assert_eq!(CacheTtl::of_write(&usage), CacheTtl::Unknown);
 }
 
-/// A requested TTL counts only where the response reports no split.
 #[test]
 fn a_requested_ttl_stands_in_only_for_a_missing_split() {
     let requested = ApiUsage {
@@ -101,8 +94,6 @@ fn a_requested_ttl_stands_in_only_for_a_missing_split() {
     );
 }
 
-/// No split and no honoured request is no evidence. A provider's documented
-/// default never stands in.
 #[test]
 fn a_write_with_no_evidence_is_unknown() {
     assert_eq!(CacheTtl::of_write(&write(5_000)), CacheTtl::Unknown);
@@ -113,8 +104,6 @@ fn a_write_with_no_evidence_is_unknown() {
     assert_eq!(CacheTtl::of_write(&no_write), CacheTtl::Unknown);
 }
 
-/// A row stored before the 30-minute, 12-hour and requested keys existed
-/// still reads its TTL from the 1-hour split.
 #[test]
 fn a_stored_row_with_only_the_1h_split_still_reads_its_ttl() {
     let stored = serde_json::json!({
@@ -131,8 +120,6 @@ fn a_stored_row_with_only_the_1h_split_still_reads_its_ttl() {
     );
 }
 
-/// A reader decodes only the write fields, so a stored block that lacks an
-/// unrelated count still gives its TTL rather than failing the read.
 #[test]
 fn a_stored_block_missing_other_counts_still_reads_its_ttl() {
     let stored = serde_json::json!({
@@ -150,7 +137,6 @@ fn a_stored_block_missing_other_counts_still_reads_its_ttl() {
     assert_eq!(CacheTtl::of_write(empty), CacheTtl::Unknown);
 }
 
-/// The requested TTL travels under its wire name.
 #[test]
 fn a_lifetime_serializes_as_its_short_name() {
     for (lifetime, wire) in [
@@ -163,7 +149,6 @@ fn a_lifetime_serializes_as_its_short_name() {
     }
 }
 
-/// A cap shorter than its lifetime, so the next request lands inside it.
 #[test]
 fn each_cap_sits_inside_its_lifetime() {
     let minutes = |words: &str| -> u32 {
@@ -188,8 +173,6 @@ fn each_cap_sits_inside_its_lifetime() {
     }
 }
 
-/// A turn capture from `producer` that wrote `written` tokens to the cache,
-/// `written_1h` of them to the 1-hour cache, for the session or a sub-agent.
 fn capture(
     producer: ContextProducer,
     written: u32,
@@ -235,15 +218,11 @@ async fn bind_repo(pool: &sqlx::PgPool, thread_id: Uuid, repo_id: &str) {
         .unwrap();
 }
 
-/// A repo's TTL is its latest Claude Code session write, across its threads.
-/// A read-only request, a sub-agent's write, a Codex capture and another
-/// repo's write leave it. A latest write with no split makes it Unknown.
 #[tokio::test]
 async fn the_repo_ttl_comes_from_its_latest_session_write() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let [one, two, elsewhere] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-    // A repo id is a registered repo's uuid; the projection reads it as one.
     let (repo_a, repo_b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
     for (thread_id, branch, repo) in [
         (one, "claude-code/one", &repo_a),

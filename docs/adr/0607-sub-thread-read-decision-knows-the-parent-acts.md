@@ -68,3 +68,20 @@ cause for every sub-thread on every backend and model.
   prompt cache.
 - **Soften the generic read rule.** Rejected: it serves top-level threads,
   where "an answer and no change" is a real yes.
+
+## Amendment: an open card is not a read
+
+On its own, a decision that an open question or permission card already asks
+is a no, in any thread of the same workspace. Blocked already lists the thread that holds the card, so a read request adds
+a second unread mark for the same decision. The S5 dry run showed it: the
+child reported the proposal's open approval card, asked for the user's read,
+and stayed unread although its parent relayed the report.
+
+The rule lives in the judge's instructions, both sub-thread read rules and the
+generic coding-agent read rule. A must-see item with no card (a failure, a
+sign-in, a payment) is still a yes, even beside a card. A card in another workspace is still a yes: this workspace's Blocked
+does not list it.
+
+The judge reads the card's state from the reply's wording, since no closing
+note reports open cards. A reply that claims a card nobody posted therefore
+reads as a no.

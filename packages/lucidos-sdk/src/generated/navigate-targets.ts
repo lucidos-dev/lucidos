@@ -42,6 +42,7 @@ export const SETTINGS_VIEW_TARGETS = [
   'users',
   'system',
   'system-overview',
+  'updates',
   'appearance',
   'keyboard-shortcuts',
   'release-notices',
@@ -58,5 +59,6 @@ export type SettingsViewTarget = (typeof SETTINGS_VIEW_TARGETS)[number];
 export const CODING_AGENT_TARGETS = [
   'claude-code',
   'codex',
+  'pi',
 ] as const;
 export type CodingAgentTarget = (typeof CODING_AGENT_TARGETS)[number];

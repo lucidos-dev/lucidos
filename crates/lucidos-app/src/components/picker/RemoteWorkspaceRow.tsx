@@ -18,9 +18,10 @@ interface RemoteWorkspaceRowBodyProps {
   onContextMenu?: (e: MouseEvent) => void;
   actions: ComponentChildren;
   startsFirst?: boolean;
+  opening?: boolean;
 }
 
-export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMenu, actions, startsFirst = false }: RemoteWorkspaceRowBodyProps) {
+export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMenu, actions, startsFirst = false, opening = false }: RemoteWorkspaceRowBodyProps) {
   const route = remoteWorkspaceRoute(view, w);
   const state = workspaceState(w);
   const fault = workspaceFaultNote(w);
@@ -30,14 +31,15 @@ export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMe
     ? `Start and open ${w.name} on ${view.gateway}${fault ? ` · ${fault}` : ''}`
     : fault ? `${w.name} on ${view.gateway} · ${fault}` : `Open ${w.name} on ${view.gateway}`;
   const open = (mode: WorkspaceOpenMode | null) => {
-    if (openable && mode !== null) onOpen(route, mode);
+    if (openable && !opening && mode !== null) onOpen(route, mode);
   };
   return (
     <div
       class="ws-picker-open"
       role={openable ? 'button' : undefined}
       tabIndex={openable ? 0 : undefined}
-      aria-disabled={openable ? undefined : 'true'}
+      aria-disabled={openable && !opening ? undefined : 'true'}
+      aria-busy={opening || undefined}
       aria-label={label}
       onClick={(e) => open(openModeForClick(e))}
       onAuxClick={openable && middleClickActivates(state) ? middleClickHandler((e) => open(openModeForClick(e))) : undefined}
@@ -60,12 +62,12 @@ export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMe
           <span class="ws-picker-name">
             {w.name} <span class="ws-picker-gateway-tag">@{view.gateway}</span>
           </span>
-          {view.host
-            ? <span class="ws-picker-address ws-picker-host">On {view.host}</span>
+          {opening ? <span class="ws-picker-address" role="status">Opening…</span>
+            : view.host ? <span class="ws-picker-address ws-picker-host">On {view.host}</span>
             : <span class="ws-picker-address">{route}</span>}
         </div>
         <div class="ws-picker-actions" onClick={(e) => e.stopPropagation()} onAuxClick={(e) => e.stopPropagation()}>
-          {actions}
+          {opening ? <span class="mini-spinner ws-picker-opening-spinner" aria-hidden="true" /> : actions}
         </div>
       </div>
       {fault && <p class="ws-picker-row-note">{fault}</p>}

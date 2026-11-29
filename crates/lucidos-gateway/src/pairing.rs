@@ -212,6 +212,9 @@ pub struct PairingIntent {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Minter {
     PairedDevice,
+    /// A device on a paired gateway, through its admin hop. It needs no
+    /// Allow, like a device paired here (design decision 3).
+    RemoteDevice,
     /// Anything the gateway did not authenticate as a paired device. The
     /// default, so a forgotten minter fails closed.
     #[default]

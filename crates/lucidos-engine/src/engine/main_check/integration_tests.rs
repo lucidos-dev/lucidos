@@ -1,7 +1,3 @@
-//! The driver against a real event log, a real repository and a fake check
-//! script. Each test feeds the driver the messages the engine would, and
-//! reads back the events and the snapshots it published.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,12 +22,10 @@ use crate::test_support::{
 const RUN_URL: &str = "https://example.invalid/actions/runs/7";
 const RUN_BRANCH: &str = "e2e/20261019-120000-ab12";
 
-/// A check script that names its run, records its sha, and reports `verdict`.
 fn reporting_script(verdict: &str, summary: &str) -> String {
     reporting_script_with(verdict, summary, "")
 }
 
-/// [`reporting_script`] with `extra`, more JSON fields, after the tail.
 fn reporting_script_with(verdict: &str, summary: &str, extra: &str) -> String {
     format!(
         "#!/bin/bash\necho \"$1\" >>\"$(dirname \"$0\")/shas\"\n\
@@ -41,7 +35,6 @@ fn reporting_script_with(verdict: &str, summary: &str, extra: &str) -> String {
     )
 }
 
-/// A check script that runs until it is stopped, and records its pid.
 const HANGING_SCRIPT: &str =
     "#!/bin/bash\necho $$ >\"$(dirname \"$0\")/pid\"\nwhile :; do sleep 1; done\n";
 
@@ -67,7 +60,6 @@ async fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A maintainer checkout: `main`, the release library and the mirror remote.
 async fn fixture(script: &str) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
@@ -111,7 +103,6 @@ fn write_script(dir: &Path, body: &str) {
 }
 
 impl Fixture {
-    /// A driver over this fixture, as a fresh engine would build it.
     fn driver(&self) -> (Driver, UnboundedReceiver<MainCheckMsg>) {
         let (tx, rx) = unbounded_channel();
         let opened = self.opened.clone();
@@ -137,7 +128,6 @@ impl Fixture {
         (Driver::new(setup, hooks), rx)
     }
 
-    /// Commit on `main`, as a landing would. Returns `(main before, main after)`.
     async fn land_commit(&self, file: &str) -> (String, String) {
         let pre = git(&self.repo, &["rev-parse", "main"]).await;
         std::fs::write(self.repo.join(file), file).unwrap();
@@ -190,15 +180,12 @@ fn landed(thread: Uuid, pre: &str) -> MainCheckMsg {
     }
 }
 
-/// Tell the driver the running check's tests started, so a newer `main` no
-/// longer supersedes it.
 async fn tests_started(fx: &Fixture, driver: &mut Driver) {
     let started = fx.latest("MainCheckStarted").await;
     let check_id: Uuid = serde_json::from_value(started["check_id"].clone()).unwrap();
     driver.handle(MainCheckMsg::TestsStarted { check_id }).await;
 }
 
-/// Hand the driver what its runner sends, through the check's end.
 async fn run_to_end(driver: &mut Driver, rx: &mut UnboundedReceiver<MainCheckMsg>) {
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(20), rx.recv())
@@ -218,8 +205,6 @@ async fn run_to_end(driver: &mut Driver, rx: &mut UnboundedReceiver<MainCheckMsg
     }
 }
 
-/// A landing starts a check of `main` from the landing's base. The script
-/// gets that sha, the run shows while it runs, and a pass reads passed.
 #[tokio::test]
 async fn a_landing_runs_the_check_on_main_and_a_pass_reads_passed() {
     let fx = fixture(&reporting_script("pass", "Every suite passed.")).await;
@@ -254,8 +239,6 @@ async fn a_landing_runs_the_check_on_main_and_a_pass_reads_passed() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Landings while a check runs start nothing, and the pass starts one check
-/// covering all of them.
 #[tokio::test]
 async fn landings_while_a_check_runs_coalesce_into_the_next_check() {
     let fx = fixture(&reporting_script("pass", "Every suite passed.")).await;
@@ -279,8 +262,6 @@ async fn landings_while_a_check_runs_coalesce_into_the_next_check() {
     teardown_test_db(&fx.db).await;
 }
 
-/// The failed tests the script names reach the event and the fix thread's
-/// prompt, and the raw tail stays out of it.
 #[tokio::test]
 async fn a_red_carries_its_failed_tests_into_the_event_and_the_prompt() {
     let failures = r#", "failures": [{"suite": "engine", "name": "engine::a::b", "detail": "panicked at a.rs:1"}]"#;
@@ -304,8 +285,6 @@ async fn a_red_carries_its_failed_tests_into_the_event_and_the_prompt() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Checks continue while red under one repair owner. A fix landing supersedes
-/// the check already running and queues a check of the fixed main.
 #[tokio::test]
 async fn a_red_keeps_checking_under_one_repair_until_its_fix_lands() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -416,7 +395,6 @@ async fn a_late_fix_landing_keeps_the_current_tip_failure_authoritative() {
     teardown_test_db(&fx.db).await;
 }
 
-/// The maintainer closes the red. A second Close finds nothing to close.
 #[tokio::test]
 async fn the_maintainer_closes_the_red_and_a_second_close_is_refused() {
     let fx = fixture(&reporting_script("fail", "Failed: api.")).await;
@@ -448,8 +426,6 @@ async fn close(driver: &mut Driver, actor: Option<MessageOrigin>) -> Result<(), 
     answer.await.unwrap()
 }
 
-/// GitHub down, or the push refused: the check is abandoned with the
-/// script's reason, and it starts nothing by itself. Landings go on.
 #[tokio::test]
 async fn no_verdict_is_abandoned_and_starts_nothing_by_itself() {
     let fx = fixture(&reporting_script("no-verdict", "the push was refused")).await;
@@ -483,7 +459,6 @@ async fn no_verdict_is_abandoned_and_starts_nothing_by_itself() {
     teardown_test_db(&fx.db).await;
 }
 
-/// A script that dies without a verdict line is no verdict, never a pass.
 #[tokio::test]
 async fn a_script_that_ends_without_a_verdict_is_abandoned() {
     let fx = fixture("#!/bin/bash\necho noise\nexit 3\n").await;
@@ -501,8 +476,6 @@ async fn a_script_that_ends_without_a_verdict_is_abandoned() {
 }
 
 impl Fixture {
-    /// A branch off `main` that adds `file`, returning its head: a change's
-    /// snapshot, as the lane would queue it.
     async fn snapshot_adding(&self, file: &str) -> String {
         let branch = format!("lucidos-{}", file.replace('.', "-"));
         let wt = self.script_dir.join(format!("wt-{branch}"));
@@ -520,9 +493,6 @@ impl Fixture {
         head
     }
 
-    /// Land `snapshot` through the landing lane's clean pass, bounded so a
-    /// landing that waited on the check fails the test rather than hangs it.
-    /// Returns `main` after it.
     async fn land_through_the_lane(&self, snapshot: &str) -> String {
         use crate::engine::landing_lane::{publish_clean_pass, LandingInput};
         let input = LandingInput {
@@ -551,8 +521,6 @@ impl Fixture {
     }
 }
 
-/// The main check gates nothing. A landing moves `main` while a check runs,
-/// and the next check covers it.
 #[tokio::test]
 async fn a_landing_moves_main_while_a_check_runs() {
     let fx = fixture(HANGING_SCRIPT).await;
@@ -582,8 +550,6 @@ async fn a_landing_moves_main_while_a_check_runs() {
     teardown_test_db(&fx.db).await;
 }
 
-/// GitHub unreachable: the check script reports no verdict and exits 76. A
-/// landing moves `main` all the same, during that check and after it.
 #[tokio::test]
 async fn a_landing_moves_main_while_github_gives_no_verdict() {
     let script = format!(
@@ -623,7 +589,6 @@ async fn a_landing_moves_main_while_github_gives_no_verdict() {
     teardown_test_db(&fx.db).await;
 }
 
-/// A checkout without the mirror's remote runs no check, and says why.
 #[tokio::test]
 async fn a_checkout_that_cannot_run_the_check_stays_idle_and_says_why() {
     let fx = fixture(&reporting_script("pass", "ok")).await;
@@ -638,8 +603,6 @@ async fn a_checkout_that_cannot_run_the_check_stays_idle_and_says_why() {
     teardown_test_db(&fx.db).await;
 }
 
-/// The main-check setting decides whether a check starts here. A landing under
-/// `another-host` is owed, and switching to `here` checks it.
 #[tokio::test]
 async fn only_the_here_setting_starts_a_check_and_switching_to_it_checks_what_landed() {
     let fx = fixture(&reporting_script("pass", "ok")).await;
@@ -663,8 +626,6 @@ async fn only_the_here_setting_starts_a_check_and_switching_to_it_checks_what_la
     teardown_test_db(&fx.db).await;
 }
 
-/// Unset, the setting is `here` on a checkout that can run the check and
-/// `off` on one that cannot.
 #[tokio::test]
 async fn the_unset_setting_follows_whether_this_checkout_can_run_the_check() {
     let fx = fixture(&reporting_script("pass", "ok")).await;
@@ -677,8 +638,6 @@ async fn the_unset_setting_follows_whether_this_checkout_can_run_the_check() {
     teardown_test_db(&fx.db).await;
 }
 
-/// A red repair waits for idle capacity only under `here`. Under `off` it
-/// says why it waits, and Fix now still starts it.
 #[tokio::test]
 async fn a_waiting_repair_admits_itself_only_under_here() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -711,8 +670,6 @@ async fn a_waiting_repair_admits_itself_only_under_here() {
     teardown_test_db(&fx.db).await;
 }
 
-/// A `main` followed from `origin` is another gateway's landing. It starts a
-/// check under `here`, through the bus feed and after a restart alike.
 #[tokio::test]
 async fn a_followed_main_starts_a_check_and_a_restart_owes_it() {
     let fx = fixture(&reporting_script("pass", "ok")).await;
@@ -739,9 +696,6 @@ async fn a_followed_main_starts_a_check_and_a_restart_owes_it() {
     teardown_test_db(&fx.db).await;
 }
 
-/// A check script whose first run links and then builds until stopped,
-/// recording how it was stopped. With a `tests` file it says its tests
-/// started. Every later run reports a pass.
 const BUILDING_SCRIPT: &str = "#!/bin/bash\ndir=\"$(dirname \"$0\")\"\n\
      echo \"$1\" >>\"$dir/shas\"\n\
      trap 'echo cancelled >\"$dir/stopped\"; exit 0' TERM\n\
@@ -754,7 +708,6 @@ const BUILDING_SCRIPT: &str = "#!/bin/bash\ndir=\"$(dirname \"$0\")\"\n\
      if [ -e \"$dir/tests\" ]; then echo 'main-check tests-started'; fi\n\
      while :; do sleep 0.1; done\n";
 
-/// Hand the driver the runner's messages until one matches `wanted`.
 async fn handle_until(
     driver: &mut Driver,
     rx: &mut UnboundedReceiver<MainCheckMsg>,
@@ -773,9 +726,6 @@ async fn handle_until(
     }
 }
 
-/// A newer `main` cancels a check still building. The check reads as
-/// superseded, never as a verdict, and the newest `main` is checked at once
-/// from the same base. A restart folds it the same way.
 #[tokio::test]
 async fn a_newer_main_cancels_a_building_check_and_checks_the_newest_main() {
     let fx = fixture(BUILDING_SCRIPT).await;
@@ -819,7 +769,6 @@ async fn a_newer_main_cancels_a_building_check_and_checks_the_newest_main() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Once a check's tests started, a newer `main` waits for its verdict.
 #[tokio::test]
 async fn a_newer_main_leaves_a_check_whose_tests_started() {
     let fx = fixture(BUILDING_SCRIPT).await;
@@ -841,10 +790,6 @@ async fn a_newer_main_leaves_a_check_whose_tests_started() {
     teardown_test_db(&fx.db).await;
 }
 
-/// The repair's prompt arms an event wait on its red. Every later finding for
-/// that red, and the closing pass, carries the repair as `fix_thread_id`, so
-/// the wait the prompt names matches each of them. The prompt also stands the
-/// wait down at hand-off, since a live wait withholds the fix's own Apply.
 #[tokio::test]
 async fn every_later_finding_and_the_closing_pass_reach_the_repair_wait() {
     use crate::core::event_subscription::{matchable_payload, EventSubscription};
@@ -917,8 +862,6 @@ async fn set_main_check(fx: &Fixture, value: &str) {
     .unwrap();
 }
 
-/// A shutdown before the run is on record stops the child, and the next start
-/// abandons the check. Recovery starts nothing by itself.
 #[tokio::test]
 async fn a_restart_before_the_run_is_linked_stops_the_child_and_abandons_the_check() {
     let fx = fixture(HANGING_SCRIPT).await;
@@ -948,9 +891,6 @@ async fn a_restart_before_the_run_is_linked_stops_the_child_and_abandons_the_che
     teardown_test_db(&fx.db).await;
 }
 
-/// A check script that names its run and then waits. Stopped, it records
-/// whether it was told to detach or to cancel. Started with `--attach`, it
-/// records its arguments and reports a pass.
 const LINKING_SCRIPT: &str = "#!/bin/bash\ndir=\"$(dirname \"$0\")\"\n\
      echo \"$*\" >>\"$dir/args\"\n\
      if [ \"${2:-}\" = --attach ]; then\n\
@@ -963,8 +903,6 @@ const LINKING_SCRIPT: &str = "#!/bin/bash\ndir=\"$(dirname \"$0\")\"\n\
      echo \"main-check run https://example.invalid/actions/runs/7 e2e/20261019-120000-ab12\"\n\
      while :; do sleep 0.1; done\n";
 
-/// A shutdown after the run is on record detaches from it. The next start
-/// reattaches to the same run and pushes no second one.
 #[tokio::test]
 async fn a_restart_after_the_run_is_linked_reattaches_to_the_same_run() {
     let fx = fixture(LINKING_SCRIPT).await;
@@ -1015,8 +953,6 @@ async fn a_restart_after_the_run_is_linked_reattaches_to_the_same_run() {
     teardown_test_db(&fx.db).await;
 }
 
-/// A checkout that lost what a check needs abandons a linked check rather
-/// than reattach, and names the run it left.
 #[tokio::test]
 async fn a_linked_check_that_cannot_reattach_is_abandoned_with_its_run() {
     let fx = fixture(LINKING_SCRIPT).await;
@@ -1041,8 +977,6 @@ async fn a_linked_check_that_cannot_reattach_is_abandoned_with_its_run() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Shutdown gives the script time to cancel its run and delete its branch.
-/// It returns once the script exits, not after a fixed sleep.
 #[tokio::test]
 async fn a_stopped_child_finishes_its_cleanup_before_shutdown_returns() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1076,7 +1010,6 @@ async fn a_stopped_child_finishes_its_cleanup_before_shutdown_returns() {
     assert!(!process_alive(pid));
 }
 
-/// A script that ignores SIGTERM is killed once its grace runs out.
 #[tokio::test]
 async fn a_child_that_ignores_the_stop_is_killed_after_its_grace() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1102,8 +1035,6 @@ async fn a_child_that_ignores_the_stop_is_killed_after_its_grace() {
     assert!(!process_alive(pid), "the child is gone after its grace");
 }
 
-/// The slot holds one child. A second start while one runs starts nothing and
-/// ends its check with no verdict, and the running child is left alone.
 #[tokio::test]
 async fn a_second_child_never_starts_beside_a_running_one() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1164,7 +1095,6 @@ fn process_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// A restart preserves the owner but never prompts waiting repair work.
 #[tokio::test]
 async fn a_red_survives_a_restart_and_its_fix_thread_waits() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -1186,9 +1116,6 @@ async fn a_red_survives_a_restart_and_its_fix_thread_waits() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Deleting a thread removes its events, so a deleted fix thread looks
-/// unprompted. Its `ThreadsDeleted` record keeps a restart from re-opening
-/// it, and the red waits on the maintainer's Close.
 #[tokio::test]
 async fn a_deleted_fix_thread_stays_deleted_across_a_restart() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -1223,9 +1150,6 @@ async fn a_deleted_fix_thread_stays_deleted_across_a_restart() {
     teardown_test_db(&fx.db).await;
 }
 
-/// The driver starts before recovery restores it. A landing that reaches it
-/// first waits for the restore, so a red from before the restart still holds
-/// checks back.
 #[tokio::test]
 async fn a_landing_before_the_restore_waits_for_it() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -1260,8 +1184,6 @@ async fn a_landing_before_the_restore_waits_for_it() {
     teardown_test_db(&fx.db).await;
 }
 
-/// The fix landed, and a restart came before the red closed: recovery closes
-/// it.
 #[tokio::test]
 async fn a_fix_that_landed_before_a_restart_closes_the_red_on_recovery() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -1284,8 +1206,6 @@ async fn a_fix_that_landed_before_a_restart_closes_the_red_on_recovery() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Only a `ChangeApplied` with a landing merge is a landing. An app change,
-/// a no-op apply and every other event are not.
 #[test]
 fn only_a_landing_merge_reads_as_a_landing() {
     let thread = Uuid::new_v4();
@@ -1308,16 +1228,12 @@ fn only_a_landing_merge_reads_as_a_landing() {
     .is_none());
 }
 
-/// The feed's replay list gates live frames too, so a landing event it omits
-/// would never reach the driver.
 #[test]
 fn the_landing_feed_replays_the_event_a_landing_comes_from() {
     let landing = applied_event(Uuid::new_v4(), Some("m1"), None);
     assert!(LANDING_EVENT_TYPES.contains(&landing.event_type()));
 }
 
-/// A lag drops no landing: the feed replays it from the events table, with
-/// the thread and the base a fix landing needs to close its red.
 #[tokio::test]
 async fn a_landing_reaches_the_main_check_through_a_lag() {
     let (pool, db) = setup_test_db().await;
@@ -1349,7 +1265,6 @@ async fn a_landing_reaches_the_main_check_through_a_lag() {
 }
 
 impl Fixture {
-    /// Make `main` unreadable, as a git read that timed out leaves it.
     fn hide_main(&self) {
         let git_dir = self.repo.join(".git");
         std::fs::rename(git_dir.join("refs/heads/main"), git_dir.join("main-hidden")).unwrap();
@@ -1360,7 +1275,6 @@ impl Fixture {
         std::fs::rename(git_dir.join("main-hidden"), git_dir.join("refs/heads/main")).unwrap();
     }
 
-    /// Make the events table unreadable, as a failed recovery query finds it.
     async fn hide_events(&self) {
         sqlx::query("ALTER TABLE events RENAME TO events_hidden")
             .execute(&self.pool)
@@ -1376,8 +1290,6 @@ impl Fixture {
     }
 }
 
-/// Git cannot read `main` as a pass comes in. The landing during the run is
-/// still checked, from `main` as the landing read it.
 #[tokio::test]
 async fn a_pass_while_git_cannot_read_main_still_checks_what_landed_during_it() {
     let fx = fixture(&reporting_script("pass", "Every suite passed.")).await;
@@ -1403,9 +1315,6 @@ async fn a_pass_while_git_cannot_read_main_still_checks_what_landed_during_it() 
     teardown_test_db(&fx.db).await;
 }
 
-/// Git cannot read `main` as the fix lands. The red closes all the same, no
-/// check starts on an unread `main`, and the next landing's check covers the
-/// fix.
 #[tokio::test]
 async fn a_fix_landing_while_git_cannot_read_main_still_closes_the_red() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -1438,8 +1347,6 @@ async fn a_fix_landing_while_git_cannot_read_main_still_closes_the_red() {
     teardown_test_db(&fx.db).await;
 }
 
-/// The recovery query fails. Landings keep waiting, each retries the restore,
-/// and once it succeeds the red from before the restart holds them back.
 #[tokio::test]
 async fn a_failed_restore_holds_landings_until_a_retry_restores_the_red() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -1505,7 +1412,6 @@ fn applied_event(change_id: Uuid, landing: Option<&str>, title: Option<&str>) ->
     }
 }
 
-/// Record that `thread`'s change landed as `landing`.
 async fn emit_applied(bus: &EventBus, thread: Uuid, landing: &str, title: &str) {
     let change_id = Uuid::new_v4();
     let meta = || EventMeta {
@@ -1546,7 +1452,6 @@ async fn emit_applied(bus: &EventBus, thread: Uuid, landing: &str, title: &str) 
 const FLAKY_TESTS: &str =
     r#", "flaky": [{"suite": "engine", "name": "engine::a::b", "detail": "panicked at a.rs:1"}]"#;
 
-/// Land one more commit as `thread` and let its check run to its end.
 async fn land_and_check(
     fx: &Fixture,
     driver: &mut Driver,
@@ -1559,7 +1464,6 @@ async fn land_and_check(
     run_to_end(driver, rx).await;
 }
 
-/// A fixture whose checks pass with one flaky test each.
 async fn flaky_fixture() -> Fixture {
     fixture(&reporting_script_with(
         "pass",
@@ -1569,9 +1473,6 @@ async fn flaky_fixture() -> Fixture {
     .await
 }
 
-/// A pass with flaky tests opens one flaky fix thread, framed as flaky, and
-/// holds no check. While it is open, a later pass records its flaky tests and
-/// opens nothing.
 #[tokio::test]
 async fn a_pass_with_flaky_tests_opens_one_flaky_fix_thread_and_blocks_nothing() {
     let fx = flaky_fixture().await;
@@ -1622,8 +1523,6 @@ async fn a_pass_with_flaky_tests_opens_one_flaky_fix_thread_and_blocks_nothing()
     teardown_test_db(&fx.db).await;
 }
 
-/// A change from the flaky fix thread closes it. The next flaky pass then
-/// opens a new one.
 #[tokio::test]
 async fn a_landing_from_the_flaky_thread_closes_it() {
     let fx = flaky_fixture().await;
@@ -1645,7 +1544,6 @@ async fn a_landing_from_the_flaky_thread_closes_it() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Recovery leaves an unprompted flaky repair waiting, under the same owner.
 #[tokio::test]
 async fn a_restart_keeps_an_unprompted_flaky_repair_waiting() {
     let fx = flaky_fixture().await;
@@ -1665,9 +1563,6 @@ async fn a_restart_keeps_an_unprompted_flaky_repair_waiting() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Hand `old` off to a legacy *successor thread*, as handoffs did before
-/// successor sessions: the old thread archives itself and the successor row
-/// links back to it.
 async fn hand_off(fx: &Fixture, old: Uuid) -> Uuid {
     let successor = Uuid::new_v4();
     start_cc_session(&fx.bus, old, "lucidos-old", None).await;
@@ -1696,8 +1591,6 @@ async fn hand_off(fx: &Fixture, old: Uuid) -> Uuid {
     successor
 }
 
-/// A fix thread that hands off lands its fix under the successor's id. The
-/// landing still counts for the fix thread, so the red closes.
 #[tokio::test]
 async fn a_fix_landed_by_a_successor_closes_the_red() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
@@ -1719,8 +1612,6 @@ async fn a_fix_landed_by_a_successor_closes_the_red() {
     teardown_test_db(&fx.db).await;
 }
 
-/// A flaky fix thread that archived itself for a successor is still open. A
-/// later flaky pass opens nothing, and the successor's landing closes it.
 #[tokio::test]
 async fn a_flaky_fix_thread_that_handed_off_stays_open_until_its_successor_lands() {
     let fx = flaky_fixture().await;
@@ -1738,8 +1629,6 @@ async fn a_flaky_fix_thread_that_handed_off_stays_open_until_its_successor_lands
     teardown_test_db(&fx.db).await;
 }
 
-/// A flaky fix thread the maintainer deleted or archived stays closed across a
-/// restart, and the next flaky pass opens another.
 #[tokio::test]
 async fn a_deleted_or_archived_flaky_thread_is_closed() {
     for archived in [false, true] {
@@ -1758,7 +1647,6 @@ async fn a_deleted_or_archived_flaky_thread_is_closed() {
                 .await
                 .expect("archive");
         } else {
-            // A delete removes the thread's events, and leaves only this record.
             fx.bus
                 .emit(BusEvent::System(
                     crate::engine::event_bus::SystemEvent::ThreadsDeleted {
@@ -1789,8 +1677,6 @@ async fn a_deleted_or_archived_flaky_thread_is_closed() {
     }
 }
 
-/// A failed check is red as before, flaky tests or not: one fix thread, and no
-/// flaky one.
 #[tokio::test]
 async fn a_red_with_flaky_tests_opens_only_its_fix_thread() {
     let fx = fixture(&reporting_script_with(
@@ -1924,7 +1810,6 @@ async fn restored_flaky_fix_is_not_prompted_but_fresh_flaky_fix_is() {
         restored.handle(MainCheckMsg::Restore).await;
         assert_eq!(fx.opened.lock().unwrap().len(), 1);
     }
-    // A new check and flaky fix in the current generation still recover.
     let old_fix = fx.opened.lock().unwrap()[0].thread_id;
     land_and_check(&fx, &mut driver, &mut rx, old_fix, "b.txt").await;
     assert_eq!(fx.opened.lock().unwrap().len(), 2);
@@ -1935,7 +1820,6 @@ async fn restored_flaky_fix_is_not_prompted_but_fresh_flaky_fix_is() {
     teardown_test_db(&fx.db).await;
 }
 
-/// Drive a verdict without the explicit Fix now used by legacy prompt tests.
 async fn finish_waiting(driver: &mut Driver, rx: &mut UnboundedReceiver<MainCheckMsg>) {
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(20), rx.recv())
@@ -2243,8 +2127,6 @@ async fn restart_recovers_a_missing_red_notice_once_across_continued_failures() 
 }
 
 mod guard_tests {
-    /// The lane may read coverage policy to select a certification scope.
-    /// It must not depend on the check driver or wait for a verdict.
     #[test]
     fn the_landing_lane_never_waits_on_the_main_check() {
         use crate::test_support::source_scan::production_sources;

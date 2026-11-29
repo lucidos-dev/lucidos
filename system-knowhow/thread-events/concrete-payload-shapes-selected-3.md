@@ -258,6 +258,8 @@ Same payload as `ChildThreadCompleted`, under its own type:
 
 A child's *wake mode* filed its report here instead of waking this thread. A `no-wake` child files every report, whatever its `status`: a failure, a cancel and an `interrupted` turn too, since the child shows those itself (ADR 0545). A `wake-when-all-done` child files a clean report while a sibling of its batch still works. A child with no mode files a clean report when its *wake decision* said no. A parent that needs the result spawns with `wake`. Under every other mode, a failure, a cancel, an `interrupted` turn, a cut-short turn and an empty reply send a waking `ChildThreadCompleted`.
 
+An integrated child held for missing hardening sends a waking failure report with retry instructions in every wake mode. If the parent is held, the engine files the report for its next turn.
+
 It never re-opens the parent, moves no status and no drawer row, and the boot sweep never re-fires it. It does settle what the child owed, as the card would. A chat parent reads it as a `[CHILD THREAD REPORT FILED]` block in its history, with a note that it woke nothing. A coding-agent parent reads it whole in the turn-gap note at the front of its next prompt, once.
 
 ### `ChildThreadStopped`

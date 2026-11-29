@@ -57,6 +57,19 @@ expect_lacks() { # <name> <needle> <haystack>
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+slot_labels_in() {
+    sed -n 's/.*--label "\([^"]*\)".*/\1/p' "$1"
+}
+engine_labels="$(slot_labels_in "$SCRIPT_DIR/../test-engine.sh")"
+expect_eq 'engine slot labels match their producer' "$engine_labels" "$(hs_slot_labels engine-touched)"
+expect_eq 'confinement slot labels match their producers' \
+    "$(slot_labels_in "$SCRIPT_DIR/../confinement-tests.sh")"$'\n'"$engine_labels" "$(hs_slot_labels confinement)"
+expect_eq 'lint slot label matches its producer' \
+    "$(slot_labels_in "$SCRIPT_DIR/../../Makefile" | sed -n '/^make lint$/p')" "$(hs_slot_labels lint-rust)"
+direct_slot="$(sed -n 's/.*hs_is_cargo_suite .* gate="\([^"]*\)".*/\1/p' "$CLI")"
+expect_eq 'direct Cargo slot label matches its producer' "${direct_slot//\$suite/crates}" "$(hs_slot_labels crates)"
+expect_has 'scoreboard forwards slot labels' "--slot-labels \"\$(slot_labels)\"" "$(cat "$SCRIPT_DIR/../scoreboard.sh")"
+
 # ---------------------------------------------------------------- pure rules
 
 echo "safe paths"
@@ -159,9 +172,9 @@ printf '%s\n' crates/lucidos-core/src/llm/cc_menu_options.json > "$TMP/cli-input
 printf '%s\n' crates/lucidos-agents-api/src/api \
     crates/lucidos-core/src/engine/event_bus_system_event.rs .claude/rules/frontend.md > "$TMP/vitest-inputs"
 # A workspace graph shaped like the real one, as `start` records it: the engine
-# has three dependents, and the gateway, app and CLI have none.
-printf 'lucidos-agent-sandbox\tcrates/lucidos-agent-sandbox\t\nlucidos-app\tcrates/lucidos-app\tlucidos-home\nlucidos-capabilities\tcrates/lucidos-capabilities\t\nlucidos-cli\tcrates/lucidos-cli\tlucidos-capabilities lucidos-home\nlucidos-agents-api\tcrates/lucidos-agents-api\tlucidos-engine\nlucidos-e2e\tcrates/lucidos-e2e\tlucidos-agents-api lucidos-engine lucidos-local-token\nlucidos-core\tcrates/lucidos-core\tlucidos-agent-sandbox lucidos-home lucidos-local-token\nlucidos-engine\tcrates/lucidos-engine\tlucidos-core\nlucidos-engine-bin\tcrates/lucidos-engine-bin\tlucidos-agents-api lucidos-engine lucidos-local-token\nlucidos-gateway\tcrates/lucidos-gateway\tlucidos-home\nlucidos-home\tcrates/lucidos-home\t\nlucidos-local-token\tcrates/lucidos-local-token\tlucidos-home\n' > "$TMP/sel-graph"
-printf 'CHANGELOG.md\tcrates/lucidos-engine\n' > "$TMP/sel-owners"
+# has four dependents, and the gateway, app and CLI have none.
+printf 'lucidos-agent-sandbox\tcrates/lucidos-agent-sandbox\t\nlucidos-app\tcrates/lucidos-app\tlucidos-home\nlucidos-capabilities\tcrates/lucidos-capabilities\t\nlucidos-cli\tcrates/lucidos-cli\tlucidos-capabilities lucidos-home\nlucidos-agents-api\tcrates/lucidos-agents-api\tlucidos-engine\nlucidos-e2e\tcrates/lucidos-e2e\tlucidos-agents-api lucidos-engine lucidos-local-token\nlucidos-core\tcrates/lucidos-core\tlucidos-agent-sandbox lucidos-home lucidos-local-token\nlucidos-engine\tcrates/lucidos-engine\tlucidos-core\nlucidos-engine-bin\tcrates/lucidos-engine-bin\tlucidos-agents-api lucidos-engine lucidos-local-token lucidos-llm-providers lucidos-runtime\nlucidos-llm-providers\tcrates/lucidos-llm-providers\tlucidos-engine lucidos-core\nlucidos-runtime\tcrates/lucidos-runtime\tlucidos-engine lucidos-core\nlucidos-gateway\tcrates/lucidos-gateway\tlucidos-home\nlucidos-home\tcrates/lucidos-home\t\nlucidos-local-token\tcrates/lucidos-local-token\tlucidos-home\n' > "$TMP/sel-graph"
+printf 'CHANGELOG.md\tcrates/lucidos-engine\ncrates/lucidos-llm-providers/src/llm/openai/responses.rs\tcrates/lucidos-core\ncrates/lucidos-llm-providers/src/llm/openai/responses.rs\tcrates/lucidos-engine\n' > "$TMP/sel-owners"
 ALL_SUITES="lint-static lint-rust crates gateway cli app-lib eval core engine agents confinement"
 select_cfg() { # [drift-file] [tier]
     hs_select_suites "$TMP/inputs" "$TMP/cli-inputs" "$TMP/vitest-inputs" "${1:-}" "${2:-}" "" "" "$TMP/sel-graph" "$TMP/sel-owners" | sed '/^knowhow-generated$/d' | tr '\n' ' ' | sed 's/ $//'
@@ -189,6 +202,8 @@ expect_eq "a gateway edit skips the engine and every other crate" "lint-static l
 expect_eq "a small crate edit tests the small crates and the CLI above it" "lint-static lint-rust crates cli" "$(select_for crates/lucidos-capabilities/Cargo.toml)"
 expect_eq "a shared crate reaches every crate that depends on it" "lint-static lint-rust crates gateway cli app-lib eval core engine agents" \
     "$(select_for crates/lucidos-home/src/a.rs)"
+expect_eq "a provider leaf edit selects its library, source readers and root binary" "lint-static lint-rust crates eval core engine agents" \
+    "$(select_for crates/lucidos-llm-providers/src/llm/openai/responses.rs)"
 expect_eq "an eval source edit runs the root binary suites" "lint-static lint-rust crates eval" "$(select_for crates/lucidos-engine-bin/src/bin/lucidos-eval/a.rs)"
 expect_eq "an e2e edit lints and runs no suite" "lint-static lint-rust" "$(select_for crates/lucidos-e2e/tests/a.rs)"
 expect_eq "ORT download policy" "$ALL_SUITES ort-download" "$(select_for crates/vendor/ort-sys/build.rs)"
@@ -287,14 +302,14 @@ expect_eq "harden other-model review test" "lint-static harden-other-model-revie
 expect_eq "the sandbox crate runs the confinement tests" "lint-static lint-rust crates eval core engine agents confinement" \
     "$(select_for crates/lucidos-agent-sandbox/src/lib.rs)"
 for f in crates/lucidos-core/src/core/agent_sandbox.rs crates/lucidos-core/src/runtime/agent_sandbox_tests.rs \
-    crates/lucidos-engine/src/runtime/python.rs crates/lucidos-engine/src/runtime/browser/session.rs \
-    crates/lucidos-engine/src/runtime/browser/mod.rs; do
-    suites="lint-static lint-rust crates eval engine agents confinement"
-    case "$f" in crates/lucidos-core/*) suites="${suites/engine/core engine}" ;; esac
+    crates/lucidos-runtime/src/runtime/python.rs crates/lucidos-runtime/src/runtime/browser/session.rs \
+    crates/lucidos-runtime/src/runtime/browser/mod.rs; do
+    suites="lint-static lint-rust crates eval agents confinement"
+    case "$f" in crates/lucidos-core/*) suites="lint-static lint-rust crates eval core engine agents confinement" ;; esac
     expect_eq "engine sandbox wiring: $f" "$suites" "$(select_for "$f")"
 done
-expect_eq "another engine runtime file skips the confinement tests" "lint-static lint-rust crates eval engine agents" \
-    "$(select_for crates/lucidos-engine/src/runtime/python_tests.rs)"
+expect_eq "another engine runtime file skips the confinement tests" "lint-static lint-rust crates eval agents" \
+    "$(select_for crates/lucidos-runtime/src/runtime/python_tests.rs)"
 for f in scripts/confinement-tests.sh scripts/lib/confinement_tests_test.sh; do
     expect_eq "the confinement runner: $f" "lint-static confinement" "$(select_for "$f")"
 done
@@ -344,13 +359,13 @@ expect_eq "covered: the release suite stays, since the mirror strips its subject
 expect_eq "covered: a changed script library runs its own test" \
     "lint-static engine-touched script-libs" "$(select_covered scripts/lib/flock.sh)"
 expect_eq "covered: the confinement suite stays" \
-    "lint-static lint-rust engine-touched confinement" "$(select_covered crates/lucidos-engine/src/runtime/python.rs)"
+    "lint-static lint-rust engine-touched confinement" "$(select_covered crates/lucidos-runtime/src/runtime/python.rs)"
 
 # I2: whatever a covered round drops, the main check runs.
 for p in crates/lucidos-engine/src/a.rs crates/lucidos-gateway/src/a.rs crates/lucidos-capabilities/src/lib.rs \
     crates/lucidos-cli/src/main.rs crates/lucidos-app/src/lib.rs crates/lucidos-engine-bin/src/bin/lucidos-eval/a.rs Cargo.lock \
     crates/lucidos-app/src/a.ts system-knowhow/a.md scripts/status.sh scripts/lib/flock.sh scripts/release.sh \
-    install.sh crates/lucidos-engine/src/runtime/python.rs docs/a.md; do
+    install.sh crates/lucidos-runtime/src/runtime/python.rs docs/a.md; do
     lost=""
     for s in $(select_with 0 "$p"); do
         case " $(select_covered "$p") $HS_MAIN_CHECK_RUNS " in
@@ -747,10 +762,17 @@ cp "$TMP/sel-owners" "$CMD_STATE/compile-owners"
 : > "$CMD_STATE/compile-inputs"
 : > "$CMD_STATE/test-inputs"
 paths_are() { printf '%s\n' "$@" > "$CMD_STATE/paths"; }
+paths_are crates/lucidos-runtime/src/a.rs
+expect_eq "early agents with lucidos-runtime skips the codex driver modules" \
+    "./scripts/test-engine.sh --agents --package lucidos-runtime -- -- --skip runtime::codex::driver_tests --skip runtime::codex_app_server::driver_tests" \
+    "$(command_for agents early)"
+expect_eq "normal agents with lucidos-runtime skips nothing" \
+    "./scripts/test-engine.sh --agents --package lucidos-runtime" \
+    "$(command_for agents normal)"
 paths_are crates/lucidos-gateway/src/a.rs
 expect_eq "a gateway edit lints the gateway alone" "make lint-rust CLIPPY_SCOPE='-p lucidos-gateway'" "$(command_for lint-rust normal)"
 paths_are crates/lucidos-engine/src/a.rs
-expect_eq "an engine edit lints its dependents too" "make lint-rust CLIPPY_SCOPE='-p lucidos-agents-api -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin'" "$(command_for lint-rust normal)"
+expect_eq "an engine edit lints its dependents too" "make lint-rust CLIPPY_SCOPE='-p lucidos-agents-api -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-llm-providers -p lucidos-runtime'" "$(command_for lint-rust normal)"
 expect_eq "an orchestration edit compiles only its test binary" \
     "./scripts/test-engine.sh --package lucidos-engine -- -- guard_tests a" "$(command_for engine-touched normal)"
 paths_are crates/lucidos-core/src/b.rs
@@ -781,7 +803,7 @@ expect_eq "an explicit filter keeps all libraries alongside a module filter" \
     "$(command_for engine-touched normal)"
 paths_are crates/lucidos-home/src/a.rs
 expect_eq "a leaf-dependency edit lints each crate that reaches it" \
-    "make lint-rust CLIPPY_SCOPE='-p lucidos-agents-api -p lucidos-app -p lucidos-cli -p lucidos-core -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-gateway -p lucidos-home -p lucidos-local-token'" "$(command_for lint-rust normal)"
+    "make lint-rust CLIPPY_SCOPE='-p lucidos-agents-api -p lucidos-app -p lucidos-cli -p lucidos-core -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-gateway -p lucidos-home -p lucidos-llm-providers -p lucidos-local-token -p lucidos-runtime'" "$(command_for lint-rust normal)"
 paths_are crates/lucidos-home/src/a.rs crates/lucidos-capabilities/src/a.rs crates/lucidos-agent-sandbox/src/a.rs
 expect_eq "reaching every member lints the workspace" "make lint-rust" "$(command_for lint-rust normal)"
 for p in Cargo.lock Cargo.toml .cargo/config.toml rust-toolchain.toml clippy.toml Makefile crates/vendor/x/src/lib.rs; do
@@ -794,7 +816,10 @@ expect_eq "a state with no reach lints the workspace" "make lint-rust" "$(comman
 paths_are crates/lucidos-capabilities/src/a.rs
 expect_eq "a small crate edit tests that crate" "cargo test --locked -p lucidos-capabilities" "$(command_for crates normal)"
 paths_are crates/lucidos-home/src/a.rs
-expect_eq "the small crates a diff reaches are tested" "cargo test --locked -p lucidos-engine-bin -p lucidos-home -p lucidos-local-token" "$(command_for crates normal)"
+expect_eq "small crate tests that reach the executable use disposable Postgres" \
+    "./scripts/test-engine.sh --package-targets --package lucidos-engine-bin --package lucidos-home --package lucidos-local-token" \
+    "$(command_for crates normal)"
+paths_are crates/lucidos-agents-api/src/engine/chat/mod.rs
 expect_eq "the agents suite runs only the agents library" "./scripts/test-engine.sh --agents" "$(command_for agents normal)"
 (
     export HS_TIER_MAP="$TMP/future-tiers"
@@ -1157,6 +1182,8 @@ while read -r crate; do
         needle="test-engine.sh"
     elif [ "$crate" = lucidos-e2e ]; then
         continue # the e2e scripts run it against a live engine
+    elif ! hs_has_own_suite "$crate"; then
+        needle="--package $crate"
     else
         needle="-p $crate"
     fi
@@ -1748,7 +1775,7 @@ expect_eq "missing-only recovery retains completed lint" 1 "$(wc -l < "$STUB_DIR
 echo "a confinement run that did not happen reads FAIL"
 reset_stub
 echo 75 > "$STUB_DIR/confinement.rc"
-commit_file crates/lucidos-engine/src/runtime/python.rs "fn python() {}"
+commit_file crates/lucidos-runtime/src/runtime/python.rs "fn python() {}"
 hs start --early > "$TMP/out" 2>&1
 expect_has "selects the confinement suite" "confinement" "$(grep 'Suites (early)' "$TMP/out")"
 out="$(hs wait --budget 20)"
@@ -2388,6 +2415,48 @@ source "$SCRIPT_DIR/proc_tree.sh"
 expect_eq "root, children, grandchildren" "10 11 12 13" \
     "$(printf '11 10\n12 10\n13 11\n99 1\n' | proc_tree_walk 10 | tr '\n' ' ' | sed 's/ $//')"
 expect_eq "a cycle ends" "10 11" "$(printf '11 10\n10 11\n' | proc_tree_walk 10 | tr '\n' ' ' | sed 's/ $//')"
+
+echo "a first lane harden selects suites from its members' resolutions"
+LANE="$TMP/lane-batch"
+LANE_CLI="$TMP/lane-cli"
+mkdir -p "$LANE" "$LANE_CLI"
+lg() { git -C "$LANE" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "$@" >/dev/null 2>&1; }
+lane_commit() { printf '%s\n' "$2" > "$LANE/$1" && lg add "$1" && lg commit -m "$1"; }
+lg init -q -b main
+lane_commit index.txt base
+for member in one two; do
+    lg checkout -q -b "member-$member" main
+    lane_commit "$member.txt" "$member"
+    lane_commit index.txt "$member"
+done
+lg checkout -q -b lane/batch main
+lg merge -q --no-ff --no-edit member-one
+lg merge -q --no-ff --no-edit member-two
+printf 'one\ntwo\n' > "$LANE/index.txt"
+lg add index.txt && lg commit --no-edit
+# The stub answers `hardened <sub>` from a file named for the subcommand. A
+# missing file is a failed call, as from an engine that cannot answer.
+cat > "$LANE_CLI/lucidos.sh" << 'LANECLI'
+#!/bin/bash
+cat "$(dirname "$0")/$2" 2>/dev/null
+LANECLI
+chmod +x "$LANE_CLI/lucidos.sh"
+git -C "$LANE" rev-parse member-one member-two > "$LANE_CLI/reviewed-heads"
+lane_paths() { HS_LUCIDOS_CMD="$LANE_CLI/lucidos.sh" HS_MAIN_CHECK_COVERED="$1" \
+    hs_branch_paths "$LANE" "$SCRIPT_DIR/../harden-scope.sh" | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+expect_eq "covered: only the resolution" "index.txt" "$(lane_paths 1)"
+expect_eq "uncovered: the whole branch diff" "index.txt one.txt two.txt" "$(lane_paths "")"
+git -C "$LANE" rev-parse member-one > "$LANE_CLI/reviewed-heads"
+expect_eq "an uncertified member: the whole branch diff" "index.txt one.txt two.txt" "$(lane_paths 1)"
+rm "$LANE_CLI/reviewed-heads"
+expect_eq "no engine answer: the whole branch diff" "index.txt one.txt two.txt" "$(lane_paths 1)"
+git -C "$LANE" rev-parse member-one member-two > "$LANE_CLI/reviewed-heads"
+git -C "$LANE" rev-parse HEAD > "$LANE_CLI/sha"
+echo full > "$LANE_CLI/tier"
+expect_eq "its own marker: ADR 0758's catch-up rule, not the members'" "index.txt one.txt two.txt" "$(lane_paths 1)"
+rm "$LANE_CLI/sha" "$LANE_CLI/tier"
+echo dirty >> "$LANE/index.txt"
+expect_eq "an uncommitted edit: the whole branch diff" "index.txt one.txt two.txt" "$(lane_paths 1)"
 
 echo
 echo "harden_suites_test: $PASS passed, $FAIL failed"

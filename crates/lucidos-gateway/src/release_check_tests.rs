@@ -263,9 +263,15 @@ fn render_then_parse_round_trips() {
 fn writing_the_preference_is_atomic_and_readable_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/updates.toml");
-    let cfg = only_enabled(false);
-    write_updates_toml(Some(&path), &cfg).unwrap();
-    assert_eq!(read_updates_toml(Some(&path)), cfg);
+    let old = only_enabled(false);
+    write_updates_toml(Some(&path), &old).unwrap();
+    let previous = dir.path().join("previous.toml");
+    std::fs::hard_link(&path, &previous).unwrap();
+
+    let updated = only_enabled(true);
+    write_updates_toml(Some(&path), &updated).unwrap();
+    assert_eq!(read_updates_toml(Some(&path)), updated);
+    assert_eq!(read_updates_toml(Some(&previous)), old);
     assert!(!path.with_extension("toml.tmp").exists());
 }
 
@@ -340,6 +346,7 @@ fn writing_without_a_home_is_an_error_not_a_panic() {
 pub(crate) struct Origin {
     pub(crate) url: String,
     seen: Arc<Mutex<Vec<String>>>,
+    response: Arc<Mutex<String>>,
 }
 
 impl Origin {
@@ -361,9 +368,11 @@ pub(crate) async fn origin_serving(response: String, delay: Duration) -> Origin 
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let recorded = seen.clone();
+    let response = Arc::new(Mutex::new(response));
+    let served = response.clone();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let body = response.clone();
+            let body = served.lock().unwrap().clone();
             let recorded = recorded.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 8192];
@@ -383,6 +392,7 @@ pub(crate) async fn origin_serving(response: String, delay: Duration) -> Origin 
     Origin {
         url: format!("http://{addr}/api/update-check"),
         seen,
+        response,
     }
 }
 
@@ -591,9 +601,9 @@ async fn a_failed_poll_is_recorded_and_a_later_success_clears_it() {
     let dir = tempfile::tempdir().unwrap();
     let html = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 6\r\n\
                 connection: close\r\n\r\n<html>";
-    let broken = origin_serving(html.to_string(), Duration::ZERO).await;
+    let origin = origin_serving(html.to_string(), Duration::ZERO).await;
     let dep = deployment_in(dir.path(), true);
-    let check = ReleaseCheck::with_origin(&dep, &broken.url, Duration::from_millis(1));
+    let check = ReleaseCheck::with_origin(&dep, &origin.url, Duration::ZERO);
 
     let snapshot = check.refresh(false).await;
     assert!(
@@ -603,10 +613,27 @@ async fn a_failed_poll_is_recorded_and_a_later_success_clears_it() {
     assert_eq!(snapshot["channel_error"], Value::Null);
     assert_eq!(snapshot["update_address_error"], Value::Null);
 
-    let good = origin_serving(http_ok(r#"{"version":"99.0.0"}"#), Duration::ZERO).await;
-    let check = ReleaseCheck::with_origin(&dep, &good.url, Duration::from_millis(1));
+    *origin.response.lock().unwrap() = http_ok(r#"{"version":"99.0.0"}"#);
     let snapshot = check.refresh(false).await;
-    assert_eq!(snapshot["last_error"], serde_json::Value::Null);
+    assert_eq!(origin.requests(), 2);
+    assert_eq!(snapshot["latest"]["version"], "99.0.0");
+    assert_eq!(snapshot["last_error"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_failed_poll_still_honours_the_poll_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = origin_serving(http_ok("not JSON"), Duration::ZERO).await;
+    let dep = deployment_in(dir.path(), true);
+    let check = ReleaseCheck::with_origin(&dep, &origin.url, POLL_INTERVAL);
+
+    for _ in 0..2 {
+        let snapshot = check.refresh(false).await;
+        assert!(snapshot["last_error"].is_string());
+        assert_eq!(snapshot["checked_at"], Value::Null);
+        assert_eq!(snapshot["latest"], Value::Null);
+    }
+    assert_eq!(origin.requests(), 1);
 }
 
 #[tokio::test]
@@ -628,17 +655,14 @@ async fn the_preference_is_re_read_on_every_tick() {
     let origin = origin_serving(http_ok(r#"{"version":"99.0.0"}"#), Duration::ZERO).await;
     let dep = deployment_in(dir.path(), true);
     let config = dep.config_path.clone().unwrap();
-    let check = ReleaseCheck::with_origin(&dep, &origin.url, Duration::from_millis(1));
+    let check = ReleaseCheck::with_origin(&dep, &origin.url, Duration::ZERO);
 
-    check.refresh(false).await;
-    assert_eq!(origin.requests(), 1);
-
-    write_updates_toml(Some(&config), &only_enabled(false)).unwrap();
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let snapshot = check.refresh(false).await;
-
-    assert_eq!(origin.requests(), 1, "turning it off must take effect now");
-    assert_eq!(snapshot["enabled"], false);
+    for (enabled, requests) in [(true, 1), (false, 1), (true, 2)] {
+        write_updates_toml(Some(&config), &only_enabled(enabled)).unwrap();
+        let snapshot = check.refresh(false).await;
+        assert_eq!(snapshot["enabled"], enabled);
+        assert_eq!(origin.requests(), requests, "polling enabled: {enabled}");
+    }
 }
 
 #[tokio::test]

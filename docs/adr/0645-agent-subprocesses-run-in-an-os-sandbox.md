@@ -9,6 +9,8 @@
 - **Amended by**: [0720: Workspace database socket exception](0720-sandbox-database-socket-exception.md).
   Exact socket connections require boot-pinned gateway provisioning and effective password checks, with permanent password-only authentication and an owner-controlled older-engine transition.
 
+- **Preview amendment**: [ADR 0828](0828-frontend-preview-through-the-gateway.md) replaces the preview port, Vite authentication and certificate handoff with a private socket behind the gateway.
+
 ## Context
 
 Every subprocess Lucidos starts for an agent runs as the owner's OS user. That

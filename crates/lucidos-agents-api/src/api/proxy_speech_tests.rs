@@ -2,7 +2,7 @@ use super::*;
 use axum::http::HeaderMap;
 use serde_json::json;
 
-const OPENAI: &str = crate::llm::openai::OPENAI_DEFAULT_BASE_URL;
+const OPENAI: &str = crate::llm::openai_wire::OPENAI_DEFAULT_BASE_URL;
 
 fn body(value: serde_json::Value) -> Bytes {
     serde_json::to_vec(&value).unwrap().into()

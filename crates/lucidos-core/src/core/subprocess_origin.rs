@@ -14,7 +14,9 @@ use uuid::Uuid;
 /// builds a `Device` actor.
 pub const HEADER_DEVICE_ID: &str = "x-lucidos-device-id";
 
-pub const HEADER_DEVICE_LABEL: &str = "x-lucidos-device-label";
+/// The query parameter a socket handshake carries its socket ticket in, since
+/// a browser `WebSocket` cannot set [`HEADER_DEVICE_ID`].
+pub const QUERY_SOCKET_TICKET: &str = "ticket";
 
 pub const HEADER_AGENT_ORIGIN_TOKEN: &str = "x-lucidos-agent-origin-token";
 

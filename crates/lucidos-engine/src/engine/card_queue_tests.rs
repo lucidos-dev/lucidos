@@ -1,6 +1,3 @@
-//! The card queue posts a queued card once the open one closes. It retires a
-//! queued agent card whose turn moved on, and needs no memory across a restart.
-
 use std::time::Duration;
 
 use super::*;
@@ -11,8 +8,6 @@ use crate::test_support::{
     boot_mock_engine_with_host, seed_coding_thread_as, setup_test_db, teardown_test_db,
 };
 
-/// A mock engine with one idle coding-agent thread. Answering a card releases
-/// the thread's held messages, which the host allows for this thread only.
 async fn boot_with_thread(db: &str) -> (Arc<LucidosEngine>, tempfile::TempDir, Uuid) {
     let thread_id = Uuid::new_v4();
     let host = NoAgentHost {
@@ -24,7 +19,6 @@ async fn boot_with_thread(db: &str) -> (Arc<LucidosEngine>, tempfile::TempDir, U
     (engine, workspace, thread_id)
 }
 
-/// A new turn starts on the thread.
 async fn start_turn(engine: &LucidosEngine, thread_id: Uuid) {
     emit(
         engine,
@@ -44,6 +38,7 @@ fn agent_card(tool_use_id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 
@@ -63,7 +58,6 @@ async fn ask(engine: &LucidosEngine, thread_id: Uuid, tool_use_id: &str) {
     emit(engine, thread_id, agent_card(tool_use_id)).await;
 }
 
-/// The agent's turn ends while its cards wait.
 async fn end_turn(engine: &LucidosEngine, thread_id: Uuid) {
     emit(
         engine,
@@ -84,7 +78,6 @@ async fn end_turn(engine: &LucidosEngine, thread_id: Uuid) {
     .await;
 }
 
-/// Raise an engine-worded permission request and return its card id.
 async fn raise_engine_card(engine: &LucidosEngine, thread_id: Uuid) -> String {
     raise_request(
         &engine.event_bus,
@@ -96,7 +89,6 @@ async fn raise_engine_card(engine: &LucidosEngine, thread_id: Uuid) -> String {
     .unwrap()
 }
 
-/// [`raise_engine_card`] for a card a turn holds for.
 async fn raise_turn_holding_card(engine: &LucidosEngine, thread_id: Uuid) -> String {
     crate::engine::permission::raise_turn_holding_request(
         &engine.event_bus,
@@ -132,7 +124,6 @@ fn typed(text: &str) -> AnswerKind {
     }
 }
 
-/// `(event_type, tool_use_id)` of every card event on the thread, in order.
 async fn card_rows(engine: &LucidosEngine, thread_id: Uuid) -> Vec<(String, String)> {
     sqlx::query_as(
         "SELECT event_type, payload->>'tool_use_id' FROM events WHERE aggregate_id = $1 \
@@ -148,7 +139,6 @@ fn row(event_type: &str, tool_use_id: &str) -> (String, String) {
     (event_type.into(), tool_use_id.into())
 }
 
-/// The answer kind recorded for `tool_use_id`, if any.
 async fn answer_kind(engine: &LucidosEngine, thread_id: Uuid, tool_use_id: &str) -> Option<String> {
     sqlx::query_scalar(
         "SELECT payload->'answer'->>'kind' FROM events WHERE aggregate_id = $1 \
@@ -161,7 +151,6 @@ async fn answer_kind(engine: &LucidosEngine, thread_id: Uuid, tool_use_id: &str)
     .unwrap()
 }
 
-/// Agent card `a` open and agent card `b` queued behind it.
 async fn two_agent_cards(engine: &LucidosEngine, thread_id: Uuid) {
     ask(engine, thread_id, "a").await;
     ask(engine, thread_id, "b").await;
@@ -404,7 +393,6 @@ async fn allow_mcp(engine: &LucidosEngine, request_id: String) {
     );
 }
 
-/// A chat thread with one open question. MCP prompts are chat-only.
 async fn boot_chat_with_open_question(db: &str) -> (Arc<LucidosEngine>, tempfile::TempDir, Uuid) {
     let (engine, workspace) = crate::test_support::boot_mock_engine(db).await;
     let thread_id = crate::test_support::seed_chat_thread(&engine.event_bus, "use files").await;
@@ -412,7 +400,6 @@ async fn boot_chat_with_open_question(db: &str) -> (Arc<LucidosEngine>, tempfile
     (engine, workspace, thread_id)
 }
 
-/// The engine retires the open question, as a cancel sweep does.
 async fn cancel_question(engine: &LucidosEngine, thread_id: Uuid, tool_use_id: &str) {
     emit(
         engine,
@@ -498,8 +485,6 @@ async fn a_prompt_canceled_while_it_waits_leaves_no_card() {
     teardown_test_db(&db).await;
 }
 
-/// A Stop retires the open card and every queued agent card, so none is
-/// posted after it. A queued engine card stays, and posts next.
 #[tokio::test]
 async fn a_stop_retires_queued_agent_cards_and_keeps_an_engine_card() {
     let (_pool, db) = setup_test_db().await;
@@ -537,7 +522,6 @@ async fn a_stop_retires_queued_agent_cards_and_keeps_an_engine_card() {
     teardown_test_db(&db).await;
 }
 
-/// A follow-up supersedes the open agent card and the queued ones behind it.
 #[tokio::test]
 async fn a_follow_up_supersedes_queued_agent_cards() {
     let (_pool, db) = setup_test_db().await;
@@ -567,9 +551,6 @@ async fn a_follow_up_supersedes_queued_agent_cards() {
     teardown_test_db(&db).await;
 }
 
-/// The recorded deadlock (ADR 0803): an engine card queued behind an agent
-/// card posts mid-turn when the owner answers, and the turn then ends. The
-/// engine card stays the thread's open card for every reader.
 #[tokio::test]
 async fn an_engine_card_promoted_mid_turn_stays_open_after_the_turn_ends() {
     use crate::engine::question_park_sql::{
@@ -618,7 +599,6 @@ async fn an_engine_card_promoted_mid_turn_stays_open_after_the_turn_ends() {
     teardown_test_db(&db).await;
 }
 
-/// An agent's card closes when its turn ends, so it is no open card then.
 #[tokio::test]
 async fn an_agent_card_closes_with_its_turn() {
     use crate::engine::question_park_sql::open_card;
@@ -631,8 +611,6 @@ async fn an_agent_card_closes_with_its_turn() {
     teardown_test_db(&db).await;
 }
 
-/// Post a copy of `tool_use_id` as `copy`, the way two open cards landed on
-/// one thread before ADR 0803.
 async fn post_legacy_copy(engine: &LucidosEngine, thread_id: Uuid, tool_use_id: &str, copy: &str) {
     sqlx::query(
         "INSERT INTO events (id, aggregate, aggregate_id, thread_id, event_type, payload) \
@@ -649,8 +627,6 @@ async fn post_legacy_copy(engine: &LucidosEngine, thread_id: Uuid, tool_use_id: 
     .unwrap();
 }
 
-/// Two open cards from before the upgrade: the oldest is the open card, and
-/// the other refuses an answer until it closes.
 #[tokio::test]
 async fn the_owner_answers_legacy_open_cards_oldest_first() {
     let (_pool, db) = setup_test_db().await;
@@ -692,8 +668,6 @@ async fn the_owner_answers_legacy_open_cards_oldest_first() {
     teardown_test_db(&db).await;
 }
 
-/// A card Lucidos raises while a turn runs is recorded as a queued card. It
-/// posts when the turn ends, never beside the running turn.
 #[tokio::test]
 async fn an_engine_card_raised_mid_turn_posts_when_the_turn_ends() {
     let (_pool, db) = setup_test_db().await;
@@ -719,8 +693,6 @@ async fn an_engine_card_raised_mid_turn_posts_when_the_turn_ends() {
     teardown_test_db(&db).await;
 }
 
-/// A card a turn holds for posts at once, even mid-turn: the turn never ends
-/// before its answer.
 #[tokio::test]
 async fn a_card_a_turn_holds_for_posts_mid_turn() {
     let (_pool, db) = setup_test_db().await;
@@ -734,8 +706,6 @@ async fn a_card_a_turn_holds_for_posts_mid_turn() {
     teardown_test_db(&db).await;
 }
 
-/// A queued agent card posts mid-turn while an older engine card waits for
-/// the turn's end. The agent's call never waits on a card it cannot see.
 #[tokio::test]
 async fn a_waiting_engine_card_does_not_hold_back_an_agent_card() {
     let (_pool, db) = setup_test_db().await;
@@ -754,8 +724,6 @@ async fn a_waiting_engine_card_does_not_hold_back_an_agent_card() {
     teardown_test_db(&db).await;
 }
 
-/// The answer to a card Lucidos raised starts no turn, so it leaves the
-/// thread idle and a card queued behind it posts.
 #[tokio::test]
 async fn an_engine_card_answer_leaves_the_thread_idle() {
     let (_pool, db) = setup_test_db().await;

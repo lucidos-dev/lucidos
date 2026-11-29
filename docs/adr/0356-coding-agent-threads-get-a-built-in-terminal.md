@@ -1,6 +1,7 @@
 # 0356: A coding-agent thread gets a built-in terminal
 
-- **Status**: Proposed
+- **Status**: Accepted
+- **Amended by**: [0820](0820-thread-terminal-for-every-thread.md) (every thread gets the terminal, lifecycle thread events, terminal suggestions)
 - **Date**: 2026-10-04
 - **Plan**: [`docs/plans/2026-10-04-built-in-terminal.md`](../plans/2026-10-04-built-in-terminal.md), with diagrams in [`2026-10-04-built-in-terminal.viz.html`](../plans/2026-10-04-built-in-terminal.viz.html)
 

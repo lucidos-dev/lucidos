@@ -15,7 +15,7 @@ describe('a ChildThreadDetached note on the former parent', () => {
     expect(isTurnlessBoundary(movedOut)).toBe(true);
   });
 
-  it('reads as done and leaves a running parent turn its own work', () => {
+  it('sits between the steps of a running parent turn', () => {
     const { map, id } = makeThread('thread-1', 'running');
     insertEvents(map, id, [
       { type: 'MessageReceived', text: 'spawn a child for the notes' },
@@ -25,11 +25,26 @@ describe('a ChildThreadDetached note on the former parent', () => {
     ] as ThreadEvent[]);
 
     const exchanges = getExchanges(map, id);
-    expect(exchanges).toHaveLength(2);
-    const note = exchanges[1];
+    expect(exchanges).toHaveLength(1);
+    const [turn] = exchanges;
+    expect(turn.userEvent.type).toBe('MessageReceived');
+    expect(turn.steps.map(({ event }) => event.type)).toEqual([
+      'ToolCalled',
+      'ChildThreadDetached',
+      'TodoListWritten',
+    ]);
+    expect(exchangeStatus(turn, '', true)).toBe('streaming');
+  });
+
+  it('reads as done when it stands alone', () => {
+    const { map, id } = makeThread();
+    insertEvents(map, id, [movedOut]);
+
+    const exchanges = getExchanges(map, id);
+    expect(exchanges).toHaveLength(1);
+    const [note] = exchanges;
     expect(note.userEvent.type).toBe('ChildThreadDetached');
     expect(note.steps).toHaveLength(0);
-    expect(exchangeStatus(note, '', true, false, false, false)).toBe('done');
-    expect(exchanges[0].steps.map((s) => s.event.type)).toEqual(['ToolCalled', 'TodoListWritten']);
+    expect(exchangeStatus(note, '', true)).toBe('done');
   });
 });

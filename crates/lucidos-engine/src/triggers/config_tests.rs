@@ -22,7 +22,6 @@ fn from_created_event_prompt() {
 
 #[test]
 fn plugin_id_provenance_round_trips_and_defaults_none() {
-    // User trigger: no plugin_id → None.
     let user = TriggerConfig::from_created_payload(&json!({
         "trigger_id": "t1", "name": "User", "schedule": [], "timezone": "UTC",
         "run": { "type": "intent", "intent": "hi" },
@@ -31,7 +30,6 @@ fn plugin_id_provenance_round_trips_and_defaults_none() {
     .unwrap();
     assert_eq!(user.plugin_id, None);
 
-    // Plugin trigger: plugin_id carried through.
     let plug = TriggerConfig::from_created_payload(&json!({
         "trigger_id": "t2", "name": "Plug", "schedule": [], "timezone": "UTC",
         "run": { "type": "intent", "intent": "hi" },
@@ -51,12 +49,9 @@ fn apply_update_sets_plugin_id_but_a_user_edit_never_strips_it() {
     }))
     .unwrap();
 
-    // A user edit (no plugin_id in payload) must preserve provenance, else
-    // uninstall could no longer reclaim the trigger.
     config.apply_update(&json!({ "name": "Renamed" }));
     assert_eq!(config.plugin_id.as_deref(), Some("my-plugin"));
 
-    // A re-sync update can (re-)stamp it.
     config.apply_update(&json!({ "plugin_id": "my-plugin" }));
     assert_eq!(config.plugin_id.as_deref(), Some("my-plugin"));
 }
@@ -85,9 +80,6 @@ fn the_actor_field_reads_back_and_an_update_replaces_or_clears_it() {
     assert_eq!(config.actor, None);
 }
 
-/// The stored row holds the event's own actor under `actor`. A replay must
-/// read the trigger's actor field from its own key, or a device edit would
-/// clear it on the next restart.
 #[test]
 fn the_event_actor_in_a_stored_payload_never_reads_as_the_actor_field() {
     let device = json!({ "kind": "device", "device_id": "d1" });
@@ -124,9 +116,6 @@ fn from_created_event_script() {
 
 #[test]
 fn prompt_with_legacy_knowhow_field_is_ignored() {
-    // Phase 1 dropped run.knowhow; serde drops unknown fields silently
-    // (the default), so on-disk events still carry the field but it must
-    // not affect the parsed config.
     let payload = json!({
         "trigger_id": "heatpump-logging",
         "name": "Heatpump Logging",
@@ -159,7 +148,7 @@ fn apply_update_partial() {
     });
     config.apply_update(&update);
     assert_eq!(config.schedule, vec!["0 0 23 * * *"]);
-    assert_eq!(config.name, "Sleep Reminder"); // unchanged
+    assert_eq!(config.name, "Sleep Reminder");
 }
 
 #[test]
@@ -175,7 +164,7 @@ fn apply_update_name_only() {
 
     config.apply_update(&json!({ "trigger_id": "test", "name": "New Name" }));
     assert_eq!(config.name, "New Name");
-    assert_eq!(config.schedule, vec!["0 0 8 * * *"]); // unchanged
+    assert_eq!(config.schedule, vec!["0 0 8 * * *"]);
 }
 
 #[test]
@@ -198,7 +187,6 @@ fn apply_update_run_field() {
 
 #[test]
 fn intent_variant_deserializes_legacy_text_alias() {
-    // On-disk TriggerCreated events from before the rename carry `text:`.
     let val = json!({"type": "intent", "text": "legacy payload"});
     let run: TriggerRun = serde_json::from_value(val).unwrap();
     if let TriggerRun::Intent { intent } = run {
@@ -303,8 +291,6 @@ fn defaults_timezone_to_utc() {
 
 #[test]
 fn legacy_on_string_payload_no_longer_yields_a_subscription() {
-    // Migration 20260516195912 rewrites this shape before replay, so the
-    // reader treating it as malformed is correct, not a regression.
     let payload = json!({
         "trigger_id": "test",
         "name": "Test",
@@ -344,8 +330,6 @@ fn new_on_array_with_per_entry_conditions_parsed() {
 
 #[test]
 fn array_of_bare_strings_parsed_as_no_condition_entries() {
-    // `["X", "Y"]` is a shorthand the LLM tool / SDK callers can use when
-    // none of the events need a condition.
     let on = parse_event_subscriptions(Some(&json!(["A", "B"])));
     assert_eq!(on.len(), 2);
     assert_eq!(on[0].event_type, "A");
@@ -356,7 +340,6 @@ fn array_of_bare_strings_parsed_as_no_condition_entries() {
 
 #[test]
 fn malformed_subscription_entries_are_dropped() {
-    // One bad entry must not wedge the whole list.
     let on = parse_event_subscriptions(Some(&json!([
         { "event_type": "Good" },
         { "not_event_type": "Bad" },
@@ -444,10 +427,9 @@ fn apply_update_clear_schedule() {
     let mut config = TriggerConfig::from_created_payload(&payload).unwrap();
     assert_eq!(config.schedule, vec!["0 0 8 * * *"]);
 
-    // Clear schedule by setting to empty array (from cron: null in LLM tool)
     config.apply_update(&json!({ "trigger_id": "test", "schedule": [] }));
     assert!(config.schedule.is_empty());
-    assert_eq!(config.on.len(), 1); // unchanged
+    assert_eq!(config.on.len(), 1);
     assert_eq!(config.on[0].event_type, "SomeEvent");
 }
 
@@ -473,9 +455,6 @@ fn apply_update_clear_on_event() {
 
 #[test]
 fn apply_update_orphan_condition_key_is_ignored_post_migration() {
-    // Migration 20260516195912 folds legacy condition-only updates into
-    // the prior subscription at startup, so an orphan key at runtime has
-    // nowhere to land.
     let mut config = TriggerConfig::from_created_payload(&json!({
         "trigger_id": "test",
         "name": "Test",
@@ -562,7 +541,6 @@ fn apply_update_switch_run_type() {
     });
     let mut config = TriggerConfig::from_created_payload(&payload).unwrap();
 
-    // Switch from intent to script
     config.apply_update(&json!({
         "trigger_id": "test",
         "run": { "type": "script", "path": "test/run.py" }
@@ -573,7 +551,6 @@ fn apply_update_switch_run_type() {
         panic!("Expected Script variant");
     }
 
-    // Switch back to intent
     config.apply_update(&json!({
         "trigger_id": "test",
         "run": { "type": "intent", "text": "new prompt" }
@@ -669,9 +646,6 @@ fn apply_update_legacy_enabled_field_inverts_to_paused() {
 
 #[test]
 fn from_created_payload_reads_explicit_app_id() {
-    // Regression: notification popover's "open the app" button compares
-    // notification.app_id against app directory names. Triggers must be able
-    // to declare which app dir they belong to so the comparison can match.
     let payload = json!({
         "trigger_id": "uuid-abc-123", "name": "Smart CI Nightly",
         "schedule": ["0 0 8 * * *"], "timezone": "UTC",
@@ -685,8 +659,6 @@ fn from_created_payload_reads_explicit_app_id() {
 
 #[test]
 fn from_created_payload_app_id_defaults_to_none() {
-    // Existing triggers (and standalone ones) have no app_id — must round-trip as None,
-    // never silently fall back to the trigger UUID.
     let payload = json!({
         "trigger_id": "uuid-abc-123", "name": "Standalone",
         "schedule": ["0 0 8 * * *"], "timezone": "UTC",
@@ -703,9 +675,6 @@ fn from_created_payload_app_id_defaults_to_none() {
 
 #[test]
 fn owning_app_id_derives_from_apps_script_path() {
-    // Legacy app-scoped script triggers have no explicit app_id field but their
-    // path lives under `apps/<X>/...` — derive the app dir from there so the
-    // notification popover's link still resolves.
     let payload = json!({
         "trigger_id": "uuid-1", "name": "Some script",
         "schedule": ["0 0 8 * * *"], "timezone": "UTC",
@@ -717,8 +686,6 @@ fn owning_app_id_derives_from_apps_script_path() {
 
 #[test]
 fn owning_app_id_none_for_standalone_script_path() {
-    // Scripts under `data/triggers/<dir>/...` are standalone — must not be
-    // misattributed to any app.
     let payload = json!({
         "trigger_id": "uuid-1", "name": "Oura import",
         "schedule": ["0 0 8 * * *"], "timezone": "UTC",
@@ -730,8 +697,6 @@ fn owning_app_id_none_for_standalone_script_path() {
 
 #[test]
 fn explicit_app_id_overrides_derivation() {
-    // If a script trigger lives under apps/<X>/ but explicitly declares a
-    // different owning app (e.g. moved/legacy), the explicit field wins.
     let payload = json!({
         "trigger_id": "uuid-1", "name": "Cross-app",
         "schedule": ["0 0 8 * * *"], "timezone": "UTC",
@@ -812,8 +777,6 @@ fn derive_app_id_returns_none_for_non_apps_paths() {
 
 #[test]
 fn derive_app_id_rejects_traversal_and_dotfile_dirs() {
-    // A malformed `apps/..` or `apps/.git` path must not become a fake app
-    // id on the frontend popover.
     assert_eq!(derive_app_id_from_script_path("apps/../foo/bar"), None);
     assert_eq!(derive_app_id_from_script_path("apps/./foo"), None);
     assert_eq!(derive_app_id_from_script_path("apps/.git/x/y"), None);
@@ -834,8 +797,6 @@ fn trigger_config_carries_slug_field() {
 
 #[test]
 fn trigger_config_derives_slug_from_name_when_missing() {
-    // Legacy events lack the `slug` field — must derive from `name` so
-    // existing workspaces resolve trigger knowhow without a backfill.
     let payload = json!({
         "trigger_id": "uuid-1", "name": "Nightly CI Build",
         "schedule": ["0 0 8 * * *"], "timezone": "UTC",
@@ -845,8 +806,6 @@ fn trigger_config_derives_slug_from_name_when_missing() {
     assert_eq!(config.slug, "nightly-ci-build");
 }
 
-// Kebab-case slugification itself is covered by `core::slug`, which owns the
-// shared function; only the trigger-specific fallback is tested here.
 #[test]
 fn slug_kebab_falls_back_to_uuid_short_when_empty() {
     let s = slugify_trigger_name_with_fallback("!!!", "abcdef-1234-5678");
@@ -857,11 +816,6 @@ fn taken(slugs: &[&str]) -> std::collections::HashSet<String> {
     slugs.iter().map(|s| s.to_string()).collect()
 }
 
-/// Two triggers named "Daily Summary" must not share one slug directory.
-///
-/// The slug is the `data/triggers/<slug>/` segment for the `trigger.toml`
-/// projection and the per-trigger knowhow. Sharing it means each boot's
-/// rebuild overwrites one definition with the other's.
 #[test]
 fn minting_suffixes_a_slug_another_trigger_already_owns() {
     assert_eq!(
@@ -885,8 +839,6 @@ fn minting_suffixes_a_slug_another_trigger_already_owns() {
 
 #[test]
 fn every_minted_slug_is_a_valid_trigger_slug() {
-    // A suffixed slug still has to pass the boundary validator, including the
-    // 64-char cap, or the API would reject the trigger it just minted for.
     let long = "Nightly ".repeat(20);
     let mut seen = std::collections::HashSet::new();
     for i in 0..5 {
@@ -959,8 +911,6 @@ fn is_valid_trigger_slug_rejects_malformed() {
 
 #[test]
 fn is_path_safe_trigger_slug_accepts_any_plain_segment() {
-    // A plugin trigger's slug is its installed directory name, so shapes
-    // `is_valid_trigger_slug` rejects still have to pass here.
     assert!(is_path_safe_trigger_slug("daily_reflect"));
     assert!(is_path_safe_trigger_slug("Has Capitals"));
     assert!(is_path_safe_trigger_slug("-leading-dash"));
@@ -981,9 +931,6 @@ fn is_path_safe_trigger_slug_rejects_escapes() {
 
 #[test]
 fn from_created_payload_keeps_a_plugin_directory_slug() {
-    // The installed directory segment is authoritative for a plugin trigger
-    // (ADR 0019). Substituting a name-derived slug here would desync the
-    // install record, the knowhow dir and the projection key.
     let payload = json!({
         "trigger_id": "t1", "name": "Daily Reflect",
         "slug": "daily_reflect",
@@ -1023,8 +970,6 @@ fn from_created_payload_reads_explicit_group_id() {
 
 #[test]
 fn from_created_payload_group_id_defaults_to_none() {
-    // Legacy events lack group_id — must round-trip as None so existing
-    // triggers render under the "Ungrouped" section.
     let payload = json!({
         "trigger_id": "t1", "name": "T",
         "schedule": ["0 0 8 * * *"], "timezone": "UTC",
@@ -1091,8 +1036,6 @@ fn next_runs_returns_nothing_when_paused() {
     assert!(config.next_runs(1).is_empty());
 }
 
-// --- Side-effect grant (ADR 0002, Phase 5) ---
-
 #[test]
 fn from_created_payload_parses_side_effect_grant() {
     use crate::engine::command_guard::SideEffectCategory;
@@ -1111,7 +1054,6 @@ fn from_created_payload_parses_side_effect_grant() {
 #[test]
 fn from_created_payload_side_effect_grant_defaults_empty_and_skips_unknown() {
     use crate::engine::command_guard::SideEffectCategory;
-    // Absent → empty (no grant).
     let payload = json!({
         "trigger_id": "t1", "name": "T", "schedule": ["0 0 8 * * *"], "timezone": "UTC",
         "run": { "type": "intent", "intent": "x" },
@@ -1121,7 +1063,6 @@ fn from_created_payload_side_effect_grant_defaults_empty_and_skips_unknown() {
         .side_effect_grant
         .is_empty());
 
-    // Unknown / forward-compat entries are skipped, duplicates deduped.
     let payload = json!({
         "trigger_id": "t1", "name": "T", "schedule": ["0 0 8 * * *"], "timezone": "UTC",
         "run": { "type": "intent", "intent": "x" },
@@ -1135,7 +1076,6 @@ fn from_created_payload_side_effect_grant_defaults_empty_and_skips_unknown() {
     );
 }
 
-/// A secret read has no wire form, so no stored grant can name it.
 #[test]
 fn a_side_effect_grant_never_carries_a_secret_read() {
     use crate::engine::command_guard::SideEffectCategory;
@@ -1162,15 +1102,12 @@ fn apply_update_replaces_and_clears_side_effect_grant() {
     });
     let mut config = TriggerConfig::from_created_payload(&payload).unwrap();
 
-    // Replacement.
     config.apply_update(&json!({ "trigger_id": "t1", "side_effect_grant": ["cloud_cli"] }));
     assert_eq!(config.side_effect_grant, vec![SideEffectCategory::CloudCli]);
 
-    // Absent field leaves it as-is.
     config.apply_update(&json!({ "trigger_id": "t1", "name": "T2" }));
     assert_eq!(config.side_effect_grant, vec![SideEffectCategory::CloudCli]);
 
-    // Empty array clears it.
     config.apply_update(&json!({ "trigger_id": "t1", "side_effect_grant": [] }));
     assert!(config.side_effect_grant.is_empty());
 }
@@ -1198,10 +1135,6 @@ fn apply_update_revokes_one_folder_grant_and_keeps_the_others() {
     assert_eq!(left, vec![std::path::PathBuf::from("/outside/two")]);
 }
 
-// --- Coding-agent grant ---
-
-/// Absent reads as no grant, so a trigger stored before the field existed
-/// never starts a coding agent until its owner grants it.
 #[test]
 fn coding_agent_grant_defaults_false_and_survives_a_payload_round_trip() {
     assert!(!created_with(json!({})).coding_agent_grant);
@@ -1223,8 +1156,6 @@ fn apply_update_sets_and_revokes_coding_agent_grant() {
     assert!(!config.coding_agent_grant);
 }
 
-/// The owner granted this trigger's work. An agent that changes the work, its
-/// events or its MCP servers drops both grants; a rename or a pause does not.
 #[test]
 fn an_unowned_edit_to_the_work_clears_the_grants() {
     for grants in [
@@ -1265,7 +1196,6 @@ fn an_unowned_edit_to_the_work_clears_the_grants() {
     assert!(!ungranted.unowned_edit_clears_grants(&next));
 }
 
-/// The clear payload drops both grants through `apply_update`.
 #[test]
 fn clear_grants_in_drops_both_grants() {
     let mut granted = created_with(json!({
@@ -1280,8 +1210,6 @@ fn clear_grants_in_drops_both_grants() {
         .contains("allowed side-effects"));
 }
 
-/// A new category, or the coding-agent grant, widens. A subset, the same set
-/// or a revoke does not.
 #[test]
 fn widens_a_grant_compares_both_grants() {
     let held = created_with(json!({ "side_effect_grant": ["email", "cloud_cli"] }));
@@ -1302,10 +1230,6 @@ fn widens_a_grant_compares_both_grants() {
     }
 }
 
-// --- Retired permission wait ---
-
-/// A trigger created with the retired permission wait still replays.
-/// The field is ignored.
 #[test]
 fn a_retired_permission_wait_is_ignored() {
     let config = created_with(json!({ "permission_wait": 45 }));
@@ -1315,8 +1239,6 @@ fn a_retired_permission_wait_is_ignored() {
         .unwrap()
         .contains_key("permission_wait"));
 }
-
-// --- MCP servers (ADR 0430) ---
 
 #[test]
 fn mcp_servers_parse_trimmed_and_once_and_an_update_replaces_or_clears_them() {
@@ -1347,9 +1269,6 @@ fn mcp_servers_parse_trimmed_and_once_and_an_update_replaces_or_clears_them() {
         .is_empty());
 }
 
-// -- schedule_error / next_runs --
-
-/// Build a schedule-only config from a `TriggerCreated` payload.
 fn scheduled(schedule: serde_json::Value, paused: bool) -> TriggerConfig {
     let mut config = TriggerConfig::from_created_payload(&json!({
         "trigger_id": "t1",
@@ -1377,8 +1296,6 @@ fn schedule_error_names_the_impossible_date() {
 
 #[test]
 fn schedule_error_ignores_paused() {
-    // A paused trigger with a dead schedule is exactly as misconfigured as an
-    // active one: resuming it would still do nothing.
     assert!(scheduled(json!(["0 0 9 31 2 *"]), true)
         .schedule_error()
         .is_some());
@@ -1386,8 +1303,6 @@ fn schedule_error_ignores_paused() {
 
 #[test]
 fn schedule_error_is_none_when_any_expression_can_fire() {
-    // One live expression means the trigger genuinely fires, so the row must not
-    // wear an error chip because a sibling entry is dead.
     assert_eq!(
         scheduled(json!(["0 0 9 31 2 *", "0 0 8 * * *"]), false).schedule_error(),
         None
@@ -1400,7 +1315,6 @@ fn schedule_error_is_none_for_healthy_and_event_only_triggers() {
         scheduled(json!(["0 0 8 * * *"]), false).schedule_error(),
         None
     );
-    // No cron at all: nothing to be wrong about.
     assert_eq!(scheduled(json!([]), false).schedule_error(), None);
 }
 
@@ -1417,11 +1331,7 @@ fn schedule_error_reports_an_unparseable_expression() {
 
 #[test]
 fn next_runs_merges_the_whole_schedule_in_order() {
-    // OR semantics across the array, so the 8am and 8pm streams interleave
-    // rather than the first expression owning all three slots.
     let config = scheduled(json!(["0 0 8 * * *", "0 0 20 * * *"]), false);
-    // A fixed clock far from a daylight-saving change: UTC hours then map one
-    // to one onto the two expressions.
     let now = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, 15, 0, 0, 0).unwrap();
     let runs = config.next_runs_after(now, 3);
     assert_eq!(runs.len(), 3);
@@ -1444,10 +1354,6 @@ fn next_runs_is_empty_when_paused_or_dead() {
         .is_empty());
 }
 
-// --- Per-trigger model + reasoning effort -----------------------------------
-
-/// Minimal event-driven trigger payload with the given extra fields merged in,
-/// so each model/effort case states only what it is about.
 fn created_with(extra: serde_json::Value) -> TriggerConfig {
     let mut payload = json!({
         "trigger_id": "t-model", "name": "Model Trigger", "schedule": [], "timezone": "UTC",
@@ -1460,8 +1366,6 @@ fn created_with(extra: serde_json::Value) -> TriggerConfig {
     TriggerConfig::from_created_payload(&payload).unwrap()
 }
 
-/// The no-change case for every trigger that predates the field: absent reads
-/// back as None, which the fire path turns into "use the account chat default".
 #[test]
 fn created_without_model_or_effort_defaults_to_none() {
     let config = created_with(json!({}));
@@ -1476,8 +1380,6 @@ fn created_with_model_and_effort_carries_both() {
     assert_eq!(config.reasoning_effort.as_deref(), Some("low"));
 }
 
-/// The two fields are independent: pinning one must not pin the other, or a
-/// trigger that only wanted a cheaper model would also freeze its effort.
 #[test]
 fn created_with_only_one_of_the_pair_leaves_the_other_none() {
     let model_only = created_with(json!({ "model": "gemini-3.8-flash" }));
@@ -1489,9 +1391,6 @@ fn created_with_only_one_of_the_pair_leaves_the_other_none() {
     assert_eq!(effort_only.reasoning_effort.as_deref(), Some("max"));
 }
 
-/// A blank or whitespace-only value is Default, never a stored empty string:
-/// `Some("")` would read as a genuine override and send an empty model id to
-/// the provider.
 #[test]
 fn blank_model_or_effort_reads_as_default() {
     let config = created_with(json!({ "model": "   ", "reasoning_effort": "" }));
@@ -1499,8 +1398,6 @@ fn blank_model_or_effort_reads_as_default() {
     assert_eq!(config.reasoning_effort, None);
 }
 
-/// Only a hand-edited event row can carry an out-of-set tier (the API and the
-/// LLM tool both reject one), and it is dropped rather than honored.
 #[test]
 fn out_of_set_reasoning_effort_is_dropped_on_read() {
     let config = created_with(json!({ "reasoning_effort": "maximum" }));
@@ -1517,31 +1414,23 @@ fn valid_reasoning_efforts_are_exactly_the_preference_set() {
     }
 }
 
-/// Absent leaves as-is, explicit null clears back to Default, a string sets.
-/// The absent case is the load-bearing one: a rename-only update must not wipe
-/// the trigger's model.
 #[test]
 fn apply_update_model_and_effort_triple_state() {
     let mut config = created_with(json!({ "model": "claude-sonnet-5", "reasoning_effort": "low" }));
 
-    // Absent: unchanged.
     config.apply_update(&json!({ "trigger_id": "t-model", "name": "Renamed" }));
     assert_eq!(config.model.as_deref(), Some("claude-sonnet-5"));
     assert_eq!(config.reasoning_effort.as_deref(), Some("low"));
 
-    // String: set.
     config.apply_update(&json!({ "model": "gemini-3.8-flash", "reasoning_effort": "high" }));
     assert_eq!(config.model.as_deref(), Some("gemini-3.8-flash"));
     assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
 
-    // Null: cleared back to the account default.
     config.apply_update(&json!({ "model": null, "reasoning_effort": null }));
     assert_eq!(config.model, None);
     assert_eq!(config.reasoning_effort, None);
 }
 
-/// A blank string on update means the user chose Default in the form, so it
-/// clears rather than storing "".
 #[test]
 fn apply_update_blank_model_clears_it() {
     let mut config = created_with(json!({ "model": "claude-sonnet-5" }));
@@ -1560,8 +1449,6 @@ fn apply_update_ignores_an_out_of_set_effort() {
     );
 }
 
-/// Blank is how the form's "Default" option travels, so it must normalize to
-/// None at the write boundary rather than round-tripping as a stored "".
 #[test]
 fn normalize_route_setting_reads_blank_as_default() {
     assert_eq!(normalize_route_setting(None), None);
@@ -1573,8 +1460,6 @@ fn normalize_route_setting_reads_blank_as_default() {
     );
 }
 
-/// The model id space is open (any provider string is allowed), so this helper
-/// must not reject an id it does not recognise.
 #[test]
 fn normalize_route_setting_does_not_judge_the_model_id() {
     assert_eq!(
@@ -1583,8 +1468,6 @@ fn normalize_route_setting_does_not_judge_the_model_id() {
     );
 }
 
-/// A model sometimes writes JSON null as the string "null", and a CLI flag can
-/// only ever send a string. Both mean Default, never a pin no backend knows.
 #[test]
 fn normalize_route_setting_reads_the_literal_null_as_default() {
     for raw in ["null", "NULL", " Null "] {
@@ -1592,7 +1475,6 @@ fn normalize_route_setting_reads_the_literal_null_as_default() {
     }
 }
 
-/// `none` is a real reasoning tier, so the null spelling must not swallow it.
 #[test]
 fn the_none_tier_is_not_read_as_null() {
     assert_eq!(
@@ -1606,8 +1488,6 @@ fn validate_trigger_reasoning_effort_reads_the_literal_null_as_default() {
     assert_eq!(validate_trigger_reasoning_effort(Some("null")), Ok(None));
 }
 
-/// Events already hold `"model": "null"` from before the fix. Replay reads
-/// them as unpinned, which is the only thing their callers can have meant.
 #[test]
 fn a_stored_null_string_replays_as_unpinned() {
     let created = created_with(json!({
@@ -1650,9 +1530,6 @@ fn validate_trigger_reasoning_effort_rejects_an_unknown_tier() {
     );
 }
 
-// --- Per-trigger provider pin -----------------------------------------------
-
-/// A registry holding one model served by `vertex` then `anthropic`.
 fn two_route_registry() -> crate::llm::ModelRegistry {
     use crate::llm::model_registry::{ModelRouting, RouteEntry};
     use crate::llm::ProviderKind;
@@ -1692,7 +1569,6 @@ fn validate_trigger_provider_reads_blank_as_no_pin() {
     );
 }
 
-/// A typo must be refused, never stored and never read as Vertex.
 #[test]
 fn validate_trigger_provider_refuses_an_unknown_provider() {
     let registry = two_route_registry();
@@ -1701,7 +1577,6 @@ fn validate_trigger_provider_refuses_an_unknown_provider() {
     assert!(err.contains("Unknown provider 'antropic'"), "{err}");
 }
 
-/// A provider says which backend serves the model, so it means nothing alone.
 #[test]
 fn validate_trigger_provider_refuses_a_pin_without_a_model() {
     let registry = two_route_registry();
@@ -1730,7 +1605,6 @@ fn provider_update_leaves_the_pin_alone_when_neither_field_moves() {
         resolve_trigger_provider_update(&registry, &existing, None, None),
         Ok(None)
     );
-    // Re-sending the same model is not a model change.
     assert_eq!(
         resolve_trigger_provider_update(&registry, &existing, Some(Some("claude-opus-5")), None),
         Ok(None)
@@ -1747,8 +1621,6 @@ fn provider_update_null_clears_the_pin() {
     );
 }
 
-/// The string "null" clears like JSON null, rather than failing as an unknown
-/// provider. With the model also "null" the whole pin goes back to Default.
 #[test]
 fn provider_update_null_string_clears_the_pin() {
     let registry = two_route_registry();
@@ -1768,8 +1640,6 @@ fn provider_update_null_string_clears_the_pin() {
     );
 }
 
-/// Clearing the model drops the provider with it, since a pin belongs to its
-/// model.
 #[test]
 fn provider_update_clearing_the_model_clears_the_pin() {
     let registry = two_route_registry();
@@ -1784,7 +1654,6 @@ fn provider_update_clearing_the_model_clears_the_pin() {
     );
 }
 
-/// A provider-only update validates against the model the trigger already has.
 #[test]
 fn provider_update_validates_against_the_existing_model() {
     let registry = two_route_registry();
@@ -1799,8 +1668,6 @@ fn provider_update_validates_against_the_existing_model() {
     assert!(err.contains("needs a model pin"), "{err}");
 }
 
-/// Undo restores a trigger from the payload this writes, by create or by
-/// update, so both readers must land on the same config.
 #[test]
 fn a_created_payload_reads_back_to_the_same_config_by_create_and_by_update() {
     let config = TriggerConfig::from_created_payload(&json!({
@@ -1827,9 +1694,6 @@ fn a_created_payload_reads_back_to_the_same_config_by_create_and_by_update() {
     assert_eq!(json!(updated), json!(config));
 }
 
-/// The definition digest hashes what a trigger runs and when: `run`, `on`, the
-/// cron, its MCP servers and its app (I17). Key and server order never move
-/// it, and neither do its name, pause or grants.
 #[test]
 fn the_definition_digest_binds_what_runs_and_nothing_else() {
     let base = || {
@@ -1936,7 +1800,6 @@ fn an_update_never_leaves_an_entry_both_granted_and_denied() {
     assert_eq!(patterns(&config), ["Bash(gh:*)"]);
     assert!(config.folder_grants.is_empty());
 
-    // Granting it again lifts the deny.
     config.apply_update(&json!({
         "program_grants": [{ "pattern": "Bash(gh:*)" }, { "pattern": "Bash(curl:*)" }],
         "folder_grants": [{ "folder": "/outside/reports", "device": 1, "inode": 10 }],
@@ -1945,7 +1808,6 @@ fn an_update_never_leaves_an_entry_both_granted_and_denied() {
     assert!(config.folder_denies.is_empty());
     assert_eq!(patterns(&config), ["Bash(gh:*)", "Bash(curl:*)"]);
 
-    // A stored payload holding both reads as the deny.
     let mut both = config.to_created_payload();
     both["program_denies"] = json!(["Bash(gh:*)"]);
     let read = TriggerConfig::from_created_payload(&both).unwrap();
@@ -1987,20 +1849,16 @@ fn a_folder_deny_covers_the_folders_inside_it() {
 
 #[test]
 fn a_folder_deny_and_a_grant_that_nest_cannot_both_stand() {
-    // A deny inside a granted folder drops the grant, or the grant would let
-    // the writes through and the deny would never fire.
     let mut config = deny_fixture();
     config.deny(&[], &[std::path::PathBuf::from("/outside/reports/private")]);
     assert!(config.folder_grants.is_empty());
 
-    // A grant inside a denied folder lifts that deny.
     config.apply_update(&json!({
         "folder_grants": [{ "folder": "/outside/reports/private/2026", "device": 1, "inode": 11 }],
     }));
     assert!(config.folder_denies.is_empty());
     assert_eq!(config.folder_grants.len(), 1);
 
-    // A sibling folder that only shares a prefix is not nested.
     config.deny(
         &[],
         &[std::path::PathBuf::from("/outside/reports/private-old")],

@@ -1,6 +1,3 @@
-//! The recommended cleanup: a finished worktree goes, every other one loses
-//! only its build artifacts, and live, pinned or stranded trees are untouched.
-
 use super::common::*;
 use super::{run_recommended_cleanup, worktree_size_breakdown, ActiveThreads, WorktreeSize};
 use crate::engine::event_bus::EventBus;
@@ -11,16 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// The shape of the one worktree a scenario plants.
 #[derive(Clone, Copy)]
 enum Tree {
-    /// Branch at main, clean: finished unless the thread has something pending.
     AtMain,
-    /// Branch at main with an untracked file.
     AtMainDirty,
-    /// A commit ahead of main, plus build artifacts.
     AheadWithArtifacts,
-    /// Ahead with artifacts, then its git admin dir deleted.
     Stranded,
 }
 
@@ -36,7 +28,6 @@ struct Scenario {
 struct Outcome {
     removed_count: u32,
     cleaned_count: u32,
-    /// Tiers of the `WorktreeCleaned` events for the scenario's thread.
     event_tiers: Vec<u8>,
     tree_left: bool,
     target_left: bool,
@@ -260,10 +251,6 @@ async fn a_tree_git_cannot_read_is_not_finished() {
     teardown_test_db(&db_name).await;
 }
 
-/// An integrated sub-thread's commits reach `main` inside its parent's
-/// change, never through its own Apply (ADR 0465). Once they land there, the
-/// child's worktree is finished by the existing rule: its branch carries
-/// nothing `main` lacks.
 #[tokio::test]
 async fn a_child_worktree_is_finished_once_its_commits_land_with_its_parent() {
     let (pool, db_name) = setup_test_db().await;
@@ -356,8 +343,6 @@ async fn an_artifact_directory_holding_tracked_files_is_not_prunable() {
     );
 }
 
-/// Progress counts every worktree, a skipped one included, so the bar reaches
-/// its end even when the pass touches nothing.
 #[tokio::test]
 async fn progress_counts_a_skipped_worktree_too() {
     use crate::engine::event_bus::{BusEvent, EmittedEvent, SystemEvent};

@@ -624,14 +624,18 @@ describe('synthesizeContextCapture — legacy event projection', () => {
     expect(result.legacy).toBe(true);
   });
 
+  it('uses the conservative budget for legacy rows with no recorded limit', () => {
+    expect(synthesizeContextCapture({}).context_window).toBe(200_000);
+  });
+
   it('synthesizeContextCapture reports no tokens rather than a char count', () => {
-    const result = synthesizeContextCapture({
-      assembled: {
-        sections: [{ name: 'System', budget_delta_chars: 147_800 }],
-        tools: [],
-        model: 'claude-opus-4-7',
-      },
-    });
+    const assembled = {
+      sections: [{ name: 'System', budget_delta_chars: 147_800 }],
+      tools: [],
+      model: 'claude-opus-4-7',
+      total_chars: 147_800,
+    };
+    const result = synthesizeContextCapture({ assembled });
     expect(result.estimated_total_tokens).toBe(0);
     expect(result.usage).toBeUndefined();
     expect(result.sections[0].budget_delta_chars).toBe(147_800);

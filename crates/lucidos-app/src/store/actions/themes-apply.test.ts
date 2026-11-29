@@ -170,11 +170,11 @@ describe('the active theme', () => {
     expect(props.get('--accent')).toBe('#ff0000');
   });
 
-  it('clearing an override uncovers the theme instead of the stylesheet', async () => {
+  it.each([undefined, 'url(https://example.test/image)'])('uncovers the theme when an override is removed or rejected: %s', async next => {
     vi.spyOn(apiClient, 'getTheme').mockResolvedValue(theme('a', { '--accent': '#111111' }));
     await refreshActiveTheme('a');
     applyStyleOverrides({ '--accent': '#ff0000' });
-    applyStyleOverrides({});
+    applyStyleOverrides(next === undefined ? {} : { '--accent': next });
 
     expect(props.get('--accent')).toBe('#111111');
   });

@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-08-19
+- **Amended by**: [0826: Engines bind loopback only](0826-engines-bind-loopback-only.md)
 
 ## Context
 
@@ -54,7 +55,7 @@ a credentialed upstream call. That reasoning covers the whole API surface.
   the point, but the user feels it on the next reload.
 - The gateway proxies and health-probes over http rather than https in dev, the
   packaged behaviour.
-- `http://localhost:5173/` still works ON the machine, so the engine's own port
+- `http://localhost:5173/` still works ON the machine (`17173` since ADR 0821), so the engine's own port
   stays usable for debugging. It is plain http, because `engine_tls` follows
   `engine_loopback`, and it asks for no credential.
 - ADR 0014's dev-topology table and `.claude/rules/dev-runtime.md` both changed,

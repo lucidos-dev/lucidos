@@ -92,7 +92,7 @@ The approval card the *command guard* shows when a shell/Python command needs th
 ### Compose destination
 The compose view's single "who/where" picker for a new *thread*. It is the *Lucidos Agent* (default, a *chat thread*), or a coding target that spawns the matching *coding-agent thread*: the Lucidos source, an *app*, or a registered *repository*. A one-line caption states the pick's consequence. The Lucidos Agent can hand off to a *coding agent*. A coding target produces a reviewable *change*, except an *external-repo coding-agent thread*, which reviews the diff from the thread.
 
-The Claude Code vs Codex pick is a separate chip, shown only for coding targets. It is remembered per workspace (`coding_agent_default` preference) and locked at the thread's first message.
+The coding-agent pick is a separate chip, shown only for coding targets. It is remembered per workspace (`coding_agent_default` preference) and locked at the thread's first message.
 
 The Lucidos source target appears only on a dev build with a source checkout. A packaged install hides it, gated on the `/health` `packaged` flag. An `.app` bundle remains packaged when built inside a checkout. The *Lucidos Agent* follows the same signal: its system prompt states whether platform source exists. `run_coding_agent` with `folder` omitted is refused without it, so picker and agent always agree.
 

@@ -43,18 +43,37 @@ struct JsonRpcResponse {
 }
 
 #[derive(Serialize)]
-struct PermissionRequestBody<'a> {
-    thread_id: &'a str,
-    tool_use_id: &'a str,
-    tool_name: &'a str,
-    input: &'a Value,
+pub(crate) struct PermissionRequestBody<'a> {
+    pub(crate) thread_id: &'a str,
+    pub(crate) tool_use_id: &'a str,
+    pub(crate) tool_name: &'a str,
+    pub(crate) input: &'a Value,
 }
 
 #[derive(Deserialize)]
-struct PermissionResponseBody {
-    allowed: bool,
+pub(crate) struct PermissionResponseBody {
+    pub(crate) allowed: bool,
     #[serde(default)]
-    reason: Option<String>,
+    pub(crate) reason: Option<String>,
+}
+
+pub(crate) const DENIED_BY_USER: &str = "User denied this permission request";
+
+/// INVARIANT: Asks the one permission core and waits, with no timeout, for its answer.
+pub(crate) fn prompt_permission(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    body: &PermissionRequestBody<'_>,
+) -> Result<PermissionResponseBody, String> {
+    client
+        .post(format!("{}/api/v1/internal/permission-prompt", base_url))
+        .json(body)
+        .send_with_connect_retry()
+        .map_err(|e| format!("HTTP failed: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("HTTP status: {}", e))?
+        .json::<PermissionResponseBody>()
+        .map_err(|e| format!("HTTP body parse: {}", e))
 }
 
 pub fn run(tools: ToolSet) -> Result<(), BoxError> {
@@ -232,7 +251,6 @@ fn call_approve(
     base_url: &str,
     thread_id: &str,
 ) -> Result<Value, String> {
-    let endpoint = format!("{}/api/v1/internal/permission-prompt", base_url);
     let args = params.get("arguments").ok_or("missing arguments")?;
     let tool_use_id = args
         .get("tool_use_id")
@@ -250,15 +268,7 @@ fn call_approve(
         tool_name,
         input,
     };
-    let resp = client
-        .post(&endpoint)
-        .json(&body)
-        .send_with_connect_retry()
-        .map_err(|e| format!("HTTP failed: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("HTTP status: {}", e))?
-        .json::<PermissionResponseBody>()
-        .map_err(|e| format!("HTTP body parse: {}", e))?;
+    let resp = prompt_permission(client, base_url, &body)?;
 
     let payload = if resp.allowed {
         serde_json::json!({
@@ -270,7 +280,7 @@ fn call_approve(
             "behavior": "deny",
             "message": resp
                 .reason
-                .unwrap_or_else(|| "User denied this permission request".to_string()),
+                .unwrap_or_else(|| DENIED_BY_USER.to_string()),
         })
     };
 
@@ -302,8 +312,21 @@ fn call_ask_user_question(
     base_url: &str,
     thread_id: &str,
 ) -> Result<Value, String> {
-    let endpoint = format!("{}/api/v1/internal/ask-user-question", base_url);
     let args = params.get("arguments").ok_or("missing arguments")?;
+    let tool_use_id = format!("codex-q-{}", uuid::Uuid::new_v4());
+    ask_one_question(args, &tool_use_id, client, base_url, thread_id)
+}
+
+/// INVARIANT: Asks the owner one question and waits for the answer. The result is an
+/// MCP tool result: a `content` list, plus `isError` when no answer came back.
+pub(crate) fn ask_one_question(
+    args: &Value,
+    tool_use_id: &str,
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    thread_id: &str,
+) -> Result<Value, String> {
+    let endpoint = format!("{}/api/v1/internal/ask-user-question", base_url);
     let question = args
         .get("question")
         .and_then(|v| v.as_str())
@@ -326,11 +349,9 @@ fn call_ask_user_question(
         "options": options,
     }]);
 
-    let tool_use_id = format!("codex-q-{}", uuid::Uuid::new_v4());
-
     let body = AskUserQuestionRequestBody {
         thread_id,
-        tool_use_id: &tool_use_id,
+        tool_use_id,
         session_id: "",
         questions,
     };

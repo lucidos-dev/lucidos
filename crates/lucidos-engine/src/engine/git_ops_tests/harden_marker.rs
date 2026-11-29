@@ -5,9 +5,6 @@ async fn is_fresh(pool: &sqlx::PgPool, repo: &std::path::Path, branch: &str) -> 
     full_harden_marker_state(pool, repo, branch).await == HardenMarkerState::Fresh
 }
 
-/// A full marker certifies either need. A fast one certifies only an
-/// integrated sub-thread's, so Apply and an independent proposal read it as
-/// missing.
 #[test]
 fn a_full_marker_covers_a_fast_need_and_never_the_reverse() {
     let marker = |tier| HardenMarker::Recorded {
@@ -37,8 +34,6 @@ fn a_full_marker_covers_a_fast_need_and_never_the_reverse() {
     );
 }
 
-/// The tier column admits exactly the Rust tiers, so a write cannot carry a
-/// tier the reader does not know.
 #[test]
 fn the_tier_check_lists_the_rust_tiers() {
     const MIGRATION: &str = include_str!(
@@ -57,8 +52,6 @@ fn the_tier_check_lists_the_rust_tiers() {
     }
 }
 
-/// The tier is stored with the marker and read back, and a later run
-/// replaces it. A fast marker on its own is no full marker.
 #[tokio::test]
 async fn the_marker_stores_its_tier() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -175,9 +168,6 @@ async fn harden_marker_becomes_stale_after_new_commit() {
     teardown_test_db(&db_name).await;
 }
 
-/// Regression for the badge-thread scenario: branch HEAD `X` is hardened,
-/// then `X` is fast-forwarded into main. The marker stays fresh because HEAD
-/// itself didn't change.
 #[tokio::test]
 async fn harden_marker_stays_fresh_when_branch_merged_to_main() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -209,8 +199,6 @@ async fn harden_marker_stays_fresh_when_branch_merged_to_main() {
     teardown_test_db(&db_name).await;
 }
 
-/// Main advancing with unrelated commits must not invalidate a fresh marker
-/// when HEAD on the branch is unchanged.
 #[tokio::test]
 async fn harden_marker_stays_fresh_when_main_advances() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -286,8 +274,6 @@ async fn harden_marker_state_distinguishes_missing_stale_fresh() {
     teardown_test_db(&db_name).await;
 }
 
-/// `/harden`'s merge-only mode reads the recorded SHA to find what the last
-/// hardening covered, so a stale marker must still report it.
 #[tokio::test]
 async fn harden_marker_reports_the_recorded_sha() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -336,10 +322,6 @@ async fn harden_marker_reports_the_recorded_sha() {
     teardown_test_db(&db_name).await;
 }
 
-/// Regression: marker must be findable via (repo_root, branch_name) even
-/// after the worktree directory is gone. Stale-session recovery removes the
-/// worktree before propose-change runs, and apply needs to trust the marker
-/// without re-running `/harden` on already-hardened work.
 #[tokio::test]
 async fn harden_marker_survives_worktree_removal() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -402,25 +384,19 @@ async fn harden_marker_survives_worktree_removal() {
 
 #[test]
 fn floor_char_boundary_truncation_handles_multibyte() {
-    // Regression: &s[..200] panics when byte 200 falls inside a multi-byte
-    // character like em dash (U+2014, 3 bytes). floor_char_boundary avoids this.
     let mut s = String::new();
-    // Fill with 198 ASCII chars, then an em dash (3 bytes = positions 198..201)
     for _ in 0..198 {
         s.push('a');
     }
-    s.push('\u{2014}'); // U+2014, 3 bytes
+    s.push('\u{2014}');
     s.push_str("after");
-    assert_eq!(s.len(), 206); // 198 + 3 + 5
+    assert_eq!(s.len(), 206);
 
-    // Old code: &s[..200] would panic here (byte 200 is inside the em dash)
-    // New code: floor_char_boundary(200) -> 198 (before the em dash)
     let safe_end = s.floor_char_boundary(200.min(s.len()));
     let truncated = &s[..safe_end];
     assert_eq!(truncated.len(), 198);
     assert!(truncated.is_char_boundary(truncated.len()));
 
-    // Also verify min(200) with string shorter than 200
     let short = "h\u{00e9}llo w\u{00f6}rld";
     let safe_end = short.floor_char_boundary(200.min(short.len()));
     let truncated = &short[..safe_end];

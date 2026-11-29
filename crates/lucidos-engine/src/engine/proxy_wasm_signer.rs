@@ -1,6 +1,3 @@
-//! `WasmSigner` — per-request `AuthLayer` impl backed by a sandboxed
-//! wasmtime module loaded from `data/auth-modules/<name>.wasm`.
-
 use crate::core::hex::hex_lower;
 use crate::engine::proxy_wasm_host::{register_host_imports, HostState, LogBudget};
 use async_trait::async_trait;
@@ -25,39 +22,28 @@ pub struct CompiledModule {
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct WasmManifest {
-    /// Names of secrets the signer expects to be passed by handle. Order
+    /// INVARIANT: Names of secrets the signer expects to be passed by handle. Order
     /// matches `secret_handles` in `SignInput`.
     #[serde(default)]
     pub secret_handles: Vec<String>,
-    /// What the signer wants to see in `SignInput.body`.
     #[serde(default)]
     pub body_mode: BodyMode,
-    /// Capabilities the signer wants. Empty = sign-only with opaque handles.
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
 
-/// Manifest declaration of how a signer wants the request body presented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BodyMode {
-    /// Signer requires full body bytes (refuses requests >1MB).
     Raw,
-    /// Signer doesn't need raw bytes — host hashes even when raw would
-    /// fit (privacy / sandbox).
     Hash,
-    /// Signer accepts whatever the pipeline hands it.
     #[default]
     Either,
 }
 
-/// Capability strings recognized by the WASM signer pipeline. Manifests
-/// declare these in `WasmManifest.capabilities`; per-provider configs
-/// grant them in `PipelineConfig.granted_capabilities`. Both must contain
-/// the capability for the corresponding feature to engage.
 pub const CAP_REPLACE_BODY: &str = "replace_body";
 
-/// Capability to read the auth-header VALUES an earlier layer published into
+/// INVARIANT: Capability to read the auth-header VALUES an earlier layer published into
 /// `prior_layer_outputs`.
 ///
 /// Signer modules arrive from plugins and from workspace data, so a signer is
@@ -67,26 +53,13 @@ pub const CAP_REPLACE_BODY: &str = "replace_body";
 /// sandbox. Same two-sided gate as [`CAP_REPLACE_BODY`].
 pub const CAP_READ_PRIOR_HEADERS: &str = "read_prior_headers";
 
-/// What an ungranted signer reads where an upstream header value would be.
-///
-/// A placeholder rather than a removed key, so a signer author can still see
-/// that the header was present. It names the capability, so the fix is in the
-/// value itself rather than in a doc the author has to find.
 pub const WITHHELD_HEADER_VALUE: &str = "[withheld: grant read_prior_headers]";
 
-/// Default wall-clock execution budget for a single signer invocation
-/// (instantiate + `alloc` + `sign`). Real signers do a handful of crypto
-/// primitives and finish in microseconds; 5s is enormous headroom that only a
-/// runaway / non-terminating module would ever hit. Enforced via wasmtime
-/// epoch interruption (see [`build_wasmtime_engine`] + [`WasmSignerLayer`]).
 pub const WASM_SIGNER_BUDGET: Duration = Duration::from_secs(5);
 
-/// Longest a signer call waits for a free slot in [`SIGNER_SLOTS`] before it
-/// is refused with a 503. A real signer holds its slot for about a
-/// millisecond, so only a pile-up of runaway signers waits this long.
 const SIGNER_SLOT_WAIT: Duration = Duration::from_secs(1);
 
-/// Engine-wide cap on signer calls running at once.
+/// INVARIANT: Engine-wide cap on signer calls running at once.
 ///
 /// A running signer holds a tokio worker between epoch yields. Without a cap,
 /// enough runaway signers could occupy every worker at the same time. Then
@@ -103,12 +76,11 @@ static SIGNER_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     Arc::new(Semaphore::new(signer_slots_for(workers)))
 });
 
-/// Signer slots for a runtime with `workers` threads: a quarter, at least one.
 fn signer_slots_for(workers: usize) -> usize {
     (workers / 4).max(1)
 }
 
-/// Maximum linear memory one signer invocation may occupy.
+/// INVARIANT: Maximum linear memory one signer invocation may occupy.
 ///
 /// The layer hands a module at most a 1MB raw body. So 16 MiB is over ten
 /// times the largest legitimate input. It is far more than an HMAC signer
@@ -118,29 +90,18 @@ fn signer_slots_for(workers: usize) -> usize {
 /// this: epoch interruption bounds CPU, not resident memory.
 pub const WASM_SIGNER_MAX_MEMORY: usize = 16 * 1024 * 1024;
 
-/// Maximum funcref table elements. A signer compiled from Rust carries tens of
-/// indirect-call entries, so this is ample headroom. It caps a `table.grow`
-/// loop the way the memory ceiling caps `memory.grow`.
 const WASM_SIGNER_MAX_TABLE_ELEMENTS: usize = 10_000;
 
-/// Maximum instances per `Store`. The linker exposes host functions only, so
-/// one signer call instantiates exactly one module.
 const WASM_SIGNER_MAX_INSTANCES: usize = 1;
 
-/// Maximum linear memories per `Store`. [`WASM_SIGNER_MAX_MEMORY`] is per
+/// INVARIANT: Maximum linear memories per `Store`. [`WASM_SIGNER_MAX_MEMORY`] is per
 /// memory, so without this a multi-memory module would multiply the ceiling.
 const WASM_SIGNER_MAX_MEMORIES: usize = 1;
 
-/// Maximum tables per `Store`. Same reason as the memory count: the element
+/// INVARIANT: Maximum tables per `Store`. Same reason as the memory count: the element
 /// ceiling is per table.
 const WASM_SIGNER_MAX_TABLES: usize = 1;
 
-/// Which sandbox cap a signer hit. Recorded by [`SignerLimits`] so the failure
-/// can name the limit without matching on wasmtime's error text.
-///
-/// Only the two growth caps appear here. wasmtime reads the object counts and
-/// refuses instantiation itself, with no callback to record. Those trip the
-/// instantiate error path, which logs wasmtime's own wording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignerCap {
     Memory,
@@ -148,7 +109,6 @@ pub enum SignerCap {
 }
 
 impl SignerCap {
-    /// The limit as an error message states it, sized from the constant above.
     fn describe(self) -> String {
         match self {
             SignerCap::Memory => format!(
@@ -162,7 +122,7 @@ impl SignerCap {
     }
 }
 
-/// Per-`Store` resource limiter for one signer invocation.
+/// INVARIANT: Per-`Store` resource limiter for one signer invocation.
 ///
 /// Epoch interruption caps CPU, not resident memory. A module that declares a
 /// huge initial memory, or loops on `memory.grow`, exhausts the host inside
@@ -192,7 +152,6 @@ impl SignerLimits {
         }
     }
 
-    /// The cap this invocation hit, if any.
     pub fn tripped(&self) -> Option<SignerCap> {
         self.tripped
     }
@@ -250,12 +209,9 @@ impl ResourceLimiter for SignerLimits {
     }
 }
 
-/// How often the engine's epoch counter is advanced by the background ticker
-/// (see [`build_wasmtime_engine`]). The execution budget is rounded up to a
-/// whole number of these ticks, so this is also the budget's resolution.
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
-/// Build the wasmtime engine with our standard config: async, cranelift JIT,
+/// INVARIANT: Build the wasmtime engine with our standard config: async, cranelift JIT,
 /// and **epoch-based interruption** so a runaway signer is killed by a real
 /// execution budget rather than pinning the request-execution task forever.
 ///
@@ -275,13 +231,11 @@ pub fn build_wasmtime_engine() -> Result<Engine, String> {
     let mut config = Config::new();
     config.async_support(true);
     config.epoch_interruption(true);
-    // On macOS, wasmtime's mach-port handler thread aborts the whole process
+    // INVARIANT: On macOS, wasmtime's mach-port handler thread aborts the whole process
     // when a signal interrupts its wait. Unix signal handlers have no such path.
     config.macos_use_mach_ports(false);
     let engine = Engine::new(&config).map_err(|e| format!("wasmtime engine init: {e}"))?;
 
-    // Each call starts a detached ticker that retains its Engine clone until
-    // the process exits, including calls made by tests.
     let ticker = engine.clone();
     std::thread::Builder::new()
         .name("wasm-epoch-ticker".to_string())
@@ -294,31 +248,17 @@ pub fn build_wasmtime_engine() -> Result<Engine, String> {
     Ok(engine)
 }
 
-/// The value [`SELFTEST_MODULE`] returns, and the only value
-/// [`jit_selftest`] accepts.
 const SELFTEST_ANSWER: i32 = 42;
 
-/// A Wasm module exporting `selftest() -> i32`, which returns
-/// [`SELFTEST_ANSWER`].
-///
-/// Hand-assembled rather than written as `.wat`, because parsing text needs
-/// wasmtime's `wat` feature and this crate builds without it. Sections in
-/// order: magic and version, one `() -> i32` type, one function of that type,
-/// the export, then a body of `i32.const 42` and `end`.
 const SELFTEST_MODULE: &[u8] = &[
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version 1
-    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type: () -> i32
-    0x03, 0x02, 0x01, 0x00, // one function, of type 0
-    0x07, 0x0c, 0x01, 0x08, 0x73, 0x65, 0x6c, 0x66, 0x74, 0x65, 0x73, 0x74, 0x00,
-    0x00, // export "selftest"
-    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b, // code: i32.const 42, end
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, 0x03,
+    0x02, 0x01, 0x00, 0x07, 0x0c, 0x01, 0x08, 0x73, 0x65, 0x6c, 0x66, 0x74, 0x65, 0x73, 0x74, 0x00,
+    0x00, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
 ];
 
-/// Budget for the self-test call. Generous: it exists to stop a wedge, not to
-/// measure anything.
 const SELFTEST_BUDGET: Duration = Duration::from_secs(30);
 
-/// Compile and run [`SELFTEST_MODULE`], proving this binary may execute code it
+/// INVARIANT: Compile and run [`SELFTEST_MODULE`], proving this binary may execute code it
 /// compiled at runtime.
 ///
 /// **This is a packaging gate, not a health check.** On macOS the hardened
@@ -341,9 +281,6 @@ pub async fn jit_selftest() -> Result<(), String> {
     let module =
         Module::new(&engine, SELFTEST_MODULE).map_err(|e| format!("compile selftest: {e}"))?;
     let mut store: Store<()> = Store::new(&engine, ());
-    // Epoch interruption is on for the whole engine, so a store that never sets
-    // a deadline is a wedge waiting to happen. Plain trap mode is enough here:
-    // the module returns a constant and runs once, at build time.
     store.set_epoch_deadline(epoch_deadline_ticks(SELFTEST_BUDGET));
     store.epoch_deadline_trap();
     let linker: Linker<()> = Linker::new(&engine);
@@ -354,7 +291,7 @@ pub async fn jit_selftest() -> Result<(), String> {
     let func = instance
         .get_typed_func::<(), i32>(&mut store, "selftest")
         .map_err(|e| format!("selftest export missing: {e}"))?;
-    // The call is what the hardened runtime kills. Nothing before it touches a
+    // INVARIANT: The call is what the hardened runtime kills. Nothing before it touches a
     // page the kernel objects to, so a binary that reaches here still fails.
     let got = func
         .call_async(&mut store, ())
@@ -368,14 +305,12 @@ pub async fn jit_selftest() -> Result<(), String> {
     Ok(())
 }
 
-/// Number of epoch ticks that make up `budget` (at least 1, so even a
-/// sub-tick budget still traps at the next increment).
 fn epoch_deadline_ticks(budget: Duration) -> u64 {
     let ticks = budget.as_millis().div_ceil(EPOCH_TICK.as_millis());
     (ticks as u64).max(1)
 }
 
-/// Epoch-deadline callback for one signer call: yield the thread at every
+/// INVARIANT: Epoch-deadline callback for one signer call: yield the thread at every
 /// tick, and trap once `deadline` has passed.
 ///
 /// Every host import is synchronous, so a looping module never yields by
@@ -402,7 +337,7 @@ fn yield_until<T>(
     }
 }
 
-/// Map a wasmtime call error to a `(StatusCode, message)`.
+/// INVARIANT: Map a wasmtime call error to a `(StatusCode, message)`.
 ///
 /// Two sandbox faults read alike, and both give `BAD_GATEWAY`, because a
 /// runaway signer is a module fault. One is a resource cap recorded by
@@ -444,7 +379,7 @@ fn sandbox_or(
     )
 }
 
-/// Refuse a signer call with a body that names only the signer and `what`.
+/// INVARIANT: Refuse a signer call with a body that names only the signer and `what`.
 ///
 /// `detail` carries what the module chose: its output, a trap site, a slice it
 /// packed. That can encode a token it holds or a signature over data the app
@@ -462,14 +397,11 @@ fn signer_fault(
     (status, format!("signer {signer} {what}"))
 }
 
-/// True iff both halves of a capability grant are present: the module's own
-/// manifest declares it, AND the provider config grants it to this pipeline.
-/// Either half alone is not a grant.
 fn capability_granted(cap: &str, declared: &[String], granted: &[String]) -> bool {
     declared.iter().any(|c| c == cap) && granted.iter().any(|c| c == cap)
 }
 
-/// Prepare the two things one invocation derives from the prior layers' output:
+/// INVARIANT: Prepare the two things one invocation derives from the prior layers' output:
 /// what the module is HANDED, and what its `log()` may never print.
 ///
 /// Returns the outputs to serialize into `SignInput`, plus the substrings to
@@ -498,7 +430,7 @@ fn prepare_prior_outputs(
     (prior, redactions)
 }
 
-/// Walk a JSON value, push the string values of every `headers` object into
+/// INVARIANT: Walk a JSON value, push the string values of every `headers` object into
 /// `out`, and overwrite each with [`WITHHELD_HEADER_VALUE`] when `withhold`.
 ///
 /// Auth layers publish their produced headers under a `headers` key
@@ -533,16 +465,6 @@ fn take_header_values(value: &mut serde_json::Value, out: &mut Vec<String>, with
     }
 }
 
-/// Scan `dir` for `*.wasm` files, compile each, return them keyed by basename.
-/// Each `.wasm` is paired with an optional `<name>.manifest.json` sidecar; if
-/// missing, defaults are applied (no capabilities, body_mode = "either", no
-/// secret handles declared).
-///
-/// The caller passes the shared `Engine` (built via `build_wasmtime_engine()`).
-/// wasmtime interns `FuncType` identity per-engine, so modules MUST be compiled
-/// against the same engine that `WasmSignerLayer::apply` later uses to build
-/// the `Linker`/`Store`; otherwise instantiation panics with "id from different
-/// slab" / errors with "incompatible import type".
 pub fn load_wasm_modules(
     dir: &Path,
     engine: &Engine,
@@ -593,26 +515,13 @@ pub fn load_wasm_modules(
     Ok(out)
 }
 
-// ---- WASM ABI types ----------------------------------------------------
-//
-// Wire format between the host and a signer module. JSON over linear
-// memory. The module exports `sign(in_ptr, in_len) -> i64` where the high
-// 32 bits of the return are `out_ptr` and the low 32 are `out_len`. The
-// host serializes `SignInput` to JSON, copies it into module memory at an
-// agreed offset (or via an exported `alloc(len)` if present), calls
-// `sign`, and parses `SignOutput` from the returned slice.
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SignInput {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    /// Either raw bytes (≤1MB) or sha256 of the body.
     pub body: SignInputBody,
     pub prior_layer_outputs: serde_json::Value,
-    /// Maps logical name → opaque handle. Modules look up by name (declared
-    /// in their manifest); host vouches for the handles being valid for this
-    /// invocation only.
     pub secret_handles: std::collections::HashMap<String, u32>,
     pub current_time_ns: i64,
 }
@@ -630,32 +539,24 @@ pub struct SignOutput {
     pub add_headers: Vec<(String, String)>,
     #[serde(default)]
     pub add_query: Vec<(String, String)>,
-    /// Only honored if module manifest declared `replace_body` capability AND
+    /// INVARIANT: Only honored if module manifest declared `replace_body` capability AND
     /// user granted explicit consent for this provider.
     #[serde(default)]
     pub replace_body: Option<serde_bytes::ByteBuf>,
 }
 
-// ---- Secret resolution + WasmSignerLayer -------------------------------
-
-/// Looks up secret bytes by credential id at signer-call time. Production
-/// uses the credential store; tests use a `HashMap`-backed impl. The trait
-/// keeps `WasmSignerLayer` testable without a live PgPool.
 #[async_trait]
 pub trait SecretResolver: Send + Sync {
     async fn resolve(&self, credential_id: &str) -> Result<Vec<u8>, String>;
 }
 
-/// (logical_name, credential_id) — the layer fetches `credential_id` from
-/// the resolver and exposes it to the WASM module under `logical_name`
-/// (which the module's manifest declares in `secret_handles`).
 #[derive(Debug, Clone)]
 pub struct CredentialHandle {
     pub name: String,
     pub credential: String,
 }
 
-/// Per-request WASM signer. Each `apply()` call instantiates a fresh
+/// INVARIANT: Per-request WASM signer. Each `apply()` call instantiates a fresh
 /// `Store` so secret state cannot leak across callers.
 pub struct WasmSignerLayer {
     namespace: String,
@@ -663,15 +564,8 @@ pub struct WasmSignerLayer {
     engine: Arc<Engine>,
     resolver: Arc<dyn SecretResolver>,
     credential_handles: Vec<CredentialHandle>,
-    /// Per-provider capability grants (e.g. `["replace_body"]`). Combined
-    /// with the manifest's declared capabilities to gate escape hatches.
     granted_capabilities: Vec<String>,
-    /// Wall-clock execution budget for one `apply()` (instantiate + alloc +
-    /// sign). Enforced via the engine's epoch interruption. Defaults to
-    /// [`WASM_SIGNER_BUDGET`]; tests inject a short budget to exercise the trip.
     budget: Duration,
-    /// Slots this call competes for. [`SIGNER_SLOTS`] in production; tests
-    /// inject their own so parallel tests do not share one cap.
     slots: Arc<Semaphore>,
 }
 
@@ -696,20 +590,16 @@ impl WasmSignerLayer {
         }
     }
 
-    /// Override the execution budget (test seam — production uses the default).
     pub fn with_budget(mut self, budget: Duration) -> Self {
         self.budget = budget;
         self
     }
 
-    /// Override the concurrency cap (test seam: production uses [`SIGNER_SLOTS`]).
     pub fn with_slots(mut self, slots: Arc<Semaphore>) -> Self {
         self.slots = slots;
         self
     }
 
-    /// Whether this signer holds `cap`. See [`capability_granted`]: the
-    /// manifest must declare it and the provider config must grant it.
     fn has_capability(&self, cap: &str) -> bool {
         capability_granted(
             cap,
@@ -719,16 +609,8 @@ impl WasmSignerLayer {
     }
 }
 
-/// Fixed write offset for `SignInput` JSON when the module doesn't export
-/// an `alloc` function. Modules that need more flexibility should export
-/// `alloc(i32) -> i32`.
 const FIXED_INPUT_OFFSET: i32 = 8192;
 
-/// Owned variant of `BodyView` used inside `WasmSignerLayer::apply` so the
-/// downgrade path (`body_mode = "hash"` for a small raw body) can produce
-/// a fresh hash that lives for the duration of the call. The pipeline's
-/// `BodyView` borrows from upstream-owned bytes/hash buffers; this owned
-/// variant lets the layer do its own per-call ownership.
 enum BodyViewOwned {
     Raw(bytes::Bytes),
     HashOnly { sha256: [u8; 32], length: u64 },
@@ -740,8 +622,6 @@ impl AuthLayer for WasmSignerLayer {
         &self.namespace
     }
 
-    /// The module never sees the bytes, but the signature it produces travels
-    /// to the upstream, so the same scope decides.
     fn scope_bindings(&self) -> Vec<lucidos_core::engine::proxy_auth_layer::ScopeBinding> {
         self.credential_handles
             .iter()
@@ -754,12 +634,6 @@ impl AuthLayer for WasmSignerLayer {
     }
 
     async fn apply(&self, input: &LayerInput<'_>) -> Result<AuthMutation, (StatusCode, String)> {
-        // 0. Manifest-declared body_mode validation.
-        //   - Raw    → fail with 413 if the pipeline handed us a hash
-        //              (body was over the 1MB threshold).
-        //   - Hash   → downgrade to hash even when raw would fit (signer
-        //              opted out of seeing body bytes for privacy).
-        //   - Either → no constraint.
         let body_view = match (self.module.manifest.body_mode, input.body) {
             (BodyMode::Raw, BodyView::HashOnly { length, .. }) => {
                 return Err((
@@ -784,8 +658,6 @@ impl AuthLayer for WasmSignerLayer {
             },
         };
 
-        // 1. Resolve secrets per the layer's `credential_handles`. The order
-        //    of insertion into the table determines each handle's index.
         let mut secrets: Vec<Vec<u8>> = Vec::new();
         let mut handles: HashMap<String, u32> = HashMap::new();
         for h in &self.credential_handles {
@@ -798,8 +670,6 @@ impl AuthLayer for WasmSignerLayer {
             secrets.push(bytes);
         }
 
-        // 2. Build the wire-format SignInput from the (possibly downgraded)
-        //    body view.
         let body_field = match &body_view {
             BodyViewOwned::Raw(bytes) => SignInputBody::Raw {
                 bytes: serde_bytes::ByteBuf::from(bytes.to_vec()),
@@ -809,7 +679,7 @@ impl AuthLayer for WasmSignerLayer {
                 length: *length,
             },
         };
-        // Least privilege on what the signer is HANDED, not only on what it may
+        // INVARIANT: Least privilege on what the signer is HANDED, not only on what it may
         // print. An earlier layer's produced auth headers travel in
         // prior_layer_outputs, so a signer with no `read_prior_headers` grant
         // gets the header names and a placeholder value. The scrub list is
@@ -843,7 +713,7 @@ impl AuthLayer for WasmSignerLayer {
             )
         })?;
 
-        // 3. Take a signer slot, then spin up a fresh wasmtime Store + Linker
+        // INVARIANT: 3. Take a signer slot, then spin up a fresh wasmtime Store + Linker
         //    for this call. The scrub list came from the real prior outputs
         //    above, so `log()` stays closed to upstream auth material even for
         //    a granted signer.
@@ -865,12 +735,12 @@ impl AuthLayer for WasmSignerLayer {
             log_budget: LogBudget::default(),
         };
         let mut store: Store<HostState> = Store::new(&self.engine, host_state);
-        // Enforce the resource ceilings: memory, table elements and object
+        // INVARIANT: Enforce the resource ceilings: memory, table elements and object
         // counts. Attached BEFORE instantiate so a module declaring an oversized
         // initial memory is refused at instantiation, not after the host has
         // already reserved it. See `SignerLimits`.
         store.limiter(|s| &mut s.limits);
-        // Enforce the execution budget. Set BEFORE instantiate, so instantiate,
+        // INVARIANT: Enforce the execution budget. Set BEFORE instantiate, so instantiate,
         // alloc and sign share one budget. See `yield_until`.
         store.set_epoch_deadline(1);
         store.epoch_deadline_callback(yield_until(Instant::now() + self.budget));
@@ -881,15 +751,11 @@ impl AuthLayer for WasmSignerLayer {
                 format!("linker init: {e}"),
             )
         })?;
-        // Bound the awaited result before mapping the error: `map_err` reads
+        // INVARIANT: Bound the awaited result before mapping the error: `map_err` reads
         // `store.data()`, which the in-flight call still borrows mutably.
         let instantiated = linker
             .instantiate_async(&mut store, &self.module.module)
             .await;
-        // A failure here is the module's, not the engine's: the linker is
-        // already up, so what is left is the module's own shape. An object-count
-        // cap is refused by wasmtime itself and records no `SignerCap`, so this
-        // default is what makes every cap trip a 502.
         let instance = instantiated.map_err(|e| {
             sandbox_or(
                 &self.module.name,
@@ -901,7 +767,6 @@ impl AuthLayer for WasmSignerLayer {
             )
         })?;
 
-        // 4. Find module memory + sign export. `alloc` is optional.
         let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -923,7 +788,6 @@ impl AuthLayer for WasmSignerLayer {
                 )
             })?;
 
-        // 5. Reserve space for input bytes and write them.
         let in_len = in_bytes.len() as i32;
         let in_ptr = if let Some(alloc) = &alloc {
             let allocated = alloc.call_async(&mut store, in_len).await;
@@ -949,7 +813,7 @@ impl AuthLayer for WasmSignerLayer {
                 )
             })?;
 
-        // 6. Call sign and decode the packed (out_ptr, out_len). The epoch
+        // INVARIANT: 6. Call sign and decode the packed (out_ptr, out_len). The epoch
         //    callback set on the store above is the budget: it traps a runaway
         //    loop. The `tokio::time::timeout` is a secondary bound, and it can
         //    fire because the running module yields every epoch tick. Grace >
@@ -981,7 +845,7 @@ impl AuthLayer for WasmSignerLayer {
         let out_ptr = ((packed >> 32) & 0xFFFF_FFFF) as usize;
         let out_len = (packed & 0xFFFF_FFFF) as usize;
 
-        // 7. Read output and parse SignOutput.
+        // INVARIANT: 7. Read output and parse SignOutput.
         //
         // Bounds-check the module-supplied (ptr, len) against its OWN linear
         // memory BEFORE allocating. `out_len` is 32 bits of whatever the module
@@ -1020,7 +884,6 @@ impl AuthLayer for WasmSignerLayer {
         let output: SignOutput = serde_json::from_slice(&out_buf)
             .map_err(|e| reject("an unparseable SignOutput", e.to_string()))?;
 
-        // 8. Capability gate: replace_body needs both manifest + grant.
         if output.replace_body.is_some() && !self.has_capability(CAP_REPLACE_BODY) {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -1031,12 +894,11 @@ impl AuthLayer for WasmSignerLayer {
             ));
         }
 
-        // 9. Build AuthMutation.
         let mut add_headers = Vec::with_capacity(output.add_headers.len());
         for (name, value) in output.add_headers {
             let header_name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|e| reject("an invalid header name", format!("{name:?}: {e}")))?;
-            // The proxy's own value check quotes the header name in its body,
+            // INVARIANT: The proxy's own value check quotes the header name in its body,
             // and the module chose that name. So refuse the value here first.
             // The value can be the credential, so the log names the header only.
             if HeaderValue::from_str(&value).is_err() {
@@ -1047,7 +909,6 @@ impl AuthLayer for WasmSignerLayer {
             }
             add_headers.push((header_name, value));
         }
-        // Signers are stateless — cache_was_hit defaults to false.
         Ok(AuthMutation {
             add_headers,
             add_query: output.add_query,
@@ -1063,8 +924,6 @@ impl AuthLayer for WasmSignerLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---- ABI roundtrip tests -----------------------------------------
 
     #[test]
     fn sign_input_raw_body_serializes_with_tagged_enum() {
@@ -1082,7 +941,6 @@ mod tests {
         let json = serde_json::to_value(&input).unwrap();
         assert_eq!(json["method"], "GET");
         assert_eq!(json["body"]["type"], "raw");
-        // serde_bytes serializes Vec<u8> as a sequence of byte ints in JSON.
         assert!(json["body"]["bytes"].is_array());
     }
 
@@ -1108,7 +966,6 @@ mod tests {
 
     #[test]
     fn sign_output_parses_minimal_response_with_only_headers() {
-        // A signer that only emits headers omits the optional fields.
         let json = serde_json::json!({
             "add_headers": [["x-signed", "abcdef"]],
         });
@@ -1124,7 +981,7 @@ mod tests {
         let json = serde_json::json!({
             "add_headers": [["x-key", "k"]],
             "add_query": [["timestamp", "1700000000000"], ["signature", "deadbeef"]],
-            "replace_body": [104, 105], // "hi"
+            "replace_body": [104, 105],
         });
         let out: SignOutput = serde_json::from_value(json).unwrap();
         assert_eq!(out.add_query.len(), 2);
@@ -1146,12 +1003,6 @@ mod tests {
         }
     }
 
-    // Wasmtime-`Engine`-creating tests for this module live in
-    // `crates/lucidos-agents-api/tests/proxy_wasm_engine.rs`. See the
-    // diagnostic block atop `engine::change_ops::tests` for why.
-
-    // ---- prior_layer_outputs least privilege ---------------------------
-
     fn handshake_prior() -> serde_json::Value {
         serde_json::json!({
             "script_handshake": {
@@ -1169,14 +1020,11 @@ mod tests {
         let secrets = vec![b"super-secret-key".to_vec()];
         let (_, red) = prepare_prior_outputs(handshake_prior(), &secrets, true);
 
-        // Raw secret in the encodings a module might emit.
         assert!(red.iter().any(|s| s == "super-secret-key"));
         assert!(red.iter().any(|s| s == &hex_lower(b"super-secret-key")));
-        // Auth tokens passed in via prior outputs' `headers`.
         assert!(red.iter().any(|s| s == "Bearer upstream-token-xyz"));
         assert!(red.iter().any(|s| s == "client-abc-123"));
 
-        // End-to-end: a signer log line carrying the token is scrubbed.
         let line = "debug: forwarding Bearer upstream-token-xyz to upstream";
         let scrubbed = crate::core::redact_secret_values(line, &red);
         assert!(!scrubbed.contains("upstream-token-xyz"), "got: {scrubbed}");
@@ -1188,13 +1036,10 @@ mod tests {
         let (prior, _) = prepare_prior_outputs(handshake_prior(), &[], false);
         let headers = prior["script_handshake"]["headers"].as_object().unwrap();
 
-        // The NAME survives, so an author can see the header was present.
         assert!(headers.contains_key("authorization"));
         assert!(headers.contains_key("x-client-id"));
-        // The value is the placeholder, which names the missing capability.
         assert_eq!(headers["authorization"], WITHHELD_HEADER_VALUE);
         assert_eq!(headers["x-client-id"], WITHHELD_HEADER_VALUE);
-        // Nothing outside a `headers` object is touched.
         assert_eq!(
             prior["other"]["log_url"],
             "https://example.com/x?k=REDACTED"
@@ -1203,8 +1048,6 @@ mod tests {
 
     #[test]
     fn withholding_still_scrubs_the_real_value_from_logs() {
-        // The scrub list is built BEFORE withholding, so a value the module
-        // never received still cannot be printed by some other route.
         let (_, red) = prepare_prior_outputs(handshake_prior(), &[], false);
         assert!(red.iter().any(|s| s == "Bearer upstream-token-xyz"));
     }
@@ -1268,7 +1111,6 @@ mod tests {
             "a provider grant alone must not reach a module that never declared it"
         );
         assert!(!capability_granted(cap, &none, &none));
-        // A grant of one capability says nothing about another.
         assert!(!capability_granted(CAP_REPLACE_BODY, &declared, &granted));
     }
 

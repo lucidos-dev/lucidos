@@ -142,6 +142,7 @@ async fn a_card_ends_the_keep_alive_turn() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
     )
     .await;

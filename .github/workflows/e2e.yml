@@ -400,15 +400,15 @@ jobs:
         run: command -v rg >/dev/null || brew install ripgrep
       # What seed-cache saved on main. A miss downloads and compiles as before.
       - id: keys
-        if: runner.os == 'macOS' && matrix.suite == 'engine'
+        if: runner.os == 'macOS' && (matrix.suite == 'engine' || matrix.suite == 'crates')
         run: ./scripts/e2e-github-shard.sh cache-keys
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
-        if: runner.os == 'macOS' && matrix.suite == 'engine'
+        if: runner.os == 'macOS' && (matrix.suite == 'engine' || matrix.suite == 'crates')
         with:
           path: ${{ runner.temp }}/pg/${{ steps.keys.outputs.postgres_dir }}
           key: e2e-macos-15-${{ steps.keys.outputs.postgres }}
       - name: Start Postgres with pgvector (macOS runners have no Docker)
-        if: runner.os == 'macOS' && matrix.suite == 'engine'
+        if: runner.os == 'macOS' && (matrix.suite == 'engine' || matrix.suite == 'crates')
         run: ./scripts/e2e-github-shard.sh native-postgres "$RUNNER_TEMP/pg"
       # The frontend suite drives Chromium (e2e/interactiveDelivery-browser.test.ts).
       # The run step waits for this setup.

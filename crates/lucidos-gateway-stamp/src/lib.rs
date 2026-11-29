@@ -9,6 +9,7 @@ use std::io::BufRead;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+pub mod frontend_preview;
 pub mod remote_start;
 pub mod row_stream;
 pub mod workspace_client;

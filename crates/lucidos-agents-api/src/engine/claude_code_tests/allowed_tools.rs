@@ -782,3 +782,103 @@ fn allowed_tools_flag_keeps_grants_in_order_after_the_engine_tools() {
         ),
     );
 }
+
+#[test]
+fn a_write_under_pi_project_config_is_a_protected_path() {
+    for command in [
+        "echo x > .pi/extensions/gate.ts",
+        "mkdir -p .pi/extensions",
+        "cp settings.json .pi/settings.json",
+        "tee .pi/mcp.json < cfg",
+        "rm -rf /home/user/repo/.pi/extensions",
+    ] {
+        let input = serde_json::json!({ "command": command });
+        for tool in ["Bash", "command_execution"] {
+            assert!(
+                input_touches_protected_path(tool, &input),
+                "{tool} must treat `{command}` as a protected write"
+            );
+        }
+        for scope in [AllowScope::Narrow, AllowScope::Session] {
+            assert_eq!(
+                derive_allow_pattern("command_execution", &input, scope, &TrustedHeads::NONE),
+                None,
+                "a head grant must not cover `{command}`"
+            );
+        }
+    }
+    for command in ["cat .pi/settings.json", "echo x > api/out.txt"] {
+        let input = serde_json::json!({ "command": command });
+        assert!(
+            !input_touches_protected_path("Bash", &input),
+            "`{command}` writes nothing under a protected path"
+        );
+    }
+}
+
+#[test]
+fn a_pi_bash_call_asks_under_the_name_a_stored_bash_line_covers() {
+    use crate::core::pi_tools::{permission_ask, PiTool};
+
+    let ask = permission_ask(
+        PiTool::Bash,
+        &serde_json::json!({ "command": "git push origin main" }),
+        std::path::Path::new("/home/user/worktree"),
+    )
+    .expect("a readable bash call")
+    .expect("bash needs permission");
+    assert_eq!(
+        ask.tool_name,
+        crate::engine::coding_command_grants::CODEX_COMMAND_TOOL
+    );
+    for (scope, stored) in [
+        (AllowScope::Narrow, "Bash(git:*)"),
+        (AllowScope::Broad, "Bash"),
+    ] {
+        assert_eq!(
+            derive_allow_pattern(ask.tool_name, &ask.input, scope, &TrustedHeads::NONE).as_deref(),
+            Some(stored)
+        );
+    }
+}
+
+#[test]
+fn every_pi_file_tool_asks_under_a_name_the_worktree_fast_path_reads() {
+    use crate::core::pi_tools::{permission_ask, PiTool};
+    use crate::engine::cc_permission::worktree_write_auto_allowed;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    for (tool, input) in [
+        (
+            PiTool::Write,
+            serde_json::json!({ "path": "src/a.rs", "content": "x" }),
+        ),
+        (
+            PiTool::Edit,
+            serde_json::json!({ "path": "a.rs", "edits": [{ "oldText": "a", "newText": "b" }] }),
+        ),
+        (
+            PiTool::Edit,
+            serde_json::json!({ "path": "a.rs", "edits": [
+                { "oldText": "a", "newText": "b" },
+                { "oldText": "c", "newText": "d" },
+            ] }),
+        ),
+    ] {
+        let inside = permission_ask(tool, &input, &root).unwrap().unwrap();
+        assert!(
+            worktree_write_auto_allowed(inside.tool_name, &inside.input, Some(&root)),
+            "{} inside the worktree needs no card",
+            inside.tool_name
+        );
+        let mut escaping = input.clone();
+        escaping["path"] = serde_json::Value::from("../outside/a.rs");
+        let outside = permission_ask(tool, &escaping, &root).unwrap().unwrap();
+        assert!(
+            !worktree_write_auto_allowed(outside.tool_name, &outside.input, Some(&root)),
+            "{} outside the worktree must reach the card",
+            outside.tool_name
+        );
+    }
+}

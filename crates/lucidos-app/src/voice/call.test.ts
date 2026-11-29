@@ -162,7 +162,7 @@ function harness(opts: { microphone?: string; note?: string } = {}): Harness {
       devices.push(device);
       return device;
     },
-    mintCallTicket: async (threadId) => {
+    mintSocketTicket: async (threadId) => {
       if (slowMint) await new Promise<void>((resolve) => (pendingMint = resolve));
       if (mintFailure !== null) throw mintFailure;
       minted.push(threadId);
@@ -446,6 +446,25 @@ describe('barge-in', () => {
     expect(h.socket().cuts()).toEqual(['barge_in']);
   });
 
+  it('measures quiet with captured frames even if the page stalls', async () => {
+    const h = await liveCall();
+    vi.useFakeTimers();
+    try {
+      h.speak();
+      h.socket().say({ type: 'talker_transcript', text: 'one moment' });
+      vi.advanceTimersByTime(2_000);
+      h.hush();
+      h.speak();
+      expect(h.socket().cuts()).toEqual([]);
+
+      h.hush(GAVE_UP_THE_FLOOR + SPEECH_GATE_DEFAULTS.framesToClose);
+      h.speak();
+      expect(h.socket().cuts()).toEqual(['barge_in']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('cuts once however many breaths the caller takes over it', async () => {
     const h = await liveCall();
     h.socket().say({ type: 'talker_transcript', text: 'one moment' });
@@ -596,6 +615,19 @@ describe('audio sent over the talker', () => {
       ...quietKept.map((step) => asSent(quiet(step))),
       ...Array<number>(framesToOpen + 1).fill(asSent(loud)),
     ]);
+  });
+
+  it('routes the captured onset before the opening edge cuts the talker', async () => {
+    const h = await talkerSpeaking();
+    h.hush(GAVE_UP_THE_FLOOR);
+    const send = vi.spyOn(h.socket(), 'sendAudio');
+    const cut = vi.spyOn(h.device(), 'stopPlayback');
+    h.speak();
+
+    expect(send.mock.calls.length).toBeGreaterThan(0);
+    expect(cut).toHaveBeenCalledOnce();
+    const sends = send.mock.invocationCallOrder;
+    expect(sends[sends.length - 1]).toBeLessThan(cut.mock.invocationCallOrder[0]);
   });
 
   it('drops the held echo when the talker finishes uncut', async () => {

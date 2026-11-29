@@ -11,6 +11,7 @@ use crate::engine::thread_events::{
 };
 use crate::engine::types::AgentSession;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct TriggerContext {
     pub trigger_id: String,
     pub trigger_name: String,
@@ -20,15 +21,18 @@ pub(super) struct TriggerContext {
     pub turn: TriggerTurn,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum TriggerTurn {
     Fire(TriggerFire),
     Resume,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct TriggerFire {
     pub retry_of: Option<RetryOf>,
     pub invocation: TriggerInvocation,
     pub queue_entry_id: Uuid,
+    #[serde(skip)]
     pub continue_key: Option<crate::triggers::continue_key::ContinueKeyClaim>,
     pub actor_email: Option<String>,
 }
@@ -336,7 +340,7 @@ pub(super) fn should_redirect_followup(
     }
     match coding_agent {
         crate::runtime::CodingAgent::Codex => urgent || !can_steer,
-        crate::runtime::CodingAgent::ClaudeCode => urgent,
+        crate::runtime::CodingAgent::ClaudeCode | crate::runtime::CodingAgent::Pi => urgent,
     }
 }
 

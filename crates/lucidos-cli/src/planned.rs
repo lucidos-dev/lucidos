@@ -5,9 +5,10 @@ use crate::workspace::{BoxError, Workspace};
 fn fresh_session_handoff(flags: &str) -> String {
     format!(
         "Picking an `Implement in a fresh session` option is the user's decision here. First do \
-         what your flow says that decision does: a plan flow approves the plan. Then hand the \
+         what your flow says that decision does: a plan flow approves the plan. Then write the \
+         handoff narrative to `.lucidos/handoff.md` in the current worktree and hand the \
          work to a successor session in this thread with `lucidos successor start --narrative \
-         <file> {flags}`. Add only the flags that differ from this \
+         .lucidos/handoff.md {flags}`. Add only the flags that differ from this \
          thread's implementer: `--coding-agent <backend>`, `--coding-agent-model <model id>`, \
          `--reasoning-effort <level>`. An omitted flag keeps this thread's, so picking this \
          thread's implementer adds none. Pass the model id the ladder prints, never its picker \
@@ -274,7 +275,7 @@ pub(crate) fn cmd_start(ws: &Workspace, kind: &str) -> Result<(), BoxError> {
     Ok(())
 }
 
-fn check_plan_prose(cwd: &std::path::Path, head: &str, plan: &str) -> Result<(), BoxError> {
+fn check_plan_gates(cwd: &std::path::Path, head: &str, plan: &str) -> Result<(), BoxError> {
     use std::io::ErrorKind;
     use std::path::Path;
     use std::process::Command;
@@ -283,7 +284,11 @@ fn check_plan_prose(cwd: &std::path::Path, head: &str, plan: &str) -> Result<(),
     let worktree = Path::new(&toplevel);
     let mut checked_revision = false;
     let mut failures = Vec::new();
-    for script in ["scripts/check-prose.sh", "scripts/check-em-dashes.sh"] {
+    for script in [
+        "scripts/check-prose.sh",
+        "scripts/check-em-dashes.sh",
+        "scripts/check-plan-sections.sh",
+    ] {
         match std::fs::symlink_metadata(worktree.join(script)) {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -337,7 +342,7 @@ pub(crate) fn cmd_mark(
     let url = format!("{}/api/v1/internal/mark-planned", ws.base_url());
     let (state, plan_path, reason, files) = match &kind {
         MarkKind::Plan(p) => {
-            check_plan_prose(&cwd, &head_sha, p)?;
+            check_plan_gates(&cwd, &head_sha, p)?;
             ("proposed", Some(*p), None, Vec::new())
         }
         MarkKind::Simple(r) => ("acknowledged_simple", None, Some(*r), Vec::new()),
@@ -374,7 +379,7 @@ pub(crate) fn cmd_mark(
             println!("Plan approval carried forward: {} ({}). Continue implementation.", branch, p);
         }
         MarkKind::Plan(p) => println!(
-            "Plan recorded (awaiting approval): {} ({}). Run the approval checkpoint in the `implementation-plan` skill (§ Asking for approval) and offer the options it prints. Ask with your question tool (`AskUserQuestion` on Claude Code, `ask_user_question` on Codex), not in prose. Put the plan summary on the card's question itself, with the ask on its last line: the user never sees a message that also calls a tool. On a re-ask, carry what changed. Run `lucidos planned approve` only after the user taps an approving option or types a plain approval. A typed question or suggestion is a request for changes: revise the plan, run `lucidos planned mark --plan` again, and ask again.",
+            "Plan recorded (awaiting approval): {} ({}). Run the approval checkpoint in the `implementation-plan` skill (§ Asking for approval) and offer the options it prints. Ask with your question tool (`AskUserQuestion` on Claude Code, `ask_user_question` on Codex), not in prose. Put the plan summary on the card's question itself, with the user journey steps and the picked pictures, and the ask on its last line: the user never sees a message that also calls a tool. On a re-ask, carry what changed. Run `lucidos planned approve` only after the user taps an approving option or types a plain approval. A typed question or suggestion is a request for changes: revise the plan, run `lucidos planned mark --plan` again, and ask again.",
             branch, p
         ),
         MarkKind::Simple(r) => println!("Simple change acknowledged: {} ({})", branch, r),
@@ -531,7 +536,7 @@ mod tests {
     fn plan_checks_skip_absent_scripts() {
         let repo = tempfile::tempdir().unwrap();
         run_git(repo.path(), &["init"]).unwrap();
-        check_plan_prose(repo.path(), "unused", "docs/plans/plan.md").unwrap();
+        check_plan_gates(repo.path(), "unused", "docs/plans/plan.md").unwrap();
     }
 
     #[test]
@@ -581,17 +586,23 @@ mod tests {
             "echo 'scanner crashed'\nexit 42",
         )
         .unwrap();
+        std::fs::write(
+            worktree.join("scripts/check-plan-sections.sh"),
+            "echo 'missing section \"### User Journey\"'\nexit 1",
+        )
+        .unwrap();
 
-        let error = check_plan_prose(&cwd, "HEAD", plan)
+        let error = check_plan_gates(&cwd, "HEAD", plan)
             .unwrap_err()
             .to_string();
         assert!(error.contains("Plan marker refused"), "{error}");
         assert!(error.contains("plan.md:1:too long"), "{error}");
         assert!(error.contains("exit status: 42"), "{error}");
         assert!(error.contains("scanner crashed"), "{error}");
+        assert!(error.contains("missing section"), "{error}");
 
         std::fs::write(worktree.join(plan), "Uncommitted revision.").unwrap();
-        let error = check_plan_prose(&cwd, "HEAD", plan)
+        let error = check_plan_gates(&cwd, "HEAD", plan)
             .unwrap_err()
             .to_string();
         assert!(
@@ -955,5 +966,21 @@ mod tests {
     fn parse_strips_trailing_whitespace() {
         assert_eq!(PlannedState::parse("SATISFIED\n"), PlannedState::Satisfied);
         assert_eq!(PlannedState::parse("PROPOSED\n"), PlannedState::Proposed);
+    }
+
+    #[test]
+    fn fresh_session_handoff_names_in_worktree_narrative_path() {
+        let text = fresh_session_handoff("--at plan-approval --progress 0/3");
+        assert!(
+            text.contains("`.lucidos/handoff.md` in the current worktree"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "`lucidos successor start --narrative .lucidos/handoff.md --at plan-approval --progress 0/3`"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("--narrative <file>"), "{text}");
     }
 }

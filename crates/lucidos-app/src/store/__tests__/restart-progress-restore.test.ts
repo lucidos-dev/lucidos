@@ -85,6 +85,19 @@ describe('restart progress dialog survives a reload (in-flight marker)', () => {
     expect(restartRequired.value).toBe(true);
   });
 
+  it('shows the new-version title from the first visible frame after a reload', () => {
+    const visibleTitles: string[] = [];
+    const unsubscribe = activeProgressDialog.subscribe((dialog) => {
+      if (dialog.visible) visibleTitles.push(dialog.title);
+    });
+    try {
+      reloadMidRestart(true);
+      expect(visibleTitles).toEqual([NEW_VERSION_TITLE]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('restores the plain "Restarting engine" title when no new version is delivered', () => {
     reloadMidRestart(false);
 

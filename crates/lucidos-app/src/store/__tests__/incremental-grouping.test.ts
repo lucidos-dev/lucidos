@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { makeThreadState } from './thread-events-helpers';
 import {
   computeExchanges,
+  exchangeStatus,
   groupIntoExchanges,
   handleEvent,
   type ThreadEvent,
@@ -55,6 +56,110 @@ function replay(
 }
 
 describe('incremental grouping ≡ full grouping', () => {
+  const answers: Extract<ThreadEvent, { type: 'UserQuestionAnswered' }>['answer'][] = [
+    { kind: 'Selected', option_id: 'yes' },
+    { kind: 'MultiSelected', option_ids: ['yes'] },
+    { kind: 'FreeText', text: 'yes' },
+  ];
+  it.each(answers)('keeps a queued wake reply below a $kind answer', (answer) => {
+    const thread = makeThreadState();
+    const threads = new Map([['thread-1', thread]]);
+    const events: ThreadEvent[] = [
+      { type: 'MessageReceived', text: 'Start', channel: 'chat' },
+      { type: 'TextStreamed', text: 'Before the question', request_event_id: 'evt-1' },
+      { type: 'UserQuestionAsked', tool_use_id: 'ask', cc_session_id: '', channel: 'chat',
+        question: 'Ready?', options: [{ id: 'yes', label: 'Yes' }] },
+      { type: 'PromptInjected', mode: 'agent', text: 'The event arrived',
+        origin: { kind: 'engine', reason: { kind: 'event_wait', outcome: 'delivered', watched: ['JobCompleted'], wait_reason: 'the job to finish' } } },
+      { type: 'UserQuestionAnswered', tool_use_id: 'ask', channel: 'chat', answer },
+      { type: 'ResponseGenerated', text: 'Before the question', request_event_id: 'evt-1' },
+      { type: 'TextStreamed', text: 'After the answer', request_event_id: 'evt-4' },
+      { type: 'ResponseGenerated', text: 'After the answer', request_event_id: 'evt-4' },
+    ];
+    events.forEach((event, i) => {
+      const seq = i + 1;
+      handleEvent(threads, 'thread-1', seq, event, at(seq), `evt-${seq}`);
+      expectMatchesFull(thread);
+      if (seq < 7) return;
+      const rows = computeExchanges(thread);
+      const card = rows.findIndex(row => row.userEvent.type === 'UserQuestionAsked');
+      const reply = rows.findIndex(row => row.steps.some(step => step.seq === 7));
+      expect(rows[card]?.steps).toContainEqual(expect.objectContaining({
+        event: expect.objectContaining({ type: 'UserQuestionAnswered', answer }),
+      }));
+      expect(reply).toBeGreaterThan(card);
+    });
+  });
+
+  it('hands a coding-agent turn to a queued wake when CodingAgentInputRead reads it mid-turn', () => {
+    const thread = makeThreadState();
+    thread.meta.channel = 'claude_code';
+    const threads = new Map([['thread-1', thread]]);
+    const events: ThreadEvent[] = [
+      { type: 'MessageReceived', text: 'Start', channel: 'claude_code' },
+      { type: 'CodingAgentInputRead', input_event_id: 'evt-1', channel: 'claude_code' } as ThreadEvent,
+      { type: 'UserQuestionAsked', tool_use_id: 'ask', cc_session_id: 's1', channel: 'claude_code',
+        question: 'Run batch?', options: [{ id: 'opt-0', label: 'Run all' }] },
+      { type: 'PromptInjected', mode: 'agent', text: 'SubThreadCardOpened arrived.',
+        origin: { kind: 'engine', reason: { kind: 'event_wait', outcome: 'delivered', watched: ['SubThreadCardOpened'], wait_reason: 'a sub-thread card' } } },
+      { type: 'UserQuestionAnswered', tool_use_id: 'ask', channel: 'claude_code', answer: { kind: 'Selected', option_id: 'opt-0' } },
+      { type: 'CodingAgentToolCalled', name: 'Bash', args: { command: 'echo hi' }, tool_use_id: 'tu1', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+      { type: 'CodingAgentToolResult', name: 'Bash', result: 'hi', tool_use_id: 'tu1', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+      { type: 'CodingAgentInputRead', input_event_id: 'evt-4', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+      { type: 'CodingAgentTextStreamed', text: 'Handled both the answer and the sub-thread card.', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+      { type: 'ResponseGenerated', text: 'Handled both the answer and the sub-thread card.', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+      { type: 'CodingAgentIdled', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+    ];
+    events.forEach((event, i) => {
+      const seq = i + 1;
+      handleEvent(threads, 'thread-1', seq, event, at(seq), `evt-${seq}`);
+      expectMatchesFull(thread);
+    });
+    const rows = computeExchanges(thread);
+    const card = rows.findIndex(row => row.userEvent.type === 'UserQuestionAsked');
+    const wake = rows.findIndex(row => row.userEvent.type === 'PromptInjected');
+    expect(wake).toBeGreaterThan(card);
+    expect(wake).toBe(rows.length - 1);
+    expect(rows[card].continuationMoved).toBe(true);
+    expect(rows[wake].steps.map(s => s.event.type)).toContain('ResponseGenerated');
+    expect(rows[wake].steps.map(s => s.event.type)).toContain('CodingAgentIdled');
+    expect(exchangeStatus(rows[wake], '', true, false, true, true, false)).toBe('done');
+  });
+
+  it('keeps two queued wakes in arrival order when read one after the other mid-turn', () => {
+    const thread = makeThreadState();
+    thread.meta.channel = 'claude_code';
+    const threads = new Map([['thread-1', thread]]);
+    const wakeOrigin = { kind: 'engine' as const, reason: { kind: 'event_wait' as const, outcome: 'delivered' as const, watched: ['SubThreadCardOpened'], wait_reason: 'a sub-thread card' } };
+    const events: ThreadEvent[] = [
+      { type: 'MessageReceived', text: 'Start', channel: 'claude_code' },
+      { type: 'CodingAgentInputRead', input_event_id: 'evt-1', channel: 'claude_code' } as ThreadEvent,
+      { type: 'UserQuestionAsked', tool_use_id: 'ask', cc_session_id: 's1', channel: 'claude_code',
+        question: 'Run batch?', options: [{ id: 'opt-0', label: 'Run all' }] },
+      { type: 'PromptInjected', mode: 'agent', text: 'First wake', origin: wakeOrigin },
+      { type: 'PromptInjected', mode: 'agent', text: 'Second wake', origin: wakeOrigin },
+      { type: 'UserQuestionAnswered', tool_use_id: 'ask', channel: 'claude_code', answer: { kind: 'Selected', option_id: 'opt-0' } },
+      { type: 'CodingAgentInputRead', input_event_id: 'evt-4', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+      { type: 'CodingAgentInputRead', input_event_id: 'evt-5', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+      { type: 'ResponseGenerated', text: 'Handled both wakes.', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+      { type: 'CodingAgentIdled', channel: 'claude_code', request_event_id: 'evt-1' } as ThreadEvent,
+    ];
+    events.forEach((event, i) => {
+      const seq = i + 1;
+      handleEvent(threads, 'thread-1', seq, event, at(seq), `evt-${seq}`);
+      expectMatchesFull(thread);
+    });
+    const rows = computeExchanges(thread);
+    const card = rows.findIndex(row => row.userEvent.type === 'UserQuestionAsked');
+    const wake1 = rows.findIndex(row => row.userEvent.type === 'PromptInjected' && row.userEvent.text === 'First wake');
+    const wake2 = rows.findIndex(row => row.userEvent.type === 'PromptInjected' && row.userEvent.text === 'Second wake');
+    expect(card).toBeLessThan(wake1);
+    expect(wake1).toBeLessThan(wake2);
+    expect(wake2).toBe(rows.length - 1);
+    expect(exchangeStatus(rows[wake1], '', false, false, true, true, false)).toBe('done');
+    expect(exchangeStatus(rows[wake2], '', true, false, true, true, false)).toBe('done');
+  });
+
   it('basic chat turn with streaming tokens and a tool call', () => {
     replay([
       { seq: 1, event: { type: 'MessageReceived', text: 'hi' } as ThreadEvent },

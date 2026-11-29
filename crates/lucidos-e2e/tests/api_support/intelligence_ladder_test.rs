@@ -274,7 +274,14 @@ async fn thread_ladder_serves_other_installed_backends_on_a_common_reference() {
     let other = ladder["other_backend_ladders"]
         .as_array()
         .expect("alternative ladders");
-    let installed = lucidos_engine::runtime::installed_coding_agents(&pool).await;
+    let routes = lucidos_engine::runtime::intelligence_ladder::ModelRoutes {
+        registry: std::sync::Arc::new(std::sync::RwLock::new(
+            lucidos_engine::llm::model_registry::load_from_db(&pool).await,
+        )),
+        configured: Vec::new(),
+        provider: None,
+    };
+    let installed = lucidos_engine::runtime::installed_coding_agents(&pool, &routes).await;
     let expected = installed
         .iter()
         .filter(|a| serde_json::to_value(a).unwrap() != ladder["coding_agent"])

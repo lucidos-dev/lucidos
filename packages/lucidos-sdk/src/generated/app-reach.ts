@@ -46,6 +46,7 @@ export const APP_REACHABLE_ROUTES: AppReachableRoute[] = [
   { path: '/proxy/:name/', methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'] },
   { path: '/proxy/:name/*path', methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'] },
   { path: '/threads/:thread_id/liveness', methods: ['GET'] },
+  { path: '/threads/liveness', methods: ['GET'] },
   { path: '/threads/:thread_id/users', methods: ['GET'] },
   { path: '/threads/:thread_id/users/release', methods: ['POST'] },
   { path: '/threads/:thread_id/users/take', methods: ['POST'] },

@@ -133,15 +133,19 @@ describe('handleCancelExchange optimistic flag lifecycle', () => {
     expect(refreshThreadEvents).not.toHaveBeenCalled();
   });
 
-  it('heals on a no-op cancel: clears the flag and re-syncs the thread', async () => {
+  it('heals a no-op on the clicked thread even when focus moves before the reply', async () => {
     setCanceledQuestion('t-1', 'q-1');
+    setCanceledQuestion('t-2', 'q-2');
     mockFetch.mockResolvedValueOnce(
       new Response(JSON.stringify({ canceled: false }), { status: 200 }),
     );
-    await handleCancelExchange('t-1');
+    const cancel = handleCancelExchange('t-1');
+    focusedThreadId.value = 't-2';
+    await cancel;
     expect(cancelingThreadIds.value.has('t-1')).toBe(false);
     expect(canceledQuestionByThread.value.has('t-1')).toBe(false);
-    expect(refreshThreadEvents).toHaveBeenCalledWith('t-1');
+    expect(canceledQuestionByThread.value.has('t-2')).toBe(true);
+    expect(refreshThreadEvents.mock.calls).toEqual([['t-1']]);
   });
 
   it('rolls back the flag on a failed cancel without re-syncing', async () => {

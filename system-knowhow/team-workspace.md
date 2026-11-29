@@ -41,7 +41,7 @@ Every credential the workspace holds is the team's, not a teammate's:
 
 - **Bot accounts** for each source, each limited to what the factory touches. The source templates below set them up.
 - **Model keys**: a team account for each model provider, in **Settings → Providers**. Never a teammate's personal subscription: it leaves with them.
-- **Coding agents**: log Claude Code or Codex in on the host with the team account, and `gh` with the bot.
+- **Coding agents**: log Claude Code or Codex in on the host with the team account, and `gh` with the bot. For Pi, configure the workspace’s Vertex provider and install pi in Settings → Coding Agents.
 
 Each credential records who saved it. Nothing enforces this rule, so state it to the team.
 

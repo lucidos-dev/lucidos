@@ -2,11 +2,10 @@ import {
   frontendPreview,
   frontendPreviewBusy,
   previewHref,
-  previewIsElsewhere,
   startPreviewForThread,
   stopPreview,
 } from '../../store/actions/frontend-preview';
-import { readDeviceId } from '../../utils/deviceIdHeader';
+import { isTauri } from '../../utils/platform';
 import { keepFocusOnPress } from '../../utils/dom';
 
 export function FrontendPreviewSection({ threadId }: { threadId: string }) {
@@ -16,8 +15,7 @@ export function FrontendPreviewSection({ threadId }: { threadId: string }) {
   const busy = frontendPreviewBusy.value;
   const running = preview?.running === true;
   const isThisThread = running && preview?.thread_id === threadId;
-  const href = isThisThread ? previewHref(preview, location.hostname, readDeviceId(), threadId) : null;
-  const elsewhere = isThisThread && previewIsElsewhere(preview, location.hostname);
+  const href = isThisThread ? previewHref(preview, location.origin, threadId) : null;
 
   return (
     <>
@@ -26,7 +24,7 @@ export function FrontendPreviewSection({ threadId }: { threadId: string }) {
         {isThisThread ? (
           <>
             {href && (
-              <a class="action-btn" href={href} target="_blank" rel="noopener">
+              <a class="action-btn" href={href} target={isTauri() ? '_self' : '_blank'} rel="noopener">
                 Open
               </a>
             )}
@@ -53,13 +51,11 @@ export function FrontendPreviewSection({ threadId }: { threadId: string }) {
       <div class="control-preview-hint">
         {loadable.status === 'failed'
           ? `Could not read the preview status: ${loadable.error}`
-          : elsewhere
-            ? 'Opens on the gateway machine only: the gateway has no certificate for other devices.'
-            : isThisThread
+          : isThisThread
               ? 'This branch, live, with hot reload. No Apply needed.'
               : running
                 ? 'Running for another thread. Moving it replaces that one.'
-                : 'Serve this branch on its own port, so UI changes show up before Apply.'}
+                : 'Serve this branch through the gateway, so UI changes show up before Apply.'}
       </div>
     </>
   );

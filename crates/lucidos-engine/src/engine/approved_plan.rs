@@ -1,15 +1,9 @@
-//! The *approved-plan re-entry*: a turn that approved building the plan, then
-//! ended with no source change, is sent back once to start the first phase.
-
 use uuid::Uuid;
 
-/// What the approved-plan re-entry tells the agent.
 pub const APPROVED_PLAN_REENTRY_TEXT: &str = "The user approved the plan and chose to \
      build in this session. No source file changed. Start the first phase now. If the user \
      told you to wait, say so in one line and end the turn.";
 
-/// Whether the branch's diff leaves the approved plan unstarted. `None` means
-/// the diff probe failed, and an unknown diff never sends the agent back.
 pub fn no_source_change(changed_files: Option<&[String]>) -> bool {
     match changed_files {
         None => false,
@@ -18,7 +12,7 @@ pub fn no_source_change(changed_files: Option<&[String]>) -> bool {
     }
 }
 
-/// Whether the ending turn approved the plan's full scope, left nothing to
+/// INVARIANT: Whether the ending turn approved the plan's full scope, left nothing to
 /// wait for, and opened no card. Call it before the turn's own idle is
 /// written, since it counts approvals after the latest idle. An unreadable
 /// answer is no, so a failed read never sends the agent back.
@@ -53,8 +47,6 @@ pub async fn approved_this_turn_and_idle(pool: &sqlx::PgPool, thread_id: Uuid) -
 }
 
 impl crate::engine::LucidosEngine {
-    /// Send a live session the approved-plan re-entry. The `PromptInjected`
-    /// anchor starts the exchange its reply groups under.
     pub async fn send_approved_plan_reentry(
         &self,
         thread_id: Uuid,

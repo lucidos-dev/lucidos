@@ -29,13 +29,25 @@ fn signed(prefix: &str, device: Option<AuthenticatedDevice>, key: &str) -> Heade
 }
 
 #[test]
-fn a_manage_claim_never_verifies_as_a_workspace_claim() {
-    let headers = signed(MANAGE.claim_prefix, Some(device()), "key");
-    assert!(MANAGE.verify_claim(&headers, "key", NOW).is_ok());
-    assert_eq!(
-        relay::verify_claim(&headers, "key", "dev", NOW),
-        Err(ClaimRefusal::PrefixMismatch)
-    );
+fn hop_claims_use_distinct_prefixes_outside_the_workspace_namespace() {
+    assert!(!crate::registry::is_valid_id("~"));
+    let hops = [&MANAGE, &CONTROL, &ADMIN];
+    for hop in hops {
+        assert!(hop.claim_prefix.starts_with("/~/"), "{}", hop.claim_prefix);
+        let headers = signed(hop.claim_prefix, Some(device()), "key");
+        for candidate in hops {
+            let verification = candidate.verify_claim(&headers, "key", NOW);
+            if std::ptr::eq(hop, candidate) {
+                assert!(verification.is_ok());
+            } else {
+                assert_eq!(verification, Err(ClaimRefusal::PrefixMismatch));
+            }
+        }
+        assert_eq!(
+            relay::verify_claim(&headers, "key", "dev", NOW),
+            Err(ClaimRefusal::PrefixMismatch)
+        );
+    }
 }
 
 #[test]
@@ -275,6 +287,29 @@ async fn the_hop_serves_exactly_the_allow_list() {
 }
 
 #[tokio::test]
+async fn an_encoded_slash_in_an_email_stays_inside_the_remote_route_segment() {
+    let p = paired().await;
+    grant(&p, true);
+    seed_b_device(&p, "b-laptop");
+    let user = p.b.directory().users[0].id.clone();
+    let email = "team/ops@example.test";
+    let emails = format!("/users/{user}/emails");
+    let (status, body) = through_a(&p, "POST", &emails, Some(json!({ "email": email }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(p.b.directory().users[0].emails.iter().any(|e| e == email));
+
+    let (status, body) = through_a(
+        &p,
+        "DELETE",
+        &format!("{emails}/team%2Fops%40example.test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!p.b.directory().users[0].emails.iter().any(|e| e == email));
+}
+
+#[tokio::test]
 async fn a_dot_segment_never_reaches_another_call_on_b() {
     let p = paired().await;
     grant(&p, true);
@@ -318,6 +353,10 @@ async fn b_refuses_a_workspace_claim_on_the_manage_hop() {
 #[tokio::test]
 async fn an_unpaired_a_reads_as_refused_not_as_signed_out() {
     let p = paired().await;
+    grant(&p, true);
+    let (status, body) = through_a(&p, "GET", "/users", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
     assert!(p.b.paired_gateways().unpair(&p.pairing_id).unwrap());
     let (status, body) = through_a(&p, "GET", "/users", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -474,6 +513,7 @@ fn a_secret_minted_with_the_grant_pairs_with_it() {
             crate::gateway_protocol::HopGrants {
                 manage: true,
                 control: false,
+                admin: false,
             },
             crate::pairing::Minter::PairedDevice,
         )

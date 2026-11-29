@@ -56,6 +56,12 @@ describe('the .protected-surface map', () => {
     }
   });
 
+  it('maps hover and picked fills to the palette the engine checks', () => {
+    expect(remap.get('--bg-hover')).toBe('var(--protected-raised)');
+    expect(remap.get('--bg-selected')).toBe('var(--protected-raised)');
+    expect(remap.get('--picked-surface')).toBe('var(--protected-picked)');
+  });
+
   it('pins the type and spacing scales at their base.css values', () => {
     const root = declarations(baseCss, ':root');
     const scale = [...root.keys()].filter(n => /^--(font-size|space)-/.test(n));
@@ -162,6 +168,19 @@ const COLOUR_PROPS =
   /^(color|background(-color|-image)?|border(-(top|right|bottom|left))?(-color)?|outline(-color)?|box-shadow|text-shadow|fill|stroke|caret-color|accent-color|text-decoration-color)$/;
 
 describe('the CSS a protected surface uses', () => {
+  it.each(['confirm', 'danger'])('pairs the %s label with its checked fill at rest and on hover', tone => {
+    const rules = cssRules(protectedCss);
+    const button = `.action-btn.action-btn-${tone}`;
+    for (const selector of [`.protected-surface ${button}`, `${button}.protected-surface`]) {
+      const fill = `var(--protected-${tone})`;
+      const rest = rules.find(rule => rule.selector.split(', ').includes(selector))?.props;
+      const hover = rules.find(rule => rule.selector.split(', ').includes(`${selector}:hover`))?.props;
+      expect(rest?.get(tone === 'confirm' ? '--confirm-bg' : 'background-color'), selector).toBe(fill);
+      expect(rest?.get('color'), selector).toBe(`var(--protected-on-${tone})`);
+      expect(hover?.get('background-color'), selector).toBe(fill);
+    }
+  });
+
   it('reads colour only through tokens the map covers', () => {
     const local = new Set<string>();
     const reads: { where: string; name: string }[] = [];

@@ -769,6 +769,12 @@ PATH="$TMP/bare-bin" claude_review
 expect_eq "last line" "Claude review: unavailable (CLI not installed)" "$LAST"
 expect_eq "exits 2" "2" "$RC"
 
+echo "decide: a Pi run takes Claude, else Codex"
+setup_claude pidecide findings
+expect_eq "Claude is installed" "run claude main" "$("$CLI" decide --hardened-by pi)"
+setup pidecide-no-claude findings
+expect_eq "Claude is missing" "run codex main" "$(PATH="$TMP/bare-bin" "$CLI" decide --hardened-by pi)"
+
 echo "claude: no jq installed"
 setup_claude cnojq findings
 PATH="$TMP/bare-bin" claude_review

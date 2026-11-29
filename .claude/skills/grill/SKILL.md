@@ -21,10 +21,17 @@ Before each question, ask yourself one thing: **can this decision change cheaply
 
 | Door | Examples | What you do |
 |---|---|---|
-| **Two-way** | A report layout, a schedule, a name inside one file | No card. Decide it yourself, and record it under *Decided without asking*. |
+| **Two-way** | A schedule, a name inside one file, an internal module split | No card. Decide it yourself, and record it under *Decided without asking*. |
 | **One-way** | What gets recorded, a default that reaches users, a schema, a security boundary | Ask it on a card. |
+| **Seen by the user** | What is drawn, where it lives, how the user reaches it, what it says, a step they must take | Always ask it on a card, with pictures from [visual-options](../visual-options/SKILL.md). |
 
 A one-way door loses data or work if the answer is wrong. When unsure, ask: a wrong guess there costs more than one card.
+
+**A choice the user sees is never two-way**, however cheap the code is to change. The user lives with a bad experience until someone notices it, so it never goes under *Decided without asking*. A settled convention is not a choice: apply it without asking (`.claude/rules/frontend-css.md`). These cards count in the progress bar like one-way doors.
+
+### Walk the user journey
+
+When the design has a surface the user meets, write its journey as numbered steps before the last question. Start where the user is, not where the feature lives. Cover how they find it, first use, errors and empty states, and the way out, on desktop and phone. Read each step as the user. A step that makes them hunt, type a command, sign in again or guess is a design bug: ask how to remove it. The journey goes into the design plan, and the implementation plan carries it into its *User Journey* section.
 
 *Decided without asking* lists every two-way decision with its one-line reason, so the user can strike any of them. Put it in the design plan, or in the grill's closing message when it writes no plan. A struck item becomes a question.
 

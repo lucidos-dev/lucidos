@@ -1,6 +1,6 @@
 import { MODELS, REASONING_LEVELS } from '../models';
 import { chatModels } from '../store';
-import { ENGINE_LABEL, RESPONSE_CANCELED_SUMMARY, continuationStartedSummary, responseAbortedSummary } from './thread-event-types';
+import { ENGINE_LABEL, RESPONSE_CANCELED_SUMMARY, continuationStartedSummary, isChildNote, responseAbortedSummary } from './thread-event-types';
 import { CC_ACTIVITY_EVENTS } from './thread-meta';
 import type { ActorMode, SequencedEvent, StoredEvent, ThreadEvent, ThreadInitiator } from './thread-event-types';
 import type { CodingAgent } from '../../generated/thread-event-wire';
@@ -17,6 +17,7 @@ export type Exchange = {
   cardWaiting?: boolean;
   continuationFragment?: true;
   continuationMoved?: boolean;
+  hookStart?: 'parked' | 'settled';
   tookTheTurn?: boolean;
   inputRead?: StoredEvent;
   awaitingRead?: true;
@@ -79,11 +80,12 @@ export function findMcpPermissionResolution(
 
 export function isUserBubbleEvent(userEvent: { type: string }): boolean {
   return userEvent.type === 'MessageReceived' || userEvent.type === 'SpokenMessageReceived'
-    || userEvent.type === 'UserOnlyMessagePosted';
+    || userEvent.type === 'UserOnlyMessagePosted' || userEvent.type === 'CodingAgentCommandReceived';
 }
 
 export function drawsInitiatorPanel(exchange: Exchange): boolean {
-  return exchange.continuationFragment !== true && !isResumeTurn(exchange) && !isSuccessorSessionOpening(exchange);
+  return exchange.continuationFragment !== true && exchange.userEvent.type !== 'AgentSignInRequested'
+    && !isResumeTurn(exchange) && !isSuccessorSessionOpening(exchange);
 }
 
 function isSuccessorSessionOpening({ userEvent, steps }: Exchange): boolean {
@@ -137,13 +139,24 @@ export function isChangeLifecycleEvent(event: { type: string }): event is Change
   return CHANGE_LIFECYCLE_TYPES.has(event.type);
 }
 
+export function changePanelHasContinuation(exchange: Exchange): boolean {
+  if (exchange.steps.some(({ event }) => event.type === 'SpokenReplyGenerated')) return true;
+  if (exchange.userEvent.type === 'ChangeApplyFailed' || !isChangeLifecycleEvent(exchange.userEvent)) return false;
+  return exchange.steps.some(({ event }) =>
+    event.type === 'CodingAgentTextStreamed'
+    || event.type === 'CodingAgentToolCalled'
+    || event.type === 'TextStreamed'
+    || event.type === 'ToolCalled',
+  );
+}
+
 export function modeToInitiator(mode: ActorMode | undefined): ThreadInitiator {
   return mode === 'agent' || mode === 'engine' ? 'system' : 'user';
 }
 
 export function exchangeUserImageHashes(exchange: Exchange): string[] {
   const type = exchange.userEvent.type;
-  if (type !== 'MessageReceived' && type !== 'UserOnlyMessagePosted') return [];
+  if (!isUserBubbleEvent(exchange.userEvent) || type === 'SpokenMessageReceived') return [];
   const raw = (exchange.userEvent as { user_image_hashes?: unknown }).user_image_hashes;
   if (!Array.isArray(raw)) return [];
   return raw.filter((h): h is string => typeof h === 'string');
@@ -190,15 +203,20 @@ export function exchangeReasoningEffort(exchange: Exchange): string | undefined 
   });
 }
 
-export function sessionCodingAgents(exchanges: Exchange[], threadBackend: CodingAgent): CodingAgent[] {
-  const backends: CodingAgent[] = [];
+export function sessionCodingAgents(
+  exchanges: Exchange[],
+  threadBackend?: CodingAgent,
+  firstBackend?: CodingAgent,
+): (CodingAgent | undefined)[] {
+  const backends: (CodingAgent | undefined)[] = [];
   let current: CodingAgent | undefined;
   for (const exchange of exchanges) {
     for (const { event } of exchange.steps) {
       if (event.type !== 'SessionStarted') continue;
-      const backend = event.coding_agent ?? 'claude-code';
+      const backend = event.coding_agent ?? (current === undefined ? firstBackend : undefined);
+      if (!backend) continue;
       if (current === undefined) {
-        backends.fill(event.continuity?.kind === 'handoff' ? threadBackend : backend);
+        backends.fill(event.continuity?.kind === 'handoff' ? firstBackend : backend);
       }
       current = backend;
     }
@@ -285,7 +303,7 @@ const NON_RESPONSE_STEP_TYPES: ReadonlySet<string> = new Set([
 export function exchangeResponseTimestamp(exchange: Exchange): string | undefined {
   for (let i = exchange.steps.length - 1; i >= 0; i--) {
     const { event } = exchange.steps[i];
-    if (NON_RESPONSE_STEP_TYPES.has(event.type)) continue;
+    if (isChildNote(event) || NON_RESPONSE_STEP_TYPES.has(event.type)) continue;
     if (event.created) return event.created;
   }
   return undefined;

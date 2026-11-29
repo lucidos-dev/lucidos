@@ -1,31 +1,21 @@
-//! The implementation-plan floor and the proposal hold: the one decision on
-//! whether a branch's work may become a change at all.
-//!
-//! Apply asks [`LucidosEngine::plan_floor`], and every proposal asks
-//! [`read_proposal_hold`]: the same decision, plus the bounded-fix bound and
-//! the hardening a merge would need. So a turn end never offers an Apply that
-//! Apply would refuse or harden first. Why:
-//! `docs/plans/2026-10-09-never-propose-without-plan-marker.md` and
-//! `docs/plans/2026-10-10-plan-only-branch-skips-hardening.md`.
-
 use super::{load_apply_kind_context, ApplyKindContext};
+use crate::core::event_hooks::{PendingEvent, APPLY_CHECK_EVENT, PROPOSAL_CHECK_EVENT};
+use crate::engine::event_bus::EventBus;
 use crate::engine::git_ops::{
     bounded_fix_refusal_for, harden_marker, has_full_harden_marker, lands_plan_files_only,
-    needs_hardening, plan_marker_files, plan_marker_state, BoundedFixInputs, HardenMarkerState,
-    HardenTier, PlanMarkerKind, PlanMarkerState,
+    needs_hardening, plan_marker_snapshot, BoundedFixInputs, HardenMarkerState, HardenTier,
+    PlanMarkerKind, PlanMarkerSnapshot, PlanMarkerState,
 };
+use crate::engine::thread_events::CodingAgentKind;
 use crate::engine::LucidosEngine;
+use serde_json::{json, Value};
 use std::path::Path;
 use uuid::Uuid;
 
-/// What the plan floor says about a branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanFloor {
-    /// Not Lucidos source. App and external-repo threads do not plan.
     Exempt,
-    /// The marker satisfies the gate.
     Clear(PlanMarkerKind),
-    /// Neither propose nor apply until the marker satisfies the gate.
     Held(PlanHold),
 }
 
@@ -50,7 +40,7 @@ impl PlanFloor {
 }
 
 impl PlanFloor {
-    /// Re-judge an awaiting-approval hold against the files that would land.
+    /// INVARIANT: Re-judge an awaiting-approval hold against the files that would land.
     /// An empty list keeps the hold: it is no evidence of a plan-only branch.
     pub fn with_landing(self, landing: &[String]) -> Self {
         match self {
@@ -70,7 +60,7 @@ impl PlanFloor {
     }
 }
 
-/// Whether Apply must harden a branch before it merges. Both Apply routes ask
+/// INVARIANT: Whether Apply must harden a branch before it merges. Both Apply routes ask
 /// it. Apps own their hardening, and a `None` landing list (git could not
 /// answer) counts as work that needs it.
 pub fn apply_must_harden(
@@ -81,70 +71,92 @@ pub fn apply_must_harden(
     !kind.is_app() && needs_hardening(hardened, landing.unwrap_or_default())
 }
 
-/// The plan floor for a branch whose thread kind is already loaded. Skips the
-/// marker read for an exempt thread.
-pub(crate) async fn read_plan_floor(
-    pool: &sqlx::PgPool,
-    kind: &ApplyKindContext,
-    repo_root: &Path,
-    branch_name: &str,
-) -> PlanFloor {
-    if !kind.is_lucidos_source() {
-        return PlanFloor::Exempt;
-    }
-    PlanFloor::decide(kind, plan_marker_state(pool, repo_root, branch_name).await)
+pub fn change_plan_context(
+    kind: CodingAgentKind,
+    marker: &PlanMarkerSnapshot,
+    landing: Option<&[String]>,
+) -> Value {
+    let (state, marker_kind) = match marker.state {
+        PlanMarkerState::Present(kind) => ("present", Some(kind.as_db())),
+        PlanMarkerState::Missing => ("missing", None),
+        PlanMarkerState::Changed => ("changed", None),
+        PlanMarkerState::Unreadable => ("unreadable", None),
+    };
+    json!({
+        "coding_agent_kind": kind.as_str(),
+        "landing_files": landing,
+        "plan_marker": {
+            "state": state,
+            "kind": marker_kind,
+            "file_bound": marker.file_bound,
+        },
+    })
 }
 
-/// The plan floor for `thread_id`'s branch, loading the thread's kind first.
-async fn read_plan_floor_for_thread(
-    pool: &sqlx::PgPool,
+async fn observe_plan(
+    bus: &EventBus,
     thread_id: Uuid,
-    repo_root: &Path,
-    branch_name: &str,
-) -> PlanFloor {
-    let kind = load_apply_kind_context(pool, Some(thread_id)).await;
-    read_plan_floor(pool, &kind, repo_root, branch_name).await
+    event_type: &str,
+    context: Value,
+    refused: bool,
+) {
+    bus.observe_change_hooks(
+        &PendingEvent {
+            event_type: event_type.to_string(),
+            payload: json!({ "thread_id": thread_id, "change_context": context }),
+        },
+        thread_id,
+        refused,
+    )
+    .await;
 }
 
-/// The floor a proposal of `files` must clear: the plan floor, plus the bound a
-/// bounded security fix named. Apply runs the same bound check on what lands.
 async fn read_proposal_floor(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     repo_root: &Path,
     branch_name: &str,
     files: &[String],
+    bus: Option<&EventBus>,
 ) -> PlanFloor {
-    let floor = read_plan_floor_for_thread(pool, thread_id, repo_root, branch_name)
-        .await
-        .with_landing(files);
-    let PlanFloor::Clear(kind) = floor else {
-        return floor;
+    let context = load_apply_kind_context(pool, Some(thread_id)).await;
+    let marker = if context.is_lucidos_source() {
+        plan_marker_snapshot(pool, repo_root, branch_name).await
+    } else {
+        PlanMarkerSnapshot {
+            state: PlanMarkerState::Missing,
+            file_bound: None,
+        }
     };
-    if !kind.is_file_bounded() {
-        return floor;
+    let floor = PlanFloor::decide(&context, marker.state).with_landing(files);
+    let floor = if matches!(floor, PlanFloor::Clear(kind) if kind.is_file_bounded())
+        && bounded_fix_refusal_for(BoundedFixInputs {
+            bound: Ok(marker.file_bound.clone().unwrap_or_default()),
+            committed: Ok(files.to_vec()),
+            dirty: Ok(Vec::new()),
+        })
+        .is_some()
+    {
+        PlanFloor::Held(PlanHold::OutsideBound)
+    } else {
+        floor
+    };
+    if let Some(bus) = bus {
+        observe_plan(
+            bus,
+            thread_id,
+            PROPOSAL_CHECK_EVENT,
+            change_plan_context(context.kind, &marker, Some(files)),
+            matches!(floor, PlanFloor::Held(_)),
+        )
+        .await;
     }
-    let refusal = bounded_fix_refusal_for(BoundedFixInputs {
-        bound: plan_marker_files(pool, repo_root, branch_name).await,
-        committed: Ok(files.to_vec()),
-        dirty: Ok(Vec::new()),
-    });
-    match refusal {
-        Some(_) => PlanFloor::Held(PlanHold::OutsideBound),
-        None => floor,
-    }
+    floor
 }
 
-/// Why a proposal of `files` is held, or `None` when it may become a change.
-/// Lucidos-source work the plan floor clears is held until it is hardened,
-/// unless it lands plan files only.
-///
-/// An integrated sub-thread's work is never proposed, unless it lands plan
-/// files only. A fresh marker of either tier hands it up to the parent;
-/// without one it waits for hardening. Every other branch counts only a full
-/// marker, fresh or stale.
 pub async fn read_proposal_hold(
     pool: &sqlx::PgPool,
+    bus: &EventBus,
     thread_id: Uuid,
     repo_root: &Path,
     branch_name: &str,
@@ -153,7 +165,7 @@ pub async fn read_proposal_hold(
     if crate::engine::handoff_state::handed_off(pool, thread_id).await {
         return Some(ProposalHold::CarriedBySuccessor);
     }
-    match read_proposal_floor(pool, thread_id, repo_root, branch_name, files).await {
+    match read_proposal_floor(pool, thread_id, repo_root, branch_name, files, Some(bus)).await {
         PlanFloor::Held(hold) => Some(ProposalHold::Plan(hold)),
         PlanFloor::Exempt => None,
         PlanFloor::Clear(_) => {
@@ -170,8 +182,6 @@ pub async fn read_proposal_hold(
     }
 }
 
-/// The plan hold `thread_id`'s last withheld proposal met. A later reason,
-/// or none, sends the agent back for nothing.
 pub async fn held_plan(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<PlanHold> {
     use crate::engine::thread_events::UnproposedReason;
     let reason: Option<String> = sqlx::query_scalar(
@@ -198,9 +208,6 @@ pub async fn held_plan(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<PlanHold>
     }
 }
 
-/// An integrated sub-thread's hold: handed up once a fresh marker covers its
-/// work, held for hardening until then. A branch of plan files alone needs no
-/// hardening and has no marker to hand up, so it proposes like any other.
 fn integrated_hold(fresh_marker: bool, files: &[String]) -> Option<ProposalHold> {
     if lands_plan_files_only(files) {
         None
@@ -217,8 +224,34 @@ impl LucidosEngine {
         kind: &ApplyKindContext,
         repo_root: &Path,
         branch_name: &str,
-    ) -> PlanFloor {
-        read_plan_floor(&self.pool, kind, repo_root, branch_name).await
+    ) -> (PlanFloor, PlanMarkerSnapshot) {
+        let marker = if kind.is_lucidos_source() {
+            plan_marker_snapshot(&self.pool, repo_root, branch_name).await
+        } else {
+            PlanMarkerSnapshot {
+                state: PlanMarkerState::Missing,
+                file_bound: None,
+            }
+        };
+        (PlanFloor::decide(kind, marker.state), marker)
+    }
+
+    pub async fn observe_apply_plan(
+        &self,
+        thread_id: Uuid,
+        kind: CodingAgentKind,
+        marker: &PlanMarkerSnapshot,
+        landing: Option<&[String]>,
+        refused: bool,
+    ) {
+        observe_plan(
+            &self.event_bus,
+            thread_id,
+            APPLY_CHECK_EVENT,
+            change_plan_context(kind, marker, landing),
+            refused,
+        )
+        .await;
     }
 }
 
@@ -306,8 +339,6 @@ mod tests {
         );
     }
 
-    /// Both Apply routes ask this. An app owns its hardening, a plan has none,
-    /// and an unanswered landing read never skips it.
     #[test]
     fn apply_hardens_unhardened_lucidos_work_beyond_a_plan() {
         let lucidos = kind(CodingAgentKind::Lucidos);
@@ -325,9 +356,6 @@ mod tests {
         assert!(!apply_must_harden(&app, false, None));
     }
 
-    /// An integrated sub-thread proposes no code: hardened work is handed
-    /// up, and unhardened work waits for hardening. A plan alone needs no
-    /// hardening and leaves no marker to hand up, so it proposes normally.
     #[test]
     fn an_integrated_hold_proposes_only_a_plan() {
         let code = vec!["src/main.rs".to_string()];
@@ -364,8 +392,6 @@ mod tests {
         }
     }
 
-    /// The read propose and Apply share: the thread's kind from its
-    /// `SessionStarted`, the marker from `planned_branches`.
     #[tokio::test]
     async fn the_floor_reads_the_thread_kind_and_the_branch_marker() {
         use crate::engine::event_bus::{BusEvent, EventBus};
@@ -378,7 +404,7 @@ mod tests {
         let repo = tempfile::tempdir().expect("repo dir");
         let lucidos_thread = Uuid::new_v4();
         start_cc_session(&bus, lucidos_thread, "work", None).await;
-        let floor = || read_plan_floor_for_thread(&pool, lucidos_thread, repo.path(), "work");
+        let floor = || read_proposal_floor(&pool, lucidos_thread, repo.path(), "work", &[], None);
 
         assert_eq!(floor().await, PlanFloor::Held(PlanHold::Missing));
         let mark = |k| record_planned(&pool, repo.path(), "work", k, None, None, &[], "abc");
@@ -388,7 +414,7 @@ mod tests {
             let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
             let pool = pool.clone();
             let repo = repo.path().to_path_buf();
-            async move { read_proposal_floor(&pool, lucidos_thread, &repo, "work", &files).await }
+            async move { read_proposal_floor(&pool, lucidos_thread, &repo, "work", &files, None).await }
         };
         assert_eq!(
             propose(&["docs/plans/x.md"]).await,
@@ -460,15 +486,13 @@ mod tests {
         .await
         .expect("start the app session");
         assert_eq!(
-            read_plan_floor_for_thread(&pool, app_thread, repo.path(), "app-work").await,
+            read_proposal_floor(&pool, app_thread, repo.path(), "app-work", &[], None).await,
             PlanFloor::Exempt
         );
 
         teardown_test_db(&db).await;
     }
 
-    /// A bounded security fix clears the proposal floor only while the files
-    /// it would propose stay inside the bound it named, as Apply requires.
     #[tokio::test]
     async fn a_bounded_fix_outside_its_bound_is_held() {
         use crate::engine::event_bus::EventBus;
@@ -496,19 +520,17 @@ mod tests {
 
         let wider = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
         assert_eq!(
-            read_proposal_floor(&pool, thread, repo.path(), "fix", &bound).await,
+            read_proposal_floor(&pool, thread, repo.path(), "fix", &bound, None).await,
             PlanFloor::Clear(PlanMarkerKind::BoundedSecurityFix)
         );
         assert_eq!(
-            read_proposal_floor(&pool, thread, repo.path(), "fix", &wider).await,
+            read_proposal_floor(&pool, thread, repo.path(), "fix", &wider, None).await,
             PlanFloor::Held(PlanHold::OutsideBound)
         );
 
         teardown_test_db(&db).await;
     }
 
-    /// The nudge gets a held branch moving again. So it names both ways to a
-    /// satisfying marker, or the approve step for a waiting plan.
     #[test]
     fn each_nudge_names_the_command_that_clears_its_hold() {
         let missing = PlanHold::Missing.agent_nudge();
@@ -520,7 +542,6 @@ mod tests {
         let waiting = PlanHold::AwaitingApproval.agent_nudge();
         assert!(waiting.contains("lucidos planned approve"), "{waiting}");
         assert!(waiting.contains("question tool"), "{waiting}");
-        // An unattended run cannot ask, so each nudge names its way out.
         assert!(waiting.contains("BLOCKED ON PLAN DECISION:"), "{waiting}");
         assert!(missing.contains("unattended"), "{missing}");
         let outside = PlanHold::OutsideBound.agent_nudge();
@@ -530,8 +551,6 @@ mod tests {
         );
     }
 
-    /// A plan-only hold is the user's decision. Apply refuses it like any
-    /// waiting plan, with the same wire reason.
     #[test]
     fn a_plan_only_hold_refuses_apply_like_a_waiting_plan() {
         assert_eq!(

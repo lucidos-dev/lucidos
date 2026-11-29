@@ -1,60 +1,43 @@
-//! The landing lane's pure decisions: which change waits, which changes form
-//! a batch, and when a batch ends. No git and no events here. The driver feeds
-//! facts in and acts on what comes out.
-
 use std::collections::{BTreeSet, HashSet};
 
 use super::LaneMember;
 use uuid::Uuid;
 
-/// Where a change stands in the lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
     Waiting,
-    /// In the resolving batch, not landed yet.
     Resolving,
     Absent,
 }
 
-/// Why the user cannot remove a change from the lane one by one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneRemoval {
     HeldByLander,
     Unavailable,
-    /// It lands with the resolving batch, which goes whole or not at all.
     InBatch,
-    /// It is not waiting in the lane.
     NotWaiting,
 }
 
-/// Which of some changes the lane holds, for an Apply All Cancel.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaneHold {
     pub(crate) waiting: Vec<Uuid>,
-    /// Those in the open batch, still to land.
     pub(crate) in_batch: Vec<Uuid>,
-    /// The open batch, when it holds any of them.
     pub(crate) batch: Option<Uuid>,
 }
 
 impl LaneHold {
-    /// Every change the lane holds, waiting or in the batch.
     pub(crate) fn members(&self) -> Vec<Uuid> {
         self.waiting.iter().chain(&self.in_batch).copied().collect()
     }
 }
 
-/// The changes a clean pass could not merge, resolving together on one
-/// integration branch. The batch lands or fails whole, as its lane thread
-/// decides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvingBatch {
     pub(crate) batch_id: Uuid,
-    /// `main` when the batch formed, where its integration branch starts.
     pub(crate) base_sha: String,
     pub(crate) lane_thread_id: Uuid,
     members: Vec<LaneMember>,
-    /// Members whose `ChangeApplied` is recorded. Only a restart that cut a
+    /// INVARIANT: Members whose `ChangeApplied` is recorded. Only a restart that cut a
     /// landing off between two members leaves some here and some not.
     landed: Vec<Uuid>,
 }
@@ -79,7 +62,6 @@ impl ResolvingBatch {
         self.members.iter()
     }
 
-    /// The members still to land, in batch order.
     pub(crate) fn unlanded(&self) -> impl Iterator<Item = &LaneMember> {
         self.members
             .iter()
@@ -99,9 +81,6 @@ impl ResolvingBatch {
     }
 }
 
-/// Clean arrivals the lane keeps off `main` while the resolving batch
-/// re-hardens after a catch-up, so no landing moves `main` under it again
-/// (ADR 0694). Each held arrival also waits in the queue, in arrival order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ArrivalHold {
     pub(crate) batch_id: Uuid,
@@ -114,20 +93,15 @@ impl ArrivalHold {
     }
 }
 
-/// The queue, at most one resolving batch, and the open Apply All presses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Lane {
     waiting: Vec<LaneMember>,
     resolving: Option<ResolvingBatch>,
-    /// Presses still handing changes over. While one is open the lane opens
-    /// no batch, so a press's conflicts resolve together (ADR 0480).
     presses: BTreeSet<Uuid>,
-    /// Only ever for the resolving batch.
     arrival_hold: Option<ArrivalHold>,
 }
 
 impl Lane {
-    /// A promoted source can take its own advertised snapshot.
     pub(crate) fn attach_remote(&mut self, member: &LaneMember) -> bool {
         let Some(waiting) = self.waiting.iter_mut().find(|waiting| {
             waiting.change_id == member.change_id
@@ -148,12 +122,10 @@ impl Lane {
         self.resolving.as_ref()
     }
 
-    /// The resolving batch, when it is `batch_id`.
     pub(crate) fn resolving_batch(&self, batch_id: Uuid) -> Option<&ResolvingBatch> {
         self.resolving.as_ref().filter(|b| b.batch_id == batch_id)
     }
 
-    /// The resolving batch `thread_id` is the lane thread of.
     pub(crate) fn batch_of_lane_thread(&self, thread_id: Uuid) -> Option<Uuid> {
         self.resolving
             .as_ref()
@@ -176,7 +148,6 @@ impl Lane {
         }
     }
 
-    /// Which of `change_ids` the lane holds, and where.
     pub(crate) fn held_of(&self, change_ids: &[Uuid]) -> LaneHold {
         let mut hold = LaneHold::default();
         for &change_id in change_ids {
@@ -192,8 +163,6 @@ impl Lane {
         hold
     }
 
-    /// Whether the user may remove `change_id` on its own. Only a waiting
-    /// change may go: a resolving member leaves only with its whole batch.
     pub(crate) fn removal(&self, change_id: Uuid) -> Result<(), LaneRemoval> {
         match self.place(change_id) {
             Place::Waiting => Ok(()),
@@ -202,13 +171,10 @@ impl Lane {
         }
     }
 
-    /// Whether the waiting queue waits: behind the resolving batch, or for an
-    /// open press to hand over the rest of its changes.
     pub(crate) fn queue_held(&self) -> bool {
         self.resolving.is_some() || !self.presses.is_empty()
     }
 
-    /// Whether the queue waits for an open press, with no batch resolving.
     pub(crate) fn gathering(&self) -> bool {
         self.resolving.is_none() && !self.presses.is_empty()
     }
@@ -217,14 +183,10 @@ impl Lane {
         self.presses.insert(press_id);
     }
 
-    /// The press `press_id` has nothing left to hand over. True when that
-    /// releases the queue for its pass.
     pub(crate) fn submit_press(&mut self, press_id: Uuid) -> bool {
         self.presses.remove(&press_id) && !self.queue_held()
     }
 
-    /// Queue a member. One already waiting keeps its place and its snapshot:
-    /// a queued change is frozen.
     pub(crate) fn wait(&mut self, member: LaneMember) {
         if self.place(member.change_id) == Place::Absent {
             self.waiting.push(member);
@@ -235,8 +197,6 @@ impl Lane {
         self.arrival_hold.as_ref()
     }
 
-    /// Start holding clean arrivals for the resolving batch `batch_id`. True
-    /// when this started a hold: one already open keeps its arrivals.
     pub(crate) fn hold_arrivals(&mut self, batch_id: Uuid) -> bool {
         if self.arrival_hold.is_some() || self.resolving_batch(batch_id).is_none() {
             return false;
@@ -248,8 +208,6 @@ impl Lane {
         true
     }
 
-    /// Queue an arrival under the open hold, skipping its pass. Without a
-    /// hold it only waits.
     pub(crate) fn hold(&mut self, member: LaneMember) {
         let change_id = member.change_id;
         if self.place(change_id) != Place::Absent {
@@ -261,15 +219,12 @@ impl Lane {
         }
     }
 
-    /// Whether `change_id` waits under the open hold.
     pub(crate) fn is_held(&self, change_id: Uuid) -> bool {
         self.arrival_hold
             .as_ref()
             .is_some_and(|h| h.arrivals.contains(&change_id))
     }
 
-    /// End the hold for `batch_id`, and hand back its arrivals still waiting,
-    /// in arrival order. `None` when no hold for that batch is open.
     pub(crate) fn release_arrivals(&mut self, batch_id: Uuid) -> Option<Vec<Uuid>> {
         if self.arrival_hold.as_ref()?.batch_id != batch_id {
             return None;
@@ -277,8 +232,6 @@ impl Lane {
         self.arrival_hold.take().map(|h| h.arrivals)
     }
 
-    /// Every waiting member, for the next clean pass. Empty while the queue
-    /// is held: it starts the pass once the batch ends or the press is in.
     pub(crate) fn take_pass(&mut self) -> Vec<LaneMember> {
         if self.queue_held() {
             return Vec::new();
@@ -286,7 +239,7 @@ impl Lane {
         std::mem::take(&mut self.waiting)
     }
 
-    /// The waiting members named in `ids`, in queue order, even while the
+    /// INVARIANT: The waiting members named in `ids`, in queue order, even while the
     /// queue is held. The rest keep waiting.
     pub(crate) fn take_members(&mut self, ids: &HashSet<Uuid>) -> Vec<LaneMember> {
         let (taken, rest) = std::mem::take(&mut self.waiting)
@@ -296,9 +249,6 @@ impl Lane {
         taken
     }
 
-    /// Take in what a clean pass could not merge. With the queue free they
-    /// form a batch, returned for the driver to announce. Otherwise they wait
-    /// behind what already waits, so a batch keeps the order changes arrived.
     pub(crate) fn set_aside(
         &mut self,
         batch_id: Uuid,
@@ -322,9 +272,6 @@ impl Lane {
         self.resolving.as_ref()
     }
 
-    /// Drop a waiting change, as Discard and Set aside do. True when it was
-    /// waiting. A resolving member is never dropped here: the lane holds its
-    /// claim, which refuses the Discard.
     pub(crate) fn unqueue(&mut self, change_id: Uuid) -> bool {
         let before = self.waiting.len();
         self.waiting.retain(|m| m.change_id != change_id);
@@ -334,7 +281,6 @@ impl Lane {
         self.waiting.len() != before
     }
 
-    /// A change landed: it leaves the queue, or counts as landed in the batch.
     pub(crate) fn landed(&mut self, change_id: Uuid) {
         self.unqueue(change_id);
         if let Some(batch) = self.resolving.as_mut() {
@@ -342,17 +288,12 @@ impl Lane {
         }
     }
 
-    /// Open a batch recorded in the events. Its members leave the queue.
     pub(super) fn open_batch(&mut self, batch: ResolvingBatch) {
         self.waiting
             .retain(|w| !batch.members().any(|m| m.change_id == w.change_id));
         self.resolving = Some(batch);
     }
 
-    /// Close the batch `batch_id`, landed or failed, and hand it back. The
-    /// queue behind it starts the next pass, held arrivals included, in
-    /// arrival order. A failed batch's members are not queued again: only an
-    /// Apply press does that.
     pub(crate) fn end_batch(&mut self, batch_id: Uuid) -> Option<ResolvingBatch> {
         if self.resolving_batch(batch_id).is_some() {
             self.release_arrivals(batch_id);
@@ -393,8 +334,6 @@ mod tests {
 
     const PRESS: Uuid = Uuid::from_bytes([7; 16]);
 
-    /// What conflicts while a press is open waits for the press, and opens no
-    /// batch. The queue starts no pass meanwhile.
     #[test]
     fn an_open_press_holds_set_aside_members_back() {
         let mut lane = Lane::default();
@@ -411,8 +350,6 @@ mod tests {
         assert!(lane.take_pass().is_empty(), "the queue waits for the press");
     }
 
-    /// Once the last open press has handed over every change, the queue goes
-    /// into one pass, and what still conflicts opens one batch.
     #[test]
     fn the_last_submitted_press_releases_the_queue_into_one_batch() {
         let other = Uuid::from_bytes([6; 16]);
@@ -450,8 +387,6 @@ mod tests {
         assert_eq!(lane, before);
     }
 
-    /// A press submitted while a batch resolves leaves its queue behind the
-    /// batch, which starts the next pass when it ends.
     #[test]
     fn a_press_submitted_behind_a_resolving_batch_releases_nothing() {
         let mut lane = lane_with_batch(vec![member(1)]);
@@ -561,8 +496,6 @@ mod tests {
         assert_eq!(lane.waiting(), &[member(2)]);
     }
 
-    /// The lane thread decides the batch, so one member's landing alone never
-    /// closes it.
     #[test]
     fn a_batch_ends_only_when_its_lane_thread_decides() {
         let mut lane = lane_with_batch(vec![member(1), member(2)]);
@@ -592,8 +525,6 @@ mod tests {
         assert!(lane.waiting().is_empty());
     }
 
-    /// Members `origin` refused pass while a batch holds the queue. The rest
-    /// keep their places.
     #[test]
     fn taking_named_members_passes_the_held_queue_in_order() {
         let mut lane = lane_with_batch(vec![member(1)]);
@@ -606,8 +537,6 @@ mod tests {
         assert_eq!(lane.waiting(), &[member(3)]);
     }
 
-    /// A failed batch queues nothing by itself: its members leave the lane,
-    /// every one of them, whatever they had reached.
     #[test]
     fn a_failed_batch_requeues_nothing() {
         let mut lane = lane_with_batch(vec![member(1), member(2)]);
@@ -636,8 +565,6 @@ mod tests {
         assert_eq!(lane.place(member(1).change_id), Place::Resolving);
     }
 
-    /// Remove takes a waiting change out on its own. A resolving member goes
-    /// only with its batch, and one already landed is no longer in the lane.
     #[test]
     fn only_a_waiting_change_may_be_removed() {
         let mut lane = lane_with_batch(vec![member(1), member(2)]);
@@ -656,9 +583,6 @@ mod tests {
         );
     }
 
-    /// An Apply All Cancel asks which of its members the lane holds. A
-    /// waiting one leaves alone, and one in the open batch takes the batch
-    /// with it. A landed member or a stranger is not the lane's.
     #[test]
     fn the_lane_names_which_canceled_members_it_holds() {
         let mut lane = lane_with_batch(vec![member(1), member(2)]);
@@ -679,7 +603,6 @@ mod tests {
         assert_eq!(outside.members(), vec![member(3).change_id]);
     }
 
-    /// A hold opens only for the resolving batch, and only once.
     #[test]
     fn a_hold_opens_once_and_only_for_the_resolving_batch() {
         assert!(!Lane::default().hold_arrivals(BATCH), "no batch, no hold");
@@ -694,8 +617,6 @@ mod tests {
         assert_eq!(lane.arrival_hold().unwrap().arrivals(), &[id(2)]);
     }
 
-    /// I11: held arrivals wait in arrival order, among what else waits, and
-    /// the batch's end hands the whole queue to the next pass in that order.
     #[test]
     fn held_arrivals_pass_in_arrival_order_after_the_batch() {
         let mut lane = lane_with_batch(vec![member(1)]);
@@ -716,8 +637,6 @@ mod tests {
         assert_eq!(lane.take_pass(), vec![member(2), member(3), member(4)]);
     }
 
-    /// The cap releases only the held arrivals, in order. What waited behind
-    /// the batch before the hold keeps waiting for it.
     #[test]
     fn a_release_names_the_held_arrivals_still_waiting() {
         let mut lane = lane_with_batch(vec![member(1)]);
@@ -736,7 +655,6 @@ mod tests {
         assert_eq!(lane.release_arrivals(BATCH), None, "released once");
     }
 
-    /// A change already in the lane is not held a second time.
     #[test]
     fn a_held_change_keeps_its_place_and_snapshot() {
         let mut lane = lane_with_batch(vec![member(1)]);

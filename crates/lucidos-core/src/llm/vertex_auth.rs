@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
-#[path = "vertex/adc.rs"]
+#[path = "vertex_adc.rs"]
 pub mod adc;
 
 pub type TokenCache = Arc<std::sync::Mutex<Option<(String, std::time::Instant)>>>;

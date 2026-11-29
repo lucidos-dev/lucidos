@@ -25,7 +25,6 @@ fn unpin(app_id: &str) -> ThreadEvent {
     }
 }
 
-/// I9: the seed reads every name a legacy pin or unpin was stored under.
 #[test]
 fn the_seed_reads_current_and_legacy_pin_names() {
     let mut names = SEED_EVENT_TYPES.clone();
@@ -102,7 +101,6 @@ fn arranged(dashboard: Dashboard, tiles: Vec<ArrangedTile>) -> SystemEvent {
     }
 }
 
-/// (app id, size) per tile of one dashboard, in order.
 fn shape(dashboards: &FoldedDashboards, which: Dashboard) -> Vec<(String, Option<WidgetSize>)> {
     dashboards
         .tiles(which)
@@ -115,8 +113,6 @@ fn ids(dashboards: &FoldedDashboards, which: Dashboard) -> Vec<String> {
     shape(dashboards, which).into_iter().map(|t| t.0).collect()
 }
 
-/// Seed: Home's old pins are each dashboard's tiles at the default size, and
-/// an old unpin removed the tile from both.
 #[test]
 fn the_seed_holds_homes_old_pins_on_both_dashboards() {
     let seeded = seed_dashboards(&[pin("diet"), pin("inbox"), pin("clock"), unpin("inbox")]);
@@ -128,8 +124,6 @@ fn the_seed_holds_homes_old_pins_on_both_dashboards() {
     }
 }
 
-/// Seed: an old snapshot entry for an instance that was not pinned is
-/// ignored, and the newest snapshot per layout wins, whole.
 #[test]
 fn the_seed_reads_the_newest_snapshot_and_ignores_unpinned_entries() {
     let seeded = seed_dashboards(&[
@@ -150,9 +144,6 @@ fn the_seed_reads_the_newest_snapshot_and_ignores_unpinned_entries() {
     );
 }
 
-/// Invariant: after upgrade each dashboard shows what its layout showed. A
-/// phone never arranged copies the desktop. A tile hidden on one layout
-/// seeds only the other dashboard.
 #[test]
 fn each_dashboard_starts_with_what_its_layout_showed() {
     let desktop_only = [
@@ -182,8 +173,6 @@ fn each_dashboard_starts_with_what_its_layout_showed() {
     assert_eq!(ids(&seeded, Desktop), ["b", "c"]);
 }
 
-/// Seed: an instance an old snapshot left out keeps its place after the named
-/// ones, with its size. Pinned again after an unpin, it is a new tile.
 #[test]
 fn the_seed_keeps_omitted_tiles_and_repins_at_the_default_size() {
     let seeded = seed_dashboards(&[
@@ -212,8 +201,6 @@ fn the_seed_keeps_omitted_tiles_and_repins_at_the_default_size() {
     );
 }
 
-/// Invariant: old stored rows still read. A pin from before the board, a
-/// legacy `WidgetRestored`, seeds a tile with its label.
 #[test]
 fn a_legacy_pin_row_seeds_a_tile_with_its_label() {
     let legacy = ThreadEvent::from_stored(
@@ -238,7 +225,6 @@ fn a_legacy_pin_row_seeds_a_tile_with_its_label() {
     );
 }
 
-/// Params are part of a tile's identity, in any key order.
 #[test]
 fn two_instances_of_one_widget_are_two_tiles() {
     let with = |clip: &str| SystemEvent::DashboardTileAdded {
@@ -253,8 +239,6 @@ fn two_instances_of_one_widget_are_two_tiles() {
     assert_eq!(folded.tiles(Desktop).len(), 2);
 }
 
-/// Invariant: each dashboard's tiles are independent. Adding, removing or
-/// arranging on one never changes the other.
 #[test]
 fn the_two_dashboards_change_independently() {
     let seed = [pin("shared")];
@@ -277,8 +261,6 @@ fn the_two_dashboards_change_independently() {
     );
 }
 
-/// An arrangement names only tiles on its dashboard. A tile added after a
-/// remove is new, at the default size.
 #[test]
 fn an_arrangement_cannot_add_a_tile_and_a_re_add_is_new() {
     let folded = fold_dashboards(
@@ -300,8 +282,6 @@ fn an_arrangement_cannot_add_a_tile_and_a_re_add_is_new() {
     );
 }
 
-/// A phone's user agent picks the phone dashboard; anything else, an iPad and
-/// an Android tablet included, picks the desktop.
 #[test]
 fn a_user_agent_picks_its_dashboard() {
     let iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1";
@@ -317,7 +297,6 @@ fn a_user_agent_picks_its_dashboard() {
     }
 }
 
-/// The widget id and size of a tile that must be a widget.
 fn widget_tile(tile: &DashboardTile) -> (&str, WidgetSize) {
     match tile {
         DashboardTile::Widget { widget, size } => (widget.app_id.as_str(), *size),
@@ -380,9 +359,6 @@ fn assert_refused<T: std::fmt::Debug>(r: Result<T, WidgetCheckFailed>, needle: &
     }
 }
 
-/// The read resolves each tile's size against the manifest: a new tile at the
-/// first declared size, and an arranged size the widget no longer declares at
-/// the nearest smaller one. A widget that no longer lists drops off.
 #[tokio::test]
 async fn the_read_resolves_sizes_against_the_manifest() {
     let (pool, db) = setup_test_db().await;
@@ -437,8 +413,6 @@ async fn the_read_resolves_sizes_against_the_manifest() {
     teardown_test_db(&db).await;
 }
 
-/// Invariant: a widget takes only sizes it declares, and an arrangement names
-/// only its own dashboard's tiles, each once.
 #[tokio::test]
 async fn an_arrangement_refuses_an_undeclared_size_another_dashboards_tile_and_a_repeat() {
     let (pool, db) = setup_test_db().await;
@@ -479,9 +453,6 @@ async fn an_arrangement_refuses_an_undeclared_size_another_dashboards_tile_and_a
     teardown_test_db(&db).await;
 }
 
-/// Invariant: a tile names a reusable widget. Adding a thread's own widget
-/// makes it reusable first, and a repeat is refused. Stop reusing is refused
-/// while a dashboard holds it, and allowed once it is removed.
 #[tokio::test]
 async fn adding_a_threads_widget_makes_it_reusable_and_guards_stop_reusing() {
     let (pool, db) = setup_test_db().await;
@@ -573,8 +544,6 @@ async fn adding_a_threads_widget_makes_it_reusable_and_guards_stop_reusing() {
     teardown_test_db(&db).await;
 }
 
-/// Invariant: Home's old pins stay the seed. The dashboard events land on no
-/// thread, so Home starts no turn.
 #[tokio::test]
 async fn dashboard_events_land_on_no_thread() {
     let (pool, db) = setup_test_db().await;
@@ -626,8 +595,6 @@ async fn dashboard_events_land_on_no_thread() {
     teardown_test_db(&db).await;
 }
 
-/// The agent's default: a named dashboard wins, else the device's, else a
-/// refusal that names the choice.
 #[tokio::test]
 async fn an_unnamed_dashboard_is_the_devices() {
     let (pool, db) = setup_test_db().await;
@@ -637,7 +604,6 @@ async fn an_unnamed_dashboard_is_the_devices() {
         &bus,
         "phone-1",
         Some("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1"),
-        None,
         None,
     )
     .await
@@ -671,9 +637,6 @@ fn app_tile(tile: &DashboardTile) -> &AppShortcut {
     }
 }
 
-/// Invariants: an app joins a dashboard as a quarter shortcut, and its kind
-/// is read from the manifest at read time. The same add reads as a widget
-/// tile once the manifest says widget, with no event between.
 #[tokio::test]
 async fn an_app_is_a_quarter_shortcut_and_its_kind_comes_from_the_manifest() {
     let (pool, db) = setup_test_db().await;
@@ -718,8 +681,6 @@ async fn an_app_is_a_quarter_shortcut_and_its_kind_comes_from_the_manifest() {
     teardown_test_db(&db).await;
 }
 
-/// A widget's parameterized instances name no shortcut once its manifest says
-/// app. Each would draw as the same tile, and no remove could name it.
 #[tokio::test]
 async fn a_widget_instance_with_params_drops_off_once_the_manifest_says_app() {
     let (pool, db) = setup_test_db().await;
@@ -762,8 +723,6 @@ async fn a_widget_instance_with_params_drops_off_once_the_manifest_says_app() {
     teardown_test_db(&db).await;
 }
 
-/// Invariant: a shortcut is always a quarter and a widget never one. A
-/// stored size on an app tile reads back as a quarter all the same.
 #[tokio::test]
 async fn only_an_app_takes_the_quarter_size() {
     let (pool, db) = setup_test_db().await;
@@ -810,9 +769,6 @@ async fn only_an_app_takes_the_quarter_size() {
     teardown_test_db(&db).await;
 }
 
-/// Invariant: every add path refuses the same things. An app takes no
-/// params, an unknown id is refused, and a repeat is refused. A tile whose
-/// app is deleted drops off the view.
 #[tokio::test]
 async fn an_app_add_refuses_params_an_unknown_id_and_a_repeat_and_a_deleted_app_drops_off() {
     let (pool, db) = setup_test_db().await;
@@ -870,8 +826,6 @@ async fn an_app_add_refuses_params_an_unknown_id_and_a_repeat_and_a_deleted_app_
     teardown_test_db(&db).await;
 }
 
-/// Invariant: a `DashboardArranged` written before app shortcuts reads back
-/// unchanged, since the new size type is a superset of the old one.
 #[test]
 fn an_old_arranged_tile_reads_into_the_tile_size() {
     for (name, size) in [
@@ -887,8 +841,6 @@ fn an_old_arranged_tile_reads_into_the_tile_size() {
     assert_eq!(TileSize::Quarter.widget_size(), None);
 }
 
-/// I7 of the one-render plan: an add at a size starts the tile there, and an
-/// add with none at the widget's default size.
 #[test]
 fn an_add_at_a_size_starts_the_tile_there() {
     let sized = SystemEvent::DashboardTileAdded {
@@ -904,8 +856,6 @@ fn an_add_at_a_size_starts_the_tile_there() {
     assert_eq!(sizes, vec![Some(TileSize::Large), None]);
 }
 
-/// I7: an add refuses a size the widget does not declare, and any size for an
-/// app shortcut.
 #[tokio::test]
 async fn an_add_refuses_an_undeclared_size_and_a_sized_app() {
     let (pool, db) = setup_test_db().await;

@@ -1,6 +1,4 @@
-//! The curated-context sweep schedule and its prompt text.
-
-/// The one call that reads a swept result back.
+/// INVARIANT: The one call that reads a swept result back.
 ///
 /// Stated ONCE per request, in the standing instructions, and nowhere else. A
 /// request naming its most expensive move on every line is a request asking for
@@ -9,7 +7,7 @@ pub const RESULT_RECOVERY: &str = "events(action=\"query\", event_id=\"evt-<hex>
 
 pub use crate::core::sweep_schedule::SweepSchedule;
 
-/// The mode's prompt text at a given schedule, with no leading separator.
+/// INVARIANT: The mode's prompt text at a given schedule, with no leading separator.
 ///
 /// Public because the eval's `guidance_hash` covers the text a model actually
 /// saw. Hashing a source literal would give two arms swept at different values
@@ -59,7 +57,7 @@ NOTHING IS LOST, ONLY UNSENT. The event store holds all of it:
     )
 }
 
-/// The note-writing guidance the system prompt carries.
+/// INVARIANT: The note-writing guidance the system prompt carries.
 ///
 /// It is the design record's own words, apart from the departures the mode
 /// forced: the two numbers, the marked headings, the sweep, and the write

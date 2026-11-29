@@ -1,30 +1,3 @@
-//! Late-binding holder for the shared [`FastEmbedProvider`].
-//!
-//! The embedding model is a multi-hundred-MB HuggingFace download on a cold
-//! cache (and a non-trivial ONNX load even when warm), so it must NEVER block
-//! boot — a workspace should open immediately regardless of the model.
-//! Construction ALWAYS fills this slot [`EmbedderSlot::empty`], and the
-//! background loader (`LucidosEngine::spawn_embedder_load`) loads the model —
-//! trying immediately, then with backoff on a *fetch-class* failure
-//! (`fastembed::is_model_fetch_failure`) — and [`EmbedderSlot::install`]s the
-//! provider into the live slot without a restart once it lands. A terminal
-//! failure (a corrupt cached model, or a model whose vector width does not fit
-//! this workspace's `memory_entries.embedding` column) stops retrying and
-//! disables memory with a loud notification, but never crashes boot.
-//!
-//! The slot also carries [`EmbeddingModelLoadState`], so how far the loader has
-//! got is readable from one place rather than inferred. That is what the status
-//! endpoint serves and the `EmbeddingModelStatusChanged` frames narrate, and it
-//! is why an installed provider cannot still claim to be loading.
-//!
-//! The slot implements [`EmbeddingProvider`] itself: while empty, every embed
-//! call returns a descriptive error, which the existing consumers already
-//! surface (memory tools report it, thread search degrades to text-only,
-//! context building logs and skips recall). Which error depends on whether the
-//! loader is still trying: [`EMBEDDER_UNAVAILABLE`] while it is, the terminal
-//! reason once it has given up. No consumer needs to know about the late
-//! binding.
-
 use async_trait::async_trait;
 use std::sync::{Arc, RwLock};
 
@@ -33,29 +6,11 @@ use super::provider::EmbeddingProvider;
 
 pub use crate::engine::thread_events::{EmbeddingModelLoadState, EmbeddingModelStatus};
 
-/// Error every embed call returns while the model hasn't loaded yet. Names the
-/// cause and the self-healing so the message is actionable wherever it
-/// surfaces (a tool result, a log line, an API error).
-///
-/// Only honest while the loader is still trying. Once it has given up (a
-/// corrupt cached model, a dimension mismatch) the retry promise is a lie, so
-/// [`EmbedderSlot`] reports the terminal reason instead: see
-/// [`EmbeddingModelLoadState::is_terminal`] and [`unavailable_reason`].
 pub const EMBEDDER_UNAVAILABLE: &str = "the embedding model is not available yet — its first-run \
      download from huggingface.co has not succeeded (offline, or the host is blocked). Memory \
      search/extraction and semantic thread search are disabled until it lands; the engine keeps \
      retrying in the background and recovers without a restart";
 
-/// What an embed call should say when the slot is empty, given where the loader
-/// has got to.
-///
-/// The default text promises that the engine "keeps retrying in the background
-/// and recovers without a restart". That is true while a download is pending or
-/// backing off, and false once the loader has stopped for good, at which point
-/// it sends whoever is debugging a dead memory index looking for a recovery
-/// that is never coming. A terminal state reports its own reason instead.
-///
-/// Pure so both branches are directly testable.
 fn unavailable_reason(state: &EmbeddingModelLoadState) -> String {
     match state {
         EmbeddingModelLoadState::Failed { message } => format!(
@@ -65,39 +20,23 @@ fn unavailable_reason(state: &EmbeddingModelLoadState) -> String {
     }
 }
 
-/// Both supported fastembed models embed at 384 dims; used for
-/// `dimensions()` while the slot is empty (no caller allocates off it before
-/// a successful `embed`, but the trait method must answer something truthful).
 const EMPTY_SLOT_DIMENSIONS: usize = 384;
 
 pub struct EmbedderSlot {
     inner: RwLock<Option<Arc<FastEmbedProvider>>>,
-    /// The *configured* model id (env resolution) so `model_id()` is stable
-    /// and truthful before, during, and after the late load — `with_model`
-    /// builds the provider from the same id.
     model_id: String,
     load_state: RwLock<EmbeddingModelLoadState>,
 }
 
 impl EmbedderSlot {
-    /// Empty slot — the boot state. Embeds error with [`EMBEDDER_UNAVAILABLE`]
-    /// until the background loader ([`Self::install`]) fills it.
     pub fn empty() -> Arc<Self> {
         Arc::new(Self {
             model_id: model_id_from_env(),
             inner: RwLock::new(None),
-            // The background loader is spawned during boot and starts work
-            // immediately, so "loading" is true from the first moment anyone
-            // can observe this. It becomes `Downloading` only once the loader
-            // finds the cache cold.
             load_state: RwLock::new(EmbeddingModelLoadState::Loading),
         })
     }
 
-    /// Install a late-loaded provider (the background loader succeeding). Sets
-    /// the load state to [`Ready`](EmbeddingModelLoadState::Ready) in the same
-    /// breath: an installed provider that still reports itself as loading would
-    /// leave the UI spinning forever.
     pub fn install(&self, provider: FastEmbedProvider) {
         *self.inner.write().expect("EmbedderSlot lock poisoned") = Some(Arc::new(provider));
         self.set_load_state(EmbeddingModelLoadState::Ready);
@@ -110,7 +49,6 @@ impl EmbedderSlot {
             .is_some()
     }
 
-    /// Current load state. Cheap; safe to poll from an HTTP handler.
     pub fn load_state(&self) -> EmbeddingModelLoadState {
         self.load_state
             .read()
@@ -118,8 +56,6 @@ impl EmbedderSlot {
             .clone()
     }
 
-    /// Record where the loader has got to. Every non-`Ready` transition comes
-    /// from the background loader; `Ready` is set by [`Self::install`].
     pub fn set_load_state(&self, state: EmbeddingModelLoadState) {
         *self
             .load_state
@@ -127,7 +63,6 @@ impl EmbedderSlot {
             .expect("EmbedderSlot load-state lock poisoned") = state;
     }
 
-    /// Snapshot for the REST endpoint and the SSE payload.
     pub fn status(&self) -> EmbeddingModelStatus {
         EmbeddingModelStatus {
             model_id: self.model_id.clone(),
@@ -135,8 +70,6 @@ impl EmbedderSlot {
         }
     }
 
-    /// Clone the inner provider out under a short read guard (never held
-    /// across an `.await`) — mirrors the engine's swappable-LLM convention.
     fn get(&self) -> Option<Arc<FastEmbedProvider>> {
         self.inner
             .read()
@@ -182,9 +115,6 @@ impl EmbeddingProvider for EmbedderSlot {
 mod tests {
     use super::*;
 
-    /// An empty slot must degrade DESCRIPTIVELY, never panic or return empty
-    /// results as success — the no-hidden-errors contract for a first boot
-    /// whose model download hasn't landed yet.
     #[tokio::test]
     async fn empty_slot_errors_descriptively() {
         let slot = EmbedderSlot::empty();
@@ -205,16 +135,10 @@ mod tests {
             err.to_string().contains("retrying in the background"),
             "{err}"
         );
-        // model_id stays the configured id so memory rows written later (after
-        // install) match what reembed/stale checks expect.
         assert!(!slot.model_id().is_empty());
         assert_eq!(slot.dimensions(), EMPTY_SLOT_DIMENSIONS);
     }
 
-    /// A fresh slot must already read as working. The background loader is
-    /// spawned during boot, so anything that can observe the slot at all is
-    /// observing a load in progress; reporting `Ready` (or nothing) here would
-    /// make an empty slot look installed.
     #[test]
     fn a_fresh_slot_reports_loading_not_ready() {
         let slot = EmbedderSlot::empty();
@@ -223,9 +147,6 @@ mod tests {
         assert!(!slot.load_state().is_terminal());
     }
 
-    /// The snapshot the REST endpoint serves reads through to the live state
-    /// and carries the configured model id, so a client can tell WHICH model a
-    /// reading is about.
     #[test]
     fn status_reflects_the_live_load_state() {
         let slot = EmbedderSlot::empty();
@@ -244,13 +165,9 @@ mod tests {
                 total_bytes: 40,
             }
         );
-        // Still empty: a download in flight must not read as an installed model.
         assert!(!slot.is_ready());
     }
 
-    /// A terminal failure must stop promising a recovery that is not coming.
-    /// The default text sends whoever is debugging a dead memory index looking
-    /// for a background retry that the loader has already abandoned.
     #[tokio::test]
     async fn a_terminal_failure_reports_its_reason_instead_of_promising_a_retry() {
         let slot = EmbedderSlot::empty();
@@ -282,8 +199,6 @@ mod tests {
         }
     }
 
-    /// ...and every non-terminal state keeps the original text, where the
-    /// retry promise is true.
     #[test]
     fn non_terminal_states_keep_the_retry_promise() {
         for state in [
@@ -302,9 +217,6 @@ mod tests {
         }
     }
 
-    /// Only `Failed` is terminal. The distinction is what lets a caller tell
-    /// "not yet" from "not going to", and it is what decides whether the
-    /// degraded error may promise a retry.
     #[test]
     fn only_a_failure_is_terminal() {
         assert!(EmbeddingModelLoadState::Failed {

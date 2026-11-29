@@ -1,5 +1,3 @@
-//! Session channels for taking and observing unread child reports.
-
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -8,47 +6,33 @@ use uuid::Uuid;
 use super::thread_events::MessageOrigin;
 use super::LucidosEngine;
 
-/// A child report the agent has not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildReport {
-    /// The `ChildThreadCompleted` card that carried it.
     pub card_id: Uuid,
-    /// The report, as a take hands it over.
     pub text: String,
-    /// What the agent was sent for it, notes included. A report that goes
-    /// back to the agent goes as this.
     pub sent: String,
 }
 
-/// A request for the run loop to take every waiting child report.
 #[derive(Debug)]
 pub struct TakeChildReportsRequest {
-    /// The agent that asked, for each `ChildReportTaken`.
     pub actor: Option<MessageOrigin>,
-    /// The reports taken, oldest first.
     pub reply: oneshot::Sender<Vec<ChildReport>>,
 }
 
-/// The session's end: asks the run loop for a take, and watches how many
-/// reports wait unread.
 #[derive(Debug, Clone)]
 pub struct ChildReportsHandle {
     pub(crate) take_tx: mpsc::UnboundedSender<TakeChildReportsRequest>,
     pub waiting_rx: watch::Receiver<usize>,
 }
 
-/// The run loop's end.
 #[derive(Debug)]
 pub struct ChildReportsLoopEnd {
     pub take_rx: mpsc::UnboundedReceiver<TakeChildReportsRequest>,
-    /// Takes whose withdraws have all answered, for the run loop to settle.
     pub settled_rx: mpsc::UnboundedReceiver<WithdrawnReports>,
     pub settled_tx: mpsc::UnboundedSender<WithdrawnReports>,
     waiting_tx: watch::Sender<usize>,
 }
 
-/// The reports one take withdrew from the driver. They stay owed in the ledger
-/// until `settle_take` hands them to the caller or sends them again.
 #[derive(Debug)]
 pub struct WithdrawnReports {
     pub request: TakeChildReportsRequest,
@@ -74,7 +58,7 @@ pub fn child_reports_channel() -> (ChildReportsHandle, ChildReportsLoopEnd) {
 }
 
 impl ChildReportsLoopEnd {
-    /// Publish how many reports `inputs` holds unread. Call after every
+    /// INVARIANT: Publish how many reports `inputs` holds unread. Call after every
     /// ledger change.
     pub fn publish(&self, count: usize) {
         self.waiting_tx
@@ -82,13 +66,9 @@ impl ChildReportsLoopEnd {
     }
 }
 
-/// How long a take waits for the run loop and the driver. Both answer at once;
-/// the slack covers a run loop busy with another event.
 const TAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl LucidosEngine {
-    /// Take every child report the thread's agent has not read, oldest first.
-    /// Empty when no live session holds one.
     pub async fn take_child_reports(
         &self,
         thread_id: Uuid,
@@ -119,8 +99,6 @@ impl LucidosEngine {
         }
     }
 
-    /// How many child reports wait unread on the thread's live session, as a
-    /// watch. `None` when no live session runs.
     pub async fn child_reports_waiting(&self, thread_id: Uuid) -> Option<watch::Receiver<usize>> {
         self.child_reports_handle(thread_id)
             .await

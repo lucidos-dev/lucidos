@@ -1,15 +1,3 @@
-//! `ContextCaptured` for an *auxiliary model call*, and where it lands.
-//!
-//! An auxiliary model call is one that is not an agent's turn: a thread title,
-//! an image description, a memory call, an image generation, a typed judgment,
-//! or a call an app made through the proxy. Each costs real tokens, so each
-//! emits a capture and token accounting stops undercounting.
-//!
-//! This module builds every one. It pairs [`ContextProducer::Auxiliary`] with
-//! the purpose, so the two cannot disagree. `core::aux_context_backfill`
-//! reuses it to write a reconstructed row in the same shape. The calls that
-//! emit them live in the parent module, the model call service.
-
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 use crate::engine::{ApiUsage, ContextPurpose};
@@ -22,8 +10,6 @@ use crate::engine::thread_events::aux_capture::auxiliary_capture;
 pub(crate) use crate::engine::thread_events::aux_capture::auxiliary_capture_detailed;
 pub use crate::engine::thread_events::aux_capture::CallDetail;
 
-/// The `ModelCallFailed` for one failed call. It holds facts only, never the
-/// provider's message.
 pub(crate) fn model_call_failed(purpose: ContextPurpose, failed: &CallFailed<'_>) -> ThreadEvent {
     ThreadEvent::ModelCallFailed {
         model: failed.model.to_string(),
@@ -38,29 +24,16 @@ pub(crate) fn model_call_failed(purpose: ContextPurpose, failed: &CallFailed<'_>
     }
 }
 
-/// The usage a provider response reported. `None` when it named no tokens in
-/// either direction, since a zeroed block would read as a call that cost
-/// nothing. A zero prompt with output is kept: a local server answering from
-/// its KV cache reports exactly that.
 pub(crate) fn usage_from_response(response: &LlmResponse) -> Option<ApiUsage> {
     response
         .usage
         .filter(|u| u.input_tokens > 0 || u.output_tokens > 0)
 }
 
-/// `usage` unless it names no prompt tokens. A judgment backend reports an
-/// absent prompt count as zero. Every judgment has a prompt, so zero is where
-/// a report of nothing is drawn.
 fn billed(usage: Option<ApiUsage>) -> Option<ApiUsage> {
     usage.filter(|u| u.input_tokens > 0)
 }
 
-/// The usage block for an image call, from what the image provider reported.
-///
-/// `None` when it reported no input tokens, which is Imagen: it prices per
-/// image, so a zeroed block would read as a call that cost nothing. Image
-/// endpoints have no prompt cache, so both cache counters are zero.
-/// `modality` stays `None`: these endpoints report one total per direction.
 pub(crate) fn usage_from_image(
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
@@ -74,29 +47,15 @@ pub(crate) fn usage_from_image(
     })
 }
 
-/// The thread auxiliary captures land on, and the job they belong to.
-///
-/// **Every capture lands on a thread.** A call made for a thread records
-/// there. A call no thread caused records on the workspace's home thread
-/// (ADR 0242): the compactor on an artifact leaf, the memory indexer on an
-/// artifact, a `find` from outside any thread. Home never ends and nothing
-/// can delete it. So the row has a stable place.
-///
-/// Owns its `EventBus` clone so a spawned task can hold one. Image
-/// description and title generation both run detached from the turn.
 #[derive(Clone)]
 pub struct AuxCapture {
     sink: Sink,
-    /// `None` records on the home thread.
     thread_id: Option<Uuid>,
     purpose: ContextPurpose,
-    /// When each provider call must have answered. See [`Self::until`].
     deadline: Option<tokio::time::Instant>,
-    /// The trigger whose fire made the call. See [`Self::for_trigger_fire`].
     emitting_trigger_id: Option<String>,
 }
 
-/// Where a capture goes. Only a test can make one that goes nowhere.
 #[derive(Clone)]
 enum Sink {
     Bus(EventBus),
@@ -109,7 +68,6 @@ impl AuxCapture {
         Self::for_thread_or_home(bus, Some(thread_id), purpose)
     }
 
-    /// Records on `thread_id`, or on the home thread when there is none.
     pub fn for_thread_or_home(
         bus: &EventBus,
         thread_id: Option<Uuid>,
@@ -124,7 +82,7 @@ impl AuxCapture {
         }
     }
 
-    /// This capture, with each provider call bounded by `deadline`. The bound
+    /// INVARIANT: This capture, with each provider call bounded by `deadline`. The bound
     /// covers the call alone: a call that answered in time keeps its answer
     /// and its row, however long the record then takes.
     pub fn until(&self, deadline: tokio::time::Instant) -> Self {
@@ -134,7 +92,7 @@ impl AuxCapture {
         }
     }
 
-    /// This capture, with its rows stamped as `trigger`'s fire. The record
+    /// INVARIANT: This capture, with its rows stamped as `trigger`'s fire. The record
     /// runs on its own task, which the fire's ambient marker never reaches.
     /// So a caller that knows the fire states it here.
     pub fn for_trigger_fire(self, trigger: Option<String>) -> Self {
@@ -144,8 +102,6 @@ impl AuxCapture {
         }
     }
 
-    /// A capture that records nothing, for a test that drives a model call
-    /// with no database behind it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn discarding(purpose: ContextPurpose) -> Self {
         Self {
@@ -157,7 +113,7 @@ impl AuxCapture {
         }
     }
 
-    /// Emit one row on its thread.
+    /// INVARIANT: Emit one row on its thread.
     ///
     /// The emit runs as its own task, which this call awaits. A caller that
     /// a timeout or a cancel drops mid-record leaves it running. So a deadline
@@ -203,14 +159,11 @@ impl AuxCapture {
         }
     }
 
-    /// Record spend reported outside a provider call: a voice talker turn, a
-    /// coding agent's side question, a call the proxy forwarded.
     pub async fn record_usage(&self, model: &str, request_chars: usize, usage: Option<ApiUsage>) {
         self.record_usage_detailed(model, request_chars, usage, CallDetail::default())
             .await;
     }
 
-    /// [`Self::record_usage`], with what the caller knows about the call.
     pub async fn record_usage_detailed(
         &self,
         model: &str,
@@ -245,7 +198,6 @@ impl CostSink for AuxCapture {
         }
     }
 
-    /// One row per call, before its caller reads the answer.
     async fn record(&self, cost: CallCost<'_>) {
         let detail = CallDetail::of(&cost);
         let usage = match cost.reported {
@@ -291,8 +243,6 @@ mod tests {
         }
     }
 
-    /// The pairing this module exists to guarantee. A `main_llm` row carrying
-    /// a title purpose would file background spend under the agent's line.
     #[test]
     fn every_purpose_pairs_with_the_auxiliary_producer() {
         for &purpose in crate::engine::aux_purpose::ALL_PURPOSES {
@@ -306,8 +256,6 @@ mod tests {
         }
     }
 
-    /// The section is what keeps `ContextCaptured`'s documented invariant
-    /// true: the sections sum to the chars behind the headline estimate.
     #[test]
     fn the_single_section_accounts_for_the_whole_estimate() {
         let event = auxiliary_capture(ContextPurpose::Title, "gpt-5.4", 2500, None, false);
@@ -335,8 +283,6 @@ mod tests {
         assert_eq!(*context_window, 0, "an aux call spends against no budget");
     }
 
-    /// The usage block carries every field that says how long the write lives.
-    /// So a capture's TTL is the one the response reported.
     #[test]
     fn the_usage_carries_the_write_split_and_requested_ttl() {
         use crate::engine::cache_ttl::{CacheLifetime, CacheTtl};
@@ -383,8 +329,6 @@ mod tests {
         assert_eq!(CacheTtl::of_write(&usage_of(base)), CacheTtl::Unknown);
     }
 
-    /// A provider that reports no usage, or only zero counts, yields no usage
-    /// block. A zero block would read as a free call.
     #[test]
     fn a_provider_reporting_nothing_yields_no_usage() {
         assert!(usage_from_response(&LlmResponse::default()).is_none());
@@ -395,7 +339,6 @@ mod tests {
         assert!(usage_from_response(&zeroed).is_none());
     }
 
-    /// A zero prompt with output still bills its output tokens.
     #[test]
     fn a_zero_prompt_with_output_keeps_its_usage() {
         let response = LlmResponse {
@@ -411,8 +354,6 @@ mod tests {
         );
     }
 
-    /// OpenAI's image endpoints report tokens, so an image call is accounted
-    /// in the same units as every other row.
     #[test]
     fn an_image_provider_that_reports_tokens_yields_usage() {
         let usage = usage_from_image(Some(1_536), Some(4_160)).expect("usage present");
@@ -424,15 +365,11 @@ mod tests {
         );
     }
 
-    /// Imagen prices per image and reports nothing. The row is still emitted
-    /// by the caller, but it must not claim a zero-token call.
     #[test]
     fn an_image_provider_that_reports_nothing_yields_no_usage() {
         assert!(usage_from_image(None, None).is_none());
     }
 
-    /// A backend that reported nothing must not read as a free call. The wire
-    /// gives an absent count as zero, so zero is where that line is drawn.
     #[test]
     fn a_judgment_reporting_nothing_yields_no_usage() {
         assert!(billed(None).is_none());

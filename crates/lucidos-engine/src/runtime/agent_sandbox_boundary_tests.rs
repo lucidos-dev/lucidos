@@ -1,7 +1,6 @@
 use crate::runtime::agent_sandbox::Sandbox;
 use lucidos_agent_sandbox::Policy;
 
-/// A head grant inside an open workspace cannot open a symlink into hidden storage.
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
@@ -60,9 +59,6 @@ async fn workspace_carve_out_cannot_follow_links_before_or_after_a_grant() {
 }
 
 mod guard_tests {
-    /// The owner's condition: the confinement run is the one thing that runs
-    /// outside the sandbox. One constructor builds that mode, and one production
-    /// caller uses it.
     #[test]
     fn the_confinement_route_is_the_only_bare_spawn() {
         let sources = crate::test_support::source_scan::production_sources();
@@ -90,22 +86,16 @@ mod guard_tests {
         );
     }
 
-    /// Every covered spawn site (decision 6 of
-    /// `docs/plans/2026-11-10-os-sandbox-for-agent-subprocesses.md`) builds its
-    /// child from a [`Sandbox`]. A raw command in one of them is the hole this
-    /// pins shut. Each allowed raw command names why it runs no agent code.
     #[test]
     fn every_covered_spawn_site_builds_from_a_sandbox() {
         use crate::test_support::source_scan::{engine_source, read_production_source};
         let covered: [(&str, &[&str]); 12] = [
             ("engine/tools/bash.rs", &[]),
-            // `ps` reads a sidecar's pid before any agent code runs.
             (
                 "engine/frontend_preview.rs",
                 &["std::process::Command::new(\"ps\")"],
             ),
             ("engine/bash_background.rs", &[]),
-            // The venv is made by the system python, before any agent code.
             (
                 "runtime/python.rs",
                 &["tokio::process::Command::new(\"python3\")"],
@@ -115,7 +105,6 @@ mod guard_tests {
             ("engine/agent_session/background_task.rs", &[]),
             ("mcp/client.rs", &[]),
             ("runtime/claude_code.rs", &[]),
-            // Never spawned: it only collects the env the turns re-apply.
             (
                 "runtime/codex.rs",
                 &["tokio::process::Command::new(\"true\")"],
@@ -145,4 +134,66 @@ mod guard_tests {
             );
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn a_script_that_survives_a_refused_write_names_the_folder() {
+    if let lucidos_agent_sandbox::Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
+        panic!("the real sandbox is unavailable: {why}");
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix("survived-refusal-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let outside = root.join("clips");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let sandbox = Sandbox::enforced_for_test(Policy {
+        write_scope: Some(vec![workspace.clone(), std::path::PathBuf::from("/dev")]),
+        ..Default::default()
+    });
+    let script = workspace.join("cues.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "echo cue > '{}' || echo 'skipped a cue'\necho done\n",
+            outside.join("cue.mp3").display()
+        ),
+    )
+    .unwrap();
+    let run = crate::engine::engine_impl::execute_shell_script(
+        &sandbox,
+        &script,
+        &workspace,
+        Vec::new(),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .expect("the script caught the refusal and exited 0");
+    assert!(run.stdout.contains("skipped a cue"), "{}", run.stdout);
+    assert!(!outside.join("cue.mp3").exists());
+    let evidence = run
+        .refusal_evidence
+        .expect("a trigger write scope keeps evidence");
+    let grant = crate::triggers::folder_grant::folder_refusal(&sandbox, &workspace, &evidence)
+        .unwrap_or_else(|| panic!("the evidence names no grantable folder: {evidence}"));
+    assert_eq!(grant.folder, outside);
+
+    let unscoped = Sandbox::unsandboxed();
+    let run = crate::engine::engine_impl::execute_shell_script(
+        &unscoped,
+        &script,
+        &workspace,
+        Vec::new(),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert!(
+        run.refusal_evidence.is_none(),
+        "no write scope, no evidence"
+    );
 }

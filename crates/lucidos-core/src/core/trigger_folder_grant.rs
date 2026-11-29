@@ -105,6 +105,17 @@ mod tests {
     }
 
     #[test]
+    fn an_incidental_refusal_never_shadows_a_grantable_folder() {
+        let outside = outside();
+        let diagnostic = format!(
+            "sh: {}: Operation not permitted\nSandbox refused a write to /dev/dtracehelper",
+            outside.folder.join("cue.mp3").display()
+        );
+        let grant = folder_refusal(&outside.sandbox, &outside.workspace, &diagnostic).unwrap();
+        assert_eq!(grant.folder, outside.folder);
+    }
+
+    #[test]
     fn a_folder_the_engine_can_write_gets_a_card() {
         let outside = outside();
         let grant = refused(&outside, &outside.folder.join("new")).unwrap();
@@ -154,6 +165,8 @@ mod tests {
     }
 }
 
+/// The newest refused write in `diagnostic` that a folder grant could allow.
+/// A refusal of an incidental path, such as a hidden one, never shadows it.
 pub fn folder_refusal(
     sandbox: &super::agent_sandbox::Sandbox,
     workspace: &Path,
@@ -164,7 +177,19 @@ pub fn folder_refusal(
     }
     let policy = sandbox.policy_for_execution(workspace).resolved();
     let roots = policy.write_scope.as_ref()?;
-    let path = lucidos_agent_sandbox::write_refusal::refused_path(diagnostic)?;
+    diagnostic
+        .lines()
+        .rev()
+        .filter_map(lucidos_agent_sandbox::write_refusal::refused_path)
+        .find_map(|path| grantable_folder(&policy, roots, workspace, path))
+}
+
+fn grantable_folder(
+    policy: &lucidos_agent_sandbox::Policy,
+    roots: &[std::path::PathBuf],
+    workspace: &Path,
+    path: &Path,
+) -> Option<TriggerFolderGrant> {
     if policy.hides_resolved(path) {
         return None;
     }

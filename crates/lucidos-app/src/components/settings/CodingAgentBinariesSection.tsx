@@ -1,31 +1,25 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { showToast } from '../../store/store';
-import { getCodingAgentBinaries, setPreference, deletePreference } from '../../api/client';
-import type { AgentBinaryStatus } from '../../api/types';
+import { AGENT_CATALOG, type AgentCatalogEntry } from '@lucidos/agent-catalog';
+import { AgentBinaryPath } from './AgentBinaryPath';
+import { PiBinaryRow } from './PiBinaryRow';
+import { useCallback, useRef, useState } from 'preact/hooks';
+import { getCodingAgentBinaries } from '../../api/client';
+import type { AgentBinariesResponse, AgentBinaryStatus } from '../../api/types';
 import { useLoadableFetch } from '../../hooks/useLoadableFetch';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
-import { errorDetail } from '../../utils/errorDetail';
 import { LoadableError } from '../shared/LoadableError';
 import { Explainer } from '../shared/Explainer';
 import { LoadingFade } from '../shared/LoadingFade';
-import { ListSkeletonOf, SkBlock, SkText } from '../shared/Skeleton';
+import { ListSkeletonOf, SkText } from '../shared/Skeleton';
 
-const AGENTS = [
-  {
-    key: 'claude_code',
-    label: 'Claude Code',
-    binary: 'claude',
-    pref: 'coding_agent_claude_path',
-  },
-  {
-    key: 'codex',
-    label: 'Codex',
-    binary: 'codex',
-    pref: 'coding_agent_codex_path',
-  },
-] as const;
+export const UNMANAGED_BINARY_AGENTS: readonly AgentCatalogEntry[] = AGENT_CATALOG.filter(
+  (agent) => !agent.capabilities.supports_managed_install,
+);
 
-type AgentKey = (typeof AGENTS)[number]['key'];
+export const MANAGED_BINARY_AGENTS: readonly AgentCatalogEntry[] = AGENT_CATALOG.filter(
+  (agent) => agent.capabilities.supports_managed_install,
+);
+
+type UnmanagedBinaryKey = keyof AgentBinariesResponse;
 
 export function binaryStatusLine(s: AgentBinaryStatus, binary: string): string {
   switch (s.source) {
@@ -53,102 +47,29 @@ function AgentRow({
   status,
   onChanged = () => {},
 }: {
-  agent: (typeof AGENTS)[number];
+  agent: AgentCatalogEntry;
   status?: AgentBinaryStatus;
   onChanged?: () => void;
 }) {
-  const stored = status ? storedOverride(status) : '';
-  const [input, setInput] = useState(stored);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    setInput(stored);
-  }, [stored]);
-
-  const save = useCallback(async () => {
-    const value = input.trim();
-    if (!value) return;
-    setBusy(true);
-    try {
-      const result = await setPreference(agent.pref, value);
-      if (!result.success) {
-        showToast(result.error || `Failed to save ${agent.label} path`, 'error');
-        return;
-      }
-      showToast(`${agent.label} path saved — applies to new sessions`, 'success');
-      onChanged();
-    } catch (e) {
-      showToast(`Failed to save ${agent.label} path: ${errorDetail(e)}`, 'error');
-    } finally {
-      setBusy(false);
-    }
-  }, [agent, input, onChanged]);
-
-  const clear = useCallback(async () => {
-    setBusy(true);
-    try {
-      const result = await deletePreference(agent.pref);
-      if (!result.success) {
-        showToast(result.error || `Failed to clear ${agent.label} path`, 'error');
-        return;
-      }
-      showToast(`${agent.label} path cleared — auto-detecting again`, 'success');
-      onChanged();
-    } catch (e) {
-      showToast(`Failed to clear ${agent.label} path: ${errorDetail(e)}`, 'error');
-    } finally {
-      setBusy(false);
-    }
-  }, [agent, onChanged]);
-
-  const trimmed = input.trim();
-  const dirty = trimmed !== stored;
   const broken = status?.source === 'override' && !status.valid;
   const missing = status?.source === 'not-found';
   const version = status ? binaryVersionLabel(status) : '';
   return (
     <div class="list-row repo-add-form">
       <div class="list-row-info" style={{ gap: '0.5rem' }}>
-        <div class="title">{agent.label}</div>
+        <div class="title">{agent.displayName}</div>
         {status ? (
           <div
             class={`list-row-details${broken || missing ? ' error-text' : ''}`}
             data-role="agent-binary-status"
           >
             {version && <span data-role="agent-binary-version">{version}</span>}
-            <span>{binaryStatusLine(status, agent.binary)}</span>
+            <span>{binaryStatusLine(status, agent.binaryName)}</span>
           </div>
         ) : <SkText class="list-row-details" as="div" w="9rem" />}
-        <div class="coding-agent-row-controls">
-          <SkBlock w="100%" h="2rem" round>
-            <input
-              class="device-name-input"
-              type="text"
-              placeholder={status?.path ?? `/path/to/${agent.binary}`}
-              value={input}
-              onInput={(e) => setInput((e.target as HTMLInputElement).value)}
-            />
-          </SkBlock>
-          <div class="list-row-actions">
-            <SkBlock w="3.5rem" h="2rem" round>
-              <button
-                class="action-btn action-btn-confirm"
-                disabled={busy || !dirty || !trimmed}
-                onClick={save}
-              >
-                Save
-              </button>
-            </SkBlock>
-            <SkBlock w="3.75rem" h="2rem" round>
-              <button
-                class="action-btn action-btn-danger"
-                disabled={busy || !stored}
-                onClick={clear}
-              >
-                Clear
-              </button>
-            </SkBlock>
-          </div>
-        </div>
+        <AgentBinaryPath pref={agent.prefs.binaryPath} label={agent.displayName}
+          stored={status ? storedOverride(status) : ''}
+          placeholder={status?.path ?? `/path/to/${agent.binaryName}`} onChanged={onChanged} />
       </div>
     </div>
   );
@@ -178,17 +99,20 @@ export function CodingAgentBinariesSection() {
     return (
       <LoadingFade
         showSkeleton={showLoading}
-        skeleton={<ListSkeletonOf count={AGENTS.length} containerClass="list-rows" row={(i) => <AgentRow agent={AGENTS[i]!} />} />}
+        skeleton={<ListSkeletonOf count={UNMANAGED_BINARY_AGENTS.length} containerClass="list-rows" row={(i) => <AgentRow agent={UNMANAGED_BINARY_AGENTS[i]!} />} />}
       >
         {info.status === 'loaded' && (
           <div class="list-rows">
-            {AGENTS.map((agent) => (
+            {UNMANAGED_BINARY_AGENTS.map((agent) => (
               <AgentRow
-                key={agent.key}
+                key={agent.id}
                 agent={agent}
-                status={info.data[agent.key as AgentKey]}
+                status={info.data[agent.statusKey as UnmanagedBinaryKey]}
                 onChanged={reload}
               />
+            ))}
+            {MANAGED_BINARY_AGENTS.map((agent) => (
+              <PiBinaryRow key={agent.id} agent={agent} refresh={refresh} />
             ))}
           </div>
         )}
@@ -202,7 +126,7 @@ export function CodingAgentBinariesSection() {
         Binaries
         <Explainer title="Binaries">
           <p>
-            Which <code>claude</code> / <code>codex</code> binary coding-agent threads run.
+            Which binaries coding-agent threads run.
           </p>
           <p>
             Auto-detection covers the native installers, Homebrew, and PATH; set an

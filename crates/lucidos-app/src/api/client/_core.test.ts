@@ -169,7 +169,15 @@ describe('a failed response never surfaces its body', () => {
 
     expect(err.reason).toBe('No extraction provider available');
     expect(err.message).not.toContain('\n');
+    expect(err.body).toBeUndefined();
     expect(err.bootSplash).toBe(false);
+  });
+
+  it('distinguishes a JSON null body from text that did not parse', async () => {
+    const err = await reject(new Response('null', { status: 409, statusText: '' }));
+
+    expect(err.body).toBeNull();
+    expect(err.reason).toBe('HTTP 409');
   });
 
   it('clamps a plain-text body that is one very long line', async () => {

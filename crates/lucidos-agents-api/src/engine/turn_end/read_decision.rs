@@ -30,6 +30,13 @@ macro_rules! must_see_criteria {
     };
 }
 
+macro_rules! open_card_rule {
+    () => {
+        "On its own, a decision that an open card in this workspace already asks is a no. Blocked \
+         lists the thread that holds that question or permission card"
+    };
+}
+
 macro_rules! parent_acts_read_guidance {
     () => {
         concat!(
@@ -38,6 +45,8 @@ macro_rules! parent_acts_read_guidance {
              a review verdict) is a no, because your parent carries the read. That replaces the yes \
              for an answer and no change. Your parent asks the user for any approval. Say yes only for ",
             must_see_criteria!(),
+            ". ",
+            open_card_rule!(),
             ". A turn the user opens in this thread is answered as usual."
         )
     };
@@ -80,7 +89,9 @@ pub(crate) const READ_DECISION_INSTRUCTIONS: &str = concat!(
     When a closing note says the parent agent acts on this reply now, a routine result for it \
     is not worth the user's read. It is still worth reading when it holds ",
     must_see_criteria!(),
-    ". The parent agent seeing it does not make it the parent's to settle.\n\n\
+    ". The parent agent seeing it does not make it the parent's to settle.\n\n",
+    open_card_rule!(),
+    ". A reply that points the user at such a card is not worth reading for that reason.\n\n\
     When a closing note says the turn already sent the user a notification, the reply is not \
     worth reading. The notification is how the user hears, and they do not need both. The one \
     exception is a failure the notification does not mention."
@@ -88,8 +99,8 @@ pub(crate) const READ_DECISION_INSTRUCTIONS: &str = concat!(
 
 const READ_YES: &str = "The reply holds findings, research, an answer to the user's question, \
     a draft they asked for, a new finding from a trigger run that the user would otherwise \
-    miss, a failure, or a decision only the user can make. Also yes when the user said they would read \
-    it later.";
+    miss, a failure, or a decision only the user can make that no open question or permission card asks. \
+    Also yes when the user said they would read it later.";
 
 const READ_NO: &str = "The reply only confirms or carries out what the user just said or \
     picked. Also no for small talk, an acknowledgement, a plain \"done\", a run that found \
@@ -98,7 +109,9 @@ const READ_NO: &str = "The reply only confirms or carries out what the user just
     wrong, counts commits and files, or names a step such as a restart. Such a reply is a yes \
     only when it also holds a failure, a finding beyond the change, or a decision for the user. \
     Also no when a closing note says the turn already sent the user a notification, unless the \
-    reply holds a failure the notification does not mention.";
+    reply holds a failure the notification does not mention. Also no when the reply's only \
+    decision for the user is one an open question or permission card asks, here or in another \
+    thread of this workspace.";
 
 const MESSAGE_BYTES: usize = 4_000;
 const REPLY_BYTES: usize = 8_000;
@@ -419,7 +432,8 @@ pub(crate) async fn coding_agent_turn_read(
                         AND e.event_type = 'ResponseGenerated' AND e.sequence > turn_start.seq \
                       ORDER BY e.sequence DESC LIMIT 1) AS reply, \
                     COALESCE((SELECT change_replaces_read_request( \
-                                       t.coding_agent_change_state, t.coding_agent_unproposed_reason) \
+                                       t.coding_agent_change_state, t.coding_agent_unproposed_reason, \
+                                       t.coding_agent_integrated) \
                                 FROM thread_summaries t WHERE t.thread_id = $1::uuid), FALSE) \
                         AS change_replaces_read_request, \
                     (SELECT CASE WHEN e.event_type = 'SessionHandedOff' \
@@ -654,7 +668,9 @@ pub(crate) async fn record_forced_decision(
     });
     let reply_is_the_users = async { turn.is_none_or(TurnRead::reply_is_the_users) };
     let parent_carries = parent_carries_read(pool, thread_id, decision, reply_is_the_users).await;
-    if let Err(e) = record_read_decision(bus, thread_id, decision, None, parent_carries).await {
+    if let Err(e) =
+        record_read_decision(bus, thread_id, decision, None, parent_carries.is_carried()).await
+    {
         crate::log_legacy!(
             "[TurnEnd] Recording the read decision for thread {} failed: {}",
             thread_id,
@@ -664,22 +680,49 @@ pub(crate) async fn record_forced_decision(
     decision
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReadCarry {
+    None,
+    ParentReport,
+    Integrated,
+}
+
+impl ReadCarry {
+    pub(crate) fn is_carried(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) fn is_integrated(self) -> bool {
+        matches!(self, Self::Integrated)
+    }
+}
+
 pub(crate) async fn parent_carries_read(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     decision: ReadDecision,
     reply_is_the_users: impl std::future::Future<Output = bool>,
-) -> bool {
+) -> ReadCarry {
     match decision {
         ReadDecision::Requested => {
-            WakeDuty::of_thread(pool, thread_id).await.parent_acts()
+            if crate::engine::integrated::thread_is_integrated(pool, thread_id).await {
+                if !reply_is_the_users.await {
+                    return ReadCarry::Integrated;
+                }
+            } else if WakeDuty::of_thread(pool, thread_id).await.parent_acts()
                 && unseen_request(pool, thread_id).await != UnseenRequest::Users
                 && !reply_is_the_users.await
+            {
+                return ReadCarry::ParentReport;
+            }
         }
         ReadDecision::NotRequested => {
-            unseen_request(pool, thread_id).await == UnseenRequest::ParentReport
+            if unseen_request(pool, thread_id).await == UnseenRequest::ParentReport {
+                return ReadCarry::ParentReport;
+            }
         }
     }
+    ReadCarry::None
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -713,6 +756,8 @@ const UNSEEN_PARENT_REPORT_SQL: &str = "\
     SELECT COALESCE(( \
              SELECT (e.payload->>'parent_report')::boolean FROM events e \
               WHERE e.thread_id = $1 AND e.event_type = 'ThreadReadRequested' \
+                AND NOT (thread_summaries.coding_agent_integrated \
+                         AND COALESCE((e.payload->>'parent_report')::boolean, FALSE)) \
               ORDER BY e.sequence DESC LIMIT 1), FALSE) \
       FROM thread_summaries WHERE thread_id = $1 AND read_requested";
 
@@ -812,10 +857,15 @@ pub(crate) impl crate::engine::LucidosEngine {
         let reply_is_the_users = opening.reply_is_the_users(&self.pool, thread_id);
         let parent_carries =
             parent_carries_read(&self.pool, thread_id, decision, reply_is_the_users).await;
-        record_agent_read_decision(&self.event_bus, thread_id, decision, parent_carries)
-            .await
-            .map_err(|e| format!("Error: recording the read decision failed: {e}"))?;
-        Ok((true, decision.ack()))
+        record_agent_read_decision(
+            &self.event_bus,
+            thread_id,
+            decision,
+            parent_carries.is_carried(),
+        )
+        .await
+        .map_err(|e| format!("Error: recording the read decision failed: {e}"))?;
+        Ok((true, decision.ack(parent_carries.is_integrated())))
     }
 
     /// INVARIANT: The chat turn end's gate, just before `ResponseGenerated`: force the

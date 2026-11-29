@@ -121,6 +121,19 @@ async fn trusted_pairing_falls_back_to_as_shell_when_bs_shell_fails() {
 }
 
 #[tokio::test]
+async fn trusted_pairing_can_fall_back_after_a_successful_preflight() {
+    let p = trusted(true).await;
+    let preflight = p.device_get("/dev@cloud/api/v1/health", &[]).await;
+    assert_eq!(preflight.status(), StatusCode::OK);
+    let response = p
+        .device_get("/dev@cloud/?preflight=1", &[("sec-fetch-dest", "document")])
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(body.contains(&meta(crate::server::PEER_CLIENT_UNAVAILABLE_META)));
+}
+
+#[tokio::test]
 async fn a_fallback_shell_loads_as_own_assets_that_b_lacks() {
     let p = trusted(true).await;
     let dir = p._dirs[2].path().to_path_buf();
@@ -196,4 +209,194 @@ fn the_client_reads_the_metas_the_gateway_stamps() {
         3,
         "every boot script scopes its keys"
     );
+}
+
+#[tokio::test]
+async fn preview_html_modules_and_hmr_cross_both_gateways() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let p = trusted(false).await;
+    let old = p.a.remote_gateways().list().remove(0);
+    let mut known = old.clone();
+    known.gateway_id = Some(p.b.gateway_id().into());
+    p.a.remote_gateways().replace(&old, known).unwrap();
+    let dir = test_engine::scratch();
+    let socket = dir.path().join(".lucidos/frontend-preview/vite.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let mut ws = crate::registry::Workspace::gateway_provisioned("dev".into(), "Dev".into(), 5173);
+    ws.dir = dir.path().to_str().unwrap().into();
+    p.b.register_for_test(ws);
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let key = lucidos_gateway_stamp::frontend_preview::key(p.b.gateway_id());
+    let base = format!("/~preview/{key}/dev/");
+    let expected = base.clone();
+    let upstream = tokio::spawn(async move {
+        for suffix in ["", "@vite/client", "?token=hmr"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            assert!(
+                head.starts_with(&format!("get {expected}{suffix} http/1.1")),
+                "{head}"
+            );
+            assert!(head.contains("x-forwarded-prefix: /dev@cloud/"), "{head}");
+            assert!(
+                !head.contains("cred-abc") && !head.contains("x-lucidos-"),
+                "{head}"
+            );
+            if suffix.starts_with('?') {
+                stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").await.unwrap();
+                let mut echo = [0; 4];
+                stream.read_exact(&mut echo).await.unwrap();
+                stream.write_all(&echo).await.unwrap();
+                let mut end = [0];
+                assert_eq!(stream.read(&mut end).await.unwrap(), 0);
+            } else {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 7\r\nSet-Cookie: forged=1\r\n\r\npreview").await.unwrap();
+            }
+        }
+    });
+    let check = async {
+        for suffix in ["", "@vite/client"] {
+            let response = p
+                .device_get(
+                    &format!("{base}{suffix}"),
+                    &[("x-forwarded-prefix", "/forged/")],
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|v| v.to_str().unwrap().contains("forged")));
+            assert_eq!(body_bytes(response).await, b"preview");
+        }
+        let a = serve_https(crate::server::gateway_router(p.a.clone()));
+        let origin = format!("https://localhost:{}", a.port());
+        let client = lucidos_local_token::client::client_builder()
+            .http1_only()
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("{origin}{base}?token=hmr"))
+            .header(header::COOKIE, p.cookie())
+            .header(header::ORIGIN, &origin)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut stream = response.upgrade().await.unwrap();
+        stream.write_all(b"echo").await.unwrap();
+        let mut echoed = [0; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"echo");
+        let leave =
+            p.a.peer_connection()
+                .request(
+                    &p.a.remote_gateways().list()[0],
+                    reqwest::Method::DELETE,
+                    &format!(
+                        "{GATEWAY_API_PREFIX}{}",
+                        crate::gateway_protocol::PAIRING_PATH
+                    ),
+                )
+                .unwrap()
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(leave.status(), StatusCode::NO_CONTENT);
+        let mut end = [0];
+        assert!(matches!(stream.read(&mut end).await, Ok(0) | Err(_)));
+        upstream.await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), check)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stopped_remote_preview_has_an_explanatory_page() {
+    let p = trusted(false).await;
+    let old = p.a.remote_gateways().list().remove(0);
+    let mut known = old.clone();
+    known.gateway_id = Some(p.b.gateway_id().into());
+    p.a.remote_gateways().replace(&old, known).unwrap();
+    let key = lucidos_gateway_stamp::frontend_preview::key(p.b.gateway_id());
+    let response = p.device_get(&format!("/~preview/{key}/dev/"), &[]).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(
+        body.contains("cloud") && body.contains("re-pair") && body.contains("running"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn old_peer_cannot_substitute_its_spa_for_a_preview() {
+    let p = trusted(false).await;
+    let old = p.a.remote_gateways().list().remove(0);
+    let mut known = old.clone();
+    known.gateway_id = Some(p.b.gateway_id().into());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let peer = serve_https(
+        axum::Router::new()
+            .route(
+                crate::peers::GATEWAY_HEALTH_PATH,
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"gateway_protocol": 1}))
+                }),
+            )
+            .fallback(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { B_SHELL }
+            }),
+    );
+    known.address = format!("https://localhost:{}", peer.port());
+    p.a.remote_gateways().replace(&old, known).unwrap();
+    let key = lucidos_gateway_stamp::frontend_preview::key(p.b.gateway_id());
+    let response = p.device_get(&format!("/~preview/{key}/dev/"), &[]).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(body.contains("update") && !body.contains("data-peer-client"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn received_preview_is_bound_to_the_local_key_workspace_and_device() {
+    let p = trusted(false).await;
+    let key = lucidos_gateway_stamp::frontend_preview::key(p.b.gateway_id());
+    for (path, expected) in [
+        (format!("/~preview/{key}/dev/"), StatusCode::UNAUTHORIZED),
+        (format!("/~preview/{key}/other/"), StatusCode::NOT_FOUND),
+        (
+            "/~preview/0123456789abcdef/dev/".into(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let headers = signed(
+            &claim("/dev@cloud/", chrono::Utc::now().timestamp(), None),
+            &p.credential,
+        );
+        let response =
+            p.a.peer_connection()
+                .request(
+                    &p.a.remote_gateways().list()[0],
+                    reqwest::Method::GET,
+                    &format!("{GATEWAY_API_PREFIX}{RELAY_PATH}/dev{path}"),
+                )
+                .unwrap()
+                .headers(headers)
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
+    }
+    assert!(p.seen.lock().unwrap().is_empty());
 }

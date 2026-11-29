@@ -35,16 +35,19 @@ export async function rereadAndMatch(ref: string): Promise<RepositoryMatch | { k
 export async function openRepoFileLink(
   target: RepoFileHrefTarget,
   source?: string,
-  open: (request: { file_path: string; line?: number; line_end?: number }) => void = (request) =>
-    handleNavigationRequest({ target: 'file', ...request }, { source }),
+  open?: (request: { file_path: string; line?: number; line_end?: number }) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const { locator, line, lineEnd } = target;
   const cached = repositories.value.status === 'loaded'
     ? matchRepository(repositories.value.data, locator.repoId)
     : null;
   const match = cached?.kind === 'found' ? cached : await rereadAndMatch(locator.repoId);
+  if (signal?.aborted) return;
   if (match.kind === 'found') {
-    open({ file_path: encodeRepoPath({ ...locator, repoId: match.repo.id }), line, line_end: lineEnd });
+    const request = { file_path: encodeRepoPath({ ...locator, repoId: match.repo.id }), line, line_end: lineEnd };
+    if (open) open(request);
+    else await handleNavigationRequest({ target: 'file', ...request }, signal ? { source, notificationSignal: signal } : { source });
     return;
   }
   const reason = match.kind === 'missing'

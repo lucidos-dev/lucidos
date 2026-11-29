@@ -1,28 +1,14 @@
-//! The compactor's adaptive concurrency: one *lane* per provider route.
-//!
-//! A lane holds at most `limit` model calls at once, and the limit follows
-//! AIMD, as TCP congestion control does. Each success adds `1 / limit`, so a
-//! full window of successes adds one call. A capacity failure halves it, once
-//! per window: a call that started before the last halving cannot halve it
-//! again, so one burst of rate limits counts once.
-//!
-//! An urgent call, for a live event, takes a freed permit before any backfill
-//! call does.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
-/// Calls a new lane allows at once, before it has learned anything.
 pub(crate) const START_LIMIT: usize = 64;
 
-/// Calls a lane allows at once at most.
 pub(crate) const MAX_LIMIT: usize = 128;
 
 const MIN_LIMIT: f64 = 1.0;
 
-/// Every lane the compactor has called through, by route.
 #[derive(Default)]
 pub(crate) struct Lanes {
     lanes: Mutex<HashMap<String, Arc<Lane>>>,
@@ -47,7 +33,6 @@ pub(crate) struct Lane {
 struct State {
     limit: f64,
     in_flight: usize,
-    /// Bumped by each halving. A permit from an older window cannot halve.
     window: u64,
     urgent_waiting: usize,
 }
@@ -75,7 +60,6 @@ impl Lane {
         }
     }
 
-    /// Wait for room, then hold one call's place until the permit drops.
     pub(crate) async fn acquire(self: &Arc<Self>, urgent: bool) -> Permit {
         let mut queued = urgent.then(|| UrgentWaiter::new(self));
         loop {
@@ -88,7 +72,6 @@ impl Lane {
                     state.in_flight += 1;
                     if let Some(waiter) = queued.take() {
                         waiter.served(&mut state);
-                        // A backfill call that saw this one waiting may fit now.
                         if state.has_room(false) {
                             self.freed.notify_waiters();
                         }
@@ -103,7 +86,6 @@ impl Lane {
         }
     }
 
-    /// The calls this lane allows at once now.
     #[cfg(test)]
     pub(crate) fn limit(&self) -> usize {
         self.state.lock().unwrap().cap()
@@ -115,7 +97,7 @@ impl Lane {
     }
 }
 
-/// Counts an urgent caller as waiting until it is served or gives up, so no
+/// INVARIANT: Counts an urgent caller as waiting until it is served or gives up, so no
 /// backfill call takes the permit it waits for.
 struct UrgentWaiter {
     lane: Arc<Lane>,
@@ -131,7 +113,7 @@ impl UrgentWaiter {
         }
     }
 
-    /// Called under the lane's lock, so the drop must not take it again.
+    /// INVARIANT: Called under the lane's lock, so the drop must not take it again.
     fn served(mut self, state: &mut State) {
         state.urgent_waiting -= 1;
         self.served = true;
@@ -147,22 +129,17 @@ impl Drop for UrgentWaiter {
     }
 }
 
-/// One call's place in a lane. Report how the call went, or drop it to say
-/// nothing about capacity.
 pub(crate) struct Permit {
     lane: Arc<Lane>,
     window: u64,
 }
 
 impl Permit {
-    /// The provider answered: grow the limit by one per full window.
     pub(crate) fn succeeded(self) {
         let mut state = self.lane.state.lock().unwrap();
         state.limit = (state.limit + 1.0 / state.limit).min(MAX_LIMIT as f64);
     }
 
-    /// The provider is out of capacity for us: halve the limit, unless a call
-    /// of this window already did.
     pub(crate) fn congested(self) {
         let mut state = self.lane.state.lock().unwrap();
         if state.window == self.window {
@@ -184,8 +161,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Whether `acquire` is still waiting after the runtime had a chance to
-    /// run it.
     async fn still_waiting<F: std::future::Future>(f: &mut std::pin::Pin<&mut F>) -> bool {
         tokio::time::timeout(Duration::from_millis(20), f.as_mut())
             .await
@@ -234,8 +209,6 @@ mod tests {
 
     #[tokio::test]
     async fn success_grows_the_limit_by_one_per_window_up_to_the_cap() {
-        // Each success adds 1 / limit as the limit grows, so a window of 8
-        // reaches just under 9 and the next success crosses it.
         let lane = Arc::new(Lane::new(8));
         for _ in 0..8 {
             lane.acquire(false).await.succeeded();

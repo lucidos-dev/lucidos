@@ -295,8 +295,9 @@ The apps a person makes are the strict version of it: an `index.html` and a
 to keep current, so one written today still opens in five years. The same test
 sorts a library from a platform, which is why the frontend's whole runtime
 dependency list is our own SDK plus Preact and its signals package, `marked`,
-`highlight.js`, and Tauri's JS bridge: a small library you could replace in an
-afternoon is a cost, a runtime you cannot leave is a landlord.
+DOMPurify, `highlight.js`, Mermaid, jsQR, xterm.js and its fit addon, and
+Tauri's JS bridge. Each is a library you could swap for another: a small
+library you can replace is a cost, a runtime you cannot leave is a landlord.
 
 **That principle is what makes "we own the fallback" payable.** A fallback is
 only worth claiming when it already exists and is already running, and here it

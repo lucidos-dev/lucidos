@@ -146,3 +146,19 @@ pub fn validate_slot(slot: &CustomSlot) -> Result<CustomSlot, String> {
         url: address.to_string(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_config_does_not_select_the_stable_feed() {
+        assert_eq!(parse_updates_toml("").address(), Ok(None));
+
+        let malformed = "[release_check]\nchannel = \"beta";
+        let wrong_type = "[release_check]\nenabled = \"yes\"\nchannel = \"beta\"";
+        for contents in [malformed, wrong_type] {
+            assert!(parse_updates_toml(contents).address().is_err());
+        }
+    }
+}

@@ -17,51 +17,68 @@ pub enum PairReply {
 pub struct PeerConnection {
     http: reqwest::Client,
     loopback: reqwest::Client,
+    upgrade_http: reqwest::Client,
+    upgrade_loopback: reqwest::Client,
 }
 
 impl PeerConnection {
     pub fn new() -> Result<Self, String> {
         let unavailable =
             |e: reqwest::Error| format!("could not start the remote gateway client: {e}");
-        let http = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(PEER_TIMEOUT)
-            .build()
-            .map_err(unavailable)?;
-        let loopback = lucidos_local_token::client::client_builder()
-            .connect_timeout(PEER_TIMEOUT)
-            .build()
-            .map_err(unavailable)?;
-        Ok(Self { http, loopback })
+        let http = || {
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(PEER_TIMEOUT)
+        };
+        let loopback =
+            || lucidos_local_token::client::client_builder().connect_timeout(PEER_TIMEOUT);
+        Ok(Self {
+            http: http().build().map_err(unavailable)?,
+            loopback: loopback().build().map_err(unavailable)?,
+            upgrade_http: http().http1_only().build().map_err(unavailable)?,
+            upgrade_loopback: loopback().http1_only().build().map_err(unavailable)?,
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn trusting_loopback_root(root_pem: &str) -> Result<Self, String> {
         let mut connection = Self::new()?;
-        connection.loopback = reqwest::Client::builder()
-            .no_proxy()
-            .use_rustls_tls()
-            .tls_built_in_root_certs(false)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(PEER_TIMEOUT)
-            .add_root_certificate(
-                reqwest::Certificate::from_pem(root_pem.as_bytes()).map_err(|e| e.to_string())?,
-            )
-            .build()
-            .map_err(|e| e.to_string())?;
+        let root =
+            reqwest::Certificate::from_pem(root_pem.as_bytes()).map_err(|e| e.to_string())?;
+        let loopback = || {
+            reqwest::Client::builder()
+                .no_proxy()
+                .use_rustls_tls()
+                .tls_built_in_root_certs(false)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(PEER_TIMEOUT)
+                .add_root_certificate(root.clone())
+        };
+        connection.loopback = loopback().build().map_err(|e| e.to_string())?;
+        connection.upgrade_loopback = loopback().http1_only().build().map_err(|e| e.to_string())?;
         Ok(connection)
     }
 
-    fn endpoint(&self, origin: &str) -> (reqwest::Client, String) {
+    fn endpoint(&self, origin: &str, upgrade: bool) -> (reqwest::Client, String) {
         if crate::remote_gateways::is_loopback_origin(origin) {
             let https = match origin.strip_prefix("http://") {
                 Some(rest) => format!("https://{rest}"),
                 None => origin.to_string(),
             };
-            return (self.loopback.clone(), https);
+            let client = if upgrade {
+                &self.upgrade_loopback
+            } else {
+                &self.loopback
+            };
+            return (client.clone(), https);
         }
-        (self.http.clone(), origin.to_string())
+        let client = if upgrade {
+            &self.upgrade_http
+        } else {
+            &self.http
+        };
+        (client.clone(), origin.to_string())
     }
 
     pub(crate) fn return_request(
@@ -73,7 +90,7 @@ impl PeerConnection {
         if !path.starts_with('/') || path.starts_with("//") {
             return Err("A return request requires an origin-relative path.".into());
         }
-        let (client, origin) = self.endpoint(&origin);
+        let (client, origin) = self.endpoint(&origin, false);
         Ok(client.post(format!("{origin}{path}")))
     }
 
@@ -83,12 +100,32 @@ impl PeerConnection {
         method: reqwest::Method,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, String> {
+        self.gateway_request(gateway, method, path, false)
+    }
+
+    pub(crate) fn upgrade_request(
+        &self,
+        gateway: &RemoteGateway,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        Ok(self
+            .gateway_request(gateway, reqwest::Method::GET, path, true)?
+            .timeout(PEER_TIMEOUT))
+    }
+
+    fn gateway_request(
+        &self,
+        gateway: &RemoteGateway,
+        method: reqwest::Method,
+        path: &str,
+        upgrade: bool,
+    ) -> Result<reqwest::RequestBuilder, String> {
         if !path.starts_with('/') || path.starts_with("//") {
             return Err("a peer request needs an origin-relative path".into());
         }
         let credential = auth::sensitive_credential(&gateway.credential)
             .ok_or("the remote gateway credential is not a header value")?;
-        let (client, address) = self.endpoint(&gateway.address);
+        let (client, address) = self.endpoint(&gateway.address, upgrade);
         Ok(gateway.headers.apply(
             client
                 .request(method, format!("{address}{path}"))
@@ -117,7 +154,7 @@ impl PeerConnection {
         headers: &ExtraHeaders,
     ) -> Result<serde_json::Value, (crate::remote_workspaces::ReasonKind, String)> {
         use crate::remote_workspaces::ReasonKind;
-        let (client, called) = self.endpoint(origin);
+        let (client, called) = self.endpoint(origin, false);
         let mut response = headers
             .apply(client.get(format!("{called}{GATEWAY_HEALTH_PATH}")))
             .timeout(PEER_TIMEOUT)
@@ -179,7 +216,7 @@ impl PeerConnection {
         label: &str,
         headers: &ExtraHeaders,
     ) -> Result<PairReply, String> {
-        let (client, called) = self.endpoint(origin);
+        let (client, called) = self.endpoint(origin, false);
         let response = headers
             .apply(client.post(format!("{called}{GATEWAY_API_PREFIX}{PAIR_PATH}")))
             .timeout(PEER_TIMEOUT)

@@ -50,6 +50,7 @@ paths:
   - "scripts/check-mirror-pushers.sh"
   - "scripts/mirror-push-gate.sh"
   - "scripts/lib/check_mirror_pushers_test.sh"
+  - "scripts/lib/plan_archive.sh"
   # The Local publisher; see "Named update channels" below.
   - "scripts/publish-local-channel.sh"
   - "scripts/lib/local_channel*.sh"

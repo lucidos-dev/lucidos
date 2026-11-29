@@ -113,6 +113,18 @@ describe('SettingsView fragment landing', () => {
     expect(toasts.value).toEqual([]);
   });
 
+  it('cancels a pending landing on leaving the page, even if its anchor later appears', async () => {
+    await link('late-row');
+    await act(() => { settingsSubview.value = 'permissions'; });
+    const late = document.createElement('button');
+    late.dataset.searchAnchor = 'providers:late-row';
+    await act(() => { host.appendChild(late); });
+    await waitOut();
+    expect(scrolled).toEqual([]);
+    expect(toasts.value).toEqual([]);
+    expect(document.activeElement).not.toBe(late);
+  });
+
   it('reports a fragment that names no row, and names the page', async () => {
     await link('no-such-row');
     expect(toasts.value).toEqual([]);

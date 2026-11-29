@@ -393,7 +393,7 @@ ensure_workspace_running() {
     # The engine BUILD comes first, though: it writes the generated files the
     # frontend build reads (build_e2e_engine_once).
     local engine_running=""
-    if curl -sk "${PROTO}://localhost:${engine_port}/api/v1/health" >/dev/null 2>&1; then
+    if curl -fsk --max-time "${LUCIDOS_HEALTH_PROBE_TIMEOUT_S:-2}" "${PROTO}://localhost:${engine_port}/api/v1/health" >/dev/null 2>&1; then
         engine_running=1
     else
         build_e2e_engine_once || return 1

@@ -145,3 +145,21 @@ fn socket_exceptions_keep_resolved_spellings_without_opening_files() {
         assert!(profile(&policy).contains(&format!("(path-literal {})", quoted(socket))));
     }
 }
+
+#[test]
+fn a_folder_opened_read_only_inside_a_hidden_root_is_reopened_then_write_denied() {
+    let hidden = Policy {
+        hidden: vec!["/h/.lucidos/pi/profiles".into()],
+        read_only: vec!["/h/.lucidos/pi".into()],
+        ..Policy::default()
+    };
+    let text = profile(&hidden.open_read_only(Path::new("/h/.lucidos/pi/profiles/own")));
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    let hide = at("(deny file-read* file-write* (subpath \"/h/.lucidos/pi/profiles\"))");
+    let open = at("(allow file-read* file-write* (subpath \"/h/.lucidos/pi/profiles/own\"))");
+    let read_only = at("(deny file-write* (subpath \"/h/.lucidos/pi/profiles/own\"))");
+    assert!(hide < open && open < read_only);
+}

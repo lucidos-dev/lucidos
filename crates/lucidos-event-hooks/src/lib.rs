@@ -9,8 +9,9 @@ mod staged;
 pub use answer::HookAnswer;
 pub use asker::WorkspaceHookAsker;
 pub use input::HookInput;
+pub use lucidos_core::core::event_hooks::effective_timeout;
 pub use lucidos_core::core::event_hooks::{PendingEvent, Refusal, RefusalCause, ReturnedEvent};
-pub use runner::{effective_timeout, run_hook, Confinement};
+pub use runner::{run_hook, Confinement};
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -119,6 +120,26 @@ fn load(root: &Path, slug: String) -> HookListing {
     if let Err(problem) = check_script(&dir, &definition.script) {
         problems.push(problem);
     }
+    for (name, argument) in &definition.arguments {
+        if name.is_empty() || slugify_kebab(name) != *name {
+            problems.push(format!("arguments.{name}: use a kebab-case name."));
+        }
+        if argument.label.trim().is_empty() {
+            problems.push(format!("arguments.{name}: label must not be blank."));
+        }
+        if argument
+            .create_label
+            .as_ref()
+            .is_some_and(|label| label.trim().is_empty())
+        {
+            problems.push(format!("arguments.{name}: create_label must not be blank."));
+        }
+        if let Some(script) = &argument.choices_script {
+            if let Err(problem) = check_script(&dir, script) {
+                problems.push(format!("arguments.{name}.choices_script: {problem}"));
+            }
+        }
+    }
     if let Err(problem) = check_timeout(definition.timeout_secs) {
         problems.push(problem);
     }
@@ -178,6 +199,10 @@ fn hooked_event_kind(event_type: &str) -> Result<HookedEventKind, String> {
             "event_type: '{event_type}' records a hook's refusal, and no hook is asked \
              about what a hook caused."
         ));
+    }
+    use lucidos_core::core::event_hooks::{APPLY_CHECK_EVENT, PROPOSAL_CHECK_EVENT};
+    if matches!(event_type, PROPOSAL_CHECK_EVENT | APPLY_CHECK_EVENT) {
+        return Ok(HookedEventKind::Thread);
     }
     match validate_subscribable_event_type(event_type, SubscriptionSurface::Trigger) {
         Ok(SubscriptionVerdict::KnownThreadEvent) => Ok(HookedEventKind::Thread),

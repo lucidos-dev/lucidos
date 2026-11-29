@@ -675,6 +675,21 @@ mod tests {
         assert_eq!(session.units, FrameUnits::LogicalPoints);
         write(tmp.path(), &session);
         assert_eq!(read(tmp.path()), session);
+        assert_eq!(
+            read(tmp.path()),
+            session,
+            "reading does not consume the record"
+        );
+    }
+
+    #[test]
+    fn only_a_main_or_unlabelled_window_can_restore_as_main() {
+        let mut window = fresh("myws", None);
+        assert!(window.main_may_take());
+        window.label = Some(crate::app_window::MAIN_WINDOW_LABEL.into());
+        assert!(window.main_may_take());
+        window.label = Some("window-1".into());
+        assert!(!window.main_may_take());
     }
 
     #[test]

@@ -92,9 +92,13 @@ The answer settles the original thread as failed.
 }
 ```
 
-- `tier: 0`: a finished worktree (clean, branch at main HEAD, no pending change) removed. The background worker waits out a short grace window first. The Disk Usage page's recommended cleanup removes it at once, on the user's request.
-- `tier: 1`: build artifacts (`target/`, `node_modules/`, `.lucidos/cache/`) stripped from an idle worktree, which stays on disk. This happens, for example, an hour after its change was applied.
-- `tier: 2`: the entire worktree directory removed. That covers an archived thread's worktree, an hour after it idles; any uncommitted work there is committed on the thread's branch first. It also covers the 30-day idle sweep and *stranded* worktrees. A stranded worktree's git admin dir under `.git/worktrees/<name>` is gone, so git cannot act on it.
+- `tier: 0`: removes a finished worktree (clean, branch at main HEAD, no pending change).
+  The worker can remove it at soft pressure. Recommended cleanup in Disk Usage removes it on request.
+- `tier: 1`: strips build artifacts (`target/`, `node_modules/`, `.lucidos/cache/`) and keeps the worktree.
+  Under soft pressure, an inactive worktree needs no idle wait. On comfortable disk, an eligible thread can release artifacts after an hour.
+- `tier: 2`: removes the entire worktree. An archived thread can be reclaimed after an hour idle, or immediately at soft pressure.
+  The worker commits any uncommitted work to the thread's branch first. Tier 2 also covers the 30-day idle sweep and *stranded* worktrees.
+  A stranded worktree's git admin dir under `.git/worktrees/<name>` is gone, so git cannot act on it.
 
 Reclamation keeps the thread branch. The wire omits `branch_deleted` when it is false.
 Historical events can have `branch_deleted: true` if cleanup also dropped a fully merged branch.

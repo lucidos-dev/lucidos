@@ -36,6 +36,11 @@ The case people get wrong: **`ChildThreadCompleted` is queryable by an app today
 
 So the split is a Rust type distinction and a column value, never a storage boundary.
 
+`ThreadQueued`, `OrdinarySubmissionAccepted` and `DraftSubmissionAccepted`
+carry an optional `request.hook_args` map of names to selected string values.
+The queue restores it for the first-message event hook ask.
+`MessageReceived` keeps its existing payload.
+
 ## Today the scheduler uses a blocklist
 
 The scheduler forwards EventBus events to the trigger matcher. Each enum has
@@ -64,7 +69,7 @@ What works today (each line is one entry in a trigger's `on` list; full shape in
 
 - `event_type: UserQuestionAsked`: works. Typical use: "push me when a question is raised so I can answer from my phone." Pair `send_notification` with `tap: { kind: 'navigate', to: { target: 'thread', id: '<thread_id>', event_id: '<source_event_id>' } }` to deep-link to the question (worked example in `triggers.md`).
 - `event_type: CodingAgentPermissionRequest` / `CommandPermissionRequested` / `McpPermissionRequested`: **work**. The other blocking requests that should wake the user. `CommandPermissionRequested` is the chat command-guard card (ADR 0002); `McpPermissionRequested` is the chat MCP-tool card.
-- `event_type: CredentialRequested` / `PluginInstallRequested` / `PluginUninstallRequested` / `EmailConfirmRequested` / `OAuthAuthorizationRequested`: **work**. These are *form requests*. Pair one with `FormRequestResolved` (same `request_id`) to learn how it ended. See § Form requests.
+- `event_type: CredentialRequested` / `PluginInstallRequested` / `PluginUninstallRequested` / `EmailConfirmRequested` / `OAuthAuthorizationRequested` / `AgentSignInRequested`: **work**. These are *form requests*. Pair one with `FormRequestResolved` (same `request_id`) to learn how it ended. See § Form requests.
 - `event_type: ResponseGenerated` / `ResponseFailed` / `CodingAgentIdled` / `ChangeApplied` / `ChangeHardened` / `TriggerCompleted` / `BackgroundBashCompleted` / every `Change*` / every `Thread*` lifecycle event: **work**.
 - `event_type: ToolCalled` / `CodingAgentToolCalled` / `ContextCaptured` / `ImageDescribed` etc.: **work**, scoped with a `condition:`.
 - `event_type: TextStreamed` and the other per-token variants: **refused**, at both surfaces.

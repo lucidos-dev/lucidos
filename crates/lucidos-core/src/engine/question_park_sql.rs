@@ -23,7 +23,7 @@ pub fn unresolved_permission_prompt_exists_sql(id_expr: &str) -> String {
     )
 }
 
-fn unresolved_permission_prompt_sql(alias: &str) -> String {
+pub fn unresolved_permission_prompt_sql(alias: &str) -> String {
     let arms = PERMISSION_PROMPT_EVENT_TYPES
         .map(|(request, resolved)| {
             format!(
@@ -38,14 +38,14 @@ fn unresolved_permission_prompt_sql(alias: &str) -> String {
 
 pub fn engine_raised_card_sql(alias: &str) -> String {
     format!(
-        "({alias}.payload ? 'permission_request' \
-          AND NOT {alias}.payload->'permission_request' ? 'prepared')"
+        "({alias}.payload ? 'hook_input' OR ({alias}.payload ? 'permission_request' \
+          AND NOT {alias}.payload->'permission_request' ? 'prepared'))"
     )
 }
 
 pub fn card_waits_for_turn_end_sql(alias: &str) -> String {
     format!(
-        "({engine_raised} AND COALESCE(({alias}.payload->'permission_request'->>'holds_a_turn')::boolean, \
+        "({engine_raised} AND NOT {alias}.payload ? 'hook_input' AND COALESCE(({alias}.payload->'permission_request'->>'holds_a_turn')::boolean, \
           false) = false)",
         engine_raised = engine_raised_card_sql(alias),
     )
@@ -80,6 +80,7 @@ pub fn open_posted_card_before_sql(alias: &str, id_expr: &str, before_expr: &str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenCardKind {
     AgentQuestion,
+    HookInput,
     PreparedRequest,
     EngineRequest,
     PermissionPrompt,
@@ -87,7 +88,7 @@ pub enum OpenCardKind {
 
 impl OpenCardKind {
     pub fn holds_typed_messages(self) -> bool {
-        self != Self::AgentQuestion
+        !matches!(self, Self::AgentQuestion | Self::HookInput)
     }
 
     pub fn asked_by_the_agent(self) -> bool {
@@ -120,7 +121,8 @@ pub struct OpenCard {
 fn open_card_rows_sql(fence: &str) -> String {
     format!(
         "SELECT c.payload->>'tool_use_id' AS id, c.sequence, \
-           CASE WHEN {engine_raised} THEN 'engine_request' \
+           CASE WHEN c.payload ? 'hook_input' THEN 'hook_input' \
+                WHEN {engine_raised} THEN 'engine_request' \
                 WHEN c.payload ? 'permission_request' THEN 'prepared_request' \
                 ELSE 'agent_question' END AS kind \
          FROM events c WHERE {posted} {fence} \
@@ -135,6 +137,7 @@ fn open_card_rows_sql(fence: &str) -> String {
 
 fn open_card_kind(wire: &str) -> OpenCardKind {
     match wire {
+        "hook_input" => OpenCardKind::HookInput,
         "engine_request" => OpenCardKind::EngineRequest,
         "prepared_request" => OpenCardKind::PreparedRequest,
         "permission_prompt" => OpenCardKind::PermissionPrompt,
@@ -183,7 +186,7 @@ pub async fn open_permission_card_before(
     before: Option<i64>,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(&format!(
-        "SELECT EXISTS (SELECT 1 FROM ({}) o WHERE o.kind <> 'agent_question')",
+        "SELECT EXISTS (SELECT 1 FROM ({}) o WHERE o.kind NOT IN ('agent_question','hook_input'))",
         open_card_rows_sql("AND ($2::bigint IS NULL OR c.sequence < $2)")
     ))
     .bind(thread_id.to_string())

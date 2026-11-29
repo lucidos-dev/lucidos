@@ -89,16 +89,19 @@ Direct access (Routes A and C, and any LAN or tailnet-IP URL) needs the gateway
 bound beyond loopback. `tailscale serve` does not, since it proxies locally.
 
 - Machine-global config lives in `network.toml`, beside the local token:
-  `[gateway] bind = "loopback" | "all" | "<IP>"` plus `[engine] inherit`.
-- **`[engine] inherit` reaches a directly-launched engine, not one the gateway
-  spawned.** A gateway-spawned engine is pinned to loopback whatever the file
-  says, since the gateway is the only door that authenticates.
+  `[gateway] bind = "loopback" | "all" | "<IP>"`.
+- **Every engine binds loopback, whatever the file says.** The gateway is the
+  only door that authenticates, so it is the only process that faces a network.
+  An older file's `[engine] inherit` line is ignored, and the next save drops it.
 - Test the workspace API through the gateway at `/<slug>/api/v1/` plus the
   endpoint path. A direct engine uses `/api/v1/` without the workspace prefix.
-- Edit it from the **workspace picker's header gear → Network access** (the
-  gateway bind). Or edit it per workspace in **Settings → Access → Network access** (the
-  engine bind, when `inherit` is off).
+- Edit it from the **workspace picker's header gear → Network access**. There
+  is no per-workspace engine bind. A workspace that stored one logs once at
+  boot that the value is ignored.
 - `./install.sh --bind all` writes the same file.
+- **Loopback means both halves**: the engine and gateway hold `127.0.0.1`
+  and `[::1]` on their port, so no other program can take `localhost` on
+  IPv6. A host without IPv6 loopback logs one line and serves IPv4 only.
 - Default is **loopback**, and a malformed value fails safe to loopback, never
   to all interfaces.
 - A change takes effect only after a **restart** of the gateway. See
@@ -244,17 +247,24 @@ with a Lucidos gateway. No https route or web redirect URI changes that.
 - **A phone, or a browser opening a remote address directly:** refused before
   any page opens. Use one of the two ways above.
 
-### Claude Code's MCP login is a different flow
+### Coding-agent sign-in from a thread
 
-A Claude Code session that logs in to an MCP server runs the `claude` CLI's own
-OAuth flow. That flow binds a random loopback port on the computer running
-Claude Code, and Lucidos never sees it. So a browser on another computer cannot
-finish it. Two ways out:
+In a Claude Code or Codex thread, type `/mcp` to see the last MCP statuses the
+CLI reported. Choose **Sign in** for a server that requires it. For direct
+Claude subscription or Console login, type `/login`. Claude gateway trust and
+Codex model login still use their respective CLIs.
 
-1. Run the MCP login in a browser on the computer that runs Claude Code.
-2. Or SSH-forward that random port from the browser's computer, then open the
-   login link there: `ssh -L <port>:127.0.0.1:<port> <host>`. The port is in
-   the redirect URL the login link carries.
+From the device that started sign-in, choose **Open** and finish on the
+provider's page. If the card asks for a code, copy the code back into it.
+If it asks for the address, copy the browser's full redirect address even if
+the page failed to load.
+
+The paste field appears immediately through a remote relay or when the
+gateway cannot verify browser locality.
+A browser on the CLI host can finish through the loopback listener when offered.
+The verified local gateway path shows the paste field after 30 seconds
+if the helper is still waiting. A successful sign-in
+takes effect for the next turn once any running turn finishes.
 
 ## Operational notes
 

@@ -1,10 +1,3 @@
-//! The compactor against a real Postgres:
-//!
-//! - I1: a rebuild lands on the same tree.
-//! - I3: every leaf is reachable from the root, down to its event.
-//! - I8: a restart resumes, and a failing node wedges nothing.
-//! - I9: a delete leaves no words in any tree.
-
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,7 +23,6 @@ use crate::engine::thread_events::EventChannel;
 use crate::llm::provider::{LlmProvider, LlmResponse, Message};
 use crate::test_support::{aux_captures, setup_test_db, teardown_test_db};
 
-/// A marker only the chat thread says, for the delete test to hunt for.
 const MARKER: &str = "zebraquilt";
 const SHORT_USER_TEXT: &str = "remember the zebraquilt blue door";
 
@@ -41,12 +33,6 @@ pub(super) struct Fixture {
     home: Uuid,
 }
 
-/// A chat thread at full fidelity, a coding-agent thread, a trigger run nobody
-/// talked to, and two artifact writes, one of them a binary.
-///
-/// The home thread comes first, as boot makes it. An artifact leaf's call
-/// records there, so a build would otherwise create it midway and change the
-/// tree count.
 pub(super) async fn seed_workspace(pool: &PgPool, bus: &EventBus) -> Fixture {
     let home = crate::engine::home_thread::ensure_home_thread(bus, pool)
         .await
@@ -111,17 +97,13 @@ pub(super) async fn seed_workspace(pool: &PgPool, bus: &EventBus) -> Fixture {
     }
 }
 
-/// Seed and drain until the queue is empty.
 pub(super) async fn run_to_rest(compactor: &Arc<Compactor>) -> Vec<(SummaryScope, Drained)> {
     compactor.seed().await.expect("seed");
     drain_to_rest(compactor).await
 }
 
-/// More rounds than any fixture here needs to rest.
 const MAX_DRAIN_ROUNDS: usize = 1_000;
 
-/// Drain until the queue is empty. A scope that requeues itself every round
-/// fails the test here, rather than spinning until something kills the run.
 pub(super) async fn drain_to_rest(compactor: &Arc<Compactor>) -> Vec<(SummaryScope, Drained)> {
     let mut outcomes = Vec::new();
     for _ in 0..MAX_DRAIN_ROUNDS {
@@ -185,7 +167,6 @@ async fn workspace_log(pool: &PgPool) -> WorkspaceLog {
     log
 }
 
-/// The scope holds exactly the nodes a complete tree over `len` entries has.
 async fn assert_complete(pool: &PgPool, scope: SummaryScope, len: u64) {
     let nodes = store::load_nodes(pool, scope).await.unwrap();
     let have: BTreeSet<NodeAddr> = nodes.keys().copied().collect();
@@ -224,10 +205,6 @@ async fn texts_containing(pool: &PgPool, needle: &str) -> Vec<String> {
         .unwrap()
 }
 
-// ── I1: events stay the authority ─────────────────────────────────────
-
-/// Every node is a projection: drop them all, rebuild, and the same nodes
-/// come back at the same addresses over the same sources.
 #[tokio::test]
 async fn dropping_every_node_and_rebuilding_lands_on_the_same_tree() {
     let (pool, db_name) = setup_test_db().await;
@@ -246,8 +223,6 @@ async fn dropping_every_node_and_rebuilding_lands_on_the_same_tree() {
     teardown_test_db(&db_name).await;
 }
 
-/// A new workspace that chooses Tree holds nothing but the home thread boot
-/// makes, so it is ready without a model call.
 #[tokio::test]
 async fn a_new_workspace_is_ready_without_a_model_call() {
     let (pool, db_name) = setup_test_db().await;
@@ -264,9 +239,6 @@ async fn a_new_workspace_is_ready_without_a_model_call() {
     teardown_test_db(&db_name).await;
 }
 
-/// The benchmark's wait between tasks: caught up only once the workspace
-/// tree and every thread tree reflect their newest events, and no longer once
-/// another arrives.
 #[tokio::test]
 async fn the_workspace_is_caught_up_only_once_its_newest_leaf_is_reflected() {
     let (pool, db_name) = setup_test_db().await;
@@ -293,8 +265,6 @@ async fn the_workspace_is_caught_up_only_once_its_newest_leaf_is_reflected() {
     teardown_test_db(&db_name).await;
 }
 
-/// The workspace log holds one leaf per settled turn with content and one per
-/// readable artifact write. A trigger run nobody talked to has no tree.
 #[tokio::test]
 async fn the_workspace_log_holds_turns_and_artifact_writes() {
     let (pool, db_name) = setup_test_db().await;
@@ -324,8 +294,6 @@ async fn the_workspace_log_holds_turns_and_artifact_writes() {
     teardown_test_db(&db_name).await;
 }
 
-/// A trigger thread joins once the owner writes in it. Only its turns after
-/// that message reach the workspace log, so joining appends.
 #[tokio::test]
 async fn a_trigger_thread_joins_when_the_owner_writes_in_it() {
     let (pool, db_name) = setup_test_db().await;
@@ -358,8 +326,6 @@ async fn a_trigger_thread_joins_when_the_owner_writes_in_it() {
     teardown_test_db(&db_name).await;
 }
 
-/// A leaf event younger than the horizon is left for later, and the drain
-/// says so, so the compactor comes back for it.
 #[tokio::test]
 async fn a_leaf_younger_than_the_horizon_is_read_on_the_next_drain() {
     let (pool, db_name) = setup_test_db().await;
@@ -382,9 +348,6 @@ async fn a_leaf_younger_than_the_horizon_is_read_on_the_next_drain() {
     teardown_test_db(&db_name).await;
 }
 
-// ── I3: nothing is lost ───────────────────────────────────────────────
-
-/// Collect the leaves under `addr`, zooming one level at a time.
 fn zoom_to_leaves(addr: NodeAddr, nodes: &HashMap<NodeAddr, StoredNode>, out: &mut Vec<u64>) {
     assert!(
         nodes.contains_key(&addr),
@@ -399,8 +362,6 @@ fn zoom_to_leaves(addr: NodeAddr, nodes: &HashMap<NodeAddr, StoredNode>, out: &m
     }
 }
 
-/// From the coarsest lines covering the log, zooming reaches every leaf, and
-/// every leaf names the event it came from. A short user turn reads verbatim.
 #[tokio::test]
 async fn every_leaf_is_reachable_from_the_root_down_to_its_event() {
     let (pool, db_name) = setup_test_db().await;
@@ -440,8 +401,6 @@ async fn every_leaf_is_reachable_from_the_root_down_to_its_event() {
         }
     }
 
-    // The thread tree's leaves are the log's entries, in order, and a short
-    // user message is its own node word for word.
     let info = store::thread_in_scope(&pool, fixture.chat)
         .await
         .unwrap()
@@ -471,7 +430,6 @@ async fn every_leaf_is_reachable_from_the_root_down_to_its_event() {
         )
     );
 
-    // A workspace turn leaf zooms on into its thread's tree.
     let workspace = store::load_nodes(&pool, SummaryScope::Workspace)
         .await
         .unwrap();
@@ -485,8 +443,6 @@ async fn every_leaf_is_reachable_from_the_root_down_to_its_event() {
     teardown_test_db(&db_name).await;
 }
 
-/// A line over the limit gets a second round in the same conversation, and
-/// every round is recorded for token accounting.
 #[tokio::test]
 async fn an_overlong_line_is_asked_again_and_every_call_is_recorded() {
     let (pool, db_name) = setup_test_db().await;
@@ -518,8 +474,6 @@ async fn an_overlong_line_is_asked_again_and_every_call_is_recorded() {
         assert_eq!(capture["model"], COMPACTOR_MODEL, "{capture}");
     }
 
-    // Every round names the selected model and tier, so a router sends it to
-    // whichever backend serves that model rather than to its own default.
     let selections = provider.selections.lock().unwrap().clone();
     assert!(!selections.is_empty());
     for (model, effort) in selections.iter() {
@@ -530,9 +484,6 @@ async fn an_overlong_line_is_asked_again_and_every_call_is_recorded() {
     teardown_test_db(&db_name).await;
 }
 
-/// A workspace node with no thread inside it, an artifact leaf or a merge of
-/// them, still records its model call: on the home thread. Eight leaves make
-/// the top merge outgrow a node, so it calls the model too.
 #[tokio::test]
 async fn an_artifact_only_build_records_every_call_on_the_home_thread() {
     let (pool, db_name) = setup_test_db().await;
@@ -570,8 +521,6 @@ async fn an_artifact_only_build_records_every_call_on_the_home_thread() {
     teardown_test_db(&db_name).await;
 }
 
-/// An artifact leaf records on the thread that wrote it. A writer that is no
-/// longer here falls back to the home thread, so no row lands on it.
 #[tokio::test]
 async fn an_artifact_leaf_records_on_its_writer_thread() {
     let (pool, db_name) = setup_test_db().await;
@@ -607,7 +556,6 @@ async fn an_artifact_leaf_records_on_its_writer_thread() {
     let leaves = workspace_log(&pool).await.leaves;
     let anchors: Vec<Option<Uuid>> = leaves.iter().map(|l| l.capture_thread()).collect();
     assert_eq!(anchors, vec![Some(writer), Some(writer), None]);
-    // The writer's own short turn fits a node, so its one row is the plan's.
     let on_writer = aux_captures(&pool, writer, "summary_compaction").await;
     assert_eq!(on_writer.len(), 1);
     let on_home = aux_captures(&pool, home, "summary_compaction").await;
@@ -616,7 +564,6 @@ async fn an_artifact_leaf_records_on_its_writer_thread() {
     teardown_test_db(&db_name).await;
 }
 
-/// The cached log forgets a deleted writer, and only that one.
 #[test]
 fn a_deleted_writer_is_forgotten_from_its_leaves() {
     use crate::engine::summary_tree::workspace_log::WorkspaceLeaf;
@@ -640,7 +587,6 @@ fn a_deleted_writer_is_forgotten_from_its_leaves() {
     );
 }
 
-/// With no model, only free nodes are built, and the drain says why.
 #[tokio::test]
 async fn without_a_model_only_free_nodes_are_built() {
     let (pool, db_name) = setup_test_db().await;
@@ -668,10 +614,6 @@ async fn without_a_model_only_free_nodes_are_built() {
     teardown_test_db(&db_name).await;
 }
 
-// ── I8: compaction is durable and resumable ───────────────────────────
-
-/// Stop the compactor between nodes, start a new one, and it finishes the
-/// same tree: no duplicates, no gaps, nothing built twice differently.
 #[tokio::test]
 async fn a_restart_mid_build_resumes_without_duplicates_or_gaps() {
     let (pool, db_name) = setup_test_db().await;
@@ -703,15 +645,12 @@ async fn a_restart_mid_build_resumes_without_duplicates_or_gaps() {
     teardown_test_db(&db_name).await;
 }
 
-/// A drained scope records its progress, so a restart re-queues only scopes
-/// with newer events.
 #[tokio::test]
 async fn a_restart_requeues_only_scopes_with_newer_events() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let fixture = seed_workspace(&pool, &bus).await;
     run_to_rest(&compactor(&pool, &bus, deps(EchoProvider::new()))).await;
-    // Each written node left a capture on its thread, newer than the horizon.
     age_events(&pool).await;
     run_to_rest(&compactor(&pool, &bus, deps(EchoProvider::new()))).await;
     assert!(dirty_ids(&pool).await.is_empty());
@@ -728,7 +667,6 @@ async fn a_restart_requeues_only_scopes_with_newer_events() {
     teardown_test_db(&db_name).await;
 }
 
-/// A node that keeps failing holds up its own scope and nothing else.
 #[tokio::test]
 async fn a_failing_node_never_wedges_the_queue() {
     let (pool, db_name) = setup_test_db().await;
@@ -760,8 +698,6 @@ async fn a_failing_node_never_wedges_the_queue() {
         let len = thread_len(&pool, id).await;
         assert_complete(&pool, SummaryScope::Thread(id), len).await;
     }
-    // The workspace reads the poisoned turn's words too, so that leaf fails
-    // there as well. Every other workspace leaf is built.
     assert_eq!(outcomes[&SummaryScope::Workspace], Drained::Failed);
     let workspace = store::load_nodes(&pool, SummaryScope::Workspace)
         .await
@@ -772,11 +708,6 @@ async fn a_failing_node_never_wedges_the_queue() {
     teardown_test_db(&db_name).await;
 }
 
-// ── I9: delete removes content from every tree ────────────────────────
-
-/// Delete the chat thread as the route does, inside one transaction. No node
-/// holds its words afterwards, and the rebuilt workspace tree is exactly what
-/// a rebuild from scratch writes.
 #[tokio::test]
 async fn a_deleted_thread_leaves_no_words_in_any_tree() {
     let (pool, db_name) = setup_test_db().await;
@@ -805,11 +736,8 @@ async fn a_deleted_thread_leaves_no_words_in_any_tree() {
     tx.commit().await.unwrap();
     assert_eq!(texts_containing(&pool, MARKER).await, Vec::<String>::new());
 
-    // What `ThreadsDeleted` tells the compactor.
     c.forget_threads(&[fixture.chat]);
     drain_to_rest(&c).await;
-    // The leaves after the deleted ones moved up with their text: the
-    // artifact leaf a model wrote cost no second call.
     assert_eq!(model.calls.load(Ordering::SeqCst), calls_before);
     assert_eq!(texts_containing(&pool, MARKER).await, Vec::<String>::new());
     let len = workspace_log(&pool).await.leaves.len() as u64;
@@ -824,8 +752,6 @@ async fn a_deleted_thread_leaves_no_words_in_any_tree() {
     teardown_test_db(&db_name).await;
 }
 
-/// The preflight counts the model-written workspace merges a delete sends
-/// back, so the dialog can name the cost.
 #[tokio::test]
 async fn the_rebuild_count_names_the_model_written_merges_a_delete_drops() {
     let (pool, db_name) = setup_test_db().await;
@@ -841,7 +767,6 @@ async fn the_rebuild_count_names_the_model_written_merges_a_delete_drops() {
     .await
     .unwrap();
     let mut tx = pool.begin().await.unwrap();
-    // The chat thread's turns are the first leaves, so every merge goes.
     let count = store::family_rebuild_count(&mut tx, &[fixture.chat])
         .await
         .unwrap();
@@ -855,10 +780,6 @@ async fn the_rebuild_count_names_the_model_written_merges_a_delete_drops() {
     teardown_test_db(&db_name).await;
 }
 
-// ── The memory module switch ───────────────────────────────────────────
-
-/// A paused compactor writes nothing, and a resume builds every scope and sets
-/// the ready flag, so a Classic workspace makes no compactor call.
 #[tokio::test]
 async fn a_paused_compactor_builds_nothing_until_it_resumes() {
     let (pool, db_name) = setup_test_db().await;
@@ -883,9 +804,6 @@ async fn a_paused_compactor_builds_nothing_until_it_resumes() {
     teardown_test_db(&db_name).await;
 }
 
-// ── The backfill count Settings shows ─────────────────────────────────
-
-/// The backfill frames the bus carried, oldest first.
 pub(super) fn backfill_frames(
     rx: &mut tokio::sync::broadcast::Receiver<crate::engine::event_bus::EmittedEvent>,
 ) -> Vec<SystemEvent> {
@@ -919,10 +837,6 @@ pub(super) fn progress_of(frames: &[SystemEvent]) -> Vec<BackfillProgress> {
         .collect()
 }
 
-/// The count covers every tree: three in-scope threads, the home thread
-/// among them, and the workspace. It never goes back. Every thread is
-/// recent, so the ready flag waits on all four: one completion, then the
-/// frame that counts the last tree.
 #[tokio::test]
 async fn the_backfill_counts_every_tree_and_completes_once() {
     let (pool, db_name) = setup_test_db().await;
@@ -963,8 +877,6 @@ async fn the_backfill_counts_every_tree_and_completes_once() {
     teardown_test_db(&db_name).await;
 }
 
-/// The bar moves inside a scope: each built node of a tree under way adds
-/// to `done_milli` while `done` holds. It never goes back, and it ends full.
 #[tokio::test]
 async fn the_count_moves_within_a_scope_and_never_goes_back() {
     let (pool, db_name) = setup_test_db().await;
@@ -993,9 +905,6 @@ async fn the_count_moves_within_a_scope_and_never_goes_back() {
     teardown_test_db(&db_name).await;
 }
 
-/// Each frame carries its announcement order, and a snapshot carries the
-/// order of the last frame before it. So the page can tell a frame still in
-/// flight from one its snapshot already counted.
 #[tokio::test]
 async fn frames_and_snapshots_carry_the_announcement_order() {
     let (pool, db_name) = setup_test_db().await;
@@ -1017,8 +926,6 @@ async fn frames_and_snapshots_carry_the_announcement_order() {
     teardown_test_db(&db_name).await;
 }
 
-/// A failed node of an owed scope says the backfill is retrying, not that
-/// it waits on a model. Other scopes completing meanwhile do not hide it.
 #[tokio::test]
 async fn the_count_says_when_a_failed_node_retries() {
     let (pool, db_name) = setup_test_db().await;
@@ -1038,8 +945,6 @@ async fn the_count_says_when_a_failed_node_retries() {
     teardown_test_db(&db_name).await;
 }
 
-/// A workspace that built nodes and went back to Classic reads as started,
-/// so returning to Tree needs no new confirm.
 #[tokio::test]
 async fn a_classic_workspace_with_nodes_reads_as_started() {
     use crate::engine::summary_tree::module::tree_backfill;
@@ -1057,15 +962,12 @@ async fn a_classic_workspace_with_nodes_reads_as_started() {
     teardown_test_db(&db_name).await;
 }
 
-/// A new compactor over a half-caught-up workspace counts what is already
-/// done, so a restart never sends the bar back to zero.
 #[tokio::test]
 async fn a_reseed_counts_the_trees_already_caught_up_as_done() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let fixture = seed_workspace(&pool, &bus).await;
     run_to_rest(&compactor(&pool, &bus, deps(EchoProvider::new()))).await;
-    // Each written node left a capture on its thread, newer than the horizon.
     age_events(&pool).await;
     run_to_rest(&compactor(&pool, &bus, deps(EchoProvider::new()))).await;
 
@@ -1090,7 +992,6 @@ async fn a_reseed_counts_the_trees_already_caught_up_as_done() {
     teardown_test_db(&db_name).await;
 }
 
-/// Model resolution that fails until a test supplies one.
 struct SwitchableDeps(std::sync::Mutex<Option<Arc<EchoProvider>>>);
 
 #[async_trait::async_trait]
@@ -1123,8 +1024,6 @@ impl CompactorDeps for SwitchableDeps {
     }
 }
 
-/// With no model the count says the backfill waits on one. Configuring a
-/// model clears that and lets the backfill finish.
 #[tokio::test]
 async fn the_count_says_when_the_backfill_waits_on_a_model() {
     let (pool, db_name) = setup_test_db().await;
@@ -1152,7 +1051,6 @@ async fn the_count_says_when_the_backfill_waits_on_a_model() {
     teardown_test_db(&db_name).await;
 }
 
-/// Leaving Tree announces a reset only when it cleared a set ready flag.
 #[tokio::test]
 async fn clearing_the_ready_flag_announces_only_a_real_reset() {
     let (pool, db_name) = setup_test_db().await;
@@ -1172,8 +1070,6 @@ async fn clearing_the_ready_flag_announces_only_a_real_reset() {
     teardown_test_db(&db_name).await;
 }
 
-/// What `GET /api/v1/memory/tree-backfill` serves in each state: off on
-/// Classic, running until the ready flag is set, then ready.
 #[tokio::test]
 async fn the_backfill_read_follows_the_module_and_the_ready_flag() {
     use crate::engine::summary_tree::module::tree_backfill;
@@ -1210,7 +1106,6 @@ async fn the_backfill_read_follows_the_module_and_the_ready_flag() {
     teardown_test_db(&db_name).await;
 }
 
-/// The REST body and the SSE frame spell the progress the same way.
 #[test]
 fn the_progress_frame_carries_the_rest_shape() {
     use crate::engine::summary_tree::TreeBackfill;
@@ -1241,7 +1136,6 @@ fn the_progress_frame_carries_the_rest_shape() {
     assert_eq!(rest["progress"], frame["data"]["progress"]);
 }
 
-/// A frame persisted before `failing_model` existed still parses.
 #[test]
 fn a_frame_from_before_the_failing_model_still_parses() {
     let old = json!({
@@ -1254,9 +1148,6 @@ fn a_frame_from_before_the_failing_model_still_parses() {
     assert!(progress.retrying);
 }
 
-/// The estimate reads the same trees the compactor builds: the two in-scope
-/// threads, the workspace's turns and artifact writes. Building them shrinks
-/// what is left to spend.
 #[tokio::test]
 async fn the_estimate_counts_the_trees_the_compactor_builds() {
     use crate::engine::summary_tree::estimate;
@@ -1298,9 +1189,6 @@ async fn the_estimate_counts_the_trees_the_compactor_builds() {
     teardown_test_db(&db_name).await;
 }
 
-// ── Speed: queue order, early ready, lanes ────────────────────────────
-
-/// Engine stand-ins around any model, with the plan artifact [`deps`] holds.
 struct ProviderDeps(Arc<dyn LlmProvider>);
 
 #[async_trait::async_trait]
@@ -1327,9 +1215,6 @@ impl CompactorDeps for ProviderDeps {
     }
 }
 
-/// A model whose line hashes everything it was sent, context included. So two
-/// builds agree only if every call read the same. Each call sleeps a delay
-/// drawn from the hash and `salt`, so another salt returns in another order.
 struct HashingProvider {
     salt: u64,
 }
@@ -1361,7 +1246,6 @@ impl LlmProvider for HashingProvider {
     }
 }
 
-/// Build every tree from nothing, draining the scopes in `order`.
 async fn build_in_order(
     pool: &PgPool,
     bus: &EventBus,
@@ -1378,8 +1262,6 @@ async fn build_in_order(
     snapshot(pool).await
 }
 
-/// What newest-first seeding rests on: a tree is the same whether its scope
-/// was queued first or last, however long each call took.
 #[tokio::test]
 async fn a_tree_is_the_same_whichever_order_its_scope_was_queued() {
     let (pool, db_name) = setup_test_db().await;
@@ -1408,7 +1290,6 @@ async fn a_tree_is_the_same_whichever_order_its_scope_was_queued() {
     teardown_test_db(&db_name).await;
 }
 
-/// Push a thread's last activity out of the ready window.
 async fn make_old(pool: &PgPool, thread: Uuid) {
     sqlx::query(
         "UPDATE thread_summaries SET last_activity = now() - interval '30 days' \
@@ -1420,10 +1301,6 @@ async fn make_old(pool: &PgPool, thread: Uuid) {
     .unwrap();
 }
 
-/// Ready waits on the workspace tree and the recent threads, never on an old
-/// thread. Seeding takes the workspace first, then threads newest first. The
-/// old thread fills in after, the read says so, and until then recall opens
-/// its entries raw.
 #[tokio::test]
 async fn the_workspace_is_ready_before_an_old_thread_is_built() {
     use crate::engine::summary_tree::module::tree_backfill;
@@ -1461,7 +1338,6 @@ async fn the_workspace_is_ready_before_an_old_thread_is_built() {
     );
     assert_eq!(c.drain_next().await.map(|d| d.0), Some(home));
     assert!(store::is_ready(&pool).await.unwrap());
-    // No scope is under way between drains, so no node counts.
     let filling = BackfillProgress {
         done: 3,
         total: 4,
@@ -1509,8 +1385,6 @@ async fn the_workspace_is_ready_before_an_old_thread_is_built() {
     teardown_test_db(&db_name).await;
 }
 
-/// A restart after early ready keeps the flag, owes the old thread again, and
-/// counts it as filling until it is built.
 #[tokio::test]
 async fn a_restart_after_early_ready_keeps_the_flag_and_keeps_filling() {
     let (pool, db_name) = setup_test_db().await;
@@ -1541,8 +1415,6 @@ async fn a_restart_after_early_ready_keeps_the_flag_and_keeps_filling() {
     teardown_test_db(&db_name).await;
 }
 
-/// A re-seed while the backfill runs finds a built thread dirty again, because
-/// its log grew. That thread is live work now, so the count never steps back.
 #[tokio::test]
 async fn a_re_seed_never_takes_a_built_scope_back_out_of_the_count() {
     let (pool, db_name) = setup_test_db().await;
@@ -1574,8 +1446,6 @@ async fn a_re_seed_never_takes_a_built_scope_back_out_of_the_count() {
     teardown_test_db(&db_name).await;
 }
 
-/// The last unbuilt gate thread ages out of the window before a re-seed, with
-/// the workspace already built. The workspace's drain still sets the flag.
 #[tokio::test]
 async fn a_re_seed_after_the_workspace_is_built_still_sets_the_flag() {
     let (pool, db_name) = setup_test_db().await;
@@ -1601,9 +1471,6 @@ async fn a_re_seed_after_the_workspace_is_built_still_sets_the_flag() {
     teardown_test_db(&db_name).await;
 }
 
-/// A model that holds every call until the test opens it, and counts the
-/// calls it holds. No call returns while the count grows, so the count is how
-/// many calls the compactor runs at once, however slowly it launched them.
 struct HeldProvider {
     held: tokio::sync::watch::Sender<usize>,
     open: tokio::sync::watch::Sender<bool>,
@@ -1643,8 +1510,6 @@ impl LlmProvider for HeldProvider {
     }
 }
 
-/// Counts one held call until it drops, so a call its deadline cancels stops
-/// counting too.
 struct Holding<'a>(&'a tokio::sync::watch::Sender<usize>);
 
 impl<'a> Holding<'a> {
@@ -1660,8 +1525,6 @@ impl Drop for Holding<'_> {
     }
 }
 
-/// On the running workers, a backfill fills its lane: it wants more calls
-/// than a new lane allows, and runs every one the lane allows at once.
 #[tokio::test]
 async fn a_backfill_runs_many_calls_at_once() {
     use crate::engine::summary_tree::limit::START_LIMIT;
@@ -1686,8 +1549,6 @@ async fn a_backfill_runs_many_calls_at_once() {
 
     c.start();
     let mut held = model.held.subscribe();
-    // `is_ok` drops the guard `wait_for` returns, which would hold the lock a
-    // released call needs to count itself out.
     let filled = tokio::time::timeout(
         Duration::from_secs(60),
         held.wait_for(|n| *n >= START_LIMIT),
@@ -1707,7 +1568,6 @@ async fn a_backfill_runs_many_calls_at_once() {
     teardown_test_db(&db_name).await;
 }
 
-/// A model that is out of capacity on its first call, then answers.
 #[derive(Default)]
 struct RateLimitedOnce {
     refused: AtomicBool,
@@ -1735,8 +1595,6 @@ impl LlmProvider for RateLimitedOnce {
     }
 }
 
-/// A rate limit halves the lane its call ran in, and the scope comes back
-/// later rather than failing for good.
 #[tokio::test]
 async fn a_rate_limited_call_halves_its_lane() {
     use crate::engine::summary_tree::limit::START_LIMIT;
@@ -1759,9 +1617,6 @@ async fn a_rate_limited_call_halves_its_lane() {
     teardown_test_db(&db_name).await;
 }
 
-/// After ready, a live drain cannot read its own event until the horizon
-/// passes, so it comes back. It comes back urgent, at the front, never behind
-/// the older threads still filling in.
 #[tokio::test]
 async fn a_live_scope_comes_back_urgent_after_the_horizon() {
     let (pool, db_name) = setup_test_db().await;
@@ -1789,8 +1644,6 @@ async fn a_live_scope_comes_back_urgent_after_the_horizon() {
     teardown_test_db(&db_name).await;
 }
 
-/// The workspace drain the backfill owes holds its whole history, so a live
-/// event marking it does not make it urgent. Once it is built, it is.
 #[tokio::test]
 async fn the_backfills_workspace_drain_is_never_urgent() {
     let (pool, db_name) = setup_test_db().await;
@@ -1807,8 +1660,6 @@ async fn the_backfills_workspace_drain_is_never_urgent() {
     teardown_test_db(&db_name).await;
 }
 
-/// A live-only worker takes an urgent thread even when the owed workspace
-/// drain, which never runs urgent, holds the front.
 #[tokio::test]
 async fn a_live_only_worker_reaches_past_the_backfills_workspace() {
     let (pool, db_name) = setup_test_db().await;
@@ -1826,10 +1677,6 @@ async fn a_live_only_worker_reaches_past_the_backfills_workspace() {
     teardown_test_db(&db_name).await;
 }
 
-// ── The compaction view ───────────────────────────────────────────────
-
-/// A model that keeps every request it was sent and answers with a line no
-/// entry could hold.
 #[derive(Default)]
 struct RecordingProvider {
     requests: std::sync::Mutex<Vec<crate::llm::provider::MessageContent>>,
@@ -1856,9 +1703,6 @@ impl LlmProvider for RecordingProvider {
     }
 }
 
-/// Every line a compactor call reads in `<chat>` is a built node's text,
-/// never a raw entry, and the view's marked blocks reach the request. A
-/// workspace turn leaf reads its thread's raw entries instead, by design.
 #[tokio::test]
 async fn a_call_reads_only_built_lines_as_its_view() {
     use crate::llm::provider::{ContentBlock, MessageContent};
@@ -1866,7 +1710,6 @@ async fn a_call_reads_only_built_lines_as_its_view() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let fixture = seed_workspace(&pool, &bus).await;
-    // Long enough that leaves past the window read a view of whole blocks.
     let turns = (0..8).flat_map(|i| {
         [
             json!({"type": "MessageReceived", "mode": "human", "text": format!("Step {i}: {}", "check the door. ".repeat(40))}),
@@ -1919,12 +1762,6 @@ async fn a_call_reads_only_built_lines_as_its_view() {
     teardown_test_db(&db_name).await;
 }
 
-// ── Trees built before a rename ───────────────────────────────────────
-
-/// A tree built before the entry kinds were renamed holds retired tags in
-/// the nodes no model wrote. The next drain rewrites those from the log, so
-/// each again equals what a rebuild would write, and leaves every line a
-/// model wrote alone.
 #[tokio::test]
 async fn a_drain_rederives_verbatim_nodes_with_retired_tags() {
     let (pool, db_name) = setup_test_db().await;
@@ -1951,7 +1788,6 @@ async fn a_drain_rederives_verbatim_nodes_with_retired_tags() {
     .await
     .unwrap();
 
-    // An upgraded engine starts afresh, and re-derives once per tree.
     let c = compactor(&pool, &bus, deps(EchoProvider::new()));
     c.mark_dirty(SummaryScope::Workspace, false);
     for id in [fixture.chat, fixture.coding, fixture.home] {
@@ -1975,9 +1811,6 @@ async fn a_drain_rederives_verbatim_nodes_with_retired_tags() {
     teardown_test_db(&db_name).await;
 }
 
-/// An agent's message that fit a node under its retired `user:` tag, but not
-/// under `prompt (agent):`, is dropped with every line above it. The build
-/// writes them again, so no line credits the agent's words to the user.
 #[tokio::test]
 async fn an_outgrown_agent_prompt_is_rebuilt_with_the_lines_above_it() {
     use crate::engine::summary_tree::log::EntryKind;
@@ -2037,10 +1870,6 @@ async fn an_outgrown_agent_prompt_is_rebuilt_with_the_lines_above_it() {
     teardown_test_db(&db_name).await;
 }
 
-/// Two short entries whose joined lines fit a node under the retired tags,
-/// but not under the current ones, made a verbatim merge. One of them is an
-/// agent's prompt here. So the merge goes with every line above it, and the
-/// build writes them again: no line credits the agent's words to the user.
 #[tokio::test]
 async fn an_outgrown_merge_over_an_agent_prompt_is_rebuilt() {
     let (pool, db_name) = setup_test_db().await;
@@ -2114,13 +1943,8 @@ async fn an_outgrown_merge_over_an_agent_prompt_is_rebuilt() {
     teardown_test_db(&db_name).await;
 }
 
-// ── The backfill episode and its spending cap ─────────────────────────
-
-/// A model the price table prices, so the compactor counts what it spends.
 const PRICED_MODEL: &str = "gpt-6.1-sol";
 
-/// What one [`EchoProvider`] call costs on [`PRICED_MODEL`] on `tier`, from
-/// the token counts [`line_response`] reports.
 fn priced_call_usd(tier: Option<crate::llm::ServiceTier>) -> f64 {
     let answer = line_response(String::new()).usage.unwrap_or_default();
     let tokens = crate::engine::summary_tree::compactor_models::Tokens {
@@ -2133,8 +1957,6 @@ fn priced_call_usd(tier: Option<crate::llm::ServiceTier>) -> f64 {
         .usd(tokens, tier)
 }
 
-/// The priced model, with an estimate whose central figure is a dollar and
-/// whose cap is `cap_usd`. `flex` says the route serves it on Flex.
 struct PricedDeps {
     provider: Arc<EchoProvider>,
     cap_usd: f64,
@@ -2193,7 +2015,6 @@ fn priced(provider: &Arc<EchoProvider>, cap_usd: f64) -> Arc<PricedDeps> {
     })
 }
 
-/// [`priced`] on a route that serves the model on Flex.
 fn priced_on_flex(provider: &Arc<EchoProvider>, cap_usd: f64) -> Arc<PricedDeps> {
     Arc::new(PricedDeps {
         provider: provider.clone(),
@@ -2220,8 +2041,6 @@ async fn newest_data(pool: &PgPool, event_type: &str) -> serde_json::Value {
     .unwrap()
 }
 
-/// A backfill records its estimate and cap once, however often it re-seeds,
-/// and closes the episode with every call's price once every tree is built.
 #[tokio::test]
 async fn a_backfill_opens_one_episode_and_closes_it_with_what_it_spent() {
     let (pool, db_name) = setup_test_db().await;
@@ -2251,8 +2070,6 @@ async fn a_backfill_opens_one_episode_and_closes_it_with_what_it_spent() {
     teardown_test_db(&db_name).await;
 }
 
-/// No estimate, as for a workspace whose estimate read failed, opens no
-/// episode, and the backfill runs uncapped.
 #[tokio::test]
 async fn a_backfill_with_no_estimate_runs_uncapped() {
     let (pool, db_name) = setup_test_db().await;
@@ -2264,8 +2081,6 @@ async fn a_backfill_with_no_estimate_runs_uncapped() {
     teardown_test_db(&db_name).await;
 }
 
-/// Spending the cap holds the work the backfill owes, announced once. A
-/// raise lets it finish.
 #[tokio::test]
 async fn a_backfill_holds_at_its_cap_until_a_raise() {
     let (pool, db_name) = setup_test_db().await;
@@ -2301,8 +2116,6 @@ async fn a_backfill_holds_at_its_cap_until_a_raise() {
     teardown_test_db(&db_name).await;
 }
 
-/// A restart reads the hold back from the events: a new compactor builds
-/// nothing the backfill owes, and does not announce the cap again.
 #[tokio::test]
 async fn a_restart_keeps_a_held_backfill_held() {
     let (pool, db_name) = setup_test_db().await;
@@ -2327,8 +2140,6 @@ async fn a_restart_keeps_a_held_backfill_held() {
     teardown_test_db(&db_name).await;
 }
 
-/// A thread the held backfill does not owe, such as one started after it,
-/// still gets its tree: the hold stops the backfill, not live work.
 #[tokio::test]
 async fn live_work_goes_on_while_the_backfill_is_held() {
     let (pool, db_name) = setup_test_db().await;
@@ -2365,10 +2176,6 @@ async fn live_work_goes_on_while_the_backfill_is_held() {
     teardown_test_db(&db_name).await;
 }
 
-// ── Flex for backfill calls ───────────────────────────────────────────
-
-/// Backfill calls ask for Flex where the route offers it, and their spend is
-/// priced at the Flex rate.
 #[tokio::test]
 async fn backfill_calls_ask_for_flex_and_cost_the_flex_rate() {
     let (pool, db_name) = setup_test_db().await;
@@ -2407,8 +2214,6 @@ async fn backfill_calls_ask_for_flex_and_cost_the_flex_rate() {
     teardown_test_db(&db_name).await;
 }
 
-/// Every compactor call writes the cache only at its marks: its tail is its
-/// own, so a write there would be billed and never read.
 #[tokio::test]
 async fn compactor_calls_write_the_cache_only_at_their_marks() {
     let (pool, db_name) = setup_test_db().await;
@@ -2425,8 +2230,6 @@ async fn compactor_calls_write_the_cache_only_at_their_marks() {
     teardown_test_db(&db_name).await;
 }
 
-/// A live event's drain never asks for Flex: its turn should not wait on a
-/// slower tier.
 #[tokio::test]
 async fn live_calls_stay_on_the_standard_tier() {
     let (pool, db_name) = setup_test_db().await;
@@ -2454,8 +2257,6 @@ async fn live_calls_stay_on_the_standard_tier() {
     teardown_test_db(&db_name).await;
 }
 
-/// Two Flex refusals in a row move a node to the standard tier, so a Flex
-/// shortage slows the backfill and never stalls it.
 #[tokio::test]
 async fn a_node_refused_flex_twice_runs_on_the_standard_tier() {
     let (pool, db_name) = setup_test_db().await;
@@ -2486,10 +2287,6 @@ async fn a_node_refused_flex_twice_runs_on_the_standard_tier() {
     teardown_test_db(&db_name).await;
 }
 
-// ── Episode edges found in review ─────────────────────────────────────
-
-/// [`PricedDeps`] whose first estimate fails, as one does before any model
-/// is configured.
 struct LateEstimateDeps {
     priced: PricedDeps,
     failed_once: AtomicBool,
@@ -2515,8 +2312,6 @@ impl CompactorDeps for LateEstimateDeps {
     }
 }
 
-/// A backfill whose estimate failed at seed opens its episode before its
-/// first model call, so the calls the model then answers are capped.
 #[tokio::test]
 async fn an_episode_that_failed_to_open_at_seed_opens_before_the_first_call() {
     let (pool, db_name) = setup_test_db().await;
@@ -2544,8 +2339,6 @@ async fn an_episode_that_failed_to_open_at_seed_opens_before_the_first_call() {
     teardown_test_db(&db_name).await;
 }
 
-/// A model the catalog does not price adds nothing to the spend, so the
-/// backfill shows no spend rather than a misleading zero.
 #[tokio::test]
 async fn an_unpriced_episode_shows_no_spend() {
     use crate::engine::summary_tree::Bounds;
@@ -2571,8 +2364,6 @@ async fn an_unpriced_episode_shows_no_spend() {
     teardown_test_db(&db_name).await;
 }
 
-/// A seed that finds nothing owed closes an episode still open, as one is
-/// when a re-seed ran between the last drain and its announcement.
 #[tokio::test]
 async fn a_seed_with_nothing_owed_closes_the_open_episode() {
     let (pool, db_name) = setup_test_db().await;
@@ -2582,7 +2373,6 @@ async fn a_seed_with_nothing_owed_closes_the_open_episode() {
     let c = compactor(&pool, &bus, priced(&provider, 100.0));
     run_to_rest(&c).await;
     assert_eq!(count_events(&pool, "TreeBackfillEnded").await, 1);
-    // The captures the build left are newer than the horizon.
     age_events(&pool).await;
     run_to_rest(&c).await;
 
@@ -2604,7 +2394,6 @@ async fn a_seed_with_nothing_owed_closes_the_open_episode() {
     teardown_test_db(&db_name).await;
 }
 
-/// Forward-only writer filtering must preserve a tree built from legacy rows.
 #[tokio::test]
 async fn unattended_writes_leave_an_existing_legacy_tree_untouched() {
     let (pool, db_name) = setup_test_db().await;
@@ -2631,7 +2420,6 @@ async fn unattended_writes_leave_an_existing_legacy_tree_untouched() {
     .await
     .unwrap();
     age_events(&pool).await;
-    // A newly booted compactor has no cached tree or workspace log.
     run_to_rest(&compactor(&pool, &bus, deps(EchoProvider::new()))).await;
     assert_eq!(snapshot(&pool).await, before);
     assert_eq!(

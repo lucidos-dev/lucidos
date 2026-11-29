@@ -12,7 +12,7 @@ use crate::api::permission_requests::tests::{
     agent_headers, agent_thread, answer_and_tap, ask_prepared, permission_test_state,
 };
 use crate::core::event_hooks::{
-    EventHooks, HookDefinition, HookedEventKind, ASKED_EVENT_TYPES, HOOK_AGGREGATE,
+    EventHooks, HookArgument, HookDefinition, HookedEventKind, ASKED_EVENT_TYPES, HOOK_AGGREGATE,
 };
 use crate::core::subprocess_origin::HEADER_DEVICE_ID;
 use crate::engine::permission::menu::ALLOW_ONCE_LABEL;
@@ -24,6 +24,7 @@ const HOOKED: &str = "MessageReceived";
 
 fn gate_definition() -> HookDefinition {
     HookDefinition {
+        arguments: Default::default(),
         name: "Gate".into(),
         event_type: HOOKED.into(),
         condition: None,
@@ -67,6 +68,34 @@ fn a_row_is_its_listing_plus_its_arming() {
     assert_eq!(row[0]["content_hash"], "abc");
     assert_eq!(row[0]["arm_refusal"], "It is armed already.");
     assert_eq!(row[0]["remove_refusal"], Value::Null);
+    assert!(row[0].get("choices_timeout_secs").is_none());
+}
+
+#[test]
+fn only_an_armed_first_message_hook_offers_choices_with_its_effective_timeout() {
+    let mut listing = gate_listing("abc");
+    let HookListing::Valid { definition, .. } = &mut listing else {
+        panic!("expected a valid hook");
+    };
+    definition.arguments.insert(
+        "ticket".into(),
+        HookArgument {
+            label: "Ticket".into(),
+            choices_script: Some("choices.py".into()),
+            create_label: None,
+        },
+    );
+    let row = rows(
+        vec![(listing.clone(), None)],
+        vec![armed(GATE, "abc")],
+        &[HOOKED],
+    );
+    assert_eq!(
+        row[0].choices_timeout_secs,
+        Some(effective_timeout(None).as_secs())
+    );
+    let row = rows(vec![(listing, None)], vec![armed(GATE, "old")], &[HOOKED]);
+    assert_eq!(row[0].choices_timeout_secs, None);
 }
 
 #[test]
@@ -474,5 +503,27 @@ async fn an_unasked_hook_and_an_unattested_caller_are_refused() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(arming_events(&state).await.is_empty());
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn refuses_choices_for_an_unarmed_hook() {
+    if !in_engine_child("api::hooks::tests::refuses_choices_for_an_unarmed_hook").await {
+        return;
+    }
+    let (_pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let (state, _hooks) = hooks_state(engine, workspace.path(), &[HOOKED]).await;
+    let (status, body) = call(
+        &state,
+        "GET",
+        "/hooks/gate/arguments/ticket/choices?query=login",
+        owner(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("not armed"));
+    drop(state);
     teardown_test_db(&db).await;
 }

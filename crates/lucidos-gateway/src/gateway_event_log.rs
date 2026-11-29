@@ -57,9 +57,15 @@ pub enum GatewayEvent {
         via: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         emails: Vec<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        label: String,
     },
     RelayedPairingForgotten {
         pairing_id: String,
+    },
+    DeviceNamed {
+        device_id: String,
+        name: Option<String>,
     },
 }
 
@@ -100,6 +106,23 @@ pub struct RelayedDevice {
     pub via: String,
     #[serde(default)]
     pub emails: Vec<String>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceIdentity {
+    pub id: String,
+    pub name: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ImportedDeviceName {
+    pub device_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub pairing_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -108,6 +131,10 @@ pub struct Directory {
     pub users: Vec<User>,
     pub memberships: BTreeMap<String, String>,
     pub relayed: Vec<RelayedDevice>,
+    pub device_names: BTreeMap<String, String>,
+    /// INVARIANT: Devices whose name a user cleared. An import never names them
+    /// again, so a workspace that boots late cannot undo the clear.
+    pub cleared_device_names: std::collections::BTreeSet<String>,
 }
 
 pub type Refusal = String;
@@ -148,6 +175,8 @@ impl Directory {
             GatewayEvent::DeviceRevoked { device_id } => {
                 self.devices.devices.retain(|d| &d.id != device_id);
                 self.memberships.remove(device_id);
+                self.device_names.remove(device_id);
+                self.cleared_device_names.remove(device_id);
             }
             GatewayEvent::DeviceMoved { device_id, user_id } => {
                 if let Some(held) = self.memberships.get_mut(device_id) {
@@ -190,6 +219,7 @@ impl Directory {
                 name,
                 via,
                 emails,
+                label,
             } => {
                 self.relayed.retain(|r| &r.device_id != device_id);
                 self.relayed.push(RelayedDevice {
@@ -198,12 +228,26 @@ impl Directory {
                     name: name.clone(),
                     via: via.clone(),
                     emails: emails.clone(),
+                    label: label.clone(),
                 });
             }
             GatewayEvent::RelayedPairingForgotten { pairing_id } => {
                 let prefix = format!("{pairing_id}:");
                 self.relayed.retain(|r| !r.device_id.starts_with(&prefix));
+                self.device_names.retain(|id, _| !id.starts_with(&prefix));
+                self.cleared_device_names
+                    .retain(|id| !id.starts_with(&prefix));
             }
+            GatewayEvent::DeviceNamed { device_id, name } => match name {
+                Some(name) => {
+                    self.cleared_device_names.remove(device_id);
+                    self.device_names.insert(device_id.clone(), name.clone());
+                }
+                None => {
+                    self.device_names.remove(device_id);
+                    self.cleared_device_names.insert(device_id.clone());
+                }
+            },
         }
     }
 
@@ -366,7 +410,109 @@ impl Directory {
             name: seen.name,
             via: seen.via,
             emails: seen.emails,
+            label: seen.label,
         })
+    }
+
+    /// INVARIANT: The one place a device's typed name changes. A blank name clears it,
+    /// so the device falls back to its pairing label.
+    pub fn name_device(
+        &self,
+        device_id: &str,
+        name: Option<&str>,
+    ) -> Result<Vec<GatewayEvent>, Refusal> {
+        let device_id = valid_device_id(device_id)?;
+        let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) => Some(valid_device_name(n)?),
+            None => None,
+        };
+        if self.device_names.get(device_id) == name.as_ref() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![GatewayEvent::DeviceNamed {
+            device_id: device_id.to_string(),
+            name,
+        }])
+    }
+
+    /// INVARIANT: Names a workspace held before the gateway owned them (ADR 0825).
+    /// The first name for a device wins: a later import never overwrites one,
+    /// nor names a device whose name a user cleared. So a workspace that boots
+    /// late cannot undo a rename made since. A name past the length limit is
+    /// cut to it, since a workspace once accepted any length.
+    ///
+    /// A pairing label becomes the name only where this gateway knows no label
+    /// for the device, which keeps what the device was called before.
+    pub fn import_device_names(&self, imported: &[ImportedDeviceName]) -> Vec<GatewayEvent> {
+        let mut taken: std::collections::BTreeSet<&str> = self
+            .device_names
+            .keys()
+            .chain(&self.cleared_device_names)
+            .map(String::as_str)
+            .collect();
+        let mut events = Vec::new();
+        for row in imported {
+            let Ok(device_id) = valid_device_id(&row.device_id) else {
+                continue;
+            };
+            if taken.contains(device_id) {
+                continue;
+            }
+            let label = row
+                .pairing_label
+                .as_deref()
+                .filter(|_| self.label_of(device_id).is_none());
+            let Some(name) = [row.name.as_deref(), label]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|n| !n.is_empty())
+                .map(|n| n.chars().take(MAX_DEVICE_NAME_CHARS).collect::<String>())
+            else {
+                continue;
+            };
+            taken.insert(device_id);
+            events.push(GatewayEvent::DeviceNamed {
+                device_id: device_id.to_string(),
+                name: Some(name),
+            });
+        }
+        events
+    }
+
+    fn label_of(&self, device_id: &str) -> Option<&str> {
+        self.devices
+            .devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .map(|d| d.label.as_str())
+            .or_else(|| {
+                self.relayed
+                    .iter()
+                    .find(|r| r.device_id == device_id)
+                    .map(|r| r.label.as_str())
+            })
+            .filter(|l| !l.trim().is_empty())
+    }
+
+    /// INVARIANT: Every device this gateway can name, with its typed name and its
+    /// pairing label. Engines resolve every device name from this list.
+    pub fn device_identities(&self) -> Vec<DeviceIdentity> {
+        let ids: std::collections::BTreeSet<&str> = self
+            .devices
+            .devices
+            .iter()
+            .map(|d| d.id.as_str())
+            .chain(self.relayed.iter().map(|r| r.device_id.as_str()))
+            .chain(self.device_names.keys().map(String::as_str))
+            .collect();
+        ids.into_iter()
+            .map(|id| DeviceIdentity {
+                id: id.to_string(),
+                name: self.device_names.get(id).cloned(),
+                label: self.label_of(id).map(str::to_string),
+            })
+            .collect()
     }
 
     pub fn pairing_forgotten(&self, pairing_id: &str) -> Option<GatewayEvent> {
@@ -401,6 +547,25 @@ fn valid_name(name: &str) -> Result<String, Refusal> {
     }
     if name.chars().count() > 80 {
         return Err("a name is at most 80 characters".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn valid_device_id(id: &str) -> Result<&str, Refusal> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 200 {
+        return Err("a device id is 1 to 200 characters".to_string());
+    }
+    Ok(id)
+}
+
+const MAX_DEVICE_NAME_CHARS: usize = 80;
+
+fn valid_device_name(name: &str) -> Result<String, Refusal> {
+    if name.chars().count() > MAX_DEVICE_NAME_CHARS {
+        return Err(format!(
+            "a device name is at most {MAX_DEVICE_NAME_CHARS} characters"
+        ));
     }
     Ok(name.to_string())
 }

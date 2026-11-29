@@ -1,4 +1,4 @@
-//! The child process that runs one check: `scripts/main-check.sh <sha>`.
+//! INVARIANT: The child process that runs one check: `scripts/main-check.sh <sha>`.
 //!
 //! It runs in its own process group, detached from any request, and reports
 //! to the driver over its channel. Its stdout carries the protocol in
@@ -22,25 +22,23 @@ use uuid::Uuid;
 use super::driver::MainCheckMsg;
 use super::state::FailedTest;
 
-/// What runs a check, and from where.
 #[derive(Debug, Clone)]
 pub(crate) struct MainCheckCommand {
     pub(crate) program: PathBuf,
     pub(crate) cwd: PathBuf,
 }
 
-/// Must match `MAIN_CHECK_RUN_PREFIX` in `scripts/lib/main_check.sh`.
+/// INVARIANT: Must match `MAIN_CHECK_RUN_PREFIX` in `scripts/lib/main_check.sh`.
 const RUN_PREFIX: &str = "main-check run ";
-/// Must match `MAIN_CHECK_TESTS_STARTED_LINE` in `scripts/lib/main_check.sh`.
+/// INVARIANT: Must match `MAIN_CHECK_TESTS_STARTED_LINE` in `scripts/lib/main_check.sh`.
 const TESTS_STARTED_LINE: &str = "main-check tests-started";
-/// Must match `MAIN_CHECK_VERDICT_PREFIX` in `scripts/lib/main_check.sh`.
+/// INVARIANT: Must match `MAIN_CHECK_VERDICT_PREFIX` in `scripts/lib/main_check.sh`.
 const VERDICT_PREFIX: &str = "main-check verdict ";
-/// How long the script's own cleanup gets after the stop: one `gh run cancel`
+/// INVARIANT: How long the script's own cleanup gets after the stop: one `gh run cancel`
 /// and one branch delete, or nothing on a detach. The engine starts the stop
 /// early in its teardown, so this fits inside the supervisor's force-kill window.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// How a check's run ended, as the script reported it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct RunReport {
     pub(crate) verdict: ReportedVerdict,
@@ -64,23 +62,18 @@ pub(crate) enum ReportedVerdict {
     NoVerdict,
 }
 
-/// The workflow run a check's child started: its page, and the mirror branch
-/// it runs on. Reattaching needs both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunLink {
     pub(crate) run_url: String,
     pub(crate) branch: String,
 }
 
-/// What a child checks: a commit from the start, or a commit whose run an
-/// earlier engine left going.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RunTarget<'a> {
     Commit(&'a str),
     Attach { sha: &'a str, link: &'a RunLink },
 }
 
-/// One protocol line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProtocolLine {
     RunStarted(RunLink),
@@ -88,7 +81,6 @@ pub(crate) enum ProtocolLine {
     Verdict(RunReport),
 }
 
-/// Read one stdout line. Anything else the script prints is not protocol.
 pub(crate) fn parse_line(line: &str) -> Option<ProtocolLine> {
     if line == TESTS_STARTED_LINE {
         return Some(ProtocolLine::TestsStarted);
@@ -107,7 +99,6 @@ pub(crate) fn parse_line(line: &str) -> Option<ProtocolLine> {
     serde_json::from_str(json).ok().map(ProtocolLine::Verdict)
 }
 
-/// A report for a run that ended without one.
 pub(crate) fn no_verdict(summary: String) -> RunReport {
     RunReport {
         verdict: ReportedVerdict::NoVerdict,
@@ -121,18 +112,15 @@ pub(crate) fn no_verdict(summary: String) -> RunReport {
 
 struct RunnerHandle {
     check_id: Uuid,
-    /// The check's run is on record, so a stop detaches instead of cancelling.
     linked: Arc<AtomicBool>,
     cancel: CancellationToken,
-    /// Ends true when the child was stopped before it gave a verdict.
     done: tokio::task::JoinHandle<bool>,
 }
 
-/// The running check's child, held so engine shutdown can stop it. It holds
+/// INVARIANT: The running check's child, held so engine shutdown can stop it. It holds
 /// at most one: the scheduler runs one check at a time.
 pub(crate) struct RunnerSlot {
     current: std::sync::Mutex<Option<RunnerHandle>>,
-    /// How long a stopped child gets to clean up before SIGKILL.
     grace: Duration,
 }
 
@@ -160,7 +148,6 @@ impl RunnerSlot {
         self.lock().take()
     }
 
-    /// Let go of `check_id`'s child once it has exited.
     fn release(&self, check_id: Uuid) {
         let mut slot = self.lock();
         if slot.as_ref().is_some_and(|held| held.check_id == check_id) {
@@ -168,16 +155,12 @@ impl RunnerSlot {
         }
     }
 
-    /// `check_id`'s run is on record: from now on a stop detaches from it.
     pub(crate) fn mark_linked(&self, check_id: Uuid) {
         if let Some(held) = self.lock().as_ref().filter(|h| h.check_id == check_id) {
             held.linked.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Cancel `check_id`'s run, linked or not, and wait for its child to go.
-    /// True when the cancel stopped it, and then it reports nothing. False
-    /// when its verdict came first or another check's child holds the slot.
     pub(crate) async fn cancel(&self, check_id: Uuid) -> bool {
         let handle = {
             let mut slot = self.lock();
@@ -192,8 +175,6 @@ impl RunnerSlot {
         match tokio::time::timeout(self.grace * 2, handle.done).await {
             Ok(Ok(stopped)) => stopped,
             Ok(Err(_)) => true,
-            // A stopped child is reaped within `grace`, so one still running
-            // had read its verdict and will report it.
             Err(_) => {
                 log_legacy!(
                     "[MainCheck] the cancelled check's child had its verdict; letting it report"
@@ -203,7 +184,7 @@ impl RunnerSlot {
         }
     }
 
-    /// Stop the running check's child and wait for it to go. It reports
+    /// INVARIANT: Stop the running check's child and wait for it to go. It reports
     /// nothing: the next start finds the check running, and reattaches to a
     /// run on record or abandons the check.
     pub(crate) async fn stop(&self) {
@@ -220,9 +201,6 @@ impl RunnerSlot {
     }
 }
 
-/// Start the child for `check_id` on `target`. Its run line and its verdict
-/// come back over `tx`. While another check's child still runs, nothing starts
-/// and the check ends with no verdict: two children never run at once.
 pub(crate) fn spawn_runner(
     command: &MainCheckCommand,
     check_id: Uuid,
@@ -230,7 +208,7 @@ pub(crate) fn spawn_runner(
     tx: UnboundedSender<MainCheckMsg>,
     slot: &Arc<RunnerSlot>,
 ) {
-    // Held until the handle is in, so the child's own release cannot come
+    // INVARIANT: Held until the handle is in, so the child's own release cannot come
     // first and leave a finished handle behind.
     let mut held = slot.lock();
     if let Some(running) = held.as_ref() {
@@ -309,7 +287,6 @@ async fn run_child(
             }
         };
         tokio::select! {
-            // Once the verdict is read, the child is done: let it report.
             () = cancel.cancelled(), if report.is_none() => {
                 let detach = linked.load(Ordering::SeqCst);
                 stop_child(&mut child, pid, slot.grace, detach).await;
@@ -340,7 +317,7 @@ async fn run_child(
     false
 }
 
-/// Signal the child's group, SIGUSR2 to `detach` and SIGTERM to cancel, and
+/// INVARIANT: Signal the child's group, SIGUSR2 to `detach` and SIGTERM to cancel, and
 /// wait up to `grace` for the script to finish and exit. Only then SIGKILL
 /// what is left. The group is signalled only while the leader is unreaped, so
 /// its pid cannot be reused.
@@ -441,7 +418,6 @@ mod tests {
     mod guard_tests {
         use super::*;
 
-        /// The prefixes are the shell library's, word for word.
         #[test]
         fn the_prefixes_match_the_shell_library() {
             let lib = std::fs::read_to_string(

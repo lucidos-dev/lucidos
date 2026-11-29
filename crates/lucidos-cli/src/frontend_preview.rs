@@ -15,22 +15,75 @@ pub(crate) fn resolve_thread_id(flag: Option<&str>) -> Result<String, BoxError> 
     }
 }
 
-pub(crate) fn describe(body: &serde_json::Value) -> String {
+pub(crate) fn describe(body: &serde_json::Value, origin: Option<&str>) -> String {
     if body.get("running").and_then(|v| v.as_bool()) != Some(true) {
         return "No frontend preview is running.".to_string();
     }
-    let port = body.get("port").and_then(|v| v.as_u64());
     let thread = body.get("thread_id").and_then(|v| v.as_str());
-    let url = body.get("url").and_then(|v| v.as_str());
-    let location = match (url, port) {
-        (Some(u), _) => u.to_string(),
-        (None, Some(p)) => format!("port {p}"),
-        (None, None) => "an unreported port".to_string(),
+    let path = body.get("path").and_then(|v| v.as_str());
+    let location = match (origin, path) {
+        (Some(origin), Some(path)) => format!("{origin}{path}"),
+        (None, Some(path)) => {
+            format!("{path} (gateway origin unavailable; open through your gateway)")
+        }
+        (_, None) => "an unreported gateway path".to_string(),
     };
     match thread {
         Some(t) => format!("Frontend preview running for thread {t} at {location}"),
         None => format!("Frontend preview running at {location}"),
     }
+}
+
+fn routed_origin(base: &str) -> Option<String> {
+    let url = reqwest::Url::parse(base).ok()?;
+    // A workspace prefix identifies a routed call; a root URL can be the engine.
+    (!url.path().trim_matches('/').is_empty()).then(|| url.origin().ascii_serialization())
+}
+
+fn gateway_matches(health: &serde_json::Value, path: &str) -> bool {
+    health
+        .get("frontend_preview_key")
+        .and_then(|key| key.as_str())
+        .is_some_and(|key| {
+            key.len() == 16
+                && key.bytes().all(|b| b.is_ascii_hexdigit())
+                && path.starts_with(&format!("/~preview/{key}/"))
+        })
+}
+
+fn describe_for_workspace(ws: &Workspace, body: &serde_json::Value) -> Result<String, BoxError> {
+    if body.get("running").and_then(|v| v.as_bool()) != Some(true) {
+        return Ok(describe(body, None));
+    }
+    if let Some(origin) = ws.api_base_override.as_deref().and_then(routed_origin) {
+        return Ok(describe(body, Some(&origin)));
+    }
+    let client = crate::gateway::client()?;
+    let mut ports = crate::gateway::candidate_ports();
+    if let Ok(port) = std::env::var("LUCIDOS_GATEWAY_PORT") {
+        if let Ok(port) = port.parse::<u16>() {
+            if !ports.contains(&port) {
+                ports.insert(0, port);
+            }
+        }
+    }
+    if let Some(path) = body.get("path").and_then(|v| v.as_str()) {
+        for port in ports {
+            let origin = lucidos_local_token::client::origin(port);
+            let health = client
+                .get(format!("{origin}{}", crate::gateway::HEALTH_PATH))
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.json::<serde_json::Value>());
+            if health
+                .as_ref()
+                .is_ok_and(|health| gateway_matches(health, path))
+            {
+                return Ok(describe(body, Some(&origin)));
+            }
+        }
+    }
+    Ok(describe(body, None))
 }
 
 fn post(ws: &Workspace, suffix: &str, body: serde_json::Value) -> Result<(), BoxError> {
@@ -49,7 +102,7 @@ fn post(ws: &Workspace, suffix: &str, body: serde_json::Value) -> Result<(), Box
     }
     let parsed: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("POST {} returned non-JSON body: {}", url, e))?;
-    println!("{}", describe(&parsed));
+    println!("{}", describe_for_workspace(ws, &parsed)?);
     Ok(())
 }
 
@@ -77,7 +130,7 @@ pub(crate) fn cmd_status(ws: &Workspace) -> Result<(), BoxError> {
     }
     let parsed: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("GET {} returned non-JSON body: {}", url, e))?;
-    println!("{}", describe(&parsed));
+    println!("{}", describe_for_workspace(ws, &parsed)?);
     Ok(())
 }
 
@@ -103,28 +156,47 @@ mod tests {
     }
 
     #[test]
-    fn a_running_preview_is_described_by_its_url() {
+    fn running_preview_uses_the_reached_gateway_origin_and_path() {
         let body = serde_json::json!({
-            "running": true,
-            "thread_id": "2951200f-0652-4ee2-baa3-433d608983d8",
-            "port": 6173,
-            "url": "https://phone.tailnet.ts.net:6173/",
+            "running": true, "thread_id": "example-thread",
+            "path": "/~preview/0123456789abcdef/demo/",
         });
-        let line = describe(&body);
-        assert!(line.contains("https://phone.tailnet.ts.net:6173/"));
-        assert!(line.contains("2951200f-0652-4ee2-baa3-433d608983d8"));
+        for origin in ["https://example.com:7443", "http://[::1]:8443"] {
+            let line = describe(&body, Some(origin));
+            assert!(line.contains(&format!("{origin}/~preview/0123456789abcdef/demo/")));
+            assert!(line.contains("example-thread"));
+        }
+        assert!(describe(&body, None).contains("gateway origin unavailable"));
     }
 
     #[test]
-    fn without_a_url_the_port_is_reported_rather_than_a_guessed_host() {
-        let body = serde_json::json!({ "running": true, "port": 6173 });
-        assert_eq!(describe(&body), "Frontend preview running at port 6173");
+    fn engine_override_is_not_a_gateway_origin() {
+        assert_eq!(routed_origin("http://127.0.0.1:17173"), None);
+        assert_eq!(
+            routed_origin("https://example.com:7443/demo@peer/"),
+            Some("https://example.com:7443".into())
+        );
+    }
+
+    #[test]
+    fn discovery_matches_identity_instead_of_picking_the_first_gateway() {
+        let key = lucidos_gateway_stamp::frontend_preview::key("expected");
+        let path = format!("/~preview/{key}/demo/");
+        assert!(!gateway_matches(
+            &serde_json::json!({"frontend_preview_key":lucidos_gateway_stamp::frontend_preview::key("other")}),
+            &path
+        ));
+        assert!(gateway_matches(
+            &serde_json::json!({"frontend_preview_key":key}),
+            &path
+        ));
+        assert!(!gateway_matches(&serde_json::json!({}), &path));
     }
 
     #[test]
     fn a_stopped_preview_says_so_plainly() {
         assert_eq!(
-            describe(&serde_json::json!({ "running": false })),
+            describe(&serde_json::json!({ "running": false }), None),
             "No frontend preview is running."
         );
     }

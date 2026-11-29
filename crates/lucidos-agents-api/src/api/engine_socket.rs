@@ -71,6 +71,15 @@ async fn serve_checked(
             draining.clone(),
         ));
     }
+    drop(listener);
+    if let Err(e) = std::fs::remove_file(&socket) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            crate::log_legacy!(
+                "[API] engine socket {} could not be removed on drain: {e}",
+                socket.display()
+            );
+        }
+    }
     let drained = tokio::time::timeout(drain_for, async {
         while connections.join_next().await.is_some() {}
     });
@@ -125,6 +134,11 @@ async fn serve_connection(
 
 const UNCREDENTIALED: &str = "a request without the engine socket credential was refused";
 
+/// Marker extension inserted by [`admit`] after the per-socket credential
+/// verifies. Only the gateway connects over the engine Unix socket.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViaEngineSocket;
+
 /// INVARIANT: `req` with its credential removed, or `None` when it presents none. The
 /// header never reaches the router, so no handler can log or forward it.
 fn admit(mut req: Request<Incoming>, credential: &str) -> Option<Request<Incoming>> {
@@ -136,6 +150,7 @@ fn admit(mut req: Request<Incoming>, credential: &str) -> Option<Request<Incomin
         return None;
     }
     req.headers_mut().remove(CREDENTIAL_HEADER);
+    req.extensions_mut().insert(ViaEngineSocket);
     Some(req)
 }
 
@@ -166,9 +181,11 @@ mod tests {
     }
 
     fn health_router() -> Router {
-        Router::new().fallback(|headers: axum::http::HeaderMap| async move {
-            if headers.contains_key(CREDENTIAL_HEADER) {
+        Router::new().fallback(|req: axum::extract::Request| async move {
+            if req.headers().contains_key(CREDENTIAL_HEADER) {
                 "leaked"
+            } else if req.extensions().get::<ViaEngineSocket>().is_none() {
+                "missing-marker"
             } else {
                 "ok"
             }
@@ -325,5 +342,35 @@ mod tests {
             lucidos_engine_socket::connect(&socket).await.is_err(),
             "a drained socket accepts nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn draining_unlinks_the_socket_even_if_another_fd_survives() {
+        use std::os::fd::AsFd as _;
+
+        let dir = scratch();
+        let (socket, listener) = bound(&dir);
+        let inherited_fd = listener
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("dup listener fd");
+        let (drain, draining) = watch::channel(false);
+        let server = tokio::spawn(serve(
+            listener,
+            socket.clone(),
+            health_router(),
+            draining,
+            DRAIN,
+        ));
+        drain.send_replace(true);
+        tokio::time::timeout(DRAIN, server)
+            .await
+            .expect("the server returns once drained")
+            .expect("the server task");
+        assert!(
+            lucidos_engine_socket::connect(&socket).await.is_err(),
+            "a drained socket must be unreachable even while a forked child still holds the fd"
+        );
+        drop(inherited_fd);
     }
 }

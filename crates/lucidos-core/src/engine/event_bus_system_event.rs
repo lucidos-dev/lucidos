@@ -4,12 +4,15 @@ use uuid::Uuid;
 use crate::core::webhook_ingress::{AddressProbe, Family, FamilyVerdict};
 use crate::core::webhook_refusal::{RefusalCause, Resolution};
 use crate::core::{AppKind, AuthType};
-use crate::engine::provider_events::{ChatGptPlanSignOutReason, ClaudeGatewaySignOutReason};
+use crate::engine::provider_events::{
+    ChatGptPlanSignOutReason, ClaudeGatewaySignOutReason, GitHubCopilotSignOutReason,
+};
 use crate::engine::thread_events::notification::Tap;
 use crate::engine::thread_events::WidgetParams;
 use crate::engine::thread_events::{ArrangedTile, Dashboard, MessageOrigin};
 
 const CHATGPT_PLAN_AGGREGATE_ID: &str = "chatgpt-plan";
+const GITHUB_COPILOT_AGGREGATE_ID: &str = "github-copilot";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -27,9 +30,41 @@ impl ArtifactWriter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubThreadCardKind {
+    Question,
+    PermissionRequest,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum SystemEvent {
+    PiInstallStarted {
+        version: String,
+        updating: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    PiDownloadProgressed {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    PiInstalled {
+        version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    PiInstallFailed {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    PiRemoved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+
     InternalFaultRecorded {
         kind: crate::internal_faults::FaultKind,
     },
@@ -568,18 +603,11 @@ pub enum SystemEvent {
     ServedFrontendAdvanced {
         sent_at_ms: i64,
     },
-    /// INVARIANT: The supervised Vite dev server showing a coding-agent worktree's frontend
-    /// came up (`engine::frontend_preview`). Carries the **port**, never a URL:
-    /// the same workspace is reached at `localhost` from the laptop and at a
-    /// Tailscale name from the phone, and only the page knows which of those the
-    /// user is on, so it composes the href from its own `location`. Transient
-    /// (never persisted, a pure UI signal like `ServedFrontendAdvanced`) and
-    /// dev-only by construction (`start_frontend_preview` refuses when packaged).
+    /// INVARIANT: Transient, dev-only notification carrying the gateway preview path.
+    /// Clients resolve it against their own origin, including through trusted relays.
     FrontendPreviewStarted {
         thread_id: uuid::Uuid,
-        port: u16,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        loopback_only: bool,
+        path: String,
         sent_at_ms: i64,
     },
     FrontendPreviewStopped {
@@ -1018,6 +1046,16 @@ pub enum SystemEvent {
         down_since: String,
         down_secs: i64,
     },
+    /// An enabled webhook has no public route the monitor can probe.
+    WebhookIngressUnverified {
+        webhook_id: String,
+        webhook_name: String,
+    },
+    /// A probe round ran, or the workspace stopped expecting webhook deliveries.
+    WebhookIngressVerified {
+        webhook_id: String,
+        webhook_name: String,
+    },
     /// INVARIANT: This computer slept while a webhook was on, so deliveries sent in that
     /// time never arrived.
     ///
@@ -1226,6 +1264,34 @@ pub enum SystemEvent {
     /// OpenAI's reset time.
     ChatGptPlanLimitReached {
         paused_until: chrono::DateTime<chrono::Utc>,
+    },
+    GitHubCopilotSignedIn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enterprise_domain: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        github_login: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    GitHubCopilotSignedOut {
+        reason: GitHubCopilotSignOutReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    GitHubCopilotSignInStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enterprise_domain: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    GitHubCopilotSignInCanceled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
+    },
+    GitHubCopilotSignInFailed {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<MessageOrigin>,
     },
     DataFileWritten {
         path: String,
@@ -1530,6 +1596,14 @@ pub enum SystemEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
     },
+    /// An opening addressed to one ancestor. The original card stays in its source thread.
+    SubThreadCardOpened {
+        ancestor_thread_id: Uuid,
+        child_thread_id: Uuid,
+        source_thread_id: Uuid,
+        source_event_id: Uuid,
+        card_kind: SubThreadCardKind,
+    },
     ThreadQueued {
         entry_id: Uuid,
         kind: crate::engine::thread_events::queue::ThreadQueueKind,
@@ -1596,6 +1670,9 @@ pub enum SystemEvent {
 }
 
 impl SystemEvent {
+    pub const SUB_THREAD_CARD_OPENED: &str = "SubThreadCardOpened";
+    pub const SUB_THREAD_CARD_AGGREGATE: &str = "sub_thread_card";
+
     pub fn artifact_change(
         file_exists: bool,
         artifact_path: String,
@@ -1624,6 +1701,10 @@ impl SystemEvent {
     }
 
     pub const PERSISTED_TYPE_NAMES: &'static [&'static str] = &[
+        "PiInstallStarted",
+        "PiInstalled",
+        "PiInstallFailed",
+        "PiRemoved",
         "EngineBuildCompleted",
         "EngineVersionActivated",
         "ServedFrontendCommitChanged",
@@ -1690,6 +1771,8 @@ impl SystemEvent {
         "WebhookDeleted",
         "WebhookIngressDegraded",
         "WebhookIngressRecovered",
+        "WebhookIngressUnverified",
+        "WebhookIngressVerified",
         "WebhookDeliveriesSleptThrough",
         "WebhookDeliveriesRefused",
         "WebhookDeliveriesRecovered",
@@ -1753,6 +1836,7 @@ impl SystemEvent {
         "CredentialScopeInferred",
         "OrdinarySubmissionAccepted",
         "DraftSubmissionAccepted",
+        "SubThreadCardOpened",
         "ThreadQueued",
         "ThreadQueueAdmitted",
         "ThreadQueueDropped",
@@ -1785,6 +1869,11 @@ impl SystemEvent {
         "TreeBackfillCapReached",
         "TreeBackfillCapRaised",
         "TreeBackfillEnded",
+        "GitHubCopilotSignedIn",
+        "GitHubCopilotSignedOut",
+        "GitHubCopilotSignInStarted",
+        "GitHubCopilotSignInCanceled",
+        "GitHubCopilotSignInFailed",
     ];
 
     pub fn is_persisted(&self) -> bool {
@@ -1811,6 +1900,11 @@ impl SystemEvent {
             Self::NotificationsAllRead { .. } => "NotificationsAllRead",
             Self::PreferencesChanged { .. } => "PreferencesChanged",
             Self::ReleaseNoticeResolved { .. } => "ReleaseNoticeResolved",
+            Self::PiInstallStarted { .. } => "PiInstallStarted",
+            Self::PiDownloadProgressed { .. } => "PiDownloadProgressed",
+            Self::PiInstalled { .. } => "PiInstalled",
+            Self::PiInstallFailed { .. } => "PiInstallFailed",
+            Self::PiRemoved { .. } => "PiRemoved",
             Self::MemoryRebuildProgress { .. } => "MemoryRebuildProgress",
             Self::EmbeddingModelStatusChanged { .. } => "EmbeddingModelStatusChanged",
             Self::TreeBackfillProgressed { .. } => "TreeBackfillProgressed",
@@ -1929,6 +2023,8 @@ impl SystemEvent {
             Self::WebhookDeleted { .. } => "WebhookDeleted",
             Self::WebhookIngressDegraded { .. } => "WebhookIngressDegraded",
             Self::WebhookIngressRecovered { .. } => "WebhookIngressRecovered",
+            Self::WebhookIngressUnverified { .. } => "WebhookIngressUnverified",
+            Self::WebhookIngressVerified { .. } => "WebhookIngressVerified",
             Self::WebhookDeliveriesSleptThrough { .. } => "WebhookDeliveriesSleptThrough",
             Self::WebhookDeliveriesRefused { .. } => "WebhookDeliveriesRefused",
             Self::WebhookDeliveriesRecovered { .. } => "WebhookDeliveriesRecovered",
@@ -1955,6 +2051,11 @@ impl SystemEvent {
             Self::ChatGptPlanSignInCanceled { .. } => "ChatGptPlanSignInCanceled",
             Self::ChatGptPlanSignInFailed { .. } => "ChatGptPlanSignInFailed",
             Self::ChatGptPlanLimitReached { .. } => "ChatGptPlanLimitReached",
+            Self::GitHubCopilotSignedIn { .. } => "GitHubCopilotSignedIn",
+            Self::GitHubCopilotSignedOut { .. } => "GitHubCopilotSignedOut",
+            Self::GitHubCopilotSignInStarted { .. } => "GitHubCopilotSignInStarted",
+            Self::GitHubCopilotSignInCanceled { .. } => "GitHubCopilotSignInCanceled",
+            Self::GitHubCopilotSignInFailed { .. } => "GitHubCopilotSignInFailed",
             Self::DataFileWritten { .. } => "DataFileWritten",
             Self::DataFileDeleted { .. } => "DataFileDeleted",
             Self::DataFileEdited { .. } => "DataFileEdited",
@@ -1994,6 +2095,7 @@ impl SystemEvent {
             Self::CredentialScopeInferred { .. } => "CredentialScopeInferred",
             Self::OrdinarySubmissionAccepted { .. } => "OrdinarySubmissionAccepted",
             Self::DraftSubmissionAccepted { .. } => "DraftSubmissionAccepted",
+            Self::SubThreadCardOpened { .. } => Self::SUB_THREAD_CARD_OPENED,
             Self::ThreadQueued { .. } => "ThreadQueued",
             Self::ThreadQueueAdmitted { .. } => "ThreadQueueAdmitted",
             Self::ThreadQueueDropped { .. } => "ThreadQueueDropped",
@@ -2035,6 +2137,11 @@ impl SystemEvent {
         "NotificationsAllRead",
         "PreferencesChanged",
         "ReleaseNoticeResolved",
+        "PiInstallStarted",
+        "PiDownloadProgressed",
+        "PiInstalled",
+        "PiInstallFailed",
+        "PiRemoved",
         "MemoryRebuildProgress",
         "EmbeddingModelStatusChanged",
         "TreeBackfillProgressed",
@@ -2153,6 +2260,8 @@ impl SystemEvent {
         "WebhookDeleted",
         "WebhookIngressDegraded",
         "WebhookIngressRecovered",
+        "WebhookIngressUnverified",
+        "WebhookIngressVerified",
         "WebhookDeliveriesSleptThrough",
         "WebhookDeliveriesRefused",
         "WebhookDeliveriesRecovered",
@@ -2216,6 +2325,7 @@ impl SystemEvent {
         "CredentialScopeInferred",
         "OrdinarySubmissionAccepted",
         "DraftSubmissionAccepted",
+        "SubThreadCardOpened",
         "ThreadQueued",
         "ThreadQueueAdmitted",
         "ThreadQueueDropped",
@@ -2227,6 +2337,11 @@ impl SystemEvent {
         "RecommendedCleanupCompleted",
         "RecommendedCleanupFailed",
         "ThreadEvent",
+        "GitHubCopilotSignedIn",
+        "GitHubCopilotSignedOut",
+        "GitHubCopilotSignInStarted",
+        "GitHubCopilotSignInCanceled",
+        "GitHubCopilotSignInFailed",
     ];
 
     pub fn is_reserved_type_name(name: &str) -> bool {
@@ -2235,6 +2350,11 @@ impl SystemEvent {
 
     pub fn aggregate(&self) -> &str {
         match self {
+            Self::PiInstallStarted { .. }
+            | Self::PiDownloadProgressed { .. }
+            | Self::PiInstalled { .. }
+            | Self::PiInstallFailed { .. }
+            | Self::PiRemoved { .. } => "pi_install",
             Self::DiagnosticBundleReceived { .. } => "diagnostic_bundle",
             Self::NotificationCreated { .. }
             | Self::NotificationRead { .. }
@@ -2351,6 +2471,8 @@ impl SystemEvent {
             | Self::WebhookDeleted { .. }
             | Self::WebhookIngressDegraded { .. }
             | Self::WebhookIngressRecovered { .. }
+            | Self::WebhookIngressUnverified { .. }
+            | Self::WebhookIngressVerified { .. }
             | Self::WebhookDeliveriesSleptThrough { .. }
             | Self::WebhookDeliveriesRefused { .. }
             | Self::WebhookDeliveriesRecovered { .. } => "webhook",
@@ -2376,6 +2498,11 @@ impl SystemEvent {
             | Self::ChatGptPlanSignInCanceled { .. }
             | Self::ChatGptPlanSignInFailed { .. }
             | Self::ChatGptPlanLimitReached { .. } => "chatgpt_plan",
+            Self::GitHubCopilotSignedIn { .. }
+            | Self::GitHubCopilotSignedOut { .. }
+            | Self::GitHubCopilotSignInStarted { .. }
+            | Self::GitHubCopilotSignInCanceled { .. }
+            | Self::GitHubCopilotSignInFailed { .. } => "github_copilot",
             Self::DataFileWritten { .. }
             | Self::DataFileDeleted { .. }
             | Self::DataFileEdited { .. } => "data_file",
@@ -2423,6 +2550,7 @@ impl SystemEvent {
             Self::HandshakeScriptApproved { .. }
             | Self::HandshakeScriptScopeBound { .. }
             | Self::HandshakeScriptInjectsBound { .. } => "handshake_script",
+            Self::SubThreadCardOpened { .. } => Self::SUB_THREAD_CARD_AGGREGATE,
             Self::ThreadQueued { .. }
             | Self::ThreadQueueAdmitted { .. }
             | Self::ThreadQueueDropped { .. }
@@ -2533,6 +2661,8 @@ impl SystemEvent {
             | Self::WebhookDeleted { webhook_id, .. }
             | Self::WebhookIngressDegraded { webhook_id, .. }
             | Self::WebhookIngressRecovered { webhook_id, .. }
+            | Self::WebhookIngressUnverified { webhook_id, .. }
+            | Self::WebhookIngressVerified { webhook_id, .. }
             | Self::WebhookDeliveriesSleptThrough { webhook_id, .. }
             | Self::WebhookDeliveriesRefused { webhook_id, .. }
             | Self::WebhookDeliveriesRecovered { webhook_id, .. } => webhook_id.clone(),
@@ -2557,6 +2687,11 @@ impl SystemEvent {
             | Self::ChatGptPlanSignInCanceled { .. }
             | Self::ChatGptPlanSignInFailed { .. }
             | Self::ChatGptPlanLimitReached { .. } => CHATGPT_PLAN_AGGREGATE_ID.to_string(),
+            Self::GitHubCopilotSignedIn { .. }
+            | Self::GitHubCopilotSignedOut { .. }
+            | Self::GitHubCopilotSignInStarted { .. }
+            | Self::GitHubCopilotSignInCanceled { .. }
+            | Self::GitHubCopilotSignInFailed { .. } => GITHUB_COPILOT_AGGREGATE_ID.to_string(),
             Self::DataFileWritten { path, .. }
             | Self::DataFileDeleted { path, .. }
             | Self::DataFileEdited { path, .. }
@@ -2595,6 +2730,9 @@ impl SystemEvent {
             Self::EmailSent { account, .. } => account.clone(),
             Self::OrdinarySubmissionAccepted { thread_id, .. } => thread_id.to_string(),
             Self::DraftSubmissionAccepted { receipt, .. } => receipt.thread_id.to_string(),
+            Self::SubThreadCardOpened {
+                ancestor_thread_id, ..
+            } => ancestor_thread_id.to_string(),
             Self::ThreadQueued { entry_id, .. }
             | Self::ThreadQueueAdmitted { entry_id, .. }
             | Self::ThreadQueueDropped { entry_id, .. }

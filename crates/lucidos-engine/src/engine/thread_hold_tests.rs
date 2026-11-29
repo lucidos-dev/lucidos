@@ -22,7 +22,6 @@ async fn cards_raised(pool: &PgPool, thread_id: Uuid) -> i64 {
     .unwrap()
 }
 
-/// Propose a pending change on `thread_id`, as a finished turn does.
 async fn propose(bus: &EventBus, thread_id: Uuid) -> Uuid {
     let change_id = Uuid::new_v4();
     seed_thread_event(
@@ -49,7 +48,6 @@ async fn propose(bus: &EventBus, thread_id: Uuid) -> Uuid {
     change_id
 }
 
-/// A change set aside before Hold existed: its `ChangeSetAside` names no hold.
 async fn set_aside_by_no_hold(bus: &EventBus, thread_id: Uuid, change_id: Uuid) {
     seed_thread_event(
         bus,
@@ -72,9 +70,6 @@ async fn status(engine: &LucidosEngine, change_id: Uuid) -> ChangeStatus {
         .status()
 }
 
-/// The hold lives only in events, so a fresh read after a restart sees it.
-/// A retired, stored automation pause folds as a hold rooted on its own thread, and
-/// its unpause as a lift.
 #[tokio::test]
 async fn the_hold_folds_from_events_and_reads_a_stored_pause() {
     let (pool, db) = setup_test_db().await;
@@ -118,8 +113,6 @@ async fn the_hold_folds_from_events_and_reads_a_stored_pause() {
     teardown_test_db(&db).await;
 }
 
-/// A blank reason says nothing, and Hold and Resume refuse an unknown
-/// thread. Neither records an event. A repeat keeps the first reason.
 #[tokio::test]
 async fn refusals_and_repeats_record_nothing() {
     let (pool, db) = setup_test_db().await;
@@ -160,8 +153,6 @@ async fn refusals_and_repeats_record_nothing() {
     teardown_test_db(&db).await;
 }
 
-/// A repeat Hold on a held root holds the members an interrupted placement
-/// missed, under the first hold.
 #[tokio::test]
 async fn a_repeat_finishes_a_partial_tree_placement() {
     let (pool, db) = setup_test_db().await;
@@ -189,9 +180,6 @@ async fn a_repeat_finishes_a_partial_tree_placement() {
     teardown_test_db(&db).await;
 }
 
-/// Hold reaches a three-level tree, keeps an earlier hold below it, and
-/// raises no card. Resume lifts exactly the holds it placed. A message to a
-/// held thread leaves the hold standing.
 #[tokio::test]
 async fn hold_reaches_the_tree_and_resume_lifts_exactly_what_it_placed() {
     let (pool, db) = setup_test_db().await;
@@ -259,8 +247,6 @@ async fn hold_reaches_the_tree_and_resume_lifts_exactly_what_it_placed() {
     teardown_test_db(&db).await;
 }
 
-/// Hold sets each pending change aside under its id. Resume brings back
-/// those, and never a change that was set aside before the Hold.
 #[tokio::test]
 async fn resume_brings_back_only_the_changes_its_hold_set_aside() {
     let (pool, db) = setup_test_db().await;
@@ -292,7 +278,6 @@ async fn resume_brings_back_only_the_changes_its_hold_set_aside() {
     teardown_test_db(&db).await;
 }
 
-/// Archiving a held thread lifts its hold and brings no change back.
 #[tokio::test]
 async fn an_archive_lift_brings_nothing_back() {
     let (pool, db) = setup_test_db().await;
@@ -312,9 +297,6 @@ async fn an_archive_lift_brings_nothing_back() {
     teardown_test_db(&db).await;
 }
 
-/// Upgrade: a live thread with a change set aside by no hold goes on hold,
-/// and Resume brings the change back. An archived thread's change stays off
-/// every list. A second boot records nothing.
 #[tokio::test]
 async fn the_upgrade_holds_a_live_thread_with_a_set_aside_change() {
     let (pool, db) = setup_test_db().await;
@@ -356,8 +338,6 @@ async fn the_upgrade_holds_a_live_thread_with_a_set_aside_change() {
     teardown_test_db(&db).await;
 }
 
-/// Setting a change aside puts its live thread on hold, so the change sits
-/// under On hold and Resume brings it back.
 #[tokio::test]
 async fn a_set_aside_change_holds_its_thread() {
     let (pool, db) = setup_test_db().await;
@@ -379,8 +359,6 @@ async fn a_set_aside_change_holds_its_thread() {
     teardown_test_db(&db).await;
 }
 
-/// Hold covers every thread kind: a chat thread holds like a coding-agent
-/// thread.
 #[tokio::test]
 async fn a_chat_thread_holds_too() {
     let (pool, db) = setup_test_db().await;
@@ -404,9 +382,6 @@ async fn summary_hold(
         .hold
 }
 
-/// The summary's hold follows the events: a place, a reached sub-thread, a
-/// Resume, a stored pause and its unpause. The column folds the same events
-/// as `thread_hold`, so the two never disagree.
 #[tokio::test]
 async fn the_summary_hold_follows_hold_resume_and_a_stored_pause() {
     let (pool, db) = setup_test_db().await;
@@ -454,8 +429,6 @@ async fn the_summary_hold_follows_hold_resume_and_a_stored_pause() {
     teardown_test_db(&db).await;
 }
 
-/// The migration's backfill folds the same events as the projection arm. A
-/// row cleared by hand refills to what the arm wrote.
 #[tokio::test]
 async fn the_backfill_matches_the_projection() {
     let (pool, db) = setup_test_db().await;
@@ -484,7 +457,6 @@ async fn the_backfill_matches_the_projection() {
     teardown_test_db(&db).await;
 }
 
-/// Unarchive offers an archived thread's kept work again, as a pending change.
 #[tokio::test]
 async fn unarchive_brings_back_the_kept_work() {
     let (_pool, db) = setup_test_db().await;

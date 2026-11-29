@@ -1,5 +1,3 @@
-//! `approve_plan` flips a proposed marker only on the user's own approval.
-
 use super::common::make_test_repo;
 use super::plan_approval::{approves, HumanInput};
 use super::*;
@@ -161,7 +159,6 @@ fn only_an_explicit_selected_variant_can_revise_a_proposal() {
     assert!(!picked_plan_variant(&HumanInput::Other));
 }
 
-/// A thread whose agent session works `BRANCH`, plus its bus.
 struct Owned {
     bus: EventBus,
     thread: Uuid,
@@ -217,7 +214,6 @@ fn agent() -> Option<MessageOrigin> {
 }
 
 impl Owned {
-    /// A plan card with these option labels, as the question walk stores it.
     async fn ask(&self, labels: &[&str]) -> (String, Vec<QuestionOption>) {
         let options: Vec<_> = labels
             .iter()
@@ -240,6 +236,7 @@ impl Owned {
                     multi_select: false,
                     owner_approval: None,
                     permission_request: None,
+                    hook_input: None,
                 },
                 meta: EventMeta {
                     channel: Some(EventChannel::ClaudeCode),
@@ -271,7 +268,6 @@ impl Owned {
             .unwrap();
     }
 
-    /// Ask a card and answer it with a tap on `label`.
     async fn tap(&self, labels: &[&str], label: &str, actor: Option<MessageOrigin>) {
         let (id, options) = self.ask(labels).await;
         let option_id = options
@@ -284,7 +280,6 @@ impl Owned {
             .await;
     }
 
-    /// Ask a card and answer it with typed text.
     async fn type_reply(&self, text: &str, actor: Option<MessageOrigin>) {
         let (id, _) = self.ask(&["Approve", "Request changes"]).await;
         self.answer(
@@ -388,10 +383,10 @@ async fn revised_variants_require_a_direct_plan_card_and_never_override_batch_bi
                 worktree_path: None,
                 multi_select: false,
                 owner_approval: None,
+                hook_input: None,
                 permission_request: Some(PermissionRequest {
                     action: Action::RunBatch,
                     breadth: None,
-                    // `raise_batch` prepares its card, so it posts mid-turn.
                     prepared: Some(batch_card.into()),
                     choices: Default::default(),
                     lines: None,
@@ -519,7 +514,6 @@ async fn an_answer_before_the_latest_mark_never_counts() {
     propose(&pool, &repo).await;
     owned.tap(&CARD, "Approve", device()).await;
 
-    // The agent re-marks to revise the plan: the old pick must not carry over.
     propose(&pool, &repo).await;
     assert!(!approved(&pool, &repo).await);
     pool.close().await;
@@ -576,9 +570,6 @@ async fn a_branch_no_session_started_still_approves() {
     teardown_test_db(&db).await;
 }
 
-/// A git read that failed is unknown: the binding fails closed, but as an
-/// unreadable plan, never as a changed one. That holds when git cannot
-/// spawn, and when it runs and fails rather than finding no plan.
 #[tokio::test]
 async fn a_plan_git_cannot_read_is_unreadable_not_changed() {
     let (pool, db) = setup_test_db().await;
@@ -626,7 +617,6 @@ async fn approving_a_branch_with_nothing_proposed_stays_a_no_op() {
 }
 
 impl Owned {
-    /// A message typed into the thread, as the composer records it.
     async fn say(&self, text: &str, origin: Option<MessageOrigin>) {
         self.bus
             .emit(BusEvent::Thread {
@@ -730,7 +720,6 @@ async fn a_superseded_card_never_hides_a_typed_approval() {
     teardown_test_db(&db).await;
 }
 
-/// A repo holding `BRANCH`, as a thread's worktree branch would.
 async fn repo_with_branch() -> (tempfile::TempDir, std::path::PathBuf) {
     let (tmp, repo) = make_test_repo().await;
     git_cmd(&["branch", BRANCH], &repo).await.unwrap();

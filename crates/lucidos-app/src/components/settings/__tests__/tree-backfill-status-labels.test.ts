@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { act } from 'preact/test-utils';
 import type { BackfillProgress } from '../../../api/types';
 import { NO_BACKFILL_PROGRESS, treeBackfill } from '../../../store/actions/treeBackfill';
 
@@ -45,6 +46,7 @@ describe('the Tree backfill row', () => {
   let unmount: () => void = () => {};
 
   beforeEach(() => {
+    raiseTreeBackfillCap.mockClear();
     host = document.createElement('div');
     document.body.appendChild(host);
   });
@@ -96,6 +98,20 @@ describe('the Tree backfill row', () => {
     expect(buttonNamed(host, 'Continue to $3,401').disabled, 'one press per cap').toBe(true);
     buttonNamed(host, 'Switch to Classic').click();
     expect(toClassic).toHaveBeenCalledOnce();
+
+    act(() => {
+      treeBackfill.value = { status: 'loaded', data: { state: 'running', progress: { ...held } } };
+    });
+    buttonNamed(host, 'Continue to $3,401').click();
+    expect(raiseTreeBackfillCap).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      const progress = { ...held, spent_usd: 3402, cap_usd: 3401, next_cap_usd: 4250 };
+      treeBackfill.value = { status: 'loaded', data: { state: 'running', progress } };
+    });
+    expect(buttonNamed(host, 'Continue to $4,250').disabled).toBe(false);
+    await act(async () => { buttonNamed(host, 'Continue to $4,250').click(); });
+    expect(raiseTreeBackfillCap).toHaveBeenNthCalledWith(2, 3401);
   });
 
   it('names a model that is not answering, and offers another', async () => {

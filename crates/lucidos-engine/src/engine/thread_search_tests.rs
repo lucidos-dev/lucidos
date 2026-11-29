@@ -1,7 +1,3 @@
-//! Scoring for thread search: the dampening that stops a catch-all thread
-//! outranking a focused one, the combination that stops pure semantic noise
-//! outranking a real text match, and the ranking by title match and age.
-
 use chrono::{Duration, Utc};
 use std::cmp::Ordering;
 
@@ -10,7 +6,6 @@ use super::{
     TitleMatch, TEXT_MATCH_DAMPEN_THRESHOLD,
 };
 
-/// A focused thread (few messages) keeps its full text score.
 #[test]
 fn dampen_preserves_score_for_focused_threads() {
     assert_eq!(dampen_text_score(0.7, 1), 0.7);
@@ -18,8 +13,6 @@ fn dampen_preserves_score_for_focused_threads() {
     assert_eq!(dampen_text_score(0.7, TEXT_MATCH_DAMPEN_THRESHOLD), 0.7);
 }
 
-/// A catch-all thread with thousands of messages must be crushed below the
-/// pure-semantic floor so it can't outrank focused thematic matches.
 #[test]
 fn dampen_crushes_huge_catch_all_threads() {
     let dampened = dampen_text_score(0.7, 2023);
@@ -30,9 +23,6 @@ fn dampen_crushes_huge_catch_all_threads() {
     );
 }
 
-/// A focused 6-message thread that fully matches must outrank a 2000-msg
-/// catch-all that happens to mention the tokens, even with both contributing
-/// the same raw text + semantic signal.
 #[test]
 fn focused_thread_outranks_catch_all_after_dampening() {
     let focused = combined_score(Some(dampen_text_score(0.7, 6)), Some(0.89));
@@ -45,9 +35,6 @@ fn focused_thread_outranks_catch_all_after_dampening() {
     );
 }
 
-/// Pure semantic noise must never outrank a real text content match.
-/// Multilingual-e5-small produces ~0.85+ similarity for almost any pair, so
-/// MAX(text=0.7, semantic=0.88) used to let unrelated threads dominate.
 #[test]
 fn text_match_outranks_pure_semantic_noise() {
     let text = combined_score(Some(0.7), None);
@@ -96,13 +83,10 @@ fn recency_boost_keeps_a_fresh_hit_whole() {
 
 #[test]
 fn recency_boost_halves_an_old_hit() {
-    // exp(-60/14) ~ 0.014, so the boost is ~ 0.5 + 0.5*0.014 ~ 0.507.
     let boosted = recency_boost(1.0, Some(Utc::now() - Duration::days(60)));
     assert!(boosted > 0.49 && boosted < 0.55, "got {boosted}");
 }
 
-/// A title naming the query is no incidental keyword, so a long thread keeps
-/// its full score. A content hit in the same thread is still dampened.
 #[test]
 fn a_title_hit_in_a_long_thread_is_not_dampened() {
     assert_eq!(text_hit_score(1.0, 2023, TitleMatch::Exact), 1.0);
@@ -110,7 +94,6 @@ fn a_title_hit_in_a_long_thread_is_not_dampened() {
     assert!(text_hit_score(0.7, 2023, TitleMatch::None) < 0.05);
 }
 
-/// A ranking key for a hit `age_days` old with a raw (unboosted) `score`.
 fn key(title: TitleMatch, text_hit: bool, score: f64, age_days: i64) -> RankKey {
     let last_activity = Utc::now() - Duration::days(age_days);
     RankKey {
@@ -121,7 +104,6 @@ fn key(title: TitleMatch, text_hit: bool, score: f64, age_days: i64) -> RankKey 
     }
 }
 
-/// Two hits that score the same: the newer one ranks first.
 #[test]
 fn a_newer_hit_outranks_an_equal_older_one() {
     let newer = key(TitleMatch::None, true, 0.7, 0);
@@ -129,8 +111,6 @@ fn a_newer_hit_outranks_an_equal_older_one() {
     assert_eq!(rank_order(&newer, &older), Ordering::Less);
 }
 
-/// Recency outweighs a small relevance edge: a fresh content hit beats a
-/// slightly stronger one from two months ago.
 #[test]
 fn recency_can_lift_a_fresh_hit_over_a_stale_stronger_one() {
     let fresh = key(TitleMatch::None, true, 0.7, 0);
@@ -138,8 +118,6 @@ fn recency_can_lift_a_fresh_hit_over_a_stale_stronger_one() {
     assert_eq!(rank_order(&fresh, &stale), Ordering::Less);
 }
 
-/// The title tier is hard: an old thread titled with the query outranks a
-/// fresh thread with the strongest possible text plus semantic score.
 #[test]
 fn an_old_exact_title_outranks_a_fresh_content_hit() {
     let exact = key(TitleMatch::Exact, true, 1.0, 365);
@@ -155,8 +133,6 @@ fn an_old_exact_title_outranks_a_fresh_content_hit() {
     assert_eq!(rank_order(&phrase, &content), Ordering::Less);
 }
 
-/// Recency must not undo `text_match_outranks_pure_semantic_noise`: a year-old
-/// word match still beats today's meaning-only hit at full similarity.
 #[test]
 fn recency_never_lifts_semantic_noise_over_a_word_match() {
     let old_word_hit = key(TitleMatch::None, true, 0.7, 365);

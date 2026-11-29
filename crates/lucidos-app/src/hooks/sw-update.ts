@@ -5,6 +5,7 @@ import { withBase, REMOTE_GATEWAY } from '../utils/basePath';
 import { isUnstampedBuildId } from '../utils/buildId';
 import { preferences, showToast } from '../store/store';
 import { setPreference } from '../api/client';
+import { markSplashQuiet } from '../utils/workspaceStorage';
 import { errorDetail } from '../utils/errorDetail';
 
 export const clientRefreshing = signal(false);
@@ -101,13 +102,6 @@ export function isRunningServedBuild(servedBuildId: string | null): boolean {
   return servedBuildId !== null
     && !isUnstampedBuildId(CLIENT_BUILD_ID)
     && servedBuildId === CLIENT_BUILD_ID;
-}
-
-function markSplashQuiet(): void {
-  try {
-    sessionStorage.setItem('lucidos-splash-quiet', '1');
-  } catch {
-  }
 }
 
 export function refreshClient(opts: { evictAssets?: boolean } = {}): void {

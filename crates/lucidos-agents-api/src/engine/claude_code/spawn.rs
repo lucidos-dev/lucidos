@@ -403,6 +403,7 @@ pub(crate) impl LucidosEngine {
         cc_thread_id: Uuid,
     ) {
         let SpawnAgentThreadParams {
+            hook_args,
             prompt,
             user_images,
             device_id,
@@ -483,6 +484,7 @@ pub(crate) impl LucidosEngine {
                     None,
                     crate::engine::FollowUpUrgency::Normal,
                     None,
+                    Some(&hook_args),
                 )
                 .await;
 
@@ -509,6 +511,7 @@ pub(crate) impl LucidosEngine {
                         .await;
                     }
                 }
+                Err(e) if crate::engine::start_failure::awaits_owner(e.as_ref()) => {}
                 Err(e) => {
                     log_legacy!("[ClaudeCode] Background Claude Code session failed: {}", e);
                     emit_background_task_failure(

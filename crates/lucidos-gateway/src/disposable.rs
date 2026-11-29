@@ -40,7 +40,6 @@ pub fn from_args(args: Vec<std::ffi::OsString>) -> Result<Option<Scope>, BoxErro
                     | "LUCIDOS_BOOT_WITHOUT_PROVIDER"
                     | "LUCIDOS_PACKAGED"
                     | "LUCIDOS_GATEWAY_BIND_ADDR"
-                    | "LUCIDOS_GATEWAY_ENGINE_LOOPBACK"
                     | "LUCIDOS_HOOK_PORT"
                     | "LUCIDOS_PUBLIC_PORT"
             )
@@ -75,7 +74,6 @@ pub fn from_args(args: Vec<std::ffi::OsString>) -> Result<Option<Scope>, BoxErro
         ("LUCIDOS_PACKAGED", "1"),
         ("LUCIDOS_SECRET_KEY_STORE", "file"),
         ("LUCIDOS_GATEWAY_BIND_ADDR", "127.0.0.1"),
-        ("LUCIDOS_GATEWAY_ENGINE_LOOPBACK", "1"),
         ("LUCIDOS_HOOK_PORT", "0"),
         ("LUCIDOS_PUBLIC_PORT", "0"),
     ] {
@@ -208,7 +206,6 @@ mod tests {
                 .env("LUCIDOS_GATEWAY_PG_BACKEND", "embedded")
                 .env("LUCIDOS_PACKAGED", "1")
                 .env("LUCIDOS_GATEWAY_BIND_ADDR", "127.0.0.1")
-                .env("LUCIDOS_GATEWAY_ENGINE_LOOPBACK", "1")
                 .env("LUCIDOS_HOOK_PORT", "0")
                 .env("LUCIDOS_PUBLIC_PORT", "0");
             match variant {

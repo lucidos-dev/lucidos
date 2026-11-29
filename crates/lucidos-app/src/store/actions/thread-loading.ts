@@ -4,7 +4,7 @@ import { threadPassesChannelFilter } from '../threadFilter';
 import { settleDeliveredUnsentMessage } from './sendSettlement';
 import { noteImageLanded } from '../landedImages';
 import { liftRowIntent, overlayRowIntent } from '../rowIntents';
-import { handleEvent, isCallerUtterance, isChannelDefiningEvent, offerCallerUtterance, PENDING_TITLE_PLACEHOLDER, applyAggregateToThread, firstSendUnsettled, applySummaryVersion, isSummaryCurrent, createdKey, isExcludedFromSections, type ThreadAggregate, type ThreadState, type ThreadEvent, type StoredEvent, type ThreadMeta } from '../thread-events';
+import { handleEvent, isCallerUtterance, isChannelDefiningEvent, offerCallerUtterance, PENDING_TITLE_PLACEHOLDER, applyAggregateToThread, firstSendUnsettled, applySummaryVersion, isSummaryCurrent, createdKey, isExcludedFromSections, onlyRecordedCodingAgent, type ThreadAggregate, type ThreadState, type ThreadEvent, type StoredEvent, type ThreadMeta } from '../thread-events';
 import { bumpThreadEvents } from '../threadActivity';
 import { recordPerfSample } from '../../utils/perfQueue';
 import { runWithConcurrency } from '../../utils/concurrentPool';
@@ -19,6 +19,8 @@ import { loadSlice, type SliceOf } from '../bootstrapSliceLoads';
 import { errorDetail } from '../../utils/errorDetail';
 import { postClientLog } from '../../utils/liveness';
 import { acceptComposeReport, parseComposeMode } from '../composeSync';
+import { markBoot } from '../../utils/bootTiming';
+import { consumePreloadedThreadEvents, consumePreloadedThreadSummary } from '../../utils/deepLinkPreload';
 
 type DraftBatch = Map<string, ComposeDraft | null>;
 
@@ -56,6 +58,7 @@ function makeThreadState(info: ThreadSummary, saved: boolean, batch?: DraftBatch
       liveEventWaitCount: info.live_event_wait_count || 0,
       codingAgentChangeState: info.coding_agent_change_state,
       codingAgentIsExternalRepo: info.coding_agent_is_external_repo || false,
+      codingAgentIntegrated: info.coding_agent_integrated,
       lastRevivedAt: info.last_revived_at || '',
       parentThreadId: info.parent_thread_id || undefined,
       parentThreadTitle: info.parent_thread_title || undefined,
@@ -67,7 +70,7 @@ function makeThreadState(info: ThreadSummary, saved: boolean, batch?: DraftBatch
       repoName: info.cc_repo_name || undefined,
       codingAgentKind: info.coding_agent_kind || undefined,
       codingAgentFolder: info.coding_agent_folder || undefined,
-      codingAgent: info.coding_agent || undefined,
+      codingAgent: info.coding_agent ?? onlyRecordedCodingAgent(info.coding_agents),
       codingAgents: info.coding_agents,
       state: info.state,
       latestTodoList: null,
@@ -146,6 +149,7 @@ export function upsertThread(
       existing.meta.liveEventWaitCount = info.live_event_wait_count || 0;
       if (info.live_event_waits) existing.meta.liveEventWaits = info.live_event_waits;
       existing.meta.cacheKeepAliveStatus = info.cache_keep_alive_status ?? null;
+      if (info.coding_agent_integrated) existing.meta.codingAgentIntegrated = true;
       existing.meta.codingAgentIsExternalRepo = info.coding_agent_is_external_repo || false;
       if (info.last_revived_at) existing.meta.lastRevivedAt = info.last_revived_at;
       if (info.parent_thread_id !== undefined) existing.meta.parentThreadId = info.parent_thread_id ?? undefined;
@@ -158,7 +162,8 @@ export function upsertThread(
       if (info.cc_repo_name) existing.meta.repoName = info.cc_repo_name;
       if (info.coding_agent_kind) existing.meta.codingAgentKind = info.coding_agent_kind;
       if (info.coding_agent_folder) existing.meta.codingAgentFolder = info.coding_agent_folder;
-      if (info.coding_agent) existing.meta.codingAgent = info.coding_agent;
+      existing.meta.codingAgent = info.coding_agent ?? existing.meta.codingAgent
+        ?? onlyRecordedCodingAgent(info.coding_agents);
       if (info.coding_agents) existing.meta.codingAgents = info.coding_agents;
       if (!unsettledFirstSend) existing.meta.state = info.state;
       overlayRowIntent(existing.meta);
@@ -297,9 +302,27 @@ export async function ensureThreadInMap(info: ThreadSummary): Promise<void> {
   await loadThreadEvents(info.thread_id);
 }
 
+const prefetchedEvents = new Map<string, Promise<ThreadEventsSnapshot | null>>();
+
+export function prefetchThreadEvents(threadId: string): void {
+  if (engineRestarting.value) return;
+  const existing = threadMap.value.get(threadId);
+  if (existing?.eventsLoaded || loadingThreads.has(threadId) || prefetchedEvents.has(threadId)) return;
+  const preloaded = consumePreloadedThreadEvents(threadId);
+  const read: Promise<ThreadEventsSnapshot | null> = preloaded
+    ? preloaded.then((snap) => snap ?? fetchThreadEvents(threadId, { limit: THREAD_EVENTS_PAGE_SIZE }).catch(() => null))
+    : fetchThreadEvents(threadId, { limit: THREAD_EVENTS_PAGE_SIZE }).catch(() => null);
+  prefetchedEvents.set(threadId, read);
+}
+
+export function discardPrefetchedThreadEvents(threadId: string): void {
+  prefetchedEvents.delete(threadId);
+}
+
 export async function ensureThreadByIdInMap(threadId: string): Promise<boolean> {
   if (threadMap.value.has(threadId)) return true;
-  const info = await fetchThreadById(threadId);
+  const preloaded = consumePreloadedThreadSummary(threadId);
+  const info = (preloaded ? await preloaded : null) ?? await fetchThreadById(threadId);
   if (!info) return false;
   const map = threadMap.value;
   upsertThread(map, info, info.saved === true);
@@ -374,6 +397,7 @@ export function clearThreadFetchGuards(): void {
   forcedRetries.clear();
   loadingThreads.clear();
   refreshAttempts.clear();
+  prefetchedEvents.clear();
 }
 
 export function forceRetryThreadEvents(threadId: string): void {
@@ -485,7 +509,18 @@ export async function loadThreadEvents(threadId: string): Promise<void> {
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       try {
         const fetchStart = performance.now();
-        const snapshot = await fetchThreadEvents(threadId, { limit: THREAD_EVENTS_PAGE_SIZE });
+        let snapshot: ThreadEventsSnapshot | null = null;
+        if (attempt === 0) {
+          const prefetched = prefetchedEvents.get(threadId);
+          if (prefetched) {
+            prefetchedEvents.delete(threadId);
+            snapshot = await prefetched;
+          } else {
+            const preloaded = consumePreloadedThreadEvents(threadId);
+            if (preloaded) snapshot = await preloaded;
+          }
+        }
+        snapshot ??= await fetchThreadEvents(threadId, { limit: THREAD_EVENTS_PAGE_SIZE });
         const fetchMs = performance.now() - fetchStart;
         const current = threadMap.value.get(threadId);
         if (!current) return;
@@ -499,6 +534,7 @@ export async function loadThreadEvents(threadId: string): Promise<void> {
         current.eventsLoaded = true;
         current.eventsLoadFailed = false;
         threadMap.value = new Map(threadMap.value);
+        if (threadId === focusedThreadId.value) markBoot('threadFetchDone');
         recordPerfSample('thread-load', {
           threadId,
           eventCount: snapshot.events.length,

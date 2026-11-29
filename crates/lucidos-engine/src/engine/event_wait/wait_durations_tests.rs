@@ -1,5 +1,3 @@
-//! The cap odds and the duration lists they count.
-
 use super::*;
 use crate::core::event_subscription::EventSubscription;
 use crate::engine::event_bus::EventBus;
@@ -11,8 +9,6 @@ use uuid::Uuid;
 const QUESTION: WaitType = WaitType::Parked(ParkedCard::Question);
 const CC: WaitAgent = WaitAgent::ClaudeCode;
 
-/// The odds count each wait in the slot of the beats it needed, and a wait
-/// past the cap after it. Beats every 100 s, a cap of 2.
 #[test]
 fn the_odds_count_each_wait_in_its_slot() {
     let odds = CapOdds::of(&[10.0, 150.0, 250.0, 299.0, 300.0, 950.0], 100.0, 2);
@@ -26,7 +22,6 @@ fn the_odds_count_each_wait_in_its_slot() {
     );
 }
 
-/// One past wait gives odds. None gives none.
 #[test]
 fn a_single_wait_gives_odds() {
     let one = WaitDurations::from_samples([(CC, QUESTION, WaitSample::at_noon(150.0))]);
@@ -38,7 +33,6 @@ fn a_single_wait_gives_odds() {
     assert_eq!(one.odds(WaitAgent::Lucidos, QUESTION, 100.0, 1, None), None);
 }
 
-/// The history takes the nearest-rank median and 80th percentile.
 #[test]
 fn the_history_gives_the_median_and_the_high_quantile() {
     let durations = WaitDurations::from_samples(
@@ -70,8 +64,6 @@ fn a_rebuild_is_claimed_once_an_hour() {
     assert!(cache.claim_refresh(start + REFRESH_EVERY, Tz::UTC));
 }
 
-/// A new `timezone` preference rebuilds the lists at once, so no wait reads
-/// hours taken in the old zone for the rest of the hour.
 #[test]
 fn a_zone_change_claims_a_rebuild_at_once() {
     let cache = WaitDurationsCache::default();
@@ -102,9 +94,6 @@ fn day(y: i32, m: u32, d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(y, m, d).unwrap()
 }
 
-/// The local start follows the zone's offset on the wait's own date. Oslo
-/// leaves summer time at 01:00 UTC on the last Sunday of October. So 02:00
-/// local occurs twice, and 23:30 UTC then falls on the next local day.
 #[test]
 fn the_local_start_follows_the_october_switch() {
     let oslo = Tz::Europe__Oslo;
@@ -129,16 +118,11 @@ fn the_local_start_follows_the_october_switch() {
     );
 }
 
-// --- The learned cap ---
-
 const PERMISSION: WaitType = WaitType::Parked(ParkedCard::Permission);
 
-/// Beats every 100 s, and a reread worth 10 pings.
 const EVERY: f64 = 100.0;
 const REREAD: f64 = 10.0;
 
-/// `n` question cards of `secs` each, asked at `hour` and spread evenly over
-/// `days` days.
 fn cards(n: usize, secs: f64, days: u32, hour: u8) -> Vec<(WaitAgent, WaitType, WaitSample)> {
     (0..n)
         .map(|i| {
@@ -155,13 +139,10 @@ fn noon() -> chrono::DateTime<chrono::Utc> {
     utc("2026-10-20T12:00:00Z")
 }
 
-/// The cap learned for a question card asked at noon UTC.
 fn learned(durations: &WaitDurations) -> Option<LearnedCap> {
     durations.learned_cap(CC, ParkedCard::Question, noon(), EVERY, REREAD)
 }
 
-/// Below the floor the card keeps today's half cap (I3): no history, 29
-/// cards, or 30 cards from only 3 days.
 #[test]
 fn no_cap_is_learned_below_the_floor() {
     assert_eq!(learned(&WaitDurations::default()), None, "no history");
@@ -173,8 +154,6 @@ fn no_cap_is_learned_below_the_floor() {
     assert_eq!(learned(&enough).map(|cap| cap.samples), Some(30));
 }
 
-/// The cap with the least cost wins. 20 cards need 1 beat and 10 need 50:
-/// a cap of 1 costs 20 + 10 * 11 = 130 pings, a cap of 0 costs 300.
 #[test]
 fn the_cap_with_the_least_cost_wins() {
     let mut samples = cards(20, 150.0, 7, 12);
@@ -191,16 +170,12 @@ fn the_cap_with_the_least_cost_wins() {
     );
 }
 
-/// Abandoned cards cost every ping and the reread under any cap, so a history
-/// of them learns a cap of none.
 #[test]
 fn abandoned_cards_learn_no_pings() {
     let abandoned = WaitDurations::from_samples(cards(30, f64::INFINITY, 7, 12));
     assert_eq!(learned(&abandoned).map(|cap| cap.pings), Some(0));
 }
 
-/// A tie goes to the smaller cap. Half the cards need 5 beats and half never
-/// end: caps of 0 and 5 both cost 300 pings.
 #[test]
 fn a_tie_goes_to_the_smaller_cap() {
     let mut samples = cards(15, 550.0, 7, 12);
@@ -209,8 +184,6 @@ fn a_tie_goes_to_the_smaller_cap() {
     assert_eq!(learned(&durations).map(|cap| cap.pings), Some(0));
 }
 
-/// No learned cap passes one reread cap (I2), even where every card needs
-/// far more beats than that.
 #[test]
 fn no_learned_cap_passes_the_reread_cap() {
     for (secs, reread) in [(100.0 * EVERY, 25.0), (2600.0, 25.9), (2400.0, 25.9)] {
@@ -226,8 +199,6 @@ fn no_learned_cap_passes_the_reread_cap() {
     }
 }
 
-/// Only the cards asked within two hours of the ask's hour count, and the
-/// window wraps at midnight.
 #[test]
 fn the_window_spans_two_hours_either_side() {
     let window = HourWindow::around(23);
@@ -249,8 +220,6 @@ fn the_window_spans_two_hours_either_side() {
     );
 }
 
-/// The ask's hour is taken in the zone the history was dated in, so both
-/// agree (I7). Noon UTC is 13:00 in Oslo in winter.
 #[test]
 fn the_ask_hour_is_taken_in_the_history_zone() {
     let oslo = WaitDurations {
@@ -269,8 +238,6 @@ fn the_ask_hour_is_taken_in_the_history_zone() {
     assert_eq!(cap.hours, HourWindow { from: 11, to: 16 });
 }
 
-/// Each card type and agent learns from its own history alone (I4): question
-/// cards that would set a cap leave a permission card below the floor.
 #[test]
 fn a_permission_card_never_learns_from_question_cards() {
     let durations = WaitDurations::from_samples(cards(60, 150.0, 7, 12));
@@ -292,7 +259,6 @@ fn a_permission_card_never_learns_from_question_cards() {
     assert_eq!(durations.odds(CC, PERMISSION, EVERY, 1, None), None);
 }
 
-/// Odds over an hour window count only the cards asked inside it (I8).
 #[test]
 fn the_odds_count_the_window_that_set_the_cap() {
     let mut samples = cards(30, 150.0, 7, 12);
@@ -304,8 +270,6 @@ fn the_odds_count_the_window_that_set_the_cap() {
     let whole = durations.odds(CC, QUESTION, EVERY, 1, None).unwrap();
     assert_eq!((whole.samples, whole.after_cap), (80, 50));
 }
-
-// --- The duration lists, read back from events ---
 
 async fn age(
     pool: &sqlx::PgPool,
@@ -326,6 +290,7 @@ fn asked(tool_use_id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 
@@ -340,8 +305,6 @@ fn answered(tool_use_id: &str) -> ThreadEvent {
     }
 }
 
-/// A request of `purpose` on the thread's main session, starting when it
-/// lands.
 fn request(purpose: ContextPurpose) -> ThreadEvent {
     ThreadEvent::ContextCaptured {
         producer: ContextProducer::ClaudeCode,
@@ -372,8 +335,6 @@ fn request(purpose: ContextPurpose) -> ThreadEvent {
     }
 }
 
-/// Seed the real request that reads the cache after a card closed, aged
-/// `secs` like the event before it.
 async fn read_after(
     bus: &EventBus,
     pool: &sqlx::PgPool,
@@ -414,9 +375,6 @@ fn sorted(durations: &WaitDurations, agent: WaitAgent, wait_type: WaitType) -> V
     secs
 }
 
-/// A card runs from its ask to the real request after its answer, matched by
-/// tool use id. An unanswered card, an older one and a Codex thread's are
-/// left out.
 #[tokio::test]
 async fn a_card_runs_from_ask_to_answer() {
     let (pool, db_name) = setup_test_db().await;
@@ -498,8 +456,6 @@ async fn stamp(pool: &sqlx::PgPool, event_id: Uuid, at: chrono::DateTime<chrono:
         .unwrap();
 }
 
-/// A wait keeps the hour and day of its ask, never of its answer. The clock
-/// is the zone the lists were read in.
 #[tokio::test]
 async fn a_card_keeps_the_local_hour_of_its_ask() {
     let (pool, db_name) = setup_test_db().await;
@@ -545,11 +501,6 @@ fn canceled(tool_use_id: &str) -> ThreadEvent {
     }
 }
 
-/// A card's wait ends at the first real request after it closes, since that
-/// request reads the cache. A dismissal followed by a message ends there. With
-/// no real request the card is undecided for a day, then abandoned. A copy
-/// beat is no real request, and a permission card follows the same rule. An
-/// allowed one ends at the allow, however long its tool then runs.
 #[tokio::test]
 async fn a_cards_wait_ends_at_the_next_real_request() {
     let (pool, db_name) = setup_test_db().await;
@@ -657,9 +608,6 @@ async fn a_cards_wait_ends_at_the_next_real_request() {
     teardown_test_db(&db_name).await;
 }
 
-/// An event wait runs from its start to its delivery, expiry or cancel, and
-/// takes the type of the kinds it watched. A wait on any other kind is
-/// dropped.
 #[tokio::test]
 async fn an_event_wait_runs_from_start_to_resolution() {
     let (pool, db_name) = setup_test_db().await;
@@ -732,8 +680,6 @@ async fn an_event_wait_runs_from_start_to_resolution() {
     teardown_test_db(&db_name).await;
 }
 
-/// A Lucidos Agent thread's card and event wait count apart from Claude
-/// Code's, so each agent reads its own odds.
 #[tokio::test]
 async fn a_lucidos_agent_thread_keeps_its_own_durations() {
     let (pool, db_name) = setup_test_db().await;

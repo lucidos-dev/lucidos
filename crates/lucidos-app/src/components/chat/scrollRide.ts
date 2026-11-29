@@ -153,8 +153,8 @@ export function leaveTheRide(next?: 'off' | 'parked') {
   forgetSubmits();
 }
 
-export function rideToLiveEdge(el: HTMLElement): void {
-  if (!isAtLiveEdge(el)) { glideToLiveEdge(el, 'ride'); return; }
+export function rideToLiveEdge(el: HTMLElement, opts?: { instant?: boolean }): void {
+  if (!isAtLiveEdge(el)) { glideToLiveEdge(el, 'ride', undefined, undefined, opts?.instant); return; }
   cancelScrollAnim();
   syncAwayFromBottom();
 }

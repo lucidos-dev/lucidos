@@ -31,6 +31,8 @@ const READ_EXEMPT: Record<string, Exemption> = {
   'components/settings/BackupKeyPanel.tsx': { tag: 'returns-value', why: 'reveals the legacy backup key on a press, for the switch screen; failure toasts' },
   'components/settings/SettingsView.tsx': { tag: 'returns-value', why: 'hands the read to AllowlistEditor, which holds the Loadable' },
   'components/settings/StandingDeniesSection.tsx': { tag: 'returns-value', why: 'hands the read to AllowlistEditor, which holds the Loadable' },
+  'components/shared/WorkspaceClientMismatchDialog.ts': { tag: 'best-effort', why: 'a bounded lookup for the optional direct-open link. Close is available if it fails' },
+  'components/terminal/TerminalView.tsx': { tag: 'returns-value', why: 'the status read picks a TerminalPhase, whose checking and failed arms draw the wait and the error' },
   'store/actions/app-badge.ts': { tag: 'best-effort', why: 'cross-workspace unread count for the icon badge' },
   'store/actions/backgroundActivity.ts': { tag: 'best-effort', why: 'embedding download progress probe; SSE carries the live truth' },
   'store/actions/cross-workspace.ts': { tag: 'returns-value', why: 'resolves a peer workspace URL for its caller' },

@@ -10,6 +10,7 @@ import {
 } from './notification-deeplink';
 import { dispatchDeepLink } from './in-app-notification-toast';
 import { postClientLog } from '../../utils/liveness';
+import { markBoot } from '../../utils/bootTiming';
 import { appPseudoFullscreen, showToast, wipPreviewThreadId } from '../store';
 import { replaceNavState } from './navigation';
 import { errorDetail } from '../../utils/errorDetail';
@@ -110,7 +111,8 @@ export function handleHashLocation(): void {
   if (!hasDeepLinkParams(target)) return;
   const cleaned = stripDeepLinkFromUrl(new URL(window.location.href));
   window.history.replaceState({}, '', cleaned.toString());
-  dispatchDeepLink(target);
+  markBoot('deeplinkDispatched');
+  dispatchDeepLink(target, 'os-notification');
 }
 
 export function setupHashDeeplinkRouting(): () => void {
@@ -118,14 +120,26 @@ export function setupHashDeeplinkRouting(): () => void {
     if (document.visibilityState === 'visible') handleHashLocation();
   }
 
-  const coldStartTimer = window.setTimeout(handleHashLocation, 0);
+  let coldStartTimer: ReturnType<typeof setTimeout> | null = null;
+  if (
+    THREAD_HASH_RE.test(window.location.hash) ||
+    hasDeepLinkParams(parseDeepLinkFromUrl(window.location))
+  ) {
+    try {
+      handleHashLocation();
+    } catch (error) {
+      postClientLog('deeplink', 'cold_start_dispatch_failed', { error: errorDetail(error) });
+    }
+  } else {
+    coldStartTimer = window.setTimeout(handleHashLocation, 0);
+  }
   window.addEventListener('hashchange', handleHashLocation);
   document.addEventListener('visibilitychange', onResume);
   window.addEventListener('focus', onResume);
   window.addEventListener('pageshow', onResume);
 
   return () => {
-    clearTimeout(coldStartTimer);
+    if (coldStartTimer !== null) clearTimeout(coldStartTimer);
     window.removeEventListener('hashchange', handleHashLocation);
     document.removeEventListener('visibilitychange', onResume);
     window.removeEventListener('focus', onResume);

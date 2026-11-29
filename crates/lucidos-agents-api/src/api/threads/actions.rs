@@ -711,9 +711,14 @@ pub(in crate::api) async fn register_thread_event_wait(
         .register_event_wait(thread_uuid, &synthetic_tool_use_id, &args)
         .await
     {
-        crate::engine::event_wait::AwaitEventOutcome::Registered(message) => Ok(Json(
-            serde_json::json!({ "status": "subscribed", "message": message }),
-        )),
+        crate::engine::event_wait::AwaitEventOutcome::Registered(registration) => {
+            let mut result =
+                serde_json::json!({ "status": "subscribed", "message": registration.message });
+            if let Some(cards) = registration.pending_cards {
+                result["pending_cards"] = serde_json::json!(cards);
+            }
+            Ok(Json(result))
+        }
         crate::engine::event_wait::AwaitEventOutcome::Refused(message) => {
             Err((StatusCode::BAD_REQUEST, message))
         }
@@ -732,6 +737,47 @@ pub(in crate::api) async fn list_thread_event_waits(
         "count": waits.len(),
         "event_waits": waits,
     })))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct PendingCardsQuery {
+    after: i64,
+}
+
+pub(super) async fn pending_thread_event_wait_cards(
+    State(state): State<AppState>,
+    Path((thread_id, wait_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<PendingCardsQuery>,
+) -> Result<Json<crate::engine::event_wait::PendingCardPage>, (StatusCode, String)> {
+    let thread_id = parse_thread_id(&thread_id)?;
+    refuse_event_waits_for_another_thread(&headers, thread_id)?;
+    let wait_id = Uuid::parse_str(&wait_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid wait_id: {e}")))?;
+    if query.after < 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid pending card cursor.".into(),
+        ));
+    }
+    state
+        .engine
+        .pending_event_wait_cards(thread_id, wait_id, query.after)
+        .await
+        .map_err(|e| {
+            crate::log_legacy!("[EventWait] Pending card page for thread {thread_id} failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read the pending cards. Retry the same page.".into(),
+            )
+        })?
+        .map(Json)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "No sub-thread card subscription with that id on this thread.".into(),
+            )
+        })
 }
 
 pub(in crate::api) async fn cancel_thread_event_waits_for_agent(
@@ -882,7 +928,6 @@ mod route_tests {
             engine.workspace_path().to_path_buf(),
             std::sync::Arc::new(tokio::sync::Mutex::new(scheduler)),
             chrono::Utc::now(),
-            &crate::net_config::BindChoice::Loopback,
             std::sync::Arc::new(crate::api::hooks::NoEventHooks),
         )
     }
@@ -893,6 +938,16 @@ mod route_tests {
         uri: &str,
         body: serde_json::Value,
     ) -> (u16, serde_json::Value) {
+        send_with_headers(app, method, uri, body, axum::http::HeaderMap::new()).await
+    }
+
+    async fn send_with_headers(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+        extra_headers: axum::http::HeaderMap,
+    ) -> (u16, serde_json::Value) {
         let mut request = Request::builder()
             .method(method)
             .uri(format!("/api/v1{uri}"))
@@ -902,6 +957,7 @@ mod route_tests {
         request
             .headers_mut()
             .extend(crate::api::gateway_stamp::test_support::stamped_device_headers("device-abc"));
+        request.headers_mut().extend(extra_headers);
         let response = app.clone().oneshot(request).await.unwrap();
         let status = response.status().as_u16();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -910,6 +966,130 @@ mod route_tests {
         let value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes)));
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn a_parked_hook_accepts_a_positioned_composer_reply() {
+        use crate::core::event_hooks::{hook_reply_key, EventHookAsker, HookAsk, HookVerdict};
+        use std::sync::Arc;
+
+        if !in_engine_child(
+            "api::threads::actions::route_tests::a_parked_hook_accepts_a_positioned_composer_reply",
+        )
+        .await
+        {
+            return;
+        }
+        struct AskForTeam;
+        #[async_trait::async_trait]
+        impl EventHookAsker for AskForTeam {
+            async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict {
+                if ask
+                    .arguments
+                    .get(&hook_reply_key("gate", "team"))
+                    .map(String::as_str)
+                    == Some("Platform")
+                {
+                    return HookVerdict::allowed(vec![]);
+                }
+                HookVerdict::NeedsInput {
+                    argument: "team".into(),
+                    label: "Choose a team".into(),
+                    create_label: None,
+                    choices_timeout_secs: 5,
+                    choices: vec![],
+                }
+            }
+        }
+
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        engine
+            .event_bus
+            .install_event_hook_asker(Arc::new(AskForTeam))
+            .await
+            .unwrap();
+        crate::test_support::arm_hook(&engine.event_bus, "gate", "MessageReceived").await;
+        let app = router_for(&engine, &pool).await;
+        let thread = Uuid::new_v4();
+        let starter = Uuid::new_v4();
+        let chain = Uuid::new_v4();
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/chat/stream",
+            json!({
+                "thread_id": thread, "message": "Search is slow", "mode": "human", "new_thread": true,
+                "event_id": starter, "input_chain": chain, "input_seq": 1,
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (card, epoch): (Uuid, i64) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if let Some(row) = sqlx::query_as(
+                        "SELECT p.card_id, t.compose_epoch FROM parked_hook_starts p
+                     JOIN thread_summaries t USING (thread_id) WHERE p.thread_id=$1",
+                    )
+                    .bind(thread)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap()
+                    {
+                        break row;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the accepted message must open a hook card");
+        let shown: (String, bool) = sqlx::query_as(
+            "SELECT p.payload #>> '{starter,text}', p.sequence < q.sequence
+             FROM events p JOIN events q ON q.id = $2
+             WHERE p.thread_id = $1 AND p.event_type = 'HookStartParked'",
+        )
+        .bind(thread)
+        .bind(card)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(shown, ("Search is slow".into(), true));
+        let answer_path = format!("/threads/{thread}/answer-question");
+        let reply = json!({
+            "tool_use_id": card, "answer": { "kind": "FreeText", "text": "Platform" },
+            "event_id": Uuid::new_v4(), "input_chain": chain, "input_seq": 2, "compose_epoch": epoch,
+        });
+        let mut app_headers = axum::http::HeaderMap::new();
+        app_headers.insert("referer", "https://example.com/app/test/".parse().unwrap());
+        let (status, body) =
+            send_with_headers(&app, "POST", &answer_path, reply.clone(), app_headers).await;
+        assert_eq!(status, 403, "{body}");
+        let (status, body) = send(&app, "POST", &answer_path, reply).await;
+        assert_eq!(status, 200, "{body}");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let messages: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM events WHERE thread_id=$1 AND event_type='MessageReceived'",
+                )
+                .bind(thread)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                if !messages.is_empty() {
+                    assert_eq!(messages, [starter]);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the typed answer must resume the original message");
+
+        drop(app);
+        engine.pool().close().await;
+        pool.close().await;
+        teardown_test_db(&db).await;
     }
 
     #[tokio::test]

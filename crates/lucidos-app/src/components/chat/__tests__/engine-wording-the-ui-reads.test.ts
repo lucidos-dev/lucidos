@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 // @ts-expect-error: same
 import { dirname, resolve } from 'node:path';
-import { LEGACY_RESOLUTION_NOTES, PLAIN_RESOLUTION_NOTES } from '../PermissionCard';
+import { LEGACY_RESOLUTION_NOTES, PLAIN_RESOLUTION_NOTES, resolvedChoice } from '../PermissionCard';
 import { TOOL_CALL_CAP_OPENING } from '../ChatExchange';
 import { LEGACY_REENTRY_OPENINGS } from '../../../store/thread-events';
 
@@ -33,6 +33,13 @@ describe('the engine still writes the words the UI matches on', () => {
 
   it.each(LEGACY_REENTRY_OPENINGS.map(([opening]) => opening))('a re-entry opening "%s"', (opening) => {
     expect(engineText).toContain(opening);
+  });
+
+  it.each(['cc_permission', 'command_permission', 'mcp_permission'])('marks a Deny written by %s as the user’s choice', (module) => {
+    const source = readFileSync(resolve(CRATES, `lucidos-engine/src/engine/${module}.rs`), 'utf8');
+    const reason = /\bconst DENIAL_REASON: &str = "([^"]+)";/.exec(source)?.[1];
+    expect(reason).toBeTruthy();
+    expect(resolvedChoice({ allowed: false, reason })).toBe('deny');
   });
 
   it('the tool-call cap message', () => {

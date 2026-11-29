@@ -116,6 +116,10 @@ describe.each(BOTH_MODES)('in mode %s', (mode) => {
   });
 });
 
+it('lets the IME handle Escape before the composer can stop a turn', () => {
+  expect(promptSource).toMatch(/function handleKeyDown\(e: KeyboardEvent\)\s*\{\s*if \(isImeComposingKey\(e\)\) return;/);
+});
+
 describe('the composer has one Enter rule', () => {
   it('sends through composerEnterSends with the stored mode', () => {
     expect(promptSource).toMatch(/if \(composerEnterSends\(e, currentComposerEnterKey\(\), isMobile\(\)\)\)/);

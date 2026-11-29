@@ -142,7 +142,7 @@ answer for Lucidos's own calls.
 
 `crates/lucidos-core/src/llm/rung_estimates.json` holds the *rung
 estimates* (ADR 0525). It bands every estimated (model, effort) pair, and
-lists each *ladder surface*'s shipped pairs (chat, Claude Code, Codex) in
+lists each *ladder surface*'s shipped pairs (chat, Claude Code, Codex, Pi) in
 order, each with `on`. Each pair carries a `general_band` and a `coding_band`,
 one per *intelligence profile*, plus token, cost and time bands. It also records every dominating pair identity for each surface pair.
 Lucidos Agent runtime filters these identities by route availability. It holds no
@@ -166,7 +166,9 @@ README names each file's source.
    builtin registry model that is not retired, at the tiers
    `llm::reasoning::supported_efforts` gives it on any of its routes. Add each
    model to `MODELS` in the script, with its AA release name and each
-   surface's efforts.
+   surface's efforts. Pi reads the curated ids from `llm/pi_menu_options.json`.
+   For these Vertex Gemini rows the chat estimate pairs use the same efforts.
+   The Rust ladder tests verify them against Vertex's `supported_efforts`.
 2. **Pull AA's Intelligence Index figures into `aa_rungs.csv`.** AA has one
    page per model and effort, `https://artificialanalysis.ai/models/<slug>-<effort>`,
    and the bare slug is the top effort. A page embeds only some models'

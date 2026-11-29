@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::pin::pin;
 use std::process::Stdio;
@@ -5,20 +6,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lucidos_core::core::agent_sandbox::{Sandbox, SandboxedCommand};
-use lucidos_core::core::event_hooks::{HookDefinition, Refusal, RefusalCause};
+use lucidos_core::core::event_hooks::{
+    effective_timeout, HookChoice, HookDefinition, Refusal, RefusalCause, HOOK_CHOICE_LIMIT,
+    HOOK_CREATION_VALUE_LIMIT,
+};
 use lucidos_core::core::shell::{command_shell, TaskOutcome};
 use lucidos_core::core::{
     apply_to_subprocess_env, inherited_secret_env, redact_subprocess_output, sanitize_for_jsonb,
     subprocess_secret_values, InheritedSecrets,
 };
-use lucidos_engine::runtime::python::PythonRuntime;
 use lucidos_engine::runtime::spawn_env::{kill_child_process_group_now, spawn_below_engine};
+use lucidos_engine::runtime::PythonBackend;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::answer::{masked_event, parse, HookAnswer};
 use crate::input::HookInput;
-use crate::{DEFAULT_TIMEOUT_SECS, TIMEOUT_CEILING_SECS};
 
 const ANSWER_BYTES_CAP: usize = 64 * 1024;
 
@@ -28,7 +31,7 @@ const PIPE_GRACE_AFTER_EXIT: Duration = Duration::from_millis(500);
 
 pub struct Confinement<'a> {
     pub sandbox: &'a Sandbox,
-    pub python: &'a PythonRuntime,
+    pub python: &'a dyn PythonBackend,
     pub env: &'a [(String, String)],
 }
 
@@ -37,14 +40,6 @@ struct Stdin<'a> {
     hook: &'a str,
     #[serde(flatten)]
     input: &'a HookInput,
-}
-
-pub fn effective_timeout(timeout_secs: Option<u64>) -> Duration {
-    Duration::from_secs(
-        timeout_secs
-            .unwrap_or(DEFAULT_TIMEOUT_SECS)
-            .clamp(1, TIMEOUT_CEILING_SECS),
-    )
 }
 
 pub async fn run_hook(
@@ -59,19 +54,19 @@ pub async fn run_hook(
         Ok(stdin) => stdin,
         Err(e) => return crashed(slug, format!("could not write its input: {e}")),
     };
-    let run = async {
-        let child = spawn(workspace, hook_dir, definition, confinement)
-            .await
-            .map_err(|e| format!("could not start: {e}"))?;
-        converse(child, stdin)
-            .await
-            .map_err(|e| format!("could not be awaited: {e}"))
-    };
-    let timeout = effective_timeout(definition.timeout_secs);
-    let finished = match tokio::time::timeout(timeout, run).await {
-        Ok(Ok(finished)) => finished,
-        Ok(Err(what_went_wrong)) => return crashed(slug, what_went_wrong),
-        Err(_) => {
+    let finished = match run_script(
+        workspace,
+        hook_dir,
+        &definition.script,
+        definition.timeout_secs,
+        stdin,
+        confinement,
+    )
+    .await
+    {
+        Ok(finished) => finished,
+        Err(RunFailure::Process(error)) => return crashed(slug, error),
+        Err(RunFailure::Timeout(timeout)) => {
             return refuse(
                 RefusalCause::TimedOut,
                 format!(
@@ -82,17 +77,139 @@ pub async fn run_hook(
             )
         }
     };
-    let secrets = subprocess_secret_values(confinement.env, inherited_secret_env());
+    let mut secrets = subprocess_secret_values(confinement.env, inherited_secret_env());
+    secrets.extend(input.secrets.iter().cloned());
     finished.answer(slug, &secrets)
+}
+
+pub(crate) async fn run_choices(
+    workspace: &Path,
+    hook_dir: &Path,
+    script: &str,
+    timeout_secs: Option<u64>,
+    input: serde_json::Value,
+    confinement: &Confinement<'_>,
+    secrets: &[String],
+) -> Result<Vec<HookChoice>, String> {
+    let mut input = input;
+    lucidos_core::core::redact_subprocess_output_in_json(&mut input, secrets);
+    let stdin = serde_json::to_vec(&input).map_err(|_| "Could not encode the choices query.")?;
+    let output = run_script(
+        workspace,
+        hook_dir,
+        script,
+        timeout_secs,
+        stdin,
+        confinement,
+    )
+    .await
+    .map_err(|failure| match failure {
+        RunFailure::Process(error) => {
+            format!(
+                "The choices script {}.",
+                redact_subprocess_output(&error, secrets)
+            )
+        }
+        RunFailure::Timeout(timeout) => {
+            format!("The choices script timed out after {}s.", timeout.as_secs())
+        }
+    })?;
+    if !output.outcome.is_success() {
+        return Err(format!(
+            "The choices script failed ({}).",
+            output.outcome.describe()
+        ));
+    }
+    if output.stdout_overflowed {
+        return Err("The choices script returned too much data.".into());
+    }
+    parse_choices(&output.stdout, secrets)
+}
+
+fn parse_choices(stdout: &[u8], secrets: &[String]) -> Result<Vec<HookChoice>, String> {
+    let choices: Vec<HookChoice> = serde_json::from_slice(stdout)
+        .map_err(|_| "The choices script must return a JSON array of values and labels.")?;
+    visible_choices(choices, secrets)
+}
+
+fn visible_choices(
+    choices: Vec<HookChoice>,
+    secrets: &[String],
+) -> Result<Vec<HookChoice>, String> {
+    if choices.len() > HOOK_CHOICE_LIMIT {
+        return Err(format!(
+            "The choices script may return at most {HOOK_CHOICE_LIMIT} rows."
+        ));
+    }
+    let mut values = BTreeSet::new();
+    let mut visible = Vec::new();
+    for mut choice in choices {
+        if choice.value.trim().is_empty()
+            || choice.label.trim().is_empty()
+            || choice.value.contains('\0')
+            || choice.label.contains('\0')
+            || choice
+                .description
+                .as_ref()
+                .is_some_and(|text| text.contains('\0'))
+        {
+            return Err("Each choice needs a nonblank value and label.".into());
+        }
+        if choice.create && choice.value.len() > HOOK_CREATION_VALUE_LIMIT {
+            return Err(format!(
+                "Creation choice values may contain at most {HOOK_CREATION_VALUE_LIMIT} bytes."
+            ));
+        }
+        if !values.insert(choice.value.clone()) {
+            return Err("The choices script returned a duplicate value.".into());
+        }
+        if redact_subprocess_output(&choice.value, secrets) != choice.value {
+            continue;
+        }
+        choice.label = redact_subprocess_output(&choice.label, secrets);
+        choice.description = choice
+            .description
+            .map(|text| redact_subprocess_output(&text, secrets));
+        visible.push(choice);
+    }
+    Ok(visible)
+}
+
+enum RunFailure {
+    Process(String),
+    Timeout(Duration),
+}
+
+async fn run_script(
+    workspace: &Path,
+    hook_dir: &Path,
+    script: &str,
+    timeout_secs: Option<u64>,
+    stdin: Vec<u8>,
+    confinement: &Confinement<'_>,
+) -> Result<Finished, RunFailure> {
+    let run = async {
+        let child = spawn(workspace, hook_dir, script, confinement)
+            .await
+            .map_err(|e| format!("could not start: {e}"))?;
+        converse(child, stdin)
+            .await
+            .map_err(|e| format!("could not be awaited: {e}"))
+    };
+    let timeout = effective_timeout(timeout_secs);
+    tokio::time::timeout(timeout, run)
+        .await
+        .map_err(|_| RunFailure::Timeout(timeout))?
+        .map_err(RunFailure::Process)
 }
 
 async fn spawn(
     workspace: &Path,
     hook_dir: &Path,
-    definition: &HookDefinition,
+    script: &str,
     confinement: &Confinement<'_>,
 ) -> Result<tokio::process::Child, String> {
-    let script = crate::check_script(hook_dir, &definition.script)?;
+    let script = crate::check_script(hook_dir, script)?;
     let mut cmd = command(&script, confinement)
         .await
         .map_err(|e| e.to_string())?;
@@ -234,7 +351,10 @@ impl Finished {
 fn masked_answer(slug: &str, answer: HookAnswer, secrets: &[String]) -> HookAnswer {
     let mask = |text: &str| redact_subprocess_output(text, secrets);
     match answer {
-        HookAnswer::Allow { events } => {
+        HookAnswer::Allow { events, knowhow } => {
+            if knowhow.as_ref().is_some_and(|id| mask(id) != *id) {
+                return invalid(slug, "a knowhow ID holds a secret".to_string(), None);
+            }
             if events
                 .iter()
                 .any(|event| mask(&event.event_type) != event.event_type)
@@ -242,15 +362,25 @@ fn masked_answer(slug: &str, answer: HookAnswer, secrets: &[String]) -> HookAnsw
                 return invalid(slug, "an event type holds a secret".to_string(), None);
             }
             HookAnswer::Allow {
+                knowhow,
                 events: events
                     .into_iter()
                     .map(|event| masked_event(event, secrets))
                     .collect(),
             }
         }
-        HookAnswer::NeedsInput { argument } => HookAnswer::NeedsInput {
-            argument: mask(&argument),
-        },
+        HookAnswer::NeedsInput { argument, choices } => {
+            match choices
+                .map(|choices| visible_choices(choices, secrets))
+                .transpose()
+            {
+                Ok(choices) => HookAnswer::NeedsInput {
+                    argument: mask(&argument),
+                    choices,
+                },
+                Err(problem) => invalid(slug, problem, None),
+            }
+        }
         HookAnswer::Refuse(refusal) => HookAnswer::Refuse(Refusal {
             reason: mask(&refusal.reason),
             ..refusal

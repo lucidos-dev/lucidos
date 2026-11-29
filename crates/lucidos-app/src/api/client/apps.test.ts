@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { appUrl, fetchEventTypes, pinAppApi, unpinAppApi } from './apps';
+import {
+  appUrl, confirmPluginInstall, fetchEventTypes, fetchKnowhowEntries, pinAppApi, postAppCapture, unpinAppApi,
+} from './apps';
 import { parseWidgetParams } from '../../../../../packages/lucidos-sdk/src/params';
 import { engineRestarting } from '../../store/store';
 
@@ -83,6 +85,57 @@ describe('appUrl', () => {
 
   it('carries no device before one is minted', () => {
     expect(appUrl('pr-understanding')).not.toContain('device=');
+  });
+});
+
+describe('app client requests', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('keeps local changes when confirming a plugin install without a choice', async () => {
+    fetchMock.mockResolvedValue(okJson({ summary: 'Installed', installed_files: [] }));
+
+    await confirmPluginInstall('install-1');
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(new URL(String(url), 'http://example.test').searchParams.get('keep_local_changes')).toBe('true');
+    expect(init?.method).toBe('POST');
+  });
+
+  it('includes the capturing device in the reply body', async () => {
+    localStorage.setItem('lucidos-device-id', 'device-1');
+    try {
+      fetchMock.mockResolvedValue(okJson({}));
+
+      await postAppCapture('capture-1', 'image-data', '<main />');
+
+      expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+        request_id: 'capture-1', device_id: 'device-1', screenshot: 'image-data', dom: '<main />',
+      });
+    } finally {
+      localStorage.removeItem('lucidos-device-id');
+    }
+  });
+
+  it('shares a pending Knowhow request but retries on the next call after failure', async () => {
+    const entries = [{ id: 'example', name: 'Example', description: 'Example entry' }];
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Knowhow unavailable' }), { status: 500 }))
+      .mockResolvedValueOnce(okJson({ knowhow: entries }));
+
+    const pending = fetchKnowhowEntries();
+    expect(fetchKnowhowEntries()).toBe(pending);
+    await expect(pending).rejects.toThrow('Knowhow unavailable');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await expect(fetchKnowhowEntries()).resolves.toEqual(entries);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

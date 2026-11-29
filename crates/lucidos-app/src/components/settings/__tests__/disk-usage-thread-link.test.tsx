@@ -55,6 +55,10 @@ it('draws the thread title as a link', () => {
   expect(titleLink()?.textContent).toBe(WORKTREE.thread_title);
 });
 
+it('keeps the color swatch inside the title button so it wraps with the title', () => {
+  expect(titleLink()?.firstElementChild?.classList.contains('settings-overview-swatch')).toBe(true);
+});
+
 it('opens the worktree\'s thread when the title is tapped', () => {
   act(() => { titleLink()!.click(); });
   expect(focusThreadOrBootstrap).toHaveBeenCalledWith('thread-uuid-1');

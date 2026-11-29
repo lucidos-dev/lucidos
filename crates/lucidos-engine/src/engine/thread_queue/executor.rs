@@ -1,10 +1,3 @@
-//! Execution side of the Thread Queue: turns an admitted
-//! [`ThreadQueueRequest`] back into the spawn it describes.
-//!
-//! The [`ThreadQueueExecutor`] trait is the manager's seam — production
-//! installs [`EngineThreadQueueExecutor`] (via `LucidosEngine::set_self_arc`),
-//! tests install mocks so admission mechanics are testable without an LLM.
-
 use std::sync::Weak;
 
 use async_trait::async_trait;
@@ -22,10 +15,6 @@ enum PermissionInput {
     Ready(Option<crate::engine::PreEmittedOrigin>),
 }
 
-/// Hold an agent's message to `thread_id` while a card there holds typed
-/// messages: no turn starts beside an open card (ADR 0803). The durable queue
-/// entry keeps the message across a restart. Subscribe before checking, so a
-/// close cannot fall between the read and the wait.
 async fn await_card_close(
     bus: &crate::engine::event_bus::EventBus,
     thread_id: Uuid,
@@ -60,7 +49,7 @@ async fn await_card_close(
     Ok(())
 }
 
-/// A card can open after admission. Subscribe before checking so neither
+/// INVARIANT: A card can open after admission. Subscribe before checking so neither
 /// resolution nor take-back can fall between the read and the wait.
 async fn await_permission_for_accepted_message(
     bus: &crate::engine::event_bus::EventBus,
@@ -115,7 +104,7 @@ async fn await_permission_for_accepted_message(
 }
 
 impl super::ThreadQueue {
-    /// The deadline rides with the durable request. Check the database clock
+    /// INVARIANT: The deadline rides with the durable request. Check the database clock
     /// immediately before dispatch, including for a request reloaded at boot.
     pub(crate) async fn drop_retry_if_expired(
         &self,
@@ -152,7 +141,7 @@ impl super::ThreadQueue {
     }
 }
 
-/// Boot reports interrupted intent fires at their start, before cron catch-up.
+/// INVARIANT: Boot reports interrupted intent fires at their start, before cron catch-up.
 /// Scripts and ordinary failures retain their completion-time stamps. A run
 /// parked on the owner's card records its fire now, as failed, so cron
 /// catch-up never fires that slot again. A resumed run records its outcome.
@@ -164,12 +153,10 @@ fn should_record_trigger_execution(
     !(matches!(run, crate::triggers::TriggerRun::Intent { .. })
         && result.as_ref().err().is_some_and(|error| {
             user_tasks::is_shutdown_interruption(shutting_down, error.as_ref())
+                || crate::engine::start_failure::awaits_owner(error.as_ref())
         }))
 }
 
-/// An admitted entry handed to the executor. The manager completes the
-/// capacity slot after a durable outcome. Unsettled chat failures and panics
-/// retain their slots for recovery.
 pub struct ExecutableEntry {
     pub id: Uuid,
     pub request: ThreadQueueRequest,
@@ -177,23 +164,19 @@ pub struct ExecutableEntry {
 
 #[async_trait]
 pub trait ThreadQueueExecutor: Send + Sync {
-    /// Admission-time hook, awaited inline before `ThreadQueueAdmitted` is
+    /// INVARIANT: Admission-time hook, awaited inline before `ThreadQueueAdmitted` is
     /// emitted and before [`Self::execute`] is spawned. Used by the
     /// sub-thread kind to emit its eager `MessageReceived` so the parent's
     /// `active_children_count` increments before the spawning tool call
     /// returns — same ordering the pre-queue `run_thread` path guaranteed.
     async fn prepare(&self, _request: &mut ThreadQueueRequest) {}
 
-    /// Run to a durably recorded outcome. An error retains the admitted
-    /// entry for recovery instead of completing an unpersisted handoff.
     async fn execute(
         &self,
         entry: ExecutableEntry,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 
-/// Production executor — dispatches to the same engine paths the spawn
-/// sites used before admission control existed.
 pub(crate) struct EngineThreadQueueExecutor {
     engine: Weak<LucidosEngine>,
 }
@@ -204,16 +187,6 @@ impl EngineThreadQueueExecutor {
     }
 }
 
-/// The eager `MessageReceived` the Thread Queue emits at admission for a
-/// sub-thread spawn. `None` for every other request kind.
-///
-/// Split out of [`ThreadQueueExecutor::prepare`] so the linkage-versus-origin
-/// split is testable without an engine: a `relation: "top"` request must
-/// produce an event with `parent_thread_id: None` (no callback, no count bump)
-/// AND a `ThreadLink` origin naming the spawning thread.
-///
-/// The mode follows the origin, so an engine-seeded spawn (a plugin setup
-/// thread) stamps `Engine` and never trips the origin/mode check.
 pub(crate) fn eager_sub_thread_message(
     workspace: &std::path::Path,
     request: &ThreadQueueRequest,
@@ -249,21 +222,12 @@ pub(crate) fn eager_sub_thread_message(
     ))
 }
 
-/// Map an admitted `CodingAgent` entry onto its pre-allocated thread id plus its
-/// spawn params. `None` for every other request kind. Split out for the same
-/// reason as [`eager_sub_thread_message`]: it is where a top spawn's attribution
-/// would be silently dropped, and a test can check it without booting a session.
-///
-/// `resolve_images` turns the persisted content-addressed hashes back into
-/// inline images (the engine reads them from the blob store); a test passes a
-/// closure returning `None`.
 pub(crate) fn coding_agent_spawn_params(
     request: ThreadQueueRequest,
     resolve_images: impl FnOnce(&[String]) -> Option<Vec<crate::engine::types::ChatImage>>,
 ) -> Option<(Uuid, crate::engine::types::SpawnAgentThreadParams)> {
     let ThreadQueueRequest::CodingAgent {
-        // The queue scopes the execution at this depth; the spawn params
-        // carry none.
+        hook_args,
         depth: _,
         prompt,
         cc_thread_id,
@@ -286,6 +250,7 @@ pub(crate) fn coding_agent_spawn_params(
     Some((
         cc_thread_id,
         crate::engine::types::SpawnAgentThreadParams {
+            hook_args,
             prompt,
             user_images: resolve_images(&image_hashes),
             device_id,
@@ -306,8 +271,6 @@ pub(crate) fn coding_agent_spawn_params(
 #[async_trait]
 impl ThreadQueueExecutor for EngineThreadQueueExecutor {
     async fn prepare(&self, request: &mut ThreadQueueRequest) {
-        // Read what the decision needs through a shared borrow, so the event
-        // can be built from `request` before the mutable write-back below.
         let ThreadQueueRequest::SubThread {
             child_thread_id,
             parent_thread_id,
@@ -318,16 +281,13 @@ impl ThreadQueueExecutor for EngineThreadQueueExecutor {
             return;
         };
         if pre_emitted_origin.is_some() {
-            return; // already emitted (re-admission after a failed emit retry)
+            return;
         }
         let child_thread_id = *child_thread_id;
         let parent_thread_id = *parent_thread_id;
         let Some(engine) = self.engine.upgrade() else {
             return;
         };
-        // The queue cannot take back an admitted entry, so a hook armed on a
-        // first message is asked by the turn instead. An unreadable answer
-        // leaves it to the turn too, whose ask then refuses.
         let first_message = crate::core::event_hooks::FIRST_MESSAGE_EVENT_TYPE;
         if !matches!(
             engine.event_bus.hooks_armed_on(first_message).await,
@@ -338,7 +298,7 @@ impl ThreadQueueExecutor for EngineThreadQueueExecutor {
         let Some(event) = eager_sub_thread_message(engine.workspace_path(), request) else {
             return;
         };
-        // Eager MessageReceived — a Child-relation child's
+        // INVARIANT: Eager MessageReceived — a Child-relation child's
         // active_children_count must increment before the parent can finish
         // its turn, otherwise ResponseGenerated wins the race and the parent
         // flips to "review" before the child is on the projection. On emit
@@ -367,14 +327,11 @@ impl ThreadQueueExecutor for EngineThreadQueueExecutor {
             pre_emitted_origin, ..
         } = request
         else {
-            return; // unreachable: the same variant matched above
+            return;
         };
         match result {
             Ok(Some(emit)) => {
                 *pre_emitted_origin = Some(emit.event_id);
-                // A child starts with its parent's enabled MCP servers, once
-                // its row exists to hold them (ADR 0430). A top spawn has no
-                // parent and inherits nothing.
                 if let Some(parent) = parent_thread_id {
                     engine
                         .mcp_manager
@@ -408,12 +365,6 @@ impl ThreadQueueExecutor for EngineThreadQueueExecutor {
 }
 
 impl LucidosEngine {
-    /// Look up a live trigger config; `None` (logged) when the trigger was
-    /// deleted while the entry waited.
-    ///
-    /// An unreadable registry is logged as its own cause. Both skip the fire,
-    /// but they send an operator to different places, and `.ok()` reported
-    /// either one as a deletion.
     fn queued_trigger_config(&self, trigger_id: &str) -> Option<crate::triggers::TriggerConfig> {
         match self.trigger_configs.read() {
             Ok(configs) => {
@@ -437,8 +388,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Run one admitted Thread Queue entry. Mirrors the pre-queue spawn
-    /// sites exactly — this is dispatch, not new behavior.
     pub async fn execute_thread_queue_entry(
         self: std::sync::Arc<Self>,
         entry: ExecutableEntry,
@@ -501,7 +450,7 @@ impl LucidosEngine {
             None
         };
 
-        // Resolve once before dispatch and keep these exact bytes through the
+        // INVARIANT: Resolve once before dispatch and keep these exact bytes through the
         // spawn. A second disk read would reintroduce the disappearance race.
         let mut images =
             match &entry.request {
@@ -578,6 +527,13 @@ impl LucidosEngine {
                 }
                 _ => None,
             };
+        if let Some(command) = entry.request.coding_agent_command() {
+            use crate::engine::agent_pause::MessageAudience;
+            if routed_audience != Some(MessageAudience::UserOnly) {
+                return self.run_coding_agent_command(&entry.request, command).await;
+            }
+        }
+
         match entry.request {
             ThreadQueueRequest::EventTrigger {
                 trigger_id,
@@ -607,7 +563,7 @@ impl LucidosEngine {
                     depth,
                     "the queue scopes the whole execution at the request's depth"
                 );
-                // The run AND the `TriggerExecuted` that closes it are both
+                // INVARIANT: The run AND the `TriggerExecuted` that closes it are both
                 // links in this fire's chain, so both run inside the scope
                 // the queue established at the request's depth. Recording
                 // outside it stamped depth 0, and a trigger subscribed to
@@ -665,9 +621,6 @@ impl LucidosEngine {
                     return Ok(());
                 };
                 if config.paused {
-                    // Paused while queued (or between drain and execute) —
-                    // the fire waits for nobody; the next schedule occurrence
-                    // happens after resume.
                     log_legacy!(
                         "[ThreadQueue] Trigger '{}' paused — skipping queued scheduled fire",
                         config.name
@@ -683,7 +636,7 @@ impl LucidosEngine {
                         config.name
                     );
                 }
-                // A cron fire has no chain depth to carry, but it owns every
+                // INVARIANT: A cron fire has no chain depth to carry, but it owns every
                 // event it emits just as an event fire does. The scope covers
                 // the run AND the `TriggerExecuted` that closes it.
                 let result = user_tasks::ACTIVE_TRIGGER_ID
@@ -699,7 +652,6 @@ impl LucidosEngine {
                         )
                         .await;
                         crate::scheduler::ACTIVE_TASK_COUNT.fetch_sub(1, Ordering::Relaxed);
-                        // Boot owns the fire-start stamp for a shutdown interruption.
                         if should_record_trigger_execution(
                             &config.run,
                             self.is_shutting_down(),
@@ -723,7 +675,8 @@ impl LucidosEngine {
                 }
             }
             ThreadQueueRequest::SubThread {
-                depth: _, // the queue already scoped this task at it
+                depth: _,
+                hook_args,
                 prompt,
                 child_thread_id,
                 parent_thread_id,
@@ -751,9 +704,10 @@ impl LucidosEngine {
                         provider,
                     },
                     origin,
+                    hook_args,
                 ) {
                     Ok((_, handle)) => {
-                        // The processing task is the work — awaiting it is what
+                        // INVARIANT: The processing task is the work — awaiting it is what
                         // holds this entry's capacity slot until the sub-thread
                         // finishes its turn.
                         if let Err(e) = handle.await {
@@ -777,9 +731,9 @@ impl LucidosEngine {
                 let Some((cc_thread_id, params)) =
                     coding_agent_spawn_params(request, |_| images.take())
                 else {
-                    return Ok(()); // unreachable: the same variant matched above
+                    return Ok(());
                 };
-                // Inner spawn + watcher: monitor_cc_task owns the panic
+                // INVARIANT: Inner spawn + watcher: monitor_cc_task owns the panic
                 // cleanup (ResponseFailed + SessionEnded + session removal);
                 // awaiting the watcher holds the capacity slot until both the
                 // session AND any panic cleanup finish.
@@ -800,7 +754,8 @@ impl LucidosEngine {
                 }
             }
             ThreadQueueRequest::AgentChat {
-                depth: _, // the queue already scoped this task at it
+                depth: _,
+                hook_args,
                 message,
                 user_addressing,
                 thread_id,
@@ -825,10 +780,7 @@ impl LucidosEngine {
                 spawning_event_id,
                 wake_mode,
                 app_id,
-                // The child's first message records it, read from this
-                // request's queue row (`integrated::queued_spawn_is_integrated`).
                 integrated: _,
-                // Read only by cost attribution, off the queue row.
                 spawning_trigger_id: _,
             } => {
                 let mut routed_user_slot = None;
@@ -927,6 +879,7 @@ impl LucidosEngine {
                         None,
                         crate::engine::FollowUpUrgency::Normal,
                         input_turn.take(),
+                        Some(&hook_args),
                     )
                     .await;
                 match result {
@@ -949,12 +902,60 @@ impl LucidosEngine {
                                 .await;
                         }
                     }
-                    // No terminator here: the turn settles its own exchange,
+                    // INVARIANT: No terminator here: the turn settles its own exchange,
                     // anchored. An unanchored copy is what the idempotency
                     // gate cannot match, so it double-fired.
                     // Failure may precede message recording or come from the
                     // terminal write itself. Keep durable membership; recovery
                     // checks this input's identity before handing off work.
+                    Err(e) if crate::engine::start_failure::awaits_owner(e.as_ref()) => {}
+                    Err(e) if e.is::<crate::engine::event_bus::HookRefusal>() => {
+                        let message_id = event_id
+                            .as_deref()
+                            .ok_or("The refused input has no ID.")?
+                            .parse()?;
+                        use crate::engine::thread_events::ThreadEvent;
+                        let mode = if use_coding_agent == Some(true) {
+                            "claude_code"
+                        } else {
+                            "chat"
+                        };
+                        let mut events = Vec::new();
+                        let has_summary: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT FROM thread_summaries WHERE thread_id=$1)",
+                        )
+                        .bind(thread_id)
+                        .fetch_one(self.pool())
+                        .await?;
+                        if !has_summary {
+                            events.push((
+                                ThreadEvent::ThreadStarted {
+                                    recovered_compose: None,
+                                    agent_draft: None,
+                                    mode: mode.into(),
+                                    actor: None,
+                                },
+                                EventMeta::NONE,
+                            ));
+                        }
+                        events.push((
+                            ThreadEvent::QueuedMessageRemoved {
+                                removed_message_id: message_id,
+                                restore_to_compose: true,
+                                compose: None,
+                            },
+                            EventMeta {
+                                event_id: Some(Uuid::new_v5(
+                                    &thread_id,
+                                    format!("take-back:{message_id}").as_bytes(),
+                                )),
+                                ..EventMeta::NONE
+                            },
+                        ));
+                        self.event_bus
+                            .emit_atomically_as_trigger(thread_id, events, None)
+                            .await?;
+                    }
                     Err(e) => return Err(e),
                 }
                 drop(routed_user_slot);
@@ -963,11 +964,6 @@ impl LucidosEngine {
         Ok(())
     }
 
-    /// Convert in-memory `ChatImage`s into content-addressed blob hashes so
-    /// a queue request stays persistable (no base64 in event payloads —
-    /// same rule as `MessageReceived.user_image_hashes`). Content-addressed
-    /// writes are idempotent, so images that already live in the blob store
-    /// are not duplicated. Unwritable images are dropped with a log line.
     pub fn queued_image_hashes(
         &self,
         images: Option<&[crate::engine::types::ChatImage]>,
@@ -975,7 +971,7 @@ impl LucidosEngine {
         crate::engine::message_events::images_to_hashes(self.workspace_path(), images)
     }
 
-    /// Resolve every image or refuse execution; an accepted attachment must
+    /// INVARIANT: Resolve every image or refuse execution; an accepted attachment must
     /// never silently disappear from a queued or recovered turn.
     pub fn resolve_message_image_hashes(
         &self,
@@ -985,6 +981,97 @@ impl LucidosEngine {
         Box<dyn std::error::Error + Send + Sync>,
     > {
         resolve_message_images(self.workspace_path(), hashes)
+    }
+
+    async fn run_coding_agent_command(
+        self: &std::sync::Arc<Self>,
+        request: &ThreadQueueRequest,
+        command: crate::engine::thread_events::CodingAgentCommand,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use crate::engine::event_bus::BusEvent;
+        use crate::engine::thread_events::ThreadEvent;
+        let ThreadQueueRequest::AgentChat {
+            thread_id,
+            event_id: Some(id),
+            coding_agent,
+            repo_id,
+            app_id,
+            message,
+            image_hashes,
+            origin,
+            user_addressing,
+            ..
+        } = request
+        else {
+            return Err("coding agent command missing its accepted input".into());
+        };
+        let id = Uuid::parse_str(id)?;
+        if super::saved_drafts::accepted_input_recorded(self.pool(), id).await? {
+            return Ok(());
+        }
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT coding_agent FROM thread_summaries WHERE thread_id=$1 AND state <> 'composing'",
+        )
+        .bind(thread_id)
+        .fetch_optional(self.pool())
+        .await?
+        .flatten();
+        let agent = coding_command_agent(recorded.as_deref(), *coding_agent)?;
+        let origin_recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE id=$1 AND event_type='CodingAgentCommandReceived')",
+        )
+        .bind(id)
+        .fetch_one(self.pool())
+        .await?;
+        if !origin_recorded {
+            use crate::engine::thread_users::{clear_unrecorded_user_notice, queue_user_notice};
+            clear_unrecorded_user_notice(self.pool(), id).await?;
+            if let Some(addressing) = user_addressing
+                .as_deref()
+                .filter(|a| !a.mentions.is_empty())
+            {
+                queue_user_notice(self, *thread_id, id, message, addressing, false, origin).await?;
+            }
+            let result = self
+                .event_bus
+                .emit_as_trigger(
+                    BusEvent::Thread {
+                        thread_id: *thread_id,
+                        event: ThreadEvent::CodingAgentCommandReceived {
+                            text: message.clone(),
+                            agent,
+                            repo_id: repo_id.clone(),
+                            app_folder: app_id.as_ref().map(|app| {
+                                self.workspace_path()
+                                    .join("data/apps")
+                                    .join(app)
+                                    .to_string_lossy()
+                                    .into_owned()
+                            }),
+                            user_image_hashes: image_hashes.clone(),
+                        },
+                        meta: EventMeta {
+                            event_id: Some(id),
+                            actor: origin.clone(),
+                            channel: Some(EventChannel::ClaudeCode),
+                            ..EventMeta::NONE
+                        },
+                    },
+                    None,
+                )
+                .await;
+            match result {
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(()),
+                Err(error) if crate::engine::consumption_claim::is_removed_refusal(&*error) => {
+                    return Ok(())
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.agent_host()
+            .answer_coding_agent_command(self, *thread_id, id, command, agent)
+            .await
     }
 }
 
@@ -1019,8 +1106,6 @@ fn resolve_message_images(
 
 #[cfg(test)]
 mod tests {
-    /// An agent's message to a thread holding a card waits until the card
-    /// closes, so it starts no turn beside it (ADR 0803).
     #[tokio::test]
     async fn an_agent_message_waits_for_the_open_card() {
         use crate::engine::event_bus::{BusEvent, EventBus};
@@ -1179,9 +1264,6 @@ mod tests {
     use super::*;
     use crate::engine::thread_events::{MessageOrigin, ThreadDirection, ThreadEvent};
 
-    /// The attribution a spawn site stamps. These are plumbing tests, so the
-    /// origin is opaque payload that has to arrive intact; that it matches what
-    /// `spawn_origin` produces is pinned where that function lives.
     fn spawning_thread_link(spawning_thread: Uuid) -> Option<MessageOrigin> {
         Some(MessageOrigin::ThreadLink {
             thread_id: spawning_thread,
@@ -1192,13 +1274,11 @@ mod tests {
         })
     }
 
-    /// `run_thread` with `relation: "top"`: the admission-time `MessageReceived`
-    /// must name the launching thread (so the route popover links back) while
-    /// carrying no callback linkage (so nothing counts it as a child).
     #[test]
     fn eager_sub_thread_message_keeps_attribution_without_linkage() {
         let spawning_thread = Uuid::new_v4();
         let request = ThreadQueueRequest::SubThread {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "independent work".into(),
             child_thread_id: Uuid::new_v4(),
@@ -1229,9 +1309,6 @@ mod tests {
         assert_eq!(spawning_event_id, None);
     }
 
-    /// An engine-seeded spawn has no launching thread and no device. Its
-    /// origin is the engine, and the mode has to follow it. A hardcoded
-    /// `Agent` makes an engine origin panic `make_message_received`.
     #[test]
     fn eager_sub_thread_message_stamps_the_mode_its_origin_implies() {
         use crate::engine::thread_events::{EngineReason, PluginSetupOccasion};
@@ -1244,6 +1321,7 @@ mod tests {
             confirmed_on_device_id: None,
         }));
         let request = ThreadQueueRequest::SubThread {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "Set up the newly installed Habit Tracker plugin.".into(),
             child_thread_id: Uuid::new_v4(),
@@ -1284,13 +1362,12 @@ mod tests {
         );
     }
 
-    /// The `run_coding_agent` half of the same invariant, at the hop where a
-    /// top spawn's attribution would otherwise be dropped on the floor.
     #[test]
     fn coding_agent_spawn_params_keep_attribution_without_linkage() {
         let spawning_thread = Uuid::new_v4();
         let cc_thread_id = Uuid::new_v4();
         let request = ThreadQueueRequest::CodingAgent {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "independent work".into(),
             cc_thread_id,
@@ -1315,13 +1392,12 @@ mod tests {
         assert_eq!(params.spawning_event_id, None);
     }
 
-    /// A child spawn keeps both halves: the same origin AND the linkage that
-    /// drives the callback and the parent's child count.
     #[test]
     fn coding_agent_spawn_params_keep_a_child_spawn_intact() {
         let spawning_thread = Uuid::new_v4();
         let tool_call = Uuid::new_v4();
         let request = ThreadQueueRequest::CodingAgent {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "delegated work".into(),
             cc_thread_id: Uuid::new_v4(),
@@ -1345,17 +1421,10 @@ mod tests {
         assert_eq!(params.origin, spawning_thread_link(spawning_thread));
     }
 
-    /// THE hop that dropped the model. `ThreadQueueRequest::CodingAgent` had no
-    /// field for it, so a caller's `model: "claude-sonnet-5"` died at the tool
-    /// boundary and the session took the backend default. Nothing
-    /// failed: the spawn returned success and the executor card showed Opus
-    /// under a spawn call that said Sonnet.
-    ///
-    /// This is a pure function over the request, so the carry can be pinned
-    /// without booting a session. If it ever regresses, it regresses here.
     #[test]
     fn coding_agent_spawn_params_carry_the_model_and_effort_pins() {
         let request = ThreadQueueRequest::CodingAgent {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "a single-file shell edit".into(),
             cc_thread_id: Uuid::new_v4(),
@@ -1378,12 +1447,10 @@ mod tests {
         assert_eq!(params.reasoning_effort.as_deref(), Some("low"));
     }
 
-    /// An unpinned spawn must arrive unpinned, not defaulted here. The backend
-    /// owns its own default, and materialising one at this hop would hide a
-    /// later break in exactly the way the original bug hid.
     #[test]
     fn an_unpinned_spawn_reaches_the_backend_with_no_model() {
         let request = ThreadQueueRequest::CodingAgent {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "unpinned".into(),
             cc_thread_id: Uuid::new_v4(),
@@ -1406,18 +1473,9 @@ mod tests {
         assert_eq!(params.reasoning_effort, None);
     }
 
-    /// Both trigger arms hand `execute_user_task` the id of the entry being
-    /// executed, so the fire can bind its thread to the row that admitted it.
-    ///
-    /// Pass any OTHER uuid and the fire updates a row it does not own. Its real
-    /// entry then stays unbound and re-fires after a restart, which is the bug
-    /// ADR 0133 fixed. The type system already forces an argument, and only the
-    /// call site can say it is the right one. A behavior test would need a whole
-    /// engine, so the two sites are pinned here, like the depth scope below.
     #[test]
     fn both_trigger_arms_pass_their_own_entry_id_to_the_fire() {
         const SRC: &str = include_str!("executor.rs");
-        // Split so this line is not itself a third match.
         let needle = concat!("user_tasks::", "execute_user_task(");
         let calls: Vec<&str> = SRC
             .match_indices(needle)
@@ -1435,18 +1493,9 @@ mod tests {
         }
     }
 
-    /// The frame a fire's completion writes is a link in that fire's chain.
-    ///
-    /// `TriggerExecuted` is persisted, so a trigger may subscribe to it.
-    /// Recording it outside the fire's depth scope stamped 0, and the cap never
-    /// engaged for such a trigger. The queue now owns that scope, around the
-    /// whole execution. What this pins is that the completion is recorded
-    /// inside the arm rather than after it. A behavior test would need a whole
-    /// engine.
     #[test]
     fn the_event_arm_records_its_completion_inside_the_fires_own_future() {
         const SRC: &str = include_str!("executor.rs");
-        // Split so this line is not itself the match.
         let anchor = concat!("let inner = user_tasks::", "ACTIVE_TRIGGER_ID.scope(");
         let arm = SRC
             .split_once(anchor)
@@ -1462,8 +1511,6 @@ mod tests {
         );
     }
 
-    /// The queue owns the depth scope, so the executor must not re-establish
-    /// one. Two scopes for one value is how they drift.
     #[test]
     fn the_executor_does_not_scope_the_depth_itself() {
         const SRC: &str = include_str!("executor.rs");
@@ -1474,12 +1521,7 @@ mod tests {
         );
     }
 
-    /// The body of every `ACTIVE_TRIGGER_ID.scope(...)` in this file, balanced
-    /// from its opening paren. String literals are skipped, so a `log!` holding
-    /// a stray paren cannot throw the count off. Every index lands on an ASCII
-    /// delimiter, which is always a char boundary.
     fn trigger_id_scope_bodies(src: &str) -> Vec<&str> {
-        // Split so this line is not itself a match.
         let needle = concat!("user_tasks::", "ACTIVE_TRIGGER_ID");
         src.match_indices(needle)
             .map(|(i, _)| {
@@ -1511,13 +1553,6 @@ mod tests {
             .collect()
     }
 
-    /// A trigger is never woken by an event its own fire emitted, and the
-    /// matcher decides that from the marker this scope sets. Miss either arm
-    /// and that trigger's fires stay self-waking, silently.
-    ///
-    /// The `TriggerExecuted` that closes a fire must be inside the scope too.
-    /// Leave it outside and the event most likely to match a subscription goes
-    /// unstamped. That is the trap the depth scope above already fell into.
     #[test]
     fn both_trigger_arms_run_the_whole_fire_under_the_trigger_id_scope() {
         let scopes = trigger_id_scope_bodies(include_str!("executor.rs"));
@@ -1534,13 +1569,8 @@ mod tests {
         }
     }
 
-    /// Every emit in this file states whose fire it belongs to. The queue
-    /// executor runs `prepare` inline on whichever task submitted. A bare
-    /// `emit` here would stamp the submitter's trigger onto a sub-thread's
-    /// first event, costing that trigger the wake it asked for.
     #[test]
     fn the_executor_never_emits_on_the_ambient_marker() {
-        // Split so the needle is not itself a match.
         let needle = concat!(".emit", "(");
         assert!(
             !include_str!("executor.rs").contains(needle),
@@ -1548,13 +1578,8 @@ mod tests {
         );
     }
 
-    /// The balancer must find the real closing paren, not the first one. A
-    /// scope whose body ends early would pass the test above while leaving half
-    /// the fire outside the marker.
     #[test]
     fn the_scope_balancer_stops_at_the_matching_paren() {
-        // Built from a split literal, so this fixture is not a third match in
-        // the whole-file scan above.
         let src = format!(
             "{}.scope(id, f(x, \") not this one\"))\nafter",
             concat!("user_tasks::", "ACTIVE_TRIGGER_ID")
@@ -1565,10 +1590,9 @@ mod tests {
         );
     }
 
-    /// Admit a sub-thread spawn through the real `prepare`, and return the
-    /// origin it pre-recorded.
     async fn prepared_origin(engine: &std::sync::Arc<LucidosEngine>, child: Uuid) -> Option<Uuid> {
         let mut request = ThreadQueueRequest::SubThread {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "gated work".into(),
             child_thread_id: child,
@@ -1594,8 +1618,6 @@ mod tests {
         pre_emitted_origin
     }
 
-    /// The queue cannot cancel an admitted entry. So with a hook armed on a
-    /// first message, the turn asks once and records the message.
     #[tokio::test]
     async fn an_armed_first_message_hook_leaves_the_sub_thread_message_to_its_turn() {
         use crate::core::event_hooks::HookVerdict;
@@ -1605,7 +1627,7 @@ mod tests {
         let unhooked = Uuid::new_v4();
         assert!(prepared_origin(&engine, unhooked).await.is_some());
 
-        let asker = FakeHookAsker::new(HookVerdict::Allowed(Vec::new()));
+        let asker = FakeHookAsker::new(HookVerdict::allowed(Vec::new()));
         engine
             .event_bus
             .install_event_hook_asker(asker.clone())
@@ -1627,4 +1649,30 @@ mod tests {
         engine.pool().close().await;
         teardown_test_db(&db).await;
     }
+}
+
+fn coding_command_agent(
+    recorded: Option<&str>,
+    requested: Option<crate::runtime::CodingAgent>,
+) -> Result<crate::runtime::CodingAgent, String> {
+    use crate::runtime::CodingAgent;
+    match recorded {
+        Some(value) => CodingAgent::parse_stored(Some(value)),
+        None => Ok(requested.unwrap_or(CodingAgent::LEGACY_DEFAULT)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pi_next_queued_command_cannot_change_backend() {
+    use crate::runtime::CodingAgent;
+    assert_eq!(
+        coding_command_agent(None, None),
+        Ok(CodingAgent::ClaudeCode)
+    );
+    assert_eq!(
+        coding_command_agent(None, Some(CodingAgent::Codex)),
+        Ok(CodingAgent::Codex)
+    );
+    assert!(coding_command_agent(Some("pi-next"), Some(CodingAgent::ClaudeCode)).is_err());
 }

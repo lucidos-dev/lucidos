@@ -1,20 +1,3 @@
-//! The *standing apply*: the owner's instruction to apply a change once its
-//! thread settles. ADR 0168 clause 5, and
-//! `docs/plans/2026-08-30-a-thread-acts-in-its-own-subtree.md` phase 5.
-//!
-//! Apply is the owner's button. A press is one moment, and the work it acts on
-//! often finishes hours later. So the press is recorded as engine state and
-//! carried out by the engine. No thread waits on it, and no thread reaches
-//! sideways to deliver it.
-//!
-//! Two forms share one record. A **single** arm names one change. A **sweep**
-//! arms every thread still settling when the owner pressed Apply All with "Keep
-//! going as the rest settle". Both live in `standing_applies`, one row per
-//! armed thread, and both are one-shot.
-//!
-//! [`standing_verdict`] carries the two invariants. It always ends, and it acts
-//! only on the change it was armed for. Each is argued where it is enforced.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -27,52 +10,34 @@ use crate::engine::thread_lifecycle::CodingAgentChangeState;
 use crate::engine::types::AgentSession;
 use crate::engine::LucidosEngine;
 
-/// The engine's in-memory agent sessions, keyed by thread.
 pub type AgentSessions = tokio::sync::Mutex<HashMap<Uuid, AgentSession>>;
 
-/// One armed standing apply, as stored.
 #[derive(Debug, Clone)]
 pub struct StandingApply {
     pub thread_id: Uuid,
-    /// The change this arm is bound to. `None` means the thread was still
-    /// working with nothing proposed, so the arm takes whatever it proposes.
     pub change_id: Option<Uuid>,
-    /// The Apply All sweep that armed this thread, when a sweep did.
     pub batch_id: Option<Uuid>,
     pub actor: Option<MessageOrigin>,
 }
 
-/// What the armed change looks like right now, resolved against the arm's
-/// binding before the verdict is taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArmedChange {
-    /// Still pending, with files to merge.
     Ready(Uuid),
-    /// It resolved, vanished, or emptied out, so this arm can never fire.
     Gone(&'static str),
-    /// Nothing is bound and nothing is pending yet.
     Unproposed,
 }
 
-/// The thread-state facts the verdict reads. One struct so the decision is
-/// testable without a database.
 #[derive(Debug, Clone)]
 pub struct SettleFacts {
-    /// `thread_summaries.status`.
     pub status: String,
-    /// The thread is parked on an unanswered question, read from the events.
-    /// A row can read `idle` with its question still open (ADR 0293).
     pub parked_on_question: bool,
     pub live_event_waits: bool,
-    /// The thread's change state. Unproposed work with no reason is a
-    /// `ChangeProposed` still on its way. With a reason, a turn end withheld
-    /// it, and nothing will propose it by itself (ADR 0400).
     pub change_state: CodingAgentChangeState,
     pub armed_change: ArmedChange,
     pub turn_settle: TurnSettle,
 }
 
-/// Where the thread's last agent turn stands between its terminal and its
+/// INVARIANT: Where the thread's last agent turn stands between its terminal and its
 /// idle.
 ///
 /// The terminal sets status `idle`, and then the run loop auto-commits,
@@ -81,17 +46,15 @@ pub struct SettleFacts {
 /// triggered it, so no path can fire in that window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnSettle {
-    /// No agent turn sits between its terminal and its idle.
     Settled,
-    /// A live session sent its terminal and is on its way to the idle.
     InFlight,
-    /// The terminal is the newest closer, but no live session will send the
+    /// INVARIANT: The terminal is the newest closer, but no live session will send the
     /// idle. After a restart every session is gone, so a turn the old engine
     /// killed mid-settle lands here, possibly with its last edits uncommitted.
     CutOff,
 }
 
-/// Classify the settle from its two halves. Pure.
+/// INVARIANT: Classify the settle from its two halves. Pure.
 ///
 /// `terminal_is_newest`: the thread's newest turn closer is a terminal, not
 /// the idle. The run loop's Result arm idles after every terminal it sends,
@@ -104,18 +67,13 @@ fn classify_turn_settle(terminal_is_newest: bool, session_live: bool) -> TurnSet
     }
 }
 
-/// What the resolver should do with an arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StandingVerdict {
-    /// The thread is still settling, or its change has not landed yet.
     Wait,
     Fire(Uuid),
-    /// End the arm and report this reason to the owner.
     Drop(&'static str),
 }
 
-/// Reported when a thread parks on a question card. ADR 0168 names this case:
-/// such a thread never settles by itself, so the arm ends here.
 pub(crate) const PARKED_ON_QUESTION: &str = "The thread parked on a question.";
 pub(crate) const TURN_FAILED: &str = "The turn failed.";
 pub(crate) const NOTHING_PROPOSED: &str = "The thread settled without proposing a change.";
@@ -125,14 +83,12 @@ pub(crate) const CHANGE_WITHDRAWN: &str = "The change went back to unfinished wo
 pub(crate) const CHANGE_SET_ASIDE: &str = "The change was set aside.";
 pub(crate) const THREAD_GONE: &str = "The thread no longer exists.";
 pub(crate) const TURN_CUT_OFF: &str = "The session stopped before its turn finished settling.";
-/// Reported when the owner takes the instruction back, by hand or by
-/// cancelling the sweep that armed it.
 pub const DISARMED_BY_OWNER: &str = "Canceled.";
 
 pub use crate::core::changes::settling_thread_ids;
 use crate::core::changes::SETTLING_THREAD_SQL;
 
-/// A `thread_summaries` row whose change Lucidos would apply. The standing
+/// INVARIANT: A `thread_summaries` row whose change Lucidos would apply. The standing
 /// apply IS an Apply, one settle later, so it is offered exactly where Apply
 /// is. An external repo is reviewed and pushed from the repo itself.
 ///
@@ -151,23 +107,17 @@ use crate::core::changes::SETTLING_THREAD_SQL;
 const LUCIDOS_APPLIES_SQL: &str =
     "coding_agent_kind IS DISTINCT FROM 'external' AND coding_agent_is_external_repo = FALSE";
 
-/// Refused when the owner arms an apply on a repo Lucidos does not merge into.
 const EXTERNAL_REPO_REFUSAL: &str =
     "Lucidos does not apply changes into an external repo. Review and push that \
      work from the repo itself.";
 
-/// Which arms one bulk disarm takes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisarmScope {
-    /// Only what a sweep armed. Apply All Cancel means "stop applying", and an
-    /// arm the owner set on one change is not part of that press.
     Sweep,
-    /// Every arm here: the workspace-wide off, for the prompt and the CLI.
     All,
 }
 
 impl DisarmScope {
-    /// The clause selecting this scope's rows. Empty means every row.
     fn predicate(self) -> &'static str {
         match self {
             DisarmScope::Sweep => "WHERE batch_id IS NOT NULL",
@@ -176,7 +126,7 @@ impl DisarmScope {
     }
 }
 
-/// Resolve one arm against the current facts. Pure.
+/// INVARIANT: Resolve one arm against the current facts. Pure.
 ///
 /// **It always ends.** Only a *settling* thread waits: `running`, `paused`,
 /// watching an event, or a turn in flight to its idle. Each promises a settle,
@@ -190,26 +140,17 @@ pub fn standing_verdict(facts: &SettleFacts) -> StandingVerdict {
         return StandingVerdict::Drop(reason);
     }
     match facts.status.as_str() {
-        // Still working. Nothing to decide yet.
         "running" => StandingVerdict::Wait,
-        // The engine promised to resume this turn, so the arm keeps its place.
         "paused" => StandingVerdict::Wait,
         "waiting_for_user_answer" => StandingVerdict::Drop(PARKED_ON_QUESTION),
         "failed" => StandingVerdict::Drop(TURN_FAILED),
-        // A row can read `idle` with its question still open (ADR 0293).
         _ if facts.parked_on_question => StandingVerdict::Drop(PARKED_ON_QUESTION),
-        // Watching an event: it wakes and may commit again, so it has not
-        // settled (ADR 0106). A running sub-thread does not count (ADR 0249).
         _ if facts.live_event_waits => StandingVerdict::Wait,
-        // The session is still committing and proposing. Its idle re-resolves.
         _ if facts.turn_settle == TurnSettle::InFlight => StandingVerdict::Wait,
-        // Nothing will finish this settle, and firing could miss its last edits.
+        // INVARIANT: Nothing will finish this settle, and firing could miss its last edits.
         _ if facts.turn_settle == TurnSettle::CutOff => StandingVerdict::Drop(TURN_CUT_OFF),
         _ => match facts.armed_change {
             ArmedChange::Ready(change_id) => StandingVerdict::Fire(change_id),
-            // Work with no reason is a proposal on its way, and
-            // `ChangeProposed` re-drives this resolution. Withheld work waits
-            // on the owner, so the arm cannot apply it (ADR 0400).
             ArmedChange::Unproposed => match facts.change_state {
                 CodingAgentChangeState::Unproposed { reason: None } => StandingVerdict::Wait,
                 CodingAgentChangeState::Unproposed {
@@ -217,23 +158,11 @@ pub fn standing_verdict(facts: &SettleFacts) -> StandingVerdict {
                 } => StandingVerdict::Drop(withheld(reason)),
                 _ => StandingVerdict::Drop(NOTHING_PROPOSED),
             },
-            // Handled above, before the status match.
             ArmedChange::Gone(reason) => StandingVerdict::Drop(reason),
         },
     }
 }
 
-/// The thread whose arm this bus event re-resolves, if any. Pure. The
-/// archive request resolver shares it, for the same settle reason.
-///
-/// **A wait's delivery or expiry never re-takes a verdict.** Each clears the
-/// live-wait count while the status still reads `idle`. The `PromptInjected`
-/// anchor right behind it moves the thread to `running`. A verdict taken
-/// between the two would fire on work the wake is about to extend (ADR 0266).
-/// A cancel starts no wake, so it resolves like any other event.
-///
-/// An agent session's settle needs no skip here. [`TurnSettle`] holds the arm
-/// until the idle, on this path and on every resolve with no event behind it.
 pub fn thread_to_resolve(event: &BusEvent) -> Option<Uuid> {
     match event {
         BusEvent::Thread {
@@ -245,7 +174,6 @@ pub fn thread_to_resolve(event: &BusEvent) -> Option<Uuid> {
     }
 }
 
-/// What the owner hears when the settle withheld the thread's work.
 fn withheld(reason: UnproposedReason) -> &'static str {
     match reason {
         UnproposedReason::PlanChanged => {
@@ -279,11 +207,8 @@ fn withheld(reason: UnproposedReason) -> &'static str {
     }
 }
 
-/// One stored change row, as a standing apply reads it.
 pub(crate) type ArmedChangeRow = (Uuid, ChangeStatus, i32);
 
-/// Classify the change an arm is bound to from its stored row. Pure, so the
-/// mapping is testable without a database. `None` = the row is gone.
 pub(crate) fn classify_bound_change(row: Option<ArmedChangeRow>) -> ArmedChange {
     match row {
         None => ArmedChange::Gone(CHANGE_RESOLVED),
@@ -297,11 +222,6 @@ pub(crate) fn classify_bound_change(row: Option<ArmedChangeRow>) -> ArmedChange 
     }
 }
 
-/// In-memory set of armed thread ids.
-///
-/// The durable table is the authority. This is the cheap filter the bus
-/// subscriber consults per event, so an engine with nothing armed runs no
-/// query.
 #[derive(Debug, Default)]
 pub(crate) struct ArmedThreads {
     inner: std::sync::RwLock<HashSet<Uuid>>,
@@ -328,7 +248,7 @@ impl ArmedThreads {
         *self.write() = ids;
     }
 
-    /// A poisoned lock means a panic while the set was borrowed. This set is a
+    /// INVARIANT: A poisoned lock means a panic while the set was borrowed. This set is a
     /// filter rather than the authority, so recovering the inner value keeps
     /// the resolver working. The next boot rebuilds it.
     fn read(&self) -> std::sync::RwLockReadGuard<'_, HashSet<Uuid>> {
@@ -340,7 +260,7 @@ impl ArmedThreads {
     }
 }
 
-/// The outcome of reading an arm's facts. `Unknown` keeps the arm: a probe
+/// INVARIANT: The outcome of reading an arm's facts. `Unknown` keeps the arm: a probe
 /// that could not run is not evidence the thread settled or died.
 enum FactsProbe {
     Ready(SettleFacts),
@@ -348,7 +268,6 @@ enum FactsProbe {
     Unknown,
 }
 
-/// One `standing_applies` row as read back.
 type StandingApplyRow = (
     Uuid,
     Option<Uuid>,
@@ -359,7 +278,7 @@ type StandingApplyRow = (
 
 const ARM_COLUMNS: &str = "thread_id, change_id, batch_id, actor, created_at";
 
-/// An arm as read back, carrying the generation token that says WHICH arm it
+/// INVARIANT: An arm as read back, carrying the generation token that says WHICH arm it
 /// is.
 ///
 /// Re-arming rewrites the row in place and bumps `created_at`, so a resolver
@@ -383,7 +302,6 @@ fn hydrate_arm(row: StandingApplyRow) -> LoadedArm {
     }
 }
 
-/// Store one arm, replacing whatever that thread carried.
 async fn insert_arm(pool: &sqlx::PgPool, arm: &StandingApply) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO standing_applies (thread_id, change_id, batch_id, actor) \
@@ -403,7 +321,6 @@ async fn insert_arm(pool: &sqlx::PgPool, arm: &StandingApply) -> Result<(), sqlx
     Ok(())
 }
 
-/// Read one arm without consuming it.
 async fn load_arm(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<Option<LoadedArm>, sqlx::Error> {
     let row: Option<StandingApplyRow> = sqlx::query_as(&format!(
         "SELECT {ARM_COLUMNS} FROM standing_applies WHERE thread_id = $1"
@@ -414,8 +331,6 @@ async fn load_arm(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<Option<LoadedA
     Ok(row.map(hydrate_arm))
 }
 
-/// Delete whatever arm the thread carries, whoever armed it. The owner's own
-/// disarm, which is about the thread rather than about one instruction.
 async fn take_arm(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<Option<LoadedArm>, sqlx::Error> {
     let row: Option<StandingApplyRow> = sqlx::query_as(&format!(
         "DELETE FROM standing_applies WHERE thread_id = $1 RETURNING {ARM_COLUMNS}"
@@ -426,7 +341,7 @@ async fn take_arm(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<Option<LoadedA
     Ok(row.map(hydrate_arm))
 }
 
-/// Delete one arm only if it is still the one the caller read.
+/// INVARIANT: Delete one arm only if it is still the one the caller read.
 ///
 /// A resolution reads the arm, awaits its probes, and then acts. A re-arm
 /// landing in that window rewrites the row, so deleting by thread id would
@@ -448,7 +363,7 @@ async fn take_arm_generation(
     Ok(row.map(hydrate_arm))
 }
 
-/// End archived instructions before subscribers or reconstruction can dispatch.
+/// INVARIANT: End archived instructions before subscribers or reconstruction can dispatch.
 /// A durable announcement precedes deletion. The row lock excludes a concurrent
 /// re-arm, and a post-boundary announcement makes a crash retry idempotent.
 pub(crate) async fn settle_restored_standing_applies(
@@ -522,18 +437,12 @@ async fn settle_restored_arm(
     Ok(true)
 }
 
-/// Consume the arm a resolution read for firing, and announce that it fired.
-///
-/// The announcement follows the consume. So a fire that lost the race to a
-/// disarm or a re-arm says nothing, and whoever won reports the arm's end.
 async fn take_arm_to_fire(
     pool: &sqlx::PgPool,
     bus: &EventBus,
     loaded: &LoadedArm,
     change_id: Uuid,
 ) -> Result<Option<LoadedArm>, sqlx::Error> {
-    // Restore cannot occur while this engine owns the workspace. Recheck at
-    // the consume boundary too, so no caller can fire an archived instruction.
     if !crate::core::snapshot::boundary::permits_slot(pool, loaded.generation).await? {
         return Ok(None);
     }
@@ -553,11 +462,6 @@ async fn take_arm_to_fire(
     Ok(taken)
 }
 
-/// Read the facts one arm's verdict needs.
-///
-/// A probe that could not run answers [`FactsProbe::Unknown`], never a "no". An
-/// unknown must not end an instruction the owner set, so the arm keeps its
-/// place and the next event retries.
 async fn read_settle_facts(
     pool: &sqlx::PgPool,
     arm: &StandingApply,
@@ -584,9 +488,6 @@ async fn read_settle_facts(
             return FactsProbe::Unknown;
         }
     };
-    // Resolves run on every event of an armed thread, streaming included. The
-    // verdict waits on `running` and `paused` before it reads the question,
-    // so those skip the events scan.
     let parked_on_question = if matches!(status.as_str(), "running" | "paused") {
         false
     } else {
@@ -612,7 +513,6 @@ async fn read_settle_facts(
             None => return FactsProbe::Unknown,
         }
     } else {
-        // Only an agent session idles, so a chat thread's terminal settles it.
         TurnSettle::Settled
     };
     FactsProbe::Ready(SettleFacts {
@@ -629,7 +529,7 @@ async fn read_settle_facts(
     })
 }
 
-/// The events that close an agent turn: its idle, and its four terminals.
+/// INVARIANT: The events that close an agent turn: its idle, and its four terminals.
 ///
 /// A coding-agent thread also carries the Lucidos Agent's turns, for example
 /// in a voice call. Their replies carry no `claude_code` channel, and no idle
@@ -639,7 +539,7 @@ const AGENT_TURN_CLOSER_SQL: &str = "(event_type = 'CodingAgentIdled' \
      OR (event_type IN ('ResponseGenerated', 'ResponseCanceled', 'ResponseFailed', 'ResponseAborted') \
          AND payload->>'channel' = 'claude_code'))";
 
-/// Read where the thread's last turn stands. `None` = the probe failed.
+/// INVARIANT: Read where the thread's last turn stands. `None` = the probe failed.
 ///
 /// The durable half comes from the event log. `EventBus::emit` writes an event
 /// before it broadcasts it, so a resolve that the idle triggered already sees
@@ -678,16 +578,7 @@ pub async fn read_turn_settle(
     Some(classify_turn_settle(terminal_is_newest, session_live))
 }
 
-/// What this arm would apply right now. `None` = the probe failed.
-///
-/// **It acts only on the change it was armed for.** A bound arm asks about its
-/// own `change_id`, so a second change proposed on the same thread is a row the
-/// arm cannot name. An unbound arm asks whether the thread has proposed
-/// anything yet, and is consumed by the first one that lands.
 async fn read_armed_change(pool: &sqlx::PgPool, arm: &StandingApply) -> Option<ArmedChange> {
-    // Scoped to the arm's own thread, so a binding that named somebody else's
-    // change can never fire whatever wrote it. `arm_standing_apply` refuses one
-    // at the door; this is what makes the refusal structural.
     let probe: Result<Option<ArmedChangeRow>, sqlx::Error> = match arm.change_id {
         Some(change_id) => {
             sqlx::query_as(
@@ -725,12 +616,6 @@ async fn read_armed_change(pool: &sqlx::PgPool, arm: &StandingApply) -> Option<A
     }
 }
 
-/// Refuse a thread whose repo Lucidos never applies into.
-///
-/// Same shape as [`check_binding`] and for the same reason: the instruction
-/// could never be carried out, so it is refused at the door. A thread the
-/// query cannot find falls through to [`check_arm_has_a_settle`], which names
-/// `THREAD_GONE`.
 async fn check_repo_is_appliable(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -747,9 +632,6 @@ async fn check_repo_is_appliable(
     }
 }
 
-/// Refuse a binding that names a change this thread does not own, or one that
-/// has already resolved. Arming either is an instruction that can never be
-/// carried out, so it is refused at the door rather than dropped later.
 async fn check_binding(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -772,12 +654,6 @@ async fn check_binding(
     }
 }
 
-/// Refuse an arm whose first verdict would already drop it.
-///
-/// Such an arm has no settle to wait for: the thread settled with nothing to
-/// apply, parked on a question, or failed. Stored, it would drop a moment
-/// later and warn the owner about an instruction nobody needed. A probe that
-/// could not run lets the arm through, and its own resolution retries.
 async fn check_arm_has_a_settle(
     pool: &sqlx::PgPool,
     arm: &StandingApply,
@@ -794,10 +670,6 @@ async fn check_arm_has_a_settle(
     Err(format!("{reason} There is nothing to wait for, so nothing was armed.").into())
 }
 
-/// The armed threads one [`DisarmScope`] covers.
-///
-/// Its own function so the scope's rule is one query the tests read directly,
-/// rather than a string built inside the loop that consumes it.
 async fn read_scoped_arms(
     pool: &sqlx::PgPool,
     scope: DisarmScope,
@@ -810,8 +682,6 @@ async fn read_scoped_arms(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// Threads an Apply All sweep should arm, each with its pending change if it
-/// has one.
 async fn read_sweep_candidates(
     pool: &sqlx::PgPool,
 ) -> Result<Vec<(Uuid, Option<Uuid>)>, sqlx::Error> {
@@ -831,14 +701,11 @@ async fn read_sweep_candidates(
 }
 
 impl LucidosEngine {
-    /// Thread ids with a live standing apply. Read by `GET /api/v1/changes` so
-    /// every surface renders the armed state, including a thread that has no
-    /// change row yet.
     pub fn armed_standing_apply_threads(&self) -> Vec<Uuid> {
         self.standing_applies.snapshot()
     }
 
-    /// Record the owner's instruction to apply `thread_id`'s change once it
+    /// INVARIANT: Record the owner's instruction to apply `thread_id`'s change once it
     /// settles. Re-arming a thread replaces the previous arm, because the new
     /// one may name a different change.
     ///
@@ -881,7 +748,7 @@ impl LucidosEngine {
         Ok(())
     }
 
-    /// End one arm and report why. `Ok(false)` means nothing was armed.
+    /// INVARIANT: End one arm and report why. `Ok(false)` means nothing was armed.
     ///
     /// A failed delete is an `Err`, never `Ok(false)`. The arm is still live
     /// then, and a caller told "nothing was armed" would clear its flag over an
@@ -900,7 +767,7 @@ impl LucidosEngine {
         Ok(true)
     }
 
-    /// Arm every thread that will settle, for the Apply All sweep.
+    /// INVARIANT: Arm every thread that will settle, for the Apply All sweep.
     ///
     /// The sweep covers every *settling* thread when the owner pressed it
     /// ([`SETTLING_THREAD_SQL`]). So it never arms a thread whose arm would
@@ -947,15 +814,6 @@ impl LucidosEngine {
         armed
     }
 
-    /// End every arm in `scope`, reporting each one. Returns how many ended.
-    ///
-    /// One loop for both bulk disarms, because they differ only in which rows
-    /// they read. Apply All Cancel takes [`DisarmScope::Sweep`], and the
-    /// workspace-wide off takes [`DisarmScope::All`].
-    ///
-    /// A scope holding nothing answers 0 rather than failing. An off switch
-    /// pressed on an already-off state gave the owner what they asked for. A
-    /// read or delete that failed is an `Err`, since arms may still be live.
     pub async fn drop_standing_applies(
         &self,
         scope: DisarmScope,
@@ -974,12 +832,6 @@ impl LucidosEngine {
         Ok(dropped)
     }
 
-    /// Delete whatever the thread carries and forget it. The owner's own
-    /// disarm, which is about the thread rather than about one instruction.
-    ///
-    /// The filter forgets the thread only once the delete ran. A failed DELETE
-    /// leaves the durable arm live, and forgetting it would stop every further
-    /// event reaching it until the next boot.
     async fn take_standing_apply(
         &self,
         thread_id: Uuid,
@@ -989,17 +841,13 @@ impl LucidosEngine {
         Ok(taken.map(|l| l.arm))
     }
 
-    /// Consume the arm a resolution read, and only that one.
-    ///
-    /// A re-arm landing between the read and here leaves the newer instruction
-    /// in place, and this returns `None` so the caller drops its own resolution.
     async fn take_standing_apply_generation(&self, loaded: &LoadedArm) -> Option<StandingApply> {
         let thread_id = loaded.arm.thread_id;
         let taken = take_arm_generation(self.pool(), thread_id, loaded.generation).await;
         self.consume_generation(thread_id, taken)
     }
 
-    /// The generation-matched take's tail: forget the thread only once its own
+    /// INVARIANT: The generation-matched take's tail: forget the thread only once its own
     /// arm was deleted.
     ///
     /// A generation miss means somebody re-armed, so the thread is still armed
@@ -1023,10 +871,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Emit the report an ended arm owes the owner.
-    ///
-    /// The arm's own actor stamps it when nobody pressed anything, so a drop
-    /// the engine decided still traces back to whoever armed it.
     async fn report_standing_apply_dropped(
         &self,
         arm: &StandingApply,
@@ -1052,7 +896,6 @@ impl LucidosEngine {
             .await;
     }
 
-    /// Take one arm's verdict and act on it. The single place an arm fires.
     pub(crate) async fn resolve_standing_apply(self: &Arc<Self>, thread_id: Uuid) {
         if !self.standing_applies.contains(thread_id) {
             return;
@@ -1065,12 +908,11 @@ impl LucidosEngine {
             }
         };
         let Some(loaded) = loaded else {
-            // The table is the authority, so a stale filter entry just clears.
             self.standing_applies.remove(thread_id);
             return;
         };
 
-        // A restored instruction is settled even if its thread is still
+        // INVARIANT: A restored instruction is settled even if its thread is still
         // running or parked. Apply authority never survives the restore, and
         // this check must cover later event-driven resolutions as well as boot.
         match crate::core::snapshot::boundary::permits_slot(self.pool(), loaded.generation).await {
@@ -1101,9 +943,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Consume the arm this resolution read, and report why it ended. Silent
-    /// when a re-arm won the race: the newer instruction is live and owes no
-    /// report.
     async fn end_standing_apply(&self, loaded: &LoadedArm, reason: &str) {
         if reason == "snapshot-restored" {
             match settle_restored_arm(self.pool(), &self.event_bus, loaded).await {
@@ -1119,7 +958,7 @@ impl LucidosEngine {
         }
     }
 
-    /// Apply the change this arm named.
+    /// INVARIANT: Apply the change this arm named.
     ///
     /// The arm is taken BEFORE the apply. `apply_change` emits `ChangeApplied`,
     /// which re-enters the resolver through the bus subscriber. An arm still in
@@ -1129,7 +968,7 @@ impl LucidosEngine {
     async fn fire_standing_apply(self: &Arc<Self>, loaded: &LoadedArm, change_id: Uuid) {
         let taken = take_arm_to_fire(self.pool(), &self.event_bus, loaded, change_id).await;
         let Some(arm) = self.consume_generation(loaded.arm.thread_id, taken) else {
-            return; // a re-arm or another resolution won the race
+            return;
         };
         log_legacy!(
             "[StandingApply] thread {} settled, applying change {}",
@@ -1149,11 +988,6 @@ impl LucidosEngine {
         });
     }
 
-    /// Start the bus subscriber that resolves arms as their threads move.
-    ///
-    /// A thread event for an armed thread re-takes that arm's verdict, except
-    /// the ones [`thread_to_resolve`] skips. The filter is the in-memory set, so
-    /// an engine with nothing armed does no work per event.
     pub fn start_standing_apply_resolver(self: &Arc<Self>) {
         let mut rx = self.event_bus.subscribe();
         let engine = self.clone();
@@ -1167,7 +1001,7 @@ impl LucidosEngine {
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // The skipped batch may hold the settle an arm was
+                        // INVARIANT: The skipped batch may hold the settle an arm was
                         // waiting for, so re-resolve them all rather than
                         // stranding the owner's instruction.
                         log_legacy!(
@@ -1187,7 +1021,7 @@ impl LucidosEngine {
         });
     }
 
-    /// Rebuild the armed set from the durable table and re-take every verdict.
+    /// INVARIANT: Rebuild the armed set from the durable table and re-take every verdict.
     ///
     /// A thread that settled while the engine was down gets its apply now, and
     /// one that failed gets its report. Without this an arm survives the
@@ -1222,10 +1056,6 @@ impl LucidosEngine {
     }
 }
 
-/// DB-backed tests for the two invariants the storage half carries.
-///
-/// They stand up a real Postgres through `setup_test_db` rather than an engine.
-/// What is under test is the row and the query, not the merge.
 #[cfg(test)]
 mod db_tests {
     use super::*;
@@ -1248,11 +1078,6 @@ mod db_tests {
         .expect("seed thread_summary");
     }
 
-    /// Mark a seeded thread as running against an external repo.
-    ///
-    /// `kind` carries the modern `coding_agent_kind`, `bool_flag` the legacy
-    /// `coding_agent_is_external_repo`. They are set separately so a test can
-    /// reproduce the legacy row that has the bool and no kind.
     async fn set_external_repo(
         pool: &PgPool,
         thread_id: Uuid,
@@ -1281,7 +1106,6 @@ mod db_tests {
             .expect("update status");
     }
 
-    /// Put a seeded thread at rest holding `waits` live event waits.
     async fn set_parked_on_event_wait(pool: &PgPool, thread_id: Uuid, waits: i32) {
         sqlx::query(
             "UPDATE thread_summaries SET status = 'idle', live_event_wait_count = $2 \
@@ -1304,8 +1128,6 @@ mod db_tests {
         .bind(change_id)
         .bind(Uuid::new_v4())
         .bind(thread_id)
-        // One pending change per branch name is a unique index, so each seeded
-        // change gets its own branch.
         .bind(format!("b-{change_id}"))
         .bind(status)
         .execute(pool)
@@ -1322,7 +1144,6 @@ mod db_tests {
         }
     }
 
-    /// An arm a sweep set, which is the half `DisarmScope::Sweep` covers.
     fn swept_arm(thread_id: Uuid) -> StandingApply {
         StandingApply {
             thread_id,
@@ -1332,14 +1153,10 @@ mod db_tests {
         }
     }
 
-    /// The session map a freshly booted engine holds: every session died with
-    /// the previous process.
     fn no_sessions() -> AgentSessions {
         AgentSessions::default()
     }
 
-    /// A map holding one live session for `thread_id`. Keep the receiver for
-    /// the test's lifetime, or the session reads as a phantom.
     fn live_session(
         thread_id: Uuid,
     ) -> (
@@ -1377,8 +1194,6 @@ mod db_tests {
         }
     }
 
-    /// Emit `event` the way an agent session does, on the `claude_code`
-    /// channel.
     async fn seed_agent_event(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) {
         let event_type = event.event_type();
         bus.emit(BusEvent::Thread {
@@ -1394,7 +1209,6 @@ mod db_tests {
         .unwrap_or_else(|| panic!("seed {event_type} was not persisted"));
     }
 
-    /// A Stop's terminal, as the run loop's Result arm sends it before its idle.
     fn stop_terminal() -> ThreadEvent {
         ThreadEvent::ResponseCanceled {
             text: String::new(),
@@ -1405,9 +1219,6 @@ mod db_tests {
         }
     }
 
-    /// A coding-agent thread whose turn just sent `terminal`, with a pending
-    /// change bound to an arm. The terminal sets `idle`, so only the settle
-    /// fact tells this apart from a settled thread.
     async fn seed_mid_settle(
         pool: &PgPool,
         bus: &EventBus,
@@ -1438,9 +1249,6 @@ mod db_tests {
         standing_verdict(&facts)
     }
 
-    /// **Arm time.** The owner arms a thread whose live session has sent its
-    /// terminal and not yet its idle. The arm-time resolve has no event to
-    /// skip, so the facts alone must hold it until the idle.
     #[tokio::test]
     async fn an_arm_set_mid_settle_waits_for_the_idle() {
         let (pool, db) = setup_test_db().await;
@@ -1452,9 +1260,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **Lag.** The subscriber skipped a batch and re-resolves every arm. The
-    /// batch held the terminal but not the idle, so the facts must still wait.
-    /// Once the idle is written, the same re-resolve fires.
     #[tokio::test]
     async fn a_lagged_re_resolve_waits_until_the_idle_is_written() {
         let (pool, db) = setup_test_db().await;
@@ -1473,9 +1278,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **Stop.** A Stop's terminal sets `idle` before the run loop commits the
-    /// stopped turn and withholds it. Firing in that window would merge the
-    /// stopped turn's partial commits, so the arm waits for the idle.
     #[tokio::test]
     async fn a_stopped_turn_holds_the_arm_until_its_idle() {
         let (pool, db) = setup_test_db().await;
@@ -1487,10 +1289,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **Boot.** No session is live after a restart. A thread the old engine
-    /// killed between its terminal and its idle never gets that idle, and its
-    /// last edits may be uncommitted. So the arm ends with a report: it must
-    /// neither fire nor wait forever.
     #[tokio::test]
     async fn a_turn_cut_off_by_a_restart_drops_its_arm() {
         let (pool, db) = setup_test_db().await;
@@ -1504,9 +1302,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// A coding-agent thread also carries the Lucidos Agent's turns, for
-    /// example in a voice call. Its reply after the agent's idle is no agent
-    /// settle, so the arm fires rather than reading as cut off.
     #[tokio::test]
     async fn a_lucidos_agent_reply_after_the_idle_does_not_cut_the_turn_off() {
         let (pool, db) = setup_test_db().await;
@@ -1522,8 +1317,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// Only an agent session idles. A thread with no coding agent settles on
-    /// its terminal, so a boot with no sessions must not read it as cut off.
     #[tokio::test]
     async fn a_thread_with_no_coding_agent_settles_on_its_terminal() {
         let (pool, db) = setup_test_db().await;
@@ -1548,9 +1341,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **Invariant: a standing apply acts only on the change it was armed for.**
-    /// Arm one change, land a second on the same thread, and the arm must never
-    /// name the second.
     #[tokio::test]
     async fn an_arm_never_names_a_second_change_on_its_thread() {
         let (pool, db) = setup_test_db().await;
@@ -1568,7 +1358,6 @@ mod db_tests {
         };
         assert_eq!(standing_verdict(&facts), StandingVerdict::Fire(first));
 
-        // The first change lands, and the thread proposes another.
         sqlx::query("UPDATE changes SET status = 'applied' WHERE id = $1")
             .bind(first)
             .execute(&pool)
@@ -1587,8 +1376,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **Invariant: a standing apply always ends.** Park the thread on a
-    /// question card and the arm drops with a report instead of waiting.
     #[tokio::test]
     async fn a_parked_thread_ends_the_arm() {
         let (pool, db) = setup_test_db().await;
@@ -1610,11 +1397,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **A standing apply waits through an event wait** (ADR 0266). Read
-    /// through the real row: an idle thread with a live wait keeps its arm.
-    ///
-    /// The delivery then leaves the row idle with no wait, which alone reads
-    /// as settled. That is why the delivery event must not re-take the verdict.
     #[tokio::test]
     async fn an_event_wait_keeps_the_arm_and_its_delivery_does_not_fire_it() {
         let (pool, db) = setup_test_db().await;
@@ -1631,7 +1413,6 @@ mod db_tests {
         };
         assert_eq!(standing_verdict(&facts), StandingVerdict::Wait);
 
-        // The delivery's projection: the wait is gone, the wake not yet begun.
         set_parked_on_event_wait(&pool, thread, 0).await;
         let FactsProbe::Ready(gap) = read_settle_facts(&pool, &arm, &no_sessions()).await else {
             panic!("facts must read back");
@@ -1656,9 +1437,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// The settling predicate and the verdict agree on a watching thread. The
-    /// sweep arms it and the Changes panel offers it, where a question card
-    /// is passed over.
     #[tokio::test]
     async fn a_thread_watching_an_event_is_settling() {
         let (pool, db) = setup_test_db().await;
@@ -1688,10 +1466,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **A delegating parent settles.** Idle apart from its running children,
-    /// its change is whole, so the arm fires rather than dropping (ADR 0249).
-    /// Read through the real row, so a probe that still read
-    /// `active_children_count` would fail here.
     #[tokio::test]
     async fn a_parent_waiting_only_on_sub_threads_fires_its_arm() {
         let (pool, db) = setup_test_db().await;
@@ -1717,7 +1491,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// A row survives a restart, and taking it is one-shot.
     #[tokio::test]
     async fn an_arm_is_stored_once_and_taken_once() {
         let (pool, db) = setup_test_db().await;
@@ -1729,7 +1502,6 @@ mod db_tests {
         insert_arm(&pool, &arm_for(thread, None))
             .await
             .expect("arm");
-        // Re-arming replaces rather than stacking, and the new binding wins.
         insert_arm(&pool, &arm_for(thread, Some(change)))
             .await
             .expect("re-arm");
@@ -1748,10 +1520,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **Invariant: a standing apply acts only on the change it was armed
-    /// for.** Binding one thread's arm to another thread's change is refused at
-    /// the door. The resolver's own read is thread-scoped too, so no such
-    /// binding can fire whatever wrote it.
     #[tokio::test]
     async fn an_arm_cannot_name_another_threads_change() {
         let (pool, db) = setup_test_db().await;
@@ -1767,7 +1535,6 @@ mod db_tests {
             "arming across threads must be refused"
         );
 
-        // Even written straight into the table, it can never fire.
         let arm = arm_for(mine, Some(their_change));
         insert_arm(&pool, &arm).await.expect("insert arm");
         set_status(&pool, mine, "idle").await;
@@ -1781,9 +1548,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// A re-arm landing between a resolution's read and its consume keeps its
-    /// own instruction. Deleting by thread id would swallow the newer one while
-    /// carrying out the older.
     #[tokio::test]
     async fn a_re_arm_is_not_consumed_by_the_resolution_it_replaced() {
         let (pool, db) = setup_test_db().await;
@@ -1799,7 +1563,6 @@ mod db_tests {
             .expect("arm");
         let loaded = load_arm(&pool, thread).await.expect("load").expect("armed");
 
-        // The owner re-arms while the resolution is still reading its facts.
         insert_arm(&pool, &arm_for(thread, Some(second)))
             .await
             .expect("re-arm");
@@ -1820,9 +1583,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// The sweep skips a thread whose change the same press is already
-    /// applying. A paused thread is sweepable AND its change is appliable, so
-    /// without this one press both applies and arms for the same change.
     #[tokio::test]
     async fn the_sweep_skips_a_change_the_same_press_is_applying() {
         let (pool, db) = setup_test_db().await;
@@ -1837,8 +1597,6 @@ mod db_tests {
             vec![(paused, Some(change))],
             "a paused thread is a sweep candidate"
         );
-        // `sweep_standing_applies` filters this list against the batch, which is
-        // what keeps the two off one change.
         let applying_now = [change];
         let armed: Vec<Uuid> = candidates
             .iter()
@@ -1849,8 +1607,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// `thread_settling` is the half of `thread_unsettled` an arm can wait
-    /// through, so the Changes panel does not offer one on a question card.
     #[tokio::test]
     async fn only_a_settling_thread_reads_as_settling() {
         let (pool, db) = setup_test_db().await;
@@ -1867,9 +1623,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// A sweep arms only what will settle: a coding-agent thread that is
-    /// running, paused or watching an event. Everything else would drop on its
-    /// first look. A watching thread is covered by its own test.
     #[tokio::test]
     async fn the_sweep_arms_only_threads_that_will_settle() {
         let (pool, db) = setup_test_db().await;
@@ -1897,9 +1650,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **A standing apply is offered exactly where Apply is.** An external repo
-    /// is one Lucidos never merges into, so the sweep passes it over rather
-    /// than arming something that can never fire.
     #[tokio::test]
     async fn the_sweep_passes_over_a_repo_lucidos_never_applies_into() {
         let (pool, db) = setup_test_db().await;
@@ -1910,7 +1660,6 @@ mod db_tests {
         seed_thread(&pool, external, "running").await;
         seed_thread(&pool, legacy_external, "running").await;
         set_external_repo(&pool, external, Some("external"), true).await;
-        // The legacy shape: the bool was written before the kind column existed.
         set_external_repo(&pool, legacy_external, None, true).await;
 
         let candidates = read_sweep_candidates(&pool).await.expect("sweep read");
@@ -1919,11 +1668,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **An arm always ends, so one that never could is refused at the door.**
-    /// An external-repo thread proposes nothing, ever, and its branch diff
-    /// holds the verdict at `Wait`. Both the HTTP route and the
-    /// `apply_when_settled` tool reach `arm_standing_apply`, so the refusal
-    /// lives there and covers both.
     #[tokio::test]
     async fn arming_a_repo_lucidos_never_applies_into_is_refused() {
         let (pool, db) = setup_test_db().await;
@@ -1947,16 +1691,10 @@ mod db_tests {
                 .is_err(),
             "a legacy row carrying the bool with no kind must be refused too"
         );
-        // A thread the query cannot find falls through to `check_arm_has_a_settle`,
-        // which names THREAD_GONE.
         assert!(check_repo_is_appliable(&pool, Uuid::new_v4()).await.is_ok());
         teardown_test_db(&db).await;
     }
 
-    /// **An arm with no settle to wait for is refused, not stored and dropped.**
-    /// A parent agent re-armed a child whose change had just landed. The arm
-    /// dropped 8 ms later, the owner got a warning toast for it, and the agent
-    /// was told it succeeded.
     #[tokio::test]
     async fn an_arm_with_no_settle_to_wait_for_is_refused() {
         let (pool, db) = setup_test_db().await;
@@ -2008,9 +1746,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **I10. A withheld settle ends an unbound arm, naming the reason.** A
-    /// running thread over the same withheld work still has a settle to come,
-    /// so it is armable. A settled one has nothing to wait for.
     #[tokio::test]
     async fn a_withheld_settle_refuses_an_unbound_arm_with_its_reason() {
         let (pool, db) = setup_test_db().await;
@@ -2041,8 +1776,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **I10, the bound arm.** A change withdrawn under its arm can never be
-    /// applied, so the arm ends even while its thread still runs.
     #[tokio::test]
     async fn a_bound_arm_on_a_withdrawn_change_reads_it_as_gone() {
         let (pool, db) = setup_test_db().await;
@@ -2070,7 +1803,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// The workspace-scope off takes back a single arm as well as a swept one.
     #[tokio::test]
     async fn the_workspace_scope_off_covers_both_kinds_of_arm() {
         let (pool, db) = setup_test_db().await;
@@ -2103,9 +1835,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **A disarm stops a future settle.** Take the arm back, then settle the
-    /// thread: there is no instruction left, so nothing fires. This is the
-    /// `load_arm` branch `resolve_standing_apply` returns at.
     #[tokio::test]
     async fn a_settle_after_a_disarm_has_no_arm_to_fire() {
         let (pool, db) = setup_test_db().await;
@@ -2127,9 +1856,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// **A disarm claws nothing back, and the race has one winner.** The fire
-    /// path consumes on the generation it read. A disarm landing first takes
-    /// the row, so that consume answers `None` and the apply never starts.
     #[tokio::test]
     async fn a_fire_stands_down_when_the_disarm_won_the_race() {
         let (pool, db) = setup_test_db().await;
@@ -2141,9 +1867,7 @@ mod db_tests {
             .await
             .expect("arm");
 
-        // The resolver reads the arm and is about to fire it.
         let loaded = load_arm(&pool, thread).await.expect("load").expect("armed");
-        // The owner cancels in that window.
         assert!(take_arm(&pool, thread).await.expect("disarm").is_some());
 
         assert!(
@@ -2156,7 +1880,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// How many `StandingApplyFired` events name `thread_id`.
     async fn fired_events(pool: &PgPool, thread_id: Uuid) -> i64 {
         sqlx::query_scalar(
             "SELECT count(*) FROM events \
@@ -2169,9 +1892,6 @@ mod db_tests {
         .expect("count fired events")
     }
 
-    /// **Every end of an arm announces itself.** A fire ends the arm as surely
-    /// as a drop does. Announcing nothing left every client drawing the flag as
-    /// armed, and its cancel answered 404.
     #[tokio::test]
     async fn a_fire_consumes_its_arm_and_announces_it() {
         let (pool, db) = setup_test_db().await;
@@ -2195,8 +1915,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// A fire that lost the race to a disarm consumed nothing, so it announces
-    /// nothing. The disarm already reported the arm's end.
     #[tokio::test]
     async fn a_fire_that_lost_the_race_announces_nothing() {
         let (pool, db) = setup_test_db().await;
@@ -2235,7 +1953,6 @@ mod db_tests {
             .execute(&pool)
             .await
             .unwrap();
-        // Simulate a crash after announcement but before the row delete commits.
         sqlx::query("CREATE FUNCTION refuse_arm_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$")
             .execute(&pool).await.unwrap();
         sqlx::query("CREATE TRIGGER refuse_arm_delete BEFORE DELETE ON standing_applies FOR EACH ROW EXECUTE FUNCTION refuse_arm_delete()")
@@ -2257,7 +1974,6 @@ mod db_tests {
         .await
         .unwrap();
         assert_eq!(drops, 1);
-        // A new arm on the same thread retains current owner authority.
         insert_arm(&pool, &arm_for(thread, None)).await.unwrap();
         settle_restored_standing_applies(&pool, &bus).await.unwrap();
         assert!(load_arm(&pool, thread).await.unwrap().is_some());
@@ -2287,8 +2003,6 @@ mod db_tests {
                 .is_none());
             assert_eq!(fired_events(&pool, thread).await, 0);
         }
-        // The restored arm remains available for announced settlement; a fresh
-        // owner instruction replaces it and carries new authority.
         insert_arm(&pool, &arm_for(thread, Some(change)))
             .await
             .unwrap();
@@ -2302,8 +2016,6 @@ mod db_tests {
         teardown_test_db(&db).await;
     }
 
-    /// The sweep binds a thread's pending change where it has one, so the arm
-    /// cannot reach past it to a later proposal.
     #[tokio::test]
     async fn the_sweep_binds_a_pending_change_where_there_is_one() {
         let (pool, db) = setup_test_db().await;
@@ -2333,9 +2045,6 @@ mod tests {
         }
     }
 
-    /// A row that reads `idle` while its question is still open drops the
-    /// arm like a `waiting_for_user_answer` row does. Firing would prompt the
-    /// agent over the question card.
     #[test]
     fn an_open_question_drops_the_arm_on_an_idle_row() {
         let id = Uuid::new_v4();
@@ -2371,8 +2080,6 @@ mod tests {
         );
     }
 
-    /// `Paused` is the one resting state that keeps the arm: the engine has
-    /// promised to resume the turn, so the settle is still to come.
     #[test]
     fn a_paused_turn_keeps_the_arm() {
         let id = Uuid::new_v4();
@@ -2382,8 +2089,6 @@ mod tests {
         );
     }
 
-    /// The invariant ADR 0168 names. A thread parked on a question card never
-    /// settles by itself, so the arm ends with a report rather than waiting.
     #[test]
     fn a_parked_thread_drops_with_a_report() {
         let id = Uuid::new_v4();
@@ -2392,7 +2097,6 @@ mod tests {
             StandingVerdict::Drop(PARKED_ON_QUESTION)
         );
 
-        // A question card outranks a wait held beside it: only the user ends it.
         let mut both = facts("waiting_for_user_answer", ArmedChange::Ready(id));
         both.live_event_waits = true;
         assert_eq!(
@@ -2401,8 +2105,6 @@ mod tests {
         );
     }
 
-    /// ADR 0266. An event wait ends by itself, so the arm waits through it
-    /// rather than applying work the wake will extend. The next idle fires it.
     #[test]
     fn a_thread_watching_an_event_keeps_the_arm() {
         let id = Uuid::new_v4();
@@ -2410,13 +2112,10 @@ mod tests {
         watching.live_event_waits = true;
         assert_eq!(standing_verdict(&watching), StandingVerdict::Wait);
 
-        // Stop waiting, or the wake's own idle: no wait left, so it fires.
         watching.live_event_waits = false;
         assert_eq!(standing_verdict(&watching), StandingVerdict::Fire(id));
     }
 
-    /// Only a wait's delivery and expiry are skipped: both lead into a wake.
-    /// A cancel, the wake's anchor and the turn's end all re-take the verdict.
     #[test]
     fn a_wait_resolution_that_wakes_the_thread_does_not_re_resolve() {
         let thread_id = Uuid::new_v4();
@@ -2455,10 +2154,6 @@ mod tests {
         assert_eq!(thread_to_resolve(&anchor), Some(thread_id));
     }
 
-    /// A live session's terminal sets `idle` before the run loop commits,
-    /// proposes and idles. The settle fact holds the arm through that window,
-    /// whichever path took the verdict. A turn no session will finish ends the
-    /// arm with a report rather than holding it forever.
     #[test]
     fn a_turn_in_flight_waits_and_a_cut_off_one_drops() {
         let id = Uuid::new_v4();
@@ -2472,7 +2167,6 @@ mod tests {
             StandingVerdict::Drop(TURN_CUT_OFF)
         );
 
-        // A change that can never be applied still ends the arm first.
         mid_settle.armed_change = ArmedChange::Gone(CHANGE_RESOLVED);
         assert_eq!(
             standing_verdict(&mid_settle),
@@ -2480,8 +2174,6 @@ mod tests {
         );
     }
 
-    /// The settle is in flight only while a live session will send the idle.
-    /// A session that stays live after its idle does not hold the arm.
     #[test]
     fn the_settle_is_in_flight_only_behind_a_live_session() {
         assert_eq!(classify_turn_settle(false, true), TurnSettle::Settled);
@@ -2490,9 +2182,6 @@ mod tests {
         assert_eq!(classify_turn_settle(true, false), TurnSettle::CutOff);
     }
 
-    /// A settle step re-resolves like any other event. The settle fact, not the
-    /// event filter, keeps it from firing, so the idle and a permission card
-    /// resolve on the same terms.
     #[test]
     fn a_settle_step_re_resolves_and_the_facts_decide() {
         let thread_id = Uuid::new_v4();
@@ -2542,9 +2231,6 @@ mod tests {
         );
     }
 
-    /// Every state resolves to something. With no wait live, waiting is
-    /// reachable only from the two statuses that promise more work. A live
-    /// wait is the third way, covered above, and it ends by itself.
     #[test]
     fn only_a_settling_thread_waits() {
         let id = Uuid::new_v4();
@@ -2563,9 +2249,6 @@ mod tests {
         }
     }
 
-    /// A change that resolved while the arm was live can never fire, whatever
-    /// the thread is doing. Checked before the status match so a running thread
-    /// does not hold a dead arm open.
     #[test]
     fn a_resolved_change_drops_even_mid_turn() {
         assert_eq!(
@@ -2574,9 +2257,6 @@ mod tests {
         );
     }
 
-    /// I10. A settle that withheld its work drops the arm with copy naming the
-    /// reason: nothing will propose that work by itself. A thread still
-    /// settling keeps the arm, since its next turn end may propose.
     #[test]
     fn a_withheld_settle_drops_with_the_reason_and_a_settling_one_waits() {
         for reason in UnproposedReason::ALL {
@@ -2608,16 +2288,12 @@ mod tests {
         }
     }
 
-    /// Each reason has its own copy, so the owner hears why.
     #[test]
     fn each_withheld_reason_reads_differently() {
         let copies: HashSet<&str> = UnproposedReason::ALL.into_iter().map(withheld).collect();
         assert_eq!(copies.len(), UnproposedReason::ALL.len());
     }
 
-    /// The proposal follows the turn's terminal, so a settled thread with a
-    /// diff is one whose `ChangeProposed` is still in flight. Dropping there would lose the
-    /// sweep's whole point.
     #[test]
     fn a_settled_thread_with_a_diff_waits_for_its_proposal() {
         let mut with_diff = facts("idle", ArmedChange::Unproposed);

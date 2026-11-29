@@ -7,7 +7,21 @@ pub fn from_json(body: &Value) -> Option<ApiUsage> {
     from_frame(body).filter(|u| u.input_tokens > 0)
 }
 
-pub(crate) fn from_frame(body: &Value) -> Option<ApiUsage> {
+/// Extract usage from one decoded SSE JSON frame across all supported wire
+/// families: top-level (`usageMetadata` / `usage`), Anthropic `message_start`
+/// (`message.usage`), and OpenAI Responses `response.completed` (`response.usage`).
+pub fn from_sse_frame(frame: &Value) -> Option<ApiUsage> {
+    [
+        from_frame(frame),
+        frame.get("message").and_then(from_frame),
+        frame.get("response").and_then(from_frame),
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(merge)
+}
+
+pub fn from_frame(body: &Value) -> Option<ApiUsage> {
     if let Some(meta) = body.get("usageMetadata") {
         let output = count(meta, "candidatesTokenCount").unwrap_or(0)
             + count(meta, "thoughtsTokenCount").unwrap_or(0);

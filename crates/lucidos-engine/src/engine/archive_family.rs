@@ -1,11 +1,3 @@
-//! Cascading thread-archive: lock the family inside a transaction, classify
-//! whether everyone can be archived, then emit `ThreadArchived` (plus
-//! pending-change cleanup for external-repo CC descendants).
-//!
-//! The lock, the row shape and the decision live in [`crate::engine::archive_family_rules`], which
-//! delete shares. The cascade itself is [`archive_family`], which the Archive
-//! button's route and an agent's archive (ADR 0310) both run.
-
 use axum::http::StatusCode;
 use uuid::Uuid;
 
@@ -23,9 +15,6 @@ use crate::engine::archive_family_rules::{
     FamilyDecision, FamilyRow, FamilyVerb, HOME_THREAD,
 };
 
-/// Map any error into a JSON 500. Mirrors the `(StatusCode, String)` pattern
-/// used elsewhere in the file, but with a JSON body so the cascade handler's
-/// rejections (also JSON) share a consistent error shape.
 fn internal_json<E: std::fmt::Display>(e: E) -> (StatusCode, axum::Json<serde_json::Value>) {
     log_legacy!("[API] archive_thread: {}", e);
     (
@@ -37,18 +26,14 @@ fn internal_json<E: std::fmt::Display>(e: E) -> (StatusCode, axum::Json<serde_js
     )
 }
 
-/// What a member that changed state after the lock dropped is told. The raw
+/// INVARIANT: What a member that changed state after the lock dropped is told. The raw
 /// lifecycle error names engine internals, so it goes to the log instead.
 const LEFT_OPEN_MESSAGE: &str = "It changed state after the archive began, so it was left open";
 
-/// The `skipped` entry for a member the cascade left unarchived: the change-claim
-/// slug and the engine's words when a claim refused its stop, or
-/// `not_archivable` with [`LEFT_OPEN_MESSAGE`].
 fn skipped_member(thread_id: uuid::Uuid, reason: &str, message: &str) -> serde_json::Value {
     serde_json::json!({ "thread_id": thread_id, "reason": reason, "message": message })
 }
 
-/// The `409` for a target thread whose session a change claim holds.
 fn claimed_target_rejection(
     holder: crate::engine::types::ChangeClaim,
 ) -> (StatusCode, axum::Json<serde_json::Value>) {
@@ -61,18 +46,12 @@ fn claimed_target_rejection(
     )
 }
 
-/// A refusal as a route renders it: the status and a `{reason, message, ...}`
-/// body.
 pub type ArchiveRejection = (StatusCode, axum::Json<serde_json::Value>);
 
-/// What one cascade archived, and the members it left open.
 #[derive(Default)]
 pub struct ArchiveOutcome {
     pub archived: Vec<Uuid>,
     pub skipped: Vec<serde_json::Value>,
-    /// Each archived member's `summary_version` as its `ThreadArchived`
-    /// broadcast it. The client holds its optimistic archive until the row
-    /// reaches this version (ADR 0437).
     pub(crate) summary_versions: HashMap<Uuid, i64>,
 }
 
@@ -86,15 +65,11 @@ impl ArchiveOutcome {
     }
 }
 
-/// A refusal in the words an agent reads: the message, then the slug the
-/// Archive route answers with.
 pub fn rejection_text((_, body): &ArchiveRejection) -> String {
     let field = |key: &str| body.get(key).and_then(|v| v.as_str()).unwrap_or_default();
     format!("{} ({})", field("message"), field("reason"))
 }
 
-/// The Archive route's refusal for a thread waiting on the user (ADR 0259),
-/// for a caller that checks before any family is locked.
 pub fn waiting_rejection(thread_id: Uuid, has_pending_changes: bool) -> ArchiveRejection {
     let mut body = with_blocker(
         crate::engine::archive_family_rules::parent_blocked_body(
@@ -108,11 +83,8 @@ pub fn waiting_rejection(thread_id: Uuid, has_pending_changes: bool) -> ArchiveR
     (StatusCode::CONFLICT, axum::Json(body))
 }
 
-/// Slug for a pinned thread an agent tried to archive (ADR 0312).
 pub const THREAD_PINNED: &str = "thread_pinned";
 
-/// What an agent is told about a pinned thread. The pin is the user's own
-/// "keep this at hand", so only the user's Archive may unpin it.
 fn pinned_message(thread_id: Uuid) -> String {
     format!(
         "Thread {thread_id} is pinned by the user, so an agent cannot archive it. \
@@ -120,7 +92,6 @@ fn pinned_message(thread_id: Uuid) -> String {
     )
 }
 
-/// The refusal an agent gets for a pinned target (ADR 0312).
 pub fn pinned_rejection(thread_id: Uuid) -> ArchiveRejection {
     (
         StatusCode::CONFLICT,
@@ -131,15 +102,12 @@ pub fn pinned_rejection(thread_id: Uuid) -> ArchiveRejection {
     )
 }
 
-/// The refusal an agent gets for the home thread (ADR 0362): the family
-/// gate's own body and words, so the tool and the route say the same thing.
 pub fn home_thread_rejection(thread_id: Uuid) -> ArchiveRejection {
     let mut body = with_blocker(serde_json::json!({ "reason": HOME_THREAD }), Blocker::Home);
     body["message"] = gate_refusal_message(&body, thread_id).into();
     (StatusCode::CONFLICT, axum::Json(body))
 }
 
-/// The family gate's refusal in words, for the `message` beside its slug.
 fn gate_refusal_message(body: &serde_json::Value, thread_id: Uuid) -> String {
     let field = |key: &str| body.get(key).and_then(|v| v.as_str());
     match field("reason") {
@@ -173,31 +141,18 @@ fn gate_refusal_message(body: &serde_json::Value, thread_id: Uuid) -> String {
     }
 }
 
-/// What a cascade does with a pinned member (ADR 0312).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinnedMembers {
-    /// An agent leaves them open; the user's own Archive takes them.
     ByActor,
-    /// Leave them open whoever asks. Archive all puts away only what is safe,
-    /// and a pin is the user's "keep this at hand" (ADR 0349).
     LeaveOpen,
 }
 
-/// Which members of a locked family a cascade touches.
 struct CascadePlan {
     to_archive: Vec<Uuid>,
     external_repo_pending: Vec<Uuid>,
-    /// Pinned members an agent's archive leaves open, reported as skipped.
     left_pinned: Vec<Uuid>,
 }
 
-/// Plan the cascade over a family the gate has already admitted. Pure, so the
-/// pin rule is testable without an engine.
-///
-/// An agent never archives a pinned thread (ADR 0312), and neither does
-/// Archive all (ADR 0349). Those refuse a pinned target and leave a pinned
-/// member open. The user's own Archive takes every member, and the drawer
-/// confirms before it unpins.
 fn plan_cascade(
     family: &[FamilyRow],
     target: Uuid,
@@ -226,8 +181,6 @@ fn plan_cascade(
     })
 }
 
-/// Archiving a root thread finishes it, so its driver and watchers hear
-/// it (ADR 0623). The archive stands either way, so a failed notice only logs.
 async fn notify_root_done(
     engine: &std::sync::Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -252,62 +205,6 @@ async fn notify_root_done(
     }
 }
 
-/// The cascade the Archive button and an agent's archive both run.
-///
-/// Inside one transaction the recursive CTE locks parent + all descendants
-/// (`FOR UPDATE`), then `classify_family` runs the parent gate and the
-/// per-descendant gate via `is_blocking`. The parent gate refuses Running, a
-/// thread waiting on the user (ADR 0259), and an in-workspace CC with a pending
-/// change. An already-archived parent is idempotent, not a rejection. If anyone
-/// blocks, the lock is dropped and the caller gets
-/// `409` with a structured body
-/// (`reason: parent_not_archivable | parent_has_pending_changes | descendants_blocking`).
-///
-/// On success, the lock is committed (releasing FOR UPDATE — the actual event
-/// emits go through EventBus, which runs its own per-emit transaction with
-/// projection updates). External-repo CC descendants with pending changes get
-/// their changes cleared via `emit_change_applied` first, then every member
-/// goes through the per-thread cascade step:
-///
-///   1. The orphaned QuestionCard, if any, is cancel-stamped, so its answer
-///      buttons render disabled on the archived thread. A turn can end without
-///      an answer (`CodingAgentIdled`, `ResponseAborted`, `ResponseFailed`).
-///      That leaves the row idle with the card dangling, and the gate admits
-///      it. The card is picked while the family lock is held, so a question
-///      asked after the lock drops is never cancelled (ADR 0259). A conflict
-///      (the user answered first) is logged, not propagated.
-///   2. `stop_agent(StopReason::Archive)` kills any *live* Claude Code
-///      subprocess so it doesn't leak in `running_sessions` until engine
-///      restart — but ONLY when `is_agent_running_for` is true. We do not
-///      run `stop_agent`'s no-live fallback (`end_stale_waiting_session`),
-///      which performs heavy, blocking git teardown (auto-commit + branch
-///      diff + propose) per descendant
-///      inside this request; on a stale-waiting CC family that serialized
-///      teardown is what made a big archive take ~60s, time the client out,
-///      and provoke a duplicate-cascade retry. The `ThreadArchived` emit
-///      below settles the projection on its own (the gate refuses Running
-///      and WaitingForUserAnswer), and the async worktree-cleanup worker
-///      GCs the worktree on its own schedule.
-///      Best-effort — errors are logged at warning level, not propagated,
-///      because we still want the `ThreadArchived` emit to land. Any live
-///      session reached here was already in the post-idle window (the
-///      cascade gate rejects `Running`) and doesn't need the 2s
-///      terminal-event wait the legacy single-thread handler used for
-///      actively-working CC.
-///   3. `ThreadArchived` emit. The bus refuses it on a member that parked
-///      after the lock dropped, and that member is skipped rather than
-///      failing the call.
-///
-/// Then, when the root still owed its parent a card, the parent gets the
-/// canceled card (ADR 0252, ADR 0254).
-///
-/// A change claim holding the TARGET's session refuses the whole call first,
-/// before anything is locked or emitted. The claim is an apply or an in-session
-/// Discard, and the `409` names which. A member whose stop a claim refuses later,
-/// or one that parked after the lock dropped, stays unarchived and is reported.
-///
-/// Already-archived rows are skipped, so nothing is emitted twice. The caller
-/// has already weighed who may ask; this decides only whether the family can go.
 pub async fn archive_family(
     engine: &std::sync::Arc<LucidosEngine>,
     thread_uuid: Uuid,
@@ -317,7 +214,6 @@ pub async fn archive_family(
     archive_family_scoped(engine, thread_uuid, actor, pinned, None).await
 }
 
-/// A completed-only archive can take no member outside this counted ceiling.
 pub async fn archive_completed_family(
     engine: &std::sync::Arc<LucidosEngine>,
     thread_uuid: Uuid,
@@ -342,7 +238,7 @@ async fn archive_family_scoped(
     pinned: PinnedMembers,
     completed: Option<(Uuid, &[Uuid])>,
 ) -> Result<ArchiveOutcome, ArchiveRejection> {
-    // Before the transaction, so a refused target changes nothing. A
+    // INVARIANT: Before the transaction, so a refused target changes nothing. A
     // single-thread archive is exactly this case, and must not answer 200.
     if let Some(holder) = engine.change_claim_holder(thread_uuid).await {
         return Err(claimed_target_rejection(holder));
@@ -356,7 +252,7 @@ async fn archive_family_scoped(
     if let FamilyDecision::Reject { status, mut body } =
         classify_family(&family, thread_uuid, FamilyVerb::Archive)
     {
-        // Release the FOR UPDATE lock before bouncing.
+        // INVARIANT: Release the FOR UPDATE lock before bouncing.
         let _ = tx.rollback().await;
         body["message"] = gate_refusal_message(&body, thread_uuid).into();
         return Err((status, axum::Json(body)));
@@ -376,7 +272,7 @@ async fn archive_family_scoped(
     if let Some((parent, confirmed)) = completed {
         use crate::engine::triage_facts::{descendant_ids, load, TriageScope};
         use crate::engine::triage_policy::refuse_completed;
-        // Read after locking the family: changes to its projected state must
+        // INVARIANT: Read after locking the family: changes to its projected state must
         // wait until this selection finishes. Recheck scope after detach too.
         let selection = async {
             let scope = descendant_ids(engine.pool(), parent).await?;
@@ -420,7 +316,7 @@ async fn archive_family_scoped(
         left_pinned,
     } = plan;
 
-    // Under the lock no member can park: a new question's projection write
+    // INVARIANT: Under the lock no member can park: a new question's projection write
     // waits on it. So every question still pending here is an orphan. The loop
     // cancels exactly these, never one a member asks after the lock drops.
     let mut orphaned_questions = HashMap::new();
@@ -430,7 +326,7 @@ async fn archive_family_scoped(
         }
     }
 
-    // Commit the FOR UPDATE lock first; emits go through EventBus, each in
+    // INVARIANT: Commit the FOR UPDATE lock first; emits go through EventBus, each in
     // its own transaction with projection updates. The race window between
     // commit and the per-thread emit loop is narrow and benign — at worst a
     // descendant transitions to Running before its archive lands, and we
@@ -448,7 +344,7 @@ async fn archive_family_scoped(
     // re-click Archive after a refresh.
     tx.commit().await.map_err(internal_json)?;
 
-    // External-repo CC carve-out: clear each pending change via
+    // INVARIANT: External-repo CC carve-out: clear each pending change via
     // ChangeApplied (no merge, no commits) before the ThreadArchived emit.
     // Mirrors the legacy single-thread handler's behaviour for the same
     // case; without this the change row would dangle in `pending` after
@@ -462,7 +358,7 @@ async fn archive_family_scoped(
             .await
             .map_err(internal_json)?;
         for change in pending {
-            // An apply already running for this change announces it instead.
+            // INVARIANT: An apply already running for this change announces it instead.
             let Some(claim) = engine
                 .claim_pending_change(change.id)
                 .await
@@ -497,10 +393,6 @@ async fn archive_family_scoped(
         .map(|tid| skipped_member(*tid, THREAD_PINNED, &pinned_message(*tid)))
         .collect();
     for tid in &to_archive {
-        // Cancel-stamp the orphaned QuestionCard, if any, so its answer
-        // buttons render disabled instead of dangling clickable on the
-        // archived thread. See the doc comment above for how a card is
-        // orphaned while its thread sits idle.
         if let Some(tool_use_id) = orphaned_questions.remove(tid) {
             if let AnswerResult::Conflict(msg) = answer_pending_question(
                 engine,
@@ -519,7 +411,7 @@ async fn archive_family_scoped(
             }
         }
 
-        // Stop any *live* Claude Code subprocess so it doesn't leak in
+        // INVARIANT: Stop any *live* Claude Code subprocess so it doesn't leak in
         // `running_sessions` until engine restart. We deliberately gate on a
         // live session and do NOT fall through to `stop_agent`'s no-live
         // path: that path runs `end_stale_waiting_session`, which auto-commits
@@ -560,7 +452,7 @@ async fn archive_family_scoped(
                 )
                 .await
             {
-                // An apply or discard holding the session refuses the stop.
+                // INVARIANT: An apply or discard holding the session refuses the stop.
                 // Archiving anyway would leave it and its live session running
                 // on an archived thread, so the member stays unarchived.
                 let message = e.to_string();
@@ -589,9 +481,6 @@ async fn archive_family_scoped(
                 if let Some(version) = result.and_then(|r| r.summary_version) {
                     summary_versions.insert(*tid, version);
                 }
-                // The owner's archive lifts the hold, and brings no change
-                // back. An agent's archive leaves it standing, so a revived
-                // thread stays on hold.
                 if matches!(actor, Some(MessageOrigin::Device { .. })) {
                     if let Err(e) = crate::engine::thread_hold::lift_hold_on_archive(
                         &engine.event_bus,
@@ -604,7 +493,6 @@ async fn archive_family_scoped(
                     }
                 }
             }
-            // The bus refused: the member parked after the lock dropped.
             Err(e) if e.downcast_ref::<LifecycleViolation>().is_some() => {
                 log_legacy!("[API] archive_thread: {} not archived: {}", tid, e);
                 skipped.push(skipped_member(*tid, "not_archivable", LEFT_OPEN_MESSAGE));
@@ -617,9 +505,6 @@ async fn archive_family_scoped(
         notify_root_done(engine, thread_uuid, actor.as_ref()).await;
     }
 
-    // A target already stored archived sits in Current only while a count says
-    // something under it is live. The gate just found nothing live, so recount:
-    // a drifted count then lets the thread go to Archive now (ADR 0378).
     if target_was_archived {
         engine
             .event_bus
@@ -628,10 +513,6 @@ async fn archive_family_scoped(
             .map_err(internal_json)?;
     }
 
-    // Archiving a child that still owes its parent a card settles it: a
-    // stopped child (ADR 0252) or a waiting one (ADR 0254). Only the thread
-    // the caller archived: a descendant caught in this cascade owes its parent
-    // nothing, because that parent is archived too.
     if archived.contains(&thread_uuid) {
         engine
             .event_bus
@@ -655,8 +536,6 @@ mod tests {
     use crate::engine::thread_lifecycle::ChangeStateKind;
     use crate::engine::types::ChangeClaim;
 
-    /// A member a change claim kept from being archived is reported with the
-    /// holder's reason and words, so the caller can say which and why.
     #[test]
     fn a_skipped_member_carries_its_reason_and_message() {
         let tid = uuid::Uuid::new_v4();
@@ -688,9 +567,6 @@ mod tests {
         }
     }
 
-    /// An agent's archive refuses a pinned target, and leaves a pinned member
-    /// open while it archives the rest. The user's Archive takes them all
-    /// (ADR 0312).
     #[test]
     fn an_agents_cascade_leaves_pinned_threads_alone() {
         let (target, pinned_child, child) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -717,8 +593,6 @@ mod tests {
         assert!(plan_cascade(&pinned_target, target, false).is_ok());
     }
 
-    /// The agent's early refusal for a waiting thread is the family gate's
-    /// own body, plus the `message` every gate refusal now carries (ADR 0310).
     #[test]
     fn the_waiting_refusal_is_the_family_gates_body() {
         let thread_id = Uuid::new_v4();
@@ -746,8 +620,6 @@ mod tests {
         assert!(rejection_text(&(early_status, early_body)).ends_with("(parent_not_archivable)"));
     }
 
-    /// Each gate slug reads as its own sentence, and a running thread is not
-    /// told it is waiting on the user.
     #[test]
     fn each_gate_refusal_says_what_to_do() {
         let id = Uuid::new_v4();
@@ -773,8 +645,6 @@ mod tests {
         );
     }
 
-    /// A refused target fails the call as a 409 naming the holder, so a
-    /// single-thread archive never answers 200 with nothing archived.
     #[test]
     fn a_claimed_target_is_a_conflict_that_names_the_holder() {
         for (holder, slug, message) in [
@@ -799,8 +669,6 @@ mod tests {
     }
 
     mod guard_tests {
-        /// The target's claim is checked before the family transaction opens, so a
-        /// refused target changes nothing: no lock, no cleared change, no emit.
         #[test]
         fn a_claimed_target_is_refused_before_anything_is_touched() {
             let src = crate::test_support::source_scan::read_production_source(

@@ -38,7 +38,8 @@ starts also builds the dev window, and publishes it into `.launch/` beside the
 engine and the gateway (ADR 0063). The switch adopts all three, in this order:
 
 1. **The gateway**, when a newer one is on disk. It re-execs first, and the new
-   image performs the workspace restart.
+   image performs the workspace restart. A restart of a stopped workspace moves
+   it too: the new image starts that workspace after its boot pass.
 2. **The engine**, respawned by that gateway from the published binary.
 3. **The window**, which follows the engine it shows. Once that engine started
    after the published window binary, the window exits and `tauri-dev.sh`

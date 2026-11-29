@@ -1,4 +1,7 @@
 pub mod codegen;
+pub mod provider;
+
+pub use provider::ProviderKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
@@ -540,7 +543,7 @@ pub const TRIGGER_CREATE_LLM_SCHEMA: &str = r#"{
   "actor": {"anyOf":[{"type":"null"},{"type":"string"}],"description":"Intent triggers: payload path of the email of the person behind a fire. The thread credits that operator. Null clears."},
   "model": {"anyOf":[{"type":"null"},{"type":"string"}],"description":"Model id, a Lucidos Agent rung, else REFUSED. Null = account default (on update, clears a pin). Set only if asked."},
   "reasoning_effort": {"anyOf":[{"type":"null"},{"type":"string","enum":["none","low","medium","high","xhigh","max"]}],"description":"Thinking budget for the intent. Null = account default (on update, clears a pin)."},
-  "provider": {"anyOf":[{"type":"null"},{"type":"string","enum":["vertex","anthropic","openai","openrouter","xai","opencode-free","local","claude-gateway","chatgpt-plan"]}],"description":"Backend for the pinned model, one of its routes; needs model. Null = its preferred provider. Set only if asked."}
+  "provider": {"anyOf":[{"type":"null"},{"type":"string","enum":"$MODEL_PROVIDER_ENUM"}],"description":"Backend for the pinned model, one of its routes; needs model. Null = its preferred provider. Set only if asked."}
 }"#;
 const TRIGGER_UPDATE_LLM_SCHEMA: &str = r#"{
   "trigger_id": {"type":"string","description":"UUID of the trigger to act on."},
@@ -1169,17 +1172,8 @@ const CHANGES_DOMAIN: Domain = Domain {
     llm_execution: LlmExecution::LegacyInProcess,
 };
 
-pub const MODEL_PROVIDER_ENUM: &[&str] = &[
-    "vertex",
-    "anthropic",
-    "openai",
-    "openrouter",
-    "xai",
-    "opencode-free",
-    "local",
-    "claude-gateway",
-    "chatgpt-plan",
-];
+pub const MODEL_PROVIDER_ENUM: &[&str] = &ProviderKind::NAMES;
+pub const MODEL_PROVIDER_ENUM_TOKEN: &str = "$MODEL_PROVIDER_ENUM";
 
 const MODEL_ID_BODY_ARG: Arg = Arg {
     name: "id",
@@ -1287,7 +1281,7 @@ const MODEL_VISION_ARG: Arg = Arg {
 pub const MODELS_ADD_LLM_SCHEMA: &str = r#"{
   "id": {"type":"string","description":"Model id, the API string unless a route overrides it. All but list need it."},
   "label": {"type":"string","description":"Display name; defaults to the id."},
-  "provider": {"type":"string","enum":["vertex","anthropic","openai","openrouter","xai","opencode-free","local","claude-gateway","chatgpt-plan"],"description":"Single-route shorthand for the first route. Add needs it or routes."},
+  "provider": {"type":"string","enum":"$MODEL_PROVIDER_ENUM","description":"Single-route shorthand for the first route. Add needs it or routes."},
   "sort_order": {"type":"integer","description":"Lower sorts first."},
   "context_window": {"anyOf":[{"type":"null"},{"type":"integer"}],"description":"First route's window in tokens; omitted, most non-Claude ids get 200k. Null clears."},
   "routes": {"type":"array","description":"Backends in priority order. Replaces the whole list.","items":{"type":"object","properties":{"provider":{"type":"string"},"id":{"type":"string","description":"This backend's id if different, e.g. 'anthropic/claude-opus-5-5'."},"context_window":{"type":"integer"}},"required":["provider"]}},
@@ -1959,8 +1953,9 @@ const THREADS_OPS: &[Operation] = &[
     },
     Operation {
         action: "archive",
-        summary: "Archive YOUR thread ('current', after this turn) or a direct child of yours \
-                  (now). The Archive button's refusals apply. (requires: thread_id)",
+        summary: "Archive your thread ('current', after this turn) or another thread you have authority \
+                  to archive. Authority comes from your subtree, the owner's standing instruction, or a \
+                  matching permission. The Archive button's refusals apply. (requires: thread_id)",
         method: Method::Post,
         path: "/threads/:thread_id/archive",
         args: &[],
@@ -1969,7 +1964,7 @@ const THREADS_OPS: &[Operation] = &[
         mutating: true,
         llm_alias: Some("archive_thread"),
         llm_schema: Some(
-            r#"{"thread_id":{"type":"string","description":"'current', or a direct child's uuid."}}"#,
+            r#"{"thread_id":{"type":"string","description":"'current', or the UUID of a thread you have authority to archive."}}"#,
         ),
         llm: None,
         cli: Some(false),
@@ -3127,6 +3122,39 @@ const HOOKS_OPS: &[Operation] = &[
         sdk: None,
     },
     Operation {
+        action: "choices",
+        summary: "Search the values for an argument on an armed first-message hook.",
+        method: Method::Get,
+        path: "/hooks/:slug/arguments/:argument/choices",
+        args: &[
+            HOOK_SLUG_ARG,
+            Arg {
+                name: "argument",
+                ty: ArgType::Str,
+                enum_values: &[],
+                required: true,
+                loc: ArgIn::Path,
+                description: "The declared argument name.",
+            },
+            Arg {
+                name: "query",
+                ty: ArgType::Str,
+                enum_values: &[],
+                required: false,
+                loc: ArgIn::Query,
+                description: "Text to search for. Omit to list the first choices.",
+            },
+        ],
+        cli_name: "choices",
+        sdk_name: "choices",
+        mutating: false,
+        llm_alias: None,
+        llm_schema: None,
+        llm: None,
+        cli: None,
+        sdk: None,
+    },
+    Operation {
         action: "arm",
         summary: "Arm a valid hook at its current content, so Lucidos asks it before it records its event. Owner only: an agent needs the owner's Allow once, and an edit asks again.",
         method: Method::Post,
@@ -3311,6 +3339,52 @@ const BROWSER_DOMAIN: Domain = Domain {
     llm_execution: LlmExecution::Route,
 };
 
+const TERMINAL_COMMAND_ARG: Arg = Arg {
+    name: "command",
+    ty: ArgType::Str,
+    enum_values: &[],
+    required: true,
+    loc: ArgIn::Body,
+    description: "The exact command line, as the user would type it. One line of printable text.",
+};
+const TERMINAL_LABEL_ARG: Arg = Arg {
+    name: "label",
+    ty: ArgType::Str,
+    enum_values: &[],
+    required: false,
+    loc: ArgIn::Body,
+    description: "Optional. What the command does, in a few words, shown above it.",
+};
+
+const TERMINAL_OPS: &[Operation] = &[Operation {
+    action: "suggest",
+    summary: "Offer a command on your own thread with a Run in terminal button. A tap types it at the thread terminal's prompt and never presses Enter: the user reads it and runs it. Works with the Terminal switch off, and the row then tells the user to turn it on.",
+    method: Method::Post,
+    path: "/terminal-suggestions",
+    args: &[TERMINAL_COMMAND_ARG, TERMINAL_LABEL_ARG],
+    cli_name: "suggest",
+    sdk_name: "suggest",
+    mutating: true,
+    llm_alias: None,
+    llm_schema: None,
+    llm: None,
+    cli: None,
+    sdk: None,
+}];
+
+const TERMINAL_DOMAIN: Domain = Domain {
+    name: "terminal",
+    tool_name: "terminal_suggestions",
+    tool_summary: "Terminal suggestions: commands for the user to run in this thread's terminal. You cannot read the terminal or send it keys.",
+    llm: true,
+    cli: true,
+    sdk: false,
+    operations: TERMINAL_OPS,
+    llm_aliases: &[],
+    llm_gate: Gate::Ungated,
+    llm_execution: LlmExecution::Route,
+};
+
 const DOMAINS: &[Domain] = &[
     Domain {
         name: "notifications",
@@ -3347,6 +3421,7 @@ const DOMAINS: &[Domain] = &[
     HOOKS_DOMAIN,
     PINNED_APPS_DOMAIN,
     BROWSER_DOMAIN,
+    TERMINAL_DOMAIN,
 ];
 
 pub fn domains() -> &'static [Domain] {

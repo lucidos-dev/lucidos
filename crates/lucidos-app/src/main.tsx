@@ -3,7 +3,7 @@ import './utils/pageHealthLog.install';
 import { render, type ComponentChildren } from 'preact';
 import { lazyComponent, lazyModule } from './utils/lazyComponent';
 import { provideMarkdownEngine } from './utils/renderMarkdown';
-import { IS_PICKER, WORKSPACE_ID, baseContextIsValid, parseWorkspaceRoute } from './utils/basePath';
+import { IS_PICKER, REMOTE_GATEWAY, WORKSPACE_ID, baseContextIsValid, clearRemotePreflightQuery, parseWorkspaceRoute } from './utils/basePath';
 import { rememberLastWorkspace } from './utils/lastWorkspace';
 import { showToast, updateAvailable } from './store/store';
 import { installActionBtnBlurListener } from './components/chat/promptFocus';
@@ -23,7 +23,6 @@ import { startPageHeartbeat } from './utils/heartbeat';
 import { handOverBootOwnership, setBootAction, setBootStatus } from './utils/bootSplash';
 import { startStartupStatusPolling } from './utils/startupStatus';
 import { adoptRoutedDeviceId, reconcileDesktopDeviceId, type DeviceRoute } from './store/actions/devices';
-import { adoptDeviceIdFromUrl } from './utils/deviceIdSeed';
 import { takePairingCodeFromUrl } from './utils/pairingCodeSeed';
 import { openAppById } from './store/actions/apps';
 import { startClient } from './store/startup';
@@ -152,7 +151,6 @@ async function boot() {
     });
     return;
   }
-  adoptDeviceIdFromUrl();
 
   takePairingCodeFromUrl();
 
@@ -180,6 +178,7 @@ async function boot() {
   }
 
   if (!recoverFromBrokenContext()) {
+    if (REMOTE_GATEWAY !== null) clearRemotePreflightQuery();
     if (!IS_PICKER && WORKSPACE_ID) {
       rememberLastWorkspace(WORKSPACE_ID);
       if (!isTauri()) launch.lucidosRememberPwaWorkspace?.(WORKSPACE_ID);

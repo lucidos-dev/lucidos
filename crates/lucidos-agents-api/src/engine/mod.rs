@@ -2,6 +2,7 @@ pub use lucidos_engine::engine::*;
 
 pub mod agent_recovery;
 pub(crate) mod agent_session;
+pub(crate) mod agent_sign_in;
 pub(crate) mod agentic_loop;
 mod archive_request;
 pub mod chat;
@@ -10,9 +11,11 @@ pub mod draft_submission;
 pub mod http;
 pub(crate) mod question_card_gate;
 pub mod successor;
+pub(crate) mod terminal_folder;
 pub(crate) mod thread_triage;
 pub(crate) mod tools;
 pub mod turn_end;
+mod user_facing_links;
 
 #[cfg(test)]
 #[cfg(test)]

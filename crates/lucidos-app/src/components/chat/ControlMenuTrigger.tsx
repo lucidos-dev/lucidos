@@ -1,13 +1,13 @@
-
 import type { ComponentChildren } from 'preact';
 import type { CodingAgent } from '../../api/types';
 import { resolveCodingAgent } from '../../store/composeSelections';
 import { keepFocusOnPress } from '../../utils/dom';
-import { ClaudeIcon, CodexIcon } from '../shared/icons';
-import { CODING_AGENT_NAME } from './agentExitCopy';
+import { CODING_AGENT_NAME } from '../../utils/formatChannel';
 
-export function menuCodingAgent(codingAgent: CodingAgent | null | undefined, threadId?: string, composeThreadId?: string): CodingAgent {
-  return codingAgent ?? (threadId ? 'claude-code' : resolveCodingAgent(composeThreadId));
+export { CodingAgentIcon } from '../shared/ThreadTypeIcon';
+
+export function menuCodingAgent(codingAgent: CodingAgent | null | undefined, threadId?: string, composeThreadId?: string): CodingAgent | undefined {
+  return codingAgent ?? (threadId ? undefined : resolveCodingAgent(composeThreadId));
 }
 
 export const CODING_AGENT_MENU_FOLD_KEY = 'coding-agent-menu';
@@ -41,8 +41,4 @@ export function ControlMenuTrigger({ label, extraClass, onClick, children }: {
       {children}
     </button>
   );
-}
-
-export function CodingAgentIcon({ agent }: { agent: CodingAgent }) {
-  return agent === 'claude-code' ? <ClaudeIcon /> : <CodexIcon />;
 }

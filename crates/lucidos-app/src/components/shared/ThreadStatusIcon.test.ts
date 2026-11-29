@@ -47,6 +47,15 @@ describe('visualStatusFor', () => {
     expect(visualStatusFor('running', undefined)).toBe('running');
     expect(visualStatusFor('idle', undefined)).toBe('idle');
   });
+
+  it('suppresses the question badge while held and restores it on resume', () => {
+    const held: ThreadMeta = {
+      ...idle,
+      hold: { reason: 'Paused', root_thread_id: 'root', placed_at: '2026-04-12T00:00:00Z' },
+    };
+    expect(visualStatusFor('waiting_for_user_answer', held)).toBe('idle');
+    expect(visualStatusFor('waiting_for_user_answer', { ...held, hold: null })).toBe('question');
+  });
 });
 
 describe('statusTooltip', () => {

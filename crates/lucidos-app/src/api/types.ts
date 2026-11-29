@@ -7,6 +7,7 @@ export type { CodingAgent, IntelligenceRung } from '../generated/thread-event-wi
 
 export interface ChatRequestBody {
   message: string;
+  hook_args?: Record<string, string>;
   mode: ActorMode;
   model?: string;
   device_id?: string;
@@ -85,19 +86,6 @@ export interface EnvVarsListResponse {
   env_vars: EnvironmentVariable[];
 }
 
-export interface NetworkConfigResponse {
-  engine_bind: string;
-  inherit: boolean;
-  gateway_bind: string;
-  detected_tailscale_ip: string | null;
-}
-
-export interface TailnetStatusResponse {
-  magic_dns_name: string | null;
-  workspace_serve_url: string | null;
-  reason: string | null;
-}
-
 export interface AgentBinaryStatus {
   path: string | null;
   source: 'override' | 'detected' | 'path' | 'not-found';
@@ -133,6 +121,7 @@ export interface LongPromptShare {
   line_tokens: number;
 }
 
+export type CodingAgentLadderSurface = CodingAgent;
 export type LadderSurface = 'chat' | CodingAgent;
 
 export interface IntelligenceLadder {

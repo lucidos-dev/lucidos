@@ -8,7 +8,7 @@ import {
 import { notificationsMenuUnreadTotal } from '../../store/actions/app-badge';
 import { liveActivityRows, type ActivityRow } from '../../store/actions/activityRows';
 import { countLabel } from './unreadCountLabel';
-import { HourglassIcon, ReloadIcon } from '../shared/icons';
+import { HourglassIcon } from '../shared/icons';
 import { GlyphBadge } from '../shared/GlyphBadge';
 
 export type BrandBadgeState = 'busy' | 'ready' | 'pending' | 'none';
@@ -105,7 +105,7 @@ export function BrandBadge() {
       class="badge brand-badge badge-icon"
       aria-hidden="true"
     >
-      {!waiting && <span key={mobileView.value} class="brand-badge-spinner"><ReloadIcon /></span>}
+      {!waiting && <span key={mobileView.value} class="mini-spinner" />}
       {waiting && <span class="brand-badge-queued"><HourglassIcon /></span>}
     </span>
   );

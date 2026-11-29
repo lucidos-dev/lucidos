@@ -101,6 +101,7 @@ beforeEach(() => {
   mocks.isTauri.mockReturnValue(false);
   mocks.isStandalone.mockReturnValue(false);
   mocks.locateWorkspace.mockResolvedValue(null);
+  mocks.listRemoteWorkspaces.mockResolvedValue([]);
   mocks.gatewayPort = 5251;
   mocks.windowOpen.mockReturnValue({ closed: false, opener: null });
   vi.stubGlobal('window', { ...window, open: mocks.windowOpen });
@@ -222,17 +223,38 @@ describe('openThreadInWorkspace: a workspace on another install', () => {
     mocks.listWorkspaces.mockResolvedValue([gwEntry({ id: 'dev', name: 'dev' })]);
   });
 
-  it("opens the peer gateway's own origin, on this page's scheme", async () => {
+  const openAnyway = () => {
+    const opts = mocks.showToast.mock.lastCall?.[2] as { action?: { label: string; onClick: () => void } };
+    expect(opts?.action?.label).toBe('Open anyway');
+    opts.action!.onClick();
+  };
+
+  it('stays on the page and names the install, the port and the way in', async () => {
     mocks.locateWorkspace.mockResolvedValue(PEER);
 
     await openThreadInWorkspace('peer-ws', TID);
 
     expect(mocks.locateWorkspace).toHaveBeenCalledWith('peer-ws');
+    expect(mocks.windowOpen).not.toHaveBeenCalled();
+    expect(mocks.replaceDocument).not.toHaveBeenCalled();
+    expect(mocks.openUrl).not.toHaveBeenCalled();
+    const [message, type] = mocks.showToast.mock.lastCall!;
+    expect(type).toBe('error');
+    expect(message).toContain("Workspace 'peer-ws' lives on Lucidos.app in /Applications, on port 5252.");
+    expect(message).toContain('paired with that gateway');
+    expect(message).toContain('Settings > Access > Remote gateways');
+  });
+
+  it("opens the peer gateway's own origin, on this page's scheme, after Open anyway", async () => {
+    mocks.locateWorkspace.mockResolvedValue(PEER);
+
+    await openThreadInWorkspace('peer-ws', TID);
+    openAnyway();
+
     expect(mocks.windowOpen).toHaveBeenCalledWith(
       `https://localhost:5252/peer-ws/#thread=${TID}`,
       'lucidos-ws-5252-peer-ws',
     );
-    expect(mocks.showToast).not.toHaveBeenCalled();
   });
 
   it('keeps openUrl under Tauri for a workspace on another install', async () => {
@@ -240,6 +262,7 @@ describe('openThreadInWorkspace: a workspace on another install', () => {
     mocks.locateWorkspace.mockResolvedValue(PEER);
 
     await openThreadInWorkspace('peer-ws', TID);
+    openAnyway();
 
     expect(mocks.openUrl).toHaveBeenCalledWith(`https://localhost:5252/peer-ws/#thread=${TID}`);
     expect(mocks.showWorkspaceInNativeWindow).not.toHaveBeenCalled();
@@ -250,6 +273,7 @@ describe('openThreadInWorkspace: a workspace on another install', () => {
     mocks.locateWorkspace.mockResolvedValue(PEER);
 
     await openThreadInWorkspace('peer-ws', TID);
+    openAnyway();
 
     expect(mocks.replaceDocument).not.toHaveBeenCalled();
     expect(mocks.windowOpen).toHaveBeenCalledWith(
@@ -262,6 +286,7 @@ describe('openThreadInWorkspace: a workspace on another install', () => {
     mocks.locateWorkspace.mockResolvedValue({ ...PEER, slug: 'dev', gateway_port: 5252 });
 
     await openThreadInWorkspace('their-dev', TID);
+    openAnyway();
 
     expect(mocks.windowOpen).toHaveBeenCalledWith(expect.any(String), 'lucidos-ws-5252-dev');
   });
@@ -271,10 +296,65 @@ describe('openThreadInWorkspace: a workspace on another install', () => {
     mocks.locateWorkspace.mockResolvedValue(PEER);
 
     await openThreadInWorkspace('peer-ws', TID);
+    openAnyway();
 
     expect(mocks.windowOpen).toHaveBeenCalledWith(
       `https://tail.host:5252/peer-ws/#thread=${TID}`,
       'lucidos-ws-5252-peer-ws',
+    );
+  });
+
+  it('opens through an outgoing pairing that carries the name, never asking other installs', async () => {
+    mocks.listRemoteWorkspaces.mockResolvedValue([
+      { gateway: 'dev-local', state: 'reachable', workspaces: [{ id: 'peer-ws', name: 'peer-ws', health: 'healthy' }] },
+    ]);
+
+    await openThreadInWorkspace('peer-ws', TID);
+
+    expect(mocks.windowOpen).toHaveBeenCalledWith(
+      `https://localhost:5251/peer-ws@dev-local/#thread=${TID}`,
+      'lucidos-ws-peer-ws@dev-local',
+    );
+    expect(mocks.locateWorkspace).not.toHaveBeenCalled();
+    expect(mocks.showToast).not.toHaveBeenCalled();
+  });
+
+  it('names the pairings when several carry the name, and opens none', async () => {
+    const carrying = { state: 'reachable', workspaces: [{ id: 'peer-ws', name: 'peer-ws', health: 'healthy' }] };
+    mocks.listRemoteWorkspaces.mockResolvedValue([
+      { gateway: 'cloud', ...carrying },
+      { gateway: 'dev-local', ...carrying },
+    ]);
+
+    await openThreadInWorkspace('peer-ws', TID);
+
+    expect(mocks.windowOpen).not.toHaveBeenCalled();
+    expect(mocks.locateWorkspace).not.toHaveBeenCalled();
+    expect(mocks.showToast).toHaveBeenCalledWith(
+      expect.stringContaining('peer-ws@cloud, peer-ws@dev-local'),
+      'error',
+    );
+  });
+
+  it('falls back to other installs when the pairing list cannot be read', async () => {
+    mocks.listRemoteWorkspaces.mockRejectedValue(new Error('down'));
+    mocks.locateWorkspace.mockResolvedValue(PEER);
+
+    await openThreadInWorkspace('peer-ws', TID);
+
+    expect(mocks.locateWorkspace).toHaveBeenCalledWith('peer-ws');
+    expect(mocks.windowOpen).not.toHaveBeenCalled();
+  });
+
+  it('names the unreadable pairing list when no install has the workspace', async () => {
+    mocks.listRemoteWorkspaces.mockRejectedValue(new Error('down'));
+    mocks.locateWorkspace.mockResolvedValue(null);
+
+    await openThreadInWorkspace('ghost', TID);
+
+    expect(mocks.showToast).toHaveBeenCalledWith(
+      expect.stringContaining('the remote gateway list could not be read: down'),
+      'error',
     );
   });
 
@@ -513,7 +593,8 @@ describe('thread links on and to a remote gateway', () => {
     await openThreadInWorkspace('gone@cloud', TID);
 
     expect(mocks.showToast).toHaveBeenCalledWith(
-      "Workspace 'gone' on remote gateway 'cloud' is not available",
+      "Workspace 'gone' on remote gateway 'cloud' is not available. " +
+        'Check that gateway in Settings > Access > Remote gateways.',
       'error',
     );
     expect(mocks.windowOpen).not.toHaveBeenCalled();

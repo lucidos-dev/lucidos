@@ -11,7 +11,6 @@ use crate::test_support::{
     message_received, seed_thread_event, setup_test_db, start_cc_session, teardown_test_db,
 };
 
-/// Start a Lucidos-source session on `branch`, integrated or not.
 async fn start_session(bus: &EventBus, thread_id: Uuid, branch: &str, integrated: bool) {
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -47,8 +46,6 @@ async fn set_parent(pool: &sqlx::PgPool, child: Uuid, parent: Uuid) {
         .expect("link the child");
 }
 
-/// A `SessionStarted` written before integrated spawns existed carries no
-/// flag. It reads as independent, and its JSON stays the old bytes.
 #[test]
 fn an_old_session_started_reads_as_independent() {
     let old = serde_json::json!({
@@ -69,9 +66,6 @@ fn an_old_session_started_reads_as_independent() {
     assert!(written.get("integrated").is_none(), "{written}");
 }
 
-/// The flag rides the first session into the projection and stays for the
-/// thread's life. A thread that never named it is independent, and so is one
-/// the store does not know.
 #[tokio::test]
 async fn the_integrated_flag_is_recorded_and_kept() {
     let (pool, db) = setup_test_db().await;
@@ -84,7 +78,6 @@ async fn the_integrated_flag_is_recorded_and_kept() {
     assert!(!thread_is_integrated(&pool, independent).await);
     assert!(!thread_is_integrated(&pool, Uuid::new_v4()).await);
 
-    // A later session, as a resume emits it, cannot clear the flag.
     start_session(&bus, child, "claude-code/child", false).await;
     assert!(thread_is_integrated(&pool, child).await);
 
@@ -105,9 +98,6 @@ async fn the_integrated_flag_is_recorded_and_kept() {
     teardown_test_db(&db).await;
 }
 
-/// Set-aside work is applied as the child's own change, and Apply needs a
-/// full marker. So once the branch has a change of its own, its `/harden`
-/// runs the full tier, or Bring back would offer work nothing can apply.
 #[tokio::test]
 async fn an_integrated_branch_with_its_own_change_needs_the_full_tier() {
     let (pool, db) = setup_test_db().await;
@@ -155,9 +145,9 @@ async fn an_integrated_branch_with_its_own_change_needs_the_full_tier() {
     teardown_test_db(&db).await;
 }
 
-/// The `lucidos spawn-thread` request for a coding-agent child of `parent`.
 fn agent_chat_spawn(child: Uuid, parent: Uuid, integrated: bool) -> ThreadQueueRequest {
     ThreadQueueRequest::AgentChat {
+        hook_args: Default::default(),
         user_addressing: None,
         depth: 0,
         message: "follow up on the sweep".into(),
@@ -188,8 +178,6 @@ fn agent_chat_spawn(child: Uuid, parent: Uuid, integrated: bool) -> ThreadQueueR
     }
 }
 
-/// Queue a child's spawn, as `ThreadQueue::submit` records it, then write its
-/// first message. No session starts: the first run failed before one.
 async fn spawn_child_without_a_session(
     bus: &EventBus,
     parent: Uuid,
@@ -221,9 +209,6 @@ async fn spawn_child_without_a_session(
     (entry_id, child)
 }
 
-/// The child's first message records the flag. A first run that never reaches
-/// `SessionStarted` still reads integrated, and so does a restart that hands
-/// the queue entry off.
 #[tokio::test]
 async fn an_integrated_child_is_integrated_before_its_first_session() {
     let (pool, db) = setup_test_db().await;
@@ -236,7 +221,6 @@ async fn an_integrated_child_is_integrated_before_its_first_session() {
     assert!(thread_is_integrated(&pool, child).await);
     assert!(!thread_is_integrated(&pool, independent).await);
 
-    // The boot handoff deletes the queue row, and a follow-up names no parent.
     bus.emit(BusEvent::System(SystemEvent::ThreadQueueCompleted {
         entry_id,
     }))
@@ -249,9 +233,6 @@ async fn an_integrated_child_is_integrated_before_its_first_session() {
     teardown_test_db(&db).await;
 }
 
-/// The parent's review skips what its integrated children's runs reviewed: it
-/// lists their recorded heads, of either tier, and never an independent
-/// child's or another parent's.
 #[tokio::test]
 async fn a_parent_lists_its_integrated_childrens_hardened_heads() {
     let (pool, db) = setup_test_db().await;
@@ -302,8 +283,6 @@ async fn a_parent_lists_its_integrated_childrens_hardened_heads() {
     teardown_test_db(&db).await;
 }
 
-/// The report names the child's branch and head only once its work waits as
-/// handed up. Unhardened work hands nothing up.
 #[tokio::test]
 async fn a_child_hands_up_its_branch_only_once_its_work_waits_for_the_parent() {
     let (pool, db) = setup_test_db().await;
@@ -346,8 +325,6 @@ fn spawn() -> IntegratedSpawn {
     }
 }
 
-/// Only a new Lucidos-source coding-agent child of a Lucidos-source
-/// coding-agent parent may be integrated. Each refusal says what to change.
 #[test]
 fn an_integrated_spawn_needs_a_lucidos_coding_agent_child_and_parent() {
     assert_eq!(integrated_spawn_refusal(&spawn()), None);

@@ -121,6 +121,7 @@ function publicRow({ change, rounds, classes }) {
     first_plan_fact: visible(change.firstPlanFact),
     landed_at: visible(change.landedAt),
     live_at: visible(change.liveAt),
+    first_observed_live_at: visible(change.firstObservedLiveAt),
     lead_time_ms: change.leadTime.ms ?? null,
     wait_ms: change.leadTime.waitMs ?? null,
     unknown: change.leadTime.unknown ?? null,
@@ -306,16 +307,173 @@ function classTable(rows) {
   );
 }
 
-export function suiteTimings(events, { observedAt, days, cargoSuites }) {
-  const since = Date.parse(observedAt) - days * DAY_MS;
+function joinedSlotRequests(step, labels, releases) {
+  if (!labels?.length) return null;
+  const requests = [];
+  for (const label of labels) {
+    const candidates = [];
+    for (const { at, data } of releases) {
+      if (data.label !== label || ![data.wait_ms, data.hold_ms].every((ms) => Number.isFinite(ms) && ms >= 0)) continue;
+      const end = Date.parse(at);
+      const waitEnd = end - data.hold_ms;
+      const start = waitEnd - data.wait_ms;
+      if (start >= (step.start - 1) * 1000 && end <= (step.end + 2) * 1000) {
+        candidates.push({ start, waitEnd, end });
+      }
+    }
+    if (candidates.length !== 1) return null;
+    requests.push(candidates[0]);
+  }
+  requests.sort((a, b) => a.start - b.start);
+  return requests.some((r, i) => i > 0 && r.start < requests[i - 1].end) ? null : requests;
+}
+
+export function laneWaitBreakdown(round, target, { cargo, slotLabels = new Map(), releases = [] }) {
+  const { queued, start: targetStart } = round.suites[target] ?? {};
+  if (!Number.isFinite(queued) || !Number.isFinite(targetStart) || targetStart < queued) return null;
+
+  const steps = [
+    ...(round.codegen_step ? [{ ...round.codegen_step, suite: 'codegen', kind: 'codegen' }] : []),
+    ...Object.entries(round.suites)
+      .filter(([suite]) => suite !== target && cargo.has(suite))
+      .map(([suite, step]) => ({ ...step, suite, kind: 'preceding_run' })),
+  ];
+  const untimed = steps.some(({ start, end, exit }) =>
+    !Number.isFinite(start) && !Number.isFinite(end) && exit != null);
+  const intersecting = steps.filter(({ start, end }) => {
+    if (Number.isFinite(start) && Number.isFinite(end)) {
+      return Math.min(start, end) <= targetStart && Math.max(start, end) >= queued;
+    }
+    return Number.isFinite(start) ? start <= targetStart : Number.isFinite(end) && end >= queued && end <= targetStart;
+  });
+
+  const ranges = intersecting.map((step) => {
+    const { start, end, kind } = step;
+    if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+      return { start, end, kind, step };
+    }
+    if (!Number.isFinite(start) && Number.isFinite(end)) {
+      const earlierEnds = intersecting.filter((s) => Number.isFinite(s.end) &&
+        (Number.isFinite(s.start) ? s.start <= s.end && s.end <= end : s.end < end));
+      const previousEnd = Math.max(queued, ...earlierEnds.map((s) => s.end));
+      const kind = earlierEnds.length && Number(step.exit) === 72 ? 'refused_gate' : 'unknown';
+      return { start: previousEnd, end, kind, step };
+    }
+    return { start: Number.isFinite(end) ? end : start, end: Number.isFinite(end) ? start : targetStart, kind: 'unknown', step };
+  });
+  const boundaries = [...new Set([
+    queued, targetStart,
+    ...ranges.flatMap(({ start, end }) => [start, end]).filter((t) => t > queued && t < targetStart),
+  ])].sort((a, b) => a - b);
+
+  const joins = new Map();
+  const parts = [];
+  for (let i = 1; i < boundaries.length; i++) {
+    const start = boundaries[i - 1];
+    const end = boundaries[i];
+    const claims = ranges.filter((r) => r.start < end && r.end > start && r.end > r.start);
+    const kind = !untimed && claims.length === 0 && ranges.some((r) => r.end === start && r.step.end === start)
+      ? 'gate'
+      : 'unknown';
+    const part = claims.length === 1 ? { ...claims[0], start, end } : { start, end, kind };
+    if (part.kind === 'preceding_run') {
+      const labels = slotLabels.get(part.step.suite);
+      if (!joins.has(part.step)) joins.set(part.step, joinedSlotRequests(part.step, labels, releases));
+      const requests = joins.get(part.step);
+      part.slot_eligible = Boolean(labels?.length);
+      part.slot_wait = requests?.reduce((sum, r) =>
+        sum + Math.max(0, Math.min(end * 1000, r.waitEnd) - Math.max(start * 1000, r.start)), 0) ?? null;
+      if (part.slot_wait !== null) part.slot_wait /= 1000;
+      part.run_rest = part.slot_wait === null ? null : end - start - part.slot_wait;
+    }
+    parts.push(part);
+  }
+
+  const completed = ranges.filter((r) => r.end === r.step.end && r.end >= queued && r.end <= targetStart && r.start <= r.end);
+  const latestEnd = Math.max(...completed.map((r) => r.end));
+  const latest = completed.filter((r) => r.end === latestEnd);
+  const immediate = !untimed && latest.length === 1 && parts.every((p) => p.start < latestEnd || p.kind === 'gate')
+    ? { suite: latest[0].step.suite, gap: targetStart - latestEnd }
+    : null;
+  return { parts, immediate };
+}
+
+const LANE_WAIT_KINDS = ['codegen', 'preceding_run', 'gate', 'refused_gate', 'unknown'];
+
+function collectLaneWait(rounds, target, options) {
+  const components = Object.fromEntries(LANE_WAIT_KINDS.map((kind) => [kind, []]));
+  const predecessors = new Map();
+  const immediate = [];
+  const slot_join = { joined: 0, eligible: 0 };
+  let count = 0;
+  for (const round of rounds) {
+    const step = round.suites[target];
+    if (!finishedStep(step)) continue;
+    const breakdown = laneWaitBreakdown(round, target, options);
+    if (!breakdown) continue;
+    count++;
+    const seconds = Object.fromEntries(LANE_WAIT_KINDS.map((kind) => [kind, 0]));
+    const runs = new Map();
+    for (const part of breakdown.parts) {
+      const duration = part.end - part.start;
+      seconds[part.kind] += duration;
+      if (part.kind !== 'preceding_run') continue;
+      const suite = part.step.suite;
+      const run = runs.get(suite) ?? { seconds: 0, slot: part.slot_wait === null ? null : 0, eligible: part.slot_eligible };
+      run.seconds += duration;
+      if (run.slot !== null) run.slot += part.slot_wait;
+      runs.set(suite, run);
+    }
+    for (const kind of LANE_WAIT_KINDS) components[kind].push(seconds[kind]);
+    const eligible = [...runs.values()].filter((run) => run.eligible);
+    if (eligible.length) {
+      slot_join.eligible++;
+      if (eligible.every((run) => run.slot !== null)) slot_join.joined++;
+    }
+    for (const [suite, run] of runs) {
+      if (!predecessors.has(suite)) predecessors.set(suite, { runs: [], slots: [], eligible: 0 });
+      const samples = predecessors.get(suite);
+      samples.runs.push(run.seconds);
+      if (run.eligible) samples.eligible++;
+      if (run.slot !== null) samples.slots.push(run.slot);
+    }
+    if (breakdown.immediate) immediate.push(breakdown.immediate);
+  }
+  if (!count) return null;
+  return {
+    rounds: count,
+    seconds: Object.fromEntries(LANE_WAIT_KINDS.map((kind) => [kind, summarize(components[kind])])),
+    by_predecessor: Object.fromEntries([...predecessors].sort(([a], [b]) => a.localeCompare(b)).map(([suite, samples]) => [suite, {
+      rounds: samples.runs.length,
+      run_s: summarize(samples.runs),
+      slot_wait_s: summarize(samples.slots),
+      slot_join: { joined: samples.slots.length, eligible: samples.eligible },
+    }])),
+    immediate_predecessor: {
+      counts: countBy(immediate.map((p) => p.suite)),
+      gap_s: summarize(immediate.map((p) => p.gap)),
+    },
+    slot_join,
+  };
+}
+
+function finishedStep(step) {
+  return step?.end != null && step.exit != null && step.exit !== '';
+}
+
+export function suiteTimings(events, { observedAt, days, cargoSuites, slotLabels }) {
+  const until = Date.parse(observedAt);
+  const since = until - days * DAY_MS;
   const cargo = new Set(cargoSuites);
-  const rounds = dropReemits(events, LUCIDOS_STAGE_MAP.reemitted)
+  const observed = events.filter((e) => Date.parse(e.at) <= until);
+  const fullRounds = dropReemits(observed, LUCIDOS_STAGE_MAP.reemitted)
     .filter((e) => e.type === 'HardenRunCompleted' && Date.parse(e.at) >= since)
     .map((e) => e.data.suites)
-    .filter((s) => s && s.round === 'full' && s.suites && typeof s.suites === 'object')
+    .filter((s) => s && s.round === 'full' && s.suites && typeof s.suites === 'object');
+  const rounds = fullRounds
     .map((s) =>
       Object.entries(s.suites)
-        .filter(([, v]) => v.end != null && v.exit !== '' && v.exit != null)
+        .filter(([, v]) => finishedStep(v))
         .map(([suite, v]) => ({ suite, queued: v.queued, start: v.start, end: v.end, failed: !NOT_FAILED_EXITS.has(Number(v.exit)) })),
     )
     .filter((suites) => suites.length);
@@ -338,11 +496,18 @@ export function suiteTimings(events, { observedAt, days, cargoSuites }) {
   const perSuite = {};
   for (const s of rounds.flat()) {
     const entry = (perSuite[s.suite] ||= { runs: [], waits: [], failed: 0 });
-    entry.runs.push(s.end - s.start);
-    entry.waits.push(s.start - s.queued);
+    if (s.start != null) {
+      entry.runs.push(s.end - s.start);
+      if (s.queued != null) entry.waits.push(s.start - s.queued);
+    }
     if (s.failed) entry.failed++;
   }
+  const releases = observed.filter((e) => e.type === 'BuildSlotReleased');
+  const laneWaits = [...cargo].sort().map((suite) => [
+    suite, collectLaneWait(fullRounds, suite, { cargo, slotLabels, releases }),
+  ]);
   return {
+    lane_waits: Object.fromEntries(laneWaits.filter(([, wait]) => wait !== null)),
     shapes: Object.fromEntries(
       Object.entries(shapes).map(([shape, e]) => [shape, { span_s: summarize(e.spans), failing: e.failing, first_fail_to_verdict_s: summarize(e.failToVerdict) }]),
     ),

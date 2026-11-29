@@ -96,6 +96,14 @@ describe('handleNavigationRequest — settings sub-sections', () => {
     expect(settingsLinkedFragment.value).toBe('addresses');
   });
 
+  it('opens the page a retired anchor moved to, not the page the link names', () => {
+    handleNavigationRequest({
+      target: 'settings', settings_view: 'system-overview', fragment: 'system:update-channel',
+    });
+    expect(openSettingsSubview).toHaveBeenCalledWith('updates');
+    expect(settingsLinkedFragment.value).toBe('system:update-channel');
+  });
+
   it('ignores a fragment on an unknown view', () => {
     settingsLinkedFragment.value = null;
     handleNavigationRequest({ target: 'settings', settings_view: 'not-a-section', fragment: 'xai' });

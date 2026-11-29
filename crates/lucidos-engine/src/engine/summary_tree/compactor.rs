@@ -1,4 +1,4 @@
-//! The *compactor*: the background job that writes summary tree nodes.
+//! INVARIANT: The *compactor*: the background job that writes summary tree nodes.
 //!
 //! **Work is a queue of scopes.** A scope is *dirty* when its log may hold
 //! entries no node reflects. A worker *drains* one scope at a time: it reads
@@ -59,69 +59,41 @@ use crate::llm::{CacheMode, ServiceTier};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// What the compactor needs from the engine. A trait so the tests can run it
-/// on a scripted model and a fixed set of artifacts.
 #[async_trait::async_trait]
 pub(crate) trait CompactorDeps: Send + Sync {
-    /// The model one node is written with. Resolved per node, so a changed
-    /// preference applies to the next one. `Err` when none is configured.
     async fn model(&self) -> Result<CompactionModel, String>;
 
-    /// An artifact's text at a commit, or `None`, logged, when it cannot be
-    /// read as text.
     fn read_artifact(&self, path: &str, commit: &str) -> Option<String>;
 
-    /// What a backfill from here would cost on the compactor's model and
-    /// tier, as the Start dialog shows it.
     async fn backfill_estimate(&self) -> Result<StartEstimate, String>;
 
-    /// Tell the user `model` has not answered for a long while, so new
-    /// summaries wait and they can pick another.
     async fn notify_model_down(&self, model: &str);
 }
 
 pub(crate) struct CompactionModel {
-    /// Routes `model` to whichever configured backend serves it.
     pub(crate) provider: Arc<dyn LlmProvider>,
-    /// The model every call names, so the capture records what actually ran.
     pub(crate) model: String,
-    /// The tier the route runs, already snapped, for the same reason.
     pub(crate) effort: Option<String>,
-    /// Covers every round of one node.
     pub(crate) deadline: Duration,
-    /// The provider route the calls take, which names their lane.
     pub(crate) lane: String,
-    /// The route serves this model on the Flex tier, which the backfill asks
-    /// for.
     pub(crate) flex: bool,
 }
 
 impl CompactionModel {
-    /// Whether both name one breaker.
     fn same_route(&self, other: &Self) -> bool {
         self.lane == other.lane && self.model == other.model
     }
 }
 
-/// Flex refusals in a row, for capacity, after which a node asks for the
-/// standard tier.
 const FLEX_TRIES: u32 = 2;
 
-/// Wait between tries to open a backfill episode whose estimate failed.
 const EPISODE_RETRY: Duration = Duration::from_secs(60);
 
-/// How one drain ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Drained {
-    /// Every node the log allows is built.
     Complete,
-    /// The compactor stopped mid-drain: it paused, or the backfill reached its
-    /// cap. Resume, or the raise's re-seed, queues the scope again.
     Paused,
-    /// A node failed; the scope goes back after [`RETRY`]. While its model's
-    /// breaker is open, a node waits for the breaker before it calls.
     Failed,
-    /// No model is configured, so nothing that needs one can be built.
     ModelUnavailable,
     SpendCapped(crate::llm::ProviderKind, chrono::DateTime<chrono::Utc>),
 }
@@ -130,7 +102,6 @@ enum NodeError {
     SpendCapped(crate::llm::ProviderKind, chrono::DateTime<chrono::Utc>),
     ModelUnavailable(String),
     Failed(String),
-    /// The compactor paused while the node waited on a breaker.
     Paused,
 }
 
@@ -146,7 +117,6 @@ impl From<sqlx::Error> for NodeError {
     }
 }
 
-/// What a leaf compresses.
 struct LeafInput {
     message: String,
     context: LeafContext,
@@ -154,11 +124,8 @@ struct LeafInput {
     source_thread_id: Option<Uuid>,
 }
 
-/// What a leaf reads as context.
 enum LeafContext {
-    /// Its tree's compaction view, up to the leaf.
     View,
-    /// Lines of its own, which no other call shares.
     Raw(Vec<String>),
 }
 
@@ -171,38 +138,26 @@ enum NodeInput {
 struct Queue {
     order: VecDeque<SummaryScope>,
     queued: HashSet<SummaryScope>,
-    /// Queued scopes a live event marked. They sit at the front of `order`.
     urgent: HashSet<SummaryScope>,
-    /// Scopes being drained, and whether one was marked dirty meanwhile.
     draining: HashMap<SummaryScope, bool>,
     backfill: Option<Backfill>,
-    /// Progress frames announced so far. Read with the count it orders, under
+    /// INVARIANT: Progress frames announced so far. Read with the count it orders, under
     /// this lock, so a snapshot never pairs a newer count with an older order.
     announced: u64,
 }
 
-/// A running backfill.
 struct Backfill {
-    /// The scopes it still owes.
     owed: HashSet<SummaryScope>,
-    /// The owed scopes the ready flag waits on: the workspace and every
-    /// thread active within [`READY_DAYS`]. Empty once the flag is set.
     gate: HashSet<SummaryScope>,
-    /// Every scope a tree exists for, owed or not, so a restart halfway
-    /// reports the same count rather than starting again at zero.
     total: usize,
-    /// The ready flag is set, so what is still owed is older threads.
     ready: bool,
-    /// The owed scopes that have started draining, with their node counts.
     nodes: HashMap<SummaryScope, NodeCount>,
-    /// The owed scopes whose last drain failed, until one completes.
     failing: HashSet<SummaryScope>,
-    /// The scopes this backfill has built. A re-seed never owes one again, so
+    /// INVARIANT: The scopes this backfill has built. A re-seed never owes one again, so
     /// the count never steps back; live work keeps the tree current.
     built: HashSet<SummaryScope>,
 }
 
-/// One owed scope's nodes: built so far, and needed in all.
 #[derive(Clone, Copy, Debug, Default)]
 struct NodeCount {
     done: u64,
@@ -216,7 +171,6 @@ struct WorkspaceState {
 
 #[derive(Default)]
 struct SpendCapWait {
-    /// A release invalidates hold observations from earlier in-flight work.
     generation: u64,
     held_until: Option<chrono::DateTime<chrono::Utc>>,
     resets_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -229,54 +183,36 @@ pub(crate) struct Compactor {
     deps: Arc<dyn CompactorDeps>,
     lanes: Lanes,
     breakers: Breakers,
-    /// The model whose breaker is open, as the progress count names it.
     failing_model: Mutex<Option<String>>,
     spend_cap_wait: Mutex<SpendCapWait>,
-    /// Woken by a change of the compactor's model or a pause, so a node
+    /// INVARIANT: Woken by a change of the compactor's model or a pause, so a node
     /// parked on a breaker looks again.
     wake_parked: Notify,
     reads: Semaphore,
     queue: Mutex<Queue>,
     wake: Notify,
-    /// The workspace log and nodes, kept between drains. Only the drain of
-    /// the workspace scope touches it, and two drains of one scope never run
-    /// at once.
     workspace: tokio::sync::Mutex<Option<WorkspaceState>>,
-    /// Set when the cache may disagree with the database, so the next
-    /// workspace drain reloads it whole.
     workspace_stale: AtomicBool,
-    /// Threads deleted since the last workspace drain, whose leaves it drops.
     deleted_threads: Mutex<HashSet<Uuid>>,
     reported: Mutex<HashSet<(SummaryScope, NodeAddr)>>,
-    /// Scopes whose verbatim nodes this process has re-derived. Nodes built
-    /// after that already render the current way, so once per tree is enough.
     rederived: Mutex<HashSet<SummaryScope>>,
-    /// Set while the workspace is off the Tree module. Workers take no scope,
+    /// INVARIANT: Set while the workspace is off the Tree module. Workers take no scope,
     /// and a running drain launches no further node, so only the calls
     /// already in flight finish after a pause.
     paused: AtomicBool,
     resumed: Notify,
-    /// Set when a drain ends for want of a model, cleared by the next model
-    /// call that answers.
     waiting_for_model: AtomicBool,
-    /// Held from reading the backfill count to emitting it, so two workers
+    /// INVARIANT: Held from reading the backfill count to emitting it, so two workers
     /// never announce counts out of order.
     announcing: tokio::sync::Mutex<()>,
-    /// The open backfill episode: read from events at each seed, and its
-    /// spend kept current between seeds ([`spend`]).
     episode: Mutex<Option<Episode>>,
-    /// Who switched the workspace to Tree, for the episode the next seed
-    /// opens.
     starter: Mutex<Option<MessageOrigin>>,
-    /// Held while the episode is read, opened, closed, or announces its cap.
+    /// INVARIANT: Held while the episode is read, opened, closed, or announces its cap.
     /// So two seeds never open two, a seed never revives an ended episode,
     /// and a cap is announced once. Never held across `announce_progress`,
     /// which can close the episode.
     opening: tokio::sync::Mutex<()>,
-    /// When a backfill whose episode failed to open may try again.
     episode_retry: Mutex<Option<tokio::time::Instant>>,
-    /// Nodes whose Flex calls were refused for capacity, with the count in a
-    /// row. A node at [`FLEX_TRIES`] asks for the standard tier.
     flex_refusals: Mutex<HashMap<(SummaryScope, NodeAddr), u32>>,
 }
 
@@ -285,7 +221,6 @@ impl Compactor {
         Self::with_breakers(pool, bus, deps, Breakers::default())
     }
 
-    /// A compactor whose breakers wait `waits`, not the real ones.
     #[cfg(test)]
     pub(crate) fn with_breaker_waits(
         pool: PgPool,
@@ -331,13 +266,10 @@ impl Compactor {
         })
     }
 
-    /// The running backfill's count, or `None` when none runs. It carries the
-    /// order of the last frame announced, which it is at least as new as.
     pub(crate) fn backfill_progress(&self) -> Option<BackfillProgress> {
         self.count(&self.queue.lock().unwrap())
     }
 
-    /// The count for the next frame, stamped with that frame's order.
     fn next_announcement(&self) -> Option<BackfillProgress> {
         let mut q = self.queue.lock().unwrap();
         q.backfill.as_ref()?;
@@ -352,8 +284,6 @@ impl Compactor {
             .nodes
             .values()
             .fold((0, 0), |(done, total), n| (done + n.done, total + n.total));
-        // Each scope under way adds its own share, so a scope starting adds
-        // nothing and a scope finishing trades its full share for one `done`.
         let under_way: u64 = backfill
             .nodes
             .values()
@@ -383,9 +313,6 @@ impl Compactor {
         })
     }
 
-    /// Start counting the nodes of `scope`, when the backfill owes it, and
-    /// say whether it does. A scope draining again after a failure or a pause
-    /// keeps what it built, so its count never goes back.
     fn count_nodes(&self, scope: SummaryScope, remaining: u64) -> bool {
         let mut q = self.queue.lock().unwrap();
         let Some(backfill) = q.backfill.as_mut().filter(|b| b.owed.contains(&scope)) else {
@@ -396,8 +323,6 @@ impl Compactor {
         true
     }
 
-    /// Count one built node of `scope`, and say whether the backfill counts
-    /// that scope.
     fn node_built(&self, scope: SummaryScope) -> bool {
         let mut q = self.queue.lock().unwrap();
         let Some(count) = q.backfill.as_mut().and_then(|b| b.nodes.get_mut(&scope)) else {
@@ -407,8 +332,6 @@ impl Compactor {
         true
     }
 
-    /// Tell the UI where the backfill has got, when one runs. The frame that
-    /// counts the last scope ends the backfill.
     async fn announce_progress(&self) {
         let _order = self.announcing.lock().await;
         let Some(progress) = self.next_announcement() else {
@@ -422,7 +345,7 @@ impl Compactor {
             .await;
         let finished = {
             let mut q = self.queue.lock().unwrap();
-            // A re-seed during the emit installs a new backfill, which stays.
+            // INVARIANT: A re-seed during the emit installs a new backfill, which stays.
             let finished = q
                 .backfill
                 .as_ref()
@@ -438,7 +361,6 @@ impl Compactor {
         }
     }
 
-    /// Close the open episode, when there is one, with what it spent.
     async fn close_episode(&self) {
         let _one = self.opening.lock().await;
         let Some(episode) = self.episode.lock().unwrap().take() else {
@@ -454,15 +376,12 @@ impl Compactor {
             .await;
     }
 
-    /// Record whether the compactor waits on a model, and announce a change.
     async fn set_waiting_for_model(&self, waiting: bool) {
         if self.waiting_for_model.swap(waiting, Ordering::SeqCst) != waiting {
             self.announce_progress().await;
         }
     }
 
-    /// The compactor's model preference changed. Nodes waiting on a breaker
-    /// look at the model again, so one on a working model goes on at once.
     pub(crate) async fn model_changed(self: &Arc<Self>) {
         self.spend_cap_hold_ended().await;
         self.set_failing_model(None).await;
@@ -483,7 +402,6 @@ impl Compactor {
         self.announce_progress().await;
     }
 
-    /// Name the model whose breaker is open, or `None`, and announce a change.
     async fn set_failing_model(&self, model: Option<&str>) {
         let changed = {
             let mut failing = self.failing_model.lock().unwrap();
@@ -496,9 +414,6 @@ impl Compactor {
         }
     }
 
-    /// Log and announce what a call's verdict did to its model's breaker.
-    /// A call that outlived a model change or a pause logs, but announces
-    /// nothing: a paused compactor belongs to a workspace on Classic memory.
     async fn breaker_moved(&self, called: &CompactionModel, transition: Transition) {
         let model = called.model.as_str();
         let current = || async {
@@ -541,14 +456,11 @@ impl Compactor {
         }
     }
 
-    /// Stop taking work. Progress is durable, so [`Self::resume`] picks up
-    /// where this left off (I8).
     pub(crate) fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
         self.wake_parked.notify_waiters();
     }
 
-    /// Take work again, re-reading what changed while paused.
     pub(crate) async fn resume(&self) {
         self.paused.store(false, Ordering::SeqCst);
         self.resumed.notify_waiters();
@@ -561,8 +473,6 @@ impl Compactor {
         self.paused.load(Ordering::SeqCst)
     }
 
-    /// Seed the queue, then run the workers for the engine's lifetime: one per
-    /// call a lane can hold, plus [`LIVE_DRAINS`] that take only live work.
     pub(crate) fn start(self: &Arc<Self>) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -579,10 +489,6 @@ impl Compactor {
         });
     }
 
-    /// Queue every scope with unreflected events: the workspace first, then
-    /// threads by last activity, newest first. Until the workspace is ready,
-    /// those scopes are the backfill. After, the threads never drained to the
-    /// end still are.
     pub(crate) async fn seed(&self) -> Result<(), BoxError> {
         let swept = store::sweep_deleted_threads(&self.pool).await?;
         let threads = store::dirty_threads(&self.pool, READY_DAYS).await?;
@@ -609,13 +515,8 @@ impl Compactor {
         let scope_count = scopes.len();
         let nothing_left = {
             let mut q = self.queue.lock().unwrap();
-            // A drain running through the re-seed keeps counting its nodes,
-            // and a failing scope keeps failing until it completes.
             let (nodes, failing, built) = match q.backfill.take() {
                 Some(old) => {
-                    // A built scope is never owed again, so the count never
-                    // steps back. The workspace stays in the gate: its drain
-                    // is what sets the ready flag.
                     owed.retain(|scope| !old.built.contains(scope));
                     gate.retain(|scope| {
                         *scope == SummaryScope::Workspace || !old.built.contains(scope)
@@ -641,7 +542,7 @@ impl Compactor {
             );
             let nothing_left = owed.is_empty() && gate.is_empty();
             q.backfill = (!nothing_left).then(|| Backfill {
-                // A thread created between the two reads is owed but uncounted.
+                // INVARIANT: A thread created between the two reads is owed but uncounted.
                 total: trees.max(scope_count),
                 owed,
                 gate,
@@ -663,9 +564,6 @@ impl Compactor {
         Ok(())
     }
 
-    /// Read the open episode from the events. With none open and `opening`,
-    /// open one: a backfill toward the ready flag is starting. A cap reached
-    /// with nothing announcing it, as after a restart, is announced here.
     async fn sync_episode(&self, opening: bool) -> Result<(), BoxError> {
         let announced = {
             let _one = self.opening.lock().await;
@@ -695,7 +593,7 @@ impl Compactor {
         Ok(())
     }
 
-    /// Open the episode a backfill toward the ready flag still lacks, before
+    /// INVARIANT: Open the episode a backfill toward the ready flag still lacks, before
     /// its next model call. Its estimate failed at seed, say for want of a
     /// model, so the calls the model now answers would run uncapped.
     async fn ensure_episode(&self) {
@@ -725,8 +623,6 @@ impl Compactor {
         }
     }
 
-    /// Emit `TreeBackfillStarted` with what the backfill is estimated to cost,
-    /// and say whether it did. A workspace with nothing to build opens none.
     async fn open_episode(&self) -> bool {
         let estimate = match self.deps.backfill_estimate().await {
             Ok(estimate) => estimate,
@@ -762,7 +658,7 @@ impl Compactor {
             .is_ok()
     }
 
-    /// Callers hold `opening`, and announce progress once they release it.
+    /// INVARIANT: Callers hold `opening`, and announce progress once they release it.
     async fn emit_cap_reached(&self, spent_usd: f64, cap_usd: f64) {
         log_legacy!(
             "[SummaryTree] The backfill spent {:.2} of its {:.2} USD cap; holding it",
@@ -777,21 +673,16 @@ impl Compactor {
             .await;
     }
 
-    /// Whoever switched the workspace to Tree, named on the episode a seed
-    /// opens next.
     pub(crate) fn set_starter(&self, actor: Option<MessageOrigin>) {
         *self.starter.lock().unwrap() = actor;
     }
 
-    /// A raise landed in the events. Re-seeding reads it and queues the work
-    /// the hold kept back.
     pub(crate) async fn cap_raised(&self) {
         if let Err(e) = self.seed().await {
             log_legacy!("[SummaryTree] Could not re-seed after a cap raise: {}", e);
         }
     }
 
-    /// Whether the backfill spent its cap and waits for the user.
     fn held(&self) -> bool {
         self.episode
             .lock()
@@ -800,12 +691,10 @@ impl Compactor {
             .is_some_and(Episode::held)
     }
 
-    /// Whether `scope` waits on a raise: the backfill owes it and is held.
     fn holds(&self, scope: SummaryScope) -> bool {
         self.held() && owed_in(&self.queue.lock().unwrap(), scope)
     }
 
-    /// Add one node's model calls, served on `tier`, to the episode's spend.
     async fn record_spend(&self, model: &str, tier: Option<ServiceTier>, tokens: Tokens) {
         if tokens == Tokens::default() {
             return;
@@ -832,16 +721,13 @@ impl Compactor {
         }
     }
 
-    /// Mark `scope` dirty. `urgent` puts it at the front, for live events.
+    /// INVARIANT: Mark `scope` dirty. `urgent` puts it at the front, for live events.
     /// Every idle worker wakes: a live-only one cannot take a backfill scope.
     pub(crate) fn mark_dirty(&self, scope: SummaryScope, urgent: bool) {
         mark_dirty_in(&mut self.queue.lock().unwrap(), scope, urgent);
         self.wake.notify_waiters();
     }
 
-    /// A delete removed these threads' workspace leaves and moved the leaves
-    /// after them. Their own scopes are re-marked so a drain sweeps any node
-    /// written while the delete ran.
     pub(crate) fn forget_threads(&self, ids: &[Uuid]) {
         self.deleted_threads.lock().unwrap().extend(ids);
         self.flex_refusals
@@ -886,7 +772,7 @@ impl Compactor {
         }
     }
 
-    /// The next scope `take` allows, and whether a live event marked it.
+    /// INVARIANT: The next scope `take` allows, and whether a live event marked it.
     ///
     /// A live-only worker takes the first urgent scope, wherever it sits: an
     /// owed workspace drain marked by a live event can hold the front.
@@ -910,8 +796,6 @@ impl Compactor {
         Some((scope, urgent))
     }
 
-    /// Drain everything queued, one scope at a time, on this task. Tests use
-    /// it to run the compactor to rest without workers.
     #[cfg(test)]
     pub(crate) async fn drain_queue(self: &Arc<Self>) -> Vec<(SummaryScope, Drained)> {
         let mut outcomes = Vec::new();
@@ -921,7 +805,6 @@ impl Compactor {
         outcomes
     }
 
-    /// Drain the scope at the front of the queue, if any.
     #[cfg(test)]
     pub(crate) async fn drain_next(self: &Arc<Self>) -> Option<(SummaryScope, Drained)> {
         let (scope, urgent) = self.pop(Take::Any)?;
@@ -931,7 +814,6 @@ impl Compactor {
         Some((scope, outcome))
     }
 
-    /// The scope at the front of the queue, and whether it drains as urgent.
     #[cfg(test)]
     pub(crate) fn front(&self) -> Option<(SummaryScope, bool)> {
         let q = self.queue.lock().unwrap();
@@ -939,25 +821,22 @@ impl Compactor {
         Some((front, urgency(&q, front)))
     }
 
-    /// What a live-only worker would take now.
     #[cfg(test)]
     pub(crate) fn pop_live(&self) -> Option<(SummaryScope, bool)> {
         self.pop(Take::UrgentOnly)
     }
 
-    /// The scopes queued now, front first.
     #[cfg(test)]
     pub(crate) fn queued(&self) -> Vec<SummaryScope> {
         self.queue.lock().unwrap().order.iter().copied().collect()
     }
 
-    /// The lane `route`'s calls run in.
     #[cfg(test)]
     pub(crate) fn lane(&self, route: &str) -> Arc<super::limit::Lane> {
         self.lanes.lane(route)
     }
 
-    /// Settle a drain. A scope that goes back on the queue keeps its urgency,
+    /// INVARIANT: Settle a drain. A scope that goes back on the queue keeps its urgency,
     /// so live work never lands behind the backfill.
     async fn finish(
         self: &Arc<Self>,
@@ -1031,7 +910,7 @@ impl Compactor {
         }
     }
 
-    /// Set the ready flag, then announce it. A failed write announces nothing:
+    /// INVARIANT: Set the ready flag, then announce it. A failed write announces nothing:
     /// turns stay on Classic, and a re-seed after [`RETRY`] builds the gate
     /// again, which finds its trees built and sets the flag.
     async fn record_ready(self: &Arc<Self>, total: usize) {
@@ -1091,7 +970,6 @@ impl Compactor {
         let scope = SummaryScope::Thread(id);
         let reading = self.reads.acquire().await.expect("never closed");
         let Some(info) = store::thread_in_scope(&self.pool, id).await? else {
-            // Deleted, or a trigger run nobody has talked to: no tree.
             store::realign(&self.pool, scope, Some(0), &[], &[]).await?;
             return Ok(Drained::Complete);
         };
@@ -1116,8 +994,6 @@ impl Compactor {
         Ok(outcome)
     }
 
-    /// A failed drain may have changed the cache without the database, so the
-    /// next one starts from the database.
     async fn drain_workspace(self: &Arc<Self>, urgent: bool) -> Result<Drained, BoxError> {
         let result = self.drain_workspace_cached(urgent).await;
         if result.is_err() {
@@ -1141,7 +1017,6 @@ impl Compactor {
                     nodes: store::load_nodes(&self.pool, scope).await?,
                 });
             }
-            // The delete already purged their nodes; only the log is cached.
             Some(state) if !deleted.is_empty() => {
                 state
                     .log
@@ -1173,7 +1048,7 @@ impl Compactor {
         Ok(outcome)
     }
 
-    /// Bring stored nodes in line with the log, and drop what no longer fits.
+    /// INVARIANT: Bring stored nodes in line with the log, and drop what no longer fits.
     ///
     /// A leaf whose source moved is re-keyed to its new position with its
     /// text. That happens after a delete, or when a slow write committed late.
@@ -1253,7 +1128,7 @@ impl Compactor {
         Ok(())
     }
 
-    /// Bring nodes no model wrote in line with how their source renders now.
+    /// INVARIANT: Bring nodes no model wrote in line with how their source renders now.
     /// A rebuild writes such a node verbatim, so it must equal that (I1). A
     /// leaf is re-read only when it carries a retired kind tag, and a merge
     /// is its two halves joined. Lines a model wrote keep their wording.
@@ -1346,7 +1221,7 @@ impl Compactor {
         Ok(())
     }
 
-    /// Build every node the pump allows, at most [`MAX_LIMIT`] in flight.
+    /// INVARIANT: Build every node the pump allows, at most [`MAX_LIMIT`] in flight.
     ///
     /// Finished nodes are applied in launch order. So which lines exist when
     /// the next node launches, and with them its context, follow from the log
@@ -1382,7 +1257,7 @@ impl Compactor {
                 let room = MAX_LIMIT - inflight.len();
                 for addr in pending.buildable(&texts, &busy, source.leaf_order(), room) {
                     let input = if addr.is_leaf() {
-                        // A failed read ends the drain only once every
+                        // INVARIANT: A failed read ends the drain only once every
                         // launched node has landed.
                         match source.leaf(addr.start).await {
                             Ok(leaf) => NodeInput::Leaf(leaf),
@@ -1467,7 +1342,6 @@ impl Compactor {
         } else if failed {
             Drained::Failed
         } else if !pending.is_done() {
-            // Only a pause or a hold stops the pump with nodes left to build.
             Drained::Paused
         } else {
             Drained::Complete
@@ -1486,8 +1360,6 @@ impl Compactor {
         }
     }
 
-    /// Write one node and store it. A source that already fits is the node
-    /// verbatim, with no model call.
     async fn build_node(
         &self,
         scope: SummaryScope,
@@ -1526,9 +1398,6 @@ impl Compactor {
         Ok(node)
     }
 
-    /// The model one call uses, and leave from its breaker to call it. A
-    /// breaker that is open holds the call back, until a probe closes it,
-    /// the model preference changes, or the compactor pauses.
     async fn admit(&self) -> Result<(CompactionModel, Admission), NodeError> {
         loop {
             let woken = self.wake_parked.notified();
@@ -1543,7 +1412,7 @@ impl Compactor {
                 .await;
             tokio::select! {
                 admission = breaker.admit() => {
-                    // The unset preference's default follows the configured
+                    // INVARIANT: The unset preference's default follows the configured
                     // providers, and no preference change announces that.
                     if !admission.is_probe() || self.model().await?.same_route(&model) {
                         return Ok((model, admission));
@@ -1558,9 +1427,6 @@ impl Compactor {
         self.deps.model().await.map_err(NodeError::ModelUnavailable)
     }
 
-    /// One model-written line for `node`, under the purpose's whole-node
-    /// deadline, in the lane of the route it takes. Backfill work asks for
-    /// Flex where the route offers it, until [`FLEX_TRIES`] refusals in a row.
     async fn write_line(
         &self,
         node: (SummaryScope, NodeAddr),
@@ -1574,12 +1440,11 @@ impl Compactor {
             let (model, admission) = self.admit().await?;
             self.ensure_episode().await;
             let permit = self.lanes.lane(&model.lane).acquire(urgent).await;
-            // The breaker may have opened while the call queued for the lane.
             if admission.still_admitted() {
                 break (model, admission, permit);
             }
         };
-        // The probe asks for the standard tier: a Flex refusal would hand the
+        // INVARIANT: The probe asks for the standard tier: a Flex refusal would hand the
         // probe on at once and leave the outage with no back-off.
         let tier = (!urgent
             && !admission.is_probe()
@@ -1596,7 +1461,7 @@ impl Compactor {
         let fitted = fit_line(&model, tier, request, &capture, &mut spent).await;
         self.record_spend(&model.model, spent.served_tier, spent.tokens)
             .await;
-        // A Flex refusal has its own fallback, the standard tier after
+        // INVARIANT: A Flex refusal has its own fallback, the standard tier after
         // [`FLEX_TRIES`], so it says nothing about whether the model is up.
         let flex_refused = tier.is_some()
             && matches!(&fitted, Err(LineError::CallFailed(e)) if crate::llm::is_capacity_error(e));
@@ -1621,9 +1486,6 @@ impl Compactor {
                 Ok((line, model.model))
             }
             Err(LineError::SpendCapped(cap)) => {
-                // Holds are already observed by the metered call service.
-                // A ChatGPT plan refusal is adapted here without changing its
-                // interactive pause contract.
                 if cap.provider == crate::llm::ProviderKind::ChatGptPlan {
                     crate::engine::model_call::spend_cap::failed(&self.bus, &cap).await;
                 }
@@ -1667,7 +1529,6 @@ impl Compactor {
         }
     }
 
-    /// How many Flex calls in a row `node` had refused for capacity.
     fn flex_refused(&self, node: (SummaryScope, NodeAddr)) -> u32 {
         self.flex_refusals
             .lock()
@@ -1678,20 +1539,17 @@ impl Compactor {
     }
 }
 
-/// Which scopes a worker takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Take {
     Any,
-    /// Only a scope a live event marked.
     UrgentOnly,
 }
 
-/// Whether the running backfill owes `scope`.
 fn owed_in(q: &Queue, scope: SummaryScope) -> bool {
     q.backfill.as_ref().is_some_and(|b| b.owed.contains(&scope))
 }
 
-/// Whether queued `scope` drains as urgent. The workspace drain the backfill
+/// INVARIANT: Whether queued `scope` drains as urgent. The workspace drain the backfill
 /// still owes never does, though a live event marked it: it holds up to
 /// [`MAX_LIMIT`] calls of history, and urgent ones would starve every other
 /// call in the lane.
@@ -1700,8 +1558,6 @@ fn urgency(q: &Queue, scope: SummaryScope) -> bool {
     q.urgent.contains(&scope) && !backfilling
 }
 
-/// A scope being drained is only flagged, so its drain runs again once it
-/// ends: two drains of one scope must never overlap.
 fn mark_dirty_in(q: &mut Queue, scope: SummaryScope, urgent: bool) {
     match q.draining.get_mut(&scope) {
         Some(redirty) => *redirty = true,
@@ -1727,7 +1583,7 @@ fn enqueue(q: &mut Queue, scope: SummaryScope, urgent: bool) {
     }
 }
 
-/// Why [`fit_line`] gave no line. The breaker counts only a failed call: an
+/// INVARIANT: Why [`fit_line`] gave no line. The breaker counts only a failed call: an
 /// empty line means the provider answered.
 enum LineError {
     SpendCapped(crate::llm::spend_cap::SpendCapReached),
@@ -1735,7 +1591,7 @@ enum LineError {
     Empty,
 }
 
-/// Ask for a line until it fits, in one conversation (OptChat §4). After
+/// INVARIANT: Ask for a line until it fits, in one conversation (OptChat §4). After
 /// [`TRIES`] answers the shortest wins, a few bytes over at worst: the size is
 /// a target nothing downstream relies on.
 ///
@@ -1771,9 +1627,10 @@ async fn fit_line(
             if let Some(cap) = e.downcast_ref::<crate::llm::spend_cap::SpendCapReached>() {
                 LineError::SpendCapped(cap.clone())
             } else if e
-                .downcast_ref::<crate::llm::chatgpt_plan::ChatGptPlanError>()
+                .downcast_ref::<crate::llm::chatgpt_plan_error::ChatGptPlanError>()
                 .is_some_and(|error| {
-                    error.failure == crate::llm::chatgpt_plan::ChatGptPlanFailure::LimitReached
+                    error.failure
+                        == crate::llm::chatgpt_plan_error::ChatGptPlanFailure::LimitReached
                 })
             {
                 LineError::SpendCapped(crate::llm::spend_cap::SpendCapReached {
@@ -1816,16 +1673,12 @@ async fn fit_line(
         .expect("at least one try"))
 }
 
-/// What one node's model calls cost: every round's tokens summed, and the
-/// tier the provider says served them.
 #[derive(Default)]
 struct Spent {
     tokens: Tokens,
     served_tier: Option<ServiceTier>,
 }
 
-/// The raw lines of a thread's entries before `end`, newest first until
-/// [`RAW_CONTEXT_BYTES`], returned oldest first.
 fn raw_context(entries: &[LogEntry], end: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut bytes = 0;
@@ -1845,8 +1698,6 @@ fn raw_context(entries: &[LogEntry], end: usize) -> Vec<String> {
 /// entry kind tags in verbatim nodes").
 const RETIRED_TAGS: &[&str] = &["user: ", "talk: ", "tool: ", "echo: ", "work: "];
 
-/// Whether a node no model wrote may hold a retired kind tag: a leaf's own,
-/// or one of a workspace turn's lines. An artifact's content is not tagged.
 fn carries_retired_tag(text: &str) -> bool {
     let artifact = format!("{}: ", EntryKind::Artifact.as_str());
     !text.starts_with(&artifact)
@@ -1855,8 +1706,6 @@ fn carries_retired_tag(text: &str) -> bool {
             .any(|line| RETIRED_TAGS.iter().any(|tag| line.starts_with(tag)))
 }
 
-/// Whether a message holds a prompt an agent or the engine sent, which a
-/// retired tag credited to the user.
 fn names_another_sender(message: &str) -> bool {
     let tags = [ActorMode::Agent, ActorMode::Engine]
         .map(|mode| format!("{}: ", EntryKind::Prompt(mode).as_str()));
@@ -1865,7 +1714,6 @@ fn names_another_sender(message: &str) -> bool {
         .any(|line| tags.iter().any(|tag| line.starts_with(tag.as_str())))
 }
 
-/// `node` and every stored merge above it.
 fn with_ancestors(node: NodeAddr, nodes: &HashMap<NodeAddr, StoredNode>) -> Vec<NodeAddr> {
     let mut out = vec![node];
     let mut span = 2 * node.span;
@@ -1882,7 +1730,6 @@ fn with_ancestors(node: NodeAddr, nodes: &HashMap<NodeAddr, StoredNode>) -> Vec<
     }
 }
 
-/// A workspace turn leaf's message: the thread's title, then the turn's lines.
 fn turn_message(title: &str, lines: Option<&[String]>) -> String {
     let body = match lines {
         Some(lines) if !lines.is_empty() => lines.join("\n"),
@@ -1891,19 +1738,14 @@ fn turn_message(title: &str, lines: Option<&[String]>) -> String {
     format!("{}: [{title}]\n{body}", EntryKind::Turn.as_str())
 }
 
-/// One tree's log, as the build loop sees it.
 #[async_trait::async_trait]
 trait TreeSource: Send + Sync {
     fn len(&self) -> u64;
 
-    /// Whether a leaf reads the leaves before it, and so waits on them.
     fn leaf_order(&self) -> LeafOrder;
 
-    /// What leaf `index` compresses.
     async fn leaf(&self, index: u64) -> Result<LeafInput, BoxError>;
 
-    /// The thread a node's model call is recorded on, for token accounting.
-    /// `None` records it on the home thread.
     fn capture_thread(&self, addr: NodeAddr) -> Option<Uuid>;
 }
 
@@ -1940,19 +1782,14 @@ impl TreeSource for ThreadSource<'_> {
 struct WorkspaceSource<'a> {
     compactor: &'a Compactor,
     leaves: &'a [WorkspaceLeaf],
-    /// Threads read during this drain. Consecutive turn leaves are often one
-    /// conversation, and each would otherwise reload it. `None` caches a
-    /// thread that is out of scope or gone.
     threads: Mutex<HashMap<Uuid, Option<Arc<ThreadSnapshot>>>>,
 }
 
-/// One thread's log, as a workspace drain read it.
 struct ThreadSnapshot {
     title: String,
     log: log::ThreadLog,
 }
 
-/// Threads a workspace drain keeps at once.
 const THREAD_CACHE: usize = 64;
 
 impl<'a> WorkspaceSource<'a> {
@@ -1998,7 +1835,7 @@ impl TreeSource for WorkspaceSource<'_> {
         LeafOrder::Any
     }
 
-    /// A turn leaf compresses that turn's entries as raw lines, and reads the
+    /// INVARIANT: A turn leaf compresses that turn's entries as raw lines, and reads the
     /// thread's earlier entries the same way as context. It reads no summary
     /// line, so it never waits on a tree and lands the same whichever scope
     /// built first. It never reads another thread, so a delete leaves no line
@@ -2055,8 +1892,6 @@ impl TreeSource for WorkspaceSource<'_> {
         ))
     }
 
-    /// A node is recorded on the newest thread inside it: a turn's own, or an
-    /// artifact's writer. A stretch with neither records on the home thread.
     fn capture_thread(&self, addr: NodeAddr) -> Option<Uuid> {
         self.leaves[addr.start as usize..addr.end() as usize]
             .iter()

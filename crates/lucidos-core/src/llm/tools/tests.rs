@@ -1177,6 +1177,7 @@ const FROZEN_WIRE_ORDER: &[&str] = &[
     "mcp",
     "plugins",
     "widgets",
+    "terminal_suggestions",
     "navigate_ui",
     "save_thread_image",
     "view_image",

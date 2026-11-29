@@ -5,18 +5,16 @@ use crate::llm::tool_names as tn;
 use serde_json::json;
 
 fn coding_agent_effort_vocabulary() -> Vec<&'static str> {
-    let offered = |agent| {
-        crate::llm::coding_agent_models::coding_agent_reasoning_effort_options(agent)
-            .iter()
-            .map(|o| o.value.as_str())
-            .collect::<Vec<_>>()
-    };
-    let claude = offered(crate::engine::thread_events::CodingAgent::ClaudeCode);
-    let codex = offered(crate::engine::thread_events::CodingAgent::Codex);
     crate::llm::EFFORT_LADDER
         .iter()
         .copied()
-        .filter(|tier| claude.contains(tier) || codex.contains(tier))
+        .filter(|tier| {
+            CodingAgent::ALL.into_iter().any(|agent| {
+                crate::llm::coding_agent_models::coding_agent_reasoning_effort_options(agent)
+                    .iter()
+                    .any(|option| option.value == *tier)
+            })
+        })
         .collect()
 }
 
@@ -28,11 +26,19 @@ fn wake_mode_property() -> serde_json::Value {
     })
 }
 
+fn hook_args_property() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "additionalProperties": { "type": "string" },
+        "description": "Declared event hook argument names and their selected values in the target workspace."
+    })
+}
+
 pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: tn::RUN_THREAD.to_string(),
-            description: "Start a new Lucidos thread for a non-code subtask (research, analysis, drafting). For code, use run_coding_agent. It runs its own agentic loop with full tool access, and with the default relation=\"child\" reports back to THIS thread, so you never poll. Spawn several in parallel and each reports back independently. Review what comes back before acting on it, and re-spawn if it is incomplete.".to_string(),
+            description: "Start a thread for research, analysis, or drafting with full tool access. For code use run_coding_agent. Parallel child threads each report here. Wait for the report and review it before acting. Re-spawn if incomplete.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -50,6 +56,7 @@ pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
                         "description": "'child' (default): it reports to this thread. 'top': no report, cheaper when you will not act on the result. ('sub' is an alias.)"
                     },
                     "wake_mode": wake_mode_property(),
+                    "hook_args": hook_args_property(),
                     "model": {
                         "type": "string",
                         "description": "Model id; with reasoning_effort, a Lucidos Agent rung, else REFUSED. Omit to run on this turn's model. Routine: lower; hard: higher."
@@ -65,7 +72,7 @@ pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: tn::RUN_CODING_AGENT.to_string(),
-            description: "Run a coding agent to edit source code: Lucidos itself, an installed app, or a registered repo. ONLY when the user explicitly asks to modify code, never for workspace work the native tools cover. Spawning returns immediately and the ack is NOT a result: read the child's final response text for pass/fail before acting on it or reporting.\n\nPick `folder` first, asking which one if it is ambiguous. Omitting it means Lucidos itself, AVAILABLE ONLY on an install whose engine was launched from a Lucidos source checkout: the system prompt's \"WHAT A CODING AGENT CAN EDIT ON THIS INSTALL\" section says which. load_knowhow('system-knowhow/coding-agent-events') for the folder table and cross-workspace.".to_string(),
+            description: "Edit Lucidos, an app or a registered repo at the user's explicit request. Use native tools for workspace work. Read child reports before acting or reporting.\n\nPick `folder` first. Ask if ambiguous. Omit it to edit Lucidos, AVAILABLE ONLY when the target engine launched from a Lucidos source checkout. See WHAT A CODING AGENT CAN EDIT ON THIS INSTALL. load_knowhow('system-knowhow/coding-agent-events') for folder and cross-workspace rules.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -75,8 +82,8 @@ pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
                     },
                     "coding_agent": {
                         "type": "string",
-                        "enum": CodingAgent::ALL.map(CodingAgent::as_str),
-                        "description": "Omit for the installed agent, Claude Code first."
+                        "enum": CodingAgent::WIRE_VALUES,
+                        "description": "Pass the user's backend choice. Default: installed agent locally (Claude Code first), Claude Code across workspaces."
                     },
                     "folder": {
                         "type": "string",
@@ -84,7 +91,7 @@ pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
                     },
                     "workspace": {
                         "type": "string",
-                        "description": "Basename of a workspace on THIS install; omit for this one. Needs `relation=\"top\"`; resolves `folder` there. Another install: `lucidos spawn-thread --to <absolute path>`."
+                        "description": "Workspace basename or `<workspace-slug>@<pairing>`. Omit to stay here. Needs `relation=\"top\"`. Resolves `folder` there."
                     },
                     // INVARIANT: No `allowed_tools` and no `append_system_prompt` here, on
                     // purpose. Both were declared for a year and neither ever
@@ -100,7 +107,7 @@ pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
                     // chat request. The spawn validates against the live picker.
                     "model": {
                         "type": "string",
-                        "description": "A picker id or a thread's reported model. With reasoning_effort, one rung of the backend's intelligence ladder; an off-ladder pick is REFUSED, listing the rungs. Omit both if unsure. Settled: lower; hard: higher."
+                        "description": "Pass the user's model choice (picker ID, unique shorthand or label). With reasoning_effort it must match a backend ladder rung. Otherwise omit when unsure. Settled: lower; hard: higher."
                     },
                     "reasoning_effort": {
                         "type": "string",
@@ -110,7 +117,7 @@ pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
                     "images": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Conversation images to forward, e.g. [\"thread:1\"], 1-based. Omit for the current message's; `[]` none."
+                        "description": "Local conversation images, e.g. [\"thread:1\"]. Omit for current images; `[]` none. CLI for paired images."
                     },
                     "title": {
                         "type": "string",
@@ -121,7 +128,8 @@ pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
                         "enum": ["child", "top"],
                         "description": "'child' (default): it reports to this thread when its session ends. 'top': no report, cheaper when you will not act on the result; the only form a cross-workspace spawn accepts. ('sub' is an alias.)"
                     },
-                    "wake_mode": wake_mode_property()
+                    "wake_mode": wake_mode_property(),
+                    "hook_args": hook_args_property()
                 },
                 "required": ["prompt"]
             }),
@@ -190,7 +198,7 @@ mod tests {
         assert_eq!(coding_agent["type"], "string");
         assert_eq!(
             coding_agent["enum"],
-            serde_json::json!(["claude-code", "codex"])
+            serde_json::json!(CodingAgent::WIRE_VALUES)
         );
     }
 
@@ -371,9 +379,9 @@ mod tests {
             .expect("run_coding_agent tool must be registered");
 
         assert!(
-            run_coding_agent
-                .description
-                .contains("AVAILABLE ONLY on an install whose engine was launched from a Lucidos source checkout"),
+            run_coding_agent.description.contains(
+                "AVAILABLE ONLY when the target engine launched from a Lucidos source checkout"
+            ),
             "the description's omit-`folder` bullet must state the precondition:\n{}",
             run_coding_agent.description
         );
@@ -417,10 +425,7 @@ mod tests {
     #[test]
     fn the_effort_enum_is_the_union_of_what_the_backends_offer() {
         let vocabulary = coding_agent_effort_vocabulary();
-        for agent in [
-            crate::engine::thread_events::CodingAgent::ClaudeCode,
-            crate::engine::thread_events::CodingAgent::Codex,
-        ] {
+        for agent in CodingAgent::ALL {
             for option in
                 crate::llm::coding_agent_models::coding_agent_reasoning_effort_options(agent)
             {

@@ -1,7 +1,3 @@
-//! A tool result of a call issued before a question does not unpark the
-//! thread: the agent is still blocked on the question (ADR 0583). Only the
-//! question's own result may move the status off `waiting_for_user_answer`.
-
 use super::*;
 use crate::runtime::CodingAgent;
 
@@ -60,6 +56,7 @@ async fn emit_question(bus: &EventBus, thread_id: Uuid) {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: codex_meta(),
     })
@@ -109,9 +106,6 @@ async fn read_status(pool: &PgPool, thread_id: Uuid) -> String {
         .unwrap()
 }
 
-/// The observed stuck state: a command started, the agent asked, then the
-/// command finished. Both hang watchdogs spare a park only when the status
-/// reads it, so `running` here also let them kill the waiting session.
 #[tokio::test]
 async fn a_late_result_of_an_earlier_call_keeps_the_thread_waiting() {
     let (pool, db_name) = setup_test_db().await;
@@ -160,8 +154,6 @@ async fn a_late_result_keeps_a_permission_park() {
     teardown_test_db(&db_name).await;
 }
 
-/// An earlier question's own result cannot end a later permission park: only
-/// the event that set the park decides what ends it.
 #[tokio::test]
 async fn an_earlier_questions_result_keeps_a_later_permission_park() {
     let (pool, db_name) = setup_test_db().await;
@@ -184,8 +176,6 @@ async fn an_earlier_questions_result_keeps_a_later_permission_park() {
     teardown_test_db(&db_name).await;
 }
 
-/// Claude Code records the rejection of an Esc'd `AskUserQuestion` as the
-/// question's own result, which ends the park (ADR 0583).
 #[tokio::test]
 async fn the_questions_own_result_ends_the_park() {
     let (pool, db_name) = setup_test_db().await;

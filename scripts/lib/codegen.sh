@@ -36,6 +36,8 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-engine
     crates/lucidos-engine-bin
     crates/lucidos-engine-boot
+    crates/lucidos-llm-providers
+    crates/lucidos-runtime
     crates/lucidos-cli
     crates/lucidos-installs
     crates/lucidos-update-channel
@@ -49,6 +51,7 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-home
     crates/lucidos-local-token
     crates/lucidos-loopback-ca
+    crates/lucidos-loopback-listener
     crates/lucidos-owner-lock
     crates/lucidos-pg-url
     crates/lucidos-secret-store

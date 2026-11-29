@@ -87,7 +87,14 @@ describe('resyncLoadedThreads', () => {
     ]);
     focusedThreadId.value = 'thread-c';
 
-    await resyncLoadedThreads();
+    let finishRead!: () => void;
+    refreshThreadList.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    const resync = resyncLoadedThreads();
+
+    expect(markLoadedThreadsStale).toHaveBeenCalledBefore(refreshThreadList);
+    expect(refreshThreadEvents).not.toHaveBeenCalled();
+    finishRead();
+    await resync;
 
     expect(refreshThreadList).toHaveBeenCalledTimes(1);
     expect(markLoadedThreadsStale).toHaveBeenCalledTimes(1);

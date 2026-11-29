@@ -8,6 +8,8 @@ use futures::StreamExt;
 use serde::Serialize;
 use std::time::Duration;
 
+pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+
 pub const ANTHROPIC_BETA_1M_CONTEXT: &str = "context-1m-2025-08-07";
 
 /// INVARIANT: Beta flag that makes `thinking.display: "updates"` a legal value. Sent as an
@@ -22,7 +24,7 @@ pub(crate) const DISPLAY_PROGRESS_UPDATES: &str = "updates";
 /// Read off the request, so the parser shows thinking text only when the
 /// request asked for progress updates: anywhere else that text is reasoning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ThinkingDisplay {
+pub enum ThinkingDisplay {
     Hidden,
     ProgressUpdates,
 }
@@ -377,7 +379,7 @@ pub fn build_claude_request(
     (request, header_betas)
 }
 
-pub(crate) async fn parse_claude_stream(
+pub async fn parse_claude_stream(
     response: reqwest::Response,
     on_token: &Option<TokenCallback>,
     display: ThinkingDisplay,
@@ -827,9 +829,9 @@ fn process_sse_data(
     Ok(None)
 }
 
-pub(crate) const MAX_CACHE_BREAKPOINTS: usize = 4;
+pub const MAX_CACHE_BREAKPOINTS: usize = 4;
 
-pub(crate) fn ephemeral_cache_marker() -> serde_json::Value {
+pub fn ephemeral_cache_marker() -> serde_json::Value {
     serde_json::json!({"type": "ephemeral"})
 }
 
@@ -951,7 +953,7 @@ pub struct ClaudeRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ClaudeTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) thinking: Option<ClaudeThinking>,
+    pub thinking: Option<ClaudeThinking>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_config: Option<ClaudeOutputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -970,11 +972,11 @@ pub(crate) struct ClaudeToolChoice {
 }
 
 impl ClaudeRequest {
-    pub(crate) fn thinking_display(&self) -> ThinkingDisplay {
+    pub fn thinking_display(&self) -> ThinkingDisplay {
         ThinkingDisplay::of(self.thinking.as_ref())
     }
 
-    pub(crate) fn force_tool(&mut self, tool: &str, model: &str) -> Result<(), String> {
+    pub fn force_tool(&mut self, tool: &str, model: &str) -> Result<(), String> {
         let (base_model, _) = parse_context_suffix(model);
         if thinking_mode(base_model) == Some(ThinkingMode::AlwaysOn) {
             return Err(format!(
@@ -1004,7 +1006,7 @@ impl ThinkingDisplay {
 }
 
 #[derive(Clone, Serialize)]
-pub(crate) struct ClaudeThinking {
+pub struct ClaudeThinking {
     #[serde(rename = "type")]
     pub thinking_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1057,7 +1059,7 @@ pub(crate) enum AccumulatedBlock {
 }
 
 #[derive(Default)]
-pub(crate) struct TurnMeta {
+pub struct TurnMeta {
     pub stop_reason: Option<String>,
     pub output_tokens: Option<u32>,
     pub input_tokens: Option<u32>,
@@ -1243,6 +1245,7 @@ mod tests {
         for (id, mode) in [
             ("claude-opus-4-7", ThinkingMode::OffByDefault),
             ("claude-opus-4-8", ThinkingMode::OffByDefault),
+            ("claude-opus-4.8", ThinkingMode::OffByDefault),
             ("claude-opus-5", ThinkingMode::OnByDefault),
             ("claude-opus-5[1m]", ThinkingMode::OnByDefault),
             ("claude-sonnet-5", ThinkingMode::OnByDefault),
@@ -1269,8 +1272,10 @@ mod tests {
         for id in [
             "claude-opus-5-5",
             "claude-opus-5-5[1m]",
+            "claude-opus-5.5",
             "claude-sonnet-5-5",
             "claude-sonnet-5-5[1m]",
+            "claude-sonnet-5.5",
             "claude-fable-5",
             "claude-fable-5-1",
             "claude-fable-5-2",
@@ -1366,10 +1371,11 @@ mod tests {
 
     const HAIKU_4_5_MAX_OUTPUT_TOKENS: u32 = 64_000;
 
-    const HAIKU_4_5_IDS: [&str; 3] = [
+    const HAIKU_4_5_IDS: [&str; 4] = [
         "claude-haiku-4-5",
         "claude-haiku-4-5-20251001",
         "claude-haiku-4-5@20251001",
+        "claude-haiku-4.5",
     ];
 
     #[test]

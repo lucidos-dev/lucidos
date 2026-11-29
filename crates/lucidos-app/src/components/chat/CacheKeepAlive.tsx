@@ -43,6 +43,7 @@ function rereadWhat(contextTokens: number): string {
 }
 
 const NOT_KEPT_REASON: Record<CacheKeepAliveNotKeptReason, string> = {
+  pi: 'Pi sessions get no keep-alive.',
   codex: 'Codex sessions get no keep-alive: their cache cannot be kept warm this way.',
   off: 'The cache keep-alive is off.',
   no_wake_children: 'These sub-threads finish without waking this thread, so nothing would read a warm cache.',

@@ -6,7 +6,7 @@ import { openFilePreview } from './artifacts';
 import { resolveFileTarget } from './fileTarget';
 
 import { navigateToTrigger } from './triggers';
-import { focusThread, focusThreadOrBootstrap } from './threads';
+import { focusThread, focusThreadOrBootstrap, focusNotificationThread } from './threads';
 import { isForThisDevice, type DeviceScopeActor } from './device-scope';
 import { formatThreadLabel } from './thread-label';
 import { pushNavState } from './navigation';
@@ -18,7 +18,7 @@ import { openRepoFileLink } from './repoFileLink';
 import { revealDashboard } from './dashboardNav';
 import { fileFindScope, requestFind } from './find-request';
 
-import { showToast, dismissToast, repositories, focusedThreadId, pluginScrollTarget, setPluginsInstalledOnly, parseRepoPath, normalizeLineRange, selectedLines, lineScrollTarget, filePreviewSource, SETTINGS_SUBVIEW_ITEMS, settingsSubviewLabel, aliasRetiredSettingsSubview, settingsLinkedFragment } from '../store';
+import { showToast, dismissToast, repositories, focusedThreadId, pluginScrollTarget, setPluginsInstalledOnly, parseRepoPath, normalizeLineRange, selectedLines, lineScrollTarget, filePreviewSource, SETTINGS_SUBVIEW_ITEMS, settingsSubviewLabel, aliasRetiredSettingsSubview, settingsLinkView, settingsLinkedFragment } from '../store';
 import type { SettingsNavKey } from '../store';
 import type { MenuItem } from '../types';
 
@@ -115,7 +115,9 @@ export function handleNavigationRequest(nav: {
 }, opts?: {
   source?: string;
   find?: string;
+  notificationSignal?: AbortSignal;
 }): Promise<unknown> | void {
+  if (opts?.notificationSignal?.aborted) return;
   const navAppId = nav.app_id;
   switch (nav.target) {
     case 'dashboard':
@@ -145,7 +147,8 @@ export function handleNavigationRequest(nav: {
         switchMenuItem('settings');
         break;
       }
-      const view = aliasRetiredSettingsSubview(nav.settings_view);
+      const named = aliasRetiredSettingsSubview(nav.settings_view);
+      const view = nav.fragment ? settingsLinkView(named, nav.fragment) : named;
       if (isRenderableSettingsView(view)) {
         openSettingsSubview(view as SettingsNavKey);
         if (nav.fragment) settingsLinkedFragment.value = nav.fragment;
@@ -161,7 +164,9 @@ export function handleNavigationRequest(nav: {
         showToast('Navigation target missing app_id', 'error');
         break;
       }
-      return openAppById(navAppId, opts?.source, nav.fragment);
+      return opts?.notificationSignal
+        ? openAppById(navAppId, opts.source, nav.fragment, opts.notificationSignal)
+        : openAppById(navAppId, opts?.source, nav.fragment);
     case 'file': {
       if (!nav.file_path) {
         showToast('Navigation target missing file_path', 'error');
@@ -170,7 +175,10 @@ export function handleNavigationRequest(nav: {
       const { path: filePath, range } = resolveFileTarget(nav.file_path, nav.line, nav.line_end);
       const repoLocator = parseRepoPath(filePath);
       if (repoLocator && isUnknownRepositoryId(repoLocator.repoId)) {
-        return openRepoFileLink({ locator: repoLocator, line: nav.line, lineEnd: nav.line_end }, opts?.source);
+        const target = { locator: repoLocator, line: nav.line, lineEnd: nav.line_end };
+        return opts?.notificationSignal
+          ? openRepoFileLink(target, opts.source, undefined, opts.notificationSignal)
+          : openRepoFileLink(target, opts?.source);
       }
       if (!openEncodedRepoFilePreview(filePath)) openFilePreview(filePath);
       if (range) {
@@ -186,13 +194,18 @@ export function handleNavigationRequest(nav: {
         showToast('Navigation target missing trigger id', 'error');
         break;
       }
-      return navigateToTrigger(nav.id, opts?.source);
+      return opts?.notificationSignal
+        ? navigateToTrigger(nav.id, opts.source, opts.notificationSignal)
+        : navigateToTrigger(nav.id, opts?.source);
     case 'thread':
       if (!nav.id) {
         showToast('Navigation target missing thread id', 'error');
         break;
       }
       exitAppFullscreen();
+      if (opts?.notificationSignal) {
+        return focusNotificationThread(nav.id, nav.event_id, opts.source, opts.notificationSignal);
+      }
       focusThreadOrBootstrap(nav.id, {
         targetEventId: nav.event_id ?? null,
         source: opts?.source,
@@ -208,7 +221,7 @@ export function handleNavigationRequest(nav: {
       pushNavState();
       revealContentPane();
       break;
-    case 'new-chat': return navigateToNewChat(nav, opts?.source);
+    case 'new-chat': return navigateToNewChat(nav, opts?.source, opts?.notificationSignal);
     case 'url': return navigateToUrl(nav, opts?.source);
     default:
       showToast(`Unknown navigation target: ${nav.target}`, 'error');

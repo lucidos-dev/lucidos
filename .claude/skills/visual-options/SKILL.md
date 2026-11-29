@@ -97,6 +97,13 @@ has to line up with. Render inside the running app, in the workspace's theme.
   and measure the edges it must share with its neighbours
   (`getBoundingClientRect`). Do not trust your eyes alone.
 
+## Picks feed the plan
+
+Every pick lands in the implementation plan's *Visual Decisions* section. It
+carries the `artifacts/` link to the picked picture or live preview. `lucidos planned mark --plan` refuses an item without that link. Run
+this skill before you write the plan, so the plan records decisions rather
+than guesses.
+
 ## Approval before verification
 
 A visual change is approved one of two ways, and one is enough:

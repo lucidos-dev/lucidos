@@ -43,7 +43,7 @@ fn filters(
     ThreadSummaryFilters {
         status: StatusFilter::Any,
         sources: None,
-        parent: None,
+        parents: None,
         has_draft,
         change_state,
         limit: 1000,

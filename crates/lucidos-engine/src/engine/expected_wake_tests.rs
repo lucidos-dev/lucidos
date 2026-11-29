@@ -56,7 +56,6 @@ fn the_ack_names_the_span() {
     );
 }
 
-/// The event names the agent thread that stated it, and carries its payload.
 #[tokio::test]
 async fn an_agent_statement_records_wake_expected() {
     let (pool, db_name) = setup_test_db().await;

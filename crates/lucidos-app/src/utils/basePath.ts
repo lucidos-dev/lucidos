@@ -70,10 +70,10 @@ export function withBase(path: string): string {
 
 export const SCOPE_PATH: string = `${BASE_PATH}/`;
 
-const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 
 export function isWorkspaceSlug(segment: string): boolean {
-  return SLUG_RE.test(segment);
+  return segment.length <= 64 && SLUG_RE.test(segment);
 }
 
 function isRemoteGatewayName(name: string): boolean {
@@ -107,6 +107,13 @@ export function workspaceRouteUrlSegment(id: string): string {
 
 export const REMOTE_GATEWAY: string | null =
   WORKSPACE_ID === null ? null : (parseWorkspaceRoute(WORKSPACE_ID)?.gateway ?? null);
+
+export const REMOTE_PREFLIGHT_QUERY = 'preflight=1';
+
+export function clearRemotePreflightQuery(): void {
+  if (window.location.search !== `?${REMOTE_PREFLIGHT_QUERY}`) return;
+  window.history.replaceState(window.history.state, '', window.location.pathname + window.location.hash);
+}
 
 export function baseContextValidFor(workspaceId: string | null): boolean {
   return workspaceId === null || parseWorkspaceRoute(workspaceId) !== null;

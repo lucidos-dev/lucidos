@@ -11,7 +11,7 @@ import { step } from '../../../store/__tests__/fixtures';
 
 const TS = '2026-10-23T12:00:00Z';
 
-function makeThread(codingAgent: CodingAgent): ThreadState {
+function makeThread(codingAgent: CodingAgent, codingAgents?: CodingAgent[]): ThreadState {
   return {
     meta: {
       id: 't1',
@@ -38,6 +38,7 @@ function makeThread(codingAgent: CodingAgent): ThreadState {
       liveEventWaitCount: 0,
       liveEventWaits: [],
       codingAgent,
+      codingAgents,
     },
     events: new Map(),
     streamingBuffer: '',
@@ -88,8 +89,8 @@ afterEach(() => {
   host.remove();
 });
 
-function draw(exchanges: Exchange[], threadBackend: CodingAgent): void {
-  threadMap.value = new Map([['t1', makeThread(threadBackend)]]);
+function draw(exchanges: Exchange[], threadBackend: CodingAgent, codingAgents?: CodingAgent[]): void {
+  threadMap.value = new Map([['t1', makeThread(threadBackend, codingAgents)]]);
   act(() => { render(<div>{renderExchanges(exchanges, 't1', '')}</div>, host); });
 }
 
@@ -123,14 +124,20 @@ describe('a turn header names its own session backend', () => {
     expect(headers()).toEqual(['Codex', 'Codex']);
   });
 
-  it('falls back to the thread backend above a handoff whose session is not loaded', () => {
+  it('keeps earlier turns neutral when their session is not loaded', () => {
     draw([turn(1), turn(2, sessionStarted(2.1, 'claude-code', HANDOFF))], 'codex');
-    expect(headers()).toEqual(['Codex', 'Claude']);
+    expect(headers()).toEqual(['Coding agent', 'Claude']);
   });
 
-  it('reads a legacy session with no backend as Claude Code', () => {
+  it('keeps a session with no recorded backend neutral before a known handoff', () => {
     const legacy = step(1.1, { type: 'SessionStarted', session_id: '', created: TS, _eventId: 's-legacy' } as StoredEvent);
     draw([turn(1, legacy), turn(2, sessionStarted(2.1, 'codex', HANDOFF))], 'codex');
+    expect(headers()).toEqual(['Coding agent', 'Codex']);
+  });
+
+  it('uses recorded first-use history for a legacy session before a known handoff', () => {
+    const legacy = step(1.1, { type: 'SessionStarted', session_id: '', created: TS, _eventId: 's-legacy' });
+    draw([turn(1, legacy), turn(2, sessionStarted(2.1, 'codex', HANDOFF))], 'codex', ['claude-code', 'codex']);
     expect(headers()).toEqual(['Claude', 'Codex']);
   });
 });

@@ -80,7 +80,7 @@ pub(in crate::api) async fn request_thread_read(
         thread_uuid,
         decision,
         Some(actor),
-        parent_carries,
+        parent_carries.is_carried(),
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -89,7 +89,7 @@ pub(in crate::api) async fn request_thread_read(
             ReadDecision::Requested => "requested",
             ReadDecision::NotRequested => "not-requested",
         },
-        "message": decision.ack(),
+        "message": decision.ack(parent_carries.is_integrated()),
     })))
 }
 

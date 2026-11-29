@@ -12,7 +12,7 @@ use crate::test_support::{
 fn allow(event_type: &str) -> HookVerdict {
     let mut payload = Map::new();
     payload.insert("summary".into(), json!("Noted"));
-    HookVerdict::Allowed(vec![ReturnedEvent {
+    HookVerdict::allowed(vec![ReturnedEvent {
         event_type: event_type.into(),
         payload,
     }])
@@ -245,7 +245,7 @@ async fn no_hook_is_asked_about_an_event_a_hook_caused() {
 async fn only_a_threads_first_message_is_asked() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let asker = FakeHookAsker::new(HookVerdict::Allowed(Vec::new()));
+    let asker = FakeHookAsker::new(HookVerdict::allowed(Vec::new()));
     bus.install_event_hook_asker(asker.clone()).await.unwrap();
     arm_hook(&bus, "gate", "MessageReceived").await;
 
@@ -277,7 +277,7 @@ async fn a_hook_runs_outside_every_transaction() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let hold = Arc::new(Notify::new());
-    let asker = FakeHookAsker::held(HookVerdict::Allowed(Vec::new()), Some(hold.clone()));
+    let asker = FakeHookAsker::held(HookVerdict::allowed(Vec::new()), Some(hold.clone()));
     bus.install_event_hook_asker(asker.clone()).await.unwrap();
     arm_hook(&bus, "slow", "ChangeApplyRequested").await;
 
@@ -395,6 +395,208 @@ async fn an_arming_event_refreshes_the_armed_hooks() {
         .ask_hooks(Uuid::new_v4(), &apply_requested(), &EventMeta::NONE)
         .await;
     assert!(asked.is_ok(), "{asked:?}");
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn needs_input_only_records_a_refusal_when_nobody_can_answer() {
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    bus.install_event_hook_asker(FakeHookAsker::new(HookVerdict::NeedsInput {
+        argument: "ticket".into(),
+        label: "Ticket".into(),
+        create_label: None,
+        choices_timeout_secs: 10,
+        choices: Vec::new(),
+    }))
+    .await
+    .unwrap();
+    arm_hook(&bus, "gate", "MessageReceived").await;
+    let thread = Uuid::new_v4();
+    let event = message_received("start");
+    let args = HookArgs::new();
+
+    let request = bus
+        .ask_start_hooks(thread, &event, &EventMeta::NONE, &args, true)
+        .await
+        .unwrap_err()
+        .input
+        .unwrap();
+    assert_eq!(request.argument, "ticket");
+    assert_eq!(rows_of(&pool, "EventHookRefused").await, 0);
+    assert_eq!(rows_of(&pool, "MessageReceived").await, 0);
+
+    let refusal = bus
+        .ask_hooks(thread, &event, &EventMeta::NONE)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.cause, RefusalCause::MissingInput);
+    assert!(refusal.input.is_none());
+    assert_eq!(rows_of(&pool, "EventHookRefused").await, 1);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_remote_start_that_still_needs_permission_runs_no_hook() {
+    use crate::engine::thread_events::{ActorMode, RemoteStartAsk};
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let asker = FakeHookAsker::new(allow("TicketLinked"));
+    bus.install_event_hook_asker(asker.clone()).await.unwrap();
+    arm_hook(&bus, "gate", "MessageReceived").await;
+    let thread = Uuid::new_v4();
+    let event = message_received("start");
+    let meta = EventMeta {
+        actor: Some(MessageOrigin::Workspace {
+            workspace: "source".into(),
+            caller_gateway: None,
+            routing_gateway: None,
+            thread_id: None,
+            event_id: None,
+            user_agent: None,
+            mode: ActorMode::Agent,
+            verdict: None,
+            remote_start: Some(Box::new(RemoteStartAsk {
+                pairing_id: "pairing".into(),
+                pairing_label: "Source".into(),
+            })),
+        }),
+        ..EventMeta::NONE
+    };
+    let args = HookArgs::new();
+    let preflight = bus
+        .ask_start_hooks(thread, &event, &meta, &args, true)
+        .await
+        .unwrap_err();
+    assert!(preflight.input.is_none());
+    assert!(preflight.reason.contains("from the receiving workspace"));
+    assert!(bus.ask_hooks(thread, &event, &meta).await.is_err());
+    assert!(asker.asked().is_empty());
+    assert_eq!(rows_of(&pool, "TicketLinked").await, 0);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_refused_child_start_files_a_failure_on_the_parent() {
+    use crate::engine::thread_events::{ChildCompletionStatus, WakeMode};
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let parent = crate::test_support::seed_chat_thread(&bus, "parent").await;
+    bus.install_event_hook_asker(FakeHookAsker::new(hook_refuses("Choose a ticket.")))
+        .await
+        .unwrap();
+    arm_hook(&bus, "gate", "MessageReceived").await;
+    let child = Uuid::new_v4();
+    let mut event = message_received("child");
+    let ThreadEvent::MessageReceived {
+        parent_thread_id,
+        wake_mode,
+        ..
+    } = &mut event
+    else {
+        unreachable!();
+    };
+    *parent_thread_id = Some(parent);
+    *wake_mode = Some(WakeMode::NoWake);
+    assert!(bus
+        .ask_hooks(child, &event, &EventMeta::NONE)
+        .await
+        .is_err());
+
+    let payload: Value = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE thread_id = $1 AND event_type = 'ChildReportFiled'",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["child_thread_id"], json!(child));
+    assert_eq!(payload["status"], json!(ChildCompletionStatus::Failure));
+    assert!(payload["summary"]
+        .as_str()
+        .unwrap()
+        .contains("Choose a ticket."));
+    assert_eq!(rows_of(&pool, "MessageReceived").await, 1);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn creation_returns_events_only_with_the_reasked_start() {
+    use crate::core::event_hooks::{hook_creation_key, HookChoice};
+
+    struct CreationHook;
+    #[async_trait::async_trait]
+    impl EventHookAsker for CreationHook {
+        async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict {
+            if let Some(title) = ask.arguments.get(&hook_creation_key("gate", "ticket")) {
+                return HookVerdict::allowed(vec![
+                    ReturnedEvent {
+                        event_type: "TicketCreated".into(),
+                        payload: Map::from_iter([("title".into(), json!(title))]),
+                    },
+                    ReturnedEvent {
+                        event_type: "TicketLinked".into(),
+                        payload: Map::from_iter([(
+                            "thread_id".into(),
+                            ask.pending.payload["thread_id"].clone(),
+                        )]),
+                    },
+                ]);
+            }
+            HookVerdict::NeedsInput {
+                argument: "ticket".into(),
+                label: "Ticket".into(),
+                create_label: Some("Ticket title".into()),
+                choices_timeout_secs: 10,
+                choices: vec![HookChoice {
+                    value: "TK-1".into(),
+                    label: "Existing ticket".into(),
+                    description: None,
+                    create: false,
+                }],
+            }
+        }
+    }
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    bus.install_event_hook_asker(Arc::new(CreationHook))
+        .await
+        .unwrap();
+    arm_hook(&bus, "gate", "MessageReceived").await;
+    let thread = Uuid::new_v4();
+    let event = message_received("start");
+    let meta = EventMeta::NONE;
+    let input = bus
+        .ask_start_hooks(thread, &event, &meta, &HookArgs::new(), true)
+        .await
+        .unwrap_err()
+        .input
+        .unwrap();
+    assert_eq!(input.choices[0].value, "TK-1");
+    assert_eq!(rows_of(&pool, "TicketCreated").await, 0);
+    let args = HookArgs::from([(hook_creation_key("gate", "ticket"), "New ticket".into())]);
+    let asked = bus
+        .ask_hooks_with_args(thread, &event, &meta, &args)
+        .await
+        .unwrap();
+    bus.emit_asked(asked, thread, event, meta)
+        .await
+        .unwrap()
+        .unwrap();
+    for event_type in ["TicketCreated", "TicketLinked", "MessageReceived"] {
+        assert_eq!(rows_of(&pool, event_type).await, 1, "{event_type}");
+    }
 
     pool.close().await;
     teardown_test_db(&db).await;

@@ -195,7 +195,7 @@ impl GiveUpRule {
 /// [`decide`] and [`status`] both read it (I3). A parked wait follows its
 /// [`ParkedCap`]: no model can estimate when a person answers.
 fn plan(c: &Candidate, rule: GiveUpRule) -> Option<Plan> {
-    if c.agent == Agent::Codex || matches!(rule, GiveUpRule::Off) {
+    if c.agent.wait_agent().is_none() || matches!(rule, GiveUpRule::Off) {
         return None;
     }
     let lifetime = c.cache_ttl.lifetime()?;
@@ -330,15 +330,26 @@ pub(super) enum Agent {
     ClaudeCode,
     /// Never beaten (ADR 0470).
     Codex,
+    Pi,
     /// The Lucidos Agent, with what the engine remembers of its last request.
     Lucidos(Remembered),
 }
 
 impl Agent {
+    fn from_stored_backend(value: Option<&str>) -> Result<Self, sqlx::Error> {
+        Ok(
+            match CodingAgent::parse_stored(value).map_err(sqlx::Error::Protocol)? {
+                CodingAgent::ClaudeCode => Self::ClaudeCode,
+                CodingAgent::Codex => Self::Codex,
+                CodingAgent::Pi => Self::Pi,
+            },
+        )
+    }
+
     fn beat_start(self) -> BeatStart {
         match self {
             Self::Lucidos(_) => BeatStart::Direct,
-            Self::ClaudeCode | Self::Codex => BeatStart::Cold,
+            Self::ClaudeCode | Self::Codex | Self::Pi => BeatStart::Cold,
         }
     }
 
@@ -346,7 +357,7 @@ impl Agent {
         match self {
             Self::ClaudeCode => Some(WaitAgent::ClaudeCode),
             Self::Lucidos(_) => Some(WaitAgent::Lucidos),
-            Self::Codex => None,
+            Self::Codex | Self::Pi => None,
         }
     }
 }
@@ -458,6 +469,7 @@ pub(super) enum PrefillCut {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SkipReason {
     Codex,
+    Pi,
     /// The `cache_keep_alive_mode` preference is `off`.
     Disabled,
     Busy,
@@ -502,7 +514,7 @@ pub(super) enum SkipReason {
 /// table-tested (I5).
 pub(super) fn decide(c: &Candidate, rule: GiveUpRule) -> Beat {
     use SkipReason::*;
-    if c.unattended_trigger && c.agent != Agent::Codex {
+    if c.unattended_trigger && c.agent.wait_agent().is_some() {
         return Beat::Skip(UnattendedTrigger);
     }
     let route = match route(c) {
@@ -566,6 +578,7 @@ fn route(c: &Candidate) -> Result<BeatRoute, SkipReason> {
     );
     match (c.agent, c.claim, c.awaiting_user, c.parked) {
         (Agent::Codex, ..) => Err(Codex),
+        (Agent::Pi, ..) => Err(Pi),
         (Agent::ClaudeCode, ThreadClaim::Busy, true, Some(parked)) if !parked.copy_ready => {
             Err(NoCopyPrompt)
         }
@@ -592,7 +605,7 @@ fn forgotten(c: &Candidate) -> Option<SkipReason> {
         Agent::Lucidos(Remembered::Expired) => Some(SkipReason::CacheExpired),
         Agent::Lucidos(Remembered::GaveUp) => Some(SkipReason::PastCutOff),
         Agent::Lucidos(Remembered::Nothing) => Some(SkipReason::Restarted),
-        Agent::Lucidos(Remembered::Pair) | Agent::ClaudeCode | Agent::Codex => None,
+        Agent::Lucidos(Remembered::Pair) | Agent::ClaudeCode | Agent::Codex | Agent::Pi => None,
     }
 }
 
@@ -728,8 +741,10 @@ pub(super) fn status(
 ) -> CacheKeepAliveStatus {
     use CacheKeepAliveNotKeptReason as Reason;
     let not_kept = CacheKeepAliveStatus::not_kept;
-    if c.agent == Agent::Codex {
-        return not_kept(Reason::Codex);
+    match c.agent {
+        Agent::Codex => return not_kept(Reason::Codex),
+        Agent::Pi => return not_kept(Reason::Pi),
+        Agent::ClaudeCode | Agent::Lucidos(_) => {}
     }
     if matches!(rule, GiveUpRule::Off) {
         return not_kept(Reason::Off);
@@ -912,7 +927,7 @@ fn beside_the_turn(c: &Candidate, parked: Parked, past_budget: bool) -> bool {
             Agent::ClaudeCode => parked.copy_ready,
             // A restart loses the pair; a stopped run keeps its give-up cause.
             Agent::Lucidos(remembered) => past_budget || remembered != Remembered::Nothing,
-            Agent::Codex => false,
+            Agent::Codex | Agent::Pi => false,
         }
 }
 
@@ -1203,7 +1218,7 @@ pub(super) fn unattended_trigger_sql(alias: &str) -> String {
 }
 
 /// Every thread that holds a live wait or active children, and every
-/// non-Codex thread parked on the user, with what the selection reads. Ages of
+/// cache-eligible thread parked on the user, with what the selection reads. Ages of
 /// database rows are computed in SQL (ADR 0053).
 ///
 /// - The latest real idle is the latest `CodingAgentIdled` no keep-alive turn
@@ -1364,7 +1379,7 @@ SELECT ts.thread_id,
                   AND COALESCE(n.payload->>'reason', '') <> $2
                 ORDER BY n.sequence LIMIT 1) AS turn_ended_at
          FROM events e
-        WHERE ts.coding_agent IS DISTINCT FROM $5
+        WHERE COALESCE(ts.coding_agent = $5, true)
           AND e.thread_id = ts.thread_id
           AND e.event_type = 'WakeExpected'
         ORDER BY e.sequence DESC LIMIT 1) x ON true
@@ -1373,7 +1388,7 @@ SELECT ts.thread_id,
               e.payload->>'model' AS model,
               e.payload->>'reasoning_effort' AS effort
          FROM events e
-        WHERE ts.coding_agent IS DISTINCT FROM $5
+        WHERE COALESCE(ts.coding_agent = $5, true)
           AND e.thread_id = ts.thread_id
           AND e.event_type = 'ContextCaptured'
           AND COALESCE(e.payload->>'purpose', 'turn') = 'turn'
@@ -1384,7 +1399,7 @@ SELECT ts.thread_id,
   LEFT JOIN LATERAL (
        SELECT e.sequence, e.payload
          FROM events e
-        WHERE ts.coding_agent IS DISTINCT FROM $5
+        WHERE COALESCE(ts.coding_agent = $5, true)
           AND e.thread_id = ts.thread_id
           AND e.event_type = 'ContextCaptured'
           AND e.payload->>'parent_tool_use_id' IS NULL
@@ -1410,7 +1425,7 @@ SELECT ts.thread_id,
         OR ts.active_children_count > 0
         OR EXISTS (SELECT 1 FROM thread_summaries c
                     WHERE c.parent_thread_id = ts.thread_id AND {working_child})
-        OR (ts.status = $3 AND ts.coding_agent IS DISTINCT FROM $5))
+        OR (ts.status = $3 AND COALESCE(ts.coding_agent = $5, true)))
 "#
     )
 }
@@ -1467,7 +1482,9 @@ async fn read_run_spent(
         (Some(_), _) | (None, Agent::Lucidos(_)) => {
             read_capture_spent(pool, thread_id, since).await
         }
-        (None, Agent::ClaudeCode | Agent::Codex) => read_spent(pool, thread_id, since).await,
+        (None, Agent::ClaudeCode | Agent::Codex | Agent::Pi) => {
+            read_spent(pool, thread_id, since).await
+        }
     }
 }
 
@@ -1970,7 +1987,7 @@ async fn read_candidates(
         .bind(KEEP_ALIVE_IDLE_REASON)
         .bind(ThreadStatus::WaitingForUserAnswer.as_str())
         .bind(ThreadStatus::Running.as_str())
-        .bind(CodingAgent::Codex.as_str())
+        .bind(CodingAgent::ClaudeCode.as_str())
         .bind(WakeMode::NoWake.as_str())
         .bind(WAITING_FOR_USER_ANSWER_EVENTS)
         .bind(PARKED_CAP_KINDS)
@@ -2098,7 +2115,13 @@ impl LucidosEngine {
         self.keep_alive_re_estimates.retain(&candidates);
         for row in rows {
             let wait = newest.get(&row.thread_id).copied();
-            let candidate = self.candidate_of(&row, wait, now).await;
+            let candidate = match self.candidate_of(&row, wait, now).await {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    log_legacy!("[KeepAlive] Skipping thread {}: {error}", row.thread_id);
+                    continue;
+                }
+            };
             if let Some(miss) = row.missed_beat.as_ref().filter(|_| {
                 !matches!(
                     row.stored_status.as_ref().map(|s| &s.0),
@@ -2172,14 +2195,11 @@ impl LucidosEngine {
         row: &CandidateRow,
         wait: Option<KeepWarmWait>,
         now: DateTime<Utc>,
-    ) -> Candidate {
+    ) -> Result<Candidate, sqlx::Error> {
         let agent = if !row.is_coding_agent {
             Agent::Lucidos(self.remembered_requests.state(row.thread_id, now))
         } else {
-            match CodingAgent::parse(row.coding_agent.as_deref().unwrap_or("")) {
-                CodingAgent::ClaudeCode => Agent::ClaudeCode,
-                CodingAgent::Codex => Agent::Codex,
-            }
+            Agent::from_stored_backend(row.coding_agent.as_deref())?
         };
         let (beat_model, beat_effort) = match agent {
             Agent::ClaudeCode if row.awaiting_user => self.cc_thread_settings(row.thread_id).await,
@@ -2197,7 +2217,7 @@ impl LucidosEngine {
                     )
                 })
                 .unwrap_or_default(),
-            Agent::Codex => (None, None),
+            Agent::Codex | Agent::Pi => (None, None),
         };
         let mut candidate = Candidate {
             agent,
@@ -2235,7 +2255,7 @@ impl LucidosEngine {
             candidate.timeout_secs =
                 wait.map(|w| (w.expires_at - wait_began).num_milliseconds() as f64 / 1000.0);
         }
-        candidate
+        Ok(candidate)
     }
 
     /// One thread as the tick reads it: its row, its newest keep-warm wait and
@@ -2257,7 +2277,7 @@ impl LucidosEngine {
         else {
             return Ok(None);
         };
-        let candidate = self.candidate_of(&row, wait, Utc::now()).await;
+        let candidate = self.candidate_of(&row, wait, Utc::now()).await?;
         Ok(Some((row, wait, candidate)))
     }
 
@@ -2411,6 +2431,7 @@ impl LucidosEngine {
                     None,
                     crate::engine::FollowUpUrgency::Normal,
                     None,
+                    None,
                 )
                 .await
             {
@@ -2454,7 +2475,7 @@ impl LucidosEngine {
             return;
         }
         let launched = std::time::Instant::now();
-        let ask = crate::runtime::claude_code::SessionCopyAsk {
+        let ask = crate::runtime::SessionCopyAsk {
             max_turns: KEEP_ALIVE_COPY_MAX_TURNS,
             deadline: tokio::time::Instant::now() + KEEP_ALIVE_COPY_TIMEOUT,
             timeout_message: format!(
@@ -2466,16 +2487,17 @@ impl LucidosEngine {
         if !candidate.cache_matches(args.model, args.reasoning_effort) {
             return;
         }
-        let reply =
-            match crate::runtime::claude_code::ask_session_copy(args, KEEP_ALIVE_PROMPT, &[], ask)
-                .await
-            {
-                Ok(reply) => reply,
-                Err(e) => {
-                    crate::log_legacy!("[KeepAlive] Copy beat failed for thread {thread_id}: {e}");
-                    return;
-                }
-            };
+        let reply = match self
+            .agent_backend
+            .ask_session_copy(args, KEEP_ALIVE_PROMPT, &[], ask)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(e) => {
+                crate::log_legacy!("[KeepAlive] Copy beat failed for thread {thread_id}: {e}");
+                return;
+            }
+        };
         if let Some(usage) = reply.usage.as_ref().filter(|usage| {
             !held_context(
                 u64::from(usage.cache_read_tokens),
@@ -2682,7 +2704,7 @@ async fn record_copy_usage(
     thread_id: Uuid,
     model: &str,
     effort: Option<&str>,
-    reply: &crate::runtime::claude_code::SessionCopyReply,
+    reply: &crate::runtime::SessionCopyReply,
     elapsed: std::time::Duration,
 ) {
     let detail = crate::engine::model_call::CallDetail {

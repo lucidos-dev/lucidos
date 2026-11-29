@@ -511,5 +511,21 @@ describe('hash-deeplink-router', () => {
         vi.useRealTimers();
       }
     });
+
+    it('dispatches a cold-start notification deep link synchronously without waiting for setTimeout', () => {
+      vi.useFakeTimers();
+      try {
+        setUrl(`http://localhost/?notification=${NOTIF_ID}&thread=${THREAD_ID}`);
+        const teardown = setupHashDeeplinkRouting();
+        try {
+          expect(dispatchDeepLink).toHaveBeenCalledTimes(1);
+          expect(window.location.search).toBe('');
+        } finally {
+          teardown();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

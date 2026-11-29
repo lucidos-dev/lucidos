@@ -72,6 +72,9 @@ const NO_UI_STATE: Record<string, string> = {
   TriggerSlotsSkipped:
     'the dedup record for a skipped-slot report. The user sees the paired '
     + 'inbox notice, which moves on `NotificationCreated`',
+  SubThreadCardOpened:
+    'the event-wait dispatcher consumes the addressed relay. The original '
+    + 'card event drives the source thread UI.',
   ChangeDiscarded:
     'a name shared with a ThreadEvent variant; nothing emits the SystemEvent '
     + 'form. The changes list moves on `ChangesUpdated`',
@@ -226,6 +229,7 @@ describe('every SystemEvent is answered or written down', () => {
 describe('no surface answers a frame by polling instead', () => {
   const BANNED = [/setInterval\s*\(/, /'visibilitychange'/, /'focus'\s*,/];
   const SUBSCRIBERS = [
+    'app-badge.ts',
     'engine-update.ts',
     'entityReferences.ts',
     '../../hooks/useVersionedRefresh.ts',

@@ -70,7 +70,7 @@ stop_workspace() {
         # only bother when it is up. Its answer is now discriminating: a
         # workspace it does not own is a 404 rather than a 202.
         gw_source="the dev default, no port read from the engine"
-        gw_port="${LUCIDOS_DEV_GATEWAY_PORT:-$DEFAULT_DEV_GATEWAY_PORT}"
+        gw_port="$(dev_gateway_port)"
         gw_pid="$(cat "$(gateway_pidfile)" 2>/dev/null || true)"
         if [ -z "$gw_pid" ] || ! kill -0 "$gw_pid" 2>/dev/null; then
             gw_port=""

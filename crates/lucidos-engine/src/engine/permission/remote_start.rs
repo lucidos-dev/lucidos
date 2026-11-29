@@ -1,10 +1,3 @@
-//! A Remember pick on a remote start card sets the pairing's remote start
-//! setting on this workspace's gateway (ADR 0725).
-//!
-//! The answer path saves it before it records the answer. A failed save then
-//! refuses the pick and leaves the card open, so the owner knows the setting
-//! did not change.
-
 use lucidos_gateway_stamp::remote_start::RemoteStartSetting;
 use uuid::Uuid;
 
@@ -13,12 +6,11 @@ use crate::engine::thread_events::{MessageOrigin, RemoteStartAsk};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Held from a start card's open check through its saved setting and its
+/// INVARIANT: Held from a start card's open check through its saved setting and its
 /// recorded answer. Two devices answering one card would otherwise save
 /// one setting and record the other device's answer.
 pub static ANSWER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The setting a start card's `choice` remembers, if it remembers one.
 pub fn remembered_setting(choice: &PermissionChoice) -> Option<RemoteStartSetting> {
     match choice {
         PermissionChoice::Grant {
@@ -30,8 +22,6 @@ pub fn remembered_setting(choice: &PermissionChoice) -> Option<RemoteStartSettin
     }
 }
 
-/// A thread's first message, which a remote start always is. The one
-/// reader of the pairing that asked to start the thread.
 pub struct ThreadStart {
     pub origin_id: Uuid,
     pub payload: serde_json::Value,
@@ -54,7 +44,6 @@ impl ThreadStart {
     }
 }
 
-/// `thread_id`'s first message, if it has one yet.
 pub async fn thread_start(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -70,8 +59,6 @@ pub async fn thread_start(
     Ok(row.map(|(origin_id, payload)| ThreadStart { origin_id, payload }))
 }
 
-/// Set the remote start setting of the pairing that asked to start
-/// `thread_id`.
 pub async fn remember(
     pool: &sqlx::PgPool,
     thread_id: Uuid,

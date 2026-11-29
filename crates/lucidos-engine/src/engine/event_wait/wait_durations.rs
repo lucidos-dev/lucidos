@@ -1,18 +1,3 @@
-//! How long this workspace's keep-alive waits ran. Every warming status shows
-//! its [`CapOdds`], and an `await_event` result its [`WaitHistory`]. A parked
-//! card's cap is learned from the cards asked near its hour
-//! ([`WaitDurations::learned_cap`]).
-//!
-//! - **The lists live in memory**, rebuilt from the events table every hour
-//!   and whenever the `timezone` preference changes. A restart rebuilds them,
-//!   so no state lives only in memory.
-//! - **Each wait keeps the local hour and day it began**, in the preference
-//!   zone ([`LocalStart`]).
-//! - **A card's wait ends when the cache is next read**: at the first real
-//!   request after the card closes. An answer resumes the turn at once. A
-//!   dismissed card waits on the user's next message, or forever. An allowed
-//!   permission card ends at the allow: its tool runs before the next request.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,34 +11,28 @@ use crate::engine::thread_events::CapOdds;
 use crate::engine::LucidosEngine;
 use crate::runtime::CodingAgent;
 
-/// How far back the durations reach.
 const WINDOW_DAYS: i32 = 30;
 
-/// How often the in-memory lists are rebuilt.
 const REFRESH_EVERY: Duration = Duration::from_secs(3600);
 
-/// The hours either side of the ask's local hour that a learned cap counts.
 const LEARN_HOURS_EITHER_SIDE: u8 = 2;
 
-/// The fewest cards in the window that a cap is learned from.
 const LEARN_FLOOR_CARDS: usize = 30;
 
-/// The fewest distinct days those cards must come from.
 const LEARN_FLOOR_DAYS: usize = 7;
 
-/// How long a closed card with no real request after it stays out of the
+/// INVARIANT: How long a closed card with no real request after it stays out of the
 /// durations. Past it the card counts as abandoned. A day outlasts every
 /// learned cap on a 5-minute or 1-hour cache.
 const CARD_UNDECIDED: Duration = Duration::from_secs(24 * 3600);
 
 use crate::engine::thread_events::keep_alive_status::beats_needed;
 
-/// The zone the `timezone` preference names. Unset or unparseable reads UTC.
 pub(super) fn preference_zone(timezone: &str) -> Tz {
     timezone.parse().unwrap_or(Tz::UTC)
 }
 
-/// When a wait began, on the user's clock. History and plan both take it
+/// INVARIANT: When a wait began, on the user's clock. History and plan both take it
 /// from here, so a wait and its history agree on the hour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LocalStart {
@@ -71,17 +50,14 @@ impl LocalStart {
     }
 }
 
-/// One finished wait: how long it ran, and when it began.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct WaitSample {
-    /// Infinite for an abandoned card.
     pub secs: f64,
     pub start: LocalStart,
 }
 
 #[cfg(test)]
 impl WaitSample {
-    /// A wait of `secs` that began at noon on one fixed day.
     pub(crate) fn at_noon(secs: f64) -> Self {
         Self {
             secs,
@@ -93,8 +69,6 @@ impl WaitSample {
     }
 }
 
-/// Local hours from `from` up to but not including `to`, wrapping at
-/// midnight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HourWindow {
     pub from: u8,
@@ -102,7 +76,6 @@ pub(crate) struct HourWindow {
 }
 
 impl HourWindow {
-    /// The hours within [`LEARN_HOURS_EITHER_SIDE`] of `hour`.
     pub(super) fn around(hour: u8) -> Self {
         Self {
             from: (hour + 24 - LEARN_HOURS_EITHER_SIDE) % 24,
@@ -115,19 +88,14 @@ impl HourWindow {
     }
 }
 
-/// A parked card's cap, learned from this workspace's cards like it asked at
-/// the same time of day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LearnedCap {
     pub pings: u32,
-    /// The cards the window holds.
     pub samples: u32,
     pub hours: HourWindow,
-    /// The zone's offset from UTC at the ask, in minutes.
     pub utc_offset_mins: i32,
 }
 
-/// This workspace's finished waits, by agent and type, each dated in `zone`.
 #[derive(Debug)]
 pub(crate) struct WaitDurations {
     by_type: HashMap<(WaitAgent, WaitType), Vec<WaitSample>>,
@@ -144,7 +112,6 @@ impl Default for WaitDurations {
 }
 
 impl WaitDurations {
-    /// Samples dated in UTC.
     pub(super) fn from_samples(
         samples: impl IntoIterator<Item = (WaitAgent, WaitType, WaitSample)>,
     ) -> Self {
@@ -171,9 +138,6 @@ impl WaitDurations {
             .collect()
     }
 
-    /// How `agent`'s past waits of `wait_type` end against a cap of `cap`
-    /// beats, or `None` with no wait to count. `hours` keeps only the waits
-    /// that began inside it.
     pub(super) fn odds(
         &self,
         agent: WaitAgent,
@@ -191,20 +155,10 @@ impl WaitDurations {
         (!durations.is_empty()).then(|| CapOdds::of(&durations, beat_every_secs, cap))
     }
 
-    /// How long `agent`'s past waits of `wait_type` lasted, or `None` with no
-    /// finished wait to count. Abandoned cards are left out.
     pub(super) fn history(&self, agent: WaitAgent, wait_type: WaitType) -> Option<WaitHistory> {
         WaitHistory::of(&self.secs(agent, wait_type))
     }
 
-    /// The cap with the least cost over `agent`'s past `card` cards asked
-    /// within [`LEARN_HOURS_EITHER_SIDE`] hours of `asked_at`, local time.
-    /// `None` below the floor: [`LEARN_FLOOR_CARDS`] cards across
-    /// [`LEARN_FLOOR_DAYS`] days.
-    ///
-    /// A card needing `k` beats costs `k` pings under a cap of at least `k`.
-    /// Past the cap it costs every ping plus the reread, `reread_cap` pings.
-    /// No cap exceeds `reread_cap`, and a tie goes to the smaller cap.
     pub(super) fn learned_cap(
         &self,
         agent: WaitAgent,
@@ -236,7 +190,6 @@ impl WaitDurations {
                 .map(|&k| if k <= cap { k } else { cap + reread_cap })
                 .sum()
         };
-        // Past the longest finite wait, a longer cap only costs more.
         let longest = needed
             .iter()
             .copied()
@@ -264,16 +217,12 @@ impl WaitDurations {
     }
 }
 
-/// The share of past waits [`WaitHistory::high_secs`] covers.
 const HIGH_QUANTILE: f64 = 0.8;
 
-/// How long past waits of one agent and type lasted: the figures the agent
-/// reads before it states an expected wake.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WaitHistory {
     pub samples: usize,
     pub median_secs: f64,
-    /// The wait [`HIGH_QUANTILE`] of them ended within.
     pub high_secs: f64,
 }
 
@@ -296,7 +245,6 @@ impl WaitHistory {
         })
     }
 
-    /// The figures as one sentence.
     pub(crate) fn describe(&self) -> String {
         format!(
             "Past waits like this here, last {WINDOW_DAYS} days: {}. Half ended within {}, \
@@ -309,14 +257,6 @@ impl WaitHistory {
     }
 }
 
-/// The finished waits of Claude Code and Lucidos Agent threads since `$1`
-/// days ago. A card runs from its ask to the first real request after it
-/// closed. With none within `$3` seconds it runs forever, and before then it
-/// is left out. An allowed permission card ends at the allow instead.
-///
-/// An event wait runs from its start to its resolution. `kinds`
-/// lists what an event wait watched, and is empty for a card.
-/// `is_coding_agent` tells the two agents apart.
 fn durations_sql() -> String {
     let read_at = crate::engine::session_capture_sql::first_real_request_started_after_sql(
         "s.thread_id",
@@ -325,7 +265,7 @@ fn durations_sql() -> String {
     format!(
         r#"
 WITH kept AS (SELECT thread_id, is_coding_agent FROM thread_summaries
-               WHERE NOT is_coding_agent OR coding_agent IS DISTINCT FROM $2)
+               WHERE NOT is_coding_agent OR COALESCE(coding_agent = $2, true))
 SELECT k.is_coding_agent,
        s.event_type AS started,
        ARRAY[]::text[] AS kinds,
@@ -392,8 +332,6 @@ impl DurationRow {
         }
     }
 
-    /// The wait's type. `None` for an event wait that watched a kind the
-    /// keep-alive never keeps warm.
     fn wait_type(&self) -> Option<WaitType> {
         match ParkedCard::of_event_type(&self.started) {
             Some(card) => Some(WaitType::Parked(card)),
@@ -402,14 +340,13 @@ impl DurationRow {
     }
 }
 
-/// The finished waits, each dated on the clock of `zone`.
 pub(super) async fn read_wait_durations(
     pool: &sqlx::PgPool,
     zone: Tz,
 ) -> Result<WaitDurations, sqlx::Error> {
     let rows: Vec<DurationRow> = sqlx::query_as(&durations_sql())
         .bind(WINDOW_DAYS)
-        .bind(CodingAgent::Codex.as_str())
+        .bind(CodingAgent::ClaudeCode.as_str())
         .bind(CARD_UNDECIDED.as_secs_f64())
         .fetch_all(pool)
         .await?;
@@ -423,8 +360,6 @@ pub(super) async fn read_wait_durations(
     Ok(WaitDurations { zone, ..durations })
 }
 
-/// The durations the tick reads, and when and in which zone they were last
-/// rebuilt.
 #[derive(Default)]
 pub(crate) struct WaitDurationsCache(Mutex<CachedDurations>);
 
@@ -439,8 +374,6 @@ impl WaitDurationsCache {
         self.0.lock().unwrap().durations.clone()
     }
 
-    /// Whether a rebuild in `zone` is due: an hour has passed, or the zone
-    /// changed. A `true` claims it, so one tick starts it.
     fn claim_refresh(&self, now: Instant, zone: Tz) -> bool {
         let mut cached = self.0.lock().unwrap();
         let due = cached.refreshed.is_none_or(|(at, built_in)| {
@@ -458,9 +391,6 @@ impl WaitDurationsCache {
 }
 
 impl LucidosEngine {
-    /// Rebuild the wait durations in the background once an hour, and at once
-    /// when the `timezone` preference changes. A failed read keeps the old
-    /// lists until the next hour.
     pub(super) async fn refresh_wait_durations_when_due(&self) {
         let zone = preference_zone(&self.user_timezone().await);
         if !self

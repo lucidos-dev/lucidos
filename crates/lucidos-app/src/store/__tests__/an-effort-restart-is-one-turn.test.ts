@@ -83,7 +83,7 @@ describe('an effort restart is one turn', () => {
     const events = restartedThread('working');
     events.set(6, { type: 'ChildReportFiled', child_thread_id: 'child-1', summary: 'done' } as StoredEvent);
     const types = groupIntoExchanges(events).map(e => e.userEvent.type);
-    expect(types).not.toContain('ContinuationStarted');
+    expect(types).toEqual(['MessageReceived', 'ChildReportFiled']);
   });
 
   it('leaves a resume for another reason as its own turn', () => {

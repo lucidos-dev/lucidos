@@ -4,6 +4,9 @@ import { useSignal } from '@preact/signals';
 import { TrashSection, useTrashInventory } from './TrashSection';
 import { deleteWorkspaces } from './workspaceDeletion';
 import { ConfirmDialog } from '../shared/ConfirmDialog';
+import { showWorkspaceClientMismatch } from '../shared/WorkspaceClientMismatchDialog';
+import { mismatchFromPickerQuery } from '../../utils/workspaceClientMismatch';
+import { openRemoteInPlace, warmRemoteWorkspaces } from '../../utils/remoteWorkspaceOpen';
 import { Disclosure } from '../shared/Disclosure';
 import { Toast } from '../shared/Toast';
 import { OverlayLayer } from '../layout/OverlayLayer';
@@ -25,6 +28,8 @@ import { dismissBootSplash } from '../../utils/bootSplash';
 import { isTauri } from '../../utils/platform';
 import { watchTitlebarBand } from '../../store/actions/trafficLights';
 import { applyAppBadge } from '../../store/actions/app-badge';
+import { computeUnreadBadgeTotal } from '../../utils/notificationRows';
+import { setDockBadge } from '../../utils/tauri';
 import { WORKSPACE_ID, parseWorkspaceRoute, workspaceRouteSegment } from '../../utils/basePath';
 import {
   alternateOpenMode,
@@ -301,6 +306,8 @@ export function WorkspacePicker() {
   const remoteAsk = useRef<((fresh?: boolean) => Promise<void>) | null>(null);
   const ticksSinceRemoteAsk = useRef(0);
   const busy = useSignal(false);
+  const openingRemote = useSignal<string | null>(null);
+  const warmedRemotes = useRef(false);
   const skeletonRowsRef = useRef<number | undefined>(undefined);
   const footerMode = useSignal<FooterMode>('none');
   const remoteDraft = useSignal<RemoteGatewayDraft>(EMPTY_REMOTE_GATEWAY_DRAFT);
@@ -340,16 +347,30 @@ export function WorkspacePicker() {
   );
   const trashInventory = useTrashInventory(trashRevision.value, !autoOpening.value);
 
+  function syncPickerBadge(): void {
+    const peers = workspaces.value.status === 'loaded' ? workspaces.value.data : [];
+    const remotePeers = remoteWorkspaces.value.status === 'loaded' ? remoteWorkspaces.value.data : [];
+    const total = computeUnreadBadgeTotal({
+      peers,
+      remotePeers,
+      ownUnread: 0,
+      ownId: null,
+      ownName: null,
+    });
+    if (isTauri()) {
+      setDockBadge(total);
+    } else {
+      applyAppBadge(total);
+    }
+  }
+
   async function fetchWorkspaces(): Promise<void> {
     const read = orderSaver.readStarted();
     const { workspaces: list, order: stored } = await listWorkspacesWithOrder();
     workspaces.value = { status: 'loaded', data: list };
     orderSaver.stored(stored, read);
     rememberLastWorkspaceCount(list.length);
-    if (!isTauri()) {
-      const total = list.reduce((sum, w) => sum + (w.unread_count ?? 0), 0);
-      applyAppBadge(total);
-    }
+    syncPickerBadge();
   }
 
   remoteAsk.current ??= singleFlight(async () => {
@@ -361,6 +382,7 @@ export function WorkspacePicker() {
       data: mergeRemoteListings(previous.status === 'loaded' ? previous.data : recallRemoteListings(), listings),
     };
     if (remoteWorkspaces.value.status === 'loaded') rememberRemoteListings(remoteWorkspaces.value.data);
+    syncPickerBadge();
   });
   const fetchRemoteWorkspaces = remoteAsk.current;
 
@@ -446,7 +468,7 @@ export function WorkspacePicker() {
         if (token !== networkLoadToken.current) return;
         network.value = {
           status: 'loaded',
-          data: { config: cfg, draft: draftFromBind(cfg.gateway_bind, cfg.inherit) },
+          data: { config: cfg, draft: draftFromBind(cfg.gateway_bind) },
         };
       })
       .catch((e) => {
@@ -488,7 +510,6 @@ export function WorkspacePicker() {
       try {
         await setGatewayNetworkConfig({
           gateway_bind: toBindValue(draft.mode, draft.address),
-          inherit: draft.inherit,
         });
         networkOpen.value = false;
       } finally {
@@ -525,12 +546,25 @@ export function WorkspacePicker() {
     const timer = setInterval(() => {
       void pollRefresh();
     }, 2000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      openingRemote.value = null;
+    };
   }, []);
 
   useEffect(() => {
     if (!autoOpening.value) dismissBootSplash();
   }, [autoOpening.value]);
+
+  useEffect(() => {
+    const mismatch = mismatchFromPickerQuery(window.location.search);
+    if (!mismatch) return;
+    let mounted = true;
+    void showWorkspaceClientMismatch(mismatch, () => mounted).catch((e: unknown) => {
+      if (mounted) error.value = errorDetail(e);
+    });
+    return () => { mounted = false; };
+  }, []);
 
   const firstRunPrompted = useSignal(false);
   useEffect(() => {
@@ -787,6 +821,11 @@ export function WorkspacePicker() {
 
   const v = workspaces.value;
   const remoteViews = remoteWorkspaces.value.status === 'loaded' ? remoteWorkspaces.value.data : NO_REMOTE_VIEWS;
+  useEffect(() => {
+    if (autoOpening.value || warmedRemotes.current || remoteWorkspaces.value.status !== 'loaded') return;
+    warmedRemotes.current = true;
+    warmRemoteWorkspaces(remoteViews);
+  }, [autoOpening.value, remoteViews]);
   const scopedView = shownRemoteView(scope.value, remoteWorkspaces.value);
   const scopedGateway = shownGateway();
   const targetBlocker = scopedView === null
@@ -999,15 +1038,28 @@ export function WorkspacePicker() {
     const scoped = scopedGateway === view.gateway;
     const startsFirst = scoped && targetBlocker === null && !remoteWorkspaceOpenable(view, w) && w.health !== 'restoring';
     const openRemote = (mode: WorkspaceOpenMode) => {
-      if (!startsFirst) {
-        void withBusy(async () => {
+      if (busy.value || openingRemote.value !== null) return;
+      if (mode === 'separate' || startsFirst || workspaceState(w) === 'booting') {
+        void withRemote(view.gateway, async () => {
+          if (startsFirst) await startRemoteWorkspace(view.gateway, w.id);
           await openWorkspaceIn(mode, key);
         });
         return;
       }
-      void withRemote(view.gateway, async () => {
-        await startRemoteWorkspace(view.gateway, w.id);
-        await openWorkspaceIn(mode, key);
+      openingRemote.value = key;
+      menuOpenId.value = null;
+      void withBusy(async () => {
+        try {
+          const mismatch = await openRemoteInPlace(key, () => openingRemote.value === key);
+          if (!mismatch || openingRemote.value !== key) return;
+          openingRemote.value = null;
+          void showWorkspaceClientMismatch(mismatch).catch((e: unknown) => {
+            error.value = errorDetail(e);
+          });
+        } catch (e) {
+          openingRemote.value = null;
+          throw new Error(`Could not open ${w.name} on ${view.gateway}: ${errorDetail(e)}`);
+        }
       });
     };
     return rowShell(entry, index, true, (
@@ -1015,6 +1067,7 @@ export function WorkspacePicker() {
         view={view}
         workspace={w}
         startsFirst={startsFirst}
+        opening={openingRemote.value === key}
         onOpen={(_route, mode) => openRemote(mode)}
         onContextMenu={(e) => openRowMenu(e, key)}
         actions={(
@@ -1111,7 +1164,6 @@ export function WorkspacePicker() {
               busy: busy.value,
               onMode: (mode) => patchNetworkDraft({ mode }),
               onAddress: (address) => patchNetworkDraft({ address }),
-              onInherit: (inherit) => patchNetworkDraft({ inherit }),
               onFillDetected: fillDetectedTailscaleIp,
               onRetry: loadNetwork,
               onCancel: () => (networkOpen.value = false),

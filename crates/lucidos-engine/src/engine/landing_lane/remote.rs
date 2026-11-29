@@ -1,5 +1,3 @@
-//! The landing hand-off, carried by annotated tags on the repository's origin.
-
 use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -51,7 +49,7 @@ pub(super) async fn push_queue(
     Ok(())
 }
 
-/// Read each advertised queue entry by its exact object ID. A bad entry
+/// INVARIANT: Read each advertised queue entry by its exact object ID. A bad entry
 /// stays on origin and does not stop unrelated entries from being read.
 pub(super) async fn read_queue(repo: &Path) -> Result<Vec<Result<LaneMember, String>>, String> {
     let refs = list_origin_refs(repo, &format!("{QUEUE}/*")).await?;
@@ -84,7 +82,7 @@ pub(super) async fn read_queue(repo: &Path) -> Result<Vec<Result<LaneMember, Str
     Ok(members)
 }
 
-/// Move main and consume exactly the queue advertisements used to build it,
+/// INVARIANT: Move main and consume exactly the queue advertisements used to build it,
 /// or hand back the members with result tags in the same transaction.
 async fn finish(
     repo: &Path,
@@ -104,7 +102,7 @@ async fn finish(
         let queue = format!("{QUEUE}/{id}");
         match queue_oid(repo, id).await? {
             Some(oid) if oid == source.oid => {}
-            // The old advertisement already left the queue. Never publish
+            // INVARIANT: The old advertisement already left the queue. Never publish
             // its failure against a replacement, even for the same snapshot.
             _ if result.is_some() => continue,
             _ => {
@@ -175,7 +173,7 @@ pub(super) async fn read_result(
 
 pub(super) async fn clear_result(repo: &Path, id: Uuid, oid: &str) -> Result<(), String> {
     let name = format!("{RESULT}/{id}");
-    // Result publication already consumed the old queue tag atomically.
+    // INVARIANT: Result publication already consumed the old queue tag atomically.
     // A queue tag here belongs to a different advertisement.
     push_origin_refs(
         repo,
@@ -235,7 +233,7 @@ async fn write_tag(
             Some(git2::ObjectType::Commit),
         )?;
         let tagger = git2::Signature::now("Lucidos", "lucidos@localhost")?;
-        // Distinguish a newly advertised tag from a consumed one, even
+        // INVARIANT: Distinguish a newly advertised tag from a consumed one, even
         // when the same snapshot is requeued within the same second.
         let name = format!("{id}-{}", Uuid::new_v4());
         repo.tag_annotation_create(&name, &target, &tagger, &message)

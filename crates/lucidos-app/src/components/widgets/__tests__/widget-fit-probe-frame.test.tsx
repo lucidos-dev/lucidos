@@ -9,6 +9,7 @@ vi.mock('../../../store/actions/app-bridge', () => ({ postToAppFrame }));
 
 import { WidgetFrame, _resetWidgetHeightsForTesting, type WidgetFitProbe } from '../WidgetFrame';
 import { APP_FRAME_FIT_EVENT, APP_FRAME_SIZE_EVENT, type WidgetFit } from '../../../store/actions/widget-frame-bridge';
+import { reloadWidgetFrames, widgetRefreshKeys } from '../../../store/widgets';
 
 let host: HTMLElement;
 
@@ -29,6 +30,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   render(null, host);
   host.remove();
+  widgetRefreshKeys.value = new Map();
 });
 
 const frame = () => host.querySelector('iframe');
@@ -62,6 +64,15 @@ describe('a widget fit check frame', () => {
       render(<WidgetFrame appId="trip" reveal="on-load" place="dashboard" size="xl" probe={{ measure: 't2', device: null, onFit }} />, host);
     });
     expect(lastPush()).toMatchObject({ size: 'xl', measure: 't2' });
+  });
+
+  it('keeps the document being measured when ordinary widget frames refresh', () => {
+    probeFrame({ measure: 't1', device: null, onFit: () => {} });
+    const original = frame()!;
+    const originalSrc = original.src;
+    act(() => { reloadWidgetFrames('trip'); });
+    expect(frame()).toBe(original);
+    expect(frame()?.src).toBe(originalSrc);
   });
 
   it('hears only the answer to the token it asked last', () => {

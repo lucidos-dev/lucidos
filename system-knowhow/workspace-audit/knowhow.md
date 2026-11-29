@@ -22,6 +22,10 @@ does not prove that its ID resolves from the intended scope.
 
 - Check database-write recipes against `system-knowhow/best-practices/workspace-layout.md` § The workspace database.
   Apply `system-knowhow/workspace-audit/scripts`' table-policy check to fenced code examples too.
+- **A recipe that has a coding agent read a Google environment variable.** Pi strips `GOOGLE_*`, `GEMINI_*`, `VERTEX_*` and `GCLOUD_PROJECT` from its environment.
+  List the candidates with `grep -rnE 'GOOGLE_|GEMINI_|VERTEX_|GCLOUD_PROJECT' knowhow apps/*/knowhow triggers/*/knowhow` from `data/`.
+  Flag a recipe whose coding-agent step relies on one as **stale**: the step fails in a Pi thread.
+  See `system-knowhow/best-practices/environment-variables.md` § Environment variables.
 
 For each finding, capture: **location**, **what's wrong**, **which reference owns the rule** (link, don't quote), **suggested fix**.
 

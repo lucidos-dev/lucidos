@@ -27,13 +27,13 @@ vi.hoisted(() => {
 
 import { makeThreadState } from './threads-test-helpers';
 import { PENDING_TITLE_PLACEHOLDER, type ThreadState } from '../thread-events';
-import { fetchThreads, fetchThreadById } from '../../api/threads';
+import { fetchThreads, fetchThreadById, fetchThreadEvents } from '../../api/threads';
 import { getThreadQueue } from '../../api/client';
 import { drawerOpen } from '../../components/layout/drawerState';
 import { _resetComposeDraftsForTesting } from '../composeDrafts';
 import { awaitedThreadId, connectionStatus, databaseReachable, focusedThreadId, generatedTitleIds, mobileView, threadDrawerOpen, threadMap, threadsLoaded, toasts, THREAD_EVENTS_LOAD_TOAST_KEY, THREAD_EVENTS_REFRESH_TOAST_KEY } from '../store';
-import { _resetThreadEventsFailuresForTesting, clearThreadFetchGuards, ensureThreadByIdInMap, ensureThreadInMap, loadAllThreads, upsertThread } from './thread-loading';
-import { focusSpawnedThread, focusThread, focusThreadOrBootstrap, focusThreadOrBootstrapResult, unfocusThread } from './threads';
+import { _resetThreadEventsFailuresForTesting, clearThreadFetchGuards, ensureThreadByIdInMap, ensureThreadInMap, loadAllThreads, THREAD_EVENTS_PAGE_SIZE, upsertThread } from './thread-loading';
+import { focusNotificationThread, focusSpawnedThread, focusThread, focusThreadOrBootstrap, focusThreadOrBootstrapResult, unfocusThread } from './threads';
 import { _resetRowIntentsForTesting } from '../rowIntents';
 
 vi.mock('../../api/threads', () => ({
@@ -333,8 +333,7 @@ describe('focusThreadOrBootstrapResult, optimistic focus while bootstrapping', (
     toasts.value = [];
 
     const outcome = await focusThreadOrBootstrapResult('queued');
-    focusThreadOrBootstrap('queued');
-    await new Promise((r) => setTimeout(r, 0));
+    await focusNotificationThread('queued', undefined, undefined, new AbortController().signal);
 
     expect(outcome.kind).toBe('awaiting');
     expect(focusedThreadId.value).toBe('queued');
@@ -404,6 +403,23 @@ describe('focusThreadOrBootstrapResult, optimistic focus while bootstrapping', (
     expect(awaitedThreadId.value).toBeNull();
   });
 
+  it('restores the previous focus when an OS tap is canceled during bootstrap', async () => {
+    threadMap.value = new Map([['was-here', makeThreadState('was-here')]]);
+    focusedThreadId.value = 'was-here';
+    const pending = deferred<any>();
+    (fetchThreadById as any).mockReturnValueOnce(pending.promise);
+    const controller = new AbortController();
+
+    const opening = focusNotificationThread('target', undefined, undefined, controller.signal);
+    expect(awaitedThreadId.value).toBe('target');
+    controller.abort();
+    expect(awaitedThreadId.value).toBeNull();
+
+    pending.resolve(summary('target'));
+    await opening;
+    expect(focusedThreadId.value).toBe('was-here');
+  });
+
   it('a superseded bootstrap does not yank focus off the newer one', async () => {
     const first = deferred<any>();
     const second = deferred<any>();
@@ -435,6 +451,24 @@ describe('focusThreadOrBootstrapResult, optimistic focus while bootstrapping', (
     expect(focusedThreadId.value).toBe('warm');
     expect(awaitedThreadId.value).toBeNull();
     expect(fetchThreadById).not.toHaveBeenCalled();
+  });
+
+  it('starts fetching thread events in parallel with the thread summary before summary resolves', async () => {
+    const d = deferred<any>();
+    vi.mocked(fetchThreadById).mockReturnValue(d.promise);
+    vi.mocked(fetchThreadEvents).mockClear();
+    vi.mocked(fetchThreadEvents).mockResolvedValue({ events: [], currentAggregate: null });
+
+    const pending = focusThreadOrBootstrapResult('parallel-target');
+
+    expect(fetchThreadById).toHaveBeenCalledWith('parallel-target');
+    expect(fetchThreadEvents).toHaveBeenCalledTimes(1);
+    expect(fetchThreadEvents).toHaveBeenCalledWith('parallel-target', { limit: THREAD_EVENTS_PAGE_SIZE });
+
+    d.resolve(summary('parallel-target'));
+    const outcome = await pending;
+    expect(outcome).toEqual({ kind: 'focused' });
+    expect(fetchThreadEvents).toHaveBeenCalledTimes(1);
   });
 
   it('focusSpawnedThread claims the await for a thread not in the map', () => {

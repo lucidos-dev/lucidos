@@ -154,10 +154,30 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    fn a_missing_directory_is_an_error() {
+    fn writes_the_registered_time_machine_attribute() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(ensure_excluded(dir.path()).unwrap(), Exclusion::Set);
+        let output = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.metadata:com_apple_backup_excludeItem"])
+            .arg(dir.path())
+            .output()
+            .expect("read the Time Machine attribute");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_failed_attribute_read_still_attempts_the_write() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("was-never-created");
-        assert!(ensure_excluded(&missing).is_err());
+        assert_eq!(
+            ensure_excluded(&missing).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

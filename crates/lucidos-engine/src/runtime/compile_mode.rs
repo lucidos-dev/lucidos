@@ -1,12 +1,3 @@
-//! The *compile mode* of a Lucidos-source agent build (ADR 0392).
-//!
-//! A mode is what changes a build's fingerprint: today, where OpenSSL comes
-//! from. Any change rebuilds the whole tree, so a worktree's `target/` pins its
-//! mode, and every spawn and background task in that worktree reads the pin.
-//!
-//! Only a Lucidos source tree gets a mode. The agent compile env reaches every
-//! coding agent, and `OPENSSL_NO_VENDOR` would break another repo's build.
-
 use std::path::{Path, PathBuf};
 
 const PIN_FILE: &str = ".lucidos-compile-mode";
@@ -14,7 +5,7 @@ const PREBUILT_ROOT: &str = "openssl";
 const PREBUILT_COMPLETE: &str = ".complete";
 const SEED_SCRIPT: &str = "scripts/build-openssl-prebuilt.sh";
 const SEED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// The `openssl-src` features openssl-sys asks for when it vendors. The seed
+/// INVARIANT: The `openssl-src` features openssl-sys asks for when it vendors. The seed
 /// builds with them, and the cache key names them, so a prebuilt made with
 /// another set is never mistaken for this one.
 const PREBUILT_FEATURES: &str = "legacy";
@@ -71,13 +62,10 @@ impl CompileMode {
     }
 }
 
-/// What resolving a worktree's mode found, before anything is written.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Resolution {
     pub mode: CompileMode,
-    /// The pin to write, when it is missing or names a prebuilt that is gone.
     pub pin_to_write: Option<String>,
-    /// The prebuilt this lockfile wants and nobody has built yet.
     pub seed: Option<Seed>,
 }
 
@@ -91,7 +79,6 @@ fn is_lucidos_source_tree(worktree: &Path) -> bool {
     worktree.join("crates/lucidos-engine/Cargo.toml").is_file()
 }
 
-/// The `openssl-src` version a checkout's lockfile pins.
 fn lockfile_openssl_src_version(lockfile: &str) -> Option<String> {
     let mut lines = lockfile.lines();
     lines.find(|line| line.trim() == r#"name = "openssl-src""#)?;
@@ -99,8 +86,6 @@ fn lockfile_openssl_src_version(lockfile: &str) -> Option<String> {
     Some(version.strip_suffix('"')?.to_string())
 }
 
-/// Where the prebuilt for `version` lives. The key carries the host, so one
-/// cache never hands an x86_64 library to an arm64 build.
 fn prebuilt_dir(cache_root: &Path, version: &str) -> PathBuf {
     cache_root.join(PREBUILT_ROOT).join(format!(
         "{version}-{PREBUILT_FEATURES}-{}-{}",
@@ -113,7 +98,7 @@ fn prebuilt_is_complete(dir: &Path) -> bool {
     dir.join(PREBUILT_COMPLETE).is_file()
 }
 
-/// Whether a `target/` already holds a vendored OpenSSL build. A worktree
+/// INVARIANT: Whether a `target/` already holds a vendored OpenSSL build. A worktree
 /// built before pins existed has one, and must stay vendored.
 fn target_has_vendored_openssl(target: &Path) -> bool {
     let Ok(profiles) = std::fs::read_dir(target) else {
@@ -133,7 +118,6 @@ fn target_has_vendored_openssl(target: &Path) -> bool {
     })
 }
 
-/// Decide a Lucidos source tree's mode from what is on disk.
 pub(crate) fn resolve(worktree: &Path, cache_root: &Path) -> Resolution {
     let target = worktree.join("target");
     let wanted = std::fs::read_to_string(worktree.join("Cargo.lock"))
@@ -167,8 +151,6 @@ pub(crate) fn resolve(worktree: &Path, cache_root: &Path) -> Resolution {
         Some(mode) => match &mode.openssl {
             OpenSslSource::Vendored => (mode, false),
             OpenSslSource::Prebuilt(dir) if Some(dir) == ready => (mode, false),
-            // The library is gone, or the lockfile moved to another version.
-            // A version bump rebuilds every OpenSSL dependent anyway.
             OpenSslSource::Prebuilt(_) => (from_lockfile(), true),
         },
         None if target_has_vendored_openssl(&target) => (CompileMode::vendored(), true),
@@ -181,16 +163,12 @@ pub(crate) fn resolve(worktree: &Path, cache_root: &Path) -> Resolution {
     }
 }
 
-/// `path` with `suffix` appended to its last component. The version in a
-/// prebuilt's name carries dots, so `with_extension` would cut it.
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-/// Whether a seed ran recently enough that starting another would only repeat
-/// it. Its log's age says when the last one started.
 fn seed_ran_recently(log: &Path) -> bool {
     std::fs::metadata(log)
         .and_then(|meta| meta.modified())
@@ -199,14 +177,6 @@ fn seed_ran_recently(log: &Path) -> bool {
         .is_some_and(|age| age < SEED_RETRY_AFTER)
 }
 
-/// Start the seed in the background. `sh` forks it off and exits, so the
-/// engine never holds a child to reap. The script's own lock refuses a second
-/// seed of one version, and clears a lock that a killed seed left behind.
-///
-/// A failed seed is retried after [`SEED_RETRY_AFTER`], not on every spawn.
-/// `RUSTC_WRAPPER` is empty because the engine's own env names the Apply
-/// rebuild's sccache daemon, which a build slot's lowered priority must never
-/// start (ADR 0343).
 fn start_seed(worktree: &Path, seed: &Seed) {
     let log = with_suffix(&seed.dest, ".seed.log");
     if seed_ran_recently(&log) {
@@ -242,8 +212,6 @@ fn start_seed(worktree: &Path, seed: &Seed) {
     }
 }
 
-/// The compile-mode variables for an agent build in `worktree`. Pins the mode
-/// on first sight, and seeds the prebuilt this lockfile wants.
 pub(crate) fn env_for_worktree(
     worktree: &Path,
     cache_root: Option<&Path>,

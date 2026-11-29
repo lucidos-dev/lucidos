@@ -1,10 +1,48 @@
 
+import { shellStorageKeys } from '../utils/workspaceStorage';
+
+const SCROLL_KEY_PREFIX = 'lucidos-scroll-';
+
+export const SAVED_SCROLLS_KEY = 'lucidos-saved-scrolls';
+
+export const MAX_SAVED_SCROLLS = 100;
+
 export function threadScrollKey(threadId: string): string {
-  return `lucidos-scroll-thread-${threadId}`;
+  return `${SCROLL_KEY_PREFIX}thread-${threadId}`;
 }
 
 export function contentScrollKey(viewKey: string): string {
-  return `lucidos-scroll-content-${viewKey}`;
+  return `${SCROLL_KEY_PREFIX}content-${viewKey}`;
+}
+
+function readSavedScrollKeys(): string[] | null {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(SAVED_SCROLLS_KEY) ?? 'null');
+    return Array.isArray(parsed) ? parsed.filter((key): key is string => typeof key === 'string') : null;
+  } catch {
+    return null;
+  }
+}
+
+function keepSavedScrollKeys(keys: string[]): void {
+  for (const evicted of keys.splice(MAX_SAVED_SCROLLS)) localStorage.removeItem(evicted);
+  localStorage.setItem(SAVED_SCROLLS_KEY, JSON.stringify(keys));
+}
+
+export function writeSavedScroll(key: string, value: string): void {
+  const keys = readSavedScrollKeys() ?? [];
+  if (keys[0] !== key) keepSavedScrollKeys([key, ...keys.filter((kept) => kept !== key)]);
+  localStorage.setItem(key, value);
+}
+
+export function pruneSavedScrolls(): void {
+  try {
+    const stored = shellStorageKeys(localStorage).filter((key) => key.startsWith(SCROLL_KEY_PREFIX));
+    const keys = readSavedScrollKeys() ?? stored;
+    keepSavedScrollKeys(keys);
+    const kept = new Set(keys);
+    for (const key of stored) if (!kept.has(key)) localStorage.removeItem(key);
+  } catch {  }
 }
 
 export function forgetSavedScroll(key: string): void {

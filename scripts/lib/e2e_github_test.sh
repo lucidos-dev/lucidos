@@ -1655,7 +1655,7 @@ test_the_fake_installs_only_on_a_runner_and_never_over_a_claude() {
     local shard="$SCRIPT_DIR/../e2e-github-shard.sh" home="$SANDBOX/runner-home" target rel fake rust want
     rel="$(bash -c 'source "$1"; printf %s "$FAKE_CLAUDE_CODE_HOME_PATH"' _ "$shard")"
     fake="$(bash -c 'source "$1"; printf %s "$FAKE_CLAUDE_CODE"' _ "$shard")"
-    rust="$SCRIPT_DIR/../../crates/lucidos-engine/src/runtime/claude_code.rs"
+    rust="$SCRIPT_DIR/../../crates/lucidos-engine/src/runtime/mod.rs"
     # The engine's first probe, the first home.join() in resolve_claude_binary.
     if [ "$(sed -n '/fn resolve_claude_binary(/,/^}/p' "$rust" | grep -o 'home\.join("[^"]*")' | head -1)" = "home.join(\"$rel\")" ]; then
         pass "the fake goes where resolve_claude_binary looks first"

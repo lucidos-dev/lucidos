@@ -11,7 +11,7 @@ One part of the `system-knowhow/workspace-audit/triggers` audit section. Load ev
   psql "$LUCIDOS_DATABASE_URL" -At -F ' ' -c "WITH RECURSIVE origin AS (SELECT DISTINCT ON (thread_id) thread_id, payload->'origin' AS o, (payload->>'parent_thread_id')::uuid AS linkage FROM events WHERE event_type IN ('TriggerStarted', 'MessageReceived') AND payload ? 'origin' AND payload->'origin' != 'null'::jsonb ORDER BY thread_id, sequence), edge AS (SELECT thread_id, CASE o->>'kind' WHEN 'thread_link' THEN CASE WHEN o->>'direction' = 'parent' THEN coalesce(linkage, (o->>'thread_id')::uuid) END WHEN 'workspace' THEN (o->>'thread_id')::uuid WHEN 'api' THEN CASE WHEN o->>'mode' <> 'human' THEN (o->>'source_thread_id')::uuid END END AS caused_by FROM origin UNION SELECT thread_id, (payload->'origin'->>'submitted_by_thread_id')::uuid FROM events WHERE event_type IN ('MessageReceived', 'PromptInjected') AND payload->'origin'->>'kind' = 'saved_draft' UNION SELECT thread_id, parent_thread_id FROM thread_summaries WHERE parent_thread_id IS NOT NULL), fire AS (SELECT thread_id, o->'reason'->>'trigger_id' AS trigger_id FROM origin WHERE o->'reason'->>'kind' = 'scheduler' UNION SELECT thread_id, o->>'emitting_trigger_id' FROM origin WHERE o->>'kind' = 'api' AND o ? 'emitting_trigger_id' UNION SELECT thread_id, payload->'origin'->'reason'->>'trigger_id' FROM events WHERE event_type = 'MessageReceived' AND payload->'origin'->'reason'->>'kind' = 'scheduler' UNION SELECT thread_id, trigger_id FROM thread_summaries WHERE trigger_id IS NOT NULL), tree AS (SELECT thread_id, trigger_id, 0 AS depth FROM fire UNION SELECT e.thread_id, t.trigger_id, t.depth + 1 FROM edge e JOIN tree t ON e.caused_by = t.thread_id WHERE t.depth < 16) SELECT t.trigger_id, count(DISTINCT t.thread_id), max(s.last_activity) FROM tree t JOIN thread_summaries s USING (thread_id) WHERE s.is_coding_agent GROUP BY 1"
   ```
 
-  Keep each row whose trigger is live with `coding_agent_grant` false in `lucidos triggers list`. For each one, read its `run.intent`, script and knowhow, and say what steers it. Name every outside source it reads, such as email, chat messages, web pages, issue trackers or webhooks, since that content steers its coding agents too. Link the trigger as `[Name](trigger:<id>)`, and tell the user to tick *Allow coding agents* there. Severity: **broken**, since each such run is now refused, with a notification.
+  Keep each row whose trigger is live with `coding_agent_grant` false in `lucidos triggers list`. For each one, read its `run.intent`, script and knowhow, and say what steers it. Name every outside source it reads, such as email, chat messages, web pages, issue trackers or webhooks, since that content steers its coding agents too. Link the trigger and tell the user to tick *Allow coding agents* there. Severity: **broken**, since each such run is now refused, with a notification.
 
 - **A trigger whose recent runs performed a side effect outside its grant.** With the command guard on, irreversible side effects require a matching grant. Check the trigger's approved program scopes (`system-knowhow/triggers/grouping-triggers.md` § "Program grants"). The guard now defaults on, so a trigger that ran unguarded may fail its next run. Find commands with recorded successful tool results over the last 30 days:
 
@@ -30,7 +30,7 @@ One part of the `system-knowhow/workspace-audit/triggers` audit section. Load ev
       )"
   ```
 
-  Review the command against that trigger's `program_grants` in `lucidos triggers list`. Report the trigger's link as `[Name](trigger:<id>)`, the uncovered program and one example command. Severity: **broken** while the guard is on, since the next such run fails with a notification. Skip the check when the workspace turned the guard off. A failed run's text ends with a `Decision trace:` line, which names the layer that gated the command.
+  Review the command against that trigger's `program_grants` in `lucidos triggers list`. Report the trigger's link, the uncovered program and one example command. Severity: **broken** while the guard is on, since the next such run fails with a notification. Skip the check when the workspace turned the guard off. A failed run's text ends with a `Decision trace:` line, which names the layer that gated the command.
 
 - **A trigger script that reaches the workspace database through libpq defaults.** The `scripts` section owns the check and its fix (`system-knowhow/workspace-audit/scripts.md`, the `db-defaults` scan). Its scan covers `data/triggers/**/scripts/**` too. Report those hits once, under the trigger. Severity: **broken**, since each fire now fails to connect.
 
@@ -119,6 +119,9 @@ Three rules the rewrite has to follow:
 Run `lucidos diagnostic-log query` to investigate a trigger fire.
 See [Agent Sandbox](../../agent-sandbox.md) for the access rules.
 A maintainer bundle omits legacy log text; its absence does not establish an audit finding.
+
+Use `SessionStarted` as evidence that a coding-agent session began.
+`MessageReceived.initial_coding_agent` identifies the backend the engine selected before launch.
 
 When investigating a routine run in Review, check the recorded `ThreadReadRequested` event.
 A trigger agent's `request_read` yes only asks the turn-end judge to decide.

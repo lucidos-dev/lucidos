@@ -1,6 +1,16 @@
 use super::*;
 use crate::test_support::{setup_test_db, teardown_test_db};
 
+#[cfg(target_os = "linux")]
+#[test]
+fn preparing_home_creates_the_default_e2e_root() {
+    let home = tempfile::tempdir().unwrap();
+    prepare_home_in(home.path());
+    assert!(lucidos_home::path_in(home.path())
+        .join(lucidos_home::E2E_ROOT_DIR_NAME)
+        .is_dir());
+}
+
 fn unavailable() -> Machine {
     Machine::Unavailable("no Landlock in this kernel".to_string())
 }
@@ -712,23 +722,66 @@ async fn trigger_write_scope_blocks_outside_writes_in_descendants() {
     assert_eq!(std::fs::read_to_string(original).unwrap(), "keep");
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
-async fn a_successful_command_never_reports_a_write_refusal() {
+async fn only_a_trigger_write_scope_keeps_refusal_evidence() {
     let workspace = Path::new("/workspaces/example");
-    let sandbox = Sandbox::enforced_for_test(Policy::default()).with_trigger_write_scope(
-        workspace,
-        &[],
-        true,
-    );
     let started = chrono::Utc::now() - chrono::Duration::minutes(1);
-    let success = crate::core::shell::TaskOutcome::Exited(0);
+    let output = "sh: /outside/cue.mp3: Operation not permitted".to_string();
+    let unscoped = Sandbox::enforced_for_test(Policy::default());
     assert_eq!(
-        sandbox
-            .seatbelt_write_refusal(Some(std::process::id()), started, &success)
+        unscoped
+            .refusal_evidence(Some(std::process::id()), started, output.clone())
             .await,
         None
     );
+    let scoped = unscoped.with_trigger_write_scope(workspace, &[], true);
+    let evidence = scoped
+        .refusal_evidence(Some(std::process::id()), started, output.clone())
+        .await
+        .expect("a trigger write scope keeps the output");
+    assert!(evidence.starts_with(&output), "{evidence}");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn hook_choices_can_read_but_cannot_modify_files_in_scratch() {
+    let fixture = tempfile::tempdir().unwrap();
+    let existing = fixture.path().join("existing");
+    let new_file = fixture.path().join("new");
+    std::fs::write(&existing, "keep").unwrap();
+    let sandbox = enforced_for(fixture.path()).for_hook_choices().await;
+    if !lucidos_agent_sandbox::guards_truncation() || !lucidos_agent_sandbox::guards_metadata() {
+        assert!(sandbox.is_none());
+        return;
+    }
+    let sandbox = sandbox.expect("the host can confine hook choices");
+    let output = sandbox
+        .command("/bin/sh")
+        .unwrap()
+        .args([
+            "-c",
+            r#"test "$(cat "$1")" = keep &&
+               ! ( : > "$1" ) &&
+               ! ( : > "$2" ) &&
+               ! chmod 600 "$1" &&
+               printf ok > /dev/null"#,
+            "sh",
+        ])
+        .arg(&existing)
+        .arg(&new_file)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), "keep");
+    assert!(!new_file.exists());
 }
 
 #[cfg(target_os = "macos")]
@@ -759,7 +812,7 @@ async fn a_failed_trigger_command_finds_its_seatbelt_denial_in_the_log() {
     assert!(!outcome.is_success());
     let mut denial = None;
     for _ in 0..10 {
-        denial = sandbox.seatbelt_write_refusal(pid, started, &outcome).await;
+        denial = sandbox.seatbelt_write_refusal(pid, started).await;
         if denial.is_some() {
             break;
         }
@@ -767,4 +820,123 @@ async fn a_failed_trigger_command_finds_its_seatbelt_denial_in_the_log() {
     }
     let denial = denial.expect("the log holds the denial");
     assert!(denial.ends_with("/outside/new"), "{denial}");
+}
+
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn every_pi_profile_is_hidden_until_a_pi_process_is_shown_its_own() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home/.lucidos");
+    let profiles = lucidos_home::managed_pi_profiles_dir_in(&home);
+    let (own, other) = (profiles.join("own"), profiles.join("other"));
+    for dir in [&own, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let agents = Sandbox::enforced_for_test(policy_from(&PolicyInputs {
+        lucidos_home: Some(home),
+        data_dirs: vec![],
+        workspaces: vec![],
+    }));
+    assert!(agents.hides(&own.join("agent/models.json")));
+
+    let pi = agents.opening_read_only(&own);
+    assert!(!pi.hides(&own.join("agent/models.json")));
+    assert!(pi.hides(&other.join("agent/models.json")));
+    assert!(
+        agents.hides(&own),
+        "showing one process its profile shows no other process"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn a_pi_profile_is_read_by_its_own_process_only_and_written_by_none() {
+    if let Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
+        panic!("the real sandbox is unavailable: {why}");
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home/.lucidos");
+    let profiles = lucidos_home::managed_pi_profiles_dir_in(&home);
+    let (own, other) = (profiles.join("own"), profiles.join("other"));
+    for dir in [&own, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("models.json"), "key").unwrap();
+    }
+    let agents = Sandbox::enforced_for_test(policy_from(&PolicyInputs {
+        lucidos_home: Some(home),
+        data_dirs: vec![],
+        workspaces: vec![],
+    }));
+    let run = async |sandbox: &Sandbox, script: &str| {
+        let output = sandbox
+            .command("/bin/sh")
+            .unwrap()
+            .args(["-c", script, "sh"])
+            .arg(&own)
+            .arg(&other)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{script}: {output:?}");
+    };
+    run(
+        &agents,
+        "! cat \"$1/models.json\" && ! cat \"$2/models.json\"",
+    )
+    .await;
+    run(
+        &agents.opening_read_only(&own),
+        "cat \"$1/models.json\" && ! cat \"$2/models.json\" \
+         && ! echo bad > \"$1/models.json\" && ! touch \"$1/injected\"",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(own.join("models.json")).unwrap(),
+        "key"
+    );
+    assert!(!own.join("injected").exists());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn managed_pi_is_readable_executable_and_not_agent_writable() {
+    if let Availability::Unavailable(why) = lucidos_agent_sandbox::probe() {
+        panic!("the real sandbox is unavailable: {why}");
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path().join("home/.lucidos");
+    let root = lucidos_home::managed_pi_dir_in(&home);
+    std::fs::create_dir_all(&root).unwrap();
+    let binary = root.join("pi");
+    std::fs::write(&binary, "#!/bin/sh\necho pi\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = policy_from(&PolicyInputs {
+        lucidos_home: Some(home),
+        data_dirs: vec![],
+        workspaces: vec![],
+    });
+    let sandbox = Sandbox::enforced_for_test(policy);
+    let output = sandbox.command(&binary).unwrap().output().await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let output = sandbox
+        .command("/bin/sh")
+        .unwrap()
+        .args([
+            "-c",
+            "cat \"$1/pi\" && ! touch \"$1/injected\" && ! echo bad > \"$1/pi\"",
+            "sh",
+        ])
+        .arg(&root)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!root.join("injected").exists());
+    assert_eq!(
+        std::fs::read_to_string(binary).unwrap(),
+        "#!/bin/sh\necho pi\n"
+    );
 }

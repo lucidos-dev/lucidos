@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { buildScoreboard, crateGraph, summarize, suiteTimings, TOO_FEW_BELOW } from './unit-costs.mjs';
+import { buildScoreboard, crateGraph, laneWaitBreakdown, summarize, suiteTimings, TOO_FEW_BELOW } from './unit-costs.mjs';
 
 const MIN = 60_000;
 
@@ -136,6 +136,22 @@ test('the window keeps changes that moved inside it', () => {
   assert.equal(board.coverage.changes, 0);
 });
 
+test('first observed live only affects the reported timestamp', () => {
+  const { events: history, observed_at } = load('other-repository');
+  const events = history.filter((e) => e.seq !== 0);
+  const inWindow = buildScoreboard(events, { observedAt: observed_at, days: 7 });
+  const [row] = inWindow.changes;
+  assert.equal(row.first_observed_live_at, '2026-11-02T10:54:00.000Z');
+  assert.equal(row.live_at, null);
+  assert.equal(row.lead_time_ms, null);
+  assert.equal(row.unknown, 'live-unproven');
+  assert.equal(inWindow.unit_costs.frontend_refresh.n, 0);
+
+  const afterLanding = buildScoreboard(events, { observedAt: '2026-11-09T10:53:00Z', days: 7 });
+  assert.equal(afterLanding.coverage.changes, 0);
+  assert.equal(afterLanding.unit_costs.frontend_refresh.n, 0);
+});
+
 test('rework counts reverts, failed applies and red main checks', () => {
   const { events, observed_at } = load('two-changes');
   const red = { seq: 99, at: '2026-11-02T13:00:00Z', type: 'MainCheckFailed', thread: null, data: {} };
@@ -163,4 +179,98 @@ test('suite timings read full rounds once, by shape and by suite', () => {
   assert.deepEqual(timings.shapes, { 'cargo lane': { span_s: { n: 1, tooFew: true }, failing: 1, first_fail_to_verdict_s: { n: 1, tooFew: true } } });
   assert.deepEqual(Object.keys(timings.suites), ['crates', 'prose']);
   assert.equal(timings.suites.prose.failed, 1);
+});
+
+const target = { queued: 100, start: 140, end: 150, exit: 0 };
+const earlier = { queued: 100, start: 110, end: 130, exit: 0 };
+const codegen = { start: 103, end: 110, exit: 0 };
+
+for (const [name, codegenStep, predecessor, expected] of [
+  ['touching steps and an unobserved prefix', codegen, earlier, { unknown: 3, codegen: 7, preceding_run: 20, gate: 10 }],
+  ['no codegen', null, earlier, { unknown: 10, preceding_run: 20, gate: 10 }],
+  ['missing end', codegen, { ...earlier, end: null }, { unknown: 33, codegen: 7 }],
+  ['missing start', codegen, { ...earlier, start: null, exit: 1 }, { unknown: 23, codegen: 7, gate: 10 }],
+  ['exit without timestamps', codegen, { ...earlier, start: null, end: null, exit: 1 }, { unknown: 33, codegen: 7 }],
+  ['same-second refusal', codegen, { ...earlier, start: null, end: 110, exit: 72 }, { unknown: 3, codegen: 7, gate: 30 }],
+  ['refusal without a previous end', null, { ...earlier, start: null, exit: 72 }, { unknown: 30, gate: 10 }],
+  ['refused gate', codegen, { ...earlier, start: null, exit: 72 }, { unknown: 3, codegen: 7, refused_gate: 20, gate: 10 }],
+  ['overlap', { ...codegen, end: 115 }, earlier, { unknown: 8, codegen: 7, preceding_run: 15, gate: 10 }],
+]) {
+  test(`lane wait partitions ${name}`, () => {
+    const round = { codegen_step: codegenStep, suites: { earlier: predecessor, target } };
+    const { parts } = laneWaitBreakdown(round, 'target', { cargo: new Set(['earlier', 'target']) });
+    const totals = {};
+    let cursor = target.queued;
+    for (const { start, end, kind } of parts) {
+      assert.equal(start, cursor);
+      assert.ok(end > start);
+      totals[kind] = (totals[kind] || 0) + end - start;
+      cursor = end;
+    }
+    assert.equal(cursor, target.start);
+    assert.deepEqual(totals, expected);
+  });
+}
+
+test('suite timings exclude refused samples and events after the observation', () => {
+  const observedAt = '2026-11-02T12:00:00Z';
+  const round = {
+    seq: 1, at: observedAt, type: 'HardenRunCompleted', thread: 'thread-a',
+    data: { head_sha: 'aaaa', iteration: 1, verdict: 'fail', suites: {
+      round: 'full', suites: { refused: { ...earlier, start: null, exit: 72 }, target },
+    } },
+  };
+  const future = { ...round, seq: 2, at: '2026-11-02T12:00:01Z', data: { ...round.data, iteration: 2 } };
+  const { suites } = suiteTimings([round, future], { observedAt, days: 7, cargoSuites: ['refused', 'target'] });
+  assert.equal(suites.refused.run_s.n, 0);
+  assert.equal(suites.refused.wait_s.n, 0);
+  assert.equal(suites.target.run_s.n, 1);
+});
+
+const slotLabels = new Map([['earlier', ['build', 'test']]]);
+function release(label, at, wait_ms = 1000, hold_ms = 4000) {
+  return { at: new Date(at * 1000).toISOString(), data: { label, wait_ms, hold_ms } };
+}
+const buildRelease = release('build', 116);
+const testRelease = release('test', 128, 2000);
+for (const [name, releases, expected] of [
+  ['one release per label', [buildRelease, testRelease], 3],
+  ['duplicate label', [buildRelease, testRelease, release('test', 127)], null],
+  ['missing wait', [buildRelease, release('test', 128, null)], null],
+  ['no releases', [], null],
+  ['request started too early', [release('build', 115, 3000), testRelease], null],
+  ['missing second label', [buildRelease], null],
+  ['overlapping requests', [buildRelease, release('test', 118)], null],
+]) {
+  test(`lane slot join handles ${name}`, () => {
+    const round = { suites: { earlier, target } };
+    const cargo = new Set(['earlier', 'target']);
+    const { parts } = laneWaitBreakdown(round, 'target', { cargo, slotLabels, releases });
+    const run = parts.find((p) => p.kind === 'preceding_run');
+    assert.equal(run.slot_wait, expected);
+    assert.equal(run.run_rest, expected === null ? null : 20 - expected);
+  });
+}
+
+test('slot wait is attributed only inside the exclusive part of the run', () => {
+  const round = { codegen_step: { ...codegen, end: 112 }, suites: { earlier, target } };
+  const cargo = new Set(['earlier', 'target']);
+  const releases = [release('build', 115, 2000, 3000), testRelease];
+  const { parts } = laneWaitBreakdown(round, 'target', { cargo, slotLabels, releases });
+  const run = parts.find((p) => p.kind === 'preceding_run');
+  assert.equal(run.slot_wait, 2);
+  assert.equal(run.slot_wait + run.run_rest, run.end - run.start);
+});
+
+test('lane wait aggregates use the same completed targets as suite timings', () => {
+  const at = '2026-11-02T12:00:00Z';
+  const event = {
+    seq: 1, at, type: 'HardenRunCompleted', thread: 'thread-a',
+    data: { head_sha: 'aaaa', iteration: 1, suites: {
+      round: 'full', suites: { earlier, target: { ...target, end: null, exit: null } },
+    } },
+  };
+  const result = suiteTimings([event], { observedAt: at, days: 7, cargoSuites: ['earlier', 'target'] });
+  assert.equal(result.suites.target, undefined);
+  assert.equal(result.lane_waits.target, undefined);
 });

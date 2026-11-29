@@ -979,14 +979,16 @@ async fn mock_engine(db: &str, workspace: &std::path::Path) -> crate::engine::Lu
             default_model: "mock".into(),
             model_is_mock: true,
             vertex_project_id: String::new(),
-            vertex_location: crate::llm::vertex::location_handle(String::new()),
+            vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
             vertex_token_cache: None,
             model_registry: Default::default(),
             not_served: Default::default(),
             claude_gateway_access: None,
             chatgpt_plan_access: None,
+            github_copilot_token_cache: None,
         },
         std::sync::Arc::new(crate::engine::agent_recovery::EngineAgentHost),
+        Box::new(crate::engine::provider_test_support::TestProviders::default()),
     )
     .await
     .unwrap()

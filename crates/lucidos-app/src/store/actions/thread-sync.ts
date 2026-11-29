@@ -1,3 +1,5 @@
+import { PREF_CODING_AGENT_PI_PATH } from '@lucidos/preference-catalog';
+import { piInstallProgress, piInstallRevision } from '../piInstall';
 import { submitInteractiveRequest } from '../interactiveDeliveryService';
 
 import { flushUndeliveredComposeDrafts } from './compose';
@@ -103,7 +105,7 @@ const BACKUP_PREFERENCE_KEYS = new Set([
   'backup_retention',
 ]);
 
-const INTELLIGENCE_LADDER_PREFERENCE_KEYS = new Set([
+const INTELLIGENCE_LADDER_PREFERENCE_KEYS = new Set<string>([
   ...Object.values(LADDER_PREFS).flatMap((p) => [p.ladder, p.model, p.effort]),
   CHAT_LADDER_PREF,
   ...CHAT_DEFAULT_PREFS,
@@ -301,7 +303,7 @@ export function handleThreadEvent(data: Record<string, unknown>, envelopeId?: st
 
   if (aggregateWasCurrent && overlayRowIntent(thread.meta)) metaChanged = true;
 
-  if (event.type === 'MessageReceived' || event.type === 'UserOnlyMessagePosted') {
+  if (event.type === 'MessageReceived' || event.type === 'UserOnlyMessagePosted' || event.type === 'CodingAgentCommandReceived') {
     if (thread.meta.state !== 'active') { thread.meta.state = 'active'; metaChanged = true; }
   }
   if (event.type === 'AgentPaused' || event.type === 'AgentResumed') agentPauseVersion.value++;
@@ -443,6 +445,27 @@ function forgetStandingApply(threadId: string | undefined): void {
 
 export function handleGlobalEvent(type: string, data: Record<string, unknown>): void {
   switch (type) {
+    case 'PiInstallStarted':
+      piInstallProgress.value = { downloaded: 0, total: null, updating: data.updating === true };
+      break;
+
+    case 'PiDownloadProgressed':
+      if (typeof data.downloaded_bytes === 'number') {
+        piInstallProgress.value = {
+          updating: piInstallProgress.peek()?.updating,
+          downloaded: data.downloaded_bytes,
+          total: typeof data.total_bytes === 'number' ? data.total_bytes : null,
+        };
+      }
+      break;
+
+    case 'PiInstalled':
+    case 'PiInstallFailed':
+    case 'PiRemoved':
+      piInstallProgress.value = null;
+      piInstallRevision.value++;
+      break;
+
     case 'NotificationCreated':
       if (typeof data.id === 'string') noteArrivalWhilePresent(data.id);
       handleNotificationSSE();
@@ -485,6 +508,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
 
     case 'PreferencesChanged':
       promptFootprintVersion.value++;
+      if (data.key === PREF_CODING_AGENT_PI_PATH.key) piInstallRevision.value++;
       void loadPreferences().then(() => {
         if (data.key === 'theme') void refreshActiveTheme();
         return syncClientUpdateFromBuild();
@@ -543,7 +567,7 @@ export function handleGlobalEvent(type: string, data: Record<string, unknown>): 
       break;
 
     case 'FrontendPreviewStarted':
-      handleFrontendPreviewStarted(data as { thread_id?: string; port?: number });
+      handleFrontendPreviewStarted(data as { thread_id?: string; path?: string });
       break;
 
     case 'FrontendPreviewStopped':
@@ -918,20 +942,23 @@ function handleTransientSideEffects(
     }
 
     case 'CodingAgentThreadSpawned': {
-      const e = event as { cc_thread_id: string; title: string };
       const map = threadMap.value;
+      const existing = map.get(event.cc_thread_id);
 
-      if (!map.has(e.cc_thread_id)) {
-        map.set(e.cc_thread_id, makeOptimisticThreadState({
-          id: e.cc_thread_id,
-          title: e.title,
+      if (!existing) {
+        map.set(event.cc_thread_id, makeOptimisticThreadState({
+          id: event.cc_thread_id,
+          title: event.title,
           channel: 'claude_code',
+          codingAgent: event.coding_agent,
           initiator: 'system',
           eventsLoaded: false,
         }));
+      } else if (existing.meta.channel === 'claude_code' && !existing.meta.codingAgent) {
+        existing.meta.codingAgent = event.coding_agent;
       }
       flushThreadMap();
-      bumpThreadEvents(e.cc_thread_id);
+      bumpThreadEvents(event.cc_thread_id);
       break;
     }
   }

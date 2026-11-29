@@ -197,12 +197,19 @@ fn check_sections_refuses_an_entry_under_the_wrong_heading() {
 }
 
 #[test]
-fn blocks_never_joins_an_entry_that_ended_its_file_without_a_newline() {
-    let base = "## A\n\n- a";
-    let ours = "## A\n\n- a\n- ours";
-    let theirs = "## A\n\n- a\n- theirs";
-    let out = clean(run_merge(Kind::Blocks, base, ours, theirs));
-    assert_eq!(out, "## A\n\n- a\n- ours\n- theirs");
+fn blocks_never_writes_two_entries_as_one_line_when_inputs_end_without_newlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let ours = dir.path().join("ours");
+    let theirs = dir.path().join("theirs");
+    fs::write(&base, "## A\n\n- a").unwrap();
+    fs::write(&ours, "## A\n\n- a\n- ours").unwrap();
+    fs::write(&theirs, "## A\n\n- a\n- theirs").unwrap();
+    assert_eq!(run(Kind::Blocks, &base, &ours, &theirs, 7), 0);
+    assert_eq!(
+        fs::read_to_string(&ours).unwrap(),
+        "## A\n\n- a\n- ours\n- theirs"
+    );
 }
 
 #[test]

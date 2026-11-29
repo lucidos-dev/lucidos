@@ -224,7 +224,7 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Status:** Open by design — packaged gateway updates are delivered by the updater, not an in-place reload.
 
 ### Frontend-only in-process Apply refresh is dev-only
-- **Where:** `crates/lucidos-engine/src/engine/frontend_refresh.rs` (`refresh_served_frontend_after_rebuild` and the peer `spawn_served_frontend_sync` both early-return packaged/headless), `.claude/rules/dev-runtime.md` § "Exception: a frontend-only Apply…" and § "Shared build-watch"
+- **Where:** `crates/lucidos-engine/src/engine/frontend_refresh.rs` (`refresh_served_frontend_after_rebuild`), `crates/lucidos-engine-boot/src/frontend_tasks.rs` (peer `spawn_served_frontend_sync`), `.claude/rules/dev-runtime.md` § "Exception: a frontend-only Apply…" and § "Shared build-watch"
 - **Gap:** The fast path where a pure frontend change advances the served client without an engine restart exists only in dev — both for the applying workspace (in-process re-snapshot on Apply) and for **peer** workspaces (a ~10s periodic re-snapshot of the checkout-shared `dist/` when INV-A-safe, emitting `ServedFrontendAdvanced`); packaged Applies don't get an in-process client swap.
 - **Why:** In dev the engine serves a pinned snapshot of a live `dist/` and can re-snapshot in place. Packaged serves an immutable bundled Resources directory that is already one unit — there is no live `dist/` to re-snapshot, so the refresh is a no-op there. (Packaged is also single-workspace-per-install, so the cross-workspace peer case doesn't arise.)
 - **Status:** Open by design — packaged frontend updates ship via the updater's full restart. The cross-workspace peer propagation gap (a peer serving a stale client with no badge) is **closed in dev** by the periodic sync — see `docs/plans/2026-07-03-cross-workspace-frontend-only-refresh.md`.
@@ -408,12 +408,12 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 
 ### A coding-agent thread's backend is locked at first session
 - **Where:** `crates/lucidos-agents-api/src/api/chat.rs` (`validate_thread_continuity` → `StatusCode::CONFLICT`), `docs/adr/0004-codex-as-second-coding-agent.md`
-- **Gap:** You cannot switch a thread between Claude Code and Codex after it starts — a follow-up requesting the other backend is rejected with HTTP 409.
-- **Why:** The backend is chosen at first send and locked; the other backend has no session to resume, so a mid-thread flip would silently lose the conversation context.
-- **Status:** Open by design — start a new thread to use the other backend.
+- **Gap:** Claude Code, Codex and Pi are fixed for the life of a session. A follow-up requesting a different backend receives HTTP 409.
+- **Why:** The backend is chosen at first send and locked. Each backend resumes only its own sessions, so a mid-thread flip would silently lose the conversation context.
+- **Status:** Open by design. Start a new thread to use another backend.
 
 ### The Codex `exec` protocol lacks cards, streaming, and graceful interrupt
-- **Where:** `crates/lucidos-engine/src/runtime/codex.rs` (module header), `docs/adr/0005-codex-app-server-protocol.md`, `crates/lucidos-agents-api/src/engine/agent_session/run_session/run.rs` (`INTERRUPT_ESCALATE_AFTER`)
+- **Where:** `crates/lucidos-runtime/src/runtime/codex.rs` (module header), `docs/adr/0005-codex-app-server-protocol.md`, `crates/lucidos-agents-api/src/engine/agent_session/run_session/run.rs` (`INTERRUPT_ESCALATE_AFTER`)
 - **Gap:** Running Codex under `LUCIDOS_CODEX_PROTOCOL=exec` (the escape hatch) gives no permission cards (sandbox escalations fail instead of asking), no per-token streaming (items arrive whole), and no graceful interrupt (cancel kills the child, losing partial work).
 - **Why:** `codex exec` runs exactly one turn per process with no protocol for permission requests or a graceful wind-down; the OS sandbox is the only guard. It's kept wired only as a rollback lever because the app-server protocol is upstream-experimental. (Even app-server's graceful `turn/interrupt` hard-kills after an 8s escalation.)
 - **Status:** Open by design — default `app-server` protocol carries these; `exec` is a deliberately reduced fallback.
@@ -441,6 +441,48 @@ Entry shape: **Where · Gap · Why · Status / workaround.**
 - **Gap:** A warm Continue records `SuccessorRequested` before it submits the handoff request. The submit can fail, for example when the thread turned busy. The UI then reports a failure, but the event stays open until the thread next idles. An agent handoff in that window picks up the message and implementer of the failed Continue.
 - **Why:** Recording and submitting are two steps with no rollback, and no event withdraws a request.
 - **Status:** Open, deferred to the same Successor card redesign as the gap above.
+
+### Pi runs only where the workspace's Vertex provider serves Gemini 4
+- **Where:** `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`provider_available`, `usable`), `crates/lucidos-core/src/llm/pi_menu_options.json`, `crates/lucidos-agents-api/src/api/pi_model_route/`, `docs/adr/0836-github-copilot-provider-and-universal-pi-model-route.md`
+- **Gap:** Pi previously offered only three Gemini 4 models routed exclusively through Vertex, locking out workspaces without Vertex ("Pi needs Vertex").
+- **Why:** Pi's original model route only spoke the Vertex wire protocol.
+- **Status:** Resolved (ADR 0836). Pi's loopback model route now serves four native wire families (`vertex`, `anthropic`, `openai-responses`, `openai-completions`) through `model_registry::resolve_route`. Pi unlocks whenever any configured provider serves a Pi model (`provider-missing` replaces `vertex-missing`).
+
+### Pi gets no cache keep-alive
+- **Where:** `crates/lucidos-engine/src/engine/event_wait/keep_alive.rs` (`status`, `Agent::Pi`), `crates/lucidos-core/src/engine/thread_events/keep_alive_status.rs` (`CacheKeepAliveNotKeptReason::Pi`)
+- **Gap:** A waiting Pi thread is never pinged. Its keep-alive status is `not_kept` with reason `pi`, whatever `cache_keep_alive_mode` says.
+- **Why:** The keep-alive pings a Claude Code session or a Lucidos Agent thread. It has no ping for a pi process, as it has none for Codex.
+- **Status:** Open, deferred.
+
+### Pi has no sub-agents
+- **Where:** `crates/lucidos-core/src/core/pi_tools.rs` (`PiTool`), `crates/lucidos-agents-api/src/engine/agent_session/prompts.rs` (`PI_TOOLS_RULE`)
+- **Gap:** A Pi session cannot hand work to a sub-agent, so a Pi thread never shows a *sub-agent step*. It has no web search tool either.
+- **Why:** The gate allows `bash`, `edit`, `write`, `read` and the question tool. It refuses any other tool name.
+- **Status:** Open, deferred. A new tool needs a `PiTool` row first.
+
+### A repository's Claude Code hooks do not run under Pi
+- **Where:** `crates/lucidos-runtime/src/runtime/pi_profile.rs` (`LOCKDOWN_ARGS`), `crates/lucidos-cli/src/pi_gate.rs`, `docs/adr/0831-pi-as-third-coding-agent.md`
+- **Gap:** A hook a repository configures for Claude Code never runs in a Pi session. In this repository that covers the write-time prose and em-dash hooks.
+- **Why:** Hooks are a Claude Code mechanism. For Pi, the gate runs the plan gate, the guard on a `kill` in a shell command and the permission core.
+- **Status:** Open by design. The review-time check scripts cover what a write-time hook would have caught.
+
+### Old managed pi releases stay on disk until Pi is removed
+- **Where:** `crates/lucidos-engine/src/engine/pi_install/mod.rs` (`install`, `remove`)
+- **Gap:** Each pin move unpacks one more tree under `~/.lucidos/pi/releases/` and repoints `current`. Nothing deletes an earlier tree until the owner removes Pi in Settings.
+- **Why:** A pi process keeps running from the tree it started in, so an update deletes none.
+- **Status:** Open. Remove Pi in Settings → Coding Agents and install it again to reclaim the space.
+
+### Stop does not interrupt a pi update that a turn started
+- **Where:** `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`ensure_pinned_before_turn`), `crates/lucidos-runtime/src/runtime/pi.rs` (`PiRuntime::spawn`), `crates/lucidos-agents-api/src/engine/agent_session/run_session/run.rs`
+- **Gap:** The first Pi turn after a pin move downloads the pinned pi before its session starts. A Stop during that download takes effect only when the download ends.
+- **Why:** `ensure_pinned_before_turn` takes no cancel token. The session reads its startup cancel again only after the spawn returns.
+- **Status:** Open. The wait is one archive download.
+
+### Removing Pi does not wait for running Pi sessions
+- **Where:** `crates/lucidos-agents-api/src/api/pi_install.rs` (`remove_at`), `crates/lucidos-engine/src/engine/pi_install/managed.rs` (`remove`)
+- **Gap:** Remove in Settings deletes every managed pi tree and every Pi profile at once. It does not look for a running Pi session, so a session can lose its files in the middle of a turn.
+- **Why:** `remove` takes only the install's own locks. Nothing ties a running session to the tree it runs from.
+- **Status:** Open. Stop the running Pi threads before you remove Pi.
 
 ## Backup & restore
 

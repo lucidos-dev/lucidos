@@ -17,7 +17,7 @@ describe('settings navigation', () => {
     expect(keys).not.toContain('whats-new');
     expect(keys).not.toContain('release-notices');
     expect(keys).not.toContain('communication-surfaces');
-    expect(SETTINGS_SYSTEM_SUBPANEL_ITEMS.map((item) => item.key)).toEqual(['system-overview', 'release-notices', 'whats-new', 'thread-queue', 'backup', 'memory', 'disk-usage', 'prompt-footprint', 'environment-variables', 'debugging', 'communication-surfaces']);
+    expect(SETTINGS_SYSTEM_SUBPANEL_ITEMS.map((item) => item.key)).toEqual(['system-overview', 'release-notices', 'whats-new', 'thread-queue', 'backup', 'memory', 'disk-usage', 'prompt-footprint', 'environment-variables', 'debugging', 'developer', 'communication-surfaces']);
     expect(settingsSubviewLabel('system-overview')).toBe('Overview');
     expect(settingsSubviewLabel('release-notices')).toBe('Release Notices');
     expect(settingsSubviewShortLabel('release-notices')).toBe('Notices');
@@ -39,7 +39,7 @@ describe('settings navigation', () => {
   it('groups the home rows into contiguous runs, so a heading is emitted on change', () => {
     const groups = SETTINGS_NAV_ITEMS.map((i) => i.group);
     const runs = groups.filter((g, i) => g !== groups[i - 1]);
-    expect(runs).toEqual(['Assistant', 'Workspace', 'This device']);
+    expect(runs).toEqual(['Assistant', 'Workspace', 'Gateway', 'This device']);
   });
 
   it('labels every home row in Title Case', () => {

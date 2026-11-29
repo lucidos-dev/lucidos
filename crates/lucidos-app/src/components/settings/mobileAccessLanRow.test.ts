@@ -5,7 +5,6 @@ import {
   lanUrlAvoidingTailnet,
   workspaceUrlAt,
   originAtHost,
-  servingBind,
   tailnetServesThisReader,
   tailnetAddressIsServed,
   tailnetConnectRows,
@@ -99,23 +98,6 @@ describe('originAtHost', () => {
   it('carries no port when the reader is on the default one', () => {
     expect(originAtHost({ protocol: 'https:', port: '' }, 'mymac.tailnet-name.ts.net'))
       .toBe('https://mymac.tailnet-name.ts.net');
-  });
-});
-
-describe('servingBind', () => {
-  const config = { engine_bind: '100.64.0.7', inherit: false, gateway_bind: 'loopback' };
-
-  it('takes the gateway bind behind the gateway, whose origin this is', () => {
-    expect(servingBind(config, true)).toBe('loopback');
-    expect(servingBind({ ...config, inherit: true }, true)).toBe('loopback');
-  });
-
-  it('takes the engine bind on a direct engine port', () => {
-    expect(servingBind(config, false)).toBe('100.64.0.7');
-  });
-
-  it('follows the gateway bind on a direct port while inherit is on', () => {
-    expect(servingBind({ ...config, inherit: true }, false)).toBe('loopback');
   });
 });
 

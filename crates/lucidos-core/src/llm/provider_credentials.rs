@@ -1,5 +1,5 @@
 use crate::core::AuthType;
-#[path = "openai/codex_detect.rs"]
+#[path = "codex_detect.rs"]
 pub mod codex_detect;
 
 #[derive(Clone)]

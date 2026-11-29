@@ -176,7 +176,7 @@ fn shutdown_wins_over_empty_text() {
 #[test]
 fn an_unrequested_interrupt_fails_unless_the_user_stopped() {
     use crate::engine::thread_events::CancelCause;
-    let err = || Some(crate::runtime::codex::UNREQUESTED_INTERRUPT_ERROR.to_string());
+    let err = || Some(crate::runtime::UNREQUESTED_INTERRUPT_ERROR.to_string());
     let (stopped, _) = classify_result(true, None, false, err(), false);
     assert_eq!(stopped, TerminalKind::Canceled(CancelCause::UserStop));
     let (redirected, _) = classify_result(
@@ -611,11 +611,11 @@ fn a_lane_thread_run_completes_fails_or_hands_off_like_a_merge_fix() {
     use crate::engine::landing_lane::LaneThreadEnd;
 
     assert_eq!(
-        lane_thread_end(false, &Some(TerminalKind::Generated), false, None),
+        lane_thread_end(false, &Some(TerminalKind::Generated), false, false, None),
         Some(LaneThreadEnd::Completed)
     );
     assert_eq!(
-        lane_thread_end(true, &Some(TerminalKind::Generated), false, None),
+        lane_thread_end(true, &Some(TerminalKind::Generated), false, false, None),
         Some(LaneThreadEnd::Failed(
             "The lane thread ended without finishing its merges.".into()
         ))
@@ -627,6 +627,7 @@ fn a_lane_thread_run_completes_fails_or_hands_off_like_a_merge_fix() {
                 error: "boom".into()
             }),
             false,
+            false,
             None
         ),
         Some(LaneThreadEnd::Failed(
@@ -634,14 +635,19 @@ fn a_lane_thread_run_completes_fails_or_hands_off_like_a_merge_fix() {
         ))
     );
     assert_eq!(
-        lane_thread_end(true, &None, true, None),
+        lane_thread_end(true, &None, true, false, None),
         None,
         "a continuation carries the batch on"
     );
     assert_eq!(
-        lane_thread_end(false, &Some(TerminalKind::Generated), true, None),
+        lane_thread_end(false, &Some(TerminalKind::Generated), true, false, None),
         Some(LaneThreadEnd::Completed),
         "a clean finish beats a racing continuation"
+    );
+    assert_eq!(
+        lane_thread_end(false, &Some(TerminalKind::Generated), false, true, None),
+        None,
+        "a clean turn ending with a starting successor hands the batch on"
     );
 }
 
@@ -653,7 +659,13 @@ fn a_stopped_lane_thread_keeps_its_batch_open() {
 
     for cause in [CancelCause::UserStop, CancelCause::SupersededByFollowup] {
         assert_eq!(
-            lane_thread_end(true, &Some(TerminalKind::Canceled(cause)), false, None),
+            lane_thread_end(
+                true,
+                &Some(TerminalKind::Canceled(cause)),
+                false,
+                false,
+                None
+            ),
             Some(LaneThreadEnd::Stopped),
             "a canceled turn leaves the batch open: {cause:?}"
         );
@@ -663,15 +675,27 @@ fn a_stopped_lane_thread_keeps_its_batch_open() {
             false,
             &Some(TerminalKind::Generated),
             false,
+            true,
             Some(StopReason::UserStop)
         ),
         Some(LaneThreadEnd::Stopped),
-        "a Stop the run loop took beats the previous turn's clean end"
+        "a Stop the run loop took beats the previous turn's clean end and any successor"
+    );
+    assert_eq!(
+        lane_thread_end(
+            false,
+            &Some(TerminalKind::Canceled(CancelCause::UserStop)),
+            false,
+            true,
+            None
+        ),
+        Some(LaneThreadEnd::Stopped),
+        "a canceled turn still stops even when a successor was queued"
     );
     for stop in [StopReason::Archive, StopReason::Discard] {
         assert!(
             matches!(
-                lane_thread_end(false, &None, false, Some(stop)),
+                lane_thread_end(false, &None, false, false, Some(stop)),
                 Some(LaneThreadEnd::Failed(_))
             ),
             "{stop:?} fails the batch"
@@ -681,6 +705,7 @@ fn a_stopped_lane_thread_keeps_its_batch_open() {
         lane_thread_end(
             false,
             &Some(TerminalKind::Canceled(CancelCause::UserAction)),
+            false,
             false,
             None
         ),
@@ -1070,4 +1095,18 @@ fn context_ceiling_turn_ends_settle_debt_by_kind() {
         CeilingTurnEnd::Wait
     );
     assert_eq!(ceiling_turn_end(None, false), CeilingTurnEnd::Wait);
+}
+
+#[test]
+fn the_pi_question_tool_is_a_question_tool_and_pi_work_tools_are_not() {
+    use crate::core::pi_tools::PiTool;
+
+    for tool in PiTool::ALL {
+        assert_eq!(
+            is_user_question_tool(tool.pi_name()),
+            tool == PiTool::AskUserQuestion,
+            "{}",
+            tool.pi_name()
+        );
+    }
 }

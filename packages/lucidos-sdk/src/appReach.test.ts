@@ -33,6 +33,8 @@ describe('appMayCall', () => {
     expect(appMayCall('GET', '/data/artifacts/x.md')).toBe(true);
     expect(appMayCall('PUT', '/data/artifacts/x.md')).toBe(true);
     expect(appMayCall('GET', '/threads/list')).toBe(true);
+    expect(appMayCall('GET', '/threads/liveness')).toBe(true);
+    expect(appMayCall('POST', '/threads/liveness')).toBe(false);
     expect(appMayCall('POST', '/ui/navigate')).toBe(true);
     expect(appMayCall('POST', '/proxy/sonos/living-room/play')).toBe(true);
   });

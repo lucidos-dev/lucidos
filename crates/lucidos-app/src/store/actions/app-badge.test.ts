@@ -1,12 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { effect } from '@preact/signals';
 import { unreadCount, servedUnreadNotifications } from '../store';
+import { repairGapState } from '../eventGap';
 import type { Notification } from '../types';
 import type { WorkspaceStatus } from '../../api/client/control';
 
 const mocks = vi.hoisted(() => ({
   listWorkspaces: vi.fn(),
   listRemoteWorkspaces: vi.fn(),
+  setDockBadge: vi.fn(),
   workspaceId: null as string | null,
   isPicker: false,
 }));
@@ -14,6 +16,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../../utils/platform', async (importActual) => ({
   ...(await importActual<typeof import('../../utils/platform')>()),
   isTauri: vi.fn(() => false),
+}));
+vi.mock('../../utils/tauri', () => ({
+  setDockBadge: mocks.setDockBadge,
 }));
 vi.mock('../../api/client/control', () => ({
   listWorkspaces: mocks.listWorkspaces,
@@ -33,9 +38,11 @@ vi.mock('../../utils/basePath', async (importActual) => {
 });
 
 const {
+  BADGE_EVENTS_URL,
   applyAppBadge,
   syncWorkspaceAppBadge,
   refreshOtherWorkspacesUnread,
+  startCrossWorkspaceBadgeEvents,
   crossWorkspaceUnreadTotal,
   notificationsMenuUnreadTotal,
   peerWorkspaces,
@@ -137,10 +144,11 @@ describe('syncWorkspaceAppBadge', () => {
     expect(clearAppBadge).toHaveBeenCalledTimes(2);
   });
 
-  it('does not touch the web badge under Tauri (native dock badge owns it)', () => {
+  it('pushes the unified count to the native dock badge under Tauri instead of the web API', () => {
     (isTauri as ReturnType<typeof vi.fn>).mockReturnValue(true);
     servedUnreadNotifications.value = { status: 'loaded', data: makeUnread(4) };
     syncWorkspaceAppBadge();
+    expect(mocks.setDockBadge).toHaveBeenCalledWith(4);
     expect(setAppBadge).not.toHaveBeenCalled();
     expect(clearAppBadge).not.toHaveBeenCalled();
   });
@@ -227,17 +235,22 @@ describe('behind the gateway the icon badges EVERY workspace', () => {
     expect(setAppBadge).toHaveBeenLastCalledWith(1);
   });
 
-  it('under Tauri still reads the peers, but writes no icon badge', async () => {
+  it('under Tauri reads peers and pushes the exact unified total to setDockBadge', async () => {
     (isTauri as ReturnType<typeof vi.fn>).mockReturnValue(true);
     mocks.listWorkspaces.mockResolvedValueOnce([workspace('other', 4)]);
+    mocks.listRemoteWorkspaces.mockResolvedValueOnce([
+      { gateway: 'lab', state: 'reachable', workspaces: [workspace('notes', 3)] },
+    ]);
     servedUnreadNotifications.value = { status: 'loaded', data: [] };
     await refreshOtherWorkspacesUnread();
     expect(mocks.listWorkspaces).toHaveBeenCalled();
     expect(setAppBadge).not.toHaveBeenCalled();
-    expect(crossWorkspaceUnreadTotal.value).toBe(4);
+    expect(crossWorkspaceUnreadTotal.value).toBe(7);
+    expect(notificationsMenuUnreadTotal.value).toBe(7);
+    expect(mocks.setDockBadge).toHaveBeenLastCalledWith(7);
   });
 
-  it('reads the remote gateways beside the local ones, without moving the badge total', async () => {
+  it('includes reachable remote gateways in both the menu total and the app icon badge', async () => {
     mocks.listWorkspaces.mockResolvedValue([workspace('other', 2)]);
     mocks.listRemoteWorkspaces.mockResolvedValue([
       { gateway: 'lab', state: 'reachable', workspaces: [workspace('notes', 7)] },
@@ -247,7 +260,9 @@ describe('behind the gateway the icon badges EVERY workspace', () => {
     expect(remotePeerWorkspaces.value).toEqual([
       { gateway: 'lab', workspaces: [workspace('notes', 7)], unreachable: null },
     ]);
-    expect(crossWorkspaceUnreadTotal.value).toBe(2);
+    expect(crossWorkspaceUnreadTotal.value).toBe(9);
+    expect(notificationsMenuUnreadTotal.value).toBe(9);
+    expect(setAppBadge).toHaveBeenLastCalledWith(9);
   });
 
   it('keeps a silent gateway\'s last rows, marked unreachable', async () => {
@@ -275,7 +290,8 @@ describe('behind the gateway the icon badges EVERY workspace', () => {
     await expect(refreshOtherWorkspacesUnread()).resolves.toBeUndefined();
     warn.mockRestore();
     expect(remotePeerWorkspaces.value[0].workspaces).toEqual([workspace('notes', 7)]);
-    expect(crossWorkspaceUnreadTotal.value).toBe(4);
+    expect(crossWorkspaceUnreadTotal.value).toBe(11);
+    expect(notificationsMenuUnreadTotal.value).toBe(11);
   });
 
   it('does not reach for the control plane in the picker (it sums its own listing)', async () => {
@@ -316,8 +332,8 @@ describe('why the badge needs an explicit re-assert', () => {
   });
 });
 
-describe('header notification total', () => {
-  it('sums reachable menu rows while preserving the origin icon total', () => {
+describe('unified badge parity (INV-7)', () => {
+  it('derives the external app badge and in-app menu total from one source', () => {
     mocks.workspaceId = 'myws';
     servedUnreadNotifications.value = { status: 'loaded', data: makeUnread(2) };
     peerWorkspaces.value = [workspace('myws', 99), workspace('notes', 3), workspace('stopped')];
@@ -327,14 +343,24 @@ describe('header notification total', () => {
       { gateway: 'offline', unreachable: 'timed out', workspaces: [workspace('notes', 50)] },
     ];
     expect(notificationsMenuUnreadTotal.value).toBe(16);
-    expect(crossWorkspaceUnreadTotal.value).toBe(5);
+    expect(crossWorkspaceUnreadTotal.value).toBe(16);
+    syncWorkspaceAppBadge();
+    expect(setAppBadge).toHaveBeenLastCalledWith(16);
+
     servedUnreadNotifications.value = { status: 'loaded', data: [] };
     expect(notificationsMenuUnreadTotal.value).toBe(14);
+    expect(crossWorkspaceUnreadTotal.value).toBe(14);
+    syncWorkspaceAppBadge();
+    expect(setAppBadge).toHaveBeenLastCalledWith(14);
+
     remotePeerWorkspaces.value = [];
     expect(notificationsMenuUnreadTotal.value).toBe(3);
+    expect(crossWorkspaceUnreadTotal.value).toBe(3);
+    syncWorkspaceAppBadge();
+    expect(setAppBadge).toHaveBeenLastCalledWith(3);
   });
 
-  it('replaces the current remote route with live unreads exactly once', () => {
+  it('replaces the current remote route with live unreads identically on both surfaces', () => {
     mocks.workspaceId = 'notes@lab';
     servedUnreadNotifications.value = { status: 'loaded', data: makeUnread(2) };
     peerWorkspaces.value = [workspace('notes', 3)];
@@ -343,7 +369,156 @@ describe('header notification total', () => {
       { gateway: 'office', unreachable: null, workspaces: [workspace('notes', 4)] },
     ];
     expect(notificationsMenuUnreadTotal.value).toBe(9);
+    expect(crossWorkspaceUnreadTotal.value).toBe(9);
+    syncWorkspaceAppBadge();
+    expect(setAppBadge).toHaveBeenLastCalledWith(9);
+
     servedUnreadNotifications.value = { status: 'loaded', data: [] };
     expect(notificationsMenuUnreadTotal.value).toBe(7);
+    expect(crossWorkspaceUnreadTotal.value).toBe(7);
+    syncWorkspaceAppBadge();
+    expect(setAppBadge).toHaveBeenLastCalledWith(7);
+  });
+});
+
+describe('startCrossWorkspaceBadgeEvents (INV-5, INV-7)', () => {
+  class FakeEventSource {
+    static instances: FakeEventSource[] = [];
+    url: string;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    closed = false;
+
+    constructor(url: string) {
+      this.url = url;
+      FakeEventSource.instances.push(this);
+    }
+
+    emit(frame: Record<string, unknown>): void {
+      this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+    }
+
+    close(): void {
+      this.closed = true;
+    }
+  }
+
+  const originalEventSource = globalThis.EventSource;
+
+  beforeEach(() => {
+    FakeEventSource.instances = [];
+    Object.defineProperty(globalThis, 'EventSource', {
+      value: FakeEventSource,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, 'EventSource', {
+      value: originalEventSource,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  async function flushMicrotasks(): Promise<void> {
+    await Promise.resolve();
+    await Promise.resolve();
+  }
+
+  it('does not subscribe in the picker or bare root context', () => {
+    mocks.workspaceId = null;
+    const stopRoot = startCrossWorkspaceBadgeEvents();
+    expect(FakeEventSource.instances).toHaveLength(0);
+    stopRoot();
+
+    mocks.workspaceId = 'myws';
+    mocks.isPicker = true;
+    const stopPicker = startCrossWorkspaceBadgeEvents();
+    expect(FakeEventSource.instances).toHaveLength(0);
+    stopPicker();
+  });
+
+  it('refreshes local, remote, lagged, reconnect hello, and gap repair with exact badge parity', async () => {
+    mocks.workspaceId = 'myws';
+    servedUnreadNotifications.value = { status: 'loaded', data: makeUnread(1) };
+    mocks.listWorkspaces.mockResolvedValue([workspace('myws', 1), workspace('other', 2)]);
+    mocks.listRemoteWorkspaces.mockResolvedValue([
+      { gateway: 'lab', state: 'reachable', workspaces: [workspace('notes', 4)] },
+    ]);
+
+    const stop = startCrossWorkspaceBadgeEvents();
+    expect(FakeEventSource.instances).toHaveLength(1);
+    const es = FakeEventSource.instances[0];
+    expect(es.url).toBe(BADGE_EVENTS_URL);
+
+    es.emit({ type: 'StreamHello' });
+    await flushMicrotasks();
+    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(1);
+    expect(mocks.listRemoteWorkspaces).toHaveBeenCalledTimes(1);
+    expect(notificationsMenuUnreadTotal.value).toBe(7);
+    expect(crossWorkspaceUnreadTotal.value).toBe(7);
+    expect(setAppBadge).toHaveBeenLastCalledWith(7);
+
+    mocks.listWorkspaces.mockResolvedValue([workspace('myws', 1), workspace('other', 3)]);
+    es.emit({ type: 'LocalChanged' });
+    await flushMicrotasks();
+    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(2);
+    expect(mocks.listRemoteWorkspaces).toHaveBeenCalledTimes(1);
+    expect(notificationsMenuUnreadTotal.value).toBe(8);
+    expect(crossWorkspaceUnreadTotal.value).toBe(8);
+    expect(setAppBadge).toHaveBeenLastCalledWith(8);
+
+    mocks.listRemoteWorkspaces.mockResolvedValue([
+      { gateway: 'lab', state: 'reachable', workspaces: [workspace('notes', 5)] },
+    ]);
+    es.emit({ type: 'RemoteChanged' });
+    await flushMicrotasks();
+    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(2);
+    expect(mocks.listRemoteWorkspaces).toHaveBeenCalledTimes(2);
+    expect(notificationsMenuUnreadTotal.value).toBe(9);
+    expect(crossWorkspaceUnreadTotal.value).toBe(9);
+    expect(setAppBadge).toHaveBeenLastCalledWith(9);
+
+    mocks.listWorkspaces.mockResolvedValue([workspace('other', 5)]);
+    mocks.listRemoteWorkspaces.mockResolvedValue([
+      { gateway: 'lab', state: 'reachable', workspaces: [workspace('notes', 6)] },
+    ]);
+    es.emit({ type: 'Lagged' });
+    await flushMicrotasks();
+    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(3);
+    expect(mocks.listRemoteWorkspaces).toHaveBeenCalledTimes(3);
+    expect(notificationsMenuUnreadTotal.value).toBe(12);
+    expect(crossWorkspaceUnreadTotal.value).toBe(12);
+    expect(setAppBadge).toHaveBeenLastCalledWith(12);
+
+    mocks.listWorkspaces.mockResolvedValue([workspace('other', 0)]);
+    mocks.listRemoteWorkspaces.mockResolvedValue([
+      { gateway: 'lab', state: 'reachable', workspaces: [workspace('notes', 2)] },
+    ]);
+    es.emit({ type: 'StreamHello' });
+    await flushMicrotasks();
+    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(4);
+    expect(mocks.listRemoteWorkspaces).toHaveBeenCalledTimes(4);
+    expect(notificationsMenuUnreadTotal.value).toBe(3);
+    expect(crossWorkspaceUnreadTotal.value).toBe(3);
+    expect(setAppBadge).toHaveBeenLastCalledWith(3);
+
+    mocks.listWorkspaces.mockResolvedValue([workspace('other', 1)]);
+    mocks.listRemoteWorkspaces.mockResolvedValue([]);
+    repairGapState();
+    await flushMicrotasks();
+    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(5);
+    expect(mocks.listRemoteWorkspaces).toHaveBeenCalledTimes(5);
+    expect(notificationsMenuUnreadTotal.value).toBe(2);
+    expect(crossWorkspaceUnreadTotal.value).toBe(2);
+    expect(setAppBadge).toHaveBeenLastCalledWith(2);
+
+    stop();
+    expect(es.closed).toBe(true);
+    repairGapState();
+    await flushMicrotasks();
+    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(5);
+    expect(mocks.listRemoteWorkspaces).toHaveBeenCalledTimes(5);
   });
 });

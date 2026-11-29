@@ -1,33 +1,3 @@
-//! Tripwires for the announced-surface registry.
-//!
-//! These are source-scan tests in the repo's existing tripwire idiom
-//! (`skeleton-guard.test.ts`, `noAutofill.test.ts`, `check-em-dashes.sh`): they
-//! read the engine's own sources and fail on a structure the registry forbids.
-//! That is deliberate rather than leaving it to review, because the bug they
-//! exist to stop (a state write whose announcement was left to the caller)
-//! looks completely normal at the call site and only surfaces as a stale UI
-//! days later.
-//!
-//! ## The scan's shape
-//!
-//! Rust is not parsed. Each source file is cut into **function segments** at
-//! `fn` signature lines, which rustfmt keeps at a predictable indent, and each
-//! segment runs to the next signature. That is enough to answer the two
-//! questions the registry asks: is this writer reachable from outside its
-//! module, and does it announce? Brace matching is deliberately avoided: SQL
-//! and `format!` strings carry braces, so a naive matcher would mis-scope
-//! exactly the functions this checks.
-//!
-//! Test modules are excluded by path convention (`*_test.rs`, `*_tests.rs`, a
-//! `*_tests/` directory, `bin/`) and each remaining file is truncated at its
-//! first top-level `#[cfg(test)]`. A file-level `#![cfg(test)]` drops the whole
-//! file. A test fixture writing a row directly is setup, not a production
-//! write path.
-//!
-//! **`.sql` migrations are out of scope**, and safely so: they run before the
-//! `EventBus` exists. See the registry's module doc, § "Migrations are outside
-//! this".
-
 mod guard_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,12 +9,8 @@ mod guard_tests {
     };
     use crate::test_support::{setup_test_db, teardown_test_db};
 
-    /// One function, sliced out by signature line.
     struct FnSegment {
         name: String,
-        /// Carries a visibility modifier, so a caller outside the module can reach
-        /// it. `pub(crate)` and `pub(super)` count: the point is whether the write
-        /// is reachable from another module, not how widely.
         reachable: bool,
         body: String,
     }
@@ -60,9 +26,6 @@ mod guard_tests {
         Some((caps.name("vis").is_some(), caps["name"].to_string()))
     }
 
-    /// Cut a source file into function segments. Each runs from its signature line
-    /// to the line before the next signature. That is enough scope to ask whether
-    /// a writer announces, without parsing Rust.
     fn fn_segments(text: &str) -> Vec<FnSegment> {
         let lines: Vec<&str> = text.lines().collect();
         let marks: Vec<(usize, bool, String)> = lines
@@ -84,9 +47,6 @@ mod guard_tests {
             .collect()
     }
 
-    /// Tables written in a chunk of source. Matches the SQL verb plus the table
-    /// name, so it can be filtered against the registry. That keeps English prose
-    /// in doc comments ("update the row", "delete from disk") out of the results.
     fn tables_written(body: &str) -> BTreeSet<String> {
         static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r#"(?i)\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"?([a-z_]+)"?"#)
@@ -99,8 +59,6 @@ mod guard_tests {
             .collect()
     }
 
-    /// Whether a function body contains an emit CALL. Call-shaped on purpose: a
-    /// doc comment that merely says "emit" must not satisfy the rule.
     fn announces(body: &str) -> bool {
         static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"\b(?:emit[a-z_]*|append_system_event)\s*\(")
@@ -109,8 +67,6 @@ mod guard_tests {
         RE.is_match(body)
     }
 
-    /// Whether a function body mutates the filesystem. Used for the `data/` writers,
-    /// which have no table to key on.
     fn mutates_filesystem(body: &str) -> bool {
         static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(
@@ -132,17 +88,6 @@ mod guard_tests {
             .announcement
     }
 
-    // ---------------------------------------------------------------------------
-    // Rule 1: completeness
-    // ---------------------------------------------------------------------------
-
-    /// Every table the migrations create must be classified. This is the rule that
-    /// makes omission impossible: a new migration cannot introduce an unannounced
-    /// surface, because the surface has to be named here first.
-    ///
-    /// DB-backed rather than parsed out of the migration files, because the
-    /// migrations also rename and drop tables, and only the settled schema is the
-    /// truth.
     #[tokio::test]
     async fn every_table_in_the_schema_is_classified() {
         let (pool, db) = setup_test_db().await;
@@ -169,8 +114,6 @@ mod guard_tests {
          reason). See the module doc."
         );
 
-        // A runtime-created table is absent from a migrated-but-unbooted database by
-        // design, so its absence is not evidence of a stale entry.
         let runtime_created: BTreeSet<&str> =
             RUNTIME_CREATED_TABLES.iter().map(|(t, _)| *t).collect();
         let stale: Vec<&String> = registered
@@ -185,8 +128,6 @@ mod guard_tests {
         );
     }
 
-    /// A table must appear once. Two entries would let a reviewer read the lenient
-    /// one and miss the strict one.
     #[test]
     fn no_table_is_registered_twice() {
         let mut seen = BTreeSet::new();
@@ -199,14 +140,6 @@ mod guard_tests {
         }
     }
 
-    // ---------------------------------------------------------------------------
-    // Rule 2: ownership
-    // ---------------------------------------------------------------------------
-
-    /// A raw write to a registered table may appear only in that table's declared
-    /// owner files. Without this the private-writer rule below is worthless: a
-    /// private writer guards nothing if another module can issue the same SQL
-    /// behind its back.
     #[test]
     fn raw_table_writes_live_only_in_the_owning_module() {
         let owners: BTreeMap<&str, BTreeSet<&str>> = TABLES
@@ -235,8 +168,6 @@ mod guard_tests {
         );
     }
 
-    /// Every declared owner path must resolve. A renamed file would otherwise leave
-    /// the ownership rule enforcing nothing for that table.
     #[test]
     fn every_declared_owner_file_exists() {
         let mut missing = Vec::new();
@@ -259,17 +190,6 @@ mod guard_tests {
         );
     }
 
-    // ---------------------------------------------------------------------------
-    // Rule 3: a reachable writer of an Announced table must announce
-    // ---------------------------------------------------------------------------
-
-    /// The load-bearing rule, and the one that would have caught the
-    /// `manage_repositories` bug at the source rather than at the symptom.
-    ///
-    /// In an owner file of an `Announced` table, a function that writes the table
-    /// must be private or contain an emit call. A private writer is reached only
-    /// through something that does announce. A deliberate exception is allowed
-    /// only with a reason recorded on the registry entry.
     #[test]
     fn every_reachable_writer_of_an_announced_table_announces() {
         let mut violations = Vec::new();
@@ -310,8 +230,6 @@ mod guard_tests {
         );
     }
 
-    /// An exemption must name a function that exists. A stale one silently widens
-    /// the hole it was meant to document.
     #[test]
     fn every_exemption_names_a_function_that_exists() {
         let mut stale = Vec::new();
@@ -341,13 +259,6 @@ mod guard_tests {
         );
     }
 
-    // ---------------------------------------------------------------------------
-    // Rule 4: declared events are real
-    // ---------------------------------------------------------------------------
-
-    /// A registry entry that names a `SystemEvent` variant which no longer exists
-    /// documents a guarantee nothing provides. Catches a rename that updated the
-    /// emitters but not the registry.
     #[test]
     fn every_declared_event_is_a_real_system_event_variant() {
         let text = std::fs::read_to_string(src_root().join("engine/event_bus_system_event.rs"))
@@ -390,18 +301,6 @@ mod guard_tests {
         );
     }
 
-    // ---------------------------------------------------------------------------
-    // Rule 5: the data/ writers
-    // ---------------------------------------------------------------------------
-
-    /// The file-backed half of rule 3. `data/` has no table to key on, so the unit
-    /// is the module: a reachable function in a declared `data/` writer that
-    /// touches the filesystem must announce.
-    ///
-    /// This is what makes `SystemEvent::artifact_change` unnecessary at call sites.
-    /// That helper exists today only because five callers each had to decide
-    /// Created-vs-Updated for themselves, and one of them (the image tool) never
-    /// did.
     #[test]
     fn every_reachable_data_writer_announces() {
         let mut violations = Vec::new();
@@ -437,10 +336,6 @@ mod guard_tests {
             violations.join("\n  ")
         );
     }
-
-    // ---------------------------------------------------------------------------
-    // The scanner's own behaviour
-    // ---------------------------------------------------------------------------
 
     #[test]
     fn fn_segments_splits_on_signatures_and_reads_visibility() {
@@ -488,7 +383,6 @@ impl Store {
 
     #[test]
     fn tables_written_ignores_prose_and_finds_real_sql() {
-        // "update the stored value" and "delete from disk" are prose, not writes.
         assert!(tables_written("/// Update the stored value, then delete from disk.").is_empty());
         assert_eq!(
             tables_written("sqlx::query(\"UPDATE models SET label = $2 WHERE id = $1\")"),
@@ -528,8 +422,6 @@ impl Store {
         );
     }
 
-    /// A file-level `#![cfg(test)]` never compiles outside tests, so a fixture
-    /// write in it is no production write. `test_support.rs` is that file.
     #[test]
     fn a_test_only_file_has_no_production_text() {
         let tmp = tempfile::tempdir().unwrap();
@@ -547,8 +439,6 @@ impl Store {
         );
     }
 
-    /// The registry is documentation as much as a gate, so every entry has to say
-    /// something. An empty reason is the same failure as no entry at all.
     #[test]
     fn every_classification_carries_its_justification() {
         fn check(label: &str, announcement: &Announcement, problems: &mut Vec<String>) {
@@ -579,9 +469,6 @@ impl Store {
         let mut problems = Vec::new();
         for rule in TABLES {
             check(rule.table, &rule.announcement, &mut problems);
-            // Empty owners is a legal claim ("nothing writes this"), enforced by
-            // the ownership scan. It is incoherent for an announced surface though:
-            // there would be no write to announce.
             if matches!(rule.announcement, Announcement::Announced { .. }) {
                 assert!(
                     !rule.owners.is_empty(),
@@ -597,9 +484,6 @@ impl Store {
         assert!(problems.is_empty(), "{problems:?}");
     }
 
-    /// A runtime-created table still has to be classified, and still has to say why
-    /// it skips the migration path. Without this, the exemption would be a place to
-    /// hide an unclassified table.
     #[test]
     fn every_runtime_created_table_is_classified_and_justified() {
         let registered: BTreeSet<&str> = TABLES.iter().map(|r| r.table).collect();
@@ -615,7 +499,6 @@ impl Store {
         }
     }
 
-    /// Keeps the helper honest about the registry it reads.
     #[test]
     fn announcement_lookup_resolves_a_known_table() {
         assert!(matches!(
@@ -628,8 +511,6 @@ impl Store {
         ));
     }
 
-    /// Types used only by the scan would otherwise read as dead code to a reader
-    /// skimming the registry.
     #[test]
     fn registry_types_are_exercised() {
         let table: &TableRule = &TABLES[0];

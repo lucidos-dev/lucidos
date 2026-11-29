@@ -32,9 +32,10 @@ impl EventBus {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl EventBus {
-    pub(crate) async fn begin_append_for_test(
+    #[doc(hidden)]
+    pub async fn begin_append_for_test(
         &self,
     ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
         Ok(self.begin_append().await?.tx)

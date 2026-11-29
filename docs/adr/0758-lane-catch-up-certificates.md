@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-11-21
+- **Amended by**: [0829](0829-lane-members-certified-heads.md)
 
 ## Context
 

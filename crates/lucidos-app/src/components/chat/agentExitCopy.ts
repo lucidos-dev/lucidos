@@ -1,10 +1,11 @@
 import type { CodingAgentExit } from '../../store/thread-events';
 import type { CodingAgent } from '../../api/types';
 
-export const CODING_AGENT_NAME: Record<CodingAgent, string> = { 'claude-code': 'Claude Code', codex: 'Codex' };
+import { CODING_AGENT_LABEL, CODING_AGENT_NAME } from '../../utils/formatChannel';
+export { CODING_AGENT_NAME };
 
-export function agentExitCopy(exit: CodingAgentExit, agent: CodingAgent): { heading: string; reason: string } {
-  const name = CODING_AGENT_NAME[agent];
+export function agentExitCopy(exit: CodingAgentExit, agent?: CodingAgent): { heading: string; reason: string } {
+  const name = agent ? CODING_AGENT_NAME[agent] : CODING_AGENT_LABEL;
   const heading = exit.stage === 'startup' ? `${name} could not start` : `${name} stopped unexpectedly`;
   return { heading, reason: agentExitReason(exit) };
 }

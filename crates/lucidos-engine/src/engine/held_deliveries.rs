@@ -1,23 +1,11 @@
-//! Held deliveries: a child report or an event-wait delivery that reaches a
-//! chat thread while its question outlived the turn that asked it.
-//!
-//! A live question turn already queues re-entries by injection (ADR 0255). A
-//! restart keeps the question but not its turn, so the next re-entry would be
-//! admitted as a fresh turn and overtake the card. The gate here holds it
-//! instead, and the answer's resume carries it. See ADR 0321.
-//!
-//! The event store is the only state. A delivery is held while it follows the
-//! open question and no turn has run since.
-
 use uuid::Uuid;
 
 use crate::engine::thread_events::ThreadEvent;
 use crate::engine::{InjectedPrompt, PreEmittedOrigin};
 
-/// The event a child's completion re-enters its parent on.
 const CHILD_REPORT: &str = "ChildThreadCompleted";
 
-/// Whether an incoming chat-lane re-entry must wait for the open question's
+/// INVARIANT: Whether an incoming chat-lane re-entry must wait for the open question's
 /// answer instead of starting a turn.
 ///
 /// Three things must be true. The input is a wait re-entry, or an engine
@@ -39,7 +27,6 @@ pub async fn delivery_is_held(
     let is_delivery = match pre_emitted_origin {
         Some(PreEmittedOrigin::WaitReentry(_)) => true,
         Some(PreEmittedOrigin::EngineReentry(anchor)) => anchor_is_child_report(pool, anchor).await,
-        // A keep-alive runs on the coding-agent lane only, and never waits.
         Some(PreEmittedOrigin::Message(_) | PreEmittedOrigin::KeepAlive(_)) | None => false,
     };
     is_delivery
@@ -48,7 +35,6 @@ pub async fn delivery_is_held(
             .is_some()
 }
 
-/// Whether `anchor` is a `ChildThreadCompleted`. An unreadable anchor is not.
 pub async fn anchor_is_child_report(pool: &sqlx::PgPool, anchor: Uuid) -> bool {
     match sqlx::query_scalar::<_, String>("SELECT event_type FROM events WHERE id = $1")
         .bind(anchor)
@@ -67,18 +53,13 @@ pub async fn anchor_is_child_report(pool: &sqlx::PgPool, anchor: Uuid) -> bool {
     }
 }
 
-/// What arrived behind a question while no turn was live to read it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct HeldDeliveries {
-    /// Each held wait delivery's prose, oldest first. Only the re-entry anchor
-    /// carries it, and history does not rebuild anchors.
     pub wait_texts: Vec<String>,
-    /// How many child reports arrived. Their blocks are in the rebuilt history
-    /// already, so the resume only has to point at them.
     pub child_reports: usize,
 }
 
-/// Deliveries held since the question `$2` was asked on thread `$1`, oldest
+/// INVARIANT: Deliveries held since the question `$2` was asked on thread `$1`, oldest
 /// first.
 ///
 /// A delivery is held when it follows the question and no turn activity follows
@@ -109,7 +90,7 @@ SELECT e.event_type, e.payload->>'text' \
             AND t.event_type = ANY($3) ) \
  ORDER BY e.sequence";
 
-/// Read the deliveries held behind the question the user just answered.
+/// INVARIANT: Read the deliveries held behind the question the user just answered.
 ///
 /// Call it before the resume writes anything the turn would write. The answer's
 /// own `ToolResult` is turn activity, and would make every delivery read as
@@ -149,7 +130,6 @@ pub async fn held_deliveries(
     held
 }
 
-/// The resume note, followed by what waited behind the question.
 pub fn resume_note_with_held_deliveries(note: &str, held: &HeldDeliveries) -> String {
     let mut parts = vec![note.to_string()];
     if !held.wait_texts.is_empty() || held.child_reports > 0 {
@@ -170,12 +150,6 @@ pub fn resume_note_with_held_deliveries(note: &str, held: &HeldDeliveries) -> St
 }
 
 impl crate::engine::LucidosEngine {
-    /// Re-submit the follow-ups a failed turn drained. An `Err` carries no
-    /// `ProcessResult` back to the caller, so the engine runs the orphan
-    /// chain itself. Otherwise a message typed mid-turn is never answered.
-    ///
-    /// Must stay a plain `fn`: the spawned chain re-enters this turn's own
-    /// future type, and an `async` caller holding it would be a type cycle.
     pub fn resubmit_orphans_of_failed_turn(&self, thread_id: Uuid, orphans: Vec<InjectedPrompt>) {
         if orphans.is_empty() {
             return;

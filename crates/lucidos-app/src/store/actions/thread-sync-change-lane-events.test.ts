@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 vi.mock('../../api/client', () => ({ API_BASE: '', API: '/api/v1', postMcpConsent: vi.fn() }));
 vi.mock('./notifications', () => ({ handleNotificationSSE: vi.fn() }));
-vi.mock('./chat-changes', () => ({ addRestartGroup: vi.fn() }));
+const { addRestartGroup } = vi.hoisted(() => ({ addRestartGroup: vi.fn() }));
+vi.mock('./chat-changes', () => ({ addRestartGroup }));
 vi.mock('./preferences', () => ({ loadPreferences: vi.fn() }));
 vi.mock('./threads', () => ({ focusThread: vi.fn() }));
 vi.mock('./repositories', () => ({ refreshRepoView: vi.fn(), openEncodedRepoFilePreview: vi.fn(() => false) }));
@@ -17,7 +18,9 @@ vi.mock('./thread-loading', () => ({
 }));
 
 const { handleThreadEvent, handleGlobalEvent } = await import('./thread-sync');
-const { EMPTY_LANDING_LANE, changes, landingLane, lanePlace, threadMap } = await import('../store');
+const {
+  EMPTY_LANDING_LANE, changes, changesHasMore, landingLane, lanePlace, threadMap, toasts, updateAvailable,
+} = await import('../store');
 import type { Change } from '../../api/client';
 import type { ThreadState } from '../thread-events';
 
@@ -42,6 +45,9 @@ describe('a change event moves the lane and the pending list', () => {
   beforeEach(() => {
     threadMap.value = new Map([['t-1', thread('t-1')]]);
     landingLane.value = EMPTY_LANDING_LANE;
+    toasts.value = [];
+    updateAvailable.value = false;
+    addRestartGroup.mockClear();
     changes.value = {
       status: 'loaded',
       data: [{ id: 'c-1', thread_id: 't-1' }, { id: 'c-2', thread_id: 't-2' }] as Change[],
@@ -76,6 +82,27 @@ describe('a change event moves the lane and the pending list', () => {
     send({ type: 'ChangeApplied', change_id: 'c-1' });
     expect(lanePlace(landingLane.value, 'c-1')).toBeNull();
     expect(changes.value).toEqual({ status: 'loaded', data: [{ id: 'c-2', thread_id: 't-2' }] });
+  });
+
+  it('adds a restart group from ChangeApplied even without ChangesUpdated', () => {
+    send({ type: 'ChangeApplied', change_id: 'c-1', requires_restart: true, thread_title: 'Source', commits: ['sha'] });
+    expect(addRestartGroup).toHaveBeenCalledExactlyOnceWith({ threadId: 't-1', threadTitle: 'Source', commits: ['sha'] });
+  });
+
+  it('does not offer Refresh or light the update badge before a rebuilt client is served', () => {
+    send({ type: 'ChangeApplied', change_id: 'c-1', requires_restart: false });
+    const appliedToast = toasts.value.find((toast) => toast.key === 'applying-t-1');
+    expect(appliedToast?.type).toBe('success');
+    expect(appliedToast?.action).toBeUndefined();
+    expect(updateAvailable.value).toBe(false);
+  });
+
+  it('does not infer applied pagination from the pending count in ChangesUpdated', () => {
+    for (const hasMore of [true, false]) {
+      changesHasMore.value = hasMore;
+      handleGlobalEvent('ChangesUpdated', { pending: [], applied: [], total_pending: 0 });
+      expect(changesHasMore.value).toBe(hasMore);
+    }
   });
 
   it('the next ChangesUpdated replaces the lane whole', () => {

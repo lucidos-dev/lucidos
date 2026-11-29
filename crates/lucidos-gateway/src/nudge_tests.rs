@@ -32,6 +32,14 @@ fn credential(value: &str) -> HeaderMap {
     headers
 }
 
+#[test]
+fn the_engine_hop_times_out_before_the_peer_gateway_hop() {
+    assert!(
+        ENGINE_NUDGE_TIMEOUT < NUDGE_TIMEOUT,
+        "engine timeout {ENGINE_NUDGE_TIMEOUT:?} leaves no response time within {NUDGE_TIMEOUT:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_landing_on_a_wakes_every_engine_b_routes() {
     let p = paired().await;

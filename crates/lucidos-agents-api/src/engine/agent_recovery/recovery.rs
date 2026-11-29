@@ -232,7 +232,7 @@ pub(crate) impl LucidosEngine {
                 return Err("No Claude Code session found for this thread".into());
             }
             Some(_) => {
-                let coding_agent = self.thread_coding_agent(thread_id).await;
+                let coding_agent = self.thread_coding_agent(thread_id).await?;
                 self.event_bus
                     .emit_or_log(
                         crate::engine::event_bus::BusEvent::Thread {
@@ -342,7 +342,7 @@ pub(crate) impl LucidosEngine {
             }
         }
 
-        let coding_agent = self.thread_coding_agent(thread_id).await;
+        let coding_agent = self.thread_coding_agent(thread_id).await?;
         self.event_bus
             .emit_or_log(
                 crate::engine::event_bus::BusEvent::Thread {
@@ -399,7 +399,13 @@ pub(crate) impl LucidosEngine {
             end
         );
         self.report_lane_thread_end(batch_id, thread_id, end);
-        let coding_agent = self.thread_coding_agent(thread_id).await;
+        let Ok(coding_agent) = self
+            .thread_coding_agent(thread_id)
+            .await
+            .inspect_err(|error| log_legacy!("[Recovery] Backend lookup for {thread_id}: {error}"))
+        else {
+            return;
+        };
         self.event_bus
             .emit_or_log(
                 crate::engine::event_bus::BusEvent::Thread {
@@ -664,7 +670,16 @@ pub(crate) impl LucidosEngine {
                     );
                     return;
                 }
-                let coding_agent = engine.thread_coding_agent(thread_id).await;
+                let Ok(coding_agent) =
+                    engine
+                        .thread_coding_agent(thread_id)
+                        .await
+                        .inspect_err(|error| {
+                            log_legacy!("[Recovery] Backend lookup for {thread_id}: {error}")
+                        })
+                else {
+                    return;
+                };
                 let is_external_repo = engine.projection_says_external_repo(thread_id).await;
                 bus.emit_or_log(
                     crate::engine::event_bus::BusEvent::Thread {
@@ -997,7 +1012,15 @@ pub(crate) impl LucidosEngine {
                     branch_name
                 );
             } else {
-                let coding_agent = self.thread_coding_agent(thread_id).await;
+                let Ok(coding_agent) =
+                    self.thread_coding_agent(thread_id)
+                        .await
+                        .inspect_err(|error| {
+                            log_legacy!("[Recovery] Backend lookup for {thread_id}: {error}")
+                        })
+                else {
+                    continue;
+                };
                 self.event_bus
                     .emit_or_log(
                         crate::engine::event_bus::BusEvent::Thread {

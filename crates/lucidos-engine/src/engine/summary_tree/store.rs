@@ -1,8 +1,3 @@
-//! Every read and write of `summary_tree_nodes` and `summary_tree_scopes`.
-//!
-//! The thread delete's purge lives here too ([`delete_family`]), called from
-//! inside that route's one transaction, so the table has a single owner.
-
 use std::collections::HashMap;
 
 use sqlx::{PgPool, Postgres, Transaction};
@@ -14,18 +9,14 @@ use crate::engine::thread_events::{EventMeta, ThreadEvent};
 
 type StoreResult<T> = Result<T, sqlx::Error>;
 
-/// One stored node, as the compactor and the tests read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredNode {
     pub text: String,
-    /// `None` for a free node, which no model wrote.
     pub model: Option<String>,
     pub source_event_id: Option<Uuid>,
     pub source_thread_id: Option<Uuid>,
 }
 
-/// A thread is in scope unless it is a trigger run nobody has talked to. A
-/// trigger thread joins once it holds a human message.
 pub(super) const THREAD_IN_SCOPE_SQL: &str = "(s.source <> 'trigger' OR EXISTS ( \
        SELECT 1 FROM events m WHERE m.thread_id = s.thread_id \
        AND m.event_type = 'MessageReceived' AND m.payload->>'mode' = 'human'))";
@@ -71,7 +62,7 @@ impl NodeRow {
     }
 }
 
-/// Store a built node. A node already at that address wins: two drains of one
+/// INVARIANT: Store a built node. A node already at that address wins: two drains of one
 /// scope never overlap, so a conflict is a replay of the same build.
 pub async fn insert_node(
     pool: &PgPool,
@@ -106,11 +97,6 @@ async fn insert_with<'e, E: sqlx::PgExecutor<'e>>(
     Ok(())
 }
 
-/// Bring a scope's stored nodes back in line with its log, in one transaction.
-///
-/// Every leaf from `from` on is removed and `moved` re-inserted at its new
-/// position, keeping its text. Every merge reaching past `from` goes, since
-/// its children moved, and so does each merge in `orphans`.
 pub(crate) async fn realign(
     pool: &PgPool,
     scope: SummaryScope,
@@ -143,8 +129,6 @@ pub(crate) async fn realign(
     tx.commit().await
 }
 
-/// Replace the text of nodes no model wrote, in one transaction. A
-/// model-written node is never touched.
 pub(crate) async fn rewrite_verbatim(
     pool: &PgPool,
     scope: SummaryScope,
@@ -169,7 +153,6 @@ pub(crate) async fn rewrite_verbatim(
     tx.commit().await
 }
 
-/// Record that `scope` is complete for every event up to `through`.
 pub(crate) async fn reflect(pool: &PgPool, scope: SummaryScope, through: i64) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO summary_tree_scopes (scope, reflected_through) VALUES ($1, $2) \
@@ -182,7 +165,6 @@ pub(crate) async fn reflect(pool: &PgPool, scope: SummaryScope, through: i64) ->
     Ok(())
 }
 
-/// Set the workspace's ready flag. Only [`clear_ready`] clears it.
 pub(crate) async fn mark_ready(pool: &PgPool) -> StoreResult<()> {
     sqlx::query(
         "INSERT INTO summary_tree_scopes (scope, backfilled_at) VALUES ($1, now()) \
@@ -195,7 +177,7 @@ pub(crate) async fn mark_ready(pool: &PgPool) -> StoreResult<()> {
     Ok(())
 }
 
-/// Clear the ready flag, and say whether it was set. A workspace leaving the
+/// INVARIANT: Clear the ready flag, and say whether it was set. A workspace leaving the
 /// Tree module stops feeding its trees, so coming back must catch up before a
 /// turn reads them.
 pub(crate) async fn clear_ready(pool: &PgPool) -> StoreResult<bool> {
@@ -210,8 +192,6 @@ pub(crate) async fn clear_ready(pool: &PgPool) -> StoreResult<bool> {
     Ok(cleared > 0)
 }
 
-/// Whether turns read the trees: the per-workspace ready flag. The column
-/// keeps its first name, `backfilled_at`.
 pub(crate) async fn is_ready(pool: &PgPool) -> StoreResult<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM summary_tree_scopes \
@@ -222,14 +202,13 @@ pub(crate) async fn is_ready(pool: &PgPool) -> StoreResult<bool> {
     .await
 }
 
-/// Whether any summary tree node is stored: a backfill has started here.
 pub(crate) async fn has_nodes(pool: &PgPool) -> StoreResult<bool> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM summary_tree_nodes)")
         .fetch_one(pool)
         .await
 }
 
-/// Whether every tree reflects every log event written so far: the workspace
+/// INVARIANT: Whether every tree reflects every log event written so far: the workspace
 /// tree its leaf events, and each in-scope thread tree its entries. A turn
 /// leaf never waits on its thread, so both halves are asked. The
 /// context-handling benchmark waits on this between tasks, so a Tree arm is
@@ -261,25 +240,18 @@ pub async fn caught_up(pool: &PgPool) -> StoreResult<bool> {
     .await
 }
 
-/// Whether thread `s` is in the ready window, given [`READY_DAYS`] as the
-/// numbered parameter `param`. Seeding and the estimate share it.
-///
-/// [`READY_DAYS`]: super::READY_DAYS
 pub(super) fn ready_window_sql(param: usize) -> String {
     format!("s.last_activity > now() - make_interval(days => ${param})")
 }
 
-/// An in-scope thread whose tree does not reflect all its events yet.
 #[derive(sqlx::FromRow)]
 pub(crate) struct DirtyThread {
     pub(crate) thread_id: Uuid,
-    /// Active within the ready window, so the ready flag waits on it.
     pub(crate) ready_window: bool,
-    /// Never drained to the end, so its tree is still being backfilled.
     pub(crate) unreflected: bool,
 }
 
-/// In-scope threads with events the tree does not yet reflect, the most
+/// INVARIANT: In-scope threads with events the tree does not yet reflect, the most
 /// recently active first. A thread never drained has no progress row, so it
 /// is always here.
 pub(crate) async fn dirty_threads(pool: &PgPool, ready_days: i32) -> StoreResult<Vec<DirtyThread>> {
@@ -301,7 +273,6 @@ pub(crate) async fn dirty_threads(pool: &PgPool, ready_days: i32) -> StoreResult
     .await
 }
 
-/// How many threads have a tree, built or not.
 pub async fn in_scope_thread_count(pool: &PgPool) -> StoreResult<usize> {
     let count: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM thread_summaries s WHERE {THREAD_IN_SCOPE_SQL}"
@@ -311,7 +282,7 @@ pub async fn in_scope_thread_count(pool: &PgPool) -> StoreResult<usize> {
     Ok(count as usize)
 }
 
-/// Remove the trees of threads that no longer exist. A delete purges them in
+/// INVARIANT: Remove the trees of threads that no longer exist. A delete purges them in
 /// its own transaction; this catches a node a drain wrote while it ran.
 pub(crate) async fn sweep_deleted_threads(pool: &PgPool) -> StoreResult<u64> {
     let gone = "scope <> 'workspace' AND NOT EXISTS \
@@ -326,7 +297,6 @@ pub(crate) async fn sweep_deleted_threads(pool: &PgPool) -> StoreResult<u64> {
     Ok(nodes)
 }
 
-/// Who answers in a thread and what it is called, when it is in scope.
 pub(crate) struct ThreadInfo {
     pub(crate) kind: ThreadKind,
     pub(crate) title: Option<String>,
@@ -346,13 +316,9 @@ pub(crate) async fn thread_in_scope(pool: &PgPool, id: Uuid) -> StoreResult<Opti
     }))
 }
 
-/// A thread's projected log, read up to the horizon.
 pub(crate) struct LoadedThreadLog {
     pub(crate) log: ThreadLog,
-    /// The newest sequence the log accounts for. `None` for a thread with no
-    /// events older than the horizon.
     pub(crate) through: Option<i64>,
-    /// Whether events newer than the horizon exist, so another drain is due.
     pub(crate) has_newer: bool,
 }
 
@@ -378,8 +344,6 @@ pub(crate) async fn load_thread_log(
     })
 }
 
-/// A thread's projected log as it stands now, horizon ignored. A turn reads
-/// this: its own last reply may be a second old.
 pub(crate) async fn load_thread_log_now(
     pool: &PgPool,
     id: Uuid,
@@ -410,8 +374,6 @@ async fn thread_events(pool: &PgPool, id: Uuid, through: i64) -> StoreResult<Vec
         .collect())
 }
 
-/// Who answers in any thread, in scope or not, and its title. `None` for a
-/// thread that does not exist.
 pub(crate) async fn thread_info(pool: &PgPool, id: Uuid) -> StoreResult<Option<ThreadInfo>> {
     let row: Option<(bool, Option<String>)> =
         sqlx::query_as("SELECT is_coding_agent, title FROM thread_summaries WHERE thread_id = $1")
@@ -424,10 +386,7 @@ pub(crate) async fn thread_info(pool: &PgPool, id: Uuid) -> StoreResult<Option<T
     }))
 }
 
-/// A node's size and source, as a view's fold weighs it before reading any
-/// text.
 pub struct NodeShape {
-    /// UTF-8 bytes of the text, plus two per line break, which a view indents.
     pub bytes: usize,
     pub(crate) source_event_id: Option<Uuid>,
 }
@@ -462,7 +421,6 @@ pub async fn node_shapes(
         .collect())
 }
 
-/// The stored nodes at `addrs`. An address with no node is left out.
 pub async fn nodes_at(
     pool: &PgPool,
     scope: SummaryScope,
@@ -485,9 +443,6 @@ pub async fn nodes_at(
     Ok(rows.into_iter().map(NodeRow::into_entry).collect())
 }
 
-/// The first and last time among the source events of the built leaves in
-/// `[start, end)`. One query, so a line over thousands of leaves never ships
-/// their ids.
 pub(crate) async fn leaf_event_span(
     pool: &PgPool,
     scope: SummaryScope,
@@ -506,18 +461,14 @@ pub(crate) async fn leaf_event_span(
     .await
 }
 
-/// One in-scope thread as a tree browser lists it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
 pub struct TreeThread {
     pub(crate) thread_id: Uuid,
     pub(crate) title: Option<String>,
     pub(crate) last_activity: chrono::DateTime<chrono::Utc>,
-    /// Entries of its tree the compactor has summarised.
     pub(crate) summarised: i64,
 }
 
-/// A page of in-scope threads, the most recently active first. Only the page's
-/// own threads have their built leaves counted.
 pub async fn tree_threads(pool: &PgPool, limit: i64, offset: i64) -> StoreResult<Vec<TreeThread>> {
     sqlx::query_as(&format!(
         "WITH page AS ( \
@@ -535,8 +486,6 @@ pub async fn tree_threads(pool: &PgPool, limit: i64, offset: i64) -> StoreResult
     .await
 }
 
-/// The artifact path and commit an artifact write event names. A system
-/// event keeps its fields under `data`; a few early rows were written flat.
 pub(crate) async fn artifact_write(
     pool: &PgPool,
     event_id: Uuid,
@@ -553,7 +502,6 @@ pub(crate) async fn artifact_write(
     Ok(row.and_then(|(path, commit)| Some((path?, commit.unwrap_or_default()))))
 }
 
-/// The workspace leaf standing for the turn settled by `settle_event_id`.
 pub(crate) async fn turn_leaf(pool: &PgPool, settle_event_id: Uuid) -> StoreResult<Option<u64>> {
     let start: Option<i64> = sqlx::query_scalar(
         "SELECT start FROM summary_tree_nodes \
@@ -565,7 +513,6 @@ pub(crate) async fn turn_leaf(pool: &PgPool, settle_event_id: Uuid) -> StoreResu
     Ok(start.map(|s| s as u64))
 }
 
-/// The number of built leaves in a row from position 0.
 pub(crate) async fn built_leaf_count(pool: &PgPool, scope: SummaryScope) -> StoreResult<u64> {
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM summary_tree_nodes WHERE scope = $1 AND span = 1")
@@ -575,7 +522,6 @@ pub(crate) async fn built_leaf_count(pool: &PgPool, scope: SummaryScope) -> Stor
     Ok(count as u64)
 }
 
-/// The leaves from `from` on, oldest first.
 pub(crate) async fn leaves_from(
     pool: &PgPool,
     scope: SummaryScope,
@@ -593,14 +539,11 @@ pub(crate) async fn leaves_from(
     Ok(rows.into_iter().map(NodeRow::into_entry).collect())
 }
 
-/// The first and last time of a set of events, in UTC. `None` when the set
-/// holds no event that still exists.
 pub(crate) type EventSpan = (
     Option<chrono::DateTime<chrono::Utc>>,
     Option<chrono::DateTime<chrono::Utc>>,
 );
 
-/// The first and last time among `event_ids`.
 pub(crate) async fn event_span(pool: &PgPool, event_ids: &[Uuid]) -> StoreResult<EventSpan> {
     sqlx::query_as("SELECT min(created), max(created) FROM events WHERE id = ANY($1)")
         .bind(event_ids)
@@ -608,7 +551,7 @@ pub(crate) async fn event_span(pool: &PgPool, event_ids: &[Uuid]) -> StoreResult
         .await
 }
 
-/// A stored row back as its typed event. A row that no longer parses is
+/// INVARIANT: A stored row back as its typed event. A row that no longer parses is
 /// skipped the same way on every read, so the log stays deterministic.
 fn parse_event(id: Uuid, event_type: &str, payload: serde_json::Value) -> Option<ThreadEvent> {
     match ThreadEvent::from_stored(event_type, payload) {
@@ -625,18 +568,16 @@ fn parse_event(id: Uuid, event_type: &str, payload: serde_json::Value) -> Option
     }
 }
 
-/// Thread ids as the `scope` column stores them.
 fn scope_texts(ids: &[Uuid]) -> Vec<String> {
     ids.iter()
         .map(|id| SummaryScope::Thread(*id).as_db())
         .collect()
 }
 
-/// The first workspace leaf the deleted family fed, as a SQL fragment.
 const FIRST_FAMILY_LEAF_SQL: &str = "(SELECT min(start) FROM summary_tree_nodes \
        WHERE scope = 'workspace' AND span = 1 AND source_thread_id = ANY($1))";
 
-/// Purge a deleted family from every tree, inside the delete's transaction
+/// INVARIANT: Purge a deleted family from every tree, inside the delete's transaction
 /// (I9). Its own trees go. So do its workspace leaves and every workspace
 /// merge from the first of them onward: positions after it shift, so each of
 /// those merges is rebuilt. Resetting the workspace's progress makes the next
@@ -670,9 +611,6 @@ pub async fn delete_family(tx: &mut Transaction<'_, Postgres>, ids: &[Uuid]) -> 
     Ok(())
 }
 
-/// How many model-written workspace summaries a delete of `ids` would send
-/// back to the compactor. Free merges cost nothing to rebuild, so they are
-/// not counted.
 pub async fn family_rebuild_count(
     tx: &mut Transaction<'_, Postgres>,
     ids: &[Uuid],

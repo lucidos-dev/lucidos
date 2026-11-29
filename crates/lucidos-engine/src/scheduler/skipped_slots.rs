@@ -1,8 +1,3 @@
-//! Cron slots that passed with no run, and the notice that reports them.
-//!
-//! A slot older than the grace window never runs. The user still learns about
-//! it: one `TriggerSlotsSkipped` and one inbox notice per trigger per gap.
-
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::scheduler::notifications::{NavigateTarget, NavigateUi, Tap};
 use crate::scheduler::user_tasks::{emit_trigger_notification, TriggerNotification};
@@ -11,7 +6,6 @@ use sqlx::PgPool;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// The slots of one gap that no run covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SkippedSlots {
     pub(super) first: DateTime<Utc>,
@@ -19,18 +13,13 @@ pub(super) struct SkippedSlots {
     pub(super) count: u32,
 }
 
-/// What settling the slots after a floor does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlotPlan {
-    /// No slot passed after the floor.
     Nothing,
-    /// The latest slot is within grace. Firing it covers the older ones.
     CatchUp(DateTime<Utc>),
-    /// Every slot is past grace, so none of them will run.
     Report(SkippedSlots),
 }
 
-/// Plan the slots in `(floor, now]`, merged across every expression.
 pub(super) fn plan_missed_slots(
     schedules: &[cron::Schedule],
     tz: chrono_tz::Tz,
@@ -39,8 +28,6 @@ pub(super) fn plan_missed_slots(
     grace: Duration,
 ) -> SlotPlan {
     let floor_in_tz = floor.with_timezone(&tz);
-    // Each expression yields ascending slots. Merging them streams the distinct
-    // slots in order, so a per-second schedule never holds a week in memory.
     let mut streams: Vec<_> = schedules
         .iter()
         .map(|schedule| {
@@ -73,7 +60,6 @@ pub(super) fn plan_missed_slots(
     SlotPlan::Report(SkippedSlots { first, last, count })
 }
 
-/// What the store knows that rules a slot out of a report.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SlotFloors {
     pub(super) last_run: Option<DateTime<Utc>>,
@@ -84,10 +70,6 @@ pub(super) struct SlotFloors {
 }
 
 impl SlotFloors {
-    /// The instant after which a slot counts as missed.
-    ///
-    /// Never earlier than the boot-report lookback, so a long-dormant trigger
-    /// reports at most a week of slots.
     pub(super) fn floor(
         &self,
         missed_after: Option<DateTime<Utc>>,
@@ -108,7 +90,6 @@ impl SlotFloors {
     }
 }
 
-/// Read the floors for one trigger. An error means the caller reports nothing.
 pub(super) async fn load_slot_floors(
     pool: &PgPool,
     trigger_id: &str,
@@ -151,7 +132,6 @@ pub(super) async fn load_slot_floors(
     })
 }
 
-/// The notice title and body for one gap.
 fn notice_text(trigger_name: &str, slots: &SkippedSlots, tz: chrono_tz::Tz) -> (String, String) {
     let at = |slot: DateTime<Utc>| {
         slot.with_timezone(&tz)
@@ -180,7 +160,7 @@ fn notice_text(trigger_name: &str, slots: &SkippedSlots, tz: chrono_tz::Tz) -> (
     }
 }
 
-/// Record the gap, then post its notice. The caller sends the push.
+/// INVARIANT: Record the gap, then post its notice. The caller sends the push.
 ///
 /// The record goes first: it is what keeps the next boot from reporting the
 /// same gap again, so a failed notice never turns into a repeated one.

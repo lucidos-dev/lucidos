@@ -1,15 +1,10 @@
 use super::common::make_test_repo;
 use super::*;
 
-/// Helper: create a branch ref pointing at main with no extra commits
-/// (simulates the corrupted state where CC never committed its work).
 async fn make_empty_branch(repo: &Path, branch: &str) {
     let _ = git_cmd(&["branch", branch, "main"], repo).await;
 }
 
-/// Branch with no commits + no worktree on disk + non-empty `change.files`
-/// is the exact corrupted state from the incident — must NOT be silently
-/// marked applied.
 #[tokio::test]
 async fn recover_no_commits_branch_errors_when_files_declared_but_branch_empty() {
     let (_tmp, repo) = make_test_repo().await;
@@ -36,8 +31,6 @@ async fn recover_no_commits_branch_errors_when_files_declared_but_branch_empty()
     );
 }
 
-/// Branch with no commits + empty `change.files` is a legitimate no-op
-/// (e.g. CC proposed nothing). Must still apply silently.
 #[tokio::test]
 async fn recover_no_commits_branch_legitimate_noop_when_files_empty() {
     let (_tmp, repo) = make_test_repo().await;
@@ -47,15 +40,11 @@ async fn recover_no_commits_branch_legitimate_noop_when_files_empty() {
     assert_eq!(result.unwrap(), NoCommitsRecovery::LegitimateNoOp);
 }
 
-/// Branch with no commits + worktree on disk holding uncommitted work:
-/// the helper must auto-commit the work and report `AutoCommitted` so
-/// the merge path takes over instead of discarding the work.
 #[tokio::test]
 async fn recover_no_commits_branch_auto_commits_dirty_worktree() {
     let (_tmp, repo) = make_test_repo().await;
     make_empty_branch(&repo, "claude-code/dirty").await;
 
-    // Add a worktree for the empty branch and write an uncommitted file
     let wt = repo.join("wt-dirty");
     let wt_str = wt.to_str().unwrap();
     let add_result = git_cmd(&["worktree", "add", wt_str, "claude-code/dirty"], &repo)
@@ -70,7 +59,6 @@ async fn recover_no_commits_branch_auto_commits_dirty_worktree() {
     tokio::fs::write(wt.join("draft.tsx"), "const x = 1;")
         .await
         .unwrap();
-    // Branch ref still points at main — not yet committed
     assert!(
         !has_branch_commits(&repo, "claude-code/dirty").await,
         "precondition: branch must have no commits"
@@ -80,16 +68,12 @@ async fn recover_no_commits_branch_auto_commits_dirty_worktree() {
     let result = recover_no_commits_branch(&repo, "claude-code/dirty", &files).await;
     assert_eq!(result.unwrap(), NoCommitsRecovery::AutoCommitted);
 
-    // Now the branch must have a commit, rescuing the work
     assert!(
         has_branch_commits(&repo, "claude-code/dirty").await,
         "after recovery, branch must have commits"
     );
 }
 
-/// An auto-commit that fails must fail the recovery. With no declared files
-/// the next arm is `LegitimateNoOp`, which resolves the change as applied
-/// while the work is still sitting uncommitted in the worktree.
 #[cfg(unix)]
 #[tokio::test]
 async fn recover_no_commits_branch_errors_when_the_auto_commit_fails() {
@@ -124,8 +108,6 @@ async fn recover_no_commits_branch_errors_when_the_auto_commit_fails() {
     );
 }
 
-/// Branch with no commits + clean worktree on disk + non-empty `change.files`
-/// is still corrupted (the worktree had nothing to commit) — must error.
 #[tokio::test]
 async fn recover_no_commits_branch_errors_when_worktree_clean_but_files_declared() {
     let (_tmp, repo) = make_test_repo().await;
@@ -153,11 +135,6 @@ async fn recover_no_commits_branch_errors_when_worktree_clean_but_files_declared
     );
 }
 
-/// Branch had real commits that were already merged into main (e.g. via
-/// a sibling apply). The branch ref still exists but has no unique commits
-/// over main — `has_branch_commits` returns false. Since main already
-/// contains the work, treat as a no-op success rather than refusing with a
-/// "discard manually" error.
 #[tokio::test]
 async fn recover_no_commits_branch_already_applied_when_branch_merged_to_main() {
     let (_tmp, repo) = make_test_repo().await;
@@ -196,9 +173,6 @@ async fn recover_no_commits_branch_already_applied_when_branch_merged_to_main() 
     );
 }
 
-/// Same as above but with a fast-forward merge — branch's tip becomes main's
-/// tip exactly (no merge commit). The work is still on main, so apply must
-/// no-op rather than error.
 #[tokio::test]
 async fn recover_no_commits_branch_already_applied_after_fast_forward() {
     let (_tmp, repo) = make_test_repo().await;
@@ -241,11 +215,6 @@ fn trailing_slash_does_not_make_repo_external() {
     assert!(!is_external_repo_path(&with_slash, &dev));
 }
 
-/// `find_worktree_for_branch` returns the path of the worktree currently
-/// holding `branch_name`, regardless of where on disk it lives. This is the
-/// lookup the apply path needs in order to reuse an existing CC worktree
-/// instead of failing with "branch already used by worktree" when calling
-/// `git worktree add` on a still-checked-out branch.
 #[tokio::test]
 async fn find_worktree_for_branch_returns_path_when_branch_is_checked_out() {
     let (_tmp, repo) = make_test_repo().await;
@@ -264,15 +233,11 @@ async fn find_worktree_for_branch_returns_path_when_branch_is_checked_out() {
     else {
         panic!("should detect the worktree holding the branch");
     };
-    // git canonicalizes the worktree path; compare via canonicalize to avoid
-    // /private/var vs /var symlink mismatches on macOS.
     let expected = std::fs::canonicalize(&wt).unwrap();
     let actual = std::fs::canonicalize(found).unwrap();
     assert_eq!(actual, expected);
 }
 
-/// No worktree holds the branch → `NotFound`. The branch may exist as a ref or
-/// not; either way the function only reports active worktrees.
 #[tokio::test]
 async fn find_worktree_for_branch_returns_not_found_when_branch_not_checked_out() {
     let (_tmp, repo) = make_test_repo().await;
@@ -290,12 +255,6 @@ async fn find_worktree_for_branch_returns_not_found_when_branch_not_checked_out(
     );
 }
 
-/// The load-bearing arm. A lookup that could not run is `Unknown`, never a
-/// `NotFound`. Four destructive call sites read a `NotFound` as permission to
-/// remove a worktree or move a branch ref.
-///
-/// Both cases are real rather than synthetic: git cannot start in a directory
-/// that does not exist, and it exits non-zero in a directory that is no repo.
 #[tokio::test]
 async fn find_worktree_for_branch_is_unknown_when_git_could_not_answer() {
     let gone = std::path::Path::new("/definitely/not/a/directory/on/this/host");
@@ -313,9 +272,6 @@ async fn find_worktree_for_branch_is_unknown_when_git_could_not_answer() {
     );
 }
 
-/// Read git's effective info/exclude file for a repo or worktree, as resolved
-/// by git itself (`git rev-parse --git-path info/exclude`). Worktrees share
-/// the common .git/info/exclude — git silently ignores per-worktree copies.
 async fn read_exclude_file(wt_path: &std::path::Path) -> String {
     let out = git_cmd(&["rev-parse", "--git-path", "info/exclude"], wt_path)
         .await
@@ -402,10 +358,6 @@ async fn add_paths_to_worktree_exclude_is_idempotent() {
     assert_eq!(skill_count, 1, "skill dir duplicated: {body}");
 }
 
-/// The entries must be on disk when the call returns, because the caller runs
-/// `git status` next. A tokio `File` write only queues the bytes on the
-/// blocking pool, so a busy host ran git against the old exclude file. The
-/// read is synchronous on purpose: it must not yield to that pool first.
 #[tokio::test]
 async fn add_paths_to_worktree_exclude_has_written_every_entry_when_it_returns() {
     let (_tmp, repo) = make_test_repo().await;
@@ -423,10 +375,6 @@ async fn add_paths_to_worktree_exclude_has_written_every_entry_when_it_returns()
     }
 }
 
-/// Regression test for the fact that git silently ignores per-worktree
-/// `info/exclude` files — exclude entries must land in the COMMON
-/// .git/info/exclude or `git status` won't honor them. This test exercises
-/// git's actual behavior, not just the file the helper writes to.
 #[tokio::test]
 async fn add_paths_to_worktree_exclude_makes_git_status_honor_paths_in_worktree() {
     let (_tmp, repo) = make_test_repo().await;
@@ -509,12 +457,6 @@ async fn add_paths_to_worktree_exclude_makes_git_status_honor_paths_in_worktree(
     );
 }
 
-/// Regression test for the app-coding-agent thread bug: CC runs inside
-/// `<wt>/data/apps/<id>/` so `place_lucidos_cli_skill` writes the SKILL.md
-/// at a DEEP path (`data/apps/<id>/.claude/skills/lucidos-cli/SKILL.md`).
-/// The `.git/info/exclude` entry must therefore match at any depth, not just
-/// at the worktree root. Exercises `git status` against `WORKTREE_EXCLUDE_PATHS`
-/// itself to keep the constant and the matching semantics in lockstep.
 #[tokio::test]
 async fn worktree_exclude_paths_hide_deep_app_lucidos_cli_skill_from_git_status() {
     use crate::engine::worktree_artifacts::WORKTREE_EXCLUDE_PATHS;
@@ -540,8 +482,6 @@ async fn worktree_exclude_paths_hide_deep_app_lucidos_cli_skill_from_git_status(
         .await
         .unwrap();
 
-    // `-uall` expands untracked directories so we can match the deep path
-    // explicitly instead of the collapsed `?? data/` summary.
     let status_before = String::from_utf8_lossy(
         &git_cmd(&["status", "--porcelain", "-uall"], &wt)
             .await
@@ -595,19 +535,10 @@ async fn add_paths_to_worktree_exclude_appends_only_missing_paths() {
     assert_eq!(skill_count, 1, "skill dir missing or duplicated: {body}");
 }
 
-/// `.lucidos/bin/lucidos` is a symlink the engine drops into every worktree
-/// so spawned scripts can invoke the CLI. External repos don't have `.lucidos/`
-/// in their `.gitignore`, so without filtering the symlink ends up in
-/// auto-commits and renders as a fake "diff" in change proposals. Filter at
-/// the `branch_changed_files` boundary so already-committed instances also
-/// disappear from the change list.
 #[tokio::test]
 async fn branch_changed_files_filters_lucidos_runtime_paths() {
     let (_tmp, repo) = make_test_repo().await;
 
-    // Branch with a real change AND every engine-injected path committed:
-    // `.lucidos-workspace` (marker), `.lucidos/bin/lucidos` (CLI symlink),
-    // and `.claude/skills/lucidos-cli/SKILL.md` (skill).
     let _ = git_cmd(&["checkout", "-b", "feature"], &repo)
         .await
         .unwrap();
@@ -646,9 +577,6 @@ async fn branch_changed_files_filters_lucidos_runtime_paths() {
     );
 }
 
-/// Install an executable `pre-commit` hook that always exits non-zero so a
-/// `git commit` against the repo fails — used to simulate hook-driven commit
-/// rejection (e.g. lint, secrets scan) in unit tests.
 #[cfg(unix)]
 async fn install_failing_pre_commit_hook(repo: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -666,11 +594,6 @@ async fn install_failing_pre_commit_hook(repo: &std::path::Path) {
     tokio::fs::set_permissions(&hook_path, perms).await.unwrap();
 }
 
-/// Regression for `harden-engine-apply-now-wait-and-commit-swallows-git-failures`:
-/// a `git commit` failure (e.g. a pre-commit hook rejecting the commit) must
-/// surface as `Err` instead of being silently dropped. Before the fix,
-/// `wait_and_commit` invoked `let _ = git_cmd(["commit", ...])` and returned
-/// `Ok(())`, so a real CC change would disappear without trace.
 #[cfg(unix)]
 #[tokio::test]
 async fn commit_worktree_or_err_propagates_pre_commit_hook_failure() {
@@ -694,8 +617,6 @@ async fn commit_worktree_or_err_propagates_pre_commit_hook_failure() {
     );
 }
 
-/// `commit_worktree_or_err` returns `Ok(false)` when the worktree is clean —
-/// no commit is attempted, no error is raised.
 #[tokio::test]
 async fn commit_worktree_or_err_returns_false_when_worktree_clean() {
     let (_tmp, repo) = make_test_repo().await;
@@ -707,8 +628,6 @@ async fn commit_worktree_or_err_returns_false_when_worktree_clean() {
     );
 }
 
-/// `commit_worktree_or_err` commits staged + unstaged work and returns
-/// `Ok(true)`.
 #[tokio::test]
 async fn commit_worktree_or_err_commits_dirty_worktree() {
     let (_tmp, repo) = make_test_repo().await;
@@ -731,8 +650,6 @@ async fn commit_worktree_or_err_commits_dirty_worktree() {
     );
 }
 
-/// `main` and `side` both rewrite `init.txt`, and `main` merges `side`, so
-/// the repo is left mid-merge with markers in `init.txt`.
 async fn make_conflicted_merge() -> (tempfile::TempDir, std::path::PathBuf) {
     let (tmp, repo) = make_test_repo().await;
     let _ = git_cmd(&["checkout", "-b", "side"], &repo).await;
@@ -755,9 +672,6 @@ async fn head_sha(repo: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Regression: `git add -A` marks a conflicted path resolved with its markers
-/// in, and the commit after it finished the merge. Every apply path commits
-/// through here before it fast-forwards main, so the markers reached main.
 #[tokio::test]
 async fn commit_worktree_or_err_refuses_a_path_holding_conflict_markers() {
     let (_tmp, repo) = make_conflicted_merge().await;
@@ -774,8 +688,6 @@ async fn commit_worktree_or_err_refuses_a_path_holding_conflict_markers() {
     );
 }
 
-/// Git quotes a path holding a space in plain porcelain output. Read that way,
-/// the quoted name was not found and the markers were committed anyway.
 #[tokio::test]
 async fn commit_worktree_or_err_refuses_markers_in_a_path_with_a_space() {
     let (_tmp, repo) = make_test_repo().await;
@@ -801,8 +713,6 @@ async fn commit_worktree_or_err_refuses_markers_in_a_path_with_a_space() {
     );
 }
 
-/// Staging a conflicted path marks it resolved, markers and all, so it no
-/// longer reads as unmerged. During a merge the staged paths are checked too.
 #[tokio::test]
 async fn commit_worktree_or_err_refuses_markers_staged_mid_merge() {
     let (_tmp, repo) = make_conflicted_merge().await;
@@ -814,8 +724,6 @@ async fn commit_worktree_or_err_refuses_markers_staged_mid_merge() {
     assert!(err.contains("init.txt"), "the error names the path: {err}");
 }
 
-/// The `conflict-marker-size` attribute writes markers longer than seven
-/// characters, which an exact seven-character prefix missed.
 #[tokio::test]
 async fn commit_worktree_or_err_refuses_long_conflict_markers() {
     let (_tmp, repo) = make_test_repo().await;
@@ -850,8 +758,6 @@ async fn commit_worktree_or_err_refuses_long_conflict_markers() {
     assert!(err.contains("init.txt"), "the error names the path: {err}");
 }
 
-/// Git writes no markers into a binary file it cannot merge, so the marker
-/// scan saw nothing and `git add -A` committed one side as the resolution.
 #[tokio::test]
 async fn commit_worktree_or_err_refuses_an_unmerged_binary_file() {
     let (_tmp, repo) = make_test_repo().await;
@@ -874,8 +780,6 @@ async fn commit_worktree_or_err_refuses_an_unmerged_binary_file() {
     assert!(err.contains(name), "the error names the path: {err}");
 }
 
-/// A conflict the agent fixed in the file but never staged still commits,
-/// which finishes the merge as it did before the marker check.
 #[tokio::test]
 async fn commit_worktree_or_err_finishes_a_merge_resolved_in_place() {
     let (_tmp, repo) = make_conflicted_merge().await;
@@ -888,9 +792,6 @@ async fn commit_worktree_or_err_finishes_a_merge_resolved_in_place() {
     assert!(!repo.join(".git/MERGE_HEAD").exists(), "the merge is done");
 }
 
-/// Edits inside a submodule cannot be committed from the superproject, and
-/// that state never changes on its own. Counting them as uncommitted work
-/// refused every Apply on the worktree, the wedge 70c9aaa87e backed out of.
 #[tokio::test]
 async fn commit_worktree_or_err_ignores_a_dirty_submodule() {
     let (_tmp, repo) = make_test_repo().await;
@@ -940,10 +841,6 @@ async fn commit_worktree_or_err_ignores_a_dirty_submodule() {
     );
 }
 
-/// Set up a repo where `feature` has been merged into `main` with
-/// `--no-commit`, leaving `MERGE_HEAD` and `.git/MERGE_MSG` populated — the
-/// exact state the conflict-resolution path reaches before calling
-/// `git_commit_no_edit`. Returns the (tempdir, repo path) pair.
 async fn make_repo_with_pending_merge() -> (tempfile::TempDir, std::path::PathBuf) {
     let (tmp, repo) = make_test_repo().await;
 
@@ -974,11 +871,6 @@ async fn make_repo_with_pending_merge() -> (tempfile::TempDir, std::path::PathBu
     (tmp, repo)
 }
 
-/// Regression for `harden-engine-run-session-merge-commit-no-edit-swallowed`:
-/// `git_commit_no_edit` must return `Err` when the commit fails so the caller
-/// can log the original stderr. Before the fix, the merge-resolution path used
-/// `let _ = git_cmd(["commit", "--no-edit"], ...)`, hiding the root cause
-/// behind a follow-up `ff_merge_to_main` failure.
 #[cfg(unix)]
 #[tokio::test]
 async fn git_commit_no_edit_surfaces_failure_for_logging() {
@@ -999,8 +891,6 @@ async fn git_commit_no_edit_surfaces_failure_for_logging() {
     );
 }
 
-/// `git_commit_no_edit` returns `Ok(())` after finalising a pending merge so
-/// the conflict-resolution path can proceed to `ff_merge_to_main`.
 #[tokio::test]
 async fn git_commit_no_edit_finalises_pending_merge() {
     let (_tmp, repo) = make_repo_with_pending_merge().await;
@@ -1024,9 +914,6 @@ async fn git_commit_no_edit_finalises_pending_merge() {
 
 const PHANTOM_SKILL_REL: &str = ".claude/skills/lucidos-cli/SKILL.md";
 
-/// Add a worktree on a fresh branch and return its path. Nested under the
-/// repo's own tempdir so each test gets a unique path (the test repo IS the
-/// tempdir, so siblings would collide in the shared tmp base).
 async fn add_worktree(repo: &std::path::Path, branch: &str, name: &str) -> std::path::PathBuf {
     let wt = repo.join(name);
     let add = git_cmd(
@@ -1053,11 +940,6 @@ async fn porcelain_for(wt: &std::path::Path, rel: &str) -> String {
     .into_owned()
 }
 
-/// The habit-tracker-app bug: an engine-injected `SKILL.md` that was auto-committed
-/// in an earlier session is now tracked-but-stale. The engine overwrites it on
-/// disk with its newer embedded copy → phantom `M`. `.git/info/exclude` can't
-/// hide a tracked path, so `hide_phantom_tracked_skill` must skip-worktree it so
-/// the CC session never sees the change.
 #[tokio::test]
 async fn hide_phantom_tracked_skill_hides_modified_tracked_skill() {
     let (_tmp, repo) = make_test_repo().await;
@@ -1067,7 +949,6 @@ async fn hide_phantom_tracked_skill_hides_modified_tracked_skill() {
     tokio::fs::create_dir_all(skill.parent().unwrap())
         .await
         .unwrap();
-    // Stale copy committed in a prior session (simulates the auto-commit).
     tokio::fs::write(&skill, "stale skill body\n")
         .await
         .unwrap();
@@ -1078,7 +959,6 @@ async fn hide_phantom_tracked_skill_hides_modified_tracked_skill() {
         .await
         .unwrap();
 
-    // Engine overwrites with its newer embedded copy at session start.
     tokio::fs::write(&skill, "newer skill body — adds `lucidos changes list`\n")
         .await
         .unwrap();
@@ -1097,9 +977,6 @@ async fn hide_phantom_tracked_skill_hides_modified_tracked_skill() {
     );
 }
 
-/// A repo that deliberately tracks a copy identical to the engine's shows NO
-/// divergence at session start. The guard must leave it alone so a later
-/// legitimate edit is still seen by git: skip-worktree would swallow it.
 #[tokio::test]
 async fn hide_phantom_tracked_skill_leaves_clean_tracked_skill_editable() {
     let (_tmp, repo) = make_test_repo().await;
@@ -1117,10 +994,8 @@ async fn hide_phantom_tracked_skill_leaves_clean_tracked_skill_editable() {
         .await
         .unwrap();
 
-    // No divergence at guard time (embedded == committed): must be a no-op.
     hide_phantom_tracked_skill(&wt, PHANTOM_SKILL_REL).await;
 
-    // A subsequent real edit must remain visible to git.
     tokio::fs::write(&skill, "edited skill body\n")
         .await
         .unwrap();
@@ -1131,11 +1006,6 @@ async fn hide_phantom_tracked_skill_leaves_clean_tracked_skill_editable() {
     );
 }
 
-/// The real habit-tracker scenario: an *app coding-agent thread* runs CC inside the
-/// deep app folder (`data/apps/<id>/`), so the guard's `cwd` is a subdirectory
-/// of the worktree and the skill path is resolved cwd-relative. The phantom must
-/// still be hidden — pins that `git update-index --skip-worktree` works from a
-/// subdir, not just the worktree root the other tests use.
 #[tokio::test]
 async fn hide_phantom_tracked_skill_hides_deep_app_skill_from_subdir_cwd() {
     let (_tmp, repo) = make_test_repo().await;
@@ -1149,7 +1019,6 @@ async fn hide_phantom_tracked_skill_hides_deep_app_skill_from_subdir_cwd() {
     tokio::fs::write(&skill, "stale skill body\n")
         .await
         .unwrap();
-    // Commit from the worktree root with the full deep path.
     let deep_rel = "data/apps/habit-tracker/.claude/skills/lucidos-cli/SKILL.md";
     let _ = git_cmd(&["add", "--", deep_rel], &wt).await.unwrap();
     let _ = git_cmd(&["commit", "-m", "auto-committed deep skill"], &wt)
@@ -1160,8 +1029,6 @@ async fn hide_phantom_tracked_skill_hides_deep_app_skill_from_subdir_cwd() {
         .await
         .unwrap();
 
-    // Guard runs with the app folder as cwd and the cwd-relative skill path,
-    // exactly as the spawn path invokes it for an app thread.
     hide_phantom_tracked_skill(&app_cwd, PHANTOM_SKILL_REL).await;
 
     let after = porcelain_for(&wt, deep_rel).await;
@@ -1202,10 +1069,6 @@ async fn skip_worktree_tag(wt: &std::path::Path) -> String {
     .into_owned()
 }
 
-/// The Lucidos repo tracks the skill and edits it on `main`, while the running
-/// engine embeds whatever version it was built from. A spawn must leave the
-/// branch's copy alone, or a later `git merge main` refuses with "local changes
-/// would be overwritten" behind a clean `git status`.
 #[tokio::test]
 async fn lucidos_source_spawn_never_blocks_merging_main() {
     use crate::engine::thread_events::CodingAgentKind;
@@ -1215,7 +1078,6 @@ async fn lucidos_source_spawn_never_blocks_merging_main() {
     commit_skill(&repo, "skill v1\n", "skill v1").await;
     let wt = add_worktree(&repo, "claude-code/source", "wt-source").await;
 
-    // The engine binary was built from a newer main than the branch base.
     place_lucidos_cli_skill(&wt, CodingAgentKind::Lucidos, "skill v2\n").await;
     commit_skill(&repo, "skill v2\n", "skill v2").await;
 
@@ -1231,8 +1093,6 @@ async fn lucidos_source_spawn_never_blocks_merging_main() {
     );
 }
 
-/// A Lucidos branch that commits its own skill edit must keep it across a
-/// respawn: the engine's embedded copy never overwrites the tracked one.
 #[tokio::test]
 async fn lucidos_source_spawn_keeps_the_branch_copy() {
     use crate::engine::thread_events::CodingAgentKind;
@@ -1255,8 +1115,6 @@ async fn lucidos_source_spawn_keeps_the_branch_copy() {
         .is_empty());
 }
 
-/// External and app repos keep the engine's ownership: the embedded copy is
-/// written over a tracked stale one, and the divergence is hidden.
 #[tokio::test]
 async fn external_spawn_installs_and_hides_the_engine_copy() {
     use crate::engine::thread_events::CodingAgentKind;
@@ -1278,9 +1136,6 @@ async fn external_spawn_installs_and_hides_the_engine_copy() {
         .is_empty());
 }
 
-/// An untracked injected skill (the normal external-repo / post-cleanup case)
-/// is already handled by `.git/info/exclude`. The guard must no-op: never error,
-/// never start tracking the file.
 #[tokio::test]
 async fn hide_phantom_tracked_skill_noop_when_untracked() {
     let (_tmp, repo) = make_test_repo().await;

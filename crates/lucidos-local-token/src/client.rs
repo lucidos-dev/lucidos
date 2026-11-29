@@ -1,5 +1,15 @@
+/// INVARIANT: Loopback listeners bind IPv4 `127.0.0.1`, so a client names that
+/// address. `localhost` may resolve to `::1` first, where another process can
+/// hold the same port and answer instead.
+pub const LOOPBACK_HOST: &str = "127.0.0.1";
+
 pub fn origin(port: impl std::fmt::Display) -> String {
-    format!("https://127.0.0.1:{port}")
+    engine_origin("https", port)
+}
+
+/// The origin of an engine's own port, which serves plain http behind a gateway.
+pub fn engine_origin(scheme: &str, port: impl std::fmt::Display) -> String {
+    format!("{scheme}://{LOOPBACK_HOST}:{port}")
 }
 
 pub fn client_builder() -> reqwest::ClientBuilder {

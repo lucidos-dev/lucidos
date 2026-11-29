@@ -232,6 +232,7 @@ async fn queued_turn_case() {
                         FollowUpUrgency::Urgent
                     },
                     None,
+                    None,
                 )
                 .await
         });
@@ -316,6 +317,7 @@ async fn applied_stamp_failure_case() {
             None,
             None,
             crate::engine::FollowUpUrgency::Normal,
+            None,
             None,
         )
         .await;

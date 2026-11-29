@@ -1,44 +1,3 @@
-//! The *Thread Queue* — system-wide admission control for ALL thread work.
-//!
-//! One shared capacity pool gates every path that creates running work:
-//! event-trigger fires, cron fires, agent-driven sub-thread spawns
-//! (`run_thread`), coding-agent spawns (`run_coding_agent`), agent-mode chat POSTs
-//! (cross-workspace tasks / `lucidos spawn-thread`), AND user-initiated chat /
-//! user-typed coding-agent threads.
-//!
-//! User-initiated work is **prioritized, not exempt** (ADR 0008, superseding
-//! ADR 0007's "user preempts and doesn't count"): it counts against
-//! `max_concurrent_total`, it drains ahead of background, it ignores the
-//! per-kind / per-trigger caps, and it queues when the pool is genuinely
-//! full — a person can briefly wait at true pool-max. `reserved_background`
-//! is a floor background can reclaim ahead of user work so priority can't
-//! starve triggers/cron.
-//!
-//! Two flavours of occupant share the pool:
-//! - **Background spawns** go through [`ThreadQueue::submit`]: the queue owns
-//!   their execution (via the executor) and persists them in the
-//!   `thread_queue` projection (event-sourced from `ThreadQueued` /
-//!   `ThreadQueueAdmitted` / `ThreadQueueDropped` / `ThreadQueueCompleted`),
-//!   so a restart re-queues work that never ran and drains it as capacity
-//!   frees.
-//! - **User-initiated work** goes through [`ThreadQueue::acquire_user_slot`]:
-//!   the caller (chat handler) runs it itself; the queue only gates the START
-//!   (back-pressure at pool-max). User occupancy is read at each admission
-//!   (ADR 0443): running user threads in `thread_summaries`, plus gate
-//!   reservations whose thread has not started running yet. A thread counts
-//!   exactly while it is `running`, however it got there. No subscriber has to
-//!   deliver an event for that to hold. Reservations live in memory only (a
-//!   dead response is gone on restart, never re-fired); the panel API merges
-//!   them in.
-//!
-//! Over capacity, work is enqueued (user waiters first, then FIFO per trigger,
-//! best-effort across triggers) instead of running unbounded.
-//!
-//! Per the broadcast/subscribe rule, all state changes flow through
-//! [`EventBus`]; the projection in `event_bus_projection_system.rs` keeps
-//! the table in lockstep, and SSE consumers (the Thread Queue panel) react
-//! to the same events.
-
 pub mod executor;
 
 pub use crate::engine::thread_events::queue::{
@@ -66,21 +25,13 @@ use crate::engine::LucidosEngine;
 mod saved_drafts;
 use crate::triggers::TriggerConfig;
 
-/// How long a trigger's oldest queued fire waits before the "significantly
-/// delayed" notification fires. Wait time, never queue depth: a burst of quick
-/// fires drains in seconds. One agentic fire often runs a few minutes, so a
-/// shorter wait would alert whenever two fires of one trigger overlap.
 const DELAY_ALERT_WAIT: Duration = Duration::from_secs(5 * 60);
-/// Minimum spacing between notifications for the same trigger (and for the
-/// global at-capacity notice) so a hot queue doesn't spam the inbox.
 const NOTIFY_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-/// Safety-net drain interval — normal drains are event-driven (completion,
+/// INVARIANT: Safety-net drain interval — normal drains are event-driven (completion,
 /// drop, policy change, trigger resume); the timer catches anything missed
 /// and drives the delay notification check.
 const DRAIN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// One queued spawn, in memory. Mirrors a `thread_queue` row with
-/// status `'queued'` plus the non-persistable runtime handles.
 struct QueueEntry {
     id: Uuid,
     kind: ThreadQueueKind,
@@ -90,82 +41,56 @@ struct QueueEntry {
     summary: String,
     request: ThreadQueueRequest,
     queued_at: DateTime<Utc>,
-    /// Resolved on admit-completion or drop so a waiting submitter (the cron
-    /// task loop) unblocks. Allowed-ephemeral — after restart nobody waits.
     completion_tx: Option<oneshot::Sender<()>>,
 }
 
-/// One admitted (actively executing) background spawn's accounting record.
 struct ActiveSlot {
     kind: ThreadQueueKind,
     trigger_id: Option<String>,
     completion_tx: Option<oneshot::Sender<()>>,
-    /// The thread this entry's chain depth is registered under, so `complete`
-    /// can drop the registration. `None` until the work has a thread: a trigger
-    /// fire creates its own, and binds it later through `record_entry_thread`.
     chain_thread_id: Option<Uuid>,
-    /// The entry's chain depth, kept so a late thread binding can register at
-    /// it without re-reading the request.
     chain_depth: u32,
 }
 
-/// A gate admission, held until its guard drops. It counts toward the pool
-/// until it is seen: its thread is `running`, or has started a turn since
-/// admission. From then on the thread's own status counts instead.
-/// In-memory only (a dead response is gone on restart).
 struct UserReservation {
     thread_id: Uuid,
     summary: String,
     admitted_at: DateTime<Utc>,
-    /// The thread's highest event sequence at admission. A turn start with a
-    /// higher one is this reservation's turn, so the reservation is seen.
     after_seq: i64,
     seen: bool,
 }
 
-/// A thread that occupies a user slot because it is `running`: one the user
-/// started, or one a live gate admission is for. Read at admission.
 struct RunningThread {
     summary: String,
     revived_at: DateTime<Utc>,
 }
 
-/// A user-initiated response waiting for a free slot (pool at max). Drains
+/// INVARIANT: A user-initiated response waiting for a free slot (pool at max). Drains
 /// with priority — ahead of background, behind the reserved-background floor.
 struct UserWaiter {
-    /// Stable id for this waiter, and for its reservation once admitted.
     entry_id: Uuid,
     thread_id: Uuid,
     summary: String,
     queued_at: DateTime<Utc>,
-    /// Resolved by the drainer once admitted, unblocking the chat task.
     wake: oneshot::Sender<()>,
 }
 
 struct QueueState {
     policy: CapacityPolicy,
     queued: VecDeque<QueueEntry>,
-    /// Durable ordinary sends use the user gate, never background capacity.
     accepted_user_inputs: HashSet<Uuid>,
     active: HashMap<Uuid, ActiveSlot>,
-    /// Live gate admissions, keyed by the gate's entry id.
     user_reservations: HashMap<Uuid, UserReservation>,
-    /// User-initiated responses waiting for a slot (priority line, FIFO).
     user_queued: VecDeque<UserWaiter>,
-    /// Per-trigger notification cooldowns (allowed-ephemeral — a restart
-    /// resetting the cooldown at worst re-notifies once).
     delay_notified: HashMap<String, Instant>,
     global_notified: Option<Instant>,
 }
 
 impl QueueState {
-    /// User occupancy: every occupying running thread, plus each reservation
-    /// not yet seen. `running` comes from [`ThreadQueue::read_user_occupancy`].
     fn user_active(&self, running: &HashMap<Uuid, RunningThread>) -> usize {
         running.len() + self.unseen_reservations(None)
     }
 
-    /// Unseen reservations, leaving out `except`'s own.
     fn unseen_reservations(&self, except: Option<Uuid>) -> usize {
         self.user_reservations
             .values()
@@ -173,7 +98,7 @@ impl QueueState {
             .count()
     }
 
-    /// User occupancy without `thread_id`'s own share, for admitting a request
+    /// INVARIANT: User occupancy without `thread_id`'s own share, for admitting a request
     /// on that thread. A follow-up whose message already set the thread
     /// `running` must not wait for a slot it holds itself.
     fn user_active_besides(
@@ -185,7 +110,7 @@ impl QueueState {
             + self.unseen_reservations(Some(thread_id))
     }
 
-    /// The "Lucidos is at capacity" notification, when the pool is full and
+    /// INVARIANT: The "Lucidos is at capacity" notification, when the pool is full and
     /// its cooldown has elapsed. Call under the state lock, send after.
     fn capacity_notification_due(&mut self, user_active: usize) -> Option<(String, String)> {
         if self.active.len() + user_active < self.policy.max_concurrent_total
@@ -207,7 +132,7 @@ impl QueueState {
         ))
     }
 
-    /// Whether the trigger's delay cooldown has elapsed. Starts a new
+    /// INVARIANT: Whether the trigger's delay cooldown has elapsed. Starts a new
     /// cooldown when it has, so the caller must then notify.
     fn delay_cooldown_elapsed(&mut self, trigger_id: &str) -> bool {
         let elapsed = self
@@ -252,14 +177,11 @@ impl QueueState {
     }
 }
 
-/// Outcome of [`ThreadQueue::submit`].
 pub struct SubmitOutcome {
     pub entry_id: Uuid,
-    /// `true` = running now; `false` = waiting in the queue.
     pub admitted: bool,
-    /// 1-based queue position when `admitted == false`; 0 when admitted.
     pub position: usize,
-    /// `true` when admission COALESCED the entry away: a fire of this cron
+    /// INVARIANT: `true` when admission COALESCED the entry away: a fire of this cron
     /// trigger was already active or queued, so nothing new was started and
     /// `completion` is already resolved.
     ///
@@ -269,13 +191,9 @@ pub struct SubmitOutcome {
     /// a queued entry and a caller would report "started" for a run that never
     /// happened. See `engine_impl::trigger_runs`.
     pub coalesced: bool,
-    /// Resolves when the entry's work finishes OR the entry is dropped.
     pub completion: oneshot::Receiver<()>,
 }
 
-/// RAII handle for a gate admission from [`ThreadQueue::acquire_user_slot`].
-/// Dropping it (even on panic) removes the gate's reservation or waiter, so a
-/// crashed chat task can't leak capacity.
 pub struct UserSlotGuard {
     queue: Arc<ThreadQueue>,
     entry_id: Uuid,
@@ -283,7 +201,7 @@ pub struct UserSlotGuard {
 
 impl Drop for UserSlotGuard {
     fn drop(&mut self) {
-        // release_user_slot is async; the drop runs in a sync context, so hand
+        // INVARIANT: release_user_slot is async; the drop runs in a sync context, so hand
         // the cleanup to a detached task. Reservations are in-memory, so a
         // missed release at shutdown is harmless (it dies with the process).
         let queue = self.queue.clone();
@@ -294,30 +212,18 @@ impl Drop for UserSlotGuard {
     }
 }
 
-/// One in-memory user-initiated pool occupant, for the panel API to merge
-/// with the persisted background rows. Mirrors the displayed fields of a
-/// `thread_queue` row (`kind` is always `user-chat` for these).
 pub struct UserQueueEntry {
     pub id: Uuid,
     pub thread_id: Uuid,
     pub summary: String,
-    /// `"admitted"` (Running) or `"queued"` (waiting for a slot).
     pub status: &'static str,
     pub queued_at: DateTime<Utc>,
     pub admitted_at: Option<DateTime<Utc>>,
 }
 
-/// One occupant of the shared pool, wire-shaped for the Thread Queue panel
-/// (`GET /api/v1/thread-queue`) AND the `list_thread_queue` LLM tool.
-/// Background entries (`event-trigger` / `cron` / `sub-thread` /
-/// `coding-agent`) are read from the `thread_queue` projection; user-initiated
-/// entries (`user-chat`) are merged in from the manager's in-memory state.
-/// Both read paths go through [`ThreadQueue::snapshot`], so the panel and the
-/// tool materialize the SAME view and can never diverge.
 #[derive(serde::Serialize, sqlx::FromRow)]
 pub struct ThreadQueueEntryView {
     pub id: Uuid,
-    /// `event-trigger` | `cron` | `sub-thread` | `coding-agent` | `user-chat`.
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_id: Option<String>,
@@ -326,24 +232,18 @@ pub struct ThreadQueueEntryView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<Uuid>,
     pub summary: String,
-    /// `queued` | `admitted` (admitted = actively running).
     pub status: String,
     pub queued_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admitted_at: Option<DateTime<Utc>>,
 }
 
-/// The full Thread Queue view: every pool occupant plus the active capacity
-/// policy. The single response shape shared by the panel API and the LLM tool.
 #[derive(serde::Serialize)]
 pub struct ThreadQueueSnapshot {
     pub entries: Vec<ThreadQueueEntryView>,
     pub policy: CapacityPolicy,
 }
 
-/// Event types that move a thread to `running`. A gate reservation is seen,
-/// and stops counting, once its thread has one of these after the reservation.
-/// The drain hint fires on them too, so the panel shows a thread that starts.
 const TURN_START_EVENT_TYPES: &[&str] = &[
     "MessageReceived",
     "SessionStarted",
@@ -358,9 +258,6 @@ const TURN_START_EVENT_TYPES: &[&str] = &[
     "CodingAgentPromptSent",
 ];
 
-/// Thread events after which user occupancy may have moved: a turn starts, a
-/// thread parks on the user, or a turn ends. The drain hint subscriber drains
-/// on them. A missed one only delays a drain: admission reads occupancy fresh.
 pub(crate) fn moves_user_occupancy(event: &ThreadEvent) -> bool {
     TURN_START_EVENT_TYPES.contains(&event.event_type())
         || matches!(
@@ -368,46 +265,38 @@ pub(crate) fn moves_user_occupancy(event: &ThreadEvent) -> bool {
             ThreadEvent::CodingAgentInputRead {
                 started_turn: true,
                 ..
-            }
-            // → waiting_for_user_answer (parked on the user).
-            | ThreadEvent::UserQuestionAsked { .. }
-            | ThreadEvent::CodingAgentPermissionRequest { .. }
-            | ThreadEvent::CommandPermissionRequested { .. }
-            | ThreadEvent::McpPermissionRequested { .. }
-            // → idle / waiting / failed (terminal or back-to-idle).
-            | ThreadEvent::ResponseGenerated { .. }
-            | ThreadEvent::ResponseCanceled { .. }
-            | ThreadEvent::ResponseAborted { .. }
-            | ThreadEvent::ResponseFailed { .. }
-            | ThreadEvent::CodingAgentIdled { .. }
-            | ThreadEvent::TriggerCompleted { .. }
-            | ThreadEvent::SessionEnded { .. }
-            | ThreadEvent::ChangeApplied { .. }
-            | ThreadEvent::ChangeDiscarded { .. }
-            | ThreadEvent::ThreadArchived
+            } | ThreadEvent::UserQuestionAsked { .. }
+                | ThreadEvent::CodingAgentPermissionRequest { .. }
+                | ThreadEvent::CommandPermissionRequested { .. }
+                | ThreadEvent::McpPermissionRequested { .. }
+                | ThreadEvent::ResponseGenerated { .. }
+                | ThreadEvent::ResponseCanceled { .. }
+                | ThreadEvent::ResponseAborted { .. }
+                | ThreadEvent::ResponseFailed { .. }
+                | ThreadEvent::CodingAgentIdled { .. }
+                | ThreadEvent::TriggerCompleted { .. }
+                | ThreadEvent::SessionEnded { .. }
+                | ThreadEvent::ChangeApplied { .. }
+                | ThreadEvent::ChangeDiscarded { .. }
+                | ThreadEvent::ThreadArchived
         )
 }
 
-/// Central admission-control manager. Lives on [`LucidosEngine`] as
-/// `engine.thread_queue`; all four background spawn paths submit here.
 pub struct ThreadQueue {
     pool: PgPool,
     bus: EventBus,
     trigger_configs: Arc<std::sync::RwLock<HashMap<String, TriggerConfig>>>,
-    /// Needed because the overflow guard performs a real trigger write
+    /// INVARIANT: Needed because the overflow guard performs a real trigger write
     /// (`TriggerDisabled`) through the trigger write chokepoint, which owns
     /// both halves of the registry projection: the in-memory map and the
     /// on-disk `trigger.toml`.
     workspace_path: std::path::PathBuf,
-    /// The engine's `trigger_write_lock`, shared so the overflow guard's write
+    /// INVARIANT: The engine's `trigger_write_lock`, shared so the overflow guard's write
     /// serializes against every other trigger write rather than racing them.
     trigger_write_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Installed via [`Self::attach_engine`] after `Arc::new(engine)` —
-    /// executes admitted entries. Test fixtures install mocks.
     executor: OnceLock<Arc<dyn ThreadQueueExecutor>>,
-    /// Weak engine handle, used only for push fan-out on queue notifications.
     engine: OnceLock<Weak<LucidosEngine>>,
-    /// The engine's own shutdown signal (`LucidosEngine::is_shutting_down`
+    /// INVARIANT: The engine's own shutdown signal (`LucidosEngine::is_shutting_down`
     /// reads the same atomic). Held rather than reached through `engine`, so a
     /// trigger fire is held even before the engine is attached.
     shutting_down: Arc<AtomicBool>,
@@ -448,9 +337,6 @@ impl ThreadQueue {
         }
     }
 
-    /// Load the capacity policy from the latest persisted
-    /// `CapacityPolicyChanged` event; absence (or a parse failure on a
-    /// legacy payload) falls back to defaults.
     pub async fn load_policy(pool: &PgPool) -> CapacityPolicy {
         let row: Option<(serde_json::Value,)> = sqlx::query_as(
             "SELECT payload FROM events WHERE event_type = 'CapacityPolicyChanged' \
@@ -467,7 +353,7 @@ impl ThreadQueue {
         });
         match row {
             Some((payload,)) => {
-                // `SystemEvent::to_payload` persists the serde-tagged enum
+                // INVARIANT: `SystemEvent::to_payload` persists the serde-tagged enum
                 // form: `{"type": "CapacityPolicyChanged", "data": {"policy": …}}`.
                 let policy_json = payload
                     .pointer("/data/policy")
@@ -488,9 +374,6 @@ impl ThreadQueue {
         }
     }
 
-    /// Wire the engine in after `Arc::new(engine)`: installs the real
-    /// executor and the weak handle for push fan-out. Called from
-    /// `LucidosEngine::set_self_arc`.
     pub fn attach_engine(&self, engine: &Arc<LucidosEngine>) {
         self.engine.set(Arc::downgrade(engine)).ok();
         self.executor
@@ -500,7 +383,6 @@ impl ThreadQueue {
             .ok();
     }
 
-    /// Test seam: install a mock executor instead of the engine-backed one.
     pub fn set_executor(&self, executor: Arc<dyn ThreadQueueExecutor>) {
         self.executor.set(executor).ok();
     }
@@ -509,8 +391,6 @@ impl ThreadQueue {
         self.state.lock().await.policy.clone()
     }
 
-    /// Replace the capacity policy. Emits `CapacityPolicyChanged` (the
-    /// persisted source of truth), then drains in case caps were raised.
     pub async fn set_policy(
         self: &Arc<Self>,
         policy: CapacityPolicy,
@@ -534,43 +414,34 @@ impl ThreadQueue {
             .and_then(|configs| configs.get(trigger_id).map(|c| c.name.clone()))
     }
 
-    /// Whether the registry says the trigger is paused. An unreadable
-    /// registry answers `false`, so a stuck queue still alerts.
     fn trigger_paused(&self, trigger_id: &str) -> bool {
         self.trigger_configs
             .read()
             .is_ok_and(|configs| configs.get(trigger_id).is_some_and(|c| c.paused))
     }
 
-    /// Hold trigger work while boot reconstructs its configs and retry reports.
     pub fn begin_boot_recovery(&self) {
         self.boot_recovery
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Checked at every trigger admission, including drain hints and Run now.
+    /// INVARIANT: Checked at every trigger admission, including drain hints and Run now.
     fn trigger_admission_held(&self, kind: ThreadQueueKind) -> bool {
         kind.is_trigger_fire()
             && (self.boot_recovery.load(std::sync::atomic::Ordering::SeqCst)
                 || self.shutting_down.load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    /// Submit a background spawn. Admits immediately when capacity allows
-    /// (the executor's `prepare` hook runs inline, before this returns);
-    /// otherwise the entry waits in the queue. Never blocks on execution.
     pub async fn submit(
         self: &Arc<Self>,
         mut request: ThreadQueueRequest,
         actor: Option<MessageOrigin>,
     ) -> SubmitOutcome {
-        // Before anything else, so the chain depth travels ON the request
+        // INVARIANT: Before anything else, so the chain depth travels ON the request
         // rather than in a task-local the spawn below would drop. Read here
         // because a spawn submit is always awaited inline from the spawning
         // task, which is the task that owns the chain.
         request.stamp_caller_depth(crate::scheduler::user_tasks::current_event_trigger_depth());
-        // Every spawn passes here, so this is where an unattributed one is
-        // caught. Its first message would render Origin "Unknown". Tests fail
-        // loudly; a release build still spawns it, since the work is real.
         let attributed = request.is_attributed();
         debug_assert!(
             attributed,
@@ -687,7 +558,7 @@ impl ThreadQueue {
                 }
             }
             AdmissionDecision::Coalesce => {
-                // A fire of this cron trigger is already active or queued — this
+                // INVARIANT: A fire of this cron trigger is already active or queued — this
                 // one is redundant (cron fires carry no distinct payload). Drop
                 // it without a persisted event (it never entered the queue), and
                 // resolve completion so the awaiting submitter (cron loop /
@@ -714,7 +585,6 @@ impl ThreadQueue {
         }
     }
 
-    /// Persist a boot retry without starting execution before scheduler registration.
     pub(crate) async fn submit_boot_retry(
         self: &Arc<Self>,
         request: ThreadQueueRequest,
@@ -755,7 +625,6 @@ impl ThreadQueue {
         Ok(Some(id))
     }
 
-    /// Apply the overflow policy: the trigger's queue is at its ceiling.
     async fn handle_overflow(self: &Arc<Self>, entry: QueueEntry, actor: Option<MessageOrigin>) {
         self.emit_queued(&entry, false, actor).await;
         self.handle_persisted_overflow(entry).await;
@@ -810,7 +679,7 @@ impl ThreadQueue {
                     state.queued.push_back(entry);
                     state.policy.max_queued_per_trigger
                 };
-                // Pause through the trigger write chokepoint, exactly as a user
+                // INVARIANT: Pause through the trigger write chokepoint, exactly as a user
                 // pause would: the event is the record, and the registry is
                 // flipped before this returns so the very next admission
                 // decision already sees the trigger paused.
@@ -841,7 +710,7 @@ impl ThreadQueue {
         }
     }
 
-    /// Admit whatever fits, by priority. Three passes run under one lock:
+    /// INVARIANT: Admit whatever fits, by priority. Three passes run under one lock:
     ///
     /// 1. **Background reclaim-floor** — admit background up to
     ///    `reserved_background` so user priority can't starve triggers/cron.
@@ -910,16 +779,15 @@ impl ThreadQueue {
                         }
                     }
                     let entry = state.queued.remove(i).expect("queued input exists");
-                    // People-only input records without taking agent capacity.
-                    // The executor reads the pause in recording order, then
-                    // takes a user slot only if this input wakes the agent.
-                    if matches!(
-                        &entry.request,
-                        ThreadQueueRequest::AgentChat {
-                            user_addressing: Some(_),
-                            ..
-                        }
-                    ) {
+                    if entry.request.coding_agent_command().is_some()
+                        || matches!(
+                            &entry.request,
+                            ThreadQueueRequest::AgentChat {
+                                user_addressing: Some(_),
+                                ..
+                            }
+                        )
+                    {
                         user_inputs.push((entry, None, None));
                         continue;
                     }
@@ -943,12 +811,9 @@ impl ThreadQueue {
                 }
             }
 
-            // Phase 1 — background reclaims up to its reserved floor first.
             let floor = state.policy.effective_reserved_background();
             self.drain_background_into(&mut state, &running, floor, &mut to_admit, &mut to_drop);
-            // Phase 2 — user-initiated waiters take priority for free slots.
             let woke = self.drain_users(&mut state, &running).await;
-            // Phase 3 — background fills whatever capacity remains.
             self.drain_background_into(
                 &mut state,
                 &running,
@@ -970,8 +835,6 @@ impl ThreadQueue {
             }
             self.emit_dropped(entry.id, &reason, None).await;
         }
-        // Unblock admitted user waiters; their queued→running move is in-memory
-        // (no persisted event), so refresh the panel explicitly.
         let woke_any = !woke.is_empty();
         for tx in woke {
             let _ = tx.send(());
@@ -993,7 +856,6 @@ impl ThreadQueue {
         }
     }
 
-    /// Whether an accepted user input on `thread_id` still waits for admission.
     async fn holds_accepted_input_for(&self, thread_id: Uuid) -> bool {
         let state = self.state.lock().await;
         state.queued.iter().any(|entry| {
@@ -1001,7 +863,7 @@ impl ThreadQueue {
         })
     }
 
-    /// Run the executor's admission hook at the request's chain depth.
+    /// INVARIANT: Run the executor's admission hook at the request's chain depth.
     ///
     /// `prepare` emits: a sub-thread's eager `MessageReceived` goes out here.
     /// It runs on three different tasks, the submitter's, the drainer's and
@@ -1017,11 +879,6 @@ impl ThreadQueue {
             .await;
     }
 
-    /// Background admission scan (drain phases 1 & 3). Admits queued background
-    /// entries oldest-first — respecting per-trigger pause/deletion + FIFO and
-    /// the capacity caps — until background occupies `bg_target` slots or the
-    /// backlog is exhausted. Admitted entries land in `to_admit`; entries whose
-    /// trigger has vanished land in `to_drop`.
     fn drain_background_into(
         &self,
         state: &mut QueueState,
@@ -1034,7 +891,7 @@ impl ThreadQueue {
         let mut i = 0;
         while i < state.queued.len() {
             if state.active.len() >= bg_target {
-                break; // floor reached for this pass
+                break;
             }
             let (kind, trigger_id) = {
                 let e = &state.queued[i];
@@ -1060,7 +917,7 @@ impl ThreadQueue {
                     i += 1;
                     continue;
                 }
-                // A registry we could not READ is unknown, never "the trigger
+                // INVARIANT: A registry we could not READ is unknown, never "the trigger
                 // is gone": that arm drops the fire. `.ok()` collapsed the two,
                 // so one poisoning panic discarded every queued fire in the
                 // workspace on the next drain.
@@ -1079,15 +936,12 @@ impl ThreadQueue {
                 };
                 match paused {
                     None => {
-                        // Trigger no longer exists — its queued fires are
-                        // undeliverable.
                         if let Some(e) = state.queued.remove(i) {
                             to_drop.push((e, "trigger no longer exists".to_string()));
                         }
                         continue;
                     }
                     Some(true) => {
-                        // Paused — entries wait for resume.
                         skipped.insert(tid.clone());
                         i += 1;
                         continue;
@@ -1125,9 +979,6 @@ impl ThreadQueue {
         }
     }
 
-    /// User admission scan (drain phase 2). Admits user-initiated waiters
-    /// FIFO while the pool has a free slot. Returns the wake senders to fire
-    /// after the lock is released (each unblocks its waiting chat task).
     async fn drain_users(
         &self,
         state: &mut QueueState,
@@ -1147,7 +998,7 @@ impl ThreadQueue {
         woke
     }
 
-    /// Force-admit a queued entry, ignoring every cap. User intent ("Run
+    /// INVARIANT: Force-admit a queued entry, ignoring every cap. User intent ("Run
     /// now" in the Thread Queue panel), and `actor` stamps the admission.
     /// The shutdown hold still applies: it is not a cap.
     pub async fn run_now(
@@ -1205,8 +1056,6 @@ impl ThreadQueue {
         Ok(())
     }
 
-    /// Drop a queued entry without running it. User intent from the panel,
-    /// or internal cleanup (unparseable request at boot).
     pub async fn drop_entry(
         self: &Arc<Self>,
         entry_id: Uuid,
@@ -1246,8 +1095,6 @@ impl ThreadQueue {
         Ok(())
     }
 
-    /// Release an admitted entry's capacity slot — its work finished (any
-    /// outcome). Resolves the submitter's completion handle and drains.
     pub async fn complete(self: &Arc<Self>, entry_id: Uuid) {
         self.finish_entry(entry_id, true).await;
     }
@@ -1258,7 +1105,7 @@ impl ThreadQueue {
             let Some(slot) = state.active.get(&entry_id) else {
                 return;
             };
-            // Durable membership must disappear before the reservation and
+            // INVARIANT: Durable membership must disappear before the reservation and
             // completion waiter do. A failed write leaves all three intact.
             if completed {
                 if let Err(error) = self
@@ -1283,12 +1130,8 @@ impl ThreadQueue {
             state.active.remove(&entry_id)
         };
         let Some(mut slot) = slot else {
-            return; // double-complete or unknown id — nothing to release
+            return;
         };
-        // The chain depth lasts as long as the work, not as long as the thread:
-        // a user who Continues this thread later starts a fresh chain at 0.
-        // Only THIS entry's binding goes, so a sibling entry on the same thread
-        // keeps its own.
         if let Some(tid) = slot.chain_thread_id {
             crate::scheduler::user_tasks::forget_chain_depth(tid, entry_id);
         }
@@ -1298,7 +1141,7 @@ impl ThreadQueue {
         self.drain().await;
     }
 
-    /// Bind the thread a trigger fire just created to its admitted entry.
+    /// INVARIANT: Bind the thread a trigger fire just created to its admitted entry.
     ///
     /// A cron / event-trigger entry has no thread at submit time: the fire
     /// creates one only while it executes, so its `ThreadQueueAdmitted` went
@@ -1313,9 +1156,6 @@ impl ThreadQueue {
     /// the original `admitted_at`. Best-effort like every other queue emit, so
     /// an entry already completed or dropped simply matches no row.
     pub async fn record_entry_thread(&self, entry_id: Uuid, thread_id: Uuid) {
-        // A trigger fire's thread appears only now, so this is also where its
-        // chain depth gets bound. Everything the fire's thread emits from a
-        // task the executor's scope cannot reach resolves through that binding.
         let (trigger_id, chain_depth) = {
             let mut state = self.state.lock().await;
             match state.active.get_mut(&entry_id) {
@@ -1335,16 +1175,13 @@ impl ThreadQueue {
             .await;
     }
 
-    /// Bind a thread's events to this work's chain depth, for the emits the
-    /// executor's task-local scope cannot reach (see
-    /// `scheduler::user_tasks::register_chain_depth`).
     fn register_chain_thread(&self, entry_id: Uuid, thread_id: Option<Uuid>, depth: u32) {
         if let Some(tid) = thread_id {
             crate::scheduler::user_tasks::register_chain_depth(tid, entry_id, depth);
         }
     }
 
-    /// Run an emit at `depth`, for a queue frame that goes out on a task the
+    /// INVARIANT: Run an emit at `depth`, for a queue frame that goes out on a task the
     /// fire does not own.
     ///
     /// The same reasoning that makes those frames state their trigger owner
@@ -1358,26 +1195,6 @@ impl ThreadQueue {
             .await
     }
 
-    // ---- User-initiated work (preempting, prioritized, counted) ----
-
-    /// Reserve a pool slot for a NEW user-initiated response (chat / user-typed
-    /// coding-agent thread). This is the **back-pressure gate**: user work is
-    /// **prioritized but not exempt** — it admits immediately when the pool has
-    /// a free slot, otherwise it joins the priority line and this call *awaits*
-    /// until a slot frees, so a person briefly waits only at true pool-max
-    /// (ADR 0008). In-memory only — never persisted.
-    ///
-    /// The admission leaves a reservation until the thread starts running. From
-    /// then on `thread_summaries` counts the thread (ADR 0443). The returned
-    /// guard's drop removes a reservation the thread never reached.
-    ///
-    /// **The guard is built before the first `.await` after the reservation.**
-    /// The reservation lands in `user_queued` / `user_reservations` under the
-    /// lock, and everything after that is cancellable. An aborted caller drops
-    /// this future at `emit_changed` or at the wake. A reservation with no guard
-    /// behind it has nobody left to release it: the drainer admits the dead
-    /// waiter, its wake send fails into `let _ =`, and the slot is held for the
-    /// life of the process. Owning it from the moment it exists releases it.
     pub async fn acquire_user_slot(
         self: &Arc<Self>,
         thread_id: Uuid,
@@ -1413,23 +1230,20 @@ impl ThreadQueue {
                 Some(rx)
             }
         };
-        // Own the reservation before the next await, so cancelling anything
+        // INVARIANT: Own the reservation before the next await, so cancelling anything
         // below releases it instead of stranding it. See the doc comment.
         let guard = UserSlotGuard {
             queue: self.clone(),
             entry_id,
         };
-        // Panel: a new running (admitted) or waiting (queued) user entry.
         self.emit_changed().await;
         if let Some(rx) = wait {
-            // Block until the drainer admits us. A dropped sender (engine
-            // teardown) resolves Err — proceed; the slot dies with the process.
             let _ = rx.await;
         }
         guard
     }
 
-    /// Record an admission. On a thread already `running` the reservation is
+    /// INVARIANT: Record an admission. On a thread already `running` the reservation is
     /// born seen: the thread's status holds the slot. Any other reservation
     /// counts until its thread starts a turn. The await reads the thread's
     /// high-water mark and inserts nothing, so a cancel there leaves no trace.
@@ -1459,7 +1273,7 @@ impl ThreadQueue {
         );
     }
 
-    /// The thread's highest event sequence. A failed read returns 0, so the
+    /// INVARIANT: The thread's highest event sequence. A failed read returns 0, so the
     /// reservation counts as seen by the thread's next status read: an unknown
     /// admits rather than holding a slot nobody can release.
     async fn thread_high_water(&self, thread_id: Uuid) -> i64 {
@@ -1480,22 +1294,6 @@ impl ThreadQueue {
         })
     }
 
-    /// Read user occupancy for an admission, under the state lock (ADR 0443).
-    /// Returns the running threads that occupy a user slot: every user-started
-    /// one, plus any a live admission, a waiter or `candidate` is for, whoever
-    /// started it. Marks each reservation seen once its thread is running or
-    /// has started a turn since admission.
-    ///
-    /// A seen reservation stays until its guard drops. It keeps a follow-up's
-    /// thread in the read above, so an agent-started thread the user resumed
-    /// counts while it runs.
-    ///
-    /// The started-a-turn check is what keeps a parked thread at zero. A
-    /// thread that starts and parks between two admissions is never observed
-    /// running, but its turn start is in the log either way.
-    ///
-    /// A failed read counts no running threads and marks nothing seen: an
-    /// unknown admits work rather than blocking every chat on the pool.
     async fn read_user_occupancy(
         &self,
         state: &mut QueueState,
@@ -1590,11 +1388,6 @@ impl ThreadQueue {
         running
     }
 
-    /// Release the gate's reservation or waiter, keyed by the guard's
-    /// `entry_id`. Fires from [`UserSlotGuard`]'s drop when the chat task ends.
-    /// An unseen reservation frees its slot here, and so does a seen one whose
-    /// thread was counted only because of it. A still-**queued** waiter whose
-    /// task gave up is dropped from the line. Refreshes the panel and drains.
     async fn release_user_slot(self: &Arc<Self>, entry_id: Uuid) {
         let removed = {
             let mut state = self.state.lock().await;
@@ -1612,9 +1405,6 @@ impl ThreadQueue {
         }
     }
 
-    /// Every user-initiated occupant, for the panel API to merge with the
-    /// persisted background rows: occupying running threads and unseen
-    /// reservations (admitted = Running), then waiters (queued = Queued).
     pub async fn user_entries(&self) -> Vec<UserQueueEntry> {
         let mut state = self.state.lock().await;
         let running = self.read_user_occupancy(&mut state, None).await;
@@ -1654,12 +1444,6 @@ impl ThreadQueue {
         out
     }
 
-    /// The merged Thread Queue view — persisted background rows (FIFO by
-    /// `sequence`) followed by the user-initiated occupants
-    /// (`kind: "user-chat"`) — plus the active capacity policy. The SINGLE
-    /// source of truth shared by `GET /api/v1/thread-queue` and the
-    /// `list_thread_queue` LLM tool, so the panel and the tool can never
-    /// disagree about who occupies the pool.
     pub async fn snapshot(&self) -> Result<ThreadQueueSnapshot, sqlx::Error> {
         let mut entries: Vec<ThreadQueueEntryView> = sqlx::query_as(
             "SELECT id, kind, trigger_id, trigger_name, thread_id, summary, status, queued_at, admitted_at \
@@ -1681,7 +1465,7 @@ impl ThreadQueue {
                         user.id == user.thread_id && Some(user.thread_id) == entry.thread_id
                     })
                 {
-                    return false; // The running thread already represents this work.
+                    return false;
                 }
             }
             true
@@ -1690,7 +1474,7 @@ impl ThreadQueue {
             if let Some(entry) = entries.iter_mut().find(|entry| entry.id == u.id) {
                 entry.status = u.status.to_string();
                 entry.admitted_at = u.admitted_at;
-                continue; // Durable membership and its user gate are one input.
+                continue;
             }
             entries.push(ThreadQueueEntryView {
                 id: u.id,
@@ -1708,9 +1492,6 @@ impl ThreadQueue {
         Ok(ThreadQueueSnapshot { entries, policy })
     }
 
-    /// Drain, and refresh the panel, whenever user occupancy may have moved.
-    /// Spawned once at boot. A hint only: admission reads occupancy itself, so
-    /// a lag loses nothing and just triggers a drain (ADR 0443).
     pub fn spawn_drain_hint_subscriber(self: &Arc<Self>) {
         let rx = self.bus.subscribe();
         tokio::spawn(self.clone().run_drain_hints(rx));
@@ -1743,9 +1524,6 @@ impl ThreadQueue {
         }
     }
 
-    /// A committed status move on a thread that may hold a user slot: a user
-    /// thread, or one a live admission is for. A missing aggregate counts as
-    /// user, since a spare drain costs nothing.
     async fn is_occupancy_hint(&self, emitted: &crate::engine::event_bus::EmittedEvent) -> bool {
         let BusEvent::Thread {
             thread_id, event, ..
@@ -1775,10 +1553,6 @@ impl ThreadQueue {
         self.drain().await;
     }
 
-    /// Transient panel refresh after an in-memory-only change (a user slot
-    /// admitted / queued / released). Background changes already emit persisted
-    /// `ThreadQueue*` events; user slots don't, so this nudges the panel to
-    /// refetch and merge the in-memory user entries.
     async fn emit_changed(&self) {
         self.bus
             .emit_or_log(
@@ -1788,8 +1562,6 @@ impl ThreadQueue {
             .await;
     }
 
-    /// Recovery preserves ordinary user priority. The input remains in the
-    /// durable projection while waiting and owns only the user reservation.
     fn spawn_accepted_user_input(
         self: &Arc<Self>,
         entry: QueueEntry,
@@ -1797,7 +1569,7 @@ impl ThreadQueue {
         ready: Option<oneshot::Receiver<()>>,
     ) {
         let Some(executor) = self.executor.get().cloned() else {
-            return; // Durable membership survives an incomplete boot.
+            return;
         };
         let mgr = self.clone();
         tokio::spawn(async move {
@@ -1824,8 +1596,6 @@ impl ThreadQueue {
                     }))
                     .await?;
                 let mut deliveries = mgr.bus.subscribe();
-                // The joiner outlives an executor panic, so unrecorded input
-                // gets the same recovery notice as a failed durable write.
                 let work = ExecutableEntry {
                     id: entry.id,
                     request: entry.request,
@@ -1844,8 +1614,6 @@ impl ThreadQueue {
                             join_err
                         );
                     }
-                    // A failed turn that recorded this input and its terminal
-                    // outcome is finished. Only unrecorded input needs recovery.
                     let recorded = match message_id {
                         Some(id) => mgr.recorded_chat_outcome(thread_id, id).await,
                         None => false,
@@ -1854,8 +1622,6 @@ impl ThreadQueue {
                         executed??;
                     }
                 } else if let Some(message) = message_id {
-                    // The owner may take days to answer the card. The agent
-                    // holding it keeps its own slot, so free this one now.
                     drop(slot.take());
                     mgr.wait_for_held_input_receipt(thread_id, message, &mut deliveries)
                         .await?;
@@ -1890,8 +1656,6 @@ impl ThreadQueue {
         });
     }
 
-    /// A successful channel send alone cannot finish a permission-held input.
-    /// Keep the queue row until the recipient's durable handoff or take-back.
     async fn wait_for_held_input_receipt(
         &self,
         thread_id: Uuid,
@@ -1923,7 +1687,7 @@ impl ThreadQueue {
         Ok(())
     }
 
-    /// Spawn admitted work and release its slot after durable execution.
+    /// INVARIANT: Spawn admitted work and release its slot after durable execution.
     /// Failed persistence and chat panics retain work for recovery. A
     /// coding-agent start parked on the owner's card completes.
     ///
@@ -1937,8 +1701,6 @@ impl ThreadQueue {
     fn spawn_execution(self: &Arc<Self>, entry: QueueEntry) {
         let entry_id = entry.id;
         let Some(executor) = self.executor.get().cloned() else {
-            // No executor wired (engine still booting) — leave the slot
-            // admitted; the boot requeue sweep recovers it on next start.
             log_legacy!(
                 "[ThreadQueue] No executor installed — entry {} stays admitted unexecuted",
                 entry_id
@@ -1974,8 +1736,6 @@ impl ThreadQueue {
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(!expired)
             },
         ));
-        // Lives in the joiner, which outlasts the work whether it returns,
-        // fails or panics. A script trigger has no chat turn of its own.
         let awake = crate::core::keep_awake::hold(
             crate::core::keep_awake::Work::QueueEntry,
             entry_id.to_string(),
@@ -1986,8 +1746,6 @@ impl ThreadQueue {
             match outcome {
                 Ok(Ok(completed)) => mgr.finish_entry(entry_id, completed).await,
                 Ok(Err(error)) => {
-                    // The owner's card now holds the turn, and its Allow
-                    // resumes the thread outside this entry.
                     if crate::engine::start_failure::awaits_owner(error.as_ref()) {
                         mgr.finish_entry(entry_id, true).await;
                         return;
@@ -1998,7 +1756,7 @@ impl ThreadQueue {
                             return;
                         }
                     }
-                    // Keep the admitted row and slot for recovery. Neither a
+                    // INVARIANT: Keep the admitted row and slot for recovery. Neither a
                     // failed deadline query nor an unpersisted execution
                     // outcome authorizes completing the only durable work.
                     log_legacy!(
@@ -2029,9 +1787,6 @@ impl ThreadQueue {
                         }
                     }
                     if chat_request {
-                        // A panic proves neither message recording nor a durable
-                        // terminal outcome. Startup uses the message id to
-                        // choose requeue or thread-level recovery.
                         mgr.notify(
                             "Queued chat needs recovery".into(),
                             "Lucidos could not finish the queued chat. It remains in the Thread Queue for recovery.".into(),
@@ -2044,9 +1799,7 @@ impl ThreadQueue {
         });
     }
 
-    // ---- Startup recovery ----
-
-    /// Rebuild in-memory state from the `thread_queue` projection. Called at
+    /// INVARIANT: Rebuild in-memory state from the `thread_queue` projection. Called at
     /// boot BEFORE any submission path is live (scheduler not started), so
     /// per-trigger FIFO holds across the restart:
     ///
@@ -2127,7 +1880,7 @@ impl ThreadQueue {
             rows.len()
         );
 
-        // Cron coalescing on recovery: rows arrive oldest-first (ORDER BY
+        // INVARIANT: Cron coalescing on recovery: rows arrive oldest-first (ORDER BY
         // sequence). The first cron row of a trigger to go BACK IN THE QUEUE is
         // kept. Any later one is a duplicate scheduled fire, so drop it and
         // reboots stay cron-idempotent.
@@ -2149,7 +1902,7 @@ impl ThreadQueue {
             {
                 continue;
             }
-            // Queue sequence is its own counter. Only the FIRST originating
+            // INVARIANT: Queue sequence is its own counter. Only the FIRST originating
             // event authorizes recovery: a later requeue cannot renew archived
             // authority. Missing provenance after restore also fails closed.
             // Announce the cancellation so its projection disappears durably;
@@ -2202,7 +1955,7 @@ impl ThreadQueue {
             let kind = request.kind();
             debug_assert_eq!(kind.as_str(), row.kind);
 
-            // Deliberately NOT re-registering the chain depth here. A row that
+            // INVARIANT: Deliberately NOT re-registering the chain depth here. A row that
             // hands off below completes without an in-memory slot, so nothing
             // would ever clear the binding. It would outlive the work, and a
             // later user Continue on that thread would inherit a chain it has
@@ -2217,10 +1970,6 @@ impl ThreadQueue {
             if kind == ThreadQueueKind::Cron {
                 if let Some(tid) = row.trigger_id.as_deref() {
                     if seen_cron.contains(tid) {
-                        // A fire for this cron trigger is already back in the
-                        // queue, so this row is redundant. Emit
-                        // ThreadQueueDropped to clear its projection row; don't
-                        // reload it into memory.
                         self.emit_dropped(
                             row.id,
                             "coalesced on recovery — duplicate scheduled fire",
@@ -2233,12 +1982,8 @@ impl ThreadQueue {
             }
 
             let requeue = if row.status == "queued" && !row.accepted_input {
-                false // already queued — load silently, keep original queued_at
+                false
             } else {
-                // An `admitted` row is work the dead process had already
-                // started. Chat follow-ups need their exact message identity:
-                // thread existence alone says nothing about this input. Spawn
-                // kinds retain the thread-materialization fallback.
                 let thread_exists = if let Some(recorded) =
                     self.queued_chat_message_recorded(&request).await
                 {
@@ -2264,11 +2009,6 @@ impl ThreadQueue {
                         .await
                         {
                             Ok(exists) => exists,
-                            // A probe that could not run is UNKNOWN, so name the
-                            // side we fall to. Re-queuing risks a duplicate run
-                            // the user can see and stop. Handing off on a
-                            // transient read error abandons the fire in silence,
-                            // with nothing in the inbox to act on.
                             Err(e) => {
                                 log_legacy!(
                                     "[ThreadQueue] thread_summaries probe failed for entry {} (thread {}): {}, re-queuing",
@@ -2284,7 +2024,7 @@ impl ThreadQueue {
                     }
                 };
                 if thread_exists {
-                    // The work happened, so thread-level recovery owns it. This
+                    // INVARIANT: The work happened, so thread-level recovery owns it. This
                     // is the ONLY thing standing between a trigger fire that
                     // parked on a question and a second identical run of it:
                     // parking emits no terminal event, so nothing ever
@@ -2306,8 +2046,6 @@ impl ThreadQueue {
                         .await;
                     continue;
                 }
-                // A crash after the deadline notice but before the drop must
-                // finish that same drop, even on an entry already re-queued.
                 match self.drop_retry_if_expired(row.id, &request).await {
                     Ok(true) => continue,
                     Ok(false) => {}
@@ -2320,9 +2058,6 @@ impl ThreadQueue {
                         continue;
                     }
                 }
-                // Scripts create no thread, so a second cut cannot hand off.
-                // Bound trigger re-admission, including a cut before an intent
-                // fire creates its thread. Spawn kinds keep their own recovery.
                 if let Some(trigger_id) = row.trigger_id.as_deref().filter(|_| row.requeued) {
                     if let Err(error) = self.drop_interrupted_entry(
                         row.id,
@@ -2387,8 +2122,6 @@ impl ThreadQueue {
                     }
                 }
             }
-            // A drain before this sweep may already have loaded an accepted
-            // saved draft from the same row.
             let mut state = self.state.lock().await;
             if row.ordinary_input && !state.accepted_user_inputs.insert(entry.id) {
                 continue;
@@ -2401,7 +2134,7 @@ impl ThreadQueue {
         }
     }
 
-    /// Kick off the drain loop: an immediate drain (queued backlog from the
+    /// INVARIANT: Kick off the drain loop: an immediate drain (queued backlog from the
     /// previous process), then the periodic safety-net drain + delay
     /// notification check. Call AFTER the scheduler has replayed trigger
     /// configs — drain consults them for pause/deletion.
@@ -2445,10 +2178,6 @@ impl ThreadQueue {
         });
     }
 
-    /// One "significantly delayed" notification per trigger whose oldest
-    /// queued fire has waited [`DELAY_ALERT_WAIT`] or longer, subject to the
-    /// per-trigger cooldown. A paused trigger's fires wait for resume on
-    /// purpose, so it never alerts. Driven by the periodic drain loop.
     fn delay_notifications_due(
         &self,
         state: &mut QueueState,
@@ -2484,9 +2213,7 @@ impl ThreadQueue {
         due
     }
 
-    // ---- Event emission helpers ----
-
-    // An entry's three lifecycle frames state whose fire they belong to, taken
+    // INVARIANT: An entry's three lifecycle frames state whose fire they belong to, taken
     // from the entry itself. None of them can read it off the ambient scope.
     // `ThreadQueued` runs before the fire, and `ThreadQueueCompleted` on the
     // sibling task that joins it. A sub-thread the fire submits is submitted
@@ -2569,7 +2296,7 @@ impl ThreadQueue {
             .await;
     }
 
-    /// Persist the notice before removing the entry. A deterministic notice
+    /// INVARIANT: Persist the notice before removing the entry. A deterministic notice
     /// id makes a crash between those writes safe to replay at the next boot.
     async fn drop_interrupted_entry(
         &self,
@@ -2597,7 +2324,7 @@ impl ThreadQueue {
                 .unwrap()
                 .get(trigger_id)
                 .map(|config| config.name.clone());
-            // The registry is still empty during queue recovery. Its stored
+            // INVARIANT: The registry is still empty during queue recovery. Its stored
             // queue label survives deleted triggers and that boot ordering.
             let name = match configured_name {
                 Some(name) => name,
@@ -2637,13 +2364,8 @@ impl ThreadQueue {
         Ok(())
     }
 
-    /// Inbox notification + push fan-out for queue-health events. Push is
-    /// best-effort: in test fixtures no engine is attached, and the inbox
-    /// row (emitted through the bus) is the durable record either way.
     async fn notify(&self, title: String, message: String) {
         let id = Uuid::new_v4();
-        // Every Thread Queue notification is about queue state. The inbox row
-        // and the push both open the Thread Queue panel, where the backlog is.
         let tap = crate::scheduler::notifications::Tap::Navigate {
             to: Box::new(crate::scheduler::notifications::NavigateUi {
                 target: crate::scheduler::notifications::NavigateTarget::ThreadQueue,

@@ -7,16 +7,28 @@ One part of `system-knowhow/glossary`, which lists every part.
 
 ## Core terms (continued)
 
+### Public webhook URL
+The HTTPS base URL for an external route to the *hook socket*. It can include a port and path prefix.
+Lucidos appends the workspace slug and webhook ID to get the delivery URL.
+
 ### Ingress probe
 Lucidos knocking on its own public webhook address from outside, every 15 minutes, to check a sender could still reach it. It sends one unsigned POST to a real *webhook* and expects to be turned away. A refusal is the good answer: it proves the whole path is alive, from the public relay through the *hook socket* to the verifier.
 
 **It leaves the machine, and probes every address separately.** A loopback check would pass while the outside world got nothing. The public name usually has several addresses and a sender reaches one, so each is probed and judged per address family. An IPv4 outage is an outage even while IPv6 answers, which is the failure this catches.
 
-It runs only with something to protect: at least one enabled webhook, and a funnel serving the hook port. Two failed rounds in a row declare an outage, and one good round ends it. A round that reached no address declares nothing and changes nothing, since it measured nothing. You see a bar across the app and a line on every enabled row in **Settings > Webhooks**. The bar's **Discuss** button hands the agent the whole diagnosis, address by address.
+The probe needs a running *hook socket* and at least one enabled webhook.
+It uses the configured *public webhook URL* or discovers a Tailscale Funnel serving the hook port.
+Ingress is unverified when there is no route, or the configured URL has no public address.
+The notice appears in the app bar and on enabled rows in **Settings > Webhooks**.
 
-Lucidos only reports. It emits `WebhookIngressDegraded` and `WebhookIngressRecovered` once each per outage, not per round, and a *trigger* decides what to do. It never re-arms the funnel: that is your tailnet, and the fix depends on who should be delivering.
+Two failed probe rounds in a row declare an outage, and one good round ends it.
+An inconclusive DNS lookup preserves the standing status.
+An outage shows a bar across the app and a line on every enabled row in **Settings > Webhooks**.
+The bar's **Discuss** button hands the agent the whole diagnosis, address by address.
 
-**A round your computer slept through proves nothing.** It cannot declare an outage, and after a wake the count starts over, so a sleeping laptop never reads as a dead funnel. Senders like GitHub do not resend a delivery that failed, so after a sleep of 30 minutes or more Lucidos emits `WebhookDeliveriesSleptThrough` once. It sends no notification unless a *trigger* asks for one.
+Lucidos only reports. It emits `WebhookIngressDegraded` and `WebhookIngressRecovered` once each per outage, not per round, and a *trigger* decides what to do. You control the tunnel or proxy configuration.
+
+**A round your computer slept through proves nothing.** It cannot declare an outage, and after a wake the count starts over, so a sleeping laptop never reads as a failed route. Senders like GitHub do not resend a delivery that failed, so after a sleep of 30 minutes or more Lucidos emits `WebhookDeliveriesSleptThrough` once. It sends no notification unless a *trigger* asks for one.
 See also: *webhook*, *refusal check*, *trigger*, `system-knowhow/remote-access.md`.
 
 ### Refusal check

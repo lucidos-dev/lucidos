@@ -10,7 +10,7 @@ const TOUCH_SWIPE_THRESHOLD_PX = 10;
 
 const LONG_PRESS_MS = 450;
 
-const HOVER_DELAY_MS = 300;
+export const TOOLTIP_HOVER_DELAY_MS = 300;
 
 export function isTouchSwipe(startX: number, startY: number, currentX: number, currentY: number): boolean {
   return Math.hypot(currentX - startX, currentY - startY) > TOUCH_SWIPE_THRESHOLD_PX;
@@ -58,6 +58,7 @@ function hasTooltipContent(el: HTMLElement): boolean {
 }
 
 function shouldSuppress(target: HTMLElement): boolean {
+  if (target.hasAttribute('aria-haspopup') && target.getAttribute('aria-expanded') === 'true') return true;
   if (target.hasAttribute('data-tooltip-rows')) return false;
   const text = target.getAttribute('data-tooltip');
   if (!text) return false;
@@ -307,7 +308,7 @@ export function installTooltips(options: TooltipOptions = {}): () => void {
       if (currentTarget !== target) return;
       if (shouldSuppress(target)) { currentTarget = null; return; }
       show(target, e.clientX, e.clientY);
-    }, HOVER_DELAY_MS);
+    }, TOOLTIP_HOVER_DELAY_MS);
   }
 
   function onMove(e: MouseEvent) {
@@ -325,7 +326,7 @@ export function installTooltips(options: TooltipOptions = {}): () => void {
     if (from === currentTarget && to !== currentTarget) hide();
   }
 
-  function onMouseDown() {
+  function onPress() {
     if (isTouchDevice) return;
     if (currentTarget) hide();
   }
@@ -424,7 +425,8 @@ export function installTooltips(options: TooltipOptions = {}): () => void {
   document.addEventListener('mouseover', onOver, true);
   document.addEventListener('mousemove', onMove, true);
   document.addEventListener('mouseout', onOut, true);
-  document.addEventListener('mousedown', onMouseDown, true);
+  document.addEventListener('mousedown', onPress, true);
+  document.addEventListener('click', onPress, true);
   document.addEventListener('scroll', onScroll, passiveCapture);
   document.addEventListener('touchstart', onTouchStart, passiveCapture);
   document.addEventListener('touchmove', onTouchMove, passiveCapture);
@@ -439,7 +441,8 @@ export function installTooltips(options: TooltipOptions = {}): () => void {
     document.removeEventListener('mouseover', onOver, true);
     document.removeEventListener('mousemove', onMove, true);
     document.removeEventListener('mouseout', onOut, true);
-    document.removeEventListener('mousedown', onMouseDown, true);
+    document.removeEventListener('mousedown', onPress, true);
+    document.removeEventListener('click', onPress, true);
     document.removeEventListener('scroll', onScroll, passiveCapture);
     document.removeEventListener('touchstart', onTouchStart, passiveCapture);
     document.removeEventListener('touchmove', onTouchMove, passiveCapture);

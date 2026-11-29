@@ -2,11 +2,13 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+static DISMISSED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static SHOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 static APP_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn note_shown(label: &str) {
+    DISMISSED.lock().unwrap().remove(label);
     SHOWN.lock().unwrap().insert(label.to_string());
 }
 
@@ -14,7 +16,16 @@ pub(crate) fn note_hidden(label: &str) {
     SHOWN.lock().unwrap().remove(label);
 }
 
+pub(crate) fn note_dismissed(label: &str) {
+    DISMISSED.lock().unwrap().insert(label.to_string());
+}
+
+pub(crate) fn is_dismissed(label: &str) -> bool {
+    DISMISSED.lock().unwrap().contains(label)
+}
+
 pub(crate) fn forget(label: &str) {
+    DISMISSED.lock().unwrap().remove(label);
     note_hidden(label);
 }
 
@@ -114,6 +125,19 @@ mod tests {
         note_shown("forget-me");
         forget("forget-me");
         assert!(!shown_by_client("forget-me"));
+    }
+
+    #[test]
+    fn dismissal_survives_hiding_and_ends_when_shown_or_destroyed() {
+        let label = "dismissed";
+        note_dismissed(label);
+        note_hidden(label);
+        assert!(is_dismissed(label));
+        note_shown(label);
+        assert!(!is_dismissed(label));
+        note_dismissed(label);
+        forget(label);
+        assert!(!is_dismissed(label));
     }
 
     #[test]

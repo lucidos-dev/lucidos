@@ -1,16 +1,3 @@
-//! *Hold*: a thread, and the sub-threads it reaches, start no turn by
-//! themselves until the owner resumes it. Hold raises no card.
-//!
-//! - A Hold stops the running turn of each thread it reaches. It puts a
-//!   `ThreadHoldPlaced` on each, and sets each pending change aside under its
-//!   id. A sub-thread already on hold keeps its own hold.
-//! - Resume lifts exactly the holds carrying that id, brings back exactly
-//!   the changes set aside under it, and hands over what came due meanwhile.
-//! - Waiting steps are recomputed, never replayed (ADR 0696).
-//!
-//! The hold folds from events (`core::store::thread_hold`). See
-//! `docs/plans/2026-11-23-cancel-hold-and-the-card-rule.md`.
-
 use std::sync::Arc;
 
 use sqlx::PgPool;
@@ -26,23 +13,16 @@ pub use crate::core::store::thread_hold::{
     may_start_turn, thread_hold, thread_is_held, turn_hold, ThreadHold, TurnHold,
 };
 
-/// What a Hold or a Resume did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldChange {
-    /// The call recorded new hold events.
     Recorded,
-    /// The thread was already in the asked state. Nothing was recorded.
     Unchanged,
 }
 
-/// Why a Hold or a Resume did not happen. The routes answer `NotFound` with
-/// 404, `Refused` with 400 and `Internal` with 500.
 #[derive(Debug)]
 pub enum HoldError {
     NotFound,
-    /// The caller asked for something a hold does not allow.
     Refused(String),
-    /// The database or the event bus failed.
     Internal(String),
 }
 
@@ -63,18 +43,15 @@ impl std::fmt::Display for HoldError {
 
 impl std::error::Error for HoldError {}
 
-/// The words a Resume on a reached sub-thread answers with.
 pub const RESUME_ON_ROOT: &str =
     "This thread is on hold because a thread above it is. Resume that thread instead.";
 
-/// One thread a Hold reaches: the root and every unarchived descendant.
 #[derive(sqlx::FromRow)]
 struct Reached {
     thread_id: Uuid,
     running: bool,
 }
 
-/// The thread and its unarchived descendants, root first.
 async fn reach(pool: &PgPool, root: Uuid) -> Result<Vec<Reached>, sqlx::Error> {
     sqlx::query_as(
         "WITH RECURSIVE tree AS ( \
@@ -91,11 +68,6 @@ async fn reach(pool: &PgPool, root: Uuid) -> Result<Vec<Reached>, sqlx::Error> {
     .await
 }
 
-/// Put `root` and its sub-threads on hold, as `actor`. `holder` is the thread
-/// whose own agent asked, if any: its running turn ends by itself, so the
-/// reply that says what it checkpointed is not cut. A repeat on a held root
-/// keeps the first reason and finishes a placement an earlier call left
-/// partial.
 pub async fn place_hold(
     engine: &Arc<LucidosEngine>,
     root: Uuid,
@@ -151,8 +123,6 @@ pub async fn place_hold(
     Ok(change)
 }
 
-/// Set each pending change of `thread_id` aside under `hold_id`. A change an
-/// apply or a discard already works on stays where it is.
 async fn set_aside_pending(
     engine: &LucidosEngine,
     thread_id: Uuid,
@@ -182,12 +152,8 @@ async fn set_aside_pending(
     }
 }
 
-/// The reason a hold carries when a set-aside change placed it.
 pub const SET_ASIDE_HOLD_REASON: &str = "This thread's change is set aside until you resume it.";
 
-/// The hold a change set aside on `thread_id` names: the standing hold, or a
-/// new one rooted on the thread. An archived thread gets none, since its work
-/// is on no list. A set-aside change always names a hold on a live thread.
 pub(crate) async fn hold_for_set_aside(
     bus: &EventBus,
     thread_id: Uuid,
@@ -220,9 +186,6 @@ pub(crate) async fn hold_for_set_aside(
     Ok(Some(hold_id))
 }
 
-/// Each unarchived thread with a change set aside by no hold goes on hold,
-/// and the change names that hold, so Resume brings it back. `thread_id`
-/// narrows the sweep to one thread. Boot runs it unnarrowed as the upgrade.
 pub async fn hold_set_aside_changes(bus: &EventBus, thread_id: Option<Uuid>) {
     let rows: Vec<(Uuid, Uuid)> = match sqlx::query_as(
         "SELECT c.thread_id, c.id FROM changes c \
@@ -273,8 +236,6 @@ async fn hold_one_set_aside_change(
     Ok(())
 }
 
-/// Unarchive offers the thread's kept work again: each change it set aside
-/// returns to pending. A thread still on hold keeps its changes set aside.
 pub async fn bring_back_on_unarchive(
     engine: &LucidosEngine,
     thread_id: Uuid,
@@ -308,7 +269,6 @@ pub async fn bring_back_on_unarchive(
     }
 }
 
-/// Every thread whose standing hold is `hold_id`.
 async fn holding(pool: &PgPool, hold_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
     let candidates: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT thread_id FROM events \
@@ -330,10 +290,6 @@ async fn holding(pool: &PgPool, hold_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error>
     Ok(held)
 }
 
-/// Resume `root`: lift its hold and the holds it placed on sub-threads,
-/// bring back the changes it set aside, and hand over what came due. The
-/// caller has already checked that `actor` may resume. A sub-thread a Hold
-/// reached is resumed from the root, so it is refused here.
 pub async fn resume_hold(
     engine: &Arc<LucidosEngine>,
     root: Uuid,
@@ -353,7 +309,6 @@ pub async fn resume_hold(
     let mut members = holding(pool, hold.hold_id)
         .await
         .map_err(HoldError::internal)?;
-    // The root lifts last: if a lift fails, Resume on the root retries the rest.
     members.sort_by_key(|id| *id == root);
     let mut since = Vec::with_capacity(members.len());
     for thread_id in &members {
@@ -381,8 +336,6 @@ pub async fn resume_hold(
     Ok(HoldChange::Recorded)
 }
 
-/// Lift the hold standing on `thread_id` alone, because the owner archived
-/// it. Its set-aside changes stay off every list with the archived thread.
 pub async fn lift_hold_on_archive(
     bus: &EventBus,
     thread_id: Uuid,
@@ -411,7 +364,6 @@ async fn lift(
     Ok(())
 }
 
-/// Bring back each change still set aside under `hold_id`.
 async fn bring_back_held_changes(
     engine: &LucidosEngine,
     hold_id: Uuid,
@@ -440,9 +392,6 @@ async fn bring_back_held_changes(
     }
 }
 
-/// Unread wait anchors after a durable hold boundary. Stop resumes, the card
-/// hold and Resume share this reader. A coding agent's read receipt and a
-/// chat turn's settings both mark an anchor read.
 pub(crate) async fn unread_wait_reentries_since(
     pool: &PgPool,
     thread_id: Uuid,
@@ -479,9 +428,6 @@ pub(crate) async fn unread_wait_reentries_since(
 }
 
 impl LucidosEngine {
-    /// Ask a coding agent to read the child reports filed while a hold or a
-    /// card stood. A live session reads them in session. Otherwise the thread
-    /// resumes, and its turn-gap note carries the reports.
     pub(crate) async fn request_report_read(
         &self,
         thread_id: Uuid,

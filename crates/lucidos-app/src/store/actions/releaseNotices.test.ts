@@ -19,8 +19,8 @@ vi.mock('./compose', () => ({
   sendSeededPrompt: (...a: unknown[]) => sendSeededPrompt(...a),
 }));
 
-const { submitReleaseNotice } = await import('./releaseNotices');
-const { releaseNoticeAnswer, releaseNoticeModalOpen } = await import('../releaseNotices');
+const { dismissReleaseNoticeModal, submitReleaseNotice } = await import('./releaseNotices');
+const { releaseNoticeAnswer, releaseNoticeDismissed, releaseNoticeModalOpen } = await import('../releaseNotices');
 const { releaseNoticeView } = await import('../store');
 
 const settled: ReleaseNoticeView = { releases: [], owed_through: null, action_prompt: null };
@@ -40,7 +40,19 @@ const outstanding: ReleaseNoticeView = {
 describe('answering release notices', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    releaseNoticeDismissed.value = false;
     releaseNoticeView.value = { status: 'loaded', data: outstanding };
+  });
+
+  it('dismisses the modal only for this page, leaving the notice owed on the next visit', () => {
+    expect(releaseNoticeModalOpen()).toBe(true);
+    dismissReleaseNoticeModal();
+    expect(releaseNoticeModalOpen()).toBe(false);
+    expect(resolveReleaseNotice).not.toHaveBeenCalled();
+    expect(sendSeededPrompt).not.toHaveBeenCalled();
+    expect(releaseNoticeView.value).toEqual({ status: 'loaded', data: outstanding });
+    releaseNoticeDismissed.value = false;
+    expect(releaseNoticeModalOpen()).toBe(true);
   });
 
   it('answers the exact visible snapshot and adopts the returned view', async () => {

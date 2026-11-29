@@ -67,6 +67,24 @@ async fn the_ingress_route_reports_a_standing_outage_and_drops_it_on_recovery() 
         "no declaration, no outage"
     );
 
+    assert_eq!(healthy["unverified"], false);
+
+    for request in [
+        json!({ "value": "http://hooks.example.com" }),
+        json!({ "value": "https://hooks.example.com", "device_id": "e2e-device" }),
+    ] {
+        let result: Value = client
+            .put(format!("{api}/api/v1/preferences?key=webhook_public_url"))
+            .json(&request)
+            .send()
+            .await
+            .expect("write preference")
+            .json()
+            .await
+            .expect("preference result");
+        assert_eq!(result["success"], false, "{result}");
+    }
+
     let name = unique_marker("e2e-hook-ingress");
     let hook_id = create_hook(&client, &api, &name).await;
     let host = "hooks.example.ts.net";
@@ -129,4 +147,33 @@ async fn the_ingress_route_reports_a_standing_outage_and_drops_it_on_recovery() 
         Value::Null,
         "a recovery retracts the outage"
     );
+
+    let data = json!({ "webhook_id": hook_id, "webhook_name": name });
+    seed_event(
+        &pool,
+        "WebhookIngressUnverified",
+        &hook_id,
+        data.clone(),
+        0.0,
+    )
+    .await;
+    let unverified = read_ingress(&client, &api).await;
+    assert_eq!(unverified["unverified"], true);
+    assert_eq!(unverified["degraded"], Value::Null);
+
+    seed_event(&pool, "WebhookIngressVerified", &hook_id, data.clone(), 0.0).await;
+    assert_eq!(read_ingress(&client, &api).await["unverified"], false);
+
+    seed_event(&pool, "WebhookIngressUnverified", &hook_id, data, 0.0).await;
+    let deleted = client
+        .delete(format!("{api}/api/v1/webhooks/{hook_id}"))
+        .send()
+        .await
+        .expect("delete ingress hook");
+    assert!(deleted.status().is_success());
+    sqlx::query("DELETE FROM events WHERE aggregate_id = $1 AND event_type LIKE 'WebhookIngress%'")
+        .bind(&hook_id)
+        .execute(&pool)
+        .await
+        .expect("clear seeded ingress events");
 }

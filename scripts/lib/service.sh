@@ -210,17 +210,6 @@ service_network_toml_bind() {
     printf '%s\n' "$1" | sed -n 's/^[[:space:]]*bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1
 }
 
-# service_network_toml_engine_inherit <contents> — extract the [engine] inherit
-# flag: false only on an explicit `inherit = false` line, else true (matching
-# the gateway's default-on-absent/malformed behavior).
-service_network_toml_engine_inherit() {
-    if printf '%s\n' "$1" | grep -qE '^[[:space:]]*inherit[[:space:]]*=[[:space:]]*false'; then
-        printf 'false'
-    else
-        printf 'true'
-    fi
-}
-
 # service_network_toml_external_entries <contents> — the `<port> = "<origin>"`
 # lines of the [external_address] table, one per gateway port (ADR 0550). The
 # file is machine-global and two gateways can share a machine, hence the key.
@@ -283,29 +272,26 @@ service_is_external_address() {
     return 0
 }
 
-# service_render_network_toml <bind> <inherit> [<entries>] — the full
-# network.toml content, in the shape the gateway's
-# net_config::render_network_toml writes. <entries> holds the [external_address]
-# lines, as service_network_toml_external_entries prints them. Both writers
-# regenerate the whole file, so keeping the two alike avoids churn when
-# ownership alternates.
+# service_render_network_toml <bind> [<entries>] — the full network.toml
+# content, in the shape the gateway's net_config::render_network_toml writes.
+# <entries> holds the [external_address] lines, as
+# service_network_toml_external_entries prints them. Both writers regenerate
+# the whole file, so keeping the two alike avoids churn when ownership
+# alternates. A legacy [engine] table is dropped (ADR 0826).
 service_render_network_toml() {
-    local bind="$1" inherit="$2" entries="${3:-}" table=""
+    local bind="$1" entries="${2:-}" table=""
     [ -z "$entries" ] || table="
 [external_address]
 $entries"
     cat <<EOF
 # Lucidos machine-level network bind configuration.
-# Read at process start by the gateway AND every directly-launched
-# engine. Environment variables override this file. Changes take effect
-# only after a gateway / engine restart (a live socket cannot re-bind).
+# Read at process start by the gateway. Every engine binds loopback.
+# Environment variables override this file. A bind change takes effect
+# only after a gateway restart (a live socket cannot re-bind).
 #
 # [gateway].bind   "loopback" (default, most secure) | "all" (LAN +
 #                  tailnet) | a literal IP to bind exactly, e.g. your
 #                  Tailscale 100.x address.
-# [engine].inherit  true  = every workspace engine binds the gateway's
-#                          bind; false = each engine reads its own
-#                          per-workspace bind (Settings -> Network access).
 # [external_address]  optional, per gateway port: the origin other
 #                  devices reach that gateway at, such as
 #                  5252 = "https://lucidos.example.com". It goes in
@@ -313,9 +299,6 @@ $entries"
 
 [gateway]
 bind = "$bind"
-
-[engine]
-inherit = $inherit
 EOF
     [ -z "$table" ] || printf '%s\n' "$table"
 }
@@ -889,8 +872,8 @@ service_health_wait() {
 # service_write_network_toml <home> <bind> [<port> <external_address>] —
 # regenerate the machine-global network.toml. An empty <bind> keeps the stored
 # one (else loopback). With <port>, the gateway on that port gets
-# <external_address>, and "" clears it. Every other gateway's entry and the
-# [engine] inherit flag always stay. Whole-file regenerate + atomic tmp/rename,
+# <external_address>, and "" clears it. Every other gateway's entry always
+# stays. Whole-file regenerate + atomic tmp/rename,
 # exactly like the gateway's own writer (net_config::update_network_toml).
 #
 # A running gateway can write the file at the same moment, so the whole
@@ -911,9 +894,8 @@ service_write_network_toml() {
 }
 
 _service_write_network_toml_locked() {
-    local path="$1" bind="$2" port="$3" external="$4" existing="" inherit entries tmp
+    local path="$1" bind="$2" port="$3" external="$4" existing="" entries tmp
     [ -f "$path" ] && existing="$(cat "$path" 2>/dev/null || true)"
-    inherit="$(service_network_toml_engine_inherit "$existing")"
     [ -n "$bind" ] || bind="$(service_network_toml_bind "$existing")"
     [ -n "$bind" ] || bind=loopback
     entries="$(service_network_toml_external_entries "$existing")"
@@ -923,7 +905,7 @@ _service_write_network_toml_locked() {
         entries="$(printf '%s\n' "$entries" | sed '/^$/d' | sort -n)"
     fi
     tmp="$(mktemp "$path.XXXXXX")" || return 1
-    service_render_network_toml "$bind" "$inherit" "$entries" > "$tmp" || { rm -f "$tmp"; return 1; }
+    service_render_network_toml "$bind" "$entries" > "$tmp" || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$path"
 }
 

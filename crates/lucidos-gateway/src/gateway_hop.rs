@@ -6,9 +6,10 @@
 //! but for the hop's fixed claim prefix. B serves the call only while its
 //! pairing record for A carries the hop's grant.
 //!
-//! Two hops share this code. [`MANAGE`] reaches B's users and devices (ADR
+//! Three hops share this code. [`MANAGE`] reaches B's users and devices (ADR
 //! 0656). [`CONTROL`] creates, starts, stops and restores B's workspaces (ADR
-//! 0811). [`forward`] is A's half, [`receiver`] is B's.
+//! 0811). [`ADMIN`] reaches the rest of B's Settings Gateway group, and its
+//! grant implies the other two. [`forward`] is A's half, [`receiver`] is B's.
 
 use std::time::Duration;
 
@@ -21,8 +22,8 @@ use axum::Router;
 
 use crate::auth::AuthenticatedDevice;
 use crate::gateway_protocol::{
-    AuthenticatedGateway, CONTROL_PATH, CONTROL_PROTOCOL, GATEWAY_API_PREFIX,
-    HEADER_GATEWAY_CREDENTIAL, MANAGE_PATH, MANAGE_PROTOCOL,
+    AuthenticatedGateway, ADMIN_PATH, ADMIN_PROTOCOL, CONTROL_PATH, CONTROL_PROTOCOL,
+    GATEWAY_API_PREFIX, HEADER_GATEWAY_CREDENTIAL, MANAGE_PATH, MANAGE_PROTOCOL,
 };
 use crate::relay::{self, ClaimRefusal, RelayClaim};
 use crate::remote_gateways::RemoteGateway;
@@ -33,9 +34,6 @@ pub struct Hop {
     /// Relative to [`GATEWAY_API_PREFIX`] on B, and to the remote gateway's
     /// own root on A.
     pub path: &'static str,
-    /// The prefix every claim for this hop names. `~` is never a workspace
-    /// slug, so a workspace claim cannot carry it. Each hop's prefix differs,
-    /// so no claim verifies on another hop.
     pub claim_prefix: &'static str,
     /// The first `GATEWAY_PROTOCOL` whose B serves this hop.
     pub min_protocol: u32,
@@ -64,7 +62,7 @@ pub static MANAGE: Hop = Hop {
     not_granted_kind: "manage-not-granted",
     grant_scope: "manage its users and devices",
     capability: "managing its users and devices from here",
-    granted: |gateway| gateway.may_manage,
+    granted: AuthenticatedGateway::manages,
     // Every allowed call sends a name, an email or a user id.
     max_body_bytes: 64 * 1024,
     timeout: crate::peer_connection::PEER_TIMEOUT,
@@ -81,7 +79,7 @@ pub static CONTROL: Hop = Hop {
     not_granted_kind: "control-not-granted",
     grant_scope: "create, start, stop or restore its workspaces",
     capability: "creating or restoring workspaces from here",
-    granted: |gateway| gateway.may_control,
+    granted: AuthenticatedGateway::controls,
     // One restore chunk, and room for its headers' worth of slack.
     max_body_bytes: MAX_CHUNK_BYTES + 64 * 1024,
     // A chunk crosses the link from A to B within one request.
@@ -89,6 +87,25 @@ pub static CONTROL: Hop = Hop {
     request_headers: &crate::restore_upload::TUS_REQUEST_HEADERS,
     response_headers: &crate::restore_upload::TUS_RESPONSE_HEADERS,
     routes: crate::control::hop_routes,
+};
+
+/// The rest of B's Settings Gateway group: status, updates, network, and
+/// gateway pairing. Grant switches stay off it, so nothing on A sets a grant.
+pub static ADMIN: Hop = Hop {
+    path: ADMIN_PATH,
+    claim_prefix: "/~/admin/",
+    min_protocol: ADMIN_PROTOCOL,
+    not_granted_kind: "admin-not-granted",
+    grant_scope: "manage it as a device paired with it would",
+    capability: "managing it from here",
+    granted: |gateway| gateway.may_admin,
+    // Every allowed call sends a setting, a name or an id.
+    max_body_bytes: 64 * 1024,
+    // An update check polls the release feed before it answers.
+    timeout: Duration::from_secs(60),
+    request_headers: &[],
+    response_headers: &[],
+    routes: admin_routes,
 };
 
 /// The largest restore chunk the client sends: `FIRST_CHUNK_BYTES` in
@@ -108,6 +125,26 @@ fn manage_routes() -> Router<GatewayState> {
     Router::new()
         .merge(crate::auth_api::device_routes())
         .merge(crate::users_api::routes())
+}
+
+/// Laid out like A's own `/~/api/v1`, so a page swaps only its base.
+fn admin_routes() -> Router<GatewayState> {
+    Router::new()
+        .nest("/control", crate::control::admin_hop_routes())
+        .nest(
+            "/auth",
+            manage_routes().merge(crate::gateway_protocol::admin_hop_routes()),
+        )
+}
+
+/// Who called through a hop, for a handler that records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopCaller {
+    /// The calling device's id, namespaced by pairing as the relay names it
+    /// to this gateway's engines.
+    pub device_id: String,
+    pub device: String,
+    pub gateway: String,
 }
 
 /// B's router for `hop`, nested at its path behind `require_gateway`.
@@ -202,11 +239,28 @@ async fn require_grant(State(hop): State<&'static Hop>, mut req: Request, next: 
             );
         }
     };
-    let device = claim.device.as_ref().map_or("", |d| d.label.as_str());
-    if let Some(line) = attribution(hop, req.method(), req.uri().path(), device, &gateway.label) {
+    let Some(device) = claim.device else {
+        return refusal(
+            StatusCode::UNAUTHORIZED,
+            "bad-claim",
+            ClaimRefusal::NoDevice.message().to_string(),
+        );
+    };
+    if let Some(line) = attribution(
+        hop,
+        req.method(),
+        req.uri().path(),
+        &device.label,
+        &gateway.label,
+    ) {
         crate::log_legacy!("{line}");
     }
     req.extensions_mut().remove::<AuthenticatedDevice>();
+    req.extensions_mut().insert(HopCaller {
+        device_id: relay::namespaced_device_id(&gateway.pairing_id, &device.id),
+        device: device.label,
+        gateway: gateway.label.clone(),
+    });
     next.run(req).await
 }
 
@@ -232,6 +286,16 @@ pub async fn forward_manage(
     forward(&MANAGE, state, path, original, req).await
 }
 
+/// A's route for the admin hop.
+pub async fn forward_admin(
+    state: State<GatewayState>,
+    path: Path<(String, String)>,
+    original: OriginalUri,
+    req: Request,
+) -> Response {
+    forward(&ADMIN, state, path, original, req).await
+}
+
 /// A's route for the control hop.
 pub async fn forward_control(
     state: State<GatewayState>,
@@ -251,7 +315,6 @@ async fn forward(
     OriginalUri(original): OriginalUri,
     req: Request,
 ) -> Response {
-    // The raw path, so an encoded email reaches B still encoded.
     let own_root = format!("/~/api/v1/remote-gateways/{name}{}", hop.path);
     let Some(rest) = original
         .path()
@@ -343,8 +406,6 @@ async fn forward(
         }
     };
     let status = response.status();
-    // B refusing A itself is no answer about this device, which a 401 would
-    // tell the browser.
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return refusal(
             StatusCode::BAD_GATEWAY,
@@ -460,3 +521,7 @@ mod manage_tests;
 #[cfg(test)]
 #[path = "control_hop_tests.rs"]
 mod control_tests;
+
+#[cfg(test)]
+#[path = "admin_hop_tests.rs"]
+mod admin_tests;

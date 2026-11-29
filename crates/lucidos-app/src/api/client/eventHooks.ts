@@ -6,6 +6,7 @@ export interface EventHookDefinition {
   condition?: unknown;
   script: string;
   timeout_secs?: number;
+  arguments?: Record<string, { label: string; choices_script?: string }>;
 }
 
 export type EventHookArmState = 'disarmed' | 'armed' | 'changed';
@@ -30,6 +31,7 @@ export type EventHook = {
       event_kind: 'thread' | 'system';
       definition: EventHookDefinition;
       content_hash: string;
+      choices_timeout_secs?: number;
     }
   | { status: 'invalid'; slug: string; definition: EventHookDefinition | null; problems: string[] }
   | { status: 'missing'; slug: string }

@@ -2,6 +2,7 @@
   "description": "The design's worked example: 2 h 42 min from PlanStarted to Live, 62 minutes of waits, a lead time of 1 h 40 min with 45 minutes of Hardening.",
   "observed_at": "2026-11-02T12:00:00Z",
   "events": [
+    {"seq": 0, "at": "2026-11-02T08:59:00Z", "type": "EngineVersionActivated", "thread": null, "data": {"build_id": "0000000000"}},
     {"seq": 1, "at": "2026-11-02T09:00:00Z", "type": "PlanStarted", "thread": "thread-a", "data": {"kind": "implementation"}},
     {"seq": 2, "at": "2026-11-02T09:12:00Z", "type": "PlanProposed", "thread": "thread-a", "data": {"kind": "implementation"}},
     {"seq": 3, "at": "2026-11-02T09:20:00Z", "type": "PlanApproved", "thread": "thread-a", "data": {"kind": "implementation", "scope": "implement"}},

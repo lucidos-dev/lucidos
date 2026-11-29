@@ -1289,6 +1289,7 @@ async fn a_proposal_keeps_the_thread_on_its_open_question() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
     )
     .await;
@@ -1709,6 +1710,7 @@ async fn seed_thread_awaiting_answer(bus: &EventBus, pool: &PgPool, draft: &str)
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta::NONE,
     })

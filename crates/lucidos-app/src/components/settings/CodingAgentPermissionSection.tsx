@@ -1,3 +1,4 @@
+import { AGENT_CATALOG, type AgentCatalogEntry } from '@lucidos/agent-catalog';
 import { PREF_CODING_AGENT_CLAUDE_PERMISSION_MODE } from '@lucidos/preference-catalog';
 import {
   CC_PERMISSION_MODES,
@@ -7,6 +8,10 @@ import {
 } from '../../store/actions/preferences';
 import { Dropdown, type DropdownOption } from '../shared/Dropdown';
 import { Explainer } from '../shared/Explainer';
+
+export const PERMISSION_MODE_AGENTS: readonly AgentCatalogEntry[] = AGENT_CATALOG.filter(
+  (agent) => agent.prefs.permissionMode !== null,
+);
 
 
 const PERMISSION_MODE_COPY: Record<CcPermissionMode, { label: string; description: string }> = {
@@ -64,23 +69,25 @@ export function CodingAgentPermissionSection() {
         </Explainer>
       </div>
       <div class="list-rows">
-        <div class="list-row">
-          <div class="list-row-info">
-            <div class="title">Claude Code</div>
-            <div class="list-row-details list-row-details-prose">
-              Codex threads are unaffected: it has no equivalent setting.
+        {PERMISSION_MODE_AGENTS.map((agent) => (
+          <div class="list-row" key={agent.id}>
+            <div class="list-row-info">
+              <div class="title">{agent.displayName}</div>
+              <div class="list-row-details list-row-details-prose">
+                Other coding agents are unaffected: they have no equivalent setting.
+              </div>
+            </div>
+            <div class="list-row-actions">
+              <Dropdown
+                options={PERMISSION_MODE_OPTIONS}
+                value={mode}
+                onChange={(v) => {
+                  if (isPermissionMode(v)) void setCodingAgentPermissionMode(v);
+                }}
+              />
             </div>
           </div>
-          <div class="list-row-actions">
-            <Dropdown
-              options={PERMISSION_MODE_OPTIONS}
-              value={mode}
-              onChange={(v) => {
-                if (isPermissionMode(v)) void setCodingAgentPermissionMode(v);
-              }}
-            />
-          </div>
-        </div>
+        ))}
       </div>
     </div>
   );

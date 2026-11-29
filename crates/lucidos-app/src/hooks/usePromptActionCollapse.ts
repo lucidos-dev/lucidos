@@ -34,11 +34,17 @@ export function computePromptCollapse(input: PromptCollapseInput): PromptCollaps
   } = input;
   const total = memberWidths.length;
   const groupEnd = merge ? merge.first + merge.count : 0;
+  const canFoldOne = total > 0 && memberWidths[0] > moreWidth + 1;
   const candidates: PromptCollapse[] = [];
   const unmergedTo = merge ? Math.min(merge.atFold, total) : total;
-  for (let folded = 0; folded <= unmergedTo; folded++) candidates.push({ folded, merged: false });
+  const mergeStart = unmergedTo === 1 && !canFoldOne ? 0 : unmergedTo;
+  for (let folded = 0; folded <= unmergedTo; folded++) {
+    if (folded === 1 && !canFoldOne) continue;
+    candidates.push({ folded, merged: false });
+  }
   if (merge) {
-    for (let folded = unmergedTo; folded <= total; folded++) {
+    for (let folded = mergeStart; folded <= total; folded++) {
+      if (folded === 1 && !canFoldOne) continue;
       const insideGroup = folded > merge.first && folded < groupEnd;
       if (!insideGroup) candidates.push({ folded, merged: true });
     }

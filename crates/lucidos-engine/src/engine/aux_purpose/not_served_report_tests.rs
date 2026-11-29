@@ -6,7 +6,6 @@ use crate::test_support::{setup_test_db, teardown_test_db};
 
 const HAIKU: &str = "claude-haiku-4-5";
 
-/// A recorder over Vertex alone, where the prefix heuristic sends `HAIKU`.
 fn recorder(pool: &PgPool, source: ModelSource) -> NotServedRecorder {
     let (bus, _rx) = EventBus::new(pool.clone());
     NotServedRecorder {
@@ -31,8 +30,6 @@ fn refusal() -> ModelNotServed {
     ModelNotServed::new("Vertex has no `claude-haiku-4-5` in region `eu`")
 }
 
-/// A stored pick that failed for good tells the user once per window, and
-/// names the provider that refused it (I6).
 #[tokio::test]
 async fn a_failed_stored_pick_is_announced_and_notified_once() {
     let (pool, db_name) = setup_test_db().await;
@@ -55,8 +52,6 @@ async fn a_failed_stored_pick_is_announced_and_notified_once() {
     teardown_test_db(&db_name).await;
 }
 
-/// A default that moved on is recorded, so later defaults skip the model,
-/// but the call answered, so nobody is interrupted.
 #[tokio::test]
 async fn a_default_that_moved_on_is_recorded_without_a_notification() {
     let (pool, db_name) = setup_test_db().await;
@@ -76,9 +71,6 @@ async fn a_default_that_moved_on_is_recorded_without_a_notification() {
     teardown_test_db(&db_name).await;
 }
 
-/// The router sent Haiku 5.5 for a pick of the retired Haiku 4.5, and Vertex
-/// refused it. The record names 5.5, the model that refused, so 4.5 stays in
-/// reach (I5).
 #[tokio::test]
 async fn a_redirected_refusal_names_the_model_the_router_sent() {
     let (pool, db_name) = setup_test_db().await;
@@ -100,8 +92,6 @@ async fn a_redirected_refusal_names_the_model_the_router_sent() {
     teardown_test_db(&db_name).await;
 }
 
-/// A default that moved past a model does not silence a stored pick that
-/// later fails on it: the failure still records and notifies.
 #[tokio::test]
 async fn a_failed_pick_notifies_after_a_default_moved_past_the_same_model() {
     let (pool, db_name) = setup_test_db().await;
@@ -117,7 +107,6 @@ async fn a_failed_pick_notifies_after_a_default_moved_past_the_same_model() {
     teardown_test_db(&db_name).await;
 }
 
-/// Two calls failing at once still record one event and one notification.
 #[tokio::test]
 async fn concurrent_failures_record_once() {
     let (pool, db_name) = setup_test_db().await;
@@ -136,7 +125,6 @@ async fn concurrent_failures_record_once() {
     teardown_test_db(&db_name).await;
 }
 
-/// The window query and the emitted variant spell the event the same way.
 #[test]
 fn the_query_reads_the_variant_it_emits() {
     let event = SystemEvent::ModelNotServedObserved {

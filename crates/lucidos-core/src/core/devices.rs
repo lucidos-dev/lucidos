@@ -5,8 +5,11 @@ use sqlx::PgPool;
 use super::{DevicePresenceStore, PinnedAppStore};
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
+use crate::gateway_devices::{self, DeviceIdentities};
 
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+/// INVARIANT: `name` and `pairing_label` come from the gateway, never from the
+/// `devices` table (ADR 0825).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
     pub name: Option<String>,
@@ -15,6 +18,40 @@ pub struct Device {
     pub push_enabled: bool,
     pub last_seen_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct DeviceRow {
+    id: String,
+    user_agent: Option<String>,
+    push_enabled: bool,
+    last_seen_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+}
+
+impl DeviceRow {
+    fn named(self, identities: &DeviceIdentities) -> Device {
+        Device {
+            name: identities.name_of(&self.id).map(str::to_string),
+            pairing_label: identities.label_of(&self.id).map(str::to_string),
+            id: self.id,
+            user_agent: self.user_agent,
+            push_enabled: self.push_enabled,
+            last_seen_at: self.last_seen_at,
+            created_at: self.created_at,
+        }
+    }
+}
+
+impl Device {
+    fn label(&self) -> String {
+        friendly_device_name(
+            self.name.as_deref(),
+            self.pairing_label.as_deref(),
+            self.user_agent.as_deref(),
+            &self.id,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,7 +70,7 @@ pub struct SeenDevice {
     pub visible_now: bool,
 }
 
-const SEEN_DEVICE_SELECT: &str = "SELECT d.id, d.name, d.pairing_label, d.user_agent, \
+const SEEN_DEVICE_SELECT: &str = "SELECT d.id, d.user_agent, \
         EXTRACT(EPOCH FROM now() - s.seen)::bigint AS seen_secs_ago, \
         COALESCE(p.visible_at > now() - make_interval(secs => $1), false) AS visible_now \
      FROM devices d \
@@ -47,19 +84,17 @@ fn presence_window_secs() -> f64 {
 #[derive(sqlx::FromRow)]
 struct SeenDeviceRow {
     id: String,
-    name: Option<String>,
-    pairing_label: Option<String>,
     user_agent: Option<String>,
     seen_secs_ago: i64,
     visible_now: bool,
 }
 
-impl From<SeenDeviceRow> for SeenDevice {
-    fn from(row: SeenDeviceRow) -> Self {
+impl SeenDevice {
+    fn of(row: SeenDeviceRow, identities: &DeviceIdentities) -> Self {
         Self {
             label: friendly_device_name(
-                row.name.as_deref(),
-                row.pairing_label.as_deref(),
+                identities.name_of(&row.id),
+                identities.label_of(&row.id),
                 row.user_agent.as_deref(),
                 &row.id,
             ),
@@ -115,30 +150,27 @@ impl DeviceStore {
         pool: &PgPool,
         id: &str,
         user_agent: Option<&str>,
-        pairing_label: Option<&str>,
     ) -> Result<(Device, bool), Box<dyn std::error::Error + Send + Sync>> {
         #[derive(sqlx::FromRow)]
         struct DeviceWithInsertFlag {
             #[sqlx(flatten)]
-            device: Device,
+            device: DeviceRow,
             inserted: bool,
         }
 
         let row: DeviceWithInsertFlag = sqlx::query_as(
-            "INSERT INTO devices (id, user_agent, pairing_label, last_seen_at)
-             VALUES ($1, $2, $3, NOW())
+            "INSERT INTO devices (id, user_agent, last_seen_at)
+             VALUES ($1, $2, NOW())
              ON CONFLICT (id) DO UPDATE SET
                 user_agent = COALESCE($2, devices.user_agent),
-                pairing_label = COALESCE($3, devices.pairing_label),
                 last_seen_at = NOW()
-             RETURNING id, name, pairing_label, user_agent, push_enabled, last_seen_at, created_at, (xmax = 0) AS inserted",
+             RETURNING id, user_agent, push_enabled, last_seen_at, created_at, (xmax = 0) AS inserted",
         )
         .bind(id)
         .bind(user_agent)
-        .bind(pairing_label)
         .fetch_one(pool)
         .await?;
-        Ok((row.device, row.inserted))
+        Ok((row.device.named(&gateway_devices::current()), row.inserted))
     }
 
     /// INVARIANT: Does a row exist for this device id?
@@ -169,7 +201,7 @@ impl DeviceStore {
     /// owner, so no gate may call this. [`Self::is_registered`] reads the id's
     /// own row and nothing else.
     async fn display_row(pool: &PgPool, id: &str) -> Result<Option<Device>, sqlx::Error> {
-        sqlx::query_as(
+        let row: Option<DeviceRow> = sqlx::query_as(
             "WITH RECURSIVE chain (id, depth) AS (
                  SELECT $1::text, 0
                  UNION ALL
@@ -178,13 +210,15 @@ impl DeviceStore {
                  WHERE c.depth < $2
                    AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.id = c.id)
              )
-             SELECT d.* FROM chain c JOIN devices d ON d.id = c.id
+             SELECT d.id, d.user_agent, d.push_enabled, d.last_seen_at, d.created_at
+             FROM chain c JOIN devices d ON d.id = c.id
              ORDER BY c.depth LIMIT 1",
         )
         .bind(id)
         .bind(MAX_ALIAS_HOPS)
         .fetch_optional(pool)
-        .await
+        .await?;
+        Ok(row.map(|r| r.named(&gateway_devices::current())))
     }
 
     /// INVARIANT: The id a device answers to now: its own when it has a row, else the id
@@ -205,13 +239,11 @@ impl DeviceStore {
             }
         };
         match device {
-            Some(d) => friendly_device_name(
-                d.name.as_deref(),
-                d.pairing_label.as_deref(),
-                d.user_agent.as_deref(),
-                &d.id,
-            ),
-            None => friendly_device_name(None, None, None, id),
+            Some(d) => d.label(),
+            None => {
+                let identities = gateway_devices::current();
+                friendly_device_name(identities.name_of(id), identities.label_of(id), None, id)
+            }
         }
     }
 
@@ -224,12 +256,7 @@ impl DeviceStore {
             }
         };
         let device = device?;
-        let name = friendly_device_name(
-            device.name.as_deref(),
-            device.pairing_label.as_deref(),
-            device.user_agent.as_deref(),
-            &device.id,
-        );
+        let name = device.label();
         let ua = device.user_agent.as_deref().map(parse_user_agent);
         match ua {
             Some(parsed) => Some(format!("{}\n{}", name, parsed)),
@@ -240,10 +267,16 @@ impl DeviceStore {
     pub async fn list(
         pool: &PgPool,
     ) -> Result<Vec<DeviceListing>, Box<dyn std::error::Error + Send + Sync>> {
-        let devices =
-            sqlx::query_as::<_, Device>("SELECT * FROM devices ORDER BY last_seen_at DESC")
-                .fetch_all(pool)
-                .await?;
+        let identities = gateway_devices::current();
+        let devices: Vec<Device> = sqlx::query_as::<_, DeviceRow>(
+            "SELECT id, user_agent, push_enabled, last_seen_at, created_at
+             FROM devices ORDER BY last_seen_at DESC",
+        )
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|row| row.named(&identities))
+        .collect();
         let resolved: Vec<(String, String)> = sqlx::query_as(
             "WITH RECURSIVE chain (old_id, id, depth) AS (
                  SELECT a.old_id, a.device_id, 1 FROM device_aliases a
@@ -291,7 +324,11 @@ impl DeviceStore {
         .bind(limit)
         .fetch_all(pool)
         .await?;
-        Ok(rows.into_iter().map(SeenDevice::from).collect())
+        let identities = gateway_devices::current();
+        Ok(rows
+            .into_iter()
+            .map(|row| SeenDevice::of(row, &identities))
+            .collect())
     }
 
     pub async fn user_agent(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
@@ -311,7 +348,7 @@ impl DeviceStore {
                 .bind(id)
                 .fetch_optional(pool)
                 .await?;
-        Ok(row.map(SeenDevice::from))
+        Ok(row.map(|row| SeenDevice::of(row, &gateway_devices::current())))
     }
 
     pub async fn mark_seen(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
@@ -320,19 +357,6 @@ impl DeviceStore {
             .execute(pool)
             .await?;
         Ok(())
-    }
-
-    async fn rename_row(
-        pool: &PgPool,
-        id: &str,
-        name: Option<&str>,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let result = sqlx::query("UPDATE devices SET name = $2 WHERE id = $1")
-            .bind(id)
-            .bind(name)
-            .execute(pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
     }
 
     async fn delete_device_rows(
@@ -404,10 +428,9 @@ impl DeviceStore {
         event_bus: &EventBus,
         id: &str,
         user_agent: Option<&str>,
-        pairing_label: Option<&str>,
         actor: Option<MessageOrigin>,
     ) -> Result<(Device, bool), Box<dyn std::error::Error + Send + Sync>> {
-        let (device, inserted) = Self::upsert_row(pool, id, user_agent, pairing_label).await?;
+        let (device, inserted) = Self::upsert_row(pool, id, user_agent).await?;
         if inserted {
             event_bus
                 .emit_or_log(
@@ -423,6 +446,8 @@ impl DeviceStore {
         Ok((device, inserted))
     }
 
+    /// INVARIANT: Rename a device this workspace knows, on the gateway, so the
+    /// name shows in every workspace (ADR 0825). `false` when no such device.
     pub async fn rename(
         pool: &PgPool,
         event_bus: &EventBus,
@@ -430,8 +455,9 @@ impl DeviceStore {
         name: Option<&str>,
         actor: Option<MessageOrigin>,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        let renamed = Self::rename_row(pool, id, name).await?;
+        let renamed = Self::is_registered(pool, id).await?;
         if renamed {
+            gateway_devices::rename(id, name).await?;
             event_bus
                 .emit_or_log(
                     BusEvent::System(SystemEvent::DeviceRenamed {
@@ -509,20 +535,25 @@ impl DeviceStore {
         event_bus: &EventBus,
         older_than_days: i32,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(identities) = gateway_devices::known() else {
+            return Ok(Vec::new());
+        };
+        let identified = identities.identified_ids();
         let mut tx = pool.begin().await?;
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT d.id FROM devices d
              LEFT JOIN device_presence p ON p.device_id = d.id
              WHERE d.created_at < now() - make_interval(days => $1)
                AND GREATEST(d.last_seen_at, p.visible_at) < d.created_at + interval '1 day'
-               AND btrim(COALESCE(d.name, '')) = ''
-               AND d.pairing_label IS NULL
+               AND NOT (d.id = ANY($2))
+               AND NOT EXISTS (SELECT 1 FROM device_name_imports i WHERE i.device_id = d.id)
                AND NOT d.push_enabled
                AND NOT EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.device_id = d.id)
              ORDER BY d.created_at
              FOR UPDATE OF d SKIP LOCKED",
         )
         .bind(older_than_days)
+        .bind(&identified)
         .fetch_all(&mut *tx)
         .await?;
         for id in &ids {
@@ -613,6 +644,7 @@ impl DeviceStore {
             .await?;
         Self::record_alias(&mut tx, old_id, new_id).await?;
         tx.commit().await?;
+        Self::carry_names_over(pool).await;
 
         event_bus
             .emit_or_log(
@@ -625,6 +657,46 @@ impl DeviceStore {
             )
             .await;
         Ok(HandOver::Moved)
+    }
+
+    /// INVARIANT: A handed-over id passes its typed name on the gateway to the id it
+    /// answers to now, when that id has none of its own. The alias row owes the
+    /// copy until it lands, so a gateway that is down only delays it: boot and
+    /// every gateway signal try again. Never fatal, since the rows already moved.
+    pub async fn carry_names_over(pool: &PgPool) {
+        if let Err(e) = Self::try_carry_names_over(pool).await {
+            log_legacy!("[Devices] could not carry device names over yet: {e}");
+        }
+    }
+
+    async fn try_carry_names_over(
+        pool: &PgPool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let owed: Vec<String> = sqlx::query_scalar(
+            "SELECT old_id FROM device_aliases WHERE NOT name_carried ORDER BY created_at",
+        )
+        .fetch_all(pool)
+        .await?;
+        if owed.is_empty() {
+            return Ok(());
+        }
+        gateway_devices::load().await?;
+        for old_id in owed {
+            let identities = gateway_devices::current();
+            if let (Some(name), Some(new_id)) = (
+                identities.name_of(&old_id),
+                Self::current_id(pool, &old_id).await?,
+            ) {
+                if identities.name_of(&new_id).is_none() {
+                    gateway_devices::rename(&new_id, Some(name)).await?;
+                }
+            }
+            sqlx::query("UPDATE device_aliases SET name_carried = TRUE WHERE old_id = $1")
+                .bind(&old_id)
+                .execute(pool)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn is_registered_in(
@@ -643,8 +715,8 @@ impl DeviceStore {
         new_id: &str,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "INSERT INTO devices (id, name, pairing_label, user_agent, push_enabled, last_seen_at, created_at)
-             SELECT $2, name, pairing_label, user_agent, push_enabled, last_seen_at, created_at
+            "INSERT INTO devices (id, user_agent, push_enabled, last_seen_at, created_at)
+             SELECT $2, user_agent, push_enabled, last_seen_at, created_at
              FROM devices WHERE id = $1",
         )
         .bind(old_id)
@@ -666,8 +738,6 @@ impl DeviceStore {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE devices n SET
-                name = CASE WHEN btrim(COALESCE(n.name, '')) = '' THEN o.name ELSE n.name END,
-                pairing_label = COALESCE(n.pairing_label, o.pairing_label),
                 user_agent = COALESCE(n.user_agent, o.user_agent),
                 push_enabled = n.push_enabled OR o.push_enabled,
                 last_seen_at = GREATEST(n.last_seen_at, o.last_seen_at),
@@ -725,8 +795,9 @@ impl DeviceStore {
             .execute(&mut *conn)
             .await?;
         sqlx::query(
-            "INSERT INTO device_aliases (old_id, device_id) VALUES ($1, $2)
-             ON CONFLICT (old_id) DO UPDATE SET device_id = EXCLUDED.device_id, created_at = NOW()",
+            "INSERT INTO device_aliases (old_id, device_id, name_carried) VALUES ($1, $2, FALSE)
+             ON CONFLICT (old_id) DO UPDATE
+             SET device_id = EXCLUDED.device_id, created_at = NOW(), name_carried = FALSE",
         )
         .bind(old_id)
         .bind(new_id)
@@ -983,53 +1054,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn friendly_name_uses_the_pairing_label_and_keeps_it_and_the_typed_name() {
+    async fn friendly_name_reads_the_gateway_name_then_its_label_then_the_user_agent() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let (bus, _callback_rx) = EventBus::new(pool.clone());
+        let ua = "Mozilla/5.0 (iPhone) Safari/604.1";
+        for id in ["gw-named-1", "gw-labelled-1", "gw-unknown-1"] {
+            DeviceStore::register(&pool, &bus, id, Some(ua), None)
+                .await
+                .unwrap();
+        }
+        gateway_devices::seed_for_test("gw-named-1", Some("Work phone"), Some("Safari on iPhone"));
+        gateway_devices::seed_for_test("gw-labelled-1", None, Some("Safari on iPhone"));
 
-        DeviceStore::register(
-            &pool,
-            &bus,
-            "phone-1",
-            Some("UA"),
-            Some("Safari on iPhone"),
-            None,
-        )
-        .await
-        .unwrap();
         assert_eq!(
-            DeviceStore::friendly_name(&pool, "phone-1").await,
+            DeviceStore::friendly_name(&pool, "gw-named-1").await,
+            "Work phone"
+        );
+        assert_eq!(
+            DeviceStore::friendly_name(&pool, "gw-labelled-1").await,
             "Safari on iPhone"
         );
-
-        DeviceStore::register(&pool, &bus, "phone-1", Some("UA"), None, None)
-            .await
-            .unwrap();
         assert_eq!(
-            DeviceStore::friendly_name(&pool, "phone-1").await,
-            "Safari on iPhone",
-            "a request without the label must not erase it"
+            DeviceStore::friendly_name(&pool, "gw-unknown-1").await,
+            "Safari on iPhone (gw-unkno)"
         );
-
-        DeviceStore::rename(&pool, &bus, "phone-1", Some("Work phone"), None)
-            .await
-            .unwrap();
-        DeviceStore::register(
-            &pool,
-            &bus,
-            "phone-1",
-            Some("UA"),
-            Some("Safari on iPhone"),
-            None,
-        )
-        .await
-        .unwrap();
+        let listed = DeviceStore::list(&pool).await.unwrap();
+        let named = listed.iter().find(|l| l.device.id == "gw-named-1").unwrap();
+        assert_eq!(named.device.name.as_deref(), Some("Work phone"));
         assert_eq!(
-            DeviceStore::friendly_name(&pool, "phone-1").await,
-            "Work phone",
-            "the typed name wins over the pairing label"
+            named.device.pairing_label.as_deref(),
+            Some("Safari on iPhone")
         );
-
         assert_eq!(
             DeviceStore::friendly_name(&pool, "no-such-device").await,
             "device-no-such-",
@@ -1142,13 +1197,13 @@ mod tests {
                 .unwrap()
         }
 
-        let (_, inserted) = DeviceStore::register(&pool, &bus, "d1", Some("UA"), None, None)
+        let (_, inserted) = DeviceStore::register(&pool, &bus, "d1", Some("UA"), None)
             .await
             .unwrap();
         assert!(inserted);
         assert_eq!(emitted(&pool, "DeviceRegistered").await, 1);
 
-        let (_, inserted) = DeviceStore::register(&pool, &bus, "d1", Some("UA"), None, None)
+        let (_, inserted) = DeviceStore::register(&pool, &bus, "d1", Some("UA"), None)
             .await
             .unwrap();
         assert!(!inserted);
@@ -1194,7 +1249,7 @@ mod tests {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-        DeviceStore::register(&pool, &bus, "d1", Some("UA"), None, None)
+        DeviceStore::register(&pool, &bus, "d1", Some("UA"), None)
             .await
             .unwrap();
         PinnedAppStore::pin(&pool, &bus, "habit-tracker", "main", "d1", None)
@@ -1225,9 +1280,10 @@ mod tests {
     }
 
     async fn seed_device_state(pool: &PgPool, bus: &EventBus, id: &str) {
-        DeviceStore::register(pool, bus, id, Some("UA"), Some("Safari on iPhone"), None)
+        DeviceStore::register(pool, bus, id, Some("UA"), None)
             .await
             .unwrap();
+        gateway_devices::seed_for_test(id, None, Some("Safari on iPhone"));
         DeviceStore::set_push_enabled(pool, bus, id, true, None)
             .await
             .unwrap();
@@ -1305,12 +1361,15 @@ mod tests {
                 "{table} must keep nothing under the old id"
             );
         }
-        let device: Device = sqlx::query_as("SELECT * FROM devices WHERE id = 'new'")
-            .fetch_one(&pool)
+        let device = DeviceStore::display_row(&pool, "new")
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(device.name.as_deref(), Some("My iPhone"));
-        assert_eq!(device.pairing_label.as_deref(), Some("Safari on iPhone"));
+        assert_eq!(
+            device.name.as_deref(),
+            Some("My iPhone"),
+            "the name moves on the gateway"
+        );
         assert!(device.push_enabled, "the push flag rides across");
 
         crate::test_support::teardown_test_db(&db_name).await;
@@ -1366,7 +1425,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        DeviceStore::register(&pool, &bus, "new", Some("UA"), None, None)
+        DeviceStore::register(&pool, &bus, "new", Some("UA"), None)
             .await
             .unwrap();
         sqlx::query("INSERT INTO preferences (key, value, device_id) VALUES ($1, 'mono', 'new')")
@@ -1415,9 +1474,9 @@ mod tests {
             Some("125"),
             "a value only the old id had comes over"
         );
-        let device: Device = sqlx::query_as("SELECT * FROM devices WHERE id = 'new'")
-            .fetch_one(&pool)
+        let device = DeviceStore::display_row(&pool, "new")
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(
             device.name.as_deref(),
@@ -1434,7 +1493,7 @@ mod tests {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let (bus, _callback_rx) = EventBus::new(pool.clone());
         seed_device_state(&pool, &bus, "old").await;
-        DeviceStore::register(&pool, &bus, "new", Some("UA"), None, None)
+        DeviceStore::register(&pool, &bus, "new", Some("UA"), None)
             .await
             .unwrap();
         DeviceStore::rename(&pool, &bus, "new", Some("Desk Mac"), None)
@@ -1523,6 +1582,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_the_gateway_could_not_take_is_carried_over_on_the_next_try() {
+        let (pool, db_name) = crate::test_support::setup_test_db().await;
+        let (bus, _callback_rx) = EventBus::new(pool.clone());
+        seed_device_state(&pool, &bus, "old").await;
+        DeviceStore::hand_over(&pool, &bus, "old", "new", None)
+            .await
+            .unwrap();
+        let owed = || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT NOT name_carried FROM device_aliases WHERE old_id = 'old'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert!(
+            !owed().await,
+            "a hand-over that reached the gateway owes nothing"
+        );
+
+        gateway_devices::seed_for_test("new", None, None);
+        gateway_devices::seed_for_test("old", Some("Desk Mac"), None);
+        sqlx::query("UPDATE device_aliases SET name_carried = FALSE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        DeviceStore::carry_names_over(&pool).await;
+
+        assert_eq!(DeviceStore::friendly_name(&pool, "new").await, "Desk Mac");
+        assert!(!owed().await);
+        crate::test_support::teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
     async fn the_alias_migration_backfills_past_hand_overs() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let (bus, _callback_rx) = EventBus::new(pool.clone());
@@ -1537,6 +1630,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        for gone in ["first", "second"] {
+            gateway_devices::seed_for_test(gone, None, None);
+        }
         assert!(DeviceStore::friendly_name(&pool, "first")
             .await
             .starts_with("device-"));
@@ -1624,7 +1720,7 @@ mod tests {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-        DeviceStore::register(&pool, &bus, "old-on", Some("UA"), None, None)
+        DeviceStore::register(&pool, &bus, "old-on", Some("UA"), None)
             .await
             .unwrap();
         DeviceStore::set_push_enabled(&pool, &bus, "old-on", true, None)
@@ -1632,19 +1728,19 @@ mod tests {
             .unwrap();
         backdate_last_seen(&pool, "old-on", 45).await;
 
-        DeviceStore::register(&pool, &bus, "fresh-on", Some("UA"), None, None)
+        DeviceStore::register(&pool, &bus, "fresh-on", Some("UA"), None)
             .await
             .unwrap();
         DeviceStore::set_push_enabled(&pool, &bus, "fresh-on", true, None)
             .await
             .unwrap();
 
-        DeviceStore::register(&pool, &bus, "old-off", Some("UA"), None, None)
+        DeviceStore::register(&pool, &bus, "old-off", Some("UA"), None)
             .await
             .unwrap();
         backdate_last_seen(&pool, "old-off", 45).await;
 
-        DeviceStore::register(&pool, &bus, "almost-on", Some("UA"), None, None)
+        DeviceStore::register(&pool, &bus, "almost-on", Some("UA"), None)
             .await
             .unwrap();
         DeviceStore::set_push_enabled(&pool, &bus, "almost-on", true, None)
@@ -1664,7 +1760,7 @@ mod tests {
     async fn list_stale_push_enabled_returns_empty_when_nothing_stale() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
         let (bus, _callback_rx) = EventBus::new(pool.clone());
-        DeviceStore::register(&pool, &bus, "fresh", Some("UA"), None, None)
+        DeviceStore::register(&pool, &bus, "fresh", Some("UA"), None)
             .await
             .unwrap();
         DeviceStore::set_push_enabled(&pool, &bus, "fresh", true, None)
@@ -1697,7 +1793,7 @@ mod tests {
         AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
     async fn seed_one_off(pool: &PgPool, bus: &EventBus, id: &str) {
-        DeviceStore::register(pool, bus, id, Some(DESKTOP_SAFARI), None, None)
+        DeviceStore::register(pool, bus, id, Some(DESKTOP_SAFARI), None)
             .await
             .unwrap();
         age_device(pool, id, MONTH_HOURS, MONTH_HOURS - 20).await;
@@ -1726,10 +1822,17 @@ mod tests {
             .await
             .unwrap();
 
-        DeviceStore::register(&pool, &bus, "paired", None, Some("My iPhone"), None)
+        DeviceStore::register(&pool, &bus, "paired", None, None)
             .await
             .unwrap();
+        gateway_devices::seed_for_test("paired", None, Some("Desk Mac"));
         age_device(&pool, "paired", MONTH_HOURS, MONTH_HOURS).await;
+
+        seed_one_off(&pool, &bus, "held").await;
+        sqlx::query("INSERT INTO device_name_imports (device_id, name) VALUES ('held', 'Old Mac')")
+            .execute(&pool)
+            .await
+            .unwrap();
 
         seed_one_off(&pool, &bus, "push-on").await;
         DeviceStore::set_push_enabled(&pool, &bus, "push-on", true, None)
@@ -1756,6 +1859,7 @@ mod tests {
             "visible-now",
             "named",
             "paired",
+            "held",
             "push-on",
             "push-sub",
         ] {
@@ -1819,7 +1923,7 @@ mod tests {
         let again = DeviceStore::remove_one_off(&pool, &bus, 7).await.unwrap();
         assert!(again.is_empty(), "a re-run removes nothing");
         let (_, inserted) =
-            DeviceStore::register(&pool, &bus, "one-off", Some(DESKTOP_SAFARI), None, None)
+            DeviceStore::register(&pool, &bus, "one-off", Some(DESKTOP_SAFARI), None)
                 .await
                 .unwrap();
         assert!(inserted, "a returning device registers again as new");

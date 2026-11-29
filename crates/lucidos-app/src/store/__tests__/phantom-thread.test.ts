@@ -240,7 +240,7 @@ describe('Phantom thread prevention', () => {
     expect(threadMap.value.get(parentId)!.meta.section).toBe('inbox');
   });
 
-  it('CodingAgentThreadSpawned for unknown parent still creates the child thread', () => {
+  it.each(['pi', 'codex'] as const)('a %s spawn carries its backend to its first optimistic row', (codingAgent) => {
     const parentId = 'old-parent';
     const childId = 'cc-child-new';
 
@@ -252,7 +252,7 @@ describe('Phantom thread prevention', () => {
 
     handleThreadEvent({
       thread_id: parentId,
-      event: { type: 'CodingAgentThreadSpawned', cc_thread_id: childId, title: 'Fix the bug' },
+      event: { type: 'CodingAgentThreadSpawned', cc_thread_id: childId, title: 'Fix the bug', coding_agent: codingAgent },
       created: '2026-04-16T12:00:00Z',
     });
 
@@ -260,6 +260,7 @@ describe('Phantom thread prevention', () => {
     expect(threadMap.value.has(childId)).toBe(true);
     expect(threadMap.value.get(childId)!.meta.title).toBe('Fix the bug');
     expect(threadMap.value.get(childId)!.meta.channel).toBe('claude_code');
+    expect(threadMap.value.get(childId)!.meta.codingAgent).toBe(codingAgent);
   });
 
   it('CodingAgentThreadSpawned leaves the focused thread\'s pending rows where the user sent them', () => {

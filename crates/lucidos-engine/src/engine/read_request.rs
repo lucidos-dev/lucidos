@@ -1,15 +1,3 @@
-//! The *read request*: a thread's own agent asks the user to read its latest
-//! reply (ADR 0409), as the yes half of the turn's *read decision* (ADR 0417).
-//!
-//! The `request_read` tool and `lucidos request-read` record the same
-//! decision, with the agent thread as its actor: `ThreadReadRequested` for a
-//! yes, `ThreadReadNotRequested` for a no. The drawer records
-//! `ThreadReplySeen` once the user has seen the reply. A human message or an
-//! archive also clears a request, in the projection, with no event of its
-//! own. A change that already lists the thread clears and blocks one, by a
-//! database trigger (ADR 0421). A no clears one only in a sub-thread whose
-//! parent acts on its reports (ADR 0417).
-
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -22,12 +10,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub use crate::llm::tools::READ_ARG;
 
-/// The yes or no every agent turn ends with, about its reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadDecision {
-    /// The reply is worth reading: a *read request*.
     Requested,
-    /// The reply needs no reading.
     NotRequested,
 }
 
@@ -40,8 +25,6 @@ impl ReadDecision {
         }
     }
 
-    /// Read `request_read`'s arguments. A missing or non-boolean `read` is
-    /// an error the model reads back, never a default.
     pub fn from_tool_args(args: &serde_json::Value) -> Result<Self, String> {
         args[READ_ARG]
             .as_bool()
@@ -54,9 +37,6 @@ impl ReadDecision {
             })
     }
 
-    /// `parent_carries`: the parent agent carries the read (ADR 0417). A yes
-    /// is then a `parent_report`, and a no supersedes the unseen request,
-    /// which was one.
     fn event(self, parent_carries: bool) -> ThreadEvent {
         match self {
             Self::Requested => ThreadEvent::ThreadReadRequested {
@@ -68,9 +48,11 @@ impl ReadDecision {
         }
     }
 
-    /// What the agent reads back after deciding, from the tool and the CLI.
-    pub fn ack(self) -> &'static str {
+    pub fn ack(self, integrated_parent_carries: bool) -> &'static str {
         match self {
+            Self::Requested if integrated_parent_carries => {
+                "Recorded. Your parent thread carries the read for this reply."
+            }
             Self::Requested => {
                 "Recorded. Once this turn ends, the thread is listed under \
                 Review until the user has read your reply. A ready change or a \
@@ -84,8 +66,6 @@ impl ReadDecision {
     }
 }
 
-/// Record `thread_id`'s own agent's read decision. The `request_read` tool's
-/// actor: the agent thread itself.
 pub async fn record_agent_read_decision(
     bus: &EventBus,
     thread_id: Uuid,
@@ -102,8 +82,6 @@ pub async fn record_agent_read_decision(
     .await
 }
 
-/// Record a read decision on `thread_id`, by `actor`. `None` is the engine
-/// deciding, when the turn-end gate forced the decision itself.
 pub async fn record_read_decision(
     bus: &EventBus,
     thread_id: Uuid,
@@ -120,26 +98,14 @@ pub async fn record_read_decision(
     Ok(())
 }
 
-/// What a sighting found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReplySeen {
-    /// A request was pending, and `ThreadReplySeen` now clears it.
     Cleared,
-    /// No request was pending, so nothing was recorded.
     NothingPending,
-    /// The thread changed after the client saw it, so the request it saw may
-    /// not be the pending one. Nothing was recorded; the client asks again.
     Stale,
-    /// The workspace holds no such thread.
     UnknownThread,
 }
 
-/// Record that `reader` saw the reply a pending read request points at, as
-/// of the thread's `seen_version`. Records nothing when no request is pending
-/// for them, so a second device seeing the same reply adds no event.
-///
-/// The team's sighting clears the request. A user's, on a team gateway,
-/// clears it for that user only (ADR 0623).
 pub async fn record_reply_seen(
     pool: &PgPool,
     bus: &EventBus,

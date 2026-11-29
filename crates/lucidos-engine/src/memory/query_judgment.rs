@@ -1,12 +1,3 @@
-//! Query classification as three typed yes/no questions.
-//!
-//! What `memory::classify_query` asks the site's judgment provider. It
-//! answers the three booleans and nothing else: `sub_queries` is generation,
-//! so it stays on the chat model and runs only when memory is wanted.
-//!
-//! Everything here is pure, so the questions, the state and the thresholding
-//! are tested without a pool or a network.
-
 use serde_json::{json, Value};
 
 use crate::llm::judgment::{Answers, NoulCriteria, Question};
@@ -16,18 +7,9 @@ pub(crate) const NEEDS_MEMORY: &str = "needs_memory";
 pub(crate) const NEEDS_FILE_LIST: &str = "needs_file_list";
 pub(crate) const NEEDS_CREDENTIALS: &str = "needs_credentials";
 
-/// The probability at or above which an answer reads as yes.
-///
-/// Below 0.5 on purpose, because the two mistakes do not cost the same. A
-/// missing retrieval costs the user an answer that ignores what they asked
-/// about. A needless one costs some latency and some tokens. So a split
-/// answer loads, and only a confident no skips.
-///
-/// A starting value, pinned by the tests rather than fitted to data. Tuning it
-/// needs real traffic on each provider.
 pub(crate) const YES_THRESHOLD: f64 = 0.35;
 
-/// What the model reads. Named fields, because the message and the
+/// INVARIANT: What the model reads. Named fields, because the message and the
 /// conversation are two different things and the questions name them.
 pub(crate) fn state(message: &str, conversation_context: Option<&str>) -> Value {
     match conversation_context.filter(|c| !c.is_empty()) {
@@ -36,7 +18,7 @@ pub(crate) fn state(message: &str, conversation_context: Option<&str>) -> Value 
     }
 }
 
-/// The three questions, asked together over one state.
+/// INVARIANT: The three questions, asked together over one state.
 ///
 /// They are independent, so one request answers all three in parallel. Each
 /// carries its whole meaning, because the id never reaches the model.
@@ -96,7 +78,7 @@ pub(crate) fn questions() -> Vec<(String, Question)> {
     ]
 }
 
-/// Read the three answers, leaving `sub_queries` for the caller to fill.
+/// INVARIANT: Read the three answers, leaving `sub_queries` for the caller to fill.
 ///
 /// **An answer that did not arrive reads as yes.** That matches
 /// [`QueryClassification::default`], which loads everything, and it keeps a

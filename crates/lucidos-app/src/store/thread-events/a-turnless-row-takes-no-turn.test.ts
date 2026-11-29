@@ -20,6 +20,18 @@ function answeredCardThenLateKeepAliveStatus(): Map<number, StoredEvent> {
 }
 
 describe('a turnless row arriving mid-turn', () => {
+  it('shows and settles an unanchored sign-in after a change card', () => {
+    const events = new Map<number, StoredEvent>([
+      [1, { type: 'ChangeApplied', change_id: 'change', created: at(0) } as StoredEvent],
+      [2, { type: 'AgentSignInRequested', request_id: 'sign-in', payload: '{}', created: at(1) }],
+      [3, { type: 'FormRequestResolved', request_id: 'sign-in', outcome: 'completed', created: at(2) }],
+    ]);
+
+    const [change, signIn] = groupIntoExchanges(events);
+    expect(change.steps).toHaveLength(0);
+    expect(signIn.userEvent.type).toBe('AgentSignInRequested');
+    expect(signIn.steps.map(({ event }) => event.type)).toEqual(['AgentSignInRequested', 'FormRequestResolved']);
+  });
   it('leaves the running turn the live one, so it reads Working, not Done', () => {
     const exchanges = groupIntoExchanges(answeredCardThenLateKeepAliveStatus());
     const turn = exchanges.findIndex((ex) => ex.userEvent.type === 'UserQuestionAsked');

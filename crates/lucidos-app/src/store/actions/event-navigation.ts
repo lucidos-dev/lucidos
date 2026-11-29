@@ -13,6 +13,7 @@ import { viewportIsMobile } from '../../utils/viewport';
 import { threadPaneOnScreen } from './seen-target';
 import { errorDetail } from '../../utils/errorDetail';
 import { ensureThreadByIdInMap, ensureWholeThreadLoaded, loadThreadEvents, threadEventsStillArriving } from './thread-loading';
+import { currentCacheCards } from './preferences';
 import { focusThread, landOnEvent, type FocusThreadOptions } from './threads';
 
 const NOT_IN_A_CONVERSATION =
@@ -55,7 +56,7 @@ async function owningThreadId(eventId: string): Promise<string | null> {
 }
 
 function anchorInLoadedThread(threadId: string, eventId: string): string | null {
-  return deepLinkAnchorInThread(threadMap.value.get(threadId), eventId);
+  return deepLinkAnchorInThread(threadMap.value.get(threadId), eventId, currentCacheCards());
 }
 
 function loadedThreadHolds(threadId: string, eventId: string): boolean {

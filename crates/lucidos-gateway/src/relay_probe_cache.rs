@@ -60,6 +60,24 @@ impl RelayProbeCache {
         }
     }
 
+    pub async fn bound_verdict(&self, key: &ProbeKey, generation: u64) -> Option<Verdict> {
+        let slot = {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            (slots.0 == generation)
+                .then(|| slots.1.get(key).cloned())
+                .flatten()?
+        };
+        let probed = slot.lock().await;
+        match probed.as_ref() {
+            Some(Probed::Passed { verdict, at })
+                if at.elapsed() < self.ttl && verdict.binding.is_some() =>
+            {
+                Some(verdict.clone())
+            }
+            _ => None,
+        }
+    }
+
     pub async fn resolve<E, F>(
         &self,
         key: &ProbeKey,

@@ -14,19 +14,14 @@ use tokio::time::Instant;
 
 use super::super::provider::AudioFormat;
 
-/// An arrival hole between worded deltas worth logging. Shorter than
-/// `TALKER_IDLE`, so every hole that ends a talker turn shows.
 const WORD_HOLE: Duration = Duration::from_millis(500);
 
-/// How long the talker's audio may run dry before it is logged.
 const AUDIO_DRY: Duration = Duration::from_millis(150);
 
-/// What the log remembers between frames.
 #[derive(Default)]
 pub(super) struct TimingLog {
     keys_logged: bool,
     last_words: Option<WordedDelta>,
-    /// When the audio received so far finishes playing, at real time.
     audio_runs_out: Option<Instant>,
 }
 
@@ -44,7 +39,6 @@ impl WordedDelta {
 }
 
 impl TimingLog {
-    /// Log a worded output transcript delta, and return the lines logged.
     pub(super) fn worded_delta(&mut self, value: &Value, now: Instant) -> Vec<String> {
         let delta = WordedDelta {
             arrived: now,
@@ -79,10 +73,6 @@ impl TimingLog {
         lines
     }
 
-    /// Log an output audio delta of `bytes` that ran dry, and return the lines.
-    ///
-    /// Each chunk extends when the audio received so far finishes playing. A
-    /// chunk arriving after that point means the caller heard nothing between.
     pub(super) fn audio(&mut self, bytes: usize, now: Instant) -> Vec<String> {
         let mut lines = vec![];
         let starts = match self.audio_runs_out {
@@ -105,7 +95,6 @@ impl TimingLog {
     }
 }
 
-/// How long `bytes` of PCM16 in the call's format take to play.
 fn playing_time(bytes: usize) -> Duration {
     let format = AudioFormat::default();
     let bytes_per_sec = u64::from(format.sample_rate_hz) * u64::from(format.channels) * 2;
@@ -133,7 +122,6 @@ mod tests {
         })
     }
 
-    /// One second of the call's audio.
     const SECOND: usize = 48_000;
 
     #[test]

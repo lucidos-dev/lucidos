@@ -4,7 +4,7 @@ use crate::engine::thread_queue::ThreadQueueRequest;
 use crate::engine::{InputPosition, LucidosEngine};
 
 impl LucidosEngine {
-    /// Accept a fully resolved ordinary input. Transports authenticate before
+    /// INVARIANT: Accept a fully resolved ordinary input. Transports authenticate before
     /// calling this; EventBus retains its input turn for durable queue dispatch.
     pub async fn accept_ordinary_submission(
         &self,

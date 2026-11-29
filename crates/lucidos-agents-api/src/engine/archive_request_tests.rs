@@ -319,6 +319,7 @@ async fn a_question_holds_the_request_until_the_turn_after_it_ends() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         EventChannel::Chat,
     )

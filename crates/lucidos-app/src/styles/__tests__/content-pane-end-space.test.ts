@@ -31,6 +31,7 @@ const FULL_BLEED: Record<string, string> = {
   'components/apps/AppUiInline.tsx': 'the app iframe fills the pane',
   'components/files/UrlPreviewInline.tsx': 'the page iframe fills the pane',
   'components/layout/ContentPane.tsx': 'a file preview scrolls inside itself (a phone opts it back in)',
+  'components/terminal/TerminalView.tsx': 'the shell fills the pane',
 };
 
 describe('the content pane end space', () => {

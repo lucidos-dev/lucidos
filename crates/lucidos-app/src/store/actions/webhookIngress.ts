@@ -18,6 +18,11 @@ export function loadWebhookIngress(): Promise<void> {
   return loadSlice('webhook_ingress', webhookIngressSlice, () => fetchWebhookIngress());
 }
 
+export function ingressIsUnverified(): boolean {
+  const reading = webhookIngress.value;
+  return reading.status === 'loaded' && reading.data.ingress.unverified === true;
+}
+
 export function currentIngressOutage(now: number): WebhookIngressOutage | null {
   const reading = webhookIngress.value;
   if (reading.status !== 'loaded') return null;

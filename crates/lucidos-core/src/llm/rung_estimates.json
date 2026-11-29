@@ -1,7 +1,7 @@
 {
   "_note": "The rung estimates: bands for every estimated (model, effort) pair, and each ladder surface's shipped pairs, ranked on its profile, with global frontier flags, pinned defaults and all dominating pair identities (runtime/intelligence_ladder.rs). Bands only, never a third-party figure (ADR 0500, ADR 0525). estimate_rungs.py in the update-lucidos-models skill writes it, so never edit it by hand.",
   "source": "Lucidos estimate from Artificial Analysis (artificialanalysis.ai): its Intelligence Index, Coding Agent Index and cost per task, with list prices and OpenRouter speed. Bands only: see estimate_rungs.py in the update-lucidos-models skill. Capability estimates use a nondecreasing effort envelope; covered coding scores may be smoothed.",
-  "estimated": "2026-11-19",
+  "estimated": "2026-11-27",
   "pairs": [
     { "model": "gemini-3.1-flash-lite", "effort": "high", "general_band": 3, "coding_band": 3, "coding_estimated": true, "token_band": 0, "time_band": -8 },
     { "model": "gpt-6-luna", "effort": "none", "general_band": 5, "coding_band": 6, "coding_estimated": true, "token_band": 1, "time_band": -6 },
@@ -176,6 +176,17 @@
       { "model": "gpt-6.2-astra", "effort": "xhigh", "on": true, "pinned": false, "dominators": [] },
       { "model": "gpt-6.2-astra", "effort": "max", "on": false, "pinned": false, "dominators": [{"model": "gpt-6.2-astra", "effort": "xhigh"}, {"model": "gpt-6-astra", "effort": "high"}, {"model": "gpt-6-astra", "effort": "xhigh"}] },
       { "model": "gpt-6-astra", "effort": "max", "on": false, "pinned": false, "dominators": [{"model": "gpt-6.2-astra", "effort": "xhigh"}, {"model": "gpt-6.2-astra", "effort": "max"}, {"model": "gpt-6-astra", "effort": "high"}, {"model": "gpt-6-astra", "effort": "xhigh"}] }
+    ],
+    "pi": [
+      { "model": "gemini-4-neon", "effort": "low", "on": true, "pinned": false, "dominators": [] },
+      { "model": "gemini-4-argon", "effort": "medium", "on": false, "pinned": false, "dominators": [{"model": "gemini-4-neon", "effort": "high"}, {"model": "gemini-4-neon", "effort": "medium"}] },
+      { "model": "gemini-4-argon", "effort": "high", "on": false, "pinned": false, "dominators": [{"model": "gemini-4-argon", "effort": "medium"}, {"model": "gemini-4-neon", "effort": "high"}, {"model": "gemini-4-neon", "effort": "medium"}] },
+      { "model": "gemini-4-carbon", "effort": "low", "on": false, "pinned": false, "dominators": [{"model": "gemini-4-carbon", "effort": "medium"}, {"model": "gemini-4-neon", "effort": "high"}, {"model": "gemini-4-neon", "effort": "medium"}, {"model": "gemini-4-neon", "effort": "xhigh"}] },
+      { "model": "gemini-4-neon", "effort": "medium", "on": true, "pinned": true, "dominators": [] },
+      { "model": "gemini-4-carbon", "effort": "medium", "on": false, "pinned": false, "dominators": [{"model": "gemini-4-neon", "effort": "high"}] },
+      { "model": "gemini-4-carbon", "effort": "high", "on": false, "pinned": false, "dominators": [{"model": "gemini-4-carbon", "effort": "medium"}, {"model": "gemini-4-neon", "effort": "high"}, {"model": "gemini-4-neon", "effort": "xhigh"}] },
+      { "model": "gemini-4-neon", "effort": "high", "on": true, "pinned": false, "dominators": [] },
+      { "model": "gemini-4-neon", "effort": "xhigh", "on": false, "pinned": false, "dominators": [{"model": "gemini-4-neon", "effort": "high"}] }
     ]
   }
 }

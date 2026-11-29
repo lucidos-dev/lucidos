@@ -1,6 +1,3 @@
-//! `engine::pending_change_watch` against a real bus: a follow-up on a thread
-//! whose change is already pending rebuilds the Changes frame.
-
 use super::*;
 
 #[tokio::test]
@@ -18,11 +15,9 @@ async fn a_follow_up_on_a_thread_with_a_pending_change_rebuilds_the_changes_fram
         },
     ));
 
-    // The first turn ends with the change proposed, and the thread idle.
     let (_parent, thread_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
     emit_cc_session_started(&bus, thread_id).await;
     emit_cc_idle(&bus, thread_id, true, None).await;
-    // The watch's first sight of the proposed thread rebuilds once, and only once.
     let wait = std::time::Duration::from_secs(5);
     tokio::time::timeout(wait, shifts.recv())
         .await
@@ -31,7 +26,6 @@ async fn a_follow_up_on_a_thread_with_a_pending_change_rebuilds_the_changes_fram
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(shifts.try_recv().is_err(), "the idle thread rebuilt twice");
 
-    // The user sends a follow-up. Nothing about the change moves.
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::MessageReceived {
@@ -61,7 +55,6 @@ async fn a_follow_up_on_a_thread_with_a_pending_change_rebuilds_the_changes_fram
         .await
         .expect("the follow-up rebuilt the changes frame")
         .unwrap();
-    // The frame it rebuilds now withholds Apply.
     let unsettled = crate::core::changes::unsettled_thread_ids(&pool, std::iter::once(thread_id))
         .await
         .unwrap();

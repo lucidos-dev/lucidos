@@ -1,23 +1,12 @@
-//! The guard tests' own guard (ADR 0694).
-//!
-//! A *guard test* reads the source tree at run time: it scans the codebase,
-//! the docs or the scripts. Every `/harden` round runs the guard tests, by the
-//! filter `guard_tests`, while the full engine suite runs only in the main
-//! check. So a test that reads the tree must live in a module named
-//! `guard_tests`, or a round would never run it.
-
 use std::path::Path;
 
-/// What marks a line that reads the source tree at run time.
 const READS_THE_TREE: &[&str] = &["CARGO_MANIFEST_DIR", "source_scan::", "route_scan::"];
 
-/// The checkout-root helpers in `paths`, matched as whole names.
 const REPO_ROOT_CALLS: &[&str] = &["repo_root(", "repo_or_workspace_root("];
 
 fn reads_the_tree(line: &str) -> bool {
     READS_THE_TREE.iter().any(|m| line.contains(m))
         || REPO_ROOT_CALLS.iter().any(|call| {
-            // A `.repo_root()` method is the workspace repo, not the checkout.
             line.match_indices(call).any(|(at, _)| {
                 !line[..at]
                     .chars()
@@ -27,8 +16,6 @@ fn reads_the_tree(line: &str) -> bool {
         })
 }
 
-/// A path whose segment is `tests`, `*_tests` or `*_test` holds test code
-/// throughout.
 fn is_test_path(rel: &str) -> bool {
     rel.split('/').any(|part| {
         let base = part.strip_suffix(".rs").unwrap_or(part);
@@ -36,9 +23,6 @@ fn is_test_path(rel: &str) -> bool {
     })
 }
 
-/// Whether a trimmed line is a `#[cfg(..)]` whose predicate names `test`,
-/// such as `#[cfg(test)]` or `#[cfg(all(test, unix))]`. A quoted value like
-/// `feature = "e2e-test-hooks"` does not count.
 fn is_test_cfg(trimmed: &str) -> bool {
     let Some(predicate) = trimmed.strip_prefix("#[cfg(") else {
         return false;
@@ -50,9 +34,6 @@ fn is_test_cfg(trimmed: &str) -> bool {
         .any(|word| word == "test")
 }
 
-/// Which lines are test code: all of a test path, else each item a test
-/// `#[cfg]` covers. A declaration ends at its `;`, a block at the next `}` at
-/// the attribute's indent, as rustfmt lays it out.
 fn test_lines(rel: &str, lines: &[&str]) -> Vec<bool> {
     if is_test_path(rel) {
         return vec![true; lines.len()];
@@ -84,9 +65,6 @@ fn test_lines(rel: &str, lines: &[&str]) -> Vec<bool> {
     test
 }
 
-/// The 1-based lines of `text` where test code reads the tree outside a
-/// `guard_tests` module. `rel` is the path under `src/`. A module ends at its
-/// own indent's `}`, as rustfmt lays it out.
 fn tree_reads_outside_guard_tests(rel: &str, text: &str) -> Vec<usize> {
     if rel
         .split('/')
@@ -149,9 +127,6 @@ mod tests {
         }
     }
 
-    /// The price table defines each price once. A second copy shows as a rate literal
-    /// divided by a million, a `ModelPrice` literal, or a JSON price key.
-    /// `lucidos-eval` pins its own run prices on purpose (its `prices.toml`).
     #[test]
     fn no_rate_literal_lives_outside_the_price_table() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -206,15 +181,6 @@ mod tests {
         );
     }
 
-    /// The one-definition guard (ADR 0368): no Rust source outside this
-    /// file spells a preference key. A reader names a key only through its
-    /// handle, so its default can only come from here.
-    ///
-    /// A key with a `_` or `-` is flagged anywhere it appears as a whole string
-    /// literal. A plain-word key such as `language` is also an ordinary word
-    /// and a wire field. It is flagged only on a line that names
-    /// `PreferenceStore` or a `key`. No allowlist: a hit is fixed at its
-    /// source.
     #[test]
     fn no_preference_key_is_spelled_outside_the_catalog() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

@@ -11,16 +11,18 @@ pub enum LadderSurface {
     Chat,
     ClaudeCode,
     Codex,
+    Pi,
 }
 
 impl LadderSurface {
-    pub const ALL: [Self; 3] = [Self::Chat, Self::ClaudeCode, Self::Codex];
+    pub const ALL: [Self; 4] = [Self::Chat, Self::ClaudeCode, Self::Codex, Self::Pi];
 
     pub fn coding_agent(self) -> Option<CodingAgent> {
         match self {
             Self::Chat => None,
             Self::ClaudeCode => Some(CodingAgent::ClaudeCode),
             Self::Codex => Some(CodingAgent::Codex),
+            Self::Pi => Some(CodingAgent::Pi),
         }
     }
 
@@ -29,6 +31,7 @@ impl LadderSurface {
             Self::Chat => "chat",
             Self::ClaudeCode => CodingAgent::ClaudeCode.as_str(),
             Self::Codex => CodingAgent::Codex.as_str(),
+            Self::Pi => CodingAgent::Pi.as_str(),
         }
     }
 
@@ -41,6 +44,7 @@ impl LadderSurface {
         match self {
             Self::Chat => prefs::REASONING_EFFORTS,
             Self::ClaudeCode | Self::Codex => prefs::CODING_AGENT_EFFORTS,
+            Self::Pi => super::coding_agent_models::pi_effort_vocabulary(),
         }
     }
 
@@ -49,6 +53,7 @@ impl LadderSurface {
             Self::Chat => &prefs::INTELLIGENCE_LADDER_CHAT,
             Self::ClaudeCode => &prefs::INTELLIGENCE_LADDER_CLAUDE_CODE,
             Self::Codex => &prefs::INTELLIGENCE_LADDER_CODEX,
+            Self::Pi => &prefs::INTELLIGENCE_LADDER_PI,
         }
     }
 
@@ -58,22 +63,26 @@ impl LadderSurface {
             Self::Chat => &surfaces.chat,
             Self::ClaudeCode => &surfaces.claude_code,
             Self::Codex => &surfaces.codex,
+            Self::Pi => &surfaces.pi,
         }
     }
 
     pub fn profile_band(self, pair: &EstimatedPair) -> i32 {
         match self {
             Self::Chat => pair.general_band,
-            Self::ClaudeCode | Self::Codex => pair.coding_band,
+            Self::ClaudeCode | Self::Codex | Self::Pi => pair.coding_band,
         }
     }
 }
 
-impl From<CodingAgent> for LadderSurface {
-    fn from(agent: CodingAgent) -> Self {
+impl TryFrom<CodingAgent> for LadderSurface {
+    type Error = &'static str;
+
+    fn try_from(agent: CodingAgent) -> Result<Self, Self::Error> {
         match agent {
-            CodingAgent::ClaudeCode => Self::ClaudeCode,
-            CodingAgent::Codex => Self::Codex,
+            CodingAgent::ClaudeCode => Ok(Self::ClaudeCode),
+            CodingAgent::Codex => Ok(Self::Codex),
+            CodingAgent::Pi => Ok(Self::Pi),
         }
     }
 }
@@ -108,6 +117,7 @@ pub struct SurfacePairs {
     pub chat: Vec<SurfacePair>,
     pub claude_code: Vec<SurfacePair>,
     pub codex: Vec<SurfacePair>,
+    pub pi: Vec<SurfacePair>,
 }
 
 #[derive(Debug, Deserialize)]

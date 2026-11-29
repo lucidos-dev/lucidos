@@ -113,6 +113,48 @@ test.describe('Markdown table columns', () => {
     expect(measured.tableWidth).toBeGreaterThanOrEqual(measured.wrapperWidth - 1);
   });
 
+  test('a cell with inline code is never laid out narrower than its longest code token', async ({ page }) => {
+    const measured = await page.evaluate(() => {
+      const host = document.createElement('div');
+      host.className = 'response-content markdown-content';
+      host.style.width = '360px';
+      host.innerHTML = `
+        <div class="table-scroll-wrapper">
+          <table>
+            <thead><tr><th>File</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><a href="#">crates/lucidos-app/src/utils/pointerPress.ts</a></td>
+                <td id="t-code-cell">Release <code>pressed</code> and settle <code>afterPressSettles</code> on final <code>touchend</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>`;
+      document.body.appendChild(host);
+
+      const cell = document.getElementById('t-code-cell')!;
+      const style = getComputedStyle(cell);
+      const contentWidth =
+        cell.getBoundingClientRect().width -
+        parseFloat(style.paddingLeft) -
+        parseFloat(style.paddingRight);
+
+      const probe = document.createElement('code');
+      probe.style.position = 'absolute';
+      probe.style.visibility = 'hidden';
+      probe.style.whiteSpace = 'pre';
+      probe.textContent = 'afterPressSettles';
+      cell.appendChild(probe);
+      const longestCodeWidth = probe.getBoundingClientRect().width;
+
+      host.remove();
+      return { contentWidth, longestCodeWidth };
+    });
+
+    expect(measured.longestCodeWidth).toBeGreaterThan(0);
+    expect(measured.contentWidth).toBeGreaterThanOrEqual(measured.longestCodeWidth - 1);
+  });
+
   test('a wide table stacks into labeled cards, a narrow one keeps the grid', async ({ page }) => {
     const layout = await page.evaluate(() => {
       const host = document.createElement('div');
@@ -121,10 +163,11 @@ test.describe('Markdown table columns', () => {
       host.innerHTML = `
         <div class="table-scroll-wrapper">
           <table data-stack>
-            <thead><tr><th>A</th><th>B</th><th>C</th><th>D</th></tr></thead>
+            <thead><tr><th>Status</th><th>File</th><th>Description</th></tr></thead>
             <tbody><tr>
-              <td id="t-stacked-cell" data-label="A">w</td>
-              <td data-label="B">x</td><td data-label="C">y</td><td data-label="D">z</td>
+              <td id="t-stacked-cell" data-label="Status">Committed (pending)</td>
+              <td data-label="File"><a href="#">crates/lucidos-app/src/utils/pointerPress.ts</a></td>
+              <td data-label="Description">Release <code>pressed</code> and settle <code>afterPressSettles</code>.</td>
             </tr></tbody>
           </table>
         </div>
@@ -139,12 +182,14 @@ test.describe('Markdown table columns', () => {
       const stacked = document.getElementById('t-stacked-cell')!;
       const grid = document.getElementById('t-grid-cell')!;
       const stackedTable = stacked.closest('table')!;
+      const stackedWrapper = stackedTable.closest('.table-scroll-wrapper')!;
       const result = {
         stackedDisplay: getComputedStyle(stacked).display,
         stackedLabel: getComputedStyle(stacked, '::before').content,
         stackedHeadDisplay: getComputedStyle(stackedTable.querySelector('thead')!).display,
         stackedCellWidth: stacked.getBoundingClientRect().width,
         stackedTableWidth: stackedTable.getBoundingClientRect().width,
+        stackedPan: stackedWrapper.scrollWidth - stackedWrapper.clientWidth,
         gridDisplay: getComputedStyle(grid).display,
         gridLabel: getComputedStyle(grid, '::before').content,
       };
@@ -154,8 +199,9 @@ test.describe('Markdown table columns', () => {
 
     expect(layout.stackedDisplay).toBe('block');
     expect(layout.stackedHeadDisplay).toBe('none');
-    expect(layout.stackedLabel).toMatch(/^"A"$|attr\(data-label\)/);
+    expect(layout.stackedLabel).toMatch(/^"Status"$|attr\(data-label\)/);
     expect(layout.stackedCellWidth).toBeGreaterThan(layout.stackedTableWidth * 0.9);
+    expect(layout.stackedPan).toBeLessThanOrEqual(1);
 
     expect(layout.gridDisplay).toBe('table-cell');
     expect(layout.gridLabel).toBe('none');

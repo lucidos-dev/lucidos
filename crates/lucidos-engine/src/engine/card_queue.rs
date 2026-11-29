@@ -1,13 +1,3 @@
-//! The *card queue*: posts a thread's queued cards one at a time.
-//!
-//! The EventBus records a card raised while another is open as a
-//! `UserQuestionQueued` (`event_bus::card_slot`). This consumer posts it once
-//! the slot is free. It watches every persisted event that can close a card,
-//! and at boot it sweeps every thread, so the queue lives in events alone.
-//!
-//! An agent permission prompt never queues, because it blocks a live call.
-//! Its site waits in memory for a free slot ([`post_permission_prompt`]).
-
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
@@ -28,11 +18,6 @@ use super::LucidosEngine;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The oldest waiting queued card on `$1` that may post now. While a turn
-/// runs, it skips a card that waits for the turn's end, so a card a live call
-/// holds for still posts. `turn_moved_on` is true for an agent card whose
-/// turn is over. An engine-raised request never reads so: it waits until it
-/// is posted.
 static OLDEST_QUEUED_CARD_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT q.payload->>'tool_use_id', q.payload, \
@@ -53,10 +38,6 @@ static OLDEST_QUEUED_CARD_SQL: std::sync::LazyLock<String> = std::sync::LazyLock
     )
 });
 
-/// Post the thread's oldest queued card if no card is open.
-///
-/// A queued agent card whose turn moved on is answered `Superseded` instead.
-/// That ends the agent's question walk, and the next queued card gets its turn.
 pub async fn release(engine: &Arc<LucidosEngine>, thread_id: Uuid) -> Result<(), BoxError> {
     loop {
         if open_card_exists(&mut *engine.pool().acquire().await?, thread_id).await? {
@@ -86,7 +67,7 @@ pub async fn release(engine: &Arc<LucidosEngine>, thread_id: Uuid) -> Result<(),
         }
         let meta = EventMeta::from_payload(&payload);
         let event = ThreadEvent::from_stored("UserQuestionQueued", payload)?.queued_into_asked();
-        // The bus drops a release that lost the slot to a concurrent card;
+        // INVARIANT: The bus drops a release that lost the slot to a concurrent card;
         // that card's close runs this again.
         engine
             .event_bus
@@ -100,7 +81,6 @@ pub async fn release(engine: &Arc<LucidosEngine>, thread_id: Uuid) -> Result<(),
     }
 }
 
-/// Run [`release`] on every thread holding a waiting queued card.
 pub async fn sweep(engine: &Arc<LucidosEngine>) {
     let threads = sqlx::query_scalar::<_, String>(&format!(
         "SELECT DISTINCT q.aggregate_id FROM events q WHERE {}",
@@ -126,7 +106,7 @@ async fn release_or_log(engine: &Arc<LucidosEngine>, thread_id: Uuid) {
     }
 }
 
-/// Wait until `thread_id` has no open card. It subscribes before it checks,
+/// INVARIANT: Wait until `thread_id` has no open card. It subscribes before it checks,
 /// so a card closed between the check and the wait still wakes it.
 pub async fn wait_for_free_slot(bus: &EventBus, thread_id: Uuid) -> Result<(), BoxError> {
     let mut rx = bus.subscribe();
@@ -145,7 +125,7 @@ pub async fn wait_for_free_slot(bus: &EventBus, thread_id: Uuid) -> Result<(), B
                         }
                     }
                 }
-                // A lag may have hidden the close, so check again.
+                // INVARIANT: A lag may have hidden the close, so check again.
                 Err(broadcast::error::RecvError::Lagged(_)) => break,
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err("the event bus closed".into())
@@ -156,15 +136,13 @@ pub async fn wait_for_free_slot(bus: &EventBus, thread_id: Uuid) -> Result<(), B
     Ok(())
 }
 
-/// What became of a prompt [`post_permission_prompt`] was asked to post.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PromptPost {
     Posted,
-    /// The cancel fired while the prompt waited for the slot. No card exists.
     Canceled,
 }
 
-/// Emit an agent permission prompt once the thread's card slot is free.
+/// INVARIANT: Emit an agent permission prompt once the thread's card slot is free.
 ///
 /// Validate refuses the emit with [`CardSlotTaken`] when a concurrent card
 /// took the slot first, and this waits again. `cancel` interrupts only the
@@ -200,7 +178,7 @@ pub async fn post_permission_prompt(
     }
 }
 
-/// Whether a persisted event of this type can close the thread's open card,
+/// INVARIANT: Whether a persisted event of this type can close the thread's open card,
 /// so a queued card may now post. A `UserQuestionQueued` counts too: the
 /// card it queued behind may have closed before this consumer saw it.
 pub(crate) fn may_close_a_card(event: &ThreadEvent) -> bool {
@@ -214,9 +192,6 @@ pub(crate) fn may_close_a_card(event: &ThreadEvent) -> bool {
         || ends_question_park(event_type)
 }
 
-/// Spawn the consumer: retire stale step cards, then sweep every thread once.
-/// It subscribes before the sweep, so a card closed during the sweep still
-/// wakes it.
 pub fn spawn(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
     let rx = engine.event_bus.subscribe();
     tokio::spawn(async move {
@@ -234,7 +209,6 @@ async fn watch(engine: &Arc<LucidosEngine>, rx: broadcast::Receiver<EmittedEvent
     while let Some(result) = stream.next().await {
         let emitted = match result {
             Ok(emitted) => emitted,
-            // A lag may have hidden a close, so check every thread.
             Err(BroadcastStreamRecvError::Lagged(n)) => {
                 log_legacy!("[CardQueue] Broadcast lagged by {n} events, sweeping every thread");
                 sweep(engine).await;
@@ -247,7 +221,6 @@ async fn watch(engine: &Arc<LucidosEngine>, rx: broadcast::Receiver<EmittedEvent
         else {
             continue;
         };
-        // The open-card predicate reads stored events only.
         let Some(seq) = emitted.seq else { continue };
         if let Err(e) =
             super::card_retirement::retire_unwanted_cards(engine, *thread_id, event).await

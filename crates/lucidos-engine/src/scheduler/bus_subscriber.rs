@@ -1,16 +1,3 @@
-//! The scheduler's `EventBus` subscriber, one `recv` result at a time.
-//!
-//! It keeps cron runners, the backup loop and the trigger-group registry in
-//! step with the bus, and fires `on_event` triggers. Each engine-side effect
-//! goes through [`SchedulerEffects`]. A test drives the real step with a
-//! recorder, so it reproduces a lag without timing.
-//!
-//! **A lag drops no work.** The lag arm re-arms cron runners, reloads the
-//! backup schedule and rebuilds the group registry from state. It then replays
-//! to the trigger matcher the rows that never reached this subscriber, through
-//! [`LagReplay`]. Each row carries the depth and emitting trigger its live
-//! frame had, so the replay decides as the live dispatch would have.
-
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -35,26 +22,17 @@ use crate::engine::thread_queue::ThreadQueueKind;
 use crate::engine::types::SharedEngine;
 use crate::triggers::{TriggerConfig, TriggerGroupEventRow, TriggerGroupProjection};
 
-/// Rows a replay reads per query.
 const REPLAY_PAGE: i64 = 500;
 
-/// The trigger registry, shared with the engine.
 pub(super) type TriggerConfigs = Arc<std::sync::RwLock<HashMap<String, TriggerConfig>>>;
 
-/// The trigger-group registry, shared with the engine.
 pub(super) type TriggerGroups = Arc<std::sync::RwLock<TriggerGroupProjection>>;
 
-/// What the subscriber asks of the engine.
 #[async_trait]
 pub(super) trait SchedulerEffects: Send + Sync {
-    /// Apply a trigger lifecycle event to the cron runners.
     async fn apply_trigger_lifecycle(&self, event_type: &str, trigger_id: &str);
-    /// Re-arm cron runners from the registry after a lag.
     async fn rearm_cron_after_lag(&self);
-    /// Re-arm the backup loop from the stored preferences.
     async fn reload_backup_schedule(&self);
-    /// Offer one event to the `on_event` trigger matcher, which leaves the
-    /// `excluded` triggers alone.
     async fn dispatch_trigger(
         &self,
         dispatch: &TriggerDispatch,
@@ -63,7 +41,6 @@ pub(super) trait SchedulerEffects: Send + Sync {
     );
 }
 
-/// [`SchedulerEffects`] on the running engine.
 pub(super) struct EngineEffects {
     pub(super) engine: SharedEngine,
     pub(super) pool: PgPool,
@@ -116,7 +93,6 @@ impl SchedulerEffects for EngineEffects {
     }
 }
 
-/// The subscriber's state between two `recv` calls.
 pub(super) struct BusSubscriber<E> {
     effects: E,
     bus: EventBus,
@@ -126,7 +102,7 @@ pub(super) struct BusSubscriber<E> {
 }
 
 impl<E: SchedulerEffects> BusSubscriber<E> {
-    /// Build the subscriber around the position its receiver opened with.
+    /// INVARIANT: Build the subscriber around the position its receiver opened with.
     pub(super) fn new(
         effects: E,
         bus: EventBus,
@@ -143,7 +119,6 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
         }
     }
 
-    /// Handle one `recv` result. `Break` once the bus has closed.
     pub(super) async fn step(
         &mut self,
         received: Result<EmittedEvent, RecvError>,
@@ -198,12 +173,10 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
                             });
                     }
                 }
-                // Re-arm the backup loop when the user's timezone changes, so
-                // the next fire is resolved in the new zone.
                 SystemEvent::TimezoneSet { .. } => {
                     self.effects.reload_backup_schedule().await;
                 }
-                // Re-arm when the backup schedule or provider changes via any
+                // INVARIANT: Re-arm when the backup schedule or provider changes via any
                 // write path: the agent's `set_preference` (the tool layer
                 // cannot reach the scheduler) or the HTTP handler. Idempotent
                 // with the handler's own direct call.
@@ -216,12 +189,11 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
                 _ => {}
             }
         }
-        // A replay already offered this one, and it arrived late from the
+        // INVARIANT: A replay already offered this one, and it arrived late from the
         // buffer. The state arms above are idempotent, so they ran anyway.
         if !first_sight {
             return;
         }
-        // Every trigger carrier, decided in one place. See `trigger_dispatch`.
         if let Some(dispatch) = trigger_dispatch(emitted) {
             self.effects
                 .dispatch_trigger(&dispatch, emitted.event_id, &HashSet::new())
@@ -229,8 +201,6 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
         }
     }
 
-    /// Merge persisted group state after missing subscriber events.
-    /// A failed read keeps the registry: stale beats empty.
     async fn refresh_trigger_groups(&self) {
         match load_trigger_groups(self.bus.pool()).await {
             Ok(groups) => self.trigger_groups.write().unwrap().merge(groups),
@@ -241,8 +211,6 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
         }
     }
 
-    /// Offer every missed row to the trigger matcher. A replay that fails part
-    /// way covers only the pages it offered, and the next lag reads the rest.
     async fn replay_missed_fires(&mut self) {
         let Some(window) = self.lag_replay.window(self.bus.pool()).await else {
             return;
@@ -268,8 +236,6 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
         }
     }
 
-    /// Offer the window's rows, page by page. `offered_through` ends at the
-    /// last sequence every row up to which was offered.
     async fn replay_window(
         &self,
         window: &ReplayWindow,
@@ -322,7 +288,6 @@ impl<E: SchedulerEffects> BusSubscriber<E> {
     }
 }
 
-/// Every event type an enabled trigger listens for.
 fn subscribed_event_types(trigger_configs: &TriggerConfigs) -> Vec<String> {
     let configs = trigger_configs.read().unwrap();
     let types: HashSet<&str> = configs
@@ -334,15 +299,12 @@ fn subscribed_event_types(trigger_configs: &TriggerConfigs) -> Vec<String> {
     types.into_iter().map(str::to_string).collect()
 }
 
-/// What a replay must not wake, read once per window.
 #[derive(Debug, Default)]
 struct ReplayExclusions {
-    /// Per source event, the triggers its live dispatch already fired. Every
+    /// INVARIANT: Per source event, the triggers its live dispatch already fired. Every
     /// event-trigger submit records a `ThreadQueued` row before it returns.
     fired: HashMap<Uuid, HashSet<String>>,
-    /// Per trigger, the sequence it was last created at.
     created: HashMap<String, i64>,
-    /// The triggers registered when the replay began.
     known: HashSet<String>,
 }
 
@@ -389,9 +351,6 @@ impl ReplayExclusions {
         Ok(exclusions)
     }
 
-    /// The triggers `row` must not wake: one that already fired for it, and
-    /// one that did not exist yet when it committed. That covers a trigger
-    /// created after the row, and one created while this replay runs.
     fn for_row(
         &self,
         row: &StoredTriggerCarrier,

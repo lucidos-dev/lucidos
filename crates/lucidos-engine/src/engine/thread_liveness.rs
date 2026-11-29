@@ -1,10 +1,3 @@
-//! *Thread liveness*: whether a thread is working, quiet, parked, owed a
-//! session, or at rest, as the engine reports it (ADR 0679).
-//!
-//! [`derive`] is the one definition. SQL gathers its facts, and every surface
-//! (agent tools, HTTP, SDK, CLI, the UI) reads the result rather than mapping
-//! a status and timestamps itself. Reading it writes nothing.
-
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -120,7 +113,7 @@ impl LivenessRow {
     }
 }
 
-/// One statement for any number of threads. The lists and the facts that
+/// INVARIANT: One statement for any number of threads. The lists and the facts that
 /// determine state share a snapshot.
 static LIVENESS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let pending = crate::engine::handoff_sql::pending_handoff_rows_sql(
@@ -172,7 +165,6 @@ static LIVENESS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     )
 });
 
-/// The liveness of each of `thread_ids` that has a summary row.
 pub async fn liveness_for_threads(
     pool: &PgPool,
     thread_ids: &[Uuid],
@@ -186,7 +178,6 @@ pub async fn liveness_for_threads(
         .await?;
     let mut result = HashMap::new();
     for row in rows {
-        // Admission accounts for the handoff's own Stop and pause exceptions.
         let successor = if row.handoff_pending {
             crate::engine::pending_handoff::successor_wake(pool, row.thread_id).await?
         } else {
@@ -196,8 +187,6 @@ pub async fn liveness_for_threads(
         let hold = match successor.and_then(|wake| wake.hold) {
             None => match derive(&facts) {
                 LivenessState::Waiting => turn_hold(pool, row.thread_id).await?,
-                // Only a hold on a thread parked on a question derives
-                // `held` before the wake holds are read.
                 LivenessState::Held => thread_hold(pool, row.thread_id)
                     .await?
                     .map(|hold| TurnHold::Hold(Box::new(hold))),
@@ -210,7 +199,6 @@ pub async fn liveness_for_threads(
     Ok(result)
 }
 
-/// The liveness of `thread_id`, or `None` when it has no summary row.
 pub async fn liveness_for_thread(
     pool: &PgPool,
     thread_id: Uuid,
@@ -220,9 +208,6 @@ pub async fn liveness_for_thread(
         .remove(&thread_id))
 }
 
-/// Fill `liveness` on summary rows an agent, the CLI or a script reads, with
-/// one batch query plus checks for wakes that may be held. A failed read
-/// leaves the rows without liveness.
 pub async fn attach<'a>(
     pool: &PgPool,
     summaries: impl IntoIterator<Item = &'a mut crate::core::store::ThreadSummary>,
@@ -246,8 +231,6 @@ pub async fn attach<'a>(
     }
 }
 
-/// [`liveness_for_thread`] for a header beside a thread-scoped read. A failed
-/// read logs and yields `None`, so the read itself still answers.
 pub async fn header(pool: &PgPool, thread_id: Option<Uuid>) -> Option<ThreadLiveness> {
     let thread_id = thread_id?;
     liveness_for_thread(pool, thread_id)
@@ -258,7 +241,7 @@ pub async fn header(pool: &PgPool, thread_id: Option<Uuid>) -> Option<ThreadLive
         })
 }
 
-/// Returns true iff `thread_summaries.status` is currently `'running'`.
+/// INVARIANT: Returns true iff `thread_summaries.status` is currently `'running'`.
 /// Best-effort gate — caller and a concurrent settler can still both pass
 /// this check before either's emit lands; treat as a duplicate-reducer,
 /// not a guarantee.

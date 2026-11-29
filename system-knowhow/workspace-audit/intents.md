@@ -24,6 +24,8 @@ Use `system-knowhow/glossary/core-terms-15.md` § Build deferral when checking a
 
 - **Thread assessments from old replies.** An intent asking about thread progress must read current liveness before a verdict.
   See `system-knowhow/glossary/core-terms-10.md` § Thread liveness; earlier replies are history.
+  A child waiting on an event hook card needs an owner answer in Blocked.
+  See [Event hooks](../event-hooks.md) for how the child resumes and reports back.
 
 Check intents that promise an external file read against the private paths rule in [Agent sandbox](../agent-sandbox.md).
 Only a device in the Lucidos shell can change those lists.

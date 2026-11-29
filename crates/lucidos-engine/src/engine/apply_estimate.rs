@@ -1,35 +1,22 @@
-//! How long an apply's slow phases usually take in this workspace, and when
-//! the phase in flight began. Design: `docs/plans/2026-09-27-apply-time-estimate.md`.
-//!
-//! Two phases run a whole coding-agent session, so they alone are worth an
-//! estimate: a hardening and a conflict resolution. A plain merge takes seconds.
-
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How far back a run can count.
 const WINDOW_DAYS: i32 = 90;
-/// A run's weight halves for every this many seconds of age, so the estimate
-/// follows the process as it gets faster.
 const HALF_LIFE_SECS: f64 = 14.0 * 86_400.0;
-/// Fewer runs than this give no estimate at all.
 const MIN_RUNS: usize = 5;
-/// A run longer than this sat parked, and measures the user, not the phase.
+/// INVARIANT: A run longer than this sat parked, and measures the user, not the phase.
 const MAX_RUN_SECS: f64 = 4.0 * 3_600.0;
-/// How long a computed estimate is served before a background refresh.
 const FRESH_FOR: Duration = Duration::from_secs(600);
 
 pub use crate::engine::thread_events::apply::{ApplyEstimates, PhaseEstimate};
 
-/// One completed phase run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PhaseRun {
     pub age_secs: f64,
     pub duration_secs: f64,
 }
 
-/// The recency-weighted median of `runs`, once enough of them count.
 pub(crate) fn estimate(runs: &[PhaseRun]) -> Option<PhaseEstimate> {
     let mut weighted: Vec<(f64, f64)> = runs
         .iter()
@@ -65,13 +52,9 @@ pub(crate) fn estimate(runs: &[PhaseRun]) -> Option<PhaseEstimate> {
 use crate::core::changes::open_hardening_starts;
 use crate::core::changes::{HARDENING_ENDS, HARDENING_START};
 
-/// The events that end a conflict resolution, the first counting as success.
-/// A second `MergeConflictDetected` restarts the resolution.
 const CONFLICT_ENDS: &str =
     "'ChangeApplied','ChangeApplyFailed','ChangeDiscarded','MergeConflictDetected'";
 
-/// Completed runs of both phases inside the window, as `(phase start event,
-/// run)`. A run counts only when it ended in success.
 async fn completed_runs(pool: &PgPool) -> sqlx::Result<Vec<(String, PhaseRun)>> {
     let rows: Vec<(String, f64, f64)> = sqlx::query_as(&format!(
         "SELECT s.event_type, \
@@ -108,7 +91,6 @@ async fn completed_runs(pool: &PgPool) -> sqlx::Result<Vec<(String, PhaseRun)>> 
         .collect())
 }
 
-/// Compute both estimates from the events table.
 pub(crate) async fn compute(pool: &PgPool) -> sqlx::Result<ApplyEstimates> {
     let runs = completed_runs(pool).await?;
     let of = |phase: &str| -> Vec<PhaseRun> {
@@ -123,7 +105,6 @@ pub(crate) async fn compute(pool: &PgPool) -> sqlx::Result<ApplyEstimates> {
     })
 }
 
-/// The last computed estimates, served stale while a refresh runs.
 #[derive(Default)]
 pub struct ApplyEstimateCache {
     state: Mutex<CacheState>,
@@ -136,7 +117,7 @@ struct CacheState {
 }
 
 impl ApplyEstimateCache {
-    /// The estimates to serve now. With none computed yet, they are computed
+    /// INVARIANT: The estimates to serve now. With none computed yet, they are computed
     /// inline and a failure goes to the caller. After that a stale value is
     /// served as it is and refreshed in the background, so a changes broadcast
     /// never waits on the history query.
@@ -165,8 +146,6 @@ impl ApplyEstimateCache {
         }
     }
 
-    /// Replace a stale value. This task has no caller to hand a failure to, so
-    /// it logs it and keeps serving the stale value, and the next read retries.
     async fn refresh_in_background(&self, pool: &PgPool) {
         let computed = compute(pool).await;
         let mut state = self.state.lock().expect("estimate cache");

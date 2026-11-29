@@ -1,4 +1,4 @@
-//! Claim a thread for one coding-agent run.
+//! INVARIANT: Claim a thread for one coding-agent run.
 //!
 //! The claim inserts the thread's `agent_sessions` entry in the lock hold that
 //! found the thread free. So the check and the claim are one step, and a second
@@ -26,47 +26,30 @@ use crate::engine::types::WithdrawInputRequest;
 use crate::engine::types::{AgentSession, AgentUserInput, SessionPhase};
 use crate::runtime::CodingAgent;
 
-/// Why a claim did not take the thread.
 #[derive(Debug)]
 pub enum ClaimRefused {
-    /// A run holds the thread and listens for input. The caller may route its
-    /// input to that run instead.
     LiveSession,
-    /// A run that is tearing down, or an apply, holds the thread. Wait until
-    /// `holder.closed()` resolves (it let go) or `phase_changed` fires (an
-    /// apply handed the thread to its merge session), then claim again.
     Held {
         holder: UnboundedSender<AgentUserInput>,
         phase_changed: Arc<Notify>,
     },
 }
 
-/// What a claim inserts the entry for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimFor {
-    /// A coding-agent run: the entry starts `Starting`.
     Run,
-    /// A Tier-2 apply: the entry is `Applying` until the apply lets go or
-    /// hands the thread to its merge session.
     Apply,
-    /// A *cache keep-alive* run. It starts `Starting` like a run, never waits
-    /// on a hold, and holds the thread against real input until it ends.
     KeepAlive,
 }
 
 impl ClaimFor {
-    /// Whether the claim records the brief handoff a session past its
-    /// *context ceiling* still owes, so the spawn becomes the successor. Only
-    /// a run does: a keep-alive must never wake the session it would end.
     pub fn settles_owed_handoff(self) -> bool {
         self == Self::Run
     }
 }
 
-/// What the claimed entry shares with the run that claimed it.
 pub struct ClaimedEntry {
     pub coding_agent: CodingAgent,
-    /// Identity of the entry: `same_channel` tells it from a replacement.
     pub msg_tx: UnboundedSender<AgentUserInput>,
     pub msg_rx: UnboundedReceiver<AgentUserInput>,
     pub withdraw_rx: UnboundedReceiver<WithdrawInputRequest>,
@@ -84,16 +67,10 @@ pub struct ClaimedEntry {
     pub question_flushes: Arc<crate::engine::question_flushes::QuestionFlushes>,
 }
 
-/// Whether `session`'s run still holds its thread. The receiver lives exactly
-/// as long as the run does, so this needs no cleanup to have run.
 pub fn holds_thread(session: &AgentSession) -> bool {
     !session.msg_tx.is_closed()
 }
 
-/// Claim `thread_id` under the caller's `agent_sessions` lock, or say who
-/// holds it. An entry whose run has let go is replaced. Its model, effort and
-/// command lists carry over, so the picker reads them until the next spawn
-/// resolves its own rung.
 pub fn claim_thread_for(
     sessions: &mut HashMap<Uuid, AgentSession>,
     thread_id: Uuid,
@@ -148,6 +125,7 @@ pub fn claim_thread_for(
     sessions.insert(
         thread_id,
         AgentSession {
+            sign_in_context: None,
             execution_sandbox: None,
             msg_tx: entry.msg_tx.clone(),
             is_waiting: false,
@@ -155,6 +133,7 @@ pub fn claim_thread_for(
             cancel_actor: None,
             redirect_cause: None,
             redirect_followup_pending: false,
+            respawn_after_sign_in: false,
             stop: entry.stop.clone(),
             interrupt: entry.interrupt.clone(),
             idle_notify: entry.idle_notify.clone(),
@@ -189,7 +168,10 @@ pub fn claim_thread_for(
             tools_in_flight: entry.tools_in_flight.clone(),
             question_flushes: entry.question_flushes.clone(),
             coding_agent,
-            can_steer: coding_agent == CodingAgent::ClaudeCode,
+            can_steer: match coding_agent {
+                CodingAgent::ClaudeCode | CodingAgent::Pi => true,
+                CodingAgent::Codex => false,
+            },
             agent_cancel: entry.agent_cancel.clone(),
             keep_alive: purpose == ClaimFor::KeepAlive,
         },
@@ -197,8 +179,6 @@ pub fn claim_thread_for(
     Ok(entry)
 }
 
-/// Flip an apply's `Applying` entry to `Starting`, under the caller's lock,
-/// and wake the spawns waiting on it.
 pub fn hand_hold_to_run(
     sessions: &mut HashMap<Uuid, AgentSession>,
     thread_id: Uuid,
@@ -215,10 +195,6 @@ pub fn hand_hold_to_run(
     }
 }
 
-/// Put the model and effort a request picked on its claimed entry, under the
-/// caller's lock. The commands API reads the entry from the claim on, so the
-/// pick shows while the spawn is still starting. A pick the request left out
-/// keeps the claim's carry-over.
 pub fn name_requested_settings(
     sessions: &mut HashMap<Uuid, AgentSession>,
     thread_id: Uuid,
@@ -240,20 +216,15 @@ pub fn name_requested_settings(
     }
 }
 
-/// A thread claimed for one run. `run_direct_agent` takes it by value, so no
-/// spawn can start without one.
 pub struct SpawnClaim {
     pub thread_id: Uuid,
     pub entry: ClaimedEntry,
-    /// Reaps the entry when the claim is dropped before its run lets go.
     pub entry_guard: super::session_entry_guard::SessionEntryGuard,
-    /// Re-submits the follow-ups the run never read. Weak, because the claim
-    /// lives inside a run future the engine outlives.
     engine: std::sync::Weak<crate::engine::LucidosEngine>,
 }
 
 impl crate::engine::LucidosEngine {
-    /// Claim `thread_id` for a coding-agent run. `None` means a live run holds
+    /// INVARIANT: Claim `thread_id` for a coding-agent run. `None` means a live run holds
     /// the thread, so the caller routes to it or refuses. A run that is tearing
     /// down is waited out, because its worktree work is not done yet.
     pub async fn claim_thread_for_spawn(
@@ -265,8 +236,6 @@ impl crate::engine::LucidosEngine {
             .await
     }
 
-    /// Claim for a *cache keep-alive*. `None` when a live run or a hold has
-    /// the thread: a keep-alive skips its beat rather than wait on either.
     pub async fn claim_thread_for_keep_alive(
         &self,
         thread_id: Uuid,
@@ -275,7 +244,6 @@ impl crate::engine::LucidosEngine {
             .await
     }
 
-    /// [`name_requested_settings`] for `claim`, taking the lock.
     pub async fn name_requested_settings(
         &self,
         claim: &SpawnClaim,
@@ -291,9 +259,6 @@ impl crate::engine::LucidosEngine {
         );
     }
 
-    /// Turn an apply's hold into the claim of the merge session it hands the
-    /// thread to, in one lock hold. Spawns waiting on the hold wake and find a
-    /// live run, so a follow-up routes to the merge session.
     pub async fn hand_apply_hold_to_run(&self, hold: SpawnClaim) -> SpawnClaim {
         hand_hold_to_run(
             &mut *self.agent_sessions.lock().await,
@@ -303,9 +268,6 @@ impl crate::engine::LucidosEngine {
         hold
     }
 
-    /// Hold `thread_id` while a Tier-2 apply or a late Discard resets its
-    /// worktree. `None` means a live run holds the thread, whose worktree must
-    /// not be reset.
     pub async fn hold_thread_for_worktree_reset(
         &self,
         thread_id: Uuid,
@@ -320,8 +282,6 @@ impl crate::engine::LucidosEngine {
         requested_coding_agent: Option<CodingAgent>,
         purpose: ClaimFor,
     ) -> Result<Option<SpawnClaim>, Box<dyn std::error::Error + Send + Sync>> {
-        // Read only when the thread is free: a follow-up that routes to a live
-        // run, or waits on one, never needs the backend.
         let mut coding_agent = None;
         loop {
             let mut sessions = self.agent_sessions.lock().await;
@@ -330,17 +290,19 @@ impl crate::engine::LucidosEngine {
                 Some(agent) => agent,
                 None if free => {
                     drop(sessions);
-                    // Before the backend: the handoff names the successor's.
+                    // INVARIANT: Before the backend: the handoff names the successor's.
                     if purpose.settles_owed_handoff() {
                         self.settle_owed_ceiling_handoff(thread_id).await;
                     }
-                    coding_agent = Some(
+                    let resolved =
                         resolve_thread_coding_agent(self.pool(), thread_id, requested_coding_agent)
-                            .await?,
-                    );
+                            .await?;
+                    if purpose != ClaimFor::Apply {
+                        self.coding_agent_runtime(resolved)?;
+                    }
+                    coding_agent = Some(resolved);
                     continue;
                 }
-                // Not used: a held thread refuses before the insert.
                 None => CodingAgent::ClaudeCode,
             };
             let claimed = claim_thread_for(&mut sessions, thread_id, agent, purpose);
@@ -372,7 +334,7 @@ impl crate::engine::LucidosEngine {
                     holder,
                     phase_changed,
                 }) => {
-                    // Registered under the lock, so a hand-off cannot slip by.
+                    // INVARIANT: Registered under the lock, so a hand-off cannot slip by.
                     let handed_off = phase_changed.notified_owned();
                     drop(sessions);
                     tokio::select! {
@@ -386,8 +348,6 @@ impl crate::engine::LucidosEngine {
 }
 
 impl crate::engine::LucidosEngine {
-    /// Claim for an engine-made run (a merge, hardening), which has no input to
-    /// route to a live run. A live run on the thread refuses it.
     pub async fn claim_thread_or_refuse(
         &self,
         thread_id: Uuid,
@@ -397,9 +357,6 @@ impl crate::engine::LucidosEngine {
             .ok_or_else(|| crate::engine::continuation_reason::AGENT_ALREADY_RUNNING_ERROR.into())
     }
 
-    /// Queue `input` for the live run that holds `thread_id`. It reads it as
-    /// a follow-up: now when idle, after its first prompt when starting, and
-    /// at its next turn boundary when mid-turn. `false` when no run takes it.
     pub async fn route_to_live_run(&self, thread_id: Uuid, input: AgentUserInput) -> bool {
         let sessions = self.agent_sessions.lock().await;
         sessions
@@ -410,11 +367,8 @@ impl crate::engine::LucidosEngine {
 }
 
 impl Drop for SpawnClaim {
-    /// A follow-up can reach the claim while its run starts, and the run can
-    /// end before it reads it: an early error, a Stop, a stale resume. Every
-    /// such exit hands the follow-up to the orphan chain, so it is answered.
     fn drop(&mut self) {
-        // Closed first, so no send lands after the drain and is lost. A closed
+        // INVARIANT: Closed first, so no send lands after the drain and is lost. A closed
         // receiver also reads as "let go" to every claim and fast path.
         self.entry.msg_rx.close();
         let leftovers = super::session_follow_ups::lost_followups_to_orphans(
@@ -434,7 +388,7 @@ impl Drop for SpawnClaim {
     }
 }
 
-/// The backend a thread runs on. Only a thread's FIRST session honours the
+/// INVARIANT: The backend a thread runs on. Only a thread's FIRST session honours the
 /// request. A *successor session* runs on the backend its handoff named.
 /// Otherwise the stored `thread_summaries.coding_agent` wins: a new backend
 /// would have no session to resume and would lose all context.
@@ -454,7 +408,7 @@ pub async fn resolve_thread_coding_agent(
             .flatten();
     Ok(match stored {
         Some(s) => {
-            let stored_agent = CodingAgent::parse(&s);
+            let stored_agent = CodingAgent::parse_stored(Some(&s))?;
             if requested.is_some_and(|req| req != stored_agent) {
                 log_legacy!(
                     "[AgentSession] thread {} is locked to {:?} — ignoring requested backend {:?}",
@@ -465,6 +419,55 @@ pub async fn resolve_thread_coding_agent(
             }
             stored_agent
         }
-        None => requested.unwrap_or(CodingAgent::ClaudeCode),
+        None => requested.unwrap_or(CodingAgent::LEGACY_DEFAULT),
     })
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn backend_resolution_distinguishes_an_absent_backend_from_an_unknown_one() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let thread_id = Uuid::new_v4();
+
+        assert_eq!(
+            engine.thread_coding_agent(thread_id).await.unwrap(),
+            CodingAgent::ClaudeCode
+        );
+        assert_eq!(
+            resolve_thread_coding_agent(&pool, thread_id, None)
+                .await
+                .unwrap(),
+            CodingAgent::ClaudeCode
+        );
+        sqlx::query(
+            "INSERT INTO thread_summaries
+             (thread_id, title, source, coding_agent, message_count, last_activity, has_response, is_saved)
+             VALUES ($1, 't', 'claude_code', 'pi-next', 1, NOW(), FALSE, FALSE)"
+        )
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(engine
+            .thread_coding_agent(thread_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pi-next"));
+        assert!(
+            resolve_thread_coding_agent(&pool, thread_id, Some(CodingAgent::ClaudeCode))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("pi-next")
+        );
+        drop(engine);
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
 }

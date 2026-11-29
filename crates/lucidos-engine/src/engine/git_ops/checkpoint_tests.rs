@@ -1,13 +1,3 @@
-//! Tests for the command checkpoint pair (ADR 0002, Phase 4 and the 2026-08-06
-//! addendum).
-//!
-//! The load-bearing ones are the four that keep undo from eating something it
-//! must not: `undo_removes_only_what_the_command_created`,
-//! `a_created_file_edited_since_the_command_is_kept` (and its symlink twin
-//! `a_created_symlink_repointed_since_the_command_is_kept`),
-//! `an_unanswerable_comparison_removes_nothing`, and
-//! `safe_repo_path_refuses_anything_outside_the_workspace`.
-
 use super::*;
 use std::fs;
 
@@ -21,8 +11,6 @@ async fn git(args: &[&str], dir: &Path) {
     );
 }
 
-/// A checkpoint id of its own. The temp index path is keyed by the id in the
-/// shared OS temp dir. A fixed id collides with other runs on the host.
 fn fresh_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -33,7 +21,6 @@ async fn init_repo(root: &Path) {
     git(&["config", "user.name", "Test"], root).await;
 }
 
-/// The whole undo, as the engine performs it.
 async fn undo(root: &Path, id: &str) -> u32 {
     revert_command_effects(root, id).await.unwrap()
 }
@@ -48,14 +35,11 @@ async fn checkpoint_restores_deleted_overwritten_and_untracked() {
     fs::write(root.join("data/artifacts/del.txt"), "deleteme").unwrap();
     git(&["add", "-A"], root).await;
     git(&["commit", "-m", "init"], root).await;
-    // An uncommitted (untracked) file present at checkpoint time must also be
-    // captured: a reversible command could delete it.
     fs::write(root.join("data/artifacts/untracked.txt"), "untracked").unwrap();
 
     let id = &fresh_id();
     create_command_checkpoint(root, id).await.unwrap();
 
-    // The "reversible" command: delete one, overwrite another, create a new.
     fs::remove_file(root.join("data/artifacts/del.txt")).unwrap();
     fs::write(root.join("data/artifacts/keep.txt"), "CLOBBERED").unwrap();
     fs::remove_file(root.join("data/artifacts/untracked.txt")).unwrap();
@@ -69,7 +53,6 @@ async fn checkpoint_restores_deleted_overwritten_and_untracked() {
 
     assert_eq!(undo(root, id).await, 1);
 
-    // Deleted file restored, overwrite reverted, untracked file restored.
     assert_eq!(
         fs::read_to_string(root.join("data/artifacts/del.txt")).unwrap(),
         "deleteme"
@@ -82,10 +65,8 @@ async fn checkpoint_restores_deleted_overwritten_and_untracked() {
         fs::read_to_string(root.join("data/artifacts/untracked.txt")).unwrap(),
         "untracked"
     );
-    // The 2026-08-06 change: a file the command created is now removed too.
     assert!(!root.join("data/artifacts/new.txt").exists());
 
-    // The snapshot left the repo's real HEAD untouched (commit still "init").
     let head_subject = git_cmd(&["log", "-1", "--format=%s"], root).await.unwrap();
     assert_eq!(
         String::from_utf8_lossy(&head_subject.stdout).trim(),
@@ -93,7 +74,6 @@ async fn checkpoint_restores_deleted_overwritten_and_untracked() {
         "checkpoint must not have moved HEAD"
     );
 
-    // The refs survive the undo: the card's diff viewer still reads them.
     assert!(diff_checkpoint_effects(root, id).await.unwrap().is_some());
 }
 
@@ -111,8 +91,6 @@ async fn undo_removes_only_what_the_command_created() {
     fs::write(root.join("by-command.txt"), "from the command").unwrap();
     create_command_post_image(root, id).await.unwrap();
 
-    // Everything below happens AFTER the command returned, so none of it is in
-    // the pre/post diff and none of it may be touched.
     fs::write(root.join("later.txt"), "written by something else").unwrap();
     fs::create_dir_all(root.join("later-dir")).unwrap();
     fs::write(root.join("later-dir/x.txt"), "also later").unwrap();
@@ -124,8 +102,6 @@ async fn undo_removes_only_what_the_command_created() {
     assert!(root.join("seed.txt").exists());
 }
 
-/// The pre image is a snapshot of the whole tree. Undo may put back only what
-/// the command itself deleted or overwrote, and never a later edit elsewhere.
 #[tokio::test]
 async fn undo_restores_only_what_the_command_deleted_or_overwrote() {
     let tmp = tempfile::tempdir().unwrap();
@@ -143,7 +119,6 @@ async fn undo_restores_only_what_the_command_deleted_or_overwrote() {
     fs::write(root.join("overwritten.txt"), "clobbered").unwrap();
     create_command_post_image(root, id).await.unwrap();
 
-    // Later work the command never touched.
     fs::write(root.join("unrelated.txt"), "v2, edited after the command").unwrap();
 
     undo(root, id).await;
@@ -162,7 +137,6 @@ async fn undo_restores_only_what_the_command_deleted_or_overwrote() {
     );
 }
 
-/// The restore half keeps a later edit exactly as the removal half does.
 #[tokio::test]
 async fn an_overwritten_file_edited_again_or_a_deleted_file_recreated_is_kept() {
     let tmp = tempfile::tempdir().unwrap();
@@ -193,7 +167,6 @@ async fn an_overwritten_file_edited_again_or_a_deleted_file_recreated_is_kept() 
     );
 }
 
-/// A command that deleted a whole directory gets it back, parents included.
 #[tokio::test]
 async fn undo_restores_a_deleted_directory_tree() {
     let tmp = tempfile::tempdir().unwrap();
@@ -221,8 +194,6 @@ async fn undo_restores_a_deleted_directory_tree() {
     );
 }
 
-/// The command replaced a directory with a file of the same name. Undo
-/// removes the file before it restores, so the directory's contents come back.
 #[tokio::test]
 async fn undo_puts_back_a_directory_the_command_replaced_with_a_file() {
     let tmp = tempfile::tempdir().unwrap();
@@ -246,7 +217,6 @@ async fn undo_puts_back_a_directory_the_command_replaced_with_a_file() {
     );
 }
 
-/// The reverse swap: a file replaced by a directory of the same name.
 #[tokio::test]
 async fn undo_puts_back_a_file_the_command_replaced_with_a_directory() {
     let tmp = tempfile::tempdir().unwrap();
@@ -282,7 +252,6 @@ async fn a_created_file_edited_since_the_command_is_kept() {
     fs::write(root.join("report.md"), "generated").unwrap();
     create_command_post_image(root, id).await.unwrap();
 
-    // The user edited the file the step produced. Undo must not eat that work.
     fs::write(root.join("report.md"), "generated, then edited by hand").unwrap();
 
     assert_eq!(undo(root, id).await, 0);
@@ -304,17 +273,14 @@ async fn removing_created_files_prunes_only_directories_it_emptied() {
 
     let id = &fresh_id();
     create_command_checkpoint(root, id).await.unwrap();
-    // One brand-new directory tree, and one file dropped into an existing one.
     fs::create_dir_all(root.join("data/artifacts/plugins")).unwrap();
     fs::write(root.join("data/artifacts/plugins/app.zip"), "zip").unwrap();
     fs::write(root.join("data/keep/added.txt"), "added").unwrap();
     create_command_post_image(root, id).await.unwrap();
 
     assert_eq!(undo(root, id).await, 2);
-    // The directories the command created are gone with their contents …
     assert!(!root.join("data/artifacts/plugins").exists());
     assert!(!root.join("data/artifacts").exists());
-    // … and one that still holds a pre-existing file survives.
     assert!(root.join("data/keep/existing.txt").exists());
     assert!(root.join("data").exists());
 }
@@ -332,8 +298,6 @@ async fn a_command_touching_only_ignored_paths_has_no_effects() {
 
     let id = &fresh_id();
     create_command_checkpoint(root, id).await.unwrap();
-    // The reported case: an rmtree of a gitignored staging directory. The
-    // snapshot never captured it, so undo could restore nothing.
     fs::remove_dir_all(root.join(".lucidos/tmp/stage")).unwrap();
     create_command_post_image(root, id).await.unwrap();
 
@@ -344,18 +308,12 @@ async fn a_command_touching_only_ignored_paths_has_no_effects() {
     );
 }
 
-/// The guard that stands between a path out of the checkpoint diff and a
-/// `remove_file`. Tested directly rather than through `remove_created_files`,
-/// because the comparison step there refuses first for any path git did not
-/// report, which would make the whole thing pass without the guard existing.
 #[test]
 fn safe_repo_path_refuses_anything_outside_the_workspace() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("ws");
     fs::create_dir_all(root.join("data")).unwrap();
     fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
-    // A symlink inside the workspace pointing out of it: a lexical prefix check
-    // would let a path under it through.
     std::os::unix::fs::symlink(tmp.path().join("elsewhere"), root.join("link")).unwrap();
 
     assert!(safe_repo_path(&root, "data/ours.txt").is_some());
@@ -367,9 +325,6 @@ fn safe_repo_path_refuses_anything_outside_the_workspace() {
     }
 }
 
-/// A comparison that cannot be made removes nothing. The pre image is still a
-/// valid restore point, so undo's first half stands; its second half declines
-/// rather than guessing, because guessing wrong here deletes user data.
 #[tokio::test]
 async fn an_unanswerable_comparison_removes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
@@ -385,10 +340,6 @@ async fn an_unanswerable_comparison_removes_nothing() {
     assert!(root.join("kept.txt").exists());
 }
 
-/// Symlinks, which a blob-sha comparison gets wrong in both directions: git
-/// stores the link target path as the blob, while hashing the path follows the
-/// link and reads the target file, and a dangling link does not open at all.
-/// Both used to survive an undo that was supposed to remove them.
 #[tokio::test]
 async fn undo_removes_a_created_symlink_dangling_or_not() {
     let tmp = tempfile::tempdir().unwrap();
@@ -410,15 +361,12 @@ async fn undo_removes_a_created_symlink_dangling_or_not() {
     assert_eq!(undo(root, id).await, 2);
     assert!(std::fs::symlink_metadata(root.join("live-link")).is_err());
     assert!(std::fs::symlink_metadata(root.join("dangling-link")).is_err());
-    // Removing the link must not touch what it pointed at.
     assert_eq!(
         fs::read_to_string(root.join("real.txt")).unwrap(),
         "target content"
     );
 }
 
-/// The other half of the symlink case: a link the user has since re-pointed is
-/// their edit, and undo keeps it exactly as it keeps an edited regular file.
 #[tokio::test]
 async fn a_created_symlink_repointed_since_the_command_is_kept() {
     let tmp = tempfile::tempdir().unwrap();
@@ -446,8 +394,6 @@ async fn a_created_symlink_repointed_since_the_command_is_kept() {
 
 #[tokio::test]
 async fn effects_are_unavailable_without_a_post_image() {
-    // Every checkpoint written before 2026-08-06 is this shape: a pre ref and
-    // nothing else. Undo must degrade to restore-only rather than error.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     init_repo(root).await;
@@ -479,8 +425,6 @@ async fn restore_missing_checkpoint_errors() {
 
 #[tokio::test]
 async fn checkpoint_in_repo_without_head_is_parentless() {
-    // A freshly-initialized repo with no commit still snapshots (parentless
-    // commit): the guard shouldn't fail on a brand-new workspace.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     init_repo(root).await;
@@ -510,8 +454,6 @@ async fn retention_reclaims_only_pairs_past_the_window() {
         create_command_checkpoint(root, id).await.unwrap();
         create_command_post_image(root, id).await.unwrap();
     }
-    // Backdate the old pair's pre image by rewriting its commit with an
-    // explicit committer date; the sweep reads exactly that field.
     let tree = git_cmd(
         &[
             "rev-parse",
@@ -558,7 +500,6 @@ async fn retention_reclaims_only_pairs_past_the_window() {
             .is_some(),
         "a pair inside the window survives"
     );
-    // The sweep is scoped to the checkpoint namespaces; ordinary refs stand.
     let head = git_cmd(&["rev-parse", "--verify", "refs/heads/main"], root)
         .await
         .unwrap();
@@ -583,8 +524,6 @@ fn parse_diff_tree_classifies_each_status() {
 
 #[test]
 fn parse_diff_tree_skips_malformed_records() {
-    // A truncated record, and a created path that is not valid UTF-8. Neither
-    // may take the parse down or produce a path that would not resolve.
     let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
     let zeros = "0".repeat(40);
     let mut out: Vec<u8> = Vec::new();

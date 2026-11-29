@@ -51,17 +51,21 @@ lucidos.events.query(params?: EventQuery): Promise<LucidosEvent[]>
 
 `query` masks every payload against the credentials stored now, so a value a stored credential holds comes back as `[REDACTED]`. When the mask cannot load them, the call fails with a 500 rather than returning raw rows.
 
+Pass up to 100 names in `event_types` or UUIDs in `thread_ids`. Use each batch in place of its single filter. Passing both forms returns HTTP 400. The limit and cursor apply to the combined result.
+
 ### Types
 
 ```ts
 interface EventQuery {
   event_type?: string;
+  event_types?: string[];
   since?: string;             // ISO 8601
   until?: string;             // ISO 8601
   limit?: number;             // default 100, clamped to 1..1000
   before_event_id?: string;   // walk backward from this event, exclusive
   after_event_id?: string;    // tail-follow forward from this event, exclusive
   thread_id?: string;         // restrict to one thread
+  thread_ids?: string[];
   event_id?: string;          // resolve ONE event by id; uuid or 'evt-<32 hex>'
 }
 
@@ -259,6 +263,7 @@ The engine already holds credentials and routing for every model provider in the
 - **Every default base already includes `/v1`.** Send `/models`, never `/v1/models`, which doubles the segment and answers 404. A `local` base you configure yourself may lack it.
 - **`opencode-free` has no proxy.** The keyless free tier serves chat only, and an app must not build on an anonymous endpoint that can vanish without notice (ADR 0104).
 - **`chatgpt-plan` has no proxy.** Apps and scripts never spend the user's ChatGPT plan (ADR 0636). The `openai` proxy always uses the API key.
+- **`github-copilot` has no proxy.** Apps and scripts never spend the user's GitHub Copilot subscription.
 - **`claude-gateway` shares the engine's sign-in.** Configure and sign in under Settings → Providers.
   Send `/messages` with the normal Anthropic body: `model`, `max_tokens`, and `messages`; `stream: true` is supported.
   Choose a model served to your account. The engine resolves listed snapshots and enforces managed model policy.

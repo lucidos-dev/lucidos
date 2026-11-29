@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use lucidos_gateway_constants::{is_valid_workspace_id, REMOTE_ROUTE_SEPARATOR};
+use lucidos_gateway_stamp::workspace_operation::{ACK_SPAWN_WORKSPACE, HEADER_SPAWN_WORKSPACE};
 
 use crate::http::ConnectRetry;
 use crate::workspace::{read_ports, BoxError};
@@ -33,6 +37,20 @@ fn models_offering(menu: &str, effort: &str) -> Option<Vec<String>> {
 enum SpawnDestination {
     Direct(PathBuf),
     Routed(crate::routing::Selection),
+}
+
+fn parse_hook_args(args: &[String]) -> Result<BTreeMap<String, String>, BoxError> {
+    let mut parsed = BTreeMap::new();
+    for arg in args {
+        let (name, value) = arg
+            .split_once('=')
+            .filter(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
+            .ok_or("--hook-arg requires NAME=VALUE with a nonblank name and value")?;
+        if parsed.insert(name.to_string(), value.to_string()).is_some() {
+            return Err(format!("--hook-arg repeats the name '{name}'").into());
+        }
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
@@ -79,6 +97,7 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
 
     require_input(&args.message, &args.images)?;
     let images = inline_images(&args.images)?;
+    let hook_args = parse_hook_args(&args.hook_args)?;
 
     let wants_route =
         args.via.is_some() || (!Path::new(&args.to).is_absolute() && args.to.contains('@'));
@@ -156,6 +175,9 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
     if let Some(ref t) = args.title {
         obj.insert("title".into(), t.clone().into());
     }
+    if !hook_args.is_empty() {
+        obj.insert("hook_args".into(), serde_json::to_value(hook_args)?);
+    }
     if !images.is_empty() {
         obj.insert("images".into(), images.into());
     }
@@ -229,12 +251,26 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
             if value["thread_id"].as_str() != Some(&thread_id) {
                 return Err(format!("The target acknowledged a different thread. The spawn was not retried. Requested thread: {thread_id}. Inspect it through the same gateway before retrying.").into());
             }
+            let pairing = args
+                .to
+                .split_once(REMOTE_ROUTE_SEPARATOR)
+                .map(|(_, pairing)| pairing);
+            let link = spawn_thread_link(
+                &target_basename,
+                pairing,
+                value[ACK_SPAWN_WORKSPACE].as_str(),
+                &thread_id,
+            );
             let mut result = serde_json::json!({
                 "title": spawn_title(args.title.as_deref(), &args.message),
                 "thread_id": thread_id,
                 "via": route.via,
                 "to": args.to,
+                "link": link,
             });
+            if link.is_none() {
+                eprintln!("{SPAWN_LINK_UNAVAILABLE}");
+            }
             if let Some(start) = value.get("remote_start") {
                 result["remote_start"] = start.clone();
             }
@@ -251,28 +287,48 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
     } else {
         &ports_proto
     };
+    let target_origin = lucidos_local_token::client::engine_origin(scheme, api_port);
     let client = crate::http::client()?;
     let through_gateway = if through_own_engine {
         post_through_own_engine(&client, &target_basename, &body)?
     } else {
         GatewaySpawn::Direct(None)
     };
+    let mut unverified_note = None;
+    let mut pairing_hint = String::new();
     let through_gateway = match through_gateway {
-        GatewaySpawn::Answer(status, text) => Some((status, text)),
+        GatewaySpawn::Answer(status, text, workspace) => Some((status, text, workspace)),
         GatewaySpawn::Direct(reason) => {
             if through_own_engine {
-                eprintln!(
-                    "{}",
-                    unverified_spawn_note(&target_basename, reason.as_deref().unwrap_or_default())
-                );
+                let reason = reason.unwrap_or_default();
+                let not_here =
+                    reason == lucidos_gateway_stamp::REASON_WORKSPACE_NOT_ON_THIS_GATEWAY;
+                let outgoing = not_here
+                    .then(|| {
+                        crate::workspace::resolve_from_env()
+                            .and_then(|ws| crate::routing::outgoing_pairings(&ws))
+                            .ok()
+                    })
+                    .flatten();
+                if not_here {
+                    pairing_hint = format!(
+                        "\n\n{}",
+                        not_on_this_gateway_cause(&target_basename, outgoing.as_deref())
+                    );
+                }
+                unverified_note = Some(unverified_spawn_note(
+                    &target_basename,
+                    &reason,
+                    outgoing.as_deref(),
+                ));
             }
             None
         }
     };
-    let (status, text) = match through_gateway {
+    let (status, text, workspace) = match through_gateway {
         Some(answer) => answer,
         None => {
-            let url = format!("{}://localhost:{}/api/v1/chat/stream", scheme, api_port);
+            let url = format!("{target_origin}/api/v1/chat/stream");
             let start = std::time::Instant::now();
             let resp = client
                 .post(&url)
@@ -285,10 +341,12 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
                     if proto_assumed && !args.insecure_http {
                         msg.push_str(&crate::workspace::assumed_proto_note(&target_ports));
                     }
+                    msg.push_str(&pairing_hint);
                     msg
                 })?;
             let status = resp.status();
-            (status, resp.text().unwrap_or_default())
+            let workspace = spawn_workspace(resp.headers());
+            (status, resp.text().unwrap_or_default(), workspace)
         }
     };
     if !status.is_success() {
@@ -297,7 +355,7 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
         let ladder = off_ladder
             .then(|| {
                 crate::intelligence_ladder::render_for_refusal(
-                    &format!("{scheme}://localhost:{api_port}"),
+                    &target_origin,
                     Some(&target_basename),
                     selected_coding_agent.map(crate::CliCodingAgent::as_wire),
                 )
@@ -305,16 +363,26 @@ pub(crate) fn run(args: SpawnThreadArgs) -> Result<(), BoxError> {
             .flatten()
             .map(|ladder| format!("\n\n{ladder}"))
             .unwrap_or_default();
-        return Err(format!("spawn-thread failed: HTTP {}: {}{}", status, text, ladder).into());
+        return Err(
+            format!("spawn-thread failed: HTTP {status}: {text}{ladder}{pairing_hint}").into(),
+        );
+    }
+    if let Some(note) = unverified_note {
+        eprintln!("{note}");
     }
 
     let label = link_label(args.title.as_deref(), &args.message);
-    println!("[{}](thread:{}/{})", label, target_basename, thread_id);
+    if let Some(link) = spawn_thread_link(&target_basename, None, workspace.as_deref(), &thread_id)
+    {
+        println!("[{label}]({link})");
+    } else {
+        println!("Spawn accepted for {label} ({thread_id}). {SPAWN_LINK_UNAVAILABLE}");
+    }
     Ok(())
 }
 
 enum GatewaySpawn {
-    Answer(reqwest::StatusCode, String),
+    Answer(reqwest::StatusCode, String, Option<String>),
     Direct(Option<String>),
 }
 
@@ -337,6 +405,7 @@ fn post_through_own_engine(
         .send_with_connect_retry()
         .map_err(|e| crate::http::format_request_error("POST", &url, &e, start.elapsed()))?;
     let status = resp.status();
+    let workspace = spawn_workspace(resp.headers());
     let text = resp.text().unwrap_or_default();
     if hands_the_call_back(status, &text) {
         let answer: serde_json::Value = serde_json::from_str(&text)?;
@@ -344,17 +413,43 @@ fn post_through_own_engine(
             answer["reason"].as_str().unwrap_or_default().to_string(),
         )))
     } else {
-        Ok(GatewaySpawn::Answer(status, text))
+        Ok(GatewaySpawn::Answer(status, text, workspace))
     }
 }
 
-fn unverified_spawn_note(target: &str, reason: &str) -> String {
+const PAIR_STEPS: &str = "In the target's Lucidos, open Settings → Access → Pair a gateway. \
+     Then add it as a remote gateway here.";
+
+fn not_on_this_gateway_cause(target: &str, outgoing: Option<&[String]>) -> String {
+    match outgoing {
+        Some([]) => format!(
+            "No gateway this one reaches by name serves \"{target}\", and this gateway has \
+             no outgoing pairing. {PAIR_STEPS}"
+        ),
+        Some(pairings) => {
+            let routes = pairings
+                .iter()
+                .map(|pairing| format!("--to {target}@{pairing}"))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            format!(
+                "No gateway serves \"{target}\" by that name or path. This gateway has \
+                 outgoing pairings: {}. If \"{target}\" is on one of them, spawn through it \
+                 with {routes}, which the target can verify.",
+                pairings.join(", ")
+            )
+        }
+        None => format!(
+            "No gateway serves \"{target}\" by that name or path. Run `lucidos workspaces \
+             targets`. If it lists an outgoing pairing that serves \"{target}\", use --to \
+             {target}@<pairing>. Otherwise: {PAIR_STEPS}"
+        ),
+    }
+}
+
+fn unverified_spawn_note(target: &str, reason: &str, outgoing: Option<&[String]>) -> String {
     let cause = if reason == lucidos_gateway_stamp::REASON_WORKSPACE_NOT_ON_THIS_GATEWAY {
-        String::from(
-            "The target workspace is on another gateway this one is not paired with. \
-                 In the target's Lucidos, open Settings → Access → Pair a gateway. \
-                 Then add it as a remote gateway here.",
-        )
+        not_on_this_gateway_cause(target, outgoing)
     } else if reason == lucidos_gateway_stamp::REASON_NO_GATEWAY {
         "This engine runs without a gateway.".to_string()
     } else {
@@ -455,6 +550,8 @@ fn check_effort_fits_model(
 ) -> Result<(), BoxError> {
     let menu = match agent {
         Some(crate::CliCodingAgent::Codex) => CODEX_MENU,
+        // Pi uses Vertex capabilities from the engine registry.
+        Some(crate::CliCodingAgent::Pi) => return Ok(()),
         _ => CC_MENU,
     };
     let Some(allowed) = models_offering(menu, effort) else {
@@ -489,6 +586,44 @@ fn spawn_title(title: Option<&str>, message: &str) -> String {
                 first_line.to_string()
             }
         }
+    }
+}
+
+const SPAWN_LINK_UNAVAILABLE: &str =
+    "The accepting workspace did not provide an ID usable in a thread link.";
+
+fn spawn_workspace(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    Some(
+        headers
+            .get(HEADER_SPAWN_WORKSPACE)?
+            .to_str()
+            .ok()?
+            .to_owned(),
+    )
+}
+
+fn spawn_thread_link(
+    target: &str,
+    pairing: Option<&str>,
+    accepted_workspace: Option<&str>,
+    thread_id: &str,
+) -> Option<String> {
+    // Legacy basenames use the workspace token grammar in threadLinkWorkspace.ts.
+    let workspace = accepted_workspace
+        .filter(|id| is_valid_workspace_id(id))
+        .or_else(|| {
+            (!target.is_empty()
+                && target
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+            .then_some(target)
+        })?;
+    match pairing {
+        Some(pairing) if is_valid_workspace_id(pairing) => Some(format!(
+            "thread:{workspace}{REMOTE_ROUTE_SEPARATOR}{pairing}/{thread_id}"
+        )),
+        Some(_) => None,
+        None => Some(format!("thread:{workspace}/{thread_id}")),
     }
 }
 
@@ -559,8 +694,9 @@ pub(crate) fn resolve_target(name_or_path: &str) -> Result<PathBuf, BoxError> {
 mod tests {
     use super::{
         check_actor_mode, check_effort_fits_model, check_integrated_spawn, effort_rows,
-        inline_images, link_label, models_offering, require_input, unverified_spawn_note,
-        workspaces_root, CC_MENU, CODEX_MENU, EFFORT_LEVELS, NOTHING_TO_SEND,
+        inline_images, link_label, models_offering, not_on_this_gateway_cause, require_input,
+        spawn_thread_link, unverified_spawn_note, workspaces_root, CC_MENU, CODEX_MENU,
+        EFFORT_LEVELS, NOTHING_TO_SEND,
     };
     use crate::CliCodingAgent;
     use crate::CliMode;
@@ -568,6 +704,64 @@ mod tests {
     use std::collections::BTreeSet;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn spawn_links_use_the_accepting_workspace_and_keep_the_pairing() {
+        assert_eq!(
+            spawn_thread_link("adopted.work", Some("dev-local"), Some("dev"), "t-1").as_deref(),
+            Some("thread:dev@dev-local/t-1")
+        );
+        assert_eq!(
+            spawn_thread_link("adopted.work", None, Some("dev"), "t-1").as_deref(),
+            Some("thread:dev/t-1")
+        );
+    }
+
+    #[test]
+    fn legacy_spawn_links_require_a_representable_target() {
+        assert_eq!(
+            spawn_thread_link("dev", Some("dev-local"), None, "t-1").as_deref(),
+            Some("thread:dev@dev-local/t-1")
+        );
+        assert_eq!(
+            spawn_thread_link("dev", None, Some("bad@metadata"), "t-1").as_deref(),
+            Some("thread:dev/t-1")
+        );
+        assert_eq!(
+            spawn_thread_link("adopted.work", Some("dev-local"), None, "t-1"),
+            None
+        );
+        assert_eq!(
+            spawn_thread_link("dev", None, Some("bad.slug"), "t-1").as_deref(),
+            Some("thread:dev/t-1")
+        );
+        assert_eq!(
+            spawn_thread_link("adopted.work", None, Some(""), "t-1"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_repeatable_hook_arguments_without_splitting_the_value() {
+        assert_eq!(
+            super::parse_hook_args(&["ticket=A=2".into(), "label=hello world".into()]).unwrap(),
+            std::collections::BTreeMap::from([
+                ("ticket".into(), "A=2".into()),
+                ("label".into(), "hello world".into()),
+            ]),
+        );
+        for args in [
+            vec!["ticket"],
+            vec!["=A"],
+            vec!["ticket="],
+            vec!["a=1", "a=2"],
+        ] {
+            assert!(super::parse_hook_args(
+                &args.into_iter().map(str::to_string).collect::<Vec<_>>()
+            )
+            .is_err());
+        }
+    }
 
     #[test]
     fn subprocess_cannot_claim_human_attribution() {
@@ -826,8 +1020,32 @@ mod tests {
     }
 
     #[test]
+    fn an_absolute_path_with_an_outgoing_pairing_names_the_pairing_form() {
+        let pairings = vec!["dev-local".to_string(), "cloud".to_string()];
+        let cause = not_on_this_gateway_cause("dev", Some(&pairings));
+        assert!(cause.contains("--to dev@dev-local"), "{cause}");
+        assert!(cause.contains("--to dev@cloud"), "{cause}");
+        assert!(!cause.contains("not paired"), "{cause}");
+        assert!(!cause.contains("Pair a gateway"), "{cause}");
+        let note = unverified_spawn_note(
+            "dev",
+            lucidos_gateway_stamp::REASON_WORKSPACE_NOT_ON_THIS_GATEWAY,
+            Some(&pairings),
+        );
+        assert!(note.contains("--to dev@dev-local"), "{note}");
+    }
+
+    #[test]
+    fn an_unread_pairing_list_points_at_targets_before_pairing() {
+        let cause = not_on_this_gateway_cause("dev", None);
+        assert!(cause.contains("lucidos workspaces targets"), "{cause}");
+        assert!(cause.contains("--to dev@<pairing>"), "{cause}");
+        assert!(cause.contains("Pair a gateway"), "{cause}");
+    }
+
+    #[test]
     fn an_unverified_spawn_says_it_waits_for_the_owner() {
-        let note = unverified_spawn_note("dev", lucidos_gateway_stamp::REASON_NO_GATEWAY);
+        let note = unverified_spawn_note("dev", lucidos_gateway_stamp::REASON_NO_GATEWAY, None);
         assert!(note.contains("\"dev\" cannot verify"), "{note}");
         assert!(note.contains("waits for its owner to tap Allow,"), "{note}");
         assert!(!note.contains("Allow once"), "{note}");
@@ -835,13 +1053,14 @@ mod tests {
         let unpaired = unverified_spawn_note(
             "dev",
             lucidos_gateway_stamp::REASON_WORKSPACE_NOT_ON_THIS_GATEWAY,
+            Some(&[]),
         );
         assert!(
             unpaired.contains("Settings → Access → Pair a gateway"),
             "{unpaired}"
         );
         assert!(unpaired.contains("remote gateway here"), "{unpaired}");
-        let direct = unverified_spawn_note("my studio", "");
+        let direct = unverified_spawn_note("my studio", "", None);
         assert!(direct.contains("directly to the target"), "{direct}");
         assert!(
             direct.contains("waits for its owner to tap Allow,"),

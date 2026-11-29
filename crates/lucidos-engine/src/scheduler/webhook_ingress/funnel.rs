@@ -1,4 +1,4 @@
-//! Where the public ingress is, read from `tailscale serve status --json`.
+//! INVARIANT: Where the public ingress is, read from `tailscale serve status --json`.
 //!
 //! Read-only, always. The engine never re-arms a funnel and never runs a
 //! mutating `tailscale` command, so an outage is reported rather than repaired.
@@ -17,48 +17,25 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-/// The only `tailscale` invocation this engine makes.
 pub const SERVE_STATUS_ARGS: &[&str] = &["serve", "status", "--json"];
 
-/// How long the CLI gets. A wedged daemon must not hold the scheduler tick.
 const SERVE_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The public front door of one webhook port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicIngress {
-    /// The funnel hostname, used for TLS and SNI while the address is pinned.
     pub host: String,
-    /// The public port, which is not the loopback port behind it.
     pub port: u16,
 }
 
-/// What the daemon says about one hook port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunnelState {
-    /// A funnel carries the hook port, at this public front door.
     Serving(PublicIngress),
-    /// The daemon answered, and no funnel carries the hook port.
     NotServed,
-    /// The daemon could not be asked, so nothing is known.
     Unknown,
 }
 
-/// Ask the daemon where the funnel points.
-///
-/// `Unknown` covers no CLI, a non-zero exit, a timeout, and output that is not
-/// the JSON we know.
 pub async fn public_ingress(hook_port: u16) -> FunnelState {
-    match serve_status_json().await {
-        Some(json) => parse_serve_status(&json, hook_port),
-        None => FunnelState::Unknown,
-    }
-}
-
-/// Run the CLI and return its stdout.
-///
-/// Stdout only. A version-skew warning goes to stderr, so mixing the two would
-/// turn clean JSON into something no parser accepts.
-async fn serve_status_json() -> Option<String> {
+    // Stdout alone carries JSON. Version-skew warnings go to stderr.
     let binary = lucidos_tailscale::tailscale_binary();
     let child = tokio::process::Command::new(&binary)
         .args(SERVE_STATUS_ARGS)
@@ -69,13 +46,14 @@ async fn serve_status_json() -> Option<String> {
 
     let output = match tokio::time::timeout(SERVE_STATUS_TIMEOUT, child).await {
         Ok(Ok(output)) => output,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return FunnelState::NotServed,
         Ok(Err(e)) => {
             log_legacy!("[WebhookIngress] tailscale serve status did not run: {e}");
-            return None;
+            return FunnelState::Unknown;
         }
         Err(_) => {
             log_legacy!("[WebhookIngress] tailscale serve status timed out");
-            return None;
+            return FunnelState::Unknown;
         }
     };
     if !output.status.success() {
@@ -83,12 +61,12 @@ async fn serve_status_json() -> Option<String> {
             "[WebhookIngress] tailscale serve status exited {}",
             output.status
         );
-        return None;
+        return FunnelState::Unknown;
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    parse_serve_status(&String::from_utf8_lossy(&output.stdout), hook_port)
 }
 
-/// Find the funnel entry that carries this hook port.
+/// INVARIANT: Find the funnel entry that carries this hook port.
 ///
 /// Both maps are keyed by the same `host:port` string, so the intersection is a
 /// lookup rather than a match. The lowest such port wins, so two funnels on one
@@ -97,9 +75,9 @@ pub fn parse_serve_status(json: &str, hook_port: u16) -> FunnelState {
     let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
         return FunnelState::Unknown;
     };
-    // The CLI omits an empty map, and prints a bare `null` for an empty config.
-    // A missing key is therefore the daemon saying no funnel is armed, which is
-    // an answer. A key holding a shape we do not recognise is not.
+    if !root.is_object() && !root.is_null() {
+        return FunnelState::Unknown;
+    }
     let allow_funnel = match root.get("AllowFunnel") {
         None | Some(serde_json::Value::Null) => return FunnelState::NotServed,
         Some(serde_json::Value::Object(entries)) => entries,
@@ -139,7 +117,6 @@ pub fn parse_serve_status(json: &str, hook_port: u16) -> FunnelState {
     found.map_or(FunnelState::NotServed, FunnelState::Serving)
 }
 
-/// Split a `host:port` map key, keeping an IPv6 literal in one piece.
 fn split_host_port(key: &str) -> Option<(String, u16)> {
     let (host, port) = key.rsplit_once(':')?;
     if host.is_empty() {
@@ -148,7 +125,7 @@ fn split_host_port(key: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port.parse().ok()?))
 }
 
-/// Does this handler forward to the hook socket?
+/// INVARIANT: Does this handler forward to the hook socket?
 ///
 /// The socket binds loopback only, so a proxy target anywhere else is some
 /// other service that happens to share the port number.

@@ -98,6 +98,17 @@ describe('matchShortcut', () => {
     expect(matchShortcut(evt({ ctrlKey: true, key: 'k' }))).toBe('searchFiles');
   });
 
+  it('opens the shortcuts sheet and zooms in on a Norwegian keyboard', () => {
+    setPrefs({});
+    expect(matchShortcut(evt({ metaKey: true, shiftKey: true, key: '/', code: 'Digit7' }))).toBe('showShortcuts');
+    expect(matchShortcut(evt({ metaKey: true, shiftKey: true, key: '=', code: 'Digit0' }))).toBe('zoomIn');
+  });
+
+  it('toggles the thread drawer when the browser reports the shifted digit', () => {
+    setPrefs({});
+    expect(matchShortcut(evt({ ctrlKey: true, shiftKey: true, key: '!', code: 'Digit1' }))).toBe('toggleThreadDrawer');
+  });
+
   it('can exclude one id (the one being rebound)', () => {
     setPrefs({});
     expect(matchShortcut(evt({ ctrlKey: true, key: 'k' }), 'searchEverywhere')).toBeNull();
@@ -162,6 +173,11 @@ describe('recordChord', () => {
   it('still lets ⌥↵ and ⌘⇧↵ be recorded, since the composer never uses them', () => {
     expect(recordChord(evt({ altKey: true, key: 'Enter' }), 'askSideQuestion').kind).toBe('ok');
     expect(recordChord(evt({ ctrlKey: true, shiftKey: true, key: 'Enter' }), 'maximizePaneGroup').kind).toBe('ok');
+  });
+
+  it('sees a stored Shift+punctuation binding as a conflict for the unshifted chord', () => {
+    setPrefs({ closeThread: 'mod+shift+;' });
+    expect(recordChord(evt({ ctrlKey: true, key: ';' }), 'newThread')).toEqual({ kind: 'conflict', withId: 'closeThread' });
   });
 
   it('re-recording a shortcut to its own current binding is not a conflict', () => {

@@ -97,7 +97,7 @@ describe('discussWebhookIngress', () => {
 
   it('leaves the standing outage on the bar, since a discussion measures no recovery', async () => {
     const o = outage();
-    webhookIngress.value = { status: 'loaded', data: { ingress: { degraded: o }, receivedAt: Date.now() } };
+    webhookIngress.value = { status: 'loaded', data: { ingress: { degraded: o, unverified: false }, receivedAt: Date.now() } };
     await discussWebhookIngress(o);
     expect(currentIngressOutage(Date.now())?.webhook_name).toBe('github-ci');
   });

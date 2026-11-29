@@ -88,6 +88,18 @@ describe('ChildStoppedRow', () => {
     expect(stateLabel()).toBe('No longer waiting');
   });
 
+  it('says on hold rather than waiting for you when a stopped child is held', () => {
+    loadChild(true);
+    const child = threadMap.value.get('child-uuid')!;
+    child.meta = {
+      ...child.meta,
+      hold: { reason: 'Paused', root_thread_id: 'child-uuid', placed_at: '2026-04-12T00:00:00Z' },
+    };
+    const tree = ChildStoppedRow({ childThreadId: 'child-uuid', childThreadTitle: 'Fix the ticket' });
+    expect(vnodeText(findByClass(tree, 'event-row-state'))).toBe('On hold');
+    expect(findByClass(tree, 'event-row-state')!.props['data-tone']).toBe('none');
+  });
+
   it.each<ThreadStatus>(['running', 'waiting_for_user_answer'])(
     'says the child continued while its new turn is %s',
     (status) => {

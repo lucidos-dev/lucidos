@@ -128,6 +128,13 @@ fn retryable_connect_error(err: &reqwest::Error) -> bool {
     false
 }
 
+fn is_boot_rejection(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+    status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && headers
+            .get("x-lucidos-engine-booting")
+            .is_some_and(|value| value == "1")
+}
+
 pub(crate) trait ConnectRetry {
     fn send_with_connect_retry(self) -> Result<reqwest::blocking::Response, reqwest::Error>
     where
@@ -152,21 +159,21 @@ impl ConnectRetry for reqwest::blocking::RequestBuilder {
         let mut request = self;
         loop {
             let next = request.try_clone();
-            match request.send() {
-                Err(error) if retryable_connect_error(&error) => {
-                    let remaining = wait.saturating_sub(start.elapsed());
-                    let Some(next) = next.filter(|_| !remaining.is_zero()) else {
-                        return Err(error);
-                    };
-                    std::thread::sleep(delay.min(remaining));
-                    if start.elapsed() >= wait {
-                        return Err(error);
-                    }
-                    delay = (delay * 2).min(Duration::from_secs(1));
-                    request = next;
-                }
-                result => return result,
+            let result = request.send();
+            let retryable = match &result {
+                Err(error) => retryable_connect_error(error),
+                Ok(response) => is_boot_rejection(response.status(), response.headers()),
+            };
+            let remaining = wait.saturating_sub(start.elapsed());
+            let Some(next) = next.filter(|_| retryable && !remaining.is_zero()) else {
+                return result;
+            };
+            std::thread::sleep(delay.min(remaining));
+            if start.elapsed() >= wait {
+                return result;
             }
+            delay = (delay * 2).min(Duration::from_secs(1));
+            request = next;
         }
     }
 }
@@ -187,9 +194,8 @@ pub(crate) fn format_request_error(
         )
     } else if err.is_timeout() {
         format!(
-            "{method} {url} timed out after {elapsed_s:.1}s ({cause}) — \
-             engine accepted the request but never responded. \
-             See the engine log under `.lucidos/engine.log` for a stalled upstream call."
+            "{method} {url} timed out after {elapsed_s:.1}s ({cause}). \
+             The request outcome is unknown. The engine may still finish it."
         )
     } else if is_tls_against_plain_http(&cause) {
         format!(
@@ -282,7 +288,7 @@ fn send_or_refusal_with_headers(
         return Ok(Ok((headers, text)));
     }
     let error: BoxError = format!("{} {} returned {}: {}", method, url, status, text).into();
-    if status.is_client_error() {
+    if status.is_client_error() || is_boot_rejection(status, &headers) {
         Ok(Err(error))
     } else {
         Err(error)
@@ -311,7 +317,7 @@ pub(crate) fn send_and_print(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
 
     fn waiting(value: &str) -> reqwest::header::HeaderMap {
         let mut h = reqwest::header::HeaderMap::new();
@@ -470,6 +476,83 @@ mod tests {
             );
         });
         port
+    }
+
+    const BOOT_RESPONSE: &str = "503 Service Unavailable\r\nX-Lucidos-Engine-Booting: 1";
+
+    #[test]
+    fn a_boot_rejection_retries_a_clonable_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for status in [BOOT_RESPONSE, "200 OK"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST "));
+                loop {
+                    line.clear();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = [0; 8];
+                request.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"mutation");
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let response = client_with_timeout(Duration::from_secs(2))
+            .unwrap()
+            .post(url)
+            .body("mutation")
+            .send_with_connect_retry_within(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn boot_retry_preserves_terminal_responses() {
+        for (status, wait, streaming) in [
+            ("503 Service Unavailable", Duration::from_secs(1), false),
+            (
+                "503 Service Unavailable\r\nX-Lucidos-Engine-Booting: 0",
+                Duration::from_secs(1),
+                false,
+            ),
+            (BOOT_RESPONSE, Duration::from_millis(10), false),
+            (BOOT_RESPONSE, Duration::from_secs(1), true),
+        ] {
+            let url = format!("http://127.0.0.1:{}/x", spawn_status_server(status));
+            let mut request = client_with_timeout(Duration::from_secs(2))
+                .unwrap()
+                .post(url);
+            if streaming {
+                request = request.body(reqwest::blocking::Body::sized(std::io::empty(), 0));
+                assert!(request.try_clone().is_none());
+            }
+            let response = request.send_with_connect_retry_within(wait).unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.text().unwrap(), "{}");
+        }
+    }
+
+    #[test]
+    fn an_unreplayed_boot_rejection_is_a_definitive_refusal() {
+        let url = format!("http://127.0.0.1:{}/x", spawn_status_server(BOOT_RESPONSE));
+        let request = client_with_timeout(Duration::from_secs(2))
+            .unwrap()
+            .post(&url)
+            .body(reqwest::blocking::Body::sized(std::io::empty(), 0));
+        let refusal = send_or_refusal("POST", &url, request).unwrap().unwrap_err();
+        assert!(refusal.to_string().contains("503"));
     }
 
     #[test]
@@ -688,13 +771,14 @@ mod tests {
         assert!(msg.contains("GET"), "msg must include method: {msg}");
         assert!(msg.contains(&url), "msg must include url: {msg}");
         assert!(
-            msg.contains("never responded"),
-            "msg must explain the hang: {msg}"
+            msg.contains("outcome is unknown"),
+            "msg must explain what is known after the deadline: {msg}"
         );
         assert!(
-            msg.contains("engine.log"),
-            "msg must point at engine log: {msg}"
+            msg.contains("may still finish"),
+            "msg must describe the unknown outcome: {msg}"
         );
+        assert!(!msg.contains("engine.log"));
     }
 
     #[test]

@@ -22,21 +22,65 @@ async fn return_routes_and_receipts_require_the_current_pairing() {
         panic!()
     };
     let path = format!("{GATEWAY_API_PREFIX}/return-route");
-    let route = json!({"grant_id":"grant-a", "gateway_id":"gateway-a", "address":"https://gateway.example.com"});
+    let router = axum::Router::new().route(
+        crate::peers::GATEWAY_HEALTH_PATH,
+        get(|headers: axum::http::HeaderMap| async move {
+            assert!(!headers.contains_key(HEADER_GATEWAY_CREDENTIAL));
+            assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+            assert!(!headers.contains_key(axum::http::header::COOKIE));
+            Json(json!({"role":"gateway", "instance_id":"registering-process"}))
+        }),
+    );
+    let port = lucidos_local_token::test_support::serve_https(router).port();
+    let route =
+        |address: &str| json!({"grant_id":"grant-a", "gateway_id":"gateway-a", "address":address});
+    let address = format!("https://localhost:{port}");
     assert_eq!(
-        call(&state, "PUT", &path, &[], Some(route.clone())).await.0,
+        call(&state, "PUT", &path, &[], Some(route(&address)))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
+    let credential_header = (HEADER_GATEWAY_CREDENTIAL, credential.as_str());
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreachable = format!("https://{}", closed.local_addr().unwrap());
+    drop(closed);
+    for (candidate, instance, expected) in [
+        (
+            "http://gateway.example.com",
+            "registering-process",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            unreachable.as_str(),
+            "registering-process",
+            StatusCode::FAILED_DEPENDENCY,
+        ),
+        (
+            address.as_str(),
+            "wrong-process",
+            StatusCode::FAILED_DEPENDENCY,
+        ),
+    ] {
+        let headers = [credential_header, ("x-lucidos-return-instance", instance)];
+        let (status, body) = call(&state, "PUT", &path, &headers, Some(route(candidate))).await;
+        assert_eq!(status, expected);
+        if expected == StatusCode::FAILED_DEPENDENCY {
+            assert_eq!(
+                body["error"],
+                "The return address did not answer as the registering gateway."
+            );
+        }
+        assert!(store.list()[0].return_route.is_none());
+    }
+    let headers = [
+        credential_header,
+        ("x-lucidos-return-instance", "registering-process"),
+    ];
     assert_eq!(
-        call(
-            &state,
-            "PUT",
-            &path,
-            &[(HEADER_GATEWAY_CREDENTIAL, &credential)],
-            Some(route)
-        )
-        .await
-        .0,
+        call(&state, "PUT", &path, &headers, Some(route(&address)))
+            .await
+            .0,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
@@ -417,6 +461,7 @@ async fn an_ended_pairing_takes_its_relayed_users() {
         name: "Sam".into(),
         via: "laptop".into(),
         emails: vec![],
+        label: "Phone".into(),
     };
     state
         .record(|d| Ok(d.relayed_seen(seen).into_iter().collect()))
@@ -444,6 +489,7 @@ async fn a_retried_unpair_still_forgets_the_relayed_users() {
         name: "Sam".into(),
         via: "laptop".into(),
         emails: vec![],
+        label: "Phone".into(),
     };
     state
         .record(|d| Ok(d.relayed_seen(seen).into_iter().collect()))

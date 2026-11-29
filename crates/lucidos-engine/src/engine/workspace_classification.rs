@@ -1,13 +1,9 @@
-//! Confirmed batch classification on the local gateway.
-
 use super::gateway_control::{post_control, ControlRefusal};
 use super::workspace_directory::{list_from_gateway, ListedWorkspace, GATEWAY_DEADLINE};
 
 pub const MISSING_GATEWAY: &str =
     "This engine runs without a gateway, and the gateway keeps the workspaces.";
 
-/// Why a classification may not run now: a named workspace is gone, or is
-/// no longer `unknown`. `None` when every one still waits to be classified.
 pub(crate) async fn unclassified_drift(workspaces: &[String]) -> Result<Option<String>, String> {
     let port = crate::core::base_path::gateway_port().ok_or_else(|| MISSING_GATEWAY.to_string())?;
     let listing = list_from_gateway(&port, GATEWAY_DEADLINE)
@@ -28,14 +24,11 @@ pub fn classification_drift(listing: &[ListedWorkspace], workspaces: &[String]) 
         })
 }
 
-/// Where a classification stopped: how many workspaces moved first, and why.
 pub(crate) struct ClassifyStop {
     pub(crate) moved: usize,
     pub(crate) reason: String,
 }
 
-/// Classify each workspace on the owner's confirmed batch. Stops at the first
-/// refusal, and says how many moved before it.
 pub(crate) async fn classify(
     workspaces: &[String],
     origin: crate::engine::permission::batch::ClassifiedOrigin,

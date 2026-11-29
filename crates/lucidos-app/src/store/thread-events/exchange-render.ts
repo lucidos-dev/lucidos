@@ -5,7 +5,7 @@ import { AWAIT_EVENT_TOOL } from './event-waits';
 import { displayModelName, exchangeHasCCContent, exchangeQuietReply, isAgentReplyText, isChangeLifecycleEvent, exchangeResponseText, apiCallIdOf, parentToolUseIdOf } from './exchange';
 import { describeCCTool, describeEngineTool, fullCommandForCCTool, fullCommandForEngineTool } from './tool-descriptions';
 import { TERMINAL_EVENT_TYPES, VOICE_ONLY_STEP_TYPES, exchangeHoldsNoTurn, isCallBoundary, isLiveCallRow, isLiveReplyRow, isLiveUtteranceRow, isSettledLiveUtterance, isUningestedMessage, opensAwaitingAnswer, toolUseIdOf } from './exchange-grouping';
-import { IDLE_ENGINE_RESTART_INTERRUPT_REASON, isEngineDownAbort, isRedirectCancel, isSwitchTeardownAbort, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
+import { IDLE_ENGINE_RESTART_INTERRUPT_REASON, isChildNote, isEngineDownAbort, isRedirectCancel, isSwitchTeardownAbort, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
 import { exchangeError } from './exchange-anchors';
 import type { ExchangeStatus } from '../exchange-status';
 import type { ContextAssembledData, ContextCapture, ContextSection, RecalledMemory, ResponseEvent, Step, StepOutcome } from '../types';
@@ -785,6 +785,11 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
         });
         break;
       }
+      case 'ChildReportFiled':
+      case 'ChildThreadStopped':
+      case 'ChildThreadDetached':
+        events.push({ type: 'child_note', note: event });
+        break;
       case 'ContinuationStarted':
         events.push({ type: 'restart', reason: event.reason ?? '', actor: event.actor });
         break;
@@ -812,6 +817,16 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
         }
         break;
       }
+      case 'CodingAgentCommandAnswered':
+        events.push({ type: 'coding_agent_command_answer', answer: event });
+        break;
+      case 'AgentSignInNeeded':
+        events.push({ type: 'agent_sign_in_needed', notice: event });
+        break;
+      case 'TerminalCommandSuggested':
+        events.push({ type: 'terminal_suggestion', suggestion: event });
+        break;
+      case 'AgentSignInRequested':
       case 'CredentialRequested':
       case 'PluginInstallRequested':
       case 'PluginUninstallRequested':
@@ -1029,24 +1044,6 @@ export function questionDividerResolution(
   return null;
 }
 
-const CHANGE_CONTINUATION_PANELS: ReadonlySet<string> = new Set([
-  'ChangeApplied',
-  'ChangeDiscarded',
-  'ChangeReverted',
-]);
-
-export function changePanelHasContinuation(exchange: Exchange): boolean {
-  if (exchange.steps.some(({ event }) => event.type === 'SpokenReplyGenerated')) return true;
-  if (!CHANGE_CONTINUATION_PANELS.has(exchange.userEvent.type)) return false;
-  return exchange.steps.some(({ event }) =>
-    event.type === 'CodingAgentTextStreamed'
-    || event.type === 'CodingAgentToolCalled'
-    || event.type === 'TextStreamed'
-    || event.type === 'ToolCalled',
-  );
-}
-
-
 export function abortTookEngineDown(ev: ThreadEvent): boolean {
   return ev.type === 'ResponseAborted' && isEngineDownAbort(ev.cause);
 }
@@ -1243,6 +1240,8 @@ export function exchangeVerdict(exchange: Exchange, streamingBuffer: string, isL
   let wasCompleted = false;
   let completedBeforeAbort = false;
   let restartOwed = false;
+  let workStepCount = 0;
+  let firstWorkStep: StoredEvent | undefined;
 
   const supersededAborts = supersededAbortIndices(exchange.steps);
 
@@ -1252,6 +1251,9 @@ export function exchangeVerdict(exchange: Exchange, streamingBuffer: string, isL
 
   for (let i = 0; i < exchange.steps.length; i++) {
     const event = exchange.steps[i].event;
+    if (isChildNote(event)) continue;
+    workStepCount++;
+    firstWorkStep ??= event;
     switch (event.type) {
       case 'ResponseGenerated': isComplete = true; wasCompleted = true; break;
       case 'ResponseCanceled':
@@ -1317,8 +1319,8 @@ export function exchangeVerdict(exchange: Exchange, streamingBuffer: string, isL
 
   if (threadIsCC) isCC = true;
 
-  const hasSteps = exchange.steps.length > 0;
-  const onlyStep = exchange.steps.length === 1 ? exchange.steps[0].event : undefined;
+  const hasSteps = workStepCount > 0;
+  const onlyStep = workStepCount === 1 ? firstWorkStep : undefined;
   const injectionRequestId = (onlyStep as { request_event_id?: string } | undefined)?.request_event_id;
   const anchorId = exchange.userEvent._eventId;
   const announcesThisExchange = !!injectionRequestId && !!anchorId && injectionRequestId === anchorId;
@@ -1373,7 +1375,7 @@ export function exchangeVerdict(exchange: Exchange, streamingBuffer: string, isL
 
   const steps = exchangeSteps(exchange, isLast, threadIdle);
   const events = exchangeResponseEvents(exchange, isLast, threadIdle);
-  if (steps.length > 0 || events.length > 0) return verdict('streaming');
+  if (steps.length > 0 || events.some(event => event.type !== 'child_note')) return verdict('streaming');
 
   return verdict('pending');
 }

@@ -113,8 +113,8 @@ loopback only.
 - **Known limit.** An SSH port-forward makes a remote browser look local: its
   TCP peer is loopback and it carries no forwarding header. It is unsupported.
 - Claude Code's MCP login is the `claude` CLI's own random-port loopback flow.
-  This change does not reach it. `system-knowhow/remote-access.md` names the
-  workaround.
+  [ADR 0818](0818-coding-agent-sign-in-cards.md) covers CLI-owned sign-in
+  from a coding-agent thread.
 
 ## Alternatives considered
 

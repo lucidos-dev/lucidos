@@ -1,12 +1,3 @@
-//! *Card retirement*: a card nobody waits for any more closes as `Superseded`
-//! (ADR 0803), so it holds no turn and no typed message forever.
-//!
-//! - Archiving a thread retires every card on it, posted or queued.
-//! - A turn-holding card retires when the turn that held it ends: the call
-//!   that polled for it is gone, and its next call raises a fresh card.
-//! - At boot, every step card a retired automation pause raised retires.
-//!   Hold raises none, so nothing would ever answer one.
-
 use std::sync::Arc;
 
 use uuid::Uuid;
@@ -18,7 +9,6 @@ use super::LucidosEngine;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The events that end a turn: after one, no call of that turn still waits.
 const TURN_END_EVENT_TYPES: &[&str] = &[
     "CodingAgentIdled",
     "ResponseGenerated",
@@ -28,12 +18,9 @@ const TURN_END_EVENT_TYPES: &[&str] = &[
     "SessionEnded",
 ];
 
-/// Why an event retires cards on its thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Retirement {
-    /// The thread was archived: every card goes.
     Archived,
-    /// A turn ended: the cards it held go.
     TurnEnded,
 }
 
@@ -45,8 +32,6 @@ fn retirement_for(event: &ThreadEvent) -> Option<Retirement> {
     }
 }
 
-/// Every card on `$1` nobody answered yet: posted and open, or still queued.
-/// `$2` keeps only turn-holding cards, and a non-null `$3` only those actions.
 static WAITING_CARDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT q.payload->>'tool_use_id' FROM events q \
@@ -60,7 +45,6 @@ static WAITING_CARDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
     )
 });
 
-/// The wire names of the engine's automatic steps.
 fn engine_step_actions() -> Result<Vec<String>, BoxError> {
     super::permission::Action::ENGINE_STEPS
         .iter()
@@ -71,7 +55,6 @@ fn engine_step_actions() -> Result<Vec<String>, BoxError> {
         .collect()
 }
 
-/// Retire the cards `event` leaves without a waiter on `thread_id`.
 pub async fn retire_unwanted_cards(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -83,8 +66,6 @@ pub async fn retire_unwanted_cards(
     retire_waiting(engine, thread_id, retirement == Retirement::TurnEnded, None).await
 }
 
-/// Retire every step card on every thread. Answering a card also delivers
-/// the messages that waited behind it.
 pub async fn retire_step_cards(engine: &Arc<LucidosEngine>) -> Result<(), BoxError> {
     let steps = engine_step_actions()?;
     let threads: Vec<String> = sqlx::query_scalar(

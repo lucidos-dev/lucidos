@@ -24,7 +24,11 @@ One part of the `system-knowhow/workspace-audit/apps` audit section. Load every 
     `.toggle-switch` label is the shared one and is correct.
   - **drift**: a spinner the app draws itself, meaning a `.spinner` or
     `.loader` rule of its own. Where it stands in for loaded data, say so: data
-    loading draws a skeleton, and only a working state takes the ring.
+    loading draws a skeleton, and only a working state takes the spinner.
+  - **drift**: an app rule that restyles `.mini-spinner` beyond its colour, size
+    and margin. That means a `border`, `width`, `height` or `animation` on it,
+    a `::before` or `::after` rule, or the retired `--spinner-weight`. Its two
+    pseudo-elements draw it, and its stroke follows its size.
   - **drift**: a badge, chip or pill the app draws itself to show a status or
     a category. A pill the user taps to filter or switch views is the next case.
   - **drift**: tabs or filter pills the app draws itself. A `role="tab"` button
@@ -127,6 +131,9 @@ Per `system-knowhow/best-practices.md`:
 
 SDK GET transport recovery is automatic; see `js-sdk.md` for its retry limit.
 Do not add an immediate transport retry around SDK reads.
+Flag a repeated SDK data mutation after a client timeout. The first call may
+still complete. See `system-knowhow/js-sdk/setup-2.md` § `lucidos.data` for
+the explicit repository refusal that is safe to retry.
 
 ## Remediation
 
@@ -171,6 +178,8 @@ Hand a coding agent this table and the rules under it:
   is usually shared. Say which you chose in the report.
 - **No `window.localStorage` shim.** Rename the calls. Reference:
   `system-knowhow/js-sdk/lucidos-preferences-user-settings.md` § `lucidos.storage`.
+- **Preview storage prefixes belong to the host.** A frontend preview adds `preview:` to its browser storage namespace.
+  Keep app keys unchanged; duplicating host prefixes creates a separate store.
 - **A storage toast is evidence of a failed app operation.** Trace the write
   and check the limits and cleanup guidance in the same SDK section before
   attributing the failure to that app's stored data.
@@ -218,6 +227,7 @@ under it:
 | `title="…"` as a tooltip | `data-tooltip="…"` | inline |
 | a switch the app draws itself | `<label class="toggle-switch"><input type="checkbox" role="switch"><span class="toggle-slider"></span></label>`, then delete the app's own switch CSS | coding agent |
 | a spinner the app draws itself | `<span class="mini-spinner" aria-hidden="true"></span>` beside its text, then delete the app's own spinner CSS and keyframes | coding agent |
+| an app rule that restyles `.mini-spinner` | keep only `--spinner-color`, `--spinner-size` and margins, and delete the rest | coding agent |
 | a status or category chip the app draws itself | `<span class="label">`, plus `label-success`, `label-warning`, `label-error` or `label-neutral` for a status. Map the app's own colours onto those four and the bare accent, then delete its chip CSS | coding agent |
 | tabs the app draws itself | `<div class="pill-bar" role="tablist">` with a `<button class="pill-bar-btn" role="tab" aria-selected>` per view, then delete the app's own tab CSS | coding agent |
 | filter pills the app draws itself | the same `.pill-bar`, with `role="group"` and `aria-pressed` on each button | coding agent |

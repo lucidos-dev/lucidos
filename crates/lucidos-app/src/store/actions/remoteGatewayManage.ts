@@ -7,9 +7,9 @@ import {
   type GatewayUsersResponse,
   type PairedDevice,
 } from '../../api/client/control';
-import { REMOTE_GATEWAY } from '../../utils/basePath';
 import type { Loadable } from '../types';
 import { setLoadingIfFresh, toFailed } from '../types';
+import { settingsGateway } from './settingsGateway';
 
 export type ManageRefusal = { refused: 'not-granted' } | { refused: 'too-old' };
 
@@ -29,28 +29,37 @@ function manageRefusal(e: unknown): ManageRefusal | null {
   return null;
 }
 
+const listGateway = new WeakMap<Signal<unknown>, string>();
+
 async function loadInto<T>(
   target: Signal<RemoteManageLoadable<T>>,
+  gateway: string,
   read: () => Promise<T>,
 ): Promise<void> {
-  setLoadingIfFresh(target);
+  if (settingsGateway.value !== gateway) return;
+  if (listGateway.get(target) === gateway) setLoadingIfFresh(target);
+  else target.value = { status: 'loading' };
+  listGateway.set(target, gateway);
+  let next: RemoteManageLoadable<T>;
   try {
-    target.value = { status: 'loaded', data: await read() };
+    next = { status: 'loaded', data: await read() };
   } catch (e) {
     const refusal = manageRefusal(e);
-    target.value = refusal ? { status: 'loaded', data: refusal } : toFailed(e);
+    next = refusal ? { status: 'loaded', data: refusal } : toFailed(e);
   }
+  if (listGateway.get(target) === gateway && settingsGateway.value === gateway) target.value = next;
 }
 
 export function loadRemoteGatewayDevices(gateway: string): Promise<void> {
-  return loadInto(remoteGatewayDevices, () => listPairedDevices(gateway));
+  return loadInto(remoteGatewayDevices, gateway, () => listPairedDevices(gateway));
 }
 
 export function loadRemoteGatewayUsers(gateway: string): Promise<void> {
-  return loadInto(remoteGatewayUsers, () => listGatewayUsers(gateway));
+  return loadInto(remoteGatewayUsers, gateway, () => listGatewayUsers(gateway));
 }
 
 export function reloadRemoteGatewayLists(): Promise<unknown> {
-  if (REMOTE_GATEWAY === null) return Promise.resolve();
-  return Promise.all([loadRemoteGatewayDevices(REMOTE_GATEWAY), loadRemoteGatewayUsers(REMOTE_GATEWAY)]);
+  const gateway = settingsGateway.value;
+  if (gateway === null) return Promise.resolve();
+  return Promise.all([loadRemoteGatewayDevices(gateway), loadRemoteGatewayUsers(gateway)]);
 }

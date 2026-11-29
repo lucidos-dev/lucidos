@@ -28,6 +28,13 @@ describe('the composer row folds only when it has to', () => {
     }
   });
 
+  it('never folds a lone icon on a sub-pixel width difference', () => {
+    const slightlyWider = [ICON + 0.5, ICON, ICON, ICON];
+    for (let width = 0; width <= PINNED + 6 * ICON; width += 0.5) {
+      expect(foldAt(width, slightlyWider)).not.toBe(1);
+    }
+  });
+
   it('takes the two nearest members on its first step', () => {
     expect(foldAt(PINNED + 3 * ICON)).toBe(2);
   });
@@ -133,8 +140,45 @@ describe('the merge step comes before the member at `atFold` folds', () => {
     expect(settle(PINNED + 4 * ICON)).toEqual({ folded: 0, merged: false });
   });
 
-  it('merges the pair before the member at `atFold` folds', () => {
-    expect(settle(PINNED + 3 * ICON)).toEqual({ folded: 1, merged: true });
+  it('merges the pair without folding a lone icon when `atFold` is 1', () => {
+    expect(settle(PINNED + 3 * ICON)).toEqual({ folded: 0, merged: true });
+    for (let width = 0; width <= PINNED + 5 * ICON; width += 1) {
+      expect(settle(width).folded).not.toBe(1);
+    }
+  });
+
+  it('still folds a lone wide member before merging when `atFold` is 1', () => {
+    const wideFirst = [ICON * 5, ICON, ICON, ICON];
+    const wideSettle = (containerWidth: number) =>
+      computePromptCollapse({
+        containerWidth,
+        pinnedWidth: PINNED,
+        memberWidths: wideFirst,
+        memberGroups: wideFirst.map((): FoldGroup => 'row'),
+        pinnedClusterCount: 1,
+        gapPx: 0,
+        moreWidth: ICON,
+        merge: { first: 2, count: 2, width: ICON, atFold: 1 },
+      });
+    expect(wideSettle(PINNED + 4 * ICON)).toEqual({ folded: 1, merged: false });
+    expect(wideSettle(PINNED + 3 * ICON)).toEqual({ folded: 1, merged: true });
+  });
+
+  it('folds two icons before merging when `atFold` is 2', () => {
+    const five = [ICON, ICON, ICON, ICON, ICON];
+    const settleTwo = (containerWidth: number) =>
+      computePromptCollapse({
+        containerWidth,
+        pinnedWidth: PINNED,
+        memberWidths: five,
+        memberGroups: five.map((): FoldGroup => 'row'),
+        pinnedClusterCount: 1,
+        gapPx: 0,
+        moreWidth: ICON,
+        merge: { first: 3, count: 2, width: ICON, atFold: 2 },
+      });
+    expect(settleTwo(PINNED + 4 * ICON)).toEqual({ folded: 2, merged: false });
+    expect(settleTwo(PINNED + 3 * ICON)).toEqual({ folded: 2, merged: true });
   });
 
   it('folds the member at `atFold` only once the pair is merged', () => {
@@ -178,7 +222,7 @@ describe('the merge step comes before the member at `atFold` folds', () => {
         moreWidth: ICON,
         merge: { first: 2, count: 2, width: ICON, atFold: AT_FOLD },
       });
-    expect(clusterSettle(PINNED + 3 * ICON + GAP)).toEqual({ folded: 1, merged: true });
+    expect(clusterSettle(PINNED + 3 * ICON + GAP)).toEqual({ folded: 0, merged: true });
     expect(clusterSettle(PINNED + 3 * ICON + GAP - 1).folded).toBe(2);
   });
 });

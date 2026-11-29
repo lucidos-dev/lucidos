@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { psql, seedChatThread } from './db-helpers';
 import { test, expect } from './fixtures';
 import type { Page } from './fixtures';
 import {
@@ -105,3 +107,59 @@ test.describe('An answer shows the agent picking it up', () => {
     await expectAgentShown(page);
   });
 });
+
+const queuedWakeAnswers = [
+  { kind: 'Selected', option_id: 'yes' },
+  { kind: 'MultiSelected', option_ids: ['yes'] },
+  { kind: 'FreeText', text: 'Yes, please continue.' },
+] as const;
+
+for (const answer of queuedWakeAnswers) {
+  test(`a queued wake reply stays below the ${answer.kind} card on reload`, async ({ page }) => {
+    const threadId = seedChatThread({ turns: 1, needles: [], title: 'Queued wake reply' });
+    const questionId = randomUUID();
+    const wakeId = randomUUID();
+    const toolUseId = randomUUID();
+    const reply = 'The queued wake ran after the answer.';
+    const base = Date.now();
+    const events = [
+      [questionId, 'UserQuestionAsked', {
+        tool_use_id: toolUseId, cc_session_id: '', channel: 'chat',
+        question: 'Continue?', options: [{ id: 'yes', label: 'Yes' }], multi_select: answer.kind === 'MultiSelected',
+      }],
+      [wakeId, 'PromptInjected', {
+        mode: 'agent', text: 'The event arrived.',
+        origin: { kind: 'engine', reason: { kind: 'event_wait', outcome: 'delivered', watched: ['JobCompleted'], wait_reason: 'the job to finish' } },
+      }],
+      [randomUUID(), 'UserQuestionAnswered', {
+        tool_use_id: toolUseId, channel: 'chat', answer,
+      }],
+      [randomUUID(), 'TextStreamed', { text: reply, request_event_id: wakeId }],
+      [randomUUID(), 'ResponseGenerated', { text: reply, request_event_id: wakeId, images: [] }],
+    ];
+    try {
+      const rows = events.map(([id, type, payload], i) =>
+        `('${id}', '${type}', '${JSON.stringify(payload)}'::jsonb, '${new Date(base + i).toISOString()}', 'thread', '${threadId}', '${threadId}')`);
+      psql(`INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ${rows.join(',')}`);
+
+      await page.goto(`/#thread=${threadId}`);
+      for (const load of ['first open', 'reload']) {
+        if (load === 'reload') await page.reload();
+        await ensureOnThreadPane(page);
+        const card = transcript(page).locator('.question-body-answered').filter({ hasText: 'Continue?' });
+        const response = transcript(page).locator('.response-chunk').getByText(reply, { exact: true });
+        if (answer.kind === 'FreeText') {
+          await expect(card.getByText(answer.text, { exact: true })).toBeVisible();
+        } else {
+          await expect(card.locator('.question-option-static.question-option-selected')).toHaveText('Yes');
+        }
+        await expect(response).toBeVisible();
+        const cardBox = await card.boundingBox();
+        const replyBox = await response.boundingBox();
+        expect(replyBox!.y, load).toBeGreaterThanOrEqual(cardBox!.y + cardBox!.height);
+      }
+    } finally {
+      psql(`DELETE FROM events WHERE thread_id = '${threadId}'; DELETE FROM thread_summaries WHERE thread_id = '${threadId}';`);
+    }
+  });
+}

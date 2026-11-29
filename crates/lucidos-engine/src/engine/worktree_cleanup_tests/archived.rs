@@ -1,7 +1,3 @@
-//! The archived removal: an archived thread's worktree goes once idle past
-//! `ARCHIVED_REMOVAL_GRACE`, dirty or ahead of main, and its work stays on the
-//! branch. Plan: `docs/plans/2026-10-12-archive-removes-thread-worktrees.md`.
-
 use super::common::*;
 use super::{commit_worktree_or_err, move_worktree_aside, SNAPSHOT_COMMIT_MESSAGE};
 use crate::engine::event_bus::{EmittedEvent, EventBus};
@@ -12,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Past the one-hour grace.
 const PAST_GRACE: i64 = 90 * 60;
 
 struct Fixture {
@@ -37,8 +32,6 @@ impl Fixture {
         }
     }
 
-    /// An archived thread idle for `age_secs`, whose session ran on its own
-    /// branch, with a worktree holding one commit ahead of main.
     async fn archived_thread(&self, age_secs: i64) -> (Uuid, PathBuf, String) {
         let thread_id = Uuid::new_v4();
         let worktree = add_worktree_for_thread(&self.root, thread_id, true).await;
@@ -102,15 +95,12 @@ fn cleaned(events: &[(Uuid, u8, u64, bool)], thread_id: Uuid) -> Vec<(u8, bool)>
         .collect()
 }
 
-/// Whether the pass removed the whole tree. Tier 1 may still strip the build
-/// artifacts of a tree it keeps.
 fn removed(events: &[(Uuid, u8, u64, bool)], thread_id: Uuid) -> bool {
     cleaned(events, thread_id)
         .iter()
         .any(|(tier, _)| *tier == 2)
 }
 
-/// Leave a modified tracked file and an untracked one, the two kinds of dirt.
 async fn make_dirty(worktree: &Path) {
     tokio::fs::write(worktree.join("seed.txt"), "edited, never committed")
         .await
@@ -120,8 +110,6 @@ async fn make_dirty(worktree: &Path) {
         .unwrap();
 }
 
-/// Archived, dirty and ahead of main. The tree goes, and
-/// every uncommitted byte is on the branch first.
 #[tokio::test]
 async fn a_dirty_archived_tree_is_snapshotted_on_its_branch_then_removed() {
     let fx = Fixture::new().await;
@@ -171,8 +159,6 @@ async fn a_dirty_archived_tree_is_snapshotted_on_its_branch_then_removed() {
     fx.teardown().await;
 }
 
-/// The squash-applied and set-aside cases: archived, clean, ahead of main. The
-/// tree goes and the branch stays exactly where it was.
 #[tokio::test]
 async fn a_clean_archived_tree_ahead_of_main_is_removed_and_its_branch_kept() {
     let fx = Fixture::new().await;
@@ -191,7 +177,6 @@ async fn a_clean_archived_tree_ahead_of_main_is_removed_and_its_branch_kept() {
     fx.teardown().await;
 }
 
-/// Undo or Move to Current inside the grace finds the tree warm.
 #[tokio::test]
 async fn an_archived_tree_inside_the_grace_is_kept() {
     let fx = Fixture::new().await;
@@ -205,7 +190,6 @@ async fn an_archived_tree_inside_the_grace_is_kept() {
     fx.teardown().await;
 }
 
-/// A snapshot must never land on a branch that is not the thread's own.
 #[tokio::test]
 async fn dirt_on_a_branch_that_is_not_the_threads_own_keeps_the_tree() {
     let fx = Fixture::new().await;
@@ -228,7 +212,6 @@ async fn dirt_on_a_branch_that_is_not_the_threads_own_keeps_the_tree() {
     fx.teardown().await;
 }
 
-/// A live session, spawn or background task keeps the tree, archived or not.
 #[tokio::test]
 async fn an_archived_tree_in_use_is_kept() {
     let fx = Fixture::new().await;
@@ -244,8 +227,6 @@ async fn an_archived_tree_in_use_is_kept() {
     fx.teardown().await;
 }
 
-/// A pending change on an archived thread surfaces it in Current. The user's
-/// decision is still open, so the tree waits for it.
 #[tokio::test]
 async fn an_archived_tree_with_a_pending_change_is_kept() {
     let fx = Fixture::new().await;
@@ -259,8 +240,6 @@ async fn an_archived_tree_with_a_pending_change_is_kept() {
     fx.teardown().await;
 }
 
-/// A parent's Archive cascades a `ThreadArchived` to each child, so each is
-/// an archived thread in its own right and loses its own tree.
 #[tokio::test]
 async fn a_parent_and_its_children_archived_together_all_lose_their_trees() {
     let fx = Fixture::new().await;
@@ -288,14 +267,11 @@ async fn a_parent_and_its_children_archived_together_all_lose_their_trees() {
     fx.teardown().await;
 }
 
-/// Restart after the snapshot landed but before the tree went: the next pass
-/// removes it and adds no second commit.
 #[tokio::test]
 async fn a_restart_between_snapshot_and_removal_finishes_on_the_next_pass() {
     let fx = Fixture::new().await;
     let (thread_id, worktree, branch) = fx.archived_thread(PAST_GRACE).await;
     make_dirty(&worktree).await;
-    // What the pass that died had done.
     commit_worktree_or_err(&worktree, SNAPSHOT_COMMIT_MESSAGE)
         .await
         .expect("snapshot");
@@ -309,9 +285,6 @@ async fn a_restart_between_snapshot_and_removal_finishes_on_the_next_pass() {
     fx.teardown().await;
 }
 
-/// Restart after the tree was moved aside but before it was deleted. Nothing
-/// partial is left at the thread path, the branch is free to check out again,
-/// and the next pass deletes the leftover.
 #[tokio::test]
 async fn a_restart_mid_removal_leaves_no_partial_tree_and_the_next_pass_finishes() {
     let fx = Fixture::new().await;
@@ -321,7 +294,6 @@ async fn a_restart_mid_removal_leaves_no_partial_tree_and_the_next_pass_finishes
     let aside = move_worktree_aside(&worktree, &fx.root)
         .await
         .expect("moved aside");
-    // The engine dies here.
     assert!(
         !worktree.exists(),
         "the thread path is empty, not half-deleted"
@@ -358,8 +330,6 @@ async fn a_restart_mid_removal_leaves_no_partial_tree_and_the_next_pass_finishes
     fx.teardown().await;
 }
 
-/// A leftover from an earlier crashed removal of the same tree does not block
-/// the next removal.
 #[tokio::test]
 async fn a_leftover_of_the_same_tree_does_not_block_its_removal() {
     let fx = Fixture::new().await;
@@ -381,7 +351,6 @@ async fn a_leftover_of_the_same_tree_does_not_block_its_removal() {
     fx.teardown().await;
 }
 
-/// Idle for the first `n` liveness checks, live from then on.
 struct LiveAfterChecks {
     idle_checks: usize,
     seen: std::sync::atomic::AtomicUsize,
@@ -394,15 +363,11 @@ impl super::ActiveThreads for LiveAfterChecks {
     }
 }
 
-/// The snapshot strips build output and commits, which takes minutes. A
-/// session that starts meanwhile keeps the tree; the snapshot stays on the
-/// branch, so nothing is lost either way.
 #[tokio::test]
 async fn a_session_that_starts_during_the_snapshot_keeps_the_tree() {
     let fx = Fixture::new().await;
     let (thread_id, worktree, branch) = fx.archived_thread(PAST_GRACE).await;
     make_dirty(&worktree).await;
-    // Idle at the pass's first check and the one before the snapshot.
     let active = Arc::new(LiveAfterChecks {
         idle_checks: 2,
         seen: Default::default(),
@@ -422,8 +387,6 @@ async fn a_session_that_starts_during_the_snapshot_keeps_the_tree() {
     fx.teardown().await;
 }
 
-/// A clone inside the tree is a repository of its own. `git add -A` would
-/// record only a pointer to it, so removing the tree would lose its files.
 #[tokio::test]
 async fn a_nested_repository_keeps_the_tree() {
     let fx = Fixture::new().await;
@@ -444,8 +407,6 @@ async fn a_nested_repository_keeps_the_tree() {
     fx.teardown().await;
 }
 
-/// Commits on a detached HEAD are on no branch, so removing the tree could
-/// lose them.
 #[tokio::test]
 async fn a_detached_head_keeps_the_tree() {
     let fx = Fixture::new().await;
@@ -467,17 +428,23 @@ async fn a_detached_head_keeps_the_tree() {
     fx.teardown().await;
 }
 
-/// Under hard disk pressure the grace drops to zero. Liveness, not idle age,
-/// protects a tree then.
 #[tokio::test]
 async fn hard_pressure_removes_an_archived_tree_inside_the_grace() {
+    assert_pressure_removes_recently_archived_tree(10 * GB).await;
+}
+
+#[tokio::test]
+async fn soft_pressure_removes_an_archived_tree_inside_the_grace() {
+    assert_pressure_removes_recently_archived_tree(30 * GB).await;
+}
+
+async fn assert_pressure_removes_recently_archived_tree(free: u64) {
     let fx = Fixture::new().await;
     let (thread_id, worktree, branch) = fx.archived_thread(5 * 60).await;
     let before = tip(&fx.root, &branch).await;
     let rx = fx.bus.subscribe();
     let mut worker = make_worker(fx.pool.clone(), fx.bus.clone(), fx.root.clone());
-    worker.hard_cap_bytes = u64::MAX;
-    worker.soft_cap_bytes = u64::MAX;
+    set_worker_free_disk(&mut worker, free);
 
     worker.run_once().await;
 

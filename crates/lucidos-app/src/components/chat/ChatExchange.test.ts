@@ -1,21 +1,31 @@
 import { describe, it, expect } from 'vitest';
 import type { VNode } from 'preact';
 import { actorInitiator, describeExecutor, shouldShowResponseStatusBadge } from './ChatExchange';
-import { ClaudeIcon, CodexIcon, PowerIcon, UserIcon, ApiPlugIcon } from '../shared/icons';
+import { ClaudeIcon, CodexIcon, PiIcon, PowerIcon, UserIcon, ApiPlugIcon } from '../shared/icons';
 import { LucidosGlyph } from '../shared/LucidosMark';
 import { LUCIDOS_AGENT_LABEL, type ThreadEvent } from '../../store/thread-events';
 
 describe('describeExecutor', () => {
   it('shows the SHORT Claude label and the icon for CC threads', () => {
-    const { icon, label } = describeExecutor(true);
+    const { icon, label } = describeExecutor(true, 'claude-code');
     expect(label).toBe('Claude');
     expect((icon as VNode).type).toBe(ClaudeIcon);
+  });
+
+  it('uses a neutral response header when the backend is unknown', () => {
+    expect(describeExecutor(true)).toEqual({ icon: null, label: 'Coding agent' });
   });
 
   it('shows Codex label and icon for Codex coding-agent threads', () => {
     const { icon, label } = describeExecutor(true, 'codex');
     expect(label).toBe('Codex');
     expect((icon as VNode).type).toBe(CodexIcon);
+  });
+
+  it('names Pi and uses its own mark', () => {
+    const { label, icon } = describeExecutor(true, 'pi');
+    expect(label).toBe('Pi');
+    expect((icon as VNode).type).toBe(PiIcon);
   });
 
   it('paints the OpenAI mark in the Codex brand token', () => {

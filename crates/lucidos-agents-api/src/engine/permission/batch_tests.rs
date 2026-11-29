@@ -45,6 +45,7 @@ async fn ask_with(
             multi_select,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::ClaudeCode),
@@ -614,6 +615,7 @@ async fn an_item_whose_source_changed_is_named_as_drifted() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta::NONE,
     })
@@ -1830,5 +1832,174 @@ async fn prepared_batches_run_on_both_question_routes() {
             assert_eq!(ran[0].1["kind"], "applied");
         }
     }
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_confirmed_batch_marks_notifications_for_answered_cards_read() {
+    use crate::engine::agent_question::answer_pending_question;
+    use crate::engine::cc_permission::{DedupKey, PermissionEntry};
+    use crate::engine::event_bus::SystemEvent;
+    use crate::gateway_users::Reader;
+    use crate::scheduler::notifications::{default_tap, NotificationStore, Tap};
+
+    if !in_engine_child("a_confirmed_batch_marks_notifications_for_answered_cards_read").await {
+        return;
+    }
+    let (pool, db) = setup_test_db().await;
+    let (engine, _workspace) = boot_mock_engine(&db).await;
+    let bus = &engine.event_bus;
+    let raiser = seed_coding_thread(bus, None).await;
+    let tool = seed_chat_child(bus, raiser).await;
+    let asking = seed_coding_thread(bus, Some(raiser)).await;
+
+    ask_command(bus, tool, "req-notify").await;
+    let _waiter = {
+        let mut state = engine.pending_command_permission.lock().unwrap();
+        let (tx, rx) = tokio::sync::broadcast::channel(1);
+        let key: DedupKey = (tool, "run_bash".into(), "{}".into());
+        state.by_dedup_key.insert(
+            key.clone(),
+            PermissionEntry {
+                grant_offer: Default::default(),
+                thread_id: tool,
+                request_id: "req-notify".into(),
+                tool_name: "run_bash".into(),
+                input: serde_json::json!({}),
+                tx,
+            },
+        );
+        state.by_request_id.insert("req-notify".into(), key);
+        rx
+    };
+    let tool_card_event_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM events WHERE thread_id = $1 AND event_type = 'CommandPermissionRequested' \
+         AND payload->>'request_id' = 'req-notify'",
+    )
+    .bind(tool)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let asked = ask_create(bus, asking, "notify-workspace").await;
+    let asking_card_event_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM events WHERE thread_id = $1 AND event_type = 'UserQuestionAsked' \
+         AND payload->>'tool_use_id' = $2",
+    )
+    .bind(asking)
+    .bind(&asked.tool_use_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let tool_notice_id = Uuid::new_v4();
+    bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+        id: tool_notice_id.to_string(),
+        title: "Command needs permission".into(),
+        message: "Child thread is waiting".into(),
+        task_id: None,
+        app_id: None,
+        thread_id: Some(tool.to_string()),
+        event_id: Some(tool_card_event_id.to_string()),
+        tap: default_tap(Some(tool), Some(tool_card_event_id)),
+        actor: None,
+        audience: None,
+        push_group: None,
+    }))
+    .await
+    .unwrap();
+
+    let asking_notice_id = Uuid::new_v4();
+    bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+        id: asking_notice_id.to_string(),
+        title: "Card needs permission".into(),
+        message: "Child thread is waiting".into(),
+        task_id: None,
+        app_id: None,
+        thread_id: Some(asking.to_string()),
+        event_id: Some(asking_card_event_id.to_string()),
+        tap: default_tap(Some(asking), Some(asking_card_event_id)),
+        actor: None,
+        audience: None,
+        push_group: None,
+    }))
+    .await
+    .unwrap();
+
+    let unrelated_notice_id = Uuid::new_v4();
+    bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+        id: unrelated_notice_id.to_string(),
+        title: "Unrelated notice".into(),
+        message: "Should stay unread".into(),
+        task_id: None,
+        app_id: None,
+        thread_id: Some(asking.to_string()),
+        event_id: None,
+        tap: Tap::Modal,
+        actor: None,
+        audience: None,
+        push_group: None,
+    }))
+    .await
+    .unwrap();
+
+    let card = ask_batch(
+        bus,
+        &engine.trigger_configs,
+        raiser,
+        &[
+            answer_on(tool, "Allow once"),
+            answer_on(asking, ALLOW_ONCE_LABEL),
+        ],
+    )
+    .await
+    .unwrap();
+    let request = card_request(&pool, raiser, &card).await.unwrap().unwrap();
+    let run = request
+        .choices
+        .iter()
+        .find(|(_, c)| matches!(c, PermissionChoice::Grant { .. }))
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    answer_pending_question(
+        &engine,
+        raiser,
+        card,
+        AnswerKind::Selected { option_id: run },
+        Some(device()),
+    )
+    .await;
+
+    let applied = serde_json::json!({ "kind": "applied" });
+    assert_eq!(
+        receipts_once(&pool, raiser, 2).await,
+        [(0, applied.clone()), (1, applied)]
+    );
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let tool_read = NotificationStore::is_read(&pool, tool_notice_id, &Reader::Team)
+            .await
+            .unwrap();
+        let asking_read = NotificationStore::is_read(&pool, asking_notice_id, &Reader::Team)
+            .await
+            .unwrap();
+        if tool_read && asking_read {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "card notifications should be marked read when answered via parent batch \
+             (tool_read={tool_read}, asking_read={asking_read})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !NotificationStore::is_read(&pool, unrelated_notice_id, &Reader::Team)
+            .await
+            .unwrap(),
+        "unrelated notification on the same thread must remain unread"
+    );
+
     teardown_test_db(&db).await;
 }

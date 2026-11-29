@@ -39,3 +39,4 @@ crates/lucidos-core/src/llm/tools/tests.rs	literal	contains\(&tn::EXECUTE_INTENT
 crates/lucidos-engine/src/engine/tool_arguments.rs	literal	tn::EXECUTE_INTENT => Err	The retired tool is refused by name (ADR 0534).
 crates/lucidos-engine/src/migration_tests.rs	literal	let old = "command_guard_coding_agents";	The migration test names the stored key it renames (ADR 0644).
 crates/lucidos-app/src/store/store.ts	literal	\['appearance:agent-brand-colours',	An old Settings deep link still reaches the renamed row through RETIRED_SETTINGS_ANCHORS.
+crates/lucidos-gateway-stamp/workspace-client-surface.txt	literal	^route /threads/:thread_id/automation-pause delete,post$	The workspace-client record preserves the legacy route until its removal under ADR 0805.

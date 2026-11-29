@@ -102,6 +102,7 @@ async fn an_old_engine_reads_relayed_identity_under_its_wire_names() {
                 name: "Sam".into(),
                 via: "Laptop".into(),
                 emails: vec!["sam@example.com".into()],
+                label: "Phone".into(),
             })
             .into_iter()
             .collect())

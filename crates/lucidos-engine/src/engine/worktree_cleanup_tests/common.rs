@@ -1,10 +1,3 @@
-//! Tests for the background worktree cleanup worker (Phase 10.2 + 10.3).
-//!
-//! Each test builds a real workspace dir under `tempfile::tempdir()` with a
-//! `.lucidos/worktrees/thread-<short>` worktree inside a real git repo, seeds
-//! the events table to control "idle age", and drives [`WorktreeCleanup::run_once`]
-//! directly so we don't sleep on the hour-long real-world cycle.
-
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -27,7 +20,6 @@ use crate::scheduler::notifications::{NavigateTarget, Tap};
 
 use super::{ActiveThreads, DiskMonitor, DiskReading, FreeDiskProbe, WorktreeCleanup};
 
-/// Captured at construction — matches what production sees in one pass.
 struct StaticActiveThreads(HashSet<Uuid>);
 
 #[async_trait::async_trait]
@@ -45,8 +37,6 @@ pub(crate) fn active_threads(ids: &[Uuid]) -> Arc<dyn ActiveThreads> {
     Arc::new(StaticActiveThreads(ids.iter().copied().collect()))
 }
 
-/// Idle at the cycle's first liveness check, live at every later one: a
-/// session that started while the cycle waited on the database.
 struct LiveAfterFirstCheck(AtomicUsize);
 
 #[async_trait::async_trait]
@@ -60,16 +50,9 @@ pub(crate) fn live_after_first_check() -> Arc<dyn ActiveThreads> {
     Arc::new(LiveAfterFirstCheck(AtomicUsize::new(0)))
 }
 
-/// Build a minimal workspace + repo on disk: a tempdir, an initialized git
-/// repo at its root with one commit on `main`, and `.lucidos/worktrees/`
-/// pre-created. Returns `(workspace_root, repo_root)` — for our tests they
-/// are the same path because `git_ops::main_worktree()` resolves from the
-/// process's compile-time path. We honor that by `cd`-ing into the workspace
-/// for git operations done via `git_cmd`.
 pub(crate) async fn fresh_workspace() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().expect("create tempdir");
     let root = tmp.path().to_path_buf();
-    // Initialise the repo so `worktree add` works.
     git_cmd(&["init", "--initial-branch=main"], &root)
         .await
         .expect("git init");
@@ -84,13 +67,10 @@ pub(crate) async fn fresh_workspace() -> (tempfile::TempDir, PathBuf) {
         .unwrap();
     git_cmd(&["add", "."], &root).await.unwrap();
     git_cmd(&["commit", "-m", "seed"], &root).await.unwrap();
-    let _ = worktrees_dir(&root); // ensure dir exists
+    let _ = worktrees_dir(&root);
     (tmp, root)
 }
 
-/// Add a worktree on a fresh branch derived from the thread id and write some
-/// junk files into it. Returns the worktree path. When `with_artifacts=true`
-/// we plant `target/` and `node_modules/` so Tier 1 has something to reclaim.
 pub(crate) async fn add_worktree_for_thread(
     repo_root: &Path,
     thread_id: Uuid,
@@ -121,7 +101,6 @@ pub(crate) async fn add_worktree_for_thread(
         tokio::fs::create_dir_all(&target).await.unwrap();
         tokio::fs::create_dir_all(&node_modules).await.unwrap();
         tokio::fs::create_dir_all(&cache).await.unwrap();
-        // Make the artifacts large enough that `freed_bytes > 0` is meaningful.
         tokio::fs::write(target.join("big.bin"), vec![0u8; 4096])
             .await
             .unwrap();
@@ -131,9 +110,6 @@ pub(crate) async fn add_worktree_for_thread(
         tokio::fs::write(cache.join("c.dat"), b"x").await.unwrap();
     }
 
-    // Commit so the branch is ahead of main; without this Tier 0 would
-    // claim every fixture worktree, masking the Tier 1/2 behavior under
-    // test. Tier-0-eligible tests use `add_worktree_at_main_for_thread`.
     tokio::fs::write(worktree.join("branch_marker.txt"), b"on branch")
         .await
         .unwrap();
@@ -147,10 +123,6 @@ pub(crate) async fn add_worktree_for_thread(
     worktree
 }
 
-/// Like `add_worktree_for_thread` but leaves the branch at main HEAD with no
-/// commits — the state Tier 0 looks for (after Apply has merged the thread's
-/// work and `change_ops::reset_worktree_to_main_after_apply` has reset the
-/// working tree).
 pub(crate) async fn add_worktree_at_main_for_thread(repo_root: &Path, thread_id: Uuid) -> PathBuf {
     let short = &thread_id.simple().to_string()[..8];
     let dir_name = format!("thread-{}", short);
@@ -172,9 +144,6 @@ pub(crate) async fn add_worktree_at_main_for_thread(repo_root: &Path, thread_id:
     worktree
 }
 
-/// Strand a worktree the way the real bug does: read its `.git` link and delete
-/// the admin dir under `<repo>/.git/worktrees/<name>`, leaving the working dir
-/// on disk but git-detached — every `git` call from it then fails.
 pub(crate) async fn strand_worktree(worktree: &Path) {
     let dotgit = worktree.join(".git");
     let content = tokio::fs::read_to_string(&dotgit)
@@ -198,8 +167,6 @@ pub(crate) async fn strand_worktree(worktree: &Path) {
         .expect("remove admin dir to strand worktree");
 }
 
-/// Add a temporary worktree (`<prefix><change_id.as_simple()>`) on a fresh
-/// branch, mirroring what the apply/harden/merge flows create. Returns the path.
 pub(crate) async fn add_temp_worktree(
     repo_root: &Path,
     prefix: &str,
@@ -224,8 +191,6 @@ pub(crate) async fn add_temp_worktree(
     worktree
 }
 
-/// Insert a `changes` row with the given status — the temp-sweep DB liveness
-/// gate keys off `status` (a `pending` row keeps the temp worktree alive).
 pub(crate) async fn insert_change(
     pool: &PgPool,
     change_id: Uuid,
@@ -248,8 +213,6 @@ pub(crate) async fn insert_change(
     .expect("insert change row");
 }
 
-/// Insert a `pending` change owned by `thread_id`, which is what
-/// `pending_for_thread` reads.
 pub(crate) async fn insert_pending_change_for_thread(
     pool: &PgPool,
     thread_id: Uuid,
@@ -272,16 +235,10 @@ pub(crate) async fn insert_pending_change_for_thread(
         .expect("tie change to thread");
 }
 
-/// Insert a thread_summaries row matching the deterministic id, optionally
-/// saved. Archive state defaults to `'inbox'` (a non-archived thread the user
-/// might still return to).
 pub(crate) async fn insert_thread_summary(pool: &PgPool, thread_id: Uuid, is_saved: bool) {
     insert_thread_summary_with_archive(pool, thread_id, is_saved, "inbox").await;
 }
 
-/// Insert a thread_summaries row with an explicit `archive_state` — used by the
-/// retention tests, where `'archived'` is the signal that lets the cleanup
-/// worker reclaim a worktree even while free disk is comfortable.
 pub(crate) async fn insert_thread_summary_with_archive(
     pool: &PgPool,
     thread_id: Uuid,
@@ -300,9 +257,6 @@ pub(crate) async fn insert_thread_summary_with_archive(
     .expect("insert thread_summary");
 }
 
-/// Insert a backdated MessageReceived event for the given thread. `age_secs`
-/// controls how old it appears so the cleanup worker classifies the thread as
-/// idle.
 pub(crate) async fn insert_old_event(pool: &PgPool, thread_id: Uuid, age_secs: i64) {
     sqlx::query(
         "INSERT INTO events (id, aggregate, aggregate_id, event_type, payload, created, thread_id) \
@@ -317,8 +271,6 @@ pub(crate) async fn insert_old_event(pool: &PgPool, thread_id: Uuid, age_secs: i
     .expect("insert old event");
 }
 
-/// Insert a backdated `SessionStarted` naming `branch`, the thread's own
-/// branch as the archived removal reads it.
 pub(crate) async fn insert_session_started(
     pool: &PgPool,
     thread_id: Uuid,
@@ -338,12 +290,6 @@ pub(crate) async fn insert_session_started(
     .expect("insert SessionStarted event");
 }
 
-/// Insert a backdated `ChildThreadCompleted` event on `parent_id` referencing
-/// `child_id`. Used by the fan-in retention tests (ADR 0011, B2): when this is
-/// the parent's latest event, the parent still owes a resume and its worktree
-/// must be kept. `sequence` is bigserial, so inserting this after the parent's
-/// other events makes it the latest by sequence; `age_secs` keeps `created`
-/// backdated so the thread still reads as idle.
 pub(crate) async fn insert_child_completed_event(
     pool: &PgPool,
     parent_id: Uuid,
@@ -367,7 +313,6 @@ pub(crate) async fn insert_child_completed_event(
     .expect("insert ChildThreadCompleted event");
 }
 
-/// Insert a backdated `ChildThreadStopped` note on `parent_id` (ADR 0252).
 pub(crate) async fn insert_child_stopped_event(
     pool: &PgPool,
     parent_id: Uuid,
@@ -387,7 +332,6 @@ pub(crate) async fn insert_child_stopped_event(
     .expect("insert ChildThreadStopped event");
 }
 
-/// Insert a child row under `parent_id` that is a *stopped child*.
 pub(crate) async fn insert_stopped_child(pool: &PgPool, parent_id: Uuid, child_id: Uuid) {
     sqlx::query(
         "INSERT INTO thread_summaries (thread_id, title, source, message_count, last_activity, \
@@ -401,8 +345,6 @@ pub(crate) async fn insert_stopped_child(pool: &PgPool, parent_id: Uuid, child_i
     .expect("insert stopped child");
 }
 
-/// Set a thread's `active_children_count` directly — the fan-in retention tests
-/// use this to simulate a parent with a direct child still running.
 pub(crate) async fn set_active_children_count(pool: &PgPool, thread_id: Uuid, count: i32) {
     sqlx::query("UPDATE thread_summaries SET active_children_count = $2 WHERE thread_id = $1")
         .bind(thread_id)
@@ -412,9 +354,6 @@ pub(crate) async fn set_active_children_count(pool: &PgPool, thread_id: Uuid, co
         .expect("set active_children_count");
 }
 
-/// Build a worker pre-configured for tests: short interval + zero free-disk
-/// thresholds so the alert never fires by accident. Tests that need a trigger
-/// override these fields directly.
 pub(crate) fn make_worker(pool: PgPool, bus: Arc<EventBus>, workspace: PathBuf) -> WorktreeCleanup {
     make_worker_with_active(pool, bus, workspace, no_active_threads())
 }
@@ -433,10 +372,6 @@ pub(crate) fn make_worker_with_active(
         interval: Duration::from_secs(60),
         soft_cap_bytes: 0,
         hard_cap_bytes: 0,
-        force_tier1_idle: Duration::from_secs(60 * 60),
-        // Default to the production grace windows; tests that drive removal of a
-        // freshly-created fixture override these to ZERO (mtime-gated paths) or
-        // rely on backdated events (the Some-arm stranded path).
         stranded_grace: super::STRANDED_GRACE,
         temp_worktree_grace: super::TEMP_WORKTREE_GRACE,
         size_walk: super::walk_directory_size_bytes,
@@ -449,8 +384,6 @@ pub(crate) fn make_worker_with_active(
 
 pub(crate) const GB: u64 = 1024 * 1024 * 1024;
 
-/// A reading of `free` bytes on a volume so big that only the caps bind. A
-/// test can then reason in absolute free bytes.
 pub(crate) fn on_a_huge_volume(free: u64) -> DiskReading {
     DiskReading {
         free_bytes: free,
@@ -458,14 +391,11 @@ pub(crate) fn on_a_huge_volume(free: u64) -> DiskReading {
     }
 }
 
-/// The real free space of the workspace volume, on a huge total. A test that
-/// raises a cap past the free bytes then still forces pressure.
 pub(crate) fn real_free_space_probe(workspace: PathBuf) -> FreeDiskProbe {
     let os_probe = super::os_free_disk_probe(workspace);
     Arc::new(move || os_probe().map(|reading| on_a_huge_volume(reading.free_bytes)))
 }
 
-/// A free-disk probe the test sets between reads. `None` is a failed probe.
 pub(crate) fn settable_probe(initial: Option<u64>) -> (FreeDiskProbe, Arc<Mutex<Option<u64>>>) {
     let reading = Arc::new(Mutex::new(initial));
     let probe_reading = reading.clone();
@@ -474,8 +404,12 @@ pub(crate) fn settable_probe(initial: Option<u64>) -> (FreeDiskProbe, Arc<Mutex<
     (probe, reading)
 }
 
-/// A free-disk probe that returns `readings` in order, then repeats the last
-/// one. Models free space that changes between two reads of one check.
+pub(crate) fn set_worker_free_disk(worker: &mut WorktreeCleanup, free: u64) {
+    worker.free_disk = settable_probe(Some(free)).0;
+    worker.soft_cap_bytes = super::FREE_DISK_SOFT_BYTES;
+    worker.hard_cap_bytes = super::FREE_DISK_HARD_BYTES;
+}
+
 pub(crate) fn scripted_probe(readings: &[u64]) -> FreeDiskProbe {
     let queue = Mutex::new(readings.iter().copied().collect::<VecDeque<u64>>());
     Arc::new(move || {
@@ -489,7 +423,6 @@ pub(crate) fn scripted_probe(readings: &[u64]) -> FreeDiskProbe {
     })
 }
 
-/// A disk monitor with production thresholds and the given probe.
 pub(crate) fn make_monitor(
     bus: Arc<EventBus>,
     workspace: PathBuf,
@@ -500,18 +433,12 @@ pub(crate) fn make_monitor(
     monitor
 }
 
-/// Whether `wake` holds a wake-up. `notify_one` with no waiter stores one
-/// permit, so this also consumes it.
 pub(crate) async fn was_woken(wake: &Notify) -> bool {
     tokio::time::timeout(Duration::from_millis(10), wake.notified())
         .await
         .is_ok()
 }
 
-/// A pool whose server accepts TCP connections and never answers: a stand-in
-/// for a Postgres hung on a full disk. The acquire timeout matches the
-/// engine's, so a query waits far longer than any test runs. The listener task
-/// holds every socket open until the runtime shuts down.
 pub(crate) async fn unresponsive_pool() -> PgPool {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -531,9 +458,6 @@ pub(crate) async fn unresponsive_pool() -> PgPool {
         .expect("lazy pool")
 }
 
-/// Drain a pre-existing receiver for WorktreeCleaned events until `deadline`.
-/// The receiver MUST be created before the producer emits — broadcast channels
-/// drop messages for non-subscribed listeners.
 pub(crate) async fn drain_cleaned_events(
     rx: tokio::sync::broadcast::Receiver<EmittedEvent>,
     deadline: Duration,
@@ -562,8 +486,6 @@ pub(crate) async fn drain_cleaned_events(
     out
 }
 
-/// A `NotificationCreated` as the tests read it: what the user is told, plus
-/// where a tap on it lands.
 #[derive(Debug, Clone)]
 pub(crate) struct CapturedNotification {
     pub(crate) title: String,
@@ -572,8 +494,6 @@ pub(crate) struct CapturedNotification {
 }
 
 impl CapturedNotification {
-    /// The Settings sub-section this notification deep-links to, or `None` when
-    /// its tap only opens the inbox detail.
     pub(crate) fn settings_view(&self) -> Option<&str> {
         match &self.tap {
             Tap::Navigate { to } if to.target == NavigateTarget::Settings => {
@@ -584,7 +504,6 @@ impl CapturedNotification {
     }
 }
 
-/// Drain a pre-existing receiver for SystemEvent::NotificationCreated events.
 pub(crate) async fn drain_notifications(
     rx: tokio::sync::broadcast::Receiver<EmittedEvent>,
     deadline: Duration,
@@ -614,6 +533,6 @@ pub(crate) async fn drain_notifications(
 }
 
 const ONE_DAY: i64 = 24 * 60 * 60;
-pub(crate) const TIER_2_AGE: i64 = 31 * ONE_DAY; // > 30 days
-pub(crate) const TIER_1_AGE: i64 = 25 * 60 * 60; // > 24 hours
-pub(crate) const TIER_0_AGE_SECS: i64 = 90 * 60; // > 1h grace
+pub(crate) const TIER_2_AGE: i64 = 31 * ONE_DAY;
+pub(crate) const TIER_1_AGE: i64 = 25 * 60 * 60;
+pub(crate) const TIER_0_AGE_SECS: i64 = 90 * 60;

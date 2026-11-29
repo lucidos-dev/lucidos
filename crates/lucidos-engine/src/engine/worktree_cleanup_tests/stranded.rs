@@ -28,16 +28,12 @@ async fn worktree_git_admin_missing_true_when_admin_dir_deleted() {
 async fn worktree_git_admin_missing_false_when_dot_git_is_real_dir() {
     use super::worktree_git_admin_missing;
     let (_tmp, root) = fresh_workspace().await;
-    // The repo root's `.git` is a real directory, not a gitdir link.
     assert!(!worktree_git_admin_missing(&root));
 }
 
 #[tokio::test]
 async fn worktree_git_admin_missing_resolves_relative_gitdir() {
     use super::worktree_git_admin_missing;
-    // P0 regression guard: a RELATIVE gitdir that resolves against the worktree
-    // must NOT be flagged stranded — else a healthy relative-link worktree is
-    // wrongly deleted.
     let tmp = tempfile::tempdir().unwrap();
     let wt = tmp.path().join("wt");
     tokio::fs::create_dir_all(wt.join("admin")).await.unwrap();
@@ -48,7 +44,6 @@ async fn worktree_git_admin_missing_resolves_relative_gitdir() {
         !worktree_git_admin_missing(&wt),
         "a relative gitdir whose target exists is not stranded"
     );
-    // A relative gitdir whose target is gone IS stranded.
     tokio::fs::write(wt.join(".git"), "gitdir: ./gone\n")
         .await
         .unwrap();
@@ -71,10 +66,6 @@ async fn worktree_git_admin_missing_false_for_absent_or_garbage_dot_git() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Stranded worktrees: git admin dir gone → git-free removal.
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn stranded_thread_worktree_removed_after_grace() {
     let (pool, db_name) = setup_test_db().await;
@@ -86,7 +77,7 @@ async fn stranded_thread_worktree_removed_after_grace() {
     let worktree = add_worktree_at_main_for_thread(&root, thread_id).await;
     strand_worktree(&worktree).await;
     insert_thread_summary(&pool, thread_id, false).await;
-    insert_old_event(&pool, thread_id, TIER_0_AGE_SECS).await; // > 1h stranded grace
+    insert_old_event(&pool, thread_id, TIER_0_AGE_SECS).await;
 
     let rx = bus.subscribe();
     let worker = make_worker(pool.clone(), bus.clone(), root.clone());
@@ -118,7 +109,7 @@ async fn stranded_worktree_survives_within_grace() {
     let worktree = add_worktree_at_main_for_thread(&root, thread_id).await;
     strand_worktree(&worktree).await;
     insert_thread_summary(&pool, thread_id, false).await;
-    insert_old_event(&pool, thread_id, 30 * 60).await; // 30 min < 1h grace
+    insert_old_event(&pool, thread_id, 30 * 60).await;
 
     let rx = bus.subscribe();
     let worker = make_worker(pool.clone(), bus.clone(), root.clone());
@@ -145,9 +136,6 @@ async fn stranded_worktree_survives_within_grace() {
 
 #[tokio::test]
 async fn stranded_removal_does_not_accelerate_under_disk_pressure() {
-    // Unlike Tier 0 / orphan-path (which drop to a 0 grace under hard pressure),
-    // stranded removal keeps a fixed grace floor: git can't prove the tree is
-    // information-free, so we never nuke a recently-idle stranded worktree.
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let bus = Arc::new(bus);
@@ -157,10 +145,10 @@ async fn stranded_removal_does_not_accelerate_under_disk_pressure() {
     let worktree = add_worktree_at_main_for_thread(&root, thread_id).await;
     strand_worktree(&worktree).await;
     insert_thread_summary(&pool, thread_id, false).await;
-    insert_old_event(&pool, thread_id, 30).await; // 30s idle
+    insert_old_event(&pool, thread_id, 30).await;
 
     let mut worker = make_worker(pool.clone(), bus.clone(), root.clone());
-    worker.hard_cap_bytes = u64::MAX; // force under_hard
+    set_worker_free_disk(&mut worker, 10 * GB);
 
     let rx = bus.subscribe();
     worker.run_once().await;
@@ -223,20 +211,44 @@ async fn stranded_worktree_skipped_when_session_active() {
 }
 
 #[tokio::test]
+async fn a_recent_orphan_waits_under_soft_pressure_but_is_removed_under_hard_pressure() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (_tmp, root) = fresh_workspace().await;
+    let worktree = add_worktree_at_main_for_thread(&root, Uuid::new_v4()).await;
+    let mut worker = make_worker(pool.clone(), Arc::new(bus), root);
+
+    set_worker_free_disk(&mut worker, 30 * GB);
+    worker.run_once().await;
+    assert!(
+        worktree.exists(),
+        "soft pressure keeps the orphan grace period"
+    );
+
+    set_worker_free_disk(&mut worker, 10 * GB);
+    worker.run_once().await;
+    assert!(
+        !worktree.exists(),
+        "hard pressure removes the eligible orphan"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
 async fn stranded_orphan_worktree_removed_without_event() {
-    // A `thread-<short>` dir whose short resolves to no thread (None arm) that
-    // is also stranded → removed via the orphan path, with no WorktreeCleaned.
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let bus = Arc::new(bus);
 
     let (_tmp, root) = fresh_workspace().await;
-    let orphan_id = Uuid::new_v4(); // no events inserted → lookup returns NotFound
+    let orphan_id = Uuid::new_v4();
     let worktree = add_worktree_at_main_for_thread(&root, orphan_id).await;
     strand_worktree(&worktree).await;
 
     let mut worker = make_worker(pool.clone(), bus.clone(), root.clone());
-    worker.stranded_grace = Duration::ZERO; // fresh dir, bypass mtime grace
+    worker.stranded_grace = Duration::ZERO;
 
     let rx = bus.subscribe();
     worker.run_once().await;
@@ -256,10 +268,6 @@ async fn stranded_orphan_worktree_removed_without_event() {
     teardown_test_db(&db_name).await;
 }
 
-// ---------------------------------------------------------------------------
-// Temp-worktree sweep: harden-/apply-/merge- left by crashed flows.
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn orphan_temp_harden_worktree_removed_when_change_resolved() {
     let (pool, db_name) = setup_test_db().await;
@@ -273,7 +281,7 @@ async fn orphan_temp_harden_worktree_removed_when_change_resolved() {
     insert_change(&pool, change_id, &branch, &root, ChangeStatus::Applied).await;
 
     let mut worker = make_worker(pool.clone(), bus.clone(), root.clone());
-    worker.temp_worktree_grace = Duration::ZERO; // fresh dir, bypass mtime gate
+    worker.temp_worktree_grace = Duration::ZERO;
 
     let rx = bus.subscribe();
     worker.run_once().await;
@@ -310,7 +318,6 @@ async fn orphan_temp_merge_worktree_removed_and_temp_branch_deleted() {
     worker.run_once().await;
 
     assert!(!worktree.exists(), "merge temp worktree must be removed");
-    // The temp branch was at main HEAD (no commits ahead) → fully merged → deleted.
     let res = git_cmd(&["rev-parse", "--verify", &temp_branch], &root).await;
     let exists = matches!(res, Ok(o) if o.status.success());
     assert!(!exists, "fully-merged temp branch must be deleted");
@@ -332,7 +339,7 @@ async fn temp_worktree_skipped_when_change_still_pending() {
     insert_change(&pool, change_id, &branch, &root, ChangeStatus::Pending).await;
 
     let mut worker = make_worker(pool.clone(), bus.clone(), root.clone());
-    worker.temp_worktree_grace = Duration::ZERO; // mtime is not the gate here
+    worker.temp_worktree_grace = Duration::ZERO;
 
     worker.run_once().await;
 
@@ -357,7 +364,6 @@ async fn temp_worktree_survives_within_grace() {
     let worktree = add_temp_worktree(&root, "harden-", change_id, &branch).await;
     insert_change(&pool, change_id, &branch, &root, ChangeStatus::Applied).await;
 
-    // Default temp_worktree_grace (2h); the fresh dir is well within it.
     let worker = make_worker(pool.clone(), bus.clone(), root.clone());
     worker.run_once().await;
 
@@ -401,8 +407,6 @@ async fn temp_worktree_skipped_when_dirty() {
 
 #[tokio::test]
 async fn cc_worktree_not_treated_as_temp() {
-    // `cc-<uuid>` recovery worktrees must NOT be swept by the temp logic — they
-    // fall through to the legacy skip even with a matching change row.
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let bus = Arc::new(bus);

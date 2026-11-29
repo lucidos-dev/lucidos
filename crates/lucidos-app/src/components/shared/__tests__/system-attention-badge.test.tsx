@@ -10,7 +10,7 @@ import { findByClass, textOf, type AnyVNode } from '../../layout/__tests__/vnode
 import { latestTauriAppVersion, releaseCheck, releaseNoticeView } from '../../../store/store';
 import {
   releaseNoticeBadge,
-  systemPageBadge,
+  settingsRowBadge,
   updateBadge,
   systemAttentionBadge,
 } from '../../../store/systemAttentionBadge';
@@ -123,12 +123,13 @@ describe('the rows that carry the mark inline', () => {
       .toContain('<SystemAttentionBadge placement="inline" label={systemAttentionBadge()} />');
   });
 
-  it('puts it on the System row alone, never on every Settings category', () => {
-    expect(SETTINGS_HOME).toContain('badge={key === \'system\' ? news : null}');
+  it('marks a Settings row by its own source, never the union', () => {
+    expect(SETTINGS_HOME).toContain('badge={settingsRowBadge(key)}');
+    expect(SETTINGS_HOME).not.toContain('systemAttentionBadge(');
   });
 
   it('marks a System submenu row by its own source, never the union', () => {
-    expect(SUBMENU).toContain('badge={systemPageBadge(key)}');
+    expect(SUBMENU).toContain('badge={settingsRowBadge(key)}');
     expect(SUBMENU).not.toContain('systemAttentionBadge(');
   });
 
@@ -143,25 +144,28 @@ describe('the rows that carry the mark inline', () => {
   });
 });
 
-describe('the two System sub-pages that can owe something', () => {
-  it('dots Release Notices for an owed notice, and nothing else', () => {
+describe('the Settings rows that can owe something', () => {
+  it('dots System and Release Notices for an owed notice, and nothing else', () => {
     oweOne();
-    expect(systemPageBadge('release-notices')).toBe('1 thing to do');
-    expect(systemPageBadge('whats-new')).toBe(null);
-    expect(systemPageBadge('backup')).toBe(null);
+    expect(settingsRowBadge('system')).toBe('1 thing to do');
+    expect(settingsRowBadge('release-notices')).toBe('1 thing to do');
+    expect(settingsRowBadge('updates')).toBe(null);
+    expect(settingsRowBadge('whats-new')).toBe(null);
+    expect(settingsRowBadge('backup')).toBe(null);
     expect(systemAttentionBadge()).toBe('1 thing to do');
   });
 
-  it('dots What\'s New for an available update, and nothing else', () => {
+  it('dots Updates & Installs for an available update, and nothing else', () => {
     releaseCheck.value = { latest: { version: '9.9.9' } } as typeof releaseCheck.value;
-    expect(systemPageBadge('whats-new')).toBe('Lucidos 9.9.9 available');
-    expect(systemPageBadge('whats-new')).toBe(updateBadge());
-    expect(systemPageBadge('release-notices')).toBe(releaseNoticeBadge());
-    expect(systemPageBadge('release-notices')).toBe(null);
+    expect(settingsRowBadge('updates')).toBe('Lucidos 9.9.9 available');
+    expect(settingsRowBadge('updates')).toBe(updateBadge());
+    expect(settingsRowBadge('system')).toBe(releaseNoticeBadge());
+    expect(settingsRowBadge('system')).toBe(null);
+    expect(settingsRowBadge('whats-new')).toBe(null);
   });
 
-  it('leaves the submenu unable to mark a row it has no sentence for', () => {
-    expect(systemPageBadge('thread-queue')).toBe(null);
-    expect(systemPageBadge('system-overview')).toBe(null);
+  it('marks no row it has no sentence for', () => {
+    expect(settingsRowBadge('thread-queue')).toBe(null);
+    expect(settingsRowBadge('system-overview')).toBe(null);
   });
 });

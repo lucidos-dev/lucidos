@@ -1,3 +1,7 @@
+pub(crate) use super::test_fixtures::{
+    agent_thread, answer_and_tap, ask_prepared, grant, open_turn, owner_device, tap, AskedCard,
+};
+use super::test_fixtures::{create, live_create};
 use super::*;
 use crate::core::subprocess_origin::{
     init_agent_origin_secret, mint_agent_origin_token, HEADER_AGENT_ORIGIN_TOKEN,
@@ -8,11 +12,9 @@ use crate::engine::permission::menu::{
     CANCEL_LABEL, DONT_ALLOW_LABEL,
 };
 use crate::engine::permission::prepare::{prepared_ask, PreparedAsk};
-use crate::engine::permission::{
-    resolve_answer, spend, PermissionRequest, PermissionRow, PickedBy, Resolution,
-};
+use crate::engine::permission::{spend, Resolution};
 use crate::engine::thread_events::{
-    ActorMode, AnswerKind, EventChannel, EventMeta, MessageOrigin, QuestionOption, ThreadEvent,
+    ActorMode, AnswerKind, EventChannel, EventMeta, MessageOrigin, ThreadEvent,
 };
 use crate::test_support::{setup_test_db, teardown_test_db};
 
@@ -23,43 +25,6 @@ pub(crate) fn agent_headers(thread_id: Option<Uuid>) -> HeaderMap {
         .expect("the secret is installed above, so minting cannot fail");
     h.insert(HEADER_AGENT_ORIGIN_TOKEN, token.parse().unwrap());
     h
-}
-
-pub(crate) fn owner_device() -> MessageOrigin {
-    MessageOrigin::Device {
-        device_id: "owner-phone".into(),
-    }
-}
-
-pub(crate) async fn open_turn(bus: &EventBus, thread_id: Uuid, origin: MessageOrigin) {
-    let mode = match origin {
-        MessageOrigin::Device { .. } => ActorMode::Human,
-        _ => ActorMode::Agent,
-    };
-    bus.emit(BusEvent::Thread {
-        thread_id,
-        event: ThreadEvent::MessageReceived {
-            provider: None,
-            voice_session_id: None,
-            wake_mode: None,
-            text: "work".into(),
-            user_image_hashes: vec![],
-            device_id: None,
-            image_description: None,
-            parent_thread_id: None,
-            spawning_event_id: None,
-            mode,
-            model: None,
-            reasoning_effort: None,
-            origin: Some(origin),
-        },
-        meta: EventMeta {
-            channel: Some(EventChannel::Chat),
-            ..EventMeta::NONE
-        },
-    })
-    .await
-    .unwrap();
 }
 
 pub(crate) async fn end_chat_turn(bus: &EventBus, thread_id: Uuid) {
@@ -78,150 +43,6 @@ pub(crate) async fn end_chat_turn(bus: &EventBus, thread_id: Uuid) {
     })
     .await
     .unwrap();
-}
-
-pub(crate) async fn agent_thread(bus: &EventBus) -> Uuid {
-    let thread = Uuid::new_v4();
-    open_turn(
-        bus,
-        thread,
-        MessageOrigin::ThreadLink {
-            thread_id: Uuid::new_v4(),
-            title: None,
-            spawning_event_id: None,
-            mode: ActorMode::Agent,
-            direction: crate::engine::thread_events::ThreadDirection::Parent,
-        },
-    )
-    .await;
-    thread
-}
-
-pub(crate) struct AskedCard {
-    pub(crate) tool_use_id: String,
-    pub(crate) request: PermissionRequest,
-    pub(crate) options: Vec<QuestionOption>,
-}
-
-impl AskedCard {
-    pub(crate) fn pick(&self, label: &str) -> AnswerKind {
-        let option_id = self
-            .options
-            .iter()
-            .find(|o| o.label == label)
-            .unwrap_or_else(|| panic!("the card offers {label}"))
-            .id
-            .clone();
-        AnswerKind::Selected { option_id }
-    }
-
-    pub(crate) fn labels(&self) -> Vec<&str> {
-        self.options.iter().map(|o| o.label.as_str()).collect()
-    }
-}
-
-pub(crate) async fn ask_prepared(bus: &EventBus, thread_id: Uuid, request_id: &str) -> AskedCard {
-    let ask = serde_json::json!([{ "question": request_id }]);
-    let PreparedAsk::Request { request, questions } =
-        prepared_ask(bus.pool(), thread_id, &ask).await.unwrap()
-    else {
-        panic!("the ask names a prepared request");
-    };
-    let parsed = crate::engine::question_parsing::parse_ask_user_question_inputs(
-        &serde_json::json!({ "questions": questions }),
-    )
-    .remove(0);
-    let tool_use_id = format!("toolu-{}#q0", Uuid::new_v4());
-    bus.emit(BusEvent::Thread {
-        thread_id,
-        event: ThreadEvent::UserQuestionAsked {
-            tool_use_id: tool_use_id.clone(),
-            cc_session_id: String::new(),
-            question: parsed.question,
-            options: parsed.options.clone(),
-            worktree_path: None,
-            multi_select: false,
-            owner_approval: None,
-            permission_request: Some(request.clone()),
-        },
-        meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
-            ..EventMeta::NONE
-        },
-    })
-    .await
-    .unwrap();
-    AskedCard {
-        tool_use_id,
-        request,
-        options: parsed.options,
-    }
-}
-
-pub(crate) async fn tap(
-    bus: &EventBus,
-    thread_id: Uuid,
-    card: &AskedCard,
-    answer: AnswerKind,
-    actor: Option<MessageOrigin>,
-) -> Resolution {
-    resolve_answer(
-        bus,
-        thread_id,
-        &card.tool_use_id,
-        &card.request,
-        &answer,
-        actor.as_ref(),
-        PickedBy::Tap,
-    )
-    .await
-    .unwrap()
-}
-
-pub(crate) async fn answer_and_tap(
-    bus: &EventBus,
-    thread_id: Uuid,
-    card: &AskedCard,
-    answer: AnswerKind,
-) -> Resolution {
-    bus.emit(BusEvent::Thread {
-        thread_id,
-        event: ThreadEvent::UserQuestionAnswered {
-            compose: None,
-            tool_use_id: card.tool_use_id.clone(),
-            answer: answer.clone(),
-            quiet: true,
-        },
-        meta: EventMeta::with_actor(Some(owner_device())),
-    })
-    .await
-    .unwrap();
-    tap(bus, thread_id, card, answer, Some(owner_device())).await
-}
-
-pub(crate) async fn grant(bus: &EventBus, thread_id: Uuid, ask: Ask, label: &str) {
-    let request_id = prepare(bus, thread_id, ask).await.unwrap();
-    let card = ask_prepared(bus, thread_id, &request_id).await;
-    let picked = card.pick(label);
-    assert!(matches!(
-        answer_and_tap(bus, thread_id, &card, picked).await,
-        Resolution::Granted(_)
-    ));
-}
-
-fn create(slug: &str) -> Ask {
-    workspace_ask(Action::CreateWorkspace, slug, "A film take needs it.").unwrap()
-}
-
-async fn live_create(bus: &EventBus, thread_id: Uuid, slug: &str) -> Option<PermissionRow> {
-    live_permission(
-        bus.pool(),
-        &thread_user(thread_id),
-        Action::CreateWorkspace,
-        Some(slug),
-    )
-    .await
-    .unwrap()
 }
 
 #[tokio::test]
@@ -448,16 +269,6 @@ pub(crate) async fn seed_restore_boundary(pool: &sqlx::PgPool) {
     .unwrap();
 }
 
-pub(crate) async fn seed_snapshot_grant(bus: &EventBus) -> Uuid {
-    let thread = agent_thread(bus).await;
-    grant(bus, thread, create("tour-film-a"), ALWAYS_ALLOW_LABEL).await;
-    thread
-}
-
-pub(crate) async fn assert_snapshot_grant_expired(bus: &EventBus, thread: Uuid) {
-    assert!(live_create(bus, thread, "tour-film-a").await.is_none());
-}
-
 #[tokio::test]
 async fn a_snapshot_restore_ends_every_earlier_grant() {
     let (pool, db) = setup_test_db().await;
@@ -611,7 +422,7 @@ async fn only_the_owners_device_answers_a_permission_request() {
     use crate::api::gateway_stamp::test_support::stamped_device_headers;
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(&pool, &bus, "owner-phone", Some("Mozilla/5.0"), None, None)
+    crate::core::DeviceStore::register(&pool, &bus, "owner-phone", Some("Mozilla/5.0"), None)
         .await
         .unwrap();
     let thread = agent_thread(&bus).await;
@@ -876,6 +687,7 @@ async fn a_plan_card_pick_grants_nothing() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: meta(None),
     })
@@ -1021,7 +833,7 @@ pub(crate) async fn permission_test_state(
         started_at: chrono::Utc::now(),
         pending_oauth_flows: Default::default(),
         reveal_tokens: Default::default(),
-        call_tickets: Default::default(),
+        socket_tickets: Default::default(),
         event_hooks: std::sync::Arc::new(crate::api::hooks::NoEventHooks),
     }
 }
@@ -1631,6 +1443,144 @@ async fn trigger_grant_named_folders_reach_the_card_verbatim() {
 }
 
 #[tokio::test]
+async fn home_asks_for_named_folders_and_only_the_owners_tap_saves_them() {
+    use crate::engine::agent_question::{answer_pending_question, AnswerResult};
+    use crate::engine::home_thread::ensure_home_thread;
+    use crate::engine::trigger_writes::TriggerWrite;
+    use crate::test_support::boot_mock_engine;
+    use serde_json::json;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let bus = &engine.event_bus;
+    engine
+        .emit_trigger_write(
+            TriggerWrite::Created,
+            "clips",
+            json!({
+                "trigger_id": "clips", "name": "Clips", "schedule": ["0 0 2 1 1 *"],
+                "timezone": "UTC", "run": {"type": "intent", "intent": "Speak the cues"},
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let home = ensure_home_thread(bus, &pool).await.unwrap();
+    open_turn(bus, home, owner_device()).await;
+    let state = permission_test_state(engine.clone(), workspace.path().to_owned()).await;
+    let outside = tempfile::tempdir().unwrap();
+    let clips = outside.path().canonicalize().unwrap().join("static clips");
+    std::fs::create_dir(&clips).unwrap();
+    let Json(result) = prepare_permission_request(
+        State(state.clone()),
+        agent_headers(Some(home)),
+        Json(
+            serde_json::from_value(json!({
+                "action": "grant-trigger-folders", "target_trigger_id": "clips",
+                "folders": [&clips], "reason": "Write the spoken cues.",
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .expect("Home may ask for a trigger grant");
+    let card = ask_prepared(bus, home, result["request_id"].as_str().unwrap()).await;
+    let answer = |actor: MessageOrigin| {
+        answer_pending_question(
+            &engine,
+            home,
+            card.tool_use_id.clone(),
+            card.pick(ALWAYS_ALLOW_LABEL),
+            Some(actor),
+        )
+    };
+    let agent = MessageOrigin::Api {
+        user_agent: None,
+        mode: ActorMode::Agent,
+        source_thread_id: Some(home),
+        emitting_trigger_id: None,
+    };
+    assert!(!matches!(answer(agent).await, AnswerResult::Resumed));
+    assert!(engine.trigger_configs.read().unwrap()["clips"]
+        .folder_grants
+        .is_empty());
+    assert!(matches!(
+        answer(owner_device()).await,
+        AnswerResult::Resumed
+    ));
+    let saved: Vec<_> = engine.trigger_configs.read().unwrap()["clips"]
+        .folder_grants
+        .iter()
+        .map(|grant| grant.folder.clone())
+        .collect();
+    assert_eq!(saved, vec![clips]);
+    drop(state);
+    drop(engine);
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn a_trigger_update_in_home_posts_its_grant_card_on_homes_channel() {
+    use crate::engine::home_thread::ensure_home_thread;
+    use crate::engine::trigger_writes::TriggerWrite;
+    use crate::test_support::boot_mock_engine;
+    use serde_json::json;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = boot_mock_engine(&db).await;
+    let bus = &engine.event_bus;
+    engine
+        .emit_trigger_write(
+            TriggerWrite::Created,
+            "clips",
+            json!({
+                "trigger_id": "clips", "name": "Clips", "schedule": ["0 0 2 1 1 *"],
+                "timezone": "UTC", "run": {"type": "intent", "intent": "Speak the cues"},
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let home = ensure_home_thread(bus, &pool).await.unwrap();
+    let state = permission_test_state(engine.clone(), workspace.path().to_owned()).await;
+    let outside = tempfile::tempdir().unwrap();
+    let clips = outside.path().canonicalize().unwrap();
+    let Json(edited) = super::super::triggers::update_trigger(
+        State(state.clone()),
+        axum::extract::Query(serde_json::from_value(json!({"id": "clips"})).unwrap()),
+        agent_headers(Some(home)),
+        Json(serde_json::from_value(json!({ "folder_grants": [&clips] })).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(edited.success, "{:?}", edited.error);
+    let (thread, channel, question): (Uuid, Option<String>, String) = sqlx::query_as(
+        "SELECT thread_id, payload->>'channel', payload->>'question' FROM events
+          WHERE event_type IN ('UserQuestionAsked', 'UserQuestionQueued')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the update raised a grant card");
+    assert_eq!(thread, home);
+    let home_source: String =
+        sqlx::query_scalar("SELECT source FROM thread_summaries WHERE thread_id = $1")
+            .bind(home)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(channel.as_deref(), Some(home_source.as_str()));
+    assert!(question.contains(clips.to_str().unwrap()), "{question}");
+    assert!(engine.trigger_configs.read().unwrap()["clips"]
+        .folder_grants
+        .is_empty());
+    drop(state);
+    drop(engine);
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn trigger_grant_requested_at_creation_commits_with_its_answer() {
     use crate::engine::agent_question::{answer_pending_question, AnswerResult};
     use crate::test_support::boot_mock_engine;
@@ -1971,4 +1921,148 @@ mod guard_tests {
             ["api/host_log_transfer.rs"]
         );
     }
+}
+
+#[tokio::test]
+async fn thread_archive_honors_the_authority_reported_by_permission_requests() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let (pool, db) = setup_test_db().await;
+    let (engine, workspace) = crate::test_support::boot_mock_engine(&db).await;
+    let bus = &engine.event_bus;
+    let caller = agent_thread(bus).await;
+    let sibling = agent_thread(bus).await;
+    let ancestor = agent_thread(bus).await;
+    let granted_target = agent_thread(bus).await;
+    let trigger_target = agent_thread(bus).await;
+    let child = agent_thread(bus).await;
+    let grandchild = agent_thread(bus).await;
+    for (id, parent) in [(child, ancestor), (grandchild, child)] {
+        sqlx::query("UPDATE thread_summaries SET parent_thread_id = $1 WHERE thread_id = $2")
+            .bind(parent)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for target in [sibling, grandchild, granted_target, trigger_target] {
+        end_chat_turn(bus, target).await;
+    }
+
+    let state = permission_test_state(engine.clone(), workspace.path().to_owned()).await;
+    let app = router()
+        .merge(crate::api::threads::router())
+        .with_state(state);
+    let send = |headers, path: String, body: Body| {
+        let mut request = Request::post(path)
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        request.headers_mut().extend(headers);
+        app.clone().oneshot(request)
+    };
+    let ask = |caller, target| {
+        send(
+            agent_headers(Some(caller)),
+            "/permission-requests".into(),
+            Body::from(
+                json!({
+                    "action": Action::Archive,
+                    "target_thread_id": target,
+                    "reason": "Archive a settled thread.",
+                })
+                .to_string(),
+            ),
+        )
+    };
+    let archive_with =
+        |headers, target| send(headers, format!("/threads/{target}/archive"), Body::empty());
+    let archive = |caller, target| archive_with(agent_headers(Some(caller)), target);
+
+    let denied = archive(caller, sibling).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    open_turn(bus, caller, owner_device()).await;
+    for (caller, target) in [(caller, sibling), (ancestor, grandchild)] {
+        let response = ask(caller, target).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("already hold the authority"));
+
+        let response = archive(caller, target).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let source: String = sqlx::query_scalar(
+            "SELECT payload->'actor'->>'source_thread_id'
+             FROM events WHERE thread_id = $1 AND event_type = 'ThreadArchived'",
+        )
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(source, caller.to_string());
+    }
+
+    let grant_ask = thread_ask(
+        &pool,
+        ancestor,
+        Action::Archive,
+        Some(granted_target),
+        "Archive it.",
+    )
+    .await
+    .unwrap();
+    grant(bus, ancestor, grant_ask, ALLOW_ONCE_LABEL).await;
+    assert_eq!(
+        archive(ancestor, sibling).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = archive(ancestor, granted_target).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        archive(ancestor, granted_target).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let response = archive_with(agent_headers(None), trigger_target)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let trigger_id = "archive-example";
+    bus.emit(BusEvent::System(
+        crate::engine::event_bus::SystemEvent::TriggerCreated {
+            trigger_id: trigger_id.into(),
+            payload: json!({ "trigger_id": trigger_id }),
+            actor: Some(owner_device()),
+        },
+    ))
+    .await
+    .unwrap();
+    let token = mint_agent_origin_token(None, 0, Some(trigger_id)).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER_AGENT_ORIGIN_TOKEN, token.parse().unwrap());
+    let response = archive_with(headers, trigger_target).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let source: String = sqlx::query_scalar(
+        "SELECT payload->'actor'->>'emitting_trigger_id'
+         FROM events WHERE thread_id = $1 AND event_type = 'ThreadArchived'",
+    )
+    .bind(trigger_target)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source, trigger_id);
+
+    drop(app);
+    drop(engine);
+    teardown_test_db(&db).await;
 }

@@ -10,6 +10,12 @@ One part of `system-knowhow/glossary`, which lists every part.
 
 ## Core terms (continued)
 
+### Plugin detail page
+The page a *Plugins panel* row opens in the *content pane*. It shows every screenshot and video plus the full description from `media/README.md`, and the chips the row leaves out. It carries **Uninstall**, and **Send changes to author** for a modified plugin. No plugin code runs there.
+
+### Plugin widget
+A *reusable widget* a *plugin* ships in its `apps/`, owned by the plugin rather than a thread: its manifest names `origin_plugin_id`. Any thread may embed or pin it. It offers no "Stop reusing", uninstall removes it, and deleting a thread never touches it. See `system-knowhow/plugins/shipping-widgets.md` § Shipping widgets.
+
 ### Plugin modified state
 Whether a *plugin*'s shipped content was edited locally since install: the user, the *Lucidos Agent* or a *coding-agent thread* changed an app, knowhow, script or trigger it owns. Shown as a **Modified** badge on its plugin detail page, whose tooltip lists the changed paths. Updating merges those edits (see *plugin local patch*), and the install panel states the outcome per file. **Derived, not stored**: the engine diffs current `data/` against the install commit, so it self-heals on a revert and stays true after a merge. A file added in a plugin's app directory counts, build output aside; a new file in a shared root belongs to no plugin.
 

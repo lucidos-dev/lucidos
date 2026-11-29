@@ -1,16 +1,12 @@
-//! Which agent runs an existing thread's input (ADR 0678).
-
 use uuid::Uuid;
 
-/// The agent that runs every input on an existing thread. The thread decides,
-/// never the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadAgent {
     LucidosAgent,
     CodingAgent,
 }
 
-/// The agent of a sent thread, read from its `source`. `None` for a missing row
+/// INVARIANT: The agent of a sent thread, read from its `source`. `None` for a missing row
 /// or a composing draft, whose source can still change before its first send.
 /// Never read `is_coding_agent` for this: it drifts.
 pub async fn thread_agent(

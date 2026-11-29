@@ -1,6 +1,3 @@
-//! What a summary tree browser reads, against a real Postgres: the top of a
-//! tree, the zoom it opens lines with, and the list of threads with trees.
-
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -19,7 +16,6 @@ fn addr(start: u64, span: u64) -> NodeAddr {
     NodeAddr { start, span }
 }
 
-/// Every node of a complete workspace tree over `len` leaves, but `skip`.
 async fn build_workspace_except(pool: &PgPool, len: u64, skip: &[NodeAddr]) {
     for a in complete_addresses(len) {
         if skip.contains(&a) {
@@ -50,9 +46,6 @@ async fn zoom(pool: &PgPool, id: &str, levels: u32) -> Vec<RecallLine> {
     recall::zoom(pool, id, levels, &|_, _| None).await.unwrap()
 }
 
-/// The top tiles every built entry once, largest block first, and each merge
-/// line is an id the recall tool's zoom opens. A leaf opens into its source,
-/// which this fixture does not hold.
 #[tokio::test]
 async fn the_workspace_top_tiles_its_entries_with_ids_zoom_opens() {
     let (pool, db_name) = setup_test_db().await;
@@ -75,7 +68,6 @@ async fn the_workspace_top_tiles_its_entries_with_ids_zoom_opens() {
     teardown_test_db(&db_name).await;
 }
 
-/// An unbuilt block shows its built halves, at the top and in a zoom alike.
 #[tokio::test]
 async fn an_unbuilt_block_shows_its_built_halves() {
     let (pool, db_name) = setup_test_db().await;
@@ -91,8 +83,6 @@ async fn an_unbuilt_block_shows_its_built_halves() {
     teardown_test_db(&db_name).await;
 }
 
-/// A leaf the compactor has not written yet becomes the pending line, after
-/// the built ones, as the agent's zoom has always shown it.
 #[tokio::test]
 async fn a_missing_leaf_reads_as_pending() {
     let (pool, db_name) = setup_test_db().await;
@@ -117,7 +107,6 @@ async fn a_missing_leaf_reads_as_pending() {
     teardown_test_db(&db_name).await;
 }
 
-/// A thread's top reads every entry, from its event while no node is built.
 #[tokio::test]
 async fn a_thread_top_reads_its_unbuilt_entries_from_events() {
     let (pool, db_name) = setup_test_db().await;
@@ -197,8 +186,6 @@ async fn a_thread_leaf_carries_its_sending_device_through_top_and_zoom() {
     teardown_test_db(&db_name).await;
 }
 
-/// The list holds in-scope threads only, newest activity first, each with
-/// its count of summarised entries.
 #[tokio::test]
 async fn the_thread_list_skips_a_trigger_run_nobody_talked_to() {
     let (pool, db_name) = setup_test_db().await;
@@ -256,8 +243,6 @@ async fn the_thread_list_skips_a_trigger_run_nobody_talked_to() {
     teardown_test_db(&db_name).await;
 }
 
-/// A workspace line's date spans its leaves' source events, first to last,
-/// read in one query rather than by shipping every leaf's id.
 #[tokio::test]
 async fn a_workspace_line_dates_its_leaves_events() {
     let (pool, db_name) = setup_test_db().await;

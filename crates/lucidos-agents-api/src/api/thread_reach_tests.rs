@@ -57,6 +57,8 @@ const GATED_HANDLERS: &[(&str, &str, &str)] = &[
     ("threads/actions.rs", ACTIONS_RS, "continue_thread"),
     ("threads/actions.rs", ACTIONS_RS, "cancel_thread_event_wait"),
     ("threads/archive.rs", ARCHIVE_RS, "archive_thread"),
+    ("threads/archive.rs", ARCHIVE_RS, "archive_thread_as_caller"),
+    ("engine/tools/mod.rs", TOOLS_RS, "execute_archive_thread"),
     ("threads_compose.rs", THREADS_COMPOSE_RS, "put_compose"),
     ("threads_compose.rs", THREADS_COMPOSE_RS, "delete_thread"),
     ("blobs.rs", BLOBS_RS, "post_blob"),
@@ -982,11 +984,10 @@ fn an_agent_never_writes_a_human_only_preference() {
     let named = [
         prefs::COMMAND_GUARD.key(),
         prefs::MAX_TOOL_CALLS.key(),
-        prefs::NETWORK_BIND.key(),
         prefs::LOCAL_BASE_URL.key(),
         prefs::CLAUDE_GATEWAY_URL.key(),
     ];
-    let switches = crate::llm::provider_build::PROVIDER_ENABLED_SWITCHES.map(|s| s.key());
+    let switches = crate::llm::provider_preferences::PROVIDER_ENABLED_SWITCHES.map(|s| s.key());
     for key in named.iter().chain(switches.iter()) {
         assert!(internal.contains(key), "{key} must be human-only");
     }
@@ -1037,13 +1038,6 @@ fn every_human_only_route_refuses_an_agent_before_it_acts() {
             "delete_preference",
             pref_gate,
             ".apply_preference_reset(",
-        ),
-        (
-            "settings.rs",
-            settings,
-            "put_network_config",
-            pref_gate,
-            ".apply_preference_write(",
         ),
         (
             "settings.rs",
@@ -1506,14 +1500,35 @@ async fn the_gate_leaves_a_draft_sends_grant_to_its_acceptance() {
 
 #[test]
 fn archive_asks_the_reach_gate_before_the_cascade() {
-    let body = handler_body(ARCHIVE_RS, "archive_thread").expect("the handler exists");
-    let gate = body
-        .find("refuse_without_authority")
-        .expect("archive_thread never asks the gate");
-    let cascade = body
-        .find("archive_family(")
-        .expect("archive_thread no longer runs the cascade");
-    assert!(gate < cascade, "the gate must run before the cascade");
+    for (source, handler, gate, archive) in [
+        (
+            ARCHIVE_RS,
+            "archive_thread",
+            "refuse_without_authority",
+            "archive_family(",
+        ),
+        (
+            ARCHIVE_RS,
+            "archive_thread_as_caller",
+            "refuse_without_authority",
+            "archive_as_agent(",
+        ),
+        (
+            TOOLS_RS,
+            "execute_archive_thread",
+            "refuse_tool_without_authority",
+            "archive_as_agent(",
+        ),
+    ] {
+        let body = handler_body(source, handler).expect("the handler exists");
+        let gate_at = body.find(gate).expect("the handler asks the gate");
+        let archive_at = body.find(archive).expect("the handler archives the target");
+        assert!(gate_at < archive_at, "{handler} must check authority first");
+        assert!(
+            body[gate_at..archive_at].contains("Action::Archive"),
+            "{handler} must check the archive permission"
+        );
+    }
 }
 
 #[tokio::test]

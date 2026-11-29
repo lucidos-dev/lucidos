@@ -26,6 +26,7 @@
           "show_native_notification",
           "dismiss_native_notification",
           "nudge_dock_badge",
+          "set_dock_badge",
           "get_native_window_active",
           "get_native_window_shown",
           "focus_calling_window",

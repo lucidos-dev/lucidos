@@ -9,9 +9,7 @@ import {
 import { showToast } from '../store';
 import { failedIfFresh, setLoadingIfFresh, type Loadable } from '../types';
 import { errorDetail } from '../../utils/errorDetail';
-import { DEVICE_ID_PARAM } from '../../utils/deviceIdSeed';
 import { landingHash } from '../../utils/workspaceLanding';
-import { isLoopbackHostname } from '../../utils/loopbackHostname';
 
 export const frontendPreview = signal<Loadable<FrontendPreviewStatus>>({ status: 'not-loaded' });
 
@@ -51,46 +49,28 @@ export async function stopPreview(): Promise<void> {
 }
 
 export function previewHref(
-  preview: Pick<FrontendPreviewStatus, 'port' | 'loopback_only'> | null | undefined,
-  hostname: string,
-  deviceId?: string | null,
+  preview: Pick<FrontendPreviewStatus, 'path'> | null | undefined,
+  origin: string,
   threadId?: string | null,
 ): string | null {
-  const port = preview?.port;
-  if (!port) return null;
-  if (preview.loopback_only && !isLoopbackHostname(hostname)) return null;
-  const host = preview.loopback_only
-    ? 'localhost'
-    : hostname.includes(':')
-      ? `[${hostname}]`
-      : hostname;
-  const base = `https://${host}:${port}/`;
-  const query = deviceId ? `?${DEVICE_ID_PARAM}=${encodeURIComponent(deviceId)}` : '';
+  const path = preview?.path;
+  if (!path || !/^\/~preview\/[a-f0-9]{16}\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\/$/.test(path)) return null;
   const hash = threadId ? landingHash({ thread: threadId }) : '';
-  return `${base}${query}${hash}`;
+  return `${new URL(path, origin).href}${hash}`;
 }
 
 export function handleFrontendPreviewStarted(payload: {
   thread_id?: string;
-  port?: number;
-  loopback_only?: boolean;
+  path?: string;
 }): void {
   frontendPreview.value = {
     status: 'loaded',
     data: {
       running: true,
       thread_id: payload.thread_id,
-      port: payload.port,
-      loopback_only: payload.loopback_only,
+      path: payload.path,
     },
   };
-}
-
-export function previewIsElsewhere(
-  preview: Pick<FrontendPreviewStatus, 'loopback_only'> | null | undefined,
-  hostname: string,
-): boolean {
-  return preview?.loopback_only === true && !isLoopbackHostname(hostname);
 }
 
 export function handleFrontendPreviewStopped(payload: { thread_id?: string }): void {

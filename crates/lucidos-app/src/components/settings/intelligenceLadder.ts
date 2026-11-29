@@ -1,10 +1,15 @@
+import { AGENT_CATALOG } from '@lucidos/agent-catalog';
 import type { IntelligenceLadder, LadderSurface, ServedIntelligenceRung, IntelligenceRung } from '../../api/types';
 
 export const LADDER_SURFACES: readonly { surface: LadderSurface; name: string }[] = [
   { surface: 'chat', name: 'Lucidos Agent' },
-  { surface: 'claude-code', name: 'Claude Code' },
-  { surface: 'codex', name: 'Codex' },
+  ...AGENT_CATALOG.map((agent) => ({
+    surface: agent.id,
+    name: agent.displayName,
+  })),
 ];
+
+export type DisplayedLadderSurface = LadderSurface;
 
 export function ladderAnchor(surface: LadderSurface): string {
   return `intelligence:ladder-${surface}`;

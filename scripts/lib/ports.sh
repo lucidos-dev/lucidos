@@ -1,8 +1,10 @@
 #!/bin/bash
 # Port allocation for multi-workspace support.
 #
-# Each workspace gets a stable port offset stored in ~/.lucidos/port-registry,
-# applied uniformly to API (3000+offset), Vite (5173+offset), and PG (5432+offset).
+# Each workspace gets a stable port offset stored in ~/.lucidos/port-registry.
+# The engine port is LUCIDOS_ENGINE_PORT_BASE + offset. The shared Postgres
+# container's first guess is LUCIDOS_SHARED_PG_PORT, one port for every
+# workspace. Both sit off the defaults of common dev tools (ADR 0821).
 #
 # Precedence for the desired vite port:
 #   1. LUCIDOS_VITE_PORT env var  (highest — for one-off "I need a specific port")
@@ -10,11 +12,14 @@
 #   3. registry entry             (stable offset assigned on first run)
 #   4. next-free offset           (max(registry) + 1, or 0 if empty)
 #
-# On collision (the desired vite or api port is occupied by something that
-# isn't ours), walk the offset forward by 1 until both are free. The walked
-# offset is persisted in the registry.
+# On collision (the desired engine port is occupied by something that isn't
+# ours), walk the offset forward by 1 until it is free. The walked offset is
+# persisted in the registry.
 #
-# Exports: API_PORT, VITE_PORT, PG_PORT.
+# A pin in the legacy range moves to the same offset on the new base, and the
+# launch says so (see translate_legacy_engine_port).
+#
+# Exports: API_PORT and VITE_PORT (both the engine port), PG_PORT.
 #
 # The whole allocation is one critical section under an exclusive flock on
 # <registry>.lock: lookup, next offset, the walk and the save. So two launches
@@ -29,7 +34,15 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/storage_root.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/e2e_root.sh"
 
 LUCIDOS_PORT_REGISTRY="$(lucidos_home_dir)/port-registry"
+# The two engine bases and this limit have Rust copies in lucidos-gateway-constants,
+# pinned to these lines by a test there.
 LUCIDOS_PORT_WALK_LIMIT=1000
+# Below 32768, Linux's ephemeral range, and off every common tool default.
+LUCIDOS_ENGINE_PORT_BASE=17173
+# Where dev engines lived before: Vite's own default. Read only to move a
+# workspace off it.
+LUCIDOS_LEGACY_ENGINE_PORT_BASE=5173
+LUCIDOS_SHARED_PG_PORT=19432
 # The descriptor allocate_ports holds the registry lock on.
 PORT_REGISTRY_LOCK_FD=7
 
@@ -260,11 +273,17 @@ kill_unprotected_pids() {
 }
 
 # Look up the offset for a workspace in the global registry.
-# Returns the offset via stdout, or empty string if not found.
+# With "unique", return an offset only when exactly one entry matches.
 registry_lookup() {
-    local workspace="$1"
+    local workspace="$1" mode="${2:-}"
     if [ -f "$LUCIDOS_PORT_REGISTRY" ]; then
-        awk -F'\t' -v ws="$workspace" '$1 == ws { print $2; exit }' "$LUCIDOS_PORT_REGISTRY"
+        awk -F'\t' -v ws="$workspace" -v mode="$mode" '
+            $1 == ws {
+                offset = $2
+                if (++matches > 1 || mode != "unique") exit
+            }
+            END { if (matches == 1) print offset }
+        ' "$LUCIDOS_PORT_REGISTRY"
     fi
 }
 
@@ -285,25 +304,25 @@ registry_offset_owner() { # <offset> <workspace>
     fi
 }
 
-# Register a workspace's offset, replacing any prior entry. The caller holds the
-# registry lock (allocate_ports), and the rename means a reader never sees a
-# partial file.
+# The caller holds the exclusive registry lock. Rewrite the existing file
+# in place so a sandboxed session needs no new directory entry (ADR 0835).
 registry_save() {
     local workspace="$1"
     local offset="$2"
-    local tmp
-    tmp=$(mktemp "$LUCIDOS_PORT_REGISTRY.tmp.XXXXXX") || return 1
+    local current entries=""
+    current=$(registry_lookup "$workspace" unique) || return 1
+    [ "$current" != "$offset" ] || return 0
+
     if [ -f "$LUCIDOS_PORT_REGISTRY" ]; then
-        awk -F'\t' -v ws="$workspace" '$1 != ws' "$LUCIDOS_PORT_REGISTRY" > "$tmp"
+        entries=$(awk -F'\t' -v ws="$workspace" '$1 != ws' "$LUCIDOS_PORT_REGISTRY") || return 1
     fi
-    printf '%s\t%s\n' "$workspace" "$offset" >> "$tmp"
-    mv "$tmp" "$LUCIDOS_PORT_REGISTRY"
+    (umask 077 && printf '%s%s\t%s\n' "${entries:+$entries$'\n'}" "$workspace" "$offset" > "$LUCIDOS_PORT_REGISTRY")
 }
 
-# Validate a vite-port override: must be a positive integer ≥ 5173 so the
-# derived API and PG offsets stay non-negative. Echoes an error to stderr and
-# returns non-zero on rejection. $2 is the source name used in the error
-# message (e.g. "LUCIDOS_VITE_PORT" or "lucidos.toml [ports] vite").
+# Validate an engine-port pin: a positive integer at or above
+# LUCIDOS_ENGINE_PORT_BASE, so the offset stays non-negative. Run it after
+# translate_legacy_engine_port. Echoes an error to stderr and returns non-zero on
+# rejection. $2 names the source in the message (e.g. "LUCIDOS_VITE_PORT").
 _validate_vite_port() {
     local value="$1"
     local source="$2"
@@ -311,11 +330,52 @@ _validate_vite_port() {
         echo "ERROR: $source=$value is not a positive integer" >&2
         return 1
     fi
-    if [ "$value" -lt 5173 ]; then
-        echo "ERROR: $source=$value is below the 5173 minimum (would yield negative API/PG ports)" >&2
+    if [ "$value" -lt "$LUCIDOS_ENGINE_PORT_BASE" ]; then
+        echo "ERROR: $source=$value is below the $LUCIDOS_ENGINE_PORT_BASE minimum for a dev engine port" >&2
         return 1
     fi
     return 0
+}
+
+# The same offset on the new base when `port` lies in the legacy range, else
+# `port` unchanged. The legacy range is one walk wide from the old base.
+translate_legacy_engine_port() { # <port>
+    local port="$1"
+    if [[ "$port" =~ ^[0-9]+$ ]] \
+        && [ "$port" -ge "$LUCIDOS_LEGACY_ENGINE_PORT_BASE" ] \
+        && [ "$port" -lt $(( LUCIDOS_LEGACY_ENGINE_PORT_BASE + LUCIDOS_PORT_WALK_LIMIT )) ]; then
+        echo $(( port - LUCIDOS_LEGACY_ENGINE_PORT_BASE + LUCIDOS_ENGINE_PORT_BASE ))
+    else
+        echo "$port"
+    fi
+}
+
+# Rewrite `vite = <old>` under [ports] in the workspace's lucidos.toml to `new`,
+# keeping every other line. The engine commits the file when it writes it, so a
+# tracked file gets a commit too. A failed commit only warns: the pin itself is
+# what the launch needs.
+_rewrite_lucidos_toml_vite_port() { # <workspace> <old> <new>
+    local workspace="$1" old="$2" new="$3"
+    local toml="$workspace/lucidos.toml" tmp
+    tmp=$(mktemp "$toml.tmp.XXXXXX") || return 1
+    awk -v new="$new" '
+        /^[[:space:]]*\[/ {
+            in_section = ($0 ~ /^[[:space:]]*\[ports\][[:space:]]*$/) ? 1 : 0
+        }
+        in_section && !done && /^[[:space:]]*vite[[:space:]]*=/ {
+            print "vite = " new
+            done = 1
+            next
+        }
+        { print }
+    ' "$toml" > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$toml" || { rm -f "$tmp"; return 1; }
+    echo "[ports] moved the engine port pin in $toml from $old to $new: dev ports left the range other tools use (ADR 0821)" >&2
+    if git -C "$workspace" ls-files --error-unmatch lucidos.toml >/dev/null 2>&1; then
+        git -C "$workspace" commit -q --no-verify --only \
+            -m "chore: move the pinned engine port off the old dev range" -- lucidos.toml >/dev/null 2>&1 \
+            || echo "WARNING: could not commit $toml; the new pin is in place but uncommitted" >&2
+    fi
 }
 
 # Read the workspace's lucidos.toml for [ports] vite = N.
@@ -358,38 +418,56 @@ LUCIDOS_HEALTH_PROBE_TIMEOUT_S=2
 #
 #   ENGINE_PROBE_WORKSPACE  what it said, or empty
 #   ENGINE_PROBE_REFUSED    set when NOTHING accepted the connection
+#   ENGINE_PROBE_BOOTING    set on the explicit boot response
+#   ENGINE_PROBE_TIMED_OUT  set if either request timed out
 #
-# https first, then http, the same ladder `engine_health_scheme`
-# (scripts/lib/workspace.sh) climbs for the other half of this question, which
-# is which scheme answered. Keep the two in step.
+# HTTPS first, then HTTP, like engine_health_scheme in workspace.sh.
 ENGINE_PROBE_WORKSPACE=""
 ENGINE_PROBE_REFUSED=""
+ENGINE_PROBE_BOOTING=""
+ENGINE_PROBE_TIMED_OUT=""
 probe_engine_on_port() { # <port>
     ENGINE_PROBE_WORKSPACE=""
     ENGINE_PROBE_REFUSED=""
-    local port="$1" body="" https_rc=0 http_rc=0
+    ENGINE_PROBE_BOOTING=""
+    ENGINE_PROBE_TIMED_OUT=""
+    local port="$1" response="" scheme rc status refused=0
     [ -n "$port" ] || return 1
-    body="$(curl -sk --max-time "$LUCIDOS_HEALTH_PROBE_TIMEOUT_S" \
-        "https://localhost:$port/api/v1/health" 2>/dev/null)" || https_rc=$?
-    case "$body" in
-        *'"workspace_path"'*) ;;
-        *) body="$(curl -s --max-time "$LUCIDOS_HEALTH_PROBE_TIMEOUT_S" \
-            "http://localhost:$port/api/v1/health" 2>/dev/null)" || http_rc=$?
-            ;;
-    esac
-    # curl 7 is "could not connect". Both halves refusing is the ONE answer that
-    # means nothing is there. A timeout, a TLS error or a half-spoken reply all
-    # mean something accepted, so they settle nothing.
-    if [ "$https_rc" = "7" ] && [ "$http_rc" = "7" ]; then
+    for scheme in https http; do
+        rc=0
+        response="$(curl -ski --max-time "$LUCIDOS_HEALTH_PROBE_TIMEOUT_S" -w '\n%{http_code}' \
+            "$scheme://localhost:$port/api/v1/health" 2>/dev/null)" || rc=$?
+        case "$rc" in
+            0) ;;
+            7) refused=$((refused + 1)); continue ;;
+            28) ENGINE_PROBE_TIMED_OUT=1; continue ;;
+            *) continue ;;
+        esac
+        status="${response##*$'\n'}"
+        case "$status" in
+            503)
+                if printf '%s\n' "$response" | awk '
+                    { sub(/\r$/, "") }
+                    /^$/ { exit }
+                    tolower($0) ~ /^x-lucidos-engine-booting:[ \t]*1[ \t]*$/ { booting=1 }
+                    END { exit !booting }
+                '; then
+                    ENGINE_PROBE_BOOTING=1
+                    return 1
+                fi
+                ;;
+            2[0-9][0-9])
+                ENGINE_PROBE_WORKSPACE="$(printf '%s\n' "$response" \
+                    | awk 'body { print } /^\r?$/ { body=1 }' \
+                    | sed -n 's/.*"workspace_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+                [ -z "$ENGINE_PROBE_WORKSPACE" ] || return 0
+                ;;
+        esac
+    done
+    if [ "$refused" -eq 2 ]; then
         ENGINE_PROBE_REFUSED=1
     fi
-    case "$body" in
-        *'"workspace_path"'*) ;;
-        *) return 1 ;;
-    esac
-    ENGINE_PROBE_WORKSPACE="$(printf '%s' "$body" \
-        | sed -n 's/.*"workspace_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-    [ -n "$ENGINE_PROBE_WORKSPACE" ]
+    return 1
 }
 
 # The physical path of `dir`, or the literal when it cannot be resolved. Two
@@ -441,18 +519,25 @@ _try_reclaim_stale_lucidos_on_port() {
     # in-flight thread in its workspace. See
     # docs/plans/2026-09-18-a-launch-never-tears-down-a-healthy-engine.md.
     #
-    # Asked twice unless the connection was REFUSED, the one answer that settles
-    # it. The costs are lopsided: a wrong "dead" stops a working engine and every
-    # thread on it, while a wrong "alive" costs a refused port and a message
-    # naming the holder. One 2s stall on a loaded host must not decide that.
-    local _probe
+    # Ask twice unless the port explicitly refuses both connections or reports
+    # its boot state. A timeout leaves the holder's state uncertain.
+    local _probe timed_out=""
     for _probe in 1 2; do
         if probe_engine_on_port "$port"; then
             echo "[ports] port $port answers /api/v1/health, leaving the live engine (pid $pid) alone" >&2
             return 1
         fi
+        if [ -n "$ENGINE_PROBE_BOOTING" ]; then
+            echo "[ports] port $port is held by a booting engine (pid $pid)" >&2
+            return 1
+        fi
         if [ -n "$ENGINE_PROBE_REFUSED" ]; then break; fi
+        if [ -n "$ENGINE_PROBE_TIMED_OUT" ]; then timed_out=1; fi
     done
+
+    if [ -n "$timed_out" ] && [ -z "$ENGINE_PROBE_REFUSED" ]; then
+        return 1
+    fi
 
     echo "[ports] reclaiming stale lucidos-engine (pid $pid) on port $port" >&2
 
@@ -523,6 +608,35 @@ _port_is_ours_or_free() {
     return 1
 }
 
+# The previous launch's engine port, from the workspace ports file.
+_recorded_engine_port() { # <ports-file>
+    [ -f "$1" ] || return 0
+    sed -n 's/^VITE_PORT=//p' "$1" | head -n 1
+}
+
+# The legacy port to keep for this launch, or nothing. A workspace whose own
+# engine still answers on its legacy port stays there: the gateway refuses to
+# move a running engine, and the ports file must name where it really listens.
+_legacy_port_still_served() { # <workspace> <new-port>
+    local workspace="$1" new="$2" old
+    old="$(_recorded_engine_port "$workspace/.lucidos/ports")"
+    [ -n "$old" ] && [ "$old" != "$new" ] || return 0
+    [ "$(translate_legacy_engine_port "$old")" != "$old" ] || return 0
+    engine_on_port_serves_workspace "$old" "$workspace" || return 0
+    echo "$old"
+}
+
+# Say once that this workspace's engine left the legacy range. The ports file
+# still holds the previous launch's port, so the line prints on the first launch
+# after the move and never again.
+_announce_moved_engine_port() { # <ports-file> <new-port>
+    local old
+    old="$(_recorded_engine_port "$1")"
+    [ -n "$old" ] && [ "$old" != "$2" ] || return 0
+    [ "$(translate_legacy_engine_port "$old")" != "$old" ] || return 0
+    echo "[ports] this workspace's engine moved from port $old to $2: dev ports left the range other tools use (ADR 0821). A bookmark of localhost:$old stops working." >&2
+}
+
 # Set + export the three port vars from an offset, persist the offset, write
 # the workspace ports file, and emit the chosen-ports log line. Shared by the
 # normal and ENGINE_ONLY paths so a new export/log field can't drift between
@@ -533,24 +647,28 @@ _finalize_ports() {
     local source="$3"
     local mode="$4"  # "" or "engine-only" — affects the log suffix only
 
-    API_PORT=$(( 3000 + offset ))
-    VITE_PORT=$(( 5173 + offset ))
-    PG_PORT=$(( 5432 + offset ))
+    VITE_PORT=$(( LUCIDOS_ENGINE_PORT_BASE + offset ))
+    local kept
+    kept="$(_legacy_port_still_served "$workspace" "$VITE_PORT")"
+    if [ -n "$kept" ]; then
+        echo "[ports] this workspace's engine still runs on its old port $kept. It moves to $VITE_PORT once stopped: ./scripts/stop.sh -w $workspace, then launch again (ADR 0821)." >&2
+        VITE_PORT="$kept"
+    fi
+    API_PORT="$VITE_PORT"
+    PG_PORT="$LUCIDOS_SHARED_PG_PORT"
     export API_PORT VITE_PORT PG_PORT
 
     # A silent miss here would leave future restarts unable to find the offset,
     # so they would walk to a fresh one.
     registry_save "$workspace" "$offset" || return 1
 
-    # Both keys record the user-facing engine port (== post-swap VITE_PORT).
-    # The raw API_PORT (3000-range) is Vite's internal port after swap and
-    # must not leak to consumers.
+    _announce_moved_engine_port "$workspace/.lucidos/ports" "$VITE_PORT"
     ports_file_set "$workspace/.lucidos/ports" \
         "API_PORT=$VITE_PORT" "VITE_PORT=$VITE_PORT"
 
     local suffix=""
     [ -n "$mode" ] && suffix=" ($mode)"
-    echo "[ports] $source$suffix → API=$API_PORT VITE=$VITE_PORT PG=$PG_PORT (offset $offset, workspace=$workspace)" >&2
+    echo "[ports] $source$suffix → engine=$VITE_PORT PG=$PG_PORT (offset $offset, workspace=$workspace)" >&2
 }
 
 # Allocate ports for a workspace. See the file header for precedence + collision
@@ -577,19 +695,29 @@ _allocate_ports_locked() {
     local source="default"
     local offset=""
     if [ -n "${LUCIDOS_VITE_PORT:-}" ]; then
-        if ! _validate_vite_port "$LUCIDOS_VITE_PORT" "LUCIDOS_VITE_PORT"; then
+        local env_vite
+        env_vite="$(translate_legacy_engine_port "$LUCIDOS_VITE_PORT")"
+        if [ "$env_vite" != "$LUCIDOS_VITE_PORT" ]; then
+            echo "[ports] LUCIDOS_VITE_PORT=$LUCIDOS_VITE_PORT is in the old dev range, using $env_vite for this launch. Set LUCIDOS_VITE_PORT=$env_vite to silence this (ADR 0821)." >&2
+        fi
+        if ! _validate_vite_port "$env_vite" "LUCIDOS_VITE_PORT"; then
             return 1
         fi
-        offset=$(( LUCIDOS_VITE_PORT - 5173 ))
-        source="env LUCIDOS_VITE_PORT=$LUCIDOS_VITE_PORT"
+        offset=$(( env_vite - LUCIDOS_ENGINE_PORT_BASE ))
+        source="env LUCIDOS_VITE_PORT=$env_vite"
     else
-        local toml_vite
+        local toml_vite moved_vite
         toml_vite=$(read_lucidos_toml_vite_port "$workspace")
         if [ -n "$toml_vite" ]; then
+            moved_vite="$(translate_legacy_engine_port "$toml_vite")"
+            if [ "$moved_vite" != "$toml_vite" ]; then
+                _rewrite_lucidos_toml_vite_port "$workspace" "$toml_vite" "$moved_vite" || return 1
+                toml_vite="$moved_vite"
+            fi
             if ! _validate_vite_port "$toml_vite" "lucidos.toml [ports] vite"; then
                 return 1
             fi
-            offset=$(( toml_vite - 5173 ))
+            offset=$(( toml_vite - LUCIDOS_ENGINE_PORT_BASE ))
             source="lucidos.toml vite=$toml_vite"
         fi
     fi
@@ -604,79 +732,50 @@ _allocate_ports_locked() {
         fi
     fi
 
-    # ENGINE_ONLY mode: the engine is restarting while Vite + PG are still
-    # running. The offset is already pinned by the running Vite, so we MUST NOT
-    # walk — pick the offset, set the vars, return. Verification that the
-    # engine port is really free happens in start_engine.
+    # ENGINE_ONLY mode: only the engine restarts, so the offset is already
+    # settled and we MUST NOT walk. start_engine checks the port is free.
     if [ -n "${ENGINE_ONLY:-}" ]; then
         _finalize_ports "$workspace" "$offset" "$source" "engine-only"
         return $?
     fi
 
     # A PINNED offset (lucidos.toml [ports] vite, or LUCIDOS_VITE_PORT) is
-    # authoritative: NEVER walk off it — that defeats the whole point of pinning.
-    # Reclaim our OWN stale processes squatting the pinned ports (a crashed engine
-    # on the user-facing port, an orphaned Vite the in-app engine-only restart
-    # left on the internal port), then REQUIRE the ports to be free. If a genuine
-    # foreign squatter remains, error out — do not drift to a different port.
+    # authoritative: NEVER walk off it, which would defeat the pin. Reclaim our
+    # OWN stale engine squatting the pinned port, then REQUIRE it to be free. A
+    # genuine foreign squatter is an error, never a drift to another port.
     case "$source" in
         "lucidos.toml"* | "env LUCIDOS_VITE_PORT"*)
-            local pvite=$(( 5173 + offset ))
-            local papi=$(( 3000 + offset ))
-            # Reclaim a stale lucidos-engine on the user-facing port (the
-            # SIGUSR1 path, since engines ignore SIGTERM). No-op when the port
-            # is free or ours. Its stderr is deliberately not swallowed: a
-            # launch that stops an engine has to say so.
-            local vite_is_ours=""
-            if _port_is_ours_or_free "$pvite" "$workspace"; then
-                vite_is_ours=1
-            fi
-            # Kill unprotected (orphaned) listeners on both ports: our own
-            # leftover engine/Vite from a dead session. Protected host pids are
-            # skipped, and so is the user-facing port when the engine answering
-            # there is ours.
-            local cp occ
-            for cp in "$pvite" "$papi"; do
-                if [ "$cp" = "$pvite" ] && [ -n "$vite_is_ours" ]; then
-                    continue
-                fi
-                # `|| true`: lsof exits non-zero when the port is free, which under
-                # `set -e` would abort the whole script on a bare assignment.
-                occ=$(lsof -ti :"$cp" -sTCP:LISTEN 2>/dev/null || true)
+            local pinned=$(( LUCIDOS_ENGINE_PORT_BASE + offset ))
+            # Reclaims a stale lucidos-engine (the SIGUSR1 path, since engines
+            # ignore SIGTERM). Its stderr is deliberately not swallowed: a launch
+            # that stops an engine has to say so.
+            if ! _port_is_ours_or_free "$pinned" "$workspace"; then
+                # Kill an unprotected (orphaned) listener left by a dead session.
+                # Protected host pids are skipped. `|| true`: lsof exits non-zero
+                # when the port is free, which `set -e` would turn into an abort.
+                local occ
+                occ=$(lsof -ti :"$pinned" -sTCP:LISTEN 2>/dev/null || true)
                 [ -n "$occ" ] && printf '%s\n' "$occ" | kill_unprotected_pids || true
-            done
-            sleep 0.3
-            # Both must now be free (or our own reuse). A remaining squatter is a
-            # hard error — refuse to walk forward off the pin.
-            local conflict=""
-            if ! _port_is_ours_or_free "$pvite" "$workspace"; then
-                conflict="vite $pvite (pid ${OCCUPIER_PID:-unknown})"
-            elif ! port_is_free "$papi"; then
-                conflict="vite-internal $papi (pid $(lsof -ti :"$papi" -sTCP:LISTEN 2>/dev/null | head -1))"
-            fi
-            if [ -n "$conflict" ]; then
-                echo "ERROR: pinned port for workspace '$workspace' is occupied: $conflict" >&2
-                echo "       Source: $source (vite=$pvite, vite-internal=$papi)." >&2
-                echo "       Free that port or change the pin in $workspace/lucidos.toml — refusing to walk forward off a pinned port." >&2
-                return 1
+                sleep 0.3
+                if ! _port_is_ours_or_free "$pinned" "$workspace"; then
+                    echo "ERROR: pinned port for workspace '$workspace' is occupied: $pinned (pid ${OCCUPIER_PID:-unknown})" >&2
+                    echo "       Source: $source." >&2
+                    echo "       Free that port or change the pin in $workspace/lucidos.toml. A pinned port is never walked off." >&2
+                    return 1
+                fi
             fi
             _finalize_ports "$workspace" "$offset" "$source" ""
             return $?
             ;;
     esac
 
-    # Walk forward until api + vite are free (or held by us). PG is deliberately
-    # NOT gated here: a PG-port collision (e.g. a sibling workspace's sticky
-    # Docker container squatting our nominal 5432+offset slot) must never drift
-    # the user-facing vite/api ports off their lucidos.toml pin. PG resolves its
-    # own free port in setup_postgres (`_ensure_shared_postgres_container`), independent
-    # of this offset, and an existing container's actual published port is reused
-    # over the nominal one — so an established workspace keeps its vite port even
-    # when its PG slot is taken.
+    # Walk forward until the engine port is free (or held by us). PG is
+    # deliberately NOT gated here: a PG-port collision must never drift the
+    # engine port. setup_postgres (`_ensure_shared_postgres_container`) resolves
+    # its own free port and reuses a running container's published one.
     local steps=0
     while :; do
-        local cand_vite=$(( 5173 + offset ))
-        local cand_api=$(( 3000 + offset ))
+        local candidate=$(( LUCIDOS_ENGINE_PORT_BASE + offset ))
 
         # An offset another workspace registered is theirs even while their
         # engine is down, so the walk never lands on it. The starting offset is
@@ -686,21 +785,20 @@ _allocate_ports_locked() {
         [ "$steps" -eq 0 ] || owner="$(registry_offset_owner "$offset" "$workspace")"
         if [ -n "$owner" ]; then
             echo "[ports] offset $offset belongs to $owner, walking forward" >&2
-        elif _port_is_ours_or_free "$cand_vite" "$workspace" \
-            && _port_is_ours_or_free "$cand_api" "$workspace"; then
+        elif _port_is_ours_or_free "$candidate" "$workspace"; then
             break
         else
             # OCCUPIER_PID is set by the failing check so we can name the
             # squatter without re-running lsof.
             local cmd=""
             [ -n "$OCCUPIER_PID" ] && cmd=$(ps -p "$OCCUPIER_PID" -o comm= 2>/dev/null | tr -d ' ' || true)
-            echo "[ports] port $cand_vite/$cand_api occupied${cmd:+ by $cmd (pid $OCCUPIER_PID)}, walking forward" >&2
+            echo "[ports] port $candidate occupied${cmd:+ by $cmd (pid $OCCUPIER_PID)}, walking forward" >&2
         fi
 
         offset=$(( offset + 1 ))
         steps=$(( steps + 1 ))
         if [ "$steps" -gt "$LUCIDOS_PORT_WALK_LIMIT" ]; then
-            echo "ERROR: walked $LUCIDOS_PORT_WALK_LIMIT offsets without finding a free port pair" >&2
+            echo "ERROR: walked $LUCIDOS_PORT_WALK_LIMIT offsets without finding a free engine port" >&2
             return 1
         fi
     done

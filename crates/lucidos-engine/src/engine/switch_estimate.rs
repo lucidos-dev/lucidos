@@ -1,16 +1,3 @@
-//! The *switch estimate*: what changing a live thread's model or effort costs.
-//! Both rewrite the messages cache once, so the one-time cost is the context
-//! written at the new price, less the read it replaces. The figure is
-//! approximate: the tools and system prompt may stay cached.
-//!
-//! A coding-agent thread's current pair is what it runs on: its model
-//! setting and its *effort in force*. A chat thread's is what its latest turn
-//! ran.
-//!
-//! The browser shows the figure and prices nothing itself. The same TTL rule
-//! says how long a thread's cache stays warm, for the browser's countdown. A
-//! cache whose TTL no evidence gives is neither warm nor cold (ADR 0575).
-
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -25,8 +12,6 @@ use crate::llm::model_prices::{price_of, ModelPrice};
 use crate::runtime::intelligence_ladder::{model_run_by, runs_same_model};
 use crate::runtime::CodingAgent;
 
-/// Whose model ids a switch speaks. A coding agent names models as its own
-/// menu does. The Lucidos Agent names them as the price table does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchSubject {
     CodingAgent(CodingAgent),
@@ -49,49 +34,34 @@ impl SwitchSubject {
     }
 }
 
-/// The model and effort a pick would commit. An absent field is unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SwitchTarget {
     pub model: Option<String>,
     pub effort: Option<String>,
 }
 
-/// What the switch would cost.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct SwitchEstimate {
-    /// The input tokens of the thread's latest main-session model call.
     pub context_tokens: Option<u64>,
-    /// Whether the switch rewrites a warm cache.
     pub rebuilds_cache: CacheRebuild,
-    /// USD, one time, should it rewrite. `None` when no rewrite happens or a
-    /// model has no price.
     pub extra_cost_usd: Option<f64>,
 }
 
-/// Whether a switch rewrites the thread's prompt cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CacheRebuild {
-    /// The cache is warm.
     Yes,
-    /// A cold cache, an empty thread or a no-op pick.
     No,
-    /// The cache may still be warm: no evidence gives its TTL.
     Unknown,
 }
 
-/// How warm a thread's prompt cache is now, as evidence shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheRemaining {
-    /// Warm for this many more whole seconds.
     Warm(i64),
-    /// Its lifetime passed, or the thread never wrote a cache.
     Cold,
-    /// It wrote a cache whose lifetime no evidence gives.
     Unknown,
 }
 
-/// The estimate itself, a pure function of its inputs.
 pub(crate) fn estimate(
     context_tokens: Option<u64>,
     warmth: CacheRemaining,
@@ -108,7 +78,7 @@ pub(crate) fn estimate(
     };
     let extra_cost_usd = match (rebuilds_cache, context_tokens, from, to) {
         (CacheRebuild::Yes | CacheRebuild::Unknown, Some(tokens), Some(from), Some(to)) => {
-            // A write with no known lifetime bills at the plain write rate,
+            // INVARIANT: A write with no known lifetime bills at the plain write rate,
             // as `ApiUsage::usd_on` prices one.
             let write_share = ttl
                 .lifetime()
@@ -126,8 +96,6 @@ pub(crate) fn estimate(
     }
 }
 
-/// The model and effort `thread_id`'s latest turn in its current session ran
-/// at: the current pair of a thread with no live session to ask.
 pub async fn last_turn_settings(
     pool: &PgPool,
     thread_id: Uuid,
@@ -144,8 +112,6 @@ pub async fn last_turn_settings(
     Ok(row.unwrap_or((None, None)))
 }
 
-/// The estimate for switching `thread_id` to `target`. `current` is the
-/// model and effort the thread runs on.
 pub async fn switch_estimate(
     pool: &PgPool,
     thread_id: Uuid,
@@ -189,8 +155,6 @@ pub async fn switch_estimate(
     ))
 }
 
-/// How warm a cache last refreshed `age_secs` ago is, on a cache of `ttl`.
-/// With no call to age it is cold, and with no known lifetime unknown.
 fn remaining_of(age_secs: Option<f64>, ttl: CacheTtl) -> CacheRemaining {
     let Some(age) = age_secs else {
         return CacheRemaining::Cold;
@@ -204,7 +168,7 @@ fn remaining_of(age_secs: Option<f64>, ttl: CacheTtl) -> CacheRemaining {
     }
 }
 
-/// How warm `thread_id`'s cache is now. Cold when the thread has made no
+/// INVARIANT: How warm `thread_id`'s cache is now. Cold when the thread has made no
 /// main-session call. The age is computed in SQL, so no host clock enters.
 pub(crate) async fn cache_remaining(
     pool: &PgPool,
@@ -213,7 +177,6 @@ pub(crate) async fn cache_remaining(
     Ok(cache_remaining_and_ttl(pool, thread_id).await?.0)
 }
 
-/// [`cache_remaining`], with the TTL evidence it was measured on.
 pub async fn cache_remaining_and_ttl(
     pool: &PgPool,
     thread_id: Uuid,
@@ -222,7 +185,7 @@ pub async fn cache_remaining_and_ttl(
     Ok((remaining_of(age_secs, ttl), ttl))
 }
 
-/// Seconds since the thread's cache last refreshed (a turn request or a
+/// INVARIANT: Seconds since the thread's cache last refreshed (a turn request or a
 /// keep-alive copy beat), and the TTL its latest cache write shows. A thread
 /// that never wrote to a prompt cache has no age, so nothing of its is warm.
 async fn cache_age_and_ttl(
@@ -242,14 +205,11 @@ async fn cache_age_and_ttl(
     Ok((age, write.ttl))
 }
 
-/// The latest write to the prompt cache in a thread's current session.
 pub(crate) struct CacheWrite {
     pub ttl: CacheTtl,
     pub model: Option<String>,
 }
 
-/// The latest cache write of `thread_id`'s current session, `None` when it
-/// never wrote one.
 pub(crate) async fn last_cache_write(
     pool: &PgPool,
     thread_id: Uuid,

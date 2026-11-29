@@ -4,8 +4,9 @@ use crate::engine::git_ops::{
     allocate_coding_agent_branch, branch_name_is_taken, git_answer, worktree_add, BranchScope,
     GitAnswer,
 };
+use crate::engine::start_failure::AgentStartFailure;
 use crate::engine::LucidosEngine;
-use crate::runtime::{CodingAgent, RunningAgent, SpawnArgs};
+use crate::runtime::{AgentRuntime, CodingAgent, RunningAgent, SpawnArgs};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
@@ -22,15 +23,24 @@ pub(super) async fn spawn_or_resume(
     args: SpawnArgs<'_>,
     cancel: CancellationToken,
 ) -> Result<(RunningAgent, ResumeAttempt), Box<dyn std::error::Error + Send + Sync>> {
-    let runtime = engine
-        .agent_runtimes
-        .get(&agent)
-        .ok_or_else(|| format!("No registered runtime for agent {:?}", agent))?;
+    let runtime = engine.coding_agent_runtime(agent)?;
     engine.session_spawn_gate.wait().await;
+    resume_or_start_fresh(runtime.as_ref(), args, cancel).await
+}
+
+/// INVARIANT: Only a failed resume falls back to a fresh session. An
+/// `AgentStartFailure` says the agent never started, so it tried no resume. The
+/// error goes back as it came, and the next try still resumes the session.
+async fn resume_or_start_fresh(
+    runtime: &dyn AgentRuntime,
+    args: SpawnArgs<'_>,
+    cancel: CancellationToken,
+) -> Result<(RunningAgent, ResumeAttempt), Box<dyn std::error::Error + Send + Sync>> {
     if args.resume_session_id.is_some() {
         let mut fresh = args.clone();
         match runtime.spawn(args, cancel.clone()).await {
             Ok(rt) => return Ok((rt, ResumeAttempt::Resumed)),
+            Err(e) if e.is::<AgentStartFailure>() => return Err(e),
             Err(e) => {
                 log_legacy!(
                     "[AgentSession] Resume failed ({}), falling back to fresh spawn",
@@ -226,6 +236,9 @@ pub(super) fn decide_branch_resolution(
 mod tests {
     use super::*;
     use crate::engine::git_ops::{git_cmd, LUCIDOS_BRANCH_PREFIX};
+    use crate::engine::thread_events::{CodingAgentExit, CodingAgentExitStage};
+    use crate::runtime::agent_run_marker::AgentRun;
+    use crate::runtime::agent_sandbox::Sandbox;
 
     struct RecordingRuntime(std::sync::atomic::AtomicBool);
 
@@ -243,6 +256,119 @@ mod tests {
             self.0.store(true, std::sync::atomic::Ordering::Relaxed);
             Err("recorded spawn".into())
         }
+    }
+
+    fn spawn_args<'a>(
+        path: &'a Path,
+        thread_id: uuid::Uuid,
+        resume_session_id: Option<&'a str>,
+        agent_run: AgentRun,
+        sandbox: Sandbox,
+    ) -> SpawnArgs<'a> {
+        SpawnArgs {
+            worktree_path: path,
+            coding_agent_kind: Default::default(),
+            workspace_path: path,
+            allowed_tools: None,
+            system_prompt: None,
+            session_context: None,
+            resume_session_id,
+            model: None,
+            reasoning_effort: None,
+            thread_id,
+            spawning_event_id: None,
+            repo_name: None,
+            interactive: false,
+            build_slot_class: lucidos_build_slot::SlotClass::Ordinary,
+            user_env_vars: &[],
+            binary_override: None,
+            permission_mode: None,
+            account_pin: None,
+            additional_directories: &[],
+            auto_compact: None,
+            keep_alive: false,
+            agent_run,
+            sandbox,
+        }
+    }
+
+    type SpawnError = Box<dyn std::error::Error + Send + Sync>;
+
+    /// Fails every spawn with `failure`, and records the session each spawn was to resume.
+    struct FailingRuntime {
+        failure: fn() -> SpawnError,
+        asked_to_resume: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentRuntime for FailingRuntime {
+        fn kind(&self) -> CodingAgent {
+            CodingAgent::Pi
+        }
+
+        async fn spawn(
+            &self,
+            args: SpawnArgs<'_>,
+            _cancel: CancellationToken,
+        ) -> Result<RunningAgent, SpawnError> {
+            self.asked_to_resume
+                .lock()
+                .unwrap()
+                .push(args.resume_session_id.map(str::to_string));
+            Err((self.failure)())
+        }
+    }
+
+    const SESSION: &str = "session-to-resume";
+
+    /// The error of a resume of [`SESSION`], and the session each spawn was to resume.
+    async fn resume_failing_with(failure: fn() -> SpawnError) -> (String, Vec<Option<String>>) {
+        let runtime = FailingRuntime {
+            failure,
+            asked_to_resume: Default::default(),
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let args = spawn_args(
+            workspace.path(),
+            uuid::Uuid::new_v4(),
+            Some(SESSION),
+            AgentRun::unrecorded(),
+            Sandbox::unsandboxed(),
+        );
+        let error = resume_or_start_fresh(&runtime, args, CancellationToken::new())
+            .await
+            .err()
+            .expect("every spawn fails");
+        (
+            error.to_string(),
+            runtime.asked_to_resume.into_inner().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_could_not_start_keeps_its_session_for_the_next_try() {
+        let (error, asked_to_resume) = resume_failing_with(|| {
+            Box::new(AgentStartFailure {
+                message: "Pi download failed".into(),
+                exit: CodingAgentExit {
+                    stage: CodingAgentExitStage::Startup,
+                    code: None,
+                },
+            })
+        })
+        .await;
+        assert_eq!(error, "Pi download failed");
+        assert_eq!(
+            asked_to_resume,
+            [Some(SESSION.to_string())],
+            "no fresh session took the place of the one to resume"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_resume_falls_back_to_a_fresh_session() {
+        let (_, asked_to_resume) = resume_failing_with(|| "no such session".into()).await;
+        assert_eq!(asked_to_resume, [Some(SESSION.to_string()), None]);
     }
 
     #[tokio::test]
@@ -266,35 +392,13 @@ mod tests {
             let spawn = spawn_or_resume(
                 &engine,
                 CodingAgent::Codex,
-                SpawnArgs {
-                    worktree_path: path,
-                    coding_agent_kind: Default::default(),
-                    workspace_path: path,
-                    allowed_tools: None,
-                    system_prompt: None,
-                    session_context: None,
-                    resume_session_id: None,
-                    model: None,
-                    reasoning_effort: None,
+                spawn_args(
+                    path,
                     thread_id,
-                    spawning_event_id: None,
-                    repo_name: None,
-                    interactive: false,
-                    build_slot_class: lucidos_build_slot::SlotClass::Ordinary,
-                    user_env_vars: &[],
-                    binary_override: None,
-                    permission_mode: None,
-                    account_pin: None,
-                    additional_directories: &[],
-                    auto_compact: None,
-                    keep_alive: false,
-                    agent_run: crate::runtime::agent_run_marker::AgentRun::for_thread(
-                        path,
-                        thread_id,
-                        engine.teardown_handover.clone(),
-                    ),
+                    None,
+                    AgentRun::for_thread(path, thread_id, engine.teardown_handover.clone()),
                     sandbox,
-                },
+                ),
                 CancellationToken::new(),
             );
             tokio::pin!(spawn);

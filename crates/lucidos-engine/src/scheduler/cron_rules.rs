@@ -1,8 +1,6 @@
 use cron::TimeUnitSpec;
 use std::str::FromStr;
 
-/// Translate the day-of-week field from standard cron convention (0=Sun, 1=Mon, ..., 6=Sat, 7=Sun)
-/// to the `cron` crate's 1-based convention (1=Sun, 2=Mon, ..., 7=Sat).
 pub fn translate_dow_for_cron_crate(expr: &str) -> String {
     fn shift(s: &str) -> Option<String> {
         s.parse::<u8>()
@@ -22,7 +20,7 @@ pub fn translate_dow_for_cron_crate(expr: &str) -> String {
         return expr.to_string();
     }
 
-    // Decide named vs numeric per comma segment, not for the whole field. A
+    // INVARIANT: Decide named vs numeric per comma segment, not for the whole field. A
     // mixed field (`Mon,1`) carries one segment of each kind: the named
     // segment has no digits to shift, and the numeric one still needs the
     // shift even though its sibling segment is a name. A new segment shape
@@ -61,18 +59,11 @@ pub fn translate_dow_for_cron_crate(expr: &str) -> String {
     )
 }
 
-/// Parse a standard cron expression into a `cron::Schedule`, translating day-of-week
-/// from standard convention (0=Sun, 6=Sat) to the `cron` crate's 1-based convention (1=Sun, 7=Sat).
 pub fn parse_standard_cron(expr: &str) -> Result<cron::Schedule, String> {
     let translated = translate_dow_for_cron_crate(expr);
     cron::Schedule::from_str(&translated).map_err(|e| e.to_string())
 }
 
-/// Resolve an IANA timezone name for cron validation, falling back to UTC.
-///
-/// The fallback is safe for the never-fires guard, which is timezone-independent:
-/// Feb 31 does not exist anywhere. It only shifts the wall-clock times reported
-/// in the preview, so a bad name is logged rather than swallowed.
 pub fn cron_tz_or_utc(name: &str, context: &str) -> chrono_tz::Tz {
     match name.parse() {
         Ok(tz) => tz,
@@ -87,16 +78,8 @@ pub fn cron_tz_or_utc(name: &str, context: &str) -> chrono_tz::Tz {
     }
 }
 
-/// Report three upcoming fire times. This exposes scheduling mistakes such as a
-/// monthly job that fires once a year.
 pub const CRON_PREVIEW_COUNT: usize = 3;
 
-/// A validated set of cron expressions, plus the advice a caller should surface
-/// alongside it.
-///
-/// Restricting both day fields is legal and enables nth-weekday recipes. Return
-/// that warning with the successful result. Merge upcoming runs across all
-/// expressions under OR semantics.
 #[derive(Debug, Clone, Default)]
 pub struct ValidatedCron {
     pub expressions: Vec<String>,
@@ -105,8 +88,6 @@ pub struct ValidatedCron {
 }
 
 impl ValidatedCron {
-    /// The preview rendered for a text surface (the LLM tool result). Empty when
-    /// the set itself is empty (an update that clears the schedule).
     pub fn preview_line(&self) -> Option<String> {
         if self.next_runs.is_empty() {
             return None;
@@ -119,15 +100,10 @@ impl ValidatedCron {
         Some(format!("Next {} runs: {}.", times.len(), times.join(", ")))
     }
 
-    /// The preview rendered for a JSON surface (the HTTP API, and through it the
-    /// CLI and the SDK).
     pub fn next_runs_rfc3339(&self) -> Vec<String> {
         self.next_runs.iter().map(|t| t.to_rfc3339()).collect()
     }
 
-    /// Text appended to a create / update tool result: the next-run preview, then
-    /// any AND-footgun warnings. Empty when there is nothing to add, so the
-    /// caller can concatenate it unconditionally.
     pub fn advice_suffix(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let Some(line) = self.preview_line() {
@@ -142,7 +118,7 @@ impl ValidatedCron {
     }
 }
 
-/// Find a numeric day-of-week range-with-step token (`1-5/2`) in a day-of-week
+/// INVARIANT: Find a numeric day-of-week range-with-step token (`1-5/2`) in a day-of-week
 /// field, and return it verbatim.
 ///
 /// `translate_dow_for_cron_crate` cannot shift this shape. It reads the
@@ -169,18 +145,6 @@ fn numeric_dow_range_with_step_token(dow: &str) -> Option<&str> {
     })
 }
 
-/// Validate the cron expressions a trigger will run on: field count, syntax, and
-/// whether each one can ever fire at all.
-///
-/// A syntactically valid expression can have no matching date, such as February
-/// 31. Check `Schedule::upcoming(tz).next()` to catch it. The same check
-/// catches schedules with no result within the crate's supported years.
-///
-/// `tz` only affects *when* the reported runs land: a never-fires expression is
-/// never-fires in every timezone, so a UTC fallback does not weaken the check.
-///
-/// Error messages carry no prefix, so an HTTP caller can surface them verbatim.
-/// [`parse_cron_arg`] adds the `Error:` prefix the LLM tool surface expects.
 pub fn validate_cron_expressions(
     expressions: Vec<String>,
     tz: chrono_tz::Tz,
@@ -229,7 +193,7 @@ pub fn validate_cron_expressions(
     })
 }
 
-/// The `cron` crate searches from 1970 through 2100. Include the upper bound in
+/// INVARIANT: The `cron` crate searches from 1970 through 2100. Include the upper bound in
 /// the diagnosis because a matching date may lie beyond it.
 ///
 /// Rejecting that case is still correct rather than over-strict. The runner
@@ -238,8 +202,6 @@ pub fn validate_cron_expressions(
 /// it would recreate exactly the silent non-firing this guard exists to stop.
 const CRON_SEARCH_HORIZON_YEAR: u32 = 2100;
 
-/// Longest a month can ever be. February is 29, not 28: `0 0 9 29 2 *` is rare
-/// but perfectly real (2028, 2032, 2036), and must not be rejected.
 fn longest_month_length(month: u32) -> u32 {
     match month {
         2 => 29,
@@ -263,13 +225,6 @@ const MONTH_NAMES: [&str; 12] = [
     "December",
 ];
 
-/// Best-effort attribution for an expression the crate says can never match.
-///
-/// One cause dominates in practice: a day-of-month no selected month is long
-/// enough to contain (Feb 30, Feb 31, the 31st of a 30-day month). That case gets
-/// named precisely, because "invalid cron expression" tells the user nothing they
-/// can act on. Anything else falls back to a plain statement, which is still far
-/// more useful than silence.
 pub(crate) fn diagnose_never_fires(schedule: &cron::Schedule) -> String {
     let days: Vec<u32> = schedule.days_of_month().iter().collect();
     let months: Vec<u32> = schedule.months().iter().collect();
@@ -277,8 +232,6 @@ pub(crate) fn diagnose_never_fires(schedule: &cron::Schedule) -> String {
     let shortest_day = days.iter().copied().min();
     let longest_month = months.iter().copied().map(longest_month_length).max();
     if let (Some(shortest_day), Some(longest_month)) = (shortest_day, longest_month) {
-        // Every selected day exceeds every selected month's ceiling, so the
-        // day-of-month / month pair alone is impossible.
         if shortest_day > longest_month {
             let names: Vec<&str> = months
                 .iter()
@@ -307,7 +260,6 @@ fn join_ordinals(ordinals: &[u32]) -> String {
         .join(",")
 }
 
-/// True when `sorted` contains `len` consecutive integers.
 fn has_consecutive_run(sorted: &[u32], len: usize) -> bool {
     if len <= 1 {
         return !sorted.is_empty();
@@ -322,17 +274,6 @@ fn has_consecutive_run(sorted: &[u32], len: usize) -> bool {
     false
 }
 
-/// The day-of-month / day-of-week AND footgun.
-///
-/// The two fields use AND within an expression. Vixie cron uses OR. Here `0 0 9
-/// 1 * Mon` fires only when the first of the month falls on Monday.
-///
-/// Not every restricted pair is a mistake, so this warns rather than rejects, and
-/// stays quiet for the shape that is deliberate. A day-of-month window of 7
-/// consecutive days contains every weekday, so the AND is guaranteed exactly one
-/// match per selected month: that is precisely how "first Monday" (`1-7 * Mon`)
-/// and "last Monday" (`25-31 1,3,5,7,8,10,12 Mon`) are expressed. A narrower
-/// window is the footgun, because some months then match nothing.
 fn and_footgun_warning(schedule: &cron::Schedule, expr: &str) -> Option<String> {
     if schedule.days_of_month().is_all() || schedule.days_of_week().is_all() {
         return None;
@@ -350,8 +291,6 @@ fn and_footgun_warning(schedule: &cron::Schedule, expr: &str) -> Option<String> 
     ))
 }
 
-/// Parse the `cron` tool argument, which can be either a single string or a JSON
-/// array of strings, then validate the result via [`validate_cron_expressions`].
 pub fn parse_cron_arg(
     value: &serde_json::Value,
     tz: chrono_tz::Tz,
@@ -376,11 +315,6 @@ pub fn parse_cron_arg(
     validate_cron_expressions(expressions, tz).map_err(|e| format!("Error: {}", e))
 }
 
-/// Return the first `n` fire times across the set. A trigger fires at the
-/// earliest match from any expression.
-///
-/// Taking `n` from each stream before merging is sufficient: the first `n` of the
-/// union are always contained in the union of each stream's own first `n`.
 pub fn next_occurrences_multi(
     schedules: &[cron::Schedule],
     tz: chrono_tz::Tz,
@@ -389,7 +323,7 @@ pub fn next_occurrences_multi(
     next_occurrences_after(schedules, tz, chrono::Utc::now(), n)
 }
 
-/// [`next_occurrences_multi`] with the clock as an argument.
+/// INVARIANT: [`next_occurrences_multi`] with the clock as an argument.
 ///
 /// Only instants strictly after `now` in UTC count. In the hour a fall-back
 /// repeats, `cron` resolves an ambiguous wall time to its EARLIER instant,
@@ -416,8 +350,6 @@ pub fn next_occurrences_after(
     merged
 }
 
-/// Find the nearest next occurrence across multiple cron schedules.
-/// Returns the earliest upcoming time from any of the schedules.
 pub fn next_occurrence_multi(
     schedules: &[cron::Schedule],
     tz: chrono_tz::Tz,

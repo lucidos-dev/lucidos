@@ -239,6 +239,22 @@ impl PresentedGate {
     fn may_write(&self, any_window_is_navigated: bool) -> bool {
         self.0.load(Ordering::SeqCst) && any_window_is_navigated
     }
+
+    fn capture(
+        &self,
+        previous: &window_session::WindowSession,
+        windows: &[window_session::WindowSnapshot],
+        is_dismissed: impl Fn(&str) -> bool,
+    ) -> Option<window_session::WindowSession> {
+        if !self.may_write(window_session::any_window_is_navigated(windows)) {
+            return None;
+        }
+        let mut session = window_session::capture(previous, windows);
+        session
+            .open
+            .retain(|window| !window.label.as_deref().is_some_and(&is_dismissed));
+        Some(session)
+    }
 }
 
 static PRESENTED: PresentedGate = PresentedGate::new();
@@ -277,11 +293,12 @@ pub(crate) fn persist_window_session(app: &tauri::AppHandle) {
             })
         })
         .collect();
-    if !PRESENTED.may_write(window_session::any_window_is_navigated(&windows)) {
-        return;
-    }
     let previous = window_session::read(&dir);
-    window_session::write(&dir, &window_session::capture(&previous, &windows));
+    if let Some(session) =
+        PRESENTED.capture(&previous, &windows, crate::window_screen::is_dismissed)
+    {
+        window_session::write(&dir, &session);
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +336,33 @@ mod tests {
         gate.note_presented();
         gate.note_presented();
         assert!(gate.may_write(true));
+    }
+
+    #[test]
+    fn dismissing_the_last_window_writes_an_empty_arrangement_with_its_frame() {
+        let gate = PresentedGate::new();
+        gate.note_presented();
+        let windows = [window_session::WindowSnapshot {
+            label: "main".into(),
+            url: "https://example.com/dev/".into(),
+            frame: window_restore::Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            whereabouts: window_restore::Whereabouts::OnScreen(None),
+            rescued: false,
+        }];
+        let previous = gate
+            .capture(&Default::default(), &windows, |_| false)
+            .unwrap();
+        assert_eq!(previous.open.len(), 1);
+        let closed = gate
+            .capture(&previous, &windows, |label| label == "main")
+            .unwrap();
+        assert!(closed.open.is_empty());
+        assert_eq!(closed.geometry, previous.geometry);
     }
 
     #[test]

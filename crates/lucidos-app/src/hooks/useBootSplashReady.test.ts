@@ -39,6 +39,12 @@ describe('isWorkspaceReady', () => {
 });
 
 describe('bootSplashShouldRelease', () => {
+  it('releases a landed notification deep link without waiting for the list', () => {
+    expect(bootSplashShouldRelease('connected', false, true, true)).toBe(true);
+    expect(bootSplashShouldRelease('connecting', false, true, true)).toBe(false);
+    expect(bootSplashShouldRelease('connected', true, true, false)).toBe(true);
+  });
+
   it('releases on the ordinary ready path', () => {
     expect(bootSplashShouldRelease('connected', true, true)).toBe(true);
   });

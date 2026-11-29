@@ -10,6 +10,10 @@ Payload identities keep their own meaning: a notification's `data.event_id` name
 Clients use the envelope identity to coordinate interactive presentation across windows (ADR 0721).
 Repeated delivery preserves that identity; distinct emissions retain distinct identities even when their payloads match.
 
+A `CodingAgentCommandReceived` thread event uses the accepted input ID.
+It can claim that input in the same transaction that emits compose and queue
+updates. The command's answer is a thread event anchored to the accepted input.
+
 ## Diagnostic inbox
 
 `DiagnosticBundleReceived` is committed in the same transaction as the private
@@ -53,8 +57,12 @@ unchanged.
 - **Message events exist on chat and coding-agent threads.** `MessageReceived` is the user typing, whichever agent answers. To filter chat threads only, join `thread_summaries` on `source = 'chat' AND is_coding_agent = false`. Use `source IN ('chat','trigger')` to include triggers.
 - **A thread holds one open card** (ADR 0755). Under the append lock, Validate records a `UserQuestionAsked` on a thread with an open card as `UserQuestionQueued`. It refuses an agent permission prompt there with the typed `CardSlotTaken`, and the prompt's site waits and emits again. `engine/card_queue.rs` posts the oldest queued card once the slot frees.
 - **A seeded `ThreadStarted` lands once.** A start carrying `recovered_compose` or `agent_draft` creates its thread under the append lock. When the thread already exists, the append drops the start, so a retry writes no event. A start carrying both seeds is refused.
+- **Sub-thread card openings use the `sub_thread_card` aggregate** (ADR 0817).
+  The aggregate ID is the recipient ancestor. The relay commits with the original card.
+  Its payload carries only the route and card kind. An addressed event wait can spend on it.
 - **A background wait can update its timing in place.** `EventWaitTimingUpdated` preserves the original subscription, watermark, and wait ID.
 - **An unchanged integrated report files on the parent.** The fan-in compares the latest child report with the current payload and confirms the reply came from this turn. A match can emit `ChildReportFiled` instead of `ChildThreadCompleted` (ADR 0742). It owes no parent turn. A held parent files every report this way and raises no card.
+- **An integrated hardening hold reports a failed handoff.** The parent's report includes retry instructions and carries no branch. It wakes the parent in every wake mode and files if the parent is held.
 - **`ChildThreadDetached` is the only parent-and-child event that writes the child's row.** It cuts the edge (ADR 0278). The other three land on the parent only.
 - **Serde aliases.** `ThoughtStreamed` also reads `Thinking`, and the `CodingAgent*` variants also read the old `ClaudeCode*` names. Write new code against the current names.
 
@@ -70,6 +78,9 @@ unchanged.
 
 ## Changes
 
+- **Plan shadow checks write diagnostics to the engine log.** They compare
+  armed hook answers with built-in proposal and Apply decisions. The shadow
+  requests and returned events stay out of the event store.
 - **Entity events follow `ChangeApplied`.** Every real merge path calls `emit_entity_events_for_change_apply`: `engine::change_ops::apply_change`, the landing lane, and `apply_now_success`. It derives `App*` and `Artifact*` events by comparing pre-merge git state with post-merge disk state. Frontend caches then refresh when a coding-agent thread lands files.
 - **`ChangeApplied` is emitted at most once per `change_id`.** The unique index `events_change_applied_once` enforces it across engines. `emit_change_applied` takes the change's `ApplyClaim`, and every apply claims before it reads the row (ADR 0442).
 - **Apply Now's bracket (ADR 0437).** `ApplyNowStarted` and `ApplyNowEnded { outcome }` set and clear `thread_summaries.apply_in_flight`. The apply task emits the end on every exit. Engine startup emits it as `interrupted` for a flag a stop left set. Both are classed `Metadata`.
@@ -140,7 +151,7 @@ Aggregate `memory`, `aggregate_id` `global`.
   - Every connected page acts on it and POSTs `/api/v1/presence-pong` with its presence outcome. Only an outcome other than `not_shown` withholds the OS push (`system-knowhow/notifications/3-the-presencecheck-protocol.md` §3, ADR 0440).
 - **`NativePushRequested`** uses aggregate `notification`, `aggregate_id` the notification id. The `NotificationCreated` fan-out emits it only on the push-allowed branch, when no page reported handling the check. A connected Tauri app shows a native macOS banner through `show_native_notification`, which needs a packaged `.app`. A desktop window brought forward since it answered shows the in-app toast instead.
   - A tap routes through `dispatchDeepLink`, as a web-push tap does. Browser and PWA pages ignore the frame and get the real web push. The decision runs whenever any client is on SSE, even with zero web-push subscriptions.
-- **`NativePushDismissRequested`** is the cross-device counterpart of a read. `mark_notification_read` and `mark_all_notifications_read` emit it inside the same `success` and `count > 0` guards as `NotificationRead` and `NotificationsAllRead`, so a no-op POST emits neither. `aggregate_id` is the notification id, or `all` when `notification_id` is `None`. Only a Tauri desktop app acts on it (`handleNativePushDismiss` gates on `isTauri()`). The open web cannot silently remove a Web Push banner, and Safari revokes a subscription after 3 silent pushes.
+- **`NativePushDismissRequested`** is the cross-device counterpart of a read. `mark_notification_read`, `mark_all_notifications_read`, and card-resolution read marks emit it when a row flips, matching `NotificationRead` and `NotificationsAllRead`. `aggregate_id` is the notification id, or `all` when `notification_id` is `None`. Only a Tauri desktop app acts on it (`handleNativePushDismiss` gates on `isTauri()`). The open web cannot silently remove a Web Push banner, and Safari revokes a subscription after 3 silent pushes.
 - **`NativePushDismissRequested.audience`** names the reader's person's devices on a team gateway, so one person's read leaves everyone else's banners (ADR 0623).
 - **`NotificationCreated.audience`** lists the devices a notification is for (ADR 0623). A producer may name them. Otherwise `EventBus::with_notification_audience` fills them in from the root thread of the thread it opens. That runs before the append transaction, so a replay agrees. Absent means everyone.
 - **`PairingRequestsChanged`** is transient, aggregate `pairing`, id `all`. The engine emits it after a gateway `POST /api/v1/pairing-requests/changed`: a pairing started waiting for a paired device's Allow, or one was answered. A body naming a `raised` request also writes a notification that opens Settings → Access. Pages re-read the gateway's `/~/api/v1/auth/pairing-requests`.
@@ -158,6 +169,10 @@ admitted work through the agent host.
   Ordinary HTTP sends use this acceptance and recover through the user-priority gate.
 - **`DraftSubmissionAccepted`** persists the exact saved snapshot, prepared queue request, retry receipt, submitting agent and owner-authority evidence (ADR 0651). Its aggregate is `thread`, keyed by the destination thread. Its projection consumes the draft at the checked *draft revision* and records receipt and recoverable queue membership in one transaction. A replay returns the receipt without consuming later edits. Agents reach it over `POST /api/v1/threads/:thread_id/submit-draft`, the `threads` tool and the CLI. Each needs a standing instruction or a live once `submit-draft` *permission*, which acceptance spends in its own transaction (ADR 0688).
 - **The Thread Queue events are persisted** and drive the `thread_queue` projection. Aggregate `thread_queue`, `aggregate_id` the entry id. Every background spawn emits them, so they double as the audit trail of background work. An immediately admitted entry gets `ThreadQueued` and `ThreadQueueAdmitted` back to back.
+- **`request.hook_args`** is an optional map of argument names to selected values on
+  `ThreadQueued`, `OrdinarySubmissionAccepted` and `DraftSubmissionAccepted`.
+  Queue recovery carries them into the first-message ask. `MessageReceived`
+  keeps its existing fields.
 - **`ThreadQueued.requeued = true`** marks the boot sweep re-queuing an admitted entry that bound no thread.
 - **A trigger fire emits `ThreadQueueAdmitted` twice.** The second carries the `thread_id` the fire minted (`ThreadQueue::record_entry_thread`). The projection COALESCEs the id onto the row and keeps the first `admitted_at`. That lets the boot sweep tell a fire that started from one that never did (ADR 0133).
 - **A coalesced cron fire emits no `ThreadQueued`**, because it never enters the queue. On recovery, duplicate cron rows for one trigger emit `ThreadQueueDropped` with reason "coalesced on recovery".
@@ -184,6 +199,8 @@ admitted work through the agent host.
 - **`PluginCatalogScanStarted` and `PluginCatalogScanned` are transient.** They bookend the scan in `scheduler::plugin_updates` and move the Plugins panel's scanning state. A scan runs at startup, every five minutes, on registration and on a stale page open. Persisting them would add a heartbeat row.
 - **Event hook arming (ADR 0746).** `EventHookArmed`, `EventHookDisarmed` and `EventHookRemoved` are persisted, aggregate `event_hook`, `aggregate_id` the hook's slug, and carry `actor`. No table holds the arming: the latest of the three per slug is it (`core::event_hooks::armed_hooks`). `EventHookArmed` names the `content_hash` it binds, so an edited hook reads as changed, not armed. The `/api/v1/hooks` routes emit them with `bus.emit`, because the event is the act, and an agent's act spends the owner's once permission first. No hook may name one of the three.
 - **`EventHookRefused` records every stop (ADR 0746).** It is persisted, aggregate `event_hook_refusal` (`REFUSAL_AGGREGATE`), `aggregate_id` the hook's slug. It is apart from `event_hook`, whose latest row per slug `armed_hooks` reads as the arming. It is not aggregate `thread` either, because many last-word queries read every thread row. Its payload is `slug`, `event_type`, `thread_id?`, `cause`, `reason`, `detail?` and `actor?`, the actor who caused the stopped event. No hook may name it, and no hook is asked about it.
+
+  A first message or trigger fire that needs input waits on `UserQuestionAsked` (ADR 0838). The same append records `HookStartParked` for the transcript. Canceling commits `EventHookRefused` with the failed start. For a change hook, needing input is itself a refusal. A child whose first message is refused reports failure to its parent.
 - **`EventBus::ask_hooks` records a refusal with `bus.emit`**, after the ask and outside any transaction. A failed record is logged, and the event still stops. A failure to read the armed hooks refuses with no slug, and records nothing. The shell keeps no state for the event: a person meets the refusal as a toast, the not-ready strip or the scheduler notice.
 - **A hook's returned events ride the hooked event's append.** `EventBus::emit_asked` spends the `Asked` token and appends the event with `ThreadAppendEffect::HookReturned`. The returned `DomainEvent`s commit in the same transaction, with actor `event_hook`, or none of them do.
 - **Dashboards (ADR 0496).** `DashboardTileAdded`, `DashboardTileRemoved` and `DashboardArranged` are persisted, aggregate `dashboard`, `aggregate_id` `phone` or `desktop`. No projection table exists: `engine/dashboard.rs` folds them on every read, over a seed from the home thread's legacy `WidgetPinned`, `WidgetUnpinned` and `HomeBoardArranged` rows. Nothing writes those rows now.
@@ -214,6 +231,8 @@ Persisted, and carrying `actor` unless noted. The payload shapes are defined by 
 - **`ChatGptPlanLimitReached`** fires once when a plan answer says the usage limit is spent. Plan requests then fail fast until its `paused_until`, which is Lucidos's own 10-minute pause, never OpenAI's reset time.
 - **Webhook events** use aggregate `webhook`. `signed` says whether a signature is configured, and no payload carries the token or secret. A delivery emits no event of its own. It emits the webhook's pinned `event_type` as an ordinary domain event with actor `MessageOrigin::Webhook`.
 - **Webhook ingress events carry no actor** (ADR 0143). They are edge-triggered, so a standing outage emits nothing per cycle. `down_secs` is measured in SQL beside `down_since` (ADR 0053), so a skewed client clock cannot read as outage time. The engine reports and never repairs.
+- **`WebhookIngressUnverified`** opens when an enabled webhook has no usable public route. A stated URL with no public address also opens it. The payload carries `webhook_id` and `webhook_name` for the hook selected by the monitor.
+- **`WebhookIngressVerified`** closes that workspace-wide declaration after a probe round or when the workspace stops expecting deliveries. It repeats the opening event's hook ID and name. A failed read preserves the declaration.
 - **`WebhookDeliveriesSleptThrough` fires once** for a sleep of 30 minutes or more, on the first awake round that probed (ADR 0367). A round the computer slept through is not ingress evidence. The ingress bar never reads it.
 - **Webhook refusals (ADR 0235)** are the verification-layer sibling of the ingress pair, which reads a 401 as healthy. `cause` is `disabled` or `verification`. `resolution` is `accepted`, `reconfigured`, `quiet` or `removed`, exhaustive so a declaration cannot strand. They are per hook and edge-triggered, and `declared_refusals` takes the newest event per `aggregate_id`.
 - **`McpServerStopped` removes the id from every `thread_summaries.enabled_mcp_servers`**, as `McpServerRemoved` does (ADR 0430). Engine shutdown emits none, so threads keep their enabled servers across a restart.
@@ -225,6 +244,8 @@ Persisted, and carrying `actor` unless noted. The payload shapes are defined by 
 - **`ModelCreated`, `ModelUpdated` and `ModelDeleted`** make `spawn_models_registry_subscriber` reload the in-memory `ModelRegistry`, so `RoutingProvider` picks up a re-routed model without a restart.
 - **Data file events.** `PUT`, `DELETE` and `POST /api/v1/data/*` emit `DataFileWritten`, `DataFileDeleted` and `DataFileEdited`. The agent file tools emit them too, with no actor, for paths outside `artifacts/` (`data_file_event` in `engine/tools/files.rs`). `Artifact*` covers `artifacts/`.
 - **Device events.** `DeviceHandedOver` is one event for a whole-row move across `devices`, `preferences`, `pinned_apps`, `device_presence` and `push_subscriptions`. The per-row writes stay silent. The daily device sweep emits `DevicePushChanged` and `DeviceDeleted` with no actor.
+  - `DeviceRenamed` follows a rename on the gateway (ADR 0825). A rename through this engine carries its actor. A rename the gateway signals from elsewhere carries none, and its `name` is the gateway's typed name, `null` once cleared.
+  - A label change is no rename. A gateway that answers its first list only after the engine began serving announces each named device once.
 
 ## Batches and standing applies
 
@@ -248,6 +269,14 @@ Persisted, and carrying `actor` unless noted. The payload shapes are defined by 
 - **`MainFollowed`** (aggregate `main_follow`, `aggregate_id` the repository root) records that local `main` fast-forwarded from `from_sha` to a newer `origin/main` at `to_sha`, because another gateway landed. The main check reads it as a landing, live and after a restart (ADR 0694).
 - **`MainCheckSuperseded`** (aggregate `main_check`, `aggregate_id` the check id) records that a newer `main` at `to_sha` cancelled the running main check before its first test job started. It is no verdict: the next check starts on the newer `main` at once, from the same base. A check whose tests started always runs to its verdict (ADR 0694).
 - **Main check (ADR 0464).** Aggregate `main_check`, `aggregate_id` the `check_id`. Only `engine::main_check` emits `MainCheckStarted`, `RunLinked`, `Passed`, `Failed`, `Abandoned`, `RedClosed` and `RepairStarted`. It keeps no table. Recovery folds them with every `ChangeApplied` that carries a `landing_merge_sha`.
+During the Software Factory shadow, `FactoryMainCheckObserved` records the
+source commit range, GitHub run, parsed verdict and findings, and whether
+they match the engine. When artifacts are unavailable, `matches` is null.
+The optional `source` field names the fire that wrote the receipt,
+`schedule` or `webhook`. The dedicated signed GitHub webhook emits
+`FactoryMainCheckWorkflowCompleted` with the delivery body under `payload`.
+These domain events grant no coverage and start no repair.
+
 - **`MainCheckStarted`** runs `scripts/main-check.sh <to_sha>`. `from_sha` is `main` as the last check with a verdict saw it.
 - **`MainCheckRunLinked`** records the workflow run. Engine shutdown then detaches, and the next start reattaches with `main-check.sh <to_sha> --attach <run_url> <branch>`.
 - **`MainCheckPassed` records flaky tests** that failed once and passed a retry, and the repair owner its findings attach to. Nothing records that thread's close. Recovery derives it from a landing by that thread, or from its archive or delete.
@@ -311,3 +340,19 @@ It carries the memory `source`, selected `model` and final `reason`.
 Reasons are `call_failed`, `unreadable_reply` and `timed_out`.
 An empty facts array is a successful answer and emits no failure.
 Non-artifact sources keep the existing raw-text fallback; artifacts skip it.
+
+### Managed Pi installation
+
+All five events use aggregate `pi_install`. `PiInstallStarted` persists the pinned
+`version`, `updating` (a pin move before a turn), and the initiating `actor`.
+`PiDownloadProgressed` carries `downloaded_bytes` and optional `total_bytes`. It is a transient event broadcast over SSE, with no event store row.
+
+`PiInstalled` persists the verified `version` and `actor`. `PiInstallFailed`
+persists `error` and `actor`. `PiRemoved` persists `actor` after removal.
+The optional `actor` is omitted from automatic updates. Install and Remove accept only the owner.
+
+Settings reads `GET /api/v1/coding-agents/pi/status`; the owner's controls call
+`POST /api/v1/coding-agents/pi/install` and `POST /api/v1/coding-agents/pi/remove`.
+Status comes from disk and OS locks, rather than replaying progress. After an
+interrupted install releases its lock, status offers a retry. Remove preserves
+the lock files so concurrent engines continue locking the same inodes.

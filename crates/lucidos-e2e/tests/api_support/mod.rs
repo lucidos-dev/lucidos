@@ -216,6 +216,52 @@ pub fn db_url() -> String {
     )
 }
 
+pub const WS_TEXT: u8 = 0x1;
+pub const WS_BINARY: u8 = 0x2;
+pub const WS_CLOSE: u8 = 0x8;
+
+/// A final, masked client frame, as a browser sends it.
+pub fn ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 126, "test payloads stay in the short form");
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mut frame = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+    frame.extend_from_slice(&mask);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    frame
+}
+
+/// The next final server frame: its opcode and payload.
+pub async fn ws_read_server_frame<S>(socket: &mut S) -> (u8, Vec<u8>)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut head = [0u8; 2];
+    socket.read_exact(&mut head).await.expect("frame header");
+    assert_eq!(head[0] & 0x80, 0x80, "the server sends final frames");
+    assert_eq!(head[1] & 0x80, 0, "a server frame is never masked");
+    let len = match head[1] & 0x7f {
+        126 => u64::from(socket.read_u16().await.expect("16-bit length")),
+        127 => socket.read_u64().await.expect("64-bit length"),
+        short => u64::from(short),
+    };
+    let mut payload = vec![0u8; len as usize];
+    socket.read_exact(&mut payload).await.expect("frame body");
+    (head[0] & 0x0f, payload)
+}
+
+pub async fn home_thread_id() -> uuid::Uuid {
+    let pool = sqlx::PgPool::connect(&db_url())
+        .await
+        .expect("Failed to connect to E2E workspace database");
+    let home = sqlx::query_scalar("SELECT thread_id FROM thread_summaries WHERE is_home")
+        .fetch_one(&pool)
+        .await
+        .expect("the workspace has a home thread");
+    pool.close().await;
+    home
+}
+
 fn db_port() -> String {
     if let Ok(port) = std::env::var("LUCIDOS_EXTERNAL_PG_PORT") {
         return port;

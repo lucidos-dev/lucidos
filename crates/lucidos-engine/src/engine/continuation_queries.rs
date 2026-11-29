@@ -1,11 +1,9 @@
-//! Durable reads used to determine whether a coding-agent continuation was actuated.
-
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::engine::thread_lifecycle::ThreadStatus;
 
-/// SQL fragment listing the CC lifecycle events whose presence AFTER a trigger
+/// INVARIANT: SQL fragment listing the CC lifecycle events whose presence AFTER a trigger
 /// event implies the trigger was already picked up (CC clearly ran in response).
 /// Shared by `has_cc_event_after` and the orphaned-continuation scan so the
 /// predicates can't drift apart.
@@ -17,9 +15,6 @@ pub const CC_LIFECYCLE_EVENTS_SQL: &str = "'SessionStarted', 'CodingAgentIdled',
     'SessionEnded', 'CodingAgentToolCalled', 'CodingAgentTextStreamed', \
     'CodingAgentUserMessageSent', 'ContinuationStarted'";
 
-/// A request is no longer live after a coding lifecycle event, a newer request
-/// or a terminal response. The orphan scan and
-/// [`thread_has_unactuated_continuation`] share this SQL.
 pub fn continuation_superseded_events_sql() -> String {
     format!(
         "{CC_LIFECYCLE_EVENTS_SQL}, 'ContinuationRequested', 'ResponseAborted', \
@@ -27,7 +22,7 @@ pub fn continuation_superseded_events_sql() -> String {
     )
 }
 
-/// True when the thread is still running and its newest continuation has yet to
+/// INVARIANT: True when the thread is still running and its newest continuation has yet to
 /// start or settle.
 ///
 /// The switch-resume path checks this before emitting a request. The orphan

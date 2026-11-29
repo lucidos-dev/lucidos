@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-08-29
+- **Amended by**: [0826: Engines bind loopback only](0826-engines-bind-loopback-only.md)
 
 ## Context
 

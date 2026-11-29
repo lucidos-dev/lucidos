@@ -87,9 +87,7 @@ export function ThreadHeaderActions() {
             class="recovery-indicator"
             data-tooltip={`Resuming sessions: ${recovery.completed}/${recovery.total}`}
           >
-            <svg class="recovery-spinner" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M8 2a6 6 0 1 1-4.24 1.76" stroke-linecap="round" />
-            </svg>
+            <span class="mini-spinner" aria-hidden="true" />
           </span>
         )}
       </CollapsingActions>

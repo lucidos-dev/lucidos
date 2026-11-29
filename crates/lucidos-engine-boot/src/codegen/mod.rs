@@ -2,6 +2,7 @@ mod app_reach;
 
 use std::path::Path;
 
+mod agent_catalog;
 mod agent_surface;
 mod engine_constants;
 mod gateway_constants;
@@ -27,10 +28,22 @@ fn file(dir: &str, name: &str, contents: String) -> GeneratedFile {
 }
 
 pub fn render_all(repo_root: &Path) -> Vec<GeneratedFile> {
+    use lucidos_engine::runtime::LegacyCodingAgentDriver;
+    let agents = LegacyCodingAgentDriver::legacy_catalog_entries();
+    let agent_pref_specs = LegacyCodingAgentDriver::legacy_pref_specs();
+    render_all_with_agents(repo_root, &agents, &agent_pref_specs)
+}
+
+pub fn render_all_with_agents(
+    repo_root: &Path,
+    agents: &[lucidos_core::runtime::AgentCatalogEntry],
+    agent_pref_specs: &[&'static lucidos_engine::core::preference_catalog::PrefSpec],
+) -> Vec<GeneratedFile> {
     use lucidos_engine::core::{
         fonts, preference_catalog, store::messages::spoken_merge, themes::parts,
     };
     use lucidos_engine::engine::thread_lifecycle;
+    let agent_ids: Vec<&str> = agents.iter().map(|entry| entry.id.as_str()).collect();
     vec![
         file(
             INTERNAL,
@@ -81,6 +94,7 @@ pub fn render_all(repo_root: &Path) -> Vec<GeneratedFile> {
             "theme-parts-frame.css",
             parts::codegen::render_frame_css(),
         ),
+        file(SDK, "agent-catalog.ts", agent_catalog::render(agents)),
         file(SDK, "app-reach.ts", app_reach::render()),
         file(
             SDK,
@@ -97,7 +111,7 @@ pub fn render_all(repo_root: &Path) -> Vec<GeneratedFile> {
         file(
             SDK,
             "preference-catalog.ts",
-            preference_catalog::codegen::render(),
+            preference_catalog::codegen::render_with_agents(agent_pref_specs, &agent_ids),
         ),
         file(SDK, "theme-parts.ts", parts::codegen::render_ts()),
     ]

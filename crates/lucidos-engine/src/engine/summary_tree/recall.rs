@@ -1,12 +1,3 @@
-//! The recall tools' reads: `zoom`, `date` and `search` (ADR 0362). `find`
-//! asks a judgment provider, so it lives with the engine
-//! (`engine/tools/recall.rs`) and walks the tree through [`zoom`].
-//!
-//! Zoom runs straight through the tree of trees. A workspace node opens into
-//! its halves, and a turn leaf into its thread's entries for that turn. A
-//! thread node opens into its halves, and a thread leaf into the exact event
-//! text (I3). An artifact leaf reads the file at that commit.
-
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
@@ -21,13 +12,10 @@ use super::{NodeAddr, SummaryScope};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Deepest a single zoom opens: 2^6 lines.
 pub(crate) const MAX_ZOOM_LEVELS: u32 = 6;
 
-/// Longest artifact text a zoom returns, head and tail kept.
 const ARTIFACT_CHARS: usize = 30_000;
 
-/// One line a recall tool returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecallLine {
     pub id: String,
@@ -36,7 +24,6 @@ pub struct RecallLine {
     pub sender_device_id: Option<String>,
 }
 
-/// Open `id` `levels` levels down. A leaf opens into its source.
 pub async fn zoom(
     pool: &PgPool,
     id: NodeId,
@@ -72,16 +59,12 @@ pub async fn zoom(
     }
 }
 
-/// The top of a tree: how many entries it holds, and the lines tiling them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TreeTop {
     pub(crate) entries: u64,
-    /// The largest blocks tiling `[0, entries)`, oldest first. An unbuilt
-    /// block shows as its built halves, as in [`zoom`].
     pub(crate) lines: Vec<RecallLine>,
 }
 
-/// The top of `scope`'s tree, where a browser starts before it zooms.
 pub async fn top(pool: &PgPool, scope: SummaryScope) -> Result<TreeTop, BoxError> {
     match scope {
         SummaryScope::Thread(thread) => {
@@ -102,8 +85,6 @@ pub async fn top(pool: &PgPool, scope: SummaryScope) -> Result<TreeTop, BoxError
     }
 }
 
-/// Refuse a workspace node reaching past the built leaves, so an open never
-/// walks a range that holds nothing.
 async fn check_workspace(pool: &PgPool, id: NodeId) -> Result<(), BoxError> {
     let len = store::built_leaf_count(pool, SummaryScope::Workspace).await?;
     if id.addr.end() > len {
@@ -114,7 +95,6 @@ async fn check_workspace(pool: &PgPool, id: NodeId) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// The time range `id` covers, first entry to last.
 pub async fn date(pool: &PgPool, id: NodeId) -> Result<serde_json::Value, BoxError> {
     let (from, to) = match id.scope {
         SummaryScope::Thread(thread) => {
@@ -142,8 +122,6 @@ pub async fn date(pool: &PgPool, id: NodeId) -> Result<serde_json::Value, BoxErr
     }))
 }
 
-/// One `search` result: a message, its address in its thread's tree, and the
-/// workspace leaf of its turn once that is built.
 #[derive(Clone, Debug, Serialize)]
 pub struct SearchHit {
     pub(crate) id: String,
@@ -154,8 +132,6 @@ pub struct SearchHit {
     pub(crate) text: String,
 }
 
-/// Text search over the log, through the trigram index on message text,
-/// returning tree addresses.
 pub async fn search(
     pool: &PgPool,
     events: &crate::core::EventStore,
@@ -204,7 +180,6 @@ pub async fn search(
     Ok(hits)
 }
 
-/// The message around the query's first word, so a long reply stays short.
 fn snippet(text: &str, query: &str) -> String {
     const AROUND: usize = 160;
     let lower = text.to_lowercase();
@@ -224,7 +199,6 @@ fn snippet(text: &str, query: &str) -> String {
     out
 }
 
-/// One thread's log and the lines its tree can show.
 struct ThreadTree {
     thread: Uuid,
     title: Option<String>,
@@ -240,7 +214,6 @@ impl ThreadTree {
             .ok_or_else(|| format!("no thread {thread}").into())
     }
 
-    /// `None` for a thread that no longer exists; a failed read is an error.
     async fn load_if_present(pool: &PgPool, thread: Uuid) -> Result<Option<Self>, BoxError> {
         let Some(info) = store::thread_info(pool, thread).await? else {
             return Ok(None);
@@ -269,7 +242,6 @@ impl ThreadTree {
         Ok(())
     }
 
-    /// The settle event of the turn holding entry `index`.
     fn turn_of(&self, index: usize) -> Option<Uuid> {
         self.turns
             .iter()
@@ -277,7 +249,6 @@ impl ThreadTree {
             .map(|t| t.settle_event_id)
     }
 
-    /// Each address as its own line, or its built halves when unbuilt.
     fn lines(&self, addrs: Vec<NodeAddr>) -> Vec<RecallLine> {
         let mut out = Vec::new();
         for addr in addrs {
@@ -308,7 +279,6 @@ impl ThreadTree {
     }
 }
 
-/// The nodes `levels` levels below `addr`.
 fn descendants(addr: NodeAddr, levels: u32) -> Vec<NodeAddr> {
     let span = (addr.span >> levels).max(1);
     (addr.start..addr.end())
@@ -317,7 +287,6 @@ fn descendants(addr: NodeAddr, levels: u32) -> Vec<NodeAddr> {
         .collect()
 }
 
-/// The aligned blocks tiling `[start, end)`, each as large as fits.
 fn aligned_blocks(start: u64, end: u64) -> Vec<NodeAddr> {
     let mut out = Vec::new();
     let mut at = start;
@@ -336,7 +305,7 @@ fn aligned_blocks(start: u64, end: u64) -> Vec<NodeAddr> {
     out
 }
 
-/// Each workspace address as its own line, or its built halves when unbuilt.
+/// INVARIANT: Each workspace address as its own line, or its built halves when unbuilt.
 /// It reads one tree level per query, so it loads only the nodes it shows,
 /// never the whole range under a top line.
 async fn workspace_lines(

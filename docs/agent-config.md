@@ -1,6 +1,6 @@
 # Agent configuration
 
-How this repo's Claude Code and Codex configuration is put together, what each
+How this repo's Claude Code, Codex and Pi configuration is put together, what each
 layer costs, and the gate that keeps it honest.
 
 **This page is for maintainers, not for a session.** It is deliberately not a
@@ -41,9 +41,9 @@ Verification compares the engine's mirror with Claude
 Code's own transcript record (ADR 0513). An unverified session loads them as
 described above.
 
-**`CLAUDE.md` reaches both backends; `.claude/rules/` does not.** Codex reads
+**Codex reads the working agreement through its project-doc fallback.** Codex reads
 `CLAUDE.md`. Both Codex drivers point codex's project-doc fallback list at it
-(`CODEX_PROJECT_DOC_FALLBACKS` in `crates/lucidos-engine/src/runtime/codex.rs`,
+(`CODEX_PROJECT_DOC_FALLBACKS` in `crates/lucidos-runtime/src/runtime/codex.rs`,
 with `CODEX_PROJECT_DOC_MAX_BYTES` raising codex's 32 KiB cap to 65,536 so the
 tail rules are not silently truncated). That is how ADR 0004 got CC parity for
 the working agreement without shipping an `AGENTS.md`. What a Codex session does
@@ -78,7 +78,7 @@ Ask when it has to be true.
 
 ## Which surface owns a rule
 
-Two of the four layers are unconditional, and both reach both backends, so a
+Two of the four layers are unconditional in Claude Code, so a
 rule can physically be written on either. Writing it on both is what actually
 happened: six rules were stated twice by 2026-08-06, each one paid twice on
 every request and each free to drift out of agreement with its twin. The test
@@ -96,8 +96,8 @@ engine prompt is the only surface that reaches a session with no checkout.
 
 **Repo truth goes in `CLAUDE.md`**, and the engine prompt says nothing about it.
 Conventions, code style, test selection, architecture, naming, and the local
-hazards of specific repo scripts. It reaches both backends, so despite the name
-it is already the backend-agnostic surface.
+hazards of specific repo scripts. It reaches Claude Code, Codex and Pi, so despite
+the name it is already the backend-agnostic surface.
 
 Two asymmetries make this test decide cases rather than merely describe them.
 
@@ -268,6 +268,19 @@ reading `crates/lucidos-core/src/net_config.rs` pulls in exactly `rust.md`
 and `system-knowhow.md`.
 
 ## Hooks
+
+### Pi tool checks
+
+Pi runs the upstream pi program in a Lucidos-managed profile.
+Pi has no permission system of its own. The Lucidos gate extension checks calls before pi executes them.
+Pi does not run a repository’s Claude Code hooks.
+The driver waits for the extension’s handshake before sending the first prompt.
+
+Pi’s own discovery of skills is off. The driver names the worktree’s skills folder with `--skill`.
+Pi’s prompt rules sit beside the other backends’ in `append_backend_rules`.
+See [ADR 0831](adr/0831-pi-as-third-coding-agent.md).
+
+### Claude Code hooks
 
 Two settings files register hooks, and both apply.
 

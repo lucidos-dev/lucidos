@@ -10,6 +10,7 @@ pub struct ProviderSelectionInputs {
     pub has_local: bool,
     pub has_claude_gateway: bool,
     pub has_chatgpt_plan: bool,
+    pub has_github_copilot: bool,
 }
 
 impl ProviderSelectionInputs {
@@ -23,6 +24,7 @@ impl ProviderSelectionInputs {
             || self.has_local
             || self.has_claude_gateway
             || self.has_chatgpt_plan
+            || self.has_github_copilot
     }
 }
 
@@ -59,6 +61,7 @@ mod tests {
             has_local: false,
             has_claude_gateway: false,
             has_chatgpt_plan: false,
+            has_github_copilot: false,
         }
     }
 
@@ -92,6 +95,7 @@ mod tests {
             |i: &mut ProviderSelectionInputs| i.has_local = true,
             |i: &mut ProviderSelectionInputs| i.has_claude_gateway = true,
             |i: &mut ProviderSelectionInputs| i.has_chatgpt_plan = true,
+            |i: &mut ProviderSelectionInputs| i.has_github_copilot = true,
         ] {
             let mut i = none();
             set(&mut i);

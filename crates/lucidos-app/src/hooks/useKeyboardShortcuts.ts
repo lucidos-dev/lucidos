@@ -8,7 +8,7 @@ import { dismissTopOverlay, overlayStack, topPanelOverlay } from '../store/overl
 import { nativeFullscreenElement } from '../store/appFullscreenHost';
 import { runCloseCascade } from '../store/actions/threadActions';
 import { matchShortcut } from '../store/actions/keybindings';
-import { shortcutDef, type ShortcutId } from '../utils/shortcuts';
+import { shortcutDef, type ChordEvent, type ShortcutId } from '../utils/shortcuts';
 import { pressCallToggleIfShown } from '../components/chat/PromptRowControls';
 import { toggleFollowLiveEdge } from '../components/chat/FollowToggle';
 import { showFocusedThreadDiff, applyFocusedThreadChange } from '../components/chat/WaitingBanner';
@@ -41,6 +41,7 @@ import { historyBack, historyForward } from '../store/actions/focused-pane-histo
 import { stepThreadTurn, parseNavigatedTurn } from '../components/chat/scrollState';
 import { stepViewedNotification } from '../store/actions/notifications';
 import { navFocusElement, applyNavFocus } from '../components/shared/focusMarker';
+import { toggleFocusedThreadTerminal } from '../store/actions/terminal';
 
 function startNewThread() {
   unfocusThread();
@@ -99,6 +100,7 @@ const SHORTCUT_ACTIONS: Record<ShortcutId, () => void> = {
   toggleCall: pressCallToggleIfShown,
   openAgentMenu: () => focusInThreadPane(openAgentMenu),
   showThreadDiff: showFocusedThreadDiff,
+  toggleThreadTerminal: toggleFocusedThreadTerminal,
   applyChange: () => { if (overlayStack.value.length === 0) applyFocusedThreadChange(); },
   openThreadActions: () => {
     if (openHighlightedThreadActions()) return;
@@ -149,8 +151,6 @@ export function dispatchEscape(
 
 const FORWARDED_KEYDOWN_TYPE = 'lucidos:keydown';
 
-type ChordLike = Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'key'>;
-
 export function shouldTypeToFocusPrompt(
   e: Pick<KeyboardEvent, 'isComposing' | 'metaKey' | 'ctrlKey' | 'altKey' | 'key' | 'target'>,
   opts: { mobile: boolean; overlayOpen: boolean },
@@ -192,7 +192,7 @@ function claimsChord(id: ShortcutId, inContent: boolean): boolean {
   return CLAIMS_ONLY_WHEN[id]?.(inContent) ?? true;
 }
 
-export function classifyChord(chord: ChordLike, inContent = false): ShortcutId | 'escape' | null {
+export function classifyChord(chord: ChordEvent, inContent = false): ShortcutId | 'escape' | null {
   if (chord.key === 'Escape' && escapePolicyHasWork()) return 'escape';
   const id = matchShortcut(chord);
   if (id && claimsChord(id, inContent)) return id;
@@ -200,7 +200,7 @@ export function classifyChord(chord: ChordLike, inContent = false): ShortcutId |
   return null;
 }
 
-export function dispatchForwardedChord(chord: ChordLike, pane: 'content' | 'thread' = 'content'): void {
+export function dispatchForwardedChord(chord: ChordEvent, pane: 'content' | 'thread' = 'content'): void {
   const result = classifyChord(chord, pane === 'content');
   if (result === null) return;
   if (result !== 'escape' && shortcutDef(result).hostOnly) return;
@@ -290,7 +290,7 @@ export function useKeyboardShortcuts(): void {
 
     function handleForwardedKeydown(e: MessageEvent) {
       const data = e.data as {
-        type?: unknown; key?: unknown;
+        type?: unknown; key?: unknown; code?: unknown;
         metaKey?: unknown; ctrlKey?: unknown; shiftKey?: unknown; altKey?: unknown;
       } | null;
       if (!data || typeof data !== 'object' || data.type !== FORWARDED_KEYDOWN_TYPE) return;
@@ -303,6 +303,7 @@ export function useKeyboardShortcuts(): void {
         ctrlKey: data.ctrlKey === true,
         shiftKey: data.shiftKey === true,
         altKey: data.altKey === true,
+        code: typeof data.code === 'string' ? data.code : undefined,
       }, isCanvasAppFrame(frame) ? 'content' : 'thread');
     }
 

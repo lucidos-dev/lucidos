@@ -506,7 +506,7 @@ fn filters(status: StatusFilter<'_>) -> ThreadSummaryFilters<'_> {
     ThreadSummaryFilters {
         status,
         sources: None,
-        parent: None,
+        parents: None,
         has_draft: None,
         change_state: None,
         limit: 1000,

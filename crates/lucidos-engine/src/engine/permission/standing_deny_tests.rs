@@ -106,7 +106,6 @@ async fn a_recorded_deny_is_live_until_it_is_revoked() {
     record(&bus, thread_id, "Bash(curl:*)".into(), owner())
         .await
         .unwrap();
-    // A second tap on the same line adds no second row.
     record(&bus, thread_id, "Bash(curl:*)".into(), owner())
         .await
         .unwrap();
@@ -137,7 +136,6 @@ async fn a_recorded_deny_is_live_until_it_is_revoked() {
     teardown_test_db(&db_name).await;
 }
 
-/// A deny line is no allow, so no allow lane reads it as one.
 #[tokio::test]
 async fn a_deny_never_reads_as_an_allow() {
     let (pool, db_name) = setup_test_db().await;
@@ -153,7 +151,6 @@ async fn a_deny_never_reads_as_an_allow() {
     teardown_test_db(&db_name).await;
 }
 
-/// During a live session the store alone supplies standing denies.
 #[tokio::test]
 async fn settings_and_cards_leave_legacy_deny_files_alone() {
     let (pool, db_name) = setup_test_db().await;

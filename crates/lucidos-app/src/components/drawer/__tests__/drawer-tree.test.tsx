@@ -74,7 +74,11 @@ describe('the scroller around the tree', () => {
     it('hands its focus to the tree, as a click on blank list space gives it', () => {
         viewportIsMobile.value = false;
         act(() => { render(<ThreadDrawer forceVisible />, host); });
-        act(() => { host.querySelector<HTMLElement>('.thread-drawer-list')!.focus(); });
-        expect(document.activeElement).toBe(host.querySelector('.thread-drawer-tree'));
+        const list = host.querySelector<HTMLElement>('.thread-drawer-list')!;
+        const tree = host.querySelector<HTMLElement>('.thread-drawer-tree')!;
+        expect(list.getAttribute('tabindex')).toBe('-1');
+        expect(tree.tabIndex).toBe(0);
+        act(() => { list.focus(); });
+        expect(document.activeElement).toBe(tree);
     });
 });

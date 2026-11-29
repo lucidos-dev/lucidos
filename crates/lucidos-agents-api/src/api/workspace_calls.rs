@@ -91,6 +91,12 @@ async fn outbound_call(
                     .headers_mut()
                     .insert(header::CONTENT_TYPE, content_type);
             }
+            if let Some(workspace) = reply.spawn_workspace {
+                response.headers_mut().insert(
+                    lucidos_gateway_stamp::workspace_operation::HEADER_SPAWN_WORKSPACE,
+                    workspace,
+                );
+            }
             response
         }
         Ok(ThroughGateway::Unavailable { reason }) => ApiError::new(

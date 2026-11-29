@@ -1,21 +1,3 @@
-//! Dedup state for permission prompts, shared by the two permission lanes:
-//! the coding agent (Claude Code, via the MCP permission-prompt tool) and the
-//! Lucidos Agent's command guard (chat bash/python, ADR 0002). The generic
-//! [`PermissionState`] / [`PermissionEntry`] mechanism lives here; the CC-
-//! specific superseded/recovery helpers and reason constants are below, and
-//! the command-lane specifics live in `engine::command_permission`.
-//!
-//! Why dedup: a single agent turn can fire several requests for the same
-//! logical action, and each one would render its own `PermissionCard`. So this
-//! state collapses identical `(thread_id, tool_name, input)` requests onto a
-//! single canonical entry. The first request emits the event, every subsequent
-//! identical one subscribes to the same broadcast channel, and one click
-//! answers every blocked waiter.
-//!
-//! In-flight waiters live entirely in memory and are dropped on engine restart,
-//! so there is nothing to recover beyond the orphan-resolution sweeps. Grants
-//! are durable *tool grants* ([`crate::engine::permission::tool_grants`]).
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -38,11 +20,9 @@ use crate::engine::types::SharedEngine;
 use crate::engine::LucidosEngine;
 use crate::llm::tool_names as tn;
 
-/// User-facing reason on a denied permission. Surfaces in the response body
-/// returned to CC's MCP middleware and in the persisted `Resolved` event.
 pub const DENIAL_REASON: &str = "User denied";
 
-/// Reason returned to the coding agent when a prompt resolves because the
+/// INVARIANT: Reason returned to the coding agent when a prompt resolves because the
 /// broadcast channel CLOSED. The engine is tearing down, and the user did not
 /// click Deny. Distinct from `DENIAL_REASON`: a restart is not a user decision,
 /// so a resumed session must not read it as "the user rejected my approach".
@@ -52,17 +32,11 @@ pub const RESTART_INTERRUPT_REASON: &str =
     "Interrupted by an engine restart — not a user decision. Re-attempt the action; \
      the restart did not reject your approach.";
 
-/// Reason on a card the boot sweep closes, in every lane: the engine restarted
-/// while the card was open. The card translates it, so each lane says the same.
 pub const RESTART_CLOSED_REASON: &str = "Interrupted by an engine restart before anyone answered";
 
-/// Reason stamped on a `CodingAgentPermissionResolved` that the engine emits
-/// because the user typed a new message instead of answering the permission
-/// card. Distinct from `DENIAL_REASON` (an explicit Deny click) and from
-/// [`RESTART_CLOSED_REASON`] (the engine restarted first).
 pub const SUPERSEDED_REASON: &str = "Superseded by a new message";
 
-/// Reason stamped on a `CodingAgentPermissionResolved` that the engine emits
+/// INVARIANT: Reason stamped on a `CodingAgentPermissionResolved` that the engine emits
 /// when a coding-agent session IDLES with a permission card still unresolved.
 /// Cleared at the turn boundary in `emit_coding_agent_idled`, so the stale card
 /// cannot sit clickable and a later click cannot resurrect the finished thread.
@@ -70,45 +44,24 @@ pub const SUPERSEDED_REASON: &str = "Superseded by a new message";
 pub const SESSION_ENDED_REASON: &str =
     "Coding agent session ended before answering — request expired";
 
-/// Reason returned to CC's MCP middleware when `permission_prompt` auto-allows
-/// a request through a grant the thread holds. Every fast path here emits NO
-/// request or resolved event, so the string never reaches the chat UI. It only
-/// rides the response body, so the agent's tool log records why the prompt was
-/// bypassed.
 pub const SESSION_ALLOW_REASON: &str = "Allowed for this thread";
 
-/// Reason returned when the request is covered by this workspace's standing
-/// coding-agent grants, which an "Always allow" click adds to. Emits no events
-/// either, for the same reason [`SESSION_ALLOW_REASON`] does not.
 pub const PERSISTED_ALLOW_REASON: &str = "Allowed by this workspace's coding-agent allowlist";
 
-/// Reason returned when the request is a file write landing inside the
-/// session's own worktree (see [`worktree_write_auto_allowed`]).
 pub const WORKTREE_WRITE_ALLOW_REASON: &str =
     "Auto-allowed: file write inside this session's own worktree";
 
-/// Reason on an auto-ALLOW of a coding-agent command the command guard allowed
-/// (see [`guard_allows_command`]).
 pub const COMMAND_GUARD_ALLOW_REASON: &str = "Auto-allowed: the command guard allowed this command";
 
-/// What a pending card's waiters receive when it ends. Shared by all three
-/// permission lanes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionAnswer {
-    /// A human allowed it.
     Allowed,
-    /// A human denied it.
     Denied,
-    /// The command guard refused the tool with this explanation.
     Refused(String),
-    /// The engine withdrew the card before anyone answered, for the reason
-    /// stamped on its resolution. Nobody decided, so no waiter may report it as
-    /// a user denial.
     Withdrawn(&'static str),
 }
 
 impl PermissionAnswer {
-    /// The answer a human's Allow or Deny carries.
     pub fn from_decision(allowed: bool) -> Self {
         if allowed {
             Self::Allowed
@@ -118,17 +71,8 @@ impl PermissionAnswer {
     }
 }
 
-/// Grouping key for collapsing identical concurrent permission requests. The
-/// canonical input is the serialized `input`, which suffices because the agent
-/// re-serializes the same struct each time and produces the same bytes.
 pub type DedupKey = (Uuid, String, String);
 
-/// Canonical pending entry, owning the broadcast channel that fans the answer
-/// out to every blocked waiter on this `(thread, tool, input)` triple.
-/// The entry keeps `tool_name` and `input` beside the `DedupKey`. A lane's
-/// consent handler reads them without re-parsing. `grant_offer` is the offer
-/// the engine stamped on a coding-agent request, which its consent handler
-/// stores. The chat and MCP lanes leave it empty.
 pub struct PermissionEntry {
     pub thread_id: Uuid,
     pub request_id: String,
@@ -138,8 +82,6 @@ pub struct PermissionEntry {
     pub tx: tokio::sync::broadcast::Sender<PermissionAnswer>,
 }
 
-/// Two-way index: lookup by `DedupKey` when a new request arrives, lookup by
-/// `request_id` when the user submits consent.
 #[derive(Default)]
 pub struct PermissionState {
     pub by_dedup_key: HashMap<DedupKey, PermissionEntry>,
@@ -147,30 +89,16 @@ pub struct PermissionState {
 }
 
 impl PermissionState {
-    /// Resolve and remove the entry for `request_id`, returning the broadcast
-    /// sender so the caller can fan the answer out to all listeners. Returns
-    /// `None` if no permission entry matches (the consent endpoint then 404s).
     pub fn take(&mut self, request_id: &str) -> Option<PermissionEntry> {
         let key = self.by_request_id.remove(request_id)?;
         self.by_dedup_key.remove(&key)
     }
 
-    /// The thread a pending card belongs to, without resolving it. The consent
-    /// routes weigh the caller's reach over it before they answer.
     pub fn thread_of(&self, request_id: &str) -> Option<Uuid> {
         let key = self.by_request_id.get(request_id)?;
         self.by_dedup_key.get(key).map(|entry| entry.thread_id)
     }
 
-    /// Look up `dedup_key`. If a canonical entry already exists (a duplicate
-    /// concurrent request), subscribe to its broadcast and reuse its
-    /// `request_id`. Otherwise create a fresh entry, register both indexes, and
-    /// return a fresh receiver.
-    ///
-    /// Returns `(request_id, receiver, is_canonical)`. The caller emits the
-    /// request event only when `is_canonical` is true. A burst of identical
-    /// concurrent requests then renders a single card, and one click answers
-    /// them all. Shared by both permission lanes.
     pub fn register_or_attach(
         &mut self,
         dedup_key: DedupKey,
@@ -183,8 +111,6 @@ impl PermissionState {
         tokio::sync::broadcast::Receiver<PermissionAnswer>,
         bool,
     ) {
-        // Opportunistic sweep: each new prompt evicts orphans whose waiters
-        // were canceled and would otherwise leak until an engine restart.
         self.gc_dead_entries();
         if let Some(entry) = self.by_dedup_key.get(&dedup_key) {
             return (entry.request_id.clone(), entry.tx.subscribe(), false);
@@ -206,10 +132,6 @@ impl PermissionState {
         (request_id, rx, true)
     }
 
-    /// Drop entries whose subscribers have all been canceled. With no live
-    /// receiver the entry can never deliver an answer, and it would otherwise
-    /// sit in memory until an engine restart. Cheap O(N) sweep, bounded by the
-    /// user's pending in-flight prompts.
     pub fn gc_dead_entries(&mut self) {
         let dead: Vec<DedupKey> = self
             .by_dedup_key
@@ -225,19 +147,14 @@ impl PermissionState {
     }
 }
 
-/// Outcome of one blocking permission prompt: what the caller relays back to
-/// its agent.
 pub struct PermissionPromptOutcome {
     pub allowed: bool,
     pub reason: Option<String>,
 }
 
-/// How many changed paths a `file_change` summary names before collapsing into
-/// a `+N more` tail. Three keeps the line readable while still naming enough of
-/// a patch to recognize it.
 const SUMMARY_MAX_PATHS: usize = 3;
 
-/// What the engine could learn about a file-write request's targets.
+/// INVARIANT: What the engine could learn about a file-write request's targets.
 ///
 /// Three states rather than a `Vec`, because both decisions below are made over
 /// the WHOLE set. A plain list cannot tell "no targets, this is not a file
@@ -245,33 +162,18 @@ const SUMMARY_MAX_PATHS: usize = 3;
 /// the dangerous shape: its siblings would vouch for it, and one in-worktree
 /// path would auto-approve a patch whose other half writes somewhere unseen.
 enum FileTargets {
-    /// Not one of the file-write tools.
     NotAFileWrite,
-    /// Every target the request names, all of them resolved. Never empty, so
+    /// INVARIANT: Every target the request names, all of them resolved. Never empty, so
     /// the `all()` below can never vacuously approve nothing.
     Known(Vec<String>),
-    /// A file write at least one of whose targets could not be read.
     Unresolved,
 }
 
-/// Render the PermissionCard's one-line summary from the tool call shape.
-/// Picks the first recognizable argument; falls back to the bare tool name.
-///
-/// A Codex `file_change` is the awkward one. Its approval request carries no
-/// path of its own, so the paths come from the `changes` list the driver
-/// attached. They win over `reason` and `grant_root`, which stay as last-resort
-/// keys for an unknown `changes` list but both arrive `null` in practice.
 pub fn build_permission_summary(tool_name: &str, input: &serde_json::Value) -> String {
     let display_name = match tool_name {
         "Skill" => "skill",
         _ => tool_name,
     };
-    // Only a FULLY resolved `changes` list is named, and only from `changes`
-    // itself. Listing the entries that parsed would be worse than naming none:
-    // the user would read a complete-looking card and approve a patch whose
-    // unnamed half writes elsewhere. A `grant_root` is a directory the agent
-    // wants opened up, not a file it is editing. It stays a last-resort key
-    // below rather than posing as one.
     if tool_name == "file_change" && input.get("changes").is_some() {
         if let FileTargets::Known(paths) = coding_agent_file_targets(tool_name, input) {
             let shown = paths
@@ -309,7 +211,7 @@ pub fn build_permission_summary(tool_name: &str, input: &serde_json::Value) -> S
     }
 }
 
-/// Recover the originating user actor for a coding-agent thread from its most
+/// INVARIANT: Recover the originating user actor for a coding-agent thread from its most
 /// recent user-message event. Narrowing to those two event types keeps a later
 /// engine-stamped event from overwriting the human actor. Returns `None` when
 /// no such event carries an actor, and the caller falls back to
@@ -340,22 +242,17 @@ pub async fn lookup_thread_actor(pool: &sqlx::PgPool, thread_id: Uuid) -> Option
     }
 }
 
-/// What a coding-agent *command* request carries. Codex raises these as
+/// INVARIANT: What a coding-agent *command* request carries. Codex raises these as
 /// `command_execution`; Claude Code as `Bash`.
 ///
 /// The three cases are not two. A command whose payload could not be read must
 /// never take the fall-through of a request that is no command at all.
 enum CommandPayload<'a> {
-    /// Not a command request at all.
     NotACommand,
-    /// The command text.
     Known(&'a str),
-    /// A command request whose `command` field is missing, not a string, or
-    /// empty. Nothing can be classified, so it cards.
     Unresolved,
 }
 
-/// Read the shell command out of a coding-agent *command* request.
 fn coding_agent_command<'a>(tool_name: &str, input: &'a serde_json::Value) -> CommandPayload<'a> {
     if !matches!(tool_name, "command_execution" | "Bash") {
         return CommandPayload::NotACommand;
@@ -366,7 +263,7 @@ fn coding_agent_command<'a>(tool_name: &str, input: &'a serde_json::Value) -> Co
     }
 }
 
-/// Extract the target paths of a coding-agent *file-write* request. Claude Code
+/// INVARIANT: Extract the target paths of a coding-agent *file-write* request. Claude Code
 /// raises one of several tools, each naming a single path. Codex raises
 /// `file_change`, whose `changes` list can name several files at once.
 ///
@@ -381,7 +278,7 @@ fn coding_agent_file_targets(tool_name: &str, input: &serde_json::Value) -> File
     ) {
         return FileTargets::NotAFileWrite;
     }
-    // `changes` is Codex vocabulary, so only a `file_change` may be read from
+    // INVARIANT: `changes` is Codex vocabulary, so only a `file_change` may be read from
     // it. Without the tool gate, a stray `changes` key on a Claude Code `Write`
     // would REPLACE its real `file_path`. One in-worktree entry would then skip
     // the card for a write landing anywhere. CC's input is model-authored JSON
@@ -389,15 +286,13 @@ fn coding_agent_file_targets(tool_name: &str, input: &serde_json::Value) -> File
     // hypothetical.
     if tool_name == "file_change" {
         if let Some(changes) = input.get("changes") {
-            // Present but not a list is a shape we do not understand. That is
-            // `Unresolved`, not a licence to fall through to `grant_root`.
             let Some(changes) = changes.as_array() else {
                 return FileTargets::Unresolved;
             };
             let mut paths = Vec::with_capacity(changes.len());
             for change in changes {
                 match change.get("path").and_then(|p| p.as_str()) {
-                    // Absolute only. A relative path cannot be placed without
+                    // INVARIANT: Absolute only. A relative path cannot be placed without
                     // the agent's cwd, and `path_outside_workspace` reads an
                     // unplaceable path as in-workspace, which is right for CC.
                     // For a `file_change` the request's own existence inverts
@@ -411,8 +306,6 @@ fn coding_agent_file_targets(tool_name: &str, input: &serde_json::Value) -> File
                 }
             }
             return if paths.is_empty() {
-                // An announced patch that changes nothing is not something
-                // codex raises an approval for, so read it as not understood.
                 FileTargets::Unresolved
             } else {
                 FileTargets::Known(paths)
@@ -429,7 +322,7 @@ fn coding_agent_file_targets(tool_name: &str, input: &serde_json::Value) -> File
     FileTargets::Unresolved
 }
 
-/// True when the command runs in a request `cwd` outside the workspace and
+/// INVARIANT: True when the command runs in a request `cwd` outside the workspace and
 /// destroys something there. Codex states that directory. The command text
 /// alone reads a relative path as in-workspace, so neither the static verdict
 /// nor the judge can see this.
@@ -450,14 +343,9 @@ fn destroys_from_request_cwd(
         )
 }
 
-/// True when `path` provably targets somewhere OUTSIDE the workspace root. A
-/// `..` component cannot be proven contained lexically, so it reads as outside
-/// and is grant-gated. A relative path with no `..` resolves against the
-/// worktree, so it reads as inside. Otherwise check containment against the
-/// workspace root, lexically first and then against the RESOLVED filesystem.
 fn path_outside_workspace(path: &str, workspace_path: &Path) -> bool {
     let p = Path::new(path);
-    // Checked FIRST, before the relative-is-inside shortcut: a relative
+    // INVARIANT: Checked FIRST, before the relative-is-inside shortcut: a relative
     // `../../etc/...` escapes the worktree just as an absolute one does.
     if p.components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -470,7 +358,7 @@ fn path_outside_workspace(path: &str, workspace_path: &Path) -> bool {
     if !p.starts_with(workspace_path) {
         return true;
     }
-    // A lexical prefix check is escapable, which is why the sibling
+    // INVARIANT: A lexical prefix check is escapable, which is why the sibling
     // `path_inside_worktree` resolves both sides. A symlink inside the
     // workspace pointing outside makes the path read as contained while the
     // write lands elsewhere. Resolve
@@ -494,27 +382,20 @@ fn has_git_component(p: &Path) -> bool {
         .any(|c| matches!(c, std::path::Component::Normal(name) if name == ".git"))
 }
 
-/// A path component that disqualifies a target from the in-worktree fast path:
-/// `..`, which cannot be proven contained lexically, or `.git` (see
-/// [`path_inside_worktree`]).
 fn has_rejected_component(p: &Path) -> bool {
     has_git_component(p)
         || p.components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-/// What the longest existing prefix of a path resolves to.
 #[derive(Debug, PartialEq, Eq)]
 enum ExistingPrefix {
     Resolved(std::path::PathBuf),
-    /// An entry on the chain exists but does not resolve: a dangling or
-    /// looping symlink. A write follows it, so its destination is unknown.
     DanglingLink,
-    /// Nothing along the chain exists.
     Unresolved,
 }
 
-/// Canonicalize the longest existing prefix of `p`. A `Write` names a file that
+/// INVARIANT: Canonicalize the longest existing prefix of `p`. A `Write` names a file that
 /// does not exist yet, so canonicalizing the target itself fails on exactly the
 /// case we most need to classify. Walk up to the nearest ancestor that does
 /// resolve. Never walk past an entry that exists but fails to resolve: its
@@ -533,7 +414,7 @@ fn canonical_existing_prefix(p: &Path) -> ExistingPrefix {
     ExistingPrefix::Unresolved
 }
 
-/// True when `path` provably resolves INSIDE `worktree_root`, the session's own
+/// INVARIANT: True when `path` provably resolves INSIDE `worktree_root`, the session's own
 /// disposable worktree, and is therefore covered by the reviewed-before-Apply
 /// guarantee that makes [`worktree_write_auto_allowed`] safe.
 ///
@@ -568,7 +449,7 @@ fn path_inside_worktree(path: &str, worktree_root: &Path) -> bool {
     !has_rejected_component(relative)
 }
 
-/// True when this coding-agent permission request is a file write landing
+/// INVARIANT: True when this coding-agent permission request is a file write landing
 /// inside the session's own worktree, and can therefore be auto-allowed without
 /// rendering a card.
 ///
@@ -597,8 +478,6 @@ pub fn worktree_write_auto_allowed(
         return false;
     };
     match coding_agent_file_targets(tool_name, input) {
-        // `Known` is never empty by construction; the guard keeps a future edit
-        // that relaxes that from turning `all()` on nothing into an auto-allow.
         FileTargets::Known(targets) => {
             !targets.is_empty()
                 && targets
@@ -609,25 +488,12 @@ pub fn worktree_write_auto_allowed(
     }
 }
 
-/// What the command guard's static pass made of one coding-agent request.
-///
-/// Three cases rather than two, for the same reason [`CommandPayload`] has
-/// three. "Not a command" and "a command I could not read" must not collapse,
-/// or the second rides the first's fall-through.
 enum CommandStatic {
-    /// Not a command request. The caller reads its file targets instead.
     NotACommand,
-    /// A command request whose text could not be read.
     Unreadable,
-    /// What [`command_guard::static_classify`] made of the command.
     Verdict(StaticVerdict),
 }
 
-/// Run the command guard's static pass over a coding-agent command request,
-/// for the escalation gate ([`guard_allows_command`]).
-///
-/// The guard unwraps Codex's shell for classification while scanning the
-/// complete command for secret reads, including outer expansions.
 #[cfg(test)]
 fn static_command_verdict(
     tool_name: &str,
@@ -660,11 +526,9 @@ fn static_command_verdict_at_with_paths(
     }
 }
 
-/// Claude Code's file-reading tools, whose path reaches the prompt tool when
-/// it lies outside the worktree.
 const FILE_READ_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
 
-/// Whether a `Read`, `Grep` or `Glob` request reaches a secret path
+/// INVARIANT: Whether a `Read`, `Grep` or `Glob` request reaches a secret path
 /// ([`command_guard::SecretPaths::mentions`]). The path is read alone and
 /// joined with its glob, so a search rooted at `~/.lucidos` for
 /// `secret-keys/*` counts. A bash command is the static pass's business.
@@ -686,19 +550,6 @@ fn file_tool_reads_secret_with_paths(
             .any(|glob| paths.mentions(&format!("{root}/{glob}")))
 }
 
-/// Whether a classified lane lets a coding-agent command skip its card.
-///
-/// `None` is every way the classification did not land: an unreadable command,
-/// a judge that is off, has no provider, errored or timed out. It cards, which
-/// is the behavior that predates this gate.
-///
-/// `Safe` always allows. `ReversibleDanger` allows only under
-/// `coding_agent_auto_answer`, and `reversible_allowed` carries that. The chat
-/// lane also runs `ReversibleDanger` unasked, but it snapshots the workspace on
-/// a safety ref first. This gate has no such undo: turning auto-answer on
-/// accepts that trade (ADR 0005, command guard addenda). `Catastrophic` and
-/// `IrreversibleDanger` card whatever the flag says, and nothing here ever
-/// auto-denies.
 fn lane_allows_escalation(lane: Option<RiskLane>, reversible_allowed: bool) -> bool {
     match lane {
         Some(RiskLane::Safe) => true,
@@ -707,10 +558,6 @@ fn lane_allows_escalation(lane: Option<RiskLane>, reversible_allowed: bool) -> b
     }
 }
 
-/// Whether the user turned on coding-agent auto-answer.
-///
-/// Independent of `command_guard`: turning safety on never means asking less.
-/// An unreadable preference resolves OFF, because OFF is the card.
 async fn coding_agent_auto_answer(pool: &sqlx::PgPool) -> bool {
     crate::core::prefs::CODING_AGENT_AUTO_ANSWER
         .try_read(pool)
@@ -718,7 +565,7 @@ async fn coding_agent_auto_answer(pool: &sqlx::PgPool) -> bool {
         .unwrap_or(false)
 }
 
-/// Ask the command judge to place one ambiguous command, for the escalation
+/// INVARIANT: Ask the command judge to place one ambiguous command, for the escalation
 /// gate.
 ///
 /// `Err` names why no verdict came back, and the caller cards. Deliberately NOT
@@ -743,33 +590,6 @@ async fn judge_escalation_lane(
         .map_err(|e| format!("the judge failed ({e})"))
 }
 
-/// Whether a coding-agent command resolves without a card.
-///
-/// Codex raises `command_execution` when its OS sandbox refuses to run the
-/// command. On macOS that fires for a whole class of ordinary reads: `/bin/ps`
-/// is setuid root and the seatbelt profile will not exec a sugid binary, so
-/// every process probe escalated. This places the command through the
-/// classifier the Lucidos Agent's chat lane uses (ADR 0002).
-///
-/// `auto_answer` is `coding_agent_auto_answer`. Off, Codex allows on a static
-/// `Safe` only, the judge never runs, and a Claude Code `Bash` request never
-/// enters the gate. On, both tools allow on `Safe` or `ReversibleDanger`.
-///
-/// `engine` is `None` where no judge handle exists. The static half still runs
-/// without it.
-///
-/// Three shapes are refused outright, ahead of any verdict:
-///
-/// * **A command run as another user**, which the head walk skips past. See
-///   [`command_guard::command_escalates_privilege`].
-/// * **A shape the Safe fast path REFUSED**, as against one whose head it
-///   merely did not recognise. The judge is handed the command text alone, so
-///   it cannot see the refusal. `grant_covers_command` holds the same line
-///   (ADR 0002). A head in `trusted` is no refusal: it goes to the judge.
-/// * **A destruction from a request `cwd` outside the workspace**, which no
-///   verdict sees. See [`destroys_from_request_cwd`].
-///
-/// A secret read settles `IrreversibleDanger` in the static pass, so it cards.
 #[allow(clippy::too_many_arguments)]
 async fn guard_allows_command_with_paths(
     engine: Option<&LucidosEngine>,
@@ -837,7 +657,7 @@ async fn guard_allows_command_with_paths(
     false
 }
 
-/// Whether this command request reaches for another user's rights.
+/// INVARIANT: Whether this command request reaches for another user's rights.
 ///
 /// Reads the request's own command text rather than taking it from
 /// [`static_command_verdict`], which answers about the classification and not
@@ -850,7 +670,7 @@ fn command_privilege_escalation(tool_name: &str, input: &serde_json::Value) -> b
     }
 }
 
-/// Whether this thread's session-allow set already covers the request.
+/// INVARIANT: Whether this thread's session-allow set already covers the request.
 ///
 /// A command tool takes the chat lane's rule through the one shared predicate,
 /// [`command_guard::grant_covers_command`]: EVERY segment head must be
@@ -900,24 +720,6 @@ fn session_allow_covers_at_with_paths(
         .is_some_and(|p| allowed(&p))
 }
 
-/// Whether this workspace's persisted allowlist covers the request. Sibling of
-/// [`session_allow_covers`], over `cc-allowed-tools` instead of the per-thread
-/// set.
-///
-/// **The honour rule is [`derive_allow_pattern`] itself**: a stored pattern
-/// covers a request only where that function would have PRODUCED it for this
-/// same request, at `Broad` or `Narrow`. So the engine is never more permissive
-/// than the respawned subprocess will be. `None` at both persisted scopes
-/// means no stored line covers the request, and it rules out two cases:
-///
-///   * a bare `Edit` / `Write` / `NotebookEdit` / `ExitPlanMode` line;
-///   * a Codex `file_change`.
-///
-/// A command takes the same per-segment rule as the session lane, through
-/// [`command_guard::grant_covers_command`]. Claude Code and Codex both read the
-/// `Bash` and `Bash(<head>:*)` lines, so a line means the same whichever agent
-/// asks (ADR 0571). Only the bare `Bash` line covers a command that may write
-/// under `.claude/` or `.git/`.
 #[cfg(test)]
 fn persisted_allow_covers(
     tool_name: &str,
@@ -960,8 +762,6 @@ fn persisted_allow_covers_at_with_paths(
     )
 }
 
-/// `allowed`, narrowed to the bare `label` line when the command may write
-/// under `.claude/` or `.git/`. A head grant never covers such a write.
 fn bare_label_only_for_protected_write<'a>(
     label: &'a str,
     input: &serde_json::Value,
@@ -972,10 +772,6 @@ fn bare_label_only_for_protected_write<'a>(
     move |pattern| (!protected || pattern == label) && allowed(pattern)
 }
 
-/// The grants a card offers for this request: each scope's derived pattern,
-/// kept only when storing it would cover this same request. So no button
-/// stores a line that covers nothing (ADR 0571). Read from the verbatim input,
-/// under the trust the request resolved.
 #[cfg(test)]
 fn grant_offer(tool_name: &str, input: &serde_json::Value, trusted: &TrustedHeads) -> GrantOffer {
     grant_offer_at(tool_name, input, trusted, None)
@@ -1028,8 +824,6 @@ fn grant_offer_at_with_paths(
     }
 }
 
-/// The copy of a permission request's input that its event stores: masked like
-/// a coding agent's tool output, minus the session values only its run knows.
 fn permission_event_input(input: &serde_json::Value) -> serde_json::Value {
     let secrets = crate::core::subprocess_secret_values(&[], crate::core::inherited_secret_env());
     let mut masked = input.clone();
@@ -1037,10 +831,6 @@ fn permission_event_input(input: &serde_json::Value) -> serde_json::Value {
     masked
 }
 
-/// `offer` minus any pattern that carries a secret value. The offer is
-/// persisted and fanned out with the event, like its redacted input. Dropping
-/// the pattern, rather than masking it, keeps the button and the stored grant
-/// identical: that request simply offers no such button.
 fn without_secret_patterns(offer: GrantOffer) -> GrantOffer {
     let clean = |pattern: Option<String>| {
         pattern.filter(|p| {
@@ -1057,8 +847,6 @@ fn without_secret_patterns(offer: GrantOffer) -> GrantOffer {
     }
 }
 
-/// Whether a coding-agent request reads a secret path, by file tool or by
-/// command. No grant covers one, so its card offers none and says why.
 fn request_reads_secret_with_paths(
     tool_name: &str,
     input: &serde_json::Value,
@@ -1071,9 +859,6 @@ fn request_reads_secret_with_paths(
         )
 }
 
-/// The per-request payload a backend funnels into
-/// [`prompt_coding_agent_permission`]: the call-specific data, kept distinct
-/// from the engine-infra handles the chokepoint also needs.
 pub struct CodingAgentPermissionInput {
     pub thread_id: Uuid,
     pub tool_use_id: String,
@@ -1081,16 +866,6 @@ pub struct CodingAgentPermissionInput {
     pub input: serde_json::Value,
 }
 
-/// Read the worktree root of `thread_id`'s live agent session, if any.
-///
-/// For the **out-of-process** raise path the registry is the only way in: the
-/// request carries a thread id and a tool call, nothing about the worktree. The
-/// **in-process** Codex bridge instead reads `run_session`'s own
-/// `worktree_path` local, which is the value that seeded this registry entry.
-/// Both paths see the same root, and the bridge takes no lock in the engine's
-/// highest-traffic loop.
-///
-/// A `None` result makes [`worktree_write_auto_allowed`] fail closed.
 pub async fn lookup_session_worktree(
     agent_sessions: &tokio::sync::Mutex<HashMap<Uuid, crate::engine::types::AgentSession>>,
     thread_id: Uuid,
@@ -1099,8 +874,6 @@ pub async fn lookup_session_worktree(
     sessions.get(&thread_id)?.worktree_path.clone()
 }
 
-/// The trusted repo scripts among a command request's path heads, resolved
-/// from the request's `cwd` against the session's own `worktree_path`.
 async fn request_trusted_scripts(
     tool_name: &str,
     input: &serde_json::Value,
@@ -1113,7 +886,7 @@ async fn request_trusted_scripts(
     trusted_repo_scripts(command, cwd, worktree_path).await
 }
 
-/// One blocking permission round-trip: the shared core both raise paths drive,
+/// INVARIANT: One blocking permission round-trip: the shared core both raise paths drive,
 /// CC's MCP HTTP path and the Codex app-server bridge. Every session gets the
 /// same gates, whoever started it: the spawn gate already refused a run its
 /// cause did not consent to (`agent_session::spawn_gate`). The gates, in order:
@@ -1172,7 +945,6 @@ pub async fn prompt_coding_agent_permission(
         };
     }
 
-    // Use the captured spawn policy even if the owner changes preferences.
     let captured = match engine {
         Some(engine) => engine
             .agent_sessions
@@ -1189,7 +961,7 @@ pub async fn prompt_coding_agent_permission(
     let paths = &paths;
     let secret_read = request_reads_secret_with_paths(&tool_name, &input, paths);
 
-    // Use the session's trusted worktree for the floor's exemption, while
+    // INVARIANT: Use the session's trusted worktree for the floor's exemption, while
     // retaining the request's cwd.
     let mut unproven_floor = false;
     if let CommandPayload::Known(command) = coding_agent_command(&tool_name, &input) {
@@ -1228,7 +1000,7 @@ pub async fn prompt_coding_agent_permission(
         }
     }
 
-    // The owner's standing deny beats every allow below, and the judge.
+    // INVARIANT: The owner's standing deny beats every allow below, and the judge.
     let rules_unavailable = if let CommandPayload::Known(command) =
         coding_agent_command(&tool_name, &input)
     {
@@ -1256,7 +1028,6 @@ pub async fn prompt_coding_agent_permission(
         false
     };
 
-    // No grant, judge verdict or auto-allow covers a fallback floor match.
     let offer = if unproven_floor {
         GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
     } else if rules_unavailable {
@@ -1266,7 +1037,6 @@ pub async fn prompt_coding_agent_permission(
             OfferWithheld::StandingDenyUnavailable
         })
     } else {
-        // Cheapest gate first: a pure path check, no lock and no DB.
         if worktree_write_auto_allowed(&tool_name, &input, worktree_path) {
             return PermissionPromptOutcome {
                 allowed: true,
@@ -1274,12 +1044,8 @@ pub async fn prompt_coding_agent_permission(
             };
         }
 
-        // Git and disk reads, only for a path head. Grants read it to cover a
-        // trusted repo script by path.
         let trusted = request_trusted_scripts(&tool_name, &input, worktree_path).await;
 
-        // Read fresh on every prompt, so a click binds THIS session rather than
-        // the next spawn: `--allowedTools` is frozen for the subprocess's life.
         let granted =
             tool_grants::granted_lines(event_bus, GrantFile::CodingAgentTools, Some(thread_id))
                 .await;
@@ -1310,9 +1076,6 @@ pub async fn prompt_coding_agent_permission(
             };
         }
 
-        // Last gate before the card: classify the coding-agent command. Below every
-        // grant on purpose, so a command a grant covers never pays for a judge
-        // call.
         let is_command = matches!(
             tool_name.as_str(),
             CODEX_COMMAND_TOOL | CLAUDE_CODE_COMMAND_TOOL
@@ -1367,7 +1130,6 @@ pub async fn prompt_coding_agent_permission(
         offer,
     )
     .await;
-    // Wait forever for the user: the user is the rate-limiter.
     let mut outcome = outcome_from_permission_recv(answer.recv().await);
     if secret_read && outcome.reason.as_deref() == Some(DENIAL_REASON) {
         outcome.reason = Some(format!(
@@ -1378,9 +1140,6 @@ pub async fn prompt_coding_agent_permission(
     outcome
 }
 
-/// The event meta a card carries: the actor recovered from the thread's last
-/// user message. Neither raise path carries a header-borne actor (an MCP
-/// subprocess, or a JSON-RPC request from the agent child).
 async fn card_event_meta(pool: &sqlx::PgPool, thread_id: Uuid) -> EventMeta {
     match lookup_thread_actor(pool, thread_id).await {
         Some(actor) => EventMeta::with_actor(Some(actor)),
@@ -1388,10 +1147,6 @@ async fn card_event_meta(pool: &sqlx::PgPool, thread_id: Uuid) -> EventMeta {
     }
 }
 
-/// Register a pending card and emit its `CodingAgentPermissionRequest` once the
-/// thread's card slot is free, then return the receiver its answer arrives on.
-/// A duplicate concurrent request attaches to the canonical entry and emits
-/// nothing, so one click answers every waiter.
 #[allow(clippy::too_many_arguments)]
 async fn park_card(
     pool: &sqlx::PgPool,
@@ -1403,12 +1158,12 @@ async fn park_card(
     input: &serde_json::Value,
     offer: GrantOffer,
 ) -> tokio::sync::broadcast::Receiver<PermissionAnswer> {
-    // A request with a fallback notice cannot share a verdict with an
+    // INVARIANT: A request with a fallback notice cannot share a verdict with an
     // ordinary request for the same command.
     let canonical_input =
         serde_json::to_string(&(input, offer.withheld)).expect("JSON value and enum serialize");
     let dedup_key: DedupKey = (thread_id, tool_name.clone(), canonical_input);
-    // The dedup key and the pending entry keep the verbatim input, which is what
+    // INVARIANT: The dedup key and the pending entry keep the verbatim input, which is what
     // the agent asked to run and what the approval must match. The event is
     // persisted and fanned out over SSE, so it carries a redacted COPY.
     let event_input = permission_event_input(input);
@@ -1452,9 +1207,6 @@ async fn park_card(
     rx
 }
 
-/// Withdraws a canonical entry whose card never posted, because the emit
-/// failed or the caller went away while waiting for the slot. Every attached
-/// duplicate then hears a refusal instead of waiting on a card nobody sees.
 struct UnpostedCard<'a> {
     pending: &'a Mutex<PermissionState>,
     request_id: Option<String>,
@@ -1473,7 +1225,7 @@ impl Drop for UnpostedCard<'_> {
     }
 }
 
-/// Record an automatic denial in the thread's timeline, as the ordinary
+/// INVARIANT: Record an automatic denial in the thread's timeline, as the ordinary
 /// request/resolved pair rather than a new event type.
 ///
 /// An automatic ALLOW emits nothing, deliberately: there is no decision to
@@ -1507,7 +1259,6 @@ async fn record_permission_denial(
     };
     let resolved =
         coding_agent_permission_resolved(request_id, false, Some(reason.to_string()), None, None);
-    // One atomic emit, so the open card's slot never refuses the record.
     if let Err(e) = event_bus
         .emit_atomically(thread_id, vec![(request, meta.clone()), (resolved, meta)])
         .await
@@ -1516,9 +1267,6 @@ async fn record_permission_denial(
     }
 }
 
-/// The refusal of a permission prompt raised while the agent's own question
-/// is open (ADR 0803). An unreadable state lets the prompt through: it still
-/// needs the owner's answer or a grant.
 pub async fn open_question_refusal(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<&'static str> {
     use crate::engine::question_park_sql::{agent_question_open, OPEN_QUESTION_TOOL_REFUSAL};
     match agent_question_open(pool, thread_id).await {
@@ -1531,7 +1279,7 @@ pub async fn open_question_refusal(pool: &sqlx::PgPool, thread_id: Uuid) -> Opti
     }
 }
 
-/// Map the broadcast `recv` result for a pending permission into the outcome
+/// INVARIANT: Map the broadcast `recv` result for a pending permission into the outcome
 /// relayed to the agent. Only a human's Deny reads as `DENIAL_REASON`:
 ///   * `Withdrawn` names the engine's reason and says nobody decided.
 ///   * `Err(_)` means the channel CLOSED, which can only be the engine tearing
@@ -1570,17 +1318,6 @@ fn outcome_from_permission_recv(
     }
 }
 
-/// Record a granted "Always allow" by scope as a *tool grant*, for the
-/// coding-agent lane: the pattern the card stamped for it, never a fresh
-/// derivation (ADR 0571). `Session` is held by the thread, `Narrow` / `Broad`
-/// stand. A scope the card did not offer records nothing.
-///
-/// Both bind the CURRENT session: CC reads standing grants at its next spawn,
-/// but the engine's own gate reads them on every prompt. That is what makes an
-/// "Always allow" click take effect where it was clicked (ADR 0125).
-///
-/// Sibling of `command_permission::record_command_allow_grant` and
-/// `mcp_permission::record_mcp_allow_grant`, one per lane.
 pub async fn record_coding_agent_allow_grant(
     engine: &LucidosEngine,
     entry: &PermissionEntry,
@@ -1605,8 +1342,6 @@ pub async fn record_coding_agent_allow_grant(
     }
 }
 
-/// The one place this lane builds a `CodingAgentPermissionResolved`: the answer
-/// path, the auto-deny, and every dangling-card sweep all come through here.
 fn coding_agent_permission_resolved(
     request_id: String,
     allowed: bool,
@@ -1623,8 +1358,6 @@ fn coding_agent_permission_resolved(
     }
 }
 
-/// Emit a `CodingAgentPermissionResolved` via the bus. Sibling of
-/// `command_permission::emit_command_permission_resolved`.
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_coding_agent_permission_resolved(
     event_bus: &EventBus,
@@ -1655,7 +1388,7 @@ pub async fn emit_coding_agent_permission_resolved(
         .await;
 }
 
-/// Answer one coding-agent permission card, whoever answered it.
+/// INVARIANT: Answer one coding-agent permission card, whoever answered it.
 ///
 /// This lane's half of the contract `command_permission::resolve_command_permission`
 /// documents: the single in-process path, three effects in order, and `false`
@@ -1719,12 +1452,8 @@ pub async fn resolve_coding_agent_permission(
         PermissionAnswer::Refused,
     );
     let reason = blocked.or_else(|| (!allowed).then(|| DENIAL_REASON.to_string()));
-    // A scope on a denial grants nothing: the click said no. Nor does one the
-    // card never offered.
     let persist_scope =
         persist_scope.filter(|scope| allowed && entry.grant_offer.pattern(*scope).is_some());
-    // Record before waking the waiter, so whoever the answer reaches already
-    // finds the grant stored.
     if let Some(scope) = persist_scope {
         record_coding_agent_allow_grant(engine, &entry, scope, answered_by.clone()).await;
     }
@@ -1744,8 +1473,6 @@ pub async fn resolve_coding_agent_permission(
         log_context,
     )
     .await;
-    // A human answered the card, so agent messages held behind it go now
-    // (ADR 0256).
     if let Some(engine) = engine.try_clone_arc() {
         engine
             .agent_host()
@@ -1759,11 +1486,6 @@ pub async fn resolve_coding_agent_permission(
     Ok(true)
 }
 
-/// Resolve every unresolved `CodingAgentPermissionRequest` on `thread_id` as
-/// denied — because the user typed a new message instead of clicking a button
-/// on the permission card. Thin wrapper over
-/// [`resolve_pending_permissions_with_reason`]; the caller still routes the
-/// typed message to CC as a normal follow-up, this only clears the stale card.
 pub async fn resolve_pending_permissions_as_superseded(
     pool: &sqlx::PgPool,
     event_bus: &EventBus,
@@ -1783,7 +1505,7 @@ pub async fn resolve_pending_permissions_as_superseded(
     .await;
 }
 
-/// Resolve every unresolved `CodingAgentPermissionRequest` on `thread_id` as
+/// INVARIANT: Resolve every unresolved `CodingAgentPermissionRequest` on `thread_id` as
 /// denied, because the session IDLED with a card still dangling. Thin wrapper
 /// over [`resolve_pending_permissions_with_reason`], called from
 /// `emit_coding_agent_idled` at the turn boundary. The turn is done by then, so
@@ -1808,7 +1530,6 @@ pub async fn resolve_pending_permissions_as_session_ended(
     .await;
 }
 
-/// The request ids of every permission card on thread `$1` nobody resolved.
 const UNRESOLVED_PERMISSION_REQUESTS_SQL: &str = "SELECT e.payload->>'request_id' \
      FROM events e \
      WHERE e.event_type = 'CodingAgentPermissionRequest' \
@@ -1819,7 +1540,6 @@ const UNRESOLVED_PERMISSION_REQUESTS_SQL: &str = "SELECT e.payload->>'request_id
            AND r.payload->>'request_id' = e.payload->>'request_id' \
        )";
 
-/// Whether `thread_id` has a permission card waiting on a human.
 pub async fn has_pending_permission_card(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -1832,7 +1552,7 @@ pub async fn has_pending_permission_card(
     .await
 }
 
-/// Shared core of the two sweeps that clear every unresolved
+/// INVARIANT: Shared core of the two sweeps that clear every unresolved
 /// `CodingAgentPermissionRequest` on this thread as denied: the superseded path
 /// and the session-ended path. Mirrors `recover_orphan_cc_permission_requests`
 /// but scoped to one thread. Two effects per unresolved request:
@@ -1877,8 +1597,6 @@ async fn resolve_pending_permissions_with_reason(
         let Some(request_id) = request_id.filter(|s| !s.is_empty()) else {
             continue;
         };
-        // Best-effort unblock of a still-waiting MCP handler. The std Mutex is
-        // released before the `.await` below — never hold it across an await.
         {
             let mut state = pending.lock().unwrap();
             if let Some(entry) = state.take(&request_id) {
@@ -2083,7 +1801,6 @@ mod tests {
                 .get_mut(&thread_id)
                 .unwrap()
                 .execution_sandbox = Some(sandbox);
-            // The current preference says enforced, including for both older bare processes.
             crate::core::preferences::PreferenceStore::set_row_for_test(
                 &pool,
                 crate::core::prefs::AGENTS_UNSANDBOXED.spec.key,
@@ -2119,7 +1836,6 @@ mod tests {
                     state.by_dedup_key[key].grant_offer.withheld
                 };
                 assert_eq!(withheld, Some(OfferWithheld::SecretRead));
-                // A real Deny, so the card's slot frees for the next prompt.
                 assert!(resolve_coding_agent_permission(
                     &engine,
                     request_id,
@@ -2237,9 +1953,6 @@ mod tests {
     fn build_permission_summary_falls_back_to_command() {
         let s = build_permission_summary("Bash", &serde_json::json!({ "command": "ls -la" }));
         assert_eq!(s, "Bash ls -la");
-        // The Codex app-server bridge raises command approvals under the
-        // backend's own tool vocabulary — the summary must surface the
-        // command the same way.
         let s = build_permission_summary(
             "command_execution",
             &serde_json::json!({ "command": "sudo rm -rf /tmp/x", "cwd": "/wt" }),
@@ -2261,7 +1974,6 @@ mod tests {
 
     #[test]
     fn build_permission_summary_names_the_codex_changed_files() {
-        // The whole complaint: this card used to read as a bare "file_change".
         let one = build_permission_summary(
             "file_change",
             &serde_json::json!({
@@ -2291,8 +2003,6 @@ mod tests {
 
     #[test]
     fn build_permission_summary_prefers_paths_over_the_codex_reason() {
-        // `reason` was only ever a last resort for the pathless card; now that
-        // the driver attaches the `changes` list, the files win.
         let s = build_permission_summary(
             "file_change",
             &serde_json::json!({
@@ -2306,8 +2016,6 @@ mod tests {
 
     #[test]
     fn build_permission_summary_falls_back_when_the_change_set_is_unknown() {
-        // Degrade path: a reordered or dropped `item/started` costs the card
-        // its detail, nothing more.
         let s = build_permission_summary(
             "file_change",
             &serde_json::json!({"item_id": "exec-1", "reason": "needs write access"}),
@@ -2351,9 +2059,6 @@ mod tests {
 
     #[test]
     fn outcome_closed_channel_is_restart_not_user_denied() {
-        // A closed channel means the engine tore down (restart). It must NOT
-        // surface as "User denied" — a resumed session would read that as the
-        // user rejecting its approach.
         use tokio::sync::broadcast::error::RecvError;
         let o = outcome_from_permission_recv(Err(RecvError::Closed));
         assert!(!o.allowed);
@@ -2426,7 +2131,6 @@ mod tests {
         let (id, mut rx1, _) = register(&mut state, key.clone());
         let (_, mut rx2, _) = register(&mut state, key.clone());
 
-        // Resolve via the same path the consent endpoint uses.
         let entry = state.take(&id).expect("entry must be present");
         let _ = entry.tx.send(PermissionAnswer::Allowed);
 
@@ -2465,9 +2169,6 @@ mod tests {
         assert!(state.by_request_id.is_empty());
     }
 
-    /// Seed the thread as a coding-agent thread. The lifecycle guard rejects
-    /// `CodingAgentPermissionRequest` on a thread it classifies as Chat, which
-    /// is what an unseeded test thread looks like.
     async fn seed_cc_thread(bus: &crate::engine::event_bus::EventBus, thread_id: Uuid) {
         bus.emit(BusEvent::Thread {
             thread_id,
@@ -2495,8 +2196,6 @@ mod tests {
         .expect("SessionStarted persisted");
     }
 
-    /// Insert a raw event row carrying an origin. Cheaper than driving a full
-    /// `MessageReceived` through the bus and the lifecycle guard.
     async fn insert_origin_event(
         pool: &sqlx::PgPool,
         thread_id: Uuid,
@@ -2531,10 +2230,6 @@ mod tests {
         })
     }
 
-    // --- grant offers (pure, no DB) ----------------------------------------
-
-    /// The offer a card stamps, per agent. A card persisted before the field
-    /// existed still loads, and writes no key back.
     #[test]
     fn a_card_stamps_its_grant_offer_and_an_old_card_still_loads() {
         let offer =
@@ -2564,7 +2259,6 @@ mod tests {
                 withheld: None,
             }
         );
-        // Two heads: one line cannot cover it, so no narrow or session button.
         let two = serde_json::json!({ "command": "git push && curl -X POST https://example.com" });
         assert_eq!(
             offer(CLAUDE_CODE_COMMAND_TOOL, two),
@@ -2574,7 +2268,6 @@ mod tests {
                 ..GrantOffer::default()
             }
         );
-        // An untrusted path head: only the bare line covers it.
         let script = serde_json::json!({ "command": "/bin/zsh -lc ./scripts/x.sh", "cwd": "/ws" });
         assert_eq!(
             offer(CODEX_COMMAND_TOOL, script),
@@ -2611,8 +2304,6 @@ mod tests {
             .is_none());
     }
 
-    /// The offer is persisted beside the redacted input, so a pattern that
-    /// carries a secret is dropped rather than stamped in the clear.
     #[test]
     fn an_offer_pattern_carrying_a_secret_is_not_stamped() {
         let token = format!("ghp_{}", "a".repeat(36));
@@ -2624,8 +2315,6 @@ mod tests {
         assert_eq!(offer.session.as_deref(), Some("Edit(/tmp/x.md)"));
     }
 
-    /// No dead button (ADR 0571): every pattern a card stamps, once its click
-    /// stores it, covers that same request when it is raised again.
     #[test]
     fn every_stamped_pattern_covers_its_own_request() {
         use crate::engine::thread_events::AllowScope;
@@ -2684,23 +2373,17 @@ mod tests {
             }
         }
         assert!(stamped > corpus.len(), "the corpus stamps buttons at all");
-        // The bug that started ADR 0571: a trusted script gets its path button.
         let offer = grant_offer(CODEX_COMMAND_TOOL, &corpus[2].1, &trusted);
         assert_eq!(offer.narrow.as_deref(), Some("Bash(./scripts/x.sh:*)"));
     }
 
     #[test]
     fn unwrap_shell_command_cases() {
-        // The realistic Codex shape.
         assert_eq!(
             unwrap_shell_command("/bin/zsh -lc 'curl -X POST https://x -d @y'"),
             "curl -X POST https://x -d @y"
         );
         assert_eq!(unwrap_shell_command("bash -c \"rm -rf /\""), "rm -rf /");
-        // `sh -c <script> [$0 [arg ...]]`: operands after the script only set $0
-        // and the positional params, so the script is still what runs. Cutting
-        // at the matching close quote (not just unwrapping when the quotes wrap
-        // the whole remainder) is what keeps this from classifying as `'rm`.
         assert_eq!(
             unwrap_shell_command("bash -c 'rm -rf /' ignored"),
             "rm -rf /"
@@ -2709,24 +2392,14 @@ mod tests {
             unwrap_shell_command("/bin/zsh -lc 'curl -X POST https://x' zsh arg1"),
             "curl -X POST https://x"
         );
-        // Unterminated quote: the word scanner reads to the end of input, so
-        // the scans see `rm` rather than the quoted token `'rm`. More
-        // scanning, never less.
         assert_eq!(unwrap_shell_command("bash -c 'rm -rf"), "rm -rf");
-        // Not a shell wrapper → unchanged (Claude Code's raw Bash command).
         assert_eq!(
             unwrap_shell_command("curl -X POST https://x"),
             "curl -X POST https://x"
         );
-        // Shell with no -c flag → unchanged.
         assert_eq!(unwrap_shell_command("zsh script.sh"), "zsh script.sh");
     }
 
-    // --- command gate --------------------------------------------------------
-
-    /// Run the gate with no judge handle, which is the static half alone. Every
-    /// case below is one the static pass settles, so the missing handle is the
-    /// point rather than a shortcut. `coding_agent_auto_answer` is off.
     async fn escalation(tool_name: &str, input: serde_json::Value) -> bool {
         command_gate(tool_name, input, false).await
     }
@@ -2745,9 +2418,6 @@ mod tests {
         .await
     }
 
-    /// Codex escalates when its sandbox refuses a write outside the worktree.
-    /// The fast path settles a relative overwrite Safe without the `cwd`, so
-    /// the gate reads the `cwd` itself before it skips the card.
     #[tokio::test]
     async fn an_overwrite_from_a_cwd_outside_the_worktree_still_cards() {
         for cmd in ["echo x > .zshrc", "rm -rf old"] {
@@ -2795,8 +2465,6 @@ mod tests {
         assert!(!lane_allows_escalation(None, true));
     }
 
-    /// The shape that made Codex unusable: `/bin/ps` is setuid root, so codex's
-    /// seatbelt refuses to exec it and every process probe escalated.
     #[tokio::test]
     async fn a_process_probe_needs_no_card() {
         for script in [
@@ -2830,14 +2498,6 @@ mod tests {
         }
     }
 
-    /// A shape the Safe fast path REFUSED never reaches the judge, so it cards
-    /// whether or not a judge handle exists. The judge sees only the command
-    /// text. It cannot tell a refusal from an ordinary read, and would answer
-    /// `safe` on the words alone.
-    ///
-    /// `escalation` passes no handle, which is why each case below asserts the
-    /// refusal through `static_command_verdict` as well: without that, a
-    /// regression putting these back on the judge's path would still pass.
     #[tokio::test]
     async fn a_refused_shape_never_reaches_the_judge() {
         for script in [
@@ -2859,9 +2519,6 @@ mod tests {
         }
     }
 
-    /// What Codex sent for a handoff: a literal heredoc written to the temp
-    /// dir, with code spans in the body. Neither part is a refused shape, so
-    /// the attended gate asks the judge rather than carding.
     #[test]
     fn a_scratch_handoff_through_a_literal_heredoc_reaches_the_judge() {
         let command = "/bin/zsh -lc \"cat > /private/tmp/handoff.md <<'HANDOFF'\n\
@@ -2876,9 +2533,6 @@ mod tests {
         ));
     }
 
-    /// `sudo` is a benign PREFIX to the head walk, so `sudo cat` settles `Safe`
-    /// on the strength of `cat`. Running it outside the sandbox as root is not
-    /// the act the verdict described.
     #[tokio::test]
     async fn a_privileged_command_still_cards() {
         for script in [
@@ -2894,16 +2548,11 @@ mod tests {
         }
     }
 
-    /// The other side of the rule above: a privilege word as an ARGUMENT is an
-    /// ordinary read and keeps its auto-allow.
     #[tokio::test]
     async fn a_privilege_word_in_an_argument_is_not_an_escalation() {
         assert!(escalation("command_execution", zsh("grep sudo /etc/hosts")).await);
     }
 
-    /// An unrecognised head is the ambiguous middle. This gate does not read it
-    /// as benign, because an auto-allow rests on a verdict rather than on
-    /// silence.
     #[tokio::test]
     async fn an_unrecognised_head_cards_without_a_judge() {
         assert!(!escalation("command_execution", zsh("cargo build")).await);
@@ -2921,8 +2570,6 @@ mod tests {
         }
     }
 
-    /// With the flag off a Claude Code `Bash` card never enters the gate, so it
-    /// cards exactly as it did before this gate covered it.
     #[tokio::test]
     async fn a_bash_card_asks_with_the_flag_off() {
         assert!(!command_gate("Bash", zsh("ps aux"), false).await);
@@ -2935,8 +2582,6 @@ mod tests {
         assert!(command_gate("Bash", serde_json::json!({ "command": "ls -la" }), true).await);
     }
 
-    /// The refusals and the always-card lanes hold for both tool names with the
-    /// flag on.
     #[tokio::test]
     async fn the_refusals_hold_with_the_flag_on() {
         let cases = [
@@ -2962,12 +2607,6 @@ mod tests {
         }
     }
 
-    // --- in-worktree write fast path (pure, but real paths on disk) ---------
-
-    /// A worktree-shaped fixture: `<tmp>/wt` holding `.claude/rules/`, `.git/`,
-    /// a `vendor/dep/.git/` nested repo, plus a sibling `<tmp>/outside` and a
-    /// symlink `<tmp>/wt/escape` pointing at it. Containment is resolved
-    /// against the real filesystem, so these have to exist.
     struct WorktreeFixture {
         _tmp: tempfile::TempDir,
         root: std::path::PathBuf,
@@ -2997,7 +2636,6 @@ mod tests {
         }
     }
 
-    /// Render an absolute path under the fixture root as a `&str`-able String.
     fn under(root: &Path, rel: &str) -> String {
         root.join(rel).to_string_lossy().into_owned()
     }
@@ -3009,13 +2647,10 @@ mod tests {
             &under(&f.root, ".claude/rules/frontend.md"),
             &f.root
         ));
-        // A file that doesn't exist yet (a `Write`) — resolution walks up to
-        // the nearest existing ancestor.
         assert!(path_inside_worktree(
             &under(&f.root, "crates/lucidos-engine/src/brand_new.rs"),
             &f.root
         ));
-        // A directory that doesn't exist yet either.
         assert!(path_inside_worktree(
             &under(&f.root, ".claude/skills/run-tests/SKILL.md"),
             &f.root
@@ -3025,8 +2660,6 @@ mod tests {
     #[test]
     fn path_inside_worktree_rejects_targets_outside_the_root() {
         let f = worktree_fixture();
-        // The real out-of-worktree case from the event stream: the user's
-        // global CC config. Must keep rendering a card.
         assert!(!path_inside_worktree(
             &under(&f.outside, ".claude/settings.json"),
             &f.root
@@ -3034,28 +2667,20 @@ mod tests {
         assert!(!path_inside_worktree("/etc/cron.d/evil", &f.root));
     }
 
-    /// The escape a purely lexical prefix check would have allowed: a symlink
-    /// inside the worktree pointing at an external directory. The write lands
-    /// outside and never shows up in the reviewed diff, so it must still ask.
     #[cfg(unix)]
     #[test]
     fn path_inside_worktree_rejects_symlink_escapes() {
         let f = worktree_fixture();
-        // Through the symlinked directory, into an existing external dir…
         assert!(!path_inside_worktree(
             &under(&f.root, "escape/.claude/settings.json"),
             &f.root
         ));
-        // …and to a file that doesn't exist yet beyond it (the `Write` case,
-        // where resolution has to walk up through the symlink).
         assert!(!path_inside_worktree(
             &under(&f.root, "escape/.claude/brand_new.json"),
             &f.root
         ));
     }
 
-    /// A symlink pointing INTO the worktree's own git metadata must be caught
-    /// by the post-resolution `.git` check, not just the lexical one.
     #[cfg(unix)]
     #[test]
     fn path_inside_worktree_rejects_symlink_into_git_metadata() {
@@ -3091,17 +2716,12 @@ mod tests {
 
     #[test]
     fn path_inside_worktree_rejects_relative_paths() {
-        // Resolving a relative path needs the agent's cwd, which differs
-        // between repo-rooted and app threads. It fails closed rather than
-        // guessing the worktree root.
         let f = worktree_fixture();
         assert!(!path_inside_worktree(".claude/rules/frontend.md", &f.root));
     }
 
     #[test]
     fn path_inside_worktree_rejects_git_metadata_at_any_depth() {
-        // Git metadata is the one in-worktree location that does NOT show up
-        // in the diff the user reviews before Apply, so it keeps its card.
         let f = worktree_fixture();
         assert!(!path_inside_worktree(
             &under(&f.root, ".git/hooks/pre-commit"),
@@ -3111,14 +2731,11 @@ mod tests {
             &under(&f.root, "vendor/dep/.git/config"),
             &f.root
         ));
-        // A file merely NAMED like it is fine — the check is component-wise.
         assert!(path_inside_worktree(&under(&f.root, ".gitignore"), &f.root));
     }
 
     #[test]
     fn path_inside_worktree_fails_closed_on_an_unresolvable_root() {
-        // A worktree that has been removed (stale session entry) can't prove
-        // containment of anything.
         let f = worktree_fixture();
         let gone = f.root.join("never-existed");
         assert!(!path_inside_worktree(
@@ -3146,8 +2763,6 @@ mod tests {
 
     #[test]
     fn worktree_write_auto_allowed_ignores_commands() {
-        // A command can do anything — it stays on the card path even when it
-        // only mentions a `.claude/` file.
         let f = worktree_fixture();
         for tool in ["Bash", "command_execution"] {
             let input = serde_json::json!({
@@ -3184,9 +2799,6 @@ mod tests {
         ));
     }
 
-    /// A Codex `file_change` input as it reaches the engine: the approval's own
-    /// `item_id`, plus the `changes` list the app-server driver attached from the
-    /// item's `item/started`.
     fn file_change_input(paths: &[&str]) -> serde_json::Value {
         serde_json::json!({
             "item_id": "exec-1",
@@ -3198,8 +2810,6 @@ mod tests {
 
     #[test]
     fn worktree_write_auto_allowed_requires_every_codex_target_inside() {
-        // A `changes` list is one approval over several files, so the card can only
-        // be skipped when the whole patch lands in the reviewed diff.
         let f = worktree_fixture();
         let inside_a = under(&f.root, "src/a.rs");
         let inside_b = under(&f.root, ".claude/rules/db.md");
@@ -3219,9 +2829,6 @@ mod tests {
         );
     }
 
-    /// A `changes` list codex only partly described: one path we can read, one we
-    /// cannot. The driver writes an omitted path through `str_field`, which
-    /// yields `""`, so this is the shape that actually arrives.
     fn partly_readable_change_set(readable: &str) -> serde_json::Value {
         serde_json::json!({
             "item_id": "exec-1",
@@ -3234,9 +2841,6 @@ mod tests {
 
     #[test]
     fn one_unreadable_change_entry_makes_the_whole_set_unresolved() {
-        // The dangerous shape. Filtering the unreadable entry out would let
-        // the readable sibling vouch for it. An in-worktree path would then
-        // skip the card for a patch whose other half writes somewhere unseen.
         let f = worktree_fixture();
         let inside = under(&f.root, "src/a.rs");
         assert!(
@@ -3256,10 +2860,6 @@ mod tests {
 
     #[test]
     fn a_stray_changes_key_never_speaks_for_a_claude_code_file_write() {
-        // `changes` is Codex vocabulary. CC's input is model-authored JSON
-        // the permission server forwards verbatim, so an extra key can arrive.
-        // Reading it would REPLACE the real `file_path` and let one in-worktree
-        // entry skip the card for a write landing anywhere.
         let f = worktree_fixture();
         let input = serde_json::json!({
             "file_path": under(&f.outside, "hosts"),
@@ -3273,9 +2873,6 @@ mod tests {
 
     #[test]
     fn a_change_set_of_an_unknown_shape_never_reaches_the_worktree_fast_path() {
-        // `changes` present but not a list is a shape we did not understand.
-        // The fast path must not fall through to `grant_root` and treat that
-        // directory as the request's one known target.
         let f = worktree_fixture();
         let inside =
             serde_json::json!({ "changes": "surprise", "grant_root": under(&f.root, "sub") });
@@ -3285,10 +2882,6 @@ mod tests {
             Some(&f.root)
         ));
         let input = serde_json::json!({ "changes": "surprise", "grant_root": "/ws/sub" });
-        // The SUMMARY may still surface it. `grant_root` is a documented
-        // last-resort key, and reaching it through the key scan makes no claim
-        // that it is a file being edited. What must never happen is it arriving
-        // through the change-set branch, which prints the files.
         assert_eq!(
             build_permission_summary("file_change", &input),
             "file_change /ws/sub"
@@ -3297,8 +2890,6 @@ mod tests {
 
     #[test]
     fn worktree_write_auto_allowed_rejects_an_empty_target_set() {
-        // The shape codex actually sends when the item was never announced:
-        // nothing to place, so nothing to auto-allow.
         let f = worktree_fixture();
         for input in [
             serde_json::json!({ "item_id": "exec-1" }),
@@ -3316,23 +2907,16 @@ mod tests {
     fn path_outside_workspace_cases() {
         let ws = Path::new("/ws");
         assert!(!path_outside_workspace("/ws/data/x", ws));
-        assert!(!path_outside_workspace("relative/path", ws)); // relative, no .. → inside
+        assert!(!path_outside_workspace("relative/path", ws));
         assert!(path_outside_workspace("/etc/passwd", ws));
-        assert!(path_outside_workspace("/ws/../etc", ws)); // absolute .. → outside
-                                                           // Relative `..` escapes the worktree too, so it must be caught (the gate is
-                                                           // checked before the relative-is-inside shortcut).
+        assert!(path_outside_workspace("/ws/../etc", ws));
         assert!(path_outside_workspace("../../etc/cron.d/evil", ws));
     }
 
-    /// The same symlink escape `path_inside_worktree` resolves for. A link
-    /// inside the workspace pointing outside passes a purely lexical prefix
-    /// check, so the write lands outside.
     #[test]
     #[cfg(unix)]
     fn path_outside_workspace_rejects_a_symlink_escape() {
         let f = worktree_fixture();
-        // Through the symlink, both to an existing target and to a new file
-        // under it (where resolution walks up through the link).
         assert!(path_outside_workspace(
             &under(&f.root, "escape/.claude/settings.json"),
             &f.root
@@ -3345,8 +2929,6 @@ mod tests {
             &f.outside.join("x").to_string_lossy(),
             &f.root
         ));
-        // A genuine in-workspace target stays inside, including one that does
-        // not exist yet.
         assert!(!path_outside_workspace(
             &under(&f.root, ".claude/rules/frontend.md"),
             &f.root
@@ -3357,9 +2939,6 @@ mod tests {
         ));
     }
 
-    /// A link to a missing target fails to canonicalize. The walk used to step
-    /// past it to the worktree root and call it contained, while a write
-    /// through it creates the target outside.
     #[test]
     #[cfg(unix)]
     fn a_dangling_symlink_is_never_read_as_contained() {
@@ -3375,9 +2954,6 @@ mod tests {
         );
     }
 
-    // --- grants and secrets (pure, no DB) ----------------------------------
-
-    /// Secret reads by every coding-agent tool that can make one.
     fn secret_read_requests() -> Vec<(&'static str, serde_json::Value)> {
         use serde_json::json;
         vec![
@@ -3420,7 +2996,6 @@ mod tests {
         ]
     }
 
-    /// A secret read is offered no grant, and the card is told why.
     #[test]
     fn a_secret_read_is_offered_no_grant() {
         for (tool, input) in secret_read_requests() {
@@ -3434,8 +3009,6 @@ mod tests {
         }
     }
 
-    /// A handoff narrative naming a secret path is written data, so its card
-    /// offers a grant like any other command.
     #[test]
     fn a_literal_narrative_naming_a_secret_path_is_offered_a_grant() {
         let command = "cat > /tmp/h.md <<'EOF'\n\
@@ -3493,8 +3066,6 @@ mod tests {
         }
     }
 
-    /// The three commands a bare `Bash` grant still carded, though each only
-    /// reads under `.claude/`: a sed that prints, a loop, a substitution.
     #[test]
     fn a_bare_bash_grant_covers_a_read_through_sed_a_loop_or_a_substitution() {
         let bare_bash = |p: &str| p == CLAUDE_CODE_COMMAND_TOOL;
@@ -3550,7 +3121,6 @@ mod tests {
                         "{tool}: {mode:?}, truncation={truncation}"
                     );
                 }
-                // Naming a private path never answers a card the owner kept.
                 assert!(
                     !guard_allows_command_with_paths(
                         None,
@@ -3609,9 +3179,6 @@ mod tests {
         }
     }
 
-    /// The command gate hands a trusted repo script to the judge. A grant
-    /// covers it by path, and only when nothing runs before it: an earlier
-    /// segment could rewrite the script (ADR 0571).
     #[test]
     fn a_trusted_repo_script_is_judged_and_granted_only_first() {
         let trusted =
@@ -3650,14 +3217,12 @@ mod tests {
             &trusted,
             |p| { p == "command_execution(./scripts/x.sh:*)" }
         ));
-        // Untrusted, the same line covers nothing.
         assert!(!persisted_allow_covers(
             CODEX_COMMAND_TOOL,
             &first,
             &TrustedHeads::NONE,
             path_line
         ));
-        // A basename line never covers a path head.
         assert!(!persisted_allow_covers(
             CODEX_COMMAND_TOOL,
             &first,
@@ -3666,9 +3231,6 @@ mod tests {
         ));
     }
 
-    /// A bare `Bash` grant covers a command that only names or reads
-    /// `.claude/` or `.git/`. Both shapes carded on every call once the engine
-    /// matched Bash grants itself (ADR 0634).
     #[test]
     fn a_bash_grant_covers_a_protected_path_mention() {
         let bash = |p: &str| p == "Bash";
@@ -3693,9 +3255,6 @@ mod tests {
         }
     }
 
-    /// A write under `.claude/` or `.git/` is covered by the bare `Bash` line
-    /// only. A head grant, persisted or session, never covers it: `cat` with a
-    /// redirect could plant a git hook. Its card offers "Always allow" alone.
     #[test]
     fn only_a_bare_bash_grant_covers_a_protected_path_write() {
         let granted = |set: &'static [&'static str]| move |p: &str| set.contains(&p);
@@ -3743,8 +3302,6 @@ mod tests {
         ));
     }
 
-    /// One session click must grant the command's own head, not the wrapper
-    /// Codex puts in front of every command it runs.
     #[test]
     fn a_codex_session_grant_covers_one_head_not_the_whole_thread() {
         let granted = |set: &'static [&'static str]| move |p: &str| set.contains(&p);
@@ -3755,28 +3312,24 @@ mod tests {
             &TrustedHeads::NONE,
             granted(&["command_execution(git:*)"])
         ));
-        // The click that granted `git` must not carry a later `rm`.
         assert!(!session_allow_covers(
             "command_execution",
             &req("/bin/zsh -lc 'rm -rf /'"),
             &TrustedHeads::NONE,
             granted(&["command_execution(git:*)"])
         ));
-        // Nor a compound whose trailing segment it never named.
         assert!(!session_allow_covers(
             "command_execution",
             &req("/bin/zsh -lc 'git status && rm -rf /'"),
             &TrustedHeads::NONE,
             granted(&["command_execution(git:*)"])
         ));
-        // A code-injecting preamble is refused on the grant lane too.
         assert!(!session_allow_covers(
             "Bash",
             &req("LD_PRELOAD=/tmp/evil.so ls"),
             &TrustedHeads::NONE,
             granted(&["Bash(ls:*)"])
         ));
-        // Non-command tools keep their exact single-pattern match.
         assert!(session_allow_covers(
             "Edit",
             &serde_json::json!({ "file_path": "/tmp/foo.md" }),
@@ -3785,22 +3338,17 @@ mod tests {
         ));
     }
 
-    /// An "Always allow" click binds the session it was clicked in, because the
-    /// gate reads the workspace allowlist itself. The pattern language is the
-    /// one the click stored.
     #[test]
     fn a_persisted_grant_covers_the_patterns_its_click_stored() {
         let granted = |set: &'static [&'static str]| move |p: &str| set.contains(&p);
         let cmd = |c: &str| serde_json::json!({ "command": c });
 
-        // Broad on a command means "any command", the label fast path.
         assert!(persisted_allow_covers(
             "Bash",
             &cmd("cargo test"),
             &TrustedHeads::NONE,
             granted(&["Bash"])
         ));
-        // Narrow is head-scoped, and the head is all it carries.
         assert!(persisted_allow_covers(
             "Bash",
             &cmd("git status"),
@@ -3813,14 +3361,12 @@ mod tests {
             &TrustedHeads::NONE,
             granted(&["Bash(git:*)"])
         ));
-        // Broad on a tool with no sub-scope is the bare name.
         assert!(persisted_allow_covers(
             "Read",
             &serde_json::json!({ "file_path": "/tmp/foo.md" }),
             &TrustedHeads::NONE,
             granted(&["Read"])
         ));
-        // A Skill click can store either shape, and both must match.
         let skill = serde_json::json!({ "skill": "code-review:code-review" });
         assert!(persisted_allow_covers(
             "Skill",
@@ -3834,7 +3380,6 @@ mod tests {
             &TrustedHeads::NONE,
             granted(&["Skill(code-review:*)"])
         ));
-        // An empty allowlist covers nothing, which is the first-run state.
         assert!(!persisted_allow_covers(
             "Read",
             &skill,
@@ -3843,13 +3388,11 @@ mod tests {
         ));
     }
 
-    /// The shapes a stored pattern must never reach.
     #[test]
     fn a_persisted_grant_never_reaches_what_claude_code_ignores() {
         let granted = |set: &'static [&'static str]| move |p: &str| set.contains(&p);
         let cmd = |c: &str| serde_json::json!({ "command": c });
 
-        // A bare line for a tool CC routes through the prompt regardless.
         for tool in ["Edit", "Write", "NotebookEdit", "ExitPlanMode"] {
             assert!(
                 !persisted_allow_covers(
@@ -3861,7 +3404,6 @@ mod tests {
                 "a bare {tool} line must not cover its own request"
             );
         }
-        // A command writing under a protected path, under its head's grant.
         for c in ["rm -rf .git/hooks", "echo '{}' > .claude/settings.json"] {
             assert!(
                 !persisted_allow_covers(
@@ -3873,8 +3415,6 @@ mod tests {
                 "a protected-path command must still ask: {c}"
             );
         }
-        // A Codex card writes only `Bash` lines, so no other line answers for
-        // a Codex request.
         assert!(!persisted_allow_covers(
             "command_execution",
             &cmd("/bin/zsh -lc 'git status'"),
@@ -3889,9 +3429,6 @@ mod tests {
         ));
     }
 
-    /// The per-segment rule the chat lane and the session lane already share.
-    /// A grant names a HEAD, so it stands only for a command whose head is what
-    /// runs.
     #[test]
     fn a_persisted_command_grant_covers_every_segment_or_none() {
         let granted = |set: &'static [&'static str]| move |p: &str| set.contains(&p);
@@ -3903,14 +3440,12 @@ mod tests {
             &TrustedHeads::NONE,
             granted(&["Bash(git:*)"])
         ));
-        // A code-injecting preamble is a refusal, not a `ls` the grant covers.
         assert!(!persisted_allow_covers(
             "Bash",
             &cmd("LD_PRELOAD=/tmp/evil.so ls"),
             &TrustedHeads::NONE,
             granted(&["Bash(ls:*)"])
         ));
-        // A command with no readable text has no head to cover.
         assert!(!persisted_allow_covers(
             "Bash",
             &serde_json::json!({}),
@@ -3919,8 +3454,6 @@ mod tests {
         ));
     }
 
-    /// A Codex command reads the `Bash(<head>:*)` line its own card writes, the
-    /// same line a Claude Code card writes, under the same per-segment rule.
     #[test]
     fn a_persisted_bash_grant_covers_a_codex_command_segment_by_segment() {
         let granted = |set: &'static [&'static str]| move |p: &str| set.contains(&p);
@@ -3951,28 +3484,24 @@ mod tests {
             &TrustedHeads::NONE,
             granted(&["Bash(echo:*)"])
         ));
-        // A path head is a refusal no grant covers, trusted or not.
         assert!(!persisted_allow_covers(
             tool,
             &codex("/bin/zsh -lc './x.sh'"),
             &TrustedHeads::NONE,
             granted(&["Bash(x.sh:*)", "Bash(./x.sh:*)"])
         ));
-        // A bare `Bash` line covers any command, Codex's too (ADR 0571).
         assert!(persisted_allow_covers(
             tool,
             &codex("/bin/zsh -lc 'cargo test && git push'"),
             &TrustedHeads::NONE,
             granted(&["Bash"])
         ));
-        // A protected-path write included.
         assert!(persisted_allow_covers(
             tool,
             &codex("/bin/zsh -lc 'echo x > .git/hooks/pre-commit'"),
             &TrustedHeads::NONE,
             granted(&["Bash"])
         ));
-        // Except the two exceptions: a secret read and a catastrophic command.
         for c in ["cat ~/.lucidos/secret-keys/db", "rm -rf /"] {
             assert!(
                 !persisted_allow_covers(
@@ -3986,9 +3515,6 @@ mod tests {
         }
     }
 
-    /// One line, one meaning (ADR 0571): whether a stored line covers a
-    /// command is the same for Claude Code `Bash` and Codex
-    /// `command_execution`. Codex wraps its commands, Claude Code does not.
     #[test]
     fn a_persisted_line_means_the_same_for_both_agents() {
         let lines: &[&[&str]] = &[
@@ -4078,8 +3604,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A fallback floor match goes to a card that offers no grant, past a
-    /// thread-wide grant of the tool, for Claude Code and Codex alike.
     #[tokio::test]
     async fn an_unproven_floor_match_cards_past_every_grant() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -4137,8 +3661,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The canonical caller goes away while its card waits for the slot. The
-    /// duplicate attached to it is refused, rather than waiting on no card.
     #[tokio::test]
     async fn a_duplicate_hears_a_refusal_when_the_waiting_canonical_caller_goes_away() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -4158,6 +3680,7 @@ mod tests {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                hook_input: None,
             },
             meta: EventMeta::NONE,
         })
@@ -4265,10 +3788,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    // --- prompt path (DB-backed) -------------------------------------------
-
-    /// A standing deny beats a standing allow on the same line, for Claude
-    /// Code and Codex alike, and the refusal names the rule.
     #[tokio::test]
     async fn a_standing_deny_beats_a_standing_allow_on_the_coding_agent_lane() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -4369,7 +3888,6 @@ mod tests {
         };
         assert!(ask("Bash", "granted".into(), thread_id).await.allowed);
 
-        // Break the policy read while leaving the event store available.
         let unavailable = |is_unavailable| {
             let pool = &pool;
             async move {
@@ -4445,8 +3963,6 @@ mod tests {
             }
         }
 
-        // A normal card carries no notice, so an unavailable recheck must
-        // still refuse it. Use a command that the standing deny does not match.
         let mut ordinary = park_card(
             &pool,
             bus,
@@ -4521,8 +4037,6 @@ mod tests {
         .await;
         let request_id = await_canonical_request(pending).await;
 
-        // Holding the standing-grant lock stalls the grant write, so an answer
-        // sent first would reach the waiter while nothing is stored.
         let held = tool_grants::STANDING_LOCK.lock().await;
         {
             let resolve = resolve_coding_agent_permission(
@@ -4562,8 +4076,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// The whole point of the gate, end to end: codex asks to escape its
-    /// sandbox for a process probe, and no card is raised.
     #[tokio::test]
     async fn a_classified_escalation_needs_no_card() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -4605,8 +4117,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// Auto-answer defaults off and never reads the master guard: turning
-    /// safety on never answers a card the user did not hand over.
     #[tokio::test]
     async fn auto_answer_defaults_off_and_ignores_the_master_guard() {
         use crate::core::preferences::PreferenceStore;
@@ -4632,9 +4142,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// End to end for Claude Code: a `Bash` card reaches the gate only under
-    /// auto-answer, whatever the master guard says. Without a judge handle only
-    /// the static half answers.
     #[tokio::test]
     async fn a_bash_card_is_classified_only_under_auto_answer() {
         use crate::core::preferences::PreferenceStore;
@@ -4688,8 +4195,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A trigger-rooted session takes the same gates as any other, so the
-    /// command gate decides this probe rather than a trigger's grant.
     #[tokio::test]
     async fn a_trigger_session_reaches_the_command_gate() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -4729,9 +4234,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The reported cards: a main check's fix thread and a lane thread never
-    /// read the workspace's grants, so every refused shape parked a card.
-    /// Whoever started the session, the workspace's own grant covers it.
     #[tokio::test]
     async fn every_session_uses_the_workspace_grants_without_a_card() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -4785,8 +4287,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The recorded request is persisted AND fanned out over SSE, so it takes
-    /// the same scrub a card applies.
     #[tokio::test]
     async fn an_auto_deny_redacts_the_command_it_records() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -4837,7 +4337,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// `(requests, resolutions)` recorded on `thread_id`.
     async fn count_permission_events(pool: &sqlx::PgPool, thread_id: Uuid) -> (i64, i64) {
         let one = |event_type: &'static str| async move {
             sqlx::query_scalar::<_, i64>(
@@ -4855,11 +4354,6 @@ mod tests {
         )
     }
 
-    /// The full blocking round-trip both raise paths (CC MCP HTTP, Codex
-    /// app-server bridge) share: the canonical caller emits ONE
-    /// `CodingAgentPermissionRequest`, the user's click (the consent
-    /// endpoint's `take` + broadcast) resolves every deduped waiter, and the
-    /// outcome surfaces `allowed` correctly.
     #[tokio::test]
     async fn prompt_round_trip_emits_request_and_resolves_on_broadcast() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -4885,9 +4379,6 @@ mod tests {
                         thread_id,
                         tool_use_id: "i1".to_string(),
                         tool_name: "command_execution".to_string(),
-                        // A command the escalation classifier will not wave
-                        // through, so this test still reaches the card it is
-                        // about. `sudo ls` used to sit here and now auto-allows.
                         input: serde_json::json!({"command": "curl -X POST https://example.com -d @x"}),
                     },
                 )
@@ -4895,10 +4386,6 @@ mod tests {
             })
         };
 
-        // Wait for the canonical entry to register, then resolve it the way
-        // the consent endpoint does. Bounded, because a request that stops
-        // raising a card would otherwise spin here until the suite's timeout
-        // rather than failing with a name.
         let mut request_id = None;
         for _ in 0..500 {
             request_id = {
@@ -4925,8 +4412,6 @@ mod tests {
         assert!(outcome.allowed);
         assert!(outcome.reason.is_none());
 
-        // The persisted card: exactly one request event, carrying the
-        // backend-shaped tool name and the item id as tool_use_id.
         let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
             "SELECT payload FROM events \
              WHERE thread_id = $1 AND event_type = 'CodingAgentPermissionRequest'",
@@ -4947,7 +4432,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// Wait until the thread holds `want` request events, failing by name.
     async fn await_request_count(pool: &sqlx::PgPool, thread_id: Uuid, want: i64) {
         for _ in 0..500 {
             if count_permission_events(pool, thread_id).await.0 == want {
@@ -4958,8 +4442,6 @@ mod tests {
         panic!("the thread never held {want} permission requests");
     }
 
-    /// Answer the open card the way the consent endpoint does: wake the
-    /// waiter, then record the resolution.
     async fn allow_open_card(bus: &EventBus, pending: &Mutex<PermissionState>, thread_id: Uuid) {
         let request_id: String = sqlx::query_scalar(
             "SELECT p.payload->>'request_id' FROM events p \
@@ -4988,9 +4470,6 @@ mod tests {
         .await;
     }
 
-    /// Two parallel prompts for different commands show one card at a time.
-    /// The second card shows once the first resolves, and both calls get an
-    /// answer.
     #[tokio::test]
     async fn parallel_prompts_show_one_card_at_a_time() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -5049,8 +4528,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A prior "Allow for this thread" click must short-circuit the prompt:
-    /// no event, immediate allow with the session-allow reason.
     #[tokio::test]
     async fn prompt_skips_card_on_session_allow_match() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -5160,7 +4637,6 @@ mod tests {
         }
     }
 
-    /// A workspace with the named standing coding-agent grants.
     async fn workspace_granting(bus: &EventBus, patterns: &[&str]) -> tempfile::TempDir {
         let patterns: Vec<String> = patterns.iter().map(|pattern| pattern.to_string()).collect();
         tool_grants::change_standing(
@@ -5178,10 +4654,6 @@ mod tests {
         tempfile::tempdir().expect("tempdir")
     }
 
-    /// The reported bug: "Always allow" wrote its line, and the very next
-    /// command in the SAME session raised a card anyway. The click binds now
-    /// because the gate reads the workspace allowlist, rather than waiting for
-    /// the respawn that refreshes CC's frozen `--allowedTools`.
     #[tokio::test]
     async fn prompt_skips_card_on_persisted_allow_match() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -5191,8 +4663,6 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let workspace = workspace_granting(&bus, &["Bash"]).await;
 
-        // Timed: nothing ever answers this card, so a gate that stopped
-        // covering the request would hang the suite instead of failing it.
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             prompt_coding_agent_permission(
@@ -5206,8 +4676,6 @@ mod tests {
                     thread_id,
                     tool_use_id: "i3".to_string(),
                     tool_name: "Bash".to_string(),
-                    // A DIFFERENT command from the one that was granted: the
-                    // click was broad, so the whole tool is covered.
                     input: serde_json::json!({ "command": "cargo test" }),
                 },
             ),
@@ -5226,7 +4694,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// Count the thread's persisted permission cards.
     async fn card_count(pool: &sqlx::PgPool, thread_id: Uuid) -> i64 {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM events \
@@ -5238,8 +4705,6 @@ mod tests {
         .expect("count cards")
     }
 
-    /// A file write inside the session's own worktree resolves with no card —
-    /// the `.claude/rules/*.md` edit that used to cost a click on every save.
     #[tokio::test]
     async fn prompt_skips_card_for_in_worktree_write() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -5286,8 +4751,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The negative half: a write OUTSIDE the worktree (the user's global CC
-    /// config is the real-world case) still blocks on a card.
     #[tokio::test]
     async fn prompt_renders_card_for_out_of_worktree_write() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -5341,9 +4804,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A card the engine withdraws is not a user decision. A new message or an
-    /// idling session used to reach the blocked agent as "User denied", so it
-    /// abandoned an approach nobody had rejected.
     #[tokio::test]
     async fn a_withdrawn_card_never_tells_the_agent_the_user_denied() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -5378,8 +4838,6 @@ mod tests {
                 })
             };
             await_canonical_request(&pending).await;
-            // The request event lands after registration, so wait for it
-            // before sweeping, as a real follow-up would.
             while card_count(&pool, thread_id).await == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -5414,7 +4872,6 @@ mod tests {
         }
     }
 
-    /// Spin until the canonical entry lands, then hand back its request_id.
     async fn await_canonical_request(pending: &Mutex<PermissionState>) -> String {
         loop {
             let id = {
@@ -5428,8 +4885,6 @@ mod tests {
         }
     }
 
-    /// Record "Allow for this thread" of `pattern` on `thread_id`, the row a
-    /// card's session pick stores.
     async fn allow_for_thread(bus: &EventBus, thread_id: Uuid, pattern: &str) {
         tool_grants::grant_for_thread(
             bus,
@@ -5443,8 +4898,6 @@ mod tests {
         .expect("thread grant recorded");
     }
 
-    /// Persist one request + resolution pair the way the MCP consent endpoint
-    /// did before *tool grants*, so the upgrade import has something to read.
     async fn seed_resolved_permission(
         bus: &EventBus,
         thread_id: Uuid,
@@ -5482,9 +4935,6 @@ mod tests {
         }
     }
 
-    /// The upgrade case: an "Allow for this thread" given before *tool grants*
-    /// lives only in its resolution event. The import turns it into a row, so
-    /// a FRESH `PermissionState` (what a restart leaves) still skips the card.
     #[tokio::test]
     async fn an_old_session_allow_survives_the_upgrade() {
         use crate::engine::thread_events::AllowScope;
@@ -5504,7 +4954,6 @@ mod tests {
         )
         .await;
 
-        // Fresh state: no in-memory entry survives an engine restart.
         let pending = Arc::new(Mutex::new(PermissionState::default()));
         let workspace = tempfile::tempdir().expect("tempdir");
 
@@ -5521,8 +4970,6 @@ mod tests {
                 CodingAgentPermissionInput {
                     thread_id,
                     tool_use_id: "i-after-restart".into(),
-                    // Same first token as the grant, different command — the
-                    // session pattern is `Bash(git:*)`.
                     tool_name: "Bash".into(),
                     input: serde_json::json!({ "command": "git commit -m wip" }),
                 },
@@ -5543,9 +4990,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The import keeps the pattern the card stamped, not a re-derivation. A
-    /// trusted script's path pattern needed trust to derive, and trust is not
-    /// known at import time (ADR 0571).
     #[tokio::test]
     async fn the_import_keeps_the_stamped_session_pattern() {
         use crate::engine::thread_events::AllowScope;
@@ -5596,8 +5040,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The import must be narrow: an Allow once (no scope) and a Deny are NOT
-    /// grants, so a fresh state must still render a card for them.
     #[tokio::test]
     async fn allow_once_and_deny_do_not_import() {
         use crate::engine::thread_events::AllowScope;
@@ -5606,7 +5048,6 @@ mod tests {
         let (bus, _rx) = EventBus::new(pool.clone());
         let thread_id = Uuid::new_v4();
         seed_cc_thread(&bus, thread_id).await;
-        // Allow-once: allowed, but no scope.
         seed_resolved_permission(
             &bus,
             thread_id,
@@ -5617,8 +5058,6 @@ mod tests {
             None,
         )
         .await;
-        // Denied WITH a session scope — the endpoint never writes this pair,
-        // but the filter must reject it on `allowed` regardless.
         seed_resolved_permission(
             &bus,
             thread_id,
@@ -5687,7 +5126,6 @@ mod tests {
     #[test]
     fn gc_dead_entries_removes_orphans_with_no_receivers() {
         let mut state = PermissionState::default();
-        // A live entry — keep its receiver alive on the stack.
         let live_key: DedupKey = (Uuid::nil(), "Edit".into(), "{\"a\":1}".into());
         let live_entry = entry("req-live");
         let _live_rx = live_entry.tx.subscribe();
@@ -5696,7 +5134,6 @@ mod tests {
             .by_request_id
             .insert("req-live".into(), live_key.clone());
 
-        // A dead entry — no subscriber.
         let dead_key: DedupKey = (Uuid::nil(), "Edit".into(), "{\"b\":2}".into());
         state
             .by_dedup_key
@@ -5713,9 +5150,6 @@ mod tests {
         assert!(!state.by_request_id.contains_key("req-dead"), "dead swept");
     }
 
-    /// The Codex approval bridge and Claude Code's MCP prompt refuse a
-    /// command while the agent's own question is open. The answer closes
-    /// the question and lets the command through (ADR 0803).
     #[tokio::test]
     async fn a_prompt_beside_an_open_question_is_refused() {
         use crate::engine::question_park_sql::OPEN_QUESTION_TOOL_REFUSAL;
@@ -5745,6 +5179,7 @@ mod tests {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         })
         .await;
         let pending = Mutex::new(PermissionState::default());

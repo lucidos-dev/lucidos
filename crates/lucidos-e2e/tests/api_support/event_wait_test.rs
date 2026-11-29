@@ -775,3 +775,238 @@ async fn an_agent_can_stand_down_by_event_type_without_touching_the_rest() {
     let delivered = await_event_row(&pool, thread_id, "EventWaitDelivered", 25).await;
     assert_eq!(delivered["event_type"], unrelated.as_str());
 }
+
+#[tokio::test]
+async fn a_root_waits_for_cards_in_sub_threads_spawned_after_arming() {
+    use super::lucidos_cli_test::lucidos_cmd;
+    use crate::support::seed_cc_thread_summary;
+    use serde_json::{json, Value};
+
+    let pool = sqlx::PgPool::connect(&db_url()).await.unwrap();
+    let client = user_client().await;
+    let base = base_url();
+    let relay = "SubThreadCardOpened";
+    // This registration goes through the Lucidos Agent's await_event tool.
+    let root = subscribe_a_thread(&pool, relay, "card-relay-root").await;
+
+    let spawn = |parent: Uuid| {
+        let client = client.clone();
+        let base = base.clone();
+        let pool = pool.clone();
+        async move {
+            let marker = unique_marker("card-relay-child");
+            client
+                .post(format!("{base}/api/v1/chat/stream"))
+                .json(&json!({
+                    "message": marker,
+                    "mode": "agent",
+                    "parent_thread_id": parent,
+                    "wake_mode": "no-wake",
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let row = poll_thread_summary_by_marker(&pool, &marker, 15).await;
+            assert_eq!(row.parent_thread_id, Some(parent));
+            await_event_row(&pool, row.thread_id, "ResponseGenerated", 25).await;
+            row.thread_id
+        }
+    };
+    let parent = spawn(root).await;
+    let source = spawn(parent).await;
+
+    let question = tokio::spawn({
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client
+                .post(format!("{base}/api/v1/internal/ask-user-question"))
+                .json(&json!({
+                    "thread_id": source,
+                    "tool_use_id": "card-relay-question",
+                    "session_id": "card-relay-session",
+                    "questions": [{
+                        "question": "Which option?",
+                        "header": "Choice",
+                        "multiSelect": false,
+                        "options": [
+                            {"label": "First", "description": ""},
+                            {"label": "Second", "description": ""}
+                        ]
+                    }]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+        }
+    });
+    let asked = await_event_row(&pool, source, "UserQuestionAsked", 25).await;
+    let delivered = await_event_row(&pool, root, "EventWaitDelivered", 25).await;
+    assert_eq!(delivered["event_type"], relay);
+    await_event_row(&pool, root, "PromptInjected", 25).await;
+    assert_eq!(count_events(&pool, parent, "EventWaitDelivered").await, 0);
+    assert_eq!(count_events(&pool, parent, "PromptInjected").await, 0);
+    assert_eq!(count_events(&pool, root, relay).await, 0);
+
+    // Re-arming through the CLI reports the same still-open source card and
+    // leaves the wait available for the next opening.
+    let root_arg = root.to_string();
+    let condition = json!({"ancestor_thread_id": root}).to_string();
+    let output = tokio::task::spawn_blocking(move || {
+        lucidos_cmd()
+            .env("LUCIDOS_THREAD_ID", root_arg)
+            .args([
+                "await-event",
+                "--on",
+                relay,
+                "--condition",
+                &condition,
+                "--timeout-secs",
+                "300",
+                "--reason",
+                "the next sub-thread card",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let registration: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let cards = registration["pending_cards"]["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["child_thread_id"], parent.to_string());
+    assert_eq!(cards[0]["source_thread_id"], source.to_string());
+    assert_eq!(cards[0]["card_kind"], "question");
+    assert_eq!(cards[0].as_object().unwrap().len(), 5);
+    assert_eq!(count_events(&pool, root, "EventWaitDelivered").await, 1);
+
+    client
+        .post(format!("{base}/api/v1/threads/{source}/answer-question"))
+        .json(&json!({
+            "tool_use_id": asked["tool_use_id"],
+            "answer": {"kind": "Selected", "option_id": "opt-0"},
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let answer: Value = question.await.unwrap().json().await.unwrap();
+    assert_eq!(answer["answers"]["Which option?"], "First");
+
+    let wait_id = registration["pending_cards"]["wait_id"].as_str().unwrap();
+    let refreshed_page: Value = client
+        .get(format!(
+            "{base}/api/v1/threads/{root}/event-waits/{wait_id}/pending-cards?after=0"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refreshed_page["cards"], json!([]));
+    let another_thread_page = client
+        .get(format!(
+            "{base}/api/v1/threads/{parent}/event-waits/{wait_id}/pending-cards?after=0"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(another_thread_page.status(), 404);
+
+    let forged = client
+        .post(format!("{base}/api/v1/events/emit"))
+        .json(&json!({
+            "event_type": relay,
+            "payload": {"ancestor_thread_id": root, "source_thread_id": source},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 400);
+    assert_eq!(count_events(&pool, root, "EventWaitDelivered").await, 1);
+
+    let permission_source = Uuid::new_v4();
+    seed_cc_thread_summary(&pool, permission_source, "running").await;
+    sqlx::query(
+        "UPDATE thread_summaries SET parent_thread_id = $2, wake_mode = 'no-wake' \
+         WHERE thread_id = $1",
+    )
+    .bind(permission_source)
+    .bind(parent)
+    .execute(&pool)
+    .await
+    .expect("link the coding-agent sub-thread");
+    let mut permission = tokio::spawn({
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client
+                .post(format!("{base}/api/v1/internal/permission-prompt"))
+                .json(&json!({
+                    "thread_id": permission_source,
+                    "tool_use_id": "card-relay-permission",
+                    "tool_name": "mcp__card_relay_fixture__request",
+                    "input": {}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+        }
+    });
+    let request = tokio::select! {
+        request = await_event_row(&pool, permission_source, "CodingAgentPermissionRequest", 25) => request,
+        early = &mut permission => {
+            let body = early.unwrap().json::<Value>().await.unwrap();
+            panic!("permission returned before the card was opened: {body}");
+        }
+    };
+    await_event_count(&pool, root, "EventWaitDelivered", 2, 25).await;
+    let page: Value = client
+        .post(format!("{base}/api/v1/threads/{root}/event-waits"))
+        .json(&json!({
+            "on": [{"event_type": relay, "condition": {"card_kind": "permission-request"}}],
+            "timeout_secs": 300,
+            "reason": "a sub-thread permission request",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cards = page["pending_cards"]["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["source_thread_id"], permission_source.to_string());
+    assert_eq!(cards[0]["card_kind"], "permission-request");
+
+    client
+        .post(format!("{base}/api/v1/mcp/consent"))
+        .json(&json!({"request_id": request["request_id"], "allowed": false}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        permission.await.unwrap().json::<Value>().await.unwrap()["allowed"],
+        false
+    );
+    assert_eq!(count_events(&pool, parent, "EventWaitDelivered").await, 0);
+}

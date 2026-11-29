@@ -23,8 +23,7 @@ import {
   type ManageRefusal,
 } from '../../store/actions/remoteGatewayManage';
 import type { Loadable } from '../../store/types';
-import { REMOTE_GATEWAY } from '../../utils/basePath';
-import { ManageNotGranted, remoteSectionTitle } from './remoteGatewaySections';
+import { ManageRefused, remoteSectionTitle } from './remoteGatewaySections';
 
 function pickableUsers(gateway: string | null): GatewayUser[] | null {
   if (gateway === null) return isTeamGateway.value ? gatewayUserRows(gatewayUsers.value) : null;
@@ -111,9 +110,7 @@ export function UsersSection({ gateway }: { gateway: string | null }) {
   if (data === NO_GATEWAY) {
     return <div class="empty-state">Users live on the workspace gateway, and this engine runs without one.</div>;
   }
-  if (isManageRefusal(data) && data.refused === 'too-old') return null;
   const title = remoteSectionTitle(gateway, 'Users');
-  const refused = isManageRefusal(data);
   const loaded = data !== null && !isManageRefusal(data) ? data : null;
   return (
     <div class="settings-section users-section">
@@ -131,7 +128,7 @@ export function UsersSection({ gateway }: { gateway: string | null }) {
           </p>
         </Explainer>
       </div>
-      {refused && gateway !== null ? <ManageNotGranted gateway={gateway} /> : (
+      {isManageRefusal(data) && gateway !== null ? <ManageRefused gateway={gateway} refusal={data} /> : (
         <div class="list-rows">
           {list.status === 'failed' && <LoadableError noun={gateway === null ? 'users' : `users on ${gateway}`} error={list.error} />}
           <LoadingFade
@@ -166,11 +163,3 @@ export function UsersSection({ gateway }: { gateway: string | null }) {
   );
 }
 
-export function UsersPage() {
-  return (
-    <>
-      {REMOTE_GATEWAY !== null && <UsersSection gateway={REMOTE_GATEWAY} />}
-      <UsersSection gateway={null} />
-    </>
-  );
-}

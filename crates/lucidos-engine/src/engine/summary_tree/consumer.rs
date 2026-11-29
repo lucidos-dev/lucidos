@@ -1,4 +1,4 @@
-//! The bus consumer that runs the compactor for a Tree workspace and keeps its
+//! INVARIANT: The bus consumer that runs the compactor for a Tree workspace and keeps its
 //! queue current.
 //!
 //! A thread event that can change a thread's log marks that thread dirty. A
@@ -25,12 +25,8 @@ use crate::engine::thread_events::MessageOrigin;
 use crate::engine::{ContextPurpose, LucidosEngine};
 use crate::scheduler::notifications::SettingsPage;
 
-/// Run the compactor while the workspace is on the Tree memory module. It
-/// starts at boot when `memory_module` reads `tree`, and starts, pauses or
-/// resumes when the preference changes. A Classic workspace, or one that never
-/// chose, makes no compactor call beyond the few in flight when it paused.
 pub fn spawn(engine: Arc<LucidosEngine>) {
-    // Subscribe before reading the preference, so a change landing in between
+    // INVARIANT: Subscribe before reading the preference, so a change landing in between
     // is not missed.
     let (rx, replay) = LagReplay::subscribe(&engine.event_bus, ReplayScope::Workspace, None);
     tokio::spawn(async move {
@@ -55,12 +51,10 @@ fn start(engine: &Arc<LucidosEngine>, starter: Option<MessageOrigin>) -> Arc<Com
     compactor
 }
 
-/// Whether `key` picks the compactor's model or its reasoning effort.
 fn is_compactor_model_pref(key: &str) -> bool {
     key == SUMMARY_COMPACTION_PREFS.model.key() || key == SUMMARY_COMPACTION_PREFS.reasoning.key()
 }
 
-/// Whether an event switches the module, and to which.
 pub(super) fn switched_to(emitted: &EmittedEvent) -> Option<MemoryModule> {
     match &emitted.typed {
         BusEvent::System(SystemEvent::PreferencesChanged { key, value, .. })
@@ -72,7 +66,6 @@ pub(super) fn switched_to(emitted: &EmittedEvent) -> Option<MemoryModule> {
     }
 }
 
-/// Who wrote the preference change in `emitted`.
 fn switch_actor(emitted: &EmittedEvent) -> Option<MessageOrigin> {
     match &emitted.typed {
         BusEvent::System(SystemEvent::PreferencesChanged { actor, .. }) => actor.clone(),
@@ -86,8 +79,6 @@ async fn listen(
     mut running: Option<Arc<Compactor>>,
     mut replay: LagReplay,
 ) {
-    // Hold announcements are durable too: replay a lag rather than dropping
-    // the one event that owns the provider's notification.
     while let Some(frames) = replay.read(rx.recv().await, engine.pool()).await {
         for emitted in frames {
             if let Some(module) = switched_to(&emitted) {
@@ -155,7 +146,7 @@ async fn listen(
     log_legacy!("[SummaryTree] Compactor event stream ended");
 }
 
-/// Start, pause or resume the compactor to match the module. One compactor
+/// INVARIANT: Start, pause or resume the compactor to match the module. One compactor
 /// serves the engine's lifetime, so a scope never has two drains.
 async fn switch(
     engine: &Arc<LucidosEngine>,
@@ -184,7 +175,6 @@ async fn switch(
     }
 }
 
-/// Clear the ready flag, announcing it only when it was set.
 pub(super) async fn clear_ready_flag(
     pool: &sqlx::PgPool,
     bus: &crate::engine::event_bus::EventBus,
@@ -202,7 +192,6 @@ pub(super) async fn clear_ready_flag(
     }
 }
 
-/// Tell the user the backfill paused at its cap, and where to continue it.
 async fn notify_cap_reached(engine: &LucidosEngine, spent_usd: f64, cap_usd: f64) {
     let page = SettingsPage::MEMORY;
     let message = format!(
@@ -230,8 +219,6 @@ async fn notify_cap_reached(engine: &LucidosEngine, spent_usd: f64, cap_usd: f64
     }
 }
 
-/// Tell the user the compactor's model has not answered for a long while,
-/// and where to pick another.
 async fn notify_model_down(engine: &LucidosEngine, model: &str) {
     let page = SettingsPage::MEMORY;
     let message = format!(
@@ -263,8 +250,6 @@ struct EngineDeps(Arc<LucidosEngine>);
 
 #[async_trait::async_trait]
 impl CompactorDeps for EngineDeps {
-    /// The router, with the compactor's model and attempt cap pinned, so any
-    /// configured backend serves it.
     async fn model(&self) -> Result<CompactionModel, String> {
         let call = self.0.aux_call(ContextPurpose::SummaryCompaction).await;
         let configured = self.0.configured_provider_kinds();

@@ -1,15 +1,3 @@
-//! The *card hold*: while a card is open, no turn starts on its thread
-//! (ADR 0803). Wakes that come due meanwhile wait, and the card's first close
-//! hands them over.
-//!
-//! - An event-wait delivery keeps its unread anchor, and re-enters here.
-//! - A child report to a coding-agent parent is filed, and the agent is asked
-//!   to read the reports.
-//! - A pending successor session starts.
-//!
-//! A turn-end nudge is not replayed. Its proposal hold stays on the Not ready
-//! strip, where the owner can press it, and the next turn end recomputes it.
-
 use std::sync::Arc;
 
 use uuid::Uuid;
@@ -20,9 +8,6 @@ use super::LucidosEngine;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The posted card that the event at `closing` closed, by its sequence. It was
-/// open just before `closing` and is closed now, so a later close of the same
-/// card finds nothing and releases nothing twice.
 static CLOSED_CARD_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT c.sequence FROM events c \
@@ -33,14 +18,12 @@ static CLOSED_CARD_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|
     )
 });
 
-/// The agent permission prompt a resolution at `closing` closed.
 const RESOLVED_PROMPT_SQL: &str = "SELECT p.sequence FROM events p, events r \
      WHERE r.aggregate_id = $1 AND r.sequence = $2 AND p.aggregate_id = $1 \
        AND p.sequence < $2 AND p.payload->>'request_id' = r.payload->>'request_id' \
        AND p.payload ? 'request_id' \
      ORDER BY p.sequence LIMIT 1";
 
-/// The sequence the card closed by `event` at `closing` was posted at.
 async fn closed_card_posted_at(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -59,7 +42,6 @@ async fn closed_card_posted_at(
         .await
 }
 
-/// Hand over the wakes the card closed by `event` held.
 pub async fn release_held_wakes(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -74,9 +56,6 @@ pub async fn release_held_wakes(
     hand_over_held_wakes(engine, thread_id, since).await
 }
 
-/// The last turn start on `thread_id` before sequence `before`. A wake after
-/// it may have waited behind an earlier card or an input gate, so it is
-/// still owed.
 async fn last_turn_start_before(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -93,10 +72,6 @@ async fn last_turn_start_before(
     .await
 }
 
-/// Hand over what came due on `thread_id` since sequence `since`, once no
-/// hold stands: a card's close and a Resume both end here. Does nothing
-/// while a Stop, a hold or an open card stands, whose own end runs this
-/// again.
 pub async fn hand_over_held_wakes(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -122,8 +97,6 @@ pub async fn hand_over_held_wakes(
     Ok(())
 }
 
-/// Whether a child reported or completed on `thread_id` after sequence
-/// `since`.
 async fn reports_filed_since(
     engine: &LucidosEngine,
     thread_id: Uuid,

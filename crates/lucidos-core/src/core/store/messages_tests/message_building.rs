@@ -920,3 +920,39 @@ fn a_user_only_message_during_a_turn_follows_its_reply() {
         ]
     );
 }
+
+#[test]
+fn terminal_events_render_as_one_line_notes() {
+    let events = vec![
+        make_event(
+            "TerminalOpened",
+            json!({ "terminal_id": "22222222-2222-4222-8222-222222222222" }),
+            0,
+        ),
+        make_event(
+            "TerminalCommandSuggested",
+            json!({ "suggestion_id": "33333333-3333-4333-8333-333333333333", "command": "claude /login" }),
+            1,
+        ),
+        make_event(
+            "TerminalExited",
+            json!({
+                "terminal_id": "22222222-2222-4222-8222-222222222222",
+                "cause": "exited",
+                "exit_code": 0,
+                "duration_secs": 12
+            }),
+            2,
+        ),
+    ];
+    let notes: Vec<String> = build_session_messages(&events)
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert!(notes
+        .iter()
+        .all(|note| note.starts_with("[TERMINAL]") && !note.contains('\n')));
+    assert!(notes[1].contains("`claude /login`"));
+    assert!(notes[2].contains("exited, exit code 0"));
+}

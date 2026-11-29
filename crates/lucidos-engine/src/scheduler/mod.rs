@@ -1,15 +1,3 @@
-//! Scheduler module for Lucidos periodic triggers
-//!
-//! Provides two categories of triggers:
-//! - **System triggers**: Silent/internal (session summaries, maintenance)
-//! - **User triggers**: Visible (morning brief, scheduled research)
-//!
-//! ## Reliability Features
-//! - JoinHandle tracking for spawned tasks
-//! - Automatic crash detection and task restart
-//! - Panic-safe task execution
-//! - Fresh task data fetch on each execution
-
 pub mod cut_fires;
 pub(crate) mod notification_plain_text;
 pub mod notifications;
@@ -46,73 +34,31 @@ use tokio::sync::RwLock;
 use tokio_cron_scheduler::{Job, JobScheduler};
 use tokio_util::sync::CancellationToken;
 
-/// Grace period for missed task execution (applies to both startup catch-up and late wake)
 const MISSED_TASK_GRACE_MINUTES: i64 = 60;
 
-/// Days of `last_seen_at` inactivity after which a push-enabled device gets
-/// auto-disabled. Tuned to skip biweekly-use devices while catching obvious
-/// PWA-reinstall ghosts.
 const STALE_DEVICE_DAYS: i64 = 30;
 
-/// Days after which a device never seen past its first day is removed (see
-/// `DeviceStore::remove_one_off`). Long enough that a device used again within
-/// a week keeps its per-device preferences.
 const ONE_OFF_DEVICE_DAYS: i32 = 7;
 
 pub(crate) use crate::engine::trigger_context::trigger_id_to_uuid;
 
-/// Tracks how many user tasks are executing concurrently. Incremented /
-/// decremented by the Thread Queue executor around each trigger run
-/// (`engine::thread_queue::executor`); the scheduler reads it for the
-/// shutdown drain wait. Informational — capacity enforcement lives in the
-/// Thread Queue's own accounting.
 pub(crate) static ACTIVE_TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// What the trigger matcher is handed for one event: a live frame through
-/// [`trigger_dispatch`], or a stored row through [`stored_trigger_dispatch`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriggerDispatch {
     pub event_type: String,
-    /// The *matchable payload*: the same view the event-wait dispatcher
+    /// INVARIANT: The *matchable payload*: the same view the event-wait dispatcher
     /// matches against, so one `condition` cannot mean different things to a
     /// trigger and to a wait. That parity is what `core::event_subscription`
     /// exists to hold, and it is what makes `thread_id` a usable `on_event:`
     /// filter.
     pub(crate) payload: serde_json::Value,
-    /// The depth to dispatch at, so `MAX_EVENT_TRIGGER_DEPTH` engages.
+    /// INVARIANT: The depth to dispatch at, so `MAX_EVENT_TRIGGER_DEPTH` engages.
     pub(crate) depth: u32,
-    /// Which trigger's fire emitted this, so the matcher can drop it from the
-    /// matches.
     pub(crate) emitting_trigger_id: Option<String>,
-    /// The thread the firing event lives on. `None` for a system frame or a
-    /// domain event, which belong to no thread.
     pub(crate) origin_thread_id: Option<uuid::Uuid>,
 }
 
-/// Decide what one bus event gives the trigger matcher, or `None` when it is
-/// not a trigger carrier.
-///
-/// Thread events are gated by a **blocklist**
-/// (`core::event_subscription::is_subscribable`): a workspace can `on_event:` any
-/// persisted `ThreadEvent` by default, and new lifecycle and per-action
-/// variants are triggerable automatically. High-cardinality per-action
-/// variants flow through, scoped by `condition:` filters.
-///
-/// System frames are gated by an **allowlist**,
-/// `core::event_subscription::is_subscribable_system_event`: a domain event,
-/// plus any persisted frame (ADR 0113). The event-wait dispatcher offers from
-/// that same function, which is what invariant I8 requires.
-///
-/// **The depth is the emitting task's, never zero by assumption.** An event
-/// emitted inside a trigger fire is one link along that fire's chain.
-/// Dispatching it at zero disengaged `MAX_EVENT_TRIGGER_DEPTH` for the whole
-/// `BusEvent::Thread` carrier. A trigger subscribed to an event its own run
-/// emits then re-fired without bound. `EmittedEvent::trigger_chain_depth`
-/// answers it, the same function the stored row is written from.
-///
-/// **The emitting trigger comes off the frame, in every arm.** The cap above
-/// only ends that chain after three fires. Naming the trigger lets the matcher
-/// drop it outright, so it is never woken by its own fire.
 pub fn trigger_dispatch(
     emitted: &crate::engine::event_bus::EmittedEvent,
 ) -> Option<TriggerDispatch> {
@@ -120,7 +66,7 @@ pub fn trigger_dispatch(
         is_subscribable, is_subscribable_system_event, matchable_system_payload,
         matchable_thread_payload,
     };
-    use crate::engine::event_bus::BusEvent;
+    use crate::engine::event_bus::{BusEvent, SystemEvent};
 
     let (event_type, payload, origin_thread_id) = match &emitted.typed {
         BusEvent::Thread {
@@ -137,13 +83,16 @@ pub fn trigger_dispatch(
                 Some(*thread_id),
             )
         }
-        // The stored name and the stored payload, so a `condition` reads the
-        // same fields live and on replay.
-        BusEvent::System(se) if is_subscribable_system_event(se) => (
-            se.stored_event_type().to_string(),
-            matchable_system_payload(se),
-            None,
-        ),
+        BusEvent::System(se)
+            if is_subscribable_system_event(se)
+                && se.stored_event_type() != SystemEvent::SUB_THREAD_CARD_OPENED =>
+        {
+            (
+                se.stored_event_type().to_string(),
+                matchable_system_payload(se),
+                None,
+            )
+        }
         BusEvent::System(_) => return None,
     };
     Some(TriggerDispatch {
@@ -155,7 +104,6 @@ pub fn trigger_dispatch(
     })
 }
 
-/// One events row, as a lag replay reads it for the trigger matcher.
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredTriggerCarrier {
     pub(crate) id: uuid::Uuid,
@@ -167,12 +115,6 @@ pub(crate) struct StoredTriggerCarrier {
     pub(crate) emitting_trigger_id: Option<String>,
 }
 
-/// [`trigger_dispatch`] for a stored row, so a lag replay hands the matcher
-/// what the live frame did. `None` when the name is not a trigger carrier.
-///
-/// The row holds every input: the stored payload is what the live matchable
-/// payload is built from, and the two provenance columns are what the frame
-/// carried. The gate is the name-level form of the live one.
 pub(crate) fn stored_trigger_dispatch(row: &StoredTriggerCarrier) -> Option<TriggerDispatch> {
     use crate::core::event_subscription::{
         matchable_payload, validate_subscribable_event_type, SubscriptionSurface,
@@ -191,8 +133,6 @@ pub(crate) fn stored_trigger_dispatch(row: &StoredTriggerCarrier) -> Option<Trig
     })
 }
 
-/// Fold every trigger-group lifecycle event into the registry it describes.
-/// Boot and a lagged subscriber both rebuild the registry from this.
 pub(crate) async fn load_trigger_groups(
     pool: &PgPool,
 ) -> Result<TriggerGroupProjection, sqlx::Error> {
@@ -223,32 +163,23 @@ pub(crate) async fn load_trigger_groups(
     ))
 }
 
-/// Manages all triggers in Lucidos
 pub struct SchedulerManager {
     scheduler: JobScheduler,
     engine: SharedEngine,
     pool: PgPool,
-    /// Track spawned task handles for lifecycle management
-    /// Key: task_id, Value: JoinHandle and metadata
     tracked_tasks: Arc<RwLock<HashMap<uuid::Uuid, TrackedTask>>>,
-    /// Cancel token of the running backup loop (so we can stop or replace it).
+    /// INVARIANT: Cancel token of the running backup loop (so we can stop or replace it).
     /// Shared (`Arc<Mutex>`) so the EventBus subscriber task can re-arm the loop
     /// without owning `&mut self`, on a `timezone` change or an agent/HTTP
     /// backup-pref write. Only ever held briefly (take/store a token), never
     /// across an `.await`.
     backup_runner: BackupRunner,
-    /// In-memory trigger configs, rebuilt from events on startup and kept
-    /// up-to-date via EventBus subscription. Source of truth for trigger
-    /// listing — replaces DB queries to trigger_crons table.
     trigger_configs: Arc<std::sync::RwLock<HashMap<String, TriggerConfig>>>,
-    /// In-memory trigger groups, rebuilt from events on startup and kept
-    /// up-to-date via EventBus subscription. Source of truth for the panel's
-    /// "Group" sections.
     trigger_groups: Arc<std::sync::RwLock<TriggerGroupProjection>>,
 }
 
 impl SchedulerManager {
-    /// Create a new scheduler manager.
+    /// INVARIANT: Create a new scheduler manager.
     /// `trigger_configs` is a shared Arc that the engine also holds, so both
     /// the scheduler and engine tools see the same in-memory trigger state.
     pub async fn new(
@@ -257,7 +188,6 @@ impl SchedulerManager {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let scheduler = JobScheduler::new().await?;
 
-        // Share the same trigger_configs Arc as the engine
         let trigger_configs = engine.trigger_configs.clone();
         let trigger_groups = engine.trigger_groups.clone();
 
@@ -272,30 +202,22 @@ impl SchedulerManager {
         })
     }
 
-    /// Start the scheduler and register all tasks
     pub async fn start(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Register system tasks (hardcoded)
         self.register_system_tasks().await?;
 
-        // Migrate legacy trigger_crons table to events (idempotent)
         self.migrate_db_triggers_to_events().await?;
 
-        // Replay trigger lifecycle events to rebuild in-memory state
         self.replay_triggers_from_events().await?;
 
         cut_fires::settle_cut_trigger_fires(&self.engine, &self.pool).await;
 
-        // Name any replayed schedule that can never fire. Create and update
+        // INVARIANT: Name any replayed schedule that can never fire. Create and update
         // reject those now, so these are triggers stored before the guard
         // existed: they keep their config and stay registered (the runner exits
         // cleanly on "no more occurrences"), but they would otherwise sit in the
         // panel looking healthy while doing nothing forever.
         self.warn_on_dead_schedules();
 
-        // Rebuild the on-disk trigger.toml projection from the replayed set
-        // (derived read-model — ADR 0019): ensure it's git-ignored, write every
-        // current definition, and prune orphans from renames/deletes that
-        // happened while the engine was down. Best-effort (logs on failure).
         {
             let ws = self.engine.workspace_path().to_path_buf();
             let configs: Vec<crate::triggers::TriggerConfig> = self
@@ -313,31 +235,22 @@ impl SchedulerManager {
             .ok();
         }
 
-        // Replay trigger-group lifecycle events into the parallel registry.
-        // Groups don't schedule anything, but the panel reads this registry to
-        // render the collapsible sections.
         self.replay_trigger_groups_from_events().await;
 
-        // Fix stale placeholder trigger prompts (one-time, idempotent)
         self.migrate_stale_trigger_prompts().await;
 
-        // Register all enabled triggers from in-memory state
         self.register_triggers_from_configs().await?;
 
-        // Subscribe to EventBus for live trigger CRUD updates
         self.start_trigger_event_subscriber();
 
-        // Load backup schedule from preferences (if any)
         self.load_backup_schedule().await;
 
-        // Start the scheduler
         self.scheduler.start().await?;
         log_legacy!("[Scheduler] Started");
 
         Ok(())
     }
 
-    /// Register all system tasks
     async fn register_system_tasks(
         &mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -371,7 +284,7 @@ impl SchedulerManager {
         self.scheduler.add(health_job).await?;
         log_legacy!("[Scheduler] Registered system task: task_health_monitor");
 
-        // Daily 03:00 UTC: disable push on devices not seen in 30 days. UTC
+        // INVARIANT: Daily 03:00 UTC: disable push on devices not seen in 30 days. UTC
         // because `Job::new_async` schedules there, and a staleness sweep needs
         // no local hour (unlike the backup job below). Catches phantom
         // subscriptions left behind by PWA reinstalls whose Apple/Google
@@ -395,14 +308,12 @@ impl SchedulerManager {
             ONE_OFF_DEVICE_DAYS
         );
 
-        // Also run once at startup so accumulated rows get caught right after
+        // INVARIANT: Also run once at startup so accumulated rows get caught right after
         // deploy without waiting for the first 03:00 tick. Awaited inline (not
         // spawned) so a shutdown mid-prune cannot emit Device* events into a
         // tearing-down EventBus. The work is bounded by the rows it matches.
         prune_devices(&self.pool, &self.engine.event_bus).await;
 
-        // Daily 03:10 UTC: drop expired webhook delivery records. Ten minutes
-        // after the device sweep so two DELETE-heavy jobs do not share a tick.
         let pool_deliveries = self.pool.clone();
         let deliveries_job = Job::new_async("0 10 3 * * *", move |_uuid, _lock| {
             let pool = pool_deliveries.clone();
@@ -438,8 +349,6 @@ impl SchedulerManager {
                 .await;
         });
 
-        // Probe the public webhook path, so an ingress that stopped carrying
-        // deliveries is reported rather than silently dropping them.
         let engine_ingress = self.engine.clone();
         let pool_ingress = self.pool.clone();
         let ingress_job = Job::new_async(WEBHOOK_INGRESS_CRON, move |_uuid, _lock| {
@@ -455,7 +364,7 @@ impl SchedulerManager {
             WEBHOOK_INGRESS_CRON
         );
 
-        // Read what each hook did with the deliveries that DID arrive. Its own
+        // INVARIANT: Read what each hook did with the deliveries that DID arrive. Its own
         // job rather than a step inside the ingress check, because that one
         // stops when no webhook is enabled. That is the very state a disabled
         // hook still taking deliveries is in.
@@ -474,7 +383,7 @@ impl SchedulerManager {
             WEBHOOK_REFUSAL_CRON
         );
 
-        // A sweep, not a timer per gate, so a restart loses no escalation.
+        // INVARIANT: A sweep, not a timer per gate, so a restart loses no escalation.
         let engine_gates = self.engine.clone();
         let gate_job = Job::new_async(
             crate::engine::thread_users::GATE_ESCALATION_CRON,
@@ -529,7 +438,6 @@ impl SchedulerManager {
 
         use crate::engine::trigger_writes::TriggerWrite;
 
-        // Check if trigger_crons table exists
         let table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM information_schema.tables
@@ -543,7 +451,6 @@ impl SchedulerManager {
             return Ok(());
         }
 
-        // Check if TriggerCreated events already exist (idempotency)
         let event_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM events WHERE event_type = 'TriggerCreated' AND aggregate = 'trigger'"
         )
@@ -555,7 +462,6 @@ impl SchedulerManager {
             return Ok(());
         }
 
-        // Read all rows from legacy table
         let rows = sqlx::query_as::<_, (uuid::Uuid, String, String, Option<serde_json::Value>, serde_json::Value, String, bool, Option<chrono::DateTime<chrono::Utc>>)>(
             "SELECT id, name, skill_id, args, cron_expressions, timezone, enabled, last_run FROM trigger_crons ORDER BY created_at ASC"
         )
@@ -589,7 +495,6 @@ impl SchedulerManager {
                 )
                 .await;
 
-            // If the row was disabled, also record the pause.
             if !enabled {
                 self.engine
                     .emit_trigger_write_or_log(
@@ -612,7 +517,7 @@ impl SchedulerManager {
         Ok(())
     }
 
-    /// Replay trigger lifecycle events from the events table to rebuild in-memory state.
+    /// INVARIANT: Replay trigger lifecycle events from the events table to rebuild in-memory state.
     ///
     /// A failed read aborts startup. Read as empty, it would run the session
     /// with no triggers and prune every `trigger.toml` in the rebuild after it.
@@ -658,7 +563,6 @@ impl SchedulerManager {
         Ok(())
     }
 
-    /// Merge persisted trigger groups; a failed read preserves current state.
     async fn replay_trigger_groups_from_events(&self) {
         let groups = load_trigger_groups(&self.pool).await.unwrap_or_else(|e| {
             log_legacy!("[Scheduler] Failed to replay trigger_group events: {}", e);
@@ -726,7 +630,7 @@ impl SchedulerManager {
                     "run": serde_json::to_value(&new_run).unwrap(),
                 });
 
-                // The chokepoint persists the event AND applies it to the
+                // INVARIANT: The chokepoint persists the event AND applies it to the
                 // registry, which this migration needs doubly: it runs before
                 // the subscriber starts, so nothing else would.
                 if let Err(e) = self
@@ -759,11 +663,6 @@ impl SchedulerManager {
         }
     }
 
-    /// Log one warning per replayed trigger whose cron schedule can never fire.
-    ///
-    /// Covers paused triggers too, which is why it does not live in
-    /// `register_trigger_from_config`: registration skips them, and a paused
-    /// trigger with a dead schedule is exactly as broken as an active one.
     fn warn_on_dead_schedules(&self) {
         let configs = self.trigger_configs.read().unwrap();
         for config in configs.values() {
@@ -778,7 +677,6 @@ impl SchedulerManager {
         }
     }
 
-    /// Register all active (non-paused) triggers from in-memory configs with the cron scheduler.
     async fn register_triggers_from_configs(
         &mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -798,15 +696,12 @@ impl SchedulerManager {
         Ok(())
     }
 
-    /// Register a single trigger from its in-memory config.
     async fn register_trigger_from_config(
         &mut self,
         config: &TriggerConfig,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Generate a deterministic UUID from the trigger ID for tracking
         let task_id = trigger_id_to_uuid(&config.id);
 
-        // Check if already tracked
         if self.tracked_tasks.read().await.contains_key(&task_id) {
             return Ok(());
         }
@@ -829,9 +724,6 @@ impl SchedulerManager {
         Ok(())
     }
 
-    /// Start a background task that subscribes to EventBus for trigger lifecycle
-    /// events AND domain events (to fire event-based triggers). The work per
-    /// `recv` lives in [`bus_subscriber::BusSubscriber::step`].
     fn start_trigger_event_subscriber(&self) {
         let (mut rx, lag_replay) =
             LagReplay::subscribe(&self.engine.event_bus, ReplayScope::Workspace, None);
@@ -852,22 +744,16 @@ impl SchedulerManager {
         tokio::spawn(async move { while subscriber.step(rx.recv().await).await.is_continue() {} });
     }
 
-    /// List all trigger configs from in-memory state.
     pub fn list_trigger_configs(&self) -> Vec<TriggerConfig> {
         let configs = self.trigger_configs.read().unwrap();
         configs.values().cloned().collect()
     }
 
-    /// Get a specific trigger config by ID.
     pub fn get_trigger_config(&self, id: &str) -> Option<TriggerConfig> {
         let configs = self.trigger_configs.read().unwrap();
         configs.get(id).cloned()
     }
 
-    /// Load backup schedule from preferences on startup. Delegates to the shared
-    /// reload path so startup, a timezone change, and an agent/HTTP pref write
-    /// all arm the loop identically (in the user's timezone). Only this arm may
-    /// catch up a slot missed while the engine was down.
     async fn load_backup_schedule(&mut self) {
         reload_backup_schedule(
             &self.backup_runner,
@@ -878,7 +764,7 @@ impl SchedulerManager {
         .await;
     }
 
-    /// Set or clear the automatic backup schedule.
+    /// INVARIANT: Set or clear the automatic backup schedule.
     ///
     /// `cron`: A 6-field cron expression (e.g., "0 0 3 * * *" for daily at 3am),
     ///         or `None` to disable.
@@ -900,7 +786,6 @@ impl SchedulerManager {
 
         match cron {
             Some(expr) => {
-                // Validate cron expression before persisting
                 crate::scheduler::cron_rules::parse_standard_cron(expr)
                     .map_err(|e| format!("Invalid cron expression '{}': {}", expr, e))?;
 
@@ -918,7 +803,7 @@ impl SchedulerManager {
                 .await?;
             }
             None => {
-                // Disable schedule. The PROVIDER is still written: it is the
+                // INVARIANT: Disable schedule. The PROVIDER is still written: it is the
                 // configured destination, not a property of the cron, and the
                 // Backup page reads it back to know which provider it is
                 // talking about. Skipping it here made the destination
@@ -936,26 +821,14 @@ impl SchedulerManager {
         Ok(())
     }
 
-    /// Shutdown the scheduler gracefully.
-    ///
-    /// 1. Marks the engine shutting down, so no runner starts another fire
-    /// 2. Waits up to 60s for in-flight task executions to complete
-    /// 3. Aborts any remaining task handles
     pub async fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         log_legacy!("[Scheduler] Shutting down...");
 
-        // Normally already set by `begin_teardown`, so this matters only for a
-        // caller that shuts the scheduler down alone. Runners finish their
-        // current execution first.
         self.engine.mark_shutting_down();
-        // The backup loop reads the same flag, but the token wakes it now
-        // instead of on its next 30-second poll.
         stop_backup_runner(&self.backup_runner);
 
-        // Wait for in-flight task executions to complete (up to 60 seconds)
         let active = ACTIVE_TASK_COUNT.load(Ordering::Relaxed);
         if active > 0 {
-            // Log which tasks are still running
             {
                 let tracked = self.tracked_tasks.read().await;
                 let running: Vec<_> = tracked
@@ -987,7 +860,6 @@ impl SchedulerManager {
             }
         }
 
-        // Abort all tracked task handles (runners that are sleeping between executions)
         {
             let mut tracked = self.tracked_tasks.write().await;
             for (_, task) in tracked.drain() {
@@ -1001,14 +873,8 @@ impl SchedulerManager {
     }
 }
 
-/// Shared `Arc<Mutex>` holding the running backup loop's cancel token (or
-/// `None`). Aliased for the free backup-scheduling helpers below, which the
-/// methods and the EventBus subscriber both call.
 type BackupRunner = Arc<std::sync::Mutex<Option<CancellationToken>>>;
 
-/// Resolve the user's IANA timezone for backup scheduling, falling back to UTC.
-/// Mirrors `task_runner`'s per-trigger timezone handling so the backup cron
-/// fires at the configured wall-clock time in the user's timezone — not UTC.
 async fn backup_timezone(engine: &SharedEngine) -> chrono_tz::Tz {
     let tz = engine.user_timezone().await;
     if tz.is_empty() {
@@ -1023,7 +889,7 @@ async fn backup_timezone(engine: &SharedEngine) -> chrono_tz::Tz {
     })
 }
 
-/// The next UTC instant `schedule` fires at in `tz`, strictly after `after`.
+/// INVARIANT: The next UTC instant `schedule` fires at in `tz`, strictly after `after`.
 ///
 /// Pure, which is the point: it takes the clock as an argument, so the DST
 /// behaviour is assertable without waiting six months. `chrono_tz` resolves the
@@ -1049,12 +915,9 @@ fn next_backup_fire(
     .map(|t| t.with_timezone(&chrono::Utc))
 }
 
-/// Why the backup loop is armed. Only engine start may catch up a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackupArm {
-    /// The engine just started, so a slot may have passed while it was down.
     EngineStart,
-    /// The schedule, provider or timezone changed while the engine ran.
     Reload,
 }
 
@@ -1064,7 +927,7 @@ impl BackupArm {
     }
 }
 
-/// Whether engine start owes one backup for slots that passed while it was down.
+/// INVARIANT: Whether engine start owes one backup for slots that passed while it was down.
 ///
 /// A due slot after the floor means one backup, however many slots passed.
 /// With no floor there is nothing to measure from. A restore bounds it, so the
@@ -1081,8 +944,6 @@ fn backup_catch_up_due(
     next_backup_fire(schedule, tz, floor).is_some_and(|slot| slot <= now)
 }
 
-/// Run one backup now when engine start owes one. A floor that cannot be read
-/// runs nothing: a missed backup is better than a guessed one.
 async fn catch_up_missed_backup(
     engine: &SharedEngine,
     schedule: &cron::Schedule,
@@ -1109,7 +970,7 @@ async fn catch_up_missed_backup(
     run_scheduled_backup(engine.clone(), provider_id.to_string(), cancel).await;
 }
 
-/// Run the scheduled backup on `cron_expr`, resolving each fire through `tz` at
+/// INVARIANT: Run the scheduled backup on `cron_expr`, resolving each fire through `tz` at
 /// the moment it is computed.
 ///
 /// The idiom is `task_runner::run_task_loop`'s, deliberately: short polls rather
@@ -1157,14 +1018,6 @@ async fn run_backup_loop(
     }
 }
 
-/// Arm (or re-arm) the backup loop, in the user's timezone. Cancels any running
-/// loop first, so it is idempotent: calling it twice with the same schedule
-/// converges on exactly one runner.
-///
-/// Re-run at engine startup (`load_backup_schedule`) and on a `TimezoneSet` or
-/// backup-pref change (the EventBus subscriber), which is what picks up a
-/// changed ZONE. A changed OFFSET needs nothing, because the loop re-resolves
-/// every fire through `chrono_tz`. See [`next_backup_fire`].
 async fn arm_backup_runner(
     backup_runner: &BackupRunner,
     engine: &SharedEngine,
@@ -1175,7 +1028,7 @@ async fn arm_backup_runner(
     let schedule = crate::scheduler::cron_rules::parse_standard_cron(cron_expr)?;
     let tz = backup_timezone(engine).await;
 
-    // Swap under ONE guard. Two arms race here in practice: the preference
+    // INVARIANT: Swap under ONE guard. Two arms race here in practice: the preference
     // write emits `PreferencesChanged`, whose subscriber re-arms, while the
     // handler that wrote it arms too. Taking the lock twice lets the second
     // store overwrite the first token before anyone cancels it. That leaves a
@@ -1206,8 +1059,6 @@ async fn arm_backup_runner(
     Ok(())
 }
 
-/// Stop the backup loop if one is running (used when the schedule is disabled,
-/// no longer active, or about to be replaced).
 fn stop_backup_runner(backup_runner: &BackupRunner) {
     let prev = backup_runner.lock().unwrap().take();
     if let Some(cancel) = prev {
@@ -1216,13 +1067,6 @@ fn stop_backup_runner(backup_runner: &BackupRunner) {
     }
 }
 
-/// Re-read the persisted backup schedule + provider and (re-)arm the loop in
-/// the user's CURRENT timezone, or stop it when the schedule is disabled/unset.
-/// Idempotent. This is the single registration path shared by startup
-/// (`load_backup_schedule`) and the EventBus subscriber (which calls it on a
-/// `TimezoneSet` or a `backup_schedule` / `backup_provider` `PreferencesChanged`,
-/// so an agent write, an HTTP write or a timezone change takes effect with no
-/// engine restart). `arm` says which of the two is calling.
 pub(crate) async fn reload_backup_schedule(
     backup_runner: &BackupRunner,
     engine: &SharedEngine,
@@ -1233,9 +1077,6 @@ pub(crate) async fn reload_backup_schedule(
 
     let read_schedule = prefs::BACKUP_SCHEDULE.try_stored(pool).await;
     if let Err(e) = &read_schedule {
-        // A preference read that could not run is UNKNOWN, not "the user turned
-        // backups off". It still falls through to the disabled branch below, so
-        // say so loudly: otherwise a DB hiccup ends scheduled backups in silence.
         log_legacy!(
             "[Scheduler] Could not read {}, treating the backup schedule as \
              disabled for this reload: {}",
@@ -1246,7 +1087,6 @@ pub(crate) async fn reload_backup_schedule(
     let cron = match read_schedule {
         Ok(Some(c)) if is_schedule_active(&c) => c,
         _ => {
-            // Disabled or unset, so make sure no stale runner lingers.
             stop_backup_runner(backup_runner);
             return;
         }
@@ -1262,8 +1102,6 @@ pub(crate) async fn reload_backup_schedule(
     }
     let provider = match read_provider {
         Ok(Some(p)) if !p.is_empty() => p,
-        // The schedule is active but has no provider to upload to. Stop any
-        // running loop, rather than leave one firing at a now-absent provider.
         _ => {
             stop_backup_runner(backup_runner);
             return;
@@ -1292,7 +1130,7 @@ use webhook_ingress::{run_webhook_ingress_check, WEBHOOK_INGRESS_CRON};
 use webhook_refusal::{run_webhook_refusal_check, WEBHOOK_REFUSAL_CRON};
 pub use {backup::backups_not_set_up_message, backup::run_backup, backup::BackupGuard};
 
-/// Drop webhook delivery records nothing can still be deduping against.
+/// INVARIANT: Drop webhook delivery records nothing can still be deduping against.
 ///
 /// The ledger's horizon IS the largest window a hook may configure, so a row
 /// this deletes cannot still be deciding a duplicate. Silent by design: the
@@ -1309,7 +1147,7 @@ pub(crate) async fn prune_webhook_deliveries(pool: PgPool) {
     }
 }
 
-/// The daily device sweep: one-off devices removed, then push off on stale
+/// INVARIANT: The daily device sweep: one-off devices removed, then push off on stale
 /// devices. Order matters: removal reads the push flag, so it must see the flag
 /// as the day began, never one this sweep just turned off.
 async fn prune_devices(pool: &PgPool, event_bus: &EventBus) {
@@ -1317,9 +1155,6 @@ async fn prune_devices(pool: &PgPool, event_bus: &EventBus) {
     disable_push_on_stale_devices(pool, event_bus, STALE_DEVICE_DAYS).await;
 }
 
-/// Remove every device never seen past its first day, once older than
-/// `older_than_days`. `DeviceStore::remove_one_off` announces each removal.
-/// Engine-internal: emits `actor: None`.
 async fn remove_one_off_devices(pool: &PgPool, event_bus: &EventBus, older_than_days: i32) {
     match crate::core::DeviceStore::remove_one_off(pool, event_bus, older_than_days).await {
         Ok(removed) if removed.is_empty() => {}
@@ -1332,9 +1167,6 @@ async fn remove_one_off_devices(pool: &PgPool, event_bus: &EventBus, older_than_
     }
 }
 
-/// Flip `push_enabled` to false on every device whose `last_seen_at` is older
-/// than `cutoff_days`. Devices already disabled are filtered at the SELECT
-/// layer so a re-run produces no events. Engine-internal: emits `actor: None`.
 async fn disable_push_on_stale_devices(pool: &PgPool, event_bus: &EventBus, cutoff_days: i64) {
     let stale = match crate::core::DeviceStore::list_stale_push_enabled(pool, cutoff_days).await {
         Ok(ids) => ids,
@@ -1356,15 +1188,11 @@ async fn disable_push_on_stale_devices(pool: &PgPool, event_bus: &EventBus, cuto
     );
 
     for device_id in stale {
-        // `set_push_enabled` announces `DevicePushChanged` itself, and only when
-        // a row actually flipped, so this sweep cannot report a device it missed.
         match crate::core::DeviceStore::set_push_enabled(pool, event_bus, &device_id, false, None)
             .await
         {
             Ok(true) => {}
-            Ok(false) => {
-                // Disappeared between SELECT and UPDATE — benign race.
-            }
+            Ok(false) => {}
             Err(e) => {
                 log_legacy!("[Scheduler] set_push_enabled({}) failed: {}", device_id, e);
             }
@@ -1372,9 +1200,6 @@ async fn disable_push_on_stale_devices(pool: &PgPool, event_bus: &EventBus, cuto
     }
 }
 
-/// A legacy `trigger_crons.cron_expressions` value as a schedule. A corrupt
-/// value still migrates, with an empty schedule, but `warn` names the
-/// trigger and the raw value so the loss is visible.
 fn legacy_schedule(
     trigger_id: uuid::Uuid,
     cron_json: serde_json::Value,
@@ -1392,10 +1217,6 @@ fn legacy_schedule(
     }
 }
 
-/// Try to find a script matching a trigger name by keyword overlap.
-///
-/// Searches `data/triggers/*/scripts/` and `data/apps/*/scripts/` for `run.py`.
-/// Returns the data-relative script path (e.g. `triggers/oura-import/scripts/run.py`).
 fn find_matching_script(data_dir: &std::path::Path, trigger_name: &str) -> Option<String> {
     let name_lower = trigger_name.to_lowercase();
     for (subdir, prefix) in &[("triggers", "triggers"), ("apps", "apps")] {
@@ -1412,11 +1233,6 @@ fn find_matching_script(data_dir: &std::path::Path, trigger_name: &str) -> Optio
                 if !path.join("scripts").join("run.py").exists() {
                     continue;
                 }
-                // Drop empty segments so a trailing/leading/double dash (e.g.
-                // "foo-" -> ["foo", ""]) doesn't contribute a "" keyword that
-                // `name_lower.contains("")` matches unconditionally. An
-                // all-dash dir name yields no keywords and must not match
-                // everything, so require at least one keyword.
                 let dir_keywords: Vec<&str> =
                     dir_name.split('-').filter(|kw| !kw.is_empty()).collect();
                 if !dir_keywords.is_empty() && dir_keywords.iter().all(|kw| name_lower.contains(kw))
@@ -1468,7 +1284,6 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// One broadcast frame, at a stated chain depth, emitted by no trigger.
     fn emitted(typed: BusEvent, depth: u32) -> EmittedEvent {
         EmittedEvent {
             event_id: uuid::Uuid::new_v4(),
@@ -1501,9 +1316,6 @@ mod tests {
         }
     }
 
-    /// The hole Bug 2 lived in. The thread arm passed a literal `0`. A trigger
-    /// fire's own `ResponseGenerated` therefore looked like a top-level event,
-    /// and `MAX_EVENT_TRIGGER_DEPTH` never engaged for the whole carrier.
     #[test]
     fn a_thread_event_dispatches_at_the_emitting_runs_depth() {
         let thread_id = uuid::Uuid::new_v4();
@@ -1521,9 +1333,6 @@ mod tests {
         );
     }
 
-    /// A condition on a meta field gives one verdict live and on replay. The
-    /// live view dropped the carrier's meta, so `channel` matched the stored
-    /// row and never the live frame.
     #[test]
     fn a_condition_on_meta_gives_the_same_verdict_live_and_stored() {
         use crate::core::event_subscription::{matchable_payload, EventSubscription};
@@ -1562,8 +1371,6 @@ mod tests {
 
     #[test]
     fn an_ordinary_turn_dispatches_at_zero() {
-        // Nothing outside a trigger fire is a link in anyone's chain, so the
-        // cap must stay out of the way of normal use.
         let dispatch =
             trigger_dispatch(&thread_frame(uuid::Uuid::new_v4(), response_generated(), 0))
                 .expect("a lifecycle event is a trigger carrier");
@@ -1597,8 +1404,6 @@ mod tests {
 
     #[test]
     fn a_domain_event_dispatches_at_its_own_variants_depth() {
-        // The envelope depth is the emitting task's. The domain carrier reads
-        // the variant's, through the function the stored row is written from.
         let frame = emitted(
             BusEvent::System(SystemEvent::DomainEvent {
                 event_type: "BuildObserved".into(),
@@ -1618,12 +1423,6 @@ mod tests {
         );
     }
 
-    /// Invariant I8 over the payload, not just the verdict. Both fan-outs have
-    /// to hand the matcher the same object, or a `condition` matches a wait and
-    /// misses a trigger on the same event.
-    ///
-    /// `actor` is the field that makes the difference visible: the stored
-    /// payload carries it, and the variant's own `payload` does not.
     #[test]
     fn a_domain_event_dispatches_the_same_payload_the_wait_matcher_sees() {
         use crate::core::event_subscription::matchable_system_payload;
@@ -1654,8 +1453,6 @@ mod tests {
         );
     }
 
-    /// Persisted means triggerable (ADR 0113). `BackupCompleted` has no thread
-    /// event and no domain event beside it, so this arm is the only path to it.
     #[test]
     fn a_persisted_system_event_is_a_carrier() {
         let now = chrono::Utc::now();
@@ -1682,9 +1479,6 @@ mod tests {
         );
     }
 
-    /// A trigger's own run emits persisted frames, and a trigger may subscribe
-    /// to one it emits. That chain ends only if the frame keeps the emitting
-    /// task's depth.
     #[test]
     fn a_persisted_system_event_dispatches_at_the_emitting_runs_depth() {
         let frame = emitted(
@@ -1698,9 +1492,6 @@ mod tests {
         assert_eq!(dispatch.depth, 2, "the fire's depth, not zero");
     }
 
-    /// All three carriers read the emitting trigger off the frame, the domain
-    /// arm included, which takes its depth off the variant instead. Miss one
-    /// and a trigger subscribed to that carrier still wakes itself.
     #[test]
     fn every_carrier_reports_the_trigger_whose_fire_emitted_it() {
         let carriers = [
@@ -1769,7 +1560,6 @@ mod tests {
                 .expect("a literal timestamp")
                 .with_timezone(&chrono::Utc)
         };
-        // 03:00 Oslo is 02:00 UTC in November. The Mac is opened at 09:00.
         backup_catch_up_due(
             &schedule,
             chrono_tz::Europe::Oslo,
@@ -1787,7 +1577,6 @@ mod tests {
     #[test]
     fn a_night_the_engine_was_down_owes_one_backup() {
         assert!(catch_up_due(Some("2026-11-02T02:00:01Z"), WRITTEN_LONG_AGO));
-        // Three missed nights still owe one, which the caller runs once.
         assert!(catch_up_due(Some("2026-10-31T02:00:01Z"), WRITTEN_LONG_AGO));
     }
 
@@ -1848,10 +1637,6 @@ mod tests {
         );
     }
 
-    /// Regression: a backup at a wall time inside the repeated hour finished,
-    /// and its next fire resolved to the instant it had just used. The loop has
-    /// no grace, so it uploaded again and again until the hour was over. The
-    /// next fire is that wall time's second pass, then tomorrow.
     #[test]
     fn a_backup_in_the_repeated_hour_does_not_repeat_its_instant() {
         let schedule = crate::scheduler::cron_rules::parse_standard_cron("0 30 2 * * *")
@@ -1862,7 +1647,6 @@ mod tests {
                 .expect("a literal timestamp")
                 .with_timezone(&chrono::Utc)
         };
-        // 02:30 CEST is 00:30 UTC, and the run finished in the repeated hour.
         assert_eq!(
             next_backup_fire(&schedule, oslo, at("2026-10-25T01:05:00Z")),
             Some(at("2026-10-25T01:30:00Z"))
@@ -1873,12 +1657,6 @@ mod tests {
         );
     }
 
-    /// The backup fire time follows the zone's DST rules, not a frozen offset.
-    ///
-    /// `Job::new_async_tz` resolved 03:00 against one `FixedOffset` computed at
-    /// registration, and the job was re-registered only on startup or a
-    /// preference write. A 03:00 Oslo backup therefore ran an hour out from the
-    /// last Sunday in March until the next engine restart.
     #[test]
     fn the_backup_fire_time_crosses_a_dst_boundary() {
         let schedule = crate::scheduler::cron_rules::parse_standard_cron("0 0 3 * * *")
@@ -1890,29 +1668,23 @@ mod tests {
                 .with_timezone(&chrono::Utc)
         };
 
-        // Winter: 03:00 CET is 02:00 UTC.
         assert_eq!(
             next_backup_fire(&schedule, oslo, at("2026-01-15T12:00:00Z")),
             Some(at("2026-01-16T02:00:00Z"))
         );
-        // The day the clocks go forward: 03:00 CEST is 01:00 UTC.
         assert_eq!(
             next_backup_fire(&schedule, oslo, at("2026-03-28T12:00:00Z")),
             Some(at("2026-03-29T01:00:00Z"))
         );
-        // Summer stays there.
         assert_eq!(
             next_backup_fire(&schedule, oslo, at("2026-07-15T12:00:00Z")),
             Some(at("2026-07-16T01:00:00Z"))
         );
-        // And back again once the clocks go back.
         assert_eq!(
             next_backup_fire(&schedule, oslo, at("2026-10-26T12:00:00Z")),
             Some(at("2026-10-27T02:00:00Z"))
         );
 
-        // The bug, stated: an offset frozen in winter puts the summer fire an
-        // hour late, at 04:00 local.
         let frozen = chrono::FixedOffset::east_opt(3600).expect("+01:00");
         let frozen_summer = schedule
             .after(&at("2026-07-15T12:00:00Z").with_timezone(&frozen))
@@ -1921,12 +1693,6 @@ mod tests {
         assert_eq!(frozen_summer, Some(at("2026-07-16T02:00:00Z")));
     }
 
-    /// A private fixture root, removed when the guard drops.
-    ///
-    /// `tempfile`, never a fixed `temp_dir()/lucidos_test_…` name. Several
-    /// worktrees run this suite at once on one machine, and each test here
-    /// used to open with `remove_dir_all` on a path they all shared. That
-    /// deletes a concurrent run's fixture mid-assertion.
     fn fixture_root() -> tempfile::TempDir {
         tempfile::tempdir().expect("tempdir")
     }
@@ -1952,7 +1718,6 @@ mod tests {
             find_matching_script(dir, "Google Calendar sync (script, dynamisk)"),
             Some("triggers/google-calendar-sync/scripts/run.py".to_string())
         );
-        // No match — "google" not in trigger name
         assert_eq!(
             find_matching_script(dir, "Kalender: 30 min påminnelse (script, dynamisk)"),
             None
@@ -1964,16 +1729,12 @@ mod tests {
         let tmp = fixture_root();
         let dir = tmp.path();
         std::fs::create_dir_all(dir.join("oura-import")).unwrap();
-        // No run.py in the dir
 
         assert_eq!(find_matching_script(dir, "Oura Data Import"), None);
     }
 
     #[test]
     fn find_matching_script_empty_segments_dont_match_all() {
-        // A trailing dash splits to an empty segment; it must not contribute a
-        // "" keyword that matches every trigger name. The real keyword still
-        // constrains, and a name without it does not match.
         let tmp = fixture_root();
         let dir = tmp.path();
         std::fs::create_dir_all(dir.join("triggers/weather-/scripts")).unwrap();
@@ -1984,8 +1745,6 @@ mod tests {
         );
         assert_eq!(find_matching_script(dir, "unrelated task"), None);
 
-        // An all-dash dir name yields no keywords and must match nothing
-        // (previously ["",""] -> contains("") -> matched everything).
         let tmp2 = fixture_root();
         let dir2 = tmp2.path();
         std::fs::create_dir_all(dir2.join("triggers/--/scripts")).unwrap();
@@ -1993,9 +1752,6 @@ mod tests {
         assert_eq!(find_matching_script(dir2, "literally anything"), None);
     }
 
-    /// A one-off device that began the sweep with push on survives it. The
-    /// push prune turns that flag off in the same sweep. Removal must run
-    /// first, or it reads the fresh flag and deletes the device.
     #[tokio::test]
     async fn prune_devices_keeps_a_device_whose_push_it_just_turned_off() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;

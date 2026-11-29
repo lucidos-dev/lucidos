@@ -83,6 +83,10 @@ Trigger intent text lives in `TriggerCreated` payloads (`run.intent`). Pull it w
 
 ## What to check
 
+`PiInstallFailed` records a managed Pi download or verification failure. Repeated
+failures warrant checking the error and release access. `PiDownloadProgressed` is
+transient and has no history; the owner retries in Settings → Coding Agents.
+
 For each finding capture: **pattern**, **scope** (`[workspace]` or `[engine]`), **count + window**, **examples** (event ids or aggregate ids), **likely cause** (one sentence), **where the fix lives** (file path, not quote), **suggested fix** (terse).
 
 ### Scope tag

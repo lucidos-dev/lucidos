@@ -878,8 +878,8 @@ _e2e_await_acquire_announcement() {
 
 # acquire_e2e_lock <script-name>
 # Take the lock of $E2E_WORKSPACE as this hold's own. Returns 0 on success,
-# $E2E_LOCK_BUSY_EXIT when a live run holds it, 2 when a dead run's orphans
-# would not clear.
+# $E2E_LOCK_BUSY_EXIT when a live run holds it, 1 on a lock write failure,
+# and 2 when a dead run's orphans would not clear.
 acquire_e2e_lock() {
     # Before anything can be announced, and before the caller's own setup gets a
     # chance to repoint $LUCIDOS_WORKSPACE at the e2e workspace. Every
@@ -898,7 +898,21 @@ acquire_e2e_lock() {
 _e2e_take_lock_file() {
     local lock_file="$1" script_name="$2" run_id="$3" role="$4"
 
-    if _e2e_lock_write "$lock_file" "$script_name" "$run_id"; then
+    # Retry once if a holder may have released the lock after our failed write.
+    local attempt write_status
+    for attempt in 1 2; do
+        write_status=0
+        _e2e_lock_write "$lock_file" "$script_name" "$run_id" || write_status=$?
+        if [ "$write_status" -eq 0 ] || [ -f "$lock_file" ]; then
+            break
+        fi
+        if [ "$attempt" -eq 2 ]; then
+            echo "ERROR: cannot write the e2e lock in ${lock_file%/*}." >&2
+            return 1
+        fi
+    done
+
+    if [ "$write_status" -eq 0 ]; then
         if [ "$role" = companion ]; then
             E2E_LOCK_COMPANIONS+=("$lock_file")
             return 0
@@ -1058,6 +1072,9 @@ EOF
 # every other slot's lock beside its own. Returns as acquire_e2e_lock.
 acquire_e2e_slots() {
     local script_name="$1" kind="$2" ws rc=0 run_id
+    e2e_root_fits_socket || return 1
+    e2e_root_writable || return 1
+
     local -a slots=()
     while IFS= read -r ws; do slots+=("$ws"); done < <(e2e_slot_workspaces)
     _e2e_capture_emit_env
@@ -1104,7 +1121,7 @@ acquire_e2e_slots() {
             [ "$i" -eq 0 ] || echo "[e2e-lock] running in e2e slot $((i + 1)): $E2E_WORKSPACE"
             return 0
         fi
-        # Orphans a dead run left must not be stepped around: refuse outright.
+        # Stop on write errors and when orphan cleanup fails.
         [ "$rc" -eq "$E2E_LOCK_BUSY_EXIT" ] || return "$rc"
     done
     echo "[e2e-lock] every e2e slot is taken."

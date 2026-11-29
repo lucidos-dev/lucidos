@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import PREVIEW_SOURCE from './FilePreviewInline.tsx?raw';
+import { SHORTCUT_MATCH_CASES, type ShortcutMatchCase } from '../../../../../packages/lucidos-sdk/src/shortcutMatchCases';
 import FILE_RESPONSE_RS from '../../../../lucidos-agents-api/src/api/file_response.rs?raw';
 
 const mocks = vi.hoisted(() => ({
@@ -117,6 +118,7 @@ function installBridge(opts: {
   finder?: { serve(args: unknown): unknown };
   paneSwipe?: boolean;
   pageWidth?: number;
+  bindings?: readonly ShortcutMatchCase['binding'][];
 } = {}): FakeFrame {
   const posted: Record<string, unknown>[] = [];
   const scrolled: string[] = [];
@@ -170,7 +172,7 @@ function installBridge(opts: {
   };
   const cfg = {
     nonce: NONCE,
-    bindings: [MAXIMIZE, ZOOM_IN, SEARCH],
+    bindings: opts.bindings ?? [MAXIMIZE, ZOOM_IN, SEARCH],
     mac: opts.mac ?? false,
     schemes: PREVIEW_HOST_SCHEMES,
     paneSwipe: opts.paneSwipe ?? false,
@@ -296,6 +298,19 @@ describe('the in-frame bridge script', () => {
       expect(e.defaultPrevented, href).toBe(false);
     }
     expect(frame.posted).toEqual([]);
+  });
+
+  it.each(SHORTCUT_MATCH_CASES)('matches across keyboard layouts: $name', ({ binding, event, matches }) => {
+    const frame = installBridge({ bindings: [binding] });
+    const e = key(event.key, event);
+    frame.fire('doc', 'keydown', e);
+    expect(e.defaultPrevented).toBe(matches);
+  });
+
+  it('posts the physical key with a chord', () => {
+    const frame = installBridge();
+    frame.fire('doc', 'keydown', key('+', { ctrlKey: true, code: 'Equal' }));
+    expect(frame.posted.map((m) => m.code)).toEqual(['Equal']);
   });
 
   it('cancels a chord bound to a shell shortcut and posts it up', () => {
@@ -480,6 +495,12 @@ describe('readPreviewFrameMessage', () => {
       key: 'Enter', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false,
     }), frameWindow, NONCE)).toEqual({
       kind: 'chord', chord: { key: 'Enter', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false },
+    });
+    expect(readPreviewFrameMessage(from({
+      type: PREVIEW_FRAME_MESSAGE, nonce: NONCE, kind: 'chord',
+      key: '!', code: 'Digit1', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false,
+    }), frameWindow, NONCE)).toEqual({
+      kind: 'chord', chord: { key: '!', code: 'Digit1', metaKey: true, ctrlKey: false, shiftKey: true, altKey: false },
     });
     expect(readPreviewFrameMessage(from({ type: PREVIEW_FRAME_MESSAGE, nonce: NONCE, kind: 'fragment-missing', id: 'x' }),
       frameWindow, NONCE)).toEqual({ kind: 'fragment-missing', id: 'x' });
@@ -758,6 +779,17 @@ describe('the stamped bridge script', () => {
     const a = newBridgeNonce();
     expect(a).toMatch(/^[0-9a-f]{32}$/);
     expect(newBridgeNonce()).not.toBe(a);
+  });
+
+  it('mints a nonce when crypto has no secure-context UUID API', () => {
+    const getRandomValues = vi.fn((bytes: Uint8Array) => bytes.fill(0xa5));
+    vi.stubGlobal('crypto', { getRandomValues });
+    try {
+      expect(newBridgeNonce()).toBe('a5'.repeat(16));
+      expect(getRandomValues).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

@@ -1,6 +1,5 @@
 use tokio::sync::watch;
 
-/// Holds coding-agent process starts until the API can serve their hooks.
 #[derive(Clone)]
 pub struct SessionSpawnGate(watch::Sender<bool>);
 

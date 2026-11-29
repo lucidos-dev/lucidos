@@ -164,13 +164,15 @@ again. The earlier run already reviewed every line the branch wrote
 (ADR 0295, ADR 0315).
 
 ```bash
-HARDEN_REVIEWED_HEADS="$(lucidos hardened integrated-heads 2>/dev/null)" \
+HARDEN_REVIEWED_HEADS="$(lucidos hardened reviewed-heads 2>/dev/null)" \
   ./scripts/harden-scope.sh "$(lucidos hardened sha 2>/dev/null)"
 ```
 
-`HARDEN_REVIEWED_HEADS` names the heads this branch's integrated children
-hardened. Every commit under one counts as reviewed, as a commit on `main`
-does. So a merge of such a child adds only its resolution to the review.
+`HARDEN_REVIEWED_HEADS` names the heads other runs certified: this branch's
+integrated children's, and on a lane branch each member's full marker at the
+snapshot the lane merged (ADR 0829). Every commit under one counts as
+reviewed, as a commit on `main` does. So a merge of such a head adds only its
+resolution to the review. A member without that marker forces FULL.
 
 When the main-check setting is `here` or `another-host`, check for a
 clean lane catch-up on a full marker with `--lane-suite-paths <hardened SHA>`.
@@ -181,7 +183,7 @@ can be newer than local `main`.
 The first line is the answer:
 
 - `MERGE_ONLY`: every commit since the hardened SHA that is not on `main` is
-  a merge of `main`.
+  a merge whose other parents bring only reviewed commits.
 - `INCREMENTAL`: the branch also has commits of its own since then, such as a
   fix made during a merge session.
 - `FULL <reason>`: go on to Phase 0.5 as usual.
@@ -218,14 +220,18 @@ The phases then run as follows:
   clean merge with nothing resolved: note "Phase 1: clean merge" and move on.
 - Phase 2.5 gates on the review target.
 - **Phases 4, 4.5 and 5 use the suite runner.** For a lane with main-check
-  coverage, a clean catch-up directly on a full marker selects suites from
-  the overlap paths. The runner uses the full branch diff for other rounds.
+  coverage, two rounds select suites from what the lane wrote. A clean
+  catch-up directly on a full marker reads the overlap paths. A first harden
+  on certified member heads reads its own commits, resolutions and overlap.
+  The runner uses the full branch diff for other rounds.
 
-**A `fork-point` line means the branch has no marker of its own.** Its
-children's runs reviewed what they cover, and the listed commits are the
-branch's own since it forked. That may be a lot of new work, so Phases 0.5
-and 0.6 run as usual, and Phase 1 runs the way they pick. Every review input
-is still the review target above.
+**A `fork-point` line means the branch has no marker of its own.** The
+reviewed heads cover what other runs certified, and the listed commits are
+the branch's own since it forked. With `INCREMENTAL` that may be a lot of new
+work. So Phases 0.5 and 0.6 run as usual, and Phase 1 runs the way they pick.
+With `MERGE_ONLY` the branch wrote only resolutions, as a lane batch does, so
+the `MERGE_ONLY` rules above apply. Every review input is still the review
+target above.
 
 This check runs in the first iteration only. A later iteration has its own (§ Later
 iterations review only the fix).
@@ -444,8 +450,9 @@ family **in the background**. It overlaps Phases 1 to 3 and adds almost no wall
 clock.
 
 It is the second reviewer beside `code-review`, and the only one from another
-model family (ADR 0476). The reviewer is always the family other than yours:
-Codex reviews a Claude Code run, and Claude reviews a Codex run.
+model family (ADR 0476). The reviewer is always a family other than yours:
+Codex reviews a Claude Code run, and Claude reviews a Codex run. Claude reviews
+a Pi run, or Codex where no Claude CLI is installed. Pi reviews nobody.
 
 This step is **advisory**: its findings feed the same validate→fix pipeline as
 every other reviewer (joined in Phase 3). A reviewer that is unavailable, slow,
@@ -456,7 +463,7 @@ selection rules, so pass it the facts and never decide yourself:
 
 ```bash
 mkdir -p .lucidos && rm -f .lucidos/other-model-review.done .lucidos/other-model-review.out
-./scripts/harden-other-model-review.sh decide --hardened-by <claude-code|codex> \
+./scripts/harden-other-model-review.sh decide --hardened-by <claude-code|codex|pi> \
   [--docs-only] [--scope <Phase 0.4 answer>] [--other-model-base <sha>] [--fix-lines <n>]
 ```
 
@@ -464,7 +471,7 @@ The `rm` clears the last review's record first. A stopped review leaves
 `.out` without `.done`, and the suite `wait` would read that as still running.
 
 - **`--hardened-by`** is your own backend: `claude-code` under Claude Code,
-  `codex` under Codex.
+  `codex` under Codex, `pi` under Pi.
 - **`--docs-only`** when Phase 0.5 flagged the diff.
 - **`--scope`** is Phase 0.4's first word. `--other-model-base` is the sha on
   its `other-model-base` line, when it printed one.
@@ -729,6 +736,7 @@ Each script header holds the mechanism.
 | Command | Fails on | Fix |
 |---|---|---|
 | `python3 scripts/recover-billing_test.py` (when the recovery utility changes) | Exact capture binding, conflict handling or immutable overlay parity regresses. | Fix the recovery utility; never broaden historical proof. |
+| `python3 -m unittest discover -s scripts/main-check-shadow` (when the reader changes) | Paging, verdict comparison or artifact handling regresses. | Fix the shadow reader and preserve the engine's ownership. |
 | `./scripts/check-crate-tiers.sh` and `./scripts/lib/check_crate_tiers_test.sh` | A workspace crate is missing a tier, adds an upward, sibling or forbidden leaf edge, or breaches the gateway and CLI boundary. | Place the crate in its approved tier and move or invert the edge. |
 | `./scripts/check-crate-size.sh` and `./scripts/lib/check_crate_size_test.sh` | A compilation target exceeds its cap or ceiling, or a ceiling rises past 10% over the crate's largest target. | Split the target, or run `--reset <crate>` to give it 10% headroom (ADR 0738). |
 | `./scripts/check-crate-graph.sh` and `./scripts/lib/check_crate_graph_test.sh` | A crate gains a transitive dependent that exists on `main`, the graph depth increases, or a new crate exceeds the blast radius cap. | Remove the new dependency edge or move code. Run `./scripts/check-crate-graph.sh --baseline` to report the new measurements. |

@@ -11,15 +11,24 @@ import {
 const REM = 16;
 const CONTAINER_REM = 80;
 
-class NoopObserver {
-  observe() {}
-  disconnect() {}
+const resizeCallbacks = new Map<Element, () => void>();
+
+class TestResizeObserver {
+  constructor(private readonly measure: () => void) {}
+
+  observe(element: Element) {
+    resizeCallbacks.set(element, this.measure);
+  }
+
+  disconnect() {
+    resizeCallbacks.clear();
+  }
 }
 
 let host: HTMLDivElement;
 
 beforeEach(() => {
-  vi.stubGlobal('ResizeObserver', NoopObserver);
+  vi.stubGlobal('ResizeObserver', TestResizeObserver);
   localStorage.clear();
   repoPreviewSidebarRem.value = SIDEBAR_DEFAULT_REM;
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
@@ -36,6 +45,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => render(null, host));
   host.remove();
+  document.documentElement.style.removeProperty('font-size');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -76,6 +86,19 @@ describe('the divider', () => {
 
   it('sizes the sidebar in rem', () => {
     expect(sidebarBasis()).toBe(`${SIDEBAR_DEFAULT_REM}rem`);
+  });
+
+  it('recomputes the sidebar limit when UI scale resizes only the sidebar', () => {
+    key('End');
+    expect(sidebarBasis()).toBe(`${CONTAINER_REM - DIFF_PANE_MIN_REM}rem`);
+
+    const sidebar = host.querySelector('.repo-preview-split-sidebar')!;
+    document.documentElement.style.fontSize = `${REM * 2}px`;
+    act(() => resizeCallbacks.get(sidebar)?.());
+
+    const max = CONTAINER_REM / 2 - DIFF_PANE_MIN_REM;
+    expect(divider().getAttribute('aria-valuemax')).toBe(String(max));
+    expect(sidebarBasis()).toBe(`${max}rem`);
   });
 });
 

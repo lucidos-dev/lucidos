@@ -1,9 +1,10 @@
 
+import { loadPairedRemoteGateways, pairedRemoteGateways } from '../../store/actions/settingsGateway';
 import { headersFromDraft, type HeaderDraft, RemoteHeadersEditor } from './RemoteHeadersEditor';
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import {
+  GatewayError,
   listPairedGateways,
-  listRemoteGateways,
   listRemoteWorkspaces,
   mintGatewayPairingCode,
   removeRemoteGateway,
@@ -21,6 +22,7 @@ import {
   type RemoteGatewayListing,
   type RemoteStartSetting,
 } from '../../api/client/control';
+import { RETURN_ADDRESS_UNPROVED } from '../../generated/gateway-constants';
 import { untilOwnerAllows } from '../../api/client/awaitingOwner';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { useDelayedLoading } from '../../hooks/useDelayedLoading';
@@ -144,11 +146,12 @@ export function remoteStartsDetail(setting: RemoteStartSetting): string {
   }
 }
 
-const HOP_GRANTS: readonly HopGrant[] = ['manage', 'control'];
+const HOP_GRANTS: readonly HopGrant[] = ['manage', 'control', 'admin'];
 
 const GRANT_SCOPES: Record<HopGrant, string> = {
   manage: 'manage users and devices',
   control: 'create, start, stop and restore workspaces',
+  admin: 'manage this gateway as a device paired here',
 };
 
 const GRANT_CONFIRMS: Record<HopGrant, (label: string) => { title: string; message: string }> = {
@@ -164,31 +167,44 @@ const GRANT_CONFIRMS: Record<HopGrant, (label: string) => { title: string; messa
       + 'workspaces, and restore a backup into a new one. That uses disk and memory here.\n\n'
       + 'Deleting, renaming and the rest of Settings stay on this gateway.',
   }),
+  admin: (label) => ({
+    title: `Let ${label} manage this gateway?`,
+    message: `Every device paired with ${label} can then use this gateway's Settings Gateway group `
+      + 'as a device paired here would: access, updates, devices, users, workspaces and gateway '
+      + 'pairing. It includes both grants above.\n\n'
+      + 'Only a device paired with this gateway can turn a grant on or off.',
+  }),
 };
 
 const GRANT_DETAILS: Record<HopGrant, string> = {
   manage: 'may manage its users and devices',
   control: 'may create and restore its workspaces',
+  admin: 'may manage it as a device paired here',
 };
 
+export function impliedByAdmin(grant: HopGrant, admin: boolean): boolean {
+  return admin && grant !== 'admin';
+}
+
 export function grantsDetail(gateway: PairedGateway): string {
-  const granted = HOP_GRANTS.filter((grant) => gateway[`may_${grant}`]).map((grant) => GRANT_DETAILS[grant]);
+  const shown = gateway.may_admin ? (['admin'] as const) : HOP_GRANTS;
+  const granted = shown.filter((grant) => gateway[`may_${grant}`]).map((grant) => GRANT_DETAILS[grant]);
   return ["can open this gateway's workspaces", ...granted].join(' · ');
 }
 
-function GrantToggle({ gateway, grant, onChange }: {
-  gateway: PairedGateway;
-  grant: HopGrant;
+function GrantSwitch({ label, on, locked, onChange }: {
+  label: string;
+  on: boolean;
+  locked: boolean;
   onChange: (on: boolean) => void;
 }) {
-  const label = `Let devices on ${gateway.label} ${GRANT_SCOPES[grant]}`;
-  const on = gateway[`may_${grant}`];
   return (
-    <label class="toggle-switch" data-tooltip={label}>
+    <label class="toggle-switch" data-tooltip={locked ? `${label} (included in admin)` : label}>
       <input
         type="checkbox"
         aria-label={label}
-        checked={on}
+        checked={on || locked}
+        disabled={locked}
         onChange={(e) => {
           const input = e.currentTarget as HTMLInputElement;
           const wanted = input.checked;
@@ -198,6 +214,49 @@ function GrantToggle({ gateway, grant, onChange }: {
       />
       <span class="toggle-slider" />
     </label>
+  );
+}
+
+function GrantToggle({ gateway, grant, onChange }: {
+  gateway: PairedGateway;
+  grant: HopGrant;
+  onChange: (on: boolean) => void;
+}) {
+  return (
+    <GrantSwitch
+      label={`Let devices on ${gateway.label} ${GRANT_SCOPES[grant]}`}
+      on={gateway[`may_${grant}`]}
+      locked={impliedByAdmin(grant, gateway.may_admin)}
+      onChange={onChange}
+    />
+  );
+}
+
+function MintGrantTicks({ ticked, onChange }: {
+  ticked: ReadonlySet<HopGrant>;
+  onChange: (grant: HopGrant, on: boolean) => void;
+}) {
+  return (
+    <>
+      {HOP_GRANTS.map((grant) => {
+        const label = `Let devices on the other gateway ${GRANT_SCOPES[grant]}`;
+        return (
+          <div class="list-row" key={grant}>
+            <div class="list-row-info">
+              <div class="list-row-details list-row-details-prose">{label}</div>
+            </div>
+            <div class="list-row-actions">
+              <GrantSwitch
+                label={label}
+                on={ticked.has(grant)}
+                locked={impliedByAdmin(grant, ticked.has('admin'))}
+                onChange={(on) => onChange(grant, on)}
+              />
+            </div>
+          </div>
+        );
+      })}
+    </>
   );
 }
 
@@ -214,6 +273,7 @@ export function PairGatewaySection({
   target: PairTarget;
 }) {
   const [minted, setMinted] = useState<Loadable<MintedGatewayCode>>({ status: 'not-loaded' });
+  const [ticked, setTicked] = useState<ReadonlySet<HopGrant>>(new Set());
   const [paired, reload] = useGatewayList<PairedGateway>(
     available,
     listPairedGateways,
@@ -224,7 +284,7 @@ export function PairGatewaySection({
 
   const mint = () => {
     setMinted({ status: 'loading' });
-    mintGatewayPairingCode().then(
+    mintGatewayPairingCode([...ticked]).then(
       (body) => setMinted({
         status: 'loaded',
         data: { code: body.code, expiresAt: Date.now() + body.expires_in_secs * 1000 },
@@ -246,6 +306,13 @@ export function PairGatewaySection({
     } catch (e) {
       showToast(`Couldn't unpair ${gateway.label}: ${errorDetail(e)}`, 'error');
     }
+  };
+
+  const tick = (grant: HopGrant, on: boolean) => {
+    const next = new Set(ticked);
+    if (on) next.add(grant);
+    else next.delete(grant);
+    setTicked(next);
   };
 
   const setGrant = async (gateway: PairedGateway, grant: HopGrant, on: boolean) => {
@@ -286,6 +353,8 @@ export function PairGatewaySection({
     }
     if (minted.status !== 'loaded') {
       return (
+        <>
+        <MintGrantTicks ticked={ticked} onChange={tick} />
         <div class="list-row">
           <div class="list-row-info">
             <div class="title">Let another gateway in</div>
@@ -305,6 +374,7 @@ export function PairGatewaySection({
             </button>
           </div>
         </div>
+        </>
       );
     }
     const expired = left <= 0;
@@ -355,6 +425,11 @@ export function PairGatewaySection({
           <p>
             It is one-way: this gateway gains nothing on the other one. Unpair ends it on
             the other gateway's next request.
+          </p>
+          <p>
+            The switches above the secret choose what devices on the other gateway may do
+            here. Admin includes the other two. Only a device paired with this gateway can
+            change them later.
           </p>
           <p>
             Each pairing also sets whether its agents may start threads here. Ask parks
@@ -517,15 +592,25 @@ function RemoteGatewaySettings({
 }) {
   const { editing, rows } = headers;
   const [saving, setSaving] = useState(false);
+  const [returnReport, setReturnReport] = useState<string[]>([]);
   const returnLabel = `Allow agents on ${gateway.name} to read and start threads through this gateway`;
   const setReturnAccess = async (enabled: boolean) => {
+    setReturnReport([]);
     setSaving(true);
     try {
       const updated = await setRemoteGatewayReturnAccess(gateway.name, enabled);
       showToast(updated.return_access_warning ?? `Agent return access ${enabled ? 'enabled' : 'disabled'} for ${gateway.name}`,
         updated.return_access_warning ? 'warning' : 'success');
     } catch (e) {
-      showToast(`Couldn't change agent return access for ${gateway.name}: ${errorDetail(e)}`, 'error');
+      let message = errorDetail(e);
+      if (e instanceof GatewayError && e.reasonKind === RETURN_ADDRESS_UNPROVED) {
+        const [summary, ...lines] = e.message.split('\n');
+        message = summary;
+        setReturnReport(lines.filter(Boolean));
+      }
+      showToast(message, 'error', {
+        title: `Couldn't change agent return access for ${gateway.name}`,
+      });
     } finally {
       await reload();
       setSaving(false);
@@ -590,6 +675,11 @@ function RemoteGatewaySettings({
         <span class="toggle-slider" />
       </label>
     </div>
+    {returnReport.length > 0 && (
+      <div class="settings-row-note" role="alert" style={{ overflowWrap: 'anywhere' }}>
+        {returnReport.map((line, index) => <div key={index}>{line}</div>)}
+      </div>
+    )}
     {gateway.return_access === undefined && <div class="settings-row-note">Update this gateway to manage agent return access.</div>}
     <div class="settings-row">
       <span class="settings-row-label">
@@ -689,11 +779,12 @@ function RemoteGatewayItem({
 }
 
 export function RemoteGatewaysSection({ available }: { available: boolean }) {
-  const [remotes, reloadRemotes] = useGatewayRead<RemoteGateway>(available, listRemoteGateways);
+  useEffect(() => { if (available) void loadPairedRemoteGateways(); }, [available]);
+  const remotes = pairedRemoteGateways.value;
   const [listings, reloadListings] = useGatewayRead<RemoteGatewayListing>(available, listRemoteWorkspaces);
   const reload = useCallback(
-    () => Promise.all([reloadRemotes(), reloadListings()]),
-    [reloadRemotes, reloadListings],
+    () => Promise.all([loadPairedRemoteGateways(), reloadListings()]),
+    [reloadListings],
   );
   usePanelRefresh('remote gateways', reload);
   const [draft, setDraft] = useState<RemoteGatewayDraft>(EMPTY_REMOTE_GATEWAY_DRAFT);

@@ -87,6 +87,19 @@ impl Policy {
         policy
     }
 
+    /// This policy with `dir` readable though it sits inside a hidden root, and
+    /// never writable.
+    ///
+    /// INVARIANT: `dir` is named as open and as read-only. Landlock gives the deepest
+    /// root its class and lets read-only win a tie, and Seatbelt denies writes
+    /// after it reopens reads.
+    pub fn open_read_only(&self, dir: &Path) -> Policy {
+        let mut opened = self.clone();
+        push_unique(&mut opened.open_within_hidden, dir.to_path_buf());
+        push_unique(&mut opened.read_only, dir.to_path_buf());
+        opened
+    }
+
     pub fn confine_writes(&self, roots: &[PathBuf]) -> Policy {
         let mut confined = self.clone();
         push_unique(&mut confined.read_only, PathBuf::from("/"));

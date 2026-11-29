@@ -72,8 +72,13 @@ fn the_app_applies_the_rule_itself_and_never_trusts_the_gateway_blindly() {
 fn a_silent_or_garbled_gateway_stops_the_check() {
     assert!(refusal(None).contains("did not answer"));
     assert!(refusal(Some("<html>")).contains("unreadable gateway status"));
-    let body = status(json!({ "update_address": 7 }));
-    assert!(refusal(Some(&body)).contains("update_address 7"));
+    let body = status(json!({
+        "update_address": ["https://sample-login:sample-password@example.com/latest.json"]
+    }));
+    let error = refusal(Some(&body));
+    assert!(error.contains("invalid update_address"), "{error}");
+    assert!(!error.contains("sample-login"), "{error}");
+    assert!(!error.contains("sample-password"), "{error}");
 }
 
 #[test]
@@ -386,6 +391,31 @@ fn local_refuses_a_bundle_outside_its_gateway_origin() {
         .err()
         .unwrap()
         .contains("Local bundle"));
+}
+
+#[test]
+fn bundle_refusals_keep_credentials_out_of_desktop_errors() {
+    for (host, diagnostic) in [
+        (
+            "sample-login:sample-password@127.0.0.1",
+            "/~/updates/local/bundle.tar.gz",
+        ),
+        (
+            "sample-login:sample-password@bad host",
+            "invalid update manifest",
+        ),
+    ] {
+        let (address, requests) = serve_channel_fixture(host, "99.0.0", None, None);
+        let app = mock_app_at(Some(FIXTURE_PUBKEY.trim()), Some(&address));
+        let updater = updater_for(app.handle(), &UpdateSource::Published).unwrap();
+        let error = tauri::async_runtime::block_on(check_offer(&updater))
+            .err()
+            .expect("credentialed bundle URL must be refused");
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(!error.contains("sample-login"), "{error}");
+        assert!(!error.contains("sample-password"), "{error}");
+        assert_eq!(requests.try_iter().count(), 1, "only the feed was fetched");
+    }
 }
 
 #[test]

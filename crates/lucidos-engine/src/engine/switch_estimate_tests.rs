@@ -23,12 +23,10 @@ fn pick(model: Option<&str>, effort: Option<&str>) -> SwitchTarget {
     }
 }
 
-/// A main-session call `age_secs` ago, with a 5-minute cache write.
 async fn call(pool: &sqlx::PgPool, thread_id: Uuid, model: &str, tokens: u64, age_secs: i64) {
     call_at(pool, thread_id, model, None, tokens, age_secs).await;
 }
 
-/// [`call`], at a reasoning effort.
 async fn call_at(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -58,8 +56,6 @@ async fn call_at(
     .unwrap();
 }
 
-/// The cost is the context written at the new price, less the read it
-/// replaces, from the price table.
 #[test]
 fn the_cost_follows_the_price_table() {
     let (opus, fable) = (price("claude-opus-5-5"), price("claude-fable-5-1"));
@@ -89,7 +85,6 @@ fn the_one_hour_cache_writes_at_its_own_rate() {
     assert!(cost(CacheTtl::Reported(CacheLifetime::OneHour)) > cost(FIVE_MINUTES));
 }
 
-/// A cold cache, an empty thread and a no-op pick rebuild nothing.
 #[test]
 fn only_a_real_change_on_a_warm_cache_rebuilds() {
     let opus = price("claude-opus-5-5");
@@ -116,9 +111,6 @@ fn only_a_real_change_on_a_warm_cache_rebuilds() {
     }
 }
 
-/// A change on a cache of unknown warmth may rewrite it, so the estimate
-/// says so and prices the rewrite it may cost. An unsplit write bills at
-/// the plain write rate.
 #[test]
 fn a_change_on_a_cache_of_unknown_warmth_may_rebuild() {
     let (opus, fable) = (price("claude-opus-5-5"), price("claude-fable-5-1"));
@@ -150,8 +142,6 @@ fn an_unpriced_model_still_warns_without_a_figure() {
     assert_eq!(got.extra_cost_usd, None);
 }
 
-/// A pick that is cheaper to write than the read it replaces never reports
-/// a negative figure.
 #[test]
 fn the_figure_is_never_negative() {
     let got = estimate(
@@ -165,7 +155,6 @@ fn the_figure_is_never_negative() {
     assert_eq!(got.extra_cost_usd, Some(0.0));
 }
 
-/// The warm path against the events table: a recent call, a model change.
 #[tokio::test]
 async fn a_model_change_on_a_warm_thread_rebuilds_and_a_cold_one_does_not() {
     let (pool, db) = setup_test_db().await;
@@ -212,8 +201,6 @@ async fn a_model_change_on_a_warm_thread_rebuilds_and_a_cold_one_does_not() {
     teardown_test_db(&db).await;
 }
 
-/// An effort change rewrites the messages cache as a model change does, and
-/// the same pair rewrites nothing.
 #[tokio::test]
 async fn an_effort_only_change_rebuilds_and_the_same_pair_does_not() {
     let (pool, db) = setup_test_db().await;
@@ -260,7 +247,6 @@ async fn an_effort_only_change_rebuilds_and_the_same_pair_does_not() {
     teardown_test_db(&db).await;
 }
 
-/// A settings event naming `effort`, as a user's pick writes one.
 async fn settings_at(pool: &sqlx::PgPool, thread_id: Uuid, effort: &str) {
     sqlx::query(
         "INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) \
@@ -273,8 +259,6 @@ async fn settings_at(pool: &sqlx::PgPool, thread_id: Uuid, effort: &str) {
     .unwrap();
 }
 
-/// The effort in force is what the latest main-session call ran at. Before
-/// any call it is the settings' effort, and a later pick does not move it.
 #[tokio::test]
 async fn the_effort_in_force_is_the_latest_calls() {
     use crate::engine::handoff_estimate::thread_effort_in_force;
@@ -307,8 +291,6 @@ async fn the_effort_in_force_is_the_latest_calls() {
     teardown_test_db(&db).await;
 }
 
-/// The user picked xhigh, and the calls still run at medium. Going back to
-/// medium rewrites nothing, and xhigh still prices the rewrite.
 #[tokio::test]
 async fn a_switch_compares_against_the_effort_in_force() {
     use crate::engine::handoff_estimate::thread_effort_in_force;
@@ -342,7 +324,6 @@ async fn a_switch_compares_against_the_effort_in_force() {
     teardown_test_db(&db).await;
 }
 
-/// With no settings event, the thread's latest call names its model.
 #[tokio::test]
 async fn an_unset_model_reads_the_latest_call() {
     let (pool, db) = setup_test_db().await;
@@ -362,8 +343,6 @@ async fn an_unset_model_reads_the_latest_call() {
     teardown_test_db(&db).await;
 }
 
-/// A chat thread has no session, so its current pair is what its latest turn
-/// ran: a different model on a warm cache rebuilds, the same pair does not.
 #[tokio::test]
 async fn a_chat_thread_reads_its_pair_from_its_latest_turn() {
     let (pool, db) = setup_test_db().await;
@@ -415,7 +394,6 @@ async fn a_chat_thread_reads_its_pair_from_its_latest_turn() {
     teardown_test_db(&db).await;
 }
 
-/// A chat thread that has not run a turn has no cache to rebuild.
 #[tokio::test]
 async fn a_chat_thread_with_no_turn_rebuilds_nothing() {
     let (pool, db) = setup_test_db().await;
@@ -436,8 +414,6 @@ async fn a_chat_thread_with_no_turn_rebuilds_nothing() {
     teardown_test_db(&db).await;
 }
 
-/// A main-session call `age_secs` ago, whose 1,000-token cache write
-/// reported `split`.
 async fn call_with_split(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -465,8 +441,6 @@ async fn call_with_split(
     .unwrap();
 }
 
-/// What is left of the lifetime, cold once it is spent or unaged, and unknown
-/// with no lifetime to spend.
 #[test]
 fn the_warm_remainder_is_the_lifetime_less_the_age() {
     let one_hour = CacheTtl::Reported(CacheLifetime::OneHour);
@@ -496,7 +470,6 @@ fn the_warm_remainder_is_the_lifetime_less_the_age() {
     assert_eq!(remaining_of(None, CacheTtl::Unknown), CacheRemaining::Cold);
 }
 
-/// Whole seconds a warm reading has left, or `None` when it is not warm.
 async fn warm_secs(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<i64> {
     match cache_remaining(pool, thread_id).await.unwrap() {
         CacheRemaining::Warm(secs) => Some(secs),
@@ -504,9 +477,6 @@ async fn warm_secs(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<i64> {
     }
 }
 
-/// The countdown the browser draws follows the TTL the write reported: ~300 s
-/// for a fresh 5-minute write, ~1800 s for OpenAI's 30-minute one, ~3600 s for
-/// a 1-hour one. It is cold once each lapsed or nothing was written.
 #[tokio::test]
 async fn the_remaining_warmth_follows_the_reported_ttl() {
     let (pool, db) = setup_test_db().await;
@@ -564,9 +534,6 @@ async fn the_remaining_warmth_follows_the_reported_ttl() {
     teardown_test_db(&db).await;
 }
 
-/// A write that reports no lifetime, as Codex's and OpenRouter's non-Claude
-/// models do, is never called warm or cold, however long ago it was. A
-/// switch there may rewrite it.
 #[tokio::test]
 async fn a_write_with_no_reported_ttl_has_unknown_warmth() {
     let (pool, db) = setup_test_db().await;
@@ -591,8 +558,6 @@ async fn a_write_with_no_reported_ttl_has_unknown_warmth() {
     teardown_test_db(&db).await;
 }
 
-/// A thread whose calls never wrote to a prompt cache has nothing warm and
-/// nothing a switch would rebuild.
 #[tokio::test]
 async fn a_thread_that_never_wrote_a_cache_is_never_warm() {
     let (pool, db) = setup_test_db().await;
@@ -627,8 +592,6 @@ async fn a_thread_that_never_wrote_a_cache_is_never_warm() {
     teardown_test_db(&db).await;
 }
 
-/// A `ContextCaptured` `age_secs` ago, as the main session's turn, a keep-alive
-/// copy beat or a sub-agent's call. Every one wrote to a 5-minute cache.
 async fn capture_at(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -658,8 +621,6 @@ async fn capture_at(
     .unwrap();
 }
 
-/// A copy beat refreshes the cache. The line and the estimate see a thread
-/// beaten under one TTL ago as warm, whatever its last turn's age.
 #[tokio::test]
 async fn a_keep_alive_copy_beat_keeps_the_cache_warm() {
     let (pool, db) = setup_test_db().await;
@@ -690,8 +651,6 @@ async fn a_keep_alive_copy_beat_keeps_the_cache_warm() {
     teardown_test_db(&db).await;
 }
 
-/// A sub-agent's call, and an auxiliary call that is no copy beat, never
-/// refresh the main session's cache.
 #[tokio::test]
 async fn only_the_main_session_and_its_copy_beats_refresh_the_cache() {
     let (pool, db) = setup_test_db().await;

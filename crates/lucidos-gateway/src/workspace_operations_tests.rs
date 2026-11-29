@@ -393,6 +393,20 @@ async fn a_refused_route_names_the_step_the_user_takes() {
         assert!(off.contains("Then retry."), "{off}");
     }
 
+    let return_route = refusal(&a, Some("b"), "target").await;
+    assert!(
+        return_route.contains("--via picks a return route"),
+        "{return_route}"
+    );
+    assert!(
+        return_route.contains("--to target@b"),
+        "an outgoing pairing named by --via names the working command: {return_route}"
+    );
+    assert!(
+        !return_route.contains("Pair this gateway there"),
+        "{return_route}"
+    );
+
     let outgoing = refusal(&b, None, "target@elsewhere").await;
     assert!(
         outgoing.contains("no outgoing pairing named \\\"elsewhere\\\""),
@@ -509,6 +523,99 @@ async fn outgoing_reads_and_granted_return_reads_cross_three_directional_gateway
     .status()
     .is_client_error());
     assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn relayed_push_badge_uses_the_install_gateway_and_exact_paired_device() {
+    let (origin, _origin_dir) = isolated();
+    let (source, _source_dir) = isolated();
+    let origin_url = listen(&origin).await;
+    let latency = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let simulate_latency = latency.clone();
+    let router = crate::server::gateway_router(source.clone()).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let slow = simulate_latency.load(std::sync::atomic::Ordering::Relaxed);
+            async move {
+                if slow {
+                    let path = request.uri().path();
+                    if path.starts_with(&format!("{GATEWAY_API_PREFIX}/badge-receipts/")) {
+                        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                    } else if path == format!("{GATEWAY_API_PREFIX}/workspaces") {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    let source_url = listen_router(router).await;
+    let peer = pair(&origin, &source, &source_url, "b");
+    crate::notification_count_tests::seed_device(&origin, "first", "first-secret");
+    crate::notification_count_tests::seed_device(&origin, "second", "second-secret");
+    let _engine = crate::notification_count_tests::install_inbox(&origin, "first".into()).await;
+    let first = crate::relay::namespaced_device_id(&peer.pairing_id, "first");
+    let second = crate::relay::namespaced_device_id(&peer.pairing_id, "second");
+    let missing = crate::relay::namespaced_device_id(&peer.pairing_id, "missing");
+    let _remote_engine =
+        crate::notification_count_tests::install_inbox(&source, first.clone()).await;
+
+    assert_eq!(
+        crate::badge_return::unread_total(&source, &first).await,
+        None
+    );
+    crate::badge_return::register_with_peers(&origin, Some(&origin_url)).await;
+    assert_eq!(
+        crate::badge_return::unread_total(&source, &first).await,
+        None
+    );
+
+    origin
+        .remote_gateways()
+        .set_trusted_pairing("b", true)
+        .unwrap();
+    crate::badge_return::register_with_peers(&origin, Some(&origin_url)).await;
+    assert!(origin.remote_gateways().list()[0].return_access.is_none());
+    assert_eq!(
+        crate::badge_return::unread_total(&source, &first).await,
+        Some(0)
+    );
+    assert_eq!(
+        crate::badge_return::unread_total(&source, &second).await,
+        Some(6)
+    );
+    assert_eq!(
+        crate::badge_return::unread_total(&source, &missing).await,
+        None
+    );
+
+    latency.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        crate::badge_return::unread_total(&source, &second).await,
+        Some(3)
+    );
+    latency.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    // Clearing the explicit callback leaves the Agent return route as an
+    // address fallback. Its grant is not required on the install gateway.
+    grant_return(&origin, &source, &peer, origin_url);
+    origin
+        .remote_gateways()
+        .set_return_access("b", false)
+        .unwrap();
+    crate::badge_return::register_with_peers(&origin, None).await;
+    assert_eq!(
+        crate::badge_return::unread_total(&source, &second).await,
+        Some(6)
+    );
+
+    origin
+        .remote_gateways()
+        .set_trusted_pairing("b", false)
+        .unwrap();
+    assert_eq!(
+        crate::badge_return::unread_total(&source, &second).await,
+        None
+    );
 }
 
 #[tokio::test]
@@ -667,4 +774,43 @@ async fn a_return_receipt_from_before_the_routing_gateway_restart_is_refused() {
         .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn targets_report_each_side_s_workspace_client_contract() {
+    let (a, _a_dir) = isolated();
+    let (b, _b_dir) = isolated();
+    let (c, _c_dir) = isolated();
+    let b_url = listen(&b).await;
+    pair(&a, &b, &b_url, "b");
+    pair(&a, &c, "https://127.0.0.1:1", "c");
+
+    let response = call(&a, &signed(&source(&a), None, None), true).await;
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let version = lucidos_gateway_stamp::workspace_client::VERSION;
+    assert_eq!(body["workspace_client"]["min"], version, "{body}");
+    assert_eq!(body["workspace_client"]["max"], version, "{body}");
+    let outgoing = body["outgoing"].as_array().unwrap();
+    let named = |name: &str| {
+        outgoing
+            .iter()
+            .find(|g| g["name"] == name)
+            .unwrap_or_else(|| panic!("{name} listed: {body}"))
+    };
+    assert_eq!(named("b")["workspace_client"]["max"], version, "{body}");
+    assert!(named("b").get("workspace_client_error").is_none(), "{body}");
+    assert!(named("c").get("workspace_client").is_none(), "{body}");
+    assert!(
+        named("c")["workspace_client_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("could not reach")),
+        "{body}"
+    );
+    assert!(!body.to_string().contains("credential"), "{body}");
 }

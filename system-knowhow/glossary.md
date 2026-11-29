@@ -179,6 +179,7 @@ Core terms (continued).
 - Gateway managed settings
 - Gateway usage telemetry
 - ChatGPT plan provider
+- GitHub Copilot provider
 - System One model
 - Builtin provider proxy
 - Rejected proxy entry
@@ -209,6 +210,7 @@ Core terms (continued).
 - Gateway pairing secret
 - Manage grant
 - Control grant
+- Admin grant
 - Gateway switcher
 - Restore upload
 - Return access grant
@@ -228,13 +230,13 @@ Core terms (continued).
 - Engine requirement
 - Plugin local patch
 - Plugin media
-- Plugin detail page
-- Plugin widget
 
 ### `system-knowhow/glossary/core-terms-8`
 
 Core terms (continued).
 
+- Plugin detail page
+- Plugin widget
 - Plugin modified state
 - Plugins panel
 - Proxy
@@ -396,6 +398,7 @@ Core terms (continued).
 
 Core terms (continued).
 
+- Public webhook URL
 - Ingress probe
 - Refusal check
 - Widget
@@ -448,6 +451,8 @@ Sections include Core terms (continued) and Advanced (coding agents).
 - Origin-first landing
 - Follow main
 - Build deferral
+- Thread terminal
+- Terminal suggestion
 
 ### `system-knowhow/glossary/advanced-coding-agents`
 
@@ -511,9 +516,12 @@ Advanced (coding agents) (continued).
 - Change summary
 - Claude Code
 - Codex
+- Pi
+- Managed pi
 - Coding agent
 - Coding-agent branch
 - Coding-agent permission card
+- Coding-agent sign-in
 - Coding-agent permission mode
 - Background task
 - Polled background task

@@ -174,6 +174,18 @@ describe('a send that gets no answer', () => {
     expect(unsentMessages.value.size).toBe(1);
   });
 
+  it('replaces only the failed send’s optimistic row when an earlier send still awaits its echo', async () => {
+    mockedSubmitChat.mockResolvedValueOnce({ event_id: 'accepted' });
+    expect(await send('earlier send')).toBe('sent');
+    const threadId = focusedThreadId.value!;
+    rejectEveryAttempt(new TypeError('Load failed'));
+    expect(await send('later send')).toBe('shown-as-failed');
+
+    const thread = threadMap.value.get(threadId)!;
+    expect(thread.pendingUserMessages.map(({ text }) => text)).toEqual(['earlier send']);
+    expect(exchangesOf(threadId).filter(isUnsentExchange).map(exchangeUserMessage)).toEqual(['later send']);
+  });
+
   it('keeps what the retries ended on, for the Not sent details', async () => {
     rejectEveryAttempt(new TypeError('Load failed'));
     await send('details please');

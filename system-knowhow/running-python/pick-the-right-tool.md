@@ -85,6 +85,8 @@ Either way it wastes context.
 
 ### You do not have to sit through it: ending the turn is a valid wait
 
+A thread started by a script can wait on an event hook card after the script exits. The owner answers in Lucidos. Keep the thread ID to follow its progress.
+
 A background task **outlives your turn**. When you end a turn with one still
 running, the engine subscribes the thread to that task's
 `BackgroundBashCompleted`. It re-opens the thread with a new turn the moment
@@ -100,6 +102,9 @@ turns of context to learn what one wake tells you for free.
 Never promise to "check back later". You do not run between turns, and only a
 subscription re-opens the thread. Use `await_event` to watch something *other*
 than the task's completion. The completion subscription is armed for you.
+
+A pending-card page from `await_event` lists sub-thread cards. Use its
+continuation with `list_event_waits` to finish reading that report.
 
 ### A restart ends the task, and you will be told so
 

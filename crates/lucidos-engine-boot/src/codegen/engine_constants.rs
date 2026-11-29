@@ -11,7 +11,7 @@ use lucidos_engine::core::event_subscription::frames::{
 use lucidos_engine::core::event_subscription::ROOT_THREAD_ROLE_ALIASES;
 use lucidos_engine::core::preference_catalog::MEMORY_MODULE_WHILE_UNSET;
 use lucidos_engine::core::proxy_timeout_bounds::CLIENT_WAIT_SECS;
-use lucidos_engine::core::subprocess_origin::HEADER_DEVICE_ID;
+use lucidos_engine::core::subprocess_origin::{HEADER_DEVICE_ID, QUERY_SOCKET_TICKET};
 use lucidos_engine::diagnostic_log::CLIENT_LOG_MAX_BATCH;
 use lucidos_engine::engine::archive_policy::MAX_IDS;
 use lucidos_engine::engine::archive_policy::{PINNED_SUB_THREAD, SAME_FAMILY};
@@ -24,6 +24,8 @@ use lucidos_engine::engine::continuation_reason::{
 };
 use lucidos_engine::engine::permission::Action;
 use lucidos_engine::engine::side_question_policy::SIDE_QUESTION_TIMEOUT;
+use lucidos_engine::engine::terminal::lifecycle::DISABLED_REASON as TERMINAL_DISABLED_REASON;
+use lucidos_engine::engine::terminal::suggestion::BUSY_REASON as TERMINAL_BUSY_REASON;
 use lucidos_engine::engine::thread_events::{
     ThreadEvent, KEEP_ALIVE_ENDING_EVENT_TYPES, KEEP_ALIVE_IDLE_REASON,
 };
@@ -37,7 +39,7 @@ use lucidos_engine::llm::judgment::endpoint::{
 use lucidos_engine::llm::judgment::WAKE_DECISION_DEFAULT;
 use lucidos_engine::scheduler::PresenceOutcome;
 use lucidos_engine::voice::sections::SECTIONS;
-use lucidos_engine::voice::QUERY_CALL_TICKET;
+use lucidos_gateway_constants::DATA_MUTATION_RESPONSE_DEADLINE;
 
 use super::{quoted, REGENERATE};
 
@@ -121,10 +123,27 @@ pub(super) fn render() -> String {
         "PROXY_CLIENT_WAIT_SECS",
         CLIENT_WAIT_SECS,
     );
-    ts.from("api/actor.rs");
+    ts.from("../../lucidos-gateway-constants/src/lib.rs");
+    ts.renamed(
+        "DATA_MUTATION_RESPONSE_DEADLINE",
+        "DATA_MUTATION_RESPONSE_DEADLINE_MS",
+        DATA_MUTATION_RESPONSE_DEADLINE.as_millis(),
+    );
+    ts.from("core/subprocess_origin.rs");
     ts.export("HEADER_DEVICE_ID", quoted(HEADER_DEVICE_ID));
-    ts.from("api/voice_ticket.rs");
-    ts.export("QUERY_CALL_TICKET", quoted(QUERY_CALL_TICKET));
+    ts.export("QUERY_SOCKET_TICKET", quoted(QUERY_SOCKET_TICKET));
+    ts.from("engine/terminal/lifecycle.rs");
+    ts.renamed(
+        "DISABLED_REASON",
+        "TERMINAL_DISABLED_REASON",
+        quoted(TERMINAL_DISABLED_REASON),
+    );
+    ts.from("engine/terminal/suggestion.rs");
+    ts.renamed(
+        "BUSY_REASON",
+        "TERMINAL_BUSY_REASON",
+        quoted(TERMINAL_BUSY_REASON),
+    );
     ts.from("core/preference_catalog.rs");
     ts.export(
         "MEMORY_MODULE_WHILE_UNSET",

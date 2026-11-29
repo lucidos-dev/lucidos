@@ -1,15 +1,18 @@
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
 
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::parked_hook_start::{ParkHookStart, ParkedHookDisposition};
 use super::{BusEvent, EmitResult, EventBus, SystemEvent, ThreadAppendEffect};
 use crate::core::event_hooks::{
-    armed_hooks, ArmedHook, EventHookAsker, HookAsk, HookVerdict, PendingEvent, Refusal,
-    RefusalCause, ASKED_EVENT_TYPES, FIRST_MESSAGE_EVENT_TYPE, FIRST_MESSAGE_KEY,
+    armed_hooks, ArmedHook, EventHookAsker, HookArgs, HookAsk, HookChoice, HookInputCard,
+    HookVerdict, PendingEvent, Refusal, RefusalCause, ASKED_EVENT_TYPES, FIRST_MESSAGE_EVENT_TYPE,
+    FIRST_MESSAGE_KEY,
 };
 use crate::core::event_subscription::validate_emittable_event_type;
-use crate::engine::thread_events::{EventMeta, MessageOrigin, ThreadEvent};
+use crate::engine::thread_events::{EventChannel, EventMeta, MessageOrigin, ThreadEvent};
 use crate::engine::trigger_context::current_trigger_id;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -56,6 +59,7 @@ pub struct Asked {
     event_type: &'static str,
     thread_id: Uuid,
     returned: Vec<SystemEvent>,
+    knowhow: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +67,7 @@ pub struct HookRefusal {
     pub slug: Option<String>,
     pub cause: RefusalCause,
     pub reason: String,
+    pub input: Option<Box<HookInputCard>>,
 }
 
 impl std::fmt::Display for HookRefusal {
@@ -86,6 +91,58 @@ fn actor_of(event: &ThreadEvent, meta: &EventMeta) -> Option<MessageOrigin> {
 }
 
 impl EventBus {
+    pub async fn park_hook_start(
+        &self,
+        thread_id: Uuid,
+        start: ParkHookStart,
+        mut input: Box<HookInputCard>,
+    ) -> Result<bool, BoxError> {
+        input.starter_id = Some(start.starter_id);
+        let event = ThreadEvent::UserQuestionAsked {
+            tool_use_id: start.card_id.to_string(),
+            cc_session_id: String::new(),
+            question: input.label.clone(),
+            options: input.question_options(),
+            worktree_path: None,
+            multi_select: false,
+            owner_approval: None,
+            permission_request: None,
+            hook_input: Some(input),
+        };
+        let meta = EventMeta {
+            channel: start.meta.channel,
+            event_id: Some(start.card_id),
+            ..EventMeta::NONE
+        };
+        let mut events = Vec::with_capacity(2);
+        if start.previous_card.is_none() {
+            let mut starter = start.starter.to_payload(&start.meta);
+            starter["type"] = Value::String(start.starter.event_type().into());
+            events.push((
+                ThreadEvent::HookStartParked {
+                    starter_id: start.starter_id,
+                    starter,
+                },
+                EventMeta {
+                    channel: start.meta.channel,
+                    ..EventMeta::NONE
+                },
+            ));
+        }
+        events.push((event, meta));
+        Ok(self
+            .append_thread_events_with_question(
+                thread_id,
+                events,
+                super::thread_emit_depth(thread_id),
+                current_trigger_id(),
+                None,
+                Some(ThreadAppendEffect::ParkHookStart(Box::new(start))),
+            )
+            .await?
+            .is_some())
+    }
+
     pub async fn install_event_hook_asker(
         &self,
         asker: Arc<dyn EventHookAsker>,
@@ -101,17 +158,166 @@ impl EventBus {
         Ok(armed.iter().any(|hook| hook.event_type == event_type))
     }
 
+    pub async fn hook_argument_choices(
+        &self,
+        slug: &str,
+        argument: &str,
+        query: &str,
+    ) -> Result<Vec<HookChoice>, String> {
+        let armed = self
+            .hook_gate
+            .armed(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let hook = armed
+            .iter()
+            .find(|hook| hook.slug == slug)
+            .ok_or("This hook is not armed.")?;
+        let asker = self
+            .hook_gate
+            .asker
+            .get()
+            .ok_or("No event hook choices runner is installed.")?;
+        asker.choices(hook, argument, query, None).await
+    }
+
+    pub async fn observe_change_hooks(
+        &self,
+        pending: &PendingEvent,
+        thread_id: Uuid,
+        built_in_refused: bool,
+    ) {
+        let armed = match self.hook_gate.armed(&self.pool).await {
+            Ok(armed) => armed,
+            Err(e) => {
+                crate::log_legacy!(
+                    "[ChangeHookShadow] {} {thread_id}: could not read armed hooks: {e}",
+                    pending.event_type
+                );
+                return;
+            }
+        };
+        for hook in armed
+            .iter()
+            .filter(|hook| hook.event_type == pending.event_type)
+        {
+            let Some(asker) = self.hook_gate.asker.get() else {
+                crate::log_legacy!(
+                    "[ChangeHookShadow] {} {thread_id}: runner unavailable",
+                    pending.event_type
+                );
+                return;
+            };
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(crate::core::event_hooks::TIMEOUT_CEILING_SECS),
+                asker.ask(HookAsk {
+                    hook,
+                    pending,
+                    arguments: &HookArgs::new(),
+                    chain_depth: 1,
+                    can_answer: false,
+                }),
+            )
+            .await;
+            let hook_refused = match outcome {
+                Ok(HookVerdict::Allowed { events, .. }) if events.is_empty() => Some(false),
+                Ok(HookVerdict::Refused(refusal)) if refusal.cause == RefusalCause::Refused => {
+                    Some(true)
+                }
+                Ok(HookVerdict::Skipped) => continue,
+                _ => None,
+            };
+            crate::log_legacy!(
+                "[ChangeHookShadow] {} {thread_id} {} {} built_in_refused={built_in_refused} hook_refused={hook_refused:?} matched={}",
+                pending.event_type,
+                hook.slug,
+                hook.content_hash,
+                hook_refused == Some(built_in_refused),
+            );
+        }
+    }
+
     pub async fn ask_hooks(
         &self,
         thread_id: Uuid,
         event: &ThreadEvent,
         meta: &EventMeta,
     ) -> Result<Asked, HookRefusal> {
+        self.ask_hooks_with_args(thread_id, event, meta, &HookArgs::new())
+            .await
+    }
+
+    pub async fn ask_hooks_with_args(
+        &self,
+        thread_id: Uuid,
+        event: &ThreadEvent,
+        meta: &EventMeta,
+        arguments: &HookArgs,
+    ) -> Result<Asked, HookRefusal> {
+        self.ask_start_hooks(thread_id, event, meta, arguments, false)
+            .await
+    }
+
+    /// Ask the start funnel's hooks. Missing input may wait in the shared card slot.
+    pub async fn ask_start_hooks(
+        &self,
+        thread_id: Uuid,
+        event: &ThreadEvent,
+        meta: &EventMeta,
+        arguments: &HookArgs,
+        can_park: bool,
+    ) -> Result<Asked, HookRefusal> {
+        let result = self
+            .judge_hooks(thread_id, event, meta, arguments, can_park)
+            .await;
+        if let (
+            Err(refusal),
+            ThreadEvent::MessageReceived {
+                parent_thread_id: Some(parent),
+                wake_mode,
+                text,
+                ..
+            },
+        ) = (&result, event)
+        {
+            if refusal.input.is_none()
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM parked_hook_starts WHERE thread_id = $1)",
+                )
+                .bind(thread_id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(false)
+            {
+                self.report_refused_child(
+                    *parent,
+                    thread_id,
+                    *wake_mode,
+                    text,
+                    refusal.to_string(),
+                )
+                .await;
+            }
+        }
+        result
+    }
+
+    async fn judge_hooks(
+        &self,
+        thread_id: Uuid,
+        event: &ThreadEvent,
+        meta: &EventMeta,
+        arguments: &HookArgs,
+        can_park: bool,
+    ) -> Result<Asked, HookRefusal> {
         let event_type = event.event_type();
+        let is_start = matches!(event_type, FIRST_MESSAGE_EVENT_TYPE | "TriggerStarted");
+        let can_park = can_park && is_start;
         let mut asked = Asked {
             event_type,
             thread_id,
             returned: Vec::new(),
+            knowhow: Vec::new(),
         };
         let actor = actor_of(event, meta);
         if !ASKED_EVENT_TYPES.contains(&event_type)
@@ -165,6 +371,20 @@ impl EventBus {
                     return Err(self.record(refused, event_type, thread_id, actor).await);
                 }
             }
+            if matches!(
+                actor,
+                Some(MessageOrigin::Workspace {
+                    remote_start: Some(_),
+                    ..
+                })
+            ) {
+                let refused = refuse(
+                    Some(&first.slug),
+                    RefusalCause::Refused,
+                    "Start this thread from the receiving workspace to run its event hooks.".into(),
+                );
+                return Err(self.record(refused, event_type, thread_id, actor).await);
+            }
         }
         let Some(asker) = self.hook_gate.asker.get() else {
             let refused = refuse(
@@ -179,11 +399,55 @@ impl EventBus {
             let ask = HookAsk {
                 hook,
                 pending: &pending,
+                arguments,
                 chain_depth,
+                can_answer: can_park,
             };
-            let events = match asker.ask(ask).await {
+            let verdict = asker.ask(ask).await;
+            let events = match verdict {
                 HookVerdict::Skipped => continue,
-                HookVerdict::Allowed(events) => events,
+                HookVerdict::Allowed { events, knowhow } => {
+                    if let Some(id) = knowhow.filter(|id| is_start && !asked.knowhow.contains(id)) {
+                        if asked.knowhow.len() == 8 {
+                            let refused = refuse(
+                                Some(&hook.slug),
+                                RefusalCause::InvalidAnswer,
+                                "A start can load knowhow from up to eight distinct hook references.".into(),
+                            );
+                            return Err(self.record(refused, event_type, thread_id, actor).await);
+                        }
+                        asked.knowhow.push(id);
+                    }
+                    events
+                }
+                HookVerdict::NeedsInput {
+                    argument,
+                    label,
+                    create_label,
+                    choices_timeout_secs,
+                    choices,
+                } => {
+                    let reason =
+                        format!("The hook '{}' needs the argument '{argument}'.", hook.slug);
+                    if can_park {
+                        return Err(HookRefusal {
+                            slug: Some(hook.slug.clone()),
+                            cause: RefusalCause::MissingInput,
+                            reason,
+                            input: Some(Box::new(HookInputCard {
+                                starter_id: None,
+                                hook: hook.slug.clone(),
+                                argument,
+                                label,
+                                create_label,
+                                choices_timeout_secs,
+                                choices,
+                            })),
+                        });
+                    }
+                    let refused = refuse(Some(&hook.slug), RefusalCause::MissingInput, reason);
+                    return Err(self.record(refused, event_type, thread_id, actor).await);
+                }
                 HookVerdict::Refused(refusal) => {
                     let refused = Refused {
                         slug: Some(hook.slug.clone()),
@@ -247,8 +511,114 @@ impl EventBus {
             )
             .into());
         }
-        let effect = (!asked.returned.is_empty())
-            .then_some(ThreadAppendEffect::HookReturned(asked.returned));
+        self.emit_hook_start(
+            asked.returned,
+            thread_id,
+            event,
+            EventMeta {
+                start_hook_knowhow: asked.knowhow,
+                ..meta
+            },
+            emitting_trigger_id,
+            None,
+        )
+        .await
+    }
+
+    pub async fn emit_parked_hook_start(
+        &self,
+        asked: Asked,
+        thread_id: Uuid,
+        event: ThreadEvent,
+        meta: EventMeta,
+        card_id: Uuid,
+    ) -> Result<Option<EmitResult>, BoxError> {
+        if asked.event_type != event.event_type() || asked.thread_id != thread_id {
+            return Err("Hook approval does not match the parked start.".into());
+        }
+        self.emit_hook_start(
+            asked.returned,
+            thread_id,
+            event,
+            EventMeta {
+                start_hook_knowhow: asked.knowhow,
+                ..meta
+            },
+            current_trigger_id(),
+            Some(ParkedHookDisposition::RecordStarter(card_id)),
+        )
+        .await
+    }
+
+    pub async fn fail_parked_hook_start(
+        &self,
+        thread_id: Uuid,
+        card_id: Uuid,
+        starter_id: Uuid,
+        channel: Option<EventChannel>,
+        reason: String,
+        refusal: Option<SystemEvent>,
+    ) -> Result<Option<EmitResult>, BoxError> {
+        let failed = |error| ThreadEvent::ResponseFailed {
+            error,
+            spend_cap: None,
+            agent_exit: None,
+            provider_error: None,
+        };
+        let meta = EventMeta {
+            event_id: Some(starter_id),
+            channel,
+            ..EventMeta::NONE
+        };
+        let accepted = crate::engine::consumption_claim::has_accepted_input(
+            &self.pool,
+            thread_id,
+            &starter_id.to_string(),
+        )
+        .await?;
+        let returned: Vec<_> = refusal.into_iter().collect();
+        let mut events = vec![(failed(reason), meta)];
+        if accepted {
+            events.push((
+                ThreadEvent::QueuedMessageRemoved {
+                    removed_message_id: starter_id,
+                    restore_to_compose: false,
+                    compose: None,
+                },
+                EventMeta::NONE,
+            ));
+        }
+        let appended = self
+            .append_thread_events_with_question(
+                thread_id,
+                events,
+                super::thread_emit_depth(thread_id),
+                current_trigger_id(),
+                None,
+                Some(ThreadAppendEffect::HookReturned {
+                    events: returned,
+                    parked: Some(ParkedHookDisposition::Fail(card_id)),
+                }),
+            )
+            .await?;
+        Ok(appended.and_then(|results| results.into_iter().next()))
+    }
+
+    async fn emit_hook_start(
+        &self,
+        returned: Vec<SystemEvent>,
+        thread_id: Uuid,
+        event: ThreadEvent,
+        meta: EventMeta,
+        emitting_trigger_id: Option<String>,
+        parked: Option<ParkedHookDisposition>,
+    ) -> Result<Option<EmitResult>, BoxError> {
+        let effect = (!returned.is_empty() || parked.is_some()).then_some(
+            ThreadAppendEffect::HookReturned {
+                events: returned,
+                parked,
+            },
+        );
         let appended = self
             .append_thread_events_with_question(
                 thread_id,
@@ -303,6 +673,7 @@ impl EventBus {
             slug,
             cause: refusal.cause,
             reason: refusal.reason,
+            input: None,
         }
     }
 }

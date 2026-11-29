@@ -1,14 +1,9 @@
-//! Construct the message and routing events shared by chat and the thread queue.
-
 use std::path::Path;
 use uuid::Uuid;
 
 use crate::core::blobs::write_blob_from_base64;
 use crate::engine::thread_events::{ActorMode, MessageOrigin, ThreadDirection, WakeMode};
 
-/// Bad-base64 / unsupported-mime entries are dropped + logged; the event
-/// still emits with the surviving hashes, matching the migration's
-/// partial-failure policy.
 pub fn images_to_hashes(
     workspace: &Path,
     images: Option<&[crate::engine::types::ChatImage]>,
@@ -28,17 +23,6 @@ pub fn images_to_hashes(
         .collect()
 }
 
-/// Build a MessageReceived thread event with standard fields.
-/// Used by both fast-paths (CC and non-CC injection) and the main exchange path.
-///
-/// `model` and `reasoning_effort` are stamped on the event so the frontend's
-/// route tooltip can display them while the response is still streaming
-/// (before ResponseGenerated fires). For CC dispatches, leave both None — CC
-/// emits CodingAgentSettingsChanged at session start instead.
-///
-/// The API resolves `explicit_origin` from headers and DB state. Older callers
-/// can omit it and get an origin derived from `device_id` or
-/// `parent_thread_id`.
 #[allow(clippy::too_many_arguments)]
 pub fn make_message_received(
     workspace: &Path,
@@ -75,9 +59,6 @@ pub fn make_message_received(
     .expect("API boundary must build origin matching mode; legacy synthesis is always valid")
 }
 
-/// Build a MessageReceived event with an explicit origin, validating that the
-/// origin variant matches the mode. Returns Err on mismatch so the API
-/// boundary can reject malformed requests instead of persisting impossible state.
 #[allow(clippy::too_many_arguments)]
 pub fn make_message_received_with_origin(
     workspace: &Path,
@@ -92,7 +73,6 @@ pub fn make_message_received_with_origin(
     reasoning_effort: Option<&str>,
     provider: Option<&str>,
     origin: Option<MessageOrigin>,
-    // Set only by the voice path. Every other caller types.
     voice_session_id: Option<Uuid>,
 ) -> Result<crate::engine::thread_events::ThreadEvent, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(o) = &origin {
@@ -115,9 +95,6 @@ pub fn make_message_received_with_origin(
     })
 }
 
-/// Enforce the `MessageOrigin ↔ ActorMode` contract by deferring to
-/// `MessageOrigin::mode()` as the single source of truth. Any drift between
-/// the carried mode and the variant's intrinsic/derived mode is a bug.
 fn validate_origin_mode(
     origin: &MessageOrigin,
     mode: ActorMode,
@@ -160,12 +137,9 @@ fn synthesize_legacy_origin(
     }
 }
 
-/// The whole text half of an image-description request. Named so
-/// `core::aux_context_backfill` can size a historical call from the same
-/// string the live path sends, instead of a constant that drifts from it.
 pub use crate::llm::auxiliary_prompts::IMAGE_DESCRIPTION_PROMPT;
 
-/// Emit `ResponseFailed` to close a dangling exchange. Returns `Ok(())` on
+/// INVARIANT: Emit `ResponseFailed` to close a dangling exchange. Returns `Ok(())` on
 /// successful emit; `Err` only when the bus itself failed.
 ///
 /// Used when a session/thread disappears between the existence check and the

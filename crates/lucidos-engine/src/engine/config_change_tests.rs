@@ -24,7 +24,6 @@ fn person(id: &str, devices: &[&str]) -> User {
     }
 }
 
-/// Sam holds two devices; Kim holds one.
 fn team() -> UserSnapshot {
     UserSnapshot {
         users: vec![
@@ -35,7 +34,6 @@ fn team() -> UserSnapshot {
     }
 }
 
-/// Everything an undo writes through, over a fresh database.
 struct Bench {
     pool: sqlx::PgPool,
     db: String,
@@ -77,7 +75,6 @@ impl Bench {
         }
     }
 
-    /// The newest stored event of a type, read back as a config change.
     async fn last_change(&self, event_type: &str) -> (Uuid, ConfigChange) {
         let id: Uuid = sqlx::query_scalar(
             "SELECT id FROM events WHERE event_type = $1 ORDER BY sequence DESC LIMIT 1",
@@ -93,8 +90,6 @@ impl Bench {
         (id, change)
     }
 
-    /// Check the newest `event_type` names its maker and offers Undo, then
-    /// undo it as Kim. A second undo finds the config moved on.
     async fn undo_last(&self, event_type: &str) -> ConfigChange {
         let (id, change) = self.last_change(event_type).await;
         let notice = notice(&change, id, &team()).expect("a team notice");
@@ -135,8 +130,6 @@ fn a_tool_change_inverts_only_when_one_tool_moved() {
     assert_eq!(one_toggled(&[a()], &[a()]), None);
 }
 
-/// Undoing a revoke, or restoring a deleted granted trigger, grants coding
-/// agents again. The undo route holds that to the grant's own rule.
 #[test]
 fn an_undo_that_restores_a_coding_agent_grant_is_named() {
     let config = |granted: bool| {
@@ -160,7 +153,6 @@ fn an_undo_that_restores_a_coding_agent_grant_is_named() {
     assert!(!undo(TriggerWrite::Updated, true).needs_the_owner(Some(&granted)));
     assert!(!undo(TriggerWrite::Updated, false).needs_the_owner(Some(&granted)));
     assert!(!undo(TriggerWrite::Deleted, true).needs_the_owner(Some(&revoked)));
-    // Rewriting a granted trigger's work back to an older version.
     let mut rewritten = granted.clone();
     rewritten.apply_update(&serde_json::json!({ "mcp_servers": ["slack"] }));
     assert!(undo(TriggerWrite::Updated, true).needs_the_owner(Some(&rewritten)));
@@ -190,7 +182,6 @@ fn undo_requires_the_owner_to_restore_or_revoke_a_folder_grant() {
     assert!(revoke.needs_the_owner(Some(&granted)));
 }
 
-/// Returns the trigger with the grant, then without it.
 fn assert_undo_restoring_needs_the_owner(
     grant: serde_json::Value,
 ) -> (TriggerConfig, TriggerConfig) {
@@ -322,7 +313,6 @@ async fn a_trigger_create_update_delete_and_pause_each_undo() {
     bench.undo_last("TriggerDeleted").await;
     assert_eq!(bench.trigger_name("t-1").as_deref(), Some("Inbox"));
 
-    // The newest TriggerCreated is the undo's own, so craft Sam's anew.
     writer
         .write(
             TriggerWrite::Created,
@@ -356,8 +346,6 @@ async fn an_mcp_server_add_auto_approve_and_tool_change_each_undo() {
     )
     .await
     .unwrap();
-    // Undo refuses once a later change touched the server, so the
-    // registration is undone before anything else changes it.
     bench.undo_last("McpServerRegistered").await;
     assert!(McpServerStore::get(&bench.pool, "srv")
         .await
@@ -516,7 +504,6 @@ async fn an_added_credential_undoes_by_deleting_it() {
     bench.done().await;
 }
 
-/// Undo the stored change `event_id` as Kim.
 async fn undo_as_kim(bench: &Bench, event_id: Uuid) -> bool {
     let change = stored_change(&bench.pool, event_id).await.unwrap().unwrap();
     apply_undo(

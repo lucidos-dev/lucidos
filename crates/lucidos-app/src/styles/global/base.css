@@ -127,10 +127,11 @@ html {
 
     --dot-gap: 0.35rem;
 
-    --spinner-weight: 0.125rem;
-
     --brand-blue: #1a6fd0;
     --brand-blue-deep: #0a4ea8;
+    --pi-brand-coral: #f58e81;
+    --pi-brand-blue: #4896bb;
+    --pi-brand-gold: #efb750;
 
     --focus-ring-width: 0.1875rem;
     --focus-ring: 0 0 0 0.1875rem color-mix(in srgb, var(--accent) 55%, transparent);

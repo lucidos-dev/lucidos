@@ -1,6 +1,3 @@
-//! The tree arithmetic and the build rule: in order for a thread's leaves,
-//! all at once for the workspace's.
-
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::summary_tree::shape::{complete_addresses, LeafOrder, Pending, LEAF_WINDOW};
@@ -40,8 +37,6 @@ fn a_complete_tree_holds_every_aligned_power_of_two() {
     assert_eq!(all, expected);
 }
 
-/// A thread leaf starts once fewer than the window's leaves before it are
-/// unbuilt. One still building counts as unbuilt.
 #[test]
 fn a_thread_leaf_starts_while_few_leaves_before_it_are_unbuilt() {
     let window = LEAF_WINDOW as u64;
@@ -52,8 +47,6 @@ fn a_thread_leaf_starts_while_few_leaves_before_it_are_unbuilt() {
     assert_eq!(buildable(2 * window, &none, &busy), first[1..]);
 }
 
-/// A merge starts only once both children are built, and goes ahead of the
-/// leaves beside it.
 #[test]
 fn a_merge_waits_for_both_children() {
     let two = built(&[addr(0, 1), addr(1, 1)]);
@@ -67,7 +60,6 @@ fn a_merge_waits_for_both_children() {
     );
 }
 
-/// Leaves never take the room a ready merge needs.
 #[test]
 fn a_ready_merge_goes_before_the_leaves() {
     let two = built(&[addr(0, 1), addr(1, 1)]);
@@ -78,8 +70,6 @@ fn a_ready_merge_goes_before_the_leaves() {
     );
 }
 
-/// A merge never starts over a leaf that is not built, even when its own
-/// children are: the leaves before its end come first.
 #[test]
 fn a_merge_never_reaches_past_the_first_unbuilt_leaf() {
     let holes = built(&[addr(0, 1), addr(2, 1), addr(3, 1), addr(2, 2)]);
@@ -87,7 +77,6 @@ fn a_merge_never_reaches_past_the_first_unbuilt_leaf() {
     assert_eq!(next, vec![addr(1, 1)]);
 }
 
-/// The pending set follows builds, so the loop never rescans the tree.
 #[test]
 fn a_built_node_leaves_the_pending_set() {
     let mut nodes = built(&[]);
@@ -103,8 +92,6 @@ fn a_built_node_leaves_the_pending_set() {
     );
 }
 
-/// Leaves that read nothing of their own tree may all start at once, up to
-/// the room the caller has, and busy ones are skipped.
 #[test]
 fn unordered_leaves_all_start_within_the_room() {
     let none = built(&[]);
@@ -119,8 +106,6 @@ fn unordered_leaves_all_start_within_the_room() {
     );
 }
 
-/// An unordered tree's merges keep the ordered rule: never past the first
-/// unbuilt leaf, so a merge's context never misses a line before it.
 #[test]
 fn an_unordered_merge_still_waits_for_every_leaf_before_its_end() {
     let holes = built(&[addr(0, 1), addr(2, 1), addr(3, 1)]);

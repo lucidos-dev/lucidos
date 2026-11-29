@@ -39,7 +39,7 @@ vi.mock('../../layout/paneFocus', async (importOriginal) => ({
 }));
 
 import { SERVER_DEBOUNCE_MS, SearchEverywhere, TEXT_TAB_WINDOW } from '../SearchEverywhere';
-import { preferences, searchEverywhereOpen } from '../../../store/store';
+import { preferences, searchEverywhereOpen, settingsScrollTarget } from '../../../store/store';
 import { RECENTS_KEY } from '../../../store/actions/entityReferences';
 
 const QUERY = 'zqxv needle';
@@ -112,7 +112,16 @@ afterEach(() => {
   render(null, host);
   host.remove();
   searchEverywhereOpen.value = false;
+  settingsScrollTarget.value = null;
   vi.useRealTimers();
+});
+
+it('lets an anchored setting land focus on its own row, not the pane control', () => {
+  type('language');
+  const row = rows().find(el => el.querySelector('.search-everywhere-result-title')?.textContent === 'Language')!;
+  act(() => { row.click(); });
+  expect(settingsScrollTarget.value).toBe('locale:language');
+  expect(paneFocus.focused).toEqual([]);
 });
 
 describe('the All tab', () => {
@@ -225,12 +234,12 @@ describe('the Text tab', () => {
     scrolled.mockRestore();
   });
 
-  it('asks the engine how much to type, and says so', async () => {
-    engine.text.all = { status: 'query-too-short', min_query_chars: 3 };
+  it('asks the engine how much to type even when the Text query is empty', async () => {
+    engine.text.all = { status: 'query-too-short', min_query_chars: 4 };
     openTextTab();
-    type('ab');
     await settle();
-    expect(results().textContent).toContain('Type at least 3 characters to search inside files');
+    expect(engine.textAsked).toContainEqual({ query: '', mode: 'all' });
+    expect(results().textContent).toContain('Type at least 4 characters to search inside files');
   });
 
   it('says when it stopped at the cap', async () => {

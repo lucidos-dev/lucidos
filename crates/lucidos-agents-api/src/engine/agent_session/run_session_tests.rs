@@ -1518,7 +1518,7 @@ mod run_loop_rule_tests {
 
     #[test]
     fn init_reconciles_the_model_against_the_supplied_alias() {
-        at("let norm = crate::runtime::claude_code::reconcile_cc_model(");
+        at("let norm = crate::runtime::reconcile_cc_model(");
         assert!(has(RUN_SRC, "normalized_model = Some(norm);"));
     }
 
@@ -1851,6 +1851,23 @@ mod run_loop_rule_tests {
             "if let Some(batch_id) = lane_batch.filter(|_| !lane_answered) {"
         ));
         assert!(RUN_SRC.contains("self.report_lane_thread_end(batch_id, thread_id, end);"));
+    }
+
+    #[test]
+    fn a_lane_turn_ending_with_a_pending_handoff_waits_for_its_successor() {
+        const COMPLETION_SRC: &str = include_str!("run_session/completion.rs");
+        let start = COMPLETION_SRC
+            .find("if let Some(duty) = lane_duty {")
+            .expect("completion.rs lost the lane_duty branch");
+        let end = start
+            + COMPLETION_SRC[start..]
+                .find("} else if let Some((change, apply_claim)) = conflict {")
+                .expect("completion.rs lost the conflict branch after lane_duty");
+        let lane_branch = &COMPLETION_SRC[start..end];
+        assert!(
+            lane_branch.contains("pending_handoff::successor_to_start("),
+            "lane_duty completion must hand off only when an unprompted successor is starting"
+        );
     }
 
     #[test]

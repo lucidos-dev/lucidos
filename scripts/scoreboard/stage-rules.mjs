@@ -97,15 +97,23 @@ export function deriveChanges(events, { map, observedAt }) {
     if (event.thread == null) global.push(event);
     else (threads.get(event.thread) || threads.set(event.thread, []).get(event.thread)).push(event);
   }
-  const landings = ordered.filter((e) => e.type === 'ChangeApplied');
+  const landingsByRepo = new Map();
   const units = [];
   for (const [thread, stream] of threads) {
     const armed = armedIntervals(stream);
     for (const unit of splitUnits(thread, stream)) {
-      units.push(deriveUnit(unit, { map, now, armed, global, landings }));
+      const applied = unit.end === 'applied' ? unit.events.findLast((e) => e.type === 'ChangeApplied') : null;
+      const repo = applied && unit.events.findLast((e) => e.seq < applied.seq && e.type === 'ChangeApplyRequested')?.data.repo_root;
+      if (repo) {
+        if (!landingsByRepo.has(repo)) landingsByRepo.set(repo, []);
+        landingsByRepo.get(repo).push(applied);
+      }
+      units.push({ unit, armed, applied, repo });
     }
   }
-  return units.sort((a, b) => a.events[0].seq - b.events[0].seq);
+  return units
+    .map(({ unit, armed, applied, repo }) => deriveUnit(unit, { map, now, armed, global, applied, landings: landingsByRepo.get(repo) ?? [] }))
+    .sort((a, b) => a.events[0].seq - b.events[0].seq);
 }
 
 export function dropReemits(events, reemitted) {
@@ -179,7 +187,7 @@ function armedIntervals(stream) {
   return intervals;
 }
 
-function deriveUnit(unit, { map, now, armed, global, landings }) {
+function deriveUnit(unit, { map, now, armed, global, applied, landings }) {
   const order = map.stages.map((s) => s.name);
   const expected = new Set(map.stages.filter((s) => s.expected).map((s) => s.name));
   const visits = [];
@@ -231,20 +239,22 @@ function deriveUnit(unit, { map, now, armed, global, landings }) {
     if (TERMINALS.has(event.type) && d.change_id === unit.changeId) break;
   }
 
-  const applied = unit.end === 'applied' ? unit.events.findLast((e) => e.type === 'ChangeApplied') : null;
   const content = applied ? applied.data.content : unit.events.findLast((e) => e.type === 'ChangeProposed')?.data.content;
   const rollsOut = applied != null && content !== 'plan-only';
-  const live = rollsOut ? findLive(applied, global, landings) : null;
-  if (live) {
+  const revert = rollsOut && unit.events.find((e) => e.type === 'ChangeReverted' && e.seq > applied.seq);
+  const live = rollsOut ? findLive(applied, global, landings, revert) : null;
+  const last = visits.at(-1);
+  if (live?.provenAt != null) {
     if (live.switchWait) conditions.push(live.switchWait);
     if (live.atLanding) visits.pop();
-    else visits[visits.length - 1].end = live.at;
-    visits.push({ stage: 'live', start: live.at, end: null });
+    else last.end = live.provenAt;
+    visits.push({ stage: 'live', start: live.provenAt, end: null });
+  } else if (live) {
+    last.endUnknown = true;
   }
   const onItsWay = unit.end == null || (rollsOut && !live);
   if (onItsWay) {
     for (const c of conditions) if (c.end == null) Object.assign(c, { end: now, censored: true });
-    const last = visits[visits.length - 1];
     if (last && last.end == null && !last.endUnknown) Object.assign(last, { end: now, censored: true });
   }
 
@@ -262,7 +272,8 @@ function deriveUnit(unit, { map, now, armed, global, landings }) {
     conditions,
     firstPlanFact: firstPlan ? toMs(firstPlan.at) : null,
     landedAt: applied ? toMs(applied.at) : null,
-    liveAt: live ? live.at : null,
+    firstObservedLiveAt: live?.observedAt ?? null,
+    liveAt: live?.provenAt ?? null,
     leadTime: leadTime({ firstPlan, applied, content, live, conditions }),
   };
 }
@@ -326,45 +337,77 @@ function covered(intervals, seq) {
   return intervals.some(([from, to]) => from <= seq && seq <= to);
 }
 
-function findLive(applied, global, landings) {
-  const d = applied.data;
-  if (!d.requires_restart && !d.client_update) return { at: toMs(applied.at), atLanding: true };
-  const later = landings.filter((e) => e.seq >= applied.seq);
-  const shas = later.flatMap((e) => [e.data.post_merge_sha, e.data.landing_merge_sha]).filter(Boolean);
-  const contains = (commit) => commitIn(commit, shas);
-  const after = global.filter((e) => e.seq > applied.seq);
-  if (d.requires_restart) {
-    const activation = after.find((e) => e.type === 'EngineVersionActivated' && contains(engineCommit(e.data.build_id)));
-    if (!activation) return null;
-    const built = after.find(
-      (e) => e.seq < activation.seq && e.type === 'EngineBuildCompleted' && e.data.outcome === 'succeeded' && contains(e.data.built_head),
+function findLive(applied, global, landings, revert) {
+  const { requires_restart: engine, client_update: frontend } = applied.data;
+  if (!engine && !frontend) return { provenAt: toMs(applied.at), atLanding: true };
+
+  const contains = (commit) => matchesLanding(commit, applied) ||
+    landings.some((e) => e.seq > applied.seq && matchesLanding(commit, e));
+  const priorCommits = [];
+  let baseline = false;
+  let unresolved = false;
+  for (const event of global) {
+    if (revert && event.seq >= revert.seq) break;
+    const isActivation = event.type === 'EngineVersionActivated';
+    if (!isActivation && (engine || event.type !== 'ServedFrontendCommitChanged')) continue;
+    const commit = engine
+      ? engineCommit(event.data.build_id)
+      : isActivation ? event.data.frontend_source_commit : event.data.source_commit;
+
+    if (event.seq <= applied.seq) {
+      baseline = true;
+      if (isCommit(commit)) priorCommits.push(commit);
+      continue;
+    }
+    if (!isCommit(commit)) {
+      unresolved = true;
+      continue;
+    }
+    if (!contains(commit)) {
+      const predatesApply = priorCommits.some((prior) => matchesCommit(commit, prior)) ||
+        landings.some((e) => e.seq < applied.seq && matchesLanding(commit, e));
+      if (predatesApply) baseline = true;
+      else unresolved = true;
+      continue;
+    }
+
+    const observedAt = toMs(event.at);
+    if (!baseline || unresolved) return { observedAt, provenAt: null };
+    const provenAt = observedAt;
+    if (!engine) return { observedAt, provenAt };
+    const built = global.find(
+      (e) => e.seq > applied.seq && e.seq < event.seq && e.type === 'EngineBuildCompleted' &&
+        e.data.outcome === 'succeeded' && isCommit(e.data.built_head) && contains(e.data.built_head),
     );
-    const at = toMs(activation.at);
-    return { at, switchWait: { kind: 'switch', start: built ? toMs(built.at) : null, end: at } };
+    return { observedAt, provenAt, switchWait: { kind: 'switch', start: built ? toMs(built.at) : null, end: provenAt } };
   }
-  const served = after.find(
-    (e) =>
-      (e.type === 'ServedFrontendCommitChanged' && contains(e.data.source_commit)) ||
-      (e.type === 'EngineVersionActivated' && contains(e.data.frontend_source_commit)),
-  );
-  return served ? { at: toMs(served.at) } : null;
+  return revert ? { observedAt: null, provenAt: null } : null;
 }
 
 function engineCommit(buildId) {
   return typeof buildId === 'string' ? buildId.split('-')[0] : null;
 }
 
-function commitIn(commit, shas) {
-  if (typeof commit !== 'string' || commit.length < 7) return false;
-  return shas.some((sha) => sha.startsWith(commit) || commit.startsWith(sha));
+function isCommit(commit) {
+  return typeof commit === 'string' && /^[0-9a-f]{7,64}$/i.test(commit);
+}
+
+function matchesLanding(commit, { data }) {
+  return [data.post_merge_sha, data.landing_merge_sha].some((sha) =>
+    isCommit(sha) && matchesCommit(commit, sha));
+}
+
+function matchesCommit(commit, sha) {
+  return sha.startsWith(commit) || commit.startsWith(sha);
 }
 
 function leadTime({ firstPlan, applied, content, live, conditions }) {
   if (applied && content === 'plan-only') return { unknown: 'plan-only' };
+  if (live && live.provenAt == null) return { unknown: 'live-unproven' };
   if (!firstPlan) return { unknown: 'no-plan-fact' };
   if (!live) return { unknown: 'not-live' };
   const start = toMs(firstPlan.at);
-  const end = live.at;
+  const end = live.provenAt;
   const waits = conditions.filter((c) => USER_WAITS.has(c.kind));
   const clipped = [];
   for (const w of waits) {

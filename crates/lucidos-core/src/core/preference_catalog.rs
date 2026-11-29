@@ -59,12 +59,19 @@ pub enum PrefValue {
     Bool,
     /// One of a fixed set of strings.
     Enum(&'static [&'static str]),
+    /// One of a runtime-supplied set of strings (for example, an agent's effort
+    /// vocabulary derived from its model menu).
+    DynamicEnum(fn() -> &'static [&'static str]),
+    /// One of the coding-agent ids registered in `AgentRegistry`.
+    RegisteredAgent,
     /// A number in `[min, max]` inclusive (parsed as f64; integers accepted).
     Number { min: f64, max: f64 },
     /// An IANA timezone name (validated via `chrono_tz`).
     IanaTimezone,
     /// Free-form non-empty text (e.g. a model id, a URL, a language name).
     Text,
+    /// HTTPS URL with an optional path and no credentials, query or fragment.
+    PublicHttpsUrl,
     /// Free-form non-empty text of at most `max_chars` characters: a short
     /// instruction a prompt carries on every call, so a pasted document must
     /// not ride along.
@@ -80,8 +87,11 @@ pub enum PrefValue {
     ModelBytes,
     /// Comma-separated `model=tier` pairs, each a model id and a reasoning tier.
     ModelEfforts,
-    /// A model id the named coding-agent backend offers a new spawn.
-    CodingAgentModel(crate::engine::thread_events::CodingAgent),
+    /// A model id validated by a coding-agent driver's model catalog.
+    AgentModel {
+        validate: fn(&str) -> Result<(), String>,
+        allowed_hint: &'static str,
+    },
     /// An *intelligence ladder*: comma-separated `model=effort` rungs, least to
     /// most intelligent, each effort one the surface takes, no rung twice.
     IntelligenceLadder(crate::llm::intelligence_rungs::LadderSurface),
@@ -388,6 +398,18 @@ macro_rules! task_tier_note {
 }
 
 // ---- Agent-settable ----
+
+pub const WEBHOOK_PUBLIC_URL: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "webhook_public_url",
+    label: "Public webhook URL",
+    access: PrefAccess::Agent,
+    scope: PrefScope::Global,
+    value: PrefValue::PublicHttpsUrl,
+    default: PrefDefault::Unset("discover Tailscale Funnel"),
+    description:
+        "Public HTTPS base URL that forwards to the hook socket, with an optional path prefix.",
+    side_effect: PrefSideEffect::None,
+});
 
 // ---- Locale (global, side-effecting) ----
 pub const LANGUAGE: Pref<Optional> = Pref::optional(PrefSpec {
@@ -1229,7 +1251,7 @@ pub const CODING_AGENT_DEFAULT: Pref<Text> = Pref::text(PrefSpec {
     label: "Default coding agent",
     access: PrefAccess::Agent,
     scope: PrefScope::Global,
-    value: PrefValue::Enum(&["claude-code", "codex"]),
+    value: PrefValue::RegisteredAgent,
     default: PrefDefault::Value("claude-code"),
     description:
         "Default coding agent the compose destination picker pre-selects for coding targets.",
@@ -1255,6 +1277,17 @@ pub const CODING_AGENT_CODEX_PATH: Pref<Optional> = Pref::optional(PrefSpec {
     value: PrefValue::Text,
     default: PrefDefault::Unset("auto-detected"),
     description: "Absolute path to the `codex` CLI used for Codex threads. Leave unset to auto-detect (~/.local/bin, Homebrew, PATH). A set path that doesn't exist fails the spawn with an error naming this setting — it never silently falls back.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const CODING_AGENT_PI_PATH: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "coding_agent_pi_path",
+    label: "Pi binary path",
+    access: PrefAccess::Agent,
+    scope: PrefScope::Global,
+    value: PrefValue::Text,
+    default: PrefDefault::Unset("managed pi"),
+    description: "Absolute path to your own `pi` executable. Leave unset to use the pinned managed pi installed in Settings. A set path that is invalid fails the spawn naming this setting and never falls back. An override is unmanaged and is never replaced by Lucidos.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -1334,6 +1367,27 @@ pub const MAIN_CHECK: Pref<Optional> = Pref::optional(PrefSpec {
     side_effect: PrefSideEffect::None,
 });
 
+fn validate_claude_code_model(value: &str) -> Result<(), String> {
+    crate::llm::coding_agent_models::validate_coding_agent_model_id(
+        crate::engine::thread_events::CodingAgent::ClaudeCode,
+        value,
+    )
+}
+
+fn validate_codex_model(value: &str) -> Result<(), String> {
+    crate::llm::coding_agent_models::validate_coding_agent_model_id(
+        crate::engine::thread_events::CodingAgent::Codex,
+        value,
+    )
+}
+
+fn validate_pi_model(value: &str) -> Result<(), String> {
+    crate::llm::coding_agent_models::validate_coding_agent_model_id(
+        crate::engine::thread_events::CodingAgent::Pi,
+        value,
+    )
+}
+
 pub const MODEL_CLAUDE_CODE: Pref<Text> = Pref::text(PrefSpec {
     key: "model_claude_code",
     label: "Claude Code default model",
@@ -1341,7 +1395,10 @@ pub const MODEL_CLAUDE_CODE: Pref<Text> = Pref::text(PrefSpec {
         hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
     },
     scope: PrefScope::Global,
-    value: PrefValue::CodingAgentModel(crate::engine::thread_events::CodingAgent::ClaudeCode),
+    value: PrefValue::AgentModel {
+        validate: validate_claude_code_model,
+        allowed_hint: "a model id Claude Code offers",
+    },
     default: PrefDefault::Value("claude-opus-5-5"),
     description: "The model a Claude Code thread runs on when nobody picked one, beside reasoning_claude_code. Lucidos pins it at spawn, so Claude Code's own settings file never decides a Lucidos thread's model. A thread's own earlier pick still wins on its later sessions.",
     side_effect: PrefSideEffect::None,
@@ -1367,9 +1424,28 @@ pub const MODEL_CODEX: Pref<Text> = Pref::text(PrefSpec {
         hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
     },
     scope: PrefScope::Global,
-    value: PrefValue::CodingAgentModel(crate::engine::thread_events::CodingAgent::Codex),
+    value: PrefValue::AgentModel {
+        validate: validate_codex_model,
+        allowed_hint: "a model id Codex offers",
+    },
     default: PrefDefault::Value("gpt-6.2-sol"),
     description: "The model a Codex thread runs on when nobody picked one, beside reasoning_codex. Lucidos pins it at spawn, so Codex's own config file never decides a Lucidos thread's model. A thread's own earlier pick still wins on its later sessions.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const MODEL_PI: Pref<Text> = Pref::text(PrefSpec {
+    key: "model_pi",
+    label: "Pi default model",
+    access: PrefAccess::Human {
+        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::AgentModel {
+        validate: validate_pi_model,
+        allowed_hint: "a model id Pi offers",
+    },
+    default: PrefDefault::Value("gemini-4-neon"),
+    description: "The model a Pi thread runs on when nobody picked one, beside reasoning_pi. Lucidos pins the Vertex model at spawn. A thread's own earlier pick still wins on its later sessions.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -1383,6 +1459,19 @@ pub const REASONING_CODEX: Pref<Text> = Pref::text(PrefSpec {
     value: PrefValue::Enum(CODING_AGENT_EFFORTS),
     default: PrefDefault::Value("medium"),
     description: "The reasoning effort a Codex thread runs at when nobody picked a model or an effort, beside model_codex. A pick that names only a model runs at that model's default effort instead.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const REASONING_PI: Pref<Text> = Pref::text(PrefSpec {
+    key: "reasoning_pi",
+    label: "Pi default effort",
+    access: PrefAccess::Human {
+        hint: "the default implementer is the owner's choice: only the owner sets it, with the star in Settings → Coding agents",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::DynamicEnum(crate::llm::coding_agent_models::pi_effort_vocabulary),
+    default: PrefDefault::Value("medium"),
+    description: "The reasoning effort a Pi thread runs at when nobody picked a model or an effort, beside model_pi. A pick that names only a model runs at that model's default effort instead.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -1422,6 +1511,19 @@ pub const INTELLIGENCE_LADDER_CODEX: Pref<Optional> = Pref::optional(PrefSpec {
     value: PrefValue::IntelligenceLadder(crate::llm::intelligence_rungs::LadderSurface::Codex),
     default: PrefDefault::Unset("the shipped ladder's rungs that are on"),
     description: "The rungs an agent may pick for a Codex thread, least to most intelligent, as 'model=effort' pairs separated by commas, for example 'gpt-6-luna=high, gpt-6.1-sol=medium'. Set means exactly this list, minus pairs Codex no longer offers, and a later model never joins it by itself.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const INTELLIGENCE_LADDER_PI: Pref<Optional> = Pref::optional(PrefSpec {
+    key: "intelligence_ladder_pi",
+    label: "Pi intelligence ladder",
+    access: PrefAccess::Human {
+        hint: "the intelligence ladder binds agents, so only the owner sets it, in Settings → Coding agents",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::IntelligenceLadder(crate::llm::intelligence_rungs::LadderSurface::Pi),
+    default: PrefDefault::Unset("the shipped ladder's rungs that are on"),
+    description: "The rungs an agent may pick for a Pi thread, least to most intelligent, as 'model=effort' pairs separated by commas, for example 'gemini-4-neon=low, gemini-4-neon=medium'. Set means exactly this list, minus pairs Pi no longer offers, and a later model never joins it by itself.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -1648,6 +1750,19 @@ pub const COMMAND_GUARD: Pref<Flag> = Pref::flag(PrefSpec {
     value: PrefValue::Bool,
     default: PrefDefault::Value("true"),
     description: "Master switch for the command guard (ADR 0002), the pre-dispatch safety gate over the Lucidos Agent's bash and python tools. On by default: a workspace with no row runs guarded, and an explicit 'false' turns it off.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const TERMINAL_ENABLED: Pref<Flag> = Pref::flag(PrefSpec {
+    key: "terminal_enabled",
+    label: "Terminal",
+    access: PrefAccess::Human {
+        hint: "the thread terminal hands every paired device a shell on this computer, so only the user turns it on, in Settings → Developer",
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Bool,
+    default: PrefDefault::Value("false"),
+    description: "Master switch for the thread terminal (ADRs 0356 and 0820). Off by default. While off, the engine refuses to open a terminal or attach to one, and turning it off ends every live terminal.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -1881,19 +1996,6 @@ pub const VOICE_INPUT_DEVICE: Pref<Optional> = Pref::optional(PrefSpec {
     side_effect: PrefSideEffect::None,
 });
 
-pub const NETWORK_BIND: Pref<Optional> = Pref::optional(PrefSpec {
-    key: "network_bind",
-    label: "Engine network bind",
-    access: PrefAccess::Human {
-        hint: "the per-workspace engine network bind (loopback / all interfaces / a specific tailnet IP): a security setting changed in Settings → Access → Network access, not via set_preference",
-    },
-    scope: PrefScope::Global,
-    value: PrefValue::Text,
-    default: PrefDefault::Unset("the bind network.toml and the environment resolve"),
-    description: "The per-workspace engine bind: loopback, all interfaces, or one tailnet IP.",
-    side_effect: PrefSideEffect::None,
-});
-
 pub const ENGINE_SWITCH_DISMISSED_BUILD: Pref<Optional> = Pref::optional(PrefSpec {
     key: "engine_switch_dismissed_build",
     label: "Deferred engine switch",
@@ -2021,6 +2123,19 @@ pub const PROVIDER_ENABLED_CHATGPT_PLAN: Pref<Flag> = Pref::flag(PrefSpec {
     value: PrefValue::Bool,
     default: PrefDefault::Value("true"),
     description: "Whether the ChatGPT plan provider is switched on. A veto over a signed-in plan: off parks it and keeps the sign-in.",
+    side_effect: PrefSideEffect::None,
+});
+
+pub const PROVIDER_ENABLED_GITHUB_COPILOT: Pref<Flag> = Pref::flag(PrefSpec {
+    key: "provider_enabled_github_copilot",
+    label: "GitHub Copilot provider",
+    access: PrefAccess::Human {
+        hint: concat!("whether the GitHub Copilot provider is switched on: managed in ", providers_settings!(), ", never via set_preference"),
+    },
+    scope: PrefScope::Global,
+    value: PrefValue::Bool,
+    default: PrefDefault::Value("true"),
+    description: "Whether the GitHub Copilot provider is switched on. A veto over a signed-in account: off parks it and keeps the sign-in.",
     side_effect: PrefSideEffect::None,
 });
 
@@ -2228,6 +2343,7 @@ pub const BACKFILL_CC_REPO_ID_TO_DETERMINISTIC_DONE: Pref<Optional> = Pref::opti
 /// Every preference the engine reads or writes, in one list. The agent-facing
 /// tools show only the [`PrefAccess::Agent`] entries.
 pub const CATALOG: &[&PrefSpec] = &[
+    &WEBHOOK_PUBLIC_URL.spec,
     &LANGUAGE.spec,
     &TIMEZONE.spec,
     &CHAT_MODEL.spec,
@@ -2298,6 +2414,7 @@ pub const CATALOG: &[&PrefSpec] = &[
     &CODING_AGENT_DEFAULT.spec,
     &CODING_AGENT_CLAUDE_PATH.spec,
     &CODING_AGENT_CODEX_PATH.spec,
+    &CODING_AGENT_PI_PATH.spec,
     &CODING_AGENT_CLAUDE_PERMISSION_MODE.spec,
     &CODING_AGENT_AUTO_COMPACT_TRIAL.spec,
     &CACHE_KEEP_ALIVE_MODE.spec,
@@ -2307,10 +2424,13 @@ pub const CATALOG: &[&PrefSpec] = &[
     &MODEL_CLAUDE_CODE.spec,
     &REASONING_CLAUDE_CODE.spec,
     &MODEL_CODEX.spec,
+    &MODEL_PI.spec,
     &REASONING_CODEX.spec,
+    &REASONING_PI.spec,
     &INTELLIGENCE_LADDER_CHAT.spec,
     &INTELLIGENCE_LADDER_CLAUDE_CODE.spec,
     &INTELLIGENCE_LADDER_CODEX.spec,
+    &INTELLIGENCE_LADDER_PI.spec,
     &LONG_PROMPT_SHARE.spec,
     &AGENT_ICON_COLORS.spec,
     &THEME_MODE.spec,
@@ -2330,6 +2450,7 @@ pub const CATALOG: &[&PrefSpec] = &[
     &BACKUP_REMINDER_DISMISSED.spec,
     &BACKUP_OVERDUE_REMINDER_DISMISSED.spec,
     &COMMAND_GUARD.spec,
+    &TERMINAL_ENABLED.spec,
     &COMMAND_GUARD_JUDGE.spec,
     &CODING_AGENT_AUTO_ANSWER.spec,
     &AGENTS_UNSANDBOXED.spec,
@@ -2347,7 +2468,6 @@ pub const CATALOG: &[&PrefSpec] = &[
     &CACHE_CARDS.spec,
     &KEYBINDINGS.spec,
     &VOICE_INPUT_DEVICE.spec,
-    &NETWORK_BIND.spec,
     &ENGINE_SWITCH_DISMISSED_BUILD.spec,
     &CLIENT_REFRESH_DISMISSED_BUILD.spec,
     &PROVIDER_ENABLED_VERTEX.spec,
@@ -2358,6 +2478,7 @@ pub const CATALOG: &[&PrefSpec] = &[
     &PROVIDER_ENABLED_LOCAL.spec,
     &PROVIDER_ENABLED_CLAUDE_GATEWAY.spec,
     &PROVIDER_ENABLED_CHATGPT_PLAN.spec,
+    &PROVIDER_ENABLED_GITHUB_COPILOT.spec,
     &PROVIDER_ENABLED_TYPESAFE.spec,
     &PROVIDER_ENABLED_CLOUDFLARE_WORKERS_AI.spec,
     &PROVIDER_ENABLED_SYSTEM_ONE_CUSTOM.spec,
@@ -2377,7 +2498,92 @@ pub const CATALOG: &[&PrefSpec] = &[
 
 /// The spec for any catalogued key, whoever may write it.
 pub fn spec(key: &str) -> Option<&'static PrefSpec> {
-    CATALOG.iter().copied().find(|s| s.key == key)
+    spec_in(CATALOG, key)
+}
+
+impl PrefValue {
+    /// Structural equality for migration-bridge deduplication.
+    ///
+    /// Two specs with the same key match only when their validators also agree.
+    pub(crate) fn same_definition(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bool, Self::Bool)
+            | (Self::RegisteredAgent, Self::RegisteredAgent)
+            | (Self::IanaTimezone, Self::IanaTimezone)
+            | (Self::Text, Self::Text)
+            | (Self::PublicHttpsUrl, Self::PublicHttpsUrl)
+            | (Self::ThemeId, Self::ThemeId)
+            | (Self::ModelBytes, Self::ModelBytes)
+            | (Self::ModelEfforts, Self::ModelEfforts)
+            | (Self::FontFamily, Self::FontFamily)
+            | (Self::ContextCeiling, Self::ContextCeiling) => true,
+            (Self::Enum(a), Self::Enum(b)) => a == b,
+            (Self::DynamicEnum(a), Self::DynamicEnum(b)) => a() == b(),
+            (Self::Number { min: a1, max: a2 }, Self::Number { min: b1, max: b2 }) => {
+                a1.to_bits() == b1.to_bits() && a2.to_bits() == b2.to_bits()
+            }
+            (
+                Self::Instruction {
+                    max_chars: a1,
+                    standard: a2,
+                },
+                Self::Instruction {
+                    max_chars: b1,
+                    standard: b2,
+                },
+            ) => a1 == b1 && a2 == b2,
+            (
+                Self::AgentModel {
+                    validate: va,
+                    allowed_hint: ha,
+                },
+                Self::AgentModel {
+                    validate: vb,
+                    allowed_hint: hb,
+                },
+            ) => std::ptr::fn_addr_eq(*va, *vb) && ha == hb,
+            (Self::IntelligenceLadder(a), Self::IntelligenceLadder(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Merge agent-contributed [`PrefSpec`] rows into the core [`CATALOG`].
+///
+/// Deduplicates identical specs during the migration bridge. Rejects any
+/// colliding key whose metadata or validator differs.
+pub fn merge_catalog(extra: &[&'static PrefSpec]) -> Result<Vec<&'static PrefSpec>, String> {
+    let mut merged: Vec<&'static PrefSpec> = CATALOG.to_vec();
+    for &extra_spec in extra {
+        if let Some(&existing) = merged.iter().find(|s| s.key == extra_spec.key) {
+            if existing.label == extra_spec.label
+                && existing.access == extra_spec.access
+                && existing.scope == extra_spec.scope
+                && existing.description == extra_spec.description
+                && existing.side_effect == extra_spec.side_effect
+                && existing.default_value() == extra_spec.default_value()
+                && existing.value.same_definition(&extra_spec.value)
+            {
+                continue;
+            }
+            return Err(format!(
+                "Duplicate preference key '{}' contributed by an agent",
+                extra_spec.key
+            ));
+        }
+        merged.push(extra_spec);
+    }
+    Ok(merged)
+}
+
+/// Look up any spec in a merged catalog slice.
+pub fn spec_in(catalog: &[&'static PrefSpec], key: &str) -> Option<&'static PrefSpec> {
+    catalog.iter().copied().find(|s| s.key == key)
+}
+
+/// Look up an agent-settable spec in a merged catalog slice.
+pub fn lookup_in(catalog: &[&'static PrefSpec], key: &str) -> Option<&'static PrefSpec> {
+    spec_in(catalog, key).filter(|s| s.access == PrefAccess::Agent)
 }
 
 /// Keys that no longer mean anything, each with what a writer is told. A
@@ -2396,7 +2602,15 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
         "unattended_permission_wait",
         "unattended_permission_wait was removed: every coding-agent session takes the workspace's grants, and a card waits for a human.",
     ),
+    (
+        NETWORK_BIND_RETIRED,
+        "network_bind was removed: every engine binds loopback, and the gateway bind in the workspace picker's Network access control is the only network setting (ADR 0826).",
+    ),
 ];
+
+/// The retired per-workspace engine bind. The engine still reads a stored
+/// value once at boot, only to log that it is ignored (ADR 0826).
+pub const NETWORK_BIND_RETIRED: &str = "network_bind";
 
 /// Model ids their provider shut down, each as `(key, retired, replacement)`.
 ///
@@ -2514,13 +2728,51 @@ pub fn is_silent_key(key: &str) -> bool {
     spec(key).is_some_and(|s| matches!(s.access, PrefAccess::Engine { .. }))
 }
 
+/// Parse the public webhook URL. The parsed URL provides the host, HTTPS port
+/// and encoded path prefix used to construct routes for the hook socket.
+pub fn parse_public_https_url(value: &str) -> Result<reqwest::Url, String> {
+    const INVALID: &str = "Enter an HTTPS URL with a host and optional path prefix.";
+    let value = value.trim();
+    let authority = value
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
+        .filter(|authority| !authority.is_empty())
+        .ok_or(INVALID)?;
+    let url = reqwest::Url::parse(value).map_err(|_| INVALID)?;
+    if value.contains('\\') || value.chars().any(char::is_control) || url.host().is_none() {
+        return Err(INVALID.into());
+    }
+    if authority.contains('@') || url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "The public webhook URL cannot contain user info, a query or a fragment.".into(),
+        );
+    }
+    if url.port() == Some(0) {
+        return Err("The public webhook URL needs a nonzero port.".into());
+    }
+    Ok(url)
+}
+
 /// Validate `value` against a spec's [`PrefValue`]. Returns a human-readable
 /// error (suitable to hand back to the agent) on rejection.
 pub fn validate(spec: &PrefSpec, value: &str) -> Result<(), String> {
+    validate_with_registered_agents(spec, value, None)
+}
+
+/// Validate `value` against `spec`, using `registered_agents` when `spec.value`
+/// is [`PrefValue::RegisteredAgent`]. When `registered_agents` is `None`, falls
+/// back to the legacy built-in agent wire values during the migration bridge.
+pub fn validate_with_registered_agents(
+    spec: &PrefSpec,
+    value: &str,
+    registered_agents: Option<&[&str]>,
+) -> Result<(), String> {
     if let Some(refusal) = retired_value_refusal(spec.key, value) {
         return Err(refusal);
     }
     match spec.value {
+        PrefValue::PublicHttpsUrl => parse_public_https_url(value).map(|_| ()),
         PrefValue::Bool => {
             if value == "true" || value == "false" {
                 Ok(())
@@ -2528,6 +2780,33 @@ pub fn validate(spec: &PrefSpec, value: &str) -> Result<(), String> {
                 Err(format!(
                     "'{}' must be 'true' or 'false' (got '{}')",
                     spec.key, value
+                ))
+            }
+        }
+        PrefValue::DynamicEnum(allowed_fn) => {
+            let allowed = allowed_fn();
+            if allowed.contains(&value) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "'{}' must be one of [{}] (got '{}')",
+                    spec.key,
+                    allowed_values_hint_with_agents(spec, registered_agents),
+                    value
+                ))
+            }
+        }
+        PrefValue::RegisteredAgent => {
+            let allowed =
+                registered_agents.unwrap_or(&crate::core::coding_agent::CodingAgent::WIRE_VALUES);
+            if allowed.contains(&value) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "'{}' must be one of [{}] (got '{}')",
+                    spec.key,
+                    allowed.join(", "),
+                    value
                 ))
             }
         }
@@ -2598,10 +2877,8 @@ pub fn validate(spec: &PrefSpec, value: &str) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|e| format!("'{}': {}", spec.key, e))
         }
-        PrefValue::CodingAgentModel(agent) => {
-            crate::llm::coding_agent_models::validate_coding_agent_model(agent, Some(value))
-                .map(|_| ())
-                .map_err(|e| format!("'{}': {}", spec.key, e))
+        PrefValue::AgentModel { validate, .. } => {
+            validate(value).map_err(|e| format!("'{}': {}", spec.key, e))
         }
         PrefValue::FontFamily => {
             if crate::core::fonts::FONT_PREFERENCE_VALUES.contains(&value)
@@ -2612,7 +2889,7 @@ pub fn validate(spec: &PrefSpec, value: &str) -> Result<(), String> {
                 Err(format!(
                     "'{}' must be one of [{}] (got '{}')",
                     spec.key,
-                    allowed_values_hint(spec),
+                    allowed_values_hint_with_agents(spec, registered_agents),
                     value
                 ))
             }
@@ -2629,12 +2906,24 @@ pub use crate::llm::model_preferences::{parse_intelligence_ladder, parse_model_e
 /// Human-readable summary of a spec's allowed values, used in the agent-facing
 /// description for both `set_preference`'s error path and `get_preferences`.
 pub fn allowed_values_hint(spec: &PrefSpec) -> String {
+    allowed_values_hint_with_agents(spec, None)
+}
+
+pub fn allowed_values_hint_with_agents(
+    spec: &PrefSpec,
+    registered_agents: Option<&[&str]>,
+) -> String {
     match spec.value {
         PrefValue::Bool => "true | false".to_string(),
         PrefValue::Enum(allowed) => allowed.join(" | "),
+        PrefValue::DynamicEnum(allowed_fn) => allowed_fn().join(" | "),
+        PrefValue::RegisteredAgent => registered_agents
+            .unwrap_or(&crate::core::coding_agent::CodingAgent::WIRE_VALUES)
+            .join(" | "),
         PrefValue::Number { min, max } => format!("number {}–{}", min, max),
         PrefValue::IanaTimezone => "IANA timezone name".to_string(),
         PrefValue::Text => "text".to_string(),
+        PrefValue::PublicHttpsUrl => "https://host[:port][/prefix]".to_string(),
         PrefValue::Instruction { max_chars, .. } => format!("text, at most {max_chars} chars"),
         PrefValue::ThemeId => "a theme id".to_string(),
         PrefValue::ModelBytes => "model=bytes, model=bytes".to_string(),
@@ -2642,9 +2931,7 @@ pub fn allowed_values_hint(spec: &PrefSpec) -> String {
             "model=tier, model=tier (tier: {})",
             REASONING_EFFORTS.join(" | ")
         ),
-        PrefValue::CodingAgentModel(agent) => {
-            format!("a model id {} offers", agent.display_name())
-        }
+        PrefValue::AgentModel { allowed_hint, .. } => (*allowed_hint).to_string(),
         PrefValue::IntelligenceLadder(surface) => format!(
             "model=effort, model=effort, least to most intelligent (effort: {})",
             surface.efforts().join(" | ")
@@ -2660,6 +2947,37 @@ pub fn allowed_values_hint(spec: &PrefSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_persisted_model_must_be_an_offered_id() {
+        assert!(validate(&MODEL_PI.spec, "neon").is_err());
+        assert!(validate(&MODEL_PI.spec, "gemini-4-neon").is_ok());
+    }
+
+    #[test]
+    fn public_webhook_url_validates_and_parses_the_route() {
+        let value = " https://hooks.example.com:8443/base%20path/ ";
+        assert!(validate(&WEBHOOK_PUBLIC_URL.spec, value).is_ok());
+        let url = parse_public_https_url(value).unwrap();
+        assert_eq!(url.host_str(), Some("hooks.example.com"));
+        assert_eq!(url.port_or_known_default(), Some(8443));
+        assert_eq!(url.path(), "/base%20path/");
+        for invalid in [
+            "http://hooks.example.com",
+            "https://",
+            "https:///prefix",
+            "https://@hooks.example.com",
+            "https://name:password@hooks.example.com",
+            "https://hooks.example.com?",
+            "https://hooks.example.com#",
+            "https://hooks.example.com:0",
+        ] {
+            assert!(
+                validate(&WEBHOOK_PUBLIC_URL.spec, invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn restore_policy_defaults_to_approval_and_is_human_only() {
@@ -2819,6 +3137,17 @@ mod tests {
     fn command_guard_is_not_settable_but_has_a_hint() {
         assert!(lookup(COMMAND_GUARD.key()).is_none());
         assert!(internal_hint(COMMAND_GUARD.key()).is_some());
+    }
+
+    #[test]
+    fn the_terminal_switch_is_off_by_default_and_only_the_user_sets_it() {
+        assert!(lookup(TERMINAL_ENABLED.key()).is_none());
+        let hint = internal_hint(TERMINAL_ENABLED.key()).expect("internal");
+        assert!(hint.contains("Settings → Developer"), "{hint}");
+        assert!(matches!(
+            TERMINAL_ENABLED.spec.default,
+            PrefDefault::Value("false")
+        ));
     }
 
     /// Auto-answer runs coding-agent commands unasked, so a prompt injection
@@ -3211,6 +3540,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn merge_catalog_appends_agent_specs_dedups_same_ptr_and_rejects_collisions() {
+        static AGENT_EXTRA: PrefSpec = PrefSpec {
+            key: "coding_agent_stub_option",
+            label: "Stub option",
+            access: PrefAccess::Agent,
+            scope: PrefScope::Global,
+            value: PrefValue::Enum(&["fast", "safe"]),
+            default: PrefDefault::Value("safe"),
+            description: "Agent-contributed preference.",
+            side_effect: PrefSideEffect::None,
+        };
+        static COLLIDING: PrefSpec = PrefSpec {
+            key: "coding_agent_claude_path",
+            label: "Duplicate key",
+            access: PrefAccess::Agent,
+            scope: PrefScope::Global,
+            value: PrefValue::Text,
+            default: PrefDefault::Unset("none"),
+            description: "Collides with existing key.",
+            side_effect: PrefSideEffect::None,
+        };
+
+        let merged = merge_catalog(&[&CODING_AGENT_CLAUDE_PATH.spec, &AGENT_EXTRA])
+            .expect("same-pointer bridge entry deduplicates and new spec merges");
+        assert_eq!(merged.len(), CATALOG.len() + 1);
+        assert!(lookup_in(&merged, "coding_agent_stub_option").is_some());
+        assert!(spec_in(&merged, "coding_agent_claude_path").is_some());
+
+        let err = merge_catalog(&[&COLLIDING]).expect_err("distinct duplicate key must fail");
+        assert!(err.contains("coding_agent_claude_path"));
+    }
+
+    #[test]
+    fn registered_agent_pref_validates_against_supplied_agents_and_codegen_renders_it() {
+        static AGENT_EXTRA: PrefSpec = PrefSpec {
+            key: "coding_agent_alpha_flag",
+            label: "Alpha flag",
+            access: PrefAccess::Agent,
+            scope: PrefScope::Global,
+            value: PrefValue::Bool,
+            default: PrefDefault::Value("false"),
+            description: "Contributed by alpha-agent.",
+            side_effect: PrefSideEffect::None,
+        };
+
+        let agents = ["alpha-agent", "beta-agent"];
+        assert!(validate_with_registered_agents(
+            &CODING_AGENT_DEFAULT.spec,
+            "alpha-agent",
+            Some(&agents)
+        )
+        .is_ok());
+        assert!(validate_with_registered_agents(
+            &CODING_AGENT_DEFAULT.spec,
+            "claude-code",
+            Some(&agents)
+        )
+        .is_err());
+        assert_eq!(
+            allowed_values_hint_with_agents(&CODING_AGENT_DEFAULT.spec, Some(&agents)),
+            "alpha-agent | beta-agent"
+        );
+
+        let ts = codegen::render_with_agents(&[&AGENT_EXTRA], &agents);
+        assert!(ts.contains("values: [\"alpha-agent\", \"beta-agent\"]"));
+        assert!(ts.contains("export const PREF_CODING_AGENT_ALPHA_FLAG = {"));
+        assert!(ts.contains("\"coding_agent_alpha_flag\": PREF_CODING_AGENT_ALPHA_FLAG"));
     }
 }
 

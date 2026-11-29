@@ -1,5 +1,3 @@
-//! Fetching from and pushing to `origin`, against a real bare remote.
-
 use super::common::{git_ok, make_test_repo, OriginFixture};
 use super::*;
 
@@ -70,7 +68,6 @@ async fn landing_queue_probe_refuses_a_write_only_queue_and_cleans_up() {
     assert!(queue.is_empty(), "{queue}");
 }
 
-/// Another gateway pushed first: the base is `origin/main`, ahead of local.
 #[tokio::test]
 async fn origin_ahead_of_local_main_is_the_base() {
     let f = OriginFixture::new().await;
@@ -85,7 +82,6 @@ async fn origin_ahead_of_local_main_is_the_base() {
     assert!(!base.origin.needs_push(&pushed));
 }
 
-/// Local commits `origin` lacks are a base too. The next push carries them.
 #[tokio::test]
 async fn local_main_ahead_of_origin_is_the_base_and_needs_a_push() {
     let f = OriginFixture::new().await;
@@ -102,7 +98,6 @@ async fn local_main_ahead_of_origin_is_the_base_and_needs_a_push() {
     assert!(base.origin.needs_push(&local));
 }
 
-/// Two lines of history are never merged by the lane. It waits and says why.
 #[tokio::test]
 async fn diverged_main_and_origin_are_refused() {
     let f = OriginFixture::new().await;
@@ -167,8 +162,6 @@ async fn a_push_behind_origin_is_rejected_and_a_refused_one_fails() {
     ));
 }
 
-/// An Apply outside the lane pushes loudly: a rejection comes back as a
-/// reason, which the caller emits as `MainPushFailed`.
 #[tokio::test]
 async fn a_push_outside_the_lane_reports_a_rejection() {
     let f = OriginFixture::new().await;
@@ -186,9 +179,6 @@ async fn a_push_outside_the_lane_reports_a_rejection() {
     assert_eq!(merge::push_main(&no_origin).await, None);
 }
 
-/// Two Applies that land together each push `main`. The remote refuses a
-/// push that overlaps another, as GitHub does with "cannot lock ref", so
-/// the pushes must queue.
 #[tokio::test]
 async fn concurrent_pushes_of_main_queue_instead_of_racing() {
     let f = OriginFixture::new().await;
@@ -199,8 +189,6 @@ async fn concurrent_pushes_of_main_queue_instead_of_racing() {
     assert_eq!(f.origin_main().await, local);
 }
 
-/// A push that queued behind a newer one carries a tip `origin` already holds.
-/// That is a success, not a rewind refused as "origin/main has moved".
 #[tokio::test]
 async fn a_push_of_a_tip_origin_already_holds_succeeds() {
     let f = OriginFixture::new().await;
@@ -217,8 +205,6 @@ async fn a_push_of_a_tip_origin_already_holds_succeeds() {
     assert_eq!(f.origin_main().await, newer);
 }
 
-/// With `--porcelain` git prints the refused ref on stdout, and the remote's
-/// own words on stderr. The reason must carry both.
 #[tokio::test]
 async fn a_failed_push_names_why_the_remote_refused_it() {
     let f = OriginFixture::new().await;
@@ -231,7 +217,6 @@ async fn a_failed_push_names_why_the_remote_refused_it() {
     assert!(reason.contains("refused by test"), "{reason}");
 }
 
-/// Commit `file` on the checkout's own `main`, a commit `origin` lacks.
 async fn commit_locally(f: &OriginFixture, file: &str) -> String {
     std::fs::write(f.repo.join(file), "local").unwrap();
     git_ok(&f.repo, &["add", "."]).await;
@@ -247,8 +232,6 @@ async fn status(dir: &std::path::Path) -> String {
     git_ok(dir, &["status", "--porcelain"]).await
 }
 
-/// Another gateway landed: following moves `main` to it as a fast-forward,
-/// and the checkout stays clean on `main`.
 #[tokio::test]
 async fn following_fast_forwards_main_to_origin() {
     let f = OriginFixture::new().await;
@@ -300,7 +283,6 @@ async fn following_an_unreachable_origin_says_so() {
     assert!(matches!(follow(&f).await, FollowOutcome::Unreachable(_)));
 }
 
-/// Local commits a push has not carried yet stay. The next push takes them.
 #[tokio::test]
 async fn following_leaves_a_main_ahead_of_origin_alone() {
     let f = OriginFixture::new().await;
@@ -309,7 +291,6 @@ async fn following_leaves_a_main_ahead_of_origin_alone() {
     assert_eq!(f.local_main().await, local);
 }
 
-/// Two lines of history are refused, never merged.
 #[tokio::test]
 async fn following_refuses_a_diverged_main() {
     let f = OriginFixture::new().await;
@@ -322,8 +303,6 @@ async fn following_refuses_a_diverged_main() {
     assert_eq!(f.local_main().await, local);
 }
 
-/// An uncommitted edit elsewhere rides along. One the new commits touch
-/// refuses the follow, and the edit survives.
 #[tokio::test]
 async fn following_keeps_uncommitted_edits() {
     let f = OriginFixture::new().await;
@@ -346,8 +325,6 @@ async fn following_keeps_uncommitted_edits() {
     );
 }
 
-/// A checkout on another branch keeps its branch and its tree. Only the
-/// `main` ref moves, and a worktree stays where it was.
 #[tokio::test]
 async fn following_moves_only_main_when_head_is_elsewhere() {
     let f = OriginFixture::new().await;

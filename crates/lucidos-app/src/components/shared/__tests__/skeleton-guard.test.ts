@@ -52,6 +52,7 @@ const CONSUMER_EXEMPT: Record<string, Exemption> = {
   'components/settings/ProviderBlock.tsx': { tag: 'structure-first', why: 'switch drawn at once; config rows stay shut until known' },
   'components/settings/ChatGptPlanSettings.tsx': { tag: 'structure-first', why: 'real sign-in rows inside the provider fold; the button waits for the status' },
   'components/settings/ClaudeGatewaySettings.tsx': { tag: 'structure-first', why: 'real sign-in rows inside the provider fold; Sign in waits for the status' },
+  'components/settings/GitHubCopilotSettings.tsx': { tag: 'structure-first', why: 'real sign-in rows inside the provider fold; Sign in waits for the status' },
   'components/settings/SystemOneProviderFrame.tsx': { tag: 'structure-first', why: 'real controls; defer their values' },
   'components/settings/CustomSystemOneSettings.tsx': { tag: 'structure-first', why: 'real controls; defer their values' },
   'components/settings/OpenRouterProviderSettings.tsx': { tag: 'structure-first', why: 'real model field inside the provider fold; defers its value' },

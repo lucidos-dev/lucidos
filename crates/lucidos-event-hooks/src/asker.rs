@@ -1,13 +1,16 @@
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use lucidos_core::core::agent_sandbox::Sandbox;
 use lucidos_core::core::event_hooks::{
-    ArmedHook, EventHookAsker, HookAsk, HookDefinition, HookListing, HookVerdict, PendingEvent,
-    Refusal, RefusalCause,
+    effective_timeout, ArmedHook, EventHookAsker, HookAsk, HookChoice, HookChoiceContext,
+    HookDefinition, HookListing, HookVerdict, PendingEvent, Refusal, RefusalCause,
+    HOOK_CHOICE_LIMIT, HOOK_CHOICE_QUERY_LIMIT,
 };
 use lucidos_core::core::event_subscription::EventSubscription;
 use lucidos_engine::engine::LucidosEngine;
+use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::staged::{clear_stale, StagedHook};
@@ -16,6 +19,7 @@ use crate::{run_hook, Confinement, HookAnswer, HookInput};
 pub struct WorkspaceHookAsker {
     engine: Weak<LucidosEngine>,
     serving: watch::Receiver<bool>,
+    choice_slots: tokio::sync::Semaphore,
 }
 
 impl WorkspaceHookAsker {
@@ -24,8 +28,35 @@ impl WorkspaceHookAsker {
         Self {
             engine: Arc::downgrade(engine),
             serving,
+            choice_slots: tokio::sync::Semaphore::new(4),
         }
     }
+}
+
+async fn change_context(engine: &LucidosEngine, pending: &PendingEvent) -> Option<Value> {
+    let is_apply = match pending.event_type.as_str() {
+        "ChangeProposed" => false,
+        "ChangeApplyRequested" => true,
+        _ => return None,
+    };
+    let repo_root = Path::new(pending.payload["repo_root"].as_str()?);
+    let branch_name = pending.payload["branch_name"].as_str()?;
+    let thread_id = pending.payload["thread_id"].as_str()?.parse().ok()?;
+    let kind =
+        lucidos_engine::engine::change_ops::load_apply_kind_context(engine.pool(), Some(thread_id))
+            .await
+            .kind;
+    let marker = engine.plan_marker_snapshot(repo_root, branch_name).await;
+    let landing_files = if is_apply {
+        engine.landing_files(repo_root, branch_name).await
+    } else {
+        serde_json::from_value(pending.payload["files"].clone()).ok()
+    };
+    Some(lucidos_engine::engine::change_ops::change_plan_context(
+        kind,
+        &marker,
+        landing_files.as_deref(),
+    ))
 }
 
 #[async_trait::async_trait]
@@ -59,7 +90,30 @@ impl EventHookAsker for WorkspaceHookAsker {
         {
             return unavailable("the engine stopped before it served.".to_string());
         }
-        let input = match HookInput::read(engine.pool(), ask.pending).await {
+        let arguments = crate::input::declared_args(
+            ask.arguments,
+            definition.arguments.keys().map(String::as_str),
+        );
+        let creations = crate::input::declared_creations(
+            ask.arguments,
+            slug,
+            definition
+                .arguments
+                .iter()
+                .map(|(name, argument)| (name.as_str(), argument)),
+        );
+        let replies = crate::input::declared_replies(
+            ask.arguments,
+            slug,
+            definition.arguments.keys().map(String::as_str),
+        );
+        let mut pending = Cow::Borrowed(ask.pending);
+        if let Some(context) = change_context(&engine, &pending).await {
+            pending.to_mut().payload["change_context"] = context;
+        }
+        let input = match HookInput::read(engine.pool(), &pending, &arguments, &creations, &replies)
+            .await
+        {
             Ok(input) => input,
             Err(e) => return unavailable(e),
         };
@@ -72,22 +126,115 @@ impl EventHookAsker for WorkspaceHookAsker {
             .await;
         let confinement = Confinement {
             sandbox: &sandbox,
-            python: &engine.python_runtime,
+            python: engine.python_runtime.as_ref(),
             env: &env,
         };
         let hook_dir = staged.root().join(slug);
-        verdict_of(
+        let started = tokio::time::Instant::now();
+        let answer = run_hook(
+            workspace,
+            &hook_dir,
             slug,
-            run_hook(
-                workspace,
-                &hook_dir,
-                slug,
-                &definition,
-                &input,
-                &confinement,
-            )
-            .await,
+            &definition,
+            &input,
+            &confinement,
         )
+        .await;
+        let needs_suggestions = matches!(&answer, HookAnswer::NeedsInput { choices: None, .. });
+        let mut verdict = verdict_of(&definition, answer);
+        if let HookVerdict::NeedsInput {
+            argument,
+            choices,
+            label,
+            create_label,
+            ..
+        } = &mut verdict
+        {
+            let mask =
+                |text: &str| lucidos_core::core::redact_subprocess_output(text, &input.secrets);
+            *label = mask(label);
+            *create_label = create_label.as_ref().map(|label| mask(label));
+            if ask.can_answer && needs_suggestions {
+                let remaining =
+                    effective_timeout(definition.timeout_secs).saturating_sub(started.elapsed());
+                let context = HookChoiceContext {
+                    text: pending.payload["text"]
+                        .as_str()
+                        .or_else(|| pending.payload["prompt"].as_str())
+                        .unwrap_or_default(),
+                    event_type: &pending.event_type,
+                    thread_id: pending.payload["thread_id"].as_str().unwrap_or_default(),
+                };
+                let suggestions = self.choices(ask.hook, argument, "", Some(context));
+                if let Ok(Ok(top)) = tokio::time::timeout(remaining, suggestions).await {
+                    choices.extend(top.into_iter().take(8));
+                }
+            }
+        }
+        verdict
+    }
+
+    async fn choices(
+        &self,
+        hook: &ArmedHook,
+        name: &str,
+        query: &str,
+        context: Option<HookChoiceContext<'_>>,
+    ) -> Result<Vec<HookChoice>, String> {
+        if query.len() > HOOK_CHOICE_QUERY_LIMIT {
+            return Err("The choices query is too long.".into());
+        }
+        let _slot = self
+            .choice_slots
+            .try_acquire()
+            .map_err(|_| "Hook choices are busy. Try again.")?;
+        let engine = self.engine.upgrade().ok_or("The engine is stopping.")?;
+        let workspace = engine.workspace_path();
+        let (staged, definition) = checked_copy(workspace, hook).map_err(|e| e.reason)?;
+        let argument = definition
+            .arguments
+            .get(name)
+            .ok_or("This argument is not declared.")?;
+        let Some(script) = argument.choices_script.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let sandbox = Sandbox::resolve(engine.pool(), workspace)
+            .await
+            .map_err(|e| e.to_string())?
+            .for_hook_choices()
+            .await
+            .ok_or("Hook choices need a sandbox that confines file contents and metadata.")?;
+        let env = engine.build_event_hook_choices_env_vars().await;
+        let mut secrets = lucidos_engine::engine::engine_impl::stored_secret_values(engine.pool())
+            .await
+            .map_err(|_| "Could not prepare the choices query.")?;
+        secrets.extend(lucidos_core::core::subprocess_secret_values(
+            &env,
+            lucidos_core::core::inherited_secret_env(),
+        ));
+        let mut input = serde_json::json!({
+            "hook": hook.slug,
+            "argument": name,
+            "query": query,
+            "limit": HOOK_CHOICE_LIMIT,
+        });
+        if let Some(context) = context {
+            input["context"] = serde_json::to_value(context).map_err(|e| e.to_string())?;
+        }
+        crate::runner::run_choices(
+            workspace,
+            &staged.root().join(&hook.slug),
+            script,
+            definition.timeout_secs,
+            input,
+            &Confinement {
+                sandbox: &sandbox,
+                python: engine.python_runtime.as_ref(),
+                env: &env,
+            },
+            &secrets,
+        )
+        .await
     }
 }
 
@@ -126,16 +273,23 @@ fn condition_matches(definition: &HookDefinition, pending: &PendingEvent) -> boo
     .matches(&pending.event_type, &pending.payload)
 }
 
-fn verdict_of(slug: &str, answer: HookAnswer) -> HookVerdict {
+fn verdict_of(definition: &HookDefinition, answer: HookAnswer) -> HookVerdict {
     match answer {
-        HookAnswer::Allow { events } => HookVerdict::Allowed(events),
-        HookAnswer::NeedsInput { argument } => HookVerdict::Refused(Refusal {
-            cause: RefusalCause::MissingInput,
-            reason: format!(
-                "The hook '{slug}' needs the argument '{argument}', and none was given."
-            ),
-            detail: None,
-        }),
+        HookAnswer::Allow { events, knowhow } => HookVerdict::Allowed { events, knowhow },
+        HookAnswer::NeedsInput { argument, choices } => match definition.arguments.get(&argument) {
+            Some(declared) => HookVerdict::NeedsInput {
+                argument,
+                label: declared.label.clone(),
+                create_label: declared.create_label.clone(),
+                choices_timeout_secs: effective_timeout(definition.timeout_secs).as_secs(),
+                choices: choices.unwrap_or_default(),
+            },
+            None => HookVerdict::Refused(Refusal {
+                cause: RefusalCause::InvalidAnswer,
+                reason: format!("The hook asked for the undeclared argument '{argument}'."),
+                detail: None,
+            }),
+        },
         HookAnswer::Refuse(refusal) => HookVerdict::Refused(refusal),
     }
 }

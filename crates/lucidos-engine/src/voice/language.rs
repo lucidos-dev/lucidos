@@ -1,31 +1,12 @@
-//! The Locale language, as something one call can be pinned to.
-//!
-//! A call needs two different things from one preference. The transcriber wants
-//! an ISO-639-1 code, and the talker wants a name to speak in. The preference
-//! is free text, so only the second is always available.
-//!
-//! **An unresolved name never makes a call worse.** The code stays `None`, the
-//! transcriber payload is what it was before this module existed, and the
-//! talker is still told what to speak. A typo in Settings costs nothing.
-//!
-//! Norwegian is why this exists. Bokmål and Nynorsk are separate labels in the
-//! transcriber's language set. An unpinned session picks one per utterance, and
-//! a short phrase is where it flips.
-
 use sqlx::PgPool;
 
-/// What one workspace's Locale language means to a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpokenLanguage {
-    /// ISO-639-1, when the name resolved to one. `None` leaves the transcriber
-    /// guessing, exactly as it did before.
     pub code: Option<String>,
-    /// The name as the user wrote it. This is what the talker is told to speak,
-    /// so "Norwegian Bokmål" reaches the model as they typed it.
     pub name: String,
 }
 
-/// Every name we recognise, and the code it resolves to.
+/// INVARIANT: Every name we recognise, and the code it resolves to.
 ///
 /// Each row is the transcriber's code, then the names that reach it. It covers
 /// the languages the Locale dropdown offers, their native forms, and the
@@ -70,7 +51,6 @@ const NAMES: &[(&str, &[&str])] = &[
 ];
 
 impl SpokenLanguage {
-    /// Read one preference value as a language, or `None` when it says nothing.
     pub fn resolve(preference: &str) -> Option<Self> {
         let name = preference.trim();
         if name.is_empty() {
@@ -88,10 +68,6 @@ impl SpokenLanguage {
     }
 }
 
-/// This workspace's spoken language, or `None` when Locale is on Auto.
-///
-/// A read error reads as unset: a session that will not open over one
-/// unreachable row is worse than one that guesses the language.
 pub async fn for_workspace(pool: &PgPool) -> Option<SpokenLanguage> {
     crate::core::prefs::LANGUAGE
         .read(pool)
@@ -108,12 +84,6 @@ mod tests {
         SpokenLanguage::resolve(preference).expect("a non-blank preference resolves")
     }
 
-    /// The drift this guards is a language added to the dropdown and not here.
-    /// It would offer the user a language that pins no code, which is the
-    /// defect this module fixed, arriving through the other file.
-    ///
-    /// The `include_str!` stays inside this fn, so `/harden` runs only this
-    /// test for a `LocaleSection.tsx` edit, not the whole Rust suite.
     #[test]
     fn every_language_the_dropdown_offers_resolves_to_a_code() {
         const LOCALE_SECTION: &str =
@@ -126,9 +96,6 @@ mod tests {
         let body = &list[..end];
         let offered: Vec<&str> = body.split('\'').skip(1).step_by(2).collect();
 
-        // Count the entries independently of how they are quoted. Reading only
-        // single-quoted ones would skip a `"Ukrainian",` added in double quotes
-        // and still pass, which is the drift this exists to catch.
         let entries = body.matches(',').count();
         assert_eq!(
             offered.len(),
@@ -159,8 +126,6 @@ mod tests {
         assert_eq!(resolved("Japanese").code.as_deref(), Some("ja"));
     }
 
-    /// The whole reason this module exists. Bokmål and Nynorsk are separate
-    /// labels, so each has to reach its own code rather than one covering both.
     #[test]
     fn bokmal_and_nynorsk_resolve_apart() {
         assert_eq!(resolved("Norwegian Bokmål").code.as_deref(), Some("no"));
@@ -181,8 +146,6 @@ mod tests {
         assert_eq!(resolved("  SWEDISH  ").name, "SWEDISH");
     }
 
-    /// The talker is still told what to speak. Only the transcriber goes
-    /// without, which is exactly its behaviour before this module.
     #[test]
     fn an_unknown_name_keeps_its_name_and_pins_no_code() {
         let language = resolved("Klingon");
@@ -196,8 +159,6 @@ mod tests {
         assert_eq!(SpokenLanguage::resolve("   "), None);
     }
 
-    /// A name reaching two codes would make the resolution order load-bearing,
-    /// and the order here is alphabetical rather than considered.
     #[test]
     fn no_name_is_claimed_by_two_languages() {
         let mut seen: Vec<&str> = NAMES
@@ -211,8 +172,6 @@ mod tests {
         assert_eq!(seen.len(), count, "two languages claim one name");
     }
 
-    /// Every name is matched against a lowercased input, so an entry carrying a
-    /// capital can never be reached.
     #[test]
     fn every_name_is_written_lowercase() {
         for (code, names) in NAMES {
@@ -228,9 +187,6 @@ mod tests {
     }
 
     mod guard_tests {
-        /// The language is stated once, in `instructions_for`. A resident section
-        /// reading it back would put one rule in two places. The block is what the
-        /// talker KNOWS, not what it must do.
         #[test]
         fn no_resident_section_states_the_language() {
             use crate::test_support::source_scan::{engine_source, read_production_source};

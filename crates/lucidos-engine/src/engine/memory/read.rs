@@ -1,35 +1,3 @@
-//! Reading long-term memory on demand: the agent's own search, and the walk
-//! from one memory back to the conversation it came from.
-//!
-//! # Why a read exists at all
-//!
-//! Relevant memories are INJECTED before every turn, and that is still the
-//! primary path (`engine::context::retrieve_context`). It has one structural
-//! weakness: it happens once, from queries a classifier derived before the
-//! agent saw anything, and if it misses there is no recourse. On 2026-08-09 it
-//! missed. An evaluative question decomposed to a bare subject name against a
-//! corpus overwhelmingly about that subject, so the top 25 came back
-//! effectively arbitrary, the agent asserted something that had not happened,
-//! and it had no way to ask again. The decomposition is fixed at the root in
-//! `SUB_QUERY_PROMPT`; this is the backstop for the misses that
-//! remain, because no pre-turn guess is ever complete.
-//!
-//! # One ranking, not two
-//!
-//! [`LucidosEngine::search_memory_ranked`] scores with the SAME
-//! `similarity * importance * recency` the injection uses. That is not
-//! tidiness: a search returning a different order from the facts already in
-//! context would give the agent two rankings over one corpus and nothing to
-//! decide between them.
-//!
-//! # Where the ids come from
-//!
-//! Every injected fact renders as `- <date>: <summary> [id: <uuid>]`, and that
-//! uuid is the ENTRY's, because `correct_memory_by_id` targets it. Until this
-//! module existed it led nowhere: `/memory/source` wanted the SOURCE EVENT id,
-//! which appears on no surface an agent can see. [`LucidosEngine::memory_source`]
-//! takes either, so there is still exactly one id in the bullet.
-
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -40,25 +8,12 @@ use crate::memory::{
     RETRIEVAL_MIN_SIMILARITY,
 };
 
-/// Max entries a search returns, and its default. Deliberately smaller than the
-/// 25 facts injected before a turn: this is a targeted follow-up question, not
-/// a second helping of the same sweep.
 const SEARCH_MAX: i64 = 20;
 const SEARCH_DEFAULT: i64 = 10;
 
-/// Candidates each arm pulls before the merge. Wider than the returned page so
-/// the two arms can genuinely disagree and the better-scoring side wins, rather
-/// than the semantic arm's ordering being handed back unchanged.
 const SEARCH_CANDIDATES: usize = 60;
 
 impl LucidosEngine {
-    /// Search long-term memory and rank the hits, for the `memory` tool's
-    /// `search` action and `GET /api/v1/memory/search`.
-    ///
-    /// Reports `total_matched` alongside the page so a caller can tell "nothing
-    /// matched" from "there was more and you have the top slice". Those want
-    /// different next moves, and guessing between them is how one search turns
-    /// into a sweep.
     pub async fn search_memory_ranked(
         &self,
         q: &str,
@@ -77,7 +32,7 @@ impl LucidosEngine {
         let mut scored: std::collections::HashMap<Uuid, (MemoryEntry, f64)> =
             std::collections::HashMap::new();
 
-        // Two DIFFERENT questions, and conflating them gets one of them wrong
+        // INVARIANT: Two DIFFERENT questions, and conflating them gets one of them wrong
         // in each direction.
         //
         // `degraded` answers "may this answer be incomplete?", and any failure
@@ -95,10 +50,6 @@ impl LucidosEngine {
         let mut degraded: Vec<&str> = Vec::new();
         let mut semantic_ran = false;
 
-        // Semantic arm. An embedder still loading is not a failure of the
-        // search: the keyword arm below still answers, and a degraded result
-        // beats an error on a freshly booted workspace. It is reported, not
-        // hidden.
         match self.embedder.embed_batch(&[q]).await {
             Ok(embeddings) => match embeddings.first().map(Vec::as_slice) {
                 Some(embedding) => match index
@@ -137,7 +88,7 @@ impl LucidosEngine {
             }
         }
 
-        // Keyword arm, one lookup PER WORD. `search_by_keyword` matches
+        // INVARIANT: Keyword arm, one lookup PER WORD. `search_by_keyword` matches
         // `summary ILIKE '%needle%'`, so handing it the whole question asks for
         // that exact substring and finds nothing: the arm was dead on every
         // multi-word query, which is every query the schema asks for. Same
@@ -149,7 +100,7 @@ impl LucidosEngine {
                 .collect::<Vec<_>>(),
         )
         .await;
-        // At most once per entry, however many of its words matched, exactly as
+        // INVARIANT: At most once per entry, however many of its words matched, exactly as
         // `retrieve_context` does it: the boost says "keyword found this", not
         // "keyword found this five times".
         let mut boosted: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
@@ -164,7 +115,7 @@ impl LucidosEngine {
                         }
                         scored
                             .entry(entry.id)
-                            // The SAME formula the injection uses: an entry the
+                            // INVARIANT: The SAME formula the injection uses: an entry the
                             // semantic arm already scored keeps that score and
                             // gains the boost, rather than being compared
                             // against a flat proxy. Taking `max` instead
@@ -190,7 +141,7 @@ impl LucidosEngine {
                 }
             }
         }
-        // ANY failed lookup degrades the arm, even beside successful ones: the
+        // INVARIANT: ANY failed lookup degrades the arm, even beside successful ones: the
         // word that failed may be the discriminating one, so what came back is
         // not the whole answer and must not read as though it were.
         if keyword_failed {
@@ -202,7 +153,7 @@ impl LucidosEngine {
         let total_matched = ranked.len();
         ranked.truncate(limit);
 
-        // Nothing ran anywhere is not a search, so it is an error rather than
+        // INVARIANT: Nothing ran anywhere is not a search, so it is an error rather than
         // an empty page: an empty page is indistinguishable from "nothing
         // matched", and the agent is told it may act on that. Keyed on `*_ran`
         // rather than on `degraded`, so a partially-degraded search that still
@@ -215,7 +166,7 @@ impl LucidosEngine {
             );
         }
 
-        // Built rather than inlined: `json!` with a `None` emits the key as
+        // INVARIANT: Built rather than inlined: `json!` with a `None` emits the key as
         // `null`, so the field would be present on every ordinary search and
         // the "absent means complete" contract would be a lie.
         let mut out = serde_json::Map::new();
@@ -237,21 +188,10 @@ impl LucidosEngine {
                 }))
                 .collect::<Vec<_>>()),
         );
-        // Reported so the caller can tell "nothing matched" from "there was
-        // more and you have the top slice". Those want different next moves,
-        // and guessing between them is how one search turns into a sweep.
         out.insert("total_matched".into(), json!(total_matched));
         Ok(Value::Object(out))
     }
 
-    /// Walk one memory back to its originating event, and report that event
-    /// WITH its `thread_id` plus every other fact extracted from the same
-    /// moment.
-    ///
-    /// `id` may be the memory entry's own id (what a bullet shows) or the
-    /// source event's. Entry first, and an unknown id falls through to the
-    /// event lookup unchanged, so a caller that always passed an event id is
-    /// unaffected.
     pub async fn memory_source(
         &self,
         id: Uuid,
@@ -263,9 +203,6 @@ impl LucidosEngine {
         let event_id = match index.get_by_id(id).await? {
             Some(entry) => match entry.source {
                 MemorySource::Event { id } => id,
-                // Not a missing memory: a memory with no conversation behind
-                // it. Said in terms the caller can act on, rather than handed
-                // back an absent event to misread as "not found".
                 MemorySource::Artifact { path, commit } => {
                     return Err(format!(
                         "memory {id} came from the artifact {path} at {commit}, not from a \
@@ -287,10 +224,6 @@ impl LucidosEngine {
             "event": event.map(|e| json!({
                 "id": e.id,
                 "event_type": e.event_type,
-                // The field that makes this a trail rather than a dead end.
-                // Without it the caller holds the moment a fact came from and
-                // still cannot say which conversation it was, which is the
-                // whole question "we talked about this" asks.
                 "thread_id": e.thread_id,
                 "payload": e.payload,
                 "created": e.created,

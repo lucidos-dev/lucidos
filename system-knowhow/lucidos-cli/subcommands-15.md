@@ -192,6 +192,31 @@ scale.
 The *workspace audit* reads this in its prompt-footprint section. There is no
 LLM tool for it, so measuring the prompt adds nothing to it (ADR 0413).
 
+### `lucidos terminal suggest --command <line> [--label <text>]`
+
+Post a *terminal suggestion* on your own thread: a command the user runs in the
+thread terminal. The thread shows the exact command with a **Run in terminal**
+button. A tap opens the terminal and types the command at the prompt. It never
+presses Enter, so the user reads the line and runs it.
+
+```bash
+$ lucidos terminal suggest --command "git status --short" --label "See what changed"
+{"suggestion_id":"…"}
+```
+
+- **The command is one line of printable text.** A newline, a tab, any control
+  character or a character that reorders text is refused with exit 1.
+- **You never see the terminal.** No agent reads its screen or sends it keys,
+  so ask the user what the command printed.
+- **The Terminal switch can be off.** It is off by default and only the user
+  turns it on, in Settings > System > Developer > Terminal. A suggestion still posts, and the row
+  tells the user to turn Terminal on.
+- **A busy terminal is never typed into.** When a program runs in it, the row
+  offers Copy instead.
+
+The chat agent's `terminal_suggestions` tool posts the same suggestion. The
+event is `TerminalCommandSuggested` (`system-knowhow/thread-events/thread-terminal`).
+
 ## Workspace resolution
 
 The CLI finds **which workspace** to talk to in this order:

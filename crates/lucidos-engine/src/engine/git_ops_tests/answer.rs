@@ -1,18 +1,7 @@
-//! Tri-state git answers ([`super::GitAnswer`]).
-//!
-//! The property under test is the one whose absence emptied a live worktree on
-//! 2026-08-03: a git call the engine could not run to completion must come back
-//! as `Unknown`, distinguishable from a git call that ran and said "no". The
-//! timeout arm is driven with a nanosecond ceiling rather than the real
-//! [`super::GIT_TIMEOUT`], so it is deterministic and instant.
-
 use super::common::make_test_repo;
 use super::*;
 use std::time::Duration;
 
-/// Build an `Output` with the given exit code and stdout, without running a
-/// process. `ExitStatus::from_raw` takes a wait(2) status word on unix, where
-/// the exit code lives in the high byte.
 fn output(code: i32, stdout: &str) -> std::process::Output {
     use std::os::unix::process::ExitStatusExt;
     std::process::Output {
@@ -42,7 +31,6 @@ fn non_zero_exit_is_no() {
     assert_eq!(classify(Ok(output(1, ""))), GitAnswer::No);
 }
 
-/// The load-bearing one. A timeout is not an answer.
 #[test]
 fn timeout_is_unknown_not_no() {
     let answer = classify(Err("git rev-parse timed out after 30s".to_string()));
@@ -64,9 +52,6 @@ fn spawn_failure_is_unknown_not_no() {
     );
 }
 
-/// The predicate decides yes-vs-no only for a command that actually ran; it is
-/// never consulted for `Unknown`, so an empty stdout from a dead process can
-/// never read as "clean" / "no commits" / "nothing here".
 #[test]
 fn predicate_splits_only_successful_runs() {
     let dirty = |o: &std::process::Output| !o.stdout.is_empty();
@@ -92,9 +77,6 @@ fn predicate_splits_only_successful_runs() {
     );
 }
 
-/// For a command whose failure is not an answer, a non-zero exit is `Unknown`
-/// too. `git status` exiting non-zero (not a work tree, or a filter blew up)
-/// must never read as "clean, nothing to lose here".
 #[test]
 fn nonzero_exit_is_unknown_when_the_caller_says_failure_is_not_an_answer() {
     let dirty = |o: &std::process::Output| !o.stdout.is_empty();
@@ -109,7 +91,6 @@ fn nonzero_exit_is_unknown_when_the_caller_says_failure_is_not_an_answer() {
         ),
         GitAnswer::Unknown
     );
-    // Same input, but for a question where a non-zero exit IS the answer.
     assert_eq!(
         classify_git_answer(
             Ok(output(128, "")),
@@ -122,8 +103,6 @@ fn nonzero_exit_is_unknown_when_the_caller_says_failure_is_not_an_answer() {
     );
 }
 
-/// `or_unknown` is the only way to collapse the tri-state, and it collapses to
-/// whichever side the caller names, leaving Yes/No untouched.
 #[test]
 fn or_unknown_only_moves_the_unknown_arm() {
     for on_unknown in [true, false] {
@@ -133,12 +112,6 @@ fn or_unknown_only_moves_the_unknown_arm() {
     }
 }
 
-/// Ties the pure classifier to the real timeout path: an unmeetable ceiling
-/// produces the `Err` that `classify_git_answer` maps to `Unknown`.
-///
-/// The command must outlast the ceiling by construction. A tiny ceiling alone
-/// is not enough: tokio's timer ticks in milliseconds, and a fast git can exit
-/// inside one tick. So the command is a shell alias that sleeps.
 #[tokio::test]
 async fn unmeetable_timeout_errors_and_classifies_unknown() {
     let (_tmp, repo) = make_test_repo().await;
@@ -154,9 +127,6 @@ async fn unmeetable_timeout_errors_and_classifies_unknown() {
     assert_eq!(classify(Err(err)), GitAnswer::Unknown);
 }
 
-/// A real (not synthetic) spawn failure: git cannot start in a directory that
-/// does not exist, so `Command::output` errors before any exit status exists.
-/// That must surface as `Unknown`, not as a `No` about the question asked.
 #[tokio::test]
 async fn real_spawn_failure_is_unknown() {
     let gone = std::path::Path::new("/definitely/not/a/directory/on/this/host");
@@ -166,7 +136,6 @@ async fn real_spawn_failure_is_unknown() {
     );
 }
 
-/// Sanity: against a real repo the helper still answers ordinary questions.
 #[tokio::test]
 async fn git_answer_reads_a_real_repo() {
     let (_tmp, repo) = make_test_repo().await;

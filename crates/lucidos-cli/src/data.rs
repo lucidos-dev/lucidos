@@ -1,7 +1,9 @@
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use crate::http::{client as http_client, send_expect_success};
+use lucidos_gateway_constants::DATA_MUTATION_RESPONSE_DEADLINE;
+
+use crate::http::{client_with_timeout, send_expect_success};
 use crate::workspace::{BoxError, Workspace};
 
 const DATA_PREFIXES: &[&str] = &[
@@ -163,7 +165,7 @@ pub(crate) fn cmd_write(
         ws.base_url(),
         encode_path_segments(&normalized)
     );
-    let req = http_client()?
+    let req = client_with_timeout(DATA_MUTATION_RESPONSE_DEADLINE)?
         .put(&url)
         .header("Content-Type", "application/octet-stream")
         .body(bytes);
@@ -193,6 +195,17 @@ fn write_warning(reply: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_write_deadline_leaves_time_after_the_repo_wait() {
+        use lucidos_gateway_constants::DATA_MUTATION_REPO_WAIT;
+        use std::time::Duration;
+
+        assert_eq!(
+            DATA_MUTATION_RESPONSE_DEADLINE.checked_sub(DATA_MUTATION_REPO_WAIT),
+            Some(Duration::from_secs(40))
+        );
+    }
 
     fn ws_at(root: PathBuf) -> Workspace {
         Workspace {

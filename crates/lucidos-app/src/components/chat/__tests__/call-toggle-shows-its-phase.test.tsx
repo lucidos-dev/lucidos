@@ -193,6 +193,7 @@ describe('the ending control is dead, and looks it', () => {
 
   it('still opens the microphone picker on a hold', async () => {
     mount('ending');
+    expect(control()).toHaveProperty('disabled', false);
     await hold(control());
     expect(document.querySelector('.thread-overflow-menu')).not.toBeNull();
     expect(pressCallToggle).not.toHaveBeenCalled();
@@ -205,6 +206,15 @@ describe('the hidden region is left exactly as it was', () => {
       mount(phase);
       expect(region().textContent, phase).toBe(callStatusLabel(voiceCall.value));
     }
+  });
+
+  it('keeps the idle status region mounted and empty until the call starts', () => {
+    mount('idle');
+    const status = region();
+    expect(status.textContent).toBe('');
+    moveTo('connecting');
+    expect(region()).toBe(status);
+    expect(status.textContent).toBe('Connecting');
   });
 
   it('lets a live utterance speak over the phase, as before', () => {

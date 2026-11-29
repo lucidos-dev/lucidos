@@ -1,66 +1,22 @@
-//! Command checkpoint / undo (ADR 0002, Phase 4) : git snapshots that make an
-//! in-workspace `ReversibleDanger` command recoverable, and the diff that says
-//! what the command actually did.
-//!
-//! **Two snapshots, one per side of the command.** Before the guard runs such a
-//! command it writes a **pre** image: a snapshot of the working tree (every
-//! git-tracked and untracked-but-not-ignored file, including pending deletions)
-//! as a commit on `refs/lucidos/command-checkpoints/<id>`. After the command
-//! returns it writes a **post** image the same way, on
-//! `refs/lucidos/command-post-images/<id>`. Both are **non-invasive**: they
-//! stage into a throwaway index via `GIT_INDEX_FILE`, so the repo's real index
-//! and working tree are never touched and a concurrent engine commit cannot be
-//! disturbed.
-//!
-//! **The pair is what makes undo precise.** `diff_checkpoint_effects` diffs pre
-//! against post, so the engine knows exactly which files that one command
-//! created (`A`), overwrote (`M`) and deleted (`D`). Anything that happened
-//! later cannot be in that set, which is what makes removing the created files
-//! safe where the blanket `git clean` ADR 0002 rejected was not.
-//!
-//! **Undo** ([`revert_command_effects`]) removes the files the command
-//! created, then restores from the pre image the files it deleted or
-//! overwrote. Each path is touched only if the working tree still holds what
-//! the command left there. The refs
-//! survive the undo, because they are also what the card's diff viewer reads;
-//! they are reclaimed by [`prune_expired_checkpoints`] once they age out.
-//!
-//! **An empty diff means the command changed nothing git-visible** (the usual
-//! cause is destruction inside a gitignored path such as `.lucidos/`, which the
-//! snapshot never captured). The guard then deletes both refs and emits no
-//! event at all, rather than offering an Undo that can neither restore nor
-//! remove anything.
-
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use super::{git_answer, git_cmd, git_cmd_env, lucidos_identity_env};
 
-/// How long a checkpoint ref pair is kept before [`prune_expired_checkpoints`]
-/// reclaims it. The pair backs the card's diff viewer, so it has to outlive the
-/// undo itself; 30 days is well past the point where a user is still reasoning
-/// about one command's blast radius, and a reclaimed pair degrades to a card
-/// that renders its history and says the snapshot is gone.
 pub(crate) const CHECKPOINT_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 
-/// The safety ref a checkpoint's **pre** image lives on. Deterministic from the
-/// checkpoint id (a UUID), so the undo path re-derives it without storing it.
 pub fn command_checkpoint_ref(checkpoint_id: &str) -> String {
     format!("refs/lucidos/command-checkpoints/{checkpoint_id}")
 }
 
-/// The ref a checkpoint's **post** image lives on. A separate namespace rather
+/// INVARIANT: The ref a checkpoint's **post** image lives on. A separate namespace rather
 /// than a suffix under the pre ref, because git cannot hold both
 /// `refs/x/<id>` and `refs/x/<id>/post` at once (a directory/file conflict).
 pub fn command_post_image_ref(checkpoint_id: &str) -> String {
     format!("refs/lucidos/command-post-images/{checkpoint_id}")
 }
 
-/// A throwaway index for one checkpoint op, alone in an owner-only temp
-/// directory. The index lists workspace paths, and git writes it under the
-/// umask. git writes tree objects into the repo's own object store wherever
-/// the index lives. Dropping it removes the index.
 struct TempIndex(tempfile::TempDir);
 
 impl TempIndex {
@@ -77,7 +33,6 @@ impl TempIndex {
     }
 }
 
-/// Trim a git command's stdout to a SHA, or surface stderr as an error.
 fn ok_stdout(out: std::process::Output, what: &str) -> Result<String, String> {
     if !out.status.success() {
         return Err(format!(
@@ -88,11 +43,6 @@ fn ok_stdout(out: std::process::Output, what: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Snapshot the current working tree of `repo_root` onto `ref_name`.
-/// Non-invasive: stages into a throwaway index, never the repo's real one.
-/// Shared by both sides of a checkpoint so the pre and post images are built
-/// exactly alike and their diff reflects the command rather than a difference
-/// in how they were taken.
 async fn snapshot_onto_ref(repo_root: &Path, ref_name: &str, message: &str) -> Result<(), String> {
     let index = TempIndex::new()?;
     let tmp_index = index.path();
@@ -101,10 +51,6 @@ async fn snapshot_onto_ref(repo_root: &Path, ref_name: &str, message: &str) -> R
     let envs: &[(&str, &OsStr)] = &env;
 
     async {
-        // Stage the whole working tree (respecting .gitignore) into the empty
-        // throwaway index. Every file becomes an addition, so the resulting
-        // tree is a faithful snapshot of the current working tree, including
-        // files a prior bash command created but never committed.
         let add = git_cmd_env(&["add", "-A"], repo_root, envs).await?;
         if !add.status.success() {
             return Err(format!(
@@ -116,8 +62,6 @@ async fn snapshot_onto_ref(repo_root: &Path, ref_name: &str, message: &str) -> R
             git_cmd_env(&["write-tree"], repo_root, envs).await?,
             "git write-tree (checkpoint)",
         )?;
-        // Parent on HEAD when the repo has one (gives the checkpoint lineage for
-        // diffing); a fresh repo with no commits yields a parentless commit.
         let head = git_cmd(&["rev-parse", "--verify", "HEAD"], repo_root)
             .await
             .ok()
@@ -143,17 +87,10 @@ async fn snapshot_onto_ref(repo_root: &Path, ref_name: &str, message: &str) -> R
     .await
 }
 
-/// Write the **pre** image, before the reversible command runs. Returns `Err`
-/// (without creating a ref) if any git step fails: the caller then runs the
-/// command unguarded rather than emit a `CommandCheckpointed` event with no
-/// recoverable snapshot behind it.
 pub(crate) async fn create_command_checkpoint(
     repo_root: &Path,
     checkpoint_id: &str,
 ) -> Result<(), String> {
-    // Opportunistic reclamation, on the one path that creates new pairs. Cheap
-    // (a single `for-each-ref` when nothing has expired) and best-effort: a
-    // failure here must not stop the checkpoint it precedes.
     prune_expired_checkpoints(
         repo_root,
         chrono::Utc::now().timestamp(),
@@ -168,9 +105,6 @@ pub(crate) async fn create_command_checkpoint(
     .await
 }
 
-/// Write the **post** image, once the reversible command has returned. `Err`
-/// leaves the pre ref in place for the caller to clean up; with no post image
-/// there is no way to tell what the command did, so the caller emits no event.
 pub(crate) async fn create_command_post_image(
     repo_root: &Path,
     checkpoint_id: &str,
@@ -183,7 +117,7 @@ pub(crate) async fn create_command_post_image(
     .await
 }
 
-/// Undo a checkpointed command's effect on the working tree. Returns how many
+/// INVARIANT: Undo a checkpointed command's effect on the working tree. Returns how many
 /// created files it removed.
 ///
 /// It runs in the reverse of the command's own order: remove what the command
@@ -219,7 +153,7 @@ pub(crate) async fn revert_command_effects(
     Ok(removed)
 }
 
-/// Restore from the checkpoint's pre image what the command deleted,
+/// INVARIANT: Restore from the checkpoint's pre image what the command deleted,
 /// overwrote or retyped. [`revert_command_effects`] runs it after removing
 /// what the command created. Non-invasive: reads into a throwaway index,
 /// never the repo's real one. `Err` if the ref is gone or any git step fails.
@@ -254,7 +188,6 @@ pub(crate) async fn restore_command_checkpoint(
     let envs: &[(&str, &OsStr)] = &[("GIT_INDEX_FILE", tmp_index.as_os_str())];
 
     async {
-        // Load the checkpoint tree into the throwaway index …
         let read = git_cmd_env(&["read-tree", &ref_name], repo_root, envs).await?;
         if !read.status.success() {
             return Err(format!(
@@ -262,9 +195,6 @@ pub(crate) async fn restore_command_checkpoint(
                 String::from_utf8_lossy(&read.stderr).trim()
             ));
         }
-        // … and force-write the chosen entries to the working tree. `-f`
-        // overwrites an existing file and re-creates a deleted one. The batches
-        // keep a command that deleted thousands of files inside argv limits.
         let batches: Vec<Vec<&str>> = match &targets {
             None => vec![vec!["checkout-index", "-a", "-f"]],
             Some(paths) => paths
@@ -299,10 +229,9 @@ pub(crate) async fn restore_command_checkpoint(
     .await
 }
 
-/// How many paths one `checkout-index` call names.
 const RESTORE_BATCH: usize = 200;
 
-/// The paths undo writes back from the pre image, or `None` to write all of it.
+/// INVARIANT: The paths undo writes back from the pre image, or `None` to write all of it.
 ///
 /// A path qualifies when the command deleted, overwrote or retyped it, and the
 /// working tree still holds what the command left:
@@ -319,7 +248,7 @@ async fn restore_targets(
     checkpoint_id: &str,
 ) -> Result<Option<Vec<String>>, String> {
     let Some(stdout) = checkpoint_diff_tree(repo_root, checkpoint_id).await? else {
-        // `checkpoint_pair_available` folds an unanswered probe into "gone".
+        // INVARIANT: `checkpoint_pair_available` folds an unanswered probe into "gone".
         // Writing the whole pre image needs a definite "no post image".
         let post_ref = command_post_image_ref(checkpoint_id);
         let post = git_answer(&["rev-parse", "--verify", "--quiet", &post_ref], repo_root).await;
@@ -386,36 +315,22 @@ async fn restore_targets(
     Ok(Some(targets))
 }
 
-/// What one checkpointed command did to the git-visible working tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CheckpointEffects {
-    /// Files the command deleted or overwrote: what restoring the pre image
-    /// puts back.
     pub restores: u32,
-    /// Repo-relative paths the command created, exactly as git reported them:
-    /// what undo removes.
     pub created: Vec<String>,
 }
 
 impl CheckpointEffects {
-    /// The command changed nothing git-visible, so there is nothing to show and
-    /// nothing either half of undo could do.
     pub(crate) fn is_empty(&self) -> bool {
         self.restores == 0 && self.created.is_empty()
     }
 
-    /// How many files undo would remove. Named for the card copy, which pairs
-    /// it with `restores`.
     pub(crate) fn removes(&self) -> u32 {
         self.created.len() as u32
     }
 }
 
-/// Are both of a checkpoint's images still on disk?
-///
-/// `false` covers a checkpoint written before the post image existed, a pair
-/// reclaimed by [`prune_expired_checkpoints`], and one orphaned by a crash
-/// between the two snapshots.
 pub async fn checkpoint_pair_available(repo_root: &Path, checkpoint_id: &str) -> bool {
     for ref_name in [
         command_checkpoint_ref(checkpoint_id),
@@ -428,8 +343,6 @@ pub async fn checkpoint_pair_available(repo_root: &Path, checkpoint_id: &str) ->
                 ref_name
             );
         }
-        // Unknown falls to "gone": the callers spend this answer on removing
-        // files and on rendering a diff, and neither is worth guessing at.
         if !exists.or_unknown(false) {
             return false;
         }
@@ -437,7 +350,7 @@ pub async fn checkpoint_pair_available(repo_root: &Path, checkpoint_id: &str) ->
     true
 }
 
-/// Diff a checkpoint's pre image against its post image.
+/// INVARIANT: Diff a checkpoint's pre image against its post image.
 ///
 /// `Ok(None)` means the pair is not available: a checkpoint written before the
 /// post image existed, a pair already reclaimed by [`prune_expired_checkpoints`],
@@ -454,9 +367,6 @@ pub(crate) async fn diff_checkpoint_effects(
         .map(|stdout| parse_diff_tree_z(&stdout)))
 }
 
-/// Raw `git diff-tree -r -z --no-renames` output from the pre image to the
-/// post image. `Ok(None)` when the pair is not available, as for
-/// [`diff_checkpoint_effects`].
 async fn checkpoint_diff_tree(
     repo_root: &Path,
     checkpoint_id: &str,
@@ -481,12 +391,6 @@ async fn checkpoint_diff_tree(
     Ok(Some(out.stdout))
 }
 
-/// Each `(status letter, raw path)` record of `git diff-tree -r -z
-/// --no-renames` output.
-///
-/// A record is `:<srcmode> <dstmode> <srcsha> <dstsha> <status>` followed by a
-/// NUL, the path, and another NUL. `-z` means the path is raw bytes rather than
-/// git's C-quoted form. A malformed record is skipped.
 fn diff_tree_records(stdout: &[u8]) -> impl Iterator<Item = (u8, &[u8])> + '_ {
     let mut fields = stdout.split(|b| *b == 0);
     std::iter::from_fn(move || loop {
@@ -508,11 +412,6 @@ fn diff_tree_records(stdout: &[u8]) -> impl Iterator<Item = (u8, &[u8])> + '_ {
     })
 }
 
-/// Parse `git diff-tree -r -z --no-renames` output into [`CheckpointEffects`].
-///
-/// A path that is not valid UTF-8 is skipped rather than lossily decoded into a
-/// path that would not resolve. Split out as a pure function so the
-/// classification is testable without a repo.
 fn parse_diff_tree_z(stdout: &[u8]) -> CheckpointEffects {
     let mut effects = CheckpointEffects::default();
     for (status, path) in diff_tree_records(stdout) {
@@ -526,8 +425,6 @@ fn parse_diff_tree_z(stdout: &[u8]) -> CheckpointEffects {
                 };
                 effects.created.push(path.to_string());
             }
-            // Deleted, overwritten, or type-changed: all three are put back by
-            // restoring the pre image.
             b'D' | b'M' | b'T' => effects.restores += 1,
             _ => {}
         }
@@ -535,7 +432,7 @@ fn parse_diff_tree_z(stdout: &[u8]) -> CheckpointEffects {
     effects
 }
 
-/// Resolve a repo-relative path from a checkpoint diff to an absolute path
+/// INVARIANT: Resolve a repo-relative path from a checkpoint diff to an absolute path
 /// inside `repo_root`, or `None` if it escapes.
 ///
 /// The paths come from git's own output over trees we wrote, so this should
@@ -552,14 +449,11 @@ fn safe_repo_path(repo_root: &Path, rel: &str) -> Option<PathBuf> {
     for component in rel_path.components() {
         match component {
             Component::Normal(_) | Component::CurDir => {}
-            // Absolute, a drive prefix, or a `..` hop: all out.
             _ => return None,
         }
     }
     let joined = repo_root.join(rel_path);
     let root = std::fs::canonicalize(repo_root).ok()?;
-    // The file itself may be a symlink we must not follow, so the parent is
-    // what gets resolved.
     let parent = std::fs::canonicalize(joined.parent()?).ok()?;
     if !parent.starts_with(&root) {
         return None;
@@ -567,7 +461,7 @@ fn safe_repo_path(repo_root: &Path, rel: &str) -> Option<PathBuf> {
     Some(joined)
 }
 
-/// Which of `paths` still match the post image. Undo removes a created file
+/// INVARIANT: Which of `paths` still match the post image. Undo removes a created file
 /// only when it does, and restores an overwritten one only when it does.
 ///
 /// Asked as one `git diff-files` against a throwaway index loaded from the post
@@ -597,7 +491,7 @@ async fn unchanged_since_post_image(
         if !read.status.success() {
             return None;
         }
-        // A just-read index carries no stat data, and `diff-files` decides on
+        // INVARIANT: A just-read index carries no stat data, and `diff-files` decides on
         // stat alone, so without this every entry would come back "modified"
         // and undo would remove nothing. `--refresh` is what makes the
         // comparison about content: it re-matches stat info, hashing where the
@@ -615,11 +509,6 @@ async fn unchanged_since_post_image(
         git_cmd_env(&["update-index", "-q", "--refresh"], repo_root, envs)
             .await
             .ok()?;
-        // The index now IS the post image, so `diff-files` reports exactly the
-        // paths whose working-tree state has moved away from it since. No
-        // pathspec here either: the refresh above already walked the whole
-        // index, so scoping this saves nothing, and passing N paths on one argv
-        // would put a ceiling on how many created files a command may have.
         let out = git_cmd_env(&["diff-files", "--name-only", "-z"], repo_root, envs)
             .await
             .ok()?;
@@ -631,7 +520,7 @@ async fn unchanged_since_post_image(
             .split(|b| *b == 0)
             .filter(|s| !s.is_empty())
             .collect();
-        // Returns the UNCHANGED set rather than the changed one, deliberately.
+        // INVARIANT: Returns the UNCHANGED set rather than the changed one, deliberately.
         // The caller removes what is in it, so a set that came back wrongly
         // empty deletes nothing; inverted, the same mistake would delete
         // everything the command created.
@@ -646,7 +535,7 @@ async fn unchanged_since_post_image(
     .await
 }
 
-/// Remove the files the checkpointed command created, then prune the
+/// INVARIANT: Remove the files the checkpointed command created, then prune the
 /// directories that leaves empty. Returns how many files were actually removed.
 ///
 /// A file is removed only when it still matches what the command wrote, per
@@ -689,8 +578,6 @@ pub(crate) async fn remove_created_files(
             );
             continue;
         };
-        // `symlink_metadata` rather than `exists()`, which follows the link and
-        // so reports a dangling symlink as absent, leaving it behind.
         if std::fs::symlink_metadata(&abs).is_err() {
             continue;
         }
@@ -708,10 +595,6 @@ pub(crate) async fn remove_created_files(
     removed
 }
 
-/// Remove directories left empty by the removals above, walking up to (but
-/// never including) `repo_root`. `remove_dir` refuses a non-empty directory, so
-/// this cannot take out a directory that still holds anything, and a directory
-/// that predates the command survives as soon as one of its other entries does.
 fn prune_empty_dirs(repo_root: &Path, dirs: BTreeSet<PathBuf>) {
     let Ok(root) = std::fs::canonicalize(repo_root) else {
         return;
@@ -736,10 +619,6 @@ fn prune_empty_dirs(repo_root: &Path, dirs: BTreeSet<PathBuf>) {
     }
 }
 
-/// Best-effort delete of both refs of one checkpoint. Used when the command
-/// turned out to change nothing git-visible (no event is emitted, so nothing
-/// would ever read them again) and by the retention sweep. Logs on failure: a
-/// leftover ref is harmless, it just pins a cheap, deduped commit object.
 pub(crate) async fn delete_command_checkpoint_pair(repo_root: &Path, checkpoint_id: &str) {
     for ref_name in [
         command_checkpoint_ref(checkpoint_id),
@@ -761,9 +640,6 @@ pub(crate) async fn delete_command_checkpoint_pair(repo_root: &Path, checkpoint_
     }
 }
 
-/// Reclaim checkpoint pairs older than `max_age_secs`, judged by the pre image's
-/// committer date. Best-effort and silent when nothing has expired; scoped to
-/// the two checkpoint namespaces, so no other ref can be reached from here.
 pub(crate) async fn prune_expired_checkpoints(repo_root: &Path, now_unix: i64, max_age_secs: i64) {
     let Ok(out) = git_cmd(
         &[

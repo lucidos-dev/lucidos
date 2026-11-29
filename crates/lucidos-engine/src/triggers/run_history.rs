@@ -1,35 +1,9 @@
-//! Durable run history for a single trigger, read straight from the event store.
-//!
-//! The scheduler's missed-slot catch-up must not fire a *cron slot* that already
-//! ran. Its in-memory [`TriggerConfig::last_run`](super::TriggerConfig) is
-//! rebuilt by [`replay_trigger_events`](super::replay_trigger_events) at boot and
-//! is the fast path, but the catch-up is the one place where being wrong costs
-//! the user a duplicate push notification. So it corroborates the in-memory value
-//! against the event store — an independent read of the same durable truth,
-//! immune to a config that was never hydrated (a trigger created at runtime).
-//!
-//! [`recorded_run_time`] is the single definition of "when did this run happen",
-//! shared with the replay path so the two sources cannot disagree about what a
-//! run marker's timestamp means.
-
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
-/// How many of a trigger's most recent runs to inspect.
-///
-/// Bounded because a long-lived trigger accumulates thousands of
-/// `TriggerExecuted` rows and the catch-up only ever asks one question: *is
-/// there a run at or after this slot?* — where the slot is at most
-/// `MISSED_TASK_GRACE_MINUTES` old.
-///
-/// The cap cannot produce a false "never ran". `sequence` is a `BIGSERIAL`
-/// assigned at insert, so "the N most recent rows" is a clock-free window. For a
-/// run at/after the slot to fall outside it, the trigger would have to have
-/// recorded N *further* runs since — all of them inserted later still, so at
-/// least one is also at/after the slot and the maximum is unchanged.
 const RECENT_RUN_WINDOW: i64 = 50;
 
-/// What the event store knows about one trigger's lifetime.
+/// INVARIANT: What the event store knows about one trigger's lifetime.
 ///
 /// **Clock discipline — the two fields use different clocks on purpose.**
 ///
@@ -53,20 +27,11 @@ const RECENT_RUN_WINDOW: i64 = 50;
 /// triggers created after the change, since legacy rows have no such field).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerRunHistory {
-    /// Latest *recorded run time* across the trigger's recent `TriggerExecuted`
-    /// rows, or `None` if it has never run.
     pub last_run: Option<DateTime<Utc>>,
-    /// When the trigger was created (latest `TriggerCreated`, so a delete +
-    /// re-create under the same id resolves to the live one). `None` for a
-    /// trigger with no creation event in the store.
     pub created_at: Option<DateTime<Utc>>,
 }
 
 impl TriggerRunHistory {
-    /// The later of the stored run and the registry's replayed
-    /// [`TriggerConfig::last_run`](super::TriggerConfig). Both are engine-clock
-    /// *recorded run times*, so neither a stale config nor a lagging read can
-    /// hide a run.
     pub fn effective_last_run(
         &self,
         in_memory_last_run: Option<DateTime<Utc>>,
@@ -75,7 +40,7 @@ impl TriggerRunHistory {
     }
 }
 
-/// The *recorded run time* of a run-marker row — the instant the engine says the
+/// INVARIANT: The *recorded run time* of a run-marker row — the instant the engine says the
 /// trigger ran, on the engine's own clock.
 ///
 /// `record_trigger_executed` stamps `chrono::Utc::now()` into the payload as
@@ -107,7 +72,7 @@ pub(crate) fn recorded_run_time(
         .unwrap_or(created)
 }
 
-/// Read one trigger's run history from the event store.
+/// INVARIANT: Read one trigger's run history from the event store.
 ///
 /// Two indexed reads of the trigger's own aggregate stream, both covered by
 /// `idx_events_aggregate_aggregate_id_seq (aggregate, aggregate_id, sequence)`.
@@ -129,7 +94,7 @@ pub async fn load_trigger_run_history(
     .fetch_one(pool)
     .await?;
 
-    // Timestamps come back raw and are resolved in Rust by `recorded_run_time` —
+    // INVARIANT: Timestamps come back raw and are resolved in Rust by `recorded_run_time` —
     // a malformed payload value degrades that one row to its `created` instead of
     // erroring the query.
     let rows: Vec<(Option<String>, DateTime<Utc>)> = sqlx::query_as(
@@ -143,9 +108,19 @@ pub async fn load_trigger_run_history(
     .fetch_all(pool)
     .await?;
 
+    let parked_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT MAX(q.created)
+         FROM parked_hook_starts p JOIN events q ON q.id = p.card_id
+         WHERE p.start #>> '{starter,trigger_id}' = $1",
+    )
+    .bind(trigger_id)
+    .fetch_one(pool)
+    .await?;
+
     let last_run = rows
         .iter()
         .map(|(payload_last_run, created)| recorded_run_time(payload_last_run.as_deref(), *created))
+        .chain(parked_at)
         .max();
 
     Ok(TriggerRunHistory {
@@ -165,19 +140,13 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
 
-        // Engine clock wins over the DB clock.
         assert_eq!(
             recorded_run_time(Some("2026-07-29T05:49:15Z"), created).to_rfc3339(),
             "2026-07-29T05:49:15+00:00"
         );
-        // Legacy row with no payload field.
         assert_eq!(recorded_run_time(None, created), created);
-        // Obvious garbage.
         assert_eq!(recorded_run_time(Some("not-a-timestamp"), created), created);
-        // Date-SHAPED but invalid — the case a prefix regex would wave through
-        // into a `::timestamptz` cast, aborting the whole query.
         assert_eq!(recorded_run_time(Some("2026-99-99Tbad"), created), created);
-        // Right shape, impossible day.
         assert_eq!(
             recorded_run_time(Some("2026-02-30T05:49:15Z"), created),
             created
@@ -197,7 +166,6 @@ mod tests {
             serde_json::json!({ "trigger_id": t, "name": "Morning reminder" }),
         )
         .await;
-        // Yesterday's run: both clocks agree.
         seed_trigger_event(
             &pool,
             t,
@@ -206,7 +174,6 @@ mod tests {
             serde_json::json!({ "trigger_id": t, "last_run": "2026-07-28T05:45:08Z" }),
         )
         .await;
-        // The incident row: the DB clock is 280 s behind the engine clock.
         seed_trigger_event(
             &pool,
             t,
@@ -232,14 +199,9 @@ mod tests {
 
     #[tokio::test]
     async fn history_survives_a_date_shaped_but_invalid_payload_timestamp() {
-        // Regression: resolving the timestamp in SQL with a `CASE`-guarded
-        // `::timestamptz` cast let `2026-99-99Tbad` through the date-prefix
-        // regex and aborted the whole query, so every later call returned Err
-        // and the catch-up skipped forever with "history unavailable".
         let (pool, db) = setup_test_db().await;
         let t = "22222222-2222-2222-2222-222222222222";
 
-        // No `last_run` at all (pre-payload-field legacy row).
         seed_trigger_event(
             &pool,
             t,
@@ -287,7 +249,6 @@ mod tests {
             serde_json::json!({ "trigger_id": t, "name": "Brand new" }),
         )
         .await;
-        // A different trigger's run must not leak into this one's history.
         seed_trigger_event(
             &pool,
             other,
@@ -309,8 +270,6 @@ mod tests {
 
     #[tokio::test]
     async fn history_window_still_sees_a_recent_run_past_the_row_cap() {
-        // The `RECENT_RUN_WINDOW` cap must not hide a run at/after a just-missed
-        // slot. Insert more rows than the cap; the newest still wins.
         let (pool, db) = setup_test_db().await;
         let t = "55555555-5555-5555-5555-555555555555";
 

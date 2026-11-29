@@ -36,6 +36,13 @@ describe('startClient resume reconciliation', () => {
     expect(startup).toContain('() => backgroundChecks.refreshEngine(), () => preferencesSettled.value, dismissedEngineVersion);');
     expect(startup).toContain('stopEngineVersionReads()');
   });
+
+  it('replaces the 60-second cross-workspace badge poll with event subscription', () => {
+    const src = stripComments(readFileSync(SOURCE, 'utf8'));
+    expect(src).not.toContain('CROSS_WORKSPACE_BADGE_INTERVAL_MS');
+    expect(src).toContain('const stopBadgeEvents = startCrossWorkspaceBadgeEvents();');
+    expect(src).toContain('stopBadgeEvents();');
+  });
 });
 
 describe('the global click handler\'s external-link delegation', () => {

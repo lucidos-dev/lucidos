@@ -133,14 +133,14 @@ A refused run ends with a `ResponseFailed`, and a refused trigger run also notif
 
 Older threads may also show cards the engine answered for an unattended trigger run. That lane is gone: such a session now takes the gates above.
 
-This covers both backends: CC's MCP path and the Codex app-server bridge funnel through one engine function, `prompt_coding_agent_permission`.
+This covers every backend. CC's MCP path, the Codex app-server bridge and Pi's tool-call check all funnel through one engine function, `prompt_coding_agent_permission`.
 
 **In-worktree writes never render a card.** Claude Code auto-approves in-cwd writes under `--permission-mode acceptEdits`, **except** under `.claude/` and `.git/`. Those go through the permission-prompt tool in every mode, whatever `--allowedTools` says. Lucidos keeps its agent configuration in `.claude/`, so editing a rule or skill cost a click per save. The persisted "Always allow" scopes cannot suppress it, which is why those cards hide the broad button.
 
 So the engine answers first. A **file write whose target resolves inside the session's own worktree** is auto-allowed with no card and no events. That is safe because the worktree is disposable and every change in it is reviewed in the Diff before Apply. Containment is **resolved against the real filesystem, not matched lexically**. The engine canonicalizes the worktree root and the target's longest existing prefix, so a symlink inside the worktree cannot launder an outside write. Four deliberate limits:
 
 - A `..` component fails containment.
-- A relative path fails closed. Resolving one needs the agent's cwd, which is `data/apps/<id>` for an app coding-agent thread. Both backends send absolute paths anyway.
+- A relative path fails closed. Resolving one needs the agent's cwd, which is `data/apps/<id>` for an app coding-agent thread. Every backend sends absolute paths anyway.
 - Any `.git` path component still renders a card, checked before *and* after symlink resolution. Git metadata is not in the reviewed diff, and a written hook would run on the next commit.
 - Commands (`Bash` / `command_execution`) are never covered by this check. A workspace grant decides them (below).
 

@@ -1,5 +1,3 @@
-//! The three questions, the state they read, and the thresholding.
-
 use std::collections::HashMap;
 
 use super::*;
@@ -28,8 +26,6 @@ fn the_three_questions_travel_together_as_nouls() {
     }
 }
 
-/// The id is never sent to the model, so every question has to carry its own
-/// meaning. A bare id like `needs_memory` in the instructions would not.
 #[test]
 fn every_question_states_its_meaning_without_relying_on_its_id() {
     for (id, question) in questions() {
@@ -78,8 +74,6 @@ fn a_confident_no_skips_and_a_confident_yes_loads() {
     assert!(read.sub_queries.is_empty(), "the caller fills these");
 }
 
-/// The tie goes to loading. A split answer costs a little latency; a skipped
-/// retrieval costs the user an answer that ignores what they asked about.
 #[test]
 fn a_split_answer_loads() {
     let read = read(&answered(&[
@@ -95,7 +89,6 @@ fn a_split_answer_loads() {
     );
 }
 
-/// An answer that never arrived must not silently starve the turn of context.
 #[test]
 fn a_missing_answer_reads_as_yes() {
     assert_eq!(read(&Answers::default()), QueryClassification::default());
@@ -105,9 +98,6 @@ fn a_missing_answer_reads_as_yes() {
     assert!(partial.needs_credentials, "absent, so it loads");
 }
 
-/// The threshold leaning below 0.5 is what `a_split_answer_loads` proves, at
-/// the behavior rather than at the constant. A bare comparison of the constant
-/// would assert the code against itself.
 #[test]
 fn an_exactly_neutral_answer_loads() {
     assert!(read(&answered(&[(NEEDS_MEMORY, 0.5)])).needs_memory);

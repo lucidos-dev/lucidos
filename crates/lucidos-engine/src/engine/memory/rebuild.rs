@@ -1,8 +1,3 @@
-//! Batch / derived memory operations: LLM artifact summaries, the
-//! full/incremental memory rebuild (events + artifact history + correction
-//! replay), and the post-import hook. These drive the per-item indexing
-//! helpers in `super::extract` in bulk.
-
 use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::{AuxCapture, LucidosEngine};
 use crate::llm::provider::LlmProvider;
@@ -11,11 +6,6 @@ use crate::memory::MemorySource;
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
-/// Summarise one artifact on an arbitrary provider, recording what it cost.
-///
-/// A free function so a stubbed provider drives it offline, which resolving
-/// the engine's own provider would not allow. A file too small to be worth a
-/// model call returns its one-line stand-in and spends nothing.
 pub(crate) async fn summarize_on<P: LlmProvider + ?Sized>(
     provider: &P,
     path: &str,
@@ -26,7 +16,6 @@ pub(crate) async fn summarize_on<P: LlmProvider + ?Sized>(
         return Some(format!("Small file: {}", path));
     }
 
-    // Truncate very large content for summarization
     let content_for_summary: String = if content.len() > 4000 {
         format!(
             "{}...\n[truncated, {} total chars]",
@@ -67,10 +56,6 @@ pub(crate) async fn summarize_on<P: LlmProvider + ?Sized>(
 }
 
 impl LucidosEngine {
-    /// Generate a summary for an artifact using the LLM.
-    ///
-    /// `thread_id` anchors the capture. The only caller is the `import_file`
-    /// tool, which runs inside a turn and holds one.
     pub async fn summarize_artifact(
         &self,
         path: &str,
@@ -85,14 +70,6 @@ impl LucidosEngine {
         summarize_on(self.current_provider().as_ref(), path, content, &capture).await
     }
 
-    /// Rebuild memory entries from event store and artifact history.
-    /// When `force` is true, clears all entries first (full rebuild).
-    /// When `force` is false, skips already-indexed items (resume/incremental).
-    /// When `re_extract_stale` is true (and `force` is false), entries written
-    /// by an older `EXTRACTOR_VERSION` are deleted before the incremental walk
-    /// — the affected sources then look un-indexed to `sources_indexed` and
-    /// the normal flow re-extracts them with the current extractor. Ignored
-    /// when `force` is true (a full rebuild already starts from empty).
     pub async fn rebuild_memory(
         &self,
         force: bool,
@@ -101,7 +78,6 @@ impl LucidosEngine {
     ) {
         const CONCURRENCY: usize = 50;
 
-        // Prevent concurrent rebuilds
         if self
             .rebuilding_memory
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -118,7 +94,7 @@ impl LucidosEngine {
             return;
         };
 
-        // The embedding model loads in the background (see `memory::EmbedderSlot`).
+        // INVARIANT: The embedding model loads in the background (see `memory::EmbedderSlot`).
         // A rebuild DELETES entries before re-indexing (force → clear all;
         // re_extract_stale → delete stale-version rows), and every re-index would
         // error EMBEDDER_UNAVAILABLE while the model isn't ready — clearing memory
@@ -198,7 +174,6 @@ impl LucidosEngine {
             log_legacy!(@Memory, "Starting INCREMENTAL memory rebuild (resume mode)...");
         }
 
-        // SQL narrows to the indexable types; memory_content_for_event decides.
         let events: Vec<_> = match self
             .event_store
             .memory_index_events(crate::engine::thread_events::ThreadEvent::INDEXABLE_EVENT_TYPES)
@@ -215,7 +190,6 @@ impl LucidosEngine {
             }
         };
 
-        // Walk git history for artifact changes
         let artifact_changes = match self.artifact_manager.walk_artifact_history() {
             Ok(changes) => changes,
             Err(e) => {
@@ -226,7 +200,6 @@ impl LucidosEngine {
 
         let combined_total = events.len() + artifact_changes.len();
 
-        // Load already-indexed sources upfront for resume mode
         let already_indexed = if !force {
             let mut all_sources: Vec<serde_json::Value> = Vec::with_capacity(combined_total);
             for event in &events {
@@ -259,7 +232,6 @@ impl LucidosEngine {
         log_legacy!(@Memory, "Rebuilding: {} events + {} artifact versions ({} total, {} already indexed)",
             events.len(), artifact_changes.len(), combined_total, already_indexed.len());
 
-        // Build base extraction context (system + user, no conversation since this is a rebuild)
         let rebuild_ctx = self.extraction_context_base().await;
 
         let mut indexed = 0usize;
@@ -267,8 +239,6 @@ impl LucidosEngine {
         let mut fallbacks = 0usize;
         let mut progress = 0usize;
 
-        // Phase 1: Index events in parallel (chunks of CONCURRENCY)
-        // Filter out already-indexed events first
         let events_to_process: Vec<_> = if already_indexed.is_empty() {
             events.iter().collect()
         } else {
@@ -295,18 +265,15 @@ impl LucidosEngine {
 
         let mut last_log = 0usize;
         let mut canceled = false;
-        // Deferred deletes: collect IDs from concurrent futures, flush once after the loop.
+        // INVARIANT: Deferred deletes: collect IDs from concurrent futures, flush once after the loop.
         // This prevents 50 concurrent DELETE FROM memory_entries calls from deadlocking
         // on overlapping rows.
         let deferred_deletes = std::sync::Mutex::new(Vec::<Uuid>::new());
         {
             use futures::stream::StreamExt;
-            // Launch up to CONCURRENCY futures at a time using a sliding window.
-            // FuturesUnordered yields results as they complete, keeping the pipeline full.
             let mut in_flight = futures::stream::FuturesUnordered::new();
             let mut event_iter = events_to_process.iter();
 
-            // Seed the initial batch
             for event in event_iter.by_ref().take(CONCURRENCY) {
                 in_flight.push(self.index_event_deferred(event, &deferred_deletes));
             }
@@ -316,7 +283,6 @@ impl LucidosEngine {
                     canceled = true;
                     break;
                 }
-                // Refill: start a new future for each completed one
                 if let Some(event) = event_iter.next() {
                     in_flight.push(self.index_event_deferred(event, &deferred_deletes));
                 }
@@ -341,7 +307,6 @@ impl LucidosEngine {
             }
         }
 
-        // Flush deferred deletes from Phase 1
         {
             let ids = std::mem::take(&mut *deferred_deletes.lock().unwrap());
             if !ids.is_empty() {
@@ -352,8 +317,6 @@ impl LucidosEngine {
             }
         }
 
-        // Phase 2: Index artifact versions in parallel (chunks of CONCURRENCY)
-        // Filter out already-indexed artifacts first
         let artifacts_to_process: Vec<_> = if already_indexed.is_empty() {
             artifact_changes.iter().collect()
         } else {
@@ -380,14 +343,12 @@ impl LucidosEngine {
         }
 
         last_log = progress;
-        // Reset deferred deletes for Phase 2
         let deferred_deletes = std::sync::Mutex::new(Vec::<Uuid>::new());
-        // A cancel in Phase 1 skips this phase outright. Seeding it would start
+        // INVARIANT: A cancel in Phase 1 skips this phase outright. Seeding it would start
         // up to CONCURRENCY billed extraction calls before the loop's first
         // cancel check.
         if !canceled {
             use futures::stream::StreamExt;
-            // Filter out binary/image/archive artifacts that can't contain prose
             let artifacts_after_ext_filter: Vec<_> = artifacts_to_process
                 .iter()
                 .filter(|change| !Self::should_skip_artifact_for_memory(&change.path))
@@ -399,7 +360,6 @@ impl LucidosEngine {
             skipped += ext_skipped;
             progress += ext_skipped;
 
-            // Pre-read artifact content (synchronous git reads), then index in parallel
             let artifact_items: Vec<_> = artifacts_after_ext_filter
                 .iter()
                 .filter_map(|change| {
@@ -457,7 +417,6 @@ impl LucidosEngine {
             }
         }
 
-        // Flush deferred deletes from Phase 2
         {
             let ids = std::mem::take(&mut *deferred_deletes.lock().unwrap());
             if !ids.is_empty() {
@@ -468,7 +427,7 @@ impl LucidosEngine {
             }
         }
 
-        // Phase 3: re-apply the user's corrections over what was re-extracted.
+        // INVARIANT: Phase 3: re-apply the user's corrections over what was re-extracted.
         if !canceled {
             match self
                 .event_store
@@ -500,12 +459,6 @@ impl LucidosEngine {
     }
 
     pub async fn post_import_index(&self, dest_relative: &str, _commit_sha: &str) {
-        // Memory indexing for text artifacts happens via `memory_consumer` —
-        // it subscribes to `ArtifactImported` and reads the blob at the
-        // commit. Binary artifacts (PDFs, images, archives, …) are skipped
-        // there. We previously used this hook to OCR / pdf-extract PDFs into
-        // a `.txt` sidecar and index that out-of-band; that capability has
-        // been removed, leaving nothing extra to do at upload time.
         log_legacy!(@import_bg, "Background processing complete for {}", dest_relative);
     }
 }
@@ -518,8 +471,6 @@ mod summary_capture_tests {
 
     const SUMMARY_MODEL: &str = "claude-opus-4-5";
 
-    /// One import, one model call, one row. The call runs on the agent's own
-    /// chat model, so an import of a long document is real money.
     #[tokio::test]
     async fn an_artifact_summary_records_what_it_cost() {
         let (pool, db_name) = setup_test_db().await;
@@ -551,8 +502,6 @@ mod summary_capture_tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A file under the size floor never reaches a provider, so it must leave
-    /// no row. A row with no call behind it is as wrong as a call with no row.
     #[tokio::test]
     async fn a_file_too_small_to_summarise_records_nothing() {
         let (pool, db_name) = setup_test_db().await;
@@ -564,7 +513,6 @@ mod summary_capture_tests {
             crate::engine::ContextPurpose::ArtifactSummary,
         );
 
-        // No scripted reply: reaching the provider at all would fail the call.
         let provider = ScriptedProvider::new(SUMMARY_MODEL, vec![]);
         let summary = summarize_on(&provider, "notes.md", "too short", &capture).await;
         assert!(summary.is_some_and(|s| s.starts_with("Small file:")));

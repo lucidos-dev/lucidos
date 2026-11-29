@@ -56,6 +56,7 @@ pub enum ContextProducer {
     MainLlm,
     ClaudeCode,
     Codex,
+    Pi,
     Auxiliary,
 }
 
@@ -64,6 +65,7 @@ impl ContextProducer {
         match agent {
             crate::engine::thread_events::CodingAgent::ClaudeCode => Self::ClaudeCode,
             crate::engine::thread_events::CodingAgent::Codex => Self::Codex,
+            crate::engine::thread_events::CodingAgent::Pi => Self::Pi,
         }
     }
 }

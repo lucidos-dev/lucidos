@@ -375,8 +375,8 @@ async function routeToDeepLink(targetUrl, tapData) {
   );
 
   if (shellClient) {
-    await shellClient.focus().catch(() => {});
     shellClient.postMessage({ type: 'lucidos:deep-link', target: tapData });
+    await shellClient.focus().catch(() => {});
     return;
   }
   await clients.openWindow(targetUrl);

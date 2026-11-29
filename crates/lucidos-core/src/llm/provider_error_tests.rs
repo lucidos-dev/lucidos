@@ -204,8 +204,9 @@ const NOT_A_MODEL_CALL: &[&str] = &[
     "chatgpt_plan/id_token.rs",
     "chatgpt_plan/served_models.rs",
     "chatgpt_plan/token_endpoint.rs",
+    "github_copilot/device_flow.rs",
     "prefill.rs",
-    "vertex/adc.rs",
+    "vertex_adc.rs",
 ];
 
 #[test]
@@ -221,38 +222,28 @@ mod guard_tests {
 
     #[test]
     fn no_model_call_formats_its_own_provider_error() {
-        let llm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/llm");
+        use crate::test_support::source_scan::{engine_source, production_sources};
         let statement =
             regex::Regex::new(r"(?s)Err\(\s*format!\((.*?)\)\s*\.into\(\)\)").expect("a regex");
         let status_wording = regex::Regex::new(r"(?i)status|api error|streaming error|returned \{")
             .expect("a regex");
         for prefix in NOT_A_MODEL_CALL {
-            assert!(llm.join(prefix).exists(), "stale allowlist entry {prefix}");
+            assert!(
+                engine_source(&format!("llm/{prefix}")).exists(),
+                "stale allowlist entry {prefix}"
+            );
         }
         let mut hits = Vec::new();
-        let mut stack = vec![llm.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).expect("a readable dir").flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(&llm)
-                    .expect("under llm")
-                    .to_string_lossy();
-                let is_source = rel.ends_with(".rs") && !rel.ends_with("_tests.rs");
-                let allowed = NOT_A_MODEL_CALL.iter().any(|p| rel.starts_with(p));
-                if !is_source || allowed || rel == "provider_error.rs" {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).expect("a readable file");
-                let production = text.split("#[cfg(test)]").next().unwrap_or_default();
-                for found in statement.captures_iter(production) {
-                    if status_wording.is_match(&found[1]) {
-                        hits.push(format!("{rel}: {}", found[1].trim()));
-                    }
+        for (path, production) in production_sources() {
+            let Some(rel) = path.strip_prefix("llm/") else {
+                continue;
+            };
+            if rel == "provider_error.rs" || NOT_A_MODEL_CALL.iter().any(|p| rel.starts_with(p)) {
+                continue;
+            }
+            for found in statement.captures_iter(&production) {
+                if status_wording.is_match(&found[1]) {
+                    hits.push(format!("{rel}: {}", found[1].trim()));
                 }
             }
         }

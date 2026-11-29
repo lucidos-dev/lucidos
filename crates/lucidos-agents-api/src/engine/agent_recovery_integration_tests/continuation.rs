@@ -259,6 +259,7 @@ async fn seed_typed_answer(bus: &EventBus, thread_id: Uuid, question: &str, type
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::ClaudeCode),

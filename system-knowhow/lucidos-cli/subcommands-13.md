@@ -64,7 +64,7 @@ The engine also validates the upstream's certificate, and refuses a credential o
 
 #### Builtin provider proxies (no `apis.json` entry)
 
-Every model provider the engine holds auth for is also a proxy, with no `apis.json` entry and no credential to request. The names are `anthropic`, `claude-gateway`, `local`, `openai`, `openrouter`, `typesafe`, `vertex` and `xai`. The engine injects the key it already uses for chat. So never ask the user for a key these already cover. The ChatGPT plan (`chatgpt-plan`) has no proxy: apps and scripts never spend it.
+Every model provider the engine holds auth for is also a proxy, with no `apis.json` entry and no credential to request. The names are `anthropic`, `claude-gateway`, `local`, `openai`, `openrouter`, `typesafe`, `vertex` and `xai`. The engine injects the key it already uses for chat. So never ask the user for a key these already cover. The ChatGPT plan (`chatgpt-plan`) and GitHub Copilot (`github-copilot`) have no proxy: apps and scripts never spend them.
 
 **Each default base URL already includes `/v1`.** Send the path after it. A `local` base you configure may lack it, and the agent's context says which. `/v1/models` against `openai` reaches `https://api.openai.com/v1/v1/models` and answers 404.
 

@@ -1,7 +1,6 @@
-//! Worktree git/disk helper functions, split out of worktree_cleanup.rs.
 use super::*;
 
-/// Recognize a deterministic worktree directory name (`thread-<8-hex>`) and
+/// INVARIANT: Recognize a deterministic worktree directory name (`thread-<8-hex>`) and
 /// return the lowercase 8-char short id. Returns `None` for legacy /
 /// random-suffix names so the caller skips them.
 ///
@@ -20,10 +19,6 @@ pub(crate) fn parse_thread_short(dir_name: &str) -> Option<String> {
     Some(stripped.to_ascii_lowercase())
 }
 
-/// Extract the change id from a temporary worktree dir name
-/// (`<prefix><change_id.as_simple()>`, e.g. `harden-7f9717...`). Returns `None`
-/// when no known temp prefix matches or the suffix isn't a valid uuid — so a
-/// `cc-<uuid>` recovery worktree (different prefix) never parses here.
 pub(crate) fn parse_temp_change_id(dir_name: &str) -> Option<Uuid> {
     for prefix in TEMP_WORKTREE_PREFIXES {
         if let Some(suffix) = dir_name.strip_prefix(prefix) {
@@ -33,7 +28,7 @@ pub(crate) fn parse_temp_change_id(dir_name: &str) -> Option<Uuid> {
     None
 }
 
-/// True iff `child` is strictly inside `parent` after canonicalization. Used to
+/// INVARIANT: True iff `child` is strictly inside `parent` after canonicalization. Used to
 /// guard `remove_dir_all` against symlink escapes and accidental top-level
 /// deletes. Falls back to a literal prefix check if canonicalization fails
 /// (e.g. the path no longer exists), which is fine for the worktree-removal
@@ -46,16 +41,12 @@ pub(crate) fn is_safe_subpath(parent: &Path, child: &Path) -> bool {
     child_canon.starts_with(&parent_canon) && child_canon != parent_canon
 }
 
-/// Free and total space on a volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskReading {
     pub free_bytes: u64,
     pub total_bytes: u64,
 }
 
-/// The free-space levels that count as pressure on one volume. A fixed number
-/// puts a small, empty volume under pressure. So each level is the smaller of
-/// its cap and a share of the volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskThresholds {
     pub soft_bytes: u64,
@@ -63,7 +54,6 @@ pub struct DiskThresholds {
 }
 
 impl DiskThresholds {
-    /// Soft is a quarter of the volume, hard a tenth, each capped.
     pub(crate) fn for_volume(total_bytes: u64, soft_cap_bytes: u64, hard_cap_bytes: u64) -> Self {
         Self {
             soft_bytes: soft_cap_bytes.min(total_bytes / 4),
@@ -71,7 +61,6 @@ impl DiskThresholds {
         }
     }
 
-    /// The levels for one reading. With no reading, the caps.
     pub fn for_reading(
         reading: Option<DiskReading>,
         soft_cap_bytes: u64,
@@ -82,7 +71,7 @@ impl DiskThresholds {
     }
 }
 
-/// Free and total space on the filesystem hosting `path`.
+/// INVARIANT: Free and total space on the filesystem hosting `path`.
 ///
 /// Returns `None` when the path doesn't exist or the platform call fails.
 /// We call this on `<workspace>/.lucidos/worktrees/` (or the workspace root
@@ -103,24 +92,20 @@ pub(crate) fn disk_reading(path: &Path) -> Option<DiskReading> {
     })
 }
 
-/// Reading of the volume hosting the workspace's worktrees. Falls back to
-/// the workspace root when the worktrees dir is missing: both share a volume.
 pub fn volume_reading(worktrees_dir: &Path, workspace_root: &Path) -> Option<DiskReading> {
     disk_reading(worktrees_dir).or_else(|| disk_reading(workspace_root))
 }
 
-/// Reads the workspace volume. Every caller probes again at the moment it
+/// INVARIANT: Reads the workspace volume. Every caller probes again at the moment it
 /// decides, because free space can change by hundreds of GB while a cycle
 /// waits on the database. Tests script the readings.
 pub(crate) type FreeDiskProbe = Arc<dyn Fn() -> Option<DiskReading> + Send + Sync>;
 
-/// The worktrees path is resolved once here, so a probe never creates it.
 pub(crate) fn os_free_disk_probe(workspace_root: PathBuf) -> FreeDiskProbe {
     let dir = worktrees_dir(&workspace_root);
     Arc::new(move || volume_reading(&dir, &workspace_root))
 }
 
-/// How tight free disk is, ordered so that a worsening compares greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PressureLevel {
     Comfortable,
@@ -128,7 +113,6 @@ pub(crate) enum PressureLevel {
     Hard,
 }
 
-/// One free-disk reading, classified against the worker's thresholds.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DiskPressure {
     pub free_bytes: Option<u64>,
@@ -137,7 +121,7 @@ pub(crate) struct DiskPressure {
 }
 
 impl DiskPressure {
-    /// A failed probe reads as no pressure: it never opens the retention gate.
+    /// INVARIANT: A failed probe reads as no pressure: it never opens the retention gate.
     pub(crate) fn classify(
         reading: Option<DiskReading>,
         soft_cap_bytes: u64,
@@ -152,13 +136,11 @@ impl DiskPressure {
         }
     }
 
-    /// Tier 1 idle window: [`TIER_1_IDLE`], `forced` under soft pressure, and
-    /// zero under hard pressure. Liveness, not idle age, protects a tree then.
-    pub(crate) fn tier1_idle(&self, forced: Duration) -> Duration {
-        if self.under_hard {
+    /// INVARIANT: Tier 1 waits [`TIER_1_IDLE`] when comfortable.
+    /// Liveness protects active worktrees when the idle window drops to zero.
+    pub(crate) fn tier1_idle(&self) -> Duration {
+        if self.under_soft {
             Duration::ZERO
-        } else if self.under_soft {
-            forced
         } else {
             TIER_1_IDLE
         }
@@ -174,28 +156,23 @@ impl DiskPressure {
         }
     }
 
-    /// Tier 0 and orphan-path grace: [`TIER_0_GRACE`], or zero under hard
-    /// pressure. One value for both, since each proves zero information on disk.
     pub(crate) fn zero_info_grace(&self) -> Duration {
-        if self.under_hard {
+        if self.under_soft {
             Duration::ZERO
         } else {
             TIER_0_GRACE
         }
     }
 
-    /// Archived-removal grace: [`ARCHIVED_REMOVAL_GRACE`], or zero under hard
-    /// pressure. Liveness, not idle age, protects a tree then.
+    /// INVARIANT: Archived removal waits [`ARCHIVED_REMOVAL_GRACE`] when comfortable.
     pub(crate) fn archived_grace(&self) -> Duration {
-        if self.under_hard {
+        if self.under_soft {
             Duration::ZERO
         } else {
             ARCHIVED_REMOVAL_GRACE
         }
     }
 
-    /// The part of `freed` that counts toward the "Lucidos reclaimed disk
-    /// space" report, which covers only reclamation under hard pressure.
     pub(crate) fn hard_reclaimed(&self, freed: Option<u64>) -> u64 {
         match freed {
             Some(bytes) if self.under_hard => bytes,
@@ -204,22 +181,16 @@ impl DiskPressure {
     }
 }
 
-/// Time since `path`'s mtime, or `None` if the metadata read fails. Used by
-/// the orphan-path sweep to apply a grace window without an event stream.
 pub(crate) fn directory_age(path: &Path) -> Option<Duration> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?;
     mtime.elapsed().ok()
 }
 
-/// Sum file sizes under `path` recursively, on the blocking pool. A worktree
-/// can hold tens of GB, and a walk on an async worker stalls every task queued
-/// behind it. Returns 0 if the path doesn't exist or the walk task fails.
 pub async fn directory_size_bytes(path: &Path) -> u64 {
     measure_on_blocking_pool(path, walk_directory_size_bytes).await
 }
 
-/// Run `walk` over `path` on the blocking pool. Tests pass a walk that blocks.
 pub(super) async fn measure_on_blocking_pool(path: &Path, walk: fn(&Path) -> u64) -> u64 {
     let walk_path = path.to_path_buf();
     match tokio::task::spawn_blocking(move || walk(&walk_path)).await {
@@ -235,13 +206,12 @@ pub(super) async fn measure_on_blocking_pool(path: &Path, walk: fn(&Path) -> u64
     }
 }
 
-/// The blocking walk behind [`directory_size_bytes`]. Best-effort: silently
+/// INVARIANT: The blocking walk behind [`directory_size_bytes`]. Best-effort: silently
 /// skips entries it can't stat. Call it only from the blocking pool.
 pub(super) fn walk_directory_size_bytes(path: &Path) -> u64 {
     directory_size_bytes_skipping(path, &[])
 }
 
-/// [`walk_directory_size_bytes`], leaving out the subtrees rooted at `skip`.
 fn directory_size_bytes_skipping(path: &Path, skip: &[PathBuf]) -> u64 {
     let mut total: u64 = 0;
     let mut stack = vec![path.to_path_buf()];
@@ -259,20 +229,19 @@ fn directory_size_bytes_skipping(path: &Path, skip: &[PathBuf]) -> u64 {
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
             }
-            // Symlinks: counted as 0; we do not follow.
+            // INVARIANT: Symlinks: counted as 0; we do not follow.
         }
     }
     total
 }
 
-/// A worktree's size, and the part Tier 1 would strip.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WorktreeSize {
     pub total_bytes: u64,
     pub artifact_bytes: u64,
 }
 
-/// Measure a worktree in one walk: every file is read once, either inside one
+/// INVARIANT: Measure a worktree in one walk: every file is read once, either inside one
 /// of `artifact_dirs` or outside all of them. Pass [`prunable_artifact_dirs`],
 /// so the artifact share is what a strip would free.
 pub(crate) fn worktree_size_breakdown(worktree: &Path, artifact_dirs: &[&str]) -> WorktreeSize {
@@ -288,7 +257,7 @@ pub(crate) fn worktree_size_breakdown(worktree: &Path, artifact_dirs: &[&str]) -
     }
 }
 
-/// A *finished worktree* holds nothing that removing it would lose: no owed
+/// INVARIANT: A *finished worktree* holds nothing that removing it would lose: no owed
 /// fan-in, no pending change, a clean `git status`, and a branch with no
 /// commits ahead of main. Tier 0 and the recommended cleanup both ask this.
 /// Liveness and pins are the caller's question.
@@ -325,11 +294,11 @@ pub(crate) async fn is_finished_worktree(
     let Some(repo_root) = resolve_repo_root_from_worktree(worktree).await else {
         return false;
     };
-    // An unanswered `git log` reads as "has commits".
+    // INVARIANT: An unanswered `git log` reads as "has commits".
     !has_branch_commits(&repo_root, &branch).await
 }
 
-/// The untracked directories in `worktree` that are git repositories of their
+/// INVARIANT: The untracked directories in `worktree` that are git repositories of their
 /// own, such as a clone the agent made there. `Err` when git cannot answer.
 ///
 /// With every untracked file listed, git still stops at a nested repository
@@ -354,7 +323,6 @@ pub(crate) async fn untracked_repositories(worktree: &Path) -> Result<Vec<String
         .collect())
 }
 
-/// Whether the user pinned the thread. An unknown thread is not pinned.
 pub(crate) async fn thread_is_saved(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
     let row: Option<(bool,)> =
         sqlx::query_as("SELECT is_saved FROM thread_summaries WHERE thread_id = $1")
@@ -364,22 +332,7 @@ pub(crate) async fn thread_is_saved(pool: &PgPool, thread_id: Uuid) -> Result<bo
     Ok(row.map(|(p,)| p).unwrap_or(false))
 }
 
-/// True iff `thread_id` owes a parent↔child fan-in, so its worktree must stay
-/// (ADR 0011, weakness B2). Two windows count:
-///   (a) `active_children_count > 0`: a direct child is still running, and
-///       the parent resumes when it finishes. A *stopped child* counts the
-///       same way, since the parent is still owed its card (ADR 0252).
-///   (b) the thread's latest persisted event is a `ChildThreadCompleted`,
-///       ignoring `ChildThreadStopped` and `ChildThreadDetached` notes. The
-///       parent has not processed that child yet. B1's boot sweep
-///       (`refire_unprocessed_child_completions`) selects on the same thing.
-///
-/// Both windows are needed: the child's terminal event decrements
-/// `active_children_count` in the same transaction that persists
-/// `ChildThreadCompleted`, so the count is already 0 when the parent owes a
-/// resume. On a DB error returns `true` (keep the worktree).
 pub(crate) async fn has_pending_fan_in(pool: &PgPool, thread_id: Uuid) -> bool {
-    // (a) direct children still running, or stopped and still owed.
     match sqlx::query_scalar::<_, bool>(
         "SELECT t.active_children_count > 0 OR EXISTS ( \
              SELECT 1 FROM thread_summaries c \
@@ -402,7 +355,7 @@ pub(crate) async fn has_pending_fan_in(pool: &PgPool, thread_id: Uuid) -> bool {
             return true;
         }
     }
-    // (b) a completed-but-unprocessed child completion is the thread's last
+    // INVARIANT: (b) a completed-but-unprocessed child completion is the thread's last
     // persisted word (no resume emitted a later event). A sibling's
     // `ChildThreadStopped`, `ChildThreadDetached` or `ChildReportFiled` note
     // wakes nothing, so it cannot have processed the card, and it must not
@@ -433,25 +386,14 @@ pub(crate) async fn has_pending_fan_in(pool: &PgPool, thread_id: Uuid) -> bool {
     }
 }
 
-/// Resolve the main working tree (the one whose `.git` is a real directory,
-/// not a `.git` file pointing at `worktrees/<name>`) by asking the worktree
-/// itself: `git rev-parse --path-format=absolute --show-superproject-working-tree`
-/// returns nothing for a top-level repo, so we use
-/// `git rev-parse --git-common-dir` (the canonical `.git` directory) and
-/// strip the trailing `.git` segment to get the working tree.
-///
-/// Returns `None` when the worktree path isn't a recognized git repo (e.g.
-/// the user manually deleted `.git/worktrees/<name>` so the worktree is now
-/// stranded). Tier 2 callers fall back to a `remove_dir_all` in that case.
 pub async fn resolve_repo_root_from_worktree(worktree: &Path) -> Option<PathBuf> {
     let common = crate::engine::git_ops::git_common_dir(worktree)
         .await
         .ok()?;
-    // Strip the trailing `.git` segment to get the main working tree root.
     Some(common.parent()?.to_path_buf())
 }
 
-/// True iff `worktree` is a *stranded* linked worktree: its `.git` file points
+/// INVARIANT: True iff `worktree` is a *stranded* linked worktree: its `.git` file points
 /// at an admin directory (`<repo>/.git/worktrees/<name>`) that no longer
 /// exists. In that state every `git` invocation from the worktree fails with
 /// `fatal: not a git repository`, so the normal tier logic (which leans on
@@ -470,9 +412,6 @@ pub async fn resolve_repo_root_from_worktree(worktree: &Path) -> Option<PathBuf>
 /// is not a false positive.
 pub fn worktree_git_admin_missing(worktree: &Path) -> bool {
     let dotgit = worktree.join(".git");
-    // Only a regular file carries the `gitdir:` link. A directory is a real
-    // repo; a symlink is not a shape git produces for worktrees — both mean
-    // "not a stranded linked worktree".
     match std::fs::symlink_metadata(&dotgit) {
         Ok(meta) if meta.file_type().is_file() => {}
         _ => return false,
@@ -492,7 +431,7 @@ pub fn worktree_git_admin_missing(worktree: &Path) -> bool {
     !resolved.exists()
 }
 
-/// Remove a *stranded* worktree (see [`worktree_git_admin_missing`]) by plain
+/// INVARIANT: Remove a *stranded* worktree (see [`worktree_git_admin_missing`]) by plain
 /// directory deletion. Used when git can't act on the path (the admin entry is
 /// gone) so [`remove_worktree_and_optionally_delete_branch`] would early-return
 /// without reclaiming anything.
@@ -529,31 +468,17 @@ pub async fn remove_stranded_worktree(
     }
 }
 
-/// True iff the worktree has any uncommitted changes (tracked or untracked),
-/// OR git could not say. Every caller uses this to decide whether a tree is
-/// safe to delete, so an unanswerable `git status` (path is no longer a work
-/// tree, a filter such as git-crypt failed, a spawn error, a timeout) counts as
-/// dirty: we don't silently nuke a tree we could not describe. The question
-/// itself lives in [`worktree_dirtiness`], shared with the session-end path.
 pub async fn is_worktree_dirty(worktree: &Path) -> bool {
     crate::engine::git_ops::worktree_dirtiness(worktree)
         .await
         .or_unknown(true)
 }
 
-/// What [`remove_worktree_and_optionally_delete_branch`] does with the branch
-/// the worktree was on.
-///
-/// Thread-worktree reclamation uses [`Self::Keep`] to preserve session resumption.
-/// [`Self::WhenMerged`] applies when a disposable branch may be removed.
-/// [`Self::Always`] is reserved for thread deletion and closed landing batches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchDisposal {
-    /// Keep the branch so the coding-agent session can resume.
     Keep,
-    /// Delete the branch only when it holds no unique commits.
     WhenMerged,
-    /// Delete the branch whatever it holds. Two callers pass this. A thread
+    /// INVARIANT: Delete the branch whatever it holds. Two callers pass this. A thread
     /// delete does: the owner asked for the thread and its work to be gone,
     /// and the confirmation said unapplied branch work goes with it. Once the
     /// thread's events are removed, nothing can resolve this branch back to a
@@ -562,32 +487,18 @@ pub enum BranchDisposal {
     Always,
 }
 
-/// Outcome of [`remove_worktree_and_optionally_delete_branch`].
 pub struct RemoveWorktreeOutcome {
-    /// Bytes reclaimed from the on-disk worktree (best-effort directory size
-    /// captured before removal). Zero when the moved-aside tree could not be
-    /// deleted yet.
     pub freed_bytes: u64,
-    /// True iff the branch was deleted.
     pub branch_deleted: bool,
-    /// The branch the worktree was on, read before the removal. `None` for a
+    /// INVARIANT: The branch the worktree was on, read before the removal. `None` for a
     /// detached HEAD or a git call that could not answer.
     ///
     /// Carried so a caller can clean up rows keyed on the branch. The delete
     /// path sweeps `hardened_branches` and `planned_branches` with it.
     pub branch: Option<String>,
-    /// The repo the worktree belonged to, resolved before the removal. Pairs
-    /// with `branch` as the key of both marker tables.
     pub repo_root: std::path::PathBuf,
 }
 
-/// Strip regenerable build artifacts (`target/`, `node_modules/`,
-/// `.lucidos/cache/`) from a worktree. Reused by the background cleanup
-/// worker (Tier 1) and by the disk-usage settings page so the user can
-/// reclaim space on demand without waiting for the hourly tick.
-///
-/// A directory that holds tracked files is source, whatever its name, and is
-/// skipped. Returns the bytes freed, or `None` if there was nothing to prune.
 pub async fn prune_build_artifacts(worktree: &Path) -> Option<u64> {
     let mut freed: u64 = 0;
     let mut pruned: Vec<&'static str> = Vec::new();
@@ -621,9 +532,6 @@ pub async fn prune_build_artifacts(worktree: &Path) -> Option<u64> {
     }
 }
 
-/// The artifact directories a strip would delete: present, inside the
-/// worktree, and holding no tracked file. The strip and the Disk Usage
-/// estimate both ask this, so the estimate promises only what a strip frees.
 pub(crate) async fn prunable_artifact_dirs(worktree: &Path) -> Vec<&'static str> {
     let mut prunable = Vec::new();
     for &sub in TIER_1_PRUNE_DIRS {
@@ -650,8 +558,6 @@ pub(crate) async fn prunable_artifact_dirs(worktree: &Path) -> Vec<&'static str>
     prunable
 }
 
-/// Whether git tracks anything under `sub`. An unanswered probe counts as
-/// tracked, because a "no" here authorizes a delete.
 async fn holds_tracked_files(worktree: &Path, sub: &str) -> bool {
     crate::engine::git_ops::git_answer_when_ok(&["ls-files", "-z", "--", sub], worktree, |o| {
         !o.stdout.is_empty()
@@ -660,11 +566,9 @@ async fn holds_tracked_files(worktree: &Path, sub: &str) -> bool {
     .or_unknown(true)
 }
 
-/// Name prefix of a worktree a removal has moved aside and not yet deleted.
-/// Whatever carries it is garbage: the worker deletes it on its next pass.
 pub(crate) const RECLAIMING_PREFIX: &str = "reclaiming-";
 
-/// Move `worktree` aside to a `reclaiming-` sibling, then drop git's
+/// INVARIANT: Move `worktree` aside to a `reclaiming-` sibling, then drop git's
 /// registration of the old path. Returns the new path.
 ///
 /// The rename is atomic on one volume. So a crash leaves the whole tree at its
@@ -673,7 +577,6 @@ pub(crate) const RECLAIMING_PREFIX: &str = "reclaiming-";
 pub(crate) async fn move_worktree_aside(worktree: &Path, repo_root: &Path) -> Option<PathBuf> {
     let name = worktree.file_name()?.to_string_lossy();
     let aside = worktree.with_file_name(format!("{RECLAIMING_PREFIX}{name}"));
-    // A crashed earlier removal of the same tree left this behind.
     if aside.exists() && !remove_reclaiming_dir(&aside).await {
         return None;
     }
@@ -689,8 +592,6 @@ pub(crate) async fn move_worktree_aside(worktree: &Path, repo_root: &Path) -> Op
     Some(aside)
 }
 
-/// Delete a directory [`move_worktree_aside`] produced. True once it is gone,
-/// including when a concurrent remover got there first.
 pub(crate) async fn remove_reclaiming_dir(dir: &Path) -> bool {
     match tokio::fs::remove_dir_all(dir).await {
         Ok(()) => true,
@@ -706,7 +607,7 @@ pub(crate) async fn remove_reclaiming_dir(dir: &Path) -> bool {
     }
 }
 
-/// Remove a worktree directory, and delete its branch per `disposal`.
+/// INVARIANT: Remove a worktree directory, and delete its branch per `disposal`.
 ///
 /// It deletes the tree whatever it holds, so a caller gates it on
 /// [`is_worktree_dirty`] first, or commits the dirt. Three callers skip the
@@ -732,7 +633,7 @@ pub async fn remove_worktree_and_optionally_delete_branch(
     pre_size: Option<u64>,
     disposal: BranchDisposal,
 ) -> Option<RemoveWorktreeOutcome> {
-    // Capture the branch + repo root BEFORE we remove the worktree —
+    // INVARIANT: Capture the branch + repo root BEFORE we remove the worktree —
     // once the directory is gone we can't read either.
     let branch = crate::engine::git_ops::worktree_current_branch(worktree).await;
     let repo_root = match resolve_repo_root_from_worktree(worktree).await {
@@ -753,7 +654,7 @@ pub async fn remove_worktree_and_optionally_delete_branch(
 
     let aside = move_worktree_aside(worktree, &repo_root).await?;
 
-    // The default branch can be checked out in an agent worktree and reads
+    // INVARIANT: The default branch can be checked out in an agent worktree and reads
     // as merged into itself. Preserve it even when branch disposal is requested.
     let mut branch_deleted = false;
     if let Some(branch_name) = branch
@@ -800,8 +701,6 @@ pub async fn remove_worktree_and_optionally_delete_branch(
         }
     }
 
-    // A failure leaves a `reclaiming-` directory, which the worker retries.
-    // Bytes still on disk are not reported as freed.
     let freed_bytes = if remove_reclaiming_dir(&aside).await {
         total_size
     } else {
@@ -816,32 +715,20 @@ pub async fn remove_worktree_and_optionally_delete_branch(
     })
 }
 
-/// One row in the disk-usage inventory served by `/api/v1/disk-usage/worktrees`.
-/// Combines on-disk facts (path, size, dirty) with thread metadata
-/// (title, last activity, saved) and what the recommended cleanup would do.
 #[derive(Debug, serde::Serialize)]
 pub struct WorktreeInventoryRow {
     pub thread_id: Uuid,
     pub thread_title: Option<String>,
     pub worktree_path: String,
     pub size_bytes: u64,
-    /// The part of `size_bytes` a build-artifact strip would free.
     pub artifact_bytes: u64,
     pub last_activity: Option<chrono::DateTime<Utc>>,
     pub is_dirty: bool,
     pub is_saved: bool,
-    /// Live work in the tree right now, per [`ActiveThreads`].
     pub is_active: bool,
-    /// Not active, and [`is_finished_worktree`]: removing it loses nothing.
     pub is_finished: bool,
 }
 
-/// Snapshot the worktrees directory and pair each `thread-<short>` directory
-/// with its thread metadata. Sorted by `size_bytes` descending so the disk-
-/// usage page shows the largest worktrees first.
-///
-/// Skips legacy random-suffix worktrees and orphaned directories whose short
-/// id doesn't resolve to a thread — same rules as the cleanup worker.
 pub async fn inventory_worktrees(
     pool: &sqlx::PgPool,
     workspace_root: &Path,
@@ -884,12 +771,8 @@ pub async fn inventory_worktrees(
     rows
 }
 
-/// How many worktrees [`inventory_worktrees`] reads at once. Each one walks a
-/// directory tree and runs git, so a small bound keeps the disk busy without
-/// starving the rest of the engine.
 const INVENTORY_CONCURRENCY: usize = 4;
 
-/// One worktree's row, or `None` when its short id resolves to no single thread.
 async fn inventory_row(
     pool: &sqlx::PgPool,
     changes: &crate::core::changes_projection::ChangesProjection,
@@ -919,7 +802,6 @@ async fn inventory_row(
         );
         WorktreeSize::default()
     });
-    // A dirty or live tree is never finished, so skip the git and DB checks.
     let is_finished =
         !is_dirty && !is_active && is_finished_worktree(pool, changes, thread_id, &path).await;
     Some(WorktreeInventoryRow {
@@ -936,7 +818,7 @@ async fn inventory_row(
     })
 }
 
-/// The answer to "which thread owns this `thread-<8-hex>` directory?".
+/// INVARIANT: The answer to "which thread owns this `thread-<8-hex>` directory?".
 ///
 /// `Unknown` is the arm that has to stay distinguishable from `NotFound`, for
 /// exactly the reason [`crate::engine::git_ops::GitAnswer`] exists on the git
@@ -948,25 +830,11 @@ async fn inventory_row(
 /// coding-agent worktree on 2026-08-03.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShortThreadLookup {
-    /// Exactly one thread's id carries this prefix.
     Found(Uuid),
-    /// The query ran and no thread's id carries this prefix: a real orphan.
     NotFound,
-    /// The question could not be answered: a sqlx error, or an ambiguous
-    /// prefix matching more than one thread. Callers must skip the entry.
     Unknown,
 }
 
-/// Resolve a `thread-<8-hex>` directory's short id back to a full `Uuid`
-/// by prefix-matching against the events table. The 8-char prefix is
-/// effectively unique across the per-workspace thread space (collision
-/// probability ~ N²/2³², so for ~10k threads/workspace the expected
-/// collisions are ≪ 1).
-///
-/// A collision, or any sqlx error, yields [`ShortThreadLookup::Unknown`] so the
-/// caller skips the worktree entirely. Refusing to act is always safer than
-/// acting on the wrong thread, or than mistaking a database blip for proof that
-/// nobody owns the directory.
 pub(crate) async fn lookup_thread_by_short(pool: &sqlx::PgPool, short: &str) -> ShortThreadLookup {
     let pattern = format!("{}%", short);
     let rows: Vec<(Uuid,)> = match sqlx::query_as(SHORT_THREAD_LOOKUP_SQL)
@@ -1000,7 +868,7 @@ pub(crate) async fn lookup_thread_by_short(pool: &sqlx::PgPool, short: &str) -> 
     }
 }
 
-/// Binds: the LIKE pattern, the short id, and [`prefix_upper_bound`] of it.
+/// INVARIANT: Binds: the LIKE pattern, the short id, and [`prefix_upper_bound`] of it.
 ///
 /// It matches on `aggregate_id`, the canonical per-event thread id, not the
 /// legacy `thread_id` column. The LIKE decides the match. The byte-order range
@@ -1011,9 +879,6 @@ pub(crate) const SHORT_THREAD_LOOKUP_SQL: &str = "SELECT DISTINCT aggregate_id::
        AND aggregate_id ~>=~ $2 AND aggregate_id ~<~ $3 \
      LIMIT 2";
 
-/// The least string, in byte order, above every string that starts with
-/// `prefix`. `prefix` is lowercase hex, so bumping its last byte never
-/// overflows.
 pub(crate) fn prefix_upper_bound(prefix: &str) -> String {
     let mut bytes = prefix.as_bytes().to_vec();
     if let Some(last) = bytes.last_mut() {
@@ -1022,19 +887,6 @@ pub(crate) fn prefix_upper_bound(prefix: &str) -> String {
     String::from_utf8(bytes).expect("a hex digit plus one is still ASCII")
 }
 
-/// Time since the most recent thread event, or `None` when no events exist
-/// (a stranded worktree) or the lookup fails. The cleanup worker treats
-/// `None` as "don't act" rather than guessing.
-///
-/// The subtraction happens in SQL (ADR 0053). Postgres stamps
-/// `events.created`, so `Utc::now() - created` puts the host clock and the
-/// database clock on opposite sides of one minus. In dev those are two
-/// machines. A container behind the host inflates every age. A thread active
-/// minutes ago then crosses `TIER_0_GRACE` and loses its worktree to the
-/// retention gate.
-///
-/// A negative age (the drift pointing the other way) clamps to zero, so a
-/// freshly-emitted event never reads as ancient.
 pub(crate) async fn last_activity_age(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<Duration> {
     let row: Option<(Option<i64>,)> = sqlx::query_as(&format!(
         "SELECT EXTRACT(EPOCH FROM now() - MAX(created))::bigint {THREAD_EVENT_CREATED_FENCED}"
@@ -1047,7 +899,7 @@ pub(crate) async fn last_activity_age(pool: &sqlx::PgPool, thread_id: Uuid) -> O
     Some(Duration::from_secs(secs.max(0) as u64))
 }
 
-/// The `FROM` clause both last-activity reads aggregate `MAX(created)` over.
+/// INVARIANT: The `FROM` clause both last-activity reads aggregate `MAX(created)` over.
 ///
 /// `OFFSET 0` fences the subquery, so the planner reads the thread's rows
 /// through an index on `aggregate_id`. Unfenced, it answers

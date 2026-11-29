@@ -1,16 +1,3 @@
-//! The *widget fit check*. An open Lucidos window renders a widget at every
-//! size it declares, on the desk tile and the phone column. The engine then
-//! tells the agent what each box cuts off.
-//!
-//! The round trip copies app capture (`tools/app_capture.rs`). The engine
-//! emits a transient `WidgetFitRequested` scoped to one device with a visible
-//! window. That page mounts the real widget box off screen and answers with
-//! `POST /api/v1/widgets/fit-report`. An answer from any other device is
-//! refused. Nothing the check finds refuses or changes a write: it is a note.
-//!
-//! An unknown is never a pass. No visible window, no answer, or a box that
-//! could not be measured gives "not checked".
-
 use crate::core::apps::WidgetSize;
 use crate::core::prefs;
 use crate::core::{AppManager, DeviceStore, PreferenceStore};
@@ -25,38 +12,29 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// How long the page may take over one box. It must cover the host's deadline
+/// INVARIANT: How long the page may take over one box. It must cover the host's deadline
 /// per size, `SETTLE_CAP_MS + FIT_ANSWER_SLACK_MS` (`WidgetFitCheck.tsx`).
 /// `widget-fit-check.test.tsx` pins that.
 pub const WIDGET_FIT_BOX_BUDGET: Duration = Duration::from_secs(6);
 
-/// The whole wait: one budget per size, since each surface walks its sizes in
-/// turn, plus one for the round trip. The two surfaces render side by side.
 fn fit_wait(box_budget: Duration, sizes: usize) -> Duration {
     box_budget.saturating_mul(u32::try_from(sizes).unwrap_or(u32::MAX).saturating_add(1))
 }
 
-/// The most lines a note lists. The rest are counted on one line.
 const MAX_NOTE_LINES: usize = 12;
 
-/// Characters of a finding's text a note quotes.
 const QUOTE_CHARS: usize = 60;
 
-/// Recently seen devices searched for a visible window.
 const RENDERER_CANDIDATES: i64 = 20;
 
-/// What the agent reads with every "not checked", so it still knows the rules.
 const BOX_RULES: &str = "Box rules: each size is a fixed box that never scrolls. Fit it by \
      showing less, let data text wrap, and never cut it with an ellipsis \
      (system-knowhow/building-an-app/when-an-app-is-the-right-answer.md § The widget box).";
 
-/// Where a box is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FitSurface {
-    /// A desktop dashboard's full cell.
     DeskTile,
-    /// The cell a 360 CSS px phone column draws.
     PhoneColumn,
 }
 
@@ -71,7 +49,6 @@ impl FitSurface {
     }
 }
 
-/// How a finding is cut off, as the SDK's `FitKind` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FitKind {
@@ -101,27 +78,21 @@ impl FitEdge {
     }
 }
 
-/// One thing a box cuts off.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FitFinding {
     pub kind: FitKind,
     pub edge: FitEdge,
-    /// CSS pixels past the edge.
     pub px: f64,
-    /// A short element path, such as `div.row > span`.
     pub path: String,
-    /// The element's first characters, or an image's alt text.
     pub text: String,
 }
 
-/// The frame's own size, in CSS pixels.
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct FrameSize {
     pub width: f64,
     pub height: f64,
 }
 
-/// What one box measured, or why it could not.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum FitOutcome {
@@ -129,7 +100,6 @@ pub enum FitOutcome {
         #[serde(rename = "box")]
         frame: FrameSize,
         findings: Vec<FitFinding>,
-        /// Every finding, where `findings` carries the first few.
         total: usize,
     },
     Failed {
@@ -137,7 +107,6 @@ pub enum FitOutcome {
     },
 }
 
-/// One size on one surface.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FitBoxReport {
     pub surface: FitSurface,
@@ -146,23 +115,19 @@ pub struct FitBoxReport {
     pub outcome: FitOutcome,
 }
 
-/// The checks waiting for a page's answer, by request id.
 pub type PendingWidgetFits = PendingAnswers<Vec<FitBoxReport>>;
 
-/// The UI scale a check renders at, and the device that uses it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FitScale {
     pub percent: f64,
-    /// `None` when the workspace-wide scale is the largest.
     pub device_id: Option<String>,
 }
 
-/// The keys a scale is read from, in the order the shell (`currentUiScale`)
+/// INVARIANT: The keys a scale is read from, in the order the shell (`currentUiScale`)
 /// and the SDK (`ui.applyPreferences`) read them. The last two are the
 /// pre-grid names, which no migration moved.
 const SCALE_KEYS: [&str; 3] = [prefs::UI_SCALE.key(), "text-size", "font-size"];
 
-/// The first of [`SCALE_KEYS`] that `prefs` holds, as the shell picks it.
 fn scale_value(prefs: &HashMap<String, String>) -> Option<&str> {
     SCALE_KEYS.iter().find_map(|key| {
         prefs
@@ -172,8 +137,6 @@ fn scale_value(prefs: &HashMap<String, String>) -> Option<&str> {
     })
 }
 
-/// A stored scale as a percent: a number in range, or a pre-grid name from
-/// `LEGACY_UI_SCALES` in the SDK's `appearance.ts`.
 fn parse_scale(raw: &str) -> Option<f64> {
     let (min, max) = prefs::UI_SCALE.bounds();
     match raw.trim() {
@@ -187,8 +150,6 @@ fn parse_scale(raw: &str) -> Option<f64> {
     }
 }
 
-/// The largest scale any device uses: each device's own valid value, and the
-/// workspace-wide one for every device without its own.
 pub(crate) fn largest_scale(global: f64, device_values: &[(String, String)]) -> FitScale {
     let mut largest = FitScale {
         percent: global,
@@ -208,8 +169,6 @@ pub(crate) fn largest_scale(global: f64, device_values: &[(String, String)]) -> 
     largest
 }
 
-/// Each device's scale, read as the shell reads it: the device's own rows
-/// over the workspace's, the first of [`SCALE_KEYS`] winning.
 pub(crate) async fn resolve_fit_scale(pool: &PgPool) -> Result<FitScale, sqlx::Error> {
     let workspace = PreferenceStore::get_all(pool).await?;
     let global = scale_value(&workspace)
@@ -234,8 +193,6 @@ pub(crate) async fn resolve_fit_scale(pool: &PgPool) -> Result<FitScale, sqlx::E
     Ok(largest_scale(global, &device_values))
 }
 
-/// The sizes a widget declares, smallest first. A widget that declares none
-/// already holds `WidgetSize::UNDECLARED` here.
 pub(crate) fn fit_sizes(declared: &[WidgetSize]) -> Vec<WidgetSize> {
     WidgetSize::ALL
         .into_iter()
@@ -243,8 +200,6 @@ pub(crate) fn fit_sizes(declared: &[WidgetSize]) -> Vec<WidgetSize> {
         .collect()
 }
 
-/// The device whose window renders the check: `preferred` when its window is
-/// visible now, else the most recently seen device with a visible window.
 async fn renderer(pool: &PgPool, preferred: Option<&str>) -> Result<String, String> {
     if let Some(id) = preferred {
         match DeviceStore::seen(pool, id).await {
@@ -262,7 +217,6 @@ async fn renderer(pool: &PgPool, preferred: Option<&str>) -> Result<String, Stri
         .ok_or_else(|| "no Lucidos window is open to render it".to_string())
 }
 
-/// What the check needs from the engine.
 pub struct WidgetFitContext<'a> {
     pub bus: &'a EventBus,
     pub pool: &'a PgPool,
@@ -270,8 +224,6 @@ pub struct WidgetFitContext<'a> {
     pub pending: &'a PendingWidgetFits,
 }
 
-/// A fit-specific responder; app captures and generic pending answers retain
-/// their device-only contract.
 pub enum FitResponder<'a> {
     Device(Option<&'a str>),
     AgentRenderer {
@@ -282,9 +234,6 @@ pub enum FitResponder<'a> {
     },
 }
 
-/// Render `app_id` at every size it declares and return the note. `preferred`
-/// is the device to render on when its window is visible, such as the turn's
-/// last used device.
 pub async fn check_widget_fit(
     cx: &WidgetFitContext<'_>,
     app_id: &str,
@@ -422,8 +371,6 @@ pub async fn check_widget_fit_with_responder(
     }
 }
 
-/// The widget a `data/`-relative path belongs to, when the path is one of
-/// that app's own files: any `.html`, `.css` or `.js`, or its `manifest.json`.
 fn own_file_app_id(path: &str) -> Option<&str> {
     let (app_id, file) = path.strip_prefix("apps/")?.split_once('/')?;
     let own = file == "manifest.json"
@@ -433,7 +380,6 @@ fn own_file_app_id(path: &str) -> Option<&str> {
     own.then_some(app_id).filter(|id| !id.is_empty())
 }
 
-/// The widgets whose own files a tool call wrote, each once, in write order.
 pub fn written_widgets<'p>(
     apps: &AppManager,
     written: impl IntoIterator<Item = &'p str>,
@@ -450,8 +396,6 @@ pub fn written_widgets<'p>(
     widgets
 }
 
-/// The notes a write tool appends to its result: one per widget, each after a
-/// blank line. Empty for no widgets.
 pub async fn widget_fit_notes(
     cx: &WidgetFitContext<'_>,
     widgets: &[String],
@@ -467,12 +411,10 @@ pub async fn widget_fit_notes(
     notes
 }
 
-/// The note for a check that could not run.
 pub(crate) fn not_checked(app_id: &str, reason: &str) -> String {
     format!("[WIDGET FIT] {app_id}: not checked: {reason}.\n{BOX_RULES}")
 }
 
-/// `125`, or `112.5`.
 fn percent(scale: f64) -> String {
     if scale.fract() == 0.0 {
         format!("{scale:.0}")
@@ -481,7 +423,6 @@ fn percent(scale: f64) -> String {
     }
 }
 
-/// `small, medium and large`.
 fn spoken_list(items: &[&str]) -> String {
     match items {
         [] => String::new(),
@@ -513,7 +454,7 @@ fn finding_line(finding: &FitFinding) -> String {
     }
 }
 
-/// The note for a page's answer. Every size on every surface must be
+/// INVARIANT: The note for a page's answer. Every size on every surface must be
 /// measured with nothing cut off for a pass. `required` names the params the
 /// widget requires: the check loads it without them, so it never passes.
 pub(crate) fn fit_note(

@@ -701,6 +701,33 @@ describe('openOngoingThread from Review', () => {
     if (saved === 'row:-20:reply-2') expect(landOnEvent).not.toHaveBeenCalled();
     else expect(landOnEvent).toHaveBeenCalledWith('asked', 'start-2');
   });
+
+  it('lands on the newest real turn when a standalone CacheKeepAliveStatusChanged trails it', () => {
+    const events = new Map<number, unknown>([
+      [1, { type: 'MessageReceived', content: 'first', _eventId: 'start-1', created: '2026-08-06T10:00:00Z' }],
+      [2, { type: 'ResponseGenerated', text: 'one', _eventId: 'reply-1', created: '2026-08-06T10:00:01Z' }],
+      [3, { type: 'MessageReceived', content: 'second', _eventId: 'start-2', created: '2026-08-06T10:01:00Z' }],
+      [4, { type: 'ResponseGenerated', text: 'two', _eventId: 'reply-2', created: '2026-08-06T10:01:02Z' }],
+      [5, {
+        type: 'CacheKeepAliveStatusChanged',
+        _eventId: 'ka-1',
+        created: '2026-08-06T10:05:00Z',
+        status: { state: 'warming', since: '2026-08-06T10:05:00Z', beats: 1, cost_usd: 0.01, ping_usd: 0.01, reread_usd: 0.5, give_up_at: '2026-08-06T10:30:00Z' },
+      }],
+    ]);
+    threadMap.value = new Map([['warming', {
+      meta: { id: 'warming', status: 'idle', readRequested: true, codingAgentChangeState: { kind: 'none' } },
+      events,
+      pendingUserMessages: [],
+      eventsLoaded: true,
+    } as unknown as ThreadState]]);
+
+    localStorage.setItem('lucidos-scroll-thread-warming', 'row:-20:reply-1');
+    openOngoingThread('warming', 'review');
+
+    expect(focusThread).toHaveBeenCalledWith('warming');
+    expect(landOnEvent).toHaveBeenCalledWith('warming', 'start-2');
+  });
 });
 
 describe('jumpableEventId', () => {

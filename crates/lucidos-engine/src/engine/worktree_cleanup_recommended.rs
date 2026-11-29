@@ -1,34 +1,20 @@
-//! The recommended cleanup behind Disk Usage's "Free up space" button.
-//!
-//! One pass over every worktree, on the user's request. A *finished worktree*
-//! is removed. Every other worktree loses its build artifacts and keeps its
-//! source and branch. A live or pinned thread is skipped, and so is a
-//! stranded tree. Nothing is lost that main or a rebuild does not restore.
-//!
-//! It is explicit user intent, like the per-row buttons, so it is not a second
-//! reclamation owner in the sense of ADR 0035.
-
 use super::*;
 use crate::engine::thread_events::MessageOrigin;
 
-/// What one pass reclaimed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct RecommendedCleanupOutcome {
-    /// Finished worktrees removed.
     pub removed_count: u32,
-    /// Worktrees whose build artifacts were stripped.
     pub cleaned_count: u32,
     pub freed_bytes: u64,
 }
 
-/// What the pass does to one worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecommendedAction {
     Remove,
     StripArtifacts,
 }
 
-/// Run the recommended cleanup over every `thread-<short>` worktree.
+/// INVARIANT: Run the recommended cleanup over every `thread-<short>` worktree.
 ///
 /// Every check runs right before its worktree is touched, and liveness again
 /// after the slow ones. A failure on one worktree is logged and skipped.
@@ -67,8 +53,6 @@ pub async fn run_recommended_cleanup(
     let mut outcome = RecommendedCleanupOutcome::default();
     emit_progress(bus, 0, total).await;
     for (done, (worktree, short)) in (1..).zip(worktrees) {
-        // Every worktree counts toward progress, so a skip breaks out of the
-        // block rather than continuing the loop past the progress frame.
         'tree: {
             let ShortThreadLookup::Found(thread_id) = lookup_thread_by_short(pool, &short).await
             else {
@@ -79,7 +63,6 @@ pub async fn run_recommended_cleanup(
             else {
                 break 'tree;
             };
-            // The checks above can wait on git and the database.
             if active_threads.is_active(thread_id).await {
                 break 'tree;
             }
@@ -131,7 +114,6 @@ pub async fn run_recommended_cleanup(
     outcome
 }
 
-/// A transient frame: how many of the pass's worktrees it has dealt with.
 async fn emit_progress(bus: &EventBus, done: u32, total: u32) {
     bus.emit_or_log(
         BusEvent::System(SystemEvent::RecommendedCleanupProgress { done, total }),
@@ -140,8 +122,6 @@ async fn emit_progress(bus: &EventBus, done: u32, total: u32) {
     .await;
 }
 
-/// `None` leaves the worktree alone: live, pinned, stranded, or a pin lookup
-/// that could not answer.
 async fn recommended_action(
     pool: &PgPool,
     changes: &crate::core::changes_projection::ChangesProjection,

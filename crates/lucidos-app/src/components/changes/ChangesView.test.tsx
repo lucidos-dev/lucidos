@@ -7,6 +7,8 @@ vi.mock('../../store/actions/threads', () => ({
 import { openChangeThread, applyBlockedReason, changeRowActions, rowActionLayout, pendingSections, THREAD_UNSETTLED_TIP } from './ChangesView';
 import { focusThreadOrBootstrap } from '../../store/actions/threads';
 import type { Change } from '../../api/client';
+import exchangeSource from '../chat/ChatExchange.tsx?raw';
+import scrollLinkSource from '../chat/scrollLink.ts?raw';
 
 function makeChange(over: Partial<Change> = {}): Change {
   return {
@@ -43,6 +45,13 @@ describe('openChangeThread', () => {
   it('routes through focusThreadOrBootstrap, deep-linking to the change\'s own diff event', () => {
     openChangeThread(makeChange({ thread_id: 'thread-uuid-1', id: 'change-7' }));
     expect(focusThreadOrBootstrap).toHaveBeenCalledWith('thread-uuid-1', { targetChangeId: 'change-7' });
+  });
+
+  it('uses the same change-id attribute at the exchange and the scroll target', () => {
+    const stamp = exchangeSource.match(/\b(data-[\w-]+)\s*=\s*\{changeId\b/)?.[1];
+    const selectorAttribute = scrollLinkSource.match(/\[([\w-]+)="\$\{CSS\.escape\(changeId\)\}/)?.[1];
+    expect(stamp).toBe('data-change-id');
+    expect(selectorAttribute).toBe(stamp);
   });
 
   it('is a no-op when the change has no originating thread', () => {

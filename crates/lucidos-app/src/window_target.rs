@@ -57,6 +57,10 @@ pub(crate) fn is_bundled_app_url(url: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("tauri"))
 }
 
+pub(crate) fn picker_url(origin: &str) -> String {
+    format!("{origin}/~/?pick")
+}
+
 pub(crate) fn workspace_url(origin: &str, workspace: &str) -> String {
     format!("{origin}/{workspace}/")
 }
@@ -266,6 +270,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn boot_splash_targets_the_gateway_instead_of_an_opaque_origin() {
+        let origin = target_origin(
+            Some("tauri://localhost/index.html"),
+            "http://localhost:3210",
+        );
+        assert_eq!(
+            workspace_url(origin, "notes"),
+            "http://localhost:3210/notes/"
+        );
+    }
+
+    #[test]
     fn window_is_navigated_splits_the_boot_splash_from_the_picker() {
         assert!(!window_is_navigated("tauri://localhost"));
         assert!(!window_is_navigated(""));
@@ -339,6 +355,7 @@ pub(crate) mod tests {
                 label: (*label).to_string(),
                 url: (*url).to_string(),
                 visible: true,
+                dismissed: false,
                 minimized: false,
                 last_focused: None,
             })

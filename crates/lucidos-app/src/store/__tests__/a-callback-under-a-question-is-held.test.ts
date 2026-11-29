@@ -71,15 +71,19 @@ describe('a callback under an open question', () => {
     expect(exchangeStatus(exchanges[older], '', false, false, false, true, true, false)).not.toBe('held');
   });
 
-  it('never holds a stopped child note, which wakes nothing', () => {
+  it.each([
+    { callbacks: [] },
+    { callbacks: [CHILD_RETURNED] },
+  ])('keeps a stopped child note visible while parked with callbacks $callbacks', ({ callbacks }) => {
     const stopped = groupIntoExchanges(new Map([
       ev(1, { type: 'MessageReceived', text: 'run the loop' }),
       ev(2, QUESTION),
-      ev(3, { type: 'ChildThreadStopped', child_thread_id: 'c1' } as ThreadEvent),
+      ...callbacks.map((callback, i) => ev(3 + i, callback)),
+      ev(4, { type: 'ChildThreadStopped', child_thread_id: 'c2' }),
     ]));
     const i = stopped.length - 1;
     expect(stopped[i].userEvent.type).toBe('ChildThreadStopped');
-    expect(exchangeStatus(stopped[i], '', true, false, false, true, true, true)).not.toBe('held');
+    expect(exchangeStatus(stopped[i], '', true, false, false, true, true, true)).toBe('done');
   });
 
   it('never holds a change record, which the agent does not read', () => {

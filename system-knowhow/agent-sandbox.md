@@ -21,6 +21,8 @@ Under enforced Seatbelt, or Landlock ABI 3 or later, trigger subprocesses write 
 the workspace, OS temp roots, `/dev` and current folder grants.
 Existing protections inside those roots still apply. See `system-knowhow/triggers/grouping-triggers.md` § Program grants
 for the permission request, and § Only on Linux below for the read-only mounts.
+A trigger script that hides a refused write and still exits 0 also gets that request.
+Lucidos finds the folder in the script's output, or on macOS in the Seatbelt log.
 
 ## Is this process sandboxed?
 
@@ -73,8 +75,16 @@ The shared policy is defined in `crates/lucidos-core/src/core/agent_sandbox.rs`.
 | The socket named by `LUCIDOS_DATABASE_URL` | connectable for gateway-managed bundled databases after disk and effective password checks; its folder stays hidden |
 | Paths listed in Settings → Permissions → Private paths | hidden for newly started processes |
 | Each gateway's data dir | hidden, except its `workspaces/` folder |
+| `~/.lucidos/pi/` | read-only: agents can read and execute the managed pi |
+| `~/.lucidos/pi/profiles/` | hidden, except a Pi session's own profile, which it can read but not write |
 | A workspace's `.lucidos/` | read-only |
-| A workspace's `.lucidos/worktrees`, `runtime`, `tmp`, `exhaust` and `staging` | writable |
+| A workspace's `.lucidos/worktrees`, `pi-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable |
+
+An event hook's choices script can write only under `/dev` for facilities such
+as `/dev/null`. It uses the read-only agent database role. Lucidos refuses to run
+it if the sandbox cannot protect file contents and metadata. On Linux, this
+requires Landlock ABI 3 or newer and support for the read-only mount namespace.
+See `system-knowhow/event-hooks.md` § Declared arguments.
 
 ### Private paths
 
@@ -243,9 +253,9 @@ supports.
 Landlock grants by folder, and it fixes the folder set at spawn. So inside
 the sandbox nothing can create a new entry at the top of `$HOME`,
 `~/.lucidos` or a workspace root. Write into an existing folder instead: the
-engine creates `~/.cache`, `~/.config` and `~/.local` before the first
-spawn. A hidden entry's name still shows when you list its parent folder,
-but its contents stay closed.
+engine creates `~/.cache`, `~/.config`, `~/.local` and the default e2e root
+(`~/.lucidos/e2e-root`) before spawn. A hidden entry's name still shows when
+you list its parent folder, but its contents stay closed.
 
 Before Linux 6.2 (Landlock ABI 3) the sandbox cannot stop truncation. There
 an agent can still empty a protected file, but it cannot read, change or

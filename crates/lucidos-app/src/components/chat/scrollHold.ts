@@ -49,12 +49,14 @@ type ReadingLine = Pick<LineBlock, 'block' | 'relTop' | 'turn' | 'turnRelTop'> &
 
 const readingLines = new WeakMap<HTMLElement, ReadingLine>();
 
-export function recordReadingLine(el: HTMLElement, target?: HTMLElement): void {
+export function rereadReadingLine(el: HTMLElement): boolean {
   const line = readLineBlock(el);
-  if (line) {
-    readingLines.set(el, { ...line, recordedTop: el.scrollTop });
-    return;
-  }
+  if (line) readingLines.set(el, { ...line, recordedTop: el.scrollTop });
+  return line !== null;
+}
+
+export function recordReadingLine(el: HTMLElement, target?: HTMLElement): void {
+  if (rereadReadingLine(el)) return;
   const top = target ? blockRelTop(el, target) : null;
   if (target && top !== null) {
     readingLines.set(el, { block: target, relTop: top, turn: target, turnRelTop: top, recordedTop: el.scrollTop });
@@ -74,10 +76,10 @@ const SETTLE_SCROLL_PX = 2;
 
 export function recordReadingLineOnScroll(el: HTMLElement): void {
   const line = readingLines.get(el);
-  const shift = line && Math.abs(el.scrollTop - line.recordedTop) <= SETTLE_SCROLL_PX
-    ? shiftOfLine(el, line)
-    : null;
-  if (shift !== null && Math.abs(shift) > 1 && holdReadingLine(el, false)) return;
+  const scrolled = line ? el.scrollTop - line.recordedTop : 0;
+  const shift = line && Math.abs(scrolled) <= SETTLE_SCROLL_PX ? shiftOfLine(el, line) : null;
+  const grown = shift === null ? 0 : shift + scrolled;
+  if (Math.abs(grown) > 1 && holdReadingLine(el, false)) return;
   recordReadingLine(el);
 }
 
@@ -89,7 +91,7 @@ export function holdReadingLine(el: HTMLElement, reflowed: boolean): boolean {
 
   const line = readingLines.get(el);
   const placed = lastWriteKind(el) === 'placement' && isWhereWeLastScrolledIt(el)
-    && (el.scrollTop === 0 || !line || Math.abs(el.scrollTop - line.recordedTop) > SETTLE_SCROLL_PX);
+    && (el.scrollTop <= SETTLE_SCROLL_PX || !line || Math.abs(el.scrollTop - line.recordedTop) > SETTLE_SCROLL_PX);
   if (line && !placed) {
     const shift = shiftOfLine(el, line);
     if (shift !== null) {

@@ -1,12 +1,3 @@
-//! **Config changes** (ADR 0623): a repository, trigger, MCP server or
-//! credential that someone added, changed or removed.
-//!
-//! On a team gateway every config change by somebody posts a team
-//! notification naming who did it. It offers **Undo** when the event recorded
-//! enough to invert it. Undo writes the inverse through the same store, so the
-//! undo is a config change of its own. A credential's value is never in an
-//! event, so Undo restores a deleted credential's metadata only.
-
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -21,7 +12,6 @@ use crate::scheduler::notifications::Tap;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The events that record a config change.
 pub const CONFIG_CHANGE_EVENTS: [&str; 14] = [
     "RepositoryAdded",
     "RepositoryRemoved",
@@ -39,7 +29,6 @@ pub const CONFIG_CHANGE_EVENTS: [&str; 14] = [
     "CredentialDeleted",
 ];
 
-/// What undoing one config change writes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigUndo {
     RemoveRepository {
@@ -79,9 +68,6 @@ pub enum ConfigUndo {
 }
 
 impl ConfigUndo {
-    /// Whether only the owner may apply this undo: it would widen a trigger's
-    /// grants, revoke a folder grant, change a deny, or rewrite the work of a
-    /// granted one.
     pub fn needs_the_owner(&self, current: Option<&crate::triggers::TriggerConfig>) -> bool {
         let ConfigUndo::WriteTrigger { write, payload, .. } = self else {
             return false;
@@ -115,19 +101,14 @@ impl ConfigUndo {
     }
 }
 
-/// One config change, read from its stored event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigChange {
     pub title: &'static str,
-    /// What changed, without the user: `added the repository "x"`.
     pub what: String,
     pub actor: Option<MessageOrigin>,
     pub undo: Option<ConfigUndo>,
 }
 
-/// The config change an event records, from its type and stored payload.
-/// `None` for any other event, and for a change nobody asked for: an
-/// identity collapse, or a one-shot trigger deleting itself.
 pub fn change_of(event_type: &str, payload: &Value) -> Option<ConfigChange> {
     if event_type.starts_with("Trigger") {
         return trigger_change(event_type, payload);
@@ -284,8 +265,6 @@ fn on_off(on: bool) -> &'static str {
     }
 }
 
-/// The one tool whose state differs between two disabled sets, and whether it
-/// is now off. A tool change toggles exactly one.
 fn one_toggled(previous: &[String], now: &[String]) -> Option<(String, bool)> {
     let switched_off = now.iter().filter(|t| !previous.contains(t));
     let switched_on = previous.iter().filter(|t| !now.contains(t));
@@ -360,7 +339,6 @@ fn trigger_change(event_type: &str, payload: &Value) -> Option<ConfigChange> {
     })
 }
 
-/// Who made a change, as a notification names them.
 fn who(actor: &MessageOrigin, snapshot: &UserSnapshot) -> String {
     match snapshot.user_of_origin(actor) {
         Some(user) => user.name,
@@ -369,19 +347,14 @@ fn who(actor: &MessageOrigin, snapshot: &UserSnapshot) -> String {
     }
 }
 
-/// The notification a change posts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigNotice {
     pub title: String,
     pub message: String,
     pub tap: Tap,
-    /// Everyone's devices but the maker's. `None` is the whole team, for a
-    /// change no user made.
     pub audience: Option<Vec<String>>,
 }
 
-/// The notification a change posts. `None` off a team gateway, for a change
-/// nobody made, and when nobody but its maker holds a device.
 pub fn notice(
     change: &ConfigChange,
     event_id: Uuid,
@@ -418,8 +391,6 @@ pub fn notice(
     })
 }
 
-/// The config change a stored event records, by its id. `None` when no event
-/// has the id or it records no config change.
 pub async fn stored_change(
     pool: &sqlx::PgPool,
     event_id: Uuid,
@@ -432,7 +403,6 @@ pub async fn stored_change(
     Ok(row.and_then(|(event_type, payload)| change_of(&event_type, &payload)))
 }
 
-/// The payload key naming what a config change event is about.
 fn subject_key(event_type: &str) -> Option<&'static str> {
     [
         ("Trigger", "trigger_id"),
@@ -445,7 +415,7 @@ fn subject_key(event_type: &str) -> Option<&'static str> {
     .map(|(_, key)| key)
 }
 
-/// Whether a config change after event `event_id` touched the same thing.
+/// INVARIANT: Whether a config change after event `event_id` touched the same thing.
 /// Undo then refuses, so it never overwrites a later edit. A trigger's
 /// payload holds its fields at the top level, every other event under `data`.
 async fn changed_since(pool: &sqlx::PgPool, event_id: Uuid) -> Result<bool, sqlx::Error> {
@@ -484,8 +454,6 @@ async fn changed_since(pool: &sqlx::PgPool, event_id: Uuid) -> Result<bool, sqlx
     .await
 }
 
-/// Whether a trigger write would change anything: a create needs the trigger
-/// gone, and every other write needs it present and not already as asked.
 fn trigger_write_applies(
     write: TriggerWrite,
     current: Option<&crate::triggers::TriggerConfig>,
@@ -504,7 +472,6 @@ fn trigger_write_applies(
     }
 }
 
-/// What an undo writes through: the stores a config change came from.
 pub struct UndoTargets<'a> {
     pub pool: &'a sqlx::PgPool,
     pub bus: &'a crate::engine::event_bus::EventBus,
@@ -523,10 +490,6 @@ impl LucidosEngine {
     }
 }
 
-/// Write the undo of the change event `event_id` recorded, as `actor`.
-/// `Ok(false)` when the config has moved on and the inverse no longer
-/// applies: a later change touched the same thing, or it is already gone, or
-/// already back.
 pub async fn apply_undo(
     targets: &UndoTargets<'_>,
     event_id: Uuid,
@@ -554,8 +517,6 @@ pub async fn apply_undo(
             description,
         } => {
             let root = std::path::Path::new(&path);
-            // A repository registered at the path since keeps it: register
-            // derives the id from the root commit, so it may not be `repo_id`.
             let taken = RepositoryStore::list(pool)
                 .await?
                 .iter()

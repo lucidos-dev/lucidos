@@ -7,6 +7,7 @@ import { startDeferredBackgroundChecks } from './deferredBackgroundChecks';
 import { installDeferredInteractiveDelivery } from './interactiveDeliveryStartup';
 import { loadSpendCapHolds } from './actions/spendCapHolds';
 import { pruneClosedWindows, readWindowItem } from '../utils/windowStorage';
+import { pruneSavedScrolls } from './savedScroll';
 import { installRestoreRuntime } from './restoreRuntime';
 import { checkConnection, handleResume, bounceToPickerIfStranded } from './actions/connection';
 import { loadArtifacts } from './actions/artifacts';
@@ -15,7 +16,11 @@ import {
   loadNotifications,
   refreshActiveNotificationsTab,
 } from './actions/notifications';
-import { syncWorkspaceAppBadge, refreshOtherWorkspacesUnread } from './actions/app-badge';
+import {
+  syncWorkspaceAppBadge,
+  refreshOtherWorkspacesUnread,
+  startCrossWorkspaceBadgeEvents,
+} from './actions/app-badge';
 import { loadApps } from './actions/apps';
 import { loadInstalledPlugins } from './actions/plugins';
 import { loadPluginCatalog } from './actions/plugin-marketplaces';
@@ -86,7 +91,6 @@ import { isDevServerBundle, DEV_SERVER_SW_REASON } from '../utils/devServerBundl
 
 const COLD_START_BOUNCE_MS = 10_000;
 const SW_PROBE_INTERVAL_MS = 5 * 60 * 1000;
-const CROSS_WORKSPACE_BADGE_INTERVAL_MS = 60 * 1000;
 const RESUME_COALESCE_MS = 1000;
 
 function visibleOnlyInterval(tick: () => void, everyMs: number): { start: () => void; stop: () => void } {
@@ -122,6 +126,7 @@ export function startClient(): () => void {
   startFrameCapabilityRenewal();
 
   pruneClosedWindows();
+  pruneSavedScrolls();
   const savedThreadId = readWindowItem(FOCUSED_THREAD_KEY);
   if (savedThreadId) {
     setFocusedThread(savedThreadId);
@@ -159,7 +164,7 @@ export function startClient(): () => void {
   void loadUnreadNotifications();
   void loadReaderDevices();
   void loadUsers();
-  void refreshOtherWorkspacesUnread();
+  const stopBadgeEvents = startCrossWorkspaceBadgeEvents();
   const filterBeforePreferences = notificationsFilter.value;
   if (activeMenuItem.value === 'notifications' && filterBeforePreferences === 'all') {
     void loadNotifications();
@@ -320,7 +325,7 @@ export function startClient(): () => void {
     if (data.type === 'lucidos:deep-link') {
       const target = parseDeepLinkFromSwMessage(data.target);
       if (!target || !hasDeepLinkParams(target)) return;
-      dispatchDeepLink(target);
+      dispatchDeepLink(target, 'os-notification');
       return;
     }
     if (data.type === 'lucidos:pong') {
@@ -377,18 +382,12 @@ export function startClient(): () => void {
     checkSwHealth().catch(() => {  });
   }, SW_PROBE_INTERVAL_MS);
 
-  const crossWorkspaceBadge = visibleOnlyInterval(() => {
-    void refreshOtherWorkspacesUnread();
-  }, CROSS_WORKSPACE_BADGE_INTERVAL_MS);
-
   function handleVisibilityChange() {
     if (document.visibilityState === 'visible') {
       onResumeCoalesced();
       swProbe.start();
-      crossWorkspaceBadge.start();
     } else {
       swProbe.stop();
-      crossWorkspaceBadge.stop();
     }
   }
   document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -396,7 +395,6 @@ export function startClient(): () => void {
   window.addEventListener('pageshow', onResumeCoalesced);
   if (document.visibilityState === 'visible') {
     swProbe.start();
-    crossWorkspaceBadge.start();
   }
 
   const connectionInterval = setInterval(() => {
@@ -432,7 +430,7 @@ export function startClient(): () => void {
     clearInterval(connectionInterval);
     clearTimeout(coldStartBounceTimer);
     swProbe.stop();
-    crossWorkspaceBadge.stop();
+    stopBadgeEvents();
     stopHeartbeat?.();
     backgroundChecks.stop();
     stopAppUpdateProgress();

@@ -48,6 +48,22 @@ function freshThread(): ThreadState {
 }
 
 describe('the versioned apply', () => {
+  it('uses the sole recorded backend on a legacy summary without a current backend', () => {
+    const map = new Map<string, ThreadState>();
+    upsertThread(map, { ...summary(0, 'idle'), coding_agents: ['claude-code'] }, false);
+    expect(map.get(T)!.meta.codingAgent).toBe('claude-code');
+
+    const thread = freshThread();
+    applyAggregateToMeta(thread.meta, { ...aggregate(1, 'running'), codingAgents: ['claude-code'] });
+    expect(thread.meta.codingAgent).toBe('claude-code');
+    applyAggregateToMeta(thread.meta, { ...aggregate(2, 'running'), codingAgent: 'pi' });
+    upsertThread(map, { ...summary(2, 'running'), coding_agent: 'pi' }, false);
+    applyAggregateToMeta(thread.meta, { ...aggregate(1, 'running'), codingAgents: ['claude-code'] });
+    upsertThread(map, { ...summary(1, 'running'), coding_agents: ['claude-code'] }, false);
+    expect(thread.meta.codingAgent).toBe('pi');
+    expect(map.get(T)!.meta.codingAgent).toBe('pi');
+  });
+
   it('lets the first server summary replace a row the client drew itself', () => {
     const thread = freshThread();
     expect(thread.meta.summaryVersion).toBe(UNVERSIONED);

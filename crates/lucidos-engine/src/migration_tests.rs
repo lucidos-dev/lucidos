@@ -1,6 +1,3 @@
-//! Tests for one-off migrations whose correctness depends on data shape
-//! and cannot be verified by `cargo check` alone.
-
 use crate::test_support::{setup_test_db, teardown_test_db};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -18,17 +15,12 @@ const MIGRATE_TRIGGER_ON_TO_SUBSCRIPTION_LIST_SQL: &str = include_str!(
     "../../lucidos-core/migrations/20260516195912_migrate_trigger_on_to_subscription_list.sql"
 );
 
-/// When the bad migration ran. Every row's `created` is relative to it, since
-/// a cloned template database carries the time the template was built.
 const BAD_MIGRATION_INSTALLED_ON: &str =
     "(SELECT installed_on FROM _sqlx_migrations WHERE version = 20260420164143)";
 
-/// Which payload field naming a `TriggerStarted` row uses.
 #[derive(Clone, Copy)]
 enum StartedShape {
-    /// Modern: `trigger_id` + `trigger_name`.
     Modern,
-    /// Legacy: `task_id` + `task_name` (a derived hash, not the trigger UUID).
     Legacy,
 }
 
@@ -60,10 +52,6 @@ async fn insert_trigger_config(
     .expect("insert trigger config");
 }
 
-/// Where the row's `created` timestamp falls relative to the bad migration.
-/// The corrective migration scopes its update by `created < installed_on`, so
-/// `BeforeBadMigration` simulates a legacy row and `AfterBadMigration`
-/// simulates a row emitted by the new code path.
 enum CreatedAt {
     BeforeBadMigration { offset_secs: i64 },
     AfterBadMigration,
@@ -123,7 +111,6 @@ async fn fix_invocation_promotes_event_only_legacy_runs_to_event_kind() {
     let schedule_only = "22222222-2222-2222-2222-222222222222";
     let hybrid = "33333333-3333-3333-3333-333333333333";
 
-    // Configs created 2 hours before the bad migration ran.
     insert_trigger_config(
         &pool,
         "TriggerCreated",
@@ -155,8 +142,6 @@ async fn fix_invocation_promotes_event_only_legacy_runs_to_event_kind() {
     )
     .await;
 
-    // Legacy TriggerStarted rows, all wrongly defaulted to Schedule by the
-    // bad migration. Created 1 hour before the bad migration ran.
     let legacy_event_only = insert_trigger_started(
         &pool,
         StartedShape::Modern,
@@ -194,9 +179,6 @@ async fn fix_invocation_promotes_event_only_legacy_runs_to_event_kind() {
     )
     .await;
 
-    // A NEW TriggerStarted emitted after the bad migration ran. The migration
-    // must leave anything created at-or-after `installed_on` alone — that is
-    // where the new code's correct invocation values live.
     let new_event_only = insert_trigger_started(
         &pool,
         StartedShape::Modern,
@@ -243,9 +225,6 @@ async fn fix_invocation_promotes_event_only_legacy_runs_to_event_kind() {
 
 #[tokio::test]
 async fn fix_invocation_falls_back_to_name_when_legacy_task_id_does_not_match() {
-    // Legacy TriggerStarted rows carry `task_id` that was a derived hash of
-    // the trigger name, not the trigger config's UUID — so a trigger_id
-    // join misses them. The migration must fall back to a name join.
     let (pool, db_name) = setup_test_db().await;
 
     let real_trigger_id = "55555555-5555-5555-5555-555555555555";
@@ -292,7 +271,6 @@ async fn fix_invocation_uses_latest_trigger_config_at_time_of_run() {
 
     let trigger_id = "44444444-4444-4444-4444-444444444444";
 
-    // Original config: schedule-only.
     insert_trigger_config(
         &pool,
         "TriggerCreated",
@@ -304,7 +282,6 @@ async fn fix_invocation_uses_latest_trigger_config_at_time_of_run() {
     )
     .await;
 
-    // The historical run happened while the trigger was still schedule-only.
     let started_under_schedule = insert_trigger_started(
         &pool,
         StartedShape::Modern,
@@ -315,7 +292,6 @@ async fn fix_invocation_uses_latest_trigger_config_at_time_of_run() {
     )
     .await;
 
-    // Later the trigger was repurposed as event-only.
     insert_trigger_config(
         &pool,
         "TriggerUpdated",
@@ -327,7 +303,6 @@ async fn fix_invocation_uses_latest_trigger_config_at_time_of_run() {
     )
     .await;
 
-    // A second run after the update — fired by the event.
     let started_under_event = insert_trigger_started(
         &pool,
         StartedShape::Modern,
@@ -369,10 +344,6 @@ async fn insert_event_with_payload(pool: &PgPool, event_type: &str, payload: Val
     id
 }
 
-/// `insert_event_with_payload` but with an explicit `created_offset_secs`
-/// relative to NOW (positive = older). Used by orphan-condition migration
-/// tests that need a TriggerUpdated row to land strictly after a
-/// TriggerCreated row regardless of test scheduling jitter.
 async fn insert_event_with_created_offset(
     pool: &PgPool,
     event_type: &str,
@@ -508,8 +479,6 @@ async fn rename_trigger_run_text_to_intent_leaves_other_shapes_alone() {
 
 #[tokio::test]
 async fn rename_trigger_run_text_to_intent_strips_stale_text_when_both_keys_present() {
-    // Coexistence case: a row carrying both `text` (old) and `intent` (new) gets
-    // its stale `text` dropped without overwriting the canonical `intent` value.
     let (pool, db_name) = setup_test_db().await;
 
     let event_id = insert_event_with_payload(
@@ -691,8 +660,6 @@ async fn migrate_orphan_condition_update_folds_into_prior_single_subscription() 
 
     let trigger_id = "44444444-4444-4444-4444-444444444444";
 
-    // Prior config in the legacy single-string shape — step 1 of the
-    // migration rewrites this into an array first.
     let created_id = insert_event_with_created_offset(
         &pool,
         "TriggerCreated",
@@ -744,9 +711,6 @@ async fn migrate_orphan_condition_update_folds_into_prior_single_subscription() 
 
 #[tokio::test]
 async fn migrate_orphan_condition_update_dropped_when_no_single_prior() {
-    // Prior config is multi-subscription, so the orphan condition can't be
-    // folded into one entry; the legacy reader silently ignored it for this
-    // shape too. Migration must drop the key without touching subscriptions.
     let (pool, db_name) = setup_test_db().await;
 
     let trigger_id = "55555555-5555-5555-5555-555555555555";
@@ -841,8 +805,6 @@ async fn event_row(pool: &PgPool, event_id: Uuid) -> (String, Value) {
         .expect("read event")
 }
 
-/// The old name in a subscription list, between two entries the migration
-/// must leave alone, one of them with a condition of its own.
 fn subscriptions_naming(name: &str) -> Value {
     json!([
         { "event_type": "ChangeApplied" },
@@ -851,8 +813,6 @@ fn subscriptions_naming(name: &str) -> Value {
     ])
 }
 
-/// Rows, trigger configs, waits and the drawer's wait list all move to the new
-/// name, and nothing the migration does not name moves with them.
 #[tokio::test]
 async fn rename_user_prompt_injected_reaches_rows_and_every_subscription() {
     let (pool, db_name) = setup_test_db().await;
@@ -864,7 +824,6 @@ async fn rename_user_prompt_injected_reaches_rows_and_every_subscription() {
         json!({ "type": old, "text": "carry on", "mode": "engine" }),
     )
     .await;
-    // The current shape: `to_payload` strips the serde tag.
     let untagged =
         insert_event_with_payload(&pool, old, json!({ "text": "carry on", "mode": "agent" })).await;
     let trigger_id = "55555555-5555-5555-5555-555555555555";
@@ -904,7 +863,6 @@ async fn rename_user_prompt_injected_reaches_rows_and_every_subscription() {
     )
     .await;
 
-    // Controls: another type's rows and an unrelated subscription list.
     let other_row = insert_event_with_payload(
         &pool,
         "MessageReceived",
@@ -938,7 +896,6 @@ async fn rename_user_prompt_injected_reaches_rows_and_every_subscription() {
     .await
     .expect("insert thread_summaries");
 
-    // Twice: the rewrite converges.
     for _ in 0..2 {
         sqlx::raw_sql(RENAME_USER_PROMPT_INJECTED_SQL)
             .execute(&pool)
@@ -1026,18 +983,14 @@ async fn rename_user_prompt_injected_reaches_rows_and_every_subscription() {
 }
 
 const RENAME_COMMAND_GUARD_CODING_AGENTS_SQL: &str = include_str!(
-    // The file name carries the retired key.
     "../../lucidos-core/migrations/20261110090530_rename_command_guard_coding_agents_to_coding_agent_auto_answer.sql"
 );
 
-/// Each workspace keeps what it ran: the guard on AND the old value, whose
-/// default was `true`. A stored `true` under an off or unset guard did nothing,
-/// so it carries over as `false`. Nothing else gets a row.
 #[tokio::test]
 async fn coding_agent_auto_answer_keeps_what_each_workspace_ran() {
     let (pool, db_name) = setup_test_db().await;
     use crate::core::prefs::{CODING_AGENT_AUTO_ANSWER, COMMAND_GUARD};
-    let old = "command_guard_coding_agents"; // Wire contract: the retired key, as stored.
+    let old = "command_guard_coding_agents";
     let (new, guard) = (CODING_AGENT_AUTO_ANSWER.key(), COMMAND_GUARD.key());
     let cases = [
         (Some("true"), Some("true"), Some("true")),
@@ -1092,16 +1045,13 @@ async fn coding_agent_auto_answer_keeps_what_each_workspace_ran() {
 }
 
 const RENAME_AGENT_BRAND_COLOURS_SQL: &str = include_str!(
-    // The file name carries the retired key.
     "../../lucidos-core/migrations/20261125103854_rename_agent_brand_colours_to_agent_icon_colors.sql"
 );
 
-/// On becomes Brand and Off becomes Muted, per device. A row already under the
-/// new key on the same device wins, and no old row survives.
 #[tokio::test]
 async fn agent_icon_colors_keep_each_devices_choice() {
     let (pool, db_name) = setup_test_db().await;
-    let old = "agent-brand-colours"; // Wire contract: the retired key, as stored.
+    let old = "agent-brand-colours"; // INVARIANT: Legacy key kept for migration coverage.
     let new = crate::core::prefs::AGENT_ICON_COLORS.key();
     let rows: [(&str, Option<&str>, &str); 5] = [
         (old, Some("dev-on"), "true"),
@@ -1154,8 +1104,6 @@ const RENAME_OPERATOR_AND_PEOPLE_TO_USER_SQL: &str = include_str!(
     "../../lucidos-core/migrations/20261111091917_rename_operator_and_people_to_user.sql"
 );
 
-/// Old rows take the user names (ADR 0655), no row is lost, and a rerun
-/// changes nothing. The old names are wire contracts, as stored.
 #[tokio::test]
 async fn rename_operator_and_people_to_user_rewrites_names_only() {
     let (pool, db_name) = setup_test_db().await;
@@ -1226,8 +1174,6 @@ async fn rename_operator_and_people_to_user_rewrites_names_only() {
     teardown_test_db(&db_name).await;
 }
 
-/// The delivery tables a workspace created under their old names take the
-/// user names, keys included, and a stored notice keeps its flag's value.
 #[tokio::test]
 async fn rename_operator_and_people_to_user_renames_the_delivery_tables() {
     let (pool, db_name) = setup_test_db().await;

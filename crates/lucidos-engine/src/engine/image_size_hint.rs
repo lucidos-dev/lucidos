@@ -1,8 +1,3 @@
-//! Image size hints: a trailing `#<width>x<height>` on a markdown image's
-//! source, in image pixels. The frontend renderer turns one into a reserved
-//! box, so a picture does not grow its card when it loads
-//! (`system-knowhow/glossary/core-terms-4.md` § Image size hint).
-
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -11,22 +6,16 @@ use regex::Regex;
 use crate::engine::thread_events::QuestionOption;
 use crate::engine::LucidosEngine;
 
-/// A markdown image's destination: `<a path>` (group 1) or `a-path` (group 2).
 static IMAGE_DESTINATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s)<>]+))").expect("valid regex")
 });
 
-/// Fenced code and inline code spans. Markdown renders no image inside them,
-/// so their text stays exactly as written.
 static CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`").expect("valid regex"));
 
-/// The largest side the frontend accepts in a hint (five digits).
+/// INVARIANT: The largest side the frontend accepts in a hint (five digits).
 const MAX_SIDE: u32 = 99_999;
 
-/// Append a size hint to every image in `markdown` that `size_of` can measure.
-/// `size_of` gets the percent-decoded path without its query. A source that
-/// already carries a fragment keeps it and gets no hint.
 pub(crate) fn add_size_hints(
     markdown: &str,
     size_of: impl Fn(&str) -> Option<(u32, u32)>,
@@ -61,10 +50,6 @@ fn hint_for(dest: &str, size_of: &impl Fn(&str) -> Option<(u32, u32)>) -> Option
     size_of(&decoded).filter(|&(w, h)| (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h))
 }
 
-/// The pixel size of the workspace picture at data-relative `path`, as the
-/// browser draws it. `None` for anything but a known data prefix, a traversal,
-/// a missing file, or a format without a raster header (SVG). `resolve` never
-/// sees a rejected path.
 fn measure_workspace_image(
     path: &str,
     resolve: impl Fn(&str) -> Option<PathBuf>,
@@ -79,7 +64,7 @@ fn measure_workspace_image(
         .into_decoder()
         .ok()?;
     let (w, h) = image::ImageDecoder::dimensions(&decoder);
-    // The browser applies the EXIF orientation, so a quarter turn swaps the
+    // INVARIANT: The browser applies the EXIF orientation, so a quarter turn swaps the
     // sides it draws. An unreadable orientation reads as none, as it does there.
     use image::metadata::Orientation::*;
     match image::ImageDecoder::orientation(&mut decoder) {
@@ -89,15 +74,12 @@ fn measure_workspace_image(
 }
 
 impl LucidosEngine {
-    /// `markdown` with a size hint on each workspace picture it shows.
     pub(crate) fn with_image_size_hints(&self, markdown: &str) -> String {
         add_size_hints(markdown, |path| {
             measure_workspace_image(path, |p| self.resolve_data_path(p).ok().map(|(_, abs)| abs))
         })
     }
 
-    /// `option` with a size hint on each workspace picture in the markdown the
-    /// card renders: its description and preview. The label is plain text.
     pub(crate) fn option_with_image_size_hints(&self, option: QuestionOption) -> QuestionOption {
         QuestionOption {
             description: option.description.map(|d| self.with_image_size_hints(&d)),
@@ -220,8 +202,6 @@ mod tests {
         assert_eq!(size, Some((30, 20)));
     }
 
-    /// A phone photo is often stored landscape with an EXIF quarter turn. The
-    /// browser draws it portrait, so the hint must be portrait too.
     #[test]
     fn an_exif_quarter_turn_swaps_the_sides() {
         let mut jpeg = Vec::new();
@@ -231,7 +211,6 @@ mod tests {
                 image::ImageFormat::Jpeg,
             )
             .unwrap();
-        // TIFF header, one IFD entry: Orientation (0x0112), SHORT, value 6.
         let mut payload = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
         payload.extend_from_slice(b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
         let len = u16::try_from(payload.len() + 2).unwrap().to_be_bytes();

@@ -4,6 +4,7 @@
 //! ran to completion. Images travel as content-addressed blob hashes, never
 //! inline base64 (same rule as `MessageReceived.user_image_hashes`).
 
+use crate::core::event_hooks::HookArgs;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -48,6 +49,8 @@ pub enum ThreadQueueRequest {
     },
     SubThread {
         prompt: String,
+        #[serde(default, skip_serializing_if = "HookArgs::is_empty")]
+        hook_args: HookArgs,
         child_thread_id: Uuid,
         #[serde(default)]
         depth: u32,
@@ -84,6 +87,8 @@ pub enum ThreadQueueRequest {
     },
     CodingAgent {
         prompt: String,
+        #[serde(default, skip_serializing_if = "HookArgs::is_empty")]
+        hook_args: HookArgs,
         cc_thread_id: Uuid,
         #[serde(default)]
         depth: u32,
@@ -118,6 +123,8 @@ pub enum ThreadQueueRequest {
     },
     AgentChat {
         message: String,
+        #[serde(default, skip_serializing_if = "HookArgs::is_empty")]
+        hook_args: HookArgs,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_addressing: Option<Box<UserAddressing>>,
         thread_id: Uuid,
@@ -184,6 +191,18 @@ pub enum ThreadQueueRequest {
 }
 
 impl ThreadQueueRequest {
+    pub fn coding_agent_command(&self) -> Option<crate::engine::thread_events::CodingAgentCommand> {
+        match self {
+            Self::AgentChat {
+                message,
+                use_coding_agent: Some(true),
+                mode: ActorMode::Human,
+                ..
+            } => crate::engine::thread_events::CodingAgentCommand::from_prompt(message),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> ThreadQueueKind {
         match self {
             Self::EventTrigger { .. } => ThreadQueueKind::EventTrigger,
@@ -357,6 +376,7 @@ mod tests {
     #[test]
     fn agent_chat_kind_follows_use_coding_agent() {
         let mk = |cc: bool| ThreadQueueRequest::AgentChat {
+            hook_args: Default::default(),
             user_addressing: None,
             depth: 0,
             message: "do it".into(),
@@ -471,6 +491,7 @@ mod tests {
         });
 
         let sub = ThreadQueueRequest::SubThread {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "run it".into(),
             child_thread_id: Uuid::new_v4(),
@@ -499,6 +520,7 @@ mod tests {
         }
 
         let cc = ThreadQueueRequest::CodingAgent {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "run it".into(),
             cc_thread_id: Uuid::new_v4(),
@@ -533,6 +555,7 @@ mod tests {
     #[test]
     fn the_model_and_effort_pins_survive_the_persistence_round_trip() {
         let cc = ThreadQueueRequest::CodingAgent {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "run it".into(),
             cc_thread_id: Uuid::new_v4(),
@@ -638,6 +661,7 @@ mod tests {
 
     fn bare_sub_thread(origin: Option<MessageOrigin>, parent: Option<Uuid>) -> ThreadQueueRequest {
         ThreadQueueRequest::SubThread {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "run it".into(),
             child_thread_id: Uuid::new_v4(),
@@ -666,6 +690,7 @@ mod tests {
         .is_attributed());
 
         let cc = |device_id: Option<String>| ThreadQueueRequest::CodingAgent {
+            hook_args: Default::default(),
             depth: 0,
             prompt: "run it".into(),
             cc_thread_id: Uuid::new_v4(),
@@ -740,6 +765,7 @@ mod tests {
 
         let long = "x".repeat(500);
         let req = ThreadQueueRequest::SubThread {
+            hook_args: Default::default(),
             depth: 0,
             prompt: long,
             child_thread_id: Uuid::new_v4(),
@@ -760,5 +786,28 @@ mod tests {
             s.len()
         );
         assert!(s.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn queued_first_message_arguments_survive_recovery() {
+    let id = Uuid::new_v4();
+    for mut wire in [
+        serde_json::json!({ "type": "sub-thread", "prompt": "Start", "child_thread_id": id }),
+        serde_json::json!({ "type": "coding-agent", "prompt": "Start", "cc_thread_id": id }),
+        serde_json::json!({ "type": "agent-chat", "message": "Start", "thread_id": id, "mode": "agent" }),
+    ] {
+        let request: ThreadQueueRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert!(serde_json::to_value(request)
+            .unwrap()
+            .get("hook_args")
+            .is_none());
+        wire["hook_args"] = serde_json::json!({ "ticket": "TK-42" });
+        let request: ThreadQueueRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["hook_args"],
+            wire["hook_args"]
+        );
     }
 }

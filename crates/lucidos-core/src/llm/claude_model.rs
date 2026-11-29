@@ -1,3 +1,13 @@
+use std::borrow::Cow;
+
+fn capability_id(model: &str) -> Cow<'_, str> {
+    if model.contains('.') {
+        Cow::Owned(model.replace('.', "-"))
+    } else {
+        Cow::Borrowed(model)
+    }
+}
+
 /// INVARIANT: Models that support extended thinking (reasoning goes to dedicated blocks
 /// instead of polluting the text response).
 ///
@@ -12,6 +22,7 @@
 /// Sonnet 5. Its [`ADAPTIVE_THINKING_MODELS`] entry matches the same fragment,
 /// so no Haiku 5 id can reach the `budget_tokens` path.
 pub(crate) fn supports_extended_thinking(model: &str) -> bool {
+    let model = capability_id(model);
     model.contains("claude-3-7-sonnet")
         || model.contains("claude-haiku-4-5")
         || model.contains("claude-haiku-5")
@@ -100,6 +111,7 @@ pub(super) const ADAPTIVE_THINKING_MODELS: &[AdaptiveModel] = &[
 ];
 
 pub(super) fn adaptive_model(model: &str) -> Option<&'static AdaptiveModel> {
+    let model = capability_id(model);
     ADAPTIVE_THINKING_MODELS
         .iter()
         .find(|entry| model.contains(entry.fragment))
@@ -107,6 +119,10 @@ pub(super) fn adaptive_model(model: &str) -> Option<&'static AdaptiveModel> {
 
 pub fn thinking_mode(model: &str) -> Option<ThinkingMode> {
     adaptive_model(model).map(|entry| entry.mode)
+}
+
+pub fn adaptive_max_output_tokens(model: &str) -> Option<u32> {
+    adaptive_model(model).map(|entry| entry.max_output_tokens)
 }
 
 pub fn is_vertex_claude_model(model: &str) -> bool {

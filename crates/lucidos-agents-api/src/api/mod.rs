@@ -5,6 +5,7 @@ mod apps;
 mod artifacts;
 mod background_models;
 pub(crate) mod backup;
+mod batch_query;
 mod blobs;
 mod bootstrap;
 mod bootstrap_slice;
@@ -23,7 +24,10 @@ mod diagnostic_snapshot;
 pub(crate) mod diff;
 mod disk_usage;
 pub mod engine_socket;
-pub use gateway_signals::announce_users_if_changed;
+mod github_copilot;
+mod pi_install;
+mod pi_model_route;
+pub use gateway_signals::{announce_renamed_devices, announce_users_if_changed};
 pub(crate) mod error;
 mod file_response;
 mod fonts;
@@ -40,7 +44,7 @@ pub(crate) mod hooks;
 mod intelligence_ladder;
 mod internal_faults;
 mod snapshots;
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 pub(crate) use snapshots::assert_restore_slot_busy;
 mod config_changes;
 mod images;
@@ -56,6 +60,7 @@ pub(crate) mod mutating_gate;
 mod notifications;
 mod onepassword;
 mod recall;
+mod request_caller;
 mod restore_generation;
 #[cfg(test)]
 pub(crate) mod route_scan;
@@ -102,7 +107,10 @@ mod sdk_prefs;
 mod search;
 pub(crate) mod secret_reveal;
 mod settings;
+pub(crate) mod socket_ticket;
 pub(crate) mod target_workspace;
+mod terminal;
+mod terminal_socket;
 mod thread_queue;
 pub(crate) mod thread_reach;
 mod thread_users;
@@ -119,7 +127,7 @@ pub(crate) mod workspace_broker;
 mod workspace_calls;
 mod workspace_label;
 mod workspace_list;
-mod workspace_operations;
+pub(crate) mod workspace_operations;
 mod workspace_prompt_footprint;
 mod ws_echo;
 
@@ -367,7 +375,7 @@ pub struct AppState {
     pub started_at: chrono::DateTime<chrono::Utc>,
     pub pending_oauth_flows: PendingOAuthFlows,
     pub reveal_tokens: secret_reveal::RevealTokens,
-    pub call_tickets: voice_ticket::CallTickets,
+    pub socket_tickets: socket_ticket::SocketTickets,
     pub event_hooks: Arc<dyn crate::core::event_hooks::EventHooks>,
 }
 
@@ -398,6 +406,11 @@ pub struct AppCaptureRequest {
 #[derive(Serialize, Deserialize)]
 pub struct ChatRequest {
     pub message: String,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::core::event_hooks::HookArgs::is_empty"
+    )]
+    pub hook_args: crate::core::event_hooks::HookArgs,
     pub mode: crate::engine::thread_events::ActorMode,
     #[serde(default)]
     pub model: Option<String>,
@@ -991,24 +1004,61 @@ struct GitVersion {
     paths: Option<Vec<String>>,
 }
 
-async fn request_logger(req: axum::extract::Request, next: Next) -> Response {
-    let uri_path = req.uri().path();
-    let should_log = match uri_path {
-        "/api/v1/health" | "/api/v1/events" => false,
+fn should_log_api_path(uri_path: &str) -> bool {
+    match uri_path {
+        "/api/v1/health" => false,
         p => p.starts_with("/api/v1/") || p.starts_with("/app/"),
-    };
-    if !should_log {
+    }
+}
+
+fn format_request_log_line(
+    method: request_caller::ShareableMethod,
+    path: String,
+    caller: request_caller::CallerClass,
+    status: u16,
+    elapsed: std::time::Duration,
+) -> lucidos_diagnostic_log::Line {
+    lucidos_diagnostic_log::line!(
+        "[API] {} {} caller={} → {} ({:.0?})",
+        method,
+        lucidos_diagnostic_log::private(path),
+        caller,
+        status,
+        elapsed
+    )
+}
+
+async fn request_logger(req: axum::extract::Request, next: Next) -> Response {
+    log_request_with(req, next, |line| {
+        crate::typed_log_line(crate::module_label(module_path!()), line);
+    })
+    .await
+}
+
+async fn log_request_with<F>(req: axum::extract::Request, next: Next, sink: F) -> Response
+where
+    F: FnOnce(lucidos_diagnostic_log::Line),
+{
+    let uri_path = req.uri().path();
+    if !should_log_api_path(uri_path) {
         return next.run(req).await;
     }
 
-    let method = req.method().clone();
+    let method = request_caller::ShareableMethod::from_method(req.method());
     let path = uri_path.to_string();
+    let via_engine_socket = req
+        .extensions()
+        .get::<engine_socket::ViaEngineSocket>()
+        .is_some();
+    let caller = request_caller::classify_caller(req.headers(), via_engine_socket);
     let start = std::time::Instant::now();
     let response = next.run(req).await;
     let status = response.status().as_u16();
     let elapsed = start.elapsed();
 
-    log_legacy!("[API] {} {} → {} ({:.0?})", method, path, status, elapsed);
+    sink(format_request_log_line(
+        method, path, caller, status, elapsed,
+    ));
 
     response
 }
@@ -1078,8 +1128,11 @@ pub(crate) fn api_routes(state: &AppState) -> Router {
         .merge(hooks::router())
         .merge(chat::router())
         .merge(claude_code::router())
+        .merge(pi_install::router())
+        .merge(pi_model_route::router())
         .merge(claude_gateway::router())
         .merge(chatgpt_plan::router())
+        .merge(github_copilot::router())
         .merge(intelligence_ladder::router())
         .merge(model_prices::router())
         .merge(spend_cap_holds::router())
@@ -1115,6 +1168,8 @@ pub(crate) fn api_routes(state: &AppState) -> Router {
         .merge(backup::router())
         .merge(snapshots::router())
         .merge(disk_usage::router())
+        .merge(terminal::router())
+        .merge(terminal_socket::router())
         .merge(voice::router())
         .merge(voice_ticket::router())
         .merge(ws_echo::router())
@@ -1202,7 +1257,6 @@ pub fn create_router(
     workspace_path: PathBuf,
     scheduler: Arc<tokio::sync::Mutex<SchedulerManager>>,
     started_at: chrono::DateTime<chrono::Utc>,
-    bind_choice: &crate::net_config::BindChoice,
     event_hooks: Arc<dyn crate::core::event_hooks::EventHooks>,
 ) -> Router {
     let app_manager = engine.shared_app_manager();
@@ -1232,7 +1286,7 @@ pub fn create_router(
         started_at,
         pending_oauth_flows: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         reveal_tokens: secret_reveal::RevealTokens::new(),
-        call_tickets: voice_ticket::CallTickets::new(),
+        socket_tickets: socket_ticket::SocketTickets::new(),
         event_hooks,
     };
 
@@ -1284,6 +1338,7 @@ pub fn create_router(
         router
     };
 
+    local_auth::publish_this_engines_local_token();
     let router = router
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
@@ -1294,19 +1349,15 @@ pub fn create_router(
         // nest, so a gate inside it would miss all three. `/data` serves the
         // workspace's files straight off disk, which would be the whole leak.
         //
-        // On a wide bind it demands a credential. On a loopback bind, every
-        // shipped topology, it admits only a loopback Host, which shuts out a
-        // DNS-rebound page.
+        // The engine binds loopback only, so it admits only a loopback Host,
+        // which shuts out a DNS-rebound page.
         //
         // Deliberately NOT skipped for `LUCIDOS_PERMISSIVE_CORS`, unlike the
         // origin gate below. That variable says this deployment wants
         // cross-origin browser access. It does not say it wants no
         // authentication, and reading it that way would make an escape hatch
         // for one concern silently open another.
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::new(local_auth::EngineAuth::resolve(bind_choice)),
-            local_auth::enforce,
-        ))
+        .layer(axum::middleware::from_fn(local_auth::enforce))
         // INVARIANT: A request the credentialed proxy forwarded is never the shell, so
         // it is refused before any credential is read. See
         // `proxy::refuse_proxied_request`.
@@ -1959,5 +2010,115 @@ mod tests {
         for safe in ["main", "feature/x", "v1.2.3"] {
             assert!(!is_dangerous_git_ref(safe), "{safe} must pass");
         }
+    }
+
+    #[test]
+    fn request_logger_path_filter_skips_health_and_logs_events() {
+        assert!(!should_log_api_path("/api/v1/health"));
+        assert!(should_log_api_path("/api/v1/events"));
+        assert!(should_log_api_path("/api/v1/notifications"));
+        assert!(should_log_api_path("/api/v1/backup/last-successful"));
+        assert!(should_log_api_path("/app/demo/index.html"));
+        assert!(!should_log_api_path("/assets/index.js"));
+        assert!(!should_log_api_path("/"));
+    }
+
+    #[test]
+    fn request_logger_line_tags_caller_redacts_path_for_maintainer_and_omits_secrets() {
+        let line = format_request_log_line(
+            request_caller::ShareableMethod::from_method(&Method::GET),
+            "/api/v1/notifications".to_string(),
+            request_caller::CallerClass::Gateway,
+            200,
+            std::time::Duration::from_millis(2),
+        );
+        let owner = line.render(lucidos_diagnostic_log::Destination::Owner);
+        assert_eq!(
+            owner,
+            "[API] GET /api/v1/notifications caller=gateway → 200 (2ms)"
+        );
+
+        let maintainer = line.render(lucidos_diagnostic_log::Destination::Maintainer);
+        assert!(maintainer.contains("GET "), "{maintainer}");
+        assert!(maintainer.contains("caller=gateway"), "{maintainer}");
+        assert!(maintainer.contains("→ 200"), "{maintainer}");
+        assert!(
+            !maintainer.contains("/api/v1/notifications"),
+            "{maintainer}"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_logger_over_engine_socket_tags_gateway_and_omits_query_values() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let logged_sink = logged.clone();
+        let app =
+            Router::new()
+                .fallback(|| async { StatusCode::OK })
+                .layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: Next| {
+                        let sink = logged_sink.clone();
+                        async move {
+                            log_request_with(req, next, |line| {
+                                sink.lock()
+                                    .unwrap()
+                                    .push(line.render(lucidos_diagnostic_log::Destination::Owner));
+                            })
+                            .await
+                        }
+                    },
+                ));
+
+        let dir = tempfile::Builder::new()
+            .prefix("reqlog-")
+            .tempdir_in("/tmp")
+            .expect("scratch dir");
+        let socket = dir.path().join("run").join("engine.sock");
+        let listener = lucidos_engine_socket::bind(&socket).expect("bind socket");
+        let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(engine_socket::serve(
+            listener,
+            socket.clone(),
+            app,
+            drain_rx,
+            std::time::Duration::from_secs(1),
+        ));
+
+        for raw_req in [
+            "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:5173\r\n",
+            "GET /api/v1/notifications?limit=0&ticket=top-secret-val HTTP/1.1\r\nHost: 127.0.0.1:5173\r\n",
+            "GET /api/v1/events?aggregates=notification HTTP/1.1\r\nHost: 127.0.0.1:5173\r\n",
+        ] {
+            let mut stream = lucidos_engine_socket::connect(&socket)
+                .await
+                .expect("connect");
+            let full = format!(
+                "{raw_req}{}: {}\r\nConnection: close\r\n\r\n",
+                lucidos_engine_socket::CREDENTIAL_HEADER,
+                stream.credential()
+            );
+            stream.write_all(full.as_bytes()).await.expect("write");
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).await.expect("read");
+            assert!(buf.starts_with("HTTP/1.1 200 OK"), "{buf}");
+        }
+
+        let _ = drain_tx.send(true);
+        let _ = server.await;
+
+        let lines = logged.lock().unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("[API] GET /api/v1/notifications caller=gateway → 200 ("),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("top-secret-val"), "{lines:?}");
+        assert!(!lines[0].contains("limit=0"), "{lines:?}");
+        assert!(
+            lines[1].starts_with("[API] GET /api/v1/events caller=gateway → 200 ("),
+            "{lines:?}"
+        );
     }
 }

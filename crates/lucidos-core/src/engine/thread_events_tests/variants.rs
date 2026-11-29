@@ -64,6 +64,10 @@ fn form_requests_and_their_resolution_are_persisted() {
             request_id,
             payload: payload(),
         },
+        ThreadEvent::AgentSignInRequested {
+            request_id,
+            payload: payload(),
+        },
         ThreadEvent::FormRequestResolved {
             request_id,
             outcome: FormRequestOutcome::Canceled,
@@ -643,6 +647,7 @@ fn is_per_token_streaming_allows_per_action_lifecycle_and_blocking_request_varia
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
     .is_per_token_streaming());
     assert!(!ThreadEvent::CodingAgentPermissionRequest {
@@ -862,4 +867,23 @@ fn an_inline_widget_size_round_trips() {
         classify_event("InlineWidgetSized"),
         Some(EventClass::Metadata)
     );
+}
+
+#[test]
+fn recorded_sign_in_events_still_load() {
+    let request: ThreadEvent = serde_json::from_value(serde_json::json!({
+        "type": "AgentSignInRequested",
+        "request_id": "6f1f7c3e-2d1b-4a51-9a64-0c8a7b9f1e20",
+        "payload": "{\"agent\":\"claude-code\",\"target\":{\"kind\":\"model-login\"},\"url\":\"https://auth.example.test/authorize\",\"local\":false,\"device_id\":\"owner\"}"
+    }))
+    .expect("a recorded sign-in request loads");
+    assert_eq!(request.event_type(), "AgentSignInRequested");
+    let notice: ThreadEvent = serde_json::from_value(serde_json::json!({
+        "type": "AgentSignInNeeded",
+        "agent": "claude-code",
+        "target": { "kind": "mcp-server", "name": "example" },
+        "gateway": false
+    }))
+    .expect("a recorded sign-in notice loads");
+    assert_eq!(notice.event_type(), "AgentSignInNeeded");
 }

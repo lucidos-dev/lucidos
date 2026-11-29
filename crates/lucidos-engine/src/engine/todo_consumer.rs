@@ -1,4 +1,4 @@
-//! EventBus consumer that settles open Lucidos Agent todo lists.
+//! INVARIANT: EventBus consumer that settles open Lucidos Agent todo lists.
 //!
 //! On every persisted chat-thread terminator (`ResponseGenerated` /
 //! `ResponseCanceled` / `ResponseAborted` / `ResponseFailed`, the full
@@ -49,23 +49,12 @@ use super::todo_state::{settle_open_todos, CHILD_UNPARK_EVENT_TYPES};
 use super::LucidosEngine;
 use uuid::Uuid;
 
-/// Process a single broadcast event: if it's a response-termination, a
-/// canceled subscription or a child card that wakes nothing, run the open-todo
-/// settle. Exposed so
-/// tests can drive the dispatch without spawning the background task.
-///
-/// `holds_background_work` is read by the caller rather than here, which is
-/// what keeps this function free of the engine handle and lets a test drive
-/// both sides of the branch. See the settle for why an unfinished background
-/// task counts as parked.
 pub async fn handle_event(
     bus: &EventBus,
     pool: &sqlx::PgPool,
     emitted: &EmittedEvent,
     holds_background_work: bool,
 ) {
-    // Only react to persisted thread events; in-memory broadcasts (seq == None)
-    // include transient streaming chunks we ignore.
     let Some(seq) = emitted.seq else {
         return;
     };
@@ -76,7 +65,7 @@ pub async fn handle_event(
         return;
     };
     match event {
-        // Every chat terminator. Keep this list in sync with
+        // INVARIANT: Every chat terminator. Keep this list in sync with
         // `ThreadEvent::TERMINATOR_EVENT_TYPES`: `ResponseFailed` is in that
         // set (e.g. upstream LLM error, OOM-killed bash, empty assistant text
         // on a non-cancel turn) and must also settle open todos.
@@ -86,7 +75,7 @@ pub async fn handle_event(
         | ThreadEvent::ResponseFailed { .. } => {
             settle_open_todos(bus, pool, *thread_id, seq, holds_background_work).await;
         }
-        // The unpark that no turn follows. Deliberately the ONLY `EventWait*`
+        // INVARIANT: The unpark that no turn follows. Deliberately the ONLY `EventWait*`
         // arm: a delivery and an expiry each write a `PromptInjected` re-entry
         // anchor, so the re-entered turn's terminator settles the list, and handling
         // them here would race it and could write terminal `Abandoned`
@@ -103,7 +92,7 @@ pub async fn handle_event(
         ThreadEvent::EventWaitCanceled { .. } => {
             settle_unless_a_turn_owns_the_list(bus, pool, *thread_id, seq, false).await;
         }
-        // The child-side mirror of the cancel: a card that resolves a child
+        // INVARIANT: The child-side mirror of the cancel: a card that resolves a child
         // and starts no turn. `ChildThreadCompleted` is deliberately absent. It
         // wakes the parent, and the woken turn's terminator settles the list.
         //
@@ -120,7 +109,6 @@ pub async fn handle_event(
     }
 }
 
-/// Settle the list at an unpark no turn follows, unless a turn still owns it.
 async fn settle_unless_a_turn_owns_the_list(
     bus: &EventBus,
     pool: &sqlx::PgPool,
@@ -132,7 +120,7 @@ async fn settle_unless_a_turn_owns_the_list(
         Ok(true) => return,
         Ok(false) => {}
         Err(e) => {
-            // Same rule the settle already applies to its own queries: a probe
+            // INVARIANT: Same rule the settle already applies to its own queries: a probe
             // that could not run settles nothing, because `Abandoned` is
             // terminal and a wrong guess here cannot be walked back.
             crate::log_legacy!(
@@ -147,7 +135,7 @@ async fn settle_unless_a_turn_owns_the_list(
     settle_open_todos(bus, pool, thread_id, unpark_seq, holds_background_work).await;
 }
 
-/// Does a turn still own this thread's todo list?
+/// INVARIANT: Does a turn still own this thread's todo list?
 ///
 /// True while a turn is live or promised, which is when the settle must keep
 /// its hands off: the agent can still finish the list itself, and `Abandoned`
@@ -174,9 +162,6 @@ async fn turn_in_flight(pool: &sqlx::PgPool, thread_id: Uuid) -> Result<bool, sq
     })
 }
 
-/// The event types the settle runs on: every chat terminator, a canceled
-/// subscription, and a child card no turn follows. `handle_event` decides
-/// which of them settle.
 pub fn settle_event_types() -> Vec<&'static str> {
     ThreadEvent::TERMINATOR_EVENT_TYPES
         .iter()
@@ -186,8 +171,6 @@ pub fn settle_event_types() -> Vec<&'static str> {
         .collect()
 }
 
-/// Spawn the todo settle consumer as a background task.
-/// Returns a `JoinHandle` so the caller can observe panics if needed.
 pub fn spawn(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
     let (mut rx, mut replay) = LagReplay::subscribe(
         &engine.event_bus,
@@ -210,7 +193,7 @@ pub fn spawn(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// Settle on one read of the bus. Returns `false` once the bus closes.
+/// INVARIANT: Settle on one read of the bus. Returns `false` once the bus closes.
 ///
 /// `holds_background_work` reads the in-memory registry when the frame is
 /// handled. So it cannot race the turn tail's arming, as an events query can.
@@ -225,14 +208,10 @@ where
     F: Fn(Uuid) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    // A lag hands back the terminators it dropped, so each still settles as
-    // of its own sequence.
     let Some(frames) = replay.read(received, pool).await else {
         return false;
     };
     for emitted in frames {
-        // Only a persisted thread frame can settle, so only that pays for the
-        // registry read.
         let holds = match &emitted.typed {
             BusEvent::Thread { thread_id, .. } if emitted.seq.is_some() => {
                 holds_background_work(*thread_id).await

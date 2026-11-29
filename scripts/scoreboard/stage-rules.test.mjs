@@ -73,13 +73,185 @@ test('a later landing in a running build makes an earlier change Live', () => {
     data: { change_id: `change-${digit}`, content: 'code', requires_restart: true, post_merge_sha: sha(digit), landing_merge_sha: sha(digit) },
   });
   const events = [
+    { seq: -1, at: '2026-11-02T09:58:00Z', type: 'EngineVersionActivated', thread: null, data: { build_id: '000000000000' } },
+    { seq: 0, at: '2026-11-02T09:59:00Z', type: 'ChangeApplyRequested', thread: 'thread-a', data: { change_id: 'change-1', repo_root: '/work/example-repo' } },
     landed(1, '2026-11-02T10:00:00Z', 'thread-a', '1'),
     { seq: 2, at: '2026-11-02T10:10:00Z', type: 'EngineVersionActivated', thread: null, data: { build_id: '0000000000' } },
+    { seq: 2.5, at: '2026-11-02T10:19:00Z', type: 'ChangeApplyRequested', thread: 'thread-b', data: { change_id: 'change-2', repo_root: '/work/example-repo' } },
     landed(3, '2026-11-02T10:20:00Z', 'thread-b', '2'),
     { seq: 4, at: '2026-11-02T10:30:00Z', type: 'EngineVersionActivated', thread: null, data: { build_id: '2222222222' } },
   ];
   const changes = deriveChanges(events, { map: ENGINE_STAGE_MAP, observedAt: '2026-11-02T11:00:00Z' });
   assert.deepEqual(changes.map((c) => c.liveAt), [Date.parse('2026-11-02T10:30:00Z'), Date.parse('2026-11-02T10:30:00Z')]);
+});
+
+function rolloutEvent(seq, type, data, thread = null) {
+  return { seq, at: seq * MIN, type, thread, data };
+}
+
+function landing(seq, digit, repoRoot, flags) {
+  const thread = `thread-${digit}`;
+  const change_id = `change-${digit}`;
+  return [
+    rolloutEvent(seq - 2, 'PlanApproved', { kind: 'simple-fix' }, thread),
+    rolloutEvent(seq - 1, 'ChangeApplyRequested', { change_id, repo_root: repoRoot }, thread),
+    rolloutEvent(seq, 'ChangeApplied', {
+      change_id, content: 'code', landing_merge_sha: digit.repeat(40), ...flags,
+    }, thread),
+  ];
+}
+
+function rolloutChanges(events) {
+  return deriveChanges(events, { map: ENGINE_STAGE_MAP, observedAt: 100 * MIN });
+}
+
+const activate = (seq, engine, frontend) => rolloutEvent(seq, 'EngineVersionActivated', {
+  build_id: engine, frontend_source_commit: frontend,
+});
+const serve = (seq, commit) => rolloutEvent(seq, 'ServedFrontendCommitChanged', { source_commit: commit });
+
+for (const [surface, flags, match] of [
+  ['engine', { requires_restart: true }, (seq) => activate(seq, '1111111111')],
+  ['frontend', { client_update: true }, (seq) => serve(seq, '1111111111')],
+]) {
+  test(`the first ${surface} observation does not prove when a historical landing went live`, () => {
+    const [change] = rolloutChanges([
+      surface === 'engine' ? serve(1, '0000000000') : rolloutEvent(1, 'EngineBuildCompleted', {}),
+      ...landing(4, '1', '/work/example-repo', flags),
+      match(20),
+    ]);
+    assert.equal(change.firstObservedLiveAt, 20 * MIN);
+    assert.equal(change.liveAt, null);
+    assert.deepEqual(change.leadTime, { unknown: 'live-unproven' });
+    assert.deepEqual(change.visits.at(-1), { stage: 'landed', start: 4 * MIN, end: null, endUnknown: true });
+  });
+
+  test(`a batch of three ${surface} changes shares a proven rollout time`, () => {
+    const repo = '/work/example-repo';
+    const changes = rolloutChanges([
+      surface === 'engine' ? activate(1, '0000000000') : serve(1, '0000000000'),
+      ...landing(4, '1', repo, flags),
+      ...landing(7, '2', repo, flags),
+      ...landing(10, '3', repo, flags),
+      surface === 'engine' ? activate(20, '3333333333') : activate(20, '0000000000', '3333333333'),
+    ]);
+    assert.deepEqual(changes.map((c) => c.liveAt), [20 * MIN, 20 * MIN, 20 * MIN]);
+    assert.deepEqual(changes.map((c) => c.firstObservedLiveAt), [20 * MIN, 20 * MIN, 20 * MIN]);
+  });
+}
+
+test('an unresolvable activation after Apply leaves the first engine match unproven', () => {
+  const [change] = rolloutChanges([
+    activate(1, '0000000000'),
+    ...landing(4, '1', '/work/example-repo', { requires_restart: true }),
+    activate(5, 'unknown-build'),
+    activate(6, '1111111111'),
+    activate(7, '1111111111'),
+  ]);
+  assert.equal(change.firstObservedLiveAt, 6 * MIN);
+  assert.equal(change.liveAt, null);
+  assert.deepEqual(change.leadTime, { unknown: 'live-unproven' });
+});
+
+test('only observations after Apply need a resolvable commit', () => {
+  const [change] = rolloutChanges([
+    activate(1, 'src-0123456789abcdef'),
+    ...landing(4, '1', '/work/example-repo', { requires_restart: true }),
+    activate(5, '1111111111'),
+  ]);
+  assert.equal(change.liveAt, 5 * MIN);
+});
+
+for (const [label, priorLanding] of [
+  ['a direct commit', []],
+  ['a landing with no repository', landing(4, '2', undefined, {})],
+  ['a landing in another repository', landing(4, '2', '/work/other-repo', {})],
+  ['a landing in the same repository', landing(4, '2', '/work/example-repo', {})],
+]) {
+  test(`an intervening activation of ${label} needs pre-Apply evidence in the change's repository or surface`, () => {
+    const changes = rolloutChanges([
+      activate(1, '0000000000'),
+      serve(5, '2222222222'),
+      ...priorLanding,
+      ...landing(8, '1', '/work/example-repo', { requires_restart: true }),
+      activate(9, '2222222222'),
+      activate(10, '1111111111'),
+    ]);
+    const change = changes.find((entry) => entry.changeId === 'change-1');
+    assert.equal(change.firstObservedLiveAt, 10 * MIN);
+    assert.equal(change.liveAt, label === 'a landing in the same repository' ? 10 * MIN : null);
+  });
+}
+
+test('the first activation can supply a baseline when its commit was landed before Apply', () => {
+  const repo = '/work/example-repo';
+  const [, change] = rolloutChanges([
+    ...landing(4, '2', repo, {}),
+    ...landing(8, '1', repo, { requires_restart: true }),
+    activate(9, '2222222222'),
+    activate(10, '1111111111'),
+  ]);
+  assert.equal(change.liveAt, 10 * MIN);
+});
+
+test('a frontend snapshot can identify a version observed on the frontend before Apply', () => {
+  const [change] = rolloutChanges([
+    activate(1, '0000000000', '2222222222222222'),
+    ...landing(4, '1', '/work/example-repo', { client_update: true }),
+    serve(5, '2222222222'),
+    serve(6, '1111111111'),
+  ]);
+  assert.equal(change.liveAt, 6 * MIN);
+});
+
+test('a frontend snapshot with no source commit after Apply makes rollout unproven', () => {
+  const [change] = rolloutChanges([
+    serve(1, '0000000000'),
+    ...landing(4, '1', '/work/example-repo', { client_update: true }),
+    activate(5, '0000000000'),
+    serve(6, '1111111111'),
+  ]);
+  assert.equal(change.firstObservedLiveAt, 6 * MIN);
+  assert.deepEqual(change.leadTime, { unknown: 'live-unproven' });
+});
+
+test('a revert before the matching rollout leaves rollout unknown', () => {
+  const [change] = rolloutChanges([
+    serve(1, '0000000000'),
+    ...landing(4, '1', '/work/example-repo', { client_update: true }),
+    rolloutEvent(5, 'ChangeReverted', { change_id: 'change-1' }, 'thread-1'),
+    serve(6, '1111111111'),
+  ]);
+  assert.equal(change.liveAt, null);
+  assert.deepEqual(change.leadTime, { unknown: 'live-unproven' });
+  assert.equal(change.visits.at(-1).endUnknown, true);
+});
+
+test('a revert after the matching rollout preserves proven first live', () => {
+  const [change] = rolloutChanges([
+    serve(1, '0000000000'),
+    ...landing(4, '1', '/work/example-repo', { client_update: true }),
+    serve(5, '1111111111'),
+    rolloutEvent(6, 'ChangeReverted', { change_id: 'change-1' }, 'thread-1'),
+  ]);
+  assert.equal(change.liveAt, 5 * MIN);
+  assert.equal(change.firstObservedLiveAt, 5 * MIN);
+});
+
+test('only a landing from the same known repository can stand in for a change', () => {
+  for (const [firstRepo, laterRepo] of [
+    ['/work/one', '/work/two'], ['/work/one', undefined], [undefined, undefined], [undefined, '/work/two'],
+  ]) {
+    const changes = rolloutChanges([
+      activate(1, '0000000000'),
+      ...landing(4, '1', firstRepo, { requires_restart: true }),
+      ...landing(7, '2', laterRepo, { requires_restart: true }),
+      activate(10, '2222222222'),
+    ]);
+    assert.equal(changes[0].firstObservedLiveAt, null);
+    assert.equal(changes[0].liveAt, null);
+    assert.equal(changes[1].liveAt, 10 * MIN, 'the own landing matches without repository evidence');
+  }
 });
 
 test("another repository's factory adds its own stage and needs no Hardening", () => {

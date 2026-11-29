@@ -261,7 +261,7 @@ pub(crate) impl LucidosEngine {
         pick: RungPick,
         actor: Option<MessageOrigin>,
     ) -> Result<RungPickOutcome, Box<dyn std::error::Error + Send + Sync>> {
-        let coding_agent = self.thread_coding_agent(thread_id).await;
+        let coding_agent = self.thread_coding_agent(thread_id).await?;
         let deadline = tokio::time::Instant::now() + IDLE_EXIT_WAIT;
         let sessions = loop {
             let status: Option<String> =

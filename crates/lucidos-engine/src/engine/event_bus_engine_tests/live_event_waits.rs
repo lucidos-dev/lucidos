@@ -1,37 +1,10 @@
-//! `thread_summaries.live_event_waits` and `live_event_wait_count`, the durable
-//! "this thread is watching" pair.
-//!
-//! The count says HOW MANY and drives the Waiting status dot. The list says
-//! WHICH, and fills the waiting indicator's subscriptions section: the reason,
-//! the subscription chips, the countdown, the Stop waiting button.
-//!
-//! The frontend also folds its own list from a thread's `EventWait*` events.
-//! That fold is empty on a drawer row nobody opened, and empty again after a
-//! reload. Nothing reconciled it against the server either, so one missed
-//! `EventWaitDelivered` stranded a resolved wait on screen forever. Both
-//! columns survive all three, which is why they exist.
-//!
-//! **Every test asserts the two agree.** One statement per projection arm
-//! writes both, with the count derived from the array's length. A test checking
-//! only one of them would not be checking the invariant.
-//!
-//! Every test also asserts `status` stays `idle`. A subscription does not hold
-//! the turn (ADR 0049), and neither column feeds a backend predicate: they
-//! change what the client draws and nothing else.
-
 use super::*;
 use crate::core::event_subscription::EventSubscription;
 use crate::core::store::EventWaitSummary;
 use crate::engine::thread_events::{BackgroundWaitTiming, EventWaitCancelCause};
 
-/// The reason text every wait in this module is armed with. A test asserts the
-/// list carries the model's own words rather than a placeholder.
 const WAIT_REASON: &str = "waiting for the release change";
 
-/// The count and the list, read together.
-///
-/// One helper rather than two, because reading either alone is what let them
-/// drift in the first place. Returns `(count, waits)`.
 async fn live_waits(pool: &PgPool, thread_id: Uuid) -> (i32, Vec<EventWaitSummary>) {
     let (count, waits): (i32, sqlx::types::Json<Vec<EventWaitSummary>>) = sqlx::query_as(
         "SELECT live_event_wait_count, live_event_waits FROM thread_summaries WHERE thread_id = $1",
@@ -78,8 +51,6 @@ async fn emit_wait_started(bus: &EventBus, thread_id: Uuid, wait_id: Uuid) {
     .unwrap();
 }
 
-/// A thread that has settled (`ResponseGenerated` → `idle`) and then
-/// registered a wait: the exact shape that used to read as finished.
 async fn idle_thread_with_wait(bus: &EventBus, pool: &PgPool) -> (Uuid, Uuid) {
     let thread_id = Uuid::new_v4();
     emit_thread_message(bus, thread_id, None, "watch for the release").await;
@@ -255,9 +226,6 @@ async fn cancel_clears_the_wait() {
     teardown_test_db(&db_name).await;
 }
 
-/// Several waits can be live at once, so resolution is by `wait_id` and never
-/// "drop the last one". Resolving one must leave the other fully intact, dot
-/// and panel row alike.
 #[tokio::test]
 async fn resolving_one_of_two_waits_leaves_the_other() {
     let (pool, db_name) = setup_test_db().await;
@@ -290,14 +258,6 @@ async fn resolving_one_of_two_waits_leaves_the_other() {
     teardown_test_db(&db_name).await;
 }
 
-/// A resolution is emittable with no matching start: a wait registered before
-/// this column family's backfill, or a hand-emitted row. It must leave both
-/// columns untouched rather than moving one of them.
-///
-/// This is the case that made deriving the count from the list worth it. The
-/// old arithmetic decremented the count on its own here. So a thread watching
-/// one event, handed a stray resolution for another, lost its Waiting dot while
-/// the panel kept drawing the wait.
 #[tokio::test]
 async fn a_resolution_with_no_matching_start_changes_nothing() {
     let (pool, db_name) = setup_test_db().await;
@@ -324,8 +284,6 @@ async fn a_resolution_with_no_matching_start_changes_nothing() {
     teardown_test_db(&db_name).await;
 }
 
-/// A thread with no waits at all, handed a resolution. The count must floor at
-/// zero rather than going negative, which would pin the Waiting dot on forever.
 #[tokio::test]
 async fn a_resolution_on_a_thread_with_no_waits_floors_at_zero() {
     let (pool, db_name) = setup_test_db().await;
@@ -351,9 +309,6 @@ async fn a_resolution_on_a_thread_with_no_waits_floors_at_zero() {
     teardown_test_db(&db_name).await;
 }
 
-/// Re-emitting a start for the same `wait_id` must not double-count it. The arm
-/// filters by `wait_id` before appending, so a replay converges rather than
-/// stacking a second identical panel row.
 #[tokio::test]
 async fn a_replayed_start_replaces_rather_than_duplicating() {
     let (pool, db_name) = setup_test_db().await;
@@ -371,14 +326,6 @@ async fn a_replayed_start_replaces_rather_than_duplicating() {
     teardown_test_db(&db_name).await;
 }
 
-/// The projection and the dispatcher must name the same live waits, including
-/// when a `wait_id` is armed again AFTER a resolution carrying it.
-///
-/// `LIVE_WAITS_SQL` is the authority, and it matches a resolution only at a
-/// LATER sequence than the start. A derivation that drops that ordering reads
-/// the re-armed wait as already resolved, so the dispatcher holds a wait the
-/// panel cannot draw. The runtime arms are order-free (filter, then append), so
-/// this pins the agreement itself rather than one query's phrasing.
 #[tokio::test]
 async fn a_wait_id_armed_again_after_its_resolution_is_live_in_both_views() {
     let (pool, db_name) = setup_test_db().await;
@@ -420,20 +367,6 @@ async fn a_wait_id_armed_again_after_its_resolution_is_live_in_both_views() {
     teardown_test_db(&db_name).await;
 }
 
-/// An expiry and an arm land from genuinely independent tasks: the deadline
-/// sweeper on one side, the agent's `await_event` on the other. So the two
-/// transactions overlap on one row, and each rewrites the WHOLE array.
-///
-/// The arm must not write back a snapshot it read before the expiry committed.
-/// That array still holds the expired wait, and resurrecting one is the exact
-/// bug this column family exists to remove. What keeps it honest is that both
-/// `SET` expressions read `live_event_waits` off the row: under READ COMMITTED
-/// the blocked writer re-evaluates them against the row the first writer left.
-/// Reading the array into a CTE and joining it back would pin it to the older
-/// snapshot instead.
-///
-/// Deterministic rather than timing-based: the arm is held until Postgres
-/// itself reports it waiting on a lock.
 #[tokio::test]
 async fn an_arm_racing_a_resolution_does_not_resurrect_the_resolved_wait() {
     let (pool, db_name) = setup_test_db().await;
@@ -444,7 +377,6 @@ async fn an_arm_racing_a_resolution_does_not_resurrect_the_resolved_wait() {
     emit_wait_started(&bus, thread_id, surviving).await;
     assert_eq!(live_waits(&pool, thread_id).await.0, 2);
 
-    // The sweeper expires one wait and holds the row lock, uncommitted.
     let mut sweeper = pool.begin().await.unwrap();
     bus.update_thread_projection(
         &mut sweeper,
@@ -455,7 +387,6 @@ async fn an_arm_racing_a_resolution_does_not_resurrect_the_resolved_wait() {
     .await
     .unwrap();
 
-    // The agent arms a third wait on its own connection. It blocks on the lock.
     let armed = Uuid::new_v4();
     let arm_pool = pool.clone();
     let arm = tokio::spawn(async move {
@@ -482,10 +413,6 @@ async fn an_arm_racing_a_resolution_does_not_resurrect_the_resolved_wait() {
     teardown_test_db(&db_name).await;
 }
 
-/// Both columns have to reach the client on BOTH paths, or the panel is right
-/// in one place and wrong in the other: the per-event SSE aggregate keeps an
-/// open client live, and the thread-list summary is what seeds every drawer row
-/// and survives a reload.
 #[tokio::test]
 async fn the_waits_reach_both_the_aggregate_and_the_thread_summary() {
     let (pool, db_name) = setup_test_db().await;
@@ -516,20 +443,6 @@ async fn the_waits_reach_both_the_aggregate_and_the_thread_summary() {
     teardown_test_db(&db_name).await;
 }
 
-/// Regression: a poison domain row must not wedge the boot rebuild.
-///
-/// A domain event's `aggregate_id` is the event TYPE, not a uuid. One
-/// `emit_event("EventWaitStarted", ...)` therefore wrote a permanent row whose
-/// `aggregate_id` was that literal, and `LIVE_WAITS_SQL` casts
-/// `aggregate_id::uuid`. The whole query failed, the cache came up empty, and
-/// every live wait was silently dropped on every boot after.
-///
-/// The emit boundary now refuses the name
-/// (`event_subscription::validate_emittable_event_type`), so this test writes
-/// the row in raw SQL. That is deliberate: events are append-only, so a row
-/// written before the boundary existed is still out there, and the query has to
-/// survive it on its own. `aggregate = 'thread'` in the WHERE clause is what
-/// does that, and this test is what stops it being tidied away.
 #[tokio::test]
 async fn a_non_uuid_domain_row_cannot_break_the_boot_rebuild() {
     let (pool, db_name) = setup_test_db().await;
@@ -537,7 +450,6 @@ async fn a_non_uuid_domain_row_cannot_break_the_boot_rebuild() {
 
     let (thread_id, wait_id) = idle_thread_with_wait(&bus, &pool).await;
 
-    // The poison row, exactly as `emit_event` used to write it.
     sqlx::query(
         "INSERT INTO events (id, event_type, payload, aggregate, aggregate_id) \
          VALUES ($1, 'EventWaitStarted', $2, 'domain', 'EventWaitStarted')",

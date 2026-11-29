@@ -1850,8 +1850,8 @@ pub(crate) impl LucidosEngine {
                         .register_event_wait(thread_id, &tool_call.id, &tool_call.arguments)
                         .await
                     {
-                        crate::engine::event_wait::AwaitEventOutcome::Registered(msg) => {
-                            (msg, true)
+                        crate::engine::event_wait::AwaitEventOutcome::Registered(registration) => {
+                            (registration.tool_text(), true)
                         }
                         crate::engine::event_wait::AwaitEventOutcome::Refused(msg) => {
                             last_call_was_error = true;
@@ -1893,7 +1893,13 @@ pub(crate) impl LucidosEngine {
                 if tool_call.name == tn::LIST_EVENT_WAITS || tool_call.name == tn::CANCEL_EVENT_WAIT
                 {
                     let (result, success) = if tool_call.name == tn::LIST_EVENT_WAITS {
-                        (self.list_event_waits_text(thread_id).await, true)
+                        match self
+                            .list_event_waits_tool(thread_id, &tool_call.arguments)
+                            .await
+                        {
+                            Ok(text) => (text, true),
+                            Err(error) => (error, false),
+                        }
                     } else {
                         let wait_id = tool_call
                             .arguments

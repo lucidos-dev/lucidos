@@ -251,6 +251,14 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_volume_does_not_block_an_ordinary_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().join("Lucidos.app");
+        assert_eq!(is_read_only_volume(&bundle), None);
+        assert_eq!(current(&bundle), BundleLocation::Stable);
+    }
+
+    #[test]
     fn the_temp_dir_is_on_a_writable_volume() {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(is_read_only_volume(tmp.path()), Some(false));

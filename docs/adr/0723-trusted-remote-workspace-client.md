@@ -74,8 +74,9 @@ B, a new port/hostname or another device pairing.
 
 Remote workspace URLs, familiar interface, SSE, apps/files, scoped storage and
 explicit gateway manage grants remain supported. Older peers without the client
-contract require an upgrade to use remote UI. Gateway voice/WebSocket scope is
-unchanged. There is no foreign-frontend compatibility escape hatch.
+contract require an upgrade to use remote UI. Paired gateways relay voice and
+terminal WebSockets at the same auth boundary as HTTP (ADR 0591). There is no
+foreign-frontend compatibility escape hatch.
 
 `relay_isolation_tests.rs` replaces the byte-for-byte foreign-page expectation
 with malicious shell/document/worker/redirect regressions. Its explicit browser

@@ -1105,21 +1105,48 @@ describe('cold store dispatch behind eager restore admission', () => {
     expect(processSSEForReferences.mock.calls[0][2]).toBe('waiting');
   });
 
-  it('explains a browser storage quota failure and offers Reconnect', async () => {
+  async function freshWindowStorage() {
+    const windowStorage = await import('../../utils/windowStorage');
+    localStorage.clear();
+    windowStorage._resetWindowStorageForTests();
+    return windowStorage;
+  }
+
+  async function failDispatchOnQuota(): Promise<void> {
     processSSEForReferences.mockImplementationOnce(() => {
       throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
     });
     connectThreadEvents();
     opened!.handlers.onFrame(frame('storage-failure'));
     await idleSinks[idleSinks.length - 1]!.preload();
+  }
+
+  it('frees closed windows on a storage quota failure and reconnects by itself', async () => {
+    const { WINDOW_LAST_SEEN_KEY } = await freshWindowStorage();
+    const closed = 'closed-window';
+    localStorage.setItem(WINDOW_LAST_SEEN_KEY, JSON.stringify({ [closed]: { seen: 0, keys: ['lucidos-nav-history'] } }));
+    localStorage.setItem(`lucidos-nav-history@window:${closed}`, 'history');
+
+    await failDispatchOnQuota();
+
+    expect(localStorage.getItem(`lucidos-nav-history@window:${closed}`)).toBeNull();
+    expect(showToast).toHaveBeenCalledWith(
+      expect.stringContaining('cleared saved state from closed windows'),
+      'warning',
+      expect.objectContaining({ key: 'event-dispatch-error' }),
+    );
+    await vi.waitFor(() => expect(openEventStream).toHaveBeenCalledTimes(2));
+  });
+
+  it('tells the user how to clear storage when no window state can be freed', async () => {
+    await freshWindowStorage();
+
+    await failDispatchOnQuota();
 
     expect(showToast).toHaveBeenCalledWith(
-      expect.stringContaining('storage limit on this device'),
+      expect.stringContaining("clear this site's data"),
       'error',
-      expect.objectContaining({
-        title: expect.any(String),
-        action: expect.objectContaining({ label: 'Reconnect' }),
-      }),
+      expect.objectContaining({ action: expect.objectContaining({ label: 'Reconnect' }) }),
     );
   });
 

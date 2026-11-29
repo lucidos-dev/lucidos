@@ -112,7 +112,7 @@ impl SpendCapNotice {
         if error
             .downcast_ref::<super::chatgpt_plan_error::ChatGptPlanError>()
             .is_some_and(|error| {
-                error.failure == super::chatgpt_plan::ChatGptPlanFailure::LimitReached
+                error.failure == super::chatgpt_plan_error::ChatGptPlanFailure::LimitReached
             })
         {
             return Some(Self {

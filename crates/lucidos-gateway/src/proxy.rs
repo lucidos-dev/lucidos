@@ -114,7 +114,7 @@ pub(crate) fn origin_authority_matches_host(origin: &str, host: &str) -> bool {
     url.scheme() == "https" && url.port().is_none() && origin_host.eq_ignore_ascii_case(host)
 }
 
-fn foreign_origin(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn foreign_origin(headers: &HeaderMap) -> Option<&str> {
     let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
     let ours = headers
         .get(header::HOST)
@@ -172,15 +172,28 @@ fn strip_frame_capability(path_and_query: &str) -> Cow<'_, str> {
     }
 }
 
+/// What the gateway brings to one engine hop: its credentials, and where an
+/// upgrade registers its splice under the authenticated device.
+pub struct Hop<'a> {
+    pub local_token: &'a str,
+    pub stamp_key: Option<&'a StampKey>,
+    pub splices: &'a std::sync::Arc<crate::device_splices::DeviceSplices>,
+    pub still_paired: &'a (dyn Fn(&str) -> bool + Sync),
+}
+
 pub async fn proxy(
     engine: &EngineAddress,
     slug: &str,
     prefix: &str,
     boot_label: &str,
-    local_token: &str,
-    stamp_key: Option<&StampKey>,
+    hop: &Hop<'_>,
     req: axum::extract::Request,
 ) -> Response {
+    let Hop {
+        local_token,
+        stamp_key,
+        ..
+    } = *hop;
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -199,7 +212,7 @@ pub async fn proxy(
     let rest = rest.as_ref();
 
     if is_websocket_upgrade(&req) {
-        return proxy_upgrade(engine, rest, slug, prefix, local_token, stamp_key, req).await;
+        return proxy_upgrade(engine, rest, slug, prefix, hop, req).await;
     }
 
     let (parts, body) = req.into_parts();
@@ -298,10 +311,14 @@ async fn proxy_upgrade(
     rest: &str,
     slug: &str,
     prefix: &str,
-    local_token: &str,
-    stamp_key: Option<&StampKey>,
+    hop: &Hop<'_>,
     mut req: axum::extract::Request,
 ) -> Response {
+    let Hop {
+        local_token,
+        stamp_key,
+        ..
+    } = *hop;
     if let Some(origin) = foreign_origin(req.headers()) {
         crate::log_legacy!(
             "[Gateway] websocket upgrade to /{}{} refused: it came from {}, and this gateway \
@@ -340,7 +357,11 @@ async fn proxy_upgrade(
     {
         upstream = upstream.header(crate::oauth_callback::HEADER_LOCAL_BROWSER, "1");
     }
-    if let Some(device) = req.extensions().get::<crate::auth::AuthenticatedDevice>() {
+    let device = req
+        .extensions()
+        .get::<crate::auth::AuthenticatedDevice>()
+        .cloned();
+    if let Some(device) = &device {
         for (name, value) in device.forwarded_headers(slug, stamp_key) {
             upstream = upstream.header(name, value);
         }
@@ -391,7 +412,7 @@ async fn proxy_upgrade(
     }
     let upstream_upgrade = hyper::upgrade::on(engine_response);
 
-    tokio::spawn(async move {
+    let splice = tokio::spawn(async move {
         let (client_io, engine_io) = match tokio::try_join!(client_upgrade, upstream_upgrade) {
             Ok(pair) => pair,
             Err(e) => {
@@ -399,19 +420,50 @@ async fn proxy_upgrade(
                 return;
             }
         };
-        let mut client_io = hyper_util::rt::TokioIo::new(client_io);
-        let mut engine_io = hyper_util::rt::TokioIo::new(engine_io);
-        if let Err(e) = tokio::io::copy_bidirectional(&mut client_io, &mut engine_io).await {
-            if e.kind() != std::io::ErrorKind::ConnectionReset
-                && e.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                crate::log_legacy!("[Gateway] websocket relay ended: {}", e);
-            }
-        }
+        splice_websocket(
+            &mut hyper_util::rt::TokioIo::new(client_io),
+            &mut hyper_util::rt::TokioIo::new(engine_io),
+        )
+        .await;
     });
+    if let Some(device) = device {
+        track_websocket(splice, hop.splices, &device.id, None, hop.still_paired);
+    }
 
     out.body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(crate) async fn splice_websocket(
+    client: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    upstream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+) {
+    if let Err(e) = tokio::io::copy_bidirectional(client, upstream).await {
+        if e.kind() != std::io::ErrorKind::ConnectionReset
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            crate::log_legacy!("[Gateway] websocket relay ended: {}", e);
+        }
+    }
+}
+
+pub(crate) fn track_websocket(
+    splice: tokio::task::JoinHandle<()>,
+    splices: &std::sync::Arc<crate::device_splices::DeviceSplices>,
+    device_id: &str,
+    remote_pairing: Option<(&str, &str)>,
+    still_paired: impl FnOnce(&str) -> bool,
+) {
+    let registration = splices.register(
+        device_id,
+        remote_pairing,
+        splice.abort_handle(),
+        still_paired,
+    );
+    tokio::spawn(async move {
+        let _ended = splice.await;
+        drop(registration);
+    });
 }
 
 pub fn starting_page(label: &str) -> Response {
@@ -627,6 +679,23 @@ fn escape_html_text(s: &str) -> String {
 
 #[cfg(test)]
 const TEST_LOCAL_TOKEN: &str = "gateway-own-token";
+
+#[cfg(test)]
+fn always_paired(_: &str) -> bool {
+    true
+}
+
+#[cfg(test)]
+fn test_hop(stamp_key: Option<&StampKey>) -> Hop<'_> {
+    static SPLICES: std::sync::LazyLock<std::sync::Arc<crate::device_splices::DeviceSplices>> =
+        std::sync::LazyLock::new(Default::default);
+    Hop {
+        local_token: TEST_LOCAL_TOKEN,
+        stamp_key,
+        splices: &SPLICES,
+        still_paired: &always_paired,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1042,16 +1111,8 @@ mod proxy_tests {
                 req.extensions_mut()
                     .insert(crate::auth::AuthenticatedLocalProcess);
             }
-            let response = proxy(
-                &target,
-                "dev",
-                "/dev/",
-                DEFAULT_LABEL,
-                TEST_LOCAL_TOKEN,
-                None,
-                req,
-            )
-            .await;
+            let response =
+                proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
             assert_eq!(response.status(), StatusCode::OK);
             let got = captured.lock().await.to_lowercase();
             assert!(!got.contains("\r\norigin:"));
@@ -1088,16 +1149,7 @@ mod proxy_tests {
             .header("accept-language", "en-US")
             .body(Body::empty())
             .unwrap();
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
@@ -1122,8 +1174,7 @@ mod proxy_tests {
             "dev",
             "/dev/",
             DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
+            &test_hop(None),
             request(
                 "GET",
                 "/dev/~cap/6a0b~site-publisher~00/app/x/s.css?v=2",
@@ -1177,16 +1228,7 @@ mod proxy_tests {
             .header("x-forwarded-prefix", "/evil/")
             .body(Body::empty())
             .unwrap();
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
@@ -1209,16 +1251,7 @@ mod proxy_tests {
             .header("x-forwarded-host", "evil.example")
             .body(Body::empty())
             .unwrap();
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
@@ -1242,16 +1275,7 @@ mod proxy_tests {
             builder = builder.header("sec-fetch-site", site);
         }
         let req = builder.body(Body::empty()).unwrap();
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let seen = captured.lock().await;
         seen.to_lowercase()
@@ -1305,16 +1329,7 @@ mod proxy_tests {
     async fn the_gateway_vouches_for_its_own_hop() {
         let (_dir, target, captured) = capturing_upstream().await;
         let req = request("GET", "/dev/api/v1/threads/list", Body::empty());
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
@@ -1339,16 +1354,7 @@ mod proxy_tests {
                 .header(spoofed, "client-forged-secret")
                 .body(Body::empty())
                 .unwrap();
-            let resp = proxy(
-                &target,
-                "dev",
-                "/dev/",
-                DEFAULT_LABEL,
-                TEST_LOCAL_TOKEN,
-                None,
-                req,
-            )
-            .await;
+            let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
             assert_eq!(resp.status(), StatusCode::OK);
             let got = captured.lock().await.to_lowercase();
             assert!(
@@ -1362,16 +1368,7 @@ mod proxy_tests {
     async fn the_hook_socket_token_is_never_injected_on_the_proxy_path() {
         let (_dir, target, captured) = capturing_upstream().await;
         let req = request("GET", "/dev/", Body::empty());
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
@@ -1385,16 +1382,7 @@ mod proxy_tests {
         let (_dir, target, captured) = capturing_upstream().await;
         let mut req = request("GET", "/dev/", Body::empty());
         req.extensions_mut().insert(test_device("device-1"));
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
@@ -1418,16 +1406,7 @@ mod proxy_tests {
             .body(Body::empty())
             .unwrap();
         req.extensions_mut().insert(test_device("device-1"));
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
@@ -1454,16 +1433,7 @@ mod proxy_tests {
             .header("x-lucidos-device-label", "unproven-label")
             .body(Body::empty())
             .unwrap();
-        let resp = proxy(
-            &target,
-            "dev",
-            "/dev/",
-            DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
-            req,
-        )
-        .await;
+        let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let got = captured.lock().await.to_lowercase();
         assert!(
@@ -1493,8 +1463,7 @@ mod proxy_tests {
             "dev",
             "/dev/",
             DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            Some(&key),
+            &test_hop(Some(&key)),
             req,
         )
         .await;
@@ -1522,16 +1491,7 @@ mod proxy_tests {
             if let Some(id) = device {
                 req.extensions_mut().insert(test_device(id));
             }
-            let resp = proxy(
-                &target,
-                "dev",
-                "/dev/",
-                DEFAULT_LABEL,
-                TEST_LOCAL_TOKEN,
-                None,
-                req,
-            )
-            .await;
+            let resp = proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await;
             assert_eq!(resp.status(), StatusCode::OK);
             let got = captured.lock().await.to_lowercase();
             assert_eq!(
@@ -1566,8 +1526,7 @@ mod proxy_tests {
             "dev",
             "/dev/",
             DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            Some(&key),
+            &test_hop(Some(&key)),
             req,
         )
         .await;
@@ -1594,8 +1553,7 @@ mod proxy_tests {
             "dev",
             "/dev/",
             DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
+            &test_hop(None),
             request("GET", "/dev", Body::empty()),
         )
         .await;
@@ -1612,8 +1570,7 @@ mod proxy_tests {
             "dev",
             "/dev/",
             "Running migrations…",
-            TEST_LOCAL_TOKEN,
-            None,
+            &test_hop(None),
             request("GET", "/dev/", Body::empty()),
         )
         .await;
@@ -1645,8 +1602,7 @@ mod proxy_tests {
             "dev",
             "/dev/",
             "Starting engine…",
-            TEST_LOCAL_TOKEN,
-            None,
+            &test_hop(None),
             req,
         )
         .await;
@@ -1694,8 +1650,7 @@ mod proxy_tests {
             "dev",
             "/dev/",
             DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
+            &test_hop(None),
             request("GET", "/dev/api/v1/events", Body::empty()),
         )
         .await;
@@ -1727,8 +1682,7 @@ mod proxy_tests {
             "dev",
             "/dev/",
             DEFAULT_LABEL,
-            TEST_LOCAL_TOKEN,
-            None,
+            &test_hop(None),
             req,
         )
         .await;
@@ -1816,16 +1770,7 @@ mod upgrade_tests {
                 if let Some(id) = device {
                     req.extensions_mut().insert(test_device(id));
                 }
-                proxy(
-                    &target,
-                    "dev",
-                    "/dev/",
-                    DEFAULT_LABEL,
-                    TEST_LOCAL_TOKEN,
-                    None,
-                    req,
-                )
-                .await
+                proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &test_hop(None), req).await
             }
         });
         tokio::spawn(async move {
@@ -1868,6 +1813,83 @@ mod upgrade_tests {
         assert!(got.contains("upgrade: websocket"), "{got}");
         assert!(got.contains("sec-websocket-key:"), "{got}");
         assert!(got.contains("x-forwarded-prefix: /dev/"), "{got}");
+    }
+
+    async fn watched_gateway(
+        target: EngineAddress,
+        splices: Arc<crate::device_splices::DeviceSplices>,
+        paired: Arc<std::sync::atomic::AtomicBool>,
+    ) -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(move |mut req: axum::extract::Request| {
+            let target = target.clone();
+            let splices = splices.clone();
+            let paired = paired.clone();
+            async move {
+                req.extensions_mut().insert(test_device("device-1"));
+                let still_paired = move |_: &str| paired.load(std::sync::atomic::Ordering::SeqCst);
+                let hop = Hop {
+                    local_token: TEST_LOCAL_TOKEN,
+                    stamp_key: None,
+                    splices: &splices,
+                    still_paired: &still_paired,
+                };
+                proxy(&target, "dev", "/dev/", DEFAULT_LABEL, &hop, req).await
+            }
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    async fn closes_soon(client: &mut tokio::net::TcpStream) -> bool {
+        let mut buf = [0u8; 16];
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn revoking_the_device_closes_its_open_splice() {
+        let (_dir, upstream, _captured) = upgrading_upstream().await;
+        let splices = Arc::new(crate::device_splices::DeviceSplices::default());
+        let paired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gw = watched_gateway(upstream, splices.clone(), paired).await;
+        let (head, mut client) = upgrade_through(gw, "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        client.write_all(b"\x82\x03abc").await.unwrap();
+        let mut back = [0u8; 5];
+        client.read_exact(&mut back).await.unwrap();
+        assert_eq!(splices.count("device-1"), 1);
+
+        assert_eq!(splices.abort_device("device-1"), 1);
+        assert!(
+            closes_soon(&mut client).await,
+            "the revoked device's socket closes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoke_inside_the_auth_to_registration_window_still_closes_the_splice() {
+        let (_dir, upstream, _captured) = upgrading_upstream().await;
+        let splices = Arc::new(crate::device_splices::DeviceSplices::default());
+        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gw = watched_gateway(upstream, splices.clone(), revoked).await;
+        let (head, mut client) = upgrade_through(gw, "").await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        assert!(
+            closes_soon(&mut client).await,
+            "a splice for a device revoked after its auth check never stays open"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            splices.count("device-1"),
+            0,
+            "the ended splice leaves the map"
+        );
     }
 
     #[tokio::test]

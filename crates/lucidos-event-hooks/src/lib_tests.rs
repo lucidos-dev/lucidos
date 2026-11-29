@@ -465,3 +465,93 @@ fn plugin_hooks_copy_a_shipped_script_into_the_hashed_folder() {
     let changed = WorkspaceHooks.list_at(&root.join("hooks")).unwrap();
     assert_ne!(changed[0].content_hash().unwrap(), hash);
 }
+
+#[test]
+fn loads_declared_arguments_and_checks_the_choices_script() {
+    let ws = tempfile::tempdir().unwrap();
+    let config = hook_toml(
+        "MessageReceived",
+        "[arguments.ticket]\nlabel = \"Ticket\"\nchoices_script = \"choices.py\"\n",
+    );
+    write_hook(ws.path(), "gate", &config, &["check.py", "choices.py"]);
+    let [HookListing::Valid {
+        definition,
+        content_hash,
+        ..
+    }] = <[HookListing; 1]>::try_from(list(ws.path())).unwrap()
+    else {
+        panic!("expected a valid hook");
+    };
+    assert_eq!(definition.arguments["ticket"].label, "Ticket");
+    assert_eq!(
+        definition.arguments["ticket"].choices_script.as_deref(),
+        Some("choices.py")
+    );
+
+    std::fs::write(hooks_root(ws.path()).join("gate/choices.py"), "# changed\n").unwrap();
+    let [changed] = <[HookListing; 1]>::try_from(list(ws.path())).unwrap();
+    assert_ne!(changed.content_hash(), Some(content_hash.as_str()));
+    std::fs::remove_file(hooks_root(ws.path()).join("gate/choices.py")).unwrap();
+    assert!(only_problems(ws.path())
+        .join(" ")
+        .contains("arguments.ticket"));
+}
+
+#[test]
+fn rejects_invalid_argument_names_and_blank_labels() {
+    let ws = tempfile::tempdir().unwrap();
+    write_hook(
+        ws.path(),
+        "gate",
+        &hook_toml(
+            "MessageReceived",
+            "[arguments.Bad_Name]\nlabel = \" \"\nchoices_script = \"choices.py\"\n",
+        ),
+        &["check.py", "choices.py"],
+    );
+    let problems = only_problems(ws.path()).join(" ");
+    assert!(problems.contains("kebab-case"), "{problems}");
+    assert!(problems.contains("label"), "{problems}");
+}
+
+#[test]
+fn software_factory_archive_bundles_both_shadow_hooks() {
+    use lucidos_core::core::event_hooks::{APPLY_CHECK_EVENT, PROPOSAL_CHECK_EVENT};
+    use lucidos_core::core::plugins::validate_tree;
+
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/software-factory-plan-rule");
+    let staging = tempfile::tempdir().unwrap();
+    let root = staging.path();
+    for file in [
+        "manifest.toml",
+        "hooks/software-factory-plan-apply/hook.toml",
+        "hooks/software-factory-plan-proposal/hook.toml",
+        "scripts/plan_rule.py",
+    ] {
+        let target = root.join(file);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(source.join(file), target).unwrap();
+    }
+    let (manifest, mut files) = validate_tree(root).unwrap();
+    assert_eq!(manifest.id, "software-factory-plan-rule");
+    WorkspaceHooks
+        .bundle_plugin_scripts(root, &mut files)
+        .unwrap();
+    let hooks = WorkspaceHooks.list_at(&root.join(HOOKS_DIR)).unwrap();
+    let events: Vec<_> = hooks
+        .into_iter()
+        .map(|hook| match hook {
+            HookListing::Valid { definition, .. } => definition.event_type,
+            invalid => panic!("{invalid:?}"),
+        })
+        .collect();
+    assert_eq!(events, [APPLY_CHECK_EVENT, PROPOSAL_CHECK_EVENT]);
+    assert_eq!(
+        files
+            .iter()
+            .filter(|file| file.data_relative.ends_with("/scripts/plan_rule.py"))
+            .count(),
+        2
+    );
+}

@@ -9,7 +9,7 @@ import { isMobile } from '../../utils/viewport';
 import { panelOverlay, showToast } from '../store';
 type Navigation = Parameters<typeof import('./navigation-request')['handleNavigationRequest']>[0];
 
-export function navigateToNewChat(nav: Navigation, source?: string) {
+export function navigateToNewChat(nav: Navigation, source?: string, signal?: AbortSignal) {
   if (isMobile()) {
     panelOverlay.value = null;
   } else {
@@ -20,8 +20,10 @@ export function navigateToNewChat(nav: Navigation, source?: string) {
   if (typeof nav.prompt === 'string' && nav.prompt.length > 0) {
     updateCompose(id, { text: nav.prompt });
   }
-  requestAnimationFrame(() => focusPromptNow());
-  return prefillNewChatDestination(id, nav, source);
+  requestAnimationFrame(() => {
+    if (!signal?.aborted) focusPromptNow();
+  });
+  return prefillNewChatDestination(id, nav, source, signal);
 }
 
 export function navigateToUrl(nav: Navigation, source?: string): void {

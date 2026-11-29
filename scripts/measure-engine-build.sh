@@ -196,6 +196,10 @@ probe_file() {
     local paths
     paths="$(git ls-files "crates/lucidos-*/$tail")" || return
     if [ "$tail" = "src/runtime/mod.rs" ]; then
+        if printf '%s\n' "$paths" | grep -qx 'crates/lucidos-runtime/src/runtime/mod.rs'; then
+            printf 'crates/lucidos-runtime/src/runtime/mod.rs\n'
+            return
+        fi
         # The API crate also carries a test-only runtime shim.
         printf '%s\n' "$paths" | while IFS= read -r candidate; do
             if [ -f "$candidate" ] && ! grep -q '^#!\[cfg(test)\]' "$candidate"; then

@@ -1,7 +1,3 @@
-//! A model that is down gets a few calls, not one per owed scope. The waits
-//! here are tens of milliseconds, so the tests run on real time: paused time
-//! would jump the database pool's own timeouts.
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,11 +19,8 @@ use crate::engine::thread_events::EventChannel;
 use crate::llm::provider::{LlmProvider, LlmResponse, Message};
 use crate::test_support::{setup_test_db, teardown_test_db};
 
-/// A model that fails every call while `down`, and answers like
-/// [`EchoProvider`] after.
 struct FlakyProvider {
     down: AtomicBool,
-    /// What a call fails with while `down`.
     error: &'static str,
     calls: AtomicUsize,
     echo: EchoProvider,
@@ -89,8 +82,6 @@ impl LlmProvider for FlakyProvider {
     }
 }
 
-/// A model that always answers with nothing, so every node fails while the
-/// provider is fine.
 struct SilentProvider;
 
 #[async_trait::async_trait]
@@ -112,8 +103,6 @@ impl LlmProvider for SilentProvider {
     }
 }
 
-/// A compactor model the test can switch, and the notices it was asked to
-/// send.
 struct SwitchDeps {
     route: Mutex<(String, Arc<dyn LlmProvider>)>,
     flex: bool,
@@ -125,7 +114,6 @@ impl SwitchDeps {
         Self::with_flex(model, provider, false)
     }
 
-    /// A route that serves the model on the Flex tier.
     fn on_flex(model: &str, provider: Arc<dyn LlmProvider>) -> Arc<Self> {
         Self::with_flex(model, provider, true)
     }
@@ -183,7 +171,6 @@ fn waits(first_ms: u64, longest_ms: u64) -> Waits {
     )
 }
 
-/// Until `ready` holds, or fail after `limit`.
 async fn until(limit: Duration, what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + limit;
     while !ready() {
@@ -196,7 +183,6 @@ fn failing_model(c: &Compactor) -> Option<String> {
     c.backfill_progress().and_then(|p| p.failing_model)
 }
 
-/// The compactor, owed `threads` scopes of one long message each, on `deps`.
 async fn compactor_owing(
     pool: &sqlx::PgPool,
     bus: &EventBus,
@@ -221,9 +207,6 @@ async fn compactor_owing(
     compactor_with_waits(pool, bus, deps, waits)
 }
 
-/// Far more scopes are owed than workers take at once, and the model fails
-/// every call. Once the breaker opens, workers park on their nodes. The calls
-/// stop at about one wave, then one probe per wait.
 #[tokio::test]
 async fn a_dead_model_gets_a_wave_of_calls_and_then_one_probe_per_wait() {
     let provider = FlakyProvider::down();
@@ -238,10 +221,6 @@ async fn a_dead_model_gets_a_wave_of_calls_and_then_one_probe_per_wait() {
     );
 }
 
-/// A Flex route that refuses for capacity while down. Each node spends its
-/// Flex tries before the trip, so no wave bound holds here. The probe asks
-/// for the standard tier, so a refusal still backs off rather than handing
-/// the probe to the next node at once.
 #[tokio::test]
 async fn a_flex_route_that_is_down_still_gets_one_probe_per_wait() {
     let provider = FlakyProvider::failing_with(true, "503 Service Unavailable: overloaded");
@@ -254,8 +233,6 @@ async fn a_flex_route_that_is_down_still_gets_one_probe_per_wait() {
 
 const SCOPES: usize = 300;
 
-/// Run [`SCOPES`] owed scopes on a dead model, and return the calls that went
-/// out before the breaker held them back.
 async fn calls_after_the_trip_are_one_probe_per_wait(
     provider: Arc<FlakyProvider>,
     deps: Arc<SwitchDeps>,
@@ -284,7 +261,6 @@ async fn calls_after_the_trip_are_one_probe_per_wait(
     wave
 }
 
-/// The first answer closes the breaker, and the build finishes.
 #[tokio::test]
 async fn a_recovered_model_closes_the_breaker_and_the_build_finishes() {
     let (pool, db_name) = setup_test_db().await;
@@ -327,8 +303,6 @@ async fn a_recovered_model_closes_the_breaker_and_the_build_finishes() {
     teardown_test_db(&db_name).await;
 }
 
-/// A switch to Classic pauses the compactor. Nodes parked on the breaker stop
-/// then, rather than probing the dead model for as long as it stays down.
 #[tokio::test]
 async fn a_pause_stops_the_nodes_parked_on_the_breaker() {
     let (pool, db_name) = setup_test_db().await;
@@ -343,7 +317,6 @@ async fn a_pause_stops_the_nodes_parked_on_the_breaker() {
     })
     .await;
     c.pause();
-    // Calls already out may still finish.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let at_pause = provider.calls();
     tokio::time::sleep(Duration::from_millis(1_000)).await;
@@ -355,9 +328,6 @@ async fn a_pause_stops_the_nodes_parked_on_the_breaker() {
     teardown_test_db(&db_name).await;
 }
 
-/// With no model preference, the default follows the configured providers,
-/// and a change there announces no preference. The probe looks at the model
-/// again, so the parked nodes go on to the new default.
 #[tokio::test]
 async fn a_moved_default_model_releases_the_parked_nodes_at_the_probe() {
     let (pool, db_name) = setup_test_db().await;
@@ -395,8 +365,6 @@ async fn a_moved_default_model_releases_the_parked_nodes_at_the_probe() {
     teardown_test_db(&db_name).await;
 }
 
-/// Picking another model releases the parked nodes at once, with no wait for
-/// the old model's probe. The wait here would outlast the test.
 #[tokio::test]
 async fn a_model_change_releases_the_parked_nodes_onto_the_new_model() {
     let (pool, db_name) = setup_test_db().await;
@@ -435,15 +403,12 @@ async fn a_model_change_releases_the_parked_nodes_onto_the_new_model() {
     teardown_test_db(&db_name).await;
 }
 
-/// One notice per outage, sent when the wait reaches its cap, and a close
-/// re-arms it.
 #[tokio::test]
 async fn an_outage_sends_one_notice_and_a_recovery_re_arms_it() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let provider = FlakyProvider::down();
     let deps = SwitchDeps::on(COMPACTOR_MODEL, provider.clone());
-    // Enough nodes to outlast the trip and the probes up to the cap.
     let c = compactor_owing(&pool, &bus, 12, deps.clone(), waits(20, 80)).await;
 
     for outage in 1..=2 {
@@ -465,9 +430,6 @@ async fn an_outage_sends_one_notice_and_a_recovery_re_arms_it() {
             .await
             .expect("the drain finishes once the model answers")
             .unwrap();
-        // Nodes that failed before the trip left their scopes incomplete.
-        // Seeding again builds them, and the next outage starts on a clean
-        // tree.
         run_to_rest(&c).await;
         sqlx::query("DELETE FROM summary_tree_nodes")
             .execute(&pool)
@@ -481,8 +443,6 @@ async fn an_outage_sends_one_notice_and_a_recovery_re_arms_it() {
     teardown_test_db(&db_name).await;
 }
 
-/// A node that fails among working ones holds up its own scope only: the
-/// breaker stays closed, and nothing waits for it.
 #[tokio::test]
 async fn a_failing_node_among_working_ones_never_opens_the_breaker() {
     let (pool, db_name) = setup_test_db().await;
@@ -501,7 +461,6 @@ async fn a_failing_node_among_working_ones_never_opens_the_breaker() {
     )
     .await;
     age_events(&pool).await;
-    // The real waits: a breaker that opened would hold the drain for 10 s.
     let deps = SwitchDeps::on(COMPACTOR_MODEL, Arc::new(EchoProvider::new()));
     let c = compactor_with_waits(&pool, &bus, deps, Waits::default());
 
@@ -514,8 +473,6 @@ async fn a_failing_node_among_working_ones_never_opens_the_breaker() {
     teardown_test_db(&db_name).await;
 }
 
-/// An empty answer means the provider is up, so a build of empty answers
-/// fails node by node and never opens the breaker.
 #[tokio::test]
 async fn empty_answers_never_open_the_breaker() {
     let (pool, db_name) = setup_test_db().await;

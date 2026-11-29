@@ -176,7 +176,10 @@ fn a_run_whose_client_stopped_beating_is_dropped() {
     relay.request(Some("1.1.0"), t0).unwrap();
     relay.heartbeat(beat("1.0.0", None), t0);
     let later = t0 + ATTACHED_WITHIN;
-    assert_eq!(relay.snapshot(later)["request"], Value::Null);
+    assert_eq!(
+        relay.snapshot(later),
+        json!({ "client": null, "request": null })
+    );
 }
 
 #[test]
@@ -188,6 +191,34 @@ fn ticket_ids_never_repeat() {
     relay.heartbeat(beat_with(&first.id, json!({ "phase": "cancelled" })), now);
     let second = relay.request(Some("1.1.0"), now).unwrap();
     assert_ne!(first.id, second.id);
+}
+
+#[test]
+fn an_old_boots_frames_cannot_finish_the_new_boots_first_ticket() {
+    let now = Instant::now();
+    let old_relay = UpdateRelay {
+        boot: 1,
+        ..UpdateRelay::default()
+    };
+    old_relay.heartbeat(beat("1.0.0", None), now);
+    let old_ticket = old_relay.request(Some("1.1.0"), now).unwrap();
+
+    let relay = UpdateRelay {
+        boot: 2,
+        ..UpdateRelay::default()
+    };
+    relay.heartbeat(beat("1.0.0", None), now);
+    let current_ticket = relay.request(Some("1.1.0"), now).unwrap();
+    assert_eq!(
+        relay.heartbeat(beat("1.0.0", None), now),
+        Some(current_ticket)
+    );
+    relay.heartbeat(
+        beat_with(&old_ticket.id, json!({ "phase": "cancelled" })),
+        now,
+    );
+    assert_eq!(relay.snapshot(now)["request"]["state"], "running");
+    assert_eq!(relay.snapshot(now)["request"]["progress"], Value::Null);
 }
 
 #[test]

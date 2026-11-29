@@ -34,12 +34,15 @@ uses the browser's own device for that workspace. From the desktop client, that
 can differ from the shell it left.
 
 `set()` refuses any key the Lucidos Agent may not write, such as
-`command_guard`, `max_tool_calls`, `network_bind`, `local_base_url` or
+`command_guard`, `max_tool_calls`, `local_base_url` or
 `model_permission_answer`. Those are security settings the user changes in
 Settings. It also refuses the keys
 that choose what a coding-agent session spawns (`coding_agent_claude_path`,
-`coding_agent_codex_path`, `coding_agent_claude_permission_mode`), and
+`coding_agent_codex_path`, `coding_agent_pi_path`, `coding_agent_claude_permission_mode`), and
 `opencode_free_enabled`, which sends chat to an anonymous third-party relay.
+
+The generated preference catalog includes `intelligence_ladder_pi` as an
+owner-managed key. Use the intelligence ladder commands to request edits.
 
 Engine bookkeeping, such as the last backup's outcome in `backup_last_run`, is
 not a setting: `get()` leaves it out, and `set()` refuses it.
@@ -67,6 +70,7 @@ See `preferences.md` for coding-agent model and effort defaults.
 | `autocorrect` | `true`, `false` | Whether text fields autocorrect on this device. Unset, on everywhere. `sdk.js` applies it to your fields (§ Text fields and autocorrect, under Setup) |
 | `motion` | `system`, `reduce`, `full` | Whether this device reduces motion. `system` (the default) follows the OS. Read it as `data-motion` on `<html>` (§ Reduced motion, under Setup) |
 | `theme-effects` | `system`, `reduce`, `full` | Whether this device shows a theme's part shadows, filters and scanlines. `system` (the default) drops them when the OS asks for more contrast or less transparency. Read it as `data-theme-effects` on `<html>` (§ Theme parts, under Setup) |
+| `webhook_public_url` | HTTPS base URL with an optional path prefix | Public route to the hook socket. Omit the device ID when setting this workspace preference. |
 
 ## lucidos.priceTable: Model Prices
 
@@ -129,6 +133,8 @@ const card = cards.filter(c => !c.from || c.from <= today).at(-1);
 ```
 
 ## lucidos.storage: Per-Device App State
+
+Frontend previews isolate browser storage with the host-owned `preview:` prefix. App code keeps the same storage keys; never add that prefix yourself.
 
 ```ts
 lucidos.storage.local: AppStore    // kept across reloads, on this device
@@ -230,12 +236,13 @@ type NavigateTarget =
 
 // Settings sub-section for `target: 'settings'`. No category is platform-gated,
 // so none is withheld from a caller with no platform signal. `system` opens the
-// list of System pages; `system-overview` is the one holding versions. Three pages
+// list of System pages; `system-overview` is the one holding versions. `updates`
+// holds updates and installs. Three pages
 // are absent because nothing has asked to link them: `webhooks`, `event-hooks`
 // and `communication-surfaces`.
 type SettingsViewTarget =
   | 'providers' | 'models' | 'intelligence' | 'permissions' | 'mcp' | 'coding-agents' | 'accounts' | 'locale' | 'marketplaces'
-  | 'access' | 'devices' | 'users' | 'system' | 'appearance' | 'keyboard-shortcuts'
+  | 'access' | 'devices' | 'users' | 'updates' | 'system' | 'appearance' | 'keyboard-shortcuts'
   | 'system-overview' | 'release-notices' | 'whats-new'
   | 'thread-queue' | 'backup' | 'memory' | 'disk-usage' | 'environment-variables' | 'debugging';
 
@@ -258,7 +265,7 @@ interface NavigateUi {
   /** Only with `target: 'new-chat'`: the compose text to prefill. */
   prompt?: string;
   /** Only with `target: 'new-chat'`: the coding agent backend to preselect. */
-  coding_agent?: 'claude-code' | 'codex';
+  coding_agent?: 'claude-code' | 'codex' | 'pi';
   /** Only with `target: 'new-chat'`: the coding target to preselect. A registered
    *  repository (name or id) or `data/apps/<id>`. */
   folder?: string;

@@ -138,7 +138,6 @@ defined, so a fallback is dead noise at best:
 | `--duration-fast` | `0.15s` | | `--icon-size-lg` | `1.25rem` (20px) |
 | `--duration-normal` | `0.2s` | | `--duration-slow` | `0.3s` |
 | `--duration-emphasis` | `0.5s` | | `--duration-scale` | `1`, or `0.001` under reduced motion |
-| `--spinner-weight` | `0.125rem` (2px), the `.mini-spinner` ring | | | |
 
 Each `--duration-*` above is its listed value times `--duration-scale`, which is
 `1` inside an app. The host's debugging slider for its own copy never reaches

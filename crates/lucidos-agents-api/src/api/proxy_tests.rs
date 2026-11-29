@@ -3729,7 +3729,6 @@ async fn engine_router(engine: &Arc<crate::engine::LucidosEngine>, pool: &sqlx::
         engine.workspace_path().to_path_buf(),
         Arc::new(tokio::sync::Mutex::new(scheduler)),
         chrono::Utc::now(),
-        &crate::net_config::BindChoice::Loopback,
         Arc::new(crate::api::hooks::NoEventHooks),
     )
 }

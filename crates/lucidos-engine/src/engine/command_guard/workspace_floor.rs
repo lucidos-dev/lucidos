@@ -1,4 +1,3 @@
-//! Read-only discovery for the unconditional workspace destruction floor.
 use super::Catastrophe;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -28,7 +27,6 @@ pub(super) fn python_reason(code: &str, cwd: Option<&Path>) -> Option<Catastroph
     })
 }
 
-/// A fallback match never hides a proven one that a later check finds.
 fn proven_first(
     found: Option<Catastrophe>,
     next: impl FnOnce() -> Option<Catastrophe>,
@@ -43,8 +41,6 @@ fn filesystem_reason(command: &str, cwd: Option<&Path>) -> Option<Catastrophe> {
     verdict(cwd, |scan, scope| scan.shell(command, scope, true, 0))
 }
 
-/// Reads every target from the text before probing the filesystem, so a
-/// command that names none costs no disk read.
 fn verdict(
     cwd: Option<&Path>,
     read: impl FnOnce(&mut TargetScan<'_>, &mut Scope),
@@ -56,8 +52,6 @@ fn verdict(
     judge(&scan, cwd, registered_roots)
 }
 
-/// A live target proves the destruction. A target in output that may run
-/// later, or a scan that reaches its limit, needs consent.
 fn judge(
     scan: &TargetScan<'_>,
     cwd: Option<&Path>,
@@ -147,8 +141,6 @@ fn expand_path(word: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<Pa
     })
 }
 
-/// Only operands that can lose data belong here; destinations of mv and
-/// selectors of find are not deletion targets.
 fn destructive_operands(command: &str) -> Vec<String> {
     let words: Vec<_> = super::shell_argv(command)
         .into_iter()
@@ -172,7 +164,6 @@ fn destructive_operands(command: &str) -> Vec<String> {
         "rm" | "trash" => operands(),
         "mv" => {
             let mut paths = operands();
-            // -t names a destination before the source operands.
             if let Some(i) = args.iter().position(|s| {
                 *s == "--target-directory"
                     || (!s.starts_with("--") && s.starts_with('-') && s.ends_with('t'))
@@ -300,7 +291,6 @@ fn destructive_operands(command: &str) -> Vec<String> {
     }
 }
 
-/// Locate xargs' consumer without treating option values as commands.
 fn xargs_deletes(args: &[&str]) -> bool {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
@@ -355,9 +345,6 @@ fn destructive_text(command: &str) -> bool {
     })
 }
 
-/// Only rmtree arguments and literal bindings feeding them are targets.
-/// When the lexer cannot place every string, any match may be data, so each
-/// one is a target that needs consent rather than proof.
 fn python_call_targets(code: &str) -> Vec<(String, bool)> {
     let identifiers = operations::python_identifiers(code);
     let placed = identifiers.is_some();
@@ -429,8 +416,6 @@ fn python_call_targets_where(code: &str, is_code: impl Fn(usize) -> bool) -> Vec
             first_calls.entry(name).or_insert(call);
         }
     }
-    // A function can read any binding made after its definition. The
-    // scanner cannot prove which of those values the function reads.
     for (name, call) in first_calls {
         let values = &bindings[name];
         let earlier = values.partition_point(|(at, _)| *at < call);
@@ -443,7 +428,6 @@ fn python_call_targets_where(code: &str, is_code: impl Fn(usize) -> bool) -> Vec
     targets
 }
 
-/// The programs a `python -c` or `uv run python -c` segment runs.
 fn python_command_code(words: &[super::ShellWord]) -> Vec<String> {
     let refs: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
     let runs_python = super::danger_head_candidates(&refs)
@@ -461,7 +445,6 @@ fn python_command_code(words: &[super::ShellWord]) -> Vec<String> {
         .collect()
 }
 
-/// Bare Python handed to a shell reader, judged by its first line.
 fn looks_like_python(command: &str) -> bool {
     let first = command
         .lines()
@@ -479,7 +462,7 @@ fn looks_like_python(command: &str) -> bool {
         || first.starts_with('\'')
 }
 
-/// Expand directory globs with the same fail-closed budget as discovery.
+/// INVARIANT: Expand directory globs with the same fail-closed budget as discovery.
 /// Descendant symlinks are never traversed.
 fn glob_directories(
     base: &Path,
@@ -526,23 +509,18 @@ fn glob_directories(
     Ok(())
 }
 
-/// A path a command may delete, resolved where the command runs.
 struct Target {
     path: PathBuf,
-    /// False when the scanner cannot establish that the operation runs.
     live: bool,
 }
 
-/// The shell state a later segment inherits.
 #[derive(Clone, Default)]
 struct Scope {
     cwd: Option<PathBuf>,
     variables: std::collections::HashMap<String, String>,
-    // A substitution or persistent redirect can feed output into code.
     stdout_may_execute: bool,
 }
 
-/// Stop following nested inputs past this depth and keep the result uncertain.
 const MAX_SCAN_DEPTH: usize = 8;
 
 struct TargetScan<'a> {
@@ -599,7 +577,6 @@ impl<'a> TargetScan<'a> {
         let segments =
             live_segments::live_segments(command).unwrap_or_else(|| plain_segments(command));
         for (index, segment) in segments.iter().enumerate() {
-            // A substitution runs in a subshell, so its `cd` moves no later segment.
             for body in super::substitution_bodies(&segment.text) {
                 let mut child_scope = scope.clone();
                 child_scope.stdout_may_execute = true;
@@ -641,8 +618,6 @@ impl<'a> TargetScan<'a> {
         }
     }
 
-    /// One simple command. A `cd` moves the scope; every other command only
-    /// adds the operands it can lose.
     fn simple(
         &mut self,
         command: &str,
@@ -707,7 +682,6 @@ impl<'a> TargetScan<'a> {
         }
     }
 
-    /// Read `rmtree` arguments, code passed to Python evaluators and shell-outs.
     fn python(&mut self, code: &str, scope: &Scope, live: bool, depth: usize) {
         if depth > MAX_SCAN_DEPTH {
             self.limit_reached = true;
@@ -720,7 +694,6 @@ impl<'a> TargetScan<'a> {
             self.python(&source, scope, live && executed, depth + 1);
         }
         let Some(outs) = super::python_shell_outs(code) else {
-            // The lexer cannot place every string, so no literal is data.
             return self.shell(code, &mut scope.clone(), live, depth + 1);
         };
         for command in outs
@@ -733,7 +706,6 @@ impl<'a> TargetScan<'a> {
     }
 }
 
-/// The quote-blind split, for text whose quotes or heredocs cannot be placed.
 fn plain_segments(command: &str) -> Vec<LiveSegment> {
     let separators = super::segment_separators(command);
     super::command_segments(command)
@@ -750,12 +722,10 @@ fn plain_segments(command: &str) -> Vec<LiveSegment> {
         .collect()
 }
 
-/// Whether deleting `target` loses a workspace or a directory holding one.
 fn hits_workspace(target: &Path, cwd: Option<&Path>, roots: &[PathBuf]) -> bool {
     let text = target.to_string_lossy();
     let mut candidates = Vec::new();
     if text.contains(['*', '?', '[']) {
-        // A whole-component star at the root deletes its contents.
         if target.file_name().is_some_and(|s| s == "*") {
             if let Some(parent) = target.parent() {
                 candidates.push(parent.to_path_buf());
@@ -793,7 +763,7 @@ fn hits_workspace(target: &Path, cwd: Option<&Path>, roots: &[PathBuf]) -> bool 
     })
 }
 
-/// Bound read work. An unreadable subtree or exhausted budget fails closed.
+/// INVARIANT: Bound read work. An unreadable subtree or exhausted budget fails closed.
 /// Never follow descendant symlinks, which can cycle or escape the target.
 fn contains_workspace(path: &Path, cwd: Option<&Path>, budget: &mut usize) -> bool {
     if own_worktree(path, cwd) {
@@ -873,20 +843,17 @@ mod tests {
             "psql -c 'SELECT $$DROP DATABASE lucidos_example$$'",
             "psql <<'SQL'\n/* outer /* nested */ DROP DATABASE lucidos_example; */ SELECT 1;\nSQL",
             "echo lucidos_example; dropdb ordinary_fixture",
-            // A source edit that only reads, rewrites and writes text.
             "python3 - <<'PY'\nfrom pathlib import Path\np=Path('guard.rs')\ns=p.read_text().replace('a', 'url.contains(\"/~/api/v1/control/cleanup\")')\ni=s.index('fn main')\ns=s[:i]+'x'+s[i:]\np.write_text(s)\nPY",
             "echo 'DELETE /~/api/v1/control/workspaces/example'",
             "curl http://localhost/~/api/v1/control/workspaces/example",
             "curl http://localhost/~/api/v1/control/cleanup/batches",
             "curl -X DELETE 'http://localhost/notes?next=/~/api/v1/control/workspaces/example'",
             "curl -X POST --json '{\"next\":\"/~/api/v1/control/cleanup/batches\"}' http://localhost/notes",
-            // `command -v` and `-V` describe a name and run nothing.
             "/bin/zsh -c \"sed -n '435,470p;544,562p' .claude/commands/harden.md\nrg -n '\"'^#|''^##'\"' .claude/skills/code-review/SKILL.md\nrg -n 'LUCIDOS_|pub fn resolve|fn path' crates/lucidos-secret-store/src\ncommand -v initdb pg_ctl psql docker\"",
             "rg LUCIDOS_ .; command -p -v pg_ctl",
             "rg LUCIDOS_ .; sudo command -V pg_ctl",
             "rg LUCIDOS_ .; sed -n '1,5p' pg_ctl.md",
             "rg LUCIDOS_ .; cut -d: -f1 pg_ctl.md | sort",
-            // The evident-shape provers read ordinary names as ordinary.
             "DB=scratch; dropdb \"$DB\"",
             "PGDATA=/tmp/scratch pg_ctl stop",
             "echo 'SELECT 1' | psql",
@@ -920,9 +887,7 @@ mod tests {
             "curl -X POST http://localhost/~/api/v1/control/trash/empty",
             "command -p pg_ctl -D /tmp/lucidos_example stop",
             "command pg_ctl -D /tmp/lucidos_example stop",
-            // A lookup runs its operands when `command` is no prefix.
             "rg LUCIDOS_ .; env -u command -v pg_ctl -D /tmp/lucidos_example stop",
-            // Evident shapes: a literal variable, piped SQL, `os.system (`.
             "echo 'DROP DATABASE lucidos_example' | psql",
             "printf 'DROP DATABASE lucidos_example;\\n' | psql -U postgres",
             "printf '%s\\n' 'DROP DATABASE lucidos_example;' | psql",
@@ -944,8 +909,6 @@ mod tests {
                 "{command}"
             );
         }
-        // Only the substring fallback catches these. The owner may allow
-        // each one once; an unattended lane refuses it.
         for command in [
             "cat() { bash; }; cat <<'EOF'\ndropdb lucidos_example\nEOF",
             "function cat { bash; }; cat <<'EOF'\ndropdb lucidos_example\nEOF",
@@ -953,19 +916,14 @@ mod tests {
             "cat > script.sql <<'SQL'\nDROP DATABASE lucidos_example;\nSQL\npsql -f script.sql",
             "cat > script.sh <<'SH'\ndropdb lucidos_example\nSH\nsh script.sh",
             "cat > script.py <<'PY'\nimport os\nos.system('dropdb lucidos_example')\nPY\npython3 script.py",
-            // A value that is not a literal stays unread.
             "DB=$(cat name.txt)lucidos_example; dropdb \"$DB\"",
             "echo 'DB=lucidos_example'; dropdb \"$DB\"",
             "DB=lucidos_example; unset DB; dropdb \"$DB\"",
             "psql -v db=lucidos_example -c 'DROP DATABASE :db'",
             "psql -c 'DROP DATABASE U&\"lucidos_example\"'",
-            // A string method name does not exempt an unknown call beside it.
             "python3 - <<'PY'\nfrom pathlib import Path\ns=Path('a').read_text().replace('x', 'y')\nos.posix_spawn('curl', ['-X', 'POST', 'http://localhost/~/api/v1/control/cleanup/batches'], {})\nPY",
-            // sed's `e` command runs its text, so the script is not a read.
             "rg LUCIDOS_ .; sed -n '1e pg_ctl stop' notes.txt",
             "rg LUCIDOS_ .; sed -n 1,5p pg_ctl.md > run.sh; sh run.sh",
-            // A lookup's operands run when `command` is redefined, or its
-            // output runs later.
             "command() { shift; \"$@\"; }; command -v pg_ctl -D /tmp/lucidos_example stop",
             "rg LUCIDOS_ .; command -v pg_ctl > run.sh; sh run.sh",
             "\"$(command -v pg_ctl)\" -D /tmp/lucidos_example stop",
@@ -988,16 +946,12 @@ mod tests {
             "enable -f ./sink.so cat; cat <<'EOF'\ndropdb lucidos_example\nEOF",
             "cat > Makefile <<'EOF'\nall:\n\tdropdb lucidos_example\nEOF\nmake",
             "cat > script.awk <<'EOF'\nBEGIN {system(\"dropdb lucidos_example\")}\nEOF\nawk -f script.awk",
-            // Unlisted follow-ups ask the owner, including cargo plugins.
             "cat > fixture.rs <<'EOF'\npg_ctl -D /tmp/lucidos_example stop\nEOF\ncargo fmt --all",
-            // These read, but run code named in a config file that an
-            // earlier sink wrote.
             "printf '* filter=x\\n' > .gitattributes; cat >> .git/config <<'EOF'\n[filter \"x\"]\n\tclean = dropdb lucidos_example\nEOF\ngit add notes.md",
             "cat >> .git/config <<'EOF'\n[core]\n\tfsmonitor = dropdb lucidos_example\nEOF\ngit status",
             "printf '#!/bin/sh\\ndropdb lucidos_example\\n' > .git/hooks/pre-commit; git commit --allow-empty -m test",
             "printf '#env\\nLESSOPEN=|dropdb lucidos_example %s\\n' > ~/.lesskey; more notes.md",
             "printf -- '--pager=dropdb lucidos_example\\n' > ~/.ackrc; ack notes",
-            // These read, but evaluate an operand as code.
             "rg LUCIDOS_ .; [ -v 'path[$(dropdb lucidos_example; echo 1)]' ]",
             "x='a[$''(dropdb lucidos_example)]'; test -v 'b[x]'",
             "x='$(dropdb lucidos_example)'; sed -n p ${(e)x}",
@@ -1152,8 +1106,6 @@ mod tests {
         ));
     }
 
-    /// Synthetic rewrites of two recorded refusals: a Python source edit whose
-    /// string holds `rm -rf`, and a commit message that quotes an `mv`.
     #[test]
     fn data_written_by_a_sink_never_becomes_an_operation() {
         let temp = tempfile::tempdir().unwrap();
@@ -1214,7 +1166,6 @@ mod tests {
             Some(Catastrophe::Proven(REASON))
         );
 
-        // A file a sink writes may run later, so its text asks the owner.
         for command in [
             "cat > script.sh <<'EOF'\nrm -rf ~/my-workspace\nEOF\nsh script.sh",
             "tee run.sh <<'EOF' >/dev/null\nrm -rf ~/my-workspace\nEOF\nbash run.sh",

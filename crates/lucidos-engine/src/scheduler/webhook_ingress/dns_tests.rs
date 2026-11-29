@@ -1,24 +1,15 @@
-//! Tests for public resolution.
-//!
-//! The first one is the property the whole feature rests on: a tailnet address
-//! is never probed as if it were the public path.
-
 use super::*;
 
 fn ip(s: &str) -> IpAddr {
     s.parse().expect("test address parses")
 }
 
-/// The addresses a readable answer carries.
 fn answered(body: &str, record_type: u16) -> Vec<IpAddr> {
     addresses_from_doh(body, record_type).expect("the resolver answered")
 }
 
 #[test]
 fn a_tailnet_address_is_never_probed_as_the_public_path() {
-    // MagicDNS answers this node's own hostname with its 100.x address, so a
-    // system lookup would send the probe down the internal path. It would pass
-    // while every public relay was dead.
     for tailnet in [
         "100.64.0.1",
         "100.101.102.103",
@@ -31,8 +22,6 @@ fn a_tailnet_address_is_never_probed_as_the_public_path() {
         );
     }
 
-    // The same rule applied to a real DoH answer: only the public record
-    // survives.
     let body = r#"{"Status":0,"Answer":[
         {"name":"node.tailnet.ts.net.","type":1,"TTL":60,"data":"100.101.102.103"},
         {"name":"node.tailnet.ts.net.","type":1,"TTL":60,"data":"203.0.113.7"}
@@ -42,8 +31,6 @@ fn a_tailnet_address_is_never_probed_as_the_public_path() {
 
 #[test]
 fn the_resolvers_are_addressed_by_ip_so_nothing_bootstraps_through_the_system() {
-    // A hostname here would need the system resolver to find the resolver,
-    // which is the dependency this design removes.
     for endpoint in DOH_ENDPOINTS {
         let authority = endpoint
             .trim_start_matches("https://")
@@ -88,8 +75,6 @@ fn a_public_address_of_either_family_survives() {
 
 #[test]
 fn only_the_record_type_that_was_asked_for_comes_back() {
-    // A CNAME rides along in the same answer, and an A record answers an AAAA
-    // query when the chain crosses families.
     let body = r#"{"Status":0,"Answer":[
         {"name":"hooks.example.com.","type":5,"TTL":60,"data":"node.tailnet.ts.net."},
         {"name":"node.tailnet.ts.net.","type":1,"TTL":60,"data":"203.0.113.7"},
@@ -101,8 +86,6 @@ fn only_the_record_type_that_was_asked_for_comes_back() {
 
 #[test]
 fn every_public_address_is_kept_because_one_probe_is_not_enough() {
-    // Three A records, all of which have to be probed. One request to the
-    // hostname would have reached exactly one of them.
     let body = r#"{"Status":0,"Answer":[
         {"name":"node.tailnet.ts.net.","type":1,"TTL":60,"data":"203.0.113.7"},
         {"name":"node.tailnet.ts.net.","type":1,"TTL":60,"data":"203.0.113.8"},
@@ -113,14 +96,11 @@ fn every_public_address_is_kept_because_one_probe_is_not_enough() {
 
 #[test]
 fn an_answer_we_cannot_read_is_not_an_answer() {
-    // Silence and "there is no such record" are opposite readings, so a body we
-    // cannot read must never pass as the second one.
     for junk in [
         "",
         "not json",
         "{}",
         r#"{"Answer":[]}"#,
-        // SERVFAIL. The resolver failed rather than settling the question.
         r#"{"Status":2,"Answer":[]}"#,
     ] {
         assert!(addresses_from_doh(junk, 1).is_none(), "junk: {junk}");
@@ -129,20 +109,37 @@ fn an_answer_we_cannot_read_is_not_an_answer() {
 
 #[test]
 fn a_resolver_that_answers_with_nothing_has_still_answered() {
-    // This is the total-outage case: the hostname carries no public record, so
-    // no delivery can reach the funnel at all.
     for empty in [
-        // NXDOMAIN.
         r#"{"Status":3}"#,
-        // The name exists with no record of this type.
         r#"{"Status":0}"#,
         r#"{"Status":0,"Answer":[]}"#,
         r#"{"Status":0,"Answer":"nope"}"#,
         r#"{"Status":0,"Answer":[{"type":1,"data":"not-an-address"}]}"#,
         r#"{"Status":0,"Answer":[{"type":1}]}"#,
-        // Only a tailnet address, which the outside world cannot reach.
         r#"{"Status":0,"Answer":[{"type":1,"data":"100.101.102.103"}]}"#,
     ] {
         assert_eq!(addresses_from_doh(empty, 1), Some(Vec::new()), "{empty}");
+    }
+}
+
+#[tokio::test]
+async fn literal_hosts_bypass_dns_and_use_the_public_address_filter() {
+    let client = reqwest::Client::new();
+    for host in ["100.64.0.1", "[::ffff:100.64.0.1]", "0.0.0.1", "[::1]"] {
+        assert_eq!(
+            public_addresses_from(&client, &[], host).await,
+            PublicAddresses::NoRecord
+        );
+    }
+    for literal in ["1.1.1.1", "2606:4700::1"] {
+        let host = if literal.contains(':') {
+            format!("[{literal}]")
+        } else {
+            literal.into()
+        };
+        assert_eq!(
+            public_addresses_from(&client, &[], &host).await,
+            PublicAddresses::Found(vec![ip(literal)])
+        );
     }
 }

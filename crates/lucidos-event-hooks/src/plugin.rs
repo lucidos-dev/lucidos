@@ -19,24 +19,32 @@ pub(crate) fn bundle_scripts(root: &Path, planned: &mut Vec<PlannedFile>) -> Res
             return Err(format!("Invalid hook folder name '{slug}'."));
         }
         let (dir, text) = definition_source(&root.join(HOOKS_DIR), slug)?;
-        let script = parse_definition(&text)?.script;
-        if !script.starts_with("scripts/") || is_path_traversal(&script) {
-            continue;
+        let definition = parse_definition(&text)?;
+        let scripts = std::iter::once(&definition.script).chain(
+            definition
+                .arguments
+                .values()
+                .filter_map(|argument| argument.choices_script.as_ref()),
+        );
+        for script in scripts {
+            if !script.starts_with("scripts/") || is_path_traversal(script) {
+                continue;
+            }
+            let local = contained(&dir, script)?;
+            if local.exists() {
+                continue;
+            }
+            let source = planned
+                .iter()
+                .find(|file| &file.data_relative == script)
+                .ok_or_else(|| {
+                    format!("Hook '{slug}' could not find the shipped script '{script}'.")
+                })?;
+            if let Some(parent) = local.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(&source.source, &local).map_err(|e| e.to_string())?;
         }
-        let local = contained(&dir, &script)?;
-        if local.exists() {
-            continue;
-        }
-        let source = planned
-            .iter()
-            .find(|file| file.data_relative == script)
-            .ok_or_else(|| {
-                format!("Hook '{slug}' could not find the shipped script '{script}'.")
-            })?;
-        if let Some(parent) = local.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::copy(&source.source, &local).map_err(|e| e.to_string())?;
     }
     *planned = plan_files(root);
     let paths: BTreeSet<_> = planned

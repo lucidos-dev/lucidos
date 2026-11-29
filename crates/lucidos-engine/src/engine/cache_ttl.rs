@@ -1,33 +1,18 @@
-//! How long a prompt cache lives, as the engine knows it from evidence.
-//!
-//! The provider's response is the evidence: its usage block splits a write by
-//! lifetime. Where it splits nothing, a TTL the request asked for counts only
-//! on a route probes showed honours it. Anything else is Unknown, and a
-//! provider's documented default never counts (ADR 0575). The keep-alive times
-//! its beats from it, and a new session's context states it (ADR 0470).
-
 use serde::Deserialize;
 
 use crate::engine::types::ApiUsage;
 pub use crate::llm::cache_lifetime::CacheLifetime;
 
-/// How long a prompt cache entry lives, and what says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheTtl {
-    /// The response split the write by lifetime.
     Reported(CacheLifetime),
-    /// The response split nothing, and the request asked for this lifetime
-    /// on a route that honours it.
     Requested(CacheLifetime),
     Unknown,
 }
 
-/// The fields of a usage block that say how long its cache write lives.
-/// Every field defaults, so a stored row that lacks one still reads: a reader
-/// decodes this, never the whole `ApiUsage`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-pub(crate) struct WriteSplit {
+pub struct WriteSplit {
     cache_creation_tokens: u32,
     cache_creation_1h_tokens: Option<u32>,
     cache_creation_30m_tokens: Option<u32>,
@@ -48,13 +33,7 @@ impl From<&ApiUsage> for WriteSplit {
 }
 
 impl CacheTtl {
-    /// The TTL of one call's cache write. Any token with a shorter lifetime
-    /// makes the whole write that short: that part expires first.
-    ///
-    /// Anthropic splits off the 1-hour part, and the rest is 5 minutes.
-    /// OpenAI's 30-minute and 12-hour parts cover the write, so a rest there
-    /// has no known lifetime.
-    pub(crate) fn of_write(usage: impl Into<WriteSplit>) -> Self {
+    pub fn of_write(usage: impl Into<WriteSplit>) -> Self {
         let usage: WriteSplit = usage.into();
         let written = usage.cache_creation_tokens;
         if written == 0 {
@@ -79,7 +58,6 @@ impl CacheTtl {
             .filter_map(|(_, part)| *part)
             .map(u64::from)
             .sum();
-        // Parts that claim more than the write are no evidence of anything.
         let Some(rest) = u64::from(written).checked_sub(named) else {
             return Self::Unknown;
         };
@@ -95,7 +73,6 @@ impl CacheTtl {
         }
     }
 
-    /// The lifetime, when evidence gave one.
     pub fn lifetime(self) -> Option<CacheLifetime> {
         match self {
             Self::Reported(lifetime) | Self::Requested(lifetime) => Some(lifetime),
@@ -104,11 +81,9 @@ impl CacheTtl {
     }
 }
 
-/// How far back the repo's latest cache write may lie. Older evidence counts
-/// as none. The bound also keeps the index walk short.
 const REPO_WRITE_LOOKBACK_DAYS: i32 = 7;
 
-/// The latest Claude Code cache write of a session's own, among the threads
+/// INVARIANT: The latest Claude Code cache write of a session's own, among the threads
 /// on one repo. A sub-agent may run on another TTL, so its writes do not
 /// count.
 const LATEST_REPO_WRITE_SQL: &str = r#"
@@ -126,11 +101,6 @@ SELECT e.payload->'usage' AS usage
  LIMIT 1
 "#;
 
-/// The TTL Claude Code sessions on `repo_id` get, from the repo's latest
-/// cache write. A new session has no write of its own yet. Billing is shared
-/// across a workspace, and a repo's project settings can change the TTL, so
-/// the repo is the closest evidence. Unknown when there is none, or it is
-/// unreadable.
 pub async fn repo_cache_ttl(pool: &sqlx::PgPool, repo_id: Option<&str>) -> CacheTtl {
     let row: Option<(sqlx::types::Json<WriteSplit>,)> = match sqlx::query_as(LATEST_REPO_WRITE_SQL)
         .bind(REPO_WRITE_LOOKBACK_DAYS)

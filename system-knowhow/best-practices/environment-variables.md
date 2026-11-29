@@ -7,7 +7,10 @@ One part of `system-knowhow/best-practices`, which lists every part.
 
 ## Environment variables: Per-Workspace Config
 
-For environment that must be the **same for every subprocess in this workspace**, define an **environment variable** (Settings → System → Environment Variables). These are DB-backed, non-secret `NAME=value` pairs. The engine injects them as real env vars into every subprocess it spawns: `run_bash`, `run_python`, background tasks, scheduled scripts, triggers, and coding-agent (Claude Code / Codex) sessions.
+For environment that must be the **same for every subprocess in this workspace**, define an **environment variable** (Settings → System → Environment Variables). These are DB-backed, non-secret `NAME=value` pairs. The engine injects them as real env vars into every subprocess it spawns: `run_bash`, `run_python`, background tasks, scheduled scripts, triggers, and coding-agent sessions.
+
+Pi strips `GOOGLE_*`, `GEMINI_*`, `VERTEX_*` and `GCLOUD_PROJECT` from its environment.
+A `gcloud` call that relies on those variables may fail in a Pi thread.
 
 - **You (the agent) can list, set and delete them** with the grouped `env_vars` tool (`action: list | set | delete`; `set`/`delete` take `name`, `set` also `value`). The retired `set_environment_variable` name still works as an alias for `set`. The user can also edit them in Settings. Changes take effect on the **next** tool call or agent turn, with **no engine restart**.
   - Exception: the engine's *own* shell-outs read their vars at startup. For example, the Apply-time `git push` uses `GIT_SSH_COMMAND` / `GH_CONFIG_DIR`. A change reaches the engine's own git on the next restart. Tool and agent subprocesses see it immediately.

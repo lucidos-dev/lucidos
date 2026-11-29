@@ -19,16 +19,15 @@ describe('status mark sizes', () => {
 
   it('draws the spinner at the question badge size', () => {
     const spinner = block(css, '.thread-status .mini-spinner {');
-    expect(decl(spinner, 'width')).toBe(badge);
-    expect(decl(spinner, 'height')).toBe(badge);
+    expect(decl(spinner, '--spinner-size')).toBe(badge);
   });
 
-  it('draws the title spinner smaller than the badge, larger than the dot', () => {
+  it('draws the row and title spinner one small step under the badge', () => {
+    const maxStepRem = 0.1;
     const spinner = block(drawerCss, '.thread-title-text > .thread-status .mini-spinner {');
-    const width = decl(spinner, 'width');
-    expect(decl(spinner, 'height')).toBe(width);
-    expect(rem(width)).toBeLessThan(rem(badge));
-    expect(rem(width)).toBeGreaterThan(rem(dot));
+    const size = rem(decl(spinner, '--spinner-size'));
+    expect(size).toBeLessThan(rem(badge));
+    expect(size).toBeGreaterThanOrEqual(rem(badge) - maxStepRem);
   });
 
   it('draws the drawer row and the pane title with one spinner rule', () => {

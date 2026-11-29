@@ -52,7 +52,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-describe('toggleDevicePush optimistic update', () => {
+describe('optimistic device push settings', () => {
   beforeEach(() => {
     setDevicePush.mockReset();
     setPreference.mockReset();
@@ -63,6 +63,28 @@ describe('toggleDevicePush optimistic update', () => {
   });
   afterEach(() => {
     vi.resetModules();
+  });
+
+  it('reconciles a partly failed disable batch only after the remaining writes finish', async () => {
+    const { devices, disablePushForDevices } = await import('./devices');
+    const enabled = [makeDevice('dev-a', true), makeDevice('dev-b', true)];
+    devices.value = { status: 'loaded', data: enabled };
+    const secondWrite = deferred<void>();
+    setDevicePush.mockRejectedValueOnce(new Error('device unavailable')).mockReturnValueOnce(secondWrite.promise);
+    setPreference.mockResolvedValue(undefined);
+    listDevices.mockImplementation(async () => ({ devices: enabled }));
+
+    const pending = disablePushForDevices(['dev-a', 'dev-b']);
+    const result = pending.catch((error: unknown) => error);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const readsBeforeLastWrite = listDevices.mock.calls.length;
+    listDevices.mockResolvedValue({ devices: [enabled[0], makeDevice('dev-b', false)] });
+    secondWrite.resolve();
+
+    expect(await result).toBeUndefined();
+    expect(readsBeforeLastWrite).toBe(0);
+    expect(listDevices).toHaveBeenCalledTimes(1);
+    expect(devices.value).toEqual({ status: 'loaded', data: [enabled[0], makeDevice('dev-b', false)] });
   });
 
   it('flips the signal before the network call resolves', async () => {

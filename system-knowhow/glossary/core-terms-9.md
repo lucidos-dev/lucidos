@@ -73,7 +73,7 @@ If the rules are unavailable when a coding agent requests approval, its card exp
 
 It is a **command rule, not file protection**. It matches the program's name wherever it runs in the line, so a script that calls the program inside itself is not stopped. To keep a file from being read or changed, use a *private path*.
 
-Claude Code and Codex read the current rules on their pre-execution hook and permission paths. A rule set during a session applies on its next check, in either *agent sandbox* mode.
+Claude Code and Codex read the current rules on their pre-execution hook and permission paths, and Pi on its permission path. A rule set during a session applies on its next check, in either *agent sandbox* mode.
 
 ### Status filter
 The `--status` flag on `lucidos threads list` / `count`, and the matching `status` parameter on `GET /api/v1/threads/{list,count}`, the `threads` tool and `lucidos.threads`. It names exactly the *thread* statuses to keep, out of `idle`, `running`, `waiting`, `waiting_for_user_answer`, `paused`, `failed`. These are the values each returned *thread summary* carries in `status`, so a caller filters on what it reads. It is the precise form of the *Active (thread state)* union: `status=running` asks whether the workspace is busy, `status=waiting_for_user_answer` whether anything waits on you, and `active=true` both. Passing `status` with `active` is refused rather than intersected, as is an unrecognized or empty value. A *held* thread parked on a question matches neither `status=waiting_for_user_answer` nor `active=true`, since the Blocked section hides it.
@@ -156,7 +156,7 @@ The *Ongoing grouping* group for work that is not finished and does not need you
 Its tile also works as a filter. Press the selected In flight tile again to list only the running threads, again for only the waiting ones, and once more for all. The filter skips a kind with no threads, and with only one kind there is nothing to filter. The tile marks the count it lists. When the listed kind runs out, or you select another group, the whole group lists again.
 
 ### Blocked
-The *Ongoing grouping* group for threads that cannot go on without you. It lists every Current and Saved *thread* waiting for your answer or permission, one that failed, and a stopped *sub-thread*. It also lists one resting with *unproposed work* that is not hardened, whose *Not ready* strip offers **Harden**.
+The *Ongoing grouping* group for threads that cannot go on without you. It lists every Current and Saved *thread* waiting for your answer or permission, one that failed, and a stopped *sub-thread*. It also lists one resting with *unproposed work* that is not hardened, whose *Not ready* strip offers **Harden**. An *integrated sub-thread* with only a hardening hold stays out of Blocked. Its parent receives a failed handoff with retry instructions, and the child still shows the *Not ready* strip.
 
 Questions come first, then the newest. Its count rides the *grouping button* under Folders, and the thread-drawer toggle while the list is hidden. Opening a thread from Blocked lands on the open question or permission card, or on the failure.
 A saved position in that turn or later, including the live edge, restores instead. It was called Needs attention until ADR 0409.

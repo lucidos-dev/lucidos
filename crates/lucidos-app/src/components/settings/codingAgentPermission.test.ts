@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
+import { AGENT_CATALOG } from '@lucidos/agent-catalog';
 import {
+  PERMISSION_MODE_AGENTS,
   PERMISSION_MODE_OPTIONS,
   isPermissionMode,
 } from './CodingAgentPermissionSection';
@@ -24,5 +26,10 @@ describe('coding agent permission mode', () => {
     for (const rejected of ['', 'acceptEdits', 'default', 'bypassPermissions', 'plan']) {
       expect(isPermissionMode(rejected)).toBe(false);
     }
+  });
+
+  it('derives permission-mode rows from AGENT_CATALOG entries with a permissionMode pref', () => {
+    const expected = AGENT_CATALOG.filter((a) => a.prefs.permissionMode !== null).map((a) => a.id);
+    expect(PERMISSION_MODE_AGENTS.map((a) => a.id)).toEqual(expected);
   });
 });

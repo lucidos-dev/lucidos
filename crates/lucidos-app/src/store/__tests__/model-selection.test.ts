@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import reasoning from '../../../../lucidos-core/src/llm/reasoning.rs?raw';
+import providerKind from '../../../../lucidos-capabilities/src/provider.rs?raw';
+import { PROVIDERS } from '../modelProviders';
+import { handlerBody, stripComments } from './sourceScan';
 import {
   clampToOffered,
   EFFORT_LADDER,
@@ -56,6 +60,18 @@ describe('tierOptions', () => {
   it('is empty for a model with no tiers, which renders no effort control', () => {
     expect(tierOptions([], LUCIDOS)).toEqual([]);
   });
+});
+
+it('offers the complete vocabulary of Rust provider names', () => {
+  const body = handlerBody(providerKind, 'pub const fn as_str(');
+  const names = [...body.matchAll(/Self::\w+\s*=>\s*"([^"]+)"/g)].map(([, name]) => name);
+  expect(PROVIDERS.map(({ value }) => value).sort()).toEqual(names.sort());
+});
+
+it('measures effort distances in the same ladder order as Rust', () => {
+  const ladder = /pub const EFFORT_LADDER:[^=]+?=\s*&\[([^;]+)\];/.exec(stripComments(reasoning))?.[1];
+  expect(ladder).toBeDefined();
+  expect(EFFORT_LADDER).toEqual([...ladder!.matchAll(/"([^"]+)"/g)].map(([, effort]) => effort));
 });
 
 describe('clampToOffered', () => {
@@ -213,6 +229,15 @@ describe('pairLabelOf', () => {
 describe('encodePair / decodePair', () => {
   it('round-trips a pair', () => {
     expect(decodePair(encodePair('gpt-5.5', 'high'))).toEqual({ model: 'gpt-5.5', effort: 'high' });
+  });
+
+  it('keeps the separator outside the model-id and effort alphabets', () => {
+    const model = 'vendor/model-1.0@region[1m]:route';
+    const separator = encodePair('', null);
+    expect(separator).toHaveLength(1);
+    expect(model).not.toContain(separator);
+    for (const effort of EFFORT_LADDER) expect(effort).not.toContain(separator);
+    expect(decodePair(encodePair(model, 'high'))).toEqual({ model, effort: 'high' });
   });
 
   it('round-trips a model id that carries the separator', () => {

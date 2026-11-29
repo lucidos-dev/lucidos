@@ -405,6 +405,27 @@ pub fn format_child_thread_detached_block(event: &EventRow) -> String {
     )
 }
 
+/// A one-line note for a thread terminal event. The events carry metadata
+/// only (ADR 0820), so the note never holds what the screen showed.
+pub fn format_terminal_note(event: &EventRow) -> String {
+    match event.event_type.as_str() {
+        "TerminalOpened" => {
+            "[TERMINAL] The user opened this thread's terminal. You cannot read its screen or type into it.".to_string()
+        }
+        "TerminalExited" => {
+            let cause = str_field(&event.payload, "cause");
+            match event.payload.get("exit_code").and_then(|v| v.as_i64()) {
+                Some(code) => format!("[TERMINAL] This thread's terminal ended ({cause}, exit code {code})."),
+                None => format!("[TERMINAL] This thread's terminal ended ({cause})."),
+            }
+        }
+        _ => format!(
+            "[TERMINAL] A command was suggested for the user to run: `{}`",
+            str_field(&event.payload, "command")
+        ),
+    }
+}
+
 fn thread_image_handles_of(event: &EventRow) -> Vec<String> {
     crate::core::events::thread_image_refs_of(&event.event_type, &event.payload)
         .into_iter()
@@ -1100,6 +1121,28 @@ pub(crate) fn build_session_messages_with(
                 messages.push(SessionMessage {
                     role: "user".to_string(),
                     content,
+                    created_at: event.created,
+                    channel: None,
+                    steps: vec![],
+                    image_handles: vec![],
+                    user_image_hashes: vec![],
+                    image_description: None,
+                    completed: None,
+                    canceled: false,
+                    aborted: false,
+                    text_chunks: vec![],
+                    events: vec![],
+                    request_event_id: None,
+                    event_id: Some(event.id.to_string()),
+                    thread_id: get_thread_id(event).or_else(|| current_thread_id.clone()),
+                    agent: None,
+                    sender_device_id: None,
+                });
+            }
+            "TerminalOpened" | "TerminalExited" | "TerminalCommandSuggested" => {
+                messages.push(SessionMessage {
+                    role: "user".to_string(),
+                    content: format_terminal_note(event),
                     created_at: event.created,
                     channel: None,
                     steps: vec![],

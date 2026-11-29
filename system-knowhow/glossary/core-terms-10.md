@@ -74,7 +74,7 @@ A saved position in that turn or later, including the live edge, restores instea
 Its tile splits the count into changes and unread. A thread with both a ready change and a read request counts as a change. Press the selected Review tile again to list only the changes, again for only the unread ones, and once more for all. The filter skips a kind with no threads, and with only one kind there is nothing to filter. The tile marks the count it lists. When the listed kind runs out, or you select another group, the whole group lists again.
 
 ### Read decision
-The yes or no every agent turn ends with, about whether its reply is worth reading. A yes is a *read request*. The agent decides with the `request_read` tool when it is sure, or a coding agent with `lucidos request-read yes|no`. When a ready *change* or a harden hold already lists the thread, the answer is no, with no call.
+The yes or no every agent turn ends with, about whether its reply is worth reading. A yes is a *read request*. The agent decides with the `request_read` tool when it is sure, or a coding agent with `lucidos request-read yes|no`. When a ready *change* or an independent harden hold already lists the thread, the answer is no, with no call.
 
 No answer is assumed. When a turn ends without deciding, one background call decides it (Settings → Models → Background tasks → Read decision). It tries the chat models Lucidos measured for this decision first, and you can pick any model there, OpenAI Decisions included (ADR 0472). That call reads what opened the turn, a question you answered inside it, and the reply. A call that fails or gives no answer counts as a yes.
 
@@ -86,12 +86,14 @@ A *sub-thread* that another agent started reports to that agent. When its report
 
 The sub-thread's own agent is told the same, so it decides the same way. A child spawned with `wake` or `wake-when-all-done` always learns that its parent acts on its report. One that decides its own wake learns it for the reports that wake the parent. A `no-wake` child and a top-level thread are not told, since you read their reports in the thread itself. A turn you open in the sub-thread is answered as usual (ADR 0607).
 
+For an *integrated sub-thread*, the parent carries the read for agent-opened turns in every wake mode. A yes on such a turn records the decision without adding a read request to Review. A yes on a turn you open still adds a read request.
+
 A no changes nothing you see, and never clears an earlier read request you have not read yet. The exception is a sub-thread spawned with `wake` or `wake-when-all-done`: its parent already has the earlier report, so a later no clears it. A request from a turn you opened, answered a question in, or wrote into in that sub-thread stays (ADR 0417). Answering a question the thread asked does clear it, since the question sits at the end of the reply, as sending a message does.
 
 ### Wake mode
 What a *child thread*'s report does to its *parent thread*, declared by the spawn: `wake_mode` on `run_thread` and `run_coding_agent`, `--wake-mode` on `lucidos spawn-thread --relation child`.
 
-- `no-wake`: the user reads the result in the child, and the parent may still want it. Every report is a *filed report*, which the parent reads on its next turn. A failure or an `interrupted` turn is filed too, since the child shows it in Blocked.
+- `no-wake`: the user reads the result in the child, and the parent may still want it. Reports file unless an integrated child needs its parent to act on a hardening hold. The parent reads each *filed report* on its next turn. A failure or an `interrupted` turn is filed too, since the child shows it in Blocked.
 - `wake`: the parent needs the result to continue, so every report wakes it.
 - `wake-when-all-done`: the parent combines several results. A clean report wakes it only when no other child of that batch is still working. The earlier ones are filed.
 
@@ -117,16 +119,16 @@ In the parent's chat it wears the child report card with the line "Filed without
 See also: *wake mode*, *wake decision*, *child thread*.
 
 ### Read request
-A *thread*'s flag that its latest reply is worth reading, so *Review* lists it: the yes half of a *read decision*. The thread's agent can set it with the `request_read` tool, or a coding agent with `lucidos request-read yes`. It does so only when the reply holds what you asked for, such as a report or findings. When a *trigger* run asks to be read, the background call decides whether to set it. A report on work still in flight says no, unless it holds something you should read now.
+A *thread*'s flag that its latest reply is worth reading, so *Review* lists it: the yes half of a *read decision*. The thread's agent can set it with the `request_read` tool, or a coding agent with `lucidos request-read yes`. It does so only when the reply holds what you asked for, such as a report or findings with no next-step decision to ask. When a *trigger* run asks to be read, the background call decides whether to set it. A report on work still in flight says no, unless it holds something you should read now.
 
 Its row wears a filled dot, while a ready *change* wears a diff glyph.
 
-A thread whose *change* already lists it never has one: a ready change in Review, or work held for a missing harden in Blocked. So applying a change leaves no unread dot behind.
+A thread whose *change* already lists it never has one: a ready change in Review, or independent work held for a missing harden in Blocked. So applying a change leaves no unread dot behind.
 
 It clears once the end of the latest reply has been on screen for a second, the same dwell a *seen target* uses. Your next message or an archive also clears it. Reading on one device clears it on all of them. A *trigger* run with a read request lands in the *Current section*. It is not a notification: it neither pushes nor toasts. Not to be confused with a *read marker*, which says the agent took in your message.
 
 ### Thread link
-The address that opens a *thread*, written as a markdown link target: `[Plan dinner](thread:myws/<thread_id>)`. Every row the `threads` tool and `lucidos threads` return carries one as `link`, as does a spawn result. Its workspace is always the one that served the row. A *draft* or a *held message* has no address of its own, so its link is its thread's.
+The address that opens a *thread*, written as a markdown link target: `[Plan dinner](thread:myws/<thread_id>)`. Every row the `threads` tool and `lucidos threads` return carries one as `link`, as does a spawn result. Its workspace is always the one that served the row. A thread on another gateway takes that gateway's pairing name: `thread:dev@my-pairing/<thread_id>`. A routed `spawn-thread` returns that form in its `link` field. A *draft* or a *held message* has no address of its own, so its link is its thread's.
 
 ### Settings link
 The address that opens one Settings page, written as a markdown link target: `[Settings → System → Backup](settings:backup)`. The part after `settings:` is the same view id `navigate_ui` takes as `settings_view`. A `#<row>` after it names a row on that page, the same as `navigate_ui`'s `fragment`: `[xAI](settings:providers#xai)` opens Settings → Providers at the xAI block. The label is the breadcrumb route, so a surface that shows plain text still reads the route. Engine notifications that name a Settings page link it this way, and the link opens the same page as the notification's tap.

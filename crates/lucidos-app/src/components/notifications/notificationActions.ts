@@ -24,10 +24,9 @@ export function notificationActions(
     (tapTo?.target === 'trigger' && openTrigger) ||
     (tapTo?.target === 'app' && appLinked);
   const navTap = tapTo && !duplicatesDedicated ? tapTo : null;
-  const reachesThread = openThread || tapTo?.target === 'thread';
   return {
     openThread,
-    discuss: !reachesThread,
+    discuss: true,
     openTrigger,
     navTap,
   };

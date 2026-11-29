@@ -249,7 +249,7 @@ E2E_ARTIFACT_PAGES=5
 # Where the state's own manifest travels inside target/. The name carries the
 # state format: a state packed before ADR 0693 held a launch tree build's
 # leftovers under a newer tree's manifest, so it must never be restored.
-TARGET_STATE_MANIFEST=lucidos-target-state-v2
+TARGET_STATE_MANIFEST="lucidos-target-state-v2"
 
 # The platform key each job's runner builds for (engine_manifest_platform).
 github_platform() {
@@ -749,6 +749,7 @@ cmd_run() {
             cmd=("$SCRIPT_DIR/test-engine.sh")
             ;;
         crates)
+            use_native_test_postgres || return 1
             # shellcheck source=scripts/lib/e2e.sh
             source "$SCRIPT_DIR/lib/e2e.sh"
             cmd=(run_crate_suites)

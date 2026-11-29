@@ -1395,17 +1395,15 @@ describe('renderMarkdown tables', () => {
     [...html.matchAll(/data-label="([^"]*)"/g)].map((m) => m[1]);
 
   it('keeps the grid below the stack threshold', () => {
-    for (const cols of [2, 3]) {
-      const headers = Array.from({ length: cols }, (_, i) => `H${i}`);
-      const html = renderMarkdown(mdTable(headers, headers.map((_, i) => `v${i}`)));
-      expect(html).toContain('<div class="table-scroll-wrapper"><table>');
-      expect(html).not.toContain('data-stack');
-      expect(html).not.toContain('data-label');
-    }
+    const headers = ['H0', 'H1'];
+    const html = renderMarkdown(mdTable(headers, ['v0', 'v1']));
+    expect(html).toContain('<div class="table-scroll-wrapper"><table>');
+    expect(html).not.toContain('data-stack');
+    expect(html).not.toContain('data-label');
   });
 
   it('stacks at and above the threshold, labelling every cell', () => {
-    for (const cols of [4, 5]) {
+    for (const cols of [3, 4, 5]) {
       const headers = Array.from({ length: cols }, (_, i) => `H${i}`);
       const html = renderMarkdown(mdTable(headers, headers.map((_, i) => `v${i}`)));
       expect(html).toContain('<div class="table-scroll-wrapper"><table data-stack="">');

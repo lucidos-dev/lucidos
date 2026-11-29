@@ -1,17 +1,14 @@
-//! Decision rules shared by thread triage and archive.
-
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::engine::thread_lifecycle::ThreadStatus;
 
-/// What triage proposes for one thread. `follow_up` and `keep` apply nothing.
+/// INVARIANT: What triage proposes for one thread. `follow_up` and `keep` apply nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriageAction {
     Archive,
     Pin,
-    /// Proposed only. Delete is the owner's own act (ADR 0192).
     Delete,
     FollowUp,
     DismissQuestion,
@@ -44,7 +41,6 @@ impl TriageAction {
     }
 }
 
-/// A fact that means the user still has something to do in a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NeedFact {
@@ -67,7 +63,6 @@ impl NeedFact {
     }
 }
 
-/// Which trigger spawned a thread, and whether it is that trigger's newest run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerRun {
     pub trigger_id: String,
@@ -75,8 +70,6 @@ pub struct TriggerRun {
     pub is_newest: bool,
 }
 
-/// Everything triage weighs about one inbox root thread. No title on purpose:
-/// a reason must come from what the thread holds, not what it is called.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriageFacts {
     pub thread_id: Uuid,
@@ -87,20 +80,16 @@ pub struct TriageFacts {
     pub has_unproposed_work: bool,
     pub has_draft: bool,
     pub has_output: bool,
-    /// The thread or a sub-thread ever proposed a change, whatever became of it.
     pub ever_proposed_change: bool,
     pub sub_thread_count: i64,
     pub live_event_waits: i64,
-    /// Need facts held by any sub-thread, rolled up.
     pub sub_thread_needs: Vec<NeedFact>,
-    /// An open sub-thread is running, paused, or waiting on an event.
     pub sub_thread_busy: bool,
     pub idle_secs: i64,
     pub trigger: Option<TriggerRun>,
 }
 
 impl TriageFacts {
-    /// The thread's own need facts, in a fixed order.
     pub fn own_needs(&self) -> Vec<NeedFact> {
         [
             (self.has_pending_question, NeedFact::Question),
@@ -114,7 +103,6 @@ impl TriageFacts {
         .collect()
     }
 
-    /// Why the thread is busy, when it is: something is working in it now.
     pub fn busy_reason(&self) -> Option<&'static str> {
         if self.status == ThreadStatus::Running {
             Some("running now")
@@ -129,13 +117,11 @@ impl TriageFacts {
         }
     }
 
-    /// Whether the user still has something to do here or in a sub-thread.
     pub fn needs_user(&self) -> bool {
         !self.own_needs().is_empty() || !self.sub_thread_needs.is_empty()
     }
 }
 
-/// Triage's proposal for one thread, with the reason it gives the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriageVerdict {
     pub action: TriageAction,
@@ -149,7 +135,6 @@ fn verdict(action: TriageAction, reason: impl Into<String>) -> TriageVerdict {
     }
 }
 
-/// A sentence naming the facts, joined in plain English.
 fn needs_sentence(own: &[NeedFact], sub: &[NeedFact]) -> String {
     let join = |facts: &[NeedFact]| {
         facts
@@ -165,7 +150,6 @@ fn needs_sentence(own: &[NeedFact], sub: &[NeedFact]) -> String {
     }
 }
 
-/// How long ago, in the largest whole unit.
 pub fn idle_words(secs: i64) -> String {
     let (n, unit) = match secs.max(0) {
         s if s < 3_600 => ((s / 60).max(1), "minute"),
@@ -175,7 +159,7 @@ pub fn idle_words(secs: i64) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Classify one thread. The order is the safety rule: busy first, then
+/// INVARIANT: Classify one thread. The order is the safety rule: busy first, then
 /// anything the user still has to do, and only then the put-away actions.
 pub fn classify(facts: &TriageFacts) -> TriageVerdict {
     if let Some(reason) = facts.busy_reason() {
@@ -183,8 +167,6 @@ pub fn classify(facts: &TriageFacts) -> TriageVerdict {
     }
     let own = facts.own_needs();
     if !own.is_empty() || !facts.sub_thread_needs.is_empty() {
-        // An older trigger run whose only open item is its own question is
-        // stale: the user reads the newest run.
         if let Some(run) = facts.trigger.as_ref().filter(|r| !r.is_newest) {
             if own == [NeedFact::Question] && facts.sub_thread_needs.is_empty() {
                 return verdict(
@@ -226,7 +208,7 @@ pub fn classify(facts: &TriageFacts) -> TriageVerdict {
     )
 }
 
-/// Why `action` may not run on a freshly read row, or `None` when it may.
+/// INVARIANT: Why `action` may not run on a freshly read row, or `None` when it may.
 /// `apply_triage` and Archive all both ask this, so they refuse alike.
 pub fn refuse_fresh(
     action: TriageAction,
@@ -239,7 +221,7 @@ pub fn refuse_fresh(
     }
 }
 
-/// Why `action` may not be applied to a thread with these facts, or `None`
+/// INVARIANT: Why `action` may not be applied to a thread with these facts, or `None`
 /// when it may. Run against fresh facts at apply time, whatever was proposed.
 pub fn refuse_apply(action: TriageAction, facts: &TriageFacts) -> Option<String> {
     match action {
@@ -270,8 +252,6 @@ pub fn refuse_apply(action: TriageAction, facts: &TriageFacts) -> Option<String>
         }
     }
 }
-/// Completed-only selection adds a finish requirement to the common safety
-/// authority. Sub-thread blockers and the thread’s own pin remain authoritative.
 pub fn refuse_completed(row: Option<&crate::engine::triage_facts::TriageRow>) -> Option<String> {
     let own_pin = row.map(|r| {
         let mut r = r.clone();

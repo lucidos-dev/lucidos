@@ -310,11 +310,17 @@ export function ContentHeaderActions({ layout }: Props) {
     });
   }
 
+  const standaloneRefresh = compact && actions.length === 1 && actions[0].key === 'refresh';
   const collapsedCount = useHeaderActionCollapse(hostRef, actions.length, compact ? 'mobile' : layout, COLLAPSE_TARGETS);
 
   return (
-    <div class="content-header-actions" data-compact={compact || undefined} ref={hostRef}>
-      <CollapsingActions actions={actions} collapsed={compact ? actions.length : collapsedCount} moreClass="content-header-more">
+    <div class="content-header-actions" data-compact={compact || undefined} data-standalone-refresh={standaloneRefresh || undefined} ref={hostRef}>
+      <CollapsingActions
+        actions={standaloneRefresh ? [] : actions}
+        collapsed={collapsedCount}
+        moreClass="content-header-more"
+        itemAttrs={compact ? { 'data-compact-action': '' } : undefined}
+      >
         <NotificationsBell />
       </CollapsingActions>
     </div>

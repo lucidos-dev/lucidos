@@ -1,4 +1,4 @@
-//! Host imports exposed to WASM signer modules: time, crypto primitives,
+//! INVARIANT: Host imports exposed to WASM signer modules: time, crypto primitives,
 //! opaque secret handle resolution, optional capability-gated escape hatches.
 //!
 //! Design points:
@@ -18,17 +18,13 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use wasmtime::{Caller, Linker, Memory};
 
-/// Per-call state seen by host imports. The pipeline allocates one of these
+/// INVARIANT: Per-call state seen by host imports. The pipeline allocates one of these
 /// per signer invocation and threads it through wasmtime's `Store` so the
 /// secret table is fresh each time and never leaks across callers.
 pub struct HostState {
-    /// Opaque secret table — indexed by `secret_id` from the module side.
-    /// The module knows its handles by name (declared in `WasmManifest`),
-    /// the host translates name → index when building the `SignInput`.
     pub secrets: Vec<Vec<u8>>,
-    /// Module name for log prefixing.
     pub module_name: String,
-    /// Sensitive substrings to scrub from anything the module emits through the
+    /// INVARIANT: Sensitive substrings to scrub from anything the module emits through the
     /// `log` host import: the resolved secret material (in its encodings) plus
     /// every auth-header value an earlier layer published.
     ///
@@ -37,25 +33,17 @@ pub struct HostState {
     /// `proxy_wasm_signer::prepare_prior_outputs`). This list closes the log for
     /// a signer that IS granted them.
     pub log_redactions: Vec<String>,
-    /// Sandbox resource ceilings for this invocation, attached to the `Store`
-    /// as its `ResourceLimiter`. It lives in the store data because that is
-    /// the only state wasmtime hands back to the limiter callback.
     pub limits: SignerLimits,
-    /// What the `log` import may still print during this invocation.
     pub log_budget: LogBudget,
 }
 
-/// Most module bytes one `log` call prints. The host never reads more.
 pub const LOG_LINE_MAX_BYTES: usize = 4 * 1024;
-/// Most lines one invocation prints before its log budget is spent.
 pub const LOG_LINES_PER_INVOCATION: u32 = 32;
-/// Most module bytes one invocation prints before its log budget is spent.
 pub const LOG_BYTES_PER_INVOCATION: usize = 16 * 1024;
-/// The one line printed when an invocation spends its log budget.
 pub const LOG_BUDGET_EXHAUSTED: &str =
     "log budget exhausted, dropping further log lines from this invocation";
 
-/// Per-invocation allowance for the `log` host import.
+/// INVARIANT: Per-invocation allowance for the `log` host import.
 ///
 /// Every printed line lands in `engine.log`, and nothing rotates that file.
 /// Without this, a signer logging in a loop fills the disk, and a full disk
@@ -80,11 +68,6 @@ impl LogBudget {
         self.exhausted
     }
 
-    /// The line to print for one `log` call asking for `requested` bytes, or
-    /// `None` when the call prints nothing.
-    ///
-    /// `read(n)` fetches the module's first `n` bytes. `n` never exceeds
-    /// [`LOG_LINE_MAX_BYTES`] or what is left of the budget.
     pub fn next_line<'m>(
         &mut self,
         requested: usize,
@@ -107,21 +90,18 @@ impl LogBudget {
     }
 }
 
-/// Redacts `bytes` and marks how many `dropped` bytes the cap cut off.
 fn format_log_line(bytes: &[u8], dropped: usize, redactions: &[String]) -> String {
     let text = String::from_utf8_lossy(bytes);
     if dropped == 0 {
         return crate::core::redact_secret_values(&text, redactions);
     }
-    // A cut inside a character leaves U+FFFD, which would hide a secret's
+    // INVARIANT: A cut inside a character leaves U+FFFD, which would hide a secret's
     // start from `without_partial_secret_tail`.
     let kept = without_partial_secret_tail(text.trim_end_matches('\u{FFFD}'), redactions);
     let redacted = crate::core::redact_secret_values(kept, redactions);
     format!("{redacted} [truncated, {dropped} more bytes]")
 }
 
-/// Cuts a trailing start of a secret, which the cap split off from its end.
-/// Redaction matches whole secrets only, so that start would print verbatim.
 fn without_partial_secret_tail<'t>(text: &'t str, redactions: &[String]) -> &'t str {
     let cut = redactions
         .iter()
@@ -136,12 +116,6 @@ fn without_partial_secret_tail<'t>(text: &'t str, redactions: &[String]) -> &'t 
         .unwrap_or(text.len());
     &text[..cut]
 }
-
-// ---- Pure-Rust primitive helpers (no wasmtime types) -------------------
-//
-// These are the actual crypto + encoding work, lifted out of the host
-// imports so they can be tested directly against published vectors without
-// spinning up a WASM instance.
 
 pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h = Sha1::new();
@@ -215,10 +189,6 @@ pub fn base64_encode_into(input: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(written)
 }
 
-// ---- Memory access helpers --------------------------------------------
-
-/// Look up the module's exported `memory` and return it. Modules built from
-/// our signer template export their memory under the standard name.
 fn lookup_memory(caller: &mut Caller<'_, HostState>) -> Result<Memory, wasmtime::Error> {
     caller
         .get_export("memory")
@@ -226,7 +196,7 @@ fn lookup_memory(caller: &mut Caller<'_, HostState>) -> Result<Memory, wasmtime:
         .ok_or_else(|| wasmtime::Error::msg("module did not export `memory`"))
 }
 
-/// True when `[ptr, ptr+len)` lies inside the module's own linear memory.
+/// INVARIANT: True when `[ptr, ptr+len)` lies inside the module's own linear memory.
 ///
 /// Every host import below takes a length straight off the WASM stack, so it is
 /// whatever the module put there (up to 2 GiB). Allocating first and letting the
@@ -268,16 +238,7 @@ fn write_bytes(
         .map_err(|e| wasmtime::Error::msg(format!("memory write at {ptr}: {e}")))
 }
 
-// ---- Linker registration ----------------------------------------------
-
-/// Wire all host imports into the given `Linker`. Call once per `Engine`
-/// (the linker is reusable across instantiations as long as they share
-/// the same engine). The `replace_body` capability gate lives in
-/// `WasmSignerLayer::apply`, not here; capability-gated *imports* (e.g. a
-/// raw-secret-access primitive) would conditionally skip the
-/// corresponding `func_wrap` call below — none defined yet.
 pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmtime::Error> {
-    // current_time_ns / current_time_secs — wall-clock from the host.
     linker.func_wrap(
         "env",
         "current_time_ns",
@@ -291,7 +252,6 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
         |_caller: Caller<'_, HostState>| -> i64 { chrono::Utc::now().timestamp() },
     )?;
 
-    // random_bytes(out_ptr, out_len) -> i32  (returns bytes written, -1 on error)
     linker.func_wrap(
         "env",
         "random_bytes",
@@ -304,7 +264,7 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
                 Ok(m) => m,
                 Err(_) => return -1,
             };
-            // Bound the fill BEFORE allocating (see `range_in_memory`): the
+            // INVARIANT: Bound the fill BEFORE allocating (see `range_in_memory`): the
             // destination has to fit in the module's own memory, so a 2 GiB
             // `out_len` is a bad call, not a buffer to zero and randomize.
             if !range_in_memory(&mem, &caller, out_ptr as u32, out_len as u32) {
@@ -319,7 +279,6 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
         },
     )?;
 
-    // sha1/sha256/sha512(data_ptr, data_len, out_ptr) -> i32 (hash length, -1 on error)
     linker.func_wrap(
         "env",
         "sha1",
@@ -348,7 +307,6 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
         },
     )?;
 
-    // hmac_sha*(secret_id, data_ptr, data_len, out_ptr) -> i32
     linker.func_wrap(
         "env",
         "hmac_sha1",
@@ -407,7 +365,6 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
         },
     )?;
 
-    // hex_encode(in_ptr, in_len, out_ptr, out_cap) -> i32
     linker.func_wrap(
         "env",
         "hex_encode",
@@ -428,9 +385,6 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
                 Ok(b) => b,
                 Err(_) => return -1,
             };
-            // `out_cap` is module-supplied: a capacity larger than the module's
-            // whole linear memory cannot name a real destination buffer, and
-            // allocating it would OOM the host (see `range_in_memory`).
             if !range_in_memory(&mem, &caller, out_ptr as u32, out_cap as u32) {
                 return -1;
             }
@@ -446,7 +400,6 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
         },
     )?;
 
-    // base64_encode(in_ptr, in_len, out_ptr, out_cap) -> i32
     linker.func_wrap(
         "env",
         "base64_encode",
@@ -467,8 +420,6 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
                 Ok(b) => b,
                 Err(_) => return -1,
             };
-            // Same bound as `hex_encode`: reject a destination capacity that
-            // cannot fit in the module's own memory before allocating it.
             if !range_in_memory(&mem, &caller, out_ptr as u32, out_cap as u32) {
                 return -1;
             }
@@ -484,8 +435,6 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
         },
     )?;
 
-    // log(ptr, len): host-side log line, prefixed with the module name, capped
-    // by the invocation's `LogBudget`.
     linker.func_wrap(
         "env",
         "log",
@@ -498,7 +447,7 @@ pub fn register_host_imports(linker: &mut Linker<HostState>) -> Result<(), wasmt
                 Err(_) => return,
             };
             let (memory, state) = mem.data_and_store_mut(&mut caller);
-            // `next_line` scrubs secret material before it reaches the log.
+            // INVARIANT: `next_line` scrubs secret material before it reaches the log.
             // `log` is deliberately ungated. An ungranted signer is never
             // handed an upstream auth value, and a granted one cannot print it
             // past this line. Gating the import would only cost a signer
@@ -559,8 +508,6 @@ where
     if data_len < 0 || secret_id < 0 {
         return -1;
     }
-    // Pull the secret out of the host state by index. Cloned because we then
-    // need a mutable borrow of the Store for memory ops.
     let secret = match caller.data().secrets.get(secret_id as usize).cloned() {
         Some(s) => s,
         None => return -1,
@@ -585,12 +532,8 @@ mod tests {
     use super::*;
     use crate::core::hex::hex_lower;
 
-    // Test vectors below come from RFC 4231 (HMAC-SHA-2) and RFC 3174 (SHA-1)
-    // / FIPS 180-2 (SHA-256/512).
-
     #[test]
     fn sha1_known_vector() {
-        // "abc" → A9993E364706816ABA3E25717850C26C9CD0D89D (FIPS 180-2)
         let h = sha1_digest(b"abc");
         let hex = hex_lower(&h);
         assert_eq!(hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
@@ -598,7 +541,6 @@ mod tests {
 
     #[test]
     fn sha256_known_vector() {
-        // "abc" → ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
         let h = sha256_digest(b"abc");
         let hex = hex_lower(&h);
         assert_eq!(
@@ -609,7 +551,6 @@ mod tests {
 
     #[test]
     fn sha512_known_vector() {
-        // "abc" → ddaf35a193617aba... (full hex below)
         let h = sha512_digest(b"abc");
         let hex = hex_lower(&h);
         assert_eq!(
@@ -621,7 +562,6 @@ mod tests {
 
     #[test]
     fn hmac_sha256_rfc4231_test_case_1() {
-        // RFC 4231, test case 1: key=20×0x0b, data="Hi There"
         let key = [0x0b; 20];
         let mac = hmac_sha256_digest(&key, b"Hi There");
         let hex = hex_lower(&mac);
@@ -645,7 +585,6 @@ mod tests {
 
     #[test]
     fn hmac_sha1_rfc2202_test_case_1() {
-        // RFC 2202, test case 1: same key+data shape
         let key = [0x0b; 20];
         let mac = hmac_sha1_digest(&key, b"Hi There");
         let hex = hex_lower(&mac);
@@ -681,8 +620,6 @@ mod tests {
 
     const TRUNCATION_MARKER_ALLOWANCE: usize = 64;
 
-    /// Drives `next_line` the way the `log` import does, over a module memory
-    /// of `memory`, and returns every line the host would print.
     fn log_lines(budget: &mut LogBudget, memory: &[u8], calls: usize, len: usize) -> Vec<String> {
         (0..calls)
             .filter_map(|_| {
@@ -738,7 +675,6 @@ mod tests {
     fn a_capped_line_still_redacts_and_never_prints_half_a_secret() {
         let secret = "sk-live-0123456789".to_string();
         let redactions = std::slice::from_ref(&secret);
-        // The cap cuts the second copy of the secret after its first 7 bytes.
         let mut memory = "x".repeat(LOG_LINE_MAX_BYTES - 7 - secret.len());
         memory.push_str(&secret);
         memory.push_str(&secret);
@@ -759,7 +695,6 @@ mod tests {
     #[test]
     fn a_cap_inside_a_character_of_a_secret_still_hides_its_start() {
         let secret = "ab\u{20AC}cdefgh".to_string();
-        // The cap lands after "ab" and the first byte of the euro sign.
         let mut memory = "x".repeat(LOG_LINE_MAX_BYTES - 3);
         memory.push_str(&secret);
 

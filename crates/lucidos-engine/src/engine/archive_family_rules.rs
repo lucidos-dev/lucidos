@@ -1,15 +1,3 @@
-//! The locked family snapshot, and the one gate archive and delete both ask.
-//!
-//! Both verbs cascade over a thread and every descendant, and both must refuse
-//! while anything down there is live. Two copies of that rule would drift, and
-//! the drift would be invisible: each verb's own tests would pass while the two
-//! disagreed about the same family. So the recursive CTE, the row shape and the
-//! decision live here, and the verb is a parameter.
-//!
-//! **They refuse the same families.** The verb picks only the refusal slug and
-//! which members the caller then sweeps. Both refuse a parent waiting on the
-//! user: it needs attention, and neither verb may hide it (ADR 0259).
-
 use axum::http::StatusCode;
 use uuid::Uuid;
 
@@ -18,8 +6,6 @@ use crate::engine::thread_lifecycle::{
     ThreadStatus, ThreadType,
 };
 
-/// Row shape pulled by the recursive CTE in [`load_family`]: the subset of
-/// `thread_summaries` that feeds `is_blocking` plus the parent's own gate.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct FamilyRow {
     pub thread_id: Uuid,
@@ -29,9 +15,7 @@ pub struct FamilyRow {
     pub(crate) coding_agent_change_state: ChangeStateKind,
     pub(crate) coding_agent_is_external_repo: bool,
     pub(crate) holds_live_wait: bool,
-    /// The pin. An agent's archive leaves a pinned member open (ADR 0312).
     pub(crate) is_saved: bool,
-    /// The home thread, which neither verb may take (ADR 0362).
     pub is_home: bool,
 }
 
@@ -52,7 +36,6 @@ impl FamilyRow {
         ThreadStatus::parse(&self.status)
     }
 
-    /// This member's own blocker, judged in `archive_state`.
     pub fn own_blocker(&self, archive_state: ArchiveState) -> Option<OwnBlocker> {
         own_blocker(
             self.thread_type(),
@@ -68,11 +51,8 @@ impl FamilyRow {
     }
 }
 
-/// Slug for a cascade that would take the home thread (ADR 0362).
 pub const HOME_THREAD: &str = "home_thread";
 
-/// Which cascade is asking. It names the refusal, so the frontend can render a
-/// sentence per verb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FamilyVerb {
     Archive,
@@ -80,8 +60,6 @@ pub enum FamilyVerb {
 }
 
 impl FamilyVerb {
-    /// Machine-readable slug for a parent the verb cannot act on. Each verb
-    /// names itself, because the frontend renders a different sentence.
     fn parent_blocked_reason(self) -> &'static str {
         match self {
             Self::Archive => "parent_not_archivable",
@@ -90,10 +68,6 @@ impl FamilyVerb {
     }
 }
 
-/// May the cascade run over this locked family?
-///
-/// `Proceed` carries nothing. The caller already owns the `&[FamilyRow]` it
-/// passed in, and each verb wants a different subset of it.
 pub enum FamilyDecision {
     Proceed,
     Reject {
@@ -102,7 +76,7 @@ pub enum FamilyDecision {
     },
 }
 
-/// Lock parent plus every descendant inside a transaction, so no state can flip
+/// INVARIANT: Lock parent plus every descendant inside a transaction, so no state can flip
 /// between validation and the cascade. The caller owns the transaction, so the
 /// lock is released by its own commit or rollback.
 ///
@@ -147,27 +121,6 @@ pub async fn load_family(
     .await
 }
 
-/// The pure decision, given a locked family snapshot and the target. Split out
-/// so tests drive it without a live HTTP stack.
-///
-/// The decision is [`action_blocker`] over the family, the function the
-/// thread menu draws from, so the menu's reason and this refusal's `blocker`
-/// slug always agree:
-///
-///   1. A family holding the home thread, whichever member it is (ADR 0362).
-///   2. A parent that is running, waiting on the user (ADR 0259), or an
-///      in-workspace coding-agent thread with a pending change. It is judged
-///      as if in the inbox, so an archived parent cannot hide live work.
-///      External-repo coding agents are exempt from the change clause, because
-///      Apply cannot merge into a foreign repo and the cascade is their only
-///      exit.
-///   3. Any descendant that blocks in its own real `archive_state`, which is
-///      what lets an archived descendant holding a pending change through.
-///
-/// An already-archived parent is NOT refused, and that is load-bearing for
-/// archive: rejecting it produced a stuck button. A frontend whose
-/// `meta.section` had desynced to inbox offered Archive, the 409 rolled its
-/// optimistic flip back, and the button reappeared on every tap.
 pub fn classify_family(
     family: &[FamilyRow],
     thread_uuid: Uuid,
@@ -180,7 +133,7 @@ pub fn classify_family(
         };
     };
 
-    // Strongest first, so `blocking[0]` is a member holding the named
+    // INVARIANT: Strongest first, so `blocking[0]` is a member holding the named
     // blocker: the client's Show sub-thread opens it.
     let mut blockers: Vec<(&FamilyRow, OwnBlocker)> = family
         .iter()
@@ -219,15 +172,11 @@ pub fn classify_family(
     }
 }
 
-/// `body` with the `blocker` slug the client words the refusal from.
 pub fn with_blocker(mut body: serde_json::Value, blocker: Blocker) -> serde_json::Value {
     body["blocker"] = blocker.as_str().into();
     body
 }
 
-/// The refusal body for a parent the verb cannot act on: running, or waiting on
-/// the user. One builder, so an agent's archive answers exactly what the
-/// Archive route does (ADR 0310).
 pub(crate) fn parent_blocked_body(
     verb: FamilyVerb,
     parent_status: &str,
@@ -240,13 +189,10 @@ pub(crate) fn parent_blocked_body(
     })
 }
 
-/// Every member, in family order. What delete sweeps.
 pub fn every_member(family: &[FamilyRow]) -> Vec<Uuid> {
     family.iter().map(|r| r.thread_id).collect()
 }
 
-/// Members not already archived. What the archive cascade emits for, so a
-/// second Archive is a no-op success rather than a duplicate emit.
 pub(crate) fn not_yet_archived(family: &[FamilyRow]) -> Vec<Uuid> {
     family
         .iter()
@@ -255,7 +201,7 @@ pub(crate) fn not_yet_archived(family: &[FamilyRow]) -> Vec<Uuid> {
         .collect()
 }
 
-/// External-repo coding-agent members holding a pending change, among those not
+/// INVARIANT: External-repo coding-agent members holding a pending change, among those not
 /// already archived. Archive clears each with `ChangeApplied` before the
 /// `ThreadArchived` emit, so the change row does not dangle.
 ///
@@ -274,8 +220,6 @@ pub(crate) fn external_repo_pending(family: &[FamilyRow]) -> Vec<Uuid> {
         .collect()
 }
 
-/// Coding-agent members, whatever repo they belong to. Delete reclaims a
-/// worktree and branch for each.
 pub fn coding_agent_members(family: &[FamilyRow]) -> Vec<Uuid> {
     family
         .iter()

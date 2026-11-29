@@ -17,7 +17,7 @@ use crate::peers::GATEWAY_ROLE;
 use crate::server::GatewayState;
 use lucidos_gateway_constants::REMOTE_GATEWAY_NAME_MAX_LEN;
 
-#[derive(Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct ExtraHeaders(std::collections::BTreeMap<String, String>);
 
@@ -178,6 +178,8 @@ pub struct RemoteGatewayStore {
     operations: tokio::sync::Mutex<()>,
     pub(crate) last_seen: Mutex<std::collections::HashMap<String, String>>,
     generation: std::sync::atomic::AtomicU64,
+    changes_tx: tokio::sync::watch::Sender<u64>,
+    badge_events: std::sync::OnceLock<crate::badge_events::BadgeEvents>,
 }
 
 impl RemoteGatewayStore {
@@ -243,6 +245,7 @@ impl RemoteGatewayStore {
             remote.headers = ExtraHeaders::new(remote.headers.0.clone())?;
         }
         register_secrets(&data);
+        let (changes_tx, _) = tokio::sync::watch::channel(0u64);
         let store = Self {
             path,
             key_store,
@@ -252,6 +255,8 @@ impl RemoteGatewayStore {
             operations: tokio::sync::Mutex::new(()),
             last_seen: Mutex::new(Default::default()),
             generation: Default::default(),
+            changes_tx,
+            badge_events: std::sync::OnceLock::new(),
         };
         if migrate {
             store.save_sealed(&data)?;
@@ -327,6 +332,9 @@ impl RemoteGatewayStore {
             }
         })
         .map_err(AddError::Internal)?;
+        if rejection.is_none() {
+            self.notify_remote();
+        }
         rejection.map_or(Ok(()), Err)
     }
 
@@ -367,6 +375,7 @@ impl RemoteGatewayStore {
                 .lock()
                 .unwrap()
                 .remove(&format!("{}@{}", expected.pairing_id, expected.address));
+            self.notify_remote();
         }
         rejection.map_or(Ok(()), Err)
     }
@@ -468,6 +477,14 @@ impl RemoteGatewayStore {
         })
     }
 
+    pub(crate) fn contains_pairing(&self, expected: &RemoteGateway) -> bool {
+        self.data.lock().is_ok_and(|data| {
+            data.gateways
+                .iter()
+                .any(|g| g.name == expected.name && g.pairing_id == expected.pairing_id)
+        })
+    }
+
     pub fn remove(&self, name: &str) -> Result<Option<RemoteGateway>, String> {
         let mut removed = None;
         self.write(|store| {
@@ -480,6 +497,7 @@ impl RemoteGatewayStore {
                 .lock()
                 .unwrap()
                 .remove(&format!("{}@{}", gateway.pairing_id, gateway.address));
+            self.notify_remote();
         }
         Ok(removed)
     }
@@ -555,13 +573,30 @@ impl RemoteGatewayStore {
         self.save_sealed(&next)
             .map_err(|e| format!("could not save the remote gateway store: {e}"))?;
         *self.data.lock().map_err(unavailable)? = next;
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let next_gen = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let _ = self.changes_tx.send(next_gen);
         Ok(())
     }
 
     pub fn generation(&self) -> u64 {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes_tx.subscribe()
+    }
+
+    pub(crate) fn attach_badge_events(&self, events: crate::badge_events::BadgeEvents) {
+        let _ = self.badge_events.set(events);
+    }
+
+    fn notify_remote(&self) {
+        if let Some(events) = self.badge_events.get() {
+            events.notify_remote();
+        }
     }
 }
 
@@ -1025,6 +1060,7 @@ pub fn router() -> Router<GatewayState> {
             "/:name/control/*rest",
             any(crate::gateway_hop::forward_control),
         )
+        .route("/:name/admin/*rest", any(crate::gateway_hop::forward_admin))
         .route_layer(middleware::from_fn(crate::control::control_authz))
 }
 
@@ -1110,20 +1146,97 @@ fn require_owner_device(
     Ok(())
 }
 
-fn return_callback_address(
+async fn return_callback_addresses(
     state: &GatewayState,
     headers: &axum::http::HeaderMap,
-) -> Result<String, ApiError> {
-    let origin = crate::net_config::external_address(state.gateway_port())
-        .origin
-        .or_else(|| {
-            headers
-                .get(axum::http::header::ORIGIN)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        });
-    origin.as_deref().and_then(|origin| valid_address(origin).ok()).ok_or_else(|| ApiError::conflict(
-        "Set this gateway's External address in Settings, Access so the other gateway can reach it for agent return access."))
+    peer_proves_return_routes: bool,
+) -> Vec<String> {
+    let port = state.gateway_port();
+    let external = crate::net_config::external_address(port).origin;
+    let page = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if !peer_proves_return_routes {
+        return external
+            .or(page)
+            .as_deref()
+            .and_then(|origin| valid_address(origin).ok())
+            .into_iter()
+            .collect();
+    }
+    let gateway_https = state.certs().state().https_origin(port);
+    let tailnet = crate::tailnet_status::current().await.serve_origin;
+    let mut candidates = Vec::new();
+    for origin in [external, gateway_https, tailnet, page]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(origin) = valid_address(&origin) {
+            if !candidates.contains(&origin) {
+                candidates.push(origin);
+            }
+        }
+    }
+    candidates
+}
+
+async fn register_return_callback(
+    client: &PeerConnection,
+    remote: &RemoteGateway,
+    gateway_id: &str,
+    grant_id: &str,
+    addresses: Vec<String>,
+) -> Result<(), ApiError> {
+    let mut unproved = Vec::new();
+    for address in addresses {
+        let route = crate::return_access::ReturnRoute {
+            grant_id: grant_id.into(),
+            gateway_id: gateway_id.into(),
+            address,
+        };
+        let response = client
+            .request(
+                remote,
+                reqwest::Method::PUT,
+                &format!(
+                    "{}/return-route",
+                    crate::gateway_protocol::GATEWAY_API_PREFIX
+                ),
+            )
+            .map_err(ApiError::bad_gateway)?
+            .timeout(crate::peer_connection::PEER_TIMEOUT + std::time::Duration::from_secs(2))
+            .header(
+                crate::return_access::INSTANCE_HEADER,
+                crate::server::instance_id(),
+            )
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&route).map_err(|e| ApiError::internal(e.to_string()))?)
+            .send()
+            .await;
+        let status = response
+            .map_err(|_| {
+                ApiError::bad_gateway("The peer did not answer the return-access registration.")
+            })?
+            .status();
+        match status {
+            reqwest::StatusCode::NO_CONTENT => return Ok(()),
+            crate::return_access::ADDRESS_UNPROVED => unproved.push(route.address),
+            reqwest::StatusCode::UNAUTHORIZED => {
+                return Err(ApiError::bad_gateway("The peer refused the pairing credential. Pair the gateways again before enabling return access."));
+            }
+            _ => {
+                return Err(ApiError::bad_gateway(format!(
+                    "The peer refused return-access registration with HTTP {}.",
+                    status.as_u16()
+                )))
+            }
+        }
+    }
+    Err(ApiError::bad_gateway(format!(
+        "The peer could not verify a return address.\n\nAddresses tried\n{}\n\nSet this gateway's External address in Settings, Access.",
+        unproved.join("\n")
+    )).with_reason(lucidos_gateway_constants::RETURN_ADDRESS_UNPROVED))
 }
 
 async fn enable_return_access(
@@ -1133,7 +1246,6 @@ async fn enable_return_access(
     headers: &axum::http::HeaderMap,
 ) -> Result<Option<RemoteGateway>, ApiError> {
     let name = remote.name.clone();
-    let address = return_callback_address(state, headers)?;
     let health = state
         .peer_connection()
         .health_with_headers(&remote.address, &remote.headers)
@@ -1149,6 +1261,14 @@ async fn enable_return_access(
             remote.name
         )));
     }
+    let peer_proves_return_routes =
+        health[crate::return_access::PROOF_CAPABILITY].as_bool() == Some(true);
+    let addresses = return_callback_addresses(state, headers, peer_proves_return_routes).await;
+    if addresses.is_empty() {
+        return Err(ApiError::conflict(
+            "Set this gateway's External address in Settings, Access so the other gateway can reach it for agent return access.",
+        ));
+    }
     let identity = state.peer_connection().destination_identity(&remote).await.map_err(ApiError::bad_gateway)?
         .ok_or_else(|| ApiError::conflict("Update the remote gateway to establish its identity before enabling return access."))?;
     let remote = state
@@ -1162,35 +1282,14 @@ async fn enable_return_access(
     let grant = crate::return_access::ReturnGrant {
         id: auth::mint_credential().map_err(|e| ApiError::internal(e.to_string()))?,
     };
-    let route = crate::return_access::ReturnRoute {
-        grant_id: grant.id.clone(),
-        gateway_id: state.gateway_id().into(),
-        address,
-    };
-    let response = state
-        .peer_connection()
-        .request(
-            &remote,
-            reqwest::Method::PUT,
-            &format!(
-                "{}/return-route",
-                crate::gateway_protocol::GATEWAY_API_PREFIX
-            ),
-        )
-        .map_err(ApiError::bad_gateway)?
-        .timeout(std::time::Duration::from_secs(10))
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&route).map_err(|e| ApiError::internal(e.to_string()))?)
-        .send()
-        .await
-        .map_err(|_| {
-            ApiError::bad_gateway(
-                "Could not register return access with the remote gateway. Access was not enabled.",
-            )
-        })?;
-    if !response.status().is_success() {
-        return Err(ApiError::bad_gateway(format!("The remote gateway refused return-access registration with HTTP {}. Access was not enabled.", response.status().as_u16())));
-    }
+    register_return_callback(
+        state.peer_connection(),
+        &remote,
+        state.gateway_id(),
+        &grant.id,
+        addresses,
+    )
+    .await?;
     require_owner_device(state, device, headers, RETURN_ACCESS)?;
     state
         .remote_gateways()
@@ -1303,6 +1402,9 @@ async fn repair_handler(
         &request.code,
     )
     .await?;
+    state
+        .device_splices()
+        .abort_remote(&replaced.name, &replaced.pairing_id);
     let _ = leave_pairing(&state, &replaced).await;
     let device = device.as_ref().map(|Extension(device)| device);
     renew_return_access(&state, renewed, &replaced, device, &headers)
@@ -1355,6 +1457,9 @@ async fn remove_handler(
         .remove(&name)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("no remote gateway with that name"))?;
+    state
+        .device_splices()
+        .abort_remote(&gateway.name, &gateway.pairing_id);
     let left = leave_pairing(&state, &gateway).await;
     Ok(Json(Removed {
         remote_forgot: left.is_ok(),

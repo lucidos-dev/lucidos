@@ -339,6 +339,34 @@ export async function fetchInstallInventory(): Promise<InstallInventory> {
   return controlJson<InstallInventory>('/installs');
 }
 
+export interface WorkspaceBuild {
+  id: string;
+  name: string;
+  running: boolean;
+  build_id: string | null;
+  unanswered: boolean;
+  behind: boolean;
+}
+
+export interface EngineBuilds {
+  newest: string | null;
+  workspaces: WorkspaceBuild[];
+}
+
+export interface SwitchOutcome {
+  switched: string[];
+  skipped: string[];
+  failed: { id: string; error: string }[];
+}
+
+export async function fetchEngineBuilds(): Promise<EngineBuilds> {
+  return controlJson<EngineBuilds>('/engine-builds');
+}
+
+export async function switchRunningToNewestBuild(): Promise<SwitchOutcome> {
+  return controlJson<SwitchOutcome>('/engine-builds/switch-running', { method: 'POST' });
+}
+
 
 export type WorkspaceLocation =
   | { status: 'reachable'; install: string; gateway_port: number; slug: string }
@@ -356,7 +384,6 @@ export async function locateWorkspace(name: string): Promise<WorkspaceLocation |
 
 export interface GatewayNetworkConfig {
   gateway_bind: string;
-  inherit: boolean;
   detected_tailscale_ip: string | null;
 }
 
@@ -366,13 +393,23 @@ export async function getGatewayNetworkConfig(): Promise<GatewayNetworkConfig> {
 
 export async function setGatewayNetworkConfig(body: {
   gateway_bind: string;
-  inherit: boolean;
 }): Promise<void> {
   await controlJson<void>('/network-config', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+}
+
+
+export interface GatewayTailnetStatus {
+  magic_dns_name: string | null;
+  serve_origin: string | null;
+  reason: string | null;
+}
+
+export async function getGatewayTailnetStatus(): Promise<GatewayTailnetStatus> {
+  return controlJson<GatewayTailnetStatus>('/tailnet-status');
 }
 
 
@@ -638,6 +675,7 @@ export interface PairedGateway {
   last_used_at?: string | null;
   may_manage: boolean;
   may_control: boolean;
+  may_admin: boolean;
   remote_starts: RemoteStartSetting;
 }
 
@@ -660,8 +698,10 @@ export interface RemovedRemoteGateway {
   detail?: string;
 }
 
-export function mintGatewayPairingCode(): Promise<GatewayPairingCode> {
-  return authJson<GatewayPairingCode>(null, '/gateway-pairing-code', { method: 'POST' });
+export function mintGatewayPairingCode(grants: readonly HopGrant[]): Promise<GatewayPairingCode> {
+  const query = new URLSearchParams(grants.map((grant) => [grant, 'true']));
+  const suffix = grants.length === 0 ? '' : `?${query}`;
+  return authJson<GatewayPairingCode>(null, `/gateway-pairing-code${suffix}`, { method: 'POST' });
 }
 
 export function listPairedGateways(): Promise<PairedGateway[]> {
@@ -672,7 +712,7 @@ export async function unpairGateway(id: string): Promise<void> {
   await authJson<void>(null, `/gateways/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
-export type HopGrant = 'manage' | 'control';
+export type HopGrant = 'manage' | 'control' | 'admin';
 
 export function setPairedGatewayGrant(id: string, grant: HopGrant, on: boolean): Promise<PairedGateway> {
   return authJson<PairedGateway>(null, `/gateways/${encodeURIComponent(id)}/${grant}`, {
@@ -693,8 +733,8 @@ export function setPairedGatewayRemoteStarts(
   });
 }
 
-export function listRemoteGateways(): Promise<RemoteGateway[]> {
-  return gatewayJson<RemoteGateway[]>(REMOTE_GATEWAYS);
+export function listRemoteGateways(init?: RequestInit): Promise<RemoteGateway[]> {
+  return gatewayJson<RemoteGateway[]>(REMOTE_GATEWAYS, init);
 }
 
 export function setRemoteGatewayReturnAccess(name: string, enabled: boolean): Promise<RemoteGateway> {

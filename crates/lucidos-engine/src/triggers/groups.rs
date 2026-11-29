@@ -1,13 +1,3 @@
-//! Trigger groups — user-visible folders that organize triggers in the panel.
-//!
-//! A group is a pure label: it has no schedule, runs no code, and does not
-//! coordinate trigger firing. Each `TriggerConfig` may belong to at most one
-//! group via `group_id`; ungrouped triggers render under an implicit
-//! "Ungrouped" section in the UI.
-//!
-//! State is event-sourced — the engine rebuilds the registry from
-//! `TriggerGroup*` events at startup, exactly like the trigger registry.
-
 use std::collections::HashMap;
 
 pub use super::groups_projection::TriggerGroupProjection;
@@ -16,21 +6,15 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-/// In-memory representation of a trigger group, rebuilt from events on startup.
 #[derive(Debug, Clone, Serialize)]
 pub struct TriggerGroup {
-    /// Stable UUID (as string, for parity with TriggerConfig.id).
     pub id: String,
-    /// User-facing label; unique within the workspace (case-insensitive).
     pub name: String,
-    /// Sort position in the panel, ascending. Ties broken by `created` asc.
     pub order: i32,
-    /// First-emit time, taken from the originating event row.
     pub created: DateTime<Utc>,
 }
 
 impl TriggerGroup {
-    /// Build a TriggerGroup from a `TriggerGroupCreated` payload + event row time.
     pub fn from_created_payload(payload: &Value, created: DateTime<Utc>) -> Result<Self, String> {
         let id = payload["group_id"]
             .as_str()
@@ -51,7 +35,6 @@ impl TriggerGroup {
     }
 }
 
-/// A raw event row used for replaying trigger-group lifecycle events.
 #[derive(Clone)]
 pub struct TriggerGroupEventRow {
     pub seq: i64,
@@ -60,8 +43,6 @@ pub struct TriggerGroupEventRow {
     pub created: DateTime<Utc>,
 }
 
-/// Rebuild a causal projection from persisted lifecycle rows.
-/// Delivery order and duplicate rows do not affect the visible state.
 pub fn replay_trigger_group_events(events: Vec<TriggerGroupEventRow>) -> TriggerGroupProjection {
     let mut groups = TriggerGroupProjection::default();
     for row in events {
@@ -70,8 +51,6 @@ pub fn replay_trigger_group_events(events: Vec<TriggerGroupEventRow>) -> Trigger
     groups
 }
 
-/// Case-insensitive lookup for unique-name enforcement at the API boundary.
-/// Returns the matching group's id when one exists, otherwise None.
 pub fn find_group_by_name_ci(groups: &HashMap<String, TriggerGroup>, name: &str) -> Option<String> {
     let needle = name.to_lowercase();
     groups
@@ -182,8 +161,6 @@ mod tests {
 
     #[test]
     fn replay_full_lifecycle_create_rename_reorder_delete_create_again() {
-        // Round-trip: a workspace can churn through groups; the registry must
-        // converge on the final state regardless of intermediate operations.
         let events = vec![
             make_event("TriggerGroupCreated", created_payload("g1", "First", 0)),
             make_event(

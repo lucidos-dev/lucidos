@@ -5,7 +5,6 @@ fn opus() -> ModelPrice {
     price_of("claude-opus-5-5").expect("priced")
 }
 
-/// I2: any well-formed name is a checkpoint, and the engine knows none.
 #[test]
 fn any_well_formed_name_is_a_checkpoint() {
     for name in ["pre-harden", "root-cause", "x", "phase-2", "9lives"] {
@@ -41,7 +40,6 @@ fn the_progress_parses_and_counts_the_units_left() {
     }
 }
 
-/// A successor session records the progress in the form a flow passed it.
 #[test]
 fn a_checkpoint_progress_writes_back_the_form_it_parsed() {
     let progress = CheckpointRun::parse("phase-commit", Some("2/5"))
@@ -51,7 +49,6 @@ fn a_checkpoint_progress_writes_back_the_form_it_parsed() {
     assert_eq!(progress.to_string(), "2/5");
 }
 
-/// I4: never at or under the floor, whatever the calls left.
 #[test]
 fn the_floor_holds_at_any_call_count() {
     let at_floor = estimate(
@@ -80,7 +77,6 @@ fn the_floor_holds_at_any_call_count() {
     );
 }
 
-/// I3: calls left are units left times calls per unit.
 #[test]
 fn calls_left_are_units_times_calls_per_unit() {
     let reading = estimate(200_000, &opus(), 3, 30.0, 60_000.0, CacheWarmth::Warm);
@@ -93,7 +89,6 @@ fn calls_left_are_units_times_calls_per_unit() {
     );
 }
 
-/// The measured cases: 272k at 21 calls does not pay, at 38 it does.
 #[test]
 fn the_saving_weighs_the_gap_to_a_fresh_context() {
     assert!(!estimate(272_000, &opus(), 1, 21.0, 220_000.0, CacheWarmth::Warm).pays);
@@ -103,8 +98,6 @@ fn the_saving_weighs_the_gap_to_a_fresh_context() {
     assert!(!smaller_than_fresh.pays);
 }
 
-/// The price cancels out: only the cache shares move the verdict. A cheaper
-/// read share needs more calls to pay.
 #[test]
 fn a_cheaper_read_share_needs_more_calls() {
     let fable = price_of("claude-fable-5-1").expect("priced");
@@ -112,8 +105,6 @@ fn a_cheaper_read_share_needs_more_calls() {
     assert!(!estimate(150_000, &fable, 1, 40.0, 60_000.0, CacheWarmth::Warm).pays);
 }
 
-/// A price with round numbers, so the sums below read off by hand: a cached
-/// read costs 0.1 a token, a write 1, and an output token 1.
 fn round_price() -> ModelPrice {
     let mut price = opus();
     price.input = 1e6;
@@ -129,8 +120,6 @@ fn round_price() -> ModelPrice {
     price
 }
 
-/// I7: a warm handoff pays for the narrative turn: the old context reread at
-/// the read price, and the narrative written.
 #[test]
 fn a_warm_handoff_prices_the_narrative_turn() {
     let warm = estimate(
@@ -150,8 +139,6 @@ fn a_warm_handoff_prices_the_narrative_turn() {
     assert_eq!(warm.warmth, CacheWarmth::Warm);
 }
 
-/// I7: a cold handoff costs only the successor's context, and staying pays one
-/// full rewrite of the old one.
 #[test]
 fn a_cold_handoff_saves_the_rewrite_of_staying() {
     let cold = estimate(
@@ -167,8 +154,6 @@ fn a_cold_handoff_saves_the_rewrite_of_staying() {
     assert!(cold.pays);
 }
 
-/// I7: a handoff too few calls repay while the cache is warm pays once it is
-/// cold, because the next call would rewrite the whole context.
 #[test]
 fn the_same_context_pays_cold_and_not_warm() {
     let few = |warmth| estimate(200_000, &round_price(), 1, 4.0, 50_000.0, warmth);
@@ -176,8 +161,6 @@ fn the_same_context_pays_cold_and_not_warm() {
     assert!(few(CacheWarmth::Cold).pays, "260k saved against 50k spent");
 }
 
-/// I5: a decline hides the card for 100k tokens past its size, and a context
-/// that shrank below it lifts the hold.
 #[test]
 fn a_decline_holds_the_card_for_a_hundred_thousand_tokens() {
     assert!(!offer_held_back(None, 500_000));
@@ -188,15 +171,12 @@ fn a_decline_holds_the_card_for_a_hundred_thousand_tokens() {
     assert!(!held(80_000), "a compaction lifts the hold");
 }
 
-/// Five rungs, least to most intelligent, as `FloorRungs::offered` reads them.
 fn five_rungs() -> Vec<IntelligenceRung> {
     ["low", "medium", "high", "xhigh", "max"]
         .map(|effort| IntelligenceRung::new("m", effort))
         .to_vec()
 }
 
-/// A fixed Claude Code ladder, so no assertion here moves when the shipped
-/// rung estimates do. The risk rung is never the top, so one rung sits above it.
 const CLAUDE_RUNGS: &str =
     "claude-sonnet-5-5=high,claude-opus-5-5=medium,claude-opus-5-5=high,claude-opus-5-5=max";
 
@@ -208,9 +188,6 @@ fn rung(effort: &str) -> Option<IntelligenceRung> {
     Some(IntelligenceRung::new("m", effort))
 }
 
-/// Floor I2, I5: below the default, a thread is offered the default and the
-/// rung above it. At the default, only the risk rung. At the risk rung or
-/// above, nothing.
 #[test]
 fn a_thread_below_the_default_is_offered_the_floor_and_the_risk_rung() {
     let on = five_rungs();
@@ -237,7 +214,6 @@ fn a_thread_below_the_default_is_offered_the_floor_and_the_risk_rung() {
     }
 }
 
-/// Floor I2: off the ladder, or with no default, nothing is offered.
 #[test]
 fn off_the_ladder_or_without_a_default_nothing_is_offered() {
     let on = five_rungs();
@@ -251,8 +227,6 @@ fn off_the_ladder_or_without_a_default_nothing_is_offered() {
     );
 }
 
-/// Floor I5: the risk rung is never the top, so a default second from the
-/// top, or at the top, offers no risk rung.
 #[test]
 fn the_risk_rung_is_never_the_top() {
     let on = five_rungs();
@@ -274,8 +248,6 @@ fn the_risk_rung_is_never_the_top() {
     );
 }
 
-/// A Claude Code ladder raises a Sonnet builder to the default, and offers
-/// the rung above it for risky work.
 #[test]
 fn a_claude_code_ladder_offers_the_default_and_the_rung_above_it() {
     use crate::runtime::intelligence_ladder::tests::served;
@@ -304,8 +276,6 @@ fn a_claude_code_ladder_offers_the_default_and_the_rung_above_it() {
     );
 }
 
-/// A model Claude Code swapped away is never a floor or risk rung, on the
-/// thread's own backend or offered from another one. Codex never swaps.
 #[test]
 fn a_refused_model_is_never_a_floor_or_risk_rung() {
     use crate::runtime::intelligence_ladder::tests::served;
@@ -342,7 +312,6 @@ mod db {
         CheckpointRun::parse("pre-harden", None).unwrap()
     }
 
-    /// I3: an unpriced model, or a thread with no reading, gives no verdict.
     #[tokio::test]
     async fn an_unpriced_model_gives_no_verdict() {
         let (pool, db) = setup_test_db().await;
@@ -365,8 +334,6 @@ mod db {
         teardown_test_db(&db).await;
     }
 
-    /// I4: a pending change may be the one an Apply waits to harden, and a
-    /// handoff would withdraw it, so the verdict never pays then.
     #[tokio::test]
     async fn a_pending_change_never_pays() {
         let (pool, db) = setup_test_db().await;
@@ -403,7 +370,6 @@ mod db {
         teardown_test_db(&db).await;
     }
 
-    /// Rungs a `--default-floor` run read off a ladder.
     fn offer() -> FloorRungs {
         FloorRungs {
             other_backends: vec![super::OtherBackendRungs {
@@ -428,8 +394,6 @@ mod db {
         .unwrap()
     }
 
-    /// Floor I1, I3: a run that declares the floor records the rungs it
-    /// offers, even with no reading, and one that does not records none.
     #[tokio::test]
     async fn a_floor_run_records_its_rungs_and_a_plain_run_none() {
         let (pool, db) = setup_test_db().await;
@@ -471,8 +435,6 @@ mod db {
         teardown_test_db(&db).await;
     }
 
-    /// A run is recorded with what the estimate read, so a later median
-    /// pools on it.
     #[tokio::test]
     async fn a_checkpoint_run_records_what_it_read() {
         let (pool, db) = setup_test_db().await;
@@ -506,8 +468,6 @@ mod db {
     }
 }
 
-/// I2: the engine reads warmth from the seconds the cache has left, and an
-/// unknown lifetime stays unknown.
 #[test]
 fn a_cache_with_time_left_is_warm_and_an_unknown_one_is_unknown() {
     use crate::engine::switch_estimate::CacheRemaining;
@@ -525,8 +485,6 @@ fn a_cache_with_time_left_is_warm_and_an_unknown_one_is_unknown() {
     );
 }
 
-/// An unknown warmth claims neither the narrative turn's read nor a cold
-/// rewrite: only the calls left weigh.
 #[test]
 fn an_unknown_warmth_claims_neither_warm_nor_cold_costs() {
     let at = |warmth| estimate(200_000, &opus(), 3, 30.0, 60_000.0, warmth);

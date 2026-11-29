@@ -494,7 +494,7 @@ static ATTENTION_DESCENDANT_FILTER: std::sync::LazyLock<String> = std::sync::Laz
          OR (d.archive_state <> 'archived' \
              AND ((d.is_proposed AND d.is_coding_agent \
                    AND NOT d.coding_agent_is_external_repo) \
-                  OR d.is_stopped_child))",
+                  OR (d.is_stopped_child AND NOT d.is_held)))",
         waiting_for_user_answer = ThreadStatus::WaitingForUserAnswer.sql_literal(),
     )
 });
@@ -615,6 +615,29 @@ pub(crate) async fn detach_child_from_parent(
     let mut touched = vec![child_id, parent_id];
     touched.extend(recount_awaited_from_parent(tx, parent_id).await?);
     Ok(touched)
+}
+
+/// Read the current route while the append holds the shared card topology lock.
+pub(crate) async fn card_ancestor_edges(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    thread_id: Uuid,
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE edges(ancestor, child) AS (
+             SELECT parent_thread_id, thread_id FROM thread_summaries
+             WHERE thread_id = $1 AND parent_thread_id IS NOT NULL
+             UNION
+             SELECT t.parent_thread_id, t.thread_id
+             FROM edges e JOIN thread_summaries t ON t.thread_id = e.ancestor
+             WHERE t.parent_thread_id IS NOT NULL AND t.thread_id <> $1
+         )
+         SELECT e.ancestor, e.child FROM edges e
+         JOIN thread_summaries t ON t.thread_id = e.ancestor
+         WHERE e.ancestor <> $1 ORDER BY t.depth DESC, t.thread_id",
+    )
+    .bind(thread_id)
+    .fetch_all(&mut **tx)
+    .await
 }
 
 pub(crate) async fn propagate_blocking_change(

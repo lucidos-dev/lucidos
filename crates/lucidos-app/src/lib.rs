@@ -735,6 +735,15 @@ fn nudge_dock_badge(state: tauri::State<'_, DockBadgeNudge>) {
     let _ = state.0.lock().unwrap().send(());
 }
 
+/// Apply the unified unread badge total computed by an open desktop window.
+#[tauri::command]
+fn set_dock_badge(app: tauri::AppHandle, count: u64) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        crate::activation::apply_unread_indicator(&handle, count);
+    });
+}
+
 /// Drain the deep links from native-banner taps the page may not have been
 /// listening for. The drain is atomic, so each tap routes exactly once.
 ///
@@ -1052,6 +1061,7 @@ pub fn run() {
             dismiss_native_notification,
             app_window::focus_calling_window,
             nudge_dock_badge,
+            set_dock_badge,
             app_window::get_native_window_active,
             app_window::get_native_window_shown,
             take_pending_native_taps,
@@ -1091,16 +1101,19 @@ pub fn run() {
                     // teardown queues one of these per window, and by the
                     // second the first is already half torn down: its getters
                     // fail and the capture would drop it.
-                    if !window_persist::tearing_down() {
-                        window_persist::persist_window_session(app);
-                    }
+                    let tearing_down = window_persist::tearing_down();
                     if app_window::should_retain_on_close(
                         window.label(),
                         tauri::is_dev(),
-                        window_persist::tearing_down(),
+                        tearing_down,
                     ) {
                         api.prevent_close();
-                        app_window::hide_app_window(window);
+                        if app_window::hide_app_window(window) {
+                            window_screen::note_dismissed(window.label());
+                        }
+                    }
+                    if !tearing_down {
+                        window_persist::persist_window_session(app);
                     }
                 }
                 // Destruction during teardown or development releases observers
@@ -2562,6 +2575,6 @@ mod close_guard_tests {
             .split_once("pub(crate) fn close_all_to_tray(")
             .unwrap()
             .0;
-        assert!(hide.find("return;").unwrap() < hide.find("note_window_shown").unwrap());
+        assert!(hide.find("return false;").unwrap() < hide.find("note_window_shown").unwrap());
     }
 }

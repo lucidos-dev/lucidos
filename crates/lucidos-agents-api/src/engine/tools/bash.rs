@@ -308,7 +308,11 @@ pub(crate) impl LucidosEngine {
 
         let stdout = finalize_stream(&raw_stdout, stdout_total);
         let mut stderr = finalize_stream(&raw_stderr, stderr_total);
-        if let Some(denial) = sandbox.seatbelt_write_refusal(pid, started, &outcome).await {
+        let denial = match outcome.is_success() {
+            true => None,
+            false => sandbox.seatbelt_write_refusal(pid, started).await,
+        };
+        if let Some(denial) = denial {
             if !stderr.is_empty() {
                 stderr.push('\n');
             }
@@ -880,14 +884,16 @@ mod tests {
                 default_model: "mock".into(),
                 model_is_mock: true,
                 vertex_project_id: String::new(),
-                vertex_location: crate::llm::vertex::location_handle(String::new()),
+                vertex_location: crate::llm::vertex_defaults::location_handle(String::new()),
                 vertex_token_cache: None,
                 model_registry: Default::default(),
                 not_served: Default::default(),
                 claude_gateway_access: None,
                 chatgpt_plan_access: None,
+                github_copilot_token_cache: None,
             },
             Arc::new(crate::engine::agent_recovery::EngineAgentHost),
+            Box::new(crate::engine::provider_test_support::TestProviders::default()),
         )
         .await
         .unwrap()

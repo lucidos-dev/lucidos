@@ -86,6 +86,7 @@ function newestProposalTurnId(exchanges: Exchange[]): string | null {
 
 function newestStarterId(exchanges: Exchange[]): string | null {
   for (let i = exchanges.length - 1; i >= 0; i--) {
+    if (exchanges[i].userEvent.type === 'CacheKeepAliveStatusChanged') continue;
     const starter = exchangeStarterId(exchanges[i]);
     if (starter) return starter;
   }
@@ -95,9 +96,11 @@ function newestStarterId(exchanges: Exchange[]): string | null {
 export function deepLinkAnchorForEvent(
   exchanges: Exchange[],
   eventId: string,
+  cacheCards: boolean,
 ): string | null {
   const exchange = exchanges[exchangeIndexHoldingEvent(exchanges, eventId)];
   if (!exchange) return null;
+  if (!cacheCards && exchange.userEvent.type === 'CacheKeepAliveStatusChanged') return null;
   if (stampedEventIds(exchange).includes(eventId)) return eventId;
   const step = exchange.steps.find(({ event }) => event._eventId === eventId);
   if (step && UNANCHORABLE_ASYNC_EVENTS.has(step.event.type)) return null;
@@ -140,6 +143,10 @@ export function deepLinkTargetIndex(exchanges: readonly Exchange[], target: Deep
   return -1;
 }
 
-export function deepLinkAnchorInThread(thread: ThreadState | undefined, eventId: string): string | null {
-  return thread ? deepLinkAnchorForEvent(computeExchanges(thread), eventId) : null;
+export function deepLinkAnchorInThread(
+  thread: ThreadState | undefined,
+  eventId: string,
+  cacheCards: boolean,
+): string | null {
+  return thread ? deepLinkAnchorForEvent(computeExchanges(thread), eventId, cacheCards) : null;
 }

@@ -1,42 +1,48 @@
-//! The restricted settlement sequence shared by construction and boot tests.
+use super::event_bus::EventBus;
 use crate::core::snapshot::{first_boot::VerifiedRestoreBoot, BoxError};
 
-/// End archived authority before announcing the restore. This function starts
-/// no drivers or subscribers and does not release the restricted boot guard.
-/// Every step is durable and retryable after a fresh process acquires ownership.
-pub(crate) async fn settle_before_dispatch(
-    bus: &super::event_bus::EventBus,
-    restore_boot: Option<&VerifiedRestoreBoot<'_>>,
-) -> Result<(), BoxError> {
+#[async_trait::async_trait]
+pub trait RestoreSettlement: Sync {
+    async fn settle(
+        &self,
+        bus: &EventBus,
+        restore_boot: Option<VerifiedRestoreBoot<'_>>,
+    ) -> Result<(), BoxError>;
+}
+
+/// INVARIANT: End archived authority before announcing the restore.
+pub async fn settle_restored_authority(bus: &EventBus) -> Result<(), BoxError> {
     let pool = bus.pool();
-    if let Some(restore_boot) = restore_boot {
-        restore_boot.validate_boundary(pool).await?;
-    }
     settle_restored_threads(pool, bus).await?;
     super::event_wait::settle_restored_waits(pool, bus).await?;
     super::apply_all_driver::settle_restored_batches(pool, bus).await?;
     super::standing_apply::settle_restored_standing_applies(pool, bus).await?;
     super::landing_lane::settle_restored_lane(pool, bus).await?;
     super::main_check::settle_restored_checks(pool, bus).await?;
-    if let Some(restore_boot) = restore_boot {
-        restore_boot.announce_restored(bus).await?;
-    }
     Ok(())
 }
 
-/// Final construction boundary. Consuming the capability releases archive
-/// ownership before Session::recover_at_boot takes that same lock.
-pub(crate) async fn complete_before_dispatch(
-    bus: &super::event_bus::EventBus,
-    restore_boot: Option<VerifiedRestoreBoot<'_>>,
-) -> Result<(), BoxError> {
-    if let Some(restore_boot) = restore_boot {
-        restore_boot.complete(bus).await?;
+#[cfg(any(test, feature = "test-support"))]
+pub(super) struct NormalRestoreSettlement;
+
+#[cfg(any(test, feature = "test-support"))]
+#[async_trait::async_trait]
+impl RestoreSettlement for NormalRestoreSettlement {
+    async fn settle(
+        &self,
+        bus: &EventBus,
+        restore_boot: Option<VerifiedRestoreBoot<'_>>,
+    ) -> Result<(), BoxError> {
+        assert!(restore_boot.is_none());
+        settle_restored_authority(bus).await
     }
-    Ok(())
 }
 
-/// End restored in-flight turns before any boot subscriber or reconstructor.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use lucidos_owner_lock::OwnerLock as TestOwnerLock;
+
+/// INVARIANT: End restored in-flight turns before any boot subscriber or reconstructor.
 /// Failures propagate to boot; a persisted terminal makes crash retries idempotent.
 pub async fn settle_restored_threads(
     pool: &sqlx::PgPool,
@@ -57,7 +63,7 @@ pub async fn settle_restored_threads(
              OR (e.event_type = 'ResponseAborted' AND e.payload->>'cause' = 'snapshot_restored')))"
     ).bind(boundary.event_sequence).fetch_all(pool).await?;
     for (thread_id, source) in threads {
-        // An open card would still take an answer, and an answer resumes the
+        // INVARIANT: An open card would still take an answer, and an answer resumes the
         // archived turn. Close it first, as Stop does.
         if let Some(tool_use_id) =
             crate::engine::agent_question::try_lookup_pending_question_tool_use_id(pool, thread_id)
@@ -91,7 +97,7 @@ pub async fn settle_restored_threads(
                 return Err("snapshot_restore_question_settlement_rejected".into());
             }
         }
-        // Recovery needs the emit result: a logged/dropped terminal cannot
+        // INVARIANT: Recovery needs the emit result: a logged/dropped terminal cannot
         // authorize normal boot against an unsettled archived turn.
         let persisted = bus
             .emit(BusEvent::Thread {
@@ -139,9 +145,6 @@ pub async fn settle_restored_threads(
     Ok(())
 }
 
-/// The events that end a turn, as an SQL list. Shared with the two boot
-/// settles in `agent_recovery`, so every recovery pass agrees on when a turn
-/// is over.
 #[macro_export]
 macro_rules! turn_terminal_events {
     () => {
@@ -150,8 +153,6 @@ macro_rules! turn_terminal_events {
     };
 }
 
-/// The events that show a turn did something, as an SQL list. Shared with the
-/// running settle in `agent_recovery` for the same reason.
 #[macro_export]
 macro_rules! turn_activity_events {
     () => {

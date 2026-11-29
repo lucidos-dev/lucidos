@@ -297,6 +297,27 @@ $ lucidos ps -U me -o pid,%cpu,rss,command   # a `top` substitute
 - **Anything else exits 2**, including an unknown option or field.
 - **Not macOS:** exits with a refusal. Use the system `ps`.
 
+### `lucidos event-waits pending-cards --wait-id <ID> --after <CURSOR>`
+
+```sh
+lucidos await-event --on SubThreadCardOpened \
+  --condition "{\"ancestor_thread_id\":\"$LUCIDOS_THREAD_ID\"}" \
+  --timeout-secs 3600 --reason "a question or permission request in a sub-thread"
+```
+
+Read `pending_cards.cards` in the registration response. Those openings
+already exist and are reported without spending the wait. If the page has
+`next_after`, pass that value and its `wait_id` to continue:
+
+```sh
+lucidos event-waits pending-cards --wait-id <wait-id> --after <next-after>
+```
+
+Repeat with the returned `next_after` until it is absent. The saved conditions
+and watermark also apply after the wait has delivered. Cards that resolve
+between pages drop out. Follow `source_thread_id` and `source_event_id` to
+the original card.
+
 ### `lucidos event-waits list` / `lucidos event-waits cancel [--wait-id <ID>] [--on <EVENT_TYPE>] [--all]`
 
 Read and stop the **calling thread's** own subscriptions, the ones

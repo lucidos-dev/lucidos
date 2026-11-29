@@ -1,130 +1,48 @@
-use crate::voice::QUERY_CALL_TICKET;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use super::error::ApiError;
 use super::secret_reveal::{reveal_request_allowed, RefererRule};
+use super::socket_ticket::{SocketTarget, SocketTicketView, SocketTickets};
 use super::AppState;
 use crate::engine::thread_events::MessageOrigin;
-
-const TICKET_TTL: Duration = Duration::from_secs(30);
 
 pub(super) const NOT_FROM_THE_SHELL: &str =
     "A call starts from the Lucidos page itself, never from an app \
      page. This request named an app page, or no page at all. If this is Lucidos, the browser \
      is withholding the page address (the Referer header): allow it for this site.";
 
-struct CallTicket {
-    device_id: String,
-    thread_id: Uuid,
-    expires_at: Instant,
-    generation: Option<Uuid>,
-}
-
-#[derive(Clone, Default)]
-pub struct CallTickets {
-    inner: Arc<Mutex<HashMap<String, CallTicket>>>,
-}
-
-impl CallTickets {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub(super) fn mint(
-        &self,
-        device_id: &str,
-        thread_id: Uuid,
-        generation: Option<Uuid>,
-    ) -> Option<String> {
-        let ticket = super::secret_reveal::fresh_token();
-        let mut guard = self.inner.lock().ok()?;
-        let now = Instant::now();
-        guard.retain(|_, t| t.expires_at > now);
-        guard.insert(
-            ticket.clone(),
-            CallTicket {
-                device_id: device_id.to_string(),
-                thread_id,
-                generation,
-                expires_at: now + TICKET_TTL,
-            },
-        );
-        Some(ticket)
-    }
-
-    pub(super) fn peek_device(&self, ticket: &str, generation: Option<Uuid>) -> Option<String> {
-        let guard = self.inner.lock().ok()?;
-        guard
-            .get(ticket)
-            .filter(|t| t.expires_at > Instant::now() && t.generation == generation)
-            .map(|t| t.device_id.clone())
-    }
-
-    pub(super) fn redeem(
-        &self,
-        ticket: &str,
-        thread_id: Uuid,
-        generation: Option<Uuid>,
-    ) -> Option<String> {
-        let entry = self.inner.lock().ok()?.remove(ticket)?;
-        (entry.expires_at > Instant::now()
-            && entry.thread_id == thread_id
-            && entry.generation == generation)
-            .then_some(entry.device_id)
-    }
-}
-
-pub(super) fn ticket_in(uri: &Uri) -> Option<String> {
-    let axum::extract::Query(mut query) =
-        axum::extract::Query::<HashMap<String, String>>::try_from_uri(uri).ok()?;
-    query.remove(QUERY_CALL_TICKET)
-}
-
 #[derive(Deserialize)]
-struct CallTicketRequest {
+struct MintRequest {
     thread_id: Uuid,
 }
 
-#[derive(Serialize)]
-struct CallTicketResponse {
-    ticket: String,
-    expires_in_secs: u64,
-}
-
-async fn mint_call_ticket(
+async fn mint_ticket(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<CallTicketRequest>,
-) -> Result<Json<CallTicketResponse>, ApiError> {
+    Json(request): Json<MintRequest>,
+) -> Result<Json<SocketTicketView>, ApiError> {
     let ticket = mint(
         &state.pool,
         &state.engine.event_bus,
         &state.engine.voice_sessions,
-        &state.call_tickets,
+        &state.socket_tickets,
         &headers,
         request.thread_id,
     )
     .await?;
-    Ok(Json(CallTicketResponse {
-        ticket,
-        expires_in_secs: TICKET_TTL.as_secs(),
-    }))
+    Ok(Json(SocketTicketView::new(ticket)))
 }
 
 pub(super) async fn mint(
     pool: &sqlx::PgPool,
     event_bus: &crate::engine::event_bus::EventBus,
     sessions: &crate::voice::registry::LiveVoiceSessions,
-    tickets: &CallTickets,
+    tickets: &SocketTickets,
     headers: &HeaderMap,
     thread_id: Uuid,
 ) -> Result<String, ApiError> {
@@ -132,7 +50,9 @@ pub(super) async fn mint(
     // and that page must not be an app. A `POST` passes the service worker
     // untouched, so the shell's own `Referer` always arrives.
     if !reveal_request_allowed(headers, RefererRule::Required) {
-        crate::log_legacy!("[Voice] Refusing a call ticket for an app document or an unnamed page");
+        crate::log_legacy!(
+            "[Voice] Refusing a socket ticket for an app document or an unnamed page"
+        );
         return Err(ApiError::new(StatusCode::FORBIDDEN, NOT_FROM_THE_SHELL));
     }
     let generation = crate::core::snapshot::boundary::read(pool)
@@ -146,102 +66,10 @@ pub(super) async fn mint(
     };
     super::voice::refuse_call_on(pool, sessions, thread_id).await?;
     tickets
-        .mint(device_id, thread_id, generation)
-        .ok_or_else(|| ApiError::internal("The call ticket store is poisoned."))
+        .mint(device_id, SocketTarget::Call { thread_id }, generation)
+        .ok_or_else(|| ApiError::internal("The socket ticket store is poisoned."))
 }
 
 pub(super) fn router() -> Router<AppState> {
-    Router::new().route("/voice/ticket", post(mint_call_ticket))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PHONE: &str = "owners-phone";
-
-    #[test]
-    fn a_ticket_spends_once_on_its_own_thread() {
-        let tickets = CallTickets::new();
-        let home = Uuid::new_v4();
-        let ticket = tickets.mint(PHONE, home, None).expect("a ticket");
-        assert_eq!(tickets.redeem(&ticket, home, None).as_deref(), Some(PHONE));
-        assert_eq!(
-            tickets.redeem(&ticket, home, None),
-            None,
-            "a ticket spends once"
-        );
-    }
-
-    #[test]
-    fn a_ticket_on_another_thread_is_refused_and_spent() {
-        let tickets = CallTickets::new();
-        let home = Uuid::new_v4();
-        let ticket = tickets.mint(PHONE, home, None).expect("a ticket");
-        assert_eq!(tickets.redeem(&ticket, Uuid::new_v4(), None), None);
-        assert_eq!(tickets.redeem(&ticket, home, None), None);
-    }
-
-    #[test]
-    fn a_peek_names_the_device_without_spending() {
-        let tickets = CallTickets::new();
-        let home = Uuid::new_v4();
-        let ticket = tickets.mint(PHONE, home, None).expect("a ticket");
-        assert_eq!(tickets.peek_device(&ticket, None).as_deref(), Some(PHONE));
-        assert_eq!(tickets.peek_device("not-a-ticket", None), None);
-        assert_eq!(tickets.redeem(&ticket, home, None).as_deref(), Some(PHONE));
-        assert_eq!(
-            tickets.peek_device(&ticket, None),
-            None,
-            "a spent ticket names nobody"
-        );
-    }
-
-    #[test]
-    fn an_expired_ticket_is_refused() {
-        let tickets = CallTickets::new();
-        let home = Uuid::new_v4();
-        let ticket = tickets.mint(PHONE, home, None).expect("a ticket");
-        tickets
-            .inner
-            .lock()
-            .expect("the store")
-            .get_mut(&ticket)
-            .expect("the entry")
-            .expires_at = Instant::now() - Duration::from_secs(1);
-        assert_eq!(tickets.peek_device(&ticket, None), None);
-        assert_eq!(tickets.redeem(&ticket, home, None), None);
-    }
-
-    #[test]
-    fn generation_changes_refuse_old_tickets_even_with_the_same_device() {
-        let tickets = CallTickets::new();
-        let home = Uuid::new_v4();
-        let restored = Some(Uuid::new_v4());
-        let old = tickets.mint(PHONE, home, None).unwrap();
-        assert_eq!(tickets.peek_device(&old, restored), None);
-        assert_eq!(tickets.redeem(&old, home, restored), None);
-        assert_eq!(tickets.redeem(&old, home, None), None);
-        let current = tickets.mint(PHONE, home, restored).unwrap();
-        assert_eq!(
-            tickets.peek_device(&current, restored).as_deref(),
-            Some(PHONE)
-        );
-        assert_eq!(tickets.peek_device(&current, None), None);
-        assert_eq!(tickets.peek_device(&current, Some(Uuid::new_v4())), None);
-        assert_eq!(
-            tickets.redeem(&current, home, restored).as_deref(),
-            Some(PHONE)
-        );
-    }
-
-    #[test]
-    fn the_ticket_is_read_from_its_query_parameter() {
-        let uri: Uri = format!("/api/v1/voice?thread_id=x&{QUERY_CALL_TICKET}=abc")
-            .parse()
-            .expect("a valid URI");
-        assert_eq!(ticket_in(&uri).as_deref(), Some("abc"));
-        let bare: Uri = "/api/v1/voice?thread_id=x".parse().expect("a valid URI");
-        assert_eq!(ticket_in(&bare), None);
-    }
+    Router::new().route("/voice/ticket", post(mint_ticket))
 }

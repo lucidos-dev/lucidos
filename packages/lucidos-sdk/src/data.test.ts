@@ -1,7 +1,45 @@
-import { describe, it, expect } from 'vitest';
-import { buildAppLocalUrl } from './data';
+import { describe, it, expect, vi } from 'vitest';
+import { buildAppLocalUrl, data } from './data';
 
 const BASE = 'https://host.example';
+
+it.each([
+  ['PUT', () => data.write('artifacts/notes.txt', 'new text')],
+  ['DELETE', () => data.delete('artifacts/notes.txt')],
+] as const)('gives %s time to receive the repo busy refusal', async (method, mutate) => {
+  const deadline = vi.spyOn(AbortSignal, 'timeout');
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+    JSON.stringify({ error: 'Workspace repository is busy. Nothing was written.' }),
+    { status: 503, headers: { 'Content-Type': 'application/json' } },
+  ));
+  try {
+    await expect(mutate()).rejects.toMatchObject({
+      httpCode: 503,
+      reason: 'Workspace repository is busy. Nothing was written.',
+    });
+    expect(deadline).toHaveBeenCalledWith(60_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ method }));
+  } finally {
+    deadline.mockRestore();
+    fetch.mockRestore();
+  }
+});
+
+it('routes own-app data to the preview and reads the renewed pass on every call', () => {
+  const location = { pathname: '/app/habit-tracker/', search: '?thread_id=preview' };
+  let base = '/~cap/first/app/habit-tracker/';
+  vi.stubGlobal('window', { location });
+  vi.stubGlobal('document', { querySelector: () => ({ getAttribute: () => base }) });
+  try {
+    const path = 'apps/habit-tracker/icon.png';
+    expect(data.url(path)).toMatch(/\/~cap\/first\/app\/habit-tracker\/icon\.png\?thread_id=preview$/);
+    base = '/~cap/renewed/app/habit-tracker/';
+    expect(data.url(path)).toMatch(/\/~cap\/renewed\/app\/habit-tracker\/icon\.png\?thread_id=preview$/);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 describe('buildAppLocalUrl', () => {
   describe('rewrites own-app assets to /app/<id>/…', () => {

@@ -1,20 +1,3 @@
-//! EventBus consumer that writes the *change summary*: one line saying what a
-//! change of several commits does.
-//!
-//! Subscribes to aggregate `ChangeProposed` and answers with
-//! `ChangeSummarized`. The summary is a courtesy to the reader, so nothing
-//! waits on it: proposing and applying never see this module, and a failed
-//! call leaves the change without a summary rather than without an Apply.
-//!
-//! A single-commit change needs no call, since its subject already is the line.
-//! The projection keeps a summary only while its commit list is current, so a
-//! slow answer racing a newer proposal is dropped there
-//! (`ChangesProjection::write_summary`).
-//!
-//! On start it also summarizes the changes the Changes panel shows that still
-//! lack one. That covers a proposal made before this consumer subscribed, which
-//! startup recovery does, and every change proposed before summaries existed.
-
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,28 +18,21 @@ const SYSTEM_PROMPT: &str = "You summarize one code change for the person decidi
      prefix such as 'feat:' or 'fix(engine):', no quotes, no trailing period. Return only \
      the line.";
 
-/// The event types a proposal arrives as. [`proposal`] decides which need a
-/// summary.
 pub(crate) const PROPOSAL_EVENT_TYPES: [&str; 1] = ["ChangeProposed"];
 
-/// The longest summary kept. A reply past this is an explanation, not a line.
 const MAX_SUMMARY_CHARS: usize = 100;
 
-/// How much of the commit list the model reads, so a long branch still fits
-/// the title-sized model this runs on.
 const MAX_INPUT_CHARS: usize = 4000;
 
-/// Smaller models sometimes answer with a paragraph. One resample usually
-/// returns a real line, the way titling does.
 const MAX_ATTEMPTS: usize = 2;
 
-/// Changes being summarized. One task per change at a time: it re-reads the row
+/// INVARIANT: Changes being summarized. One task per change at a time: it re-reads the row
 /// after each call, so a proposal skipped here is still summarized.
 type InFlight = Arc<Mutex<HashSet<Uuid>>>;
 
-/// Spawn the consumer. Returns the `JoinHandle` so a caller can observe panics.
+/// INVARIANT: Spawn the consumer. Returns the `JoinHandle` so a caller can observe panics.
 pub fn spawn(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
-    // Subscribe before the backfill reads, so nothing proposed in between is
+    // INVARIANT: Subscribe before the backfill reads, so nothing proposed in between is
     // missed by both.
     let (mut rx, mut replay) = LagReplay::subscribe(
         &engine.event_bus,
@@ -79,8 +55,6 @@ pub fn spawn(engine: Arc<LucidosEngine>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// The `(thread, change)` proposals one read of the bus hands the summarizer.
-/// `None` once the bus closes.
 pub(crate) async fn proposals_after(
     received: Result<EmittedEvent, RecvError>,
     replay: &mut LagReplay,
@@ -90,8 +64,6 @@ pub(crate) async fn proposals_after(
     Some(frames.iter().filter_map(proposal).collect())
 }
 
-/// The change a stored aggregate proposal names. A commit-scoped proposal has
-/// one commit, so it needs no summary.
 fn proposal(emitted: &EmittedEvent) -> Option<(Uuid, Uuid)> {
     emitted.seq?;
     let BusEvent::Thread {
@@ -110,9 +82,6 @@ fn proposal(emitted: &EmittedEvent) -> Option<(Uuid, Uuid)> {
     Some((*thread_id, Uuid::parse_str(change_id).ok()?))
 }
 
-/// Summarize the changes the Changes panel lists that still lack a summary:
-/// every pending one, and the recently applied window. One at a time, so a
-/// restart does not fire a burst of model calls.
 async fn backfill(engine: Arc<LucidosEngine>, in_flight: InFlight) {
     let projection = ChangesProjection::new(engine.pool().clone());
     let listed = tokio::try_join!(
@@ -138,8 +107,6 @@ async fn backfill(engine: Arc<LucidosEngine>, in_flight: InFlight) {
     }
 }
 
-/// The changes a backfill summarizes: those with a thread to record the call
-/// on that still need a summary.
 pub(crate) fn backfill_targets<'a>(
     changes: impl Iterator<Item = &'a crate::core::changes::Change>,
 ) -> Vec<(Uuid, Uuid)> {
@@ -149,7 +116,7 @@ pub(crate) fn backfill_targets<'a>(
         .collect()
 }
 
-/// [`summarize_change`] behind the in-flight guard. A change already being
+/// INVARIANT: [`summarize_change`] behind the in-flight guard. A change already being
 /// summarized is skipped, since that task re-reads the row when it finishes.
 async fn summarize_guarded(
     engine: &LucidosEngine,
@@ -164,11 +131,9 @@ async fn summarize_guarded(
     in_flight.lock().unwrap().remove(&change_id);
 }
 
-/// Everything one summary call runs under.
 pub(crate) struct SummaryCall {
     provider: Arc<dyn LlmProvider>,
     effort: Option<String>,
-    /// Covers both attempts, not each one.
     deadline: Duration,
 }
 
@@ -182,11 +147,10 @@ impl SummaryCall {
     }
 }
 
-/// Summarize until the change's commit list stops moving. The in-flight guard
+/// INVARIANT: Summarize until the change's commit list stops moving. The in-flight guard
 /// skips a proposal that lands during a call. That call's answer is then
 /// stale, so the loop reads the row again and goes on.
 async fn summarize_change(engine: &LucidosEngine, thread_id: Uuid, change_id: Uuid) {
-    // Bounds a branch that keeps gaining commits faster than a call returns.
     const MAX_ROUNDS: usize = 3;
     let mut attempted: Option<String> = None;
     for _ in 0..MAX_ROUNDS {
@@ -230,7 +194,6 @@ async fn summarize_once(
                 started.elapsed(),
                 summary
             );
-            // The Changes panel reads its lists from this frame.
             engine.broadcast_changes_updated().await;
         }
         Err(e) => log_legacy!(
@@ -242,7 +205,7 @@ async fn summarize_once(
     }
 }
 
-/// A change earns a summary when it has two or more commits and no summary of
+/// INVARIANT: A change earns a summary when it has two or more commits and no summary of
 /// its current commit list. The projection clears a stale one, so "has a
 /// summary" means "has a current one".
 pub(crate) fn needs_summary(description: &str, summary: Option<&str>) -> bool {
@@ -256,7 +219,7 @@ fn commit_subjects(description: &str) -> impl DoubleEndedIterator<Item = &str> {
         .filter(|line| !line.is_empty())
 }
 
-/// The commit subjects the model reads: whole lines, oldest first, up to
+/// INVARIANT: The commit subjects the model reads: whole lines, oldest first, up to
 /// [`MAX_INPUT_CHARS`]. The description is newest first, and on a long branch
 /// the oldest subjects name the main work, so the cap drops the newest.
 pub(crate) fn model_input(description: &str) -> String {
@@ -274,7 +237,6 @@ pub(crate) fn model_input(description: &str) -> String {
     input
 }
 
-/// Ask the model, record every attempt's cost, and emit `ChangeSummarized`.
 pub(crate) async fn write_summary(
     bus: &EventBus,
     call: &SummaryCall,
@@ -339,8 +301,6 @@ async fn summary_attempts(
     Err(last_err)
 }
 
-/// One line, trimmed, unquoted, with no trailing period, and short enough to
-/// be a headline. Anything else is the model explaining instead of summarizing.
 pub(crate) fn validate_summary(
     reply: &str,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {

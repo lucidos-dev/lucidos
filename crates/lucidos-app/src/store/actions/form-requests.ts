@@ -31,6 +31,7 @@ export function openFormRequest(
 }
 
 export function presentFormRequest(threadId: string, event: FormRequestEvent, byUser = false): boolean {
+  if (event.type === 'AgentSignInRequested') return true;
   if (!byUser && activeInlineForm.value) return false;
   let payload: Record<string, unknown>;
   try {
@@ -68,6 +69,7 @@ export function presentFormRequest(threadId: string, event: FormRequestEvent, by
 }
 
 function requestIsForThisDevice(event: FormRequestEvent): boolean {
+  if (event.type === 'AgentSignInRequested') return false;
   if (event.type !== 'OAuthAuthorizationRequested') return true;
   return isForThisDevice(event.actor);
 }
@@ -117,6 +119,8 @@ export function closeResolvedFormRequest(
 
 export function describeFormRequest(event: FormRequestEvent): string {
   switch (event.type) {
+    case 'AgentSignInRequested':
+      return 'coding agent sign-in';
     case 'CredentialRequested': {
       const service = payloadField(event, 'service');
       return service ? `credential form for ${service}` : 'credential form';

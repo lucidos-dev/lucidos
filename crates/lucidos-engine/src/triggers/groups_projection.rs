@@ -46,7 +46,7 @@ impl GroupState {
     }
 }
 
-/// A read-only group map backed by bounded, sequence-versioned lifecycle state.
+/// INVARIANT: A read-only group map backed by bounded, sequence-versioned lifecycle state.
 /// Each operation retains its own version so independent fields can arrive
 /// out of order. Deleted groups retain tombstones until rebuilt from events.
 #[derive(Clone, Debug, Default)]
@@ -124,7 +124,6 @@ impl TriggerGroupProjection {
         self.merge_group(id, incoming, false);
     }
 
-    /// Merge a persisted replay without overwriting newer live state.
     pub fn merge(&mut self, snapshot: Self) {
         for (id, state) in snapshot.states {
             self.merge_group(&id, state, true);

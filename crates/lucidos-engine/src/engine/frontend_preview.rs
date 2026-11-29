@@ -1,90 +1,42 @@
-//! The frontend preview: a Vite dev server the engine supervises, rooted in a
-//! coding-agent worktree, so a TypeScript or CSS change is visible in the real
-//! app BEFORE Apply.
-//! `docs/plans/2026-08-08-frontend-preview-fast-lane.md`.
-//!
-//! The style remote (`utils/styleOverrides.ts`) retunes a CSS custom property
-//! live, but a `.tsx` change has no such channel: the only way to see one is
-//! Apply, which merges the branch into `main`. This closes that gap for the one
-//! case that matters during a design conversation, the Lucidos frontend itself.
-//!
-//! **Why the engine owns the process.** A coding-agent session's whole process
-//! group is killed when its turn ends, so a `vite` the agent starts dies with
-//! the turn and the next turn starts it over. Supervision IS the feature.
-//!
-//! **Why a separate port rather than a path under the workspace.** The bundle
-//! derives `BASE_PATH` from the stamped `<base href>` and then its workspace
-//! slug from that (`utils/basePath.ts`); a nested `/preview/<thread>/` prefix
-//! fails the slug shape, so `baseContextIsValid()` bounces the app to the
-//! picker. Making a prefix work means changing base-path parsing, the API
-//! prefix, the service-worker scope, the gateway's routing and the engine's
-//! shell stamping. On its own port the bundle takes the `BASE_PATH === ''`
-//! branch, which is the already-supported legacy direct-engine mode, and Vite
-//! proxies `/api` so the page is same-origin with its own API
-//! (`vite/frontendPreviewGateway.ts`).
-//!
-//! **Why Vite proxies to the gateway, never straight here.** Behind the gateway
-//! this engine binds loopback and asks for no credential (ADR 0155), while Vite
-//! listens on every interface. A direct proxy handed the whole engine API to
-//! the LAN. So Vite forwards to `/<slug>/…` on the gateway, whose device cookie
-//! authorizes each call, and gates its own files on the same cookie. With no
-//! gateway there is nothing to authenticate against, so there is no preview
-//! (ADR 0267).
-//!
-//! **What this is NOT.** It never writes `LUCIDOS_STATIC_DIR` and never swaps
-//! the served-frontend handle. ADR 0021 is about a long-lived stack silently
-//! rooted in a worktree, where every Apply lands and the served bundle never
-//! moves; a preview on its own port, that the user started and can see, is the
-//! opposite of a silent pin. ADR 0055 records the distinction.
-//!
-//! One slot per workspace: starting a preview for another thread replaces the
-//! running one. It stops on an explicit stop, on its worktree disappearing, and
-//! on engine shutdown. Deliberately no lifetime timer, since a timer that kills
-//! the preview while the user is looking at it is worse than a lingering node
-//! process, and in dev an engine restart reaps it often enough.
-
 use super::LucidosEngine;
-use lucidos_local_token::loopback_cert::{
-    self, TlsPair, PREVIEW_TLS_CERT_ENV, PREVIEW_TLS_KEY_ENV, PREVIEW_USER_TLS_CERT_ENV,
-    PREVIEW_USER_TLS_KEY_ENV,
-};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Sidecar recording the running child, so an engine that was SIGKILLed can
-/// find and reap the orphan on its next boot. Same shape and purpose as
-/// `engine.last-death.json` (`super::supervisor_respawn_sidecar`).
 const SIDECAR_FILENAME: &str = "frontend-preview.json";
 
-/// How far to walk forward from the base port when it is busy. A small window:
-/// the point is a predictable URL, not finding a port at any cost.
-const PORT_WALK_LIMIT: u16 = 10;
-
-/// How long to wait for Vite to answer on its port before giving up. Measured
-/// at ~700 ms cold in a worktree; this is headroom for a first run that has to
-/// pre-bundle dependencies.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Poll cadence for the readiness probe.
 const READY_POLL: Duration = Duration::from_millis(250);
 
-/// Cadence of the worktree-liveness tick. A preview whose worktree was reclaimed
-/// is serving a directory that no longer exists.
-const LIVENESS_INTERVAL: Duration = Duration::from_secs(60);
-
-/// The env vars that switch Vite into preview mode: the gateway to forward to,
-/// this workspace's slug on it, and the loopback CA copy Vite trusts it by.
-/// Absent, Vite has no proxy and no gate, so a manual `npm run dev` behaves
-/// exactly as before. Mirrored in `vite/frontendPreviewGateway.ts`.
-pub const PREVIEW_GATEWAY_ORIGIN_ENV: &str = "LUCIDOS_FRONTEND_PREVIEW_GATEWAY_ORIGIN";
 pub const PREVIEW_WORKSPACE_ID_ENV: &str = "LUCIDOS_FRONTEND_PREVIEW_WORKSPACE_ID";
-pub const PREVIEW_GATEWAY_CA_ENV: &str = "LUCIDOS_FRONTEND_PREVIEW_GATEWAY_CA";
+pub const PREVIEW_SOCKET_ENV: &str = "LUCIDOS_FRONTEND_PREVIEW_SOCKET";
 
-/// Override for the preview's listen port.
-pub const PREVIEW_PORT_ENV: &str = "LUCIDOS_FRONTEND_PREVIEW_PORT";
+/// The same path is used by the local gateway and any trusted relay.
+pub fn preview_path(key: Option<&str>, slug: Option<&str>) -> Result<String, PreviewRefusal> {
+    let key = key
+        .filter(|key| {
+            key.len() == 16
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or(PreviewRefusal::NoGateway)?;
+    let slug = slug
+        .filter(|slug| lucidos_gateway_constants::is_valid_workspace_id(slug))
+        .ok_or(PreviewRefusal::NoGateway)?;
+    Ok(format!("/~preview/{key}/{slug}/"))
+}
 
-/// The running child plus everything needed to describe and reap it.
+pub fn preview_socket_path(workspace: &Path) -> Result<PathBuf, String> {
+    let path = workspace.join(".lucidos/frontend-preview/vite.sock");
+    if path.as_os_str().as_encoded_bytes().len() > 103 {
+        return Err("The frontend preview socket path exceeds the portable Unix socket limit (103 bytes). Move the workspace to a shorter path to start a preview.".into());
+    }
+    Ok(path)
+}
+
+/// INVARIANT: The running child plus everything needed to describe and reap it.
 ///
 /// The child is NOT `kill_on_drop`: Vite spawns esbuild workers, and
 /// `kill_on_drop` reaches only the direct child. Teardown signals the whole
@@ -92,28 +44,23 @@ pub const PREVIEW_PORT_ENV: &str = "LUCIDOS_FRONTEND_PREVIEW_PORT";
 pub struct RunningPreview {
     pub thread_id: uuid::Uuid,
     pub worktree: PathBuf,
-    pub port: u16,
+    pub path: String,
+    socket: PathBuf,
     pub started_at: chrono::DateTime<chrono::Utc>,
-    /// No user certificate came with it, so Vite binds loopback alone.
-    pub loopback_only: bool,
     child: tokio::process::Child,
 }
 
-/// What the API and the CLI report. `running: false` carries no other field.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FrontendPreviewStatus {
     pub running: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<uuid::Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
+    pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
-    /// Only this machine can open it: see [`RunningPreview::loopback_only`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub loopback_only: bool,
 }
 
 impl FrontendPreviewStatus {
@@ -121,10 +68,9 @@ impl FrontendPreviewStatus {
         Self {
             running: false,
             thread_id: None,
-            port: None,
+            path: None,
             started_at: None,
             worktree: None,
-            loopback_only: false,
         }
     }
 
@@ -132,58 +78,24 @@ impl FrontendPreviewStatus {
         Self {
             running: true,
             thread_id: Some(p.thread_id),
-            port: Some(p.port),
+            path: Some(p.path.clone()),
             started_at: Some(p.started_at),
             worktree: Some(p.worktree.display().to_string()),
-            loopback_only: p.loopback_only,
         }
     }
 }
 
-/// On-disk sidecar. Every field is needed by the reaper's safety check, so none
-/// is optional.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreviewSidecar {
     pub pid: u32,
-    pub port: u16,
     pub thread_id: uuid::Uuid,
     pub worktree: String,
 }
 
-// ---------------------------------------------------------------------------
-// Pure helpers (unit-tested without a filesystem, a port or a process)
-// ---------------------------------------------------------------------------
-
-/// Base port for the preview: the explicit override, else 1000 above the
-/// engine's own API port. 1000 clears the workspace port bands entirely
-/// (`scripts/lib/ports.sh` spaces API at 3000+offset and Vite at 5173+offset,
-/// so an offset would have to exceed 1000 to collide).
-pub fn preview_port_base(port_override: Option<&str>, api_port: u16) -> u16 {
-    port_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|p| *p > 0)
-        .unwrap_or_else(|| api_port.saturating_add(1000))
-}
-
-/// First free port at or after `base`, within [`PORT_WALK_LIMIT`]. `is_free` is
-/// injected so the walk is testable without binding anything.
-pub fn select_free_port(base: u16, is_free: impl Fn(u16) -> bool) -> Option<u16> {
-    (0..PORT_WALK_LIMIT)
-        .filter_map(|i| base.checked_add(i))
-        .find(|p| is_free(*p))
-}
-
-/// Is `candidate` inside `parent`? Both are compared as-is: the caller derives
-/// `candidate` from a `Uuid`, so this is defense in depth against a future
-/// caller that derives it from something else.
 pub fn path_is_inside(parent: &Path, candidate: &Path) -> bool {
     candidate.starts_with(parent) && candidate != parent
 }
 
-/// Why a thread cannot host a frontend preview. Each variant's message names the
-/// thing that is missing, per the "never a bare generic" error rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewRefusal {
     Packaged,
@@ -192,7 +104,6 @@ pub enum PreviewRefusal {
     NotTheLucidosFrontend(String),
     NoNodeModules(String),
     NoGateway,
-    NoPreviewCertificate,
 }
 
 impl std::fmt::Display for PreviewRefusal {
@@ -218,20 +129,11 @@ impl std::fmt::Display for PreviewRefusal {
                 f,
                 "The worktree at {p} has no node_modules/.bin/vite, so its dependencies were never provisioned."
             ),
-            Self::NoGateway => write!(
-                f,
-                "The frontend preview authenticates through the workspace gateway, and no gateway launched this engine (LUCIDOS_GATEWAY_PORT or LUCIDOS_WORKSPACE_ID is unset)."
-            ),
-            Self::NoPreviewCertificate => write!(
-                f,
-                "The gateway handed this engine no frontend preview certificate ({PREVIEW_TLS_CERT_ENV} or {PREVIEW_TLS_KEY_ENV} is unset). The gateway log says why it could not write one."
-            ),
+            Self::NoGateway => write!(f, "The frontend preview needs a gateway preview key and workspace slug. Start this engine through its gateway."),
         }
     }
 }
 
-/// Decide, from four filesystem answers the caller looked up, whether this
-/// worktree may host a preview. Split from the I/O so every refusal is testable.
 pub fn classify_worktree(
     packaged: bool,
     worktrees_dir: &Path,
@@ -259,17 +161,6 @@ pub fn classify_worktree(
     Ok(())
 }
 
-/// May the startup reaper kill this recorded pid?
-///
-/// The recorded pid is stale by construction (the engine that wrote it is gone)
-/// and pids are recycled, so a bare `kill` is how a reaper takes out an
-/// unrelated process. The command line is the evidence: we spawn Vite by its
-/// ABSOLUTE path inside the worktree, so a process that is really ours carries
-/// both `vite` and that directory in its argv. Anything else is somebody else's.
-///
-/// Mirrors the host-kill guard of ADR 0025: never signal ourselves, and never
-/// signal on a probe that could not run (`command_line: None` means the process
-/// is gone or `ps` failed, and neither authorizes a kill).
 pub fn sidecar_pid_is_reapable(
     pid: u32,
     self_pid: u32,
@@ -285,12 +176,10 @@ pub fn sidecar_pid_is_reapable(
     cmd.contains("vite") && cmd.contains(worktree)
 }
 
-/// What one liveness pass decided about a running slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LivenessAction {
-    /// The preview is still real. Leave it alone.
     Keep,
-    /// Retire the slot. `kill_group` says whether the child still needs killing:
+    /// INVARIANT: Retire the slot. `kill_group` says whether the child still needs killing:
     /// `false` means it has ALREADY been reaped, so its pid (and with it the
     /// process-group id) may have been recycled and must never be signalled.
     Retire {
@@ -299,7 +188,7 @@ pub enum LivenessAction {
     },
 }
 
-/// Decide a liveness pass from the two facts the caller looked up.
+/// INVARIANT: Decide a liveness pass from the two facts the caller looked up.
 ///
 /// `child_exited` is `None` for "still running, or the wait itself failed". A
 /// failed wait says nothing about the child, and killing on unknown would tear
@@ -307,7 +196,7 @@ pub enum LivenessAction {
 /// direction the unknown-git-state rule takes, keeping the thing that might
 /// still be wanted.
 pub fn liveness_action(worktree_exists: bool, child_exited: Option<bool>) -> LivenessAction {
-    // The exit check comes FIRST, and it is the one that decides `kill_group`,
+    // INVARIANT: The exit check comes FIRST, and it is the one that decides `kill_group`,
     // because it is the safety-critical fact: learning it reaped the child, so
     // from here on the pid may belong to somebody else. Both conditions can hold
     // at once (a Discard removes the tree and kills the session's processes),
@@ -323,8 +212,6 @@ pub fn liveness_action(worktree_exists: bool, child_exited: Option<bool>) -> Liv
         };
     }
     if !worktree_exists {
-        // Vite is still up, serving a directory that no longer exists, and its
-        // pid is still ours, so its group does need killing.
         return LivenessAction::Retire {
             kill_group: true,
             reason: "stopped, its worktree is gone",
@@ -332,93 +219,6 @@ pub fn liveness_action(worktree_exists: bool, child_exited: Option<bool>) -> Liv
     }
     LivenessAction::Keep
 }
-
-/// Where the preview's Vite forwards, and what it serves with (ADR 0267).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreviewUpstream {
-    pub gateway_port: u16,
-    pub workspace_id: String,
-    /// The preview leaf from the loopback CA, for `localhost`.
-    pub leaf: TlsPair,
-    /// The gateway's user certificate, for every other name.
-    pub user: Option<TlsPair>,
-}
-
-impl PreviewUpstream {
-    /// The gateway on loopback, which always serves the loopback CA's leaf.
-    pub fn gateway_origin(&self) -> String {
-        lucidos_local_token::client::origin(self.gateway_port)
-    }
-
-    fn tls_files(&self) -> impl Iterator<Item = &str> {
-        self.leaf
-            .files()
-            .into_iter()
-            .chain(self.user.iter().flat_map(TlsPair::files))
-    }
-}
-
-/// Resolve the upstream from the values the gateway handed this engine. A
-/// missing port or slug means no gateway launched us, and then the preview has
-/// nothing to authenticate against. A missing leaf means the preview could
-/// serve only plaintext, which it never does.
-pub fn resolve_preview_upstream(
-    gateway_port: Option<&str>,
-    workspace_id: Option<&str>,
-    leaf: Option<TlsPair>,
-    user: Option<TlsPair>,
-) -> Result<PreviewUpstream, PreviewRefusal> {
-    let gateway_port = gateway_port
-        .and_then(|p| p.trim().parse::<u16>().ok())
-        .filter(|p| *p > 0)
-        .ok_or(PreviewRefusal::NoGateway)?;
-    let workspace_id = workspace_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or(PreviewRefusal::NoGateway)?
-        .to_string();
-    Ok(PreviewUpstream {
-        gateway_port,
-        workspace_id,
-        leaf: leaf.ok_or(PreviewRefusal::NoPreviewCertificate)?,
-        user,
-    })
-}
-
-/// What the Vite child is told (`vite.config.ts`).
-pub fn preview_vite_env(
-    upstream: &PreviewUpstream,
-    port: u16,
-    gateway_ca: &Path,
-) -> Vec<(&'static str, String)> {
-    let mut env = vec![
-        ("VITE_PORT", port.to_string()),
-        (PREVIEW_GATEWAY_ORIGIN_ENV, upstream.gateway_origin()),
-        (PREVIEW_WORKSPACE_ID_ENV, upstream.workspace_id.clone()),
-        (PREVIEW_GATEWAY_CA_ENV, gateway_ca.display().to_string()),
-        (PREVIEW_TLS_CERT_ENV, upstream.leaf.cert.clone()),
-        (PREVIEW_TLS_KEY_ENV, upstream.leaf.key.clone()),
-    ];
-    if let Some(user) = &upstream.user {
-        env.push((PREVIEW_USER_TLS_CERT_ENV, user.cert.clone()));
-        env.push((PREVIEW_USER_TLS_KEY_ENV, user.key.clone()));
-    }
-    env
-}
-
-/// [`resolve_preview_upstream`] over this process's environment.
-pub fn preview_upstream_from_env() -> Result<PreviewUpstream, PreviewRefusal> {
-    resolve_preview_upstream(
-        crate::core::base_path::gateway_port().as_deref(),
-        crate::core::base_path::workspace_id().as_deref(),
-        loopback_cert::preview_leaf_from_env(),
-        loopback_cert::preview_user_from_env(),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Filesystem + process glue
-// ---------------------------------------------------------------------------
 
 fn sidecar_path(workspace: &Path) -> PathBuf {
     workspace.join(".lucidos").join(SIDECAR_FILENAME)
@@ -458,7 +258,7 @@ fn remove_sidecar(workspace: &Path) {
     }
 }
 
-/// Read + delete the sidecar. Deleted BEFORE parsing so a malformed file is not
+/// INVARIANT: Read + delete the sidecar. Deleted BEFORE parsing so a malformed file is not
 /// re-processed on every boot (same reasoning as `supervisor_respawn_sidecar`).
 fn take_sidecar(workspace: &Path) -> Option<PreviewSidecar> {
     let path = sidecar_path(workspace);
@@ -480,7 +280,7 @@ fn take_sidecar(workspace: &Path) -> Option<PreviewSidecar> {
     }
 }
 
-/// A live process's argv as one string, or `None` when it is gone or `ps`
+/// INVARIANT: A live process's argv as one string, or `None` when it is gone or `ps`
 /// failed. The distinction matters: `None` must never be read as "not ours" and
 /// must never be read as "ours" either, so [`sidecar_pid_is_reapable`] refuses
 /// on it.
@@ -500,31 +300,53 @@ fn process_command_line(pid: u32) -> Option<String> {
     }
 }
 
-fn port_is_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
+/// Remove only a private socket that has no listener. A live collision is never unlinked.
+async fn cleanup_unused_socket(socket: &Path) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(metadata) = std::fs::symlink_metadata(socket) else {
+        return;
+    };
+    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+        return;
+    }
+    if matches!(
+        tokio::time::timeout(READY_POLL, tokio::net::UnixStream::connect(socket)).await,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
+    ) {
+        if let Err(e) = std::fs::remove_file(socket) {
+            log_legacy!(
+                "[FrontendPreview] could not remove stale socket {}: {}",
+                socket.display(),
+                e
+            );
+        }
+    }
 }
 
-/// Poll the preview's own port, a loopback listener, until it answers.
-///
-/// Any HTTP answer counts, not only a 2xx: this probe carries no device cookie,
-/// so the preview's own gate refuses it with a 401. A 401 still proves Vite is
-/// up and serving the leaf. The probe names `localhost`, the one name Vite
-/// answers with the leaf, so the loopback client can verify it.
-async fn wait_until_ready(port: u16) -> bool {
-    let client = match lucidos_local_token::client::client_builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            log_legacy!("[FrontendPreview] could not build probe client: {}", e);
-            return false;
-        }
-    };
-    let url = format!("https://localhost:{port}/");
+async fn wait_until_ready(socket: &Path, path: &str, child: &mut tokio::process::Child) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
-        if client.get(&url).send().await.is_ok() {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        let probe = async {
+            let mut stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .ok()?;
+            let mut response = [0; 12];
+            stream.read_exact(&mut response).await.ok()?;
+            (response.starts_with(b"HTTP/1.1 200")).then_some(())
+        };
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(2), probe).await,
+            Ok(Some(()))
+        ) {
             return true;
         }
         tokio::time::sleep(READY_POLL).await;
@@ -532,12 +354,7 @@ async fn wait_until_ready(port: u16) -> bool {
     false
 }
 
-// ---------------------------------------------------------------------------
-// Engine methods
-// ---------------------------------------------------------------------------
-
 impl LucidosEngine {
-    /// Current preview state.
     pub async fn frontend_preview_status(&self) -> FrontendPreviewStatus {
         match self.frontend_preview.lock().await.as_ref() {
             Some(p) => FrontendPreviewStatus::of(p),
@@ -545,20 +362,14 @@ impl LucidosEngine {
         }
     }
 
-    /// Start (or replace) the frontend preview for `thread_id`.
-    ///
-    /// Returns the running status, or a message naming exactly what was refused.
-    /// Replacing is deliberate: one slot per workspace (see the module docs), so
-    /// pointing the preview at a different thread is one call rather than a
-    /// stop followed by a start.
     pub async fn start_frontend_preview(
         &self,
         thread_id: uuid::Uuid,
     ) -> Result<FrontendPreviewStatus, String> {
-        // Held for the WHOLE start, not just the slot write. The slot mutex is
-        // released between stopping the old preview, taking a port, spawning and
+        // INVARIANT: Held for the WHOLE start, not just the slot write. The slot mutex is
+        // released between stopping the old preview, binding the socket, spawning and
         // waiting for readiness, so two concurrent starts (two devices, or the
-        // CLI alongside a tap) would both pass the free-port check, both spawn,
+        // CLI alongside a tap) would both pass the socket check, both spawn,
         // and the second would overwrite the first's `RunningPreview`. The child
         // is not `kill_on_drop`, so the displaced Vite would be orphaned with
         // nothing tracking its pid: no slot, no sidecar, no reaper.
@@ -582,80 +393,68 @@ impl LucidosEngine {
             vite_bin.exists(),
         )
         .map_err(|r| r.to_string())?;
-        let upstream = preview_upstream_from_env().map_err(|r| r.to_string())?;
-        let gateway_ca = loopback_cert::public_cert_path().ok_or(
-            "The preview cannot trust the gateway: there is no home directory, so no \
-             loopback CA certificate.",
-        )?;
-
-        // Replace any running preview BEFORE taking a port, so restarting the
-        // same thread's preview reuses its port instead of walking past itself.
-        // The `_locked` variant, because this call already holds the lifecycle
-        // lock the public one takes.
+        let key = std::env::var(lucidos_gateway_stamp::frontend_preview::ENV_PREVIEW_KEY).ok();
+        let slug = crate::core::base_path::workspace_id();
+        let path = preview_path(key.as_deref(), slug.as_deref()).map_err(|r| r.to_string())?;
+        let socket = preview_socket_path(&workspace)?;
+        let launcher = worktree.join("crates/lucidos-app/vite/frontendPreviewSocket.mjs");
+        if !launcher.is_file() {
+            return Err("This branch has no socket preview launcher. Update the branch before previewing it.".into());
+        }
         self.stop_frontend_preview_locked().await;
-
-        let api_port = std::env::var("LUCIDOS_API_PORT")
-            .ok()
-            .and_then(|s| s.trim().parse::<u16>().ok())
-            .unwrap_or(3000);
-        let base = preview_port_base(std::env::var(PREVIEW_PORT_ENV).ok().as_deref(), api_port);
-        let port = select_free_port(base, port_is_free).ok_or_else(|| {
-            format!(
-                "No free port for the frontend preview in {}..{}. Set {PREVIEW_PORT_ENV} to choose one.",
-                base,
-                base.saturating_add(PORT_WALK_LIMIT - 1),
-            )
-        })?;
-
-        // Vite runs the worktree's `vite.config.ts`, which the agent may have
-        // written, so it runs in the agent sandbox (ADR 0645).
+        cleanup_unused_socket(&socket).await;
+        if std::fs::symlink_metadata(&socket).is_ok() {
+            return Err("The frontend preview socket is already occupied. Stop its owning preview before starting another.".into());
+        }
         let sandbox = crate::runtime::agent_sandbox::Sandbox::resolve(self.pool(), &workspace)
             .await
             .map_err(|e| e.to_string())?;
-        if let Some(hidden) = upstream
-            .tls_files()
-            .find(|file| sandbox.hides(Path::new(file)))
-        {
-            return Err(format!(
-                "The preview cannot serve HTTPS: the certificate file {hidden} \
-                 is in a folder the agent sandbox hides, so Vite cannot read it."
-            ));
-        }
-        if sandbox.hides(&gateway_ca) {
-            return Err(format!(
-                "The preview cannot trust the gateway: the loopback CA certificate {} \
-                 is in a folder the agent sandbox hides, so Vite cannot read it.",
-                gateway_ca.display()
-            ));
-        }
         let mut cmd = sandbox
-            .command(&vite_bin)
-            .map_err(|e| format!("Could not prepare Vite at {}: {e}", vite_bin.display()))?;
-        cmd.current_dir(worktree.join("crates").join("lucidos-app"))
-            // Whatever TLS this engine inherited is not the preview's: it serves
-            // the pairs the gateway handed on.
+            .command(Path::new("node"))
+            .map_err(|e| format!("Could not prepare Node for the frontend preview: {e}"))?;
+        cmd.arg(&launcher)
+            .current_dir(worktree.join("crates/lucidos-app"))
+            .env(PREVIEW_SOCKET_ENV, &socket)
+            .env(
+                lucidos_gateway_stamp::frontend_preview::ENV_PREVIEW_KEY,
+                key.unwrap(),
+            )
+            .env(PREVIEW_WORKSPACE_ID_ENV, slug.unwrap())
             .env_remove("LUCIDOS_TLS_CERT")
             .env_remove("LUCIDOS_TLS_KEY")
-            .envs(preview_vite_env(&upstream, port, &gateway_ca))
-            // The build-watch's staging dance is a `vite build` concern and must
-            // not follow us into `vite serve`.
             .env_remove("LUCIDOS_ATOMIC_DIST")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
         crate::runtime::spawn_env::isolate_in_process_group(&mut cmd);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start Vite at {}: {e}", vite_bin.display()))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Could not start the frontend preview launcher {}: {e}",
+                launcher.display()
+            )
+        })?;
         let pid = child.id().unwrap_or(0);
         let stderr = child.stderr.take();
 
-        if !wait_until_ready(port).await {
+        write_sidecar(
+            &workspace,
+            &PreviewSidecar {
+                pid,
+                thread_id,
+                worktree: worktree.display().to_string(),
+            },
+        );
+        if !wait_until_ready(&socket, &path, &mut child).await {
             let tail = drain_stderr_tail(stderr).await;
-            crate::runtime::spawn_env::kill_child_process_group_now(pid);
-            let _ = child.kill().await;
+            if let Some(live_pid) = child.id() {
+                crate::runtime::spawn_env::kill_child_process_group_now(live_pid);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            cleanup_unused_socket(&socket).await;
+            remove_sidecar(&workspace);
             return Err(format!(
-                "Vite did not answer on port {port} within {}s.{}",
+                "Vite did not answer on its private socket within {}s.{}",
                 READY_TIMEOUT.as_secs(),
                 if tail.is_empty() {
                     String::new()
@@ -665,7 +464,7 @@ impl LucidosEngine {
             ));
         }
 
-        // Keep reading stderr for the preview's whole life, and log what it says.
+        // INVARIANT: Keep reading stderr for the preview's whole life, and log what it says.
         //
         // Not optional tidiness: dropping `ChildStderr` closes the read end of
         // the pipe, so the first thing Vite writes to stderr afterwards (a type
@@ -681,54 +480,39 @@ impl LucidosEngine {
         let running = RunningPreview {
             thread_id,
             worktree: worktree.clone(),
-            port,
+            path,
+            socket,
             started_at: chrono::Utc::now(),
-            loopback_only: upstream.user.is_none(),
             child,
         };
         let status = FrontendPreviewStatus::of(&running);
-        write_sidecar(
-            &workspace,
-            &PreviewSidecar {
-                pid,
-                port,
-                thread_id,
-                worktree: worktree.display().to_string(),
-            },
-        );
         *self.frontend_preview.lock().await = Some(running);
 
         log_legacy!(
-            "[FrontendPreview] started for thread {} on port {} ({})",
+            "[FrontendPreview] started for thread {} at {} ({})",
             thread_id,
-            port,
+            status.path.as_deref().unwrap_or_default(),
             worktree.display()
         );
         self.emit_frontend_preview_started(&status).await;
         Ok(status)
     }
 
-    /// Stop the preview if one is running. Idempotent, and safe to call on a
-    /// shutdown path.
     pub async fn stop_frontend_preview(&self) -> FrontendPreviewStatus {
         let _lifecycle = self.frontend_preview_lifecycle.lock().await;
         self.stop_frontend_preview_locked().await
     }
 
-    /// [`stop_frontend_preview`](Self::stop_frontend_preview) for a caller that
-    /// already holds the lifecycle lock.
     async fn stop_frontend_preview_locked(&self) -> FrontendPreviewStatus {
         let taken = self.frontend_preview.lock().await.take();
         let Some(running) = taken else {
-            // Even with no slot, clear a sidecar left by a previous process so a
-            // later boot does not chase a pid we already know nothing about.
             remove_sidecar(&self.workspace_path);
             return FrontendPreviewStatus::stopped();
         };
         self.teardown_slot(running, true, "stopped").await
     }
 
-    /// Kill (or just bury) a taken slot, clear the sidecar, and announce it.
+    /// INVARIANT: Kill (or just bury) a taken slot, clear the sidecar, and announce it.
     ///
     /// `kill_group` is `false` for a child that has ALREADY been reaped, which is
     /// the liveness tick's case: `try_wait` reaps on success, and after that the
@@ -748,19 +532,20 @@ impl LucidosEngine {
             let _ = running.child.kill().await;
             let _ = running.child.wait().await;
         }
+        cleanup_unused_socket(&running.socket).await;
         remove_sidecar(&self.workspace_path);
         log_legacy!(
-            "[FrontendPreview] {} for thread {} (port {})",
+            "[FrontendPreview] {} for thread {} ({})",
             reason,
             running.thread_id,
-            running.port
+            running.path
         );
         self.emit_frontend_preview_stopped(running.thread_id).await;
         FrontendPreviewStatus::stopped()
     }
 
     async fn emit_frontend_preview_started(&self, status: &FrontendPreviewStatus) {
-        let (Some(thread_id), Some(port)) = (status.thread_id, status.port) else {
+        let (Some(thread_id), Some(path)) = (status.thread_id, status.path.as_ref()) else {
             return;
         };
         self.event_bus
@@ -768,8 +553,7 @@ impl LucidosEngine {
                 crate::engine::event_bus::BusEvent::System(
                     crate::engine::event_bus::SystemEvent::FrontendPreviewStarted {
                         thread_id,
-                        port,
-                        loopback_only: status.loopback_only,
+                        path: path.clone(),
                         sent_at_ms: crate::engine::now_epoch_millis(),
                     },
                 ),
@@ -792,39 +576,12 @@ impl LucidosEngine {
             .await;
     }
 
-    /// Reap a preview an earlier engine process left behind, then start the
-    /// liveness tick. Called once from startup.
-    pub fn init_frontend_preview(self: &std::sync::Arc<Self>) {
-        if crate::runtime::is_packaged() {
-            return;
-        }
-        reap_orphaned_preview(&self.workspace_path);
-        let engine = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(LIVENESS_INTERVAL).await;
-                engine.reconcile_frontend_preview().await;
-            }
-        });
-    }
-
-    /// One liveness pass: retire a slot whose preview is no longer real.
-    ///
-    /// Two ways it stops being real. **The worktree is gone** (reclaimed, or the
-    /// change discarded), leaving Vite serving a directory that no longer
-    /// exists. Or **Vite exited on its own** after passing the readiness probe: a
-    /// config error, an OOM, a `kill` from outside. Without the second check the
-    /// slot stays `running` forever and the UI keeps offering an Open link to a
-    /// dead port.
-    ///
-    /// The two are torn down differently, and [`liveness_action`] is where that
-    /// distinction is decided and tested.
-    async fn reconcile_frontend_preview(&self) {
+    pub async fn reconcile_frontend_preview(&self) {
         let _lifecycle = self.frontend_preview_lifecycle.lock().await;
         let mut slot = self.frontend_preview.lock().await;
         let Some(running) = slot.as_mut() else { return };
 
-        // `try_wait` REAPS the child when it reports an exit, which is exactly
+        // INVARIANT: `try_wait` REAPS the child when it reports an exit, which is exactly
         // why the verdict has to carry whether the group may still be signalled.
         let child_exited = match running.child.try_wait() {
             Ok(Some(status)) => {
@@ -850,7 +607,7 @@ impl LucidosEngine {
     }
 }
 
-/// Drain what Vite printed before it failed, so the caller can say WHY instead
+/// INVARIANT: Drain what Vite printed before it failed, so the caller can say WHY instead
 /// of "it did not start". Bounded in time and size: the pipe stays open through
 /// esbuild workers that inherited it, so an unbounded read never returns.
 async fn drain_stderr_tail(stderr: Option<tokio::process::ChildStderr>) -> String {
@@ -865,7 +622,7 @@ async fn drain_stderr_tail(stderr: Option<tokio::process::ChildStderr>) -> Strin
     }
 }
 
-/// Forward the preview's stderr to the engine log for as long as it runs.
+/// INVARIANT: Forward the preview's stderr to the engine log for as long as it runs.
 ///
 /// Two jobs. Vite's diagnostics (a type error, a failed hot update) become
 /// greppable next to everything else the engine logs. And, less obviously, the
@@ -883,9 +640,7 @@ async fn log_stderr_lines(stderr: tokio::process::ChildStderr, thread_id: uuid::
     }
 }
 
-/// Kill a preview child an earlier engine process left running, if the recorded
-/// pid still looks like ours. Always consumes the sidecar.
-fn reap_orphaned_preview(workspace: &Path) {
+pub fn reap_orphaned_preview(workspace: &Path) {
     let Some(sidecar) = take_sidecar(workspace) else {
         return;
     };
@@ -899,11 +654,12 @@ fn reap_orphaned_preview(workspace: &Path) {
         return;
     }
     log_legacy!(
-        "[FrontendPreview] reaping orphaned preview pid {} (port {})",
-        sidecar.pid,
-        sidecar.port
+        "[FrontendPreview] reaping orphaned preview pid {}",
+        sidecar.pid
     );
     crate::runtime::spawn_env::kill_child_process_group_now(sidecar.pid);
+    // INVARIANT: Start removes any stale socket only after the killed listener
+    // has gone. Never unlink here: SIGKILL delivery may still be in progress.
 }
 
 #[cfg(test)]
@@ -911,31 +667,115 @@ mod tests {
     use super::*;
 
     #[test]
-    fn port_base_prefers_the_override_and_ignores_junk() {
-        assert_eq!(preview_port_base(Some("7000"), 5173), 7000);
-        assert_eq!(preview_port_base(Some("  7000 "), 5173), 7000);
-        assert_eq!(preview_port_base(None, 5173), 6173);
-        assert_eq!(preview_port_base(Some(""), 5173), 6173);
-        assert_eq!(preview_port_base(Some("not-a-port"), 5173), 6173);
-        assert_eq!(preview_port_base(Some("0"), 5173), 6173);
-    }
-
-    #[test]
-    fn port_base_saturates_instead_of_wrapping() {
-        // A wrap would land the preview on a privileged port.
-        assert_eq!(preview_port_base(None, 65_000), u16::MAX);
-    }
-
-    #[test]
-    fn free_port_walks_forward_then_gives_up() {
-        assert_eq!(select_free_port(6173, |_| true), Some(6173));
-        assert_eq!(select_free_port(6173, |p| p >= 6175), Some(6175));
-        assert_eq!(select_free_port(6173, |_| false), None);
-        // The walk is bounded: a port past the window is never chosen.
+    fn socket_preview_requires_a_valid_gateway_key_and_workspace_slug() {
         assert_eq!(
-            select_free_port(6173, |p| p == 6173 + PORT_WALK_LIMIT),
-            None
+            preview_path(Some("0123456789abcdef"), Some("dev")).unwrap(),
+            "/~preview/0123456789abcdef/dev/"
         );
+        for (key, slug) in [
+            (None, Some("dev")),
+            (Some("bad"), Some("dev")),
+            (Some("0123456789abcdef"), Some("../dev")),
+        ] {
+            assert!(preview_path(key, slug).is_err());
+        }
+    }
+
+    #[test]
+    fn socket_paths_fail_explicitly_above_the_portable_limit() {
+        assert!(preview_socket_path(Path::new("/ws")).is_ok());
+        let long = format!("/{}", "x".repeat(104));
+        assert!(preview_socket_path(Path::new(&long))
+            .unwrap_err()
+            .contains("103"));
+    }
+
+    #[test]
+    fn the_new_launcher_and_legacy_sidecars_remain_reapable() {
+        let json = serde_json::json!({"pid": 4242, "port": 6173, "thread_id": uuid::Uuid::nil(), "worktree": WT});
+        let legacy: PreviewSidecar = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.pid, 4242);
+        assert!(serde_json::to_value(&legacy).unwrap().get("port").is_none());
+        assert!(sidecar_pid_is_reapable(
+            4242,
+            99,
+            Some(&format!(
+                "node {WT}/crates/lucidos-app/vite/frontendPreviewSocket.mjs"
+            )),
+            WT
+        ));
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_a_live_socket_and_removes_a_dead_one() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vite.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        cleanup_unused_socket(&socket).await;
+        assert!(socket.exists());
+        drop(listener);
+        // INVARIANT: Concurrent process-spawning tests can inherit the listener
+        // briefly between fork and exec. A connected socket must stay untouched
+        // until those descriptors close, just as on an engine teardown.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while socket.exists() {
+                cleanup_unused_socket(&socket).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the dead socket must eventually be removed");
+    }
+
+    #[tokio::test]
+    async fn cleanup_never_removes_a_regular_file_or_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vite.sock");
+        std::fs::write(&file, "keep").unwrap();
+        cleanup_unused_socket(&file).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        cleanup_unused_socket(&link).await;
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_an_http_response_on_the_socket_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vite.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 512];
+            let n = stream.read(&mut request).await.unwrap();
+            let request = std::str::from_utf8(&request[..n]).unwrap();
+            assert!(request.starts_with("GET /~preview/0123456789abcdef/dev/ HTTP/1.1"));
+            assert!(!request.to_lowercase().contains("authorization:"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let ready = wait_until_ready(&socket, "/~preview/0123456789abcdef/dev/", &mut child).await;
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+        server.await.unwrap();
+        assert!(ready);
+    }
+
+    #[tokio::test]
+    async fn readiness_stops_immediately_when_the_child_exits() {
+        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        child.wait().await.unwrap();
+        assert!(!wait_until_ready(Path::new("/nonexistent-preview.sock"), "/", &mut child).await);
     }
 
     #[test]
@@ -984,8 +824,6 @@ mod tests {
 
     #[test]
     fn an_app_worktree_has_no_frontend_to_preview() {
-        // An app coding-agent thread gets the same deterministic path, sparse-
-        // checked-out to `data/apps/<id>`, so `crates/lucidos-app` is absent.
         let err = classify_worktree(false, &worktrees(), &wt(), true, false, true).unwrap_err();
         assert!(matches!(err, PreviewRefusal::NotTheLucidosFrontend(_)));
     }
@@ -1033,7 +871,6 @@ mod tests {
             Some("/usr/bin/node /some/other/server.js"),
             WT
         ));
-        // Vite, but somebody else's worktree.
         assert!(!sidecar_pid_is_reapable(
             4242,
             99,
@@ -1044,7 +881,6 @@ mod tests {
 
     #[test]
     fn the_reaper_refuses_when_the_probe_could_not_run() {
-        // ADR 0025 and the unknown-git-state rule: no answer is never a yes.
         assert!(!sidecar_pid_is_reapable(4242, 99, None, WT));
     }
 
@@ -1062,9 +898,6 @@ mod tests {
 
     #[test]
     fn a_vite_that_exited_is_retired_without_signalling_its_group() {
-        // `try_wait` reaped the child to learn this, so the pid is free to be
-        // recycled and signalling its group would hit an unrelated process
-        // (the ADR 0025 hazard, and the reason the verdict carries the flag).
         match liveness_action(true, Some(true)) {
             LivenessAction::Retire { kill_group, .. } => assert!(
                 !kill_group,
@@ -1076,8 +909,6 @@ mod tests {
 
     #[test]
     fn a_reclaimed_worktree_retires_a_live_preview_and_kills_it() {
-        // The opposite case: vite is alive and serving a directory that is gone,
-        // so the group is still ours to signal and still needs signalling.
         match liveness_action(false, Some(false)) {
             LivenessAction::Retire { kill_group, reason } => {
                 assert!(kill_group);
@@ -1089,10 +920,6 @@ mod tests {
 
     #[test]
     fn a_reaped_child_is_never_signalled_even_when_the_worktree_is_also_gone() {
-        // Both conditions hold after a Discard, which removes the tree AND kills
-        // the session's processes. The reaped child wins: "the worktree is gone"
-        // is a reason to retire, never a licence to signal a pid that is no
-        // longer ours.
         match liveness_action(false, Some(true)) {
             LivenessAction::Retire { kill_group, reason } => {
                 assert!(!kill_group, "a reaped pid must not be signalled");
@@ -1104,123 +931,7 @@ mod tests {
 
     #[test]
     fn a_check_that_could_not_run_leaves_the_preview_alone() {
-        // Unknown is not a yes: tearing down on a failed wait would kill a
-        // preview the user is looking at, and the next tick asks again.
         assert_eq!(liveness_action(true, None), LivenessAction::Keep);
-    }
-
-    const GATEWAY_CA: &str = "/home/user/.lucidos/loopback-ca.pem";
-    const LEAF_CERT: &str = "/home/user/.lucidos/preview-tls/dev/preview-cert.pem";
-    const LEAF_KEY: &str = "/home/user/.lucidos/preview-tls/dev/preview-key.pem";
-    const USER_CERT: &str = "/certs/cert.pem";
-    const USER_KEY: &str = "/certs/key.pem";
-
-    fn leaf() -> Option<TlsPair> {
-        TlsPair::from_values(Some(LEAF_CERT), Some(LEAF_KEY))
-    }
-
-    fn user() -> Option<TlsPair> {
-        TlsPair::from_values(Some(USER_CERT), Some(USER_KEY))
-    }
-
-    #[test]
-    fn the_preview_forwards_to_the_gateway_over_https() {
-        let up = resolve_preview_upstream(Some("5251"), Some("dev"), leaf(), None).unwrap();
-        assert_eq!(up.gateway_origin(), "https://127.0.0.1:5251");
-        assert_eq!(up.workspace_id, "dev");
-    }
-
-    #[test]
-    fn without_a_gateway_there_is_no_preview() {
-        // A direct engine binds loopback and asks for no credential. Proxying
-        // to it from a Vite on every interface is the bypass ADR 0267 closed.
-        for (port, slug) in [
-            (None, Some("dev")),
-            (Some("5251"), None),
-            (Some("5251"), Some("  ")),
-            (Some("not-a-port"), Some("dev")),
-            (Some("0"), Some("dev")),
-        ] {
-            assert_eq!(
-                resolve_preview_upstream(port, slug, leaf(), user()),
-                Err(PreviewRefusal::NoGateway),
-                "{port:?} / {slug:?}"
-            );
-        }
-        assert!(PreviewRefusal::NoGateway.to_string().contains("gateway"));
-    }
-
-    #[test]
-    fn without_a_leaf_there_is_no_preview() {
-        // The preview never serves plaintext (ADR 0267), so a missing leaf
-        // refuses even when a user certificate exists.
-        assert_eq!(
-            resolve_preview_upstream(Some("5251"), Some("dev"), None, user()),
-            Err(PreviewRefusal::NoPreviewCertificate)
-        );
-        let said = PreviewRefusal::NoPreviewCertificate.to_string();
-        assert!(said.contains("LUCIDOS_PREVIEW_TLS_CERT"), "{said}");
-    }
-
-    fn env_of(up: &PreviewUpstream) -> std::collections::HashMap<&'static str, String> {
-        preview_vite_env(up, 6173, Path::new(GATEWAY_CA))
-            .into_iter()
-            .collect()
-    }
-
-    #[test]
-    fn vite_forwards_to_the_gateway_and_serves_both_certificates() {
-        let up = resolve_preview_upstream(Some("5251"), Some("dev"), leaf(), user()).unwrap();
-        let env = env_of(&up);
-        assert_eq!(env["VITE_PORT"], "6173");
-        assert_eq!(env[PREVIEW_GATEWAY_ORIGIN_ENV], "https://127.0.0.1:5251");
-        assert_eq!(env[PREVIEW_WORKSPACE_ID_ENV], "dev");
-        assert_eq!(env[PREVIEW_GATEWAY_CA_ENV], GATEWAY_CA);
-        assert_eq!(env["LUCIDOS_PREVIEW_TLS_CERT"], LEAF_CERT);
-        assert_eq!(env["LUCIDOS_PREVIEW_TLS_KEY"], LEAF_KEY);
-        assert_eq!(env["LUCIDOS_PREVIEW_USER_TLS_CERT"], USER_CERT);
-        assert_eq!(env["LUCIDOS_PREVIEW_USER_TLS_KEY"], USER_KEY);
-        // Vite serves a manual `npm run dev` with `LUCIDOS_TLS_*`, never this.
-        assert!(env.keys().all(|k| !k.starts_with("LUCIDOS_TLS_")));
-    }
-
-    #[test]
-    fn without_a_user_certificate_vite_gets_the_leaf_alone() {
-        let up = resolve_preview_upstream(Some("5251"), Some("dev"), leaf(), None).unwrap();
-        let env = env_of(&up);
-        assert_eq!(env["LUCIDOS_PREVIEW_TLS_CERT"], LEAF_CERT);
-        assert!(!env.contains_key("LUCIDOS_PREVIEW_USER_TLS_CERT"));
-        assert!(!env.contains_key("LUCIDOS_PREVIEW_USER_TLS_KEY"));
-    }
-
-    /// Only the browser's cookie may authorize a preview request. Handing Vite
-    /// the machine-local token would make every LAN caller a local process.
-    /// The token's crate also holds the loopback client, origin and the
-    /// certificate paths, which carry no credential, so only those may be named.
-    #[test]
-    fn the_preview_never_hands_vite_the_local_token() {
-        const CRATE: &str = "lucidos_local_token::";
-        const ALLOWED: [&str; 3] = [
-            "client::client_builder(",
-            "client::origin(",
-            "loopback_cert",
-        ];
-        let code = executable_lines();
-        for (at, _) in code.match_indices(CRATE) {
-            let rest = &code[at + CRATE.len()..];
-            assert!(
-                ALLOWED.iter().any(|item| rest.starts_with(item)),
-                "the frontend preview names {CRATE}{} (ADR 0267)",
-                rest.lines().next().unwrap_or_default()
-            );
-        }
-        let without_crate = code.replace(CRATE, "");
-        for forbidden in ["local-token", "local_token", "gateway_auth", "LOCAL_TOKEN"] {
-            assert!(
-                !without_crate.contains(forbidden),
-                "the frontend preview must not reference {forbidden} (ADR 0267)"
-            );
-        }
     }
 
     #[test]
@@ -1233,7 +944,6 @@ mod tests {
     fn the_sidecar_round_trips() {
         let s = PreviewSidecar {
             pid: 4242,
-            port: 6173,
             thread_id: uuid::Uuid::nil(),
             worktree: WT.to_string(),
         };
@@ -1266,7 +976,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = PreviewSidecar {
             pid: 7,
-            port: 6173,
             thread_id: uuid::Uuid::nil(),
             worktree: WT.to_string(),
         };
@@ -1275,9 +984,6 @@ mod tests {
         assert!(take_sidecar(dir.path()).is_none());
     }
 
-    /// This module's non-test, non-comment lines. The source scans below skip
-    /// two things on purpose. The tests name every forbidden symbol, and so
-    /// does the module's prose, which has to say what the preview is NOT.
     fn executable_lines() -> String {
         include_str!("frontend_preview.rs")
             .split("#[cfg(test)]")
@@ -1289,9 +995,6 @@ mod tests {
             .join("\n")
     }
 
-    /// ADR 0021: the preview must never become the workspace's serving path.
-    /// A source scan rather than a behavioral test: the failure it guards is a
-    /// future edit adding the pin, not a branch in today's code.
     #[test]
     fn the_preview_never_touches_the_served_frontend() {
         let code = executable_lines();

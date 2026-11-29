@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 
 pub type TokenCallback = Box<dyn Fn(&str) + Send + Sync>;
 
-pub(crate) type SharedCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+pub type SharedCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
-pub(crate) fn forward(shared: &Option<SharedCallback>) -> Option<TokenCallback> {
+pub fn forward(shared: &Option<SharedCallback>) -> Option<TokenCallback> {
     shared
         .clone()
         .map(|cb| Box::new(move |token: &str| cb(token)) as TokenCallback)

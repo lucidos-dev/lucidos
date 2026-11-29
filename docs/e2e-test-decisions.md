@@ -574,14 +574,16 @@ that, and a delta budget fails the same way.
 separated the single recorded freeze from every healthy night. Three other stops
 sit beside it, in this order.
 
-- **Swap in use**, over `LUCIDOS_E2E_SWAP_MAX_GB` (1 GB). macOS compresses
-  before it swaps, so swap is the point where compression stopped keeping up.
+- **Swap distress**. Swap growth from the run's starting reading exceeds
+  `LUCIDOS_E2E_SWAP_MAX_GB` (1 GB). Swap in use over the same limit also stops
+  the run if the reading shows warn or worse pressure. Old swap can remain
+  after pressure clears.
 - **The available-memory floor**, `max(8 GB, 20% of RAM)`, which is real
   scarcity and matches the pre-flight gate.
 - **The compressor runaway backstop**, `LUCIDOS_E2E_COMPRESSOR_MAX_PCT` (50) of
   RAM. Not a danger reading: a net for a host doing something nobody modelled.
 
-`warn` pressure is **reported and never a stop**. It occurred 92 times in three
+`warn` pressure on its own is **reported and never a stop**. It occurred 92 times in three
 months of host samples with no freeze, and it tracks host load as much as
 memory: one warn sample sat at load average 254.
 

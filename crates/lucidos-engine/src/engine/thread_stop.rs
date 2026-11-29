@@ -1,15 +1,9 @@
-//! A human Stop holds automatic work until a human resumes the thread.
-//! State is read from events, never from a live session or an in-memory flag.
-
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::core::store::thread_stop::{latest_stop_run, lifted_stop};
 pub use crate::core::store::thread_stop::{thread_is_stopped, transition};
 
-/// Ordinary messages, including a parent's follow-up, may run while stopped.
-/// Redelivered engine messages remain engine input even though they render as
-/// messages. A Continue checks its durable actor separately at the start gate.
 pub fn is_automatic_input(kind: crate::engine::AgentInputKind) -> bool {
     use crate::engine::{AgentInputKind as K, RedeliveredInput as R};
     matches!(
@@ -28,8 +22,6 @@ pub fn is_automatic_input(kind: crate::engine::AgentInputKind) -> bool {
     )
 }
 
-/// Read event-backed waits, including a queued delivery from before Stop.
-/// Coding agents deliver each with its own anchor and read receipt.
 pub(crate) async fn held_waits(
     pool: &PgPool,
     thread_id: Uuid,
@@ -43,9 +35,6 @@ pub(crate) async fn held_waits(
     crate::engine::thread_hold::unread_wait_reentries_since(pool, thread_id, since).await
 }
 
-/// Receipts retire deliveries, not subsequent sessions or repeated Stops. Two
-/// sources may still owe one: the session that ran when the latest Stop run
-/// began, and an earlier Stop run that no human turn answered.
 async fn held_boundary(pool: &PgPool, thread_id: Uuid) -> Result<Option<i64>, sqlx::Error> {
     let Some(first_stop) = latest_stop_run(pool, thread_id).await? else {
         return Ok(None);
@@ -63,9 +52,6 @@ async fn held_boundary(pool: &PgPool, thread_id: Uuid) -> Result<Option<i64>, sq
     ))
 }
 
-/// The latest reply to a human turn before `before`, or 0. That turn read
-/// every wake recorded before its reply: it carried the held ones, and the
-/// rest ran on their own or drained into a live turn.
 async fn read_through(pool: &PgPool, thread_id: Uuid, before: i64) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COALESCE((SELECT r.sequence FROM events r \
@@ -81,8 +67,6 @@ async fn read_through(pool: &PgPool, thread_id: Uuid, before: i64) -> Result<i64
     .await
 }
 
-/// Deliver unread child wake cards as well as waits. Filed reports already
-/// reach the agent through the turn-gap note and are not sent twice.
 pub async fn held_inputs(
     pool: &PgPool,
     thread_id: Uuid,
@@ -146,7 +130,7 @@ pub fn queue_held_inputs(
     }
 }
 
-/// Attach held deliveries after the resume's own words. Child reports are
+/// INVARIANT: Attach held deliveries after the resume's own words. Child reports are
 /// already rebuilt in chat history and coding agents' turn-gap notes.
 ///
 /// Only the first human resume after a Stop run carries them, so each held
@@ -174,11 +158,8 @@ pub async fn resume_text(
     Ok(resumed)
 }
 
-/// A resume scan this slow is logged even when it attaches nothing, so a
-/// stalled message names its cause.
 const SLOW_RESUME_SCAN: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// `text` with the held waits a resume at `starter` lifts, and their count.
 async fn resume_with_held_waits(
     pool: &PgPool,
     thread_id: Uuid,

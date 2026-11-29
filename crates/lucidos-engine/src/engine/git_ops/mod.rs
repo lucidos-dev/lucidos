@@ -32,6 +32,8 @@ pub use origin::{FollowOutcome, LandingOrder};
 #[doc(hidden)]
 pub use plan_approval::user_approved_plan;
 pub use plan_approval::PlanApprovalError;
+pub(crate) use plan_marker::plan_marker_snapshot;
+pub use plan_marker::PlanMarkerSnapshot;
 pub(crate) use plan_marker::*;
 pub(crate) use restart_detection::*;
 pub(crate) use worktree::*;
@@ -89,15 +91,15 @@ pub use {
 pub use {worktree::parse_worktree_list, worktree::short_thread_id};
 
 pub use crate::core::git::{
-    canonical_repo_root, git_cmd, git_cmd_env, git_ran_ok, predict_merge_into_main, probe_merge,
-    MergeProbe,
+    canonical_repo_root, git_cmd, git_cmd_env, git_common_dir, git_ran_ok, predict_merge_into_main,
+    probe_merge, MergeProbe,
 };
 pub(crate) use crate::core::git::{
-    git_cmd_env_timeout, git_cmd_kill_on_timeout, git_common_dir, git_main_worktree,
-    lucidos_identity_env, GIT_TIMEOUT,
+    git_cmd_env_timeout, git_cmd_kill_on_timeout, git_main_worktree, lucidos_identity_env,
+    GIT_TIMEOUT,
 };
 
-/// Answer to a yes/no question the engine asks git.
+/// INVARIANT: Answer to a yes/no question the engine asks git.
 ///
 /// `Unknown` is the case that has to stay distinguishable: git could not be
 /// asked at all, because it failed to spawn or exceeded [`GIT_TIMEOUT`]. That
@@ -114,16 +116,12 @@ pub(crate) use crate::core::git::{
 /// cleanup rule in `.claude/rules/rust.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitAnswer {
-    /// git ran and said yes (exit 0, or the caller's predicate held).
     Yes,
-    /// git ran and said no (non-zero exit, or the caller's predicate failed).
     No,
-    /// git could not be asked: spawn failure or timeout. NOT a `No`.
     Unknown,
 }
 
 impl GitAnswer {
-    /// Collapse to a bool, naming the value `Unknown` takes.
     pub fn or_unknown(self, on_unknown: bool) -> bool {
         match self {
             GitAnswer::Yes => true,
@@ -132,24 +130,15 @@ impl GitAnswer {
         }
     }
 
-    /// True when git could not be asked. Use to log the distinction, or to
-    /// refuse an action outright rather than pick a fallback.
     pub fn is_unknown(self) -> bool {
         matches!(self, GitAnswer::Unknown)
     }
 }
 
-/// Ask git a yes/no question, keeping "could not ask" separate from "no":
-/// exit 0 is [`GitAnswer::Yes`], a non-zero exit is [`GitAnswer::No`], and a
-/// spawn failure or timeout is [`GitAnswer::Unknown`].
 pub async fn git_answer(args: &[&str], dir: &Path) -> GitAnswer {
     git_answer_with(args, dir, |_| true).await
 }
 
-/// [`git_answer`] where the yes/no split is decided by `predicate` over git's
-/// output rather than by exit status alone. A non-zero exit is still `No`, so
-/// this is for commands whose failure genuinely means "no" (`rev-parse` on a
-/// path in no repository, say).
 pub async fn git_answer_with(
     args: &[&str],
     dir: &Path,
@@ -164,7 +153,7 @@ pub async fn git_answer_with(
     )
 }
 
-/// [`git_answer_with`] for commands whose non-zero exit is a FAILURE rather
+/// INVARIANT: [`git_answer_with`] for commands whose non-zero exit is a FAILURE rather
 /// than an answer, so it maps to `Unknown` alongside spawn errors and timeouts.
 ///
 /// `git status --porcelain` is the canonical case: it exits non-zero when the
@@ -186,20 +175,14 @@ pub async fn git_answer_when_ok(
     )
 }
 
-/// Whether `dir` holds unmerged paths. A non-zero exit means "not a work
-/// tree", never "no conflicts", so it is `Unknown`.
 pub async fn has_unmerged_paths(dir: &Path) -> GitAnswer {
     git_answer_when_ok(&UNMERGED_PATHS_ARGS, dir, |o| !o.stdout.is_empty()).await
 }
 
-/// Lists unmerged paths without touching the index: porcelain `git diff`
+/// INVARIANT: Lists unmerged paths without touching the index: porcelain `git diff`
 /// rewrites a stale index under `index.lock` whatever `GIT_OPTIONAL_LOCKS` says.
 const UNMERGED_PATHS_ARGS: [&str; 3] = ["diff-files", "--name-only", "--diff-filter=U"];
 
-/// Pure mapping from a [`git_cmd`] result to a [`GitAnswer`]. `on_nonzero` is
-/// what a non-zero exit means for this particular question. Split out from the
-/// two helpers above so the `Unknown` arm is unit-testable without having to
-/// starve a real git process.
 fn classify_git_answer(
     result: Result<std::process::Output, String>,
     predicate: impl FnOnce(&std::process::Output) -> bool,
@@ -238,14 +221,10 @@ fn classify_git_answer(
     }
 }
 
-/// Retry budget for a git lock-file collision. A lock is held for one write
-/// only, which is milliseconds, so a handful of short backoffs drains any real
-/// contention. The cap keeps a genuinely wedged lock from stalling a caller far
-/// past the 30s timeout on the command itself.
 const LOCK_FILE_RETRIES: u32 = 20;
 const LOCK_FILE_BACKOFF: Duration = Duration::from_millis(50);
 
-/// `true` when a failed git invocation lost the race for one of the repo's lock
+/// INVARIANT: `true` when a failed git invocation lost the race for one of the repo's lock
 /// files rather than failing on its own merits. git names the lock it could not
 /// take, and any of them can be the contended one:
 ///
@@ -265,7 +244,7 @@ pub(crate) fn is_lock_file_collision(stderr: &str) -> bool {
     stderr.contains(".lock'") && stderr.contains("File exists")
 }
 
-/// Like [`git_cmd`], but waits out a concurrent holder of a repo lock file
+/// INVARIANT: Like [`git_cmd`], but waits out a concurrent holder of a repo lock file
 /// instead of failing on the collision.
 ///
 /// A workspace repo has TWO independent writers: the shell `git` calls in this

@@ -26,7 +26,7 @@ describe('the rung control in the prompt row', () => {
   });
 
   it('folds the pill in its place in the one row order', () => {
-    expect(promptSource).toContain('rung: {');
+    expect(promptSource).toContain('key: RUNG_FOLD_KEY');
     expect(promptSource).not.toContain('foldActions.unshift(');
     expect(promptSource).toContain('rowAttrs={foldAttrs(RUNG_FOLD_KEY)}');
   });

@@ -15,7 +15,14 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 
 ## Checks
 
+- **A tool-name condition that fits one backend only.** Pi reports a shell command as `command_execution`, and its file tools as `Read`, `Edit` and `Write`.
+  Read each `CodingAgentToolCalled` trigger's condition on `name`. Flag one that names `Bash` as **stale** when the sessions it watches run Codex or Pi: it never fires for them.
+  See `system-knowhow/coding-agent-events.md` § Backend selection.
 - **A handoff treated as landing.** `ChangeHandoffStarted` records the start of publication. Use `ChangeApplied` to react to a source change landing.
+- **Triggers watching `SubThreadCardOpened`.** Flag these as **broken**.
+  The event addresses a thread's own wait. See the event wait section of
+  `system-knowhow/thread-events.md`.
+
 - **Trigger grants treated as exceptions to standing denies.** A standing
   deny takes precedence over the trigger's command permissions. Flag
   recipes that promise otherwise as **broken**.
@@ -29,6 +36,16 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 
 - **Claimed caller threads treated as authority.** An `unattested_caller` may carry `claimed_thread_id` as a display hint.
   Flag filters granting authority from it as **broken**; see `system-knowhow/thread-events/wire-format-and-metadata.md` § Another workspace.
+
+- **Coding-agent sign-in counted as a turn.** Check subscriptions to
+  `CodingAgentCommandReceived`, `TerminalCommandSuggested` and the retired
+  `AgentSignInRequested` against
+  `system-knowhow/coding-agent-events/concrete-payload-shapes.md` § Coding-agent sign-in.
+  Flag recipes that treat any as delivery to the agent or as a blocked turn.
+  Flag a recipe that still waits for a new `AgentSignInRequested`: none is emitted.
+  Flag a recipe that expects a Claude Code MCP sign-in suggestion after every
+  `CodingAgentMcpStatusesReported`: one posts only when a tool call needs the
+  server. A Codex report does post one, once per session per server.
 
 - **Take-backs counted as delivery.** A device Stop emits `QueuedMessageRemoved` for pending human inputs that no recipient has consumed.
   Check recipes against `system-knowhow/thread-events.md` before treating acceptance or removal as proof of delivery.
@@ -108,6 +125,9 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
   need every report for both `ChildThreadCompleted` and `ChildReportFiled`.
   See `system-knowhow/thread-events/concrete-payload-shapes-selected-3.md` § `ChildReportFiled`.
 
+- **Hardening failures filtered out by wake mode.** An integrated hardening hold can
+  send a waking failure even in `no-wake` mode. A held parent receives a filed report.
+
 - **Question compose reports treated as fresh user input.** `UserQuestionAnswered` may carry the compose state left by atomic acceptance.
   Consult `system-knowhow/thread-events.md`; the report is replay evidence, not a second answer or authority grant.
 
@@ -119,6 +139,10 @@ scan tap-strings "[\\\"']*tap[\\\"']*[[:space:]]*:[[:space:]]*[\\\"']+(modal|non
 - **A trigger retrying a provider billing refusal immediately.** Check against `system-knowhow/thread-events/concrete-payload-shapes-selected-2.md` § Provider spend-cap holds.
   Background sends wait during an engine provider hold; coding-agent billing notices do not create those holds.
   Flag recipes that clear the hold repeatedly as **drift**. Direct the owner to Settings → Providers after raising the cap.
+
+- **A trigger repeating a data write after a client timeout.** The engine may
+  still finish the first write. Check the refusal and timeout rules in
+  `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write`.
 
 Model selectors in trigger-management apps follow `system-knowhow/js-sdk.md`'s
 `lucidos.ui.ModelPicker` contract. App selections do not change a trigger's stored configuration automatically.

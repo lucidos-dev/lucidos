@@ -255,8 +255,7 @@ fn frontend_preview_events_are_transient_and_keyed_by_thread() {
     let thread_id = uuid::Uuid::parse_str("2951200f-0652-4ee2-baa3-433d608983d8").unwrap();
     let started = SystemEvent::FrontendPreviewStarted {
         thread_id,
-        port: 6173,
-        loopback_only: true,
+        path: "/~preview/0123456789abcdef/dev/".into(),
         sent_at_ms: 1_700_000_000_000,
     };
     assert!(!started.is_persisted());
@@ -265,8 +264,7 @@ fn frontend_preview_events_are_transient_and_keyed_by_thread() {
     assert_eq!(started.aggregate_id(), thread_id.to_string());
     let json = serde_json::to_value(&started).unwrap();
     assert_eq!(json["type"], "FrontendPreviewStarted");
-    assert_eq!(json["data"]["port"], 6173);
-    assert_eq!(json["data"]["loopback_only"], true);
+    assert_eq!(json["data"]["path"], "/~preview/0123456789abcdef/dev/");
     assert_eq!(json["data"]["thread_id"], thread_id.to_string());
     assert!(
         json["data"].get("url").is_none(),
@@ -469,4 +467,37 @@ fn engine_version_status_changed_is_transient_on_engine_aggregate() {
     assert_eq!(event.event_type(), "EngineVersionStatusChanged");
     let json = serde_json::to_value(event).unwrap();
     assert_eq!(json["data"]["sent_at_ms"], 42);
+}
+
+#[test]
+fn pi_install_events_persist_outcomes_and_only_broadcast_progress() {
+    let events = [
+        SystemEvent::PiInstallStarted {
+            version: "test".into(),
+            updating: true,
+            actor: Some(device_actor()),
+        },
+        SystemEvent::PiInstalled {
+            version: "test".into(),
+            actor: Some(device_actor()),
+        },
+        SystemEvent::PiInstallFailed {
+            error: "hash mismatch".into(),
+            actor: Some(device_actor()),
+        },
+        SystemEvent::PiRemoved {
+            actor: Some(device_actor()),
+        },
+    ];
+    for event in events {
+        assert!(event.is_persisted());
+        assert_eq!(event.aggregate(), "pi_install");
+        assert_eq!(event.to_payload()["data"]["actor"]["device_id"], "dev-1");
+    }
+    let progress = SystemEvent::PiDownloadProgressed {
+        downloaded_bytes: 1,
+        total_bytes: Some(2),
+    };
+    assert!(!progress.is_persisted());
+    assert_eq!(progress.aggregate(), "pi_install");
 }

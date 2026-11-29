@@ -5,18 +5,12 @@ use serde_json::Value;
 
 use super::config::{TriggerConfig, TriggerRunStatus};
 
-/// A raw event row used for replaying trigger lifecycle events.
 pub struct TriggerEventRow {
     pub event_type: String,
     pub payload: Value,
     pub created: DateTime<Utc>,
 }
 
-/// The row's *recorded run time* — the engine-clock instant the engine recorded
-/// for the run, falling back to the DB-clock `created` for legacy rows.
-///
-/// Thin adapter over [`super::run_history::recorded_run_time`], which owns the
-/// rule and documents why the two clocks must not be mixed.
 fn recorded_run_time(row: &TriggerEventRow) -> DateTime<Utc> {
     super::run_history::recorded_run_time(
         row.payload.get("last_run").and_then(|v| v.as_str()),
@@ -24,15 +18,13 @@ fn recorded_run_time(row: &TriggerEventRow) -> DateTime<Utc> {
     )
 }
 
-/// Replay a sequence of trigger lifecycle events to rebuild in-memory state.
-/// Events must be in chronological order (oldest first).
 pub fn replay_trigger_events(events: Vec<TriggerEventRow>) -> HashMap<String, TriggerConfig> {
     let mut triggers = HashMap::new();
 
     for row in events {
         let trigger_id = row.payload["trigger_id"]
             .as_str()
-            .or_else(|| row.payload["task_id"].as_str()) // backward compat with old events
+            .or_else(|| row.payload["task_id"].as_str())
             .unwrap_or("")
             .to_string();
 
@@ -46,9 +38,6 @@ pub fn replay_trigger_events(events: Vec<TriggerEventRow>) -> HashMap<String, Tr
                     Ok(config) => {
                         triggers.insert(trigger_id, config);
                     }
-                    // Dropping it silently makes the trigger vanish from the
-                    // panel at boot with nothing anywhere to explain it. The
-                    // live applier logs the same failure.
                     Err(e) => crate::log_legacy!(
                         "[TriggerReplay] {} payload for {} did not parse: {}",
                         row.event_type,
@@ -78,7 +67,7 @@ pub fn replay_trigger_events(events: Vec<TriggerEventRow>) -> HashMap<String, Tr
             "TriggerExecuted" => {
                 if let Some(config) = triggers.get_mut(&trigger_id) {
                     config.last_run = Some(recorded_run_time(&row));
-                    // The `status` field rides the payload as of the last-run-status
+                    // INVARIANT: The `status` field rides the payload as of the last-run-status
                     // change. A legacy `TriggerExecuted` without it leaves
                     // `last_run_status` untouched (→ None, "timestamp only"); an
                     // unknown/forward-compat value is ignored rather than wedging.
@@ -90,7 +79,7 @@ pub fn replay_trigger_events(events: Vec<TriggerEventRow>) -> HashMap<String, Tr
                 }
             }
             "TriggerStarted" | "ScheduledTriggerStarted" => {
-                // Pre-run marker (LLM trigger thread start): stamps the run time
+                // INVARIANT: Pre-run marker (LLM trigger thread start): stamps the run time
                 // but carries no outcome — the trailing `TriggerExecuted` sets the
                 // status. Leave `last_run_status` as-is here.
                 if let Some(config) = triggers.get_mut(&trigger_id) {
@@ -142,10 +131,6 @@ mod tests {
 
     #[test]
     fn replay_keeps_a_trigger_whose_cron_can_never_fire() {
-        // Create and update reject `0 0 9 31 2 *` now, but a workspace can hold
-        // one stored before the guard existed. Boot must not panic on it and must
-        // not drop it: the row keeps its schedule and stays in the registry, and
-        // the panel gets a diagnosis instead of a healthy-looking trigger.
         let mut payload = created_payload("dead", "Feb 31 report");
         payload["schedule"] = json!(["0 0 9 31 2 *"]);
         let triggers = replay_trigger_events(vec![make_event("TriggerCreated", payload)]);
@@ -255,9 +240,6 @@ mod tests {
 
     #[test]
     fn replay_executed_with_status_sets_last_run_status() {
-        // A `TriggerExecuted` carrying the outcome rebuilds both the timestamp
-        // and the OK/failed status — so a threadless trigger's health survives a
-        // restart the same way `last_run` does.
         let events = vec![
             make_event("TriggerCreated", created_payload("t1", "Probe")),
             make_event(
@@ -270,7 +252,6 @@ mod tests {
         assert!(t.last_run.is_some());
         assert_eq!(t.last_run_status, Some(TriggerRunStatus::Failed));
 
-        // And the success case.
         let ok = replay_trigger_events(vec![
             make_event("TriggerCreated", created_payload("t2", "Probe 2")),
             make_event(
@@ -284,8 +265,6 @@ mod tests {
         );
     }
 
-    /// Build a `TriggerExecuted` row whose DB-clock `created` and engine-clock
-    /// `payload.last_run` deliberately disagree.
     fn executed_with_clocks(
         id: &str,
         created: &str,
@@ -306,15 +285,6 @@ mod tests {
 
     #[test]
     fn replay_executed_prefers_engine_clock_last_run_over_db_created() {
-        // Regression (2026-07-29 double-fire): `events.created` is the Postgres
-        // server clock, `payload.last_run` is the engine clock the scheduler
-        // compares its slots against. A macOS sleep left the Docker-hosted
-        // Postgres clock 280 s behind, so the 07:45 slot's 07:49 run landed with
-        // `created = 05:44:35Z` — BEFORE the slot it had just served. Replaying
-        // that as `last_run` made the startup catch-up re-fire the slot and send
-        // a second push. The payload timestamp must win.
-        //
-        // These are the exact timestamps from the incident.
         let triggers = replay_trigger_events(vec![
             make_event("TriggerCreated", created_payload("t1", "Morning reminder")),
             executed_with_clocks(
@@ -340,8 +310,6 @@ mod tests {
 
     #[test]
     fn replay_executed_falls_back_to_created_without_payload_last_run() {
-        // Legacy rows from before `record_trigger_executed` stamped the payload
-        // still have to yield a timestamp — `created` is the only one they carry.
         let triggers = replay_trigger_events(vec![
             make_event("TriggerCreated", created_payload("t1", "Legacy")),
             executed_with_clocks("t1", "2026-07-29T05:44:35Z", None),
@@ -356,8 +324,6 @@ mod tests {
 
     #[test]
     fn replay_executed_falls_back_to_created_on_malformed_last_run() {
-        // A non-RFC-3339 `last_run` must degrade to `created`, never wedge the
-        // replay or leave `last_run` unset.
         let triggers = replay_trigger_events(vec![
             make_event("TriggerCreated", created_payload("t1", "Garbled")),
             executed_with_clocks("t1", "2026-07-29T05:44:35Z", Some("not-a-timestamp")),
@@ -372,8 +338,6 @@ mod tests {
 
     #[test]
     fn replay_legacy_executed_without_status_leaves_status_none() {
-        // A pre-status-field `TriggerExecuted` still sets `last_run` but carries
-        // no outcome — the row degrades to "timestamp only", never a wrong status.
         let events = vec![
             make_event("TriggerCreated", created_payload("t1", "Probe")),
             make_event("TriggerExecuted", json!({ "trigger_id": "t1" })),
@@ -386,7 +350,6 @@ mod tests {
 
     #[test]
     fn replay_created_defaults_status_none() {
-        // A trigger that has never fired has no last-run status.
         let events = vec![make_event(
             "TriggerCreated",
             created_payload("t1", "Never run"),
@@ -436,11 +399,6 @@ mod tests {
 
     #[test]
     fn replay_create_with_null_trigger_id_is_ignored() {
-        // Legacy `task_id` fallback in `replay_trigger_events` only resolves the
-        // HashMap key for non-Create events (Updated/Deleted/...). Create events
-        // still go through `from_created_payload`, which requires a non-null
-        // `trigger_id` field. A payload with only `task_id` set is silently
-        // dropped at the parse step, leaving no trigger registered.
         let events = vec![make_event(
             "ScheduledTriggerCreated",
             json!({

@@ -293,6 +293,13 @@ describe('scale panel linger dismiss', () => {
     expect(previewScale.value).toBe(150);
   });
 
+  it('a thumb held at the current scale also settles the panel', () => {
+    adjustUiScale(UI_SCALE_STEP);
+    previewSliderValue(previewScale.value);
+    vi.advanceTimersByTime(SHORTCUT_LINGER_MS * 4);
+    expect(scaleModalOpen.value).toBe(true);
+  });
+
   it('a tap straight onto the track settles it too, with no preview first', () => {
     adjustUiScale(UI_SCALE_STEP);
     commitSliderValue(150);

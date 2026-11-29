@@ -45,11 +45,6 @@ fn handoff() -> SessionContinuity {
     }
 }
 
-/// Every capture names its session: a resume stays in it, a handoff and a
-/// fresh session each open the next.
-/// Current-session reads: right after a handoff the context size is unknown
-/// and the cache is cold, so the Successor card hides and the counter drops.
-/// The successor session's first call is the size from then on.
 #[tokio::test]
 async fn size_and_warmth_read_only_the_current_session() {
     use crate::engine::handoff_estimate::{cache_warmth, CacheWarmth};

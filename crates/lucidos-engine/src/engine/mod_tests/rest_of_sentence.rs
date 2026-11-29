@@ -1,11 +1,3 @@
-//! Which live turn gets the rest of a spoken sentence (ADR 0198).
-//!
-//! The words already have their own row. So an offer is worth making only to
-//! the turn that took the ask, and only once that turn has started reading its
-//! history. Everywhere else the row reaches the right turn by itself.
-//!
-//! An orphaned ask joins the live turn as itself, so that turn takes its tail.
-
 use super::common::*;
 use super::*;
 use uuid::Uuid;
@@ -30,8 +22,6 @@ fn offer(
     inject_the_rest_of_a_sentence(threads, thread_id, asked_turn, the_rest(asked_turn))
 }
 
-/// Coalesce the ask `delegation` into the live turn, as the chat path does
-/// when the ask finds the thread busy.
 fn coalesce(
     threads: &Arc<std::sync::Mutex<HashMap<Uuid, ThreadHandle>>>,
     thread_id: Uuid,
@@ -44,8 +34,6 @@ fn coalesce(
     assert!(threads.lock().unwrap().get(&thread_id).unwrap().inject(ask));
 }
 
-/// The turn the ask started, reading its history already: it gets the words,
-/// which its history may have missed.
 #[test]
 fn the_turn_the_ask_started_gets_the_rest() {
     let threads = make_threads();
@@ -62,9 +50,6 @@ fn the_turn_the_ask_started_gets_the_rest() {
     assert_eq!(rx.try_recv().unwrap().text, "and the weather");
 }
 
-/// The asked turn queued behind another turn on the same thread, so the live
-/// turn is somebody else's. Told "finish the request you
-/// are working on", it would bolt the caller's words onto the wrong request.
 #[test]
 fn another_turn_on_the_thread_is_not_given_the_rest() {
     let threads = make_threads();
@@ -86,8 +71,6 @@ fn another_turn_on_the_thread_is_not_given_the_rest() {
     );
 }
 
-/// An ask on a busy thread coalesces into the live turn instead of queuing.
-/// That turn took the ask, so it is owed the rest too.
 #[test]
 fn a_turn_the_ask_was_coalesced_into_gets_the_rest() {
     let threads = make_threads();
@@ -106,9 +89,6 @@ fn a_turn_the_ask_was_coalesced_into_gets_the_rest() {
     assert_eq!(rx.try_recv().unwrap().text, "and the weather");
 }
 
-/// The ask's turn task is still on its way to the busy thread when the rest
-/// of the sentence lands. The live turn holds the words,
-/// and they follow the ask in once it is coalesced, in speaking order.
 #[test]
 fn the_rest_that_beats_its_ask_follows_the_ask_in() {
     let threads = make_threads();
@@ -126,8 +106,6 @@ fn the_rest_that_beats_its_ask_follows_the_ask_in() {
     assert!(rx.try_recv().is_err(), "the words arrive once");
 }
 
-/// A turn that has not read its history yet reads the row there. Given the
-/// words as well, it would read them twice.
 #[test]
 fn a_turn_still_to_read_its_history_is_not_given_the_rest() {
     let threads = make_threads();
@@ -143,8 +121,6 @@ fn a_turn_still_to_read_its_history_is_not_given_the_rest() {
     assert!(rx.try_recv().is_err());
 }
 
-/// An evicted turn keeps unwinding under its old generation. Its history read
-/// must not mark the replacement, which may not have read its own yet.
 #[test]
 fn a_stale_generation_cannot_mark_the_history_read() {
     let threads = make_threads();
@@ -160,7 +136,6 @@ fn a_stale_generation_cannot_mark_the_history_read() {
     );
 }
 
-/// No live turn at all: the ordinary miss, and never an error.
 #[test]
 fn an_idle_thread_is_given_nothing() {
     let threads = make_threads();
@@ -169,8 +144,6 @@ fn an_idle_thread_is_given_nothing() {
         RestOfSentence::LeftToHistory
     );
 }
-
-// ── hand_over_or_admit: the orphan hand-over ──
 
 fn orphan(text: &str) -> InjectedPrompt {
     InjectedPrompt {
@@ -183,9 +156,6 @@ fn texts(prompts: impl IntoIterator<Item = InjectedPrompt>) -> Vec<String> {
     prompts.into_iter().map(|prompt| prompt.text).collect()
 }
 
-/// An ask orphaned behind an earlier message goes into the live turn as
-/// itself. So that turn took it, and the rest of the sentence it held for the
-/// ask follows it in.
 #[test]
 fn an_orphaned_ask_handed_to_the_live_turn_takes_its_held_rest() {
     let threads = make_threads();
@@ -227,7 +197,6 @@ fn an_orphaned_ask_handed_to_the_live_turn_takes_its_held_rest() {
     );
 }
 
-/// A thread with no live turn keeps the whole batch, in order, for its re-run.
 #[test]
 fn an_idle_thread_keeps_the_whole_batch_in_order() {
     let threads = make_threads();
@@ -249,8 +218,6 @@ fn an_idle_thread_keeps_the_whole_batch_in_order() {
     assert_eq!(texts(rest), ["m0", "m1", "m2"]);
 }
 
-/// A turn whose channel is closed takes none of the batch, so no orphan is
-/// split from the ones behind it.
 #[test]
 fn a_turn_that_stopped_reading_takes_none_of_the_batch() {
     let threads = make_threads();
@@ -309,7 +276,6 @@ fn setup_distinguishes_its_reservation_from_another_live_turn() {
     assert!(has_other_live_turn(&threads, thread_id, None));
     assert!(!has_other_live_turn(&threads, thread_id, Some(&pending)));
 
-    // An evicted reservation must still recognize its replacement as live.
     threads.lock().unwrap().remove(&thread_id);
     let replacement = register(&threads, thread_id);
     assert!(has_other_live_turn(&threads, thread_id, Some(&pending)));

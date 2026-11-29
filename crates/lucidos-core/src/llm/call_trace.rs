@@ -18,17 +18,17 @@ pub enum CallFailure {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CallTrace {
-    pub(crate) attempts: u32,
-    pub(crate) status: Option<u16>,
-    pub(crate) request_id: Option<String>,
-    pub(crate) first_delta: Option<Instant>,
+pub struct CallTrace {
+    pub attempts: u32,
+    pub status: Option<u16>,
+    pub request_id: Option<String>,
+    pub first_delta: Option<Instant>,
     pub(crate) provider: Option<ProviderKind>,
     transport_failure: Option<CallFailure>,
 }
 
 impl CallTrace {
-    pub(crate) fn failure(&self, timed_out: bool) -> CallFailure {
+    pub fn failure(&self, timed_out: bool) -> CallFailure {
         if timed_out {
             return CallFailure::Timeout;
         }
@@ -49,7 +49,7 @@ tokio::task_local! {
     static TRACE: Shared;
 }
 
-pub(crate) async fn scoped<F: std::future::Future>(fut: F) -> (F::Output, CallTrace) {
+pub async fn scoped<F: std::future::Future>(fut: F) -> (F::Output, CallTrace) {
     let shared = Shared::default();
     let output = TRACE.scope(shared.clone(), fut).await;
     let trace = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -60,7 +60,7 @@ fn write(update: impl FnOnce(&mut CallTrace)) {
     let _ = TRACE.try_with(|shared| update(&mut shared.lock().unwrap_or_else(|p| p.into_inner())));
 }
 
-pub(crate) fn backend_began() {
+pub fn backend_began() {
     write(|trace| {
         *trace = CallTrace {
             attempts: trace.attempts,
@@ -93,11 +93,11 @@ pub fn response_received(status: u16, request_id: Option<&str>) {
     });
 }
 
-pub(crate) fn transport_failed(failure: CallFailure) {
+pub fn transport_failed(failure: CallFailure) {
     write(|trace| trace.transport_failure = Some(failure));
 }
 
-pub(crate) fn content_arrived() {
+pub fn content_arrived() {
     write(|trace| {
         trace.first_delta.get_or_insert_with(Instant::now);
     });

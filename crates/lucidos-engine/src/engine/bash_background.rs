@@ -1,4 +1,4 @@
-//! In-memory registry for `run_bash_background` tasks. Holds running tasks
+//! INVARIANT: In-memory registry for `run_bash_background` tasks. Holds running tasks
 //! plus recently-completed ones, so a `bash_output` drain that lands at the
 //! moment a task finishes still gets the final tail instead of an error.
 //!
@@ -37,46 +37,16 @@ use uuid::Uuid;
 
 pub use crate::llm::tools::BASH_OUTPUT_MAX_WAIT_SECS;
 
-/// Soft cap on per-stream buffered output. The drain only trims when the
-/// buffer reaches `2 * MAX_BUFFER_BYTES`, so the per-chunk amortized cost
-/// of `Vec::drain` stays O(1) instead of going quadratic on chatty
-/// processes.
 const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 const TRIM_TRIGGER_BYTES: usize = 2 * MAX_BUFFER_BYTES;
 
-/// How long a completed task stays drainable after `finished_at`.
-///
-/// The window that has to be covered is "task completes" to "the agent's next
-/// `bash_output` call". The completion's event wait re-opens the thread the
-/// instant the task ends, so five minutes is generous by a wide margin. Past
-/// it the caller falls back to the persisted `BackgroundBashCompleted` row,
-/// which carries the same final output.
-///
-/// Time, rather than "evict once drained": drain-once ties eviction to a
-/// reader's action, so it both leaks tasks nobody drains (a timer would be
-/// needed anyway) and reintroduces the original race one drain narrower, since
-/// the registry serves concurrent waiters and the second one would find the
-/// entry gone. See `two_concurrent_waiters_on_same_task_both_eventually_return`.
 pub(super) const FINISHED_RETENTION_SECS: i64 = 300;
 
-/// Ceiling on retained completed tasks, so a long-lived engine that runs
-/// thousands of them doesn't accumulate their buffers. Oldest `finished_at`
-/// goes first: the newest completions are the ones an agent may still be about
-/// to drain.
-///
-/// Bounding by COUNT rather than by bytes is deliberate. [`Stream`] already
-/// caps each buffer at `MAX_BUFFER_BYTES`, so per-task memory is solved; a
-/// second byte-budget mechanism layered on top would be two things to reason
-/// about instead of one. Worst case here is 16 tasks times two streams at the
-/// ~2 MB trim trigger, and only if all sixteen maxed both buffers inside the
-/// same five minutes.
 pub(super) const MAX_RETAINED_FINISHED: usize = 16;
 
-/// How much of the command a completion record carries, for log readability.
-/// The full command is on the paired `BackgroundBashStarted`.
 const COMMAND_PREFIX_BYTES: usize = 200;
 
-/// Cut a command to what a `BackgroundBashCompleted` carries.
+/// INVARIANT: Cut a command to what a `BackgroundBashCompleted` carries.
 ///
 /// One function rather than two slices against a shared constant, because the
 /// constant is not the part that can go wrong. `bash_background_recovery`
@@ -86,27 +56,23 @@ pub(super) fn command_prefix(command: &str) -> String {
     command[..command.floor_char_boundary(COMMAND_PREFIX_BYTES)].to_string()
 }
 
-/// How a background task's owner learns that it finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionDelivery {
-    /// An event wait re-opens the owning thread on its completion.
     EventWait,
-    /// The owner polls with `lucidos background-task wait`, so no engine wait
+    /// INVARIANT: The owner polls with `lucidos background-task wait`, so no engine wait
     /// arms for it while the owner's turn runs. A wake after the agent already
     /// read the result would re-open the thread for nothing. Once the turn
     /// ends cleanly, nobody polls, and the turn tail arms for it.
     Poll,
 }
 
-/// What a background task is, apart from its command and where it runs.
 #[derive(Debug, Clone, Copy)]
 pub struct TaskSpec<'a> {
-    /// The watchdog budget, in seconds.
     pub timeout_secs: u64,
-    /// The agent's name for the work, shown on the wait.
+    /// INVARIANT: The agent's name for the work, shown on the wait.
     pub description: Option<&'a str>,
     pub delivery: CompletionDelivery,
-    /// The chat agent's tasks strip the engine's inherited secrets. A coding
+    /// INVARIANT: The chat agent's tasks strip the engine's inherited secrets. A coding
     /// agent's keep them, as its own shell does.
     pub inherited: crate::core::InheritedSecrets<'a>,
 }
@@ -114,33 +80,24 @@ pub struct TaskSpec<'a> {
 #[derive(Clone)]
 pub struct BackgroundBashRegistry {
     tasks: Arc<Mutex<HashMap<String, BackgroundTask>>>,
-    /// Per owning thread, the polled results that finished and that nobody
-    /// delivered yet (ADR 0619). Outside the task entry, because the sweep
-    /// drops a finished entry after [`FINISHED_RETENTION_SECS`]. Always taken
-    /// after `tasks`, never before, and never held across an await.
     unread_results: Arc<std::sync::Mutex<HashMap<Uuid, Vec<UnreadResult>>>>,
 }
 
-/// A polled task that finished, and whose owner has neither read the result
-/// nor had it delivered by a wait. A clean turn end arms a wait over it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadResult {
     pub task_id: String,
     pub description: Option<String>,
-    /// Redacted and cut by [`command_prefix`]: safe to show the user.
+    /// INVARIANT: Redacted and cut by [`command_prefix`]: safe to show the user.
     pub command: String,
 }
 
 type UnreadResults = HashMap<Uuid, Vec<UnreadResult>>;
 
-/// The unread map, even after a panic poisoned it: every write to it is one
-/// whole insert or removal, so no half-done state can be left behind.
 fn unread(map: &std::sync::Mutex<UnreadResults>) -> std::sync::MutexGuard<'_, UnreadResults> {
     map.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Drop `task_ids` from one thread's unread results.
 fn forget_unread(results: &mut UnreadResults, thread_id: Uuid, task_ids: &[&str]) {
     if let Some(list) = results.get_mut(&thread_id) {
         list.retain(|r| !task_ids.contains(&r.task_id.as_str()));
@@ -150,21 +107,15 @@ fn forget_unread(results: &mut UnreadResults, thread_id: Uuid, task_ids: &[&str]
     }
 }
 
-/// How the watchdog ends a task that is told to stop. Either way it signals
-/// the task's whole process group, so a command list cannot leave its real
-/// work running behind a dead shell. ADR 0263 records why a background task
-/// differs from a foreground `run_bash` here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
-    /// SIGTERM, then SIGKILL after `GROUP_TEARDOWN_GRACE`. A trap can release
+    /// INVARIANT: SIGTERM, then SIGKILL after `GROUP_TEARDOWN_GRACE`. A trap can release
     /// a lock, and a Playwright runner can close the browsers it detached.
     Graceful,
-    /// SIGKILL at once. For the engine's own teardown, which has only
-    /// `REAP_WAIT` to reap before its supervisor force-kills it.
     Immediate,
 }
 
-/// One captured output stream: the retained bytes, how far the reader has
+/// INVARIANT: One captured output stream: the retained bytes, how far the reader has
 /// consumed, and what the buffer cap threw away.
 ///
 /// The two loss counters exist because a *drain* and the *completion event*
@@ -176,18 +127,12 @@ enum Stop {
 #[derive(Default)]
 struct Stream {
     bytes: Vec<u8>,
-    /// Bytes already handed to a reader.
     cursor: usize,
-    /// Not-yet-read bytes the cap discarded since the last drain. Reset by
-    /// [`Stream::drain`].
     dropped_unread: usize,
-    /// Every byte the cap has discarded, for the lifetime of the task.
     trimmed_total: usize,
 }
 
 impl Stream {
-    /// Append a chunk, trimming the front once the buffer runs 2× over cap so
-    /// the per-byte cost of `Vec::drain` amortizes to O(1) on chatty processes.
     fn push(&mut self, chunk: &[u8]) {
         self.bytes.extend_from_slice(chunk);
         if self.bytes.len() <= TRIM_TRIGGER_BYTES {
@@ -196,37 +141,25 @@ impl Stream {
         let drop = self.bytes.len() - MAX_BUFFER_BYTES;
         self.bytes.drain(..drop);
         self.trimmed_total += drop;
-        // Anything past the cursor was never delivered to a reader — that
-        // part of the trim is real, reportable data loss.
         self.dropped_unread += drop.saturating_sub(self.cursor);
         self.cursor = self.cursor.saturating_sub(drop);
     }
 
-    /// Take everything since the last read, plus the count of unread bytes
-    /// lost to trimming in that same span.
     fn drain(&mut self) -> (String, usize) {
         let text = String::from_utf8_lossy(&self.bytes[self.cursor..]).to_string();
         self.cursor = self.bytes.len();
         (text, std::mem::take(&mut self.dropped_unread))
     }
 
-    /// Bytes not yet handed to a reader, leaving the cursor where it is.
-    /// Test-only: lets `wait_for_stdout` poll for a flush without consuming
-    /// the output the test is about to drain.
     #[cfg(test)]
     fn peek_unread(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(&self.bytes[self.cursor.min(self.bytes.len())..])
     }
 
-    /// The last `bytes` of the retained buffer, raw. Read-only, like [`Self::all`].
     fn window(&self, bytes: usize) -> Vec<u8> {
         self.bytes[self.bytes.len().saturating_sub(bytes)..].to_vec()
     }
 
-    /// The whole retained buffer and everything the cap ever cut from it.
-    /// Used for the final `BackgroundBashCompleted` record. Read-only: it
-    /// leaves the cursor alone, so building the completion event cannot
-    /// consume the output a pending drain is about to return.
     fn all(&self) -> (String, usize) {
         (
             String::from_utf8_lossy(&self.bytes).to_string(),
@@ -235,23 +168,11 @@ impl Stream {
     }
 }
 
-/// One background task: running, or completed and retained for a late drain.
-///
-/// Named for what it is rather than for the state it spends most of its life
-/// in. It was called `RunningTask` while completion and eviction were the same
-/// step, which made "finished" a state the type barely occupied; retention
-/// promotes it to a first-class one.
 struct BackgroundTask {
     started_at: DateTime<Utc>,
-    /// The command, redacted and cut by [`command_prefix`], exactly as
-    /// `BackgroundBashCompleted` carries it. Held here so the registry can name
-    /// its own tasks: the watcher and the teardown sweep both read it.
     command: String,
-    /// What the task is, in the starting agent's words ("the e2e sweep").
-    /// `None` when the agent gave none. The engine-armed *event wait* names
-    /// the task by this, and by its command only in its absence.
     description: Option<String>,
-    /// The secret VALUES this task's environment carries, from
+    /// INVARIANT: The secret VALUES this task's environment carries, from
     /// [`crate::core::subprocess_secret_values`]. Both exits redact against it.
     /// So a child that echoes its own environment cannot put a credential in
     /// the model's context or in the persisted `BackgroundBashCompleted`.
@@ -262,28 +183,24 @@ struct BackgroundTask {
     secrets: Vec<String>,
     stdout: Stream,
     stderr: Stream,
-    /// How the child ended. `None` until the watchdog writes it, in the same
+    /// INVARIANT: How the child ended. `None` until the watchdog writes it, in the same
     /// locked block as `finished_at` — so `finished_at.is_some()` and
     /// `outcome.is_some()` are always in step, and a still-running task can
     /// never present a status at all (as opposed to presenting a `0`).
     outcome: Option<TaskOutcome>,
-    /// The watchdog's budget ran out and its signal reached a live child.
     timed_out: bool,
-    /// A stop's signal reached a live child. Set from [`end_task`], never from
+    /// INVARIANT: A stop's signal reached a live child. Set from [`end_task`], never from
     /// the outcome: a graceful stop can end in a trap's clean exit.
     killed: bool,
-    /// The engine is stopping and took this task down as part of stopping.
+    /// INVARIANT: The engine is stopping and took this task down as part of stopping.
     ///
     /// Set by [`BackgroundBashRegistry::hand_over_at_teardown`] in the same locked
     /// block that fires the kill, so the outcome the watchdog then reaps is
     /// already labelled. It outranks `killed` on the emitted event: both are
     /// our signal, and only this one says the work was not called off.
     abandoned: bool,
-    /// Single source of truth for "has the watchdog finished?", and the clock
-    /// the retention sweep reads. `None` = still running, `Some(t)` = finished
-    /// at `t`, drainable until `t + FINISHED_RETENTION_SECS`.
     finished_at: Option<DateTime<Utc>>,
-    /// Whether an emitter has claimed the right to write this task's
+    /// INVARIANT: Whether an emitter has claimed the right to write this task's
     /// `BackgroundBashCompleted`. **The one-shot gate that makes exactly one
     /// terminal event per task true.**
     ///
@@ -299,18 +216,11 @@ struct BackgroundTask {
     /// [`sweep_finished`].
     completion_claimed: bool,
     delivery: CompletionDelivery,
-    /// Thread that spawned this task. `None` for tests and engine-internal
-    /// callers with no owning thread. Scopes the per-thread questions: which
-    /// tasks an engine-armed event wait must cover, which a Discard kills, and
-    /// which an agent may read or stop.
     thread_id: Option<Uuid>,
-    /// The watchdog's current deadline and slot-queue state.
     timing: watch::Receiver<TaskTiming>,
     kill_signal: Option<tokio::sync::oneshot::Sender<Stop>>,
-    /// Cuts a graceful stop's grace short. The teardown fires it when a stop
-    /// or timeout is already in its grace, out of the kill channel's reach.
     cut_grace: Arc<Notify>,
-    /// Signals the final `finished_at` write, and ONLY that — a buffered
+    /// INVARIANT: Signals the final `finished_at` write, and ONLY that — a buffered
     /// chunk deliberately does not wake the waiter. `bash_output(wait_secs=N)`
     /// means "block up to N seconds"; waking on the first byte made the
     /// wait a no-op for any chatty task (a cargo build, `notarytool`, an
@@ -337,7 +247,7 @@ struct BuildSlotQueue {
 impl BuildSlotQueue {
     fn bind(command: &mut tokio::process::Command) -> Option<Self> {
         command.env_remove(lucidos_build_slot::ENV_WAIT_SOCKET);
-        // Unix socket paths have a short platform limit.
+        // INVARIANT: Unix socket paths have a short platform limit.
         let directory = tempfile::Builder::new()
             .prefix("lucidos-slot-")
             .tempdir_in("/tmp")
@@ -354,8 +264,6 @@ impl BuildSlotQueue {
 
 const BACKGROUND_TASK_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Count overlapping queue leases once. EOF also releases a lease when the
-/// broker exits without acquiring a slot.
 async fn build_slot_watchdog(
     queue: Option<BuildSlotQueue>,
     started: tokio::time::Instant,
@@ -401,7 +309,6 @@ async fn build_slot_watchdog(
                 queue.listener.accept().await
             } => {
                 let Ok((mut stream, _)) = result else {
-                    // Back off on fd exhaustion while still watching active leases.
                     accept_after = tokio::time::Instant::now() + Duration::from_secs(1);
                     continue;
                 };
@@ -419,9 +326,6 @@ async fn build_slot_watchdog(
 }
 
 impl BackgroundTask {
-    /// A blank task for [`ending`]'s truth table. Only the three fields that
-    /// function reads are meaningful; the rest are whatever `spawn` would have
-    /// set before the child ran.
     #[cfg(test)]
     fn for_test() -> Self {
         BackgroundTask {
@@ -454,68 +358,49 @@ impl BackgroundTask {
         self.finished_at.is_some()
     }
 
-    /// Still running, but somebody already took the stop signal: a stop,
-    /// `kill_for_thread`, or the teardown. Its completion is coming, and it is
-    /// no longer news to anyone who would arm a wait for it now.
     fn stop_requested(&self) -> bool {
         !self.is_finished() && self.kill_signal.is_none()
     }
 
-    /// True once the retention window has closed on a completed task. Always
-    /// false while it is running: an unfinished task is live state, never a
-    /// retention candidate, however long it has been going.
     fn is_expired(&self, now: DateTime<Utc>) -> bool {
         self.finished_at
             .is_some_and(|at| (now - at).num_seconds() > FINISHED_RETENTION_SECS)
     }
 }
 
-/// One unfinished background task, as [`BackgroundBashRegistry::running_for_thread`]
-/// reports it: what to watch for, how long the watching has to last, and what
-/// to call it where the user reads the wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningTaskHandle {
-    /// Matches the `task_id` on the eventual `BackgroundBashCompleted`, which
-    /// is what makes a subscription specific to THIS task rather than to any
-    /// background task finishing anywhere in the workspace.
     pub task_id: String,
-    /// The starting agent's own name for the task, when it gave one.
     pub description: Option<String>,
-    /// Redacted and cut by [`command_prefix`]: safe to show the user.
+    /// INVARIANT: Redacted and cut by [`command_prefix`]: safe to show the user.
     pub command: String,
-    /// When the watchdog kills the child if it has not exited. The task cannot
+    /// INVARIANT: When the watchdog kills the child if it has not exited. The task cannot
     /// outlive this, so a wait armed to at least this instant cannot be
     /// outlived by the task either.
     pub watchdog_deadline: DateTime<Utc>,
-    /// A broker is holding the run clock while it waits for a slot.
     pub queued_for_build_slot: bool,
-    /// A stop was already requested, so the engine must not arm a wait for it.
+    /// INVARIANT: A stop was already requested, so the engine must not arm a wait for it.
     /// Without this, `stop X; run Y` inside the stop's grace re-armed a wait
     /// on X, and X's own killed completion woke the thread that stopped it.
     pub stop_requested: bool,
-    /// The owner polls for this task's result, so no engine wait arms for it.
+    /// INVARIANT: The owner polls for this task's result, so no engine wait arms for it.
     pub polled: bool,
 }
 
-/// How far one running task has got, as [`BackgroundBashRegistry::progress_for_thread`]
-/// reports it for the expected wake decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskProgress {
-    /// The description, else the command.
     pub what: String,
     pub running_secs: i64,
-    /// The last bytes the task printed, stdout then stderr, redacted.
     pub latest_output: String,
 }
 
-/// How much of a task's latest output a progress report carries.
 const PROGRESS_TAIL_BYTES: usize = 1_500;
 
-/// The raw window a progress tail is redacted over. Wider than the tail, so
+/// INVARIANT: The raw window a progress tail is redacted over. Wider than the tail, so
 /// a secret cut at the window's front edge falls outside the tail kept.
 const PROGRESS_WINDOW_BYTES: usize = 16 * 1024;
 
-/// The right to stop one task, taken by [`BackgroundBashRegistry::begin_stop`]
+/// INVARIANT: The right to stop one task, taken by [`BackgroundBashRegistry::begin_stop`]
 /// and not yet used.
 ///
 /// Dropping it unsent still stops the task, at once rather than gracefully:
@@ -527,20 +412,16 @@ pub struct PendingStop {
 }
 
 impl PendingStop {
-    /// The thread that spawned the task. A completion's matchable payload
-    /// names it, so deciding which waits fire on the task needs it.
     pub fn owner(&self) -> Option<Uuid> {
         self.owner
     }
 
-    /// Send the graceful stop: SIGTERM to the task's process group, then
-    /// SIGKILL after the grace (ADR 0263).
     pub fn send(self) {
         let _ = self.signal.send(Stop::Graceful);
     }
 }
 
-/// One task the teardown is responsible for recording, as
+/// INVARIANT: One task the teardown is responsible for recording, as
 /// [`BackgroundBashRegistry::hand_over_at_teardown`] hands it over.
 ///
 /// Not "abandoned": most were, but a task an earlier `bash_kill` already ended
@@ -553,7 +434,7 @@ pub struct TeardownTask {
     pub task_id: String,
 }
 
-/// The final state of a completed task, read for the
+/// INVARIANT: The final state of a completed task, read for the
 /// `BackgroundBashCompleted` event. Owned rather than a borrow so the dispatch
 /// site can build and emit the event without holding the registry lock, and
 /// deliberately NOT a removal: reading the final state and evicting the entry
@@ -566,18 +447,14 @@ pub struct TeardownTask {
 pub struct CompletionRecord {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
-    /// Redacted and already cut to [`COMMAND_PREFIX_BYTES`], ready for the
-    /// event field of the same name.
     pub command: String,
-    /// A finished task always has an outcome (the watchdog writes it in the
+    /// INVARIANT: A finished task always has an outcome (the watchdog writes it in the
     /// same locked block as `finished_at`), so this is not optional. A status
     /// the engine could not obtain is [`TaskOutcome::Unknown`], which renders
     /// as words rather than as a `0`.
     pub outcome: TaskOutcome,
     pub timed_out: bool,
     pub killed: bool,
-    /// The engine stopped and took this task with it. Outranks `killed`, which
-    /// is the same SIGKILL sent for a different reason.
     pub abandoned: bool,
     pub stdout: String,
     pub stdout_dropped: usize,
@@ -589,33 +466,18 @@ pub struct CompletionRecord {
 pub struct OutputSnapshot {
     pub stdout: String,
     pub stderr: String,
-    /// Unread bytes the buffer cap discarded within this window. Non-zero
-    /// only for a task chatty enough to overrun the cap between two drains —
-    /// which a full-budget `wait_secs` block makes possible where a
-    /// wake-on-every-chunk drain never could. The truncation marker adds
-    /// these in, so it can't quietly report less loss than occurred.
     pub stdout_dropped: usize,
     pub stderr_dropped: usize,
-    /// How the child ended, or `None` while it is still running. Carrying the
-    /// typed outcome rather than a loose `exit_code: Option<i32>` is what makes
-    /// "exited 0" and "we don't know" un-confusable — callers project it to the
-    /// wire via `TaskOutcome::{exit_code, signal, describe}` instead of each
-    /// inventing their own fallback.
     pub outcome: Option<TaskOutcome>,
     pub finished: bool,
     pub timed_out: bool,
     pub killed: bool,
-    /// The engine's own shutdown ended this task. Derived by [`ending`], the
+    /// INVARIANT: The engine's own shutdown ended this task. Derived by [`ending`], the
     /// same function the persisted row uses, because the two are one tool call
     /// to the LLM and must never disagree. Reachable in-memory as well as from
     /// the event store: a drain landing after the teardown's kill, but inside
     /// the retention window, reads a task this process abandoned.
     pub abandoned: bool,
-    /// Wall-clock seconds since the task was spawned (its total runtime once
-    /// finished). An LLM has no clock of its own: given only a stream of
-    /// drains it infers elapsed time from how long it *asked* to wait, and
-    /// reports "roughly 20 minutes in Apple's queue" 90 seconds in. This is
-    /// the ground truth that makes that guess unnecessary.
     pub elapsed_secs: i64,
 }
 
@@ -633,20 +495,12 @@ impl BackgroundBashRegistry {
         }
     }
 
-    /// Take the registry lock, applying the retention policy on the way in.
-    ///
-    /// Every public method goes through here, which is what makes the sweep
-    /// lazy: retention needs no background task and no timer, and there is
-    /// exactly one place where "how long a completed task lives" is decided.
-    /// `drain_pipe` deliberately does NOT use it: that path locks per 8 KB
-    /// chunk on a hot loop and only ever touches its own still-running task.
     async fn locked(&self) -> tokio::sync::MutexGuard<'_, HashMap<String, BackgroundTask>> {
         let mut tasks = self.tasks.lock().await;
         sweep_finished(&mut tasks);
         tasks
     }
 
-    /// Test shorthand for [`Self::spawn_task`] with an event-wait delivery.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn spawn(
         &self,
@@ -670,7 +524,7 @@ impl BackgroundBashRegistry {
             .await
     }
 
-    /// Spawn a child process. Inserts the task into the registry before
+    /// INVARIANT: Spawn a child process. Inserts the task into the registry before
     /// returning the task_id, eliminating the spawn/poll race a follow-up
     /// `bash_output` would otherwise hit. The returned receiver fires
     /// when the watchdog marks the task finished, and the dispatch site uses
@@ -707,9 +561,6 @@ impl BackgroundBashRegistry {
         } = spec;
         let task_id = Uuid::new_v4().to_string();
 
-        // Built through `command_shell()` so the command runs under `pipefail`
-        // — without it a `… | tee build.log` reports tee's 0 and a failing
-        // build reaches the LLM as a clean success. See `core::shell`.
         let mut cmd = command_shell().command(sandbox, command)?;
         cmd.current_dir(cwd)
             .stdin(std::process::Stdio::null())
@@ -727,7 +578,7 @@ impl BackgroundBashRegistry {
             queued: false,
         });
         let mut child = crate::runtime::spawn_env::spawn_below_engine(&mut cmd)?;
-        // Read now: `id()` goes `None` once the child is reaped, and the group
+        // INVARIANT: Read now: `id()` goes `None` once the child is reaped, and the group
         // signals below must never outlive the reap.
         let pid = child.id();
         let stdout = child.stdout.take().expect("piped stdout");
@@ -737,13 +588,7 @@ impl BackgroundBashRegistry {
         let cut_grace = Arc::new(Notify::new());
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
 
-        // Redacted here rather than taken as a second parameter. Given both a
-        // raw command to run and a safe one to store, `spawn` would be one
-        // transposition away from persisting the secret.
         let safe_prefix = command_prefix(&crate::core::redact_postgres_secrets(command));
-        // Read off the env we just injected, for the same reason and at the
-        // same moment. The child can echo any of these, and its output becomes
-        // both a tool result and a persisted event.
         let secrets =
             crate::core::subprocess_secret_values(env, crate::core::inherited_secret_env());
 
@@ -793,8 +638,6 @@ impl BackgroundBashRegistry {
         let tasks = self.tasks.clone();
         let unread_results = self.unread_results.clone();
         let id = task_id.clone();
-        // Moved into the watchdog, which every exit path goes through: a
-        // natural exit, the timeout, a kill, and the runtime dropping it.
         let awake = crate::core::keep_awake::hold(
             crate::core::keep_awake::Work::BackgroundTask,
             task_id.clone(),
@@ -805,10 +648,6 @@ impl BackgroundBashRegistry {
             tokio::pin!(timeout_fut);
             let mut timed_out = false;
             let mut killed = false;
-            // Every arm reaps the child and classifies the REAL status, so
-            // "the watchdog ended it" never reads as "wait() failed". A
-            // natural exit signals nothing: only an explicit ending reaches
-            // the group, and a deliberate detach survives (ADR 0263).
             let outcome: TaskOutcome = tokio::select! {
                 exit = child.wait() => TaskOutcome::from_wait(exit),
                 _ = &mut timeout_fut => {
@@ -818,15 +657,13 @@ impl BackgroundBashRegistry {
                     outcome
                 }
                 stop = kill_rx => {
-                    // The task entry holds the sender for as long as this runs, so
-                    // an Err cannot happen. `Immediate` is the safe reading anyway.
                     let stop = stop.unwrap_or(Stop::Immediate);
                     let (outcome, signalled) = end_task(&mut child, pid, stop, &cut_grace).await;
                     killed = signalled;
                     outcome
                 }
             };
-            // Wait for both drain tasks to flush remaining buffered bytes
+            // INVARIANT: Wait for both drain tasks to flush remaining buffered bytes
             // and hit EOF before signaling finish. Otherwise the completion
             // record the dispatch-site watcher reads (and the first drain
             // after it) would be built while the pipe readers are still
@@ -847,9 +684,8 @@ impl BackgroundBashRegistry {
                 task.timed_out = timed_out;
                 task.killed = killed;
                 task.finished_at = Some(Utc::now());
-                // A stop, a Discard or the teardown took the signal earlier.
                 let stop_taken = task.kill_signal.take().is_none();
-                // Wakes every parked waiter. A finish that lands before a
+                // INVARIANT: Wakes every parked waiter. A finish that lands before a
                 // waiter registers is NOT lost: `read_output_in_memory_wait`
                 // registers first and re-checks `is_finished()` under the
                 // lock afterwards, so each waiter either sees the flag or is
@@ -858,7 +694,7 @@ impl BackgroundBashRegistry {
                 // rescue exactly one of them and strand the rest for their
                 // full budget on an already-finished task.
                 task.finish_notify.notify_waiters();
-                // Under the task lock, so a drain that sees the task finished
+                // INVARIANT: Under the task lock, so a drain that sees the task finished
                 // also sees it unread, and its read removes it.
                 // Before the completion is emitted, so the wait that delivers
                 // it always finds the entry to remove.
@@ -874,14 +710,13 @@ impl BackgroundBashRegistry {
                         });
                 }
             }
-            // Ignore send error: receiver drop just means nobody's listening.
             let _ = finish_tx.send(());
         });
 
         Ok((task_id, finish_rx))
     }
 
-    /// Drain the in-memory buffer for a running or recently-finished task.
+    /// INVARIANT: Drain the in-memory buffer for a running or recently-finished task.
     /// Returns `None` when the task is unknown, which now means one of two
     /// things: it never existed, or its retention window has closed. Either
     /// way the caller falls back to the event-store query, which serves the
@@ -921,8 +756,6 @@ impl BackgroundBashRegistry {
         task_id: &str,
         wait: Duration,
     ) -> Option<OutputSnapshot> {
-        // First check under the lock: is the task already finished (or is
-        // this the legacy non-blocking drain)? If so, drain and return.
         let finish_notify = {
             let mut tasks = self.locked().await;
             let task = tasks.get_mut(task_id)?;
@@ -931,7 +764,7 @@ impl BackgroundBashRegistry {
             }
             task.finish_notify.clone()
         };
-        // Register BEFORE re-checking, then re-check under the lock. The
+        // INVARIANT: Register BEFORE re-checking, then re-check under the lock. The
         // watchdog fires `notify_waiters`, which has no permit to fall back
         // on, so a finish landing in the gap above would be lost to a waiter
         // that hasn't registered yet. Registering first and then re-reading
@@ -950,18 +783,13 @@ impl BackgroundBashRegistry {
                 return Some(drain_snapshot(task));
             }
         }
-        // Park until the watchdog signals finish, or the budget runs out.
-        // On timeout, fall through and return whatever accumulated. The task
-        // cannot have been swept from under us here: the sweep only touches
-        // finished tasks, and one that finishes during the wait has a
-        // `finished_at` of a moment ago.
         let _ = tokio::time::timeout(wait, notified).await;
         let mut tasks = self.locked().await;
         let task = tasks.get_mut(task_id)?;
         Some(drain_snapshot(task))
     }
 
-    /// Take the right to stop a running task, without stopping it yet. `None`
+    /// INVARIANT: Take the right to stop a running task, without stopping it yet. `None`
     /// if the task is unknown, already finished, or already being stopped:
     /// retention makes a finished task readable, never stoppable.
     ///
@@ -984,8 +812,6 @@ impl BackgroundBashRegistry {
         })
     }
 
-    /// Test shorthand: begin a stop and send it at once. Production callers go
-    /// through [`Self::begin_stop`], so none can skip the stand-down between.
     #[cfg(test)]
     pub async fn kill(&self, task_id: &str) -> bool {
         match self.begin_stop(task_id).await {
@@ -997,13 +823,6 @@ impl BackgroundBashRegistry {
         }
     }
 
-    /// True iff the registry holds at least one unfinished task that was
-    /// spawned for this thread. The cheap probe in front of the engine-armed
-    /// event wait, and the todo consumer's "is this thread still working?".
-    ///
-    /// Retained completions are invisible here, and must stay that way: the
-    /// filter is on `!is_finished()`, not on presence in the map. A retained
-    /// task counted as running would arm a wait for work that is already done.
     pub async fn has_running_for_thread(&self, thread_id: Uuid) -> bool {
         let tasks = self.locked().await;
         tasks
@@ -1011,18 +830,6 @@ impl BackgroundBashRegistry {
             .any(|t| t.thread_id == Some(thread_id) && !t.is_finished())
     }
 
-    /// Every unfinished task this thread spawned, with the deadline past which
-    /// its watchdog kills the child. The plural, itemised form of
-    /// [`Self::has_running_for_thread`], and it shares that method's filter
-    /// exactly (`!is_finished()`, never mere presence in the map) so a retained
-    /// completion cannot appear here either.
-    ///
-    /// Exists for the engine-armed *event wait* (the chat turn tail and the
-    /// coding-agent `background-tasks` route), which re-opens the thread when
-    /// its background work completes. Both halves are needed:
-    /// the `task_id` because an unconditioned `BackgroundBashCompleted` would
-    /// wake on any thread's task, and the deadline because a wait that expires
-    /// before its task can is a subscription that guarantees nothing.
     pub async fn running_for_thread(&self, thread_id: Uuid) -> Vec<RunningTaskHandle> {
         let tasks = self.locked().await;
         tasks
@@ -1043,8 +850,6 @@ impl BackgroundBashRegistry {
             .collect()
     }
 
-    /// The latest output of every task still running for `thread_id` that no
-    /// stop was asked for. Read-only: no drain cursor moves.
     pub async fn progress_for_thread(&self, thread_id: Uuid) -> Vec<TaskProgress> {
         let windows: Vec<_> = {
             let tasks = self.locked().await;
@@ -1084,33 +889,16 @@ impl BackgroundBashRegistry {
             .collect()
     }
 
-    /// Is this exact task still running in THIS process?
-    ///
-    /// The guard the boot sweep asks before settling a task the event store
-    /// calls unfinished. At boot the registry is empty, so it always answers
-    /// no; the point is that the sweep is safe wherever else it is called from.
-    /// Settling a live task would resolve its wait while the work runs, and
-    /// make the next `bash_output` report a finished task that is not.
-    ///
-    /// Same `!is_finished()` filter as [`Self::has_running_for_thread`], never
-    /// mere presence in the map, so a retained completion answers no.
     pub async fn is_running(&self, task_id: &str) -> bool {
         let tasks = self.locked().await;
         tasks.get(task_id).is_some_and(|t| !t.is_finished())
     }
 
-    /// Whether this thread spawned the task. `None` when the registry does not
-    /// hold it, which is not a "no": a completed task past its retention window
-    /// is known only to the event store.
     pub async fn spawned_by(&self, task_id: &str, thread_id: Uuid) -> Option<bool> {
         let tasks = self.locked().await;
         tasks.get(task_id).map(|t| t.thread_id == Some(thread_id))
     }
 
-    /// Kill every running task this thread spawned, and return how many.
-    ///
-    /// For a thread that is going away (Discard, Archive). Each killed task
-    /// still records its completion through its own watcher.
     pub async fn kill_for_thread(&self, thread_id: Uuid) -> usize {
         let mut tasks = self.locked().await;
         unread(&self.unread_results).remove(&thread_id);
@@ -1124,8 +912,6 @@ impl BackgroundBashRegistry {
             .count()
     }
 
-    /// The polled results this thread's tasks left that nobody read or
-    /// delivered yet, oldest finish first.
     pub fn unread_results_for_thread(&self, thread_id: Uuid) -> Vec<UnreadResult> {
         unread(&self.unread_results)
             .get(&thread_id)
@@ -1133,14 +919,11 @@ impl BackgroundBashRegistry {
             .unwrap_or_default()
     }
 
-    /// `reader` now holds this task's finished result: it read the output, or
-    /// one of its waits delivered the completion. A read by any other thread
-    /// leaves the owner's result unread.
     pub fn mark_result_read(&self, reader: Uuid, task_id: &str) {
         forget_unread(&mut unread(&self.unread_results), reader, &[task_id]);
     }
 
-    /// Hand the teardown every task whose completion nobody has written yet,
+    /// INVARIANT: Hand the teardown every task whose completion nobody has written yet,
     /// killing the ones still running. Called once, from graceful teardown.
     ///
     /// **Unclaimed, not unfinished.** A task that reached `finished_at` just
@@ -1171,7 +954,7 @@ impl BackgroundBashRegistry {
                         t.abandoned = true;
                         let _ = tx.send(Stop::Immediate);
                     }
-                    // A stop or a timeout already in its grace no longer hears
+                    // INVARIANT: A stop or a timeout already in its grace no longer hears
                     // the channel, and the grace would outlast `REAP_WAIT`.
                     t.cut_grace.notify_one();
                 }
@@ -1183,7 +966,7 @@ impl BackgroundBashRegistry {
             .collect()
     }
 
-    /// Block until this task's watchdog has written `finished_at`, or `wait`
+    /// INVARIANT: Block until this task's watchdog has written `finished_at`, or `wait`
     /// runs out. `false` means it is still running, or is gone entirely.
     ///
     /// The teardown's join. Same register-then-recheck shape as
@@ -1215,7 +998,7 @@ impl BackgroundBashRegistry {
         tasks.get(task_id).is_some_and(|t| t.is_finished())
     }
 
-    /// Read a finished task's final state, for the `BackgroundBashCompleted`
+    /// INVARIANT: Read a finished task's final state, for the `BackgroundBashCompleted`
     /// event. Returns `None` if the task is missing or still running.
     ///
     /// **Reads, never removes.** This was `take_finished`, which did
@@ -1244,14 +1027,11 @@ impl BackgroundBashRegistry {
             return None;
         }
         task.completion_claimed = true;
-        // A finished task always has an outcome (written in the same locked
-        // block as `finished_at`). Defend anyway rather than unwrapping:
-        // `Unknown` is the honest reading, and it renders as words, not a `0`.
         let outcome = task.outcome.unwrap_or(TaskOutcome::Unknown);
         let (abandoned, killed) = ending(&*task);
         let (stdout, stdout_dropped) = task.stdout.all();
         let (stderr, stderr_dropped) = task.stderr.all();
-        // The caller writes this straight into `BackgroundBashCompleted`, which
+        // INVARIANT: The caller writes this straight into `BackgroundBashCompleted`, which
         // is permanent. Redact over the whole retained buffer, so no drain
         // boundary can split a token here. `Stream::push` can still have
         // trimmed the front mid-token on a chatty task, which no call site can
@@ -1273,7 +1053,7 @@ impl BackgroundBashRegistry {
         })
     }
 
-    /// Hand a claim back, for an emitter whose write failed.
+    /// INVARIANT: Hand a claim back, for an emitter whose write failed.
     ///
     /// The claim is a promise to persist `BackgroundBashCompleted`, not proof
     /// that it happened. An emitter that took it and then failed leaves nothing
@@ -1287,16 +1067,6 @@ impl BackgroundBashRegistry {
         }
     }
 
-    /// Test helper: poll-wait until the task's not-yet-read stdout contains
-    /// `needle` (or timeout). Peeks past the cursor instead of draining, so a
-    /// test that then drains still sees the bytes.
-    ///
-    /// Use this instead of sleeping before asserting on a subprocess's first
-    /// flush. A sleep long enough on an idle machine is not long enough under
-    /// the full suite, where thousands of tests contend for the CPU: three
-    /// tests here failed on exactly that race on 2026-08-05 and passed in
-    /// isolation seconds later. Polling also fixes the other direction, since
-    /// a fixed sleep can overshoot a later write the test asserts is absent.
     #[cfg(test)]
     pub async fn wait_for_stdout(&self, task_id: &str, needle: &str, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
@@ -1317,9 +1087,6 @@ impl BackgroundBashRegistry {
         }
     }
 
-    /// Test helper: poll-wait until the task is marked finished (or
-    /// timeout). Production callers don't need this: the dispatch site uses
-    /// an event-emitting watcher driven by the spawn-time finish receiver.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn wait_for_finish(&self, task_id: &str, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
@@ -1337,13 +1104,6 @@ impl BackgroundBashRegistry {
         }
     }
 
-    /// Test helper: shift a task's timestamps `by` seconds into the past, so
-    /// the retention window can be exercised against the real
-    /// `FINISHED_RETENTION_SECS` without sleeping five minutes. Moves
-    /// `started_at` with `finished_at` so the task still looks like it ran for
-    /// as long as it did. Takes the raw lock, not `locked()`, so backdating
-    /// past the window doesn't sweep the entry before the caller can observe
-    /// the next access doing it.
     #[cfg(test)]
     pub async fn backdate_for_test(&self, task_id: &str, by: i64) {
         let shift = chrono::Duration::seconds(by);
@@ -1355,8 +1115,6 @@ impl BackgroundBashRegistry {
         task.finished_at = task.finished_at.map(|at| at - shift);
     }
 
-    /// Test helper: how many completed tasks the registry is currently
-    /// retaining, for the cap assertion.
     #[cfg(test)]
     pub async fn retained_finished_count(&self) -> usize {
         self.locked()
@@ -1367,7 +1125,7 @@ impl BackgroundBashRegistry {
     }
 }
 
-/// Which of the two engine-side endings this was: `(abandoned, killed)`.
+/// INVARIANT: Which of the two engine-side endings this was: `(abandoned, killed)`.
 ///
 /// Decided once, here, so no reader re-derives the precedence. Both come down
 /// the same channel, and `BackgroundTask::abandoned` is the only record of who
@@ -1385,17 +1143,13 @@ impl BackgroundBashRegistry {
 ///   still markable. It reports `timed_out`.
 /// - A signal from outside, a SIGSEGV say, which must keep its own number.
 fn ending(task: &BackgroundTask) -> (bool, bool) {
-    // Exclusive on the wire, because they name different deciders. Reporting
-    // both would tell the agent `bash_kill` was called on work the shutdown
-    // ended. Only one can be true anyway: `bash_kill` and the teardown
-    // race for the one kill signal, and the loser marks nothing.
     (
         task.killed && task.abandoned,
         task.killed && !task.abandoned,
     )
 }
 
-/// End a task the watchdog was told to stop, and reap it. Returns the outcome
+/// INVARIANT: End a task the watchdog was told to stop, and reap it. Returns the outcome
 /// and whether our signal reached a live child.
 ///
 /// A child that already exited keeps its own verdict and is not signalled:
@@ -1417,7 +1171,7 @@ async fn end_task(
             Stop::Graceful => {
                 crate::runtime::spawn_env::graceful_kill_child_process_group_or_sooner(
                     pid,
-                    crate::runtime::claude_code::GROUP_TEARDOWN_GRACE,
+                    crate::runtime::GROUP_TEARDOWN_GRACE,
                     cut_grace.notified(),
                 )
                 .await
@@ -1425,12 +1179,11 @@ async fn end_task(
             Stop::Immediate => crate::runtime::spawn_env::kill_child_process_group_now(pid),
         }
     }
-    // The leader alone, which is all a platform without process groups gets.
     let _ = child.kill().await;
     (TaskOutcome::from_wait(child.wait().await), true)
 }
 
-/// Apply the retention policy: drop every completed task past
+/// INVARIANT: Apply the retention policy: drop every completed task past
 /// [`FINISHED_RETENTION_SECS`], then, if more than
 /// [`MAX_RETAINED_FINISHED`] *recorded* completions remain, drop the oldest
 /// until the count is back at the cap.
@@ -1460,9 +1213,6 @@ fn sweep_finished(tasks: &mut HashMap<String, BackgroundTask>) {
     let now = Utc::now();
     tasks.retain(|_, t| !t.is_expired(now));
 
-    // Count before collecting. This runs on every registry lock, so the
-    // common case (nothing over the cap) must not clone an id per completion
-    // and sort them just to discover there was nothing to do.
     let excess = tasks
         .values()
         .filter(|t| t.completion_claimed)
@@ -1476,7 +1226,7 @@ fn sweep_finished(tasks: &mut HashMap<String, BackgroundTask>) {
         .filter(|(_, t)| t.completion_claimed)
         .filter_map(|(id, t)| t.finished_at.map(|at| (at, id.clone())))
         .collect();
-    // Oldest completion first: the newest are the ones an agent may still be
+    // INVARIANT: Oldest completion first: the newest are the ones an agent may still be
     // about to drain, so they are the last to go.
     recorded.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (_, id) in recorded.into_iter().take(excess) {
@@ -1484,25 +1234,12 @@ fn sweep_finished(tasks: &mut HashMap<String, BackgroundTask>) {
     }
 }
 
-/// Drain the per-task buffers since the previous cursor and advance
-/// the cursors. Shared by zero-wait and wait paths in
-/// `read_output_in_memory_wait` so cursor semantics live in exactly
-/// one place.
 fn drain_snapshot(task: &mut BackgroundTask) -> OutputSnapshot {
     let (stdout, stdout_dropped) = task.stdout.drain();
     let (stderr, stderr_dropped) = task.stderr.drain();
-    // This window is a tool result the agent reads, so redact it the way the
-    // synchronous `run_bash` result is. A drain carries only the bytes
-    // buffered since the last cursor, so a token straddling two windows stops
-    // matching and its tail survives. `core::subprocess_secret_values` records
-    // that gap and the trim gap beside it.
     let stdout = crate::core::redact_subprocess_output(&stdout, &task.secrets);
     let stderr = crate::core::redact_subprocess_output(&stderr, &task.secrets);
-    // Measure to `finished_at` once the task is done so a late drain reports
-    // the task's runtime, not "how long ago it was spawned".
     let until = task.finished_at.unwrap_or_else(Utc::now);
-    // A running task is neither ending: the watchdog sets `killed` only once
-    // it has reaped the child.
     let (abandoned, killed) = ending(task);
     OutputSnapshot {
         stdout,
@@ -1527,7 +1264,7 @@ async fn drain_pipe<R: AsyncRead + Unpin + Send + 'static>(
     let mut buf = [0u8; 8192];
     loop {
         match pipe.read(&mut buf).await {
-            Ok(0) => return, // EOF — child closed pipe
+            Ok(0) => return,
             Ok(n) => {
                 let mut t = tasks.lock().await;
                 let Some(task) = t.get_mut(&task_id) else {
@@ -1539,23 +1276,14 @@ async fn drain_pipe<R: AsyncRead + Unpin + Send + 'static>(
                     &mut task.stdout
                 }
                 .push(&buf[..n]);
-                // Deliberately no notify here: a buffered chunk must not end
+                // INVARIANT: Deliberately no notify here: a buffered chunk must not end
                 // a `bash_output(wait_secs=N)` block. See `finish_notify`.
             }
-            // Pipe read error — the child closed its end or the OS dropped
-            // the fd. The reader task is done; the watchdog will surface the
-            // exit code (or timeout) as the user-visible signal.
             Err(_) => return,
         }
     }
 }
 
-/// Like [`finalize_stream`], but keeps the end of an oversized stream. A drain
-/// can span the full `wait_secs` budget. Its newest lines show where the task
-/// reached or failed.
-///
-/// Include `already_dropped` from the registry's buffer cap in the loss marker.
-/// A caller needs the total loss to judge whether to read a log.
 pub fn finalize_drain(text: &str, already_dropped: usize) -> String {
     let sanitized = crate::core::sanitize_for_jsonb(text);
     truncate_output_tail(
@@ -1565,9 +1293,6 @@ pub fn finalize_drain(text: &str, already_dropped: usize) -> String {
     )
 }
 
-/// Keep the last `max` bytes and lead with the number of bytes omitted. Add
-/// `already_dropped` so the marker counts upstream loss as well as local
-/// truncation.
 pub fn truncate_output_tail(s: &str, max: usize, already_dropped: usize) -> String {
     if s.len() <= max && already_dropped == 0 {
         return s.to_string();
@@ -1622,7 +1347,6 @@ mod tests {
     }
 
     async fn wait_for_queue_state(timing: &watch::Receiver<TaskTiming>, queued: bool) {
-        // Keep virtual time paused while the reactor observes real socket I/O.
         let started = std::time::Instant::now();
         while timing.borrow().queued != queued {
             assert!(
@@ -1680,19 +1404,12 @@ mod tests {
         assert!(snap.finished);
     }
 
-    // Self-marking fake, matching the `sk-test` fixtures in `llm/`. This file
-    // ships to the public mirror, where a `live`-shaped key costs somebody a
-    // scanner triage. Long enough to clear `MIN_REDACTABLE_SECRET_LEN`.
     const SECRET: &str = "sk-test-abcdef0123456789";
 
     fn secret_env() -> Vec<(String, String)> {
         vec![("CRED_DEMO_TOKEN".to_string(), SECRET.to_string())]
     }
 
-    /// The env a background task carries is the same one the synchronous
-    /// `run_bash` injects, and `run_bash_background("env")` is one tool call.
-    /// This test takes the drain exit, which reaches the model. Its sibling
-    /// below takes the record, which reaches the `events` table.
     #[tokio::test]
     async fn a_background_drain_redacts_the_injected_credential() {
         let reg = BackgroundBashRegistry::new();
@@ -1770,9 +1487,6 @@ mod tests {
             .await
             .expect("spawn");
 
-        // Wait for "a" to flush. Polled, not slept: a fixed wait is both too
-        // short under suite load (no "a" yet) and too long on a slow scheduler
-        // (the 0.3s "b" arrives too, which the next assert forbids).
         assert!(
             reg.wait_for_stdout(&task_id, "a", Duration::from_secs(5))
                 .await,
@@ -1794,12 +1508,6 @@ mod tests {
         );
         assert!(!first.finished);
 
-        // Wait for finish, then drain again: only "b" should remain. The
-        // budget is deliberately far past the script's own 0.3s. It returns as
-        // soon as the task ends, so a wide one costs nothing and only a real
-        // hang pays it. At 3s suite load reached it and failed the assert.
-        // Widening is safe here because the script exits on its own, so this
-        // deadline never stands in for the spawn ceiling firing.
         let finished = reg.wait_for_finish(&task_id, Duration::from_secs(60)).await;
         assert!(finished);
         let second = reg
@@ -1834,13 +1542,11 @@ mod tests {
             .await
             .expect("spawn");
 
-        // Give the watchdog a moment to start.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let killed = reg.kill(&task_id).await;
         assert!(killed, "kill should return true for a running task");
 
-        // Past `GROUP_TEARDOWN_GRACE`, in case the SIGTERM is ignored.
         let finished = reg.wait_for_finish(&task_id, Duration::from_secs(20)).await;
         assert!(finished, "killed task did not transition to finished");
 
@@ -1851,13 +1557,9 @@ mod tests {
         assert!(snap.finished);
         assert!(snap.killed, "killed flag should be true");
         assert!(!snap.timed_out);
-        // The reaped status, not `None`: the summary says *how* the child
-        // died. A stop is SIGTERM first, and `sleep` does not trap it.
         assert_eq!(snap.outcome, Some(TaskOutcome::Signaled(15)));
     }
 
-    /// Waits for the watchdog to drop its keep-awake hold, which happens just
-    /// after it signals the finish.
     async fn hold_released(task_id: &str) -> bool {
         for _ in 0..100 {
             if !crate::core::keep_awake::is_held(task_id) {
@@ -1868,8 +1570,6 @@ mod tests {
         false
     }
 
-    /// A running task keeps the computer awake, and every way it can end
-    /// releases that: a clean exit, a failing exit and a kill.
     #[tokio::test]
     async fn a_task_keeps_the_computer_awake_until_it_ends() {
         let reg = BackgroundBashRegistry::new();
@@ -1900,8 +1600,6 @@ mod tests {
         assert!(!reg.kill("does-not-exist").await);
     }
 
-    /// True while `pid` names a live process. A zombie still answers, so
-    /// callers poll: init reaps an orphan a moment after it dies.
     #[cfg(unix)]
     fn pid_alive(pid: i32) -> bool {
         // SAFETY: signal 0 only checks that the pid exists and may be signalled.
@@ -1920,9 +1618,6 @@ mod tests {
         !pid_alive(pid)
     }
 
-    /// Spawns a command list whose shell stays the parent of a backgrounded
-    /// `sleep`, the shape of `./scripts/e2e.sh > log; echo $? > file`. Returns
-    /// the task and the grandchild's pid.
     #[cfg(unix)]
     async fn spawn_with_grandchild(
         reg: &BackgroundBashRegistry,
@@ -1936,8 +1631,6 @@ mod tests {
             .spawn(&command, timeout_secs, dir, &[], thread_id, None)
             .await
             .expect("spawn");
-        // Generous because the full engine suite saturates every core, and a
-        // shell spawn there can take many seconds.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(pid) = std::fs::read_to_string(&pidfile)
@@ -1955,8 +1648,6 @@ mod tests {
         }
     }
 
-    /// The nightly e2e bug: a stop SIGKILLed the wrapper shell and left
-    /// `e2e.sh` running, holding the e2e lock.
     #[tokio::test]
     #[cfg(unix)]
     async fn kill_ends_the_whole_process_group() {
@@ -1977,9 +1668,6 @@ mod tests {
     async fn timeout_ends_the_whole_process_group() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reg = BackgroundBashRegistry::new();
-        // The timeout must fire after the shell has written the pid. On a
-        // loaded host a shell can take over a second to start. A 1 s timeout
-        // then killed it first, and the pid never appeared.
         let (task_id, grandchild) = spawn_with_grandchild(&reg, dir.path(), 5, None).await;
 
         assert!(reg.wait_for_finish(&task_id, Duration::from_secs(30)).await);
@@ -1989,7 +1677,6 @@ mod tests {
         );
     }
 
-    /// Discard and Archive end a thread's tasks the same way a stop does.
     #[tokio::test]
     #[cfg(unix)]
     async fn kill_for_thread_ends_the_whole_process_group() {
@@ -2004,7 +1691,6 @@ mod tests {
         assert!(pid_gone_within(grandchild, Duration::from_secs(5)).await);
     }
 
-    /// The teardown has only `REAP_WAIT` to reap, so it skips the grace.
     #[tokio::test]
     #[cfg(unix)]
     async fn teardown_ends_the_whole_process_group_without_a_grace() {
@@ -2022,8 +1708,6 @@ mod tests {
         assert!(pid_gone_within(grandchild, Duration::from_secs(5)).await);
     }
 
-    /// A teardown landing mid-grace cannot use the spent kill channel, and the
-    /// 3 s grace would use up its 3 s `REAP_WAIT`. It cuts the grace short.
     #[tokio::test]
     #[cfg(unix)]
     async fn teardown_cuts_short_a_stop_already_in_its_grace() {
@@ -2057,8 +1741,6 @@ mod tests {
         assert!(!record.abandoned);
     }
 
-    /// A stop is SIGTERM first, so `e2e.sh` can release its lock and a
-    /// Playwright runner can close the browsers it detached.
     #[tokio::test]
     #[cfg(unix)]
     async fn kill_lets_a_term_trap_run_first() {
@@ -2133,8 +1815,6 @@ mod tests {
         assert_eq!(snap.outcome, Some(TaskOutcome::Signaled(9)));
     }
 
-    /// Only an explicit ending signals the group. A task that exits on its
-    /// own keeps ADR 0100's promise: a deliberate detach survives.
     #[tokio::test]
     #[cfg(unix)]
     async fn a_task_that_exits_on_its_own_leaves_its_detached_child_alone() {
@@ -2173,10 +1853,6 @@ mod tests {
             .await
             .expect("spawn");
 
-        // Ceiling generously above the 1 s spawn timeout, and still well below
-        // the 30 s the task would run un-killed: a broken timeout leaves it
-        // alive at 20 s and the assert fires. A tight 3 s ceiling measured host
-        // spawn latency instead, and failed under a loaded full-suite run.
         let finished = reg.wait_for_finish(&task_id, Duration::from_secs(20)).await;
         assert!(finished, "timeout did not fire");
 
@@ -2187,7 +1863,6 @@ mod tests {
         assert!(snap.finished);
         assert!(snap.timed_out, "timed_out flag should be true");
         assert!(!snap.killed);
-        // Same as the kill path: the watchdog records the signal it sent.
         assert_eq!(snap.outcome, Some(TaskOutcome::Signaled(15)));
         assert_eq!(
             snap.outcome.unwrap().exit_code(),
@@ -2196,17 +1871,6 @@ mod tests {
         );
     }
 
-    /// THE regression. A `bash_output` drain that lands at the moment a task
-    /// completes must return the final tail with `finished: true`, not
-    /// `unknown task_id`. Observed 5 times in 7 days against two scheduled
-    /// triggers: the task had both a `BackgroundBashStarted` and a
-    /// `BackgroundBashCompleted` with `exit_code: 0`, and the drain error
-    /// carried the completion timestamp to the second. Successful background
-    /// work was silently discarded and the trigger carried on without it.
-    ///
-    /// This replays the completion watcher's exact order: the watchdog marks
-    /// the task finished, the watcher reads the final state for
-    /// `BackgroundBashCompleted`, and only then does the drain arrive.
     #[tokio::test]
     async fn drain_after_completion_event_returns_the_final_tail() {
         let reg = BackgroundBashRegistry::new();
@@ -2223,7 +1887,6 @@ mod tests {
             .expect("spawn");
         assert!(reg.wait_for_finish(&task_id, Duration::from_secs(3)).await);
 
-        // What `spawn_bash_completion_watcher` does before it emits.
         let record = reg
             .completion_record(&task_id)
             .await
@@ -2231,7 +1894,6 @@ mod tests {
         assert!(record.stdout.contains("the-result"));
         assert_eq!(record.outcome, TaskOutcome::Exited(0));
 
-        // The drain that used to arrive one instant too late.
         let snap = reg
             .read_output_in_memory_wait(&task_id, Duration::ZERO)
             .await
@@ -2247,8 +1909,6 @@ mod tests {
         assert!(!snap.killed);
     }
 
-    /// The expected wake decision reads a running task's latest output for its
-    /// own thread only, and reading it leaves the drain cursor alone.
     #[tokio::test]
     async fn progress_reads_the_latest_output_without_draining_it() {
         let reg = BackgroundBashRegistry::new();
@@ -2282,10 +1942,6 @@ mod tests {
         assert!(drained.stdout.contains("step 3/5: linking"));
     }
 
-    /// The drain cursor is not reset by retention: a second drain inside the
-    /// window sees an empty window, still flagged `finished`. Without this the
-    /// registry would replay the whole buffer on every poll, which is the
-    /// context bloat the drain semantics exist to avoid.
     #[tokio::test]
     async fn repeat_drain_within_retention_is_empty_but_still_finished() {
         let reg = BackgroundBashRegistry::new();
@@ -2321,9 +1977,6 @@ mod tests {
         assert_eq!(second.outcome, Some(TaskOutcome::Exited(0)));
     }
 
-    /// Retention is bounded in time. Past the grace window the entry is swept
-    /// on the next registry access, and `bash_output` routes to the persisted
-    /// `BackgroundBashCompleted` row instead.
     #[tokio::test]
     async fn finished_task_is_evicted_after_the_grace_window() {
         let reg = BackgroundBashRegistry::new();
@@ -2344,7 +1997,6 @@ mod tests {
             .await
             .is_some());
 
-        // One second past the window, so the boundary itself stays retained.
         reg.backdate_for_test(&task_id, FINISHED_RETENTION_SECS + 1)
             .await;
 
@@ -2357,10 +2009,6 @@ mod tests {
         assert!(reg.completion_record(&task_id).await.is_none());
     }
 
-    /// Retention is bounded in count too, so a long-lived engine that runs
-    /// thousands of background tasks doesn't accumulate their buffers. The
-    /// oldest completions go first, because the newest are the ones an agent
-    /// might still be about to drain.
     #[tokio::test]
     async fn retained_finished_tasks_are_capped_keeping_the_newest() {
         let reg = BackgroundBashRegistry::new();
@@ -2378,16 +2026,7 @@ mod tests {
                 .await
                 .expect("spawn");
             assert!(reg.wait_for_finish(&task_id, Duration::from_secs(5)).await);
-            // Stand in for the completion watcher, which takes the record and
-            // persists `BackgroundBashCompleted`. Only a recorded completion
-            // is a cap candidate, so a test that skipped this would exercise
-            // the exemption instead of the cap.
             assert!(reg.completion_record(&task_id).await.is_some());
-            // Order the completions deterministically: `finished_at` is written
-            // by the watchdog at real wall-clock time, and several short echoes
-            // can land inside the same clock tick. Earliest-spawned reads as
-            // oldest, and every offset stays inside the retention window so
-            // this test measures the cap and nothing else.
             let seconds_ago = 64 - ids.len() as i64;
             assert!(seconds_ago > 0 && seconds_ago < FINISHED_RETENTION_SECS);
             reg.backdate_for_test(&task_id, seconds_ago).await;
@@ -2417,17 +2056,6 @@ mod tests {
         }
     }
 
-    /// The cap must never drop a completion whose watcher has not yet taken
-    /// its record. That entry is the ONLY copy: the watcher reads the record
-    /// and then emits `BackgroundBashCompleted`, so evicting it first leaves
-    /// the watcher with nothing to emit, no durable row, and every later
-    /// `bash_output` reporting an unknown task. It would reintroduce the exact
-    /// silent loss this change exists to remove, just through the cap instead
-    /// of through completion-as-eviction.
-    ///
-    /// Reachable whenever more than `MAX_RETAINED_FINISHED` tasks complete in
-    /// a burst before their watchers are scheduled, so the cap has to overshoot
-    /// rather than drop one. Expiry still bounds the overshoot.
     #[tokio::test]
     async fn cap_never_drops_a_completion_whose_record_was_not_taken() {
         let reg = BackgroundBashRegistry::new();
@@ -2445,8 +2073,6 @@ mod tests {
                 .await
                 .expect("spawn");
             assert!(reg.wait_for_finish(&task_id, Duration::from_secs(5)).await);
-            // Deliberately do NOT take the record: every watcher is still
-            // waiting to be scheduled.
             ids.push(task_id);
         }
 
@@ -2461,13 +2087,9 @@ mod tests {
                 "every watcher must still find its task to emit BackgroundBashCompleted"
             );
         }
-        // Once every record is taken, the cap applies again on the next access.
         assert_eq!(reg.retained_finished_count().await, MAX_RETAINED_FINISHED);
     }
 
-    /// The guard the boot sweep asks before settling a task. A retained
-    /// completion must answer no, or a re-run of the sweep would decline to
-    /// settle a task that is genuinely over.
     #[tokio::test]
     async fn is_running_is_false_for_a_retained_finished_task() {
         let reg = BackgroundBashRegistry::new();
@@ -2493,14 +2115,6 @@ mod tests {
         assert!(!reg.is_running("never-spawned").await);
     }
 
-    /// **The whole point of killing before recording.** A task the teardown
-    /// abandons is dead by the time its record is read, and that record carries
-    /// everything it ever wrote.
-    ///
-    /// Recording first and killing later (or never, leaving `kill_on_drop` to
-    /// the runtime) is a claim about the future: the teardown then awaits
-    /// seconds of session and browser cleanup, and a command finishing inside
-    /// that window really does finish, with real side effects.
     #[tokio::test]
     async fn hand_over_at_teardown_kills_the_child_and_keeps_what_it_wrote() {
         let reg = BackgroundBashRegistry::new();
@@ -2527,8 +2141,6 @@ mod tests {
         assert_eq!(killed[0].thread_id, my_thread);
         assert_eq!(killed[0].task_id, task_id);
 
-        // The `sleep 300` is nowhere near its 600 s budget, so finishing here
-        // is the kill and nothing else.
         assert!(
             reg.wait_until_finished(&task_id, Duration::from_secs(30))
                 .await,
@@ -2542,8 +2154,6 @@ mod tests {
             !record.killed,
             "`abandoned` outranks `killed`: nobody called bash_kill"
         );
-        // The teardown builds the row through this, so the note is on it
-        // whichever emitter wins the record.
         let crate::engine::thread_events::ThreadEvent::BackgroundBashCompleted { stderr, .. } =
             crate::engine::bash_background_recovery::completion_event(
                 task_id.clone(),
@@ -2564,18 +2174,11 @@ mod tests {
         );
     }
 
-    /// [`ending`] only names who decided a signal that landed. Whether it
-    /// landed on a live child is [`end_task`]'s call, tested below.
     #[test]
     fn ending_names_the_decider_of_a_signal_that_landed() {
-        // (abandoned mark, signal landed) -> (abandoned, killed)
         let cases = [
-            // The teardown ended live work. The case the flag exists for.
             ((true, true), (true, false)),
-            // `bash_kill` ended live work: same channel, different decider.
             ((false, true), (false, true)),
-            // The child was gone first, or the watchdog's budget ended it and
-            // `timed_out` owns the ending. The mark alone claims nothing.
             ((true, false), (false, false)),
             ((false, false), (false, false)),
         ];
@@ -2587,9 +2190,6 @@ mod tests {
         }
     }
 
-    /// A child that exits just before the stop keeps its verdict: a release
-    /// that exited 0 in that window really shipped. It sits unreaped here, as
-    /// in the watchdog's race, and `end_task` must reap it, not signal it.
     #[tokio::test]
     async fn end_task_keeps_the_verdict_of_a_child_that_already_exited() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2621,10 +2221,6 @@ mod tests {
         );
     }
 
-    /// An earlier `bash_kill` owns the ending, and the shutdown must not take
-    /// the credit. Its signal is already spent, so nothing marks the task, but
-    /// the teardown still gets a handle: the completion has to be written
-    /// before this process goes, whoever ended the work.
     #[tokio::test]
     async fn a_task_already_killed_by_the_agent_stays_killed() {
         let reg = BackgroundBashRegistry::new();
@@ -2654,10 +2250,6 @@ mod tests {
         assert!(!record.abandoned);
     }
 
-    /// A task that blew its own `timeout_secs` keeps `timed_out` and its
-    /// signal even when the shutdown marks it. The watchdog's timeout arm never
-    /// takes the kill signal, so the mark lands. Only `killed` says our signal
-    /// ended the task, and that arm does not set it.
     #[tokio::test]
     async fn a_timed_out_task_is_not_stolen_by_the_shutdown() {
         let reg = BackgroundBashRegistry::new();
@@ -2674,8 +2266,6 @@ mod tests {
             .expect("spawn");
         assert!(reg.wait_for_finish(&task_id, Duration::from_secs(30)).await);
 
-        // The teardown still has to RECORD it: its watcher may never run.
-        // What it must not do is kill it again or call the ending its own.
         assert_eq!(reg.hand_over_at_teardown().await.len(), 1);
 
         let record = reg.completion_record(&task_id).await.expect("record");
@@ -2684,10 +2274,6 @@ mod tests {
         assert_eq!(record.outcome, TaskOutcome::Signaled(15));
     }
 
-    /// The teardown-versus-watchdog race. Both go through `completion_record`,
-    /// so the one-shot gate settles it and the loser writes nothing. Two
-    /// terminal events on one task would be read by `bash_output` last-row
-    /// first, so a successful release could come back reported as abandoned.
     #[tokio::test]
     async fn only_one_of_the_two_emitters_gets_the_record() {
         let reg = BackgroundBashRegistry::new();
@@ -2709,20 +2295,12 @@ mod tests {
             reg.completion_record(&task_id).await.is_none(),
             "the second must write nothing"
         );
-        // The entry is still drainable, so a late `bash_output` is unaffected.
         assert!(reg
             .read_output_in_memory_wait(&task_id, Duration::ZERO)
             .await
             .is_some());
     }
 
-    /// **A task that finished but whose watcher never claimed it is handed
-    /// over too.** Its watcher may never be scheduled again, and dropping it
-    /// here made the next boot report a success as an engine loss. It is not
-    /// killed and not marked, only recorded.
-    ///
-    /// A task with no owning thread is the one real skip: a completion is a
-    /// thread event, so there is nowhere for it to land.
     #[tokio::test]
     async fn hand_over_at_teardown_takes_the_unclaimed_and_skips_the_thread_less() {
         let reg = BackgroundBashRegistry::new();
@@ -2772,12 +2350,6 @@ mod tests {
         reg.kill(&orphan).await;
     }
 
-    /// A claim is a promise to write the row, not proof that it happened. An
-    /// emitter that fails its write hands the claim back, so the task is
-    /// handed over again and the completion still gets written.
-    ///
-    /// Without the release the boot sweep is the only floor left. It reports a
-    /// task that exited 0 as an engine loss, with no output.
     #[tokio::test]
     async fn a_released_claim_makes_the_task_recordable_again() {
         let reg = BackgroundBashRegistry::new();
@@ -2797,7 +2369,6 @@ mod tests {
         assert!(reg.completion_record(&task_id).await.is_some());
         assert!(reg.hand_over_at_teardown().await.is_empty());
 
-        // What the watcher does when its emit comes back `Err`.
         reg.release_completion_claim(&task_id).await;
 
         assert_eq!(reg.hand_over_at_teardown().await.len(), 1);
@@ -2805,17 +2376,12 @@ mod tests {
         assert!(record.stdout.contains("written"));
     }
 
-    /// Releasing a task that is gone must not panic. The retention sweep can
-    /// take the entry between the failed emit and the release.
     #[tokio::test]
     async fn releasing_a_claim_on_a_missing_task_is_a_no_op() {
         let reg = BackgroundBashRegistry::new();
         reg.release_completion_claim("never-spawned").await;
     }
 
-    /// A completion somebody has already claimed is not handed over again. The
-    /// claimant is about to write it, so a second row would be the duplicate
-    /// the one-shot gate exists to prevent.
     #[tokio::test]
     async fn hand_over_at_teardown_skips_a_claimed_completion() {
         let reg = BackgroundBashRegistry::new();
@@ -2836,9 +2402,6 @@ mod tests {
         assert!(reg.hand_over_at_teardown().await.is_empty());
     }
 
-    /// `wait_until_finished` answers about the task, not about the wait. Both
-    /// negatives matter: the teardown skips the emit on either, and the boot
-    /// sweep is the floor under both.
     #[tokio::test]
     async fn wait_until_finished_is_false_for_a_running_and_an_unknown_task() {
         let reg = BackgroundBashRegistry::new();
@@ -2870,8 +2433,6 @@ mod tests {
         );
     }
 
-    /// The registry redacts its own copy of the command, so a teardown emit
-    /// cannot persist a password the caller happened not to scrub.
     #[tokio::test]
     async fn the_stored_command_is_redacted() {
         let reg = BackgroundBashRegistry::new();
@@ -2896,8 +2457,6 @@ mod tests {
         );
     }
 
-    /// Retention must not make a finished task read as running, or the engine
-    /// would arm an event wait for work that is already done.
     #[tokio::test]
     async fn has_running_for_thread_is_false_for_a_retained_finished_task() {
         let reg = BackgroundBashRegistry::new();
@@ -2919,7 +2478,6 @@ mod tests {
             !reg.has_running_for_thread(my_thread).await,
             "a finished task must not register as running, retained or not"
         );
-        // And it is still there, which is the whole point of retention.
         assert!(reg
             .read_output_in_memory_wait(&task_id, Duration::ZERO)
             .await
@@ -2949,27 +2507,17 @@ mod tests {
             .expect("completion record");
         assert!(record.stdout.contains("done"));
 
-        // Reading the final state must NOT be the same step as removing the
-        // entry: that coupling is what made a drain at the completion instant
-        // fail. The task stays drainable afterwards.
         assert!(reg
             .read_output_in_memory_wait(&task_id, Duration::ZERO)
             .await
             .is_some());
 
-        // But the RECORD is one-shot, and that is a separate rule from
-        // eviction. Its holder writes `BackgroundBashCompleted`, so a second
-        // caller getting one would put two terminal events on one task.
         assert!(
             reg.completion_record(&task_id).await.is_none(),
             "a claimed completion must not be handed out twice"
         );
     }
 
-    /// The completion record reads the whole retained buffer via
-    /// `Stream::all`, which must not move the drain cursor. If it did, the
-    /// watcher would consume the output a pending drain is waiting for and the
-    /// agent would see an empty tail for work that produced plenty.
     #[tokio::test]
     async fn completion_record_does_not_consume_the_drain_cursor() {
         let reg = BackgroundBashRegistry::new();
@@ -3006,10 +2554,6 @@ mod tests {
 
     #[tokio::test]
     async fn killed_task_preserves_output_written_before_kill() {
-        // Regression for the drain-vs-evict race: the watchdog now
-        // joins the drain tasks before signaling finish, so output
-        // written before kill is still available in the final snapshot
-        // even if the kill arrives moments later.
         let reg = BackgroundBashRegistry::new();
         let (task_id, _finish_rx) = reg
             .spawn(
@@ -3023,9 +2567,6 @@ mod tests {
             .await
             .expect("spawn");
 
-        // Wait for the echo to flush, then kill mid-sleep. Polled, not slept:
-        // under suite load a fixed wait kills before the first line lands, and
-        // the test then blames the kill for losing output that never arrived.
         assert!(
             reg.wait_for_stdout(&task_id, "hello-before-kill", Duration::from_secs(5))
                 .await,
@@ -3055,15 +2596,10 @@ mod tests {
             .spawn("sleep 5", 60, std::path::Path::new("/tmp"), &[], None, None)
             .await
             .expect("spawn");
-        // Don't wait — task is still running.
         assert!(reg.completion_record(&task_id).await.is_none());
-        // Clean up so the spawned sleep doesn't outlive the test thread.
         reg.kill(&task_id).await;
     }
 
-    /// A begun stop marks the task *stop requested* at once and signals
-    /// nothing until it is sent. The stopping thread stands its waits down in
-    /// between, so its completion cannot race that stand-down (ADR 0369).
     #[tokio::test]
     async fn a_begun_stop_marks_the_task_and_signals_only_when_sent() {
         let reg = BackgroundBashRegistry::new();
@@ -3104,9 +2640,6 @@ mod tests {
         );
     }
 
-    /// `has_running_for_thread` answers per thread, never across threads: the
-    /// engine-armed event wait it gates would otherwise arm on, or skip, work
-    /// that belongs to someone else.
     #[tokio::test]
     async fn has_running_for_thread_tracks_unfinished_tasks_per_thread() {
         let reg = BackgroundBashRegistry::new();
@@ -3139,8 +2672,6 @@ mod tests {
             "running task spawned for my_thread must NOT leak to other_thread"
         );
 
-        // Kill → the task is finished → has_running_for_thread flips back,
-        // whether or not the entry is still retained for a late drain.
         assert!(reg.kill(&task_id).await);
         let finished = reg.wait_for_finish(&task_id, Duration::from_secs(20)).await;
         assert!(finished);
@@ -3151,8 +2682,6 @@ mod tests {
         );
     }
 
-    /// Discard and Archive kill a thread's background tasks through this. It
-    /// must reach every running task of that thread, and nothing of another.
     #[tokio::test]
     async fn kill_for_thread_kills_only_that_threads_running_tasks() {
         let reg = BackgroundBashRegistry::new();
@@ -3190,8 +2719,6 @@ mod tests {
         reg.kill(&theirs).await;
     }
 
-    /// The ownership check the agent routes use before reading or stopping a
-    /// task by id.
     #[tokio::test]
     async fn spawned_by_names_the_owning_thread_and_knows_what_it_does_not_hold() {
         let reg = BackgroundBashRegistry::new();
@@ -3213,13 +2740,6 @@ mod tests {
         reg.kill(&task_id).await;
     }
 
-    /// `running_for_thread` is the same question `has_running_for_thread`
-    /// answers, itemised, and the chat turn tail arms one *event wait* per
-    /// task it returns. Two things have to hold or that wait is useless: the
-    /// `task_id` must be the one the eventual `BackgroundBashCompleted`
-    /// carries (an unconditioned subscription would fire on any thread's
-    /// task), and the deadline must be the point past which the watchdog kills
-    /// the child (a wait expiring sooner is outlived by the work it watches).
     #[tokio::test]
     async fn running_for_thread_reports_each_task_with_its_watchdog_deadline() {
         let reg = BackgroundBashRegistry::new();
@@ -3251,9 +2771,6 @@ mod tests {
             running[0].task_id, task_id,
             "the reported id must be the one BackgroundBashCompleted will carry"
         );
-        // The deadline is `started_at + timeout_secs`, and `started_at` was
-        // stamped between `before` and now, so the window is what can be
-        // asserted without reaching into the task.
         assert!(
             running[0].watchdog_deadline >= before + chrono::Duration::seconds(timeout_secs as i64)
                 && running[0].watchdog_deadline
@@ -3267,10 +2784,6 @@ mod tests {
             "my_thread's task must not leak to another thread"
         );
 
-        // A retained completion is not running, exactly as its sibling has it:
-        // the filter is `!is_finished()`, never presence in the map. Otherwise
-        // the tail would arm a wait for work that already finished, and that
-        // wait can never fire.
         assert!(reg.kill(&task_id).await);
         assert!(reg.wait_for_finish(&task_id, Duration::from_secs(20)).await);
         assert!(
@@ -3279,9 +2792,6 @@ mod tests {
         );
     }
 
-    /// The wait names a task by what `running_for_thread` reports, so the
-    /// agent's description and the redacted command must both reach it. A
-    /// blank description is none, or the wait would name the task by nothing.
     #[tokio::test]
     async fn running_for_thread_reports_the_description_and_the_redacted_command() {
         let reg = BackgroundBashRegistry::new();
@@ -3327,8 +2837,6 @@ mod tests {
         reg.kill(&blank).await;
     }
 
-    /// The engine wait planner skips a polled task by this flag, so it must
-    /// say which delivery each task was spawned with.
     #[tokio::test]
     async fn running_for_thread_reports_a_polled_task_as_polled() {
         let reg = BackgroundBashRegistry::new();
@@ -3372,7 +2880,6 @@ mod tests {
         reg.kill(&watched).await;
     }
 
-    /// One short task of `thread`, with `before_finish` run while it runs.
     async fn unread_case(
         reg: &BackgroundBashRegistry,
         thread: Uuid,
@@ -3408,8 +2915,6 @@ mod tests {
             .collect()
     }
 
-    /// ADR 0619: a polled task that finished with nobody covering it leaves
-    /// an unread result, and the owner's read removes it.
     #[tokio::test]
     async fn a_polled_finish_is_unread_until_its_owner_reads_it() {
         let reg = BackgroundBashRegistry::new();
@@ -3426,8 +2931,6 @@ mod tests {
         assert!(unread_ids(&reg, owner).is_empty());
     }
 
-    /// An event wait delivers a watched task's completion. Only a polled
-    /// task can be unread.
     #[tokio::test]
     async fn a_watched_finish_is_never_unread() {
         let reg = BackgroundBashRegistry::new();
@@ -3436,7 +2939,6 @@ mod tests {
         assert!(unread_ids(&reg, owner).is_empty());
     }
 
-    /// A stopped task is no news to anyone (ADR 0369).
     #[tokio::test]
     async fn a_stopped_polled_task_is_never_unread() {
         let reg = BackgroundBashRegistry::new();
@@ -3448,8 +2950,6 @@ mod tests {
         assert!(unread_ids(&reg, owner).is_empty());
     }
 
-    /// Reading one result leaves the others unread, and a Discard clears the
-    /// whole thread's.
     #[tokio::test]
     async fn a_read_and_a_discard_clear_unread_results() {
         let reg = BackgroundBashRegistry::new();
@@ -3464,9 +2964,6 @@ mod tests {
         assert!(unread_ids(&reg, owner).is_empty());
     }
 
-    /// `lucidos background-task wait` reads through the timed drain. When the
-    /// budget runs out first, the task must still be running: a wait only
-    /// reads, it never stops anything.
     #[tokio::test]
     async fn a_drain_whose_budget_runs_out_leaves_the_task_running() {
         let reg = BackgroundBashRegistry::new();
@@ -3495,10 +2992,6 @@ mod tests {
         reg.kill(&task_id).await;
     }
 
-    /// Tasks spawned without a thread_id (test fixtures, engine-internal
-    /// jobs) must never appear under `has_running_for_thread` for any
-    /// thread — otherwise a stray engine job would falsely keep an
-    /// unrelated CC alive.
     #[tokio::test]
     async fn has_running_for_thread_ignores_tasks_with_no_thread_id() {
         let reg = BackgroundBashRegistry::new();
@@ -3524,20 +3017,8 @@ mod tests {
         reg.kill(&task_id).await;
     }
 
-    // -----------------------------------------------------------------
-    // read_output_in_memory_wait — `bash_output(wait_secs)` backbone.
-    //
-    // These tests pin the four behaviours the chat-agent side of the
-    // sleep-poll fix depends on. They use the in-memory registry
-    // directly (no tool dispatch) so a regression shows up here long
-    // before it reaches the LLM-facing tool description.
-    // -----------------------------------------------------------------
-
     #[tokio::test]
     async fn wait_returns_immediately_when_task_already_finished() {
-        // Finished is the ONE reason to cut a wait short — there is
-        // nothing left to wait for. Buffered output is not (see
-        // `wait_holds_full_budget_while_output_keeps_arriving`).
         let reg = BackgroundBashRegistry::new();
         let (task_id, _finish_rx) = reg
             .spawn(
@@ -3570,23 +3051,6 @@ mod tests {
 
     #[tokio::test]
     async fn wait_holds_full_budget_while_output_keeps_arriving() {
-        // THE regression test for the polling storm. A chatty task emits
-        // something every ~100 ms; the old wake-on-chunk wait returned in
-        // milliseconds, so `wait_secs=120` was a no-op and the agent
-        // re-polled hundreds of times (172 calls in one release thread,
-        // 51 of them 2 s apart). The wait must now hold its full budget
-        // and hand back everything that accumulated in one go.
-        // The child emits its first three lines AT ONCE, then keeps going at
-        // ~20 ms. That is what makes this test answer about the CODE and not
-        // about the host. The line-count assertion below used to count what a
-        // timed loop managed to produce inside a fixed 700 ms window, so it
-        // measured OS scheduling: a loaded machine delivered one line and
-        // failed a wait that had behaved perfectly. Twice, at two cadences.
-        //
-        // An up-front burst also strengthens the primary assertion. The first
-        // chunk lands immediately, so a wait that woke on it cuts short as
-        // visibly as it can. The tail keeps output arriving, which is the
-        // scenario, and outlasts the wait so the task is still running.
         let reg = BackgroundBashRegistry::new();
         let (task_id, _finish_rx) = reg
             .spawn(
@@ -3601,12 +3065,6 @@ mod tests {
             .await
             .expect("spawn");
 
-        // The window opens once the child is actually emitting, per
-        // `wait_for_stdout`'s own note. Starting it at `spawn` measured the
-        // HOST's fork-and-exec latency inside a 700 ms budget: under the full
-        // suite that regularly ate the whole window and drained zero lines,
-        // while the module alone and the test alone both passed. Peeking does
-        // not consume, so the drain below still sees `line1`.
         assert!(
             reg.wait_for_stdout(&task_id, "line1", Duration::from_secs(10))
                 .await,
@@ -3628,7 +3086,6 @@ mod tests {
             !snap.finished,
             "task is still looping — finished must be false"
         );
-        // One call collected the whole window, not just the first line.
         let lines = snap.stdout.lines().filter(|l| !l.is_empty()).count();
         assert!(
             lines >= 3,
@@ -3642,10 +3099,6 @@ mod tests {
 
     #[test]
     fn stream_reports_unread_bytes_the_cap_discarded() {
-        // Reachable only now that a wait holds its full budget: a task chatty
-        // enough to overrun the 2 MB buffer between two drains loses the
-        // un-read prefix. Silent loss is the bug — the drain has to hand the
-        // count up so the truncation marker states the real gap.
         let mut s = Stream::default();
         s.push(&vec![b'a'; TRIM_TRIGGER_BYTES + 4096]);
 
@@ -3656,23 +3109,18 @@ mod tests {
             TRIM_TRIGGER_BYTES + 4096,
             "every byte written is either returned or counted as dropped"
         );
-        // Reset per drain — the next window reports only its own loss.
         s.push(b"quiet");
         assert_eq!(s.drain(), ("quiet".to_string(), 0));
     }
 
     #[test]
     fn stream_trim_of_already_read_bytes_is_not_unread_loss() {
-        // Trimming bytes the reader already consumed costs nothing, and
-        // counting them would overstate — a marker crying loss on every
-        // long-running task teaches the LLM to ignore it.
         let mut s = Stream::default();
         s.push(&vec![b'a'; TRIM_TRIGGER_BYTES]);
         let (first, dropped) = s.drain();
         assert_eq!(dropped, 0, "no trim yet at exactly the trigger size");
         assert_eq!(first.len(), TRIM_TRIGGER_BYTES);
 
-        // Now overrun. Everything trimmed is behind the cursor.
         s.push(&vec![b'b'; 4096]);
         let (second, dropped) = s.drain();
         assert_eq!(
@@ -3682,16 +3130,11 @@ mod tests {
             second.len()
         );
         assert_eq!(dropped, 0, "already-read bytes are not a reportable loss");
-        // The lifetime total still records the trim, for the final record.
         assert!(s.all().1 > 0, "trimmed_total must track every cut byte");
     }
 
     #[tokio::test]
     async fn wait_reports_elapsed_task_runtime() {
-        // The model has no clock. Without `elapsed_secs` it infers time
-        // from what it ASKED to wait and narrates "roughly 20 minutes in"
-        // 90 seconds into a build. A running task reports its age; a
-        // finished one reports its total runtime, not time-since-spawn.
         let reg = BackgroundBashRegistry::new();
         let (task_id, _finish_rx) = reg
             .spawn(
@@ -3716,8 +3159,6 @@ mod tests {
             running.elapsed_secs
         );
 
-        // Same widening as the two siblings above: a 1.8 s margin over a 1.2 s
-        // sleep is a host-speed measurement, not an assertion about this code.
         assert!(reg.wait_for_finish(&task_id, Duration::from_secs(20)).await);
         let at_finish = reg
             .read_output_in_memory_wait(&task_id, Duration::ZERO)
@@ -3725,12 +3166,6 @@ mod tests {
             .expect("snapshot");
         assert!(at_finish.finished);
 
-        // The invariant is that the number FREEZES at completion, so assert it
-        // stops moving rather than bounding it against wall-clock. An absolute
-        // ceiling (this once read `<= 2` for a 1.2 s sleep) measures the host's
-        // spawn latency as much as the code: on a machine running another test
-        // suite the shell spawn alone ate the margin and the task genuinely ran
-        // ~6 s, failing a test that had found no bug.
         tokio::time::sleep(Duration::from_millis(600)).await;
         let later = reg
             .read_output_in_memory_wait(&task_id, Duration::ZERO)
@@ -3745,13 +3180,6 @@ mod tests {
 
     #[tokio::test]
     async fn wait_wakes_when_task_finishes_with_empty_output() {
-        // A task that produces NO output during the wait should still
-        // wake the waiter when it finishes — otherwise the LLM would
-        // sit on the full wait_secs ceiling for every silent-then-done
-        // task. Finishing is now the ONLY early wake (a chunk no longer
-        // ends a wait), so this is the whole early-return path. It is
-        // durable across the lock-drop/await gap because the waiter
-        // registers before re-reading `finished_at`.
         let reg = BackgroundBashRegistry::new();
         let (task_id, _finish_rx) = reg
             .spawn(
@@ -3765,11 +3193,6 @@ mod tests {
             .await
             .expect("spawn");
 
-        // "Woke early" is proven by the GAP between the wake and the ceiling,
-        // not by an absolute duration: a wide ceiling with a much lower bound
-        // still fails a wait that ran to timeout, while a tight pair (3 s
-        // ceiling, 2 s bound) just measures how loaded the host is. That pair
-        // failed under a full-suite run for a 0.3 s task.
         let start = std::time::Instant::now();
         let snap = reg
             .read_output_in_memory_wait(&task_id, Duration::from_secs(30))
@@ -3787,9 +3210,6 @@ mod tests {
 
     #[tokio::test]
     async fn wait_timeout_returns_empty_snapshot_without_error() {
-        // A task with no output during the wait window must NOT error —
-        // the LLM should get back a normal empty snapshot with
-        // finished=false so it knows to keep polling (or give up).
         let reg = BackgroundBashRegistry::new();
         let (task_id, _finish_rx) = reg
             .spawn(
@@ -3830,17 +3250,6 @@ mod tests {
         reg.kill(&task_id).await;
     }
 
-    /// Two concurrent `bash_output(wait_secs)` callers on the same
-    /// task_id. The chat-agent doesn't normally do this, but a
-    /// recovery sweep or a manual introspection probe could land in
-    /// parallel with an in-flight drain. Pin the documented contract: BOTH
-    /// waiters wake on finish and neither deadlocks; the first to take the
-    /// lock after the wake gets the bytes, the other sees `finished=true`
-    /// with an empty window. `notify_waiters` stores no permit, so this
-    /// only holds because each waiter registers before re-reading
-    /// `finished_at` — with a single-permit wake instead, one waiter would
-    /// return and the other would sit out its whole budget on a task that
-    /// had already finished.
     #[tokio::test]
     async fn two_concurrent_waiters_on_same_task_both_eventually_return() {
         let reg = BackgroundBashRegistry::new();
@@ -3856,10 +3265,6 @@ mod tests {
             .await
             .expect("spawn");
 
-        // A budget far past anything the host can account for, so "woke on
-        // the finish" and "the machine was busy" cannot be confused. At a 3 s
-        // budget the assertion below was really measuring fork-and-exec plus
-        // child reaping, and the full suite tipped it over.
         const BUDGET: Duration = Duration::from_secs(30);
         let reg_a = reg.clone();
         let task_a = task_id.clone();
@@ -3876,9 +3281,6 @@ mod tests {
         let snap_a = snap_a.unwrap().expect("waiter A returned None");
         let snap_b = snap_b.unwrap().expect("waiter B returned None");
 
-        // BOTH return on the finish, not just whichever won a single permit.
-        // The task ends at ~0.3 s, so a stranded waiter sits out the whole
-        // budget and lands an order of magnitude past this ceiling.
         assert!(
             elapsed < BUDGET / 3,
             "both waiters must wake on finish, not sit out the budget (took {:?})",
@@ -3890,8 +3292,6 @@ mod tests {
             snap_a.finished,
             snap_b.finished
         );
-        // At least one saw the output; the other may see an empty window
-        // because its peer drained the bytes first.
         let combined = format!("{}{}", snap_a.stdout, snap_b.stdout);
         assert!(
             combined.contains("first") || combined.contains("second"),
@@ -3903,10 +3303,6 @@ mod tests {
 
     #[tokio::test]
     async fn wait_zero_matches_legacy_non_blocking_drain() {
-        // wait=ZERO must be a pure non-blocking drain — same shape,
-        // same cursor advance, no awaiting. This pins the back-compat
-        // path the existing callers (bash_output without wait_secs)
-        // depend on.
         let reg = BackgroundBashRegistry::new();
         let (task_id, _finish_rx) = reg
             .spawn(
@@ -3920,9 +3316,6 @@ mod tests {
             .await
             .expect("spawn");
 
-        // Wait for "a" to flush into the buffer. Polled, not slept: this test
-        // then measures that a ZERO wait does not block, which is only a
-        // meaningful measurement once there is something to return.
         assert!(
             reg.wait_for_stdout(&task_id, "a", Duration::from_secs(5))
                 .await,
@@ -3943,8 +3336,6 @@ mod tests {
             elapsed
         );
 
-        // Second drain returns empty — cursor advanced like the
-        // non-wait path does.
         let snap2 = reg
             .read_output_in_memory_wait(&task_id, Duration::ZERO)
             .await
@@ -3954,18 +3345,6 @@ mod tests {
         reg.kill(&task_id).await;
     }
 
-    // -----------------------------------------------------------------
-    // Exit-status fidelity.
-    //
-    // The 2026-07-26 nightly hit the same defect four times in one
-    // pipeline: a background task that really exited 101 (clippy) or 1
-    // (e2e) was reported as "exit code 0". Every step had to write the
-    // real status into a sidecar `.ec` file and cross-check it. These
-    // tests pin the statuses that were being lost, so the sidecar
-    // workaround never has to be load-bearing again.
-    // -----------------------------------------------------------------
-
-    /// Convenience: run to completion and hand back the final snapshot.
     async fn run_to_completion(command: &str, timeout_secs: u64) -> OutputSnapshot {
         let reg = BackgroundBashRegistry::new();
         let (task_id, _finish_rx) = reg
@@ -4002,10 +3381,6 @@ mod tests {
         assert_eq!(snap.outcome, Some(TaskOutcome::Exited(1)));
     }
 
-    /// THE regression. `cargo clippy … 2>&1 | tee build.log` exits 101 in
-    /// its first stage and 0 in its last. Before the `pipefail` shell, the
-    /// registry recorded tee's 0 and every downstream surface reported a
-    /// clean build. Asserting 101 here is the whole point of the change.
     #[tokio::test]
     async fn pipeline_exit_101_is_not_masked_by_tee() {
         let snap = run_to_completion("sh -c 'echo lints; exit 101' 2>&1 | tee /dev/null", 10).await;
@@ -4021,27 +3396,18 @@ mod tests {
         );
     }
 
-    /// Same trap, the other status the nightly observed (e2e exited 1).
     #[tokio::test]
     async fn pipeline_exit_1_is_not_masked_by_tee() {
         let snap = run_to_completion("sh -c 'echo fail; exit 1' 2>&1 | tee /dev/null", 10).await;
         assert_eq!(snap.outcome, Some(TaskOutcome::Exited(1)));
     }
 
-    /// A failing stage keeps its own status through the succeeding stages
-    /// after it, rather than degrading to a generic "something failed".
-    /// (`pipefail` reports the rightmost *failing* stage — here there is only
-    /// one, so it is the one that surfaces. See
-    /// `core::shell::tests::pipefail_reports_the_rightmost_failing_stage_not_the_first`
-    /// for the multi-failure case.)
     #[tokio::test]
     async fn pipeline_preserves_the_failing_stages_own_status() {
         let snap = run_to_completion("sh -c 'exit 42' | cat | cat", 10).await;
         assert_eq!(snap.outcome, Some(TaskOutcome::Exited(42)));
     }
 
-    /// A fully-successful pipeline still reports 0 — pipefail must not
-    /// invent failures.
     #[tokio::test]
     async fn successful_pipeline_still_reports_zero() {
         let snap = run_to_completion("echo hi | cat | cat", 10).await;
@@ -4049,8 +3415,6 @@ mod tests {
         assert!(snap.outcome.unwrap().is_success());
     }
 
-    /// A child that dies on a signal must report the signal — never 0, and
-    /// never a bare number that reads like a normal exit.
     #[tokio::test]
     async fn signal_death_reports_sigkill_not_zero() {
         let snap = run_to_completion("echo bye; kill -9 $$", 10).await;
@@ -4060,8 +3424,6 @@ mod tests {
         assert_eq!(outcome.signal(), Some(9));
         assert_eq!(outcome.describe(), "killed by SIGKILL (signal 9)");
         assert!(!outcome.is_success());
-        // Not killed/timed_out: the ENGINE didn't end this task, the child
-        // did. Conflating the two would tell the LLM the engine intervened.
         assert!(!snap.killed);
         assert!(!snap.timed_out);
     }
@@ -4076,12 +3438,6 @@ mod tests {
         );
     }
 
-    /// The SIGPIPE case `pipefail` newly makes visible: a producer killed
-    /// because its consumer closed the pipe. It must not read as success, and
-    /// the `141` must be readable as what it is rather than as a mystery
-    /// number. Note the shape — the shell exits 141 *normally*, so this is
-    /// `Exited(141)`, not `Signaled(13)`; only the shell's own death would be
-    /// a signal to us.
     #[tokio::test]
     async fn sigpipe_producer_is_named_not_silently_successful() {
         let snap = run_to_completion("yes | head -1 >/dev/null", 10).await;
@@ -4098,8 +3454,6 @@ mod tests {
     }
 
     mod guard_tests {
-        /// Both exits, the drain window and the completion record, leave through
-        /// the one mask. Sibling of the scans in `bash.rs` and `python.rs`.
         #[test]
         fn both_background_exits_leave_through_the_secret_redaction() {
             let src = crate::test_support::source_scan::read_production_source(

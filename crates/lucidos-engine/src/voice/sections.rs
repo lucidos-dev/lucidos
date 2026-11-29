@@ -1,4 +1,4 @@
-//! The resident-block sections, and the registry naming them.
+//! INVARIANT: The resident-block sections, and the registry naming them.
 //!
 //! Adding one is a single entry in [`SECTIONS`] plus its builder. The builder
 //! runs at session open, so a section reports the workspace as it is now.
@@ -27,128 +27,53 @@ use crate::scheduler::NotificationStore;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A section's body, or the reason it could not be built.
 pub type SectionFuture<'a> = Pin<Box<dyn Future<Output = Result<String, BoxError>> + Send + 'a>>;
 
-/// One named piece of what a voice session opens knowing.
+/// INVARIANT: One named piece of what a voice session opens knowing.
 pub struct ResidentSection {
-    /// What the `voice_resident_sections` preference calls it. Kebab-case,
+    /// INVARIANT: What the `voice_resident_sections` preference calls it. Kebab-case,
     /// because it is a public API value, and stable, because a user typed it.
     pub id: &'static str,
-    /// The heading the talker reads it under.
     pub title: &'static str,
     pub build: for<'a> fn(&'a LucidosEngine, uuid::Uuid) -> SectionFuture<'a>,
 }
 
-/// How many turns of this thread the talker opens with.
-///
-/// The secondary cap. [`THREAD_RECALL_BYTES`] is what actually bounds the cost,
-/// and this one bounds how far back a thread of one-word turns may reach.
 const THREAD_TURNS: usize = 60;
 
-/// How many bytes of those turns the block carries.
-///
-/// **The cap that matters, because length is what the block costs.** A
-/// turn count alone bounds it only through [`READ_ALOUD_CHARS`], and the two
-/// kinds of turn sit nowhere near that ceiling in the same way.
-///
-/// A typed message runs to hundreds of characters. A spoken row averages about
-/// ninety, being one breath: a reply is written down as it is said (ADR 0188,
-/// ADR 0200, ADR 0201). So a turn count tuned for typing bought a voice thread
-/// a couple of minutes. One reported call had its second half fall out of the
-/// block four minutes later
-/// (`docs/plans/2026-09-17-a-live-caller-settles-what-is-waiting.md`).
-///
-/// Below the old worst case of `12 * READ_ALOUD_CHARS`, so no block got more
-/// expensive. A voice thread gains most of a call. A thread of long typed
-/// messages loses a turn or two it could not have afforded anyway.
-///
-/// Bytes rather than characters, like [`clip`]'s own bound. Multi-byte text
-/// therefore stops the walk sooner than its character count would, which is
-/// the safe side.
 const THREAD_RECALL_BYTES: usize = 4_000;
 
-/// How many of the thread's newest events the turn fold reads.
-///
-/// A bound, not a target. The caller is waiting for the first word of a call,
-/// so reading a long thread whole is what makes a session slow to answer.
-///
-/// **It can bind before the two caps below do, and that is why a full read
-/// counts as turns dropped.** One spoken row is about one event, so a voice
-/// thread reaches `THREAD_TURNS` first. A typed turn folds many events into one
-/// message, so a tool-heavy thread runs out of window first instead. See
-/// [`earlier_turns_were_dropped`].
 const THREAD_EVENT_WINDOW: i64 = 400;
 
-/// How many of each workspace-shape list the block names.
 const SHAPE_ITEMS: usize = 20;
 
-/// What the line of threads Lucidos is working on is called.
+/// INVARIANT: What the line of threads Lucidos is working on is called.
 ///
 /// It names the moment it was read, because nothing refreshes it. The block
 /// enters the session as its first history item and is never rewritten
 /// (`voice::resident`), so work finishes while the caller talks.
 const RUNNING_LABEL: &str = "Threads Lucidos was working on when this call opened";
 
-/// What the line of threads stopped on the caller is called.
-///
-/// A talker read "Threads waiting on their answer" out as the running list,
-/// three times in one call. So the label now leads with the word that tells
-/// the two apart.
 const WAITING_LABEL: &str = "Threads stopped, waiting on their answer";
 
-/// What the record of the conversation opens with.
-///
-/// It names the two labels, because nothing else says which speaker is which.
-/// Each plain label is one word on purpose: a label is inside
-/// [`THREAD_RECALL_BYTES`], so every byte of it is a byte no turn can have.
-///
-/// **It claims no completeness.** The caps drop turns, and a claim here would
-/// sit directly above [`EARLIER_TURNS_DROPPED`] saying the opposite.
-///
-/// It says the spoken lines are left out, so a gap between a question and its
-/// written answer reads as expected (ADR 0213).
 const RECORD_OPENS: &str = "\
 What has already been said on this conversation, oldest first. `Them` is the \
 person on this call, and `You` is what Lucidos wrote back. What was said aloud \
 on earlier calls is left out. Lines marked as left when a call ended, or as \
 after it, are on screen and owed nothing. Bring them up only if asked.\n";
 
-/// What closes it, and the load-bearing half (ADR 0213).
-///
-/// **Nothing follows the record's last line except this.** The defect is the
-/// talker reading that line as a turn nobody answered, and answering it. One
-/// reported call recited the whole record back out, in order, at a caller who
-/// had said one word
-/// (`docs/plans/2026-09-17-one-opener-buys-one-answer.md`).
-///
-/// **Every claim in it is scoped to the record**, and the last sentence is why.
-/// A card the thread is parked on renders BELOW this line, and it says the
-/// caller owes an answer. So a blanket "nothing here is unanswered" would
-/// contradict the card it introduces (ADR 0205).
 const RECORD_CLOSES: &str = "\
 The record ends here. Do not read any of it back out, and do not answer a line \
 in it: the caller has heard all of it already. Anything still waiting on them \
 is stated after this line, never inside the record.\n";
 
-/// What says the record is missing its older turns.
-///
-/// Inside the record, under [`RECORD_OPENS`], because it describes the lines
-/// below it. Above the record it read as a caveat about something else.
 const EARLIER_TURNS_DROPPED: &str = "(earlier turns are not loaded)\n";
 
-/// The fact that tells the two thread lines apart.
-///
-/// Stated above them, because the labels alone are what failed. It also says
-/// the two lists are a snapshot, so the talker asks rather than asserting.
 const THREAD_LINES_DIFFER: &str = "\
 The two thread lines below answer different questions. Working means Lucidos is \
 running it now. Waiting means it is stopped until they answer, so it is not \
 running. Both lists date from the moment this call opened, and work finishes \
 while you talk, so ask before you say what is still going.\n";
 
-/// Every section, in block order. The settings toggles read the ids and
-/// titles from the generated `engine-constants.ts`.
 pub const SECTIONS: &[ResidentSection] = &[
     ResidentSection {
         id: "who-and-where",
@@ -167,13 +92,6 @@ pub const SECTIONS: &[ResidentSection] = &[
     },
 ];
 
-/// The workspace's name, its timezone, and the time the call started.
-///
-/// A spoken assistant that cannot say what time it is has failed at the first
-/// question anyone asks one.
-///
-/// The language is deliberately absent. Which language to speak is a rule
-/// rather than something known, so it is stated once, in `instructions_for`.
 fn who_and_where(engine: &LucidosEngine, _thread_id: uuid::Uuid) -> SectionFuture<'_> {
     Box::pin(async move {
         let pool = engine.pool();
@@ -205,7 +123,7 @@ fn who_and_where(engine: &LucidosEngine, _thread_id: uuid::Uuid) -> SectionFutur
     })
 }
 
-/// This thread's title, its recent turns, and anything it is waiting on.
+/// INVARIANT: This thread's title, its recent turns, and anything it is waiting on.
 ///
 /// Voice joins a conversation that already exists, so without this the talker
 /// answers "what were we saying" with nothing.
@@ -218,10 +136,6 @@ fn who_and_where(engine: &LucidosEngine, _thread_id: uuid::Uuid) -> SectionFutur
 fn this_thread(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFuture<'_> {
     Box::pin(async move {
         let store = engine.event_store();
-        // Three independent reads, so they go together. A builder is paid for
-        // in the silence before the talker's first word, so independent trips
-        // are made at once. The change statuses read below needs the events,
-        // and runs only when the window holds a child report.
         let (title, events, open) = tokio::join!(
             store.get_thread_title(thread_id),
             store.get_recent_thread_events(thread_id, THREAD_EVENT_WINDOW),
@@ -247,7 +161,7 @@ fn this_thread(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFuture<'
     })
 }
 
-/// Whether the block is showing less than the whole conversation.
+/// INVARIANT: Whether the block is showing less than the whole conversation.
 ///
 /// **Two ways to lose a turn, and the talker is told about either.** The caps
 /// here drop one, and so does the SQL `LIMIT` that fed the fold: a full read is
@@ -261,31 +175,19 @@ fn earlier_turns_were_dropped(events: usize, record: usize, shown: usize) -> boo
     shown < record || events as i64 >= THREAD_EVENT_WINDOW
 }
 
-/// The rows the talker wrote itself, which the record leaves out (ADR 0213).
-///
-/// Its spoken lines read as a script, and a Live talker continued one at a
-/// caller who had only chuckled. Every fact they carried is in the doer's
-/// written answer, which stays. The delegation's reason is the talker's note
-/// on the caller's words, which stay too.
 const TALKER_ROWS: &[&str] = &["SpokenReplyGenerated", "WorkDelegated"];
 
-/// One line of the record.
 enum RecordLine<'a> {
     Turn(&'a SessionMessage),
     CallEnded(CallEnd),
 }
 
-/// Where an earlier call ended, so its last lines read as a finished call.
 struct CallEnd {
-    /// `None` on a row whose reason this build cannot read. The mark still
-    /// stands, without saying how.
     reason: Option<VoiceSessionEndReason>,
-    /// The call's last spoken row was the talker's reply, cut off. The mark
-    /// says so, and says to repeat it only on request.
     mid_reply: bool,
 }
 
-/// The conversation as the talker reads it: the turns nobody spoke aloud, with
+/// INVARIANT: The conversation as the talker reads it: the turns nobody spoke aloud, with
 /// a mark where each earlier call ended.
 ///
 /// Filtered here and never in the fold, because the doer reads the same fold
@@ -310,7 +212,6 @@ fn record_of<'a>(events: &[EventRow], messages: &'a [SessionMessage]) -> Vec<Rec
         if id.is_some_and(|id| by_talker.contains(id)) {
             continue;
         }
-        // A turn with no row of its own sits where the turn before it did.
         at = id.and_then(|id| position.get(id)).copied().unwrap_or(at);
         turns.push((at, message));
     }
@@ -327,9 +228,7 @@ fn record_of<'a>(events: &[EventRow], messages: &'a [SessionMessage]) -> Vec<Rec
     record
 }
 
-/// Every call end in the window, with its position in `events`.
 fn call_ends(events: &[EventRow]) -> Vec<(usize, CallEnd)> {
-    // Per call, whether its newest spoken row is a talker reply cut off.
     let mut cut_off: HashMap<&str, bool> = HashMap::new();
     let mut ends = Vec::new();
     for (index, event) in events.iter().enumerate() {
@@ -359,7 +258,6 @@ fn call_ends(events: &[EventRow]) -> Vec<(usize, CallEnd)> {
     ends
 }
 
-/// The mark the talker reads where a call ended.
 fn call_end_line(end: &CallEnd) -> String {
     let how = match end.reason {
         Some(VoiceSessionEndReason::Hangup) => ": they hung up",
@@ -378,18 +276,10 @@ fn call_end_line(end: &CallEnd) -> String {
     format!("(A call ended here{}{}.)\n", how, cut)
 }
 
-/// A caller line a call ended on. The talker's own reply is not in the record,
-/// so the line reads as unanswered and must say it is not owed (ADR 0666).
 const LEFT_WHEN_THE_CALL_ENDED: &str = "Them, left when the call ended";
 
-/// A written answer that landed after its call ended, which nobody heard.
 const AFTER_THE_CALL_ENDED: &str = "You, after the call ended";
 
-/// Who said the turn at `index`, by record position, never by clock.
-///
-/// One word each, and no verb. `They said` reads as a beat in a script the
-/// talker is next to speak, and it costs recall bytes a turn (ADR 0213).
-/// [`RECORD_OPENS`] says which label is which.
 fn speaker_label(record: &[RecordLine], index: usize, message: &SessionMessage) -> &'static str {
     let ends_a_call = |line: Option<&RecordLine>| matches!(line, Some(RecordLine::CallEnded(_)));
     if message.role == "user" {
@@ -411,7 +301,7 @@ fn speaker_label(record: &[RecordLine], index: usize, message: &SessionMessage) 
     }
 }
 
-/// The newest record lines that fit both caps, oldest first.
+/// INVARIANT: The newest record lines that fit both caps, oldest first.
 ///
 /// Walked newest-first and reversed, because the cap is spent from the newest
 /// end: the last thing said is the one the talker most needs. A line that would
@@ -443,19 +333,6 @@ fn recent_lines(record: &[RecordLine]) -> Vec<String> {
     lines
 }
 
-/// The record's lines, with a line saying what they are and one saying they
-/// are over.
-///
-/// **The closing line is the fix** (ADR 0213). An unfenced record reads as a
-/// conversation still running, and its last line as a turn nobody answered. So
-/// the talker answers it, and then performs the rest of the record as well.
-///
-/// Pure, so the shape is a test rather than something only a live engine can
-/// exercise, exactly as `resident::assemble_block` is.
-///
-/// Nothing but the caveat for a thread nobody has spoken on. A fence around no
-/// turns says a record exists and is empty, which is one more thing to be wrong
-/// about.
 fn fenced_record(lines: &[String], earlier_dropped: bool) -> String {
     let caveat = if earlier_dropped {
         EARLIER_TURNS_DROPPED
@@ -474,7 +351,7 @@ fn fenced_record(lines: &[String], earlier_dropped: bool) -> String {
     out
 }
 
-/// Something the thread is waiting on, written as what the talker KNOWS.
+/// INVARIANT: Something the thread is waiting on, written as what the talker KNOWS.
 ///
 /// Stated as fact, not as an instruction. The block is knowledge, and where an
 /// answer goes is a fact about this workspace rather than a rule it follows.
@@ -489,8 +366,6 @@ fn fenced_record(lines: &[String], earlier_dropped: bool) -> String {
 /// `build_session_messages_with` has no arm for one and never will: the agent
 /// already reads its own tool call and result.
 fn open_decision_block(decision: &OpenDecision) -> String {
-    // Exhaustive, so a fourth kind has to decide what the caller hears rather
-    // than inheriting the permission wording by default.
     const PICK_ONE: &str = "They can settle it out loud, by picking one of the choices below.";
     let (waiting, how) = match decision.kind {
         DecisionKind::Question => (
@@ -508,7 +383,7 @@ fn open_decision_block(decision: &OpenDecision) -> String {
             super::permission_request_read_back(words_answer).to_string(),
         ),
     };
-    // The prompt itself is never cut, unlike the turns above it. A truncated
+    // INVARIANT: The prompt itself is never cut, unlike the turns above it. A truncated
     // question is a different question, and the talker is about to state it as
     // the one being asked.
     format!(
@@ -520,22 +395,6 @@ fn open_decision_block(decision: &OpenDecision) -> String {
     )
 }
 
-/// The apps, triggers, unread notifications, running threads and waiting
-/// threads this workspace holds.
-///
-/// Names only. "What have I got running" is the question voice should answer
-/// without a wait, and a name is enough to answer it.
-///
-/// **Running and waiting are two lines, and each label says which it is.** The
-/// block used to carry the waiting one alone. Asked what was running, the
-/// talker read that list out instead, and it could not know better: a missing
-/// line is invisible, since [`list_line`] says "none" only for a list that
-/// exists.
-///
-/// The waiting line is what makes "anything that needs me?" answerable beyond
-/// the thread the call is on. A notification title is not a substitute: it
-/// says "Lucidos is asking" and it disappears once read, while the question
-/// stays open.
 fn workspace_shape(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFuture<'_> {
     Box::pin(async move {
         let apps = app_names(engine.app_manager());
@@ -558,7 +417,6 @@ fn workspace_shape(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFutu
         };
         triggers.sort();
 
-        // All three reads together, for the reason `this_thread` gives.
         let (unread, running, waiting) = tokio::join!(
             NotificationStore::get_filtered(
                 engine.pool(),
@@ -582,12 +440,6 @@ fn workspace_shape(engine: &LucidosEngine, thread_id: uuid::Uuid) -> SectionFutu
     })
 }
 
-/// Lay the five lists out as the lines the talker reads.
-///
-/// Split from the builder so the layout is a test rather than something only a
-/// live engine can exercise, exactly as `resident::assemble_block` is. Dropping
-/// a line is the defect this section was fixed for, and nothing else here
-/// would notice.
 fn shape_lines(
     apps: &[String],
     triggers: &[String],
@@ -605,12 +457,6 @@ fn shape_lines(
     out
 }
 
-/// One thread line, saying plainly when the read did not come back.
-///
-/// **A failed read is not "none".** The talker answered "what is running" with
-/// total confidence and got it wrong. A list of nothing from an unreachable
-/// database is the same wrong answer by another route. The other three lines
-/// still say "none", and both of these used to.
 fn thread_line(label: &str, read: Result<Vec<String>, BoxError>) -> String {
     match read {
         Ok(names) => list_line(label, &names),
@@ -621,7 +467,7 @@ fn thread_line(label: &str, read: Result<Vec<String>, BoxError>) -> String {
     }
 }
 
-/// Names of the threads Lucidos is working on, newest first.
+/// INVARIANT: Names of the threads Lucidos is working on, newest first.
 ///
 /// The threads-list API's own query, asked with its own `status=running`
 /// filter, so voice and the `threads` tool cannot come to disagree about
@@ -631,7 +477,7 @@ fn thread_line(label: &str, read: Result<Vec<String>, BoxError>) -> String {
 /// waiting line's is.
 ///
 /// **It inherits that query's scoping too, which is wider than the waiting
-/// line's.** `titles_awaiting_answer` drops an archived or discarded thread,
+/// line's.** `titles_awaiting_answer` drops a held, archived or discarded thread,
 /// on the ground that the user put it down. Nothing drops one here, so a row
 /// left `running` under an archived thread is named. One definition of
 /// running is worth more than that row, which no ordinary path produces.
@@ -647,7 +493,7 @@ async fn running_thread_names(
         .list_thread_summaries(ThreadSummaryFilters {
             status: StatusFilter::OneOf(&[ThreadStatus::Running]),
             sources: None,
-            parent: None,
+            parents: None,
             has_draft: None,
             change_state: None,
             limit: SHAPE_ITEMS as i64,
@@ -671,7 +517,6 @@ async fn running_thread_names(
         .collect())
 }
 
-/// The apps line's names, sorted. Widgets are not apps here (ADR 0402).
 fn app_names(app_manager: &crate::core::AppManager) -> Vec<String> {
     let mut names: Vec<String> = app_manager
         .list_apps()
@@ -681,11 +526,6 @@ fn app_names(app_manager: &crate::core::AppManager) -> Vec<String> {
     names
 }
 
-/// One `Label: a, b, c` line, capped, saying plainly when there are none.
-///
-/// An empty list is stated rather than omitted. Read nothing about triggers and
-/// the talker cannot tell "none" from "not loaded". The honesty rule then
-/// forbids it from answering at all.
 fn list_line(label: &str, items: &[String]) -> String {
     if items.is_empty() {
         return format!("{}: none\n", label);
@@ -722,9 +562,6 @@ mod tests {
         assert_eq!(list_line("Apps", &[]), "Apps: none\n");
     }
 
-    /// Both thread lines say "none" rather than going missing. A line that is
-    /// not there is invisible, and that is how the waiting list came to be
-    /// read out as the running one.
     #[test]
     fn both_thread_lines_say_none_rather_than_going_missing() {
         for label in [RUNNING_LABEL, WAITING_LABEL] {
@@ -732,9 +569,6 @@ mod tests {
         }
     }
 
-    /// The labels are what failed. A parked thread and a working thread are
-    /// different answers to one spoken question. Each label carries the word
-    /// that tells them apart, and the fact above them says it again.
     #[test]
     fn the_two_thread_lines_cannot_be_read_as_each_other() {
         assert!(RUNNING_LABEL.contains("working"), "{}", RUNNING_LABEL);
@@ -746,9 +580,6 @@ mod tests {
         );
     }
 
-    /// Nothing refreshes this block mid-call, so the running line says when it
-    /// was read. A line that reads as live is a fresh way to state a wrong
-    /// fact: work finishes while the caller is still talking.
     #[test]
     fn the_running_line_says_it_is_the_state_when_the_call_opened() {
         assert!(
@@ -767,9 +598,6 @@ mod tests {
         insert_nameless_thread(pool, Some(title), None, status).await
     }
 
-    /// The projection leaves `title` NULL until one is generated, and fills
-    /// `first_message` from the thread's first words. So both columns are
-    /// nullable here, and a test that wants a nameless thread says so.
     async fn insert_nameless_thread(
         pool: &PgPool,
         title: Option<&str>,
@@ -793,9 +621,6 @@ mod tests {
         id
     }
 
-    /// The whole defect. A caller asked what was running. The block carried no
-    /// running work at all, so the talker read out the one thread that was
-    /// parked.
     #[tokio::test]
     async fn a_running_thread_reaches_the_block() {
         let (pool, db) = setup_test_db().await;
@@ -811,9 +636,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// The other half, and the one the caller heard. The parked thread stays
-    /// on the waiting line and off the running one: it is blocked on a person
-    /// rather than working.
     #[tokio::test]
     async fn a_thread_waiting_on_the_user_is_not_on_the_running_line() {
         let (pool, db) = setup_test_db().await;
@@ -842,9 +664,52 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// A thread the caller cannot place by name is the call's own, so it says
-    /// so. Untitled work is named by its first words, and a thread with
-    /// neither still gets a name rather than a gap in the list.
+    #[tokio::test]
+    async fn held_thread_waiting_for_answer_is_excluded_until_resumed() {
+        let (pool, db) = setup_test_db().await;
+        let store = EventStore::new(pool.clone());
+
+        let held_id = insert_thread(
+            &pool,
+            "Held question thread",
+            ThreadStatus::WaitingForUserAnswer,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE thread_summaries SET hold = jsonb_build_object(\
+                'reason', 'Paused', 'hold_id', gen_random_uuid(), \
+                'root_thread_id', $1, 'placed_at', now()) \
+             WHERE thread_id = $1",
+        )
+        .bind(held_id)
+        .execute(&pool)
+        .await
+        .expect("hold thread");
+
+        let waiting = store
+            .titles_awaiting_answer(SHAPE_ITEMS as i64)
+            .await
+            .expect("read what is waiting");
+        assert!(
+            waiting.is_empty(),
+            "held thread must not be reported as awaiting answer: {waiting:?}"
+        );
+
+        sqlx::query("UPDATE thread_summaries SET hold = NULL WHERE thread_id = $1")
+            .bind(held_id)
+            .execute(&pool)
+            .await
+            .expect("lift hold");
+
+        let resumed = store
+            .titles_awaiting_answer(SHAPE_ITEMS as i64)
+            .await
+            .expect("read what is waiting after resume");
+        assert_eq!(resumed, vec!["Held question thread".to_string()]);
+
+        teardown_test_db(&db).await;
+    }
+
     #[tokio::test]
     async fn the_calls_own_thread_is_marked_and_a_nameless_one_still_has_a_name() {
         let (pool, db) = setup_test_db().await;
@@ -874,8 +739,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// The whole section, laid out. Drop the running line and the talker is
-    /// back where it started, with one thread-shaped list to read out.
     #[test]
     fn the_section_carries_both_thread_lines_under_the_fact_that_parts_them() {
         let body = shape_lines(
@@ -889,8 +752,6 @@ mod tests {
         let waiting = format!("{}: Run Nightly release prep\n", WAITING_LABEL);
         assert!(body.contains(&running), "{}", body);
         assert!(body.contains(&waiting), "{}", body);
-        // The fact reads above both, and the running line above the waiting
-        // one: the caller asked what was running.
         let fact = body.find(THREAD_LINES_DIFFER).expect("the fact is there");
         let running_at = body.find(&running).expect("the running line is there");
         assert!(fact < running_at, "{}", body);
@@ -901,9 +762,6 @@ mod tests {
         );
     }
 
-    /// A read that never came back is not "none". Saying "none" is how the
-    /// talker stated a wrong fact with total confidence, and an unreachable
-    /// database is another way to reach it.
     #[test]
     fn a_thread_line_whose_read_failed_says_so_rather_than_saying_none() {
         let body = shape_lines(&[], &[], &[], Err("pool timed out".into()), Ok(vec![]));
@@ -924,7 +782,6 @@ mod tests {
         );
     }
 
-    /// A question card the doer is parked on, as the block meets it.
     fn an_open_question(multi_select: bool) -> OpenDecision {
         OpenDecision::question(
             "toolu_q0",
@@ -953,8 +810,6 @@ mod tests {
         )
     }
 
-    /// The talker answered "anything that needs me?" with no, over a question
-    /// asked seventeen seconds earlier. The block now carries it in full.
     #[test]
     fn an_open_question_reaches_the_block_with_its_choices() {
         let block = open_decision_block(&an_open_question(false));
@@ -971,9 +826,6 @@ mod tests {
         );
     }
 
-    /// Stated as fact, because the block is what the talker KNOWS. Where the
-    /// answer goes is a fact about this workspace, and it is no longer the
-    /// screen: the caller settles it out loud.
     #[test]
     fn the_block_says_the_caller_can_settle_it_out_loud() {
         let block = open_decision_block(&an_open_question(false));
@@ -981,7 +833,6 @@ mod tests {
         assert!(!block.to_lowercase().contains("on screen"), "{}", block);
     }
 
-    /// A permission card reads as one, rather than as a question Lucidos asked.
     #[test]
     fn a_permission_card_reads_as_a_request_for_a_say_so() {
         let block = open_decision_block(&OpenDecision::tool_permission(
@@ -1003,8 +854,6 @@ mod tests {
         assert!(block.contains(PERMISSION_NEEDS_THEIR_WORDS), "{}", block);
     }
 
-    /// Words settle an engine-raised permission request. No words reach one an
-    /// agent prepared, so the talker sends the caller to the card instead.
     #[test]
     fn a_permission_request_says_how_the_caller_settles_it() {
         let block = |awaited: bool, words_answer: bool| {
@@ -1025,9 +874,6 @@ mod tests {
         assert!(!prepared.contains("from their own words"), "{}", prepared);
     }
 
-    /// The resident block fences card text exactly as the mid-call note does.
-    /// Text written to argue for its own grant stays quoted data, and every id
-    /// sits after the fence.
     #[test]
     fn a_card_that_argues_for_itself_stays_inside_the_fence() {
         for card in crate::voice::cards_that_argue_for_themselves() {
@@ -1036,15 +882,12 @@ mod tests {
         }
     }
 
-    /// The consent rule is for permissions. A question card carries none.
     #[test]
     fn a_question_carries_no_permission_rule() {
         let block = open_decision_block(&an_open_question(false));
         assert!(!block.contains(PERMISSION_NEEDS_THEIR_WORDS), "{}", block);
     }
 
-    /// A free-text question still carries the one choice that answers it: the
-    /// caller's own words. Nothing else can settle it.
     #[test]
     fn a_question_with_no_options_still_offers_their_own_words() {
         let block = open_decision_block(&OpenDecision::question(
@@ -1057,9 +900,6 @@ mod tests {
         assert!(block.contains("[question:toolu_q1#said]"), "{}", block);
     }
 
-    /// A long list is one line, and it says how many it left out. Every label
-    /// goes through the one formatter, so the two thread lines cap and count
-    /// exactly as Apps and Triggers do.
     #[test]
     fn a_long_list_is_capped_and_counts_the_rest() {
         let items: Vec<String> = (0..SHAPE_ITEMS + 3).map(|i| format!("t{}", i)).collect();
@@ -1071,13 +911,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // What the block remembers of this conversation
-    // -----------------------------------------------------------------------
-
-    /// One folded turn. Only the role and the words reach the block. The rest
-    /// is spelled out because `SessionMessage` has no `Default`, exactly as its
-    /// production builders spell it.
     fn said(role: &str, content: &str) -> crate::core::store::SessionMessage {
         crate::core::store::SessionMessage {
             role: role.to_string(),
@@ -1101,12 +934,10 @@ mod tests {
         }
     }
 
-    /// Folded turns as the record holds them, with no call in between.
     fn as_record(messages: &[SessionMessage]) -> Vec<RecordLine<'_>> {
         messages.iter().map(RecordLine::Turn).collect()
     }
 
-    /// One persisted row, `ms` after the first one.
     fn row(event_type: &str, payload: serde_json::Value, ms: i64) -> EventRow {
         let mut event = EventRow::new(event_type, payload);
         event.created = chrono::DateTime::UNIX_EPOCH + chrono::Duration::milliseconds(ms);
@@ -1141,7 +972,6 @@ mod tests {
         )
     }
 
-    /// What the talker reads, built from rows exactly as the section builds it.
     fn record_text(events: &[EventRow]) -> String {
         let messages = crate::core::store::messages::build_session_messages(events);
         fenced_record(&recent_lines(&record_of(events, &messages)), false)
@@ -1150,10 +980,6 @@ mod tests {
     const DROPPED: &str = "95b92809-b7bd-441a-bbf3-ec83fe667497";
     const HUNG_UP: &str = "057600ad-6d38-41ad-b95f-762ee99db172";
 
-    /// The two calls the record failed on, in the order they were written.
-    ///
-    /// The talker's own lines are quoted from them. On the second call it
-    /// recited the first one's lines back, at a caller who had said nothing.
     fn two_calls() -> Vec<EventRow> {
         vec![
             answer("Started the review thread with the coding agent.", 0),
@@ -1188,10 +1014,6 @@ mod tests {
         ]
     }
 
-    /// **No line the talker said aloud reaches the record** (ADR 0213, I8).
-    ///
-    /// They read as a script, and a Live talker continued it on the next call.
-    /// The caller's rows and the doer's written answers all stay.
     #[test]
     fn a_new_call_reads_no_line_the_talker_said_aloud() {
         let events = two_calls();
@@ -1215,19 +1037,12 @@ mod tests {
         );
     }
 
-    /// The doer's own history keeps every spoken row (I9). Only the talker's
-    /// record leaves them out.
     #[test]
     fn the_doer_still_reads_what_was_said_aloud() {
         let messages = crate::core::store::messages::build_session_messages(&two_calls());
         assert!(messages.iter().any(|m| m.content == "GPT Realtime is"));
     }
 
-    /// Each earlier call ends with a mark, in place, so its last lines read as
-    /// a finished call rather than the one now starting.
-    ///
-    /// Both calls ended while the talker was mid-reply, so both marks say the
-    /// caller did not hear all of it.
     #[test]
     fn each_earlier_call_ends_with_a_mark_saying_how() {
         let record = record_text(&two_calls());
@@ -1244,7 +1059,6 @@ mod tests {
         assert!(next_call < hung_up, "{}", record);
     }
 
-    /// A call that ended in silence claims nothing was cut off.
     #[test]
     fn a_call_ended_between_turns_says_only_that_it_ended() {
         let events = vec![
@@ -1262,8 +1076,6 @@ mod tests {
         );
     }
 
-    /// A barge-in cuts a reply on purpose, and the caller then spoke. Hanging
-    /// up after that is not a reply they missed.
     #[test]
     fn a_reply_the_caller_talked_over_is_not_a_missed_one() {
         let events = vec![
@@ -1281,7 +1093,6 @@ mod tests {
         );
     }
 
-    /// A cut reply is no cue to answer again. The mark says so in words.
     #[test]
     fn a_cut_reply_is_repeated_only_on_request() {
         let record = record_text(&two_calls());
@@ -1291,8 +1102,6 @@ mod tests {
 
     const LAST_EVENING: &str = "5b0fd3c2-8f0e-4d7e-9a43-2f5f8b1c6e10";
 
-    /// The 20:24 call: the doer's answer landed two seconds after the hang-up,
-    /// so nobody heard it. It stays in the record, marked (I5).
     #[test]
     fn an_answer_written_after_the_call_ended_is_marked_as_such() {
         let events = vec![
@@ -1314,8 +1123,6 @@ mod tests {
         );
     }
 
-    /// The 20:28 call: the record ended on the caller's last line, and the
-    /// talker answered it on the next call. It stays, marked as left (I5).
     #[test]
     fn a_caller_line_the_call_ended_on_is_marked_as_left() {
         let events = vec![
@@ -1335,7 +1142,6 @@ mod tests {
         );
     }
 
-    /// A typed exchange after a call is an ordinary one, so it reads plain.
     #[test]
     fn a_typed_exchange_after_a_call_reads_plain() {
         let messages = [said("user", "typed later"), said("assistant", "answered")];
@@ -1360,17 +1166,11 @@ mod tests {
         );
     }
 
-    /// The opening tells the talker what the two marks mean.
     #[test]
     fn the_record_says_a_marked_line_is_owed_nothing() {
         assert!(RECORD_OPENS.contains("owed nothing"), "{}", RECORD_OPENS);
     }
 
-    /// A whole call's worth of short spoken rows fits, which is the report.
-    ///
-    /// A caller came back to a thread four minutes later and found the talker
-    /// re-asking what they had already settled. One call there was 28 turns,
-    /// and the block carried the last twelve.
     #[test]
     fn a_calls_worth_of_spoken_turns_all_reach_the_block() {
         let mut messages = vec![said("user", "he can just set up the MCP server")];
@@ -1384,9 +1184,6 @@ mod tests {
         assert!(turns[0].contains("MCP server"), "{:?}", turns[0]);
     }
 
-    /// Oldest first, so the talker reads the conversation in the order it
-    /// happened. The walk runs the other way, spending the budget from the
-    /// newest end.
     #[test]
     fn the_turns_read_in_the_order_they_were_said() {
         let messages = vec![said("user", "first"), said("assistant", "second")];
@@ -1394,12 +1191,6 @@ mod tests {
         assert_eq!(turns, vec!["Them: first\n", "You: second\n"]);
     }
 
-    /// **The recitation's own fix** (ADR 0213). The record's last line is never
-    /// a turn.
-    ///
-    /// A talker reads an unfenced record as a conversation still running, and
-    /// its last line as something nobody answered. One reported call performed
-    /// the whole thing back, in order.
     #[test]
     fn the_record_never_ends_on_a_turn() {
         let turns = recent_lines(&as_record(&[
@@ -1415,10 +1206,6 @@ mod tests {
         assert!(record.contains("Them: first\nYou: second\n"), "{}", record);
     }
 
-    /// The caveat sits INSIDE the fence, describing the turns below it.
-    ///
-    /// Above the fence it landed directly under a line naming the record, so
-    /// the two read as a claim and its own contradiction.
     #[test]
     fn the_dropped_turns_caveat_is_part_of_the_record() {
         let turns = recent_lines(&as_record(&[said("user", "first")]));
@@ -1438,26 +1225,16 @@ mod tests {
         assert!(caveat < turn, "{:?}", lines);
     }
 
-    /// A thread nobody has spoken on gets no record at all.
-    ///
-    /// A fence around nothing claims a record exists and is empty, which the
-    /// talker can then be wrong about out loud.
     #[test]
     fn no_turns_means_no_record() {
         assert!(fenced_record(&[], false).is_empty());
     }
 
-    /// With no turns the caveat still stands alone, as it always did.
-    ///
-    /// A thread of 400 tool events and no messages reaches it. Losing it there
-    /// would leave a talker asserting over a thread it never read.
     #[test]
     fn no_turns_still_says_earlier_ones_were_dropped() {
         assert_eq!(fenced_record(&[], true), EARLIER_TURNS_DROPPED);
     }
 
-    /// Characters are what the block costs, so characters are what bound it. A
-    /// thread of long typed messages cannot make a session slow to answer.
     #[test]
     fn a_thread_of_long_messages_is_bounded_by_the_character_budget() {
         let long = "x".repeat(READ_ALOUD_CHARS);
@@ -1470,41 +1247,28 @@ mod tests {
         assert!(turns.len() < messages.len());
     }
 
-    /// One message longer than the whole budget still reaches the talker.
-    /// Dropped, the block would claim a thread nobody has spoken on.
     #[test]
     fn one_turn_over_budget_is_still_the_conversation() {
         let messages = vec![said("user", &"x".repeat(THREAD_RECALL_BYTES * 2))];
         assert_eq!(recent_lines(&as_record(&messages)).len(), 1);
     }
 
-    /// A turn count is still a cap, for a thread of one-word turns that the
-    /// character budget would never stop.
     #[test]
     fn a_thread_of_tiny_turns_is_bounded_by_the_turn_count() {
         let messages: Vec<_> = (0..THREAD_TURNS * 2).map(|_| said("user", "ok")).collect();
         assert_eq!(recent_lines(&as_record(&messages)).len(), THREAD_TURNS);
     }
 
-    /// A whole conversation says nothing about earlier turns, because there are
-    /// none. The talker reads the line as permission to ask, so a thread that
-    /// lost nothing must not carry it.
     #[test]
     fn a_whole_conversation_claims_nothing_is_missing() {
         assert!(!earlier_turns_were_dropped(40, 12, 12));
     }
 
-    /// The caps dropped a turn, so the talker is told.
     #[test]
     fn a_capped_block_says_earlier_turns_are_missing() {
         assert!(earlier_turns_were_dropped(400, 90, THREAD_TURNS));
     }
 
-    /// The READ dropped a turn, which the fold alone cannot see.
-    ///
-    /// A full window is a window that had more to give. Read off the fold
-    /// alone, a tool-heavy thread fits under both caps. The block would then
-    /// claim a conversation that starts where the SQL `LIMIT` cut it.
     #[test]
     fn a_full_read_window_says_earlier_turns_are_missing() {
         let full = THREAD_EVENT_WINDOW as usize;

@@ -32,7 +32,7 @@ const MOUNTED_ELSEWHERE: &[(&str, &str, &str)] = &[
     ),
     (
         "local_auth.rs",
-        "an_open_door_streams_a_body_instead_of_collecting_it",
+        "the_door_streams_a_body_instead_of_collecting_it",
         "an inline test's own router",
     ),
     (
@@ -198,6 +198,7 @@ fn the_shipped_sdk_surface_stays_reachable() {
         ("/app", "GET"),
         ("/threads/list", "GET"),
         ("/threads/count", "GET"),
+        ("/threads/liveness", "GET"),
         ("/oauth/:provider/access-token", "GET"),
         ("/proxy/:name/*path", "POST"),
         ("/ui/navigate", "POST"),
@@ -282,7 +283,7 @@ async fn a_stamped_write_of_a_human_only_preference_is_refused() {
     use axum::http::StatusCode;
     for query in [
         "key=command_guard",
-        "key=network_bind",
+        "key=local_base_url",
         "key=max_tool_calls",
         "key=provider_enabled_vertex",
         "key=command%5Fguard",
@@ -307,9 +308,12 @@ async fn a_stamped_write_of_a_coding_agent_spawn_preference_is_refused() {
     for query in [
         "key=coding_agent_codex_path",
         "key=coding_agent_claude_path",
+        "key=coding_agent_pi_path",
         "key=coding_agent_claude_permission_mode",
         "key=coding%5Fagent%5Fcodex%5Fpath",
+        "key=coding%5Fagent%5Fpi%5Fpath",
         "key=theme&key=coding_agent_codex_path",
+        "key=theme&key=coding_agent_pi_path",
     ] {
         assert_eq!(
             status_of(
@@ -331,6 +335,11 @@ async fn a_stamped_write_of_a_coding_agent_spawn_preference_is_refused() {
         .await,
         StatusCode::OK,
         "Settings writes the coding-agent paths through this same route"
+    );
+    assert_eq!(
+        status_of("PUT", "/api/v1/preferences?key=coding_agent_pi_path", None).await,
+        StatusCode::OK,
+        "Settings can still write the Pi path"
     );
 }
 

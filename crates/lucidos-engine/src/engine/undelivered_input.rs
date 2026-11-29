@@ -1,30 +1,18 @@
-//! The inputs a coding agent was sent and never read.
-//!
-//! A process that exits before its session began leaves the user's message
-//! unread at the end of the thread ([`undelivered_input`]). The resume then
-//! carries the input itself. A bare "Continue from where you left off" would
-//! ask the agent to resume work it was never told about.
-//!
-//! A thread whose agent never engaged is the extreme case: every prompt it
-//! holds is unread, engine-written ones included ([`resume_input`]).
-
 use uuid::Uuid;
 
 use crate::engine::continuation_reason::{
     OWNER_ALLOWED_START_REASON, USER_CLICKED_CONTINUE_REASON,
 };
 
-/// What a coding agent was owed and never read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndeliveredInput {
     pub text: String,
     pub image_hashes: Vec<String>,
-    /// The owed inputs' event ids. The resume's first prompt carries them, so
+    /// INVARIANT: The owed inputs' event ids. The resume's first prompt carries them, so
     /// its read settles each one.
     pub event_ids: Vec<Uuid>,
 }
 
-/// Events that end the search, or name what the search is looking for.
 const SEARCHED_EVENT_TYPES: &[&str] = &[
     "MessageReceived",
     "ResponseFailed",
@@ -34,19 +22,10 @@ const SEARCHED_EVENT_TYPES: &[&str] = &[
     "CodingAgentInputRead",
 ];
 
-/// How far back the search reads. A stopped start sits at the end of the
-/// thread, so a few events cover it.
 const SEARCH_WINDOW: i64 = 100;
 
 type Row = (Uuid, String, serde_json::Value);
 
-/// What a resume of `thread_id` carries as its input, or `None` for the bare
-/// continue message.
-///
-/// A thread whose agent never engaged has no conversation to resume, so every
-/// reason hands it the prompts it was never given. A thread whose agent engaged
-/// resumes its session. Only Continue and the owner's Allow of a parked start
-/// replay what a failed start left unread.
 pub async fn resume_input(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -62,15 +41,12 @@ pub async fn resume_input(
     }
 }
 
-/// The events that prove the agent took an input in: it read one, or it
+/// INVARIANT: The events that prove the agent took an input in: it read one, or it
 /// answered. A session that opened and died first leaves none of them, however
 /// far its spawn got (`SessionStarted` is written before the first read).
 const AGENT_ENGAGED_EVENT_TYPES: &str = "'CodingAgentInputRead','CodingAgentTextStreamed',\
     'CodingAgentThoughtStreamed','CodingAgentToolCalled','ResponseGenerated'";
 
-/// SQL boolean: no [`AGENT_ENGAGED_EVENT_TYPES`] event exists on the thread at
-/// `id_expr` (its `aggregate_id`, text). One definition for the resume input
-/// and the boot scan that queues the resume.
 pub fn agent_never_engaged_sql(id_expr: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM events g \
@@ -79,7 +55,7 @@ pub fn agent_never_engaged_sql(id_expr: &str) -> String {
     )
 }
 
-/// Whether the agent never took an input in. An unreadable answer counts as
+/// INVARIANT: Whether the agent never took an input in. An unreadable answer counts as
 /// no, so a failed probe never replays a prompt.
 async fn agent_never_engaged(pool: &sqlx::PgPool, thread_id: Uuid) -> bool {
     sqlx::query_scalar(&format!("SELECT {}", agent_never_engaged_sql("$1")))
@@ -96,9 +72,6 @@ async fn agent_never_engaged(pool: &sqlx::PgPool, thread_id: Uuid) -> bool {
         })
 }
 
-/// Every message of a thread whose agent never engaged, oldest first, minus the
-/// ones the user took back and all input through a start the owner refused.
-/// The refusal anchor also supports older per-message cancellation events.
 async fn unengaged_input(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<UndeliveredInput> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT m.id, m.event_type, m.payload FROM events m \
@@ -139,17 +112,13 @@ async fn unengaged_input(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<Undeliv
     }))
 }
 
-/// Which unread messages a resume carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owed {
-    /// The human messages the latest failed starts left unread.
     FailedStarts,
-    /// Every message since the agent last read one, whoever sent it. The spawn
-    /// gate refused each before any spawn, so the agent never saw them.
     ParkedStart,
 }
 
-/// The human messages the thread's latest failed starts left unread, oldest
+/// INVARIANT: The human messages the thread's latest failed starts left unread, oldest
 /// first, or `None` when the agent read everything it was sent.
 ///
 /// Reads backward from the newest event. A start failure and a human message
@@ -161,7 +130,6 @@ pub async fn undelivered_input(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<U
     owed_input(pool, thread_id, Owed::FailedStarts).await
 }
 
-/// The messages `owed` names on `thread_id`, oldest first.
 async fn owed_input(pool: &sqlx::PgPool, thread_id: Uuid, owed: Owed) -> Option<UndeliveredInput> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT e.id, e.event_type, e.payload FROM events e \
@@ -189,7 +157,6 @@ async fn owed_input(pool: &sqlx::PgPool, thread_id: Uuid, owed: Owed) -> Option<
     owed_input_from(&rows, owed)
 }
 
-/// [`owed_input`] over events, newest first.
 fn owed_input_from(newest_first: &[Row], owed: Owed) -> Option<UndeliveredInput> {
     let parked = owed == Owed::ParkedStart;
     let mut messages = Vec::new();
@@ -207,8 +174,6 @@ fn owed_input_from(newest_first: &[Row], owed: Owed) -> Option<UndeliveredInput>
     joined(messages.into_iter())
 }
 
-/// One input from `inputs` (id, text, payload), oldest first, or `None` when
-/// there are none.
 fn joined<'a>(
     inputs: impl Iterator<Item = (Uuid, &'a str, &'a serde_json::Value)>,
 ) -> Option<UndeliveredInput> {
@@ -285,8 +250,6 @@ mod tests {
         );
     }
 
-    /// The owner allowed a start the spawn gate refused. Its message came
-    /// from a process, and its failure was no start failure, yet it is owed.
     #[test]
     fn an_allowed_start_carries_the_message_the_gate_parked() {
         let gate_refusal = event("ResponseFailed", json!({ "error": "waits for the owner" }));

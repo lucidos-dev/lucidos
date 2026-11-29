@@ -211,6 +211,10 @@ pub enum SubscriptionVerdict {
     UnknownName,
 }
 
+fn is_wait_only_event_type(name: &str) -> bool {
+    name == crate::engine::event_bus::SystemEvent::SUB_THREAD_CARD_OPENED
+}
+
 pub fn validate_subscribable_event_type(
     event_type: &str,
     surface: SubscriptionSurface,
@@ -235,7 +239,12 @@ pub fn validate_subscribable_event_type(
              subscription on it can never match."
         ));
     }
-    // INVARIANT: The one case the two surfaces disagree about. A trigger falls through to
+    if surface == SubscriptionSurface::Trigger && is_wait_only_event_type(name) {
+        return Err(format!(
+            "'{name}' addresses an ancestor thread. Subscribe from that thread with await_event."
+        ));
+    }
+    // INVARIANT: A trigger falls through to
     // `classify_event` below and resolves as an ordinary thread event.
     if surface == SubscriptionSurface::Wait && EVENT_WAIT_EVENT_TYPES.contains(&name) {
         return Err(format!(

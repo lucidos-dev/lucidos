@@ -185,6 +185,14 @@ describe('todoListPanelBody', () => {
     expect(text).not.toContain('Writing docs');
   });
 
+  it('keeps a pending marker and readable content for an unknown wire status', () => {
+    const item: TodoItem = { content: 'Do the work', active_form: 'Doing the work', status: 'future-status' as TodoItem['status'] };
+    const text = vnodeToText(todoListPanelBody({ items: [item], onClose: NOOP }));
+    expect(text).toContain('data-status="future-status"');
+    expect(text).toMatch(/<span\b[^>]*\bclass="todo-panel-marker"[^>]*>○<\/span>/);
+    expect(text).toContain('>Do the work<');
+  });
+
   it('renders active_form (not content) for the in_progress row', () => {
     const items: TodoItem[] = [
       { content: 'Run tests', active_form: 'Running tests', status: 'in_progress' },

@@ -206,7 +206,7 @@ async fn a_routed_spawn_never_resolves_a_target_directory() {
             "--to",
             "target@cloud",
             "--message",
-            "Start a task",
+            "- Start a task",
             "--title",
             "[draft] Routed task",
         ])
@@ -221,6 +221,7 @@ async fn a_routed_spawn_never_resolves_a_target_directory() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].1["operation"]["kind"], "spawn");
     assert_eq!(seen[0].1["to"], "target@cloud");
+    assert_eq!(seen[0].1["operation"]["body"]["message"], "- Start a task");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["title"], "[draft] Routed task");
     assert_eq!(result["via"], "routing-gateway");
@@ -229,7 +230,8 @@ async fn a_routed_spawn_never_resolves_a_target_directory() {
         result["thread_id"],
         seen[0].1["operation"]["body"]["thread_id"]
     );
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("thread:"));
+    let thread_id = result["thread_id"].as_str().unwrap();
+    assert_eq!(result["link"], format!("thread:target@cloud/{thread_id}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

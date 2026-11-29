@@ -1,30 +1,20 @@
-//! End-of-turn requirements and coding-agent re-entry bookkeeping.
-
 use crate::engine::change_ops::{PlanHold, ProposalHold};
 use crate::engine::context_ceiling::CeilingCrossing;
 
-/// One rule a turn must meet before it ends, in the order the gate checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnEndRequirement {
-    /// The turn says whether its reply is worth reading. A forced decision.
     ReadDecision,
-    /// The session grew past its context ceiling: a session re-entry, since
+    /// INVARIANT: The session grew past its context ceiling: a session re-entry, since
     /// only the agent can write the handoff narrative. It outranks the hold,
     /// whose work the successor session then owes.
     CeilingHandoff(CeilingCrossing),
-    /// The user approved building the plan this turn, and the turn ended with
-    /// no source change: a session re-entry, since only the agent can build.
     StartApprovedPlan,
-    /// The proposal hold kept the turn's work: a session re-entry, since only
-    /// the agent can set a plan marker or run `/harden`.
     Reentry(ProposalHold),
 }
 
-/// What an ordinary clean turn end knows about its session's context ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CeilingFacts {
     pub owed: Option<CeilingCrossing>,
-    /// Unread input, an open card, or a handoff block defers delivery.
     pub busy: bool,
 }
 
@@ -34,34 +24,24 @@ impl CeilingFacts {
     }
 }
 
-/// What a coding-agent session knows at its turn end, for the re-entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionFacts {
-    /// The branch HEAD, the key each re-entry is bounded by. An unreadable
-    /// HEAD keys as the empty string, so it still sends back once.
     pub head: Option<String>,
-    /// Why the proposal hold kept this idle's work, if it did. Never set
+    /// INVARIANT: Why the proposal hold kept this idle's work, if it did. Never set
     /// while a handoff is pending: the successor session owes it then.
     pub held: Option<ProposalHold>,
-    /// The turn approved the plan's full scope and changed no source file.
     pub approved_plan_unstarted: bool,
 }
 
-/// The state one turn ends in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnEndState {
-    /// Whether this turn recorded a read decision.
     pub read_decided: bool,
-    /// Present only for a session whose turn completed. Absent after a Stop,
-    /// a failure or an abort, and for a chat turn.
     pub session: Option<SessionFacts>,
-    /// Present only when an ordinary clean turn end crossed the ceiling. Kept
-    /// apart from `session`, which an external-repo thread never completes.
     pub ceiling: Option<CeilingCrossing>,
 }
 
 impl TurnEndState {
-    /// A coding-agent turn end. Its re-entry facts count only when the turn
+    /// INVARIANT: A coding-agent turn end. Its re-entry facts count only when the turn
     /// completed: never after a user Stop, which means stop.
     pub fn at_session_idle(
         read_decided: bool,
@@ -76,7 +56,6 @@ impl TurnEndState {
         }
     }
 
-    /// The requirements this turn has not met, in the gate's order.
     pub fn unmet(&self) -> Vec<TurnEndRequirement> {
         let mut unmet = Vec::new();
         if !self.read_decided {
@@ -99,7 +78,6 @@ impl TurnEndState {
     }
 }
 
-/// The re-entry one idle sends, at most one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DueReentry {
     Ceiling(CeilingCrossing),
@@ -107,7 +85,7 @@ pub enum DueReentry {
     Hold(ProposalHold),
 }
 
-/// What each re-entry last sent the agent back for.
+/// INVARIANT: What each re-entry last sent the agent back for.
 ///
 /// Held for the session's life. The ceiling and the approved plan each send
 /// once. Each kind of hold
@@ -124,8 +102,6 @@ pub struct ReentryLedger {
 }
 
 impl ReentryLedger {
-    /// The key a hold's re-entry is bounded by, or `None` for a hold that
-    /// sends nobody back.
     fn slot(&mut self, hold: ProposalHold) -> Option<&mut Option<String>> {
         match hold {
             ProposalHold::Plan(PlanHold::PlanOnlyAwaitingApproval)
@@ -136,7 +112,6 @@ impl ReentryLedger {
         }
     }
 
-    /// Peek without consuming the hold's once-per-HEAD allowance.
     pub fn would_send(&self, hold: ProposalHold, head: &str) -> bool {
         let slot = match hold {
             ProposalHold::Plan(PlanHold::PlanOnlyAwaitingApproval)
@@ -148,21 +123,20 @@ impl ReentryLedger {
         slot.as_deref() != Some(head)
     }
 
-    /// Decide which hold reasons the proposal may omit before the idle.
-    /// `withheld` is true when no turn may start: then no re-entry is sent.
     pub fn hold_reentry(
         &self,
         head: &str,
         withheld: bool,
+        integrated: bool,
     ) -> crate::engine::change_ops::HoldReentry {
         crate::engine::change_ops::HoldReentry {
             plan: !withheld && self.would_send(ProposalHold::Plan(PlanHold::Missing), head),
-            hardening: !withheld && self.would_send(ProposalHold::HardeningMissing, head),
+            hardening: !withheld
+                && !integrated
+                && self.would_send(ProposalHold::HardeningMissing, head),
         }
     }
 
-    /// The re-entry `state` makes due, recorded as sent. An idle sends at
-    /// most one, in the gate's order.
     pub fn take_due(&mut self, state: &TurnEndState) -> Option<DueReentry> {
         let head = state
             .session
@@ -189,8 +163,6 @@ impl ReentryLedger {
             })
     }
 
-    /// Un-record `due`, which a held thread or a failed send did not deliver.
-    /// The next idle sends it again while it is still due.
     pub fn forget(&mut self, due: DueReentry) {
         match due {
             DueReentry::Ceiling(_) => self.ceiling_sent = false,

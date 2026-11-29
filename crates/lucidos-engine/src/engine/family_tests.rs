@@ -1,21 +1,3 @@
-// ── Family cascade tests ──────────────────────────────────────────────────
-//
-// Two layers:
-//
-// 1. `classify_family` is a pure function over a `Vec<FamilyRow>`, so every
-//    rejection path is testable without touching Postgres. We hand-build
-//    family snapshots and assert the StatusCode plus the JSON shape.
-//
-// 2. `load_family` walks a real recursive CTE under `FOR UPDATE`. We exercise
-//    it end to end through `EventBus`, which feeds the projection that
-//    populates `thread_summaries`, then drive `classify_family` against the
-//    loaded snapshot. That is what proves the SQL and the row parser round-trip
-//    every column the decision consults.
-//
-// Most cases pass `FamilyVerb::Archive`, because archive is the verb whose
-// behaviour was already pinned here. The delete-specific arms live at the
-// bottom, beside the parity checks between the two verbs.
-
 use super::{
     classify_family, coding_agent_members, every_member, external_repo_pending, load_family,
     not_yet_archived, FamilyDecision, FamilyRow, FamilyVerb, HOME_THREAD,
@@ -27,8 +9,6 @@ use crate::test_support::{setup_test_db, teardown_test_db};
 use axum::http::StatusCode;
 use sqlx::PgPool;
 use uuid::Uuid;
-
-// ── Pure-logic fixtures ────────────────────────────────────────────────
 
 fn row(
     id: Uuid,
@@ -55,8 +35,6 @@ fn row(
     }
 }
 
-/// A coding agent parked on an event wait with an unproposed diff: its idle
-/// held the proposal (ADR 0395).
 fn cc_holding_work(id: Uuid) -> FamilyRow {
     FamilyRow {
         coding_agent_change_state: ChangeStateKind::Unproposed,
@@ -85,10 +63,6 @@ fn archived(id: Uuid) -> FamilyRow {
     row(id, false, "idle", "archived", false, false)
 }
 
-// ── DB-backed fixtures (mirror event_bus_tests helpers) ────────────────
-
-/// Spawn a top-level chat parent. Returns its thread_id. Brings the row
-/// to status='idle' so it's archive-eligible.
 async fn spawn_idle_parent(bus: &EventBus) -> Uuid {
     let parent_id = Uuid::new_v4();
     bus.emit(BusEvent::Thread {
@@ -115,7 +89,6 @@ async fn spawn_idle_parent(bus: &EventBus) -> Uuid {
     })
     .await
     .unwrap();
-    // Bring it to idle so the parent's own resolve_actions admits Archive.
     bus.emit(BusEvent::Thread {
         thread_id: parent_id,
         event: ThreadEvent::ResponseGenerated {
@@ -131,17 +104,6 @@ async fn spawn_idle_parent(bus: &EventBus) -> Uuid {
     parent_id
 }
 
-/// Put a parent back to idle after a child of its finished.
-///
-/// A child terminal wakes its parent into `running`
-/// (`event_bus/parent_callback.rs`), which is the parent's reaction turn. In
-/// production that turn ends and settles the row. Nothing drains the callback
-/// channel here, so a fixture that wants a quiescent family has to end it
-/// itself. Skip this and the parent is a blocking descendant, which is the
-/// right answer to the wrong question: these tests are about descendants.
-///
-/// The terminal has to match the parent's own kind, since only
-/// `CodingAgentIdled` settles a coding-agent row.
 async fn settle_after_child_completion(bus: &EventBus, pool: &PgPool, parent_id: Uuid) {
     let is_cc: bool =
         sqlx::query_scalar("SELECT is_coding_agent FROM thread_summaries WHERE thread_id = $1")
@@ -179,12 +141,6 @@ async fn settle_after_child_completion(bus: &EventBus, pool: &PgPool, parent_id:
     .unwrap();
 }
 
-/// Spawn a CC child of `parent_id`. `bring_to_idle` controls whether the
-/// child is left in Running (true = emit `CodingAgentIdled` so the
-/// projection drops status to idle). CC is used because it reaches every
-/// state the cascade gate reads, pending changes included. A chat child
-/// holds `archive_state='inbox'` on its own terminal event too, covered by
-/// `archive_cascade_carries_an_idle_chat_child`.
 async fn spawn_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid, bring_to_idle: bool) -> Uuid {
     let child_id = Uuid::new_v4();
     bus.emit(BusEvent::Thread {
@@ -211,8 +167,6 @@ async fn spawn_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid, bring_to_id
     })
     .await
     .unwrap();
-    // SessionStarted upserts is_coding_agent=TRUE on the row so the
-    // family snapshot classifies the child correctly.
     bus.emit(BusEvent::Thread {
         thread_id: child_id,
         event: ThreadEvent::SessionStarted {
@@ -234,9 +188,6 @@ async fn spawn_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid, bring_to_id
     .await
     .unwrap();
     if bring_to_idle {
-        // Drop the row to status='idle' so it's not blocking. archive_state
-        // is already 'inbox' from the MessageReceived INSERT (the column
-        // default since migration 20260518132821).
         bus.emit(BusEvent::Thread {
             thread_id: child_id,
             event: ThreadEvent::CodingAgentIdled {
@@ -257,17 +208,9 @@ async fn spawn_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid, bring_to_id
         .unwrap();
         settle_after_child_completion(bus, pool, parent_id).await;
     }
-    // `bring_to_idle=false` leaves the row at status='running',
-    // archive_state='inbox' — the exact "blocking" combo per
-    // `is_blocking`. No follow-up MessageReceived needed: the
-    // SessionStarted upsert above kept the row in Running, and the new
-    // column default ensures archive_state is already 'inbox'.
     child_id
 }
 
-/// Spawn a CC child of `parent_id`, bring its session to Idle. Drop a
-/// `ChangeProposed` if `with_pending_changes` so the row exits Idle into
-/// Waiting + a proposed change.
 async fn spawn_cc_child(
     bus: &EventBus,
     pool: &PgPool,
@@ -365,9 +308,6 @@ async fn spawn_cc_child(
     child_id
 }
 
-/// Spawn an agent-driven chat child of `parent_id` and finish it. Its
-/// `ResponseGenerated` leaves the row at `archive_state='inbox'`, which is
-/// the state the cascade then has to carry.
 async fn spawn_idle_chat_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid) -> Uuid {
     let child_id = Uuid::new_v4();
     bus.emit(BusEvent::Thread {
@@ -410,7 +350,6 @@ async fn spawn_idle_chat_child(bus: &EventBus, pool: &PgPool, parent_id: Uuid) -
     child_id
 }
 
-/// Emit `ThreadArchived` so the row's archive_state flips to 'archived'.
 async fn archive_via_event(bus: &EventBus, thread_id: Uuid) {
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -428,8 +367,6 @@ async fn locked_family(pool: &PgPool, thread_uuid: Uuid) -> Vec<FamilyRow> {
     family
 }
 
-/// Archive's two subsets, or a panic saying `why` the family should have been
-/// admitted. `Proceed` is fieldless, so each verb derives what it needs.
 fn expect_proceed(family: &[FamilyRow], target: Uuid, why: &str) -> (Vec<Uuid>, Vec<Uuid>) {
     match classify_family(family, target, FamilyVerb::Archive) {
         FamilyDecision::Proceed => (not_yet_archived(family), external_repo_pending(family)),
@@ -437,7 +374,6 @@ fn expect_proceed(family: &[FamilyRow], target: Uuid, why: &str) -> (Vec<Uuid>, 
     }
 }
 
-/// The refusal a verb answers with, or a panic saying `why` one was owed.
 fn expect_reject(
     family: &[FamilyRow],
     target: Uuid,
@@ -450,11 +386,6 @@ fn expect_reject(
     }
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────
-
-/// The snapshot must hold a row lock on every member until the caller's
-/// transaction ends. A second writer to a descendant's row has to wait, or a
-/// sub-thread can start a turn between the gate and the cascade.
 #[tokio::test]
 async fn load_family_locks_every_member_row() {
     let (pool, db_name) = setup_test_db().await;
@@ -514,10 +445,6 @@ async fn archive_with_no_descendants_archives_parent() {
 
 #[tokio::test]
 async fn archive_cascade_carries_an_idle_chat_child() {
-    // A finished chat child sits at `archive_state='inbox'` now, so the
-    // cascade is the only thing that can archive it. Two ways this breaks:
-    // the child blocks the parent's Archive button, or it is dropped from
-    // `to_archive` and stranded in the inbox with its parent gone.
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
 
@@ -589,7 +516,7 @@ async fn archive_rejects_when_descendant_running() {
     let (bus, _rx) = EventBus::new(pool.clone());
 
     let parent_id = spawn_idle_parent(&bus).await;
-    let running_child = spawn_child(&bus, &pool, parent_id, false).await; // status='running'
+    let running_child = spawn_child(&bus, &pool, parent_id, false).await;
 
     let family = locked_family(&pool, parent_id).await;
     let (status, body) = expect_reject(
@@ -637,9 +564,6 @@ async fn archive_rejects_when_descendant_has_pending_changes() {
 
 #[tokio::test]
 async fn archive_rejects_when_parent_running() {
-    // Pure-logic test: hand-build a family where the parent itself is
-    // Running. Avoids the extra DB churn since the decision function
-    // doesn't care how the rows arrived.
     let parent_id = Uuid::new_v4();
     let family = vec![running_chat(parent_id)];
     let (status, body) = expect_reject(
@@ -655,16 +579,6 @@ async fn archive_rejects_when_parent_running() {
 
 #[tokio::test]
 async fn archive_already_archived_parent_is_idempotent() {
-    // Archiving an already-archived thread is a no-op SUCCESS, not a 409.
-    // The parent gate rejects only live work (Running); an already-archived
-    // target falls through to Proceed with an empty `to_archive` (the filter
-    // already excludes already-archived rows). Without this, a frontend whose
-    // `meta.section` has desynced to 'inbox' (a missed `ThreadArchived` SSE or
-    // a failed archive HTTP response on a flaky PWA leaves the backend at
-    // 'archived' but the client at 'inbox') shows a stale Archive button that
-    // 409s on every tap; the client's catch then rolls the optimistic flip
-    // back to 'inbox', re-showing the button — a permanently stuck control.
-    // Idempotent archive lets the click converge to 'archived'.
     let parent_id = Uuid::new_v4();
     let family = vec![archived(parent_id)];
     let (to_archive, external_repo_pending) = expect_proceed(
@@ -682,12 +596,6 @@ async fn archive_already_archived_parent_is_idempotent() {
 
 #[tokio::test]
 async fn archive_already_archived_parent_archives_resurfaced_descendant() {
-    // Partial-cascade state: the parent is already archived but a descendant
-    // resurfaced to inbox (e.g. a late `CodingAgentIdled` after the family was
-    // archived). Re-archiving the parent must archive the resurfaced
-    // descendant rather than reject — the idempotent parent gate is what makes
-    // this reachable (the old `archive_state == Archived` rejection 409'd the
-    // whole family and left the descendant stranded in Review).
     let parent_id = Uuid::new_v4();
     let child_id = Uuid::new_v4();
     let family = vec![archived(parent_id), idle_cc(child_id)];
@@ -702,11 +610,6 @@ async fn archive_already_archived_parent_archives_resurfaced_descendant() {
 
 #[tokio::test]
 async fn archive_rejects_parent_cc_with_pending_changes() {
-    // In-workspace CC parent with a pending change is NOT archivable. The
-    // user must Apply or Discard the change first. Without this gate the
-    // change row is left pending while the thread sits in Archive. Aligns
-    // with `resolve_actions`, which returns [Discard, Apply] and never
-    // Archive in this state.
     let parent_id = Uuid::new_v4();
     let family = vec![cc_with_pending(parent_id)];
     let (status, body) = expect_reject(
@@ -721,11 +624,6 @@ async fn archive_rejects_parent_cc_with_pending_changes() {
 
 #[tokio::test]
 async fn archive_allows_parent_external_repo_cc_with_pending_changes() {
-    // External-repo CC is the carve-out: Apply can't merge into a foreign
-    // repo, so Archive (with `ChangeApplied` cleanup) is the only way to
-    // dismiss the change row. The parent gate must admit it AND it must
-    // appear in `external_repo_pending` so the handler emits
-    // `ChangeApplied` before `ThreadArchived`.
     let parent_id = Uuid::new_v4();
     let mut row = cc_with_pending(parent_id);
     row.coding_agent_is_external_repo = true;
@@ -777,7 +675,6 @@ async fn archive_skips_already_archived_descendants() {
 
 #[tokio::test]
 async fn archive_target_not_found_returns_404() {
-    // The CTE returns an empty Vec when the target doesn't exist.
     let missing = Uuid::new_v4();
     let family: Vec<FamilyRow> = vec![];
     let (status, body) = expect_reject(
@@ -792,8 +689,6 @@ async fn archive_target_not_found_returns_404() {
 
 #[tokio::test]
 async fn idle_descendants_alongside_archived_and_self() {
-    // Pure-logic guard: a snapshot with the target idle, an idle child,
-    // and an already-archived grandchild proceeds with [target, child].
     let target = Uuid::new_v4();
     let child = Uuid::new_v4();
     let gc = Uuid::new_v4();
@@ -806,25 +701,6 @@ async fn idle_descendants_alongside_archived_and_self() {
     assert!(!to_archive.contains(&gc));
 }
 
-/// Reproduce the orphan-question scenario the cascade now defends against:
-/// CC asks a question, then `CodingAgentIdled` lands without an answer.
-/// The row settles at `status=idle, archive_state=inbox` — `is_blocking`
-/// admits it, so the cascade Proceeds. The dangling QuestionCard then
-/// needs the archive handler to cancel-stamp it
-/// (otherwise its answer buttons render clickable on the archived thread,
-/// fix commit 3440bed36).
-///
-/// **Test limitation.** A full end-to-end assertion would invoke
-/// `archive_thread` and observe a `UserQuestionAnswered { Canceled }`
-/// landing for the orphaned question. That requires a real
-/// `LucidosEngine` (Vertex/OpenAI provider, embedder, scheduler,
-/// app manager) — the cascade test harness here only stands up an
-/// `EventBus` against a throwaway Postgres. Instead we assert the
-/// two preconditions the production wiring relies on: the cascade
-/// admits the orphaned-question thread (so the helper must run), AND
-/// `lookup_pending_question_tool_use_id` (the helper's first step)
-/// returns the orphaned tool_use_id (so the helper has something to
-/// cancel-stamp). End-to-end coverage lives in the API e2e suite.
 #[tokio::test]
 async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
     use crate::engine::agent_question::lookup_pending_question_tool_use_id;
@@ -835,8 +711,6 @@ async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
 
     let parent_id = spawn_idle_parent(&bus).await;
 
-    // Spawn a CC child, then orphan a UserQuestionAsked on it by emitting
-    // CodingAgentIdled without a matching UserQuestionAnswered.
     let child_id = Uuid::new_v4();
     bus.emit(BusEvent::Thread {
         thread_id: child_id,
@@ -902,6 +776,7 @@ async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
         },
         meta: EventMeta {
             channel: Some(EventChannel::ClaudeCode),
@@ -910,7 +785,6 @@ async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
     })
     .await
     .unwrap();
-    // Idle without UserQuestionAnswered — this is what orphans the card.
     bus.emit(BusEvent::Thread {
         thread_id: child_id,
         event: ThreadEvent::CodingAgentIdled {
@@ -931,10 +805,6 @@ async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
     .unwrap();
     settle_after_child_completion(&bus, &pool, parent_id).await;
 
-    // Precondition 1: the cascade gate must NOT block this thread.
-    // status=idle + section=inbox passes `is_blocking`, so the orphaned
-    // question rides through — which is exactly why we need the
-    // defensive helper in the per-thread loop.
     let family = locked_family(&pool, parent_id).await;
     assert_eq!(family.len(), 2, "parent + orphaned-question child");
     let (to_archive, external_repo_pending) = expect_proceed(
@@ -947,9 +817,6 @@ async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
     assert!(to_archive.contains(&parent_id));
     assert!(to_archive.contains(&child_id));
 
-    // Precondition 2: the helper's lookup query finds the orphaned
-    // tool_use_id — without this, the cancel-stamp would silently
-    // no-op and the bug would re-occur.
     let found = lookup_pending_question_tool_use_id(&pool, child_id).await;
     assert_eq!(
         found.as_deref(),
@@ -961,10 +828,6 @@ async fn orphaned_question_does_not_block_cascade_and_is_lookup_visible() {
     teardown_test_db(&db_name).await;
 }
 
-/// A CC sub-thread that's spawned + Running but hasn't fired a
-/// section-transitioning event yet must still block the parent's cascade
-/// — exercises the new column-default leg (`archive_state='inbox'` on
-/// fresh rows).
 #[tokio::test]
 async fn archive_rejects_when_fresh_cc_child_is_running_without_idle() {
     let (pool, db_name) = setup_test_db().await;
@@ -1035,10 +898,6 @@ async fn archive_rejects_when_fresh_cc_child_is_running_without_idle() {
     teardown_test_db(&db_name).await;
 }
 
-/// Defense in depth: a row that ends up at Running + Archived (legacy
-/// pre-migration row, race, manual DB edit) must still be rejected by
-/// the cascade — verified at the pure-logic layer so the assertion
-/// doesn't depend on the column default.
 #[tokio::test]
 async fn archive_rejects_legacy_running_archived_descendant() {
     let parent_id = Uuid::new_v4();
@@ -1062,10 +921,6 @@ async fn archive_rejects_legacy_running_archived_descendant() {
 
 #[tokio::test]
 async fn external_repo_cc_with_pending_changes_does_not_block() {
-    // Pure-logic guard for the is_blocking carve-out at the cascade layer:
-    // an external-repo CC descendant with pending changes must pass
-    // validation AND show up in `external_repo_pending` so the handler
-    // emits ChangeApplied for it before the ThreadArchived emit.
     let target = Uuid::new_v4();
     let ext_cc = Uuid::new_v4();
     let mut ext_row = idle_cc(ext_cc);
@@ -1083,14 +938,6 @@ async fn external_repo_cc_with_pending_changes_does_not_block() {
     assert_eq!(external_repo_pending, vec![ext_cc]);
 }
 
-// ── The delete verb ───────────────────────────────────────────────────
-//
-// Delete asks this same classifier, so everything above binds it too. What
-// follows is the parity assertion that keeps the two verbs from drifting.
-
-/// A thread waiting on the user needs attention, so neither verb may take it.
-/// Archive once admitted it and cancel-stamped the question, which hid the
-/// question from the user for good (ADR 0259).
 #[test]
 fn both_verbs_refuse_a_parent_waiting_on_an_answer() {
     let target = Uuid::new_v4();
@@ -1116,9 +963,6 @@ fn both_verbs_refuse_a_parent_waiting_on_an_answer() {
     }
 }
 
-/// Each family below is refused, and the two verbs must agree on the refusal
-/// slug as well as on the fact of it. Otherwise the lift into one classifier
-/// bought nothing.
 #[test]
 fn archive_and_delete_refuse_the_same_family() {
     let target = Uuid::new_v4();
@@ -1157,7 +1001,6 @@ fn archive_and_delete_refuse_the_same_family() {
         );
     }
 
-    // And the running-parent case, where the slug is deliberately per-verb.
     let running_family = vec![running_parent];
     let (_, archive_body) = expect_reject(
         &running_family,
@@ -1175,9 +1018,6 @@ fn archive_and_delete_refuse_the_same_family() {
     assert_eq!(delete_body["reason"], "parent_not_deletable");
 }
 
-/// Delete sweeps the WHOLE family, including members archive would skip.
-/// `not_yet_archived` is archive's subset and would silently strand an
-/// already-archived sub-thread's rows behind.
 #[test]
 fn delete_takes_every_member_including_the_already_archived() {
     let target = Uuid::new_v4();
@@ -1202,12 +1042,6 @@ fn delete_takes_every_member_including_the_already_archived() {
     assert_eq!(coding_agent_members(&family), vec![cc_child]);
 }
 
-// ── The home thread ───────────────────────────────────────────────────
-//
-// It never ends, so neither verb may take it (ADR 0362, invariant I10).
-
-/// Both verbs refuse the home thread with one slug, before any other gate:
-/// an idle, childless home thread is still refused.
 #[test]
 fn both_verbs_refuse_the_home_thread() {
     let home = Uuid::new_v4();
@@ -1222,8 +1056,6 @@ fn both_verbs_refuse_the_home_thread() {
     }
 }
 
-/// A cascade refuses a family holding the home thread anywhere in it, so no
-/// path sweeps it up as a member. The database keeps it a root besides.
 #[test]
 fn a_cascade_refuses_a_family_holding_the_home_thread() {
     let target = Uuid::new_v4();
@@ -1241,8 +1073,6 @@ fn a_cascade_refuses_a_family_holding_the_home_thread() {
     }
 }
 
-/// The marker round-trips through the locked snapshot, so the gate sees it on
-/// a real row.
 #[tokio::test]
 async fn the_locked_snapshot_carries_the_home_marker() {
     let (pool, db_name) = setup_test_db().await;
@@ -1262,12 +1092,6 @@ async fn the_locked_snapshot_carries_the_home_marker() {
     teardown_test_db(&db_name).await;
 }
 
-// ── The blocker slug ──────────────────────────────────────────────────
-// Every refusal names the one reason the thread menu shows, from the same
-// function, so the two cannot disagree.
-
-/// Each refusal carries the `blocker` slug `action_blocker` gives over the
-/// same facts, for both verbs, beside its existing `reason`.
 #[test]
 fn every_refusal_carries_the_blocker_the_menu_shows() {
     use crate::engine::thread_lifecycle::Blocker;
@@ -1346,8 +1170,6 @@ fn every_refusal_carries_the_blocker_the_menu_shows() {
     }
 }
 
-/// With several blocked sub-threads, the slug names the strongest reason, and
-/// `blocking` still lists every one of them.
 #[test]
 fn the_slug_names_the_strongest_sub_thread_reason() {
     let (target, waiting, running) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());

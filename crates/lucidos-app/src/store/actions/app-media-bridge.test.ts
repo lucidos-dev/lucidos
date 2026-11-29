@@ -8,10 +8,14 @@ const fetchMock = vi.fn();
 let live = 0;
 let peak = 0;
 let captures = 0;
+let stall = false;
+const decoderModes: string[] = [];
 const nativeCreate = document.createElement.bind(document);
 
 beforeEach(() => {
   live = peak = captures = 0;
+  stall = false;
+  decoderModes.length = 0;
   document.body.append(frame);
   vi.stubGlobal('fetch', fetchMock);
   fetchMock.mockReset().mockResolvedValue(new Response(null, { headers: { ETag: 'v1' } }));
@@ -21,9 +25,16 @@ beforeEach(() => {
       const video = {
         videoWidth: 1920, videoHeight: 1080, duration: 12,
         onloadeddata: null as (() => void) | null, onerror: null as (() => void) | null,
-        set src(value: string) { src = value; live++; peak = Math.max(peak, live); captures++; },
+        crossOrigin: '',
+        set src(value: string) {
+          src = value;
+          live++;
+          peak = Math.max(peak, live);
+          captures++;
+          decoderModes.push(this.crossOrigin);
+        },
         removeAttribute() { if (src) live--; src = ''; },
-        load() { if (src) queueMicrotask(() => video.onloadeddata?.()); },
+        load() { if (src && !stall) queueMicrotask(() => video.onloadeddata?.()); },
       };
       return video;
     }
@@ -31,7 +42,7 @@ beforeEach(() => {
     return nativeCreate(tag);
   }) as typeof document.createElement);
 });
-afterEach(() => { frame.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { frame.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 const request = (name: string) => ({ url: `${BASE_PATH}/data/artifacts/${name}.mp4`, maxSize: 400 });
 
 it('scales to the box, original dimensions and hard cap', () => {
@@ -43,6 +54,7 @@ it('scales to the box, original dimensions and hard cap', () => {
 it('checks credential-less reach before decoding or returning a cached poster', async () => {
   const args = request('reach');
   await mediaPoster(args, frame);
+  expect(decoderModes).toEqual(['anonymous']);
   expect(captures).toBe(1);
   fetchMock.mockResolvedValue(new Response(null, { status: 403 }));
   await expect(mediaPoster(args, frame)).rejects.toThrow('cannot read');
@@ -83,6 +95,24 @@ it('releases a failed decoder and lets the queue continue', async () => {
   expect(live).toBe(0);
   spy.mockImplementation(create);
   await mediaPoster(request('after-failure'), frame);
+  expect(live).toBe(0);
+});
+
+it('releases a stalled decoder on timeout before starting the next queued job', async () => {
+  vi.useFakeTimers();
+  stall = true;
+  const timedOut = expect(serialPoster(() => decodePoster('https://example.com/stalled.mp4', 400)))
+    .rejects.toThrow('took too long');
+  const next = serialPoster(() => {
+    expect(live).toBe(0);
+    stall = false;
+    return decodePoster('https://example.com/next.mp4', 400);
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(live).toBe(1);
+  await vi.advanceTimersByTimeAsync(10_000);
+  await timedOut;
+  await next;
   expect(live).toBe(0);
 });
 

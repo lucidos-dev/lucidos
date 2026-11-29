@@ -62,7 +62,6 @@ fn format_history_steps_renders_tool_calls() {
     assert!(out.contains("Loading know-how 'ops/nightly-pipeline'"));
     assert!(out.contains("Emitting BuildClean event"));
     assert!(out.contains("[ok]"));
-    // No trailing "..." inherited from describe_tool's progress format
     assert!(!out.contains("...["));
 }
 
@@ -80,7 +79,6 @@ fn format_history_steps_marks_failures() {
 
 #[test]
 fn format_history_steps_capped_at_2k() {
-    // 50 tool calls each with a long description should be truncated, not unbounded.
     let steps: Vec<Step> = (0..50)
         .map(|i| {
             tool_step(
@@ -91,7 +89,6 @@ fn format_history_steps_capped_at_2k() {
         })
         .collect();
     let out = format_history_steps(&steps, &no_skip()).unwrap();
-    // Cap is 2KB on the joined inner string + a small prefix; allow some slack.
     assert!(
         out.len() <= 2_200,
         "expected output to be capped, got {} bytes",
@@ -100,9 +97,6 @@ fn format_history_steps_capped_at_2k() {
     assert!(out.contains("chars omitted"), "expected truncation marker");
 }
 
-/// Skipping a tool by event id removes it from the summary entirely. Used by
-/// the resume path to dedupe tools that were already emitted as full
-/// `Message::Blocks(...)` pairs.
 #[test]
 fn format_history_steps_skips_tools_in_skip_set() {
     let mut load = tool_step("load_knowhow", "Loading 'r'...", true);
@@ -149,7 +143,6 @@ fn short_message_unchanged() {
 
 #[test]
 fn verbatim_tail_only_safety_net() {
-    // A 2000-char assistant message in the verbatim tail should NOT be compacted
     let content = "x".repeat(2000);
     let loaded: Vec<&str> = Vec::new();
     let result = format_history_content(&content, "assistant", true, &loaded);
@@ -161,7 +154,6 @@ fn verbatim_tail_only_safety_net() {
 
 #[test]
 fn middle_tier_assistant_compacted() {
-    // A 2000-char assistant message outside verbatim tail should be compacted to ~1500
     let content = "x".repeat(2000);
     let loaded: Vec<&str> = Vec::new();
     let result = format_history_content(&content, "assistant", false, &loaded);
@@ -177,7 +169,6 @@ fn middle_tier_assistant_compacted() {
 
 #[test]
 fn middle_tier_user_not_compacted() {
-    // A 2000-char user message outside verbatim tail should NOT be compacted
     let content = "x".repeat(2000);
     let loaded: Vec<&str> = Vec::new();
     let result = format_history_content(&content, "user", false, &loaded);
@@ -197,7 +188,6 @@ fn safety_net_truncation_at_15k() {
         result.contains("chars omitted"),
         "should have omission marker"
     );
-    // Should preserve head and tail
     assert!(
         result.starts_with("xxx"),
         "should start with original content"
@@ -223,7 +213,7 @@ fn truncate_head_tail_under_limit_unchanged() {
 #[test]
 fn trim_history_from_oldest_removes_start() {
     let mut history = "line1\nline2\nline3\nline4\nline5".to_string();
-    trim_history_from_oldest(&mut history, 6); // trim past "line1\n"
+    trim_history_from_oldest(&mut history, 6);
     assert!(
         history.starts_with("line2") || history.starts_with("line3"),
         "should have trimmed from start, got: {}",
@@ -244,19 +234,13 @@ fn trim_history_from_oldest_clears_if_excess() {
 
 #[test]
 fn trim_history_from_oldest_multibyte_safe() {
-    // Em-dash (U+2014) is 3 bytes — trimming into the middle must not panic
     let mut history = "hello—world\nrecent".to_string();
-    trim_history_from_oldest(&mut history, 6); // byte 6 is inside the em-dash
+    trim_history_from_oldest(&mut history, 6);
     assert!(history.contains("recent"), "should preserve recent content");
 }
 
 #[test]
 fn strips_loaded_body_substring() {
-    // The body of a currently-loaded knowhow doc (the formatted block returned
-    // by load_one_knowhow_section) is replaced wherever it appears verbatim
-    // with a pointer to the [LOADED KNOWHOW] section. Match is by exact body
-    // substring — avoids the id-vs-name mismatch (loaded set is keyed by id,
-    // marker uses name).
     let body =
         "[SYSTEM-KNOWHOW: Nightly Ops]\nfull body line 1\nfull body line 2\n[END SYSTEM-KNOWHOW]";
     let content = format!("Before\n{body}\nAfter");
@@ -282,8 +266,6 @@ fn strips_loaded_body_substring() {
 
 #[test]
 fn keeps_block_when_body_not_loaded() {
-    // If the body in the history doesn't match any currently-loaded body,
-    // leave the block (markers and all) intact.
     let unrelated_body = "[SYSTEM-KNOWHOW: Some Other Doc]\nunrelated body\n[END SYSTEM-KNOWHOW]";
     let content = format!("Before\n{unrelated_body}\nAfter");
     let loaded = ["[SYSTEM-KNOWHOW: Nightly Ops]\nfull body\n[END SYSTEM-KNOWHOW]"];
@@ -296,7 +278,6 @@ fn keeps_block_when_body_not_loaded() {
 
 #[test]
 fn handles_multiple_blocks() {
-    // Two blocks in history: one matches a loaded body (stripped), one doesn't (kept).
     let body_a = "[SYSTEM-KNOWHOW: Doc A]\nbody A line one\nbody A line two\n[END SYSTEM-KNOWHOW]";
     let body_b = "[SYSTEM-KNOWHOW: Doc B]\nbody B line one\nbody B line two\n[END SYSTEM-KNOWHOW]";
     let content = format!("{body_a}\nmiddle\n{body_b}");
@@ -330,9 +311,6 @@ fn handles_multiple_blocks() {
 
 #[test]
 fn organic_marker_in_assistant_text_survives() {
-    // A stray header-like marker (not part of a real loaded body substring)
-    // is organic discussion (e.g. the LLM paraphrasing what it would search
-    // for) and must not be touched.
     let content =
         "I think we want to grep for [SYSTEM-KNOWHOW: Nightly Ops] in the conversation and see what comes up.";
     let loaded = ["[SYSTEM-KNOWHOW: Nightly Ops]\nbody\n[END SYSTEM-KNOWHOW]"];
@@ -347,7 +325,7 @@ fn organic_marker_in_assistant_text_survives() {
 fn trim_history_from_oldest_preserves_newest() {
     let mut history =
         "old message 1\nold message 2\nrecent message 1\nrecent message 2".to_string();
-    trim_history_from_oldest(&mut history, 30); // trim past both old messages
+    trim_history_from_oldest(&mut history, 30);
     assert!(
         history.contains("recent message"),
         "should preserve recent messages"
@@ -358,21 +336,12 @@ fn trim_history_from_oldest_preserves_newest() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// `format_image_refs`: how a history annotation addresses a message's images
-// ---------------------------------------------------------------------------
-
-/// A user image is addressed twice: by the position it has today, and by the
-/// stable handle the model can note. Both, because `thread:N` is what every
-/// existing thread and habit already uses.
 #[test]
 fn one_user_image_carries_its_handle_beside_its_position() {
     let refs = format_image_refs(Some(4), &["img-0123456789abcdef".to_string()]);
     assert_eq!(refs, "thread:5, img-0123456789abcdef");
 }
 
-/// A message with several images states every handle, in the same order as
-/// the range, so the model can tell which is which.
 #[test]
 fn every_image_in_a_message_states_its_own_handle() {
     let handles = vec![
@@ -387,8 +356,6 @@ fn every_image_in_a_message_states_its_own_handle() {
     );
 }
 
-/// An image the walk could not place prints its handle alone. A guessed
-/// `thread:N` would name some other picture, which is the bug this replaced.
 #[test]
 fn an_image_the_walk_cannot_place_prints_only_its_handle() {
     let refs = format_image_refs(None, &["img-0123456789abcdef".to_string()]);

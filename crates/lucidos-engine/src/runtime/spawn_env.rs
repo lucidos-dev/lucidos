@@ -1,18 +1,7 @@
-//! Env stamping shared by every coding-agent subprocess.
-//!
-//! Each `AgentRuntime` implementor builds its own CLI command (flags, stdio,
-//! protocol) but the *Lucidos* environment contract — workspace resolution,
-//! host-process protection, the workspace database handle, subprocess-origin
-//! attribution, spawn metadata — is agent-independent. Centralizing it here
-//! means a new runtime (Codex, ForgeCode, …) cannot ship without it, and a
-//! change to the contract lands in one place.
-//!
-//! Agent-specific env (CC's `MCP_TIMEOUT`, `CLAUDE_CODE_EFFORT_LEVEL`,
-//! `CLAUDECODE` removal) stays in the agent's own `build_command`.
-
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+pub use lucidos_build_slot::ENV_CLASS as BUILD_SLOT_CLASS_ENV;
 use tokio::io::AsyncReadExt;
 
 use super::agent_run_marker::AGENT_RUN_ENV;
@@ -20,38 +9,14 @@ use super::agent_runtime::SpawnArgs;
 use super::agent_sandbox::SandboxedCommand;
 use super::lucidos_cli::path_with_prefixes;
 
-/// Stamp the agent-independent Lucidos env contract onto `cmd`.
-///
-/// Covers, in order:
-/// - User-managed env vars (`args.user_env_vars`) — applied first so every
-///   engine-owned var below wins a collision. See `SpawnArgs::user_env_vars`.
-/// - `LUCIDOS_WORKSPACE` — workspace resolution for the `lucidos` CLI.
-/// - Host-process protection (`LUCIDOS_HOST_PID` + friends) — see
-///   `api::actor::host_protection_env_vars`.
-/// - `LUCIDOS_DATABASE_URL`, the read-only workspace database handle. No
-///   `PG*` vars: an empty connection string must reach nothing (ADR 0481).
-/// - Subprocess-origin attribution (`LUCIDOS_AGENT_ORIGIN_TOKEN` +
-///   `LUCIDOS_THREAD_ID`) — see `api::actor::subprocess_origin_env_vars`.
-/// - `LUCIDOS_EVENT_ID` / `LUCIDOS_REPO` / `LUCIDOS_SESSION_KIND` spawn
-///   metadata consumed by `lucidos spawn-thread` and `cc-stop-reminder`.
-/// - The agent run marker (`LUCIDOS_AGENT_RUN`) from `args.agent_run`, whose
-///   `finish` reaps what outlives the agent (`agent_run_marker`).
-/// - The compile env from `agent_compile_env`: `RUSTC_WRAPPER` and the
-///   agents' sccache daemon for the agent's sandbox shape, plus a Lucidos
-///   source tree's compile mode.
-/// - `PATH` prefixed, in order, with the `lucidos` CLI dir when one was found,
-///   the `ps` shim dir under a macOS sandbox, and `LUCIDOS_PG_BIN_DIR` when set.
-///   A packaged build's `psql` lives there, not on the service manager's
-///   minimal PATH.
-///   Mirrors `workspace_script_env_vars` (chat bash/python tools).
-pub(super) fn apply_lucidos_env(
+pub fn apply_lucidos_env(
     cmd: &mut tokio::process::Command,
     args: &SpawnArgs<'_>,
     cli_dir: Option<&Path>,
     sandbox: AgentSandbox,
     log_label: &str,
 ) {
-    // User-managed env vars FIRST so every engine-owned var below overrides on
+    // INVARIANT: User-managed env vars FIRST so every engine-owned var below overrides on
     // collision (e.g. a user `LUCIDOS_REPO` is replaced by the spawn's repo
     // context). The pairs are already reserved-name-filtered by `env_pairs`.
     crate::core::apply_to_subprocess_env(
@@ -70,17 +35,13 @@ pub(super) fn apply_lucidos_env(
     for (key, value) in engine_credential_env(args.thread_id) {
         cmd.env(key, value);
     }
-    // Read by `lucidos spawn-thread` to default `--caller-event-id` so
-    // cross-workspace POSTs from an agent subprocess carry the originating event.
     if let Some(event_id) = args.spawning_event_id {
         cmd.env("LUCIDOS_EVENT_ID", event_id.to_string());
     }
-    // Read by `lucidos spawn-thread` to default `--repo` so an agent sidequest
-    // is created in the same repo as its caller.
     if let Some(repo_name) = args.repo_name {
         cmd.env("LUCIDOS_REPO", repo_name);
     }
-    // Read by `cc-stop-reminder` to gate the AskUserQuestion redirect.
+    // INVARIANT: Read by `cc-stop-reminder` to gate the AskUserQuestion redirect.
     // Only sessions that can ask the owner ordinary questions get a redirect.
     // Wire contract: name + value duplicated as `SESSION_KIND_ENV` /
     // `SESSION_KIND_INTERACTIVE` consts in
@@ -91,7 +52,7 @@ pub(super) fn apply_lucidos_env(
         cmd.env_remove("LUCIDOS_SESSION_KIND");
     }
     cmd.env(AGENT_RUN_ENV, args.agent_run.marker().value());
-    // sccache speeds up the heavy lucidos-engine rebuilds an agent session
+    // INVARIANT: sccache speeds up the heavy lucidos-engine rebuilds an agent session
     // triggers, but it's a dev-machine optimization (installed by
     // scripts/lib/preflight.sh), not a runtime dependency of the shipped
     // engine binary. Use the wrapper only when sccache is actually on PATH —
@@ -123,23 +84,16 @@ pub(super) fn apply_lucidos_env(
     }
 }
 
-/// The engine-owned secrets in an agent's env: the database handle and the
-/// origin attribution.
 fn engine_credential_env(thread_id: uuid::Uuid) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = crate::core::lucidos_database_url_env()
         .into_iter()
         .collect();
-    // A coding-agent session emits from a spawn tree no task-local reaches.
+    // INVARIANT: A coding-agent session emits from a spawn tree no task-local reaches.
     // So its chain depth comes from the thread's registration rather than from
     // the ambient scope. That survives a restart too: a session the recovery
     // path respawns re-mints at the depth its re-queued entry registered.
     let chain_depth =
         crate::scheduler::user_tasks::chain_depth_for_thread(thread_id).unwrap_or_default();
-    // The trigger is `None` here, always, and stated rather than inherited.
-    // This spawn starts a coding-agent session, which is work a fire hands off
-    // and not the fire itself. A trigger waiting on the session it started must
-    // still be woken by it. The depth reaches it, the trigger does not: see
-    // ADR 0138 and ADR 0137.
     env.extend(
         crate::core::subprocess_origin::subprocess_origin_env_vars(
             Some(thread_id),
@@ -152,7 +106,7 @@ fn engine_credential_env(thread_id: uuid::Uuid) -> Vec<(String, String)> {
     env
 }
 
-/// The secret values a coding agent's session env holds, for masking its
+/// INVARIANT: The secret values a coding agent's session env holds, for masking its
 /// stored tool results: the user's own secret-shaped variables, the engine's
 /// credentials, and what the agent inherits from the engine.
 pub fn session_secret_values(
@@ -164,7 +118,7 @@ pub fn session_secret_values(
     crate::core::subprocess_secret_values(&env, crate::core::inherited_secret_env())
 }
 
-/// The dirs to prepend to an agent child's PATH: the `lucidos` CLI dir first
+/// INVARIANT: The dirs to prepend to an agent child's PATH: the `lucidos` CLI dir first
 /// (so `lucidos …` resolves — its position is load-bearing for the workspace
 /// symlink contract), then the `ps` shim dir of a macOS sandbox, then the
 /// bundled Postgres bin dir when the packaged env
@@ -172,7 +126,7 @@ pub fn session_secret_values(
 /// mirrors `workspace_script_env_vars` for chat bash/python tools. In dev
 /// `LUCIDOS_PG_BIN_DIR` is unset ⇒ no PG entry, unchanged behavior. Split from
 /// `apply_lucidos_env` so the decision is unit-testable without process env.
-fn agent_path_prefixes(
+pub(crate) fn agent_path_prefixes(
     cli_dir: Option<&Path>,
     ps_shim_dir: Option<std::path::PathBuf>,
     pg_bin_dir: Option<std::path::PathBuf>,
@@ -190,12 +144,12 @@ fn agent_path_prefixes(
     prefixes
 }
 
-/// Resolve a user-configured agent binary path (`SpawnArgs::binary_override`)
+/// INVARIANT: Resolve a user-configured agent binary path (`SpawnArgs::binary_override`)
 /// to a spawnable path, FAILING with an error that names the preference when
 /// the path doesn't resolve to an executable file. A configured-but-wrong path
 /// must surface to the user — silently falling back to probing would mask the
 /// typo and spawn a different binary than the one they asked for.
-pub(super) fn resolve_binary_override(
+pub fn resolve_binary_override(
     path: &str,
     agent_label: &str,
     pref_key: &str,
@@ -225,62 +179,20 @@ pub(super) fn resolve_binary_override(
     Ok(p)
 }
 
-/// Place a spawned child in its OWN process group (Unix).
-///
-/// The engine installs a SIGTERM *ignorer* (see `main.rs`) so accidental
-/// `kill`s — a CC `Bash`-tool/test that signals the group, an external
-/// `kill -TERM -<pgid>`, a terminal/supervisor group signal — can't take the
-/// engine down. But an agent child sharing the engine's process group does
-/// NOT ignore SIGTERM: `claude`'s Node runtime catches it, runs cleanup, and
-/// re-exits `128+15` (`exit=143`), truncating an in-flight streamed response
-/// while the engine survives (same pid). `cc_bash_guard.rs` documents the same
-/// cascade ("SIGTERM cascades and every concurrent CC dies"). Isolating the
-/// child in its own group is the root-cause fix: a signal delivered to the
-/// engine's process group can never reach a process in a different group.
-///
-/// Coding-agent spawns and background tasks reach it through
-/// [`spawn_below_engine`]. Three callers use it directly and keep the engine's
-/// priority. One is the dev background engine build
-/// (`engine::engine_version::run_engine_build`). Its group is the only handle
-/// that reaches the `cargo` GRANDCHILD when an explicit Rebuild restarts it
-/// (ADR 0304). The others are the Vite preview (`engine::frontend_preview`)
-/// and MCP servers (`mcp::client`), whose `npx`/`uvx` launchers fork the real
-/// server as a grandchild.
-///
-/// `process_group(0)` makes the child the leader of a fresh group
-/// (`pgid == child pid`). It is applied via `POSIX_SPAWN_SETPGROUP` — no
-/// `pre_exec` hook — so the fast `posix_spawn` spawn path is preserved.
-/// The engine's deliberate teardown still reaches the whole subtree by
-/// signalling the child's group explicitly (see `signal_child_process_group`).
 #[cfg(unix)]
-pub(crate) fn isolate_in_process_group(cmd: &mut tokio::process::Command) {
+pub fn isolate_in_process_group(cmd: &mut tokio::process::Command) {
     cmd.process_group(0);
 }
 
 #[cfg(not(unix))]
-pub(crate) fn isolate_in_process_group(_cmd: &mut tokio::process::Command) {}
+pub fn isolate_in_process_group(_cmd: &mut tokio::process::Command) {}
 
-/// How far below the engine an agent's process tree runs. A build slot inside
-/// the tree adds its own +10 on top, so agent builds land at 15 (ADR 0341).
 #[cfg(unix)]
 const BELOW_ENGINE_NICE: i32 = 5;
 
-/// The weakest priority a process can hold. The kernel clamps past it anyway.
 #[cfg(unix)]
 const MAX_NICE: i32 = 19;
 
-/// Spawn `cmd` as its own process group, then lower that group below the
-/// engine, so the engine keeps answering clients while agents build (ADR 0341).
-///
-/// Agent sessions, side questions, model probes and background tasks spawn
-/// through here. Each runs agent-steered code, so it takes only a
-/// [`SandboxedCommand`] (ADR 0645). The engine's own Apply rebuild must not
-/// come here: the user waits on it (ADR 0304).
-///
-/// The renice runs in the parent after spawn, because a `pre_exec` hook would
-/// cost the `posix_spawn` path. It names the group, not the pid: Linux nice is
-/// per thread, and the group reaches every thread and process present. A
-/// failed renice is logged and the child returned, never a failed spawn.
 pub fn spawn_below_engine(cmd: &mut SandboxedCommand) -> std::io::Result<tokio::process::Child> {
     isolate_in_process_group(cmd);
     let child = cmd.spawn()?;
@@ -307,25 +219,16 @@ fn lower_group_below_engine(pgid: u32) -> std::io::Result<()> {
     }
 }
 
-/// The `kill(2)` first argument for a child's process group, or `None` when
-/// there is no group safe to name.
-///
-/// `kill(0, sig)` signals the CALLER's own process group. A pid of 0 would
-/// therefore turn a child teardown into killing this engine and every
-/// workspace process it spawned. A caller reaches 0 through `child.id()`
-/// returning `None`, where there is no group to signal anyway. Refusing here
-/// covers every call site (CLAUDE.md "Never kill broadly", ADR 0025).
 #[cfg(unix)]
 fn process_group_target(pid: u32) -> Option<i32> {
     match i32::try_from(pid) {
         Ok(0) => None,
         Ok(p) => Some(-p),
-        // A pid past `i32::MAX` cannot be negated into a group id.
         Err(_) => None,
     }
 }
 
-/// Signal the agent child's process *group* (negative pid) so the agent AND
+/// INVARIANT: Signal the agent child's process *group* (negative pid) so the agent AND
 /// every descendant it spawned (`Bash` tools, `cargo`/`rustc`, …) are torn
 /// down together on a deliberate cancel/shutdown. The child is its own group
 /// leader (see `isolate_in_process_group`), so `pgid == child pid`.
@@ -353,7 +256,7 @@ pub(super) fn signal_child_process_group(pid: u32, signal: i32) {
 #[cfg(not(unix))]
 pub(super) fn signal_child_process_group(_pid: u32, _signal: i32) {}
 
-/// Gracefully tear down an agent child's whole process group, then force what
+/// INVARIANT: Gracefully tear down an agent child's whole process group, then force what
 /// ignores it. Sends the group SIGTERM (CATCHABLE — a descendant such as a
 /// Playwright test runner handles it and closes the browsers it tracks; those
 /// browsers `setsid`-DETACH into their own group, so a group signal can't reach
@@ -379,19 +282,15 @@ pub(super) fn signal_child_process_group(_pid: u32, _signal: i32) {}
 /// `wait()` the pid (hence the group id) can be recycled and signalling a
 /// recycled group would hit unrelated processes (see `signal_child_process_group`).
 #[cfg(unix)]
-pub(crate) async fn graceful_kill_child_process_group(pid: u32, grace: std::time::Duration) {
+pub async fn graceful_kill_child_process_group(pid: u32, grace: std::time::Duration) {
     graceful_kill_child_process_group_or_sooner(pid, grace, std::future::pending()).await;
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn graceful_kill_child_process_group(_pid: u32, _grace: std::time::Duration) {}
+pub async fn graceful_kill_child_process_group(_pid: u32, _grace: std::time::Duration) {}
 
-/// [`graceful_kill_child_process_group`], with a grace that `sooner` can cut
-/// short. The background-task registry needs it: an engine teardown arriving
-/// mid-grace has only `REAP_WAIT` to reap, so it cannot sit out the grace.
-/// Same reaping caveat: only while the child is unreaped.
 #[cfg(unix)]
-pub(crate) async fn graceful_kill_child_process_group_or_sooner(
+pub async fn graceful_kill_child_process_group_or_sooner(
     pid: u32,
     grace: std::time::Duration,
     sooner: impl std::future::Future<Output = ()>,
@@ -405,14 +304,14 @@ pub(crate) async fn graceful_kill_child_process_group_or_sooner(
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn graceful_kill_child_process_group_or_sooner(
+pub async fn graceful_kill_child_process_group_or_sooner(
     _pid: u32,
     _grace: std::time::Duration,
     _sooner: impl std::future::Future<Output = ()>,
 ) {
 }
 
-/// SIGKILL a child's whole process group, synchronously.
+/// INVARIANT: SIGKILL a child's whole process group, synchronously.
 ///
 /// The `Drop`-safe sibling of [`graceful_kill_child_process_group`]: a drop
 /// handler cannot await, so a caller tearing a subtree down from `Drop` (the dev
@@ -430,14 +329,11 @@ pub fn kill_child_process_group_now(pid: u32) {
     signal_child_process_group(pid, KILL_SIGNAL);
 }
 
-/// SIGTERM a child's whole process group, and return at once. For a caller
-/// that waits on the child itself and forces only what outlives its grace.
-/// Same reaping caveat as [`kill_child_process_group_now`].
 pub(crate) fn terminate_child_process_group(pid: u32) {
     signal_child_process_group(pid, TERM_SIGNAL);
 }
 
-/// SIGUSR2 a child's whole process group, and return at once: the engine is
+/// INVARIANT: SIGUSR2 a child's whole process group, and return at once: the engine is
 /// going away and asks it to detach. Not SIGHUP, which a supervisor may have
 /// ignored for the whole tree, and bash cannot trap a signal ignored at start.
 /// Same reaping caveat as [`kill_child_process_group_now`].
@@ -445,8 +341,6 @@ pub(crate) fn detach_child_process_group(pid: u32) {
     signal_child_process_group(pid, DETACH_SIGNAL);
 }
 
-/// The process group `pid` belongs to, or `None` when the process is gone or
-/// the pid cannot be named. A read, never a signal.
 #[cfg(unix)]
 pub(crate) fn process_group_of(pid: u32) -> Option<u32> {
     let pid = i32::try_from(pid).ok().filter(|p| *p > 0)?;
@@ -460,47 +354,38 @@ pub(crate) fn process_group_of(_pid: u32) -> Option<u32> {
     None
 }
 
-/// `SIGKILL`, named so the non-Unix build has something to compile against.
 #[cfg(unix)]
 const KILL_SIGNAL: i32 = libc::SIGKILL;
 #[cfg(not(unix))]
 const KILL_SIGNAL: i32 = 9;
-/// `SIGTERM`, named for the same reason.
 #[cfg(unix)]
 const TERM_SIGNAL: i32 = libc::SIGTERM;
 #[cfg(not(unix))]
 const TERM_SIGNAL: i32 = 15;
-/// `SIGUSR2`, named for the same reason.
 #[cfg(unix)]
 const DETACH_SIGNAL: i32 = libc::SIGUSR2;
 #[cfg(not(unix))]
 const DETACH_SIGNAL: i32 = 12;
 
-/// How much of a child's stderr a failure keeps: the last 4 KB.
-pub(crate) const STDERR_TAIL_BYTES: usize = 4096;
+pub const STDERR_TAIL_BYTES: usize = 4096;
 
-/// How much raw stderr the reader holds before masking. The extra half lets a
+/// INVARIANT: How much raw stderr the reader holds before masking. The extra half lets a
 /// secret that straddles the 4 KB cut be masked whole, then cut.
 const STDERR_BUFFER_BYTES: usize = 2 * STDERR_TAIL_BYTES;
 
-/// How long [`StderrTail::finish`] waits for the stderr pipe to close. A
-/// grandchild that inherited the pipe can hold it open after the agent died.
-/// So the wait is bounded, and the tail is whatever arrived by then.
 const STDERR_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The last [`STDERR_TAIL_BYTES`] of a child's stderr, read while the child
+/// INVARIANT: The last [`STDERR_TAIL_BYTES`] of a child's stderr, read while the child
 /// runs. An unread pipe blocks the child once the OS buffer (about 64 KB)
 /// fills, so every driver reads continuously instead of after teardown.
-pub(crate) struct StderrTail {
+pub struct StderrTail {
     bytes: Arc<Mutex<Vec<u8>>>,
     secrets: Vec<String>,
     reader: tokio::task::JoinHandle<()>,
 }
 
 impl StderrTail {
-    /// Start reading `stderr`. `secrets` are masked out of the text
-    /// [`finish`](Self::finish) returns.
-    pub(crate) fn spawn(mut stderr: tokio::process::ChildStderr, secrets: Vec<String>) -> Self {
+    pub fn spawn(mut stderr: tokio::process::ChildStderr, secrets: Vec<String>) -> Self {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sink = bytes.clone();
         let reader = tokio::spawn(async move {
@@ -519,8 +404,7 @@ impl StderrTail {
         }
     }
 
-    /// The masked tail, once the pipe closes or [`STDERR_SETTLE`] passes.
-    pub(crate) async fn finish(self) -> String {
+    pub async fn finish(self) -> String {
         let Self {
             bytes,
             secrets,
@@ -537,9 +421,7 @@ impl StderrTail {
     }
 }
 
-/// The secret values among the env a command was given, ready to mask out of
-/// what the child prints.
-pub(crate) fn command_secret_values(cmd: &tokio::process::Command) -> Vec<String> {
+pub fn command_secret_values(cmd: &tokio::process::Command) -> Vec<String> {
     let env: Vec<(String, String)> = cmd
         .as_std()
         .get_envs()
@@ -548,7 +430,6 @@ pub(crate) fn command_secret_values(cmd: &tokio::process::Command) -> Vec<String
     crate::core::subprocess_secret_values(&env, crate::core::inherited_secret_env())
 }
 
-/// Append `chunk` to `tail`, dropping the oldest bytes past the buffer cap.
 fn push_capped(tail: &mut Vec<u8>, chunk: &[u8]) {
     tail.extend_from_slice(chunk);
     if tail.len() > STDERR_BUFFER_BYTES {
@@ -557,7 +438,7 @@ fn push_capped(tail: &mut Vec<u8>, chunk: &[u8]) {
     }
 }
 
-/// Decode a captured buffer: masked first, then cut to the last
+/// INVARIANT: Decode a captured buffer: masked first, then cut to the last
 /// [`STDERR_TAIL_BYTES`] on a character boundary, and trimmed.
 ///
 /// Masking comes before the cut so no secret loses its prefix to the cut. The
@@ -577,13 +458,7 @@ fn tail_text(buffer: &[u8], secrets: &[String]) -> String {
     masked[cut..].trim().to_string()
 }
 
-/// Resolve `file_name` as an executable file on `path_var` — the ONE PATH
-/// walk behind [`sccache_on_path`], `resolve_lucidos_binary_in` (claude_code),
-/// and `detect_agent_binary` (runtime), emulating `Command::spawn`'s lookup.
-/// `file_name` is the FINAL on-disk name — callers append
-/// `std::env::consts::EXE_SUFFIX` themselves where it applies (bundled names
-/// like `LUCIDOS_BIN_NAME` already carry it).
-pub(crate) fn find_on_path(
+pub fn find_on_path(
     file_name: &std::ffi::OsStr,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<std::path::PathBuf> {
@@ -593,38 +468,24 @@ pub(crate) fn find_on_path(
         .find(|candidate| candidate.is_file())
 }
 
-/// Whether `sccache` is resolvable as an executable on `path_var`.
-///
-/// `path_var` is injected to keep this pure and unit-testable; production
-/// passes `std::env::var_os("PATH")`. The child process inherits a superset
-/// of the engine's PATH (see `path_with_prefixes`), so the engine's own PATH is
-/// the correct probe for what cargo will resolve at build time.
-pub(super) fn sccache_on_path(path_var: Option<&std::ffi::OsStr>) -> bool {
+pub fn sccache_on_path(path_var: Option<&std::ffi::OsStr>) -> bool {
     let exe = format!("sccache{}", std::env::consts::EXE_SUFFIX);
     find_on_path(std::ffi::OsStr::new(&exe), path_var).is_some()
 }
 
-/// Size cap of each agents' cache. At sccache's default 10 GiB the cache turns
-/// over in under 12 hours, so a dependency built yesterday is built again today.
-/// The daemon reads this when it starts.
 const AGENT_SCCACHE_CACHE_SIZE: &str = "50G";
 
-/// An agents' sccache daemon: its port, and its directory under
-/// [`crate::paths::user_cache_root`]. Two daemons never share one disk cache:
-/// sccache does not lock it. The default daemon on 4226 is left to the Apply
-/// rebuild and to terminals (ADR 0343).
 struct SccacheDaemon {
     port: &'static str,
     dir_name: &'static str,
 }
 
-/// The daemon of unsandboxed agents.
 const UNSANDBOXED_AGENTS_SCCACHE: SccacheDaemon = SccacheDaemon {
     port: "4227",
     dir_name: "sccache-agents",
 };
 
-/// The daemon of agents in the shared sandbox. It starts inside that sandbox,
+/// INVARIANT: The daemon of agents in the shared sandbox. It starts inside that sandbox,
 /// so it runs every client's `rustc` under the policy the client has.
 const SANDBOXED_AGENTS_SCCACHE: SccacheDaemon = SccacheDaemon {
     port: "4228",
@@ -633,19 +494,6 @@ const SANDBOXED_AGENTS_SCCACHE: SccacheDaemon = SccacheDaemon {
 
 pub use crate::core::agent_sandbox::AgentSandbox;
 
-/// The compile env a coding agent's builds get. The agent spawn and an agent's
-/// background task both take it, so a build behaves the same in both.
-///
-/// The daemon auto-starts from the first client and inherits that client's
-/// sandbox, so each sandbox shape gets its own daemon (ADR 0567). An agent
-/// whose writes are confined compiles without sccache: its daemon would refuse
-/// every other worktree's writes.
-///
-/// With `sccache` on PATH, builds go to the agents' own daemon. That daemon
-/// inherits the priority of the agent that starts it, so agent `rustc` runs
-/// below the engine (ADR 0343). Without `sccache`, `RUSTC_WRAPPER` is empty,
-/// never unset: see the note in `apply_lucidos_env`. Without a cache root, the
-/// wrapper goes alone, to the default daemon.
 pub(crate) fn agent_compile_env_from(
     sandbox: AgentSandbox,
     path_var: Option<&std::ffi::OsStr>,
@@ -669,8 +517,6 @@ pub(crate) fn agent_compile_env_from(
     env
 }
 
-/// [`agent_compile_env_from`] over the engine's own PATH and cache root, plus
-/// the *compile mode* of a Lucidos source tree at `worktree` (ADR 0392).
 pub(crate) fn agent_compile_env(
     sandbox: AgentSandbox,
     worktree: &Path,
@@ -694,11 +540,6 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    /// A pid of 0 must never reach `kill`. `kill(0, sig)` signals the caller's
-    /// OWN process group, so one `unwrap_or(0)` upstream turns a child
-    /// teardown into killing this engine and every process it spawned. The
-    /// predicate is tested rather than the call, because proving the unfixed
-    /// behaviour would take the test runner down with it.
     #[cfg(unix)]
     #[test]
     fn process_group_target_refuses_pid_zero() {
@@ -714,8 +555,6 @@ mod tests {
             "a real child pid still targets its own group"
         );
     }
-
-    // ── The stderr tail ────────────────────────────────────────────────────
 
     #[test]
     fn the_tail_keeps_the_last_bytes_not_the_first() {
@@ -735,7 +574,6 @@ mod tests {
         let mut tail = Vec::new();
         push_capped(&mut tail, "x".repeat(100).as_bytes());
         push_capped(&mut tail, secret.as_bytes());
-        // The cut to 4 KB lands five bytes before the secret's end.
         push_capped(&mut tail, "y".repeat(STDERR_TAIL_BYTES - 5).as_bytes());
         let text = tail_text(&tail, &[secret.to_string()]);
         assert!(!text.contains("56789"), "no suffix of the secret survives");
@@ -744,8 +582,6 @@ mod tests {
 
     #[test]
     fn a_cap_inside_a_multibyte_character_drops_the_partial_character() {
-        // "é" is two bytes. Filling the cap with it and adding one ASCII byte
-        // shifts the cut into the middle of a character.
         let mut tail = Vec::new();
         push_capped(&mut tail, "é".repeat(STDERR_TAIL_BYTES / 2).as_bytes());
         push_capped(&mut tail, b"!");
@@ -785,8 +621,6 @@ mod tests {
         assert!(!secrets.iter().any(|v| v == "visible-value"));
     }
 
-    /// What the session masks out of its tool results holds the agent's own
-    /// origin token and database handle, and a secret-shaped user variable.
     #[test]
     fn session_secret_values_cover_the_agent_credentials_and_user_secrets() {
         crate::test_support::install_agent_database_url();
@@ -812,8 +646,6 @@ mod tests {
         assert!(secrets.contains(&handle));
     }
 
-    /// A child that writes far more than the pipe holds must not block, and the
-    /// tail must end with its last words.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_child_writing_200_kb_to_stderr_is_never_blocked() {
@@ -833,13 +665,6 @@ mod tests {
         assert!(text.ends_with("last-words"), "got {text:?}");
         assert!(text.len() <= STDERR_TAIL_BYTES);
     }
-
-    // ── The trigger claim stops at a handoff (ADR 0137) ────────────────────
-    // A coding-agent spawn runs INSIDE the fire's `ACTIVE_TRIGGER_ID` scope.
-    // A mint site reading that scope would hand the session the fire's own
-    // trigger. The trigger would then never be woken by the session it
-    // started, and the work would stall with no error. The spawn states
-    // `None` instead.
 
     fn spawn_args_for(thread_id: uuid::Uuid, workspace: &Path) -> SpawnArgs<'_> {
         SpawnArgs {
@@ -917,8 +742,6 @@ mod tests {
         assert_eq!(class, Some(std::ffi::OsStr::new("background")));
     }
 
-    /// Codex's env is exactly this shared contract, so the auto-compact trial
-    /// must never reach it, whatever the spawn carries.
     #[test]
     fn the_shared_env_contract_never_sets_the_auto_compact_window() {
         use crate::engine::auto_compact_trial::{decide, TrialMode, AUTO_COMPACT_WINDOW_ENV};
@@ -941,9 +764,6 @@ mod tests {
         );
     }
 
-    /// The incident: an unset variable made `psql ""`, and libpq fell back to
-    /// the injected `PG*` vars, which named the live workspace database. The
-    /// agent gets only the read-only handle (ADR 0481).
     #[test]
     fn an_agent_spawn_gets_the_read_only_handle_and_no_libpq_defaults() {
         crate::test_support::install_agent_database_url();
@@ -988,8 +808,6 @@ mod tests {
         );
     }
 
-    /// The driver reaps by the run it was handed. If that marker differed from
-    /// the one in the agent's environment, nothing would ever match.
     #[tokio::test]
     async fn every_agent_spawn_carries_the_marker_of_its_run() {
         let workspace = tempfile::TempDir::new().expect("tempdir");
@@ -1012,8 +830,6 @@ mod tests {
         assert_eq!(stamped.as_deref(), Some(args.agent_run.marker().value()));
     }
 
-    /// Guards the exclusion, so widening it fails here rather than in a
-    /// workspace whose trigger silently stopped firing.
     #[tokio::test]
     async fn a_coding_agent_spawn_carries_no_trigger_claim() {
         use crate::core::subprocess_origin::{
@@ -1066,8 +882,6 @@ mod tests {
 
     #[test]
     fn agent_path_prefixes_pg_bin_alone_still_contributes() {
-        // Packaged with a mis-staged CLI: psql must still resolve — the PG dir
-        // is independent of the CLI dir's presence.
         let pg = tempfile::TempDir::new().expect("tempdir");
         assert_eq!(
             agent_path_prefixes(None, None, Some(pg.path().to_path_buf())),
@@ -1077,7 +891,6 @@ mod tests {
 
     #[test]
     fn sccache_on_path_true_when_binary_present() {
-        // A `sccache` executable on the probed PATH → wrapper is safe to set.
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let bin = tmp
             .path()
@@ -1092,8 +905,6 @@ mod tests {
 
     #[test]
     fn sccache_on_path_false_when_absent() {
-        // PATH dir exists but has no sccache → must NOT claim it's present,
-        // otherwise the wrapper is set and cargo hard-fails.
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let path_var = std::env::join_paths([tmp.path()]).expect("join_paths");
         assert!(
@@ -1125,9 +936,6 @@ mod tests {
         );
     }
 
-    /// The incident: a daemon a write-confined session started inherited its
-    /// seatbelt, and every other worktree's `rustc` then got EPERM writing its
-    /// own `target/`. Confined `rustc` runs as the session's own child.
     #[test]
     fn a_write_confined_agent_reaches_no_daemon() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1142,9 +950,6 @@ mod tests {
         );
     }
 
-    /// A daemon runs every client's `rustc` under its starter's sandbox. So a
-    /// sandboxed agent never reaches the unsandboxed agents' daemon, whose
-    /// proc macros would run outside the sandbox.
     #[test]
     fn a_sandboxed_agent_compiles_through_the_sandboxed_daemon() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1168,8 +973,6 @@ mod tests {
         }
     }
 
-    /// The daemon an agent starts inherits the agent's lower priority. Only
-    /// its own port keeps the Apply rebuild off it (ADR 0343).
     #[test]
     fn with_sccache_agents_compile_through_their_own_daemon_and_cache() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -1204,18 +1007,11 @@ mod tests {
 
     #[test]
     fn sccache_on_path_false_when_path_unset() {
-        // No PATH at all → can't resolve anything → false (degrade to plain build).
         assert!(!sccache_on_path(None), "absent PATH must yield false");
     }
 
-    // ── Agent-child PATH prefixes (agent_path_prefixes) ────────────────────
-    // Packaged builds: `psql` inside a CC/Codex session must resolve to the
-    // bundled Postgres (LUCIDOS_PG_BIN_DIR). Dev (no env var) stays
-    // cli-dir-only.
-
     #[test]
     fn agent_path_prefixes_cli_dir_only_in_dev() {
-        // Dev: LUCIDOS_PG_BIN_DIR unset → only the CLI dir, unchanged behavior.
         let cli = std::path::Path::new("/opt/lucidos/bin");
         assert_eq!(
             agent_path_prefixes(Some(cli), None, None),
@@ -1225,8 +1021,6 @@ mod tests {
 
     #[test]
     fn agent_path_prefixes_appends_existing_pg_bin_after_cli_dir() {
-        // Packaged: a real LUCIDOS_PG_BIN_DIR joins the PATH prefix AFTER the
-        // CLI dir (the CLI dir's first position is load-bearing).
         let cli = std::path::Path::new("/opt/lucidos/bin");
         let pg = tempfile::TempDir::new().expect("tempdir");
         assert_eq!(
@@ -1253,8 +1047,6 @@ mod tests {
             .and_then(|(_, value)| value.map(std::ffi::OsString::from))
     }
 
-    /// Linux, and the owner's opt-out, run the system `ps`: their PATH is the
-    /// one they had before the shim existed.
     #[test]
     fn an_unsandboxed_agent_or_a_linux_one_gets_no_ps_shim_on_its_path() {
         let workspace = tempfile::TempDir::new().expect("tempdir");
@@ -1299,15 +1091,9 @@ mod tests {
 
     #[test]
     fn agent_path_prefixes_ignores_missing_pg_bin_dir() {
-        // A set-but-absent dir (mis-staged runtime) must not poison PATH.
         let missing = std::path::PathBuf::from("/nonexistent/postgres/bin");
         assert!(agent_path_prefixes(None, None, Some(missing)).is_empty());
     }
-
-    // ── Process-group isolation ────────────────────────────────────────────
-    // Regression for the stray-SIGTERM truncation bug: an agent child sharing
-    // the engine's process group is killed (exit=143) by a group-wide SIGTERM
-    // the engine itself ignores. Isolation puts the child in its own group.
 
     #[cfg(unix)]
     fn pgid_of(pid: u32) -> i32 {
@@ -1332,8 +1118,6 @@ mod tests {
         cmd.kill_on_drop(true).spawn().expect("spawn sleeper")
     }
 
-    /// `isolate_in_process_group` makes the child a group leader of its own
-    /// fresh group (`pgid == pid`), distinct from the engine/test group.
     #[cfg(unix)]
     #[tokio::test]
     async fn isolated_child_leaves_the_engine_process_group() {
@@ -1354,8 +1138,6 @@ mod tests {
         let _ = child.start_kill();
         let _ = child.wait().await;
     }
-
-    // ── Running below the engine (ADR 0341) ────────────────────────────────
 
     fn test_command(program: &str) -> SandboxedCommand {
         crate::runtime::agent_sandbox::Sandbox::unsandboxed()
@@ -1389,12 +1171,6 @@ mod tests {
         let _ = child.wait().await;
     }
 
-    /// The renice must reach what the agent spawns, not just the agent: a
-    /// `make lint` under a session is the load this exists for.
-    ///
-    /// The renice reaches processes present when it runs, and a fork in flight
-    /// at that instant keeps the old nice. The shell therefore waits for a line
-    /// on stdin, sent after the spawn returns, before it forks the grandchild.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_grandchild_runs_below_the_engine_too() {
@@ -1441,30 +1217,18 @@ mod tests {
         assert!(spawn_below_engine(&mut cmd).is_err());
     }
 
-    /// The end-to-end property: a SIGTERM delivered to the engine's process
-    /// group kills a child that shares it but NOT one isolated by the fix.
-    ///
-    /// Built without touching the test runner's own group (a process-group
-    /// signal from `cargo test` would hit every concurrently-running test): a
-    /// synthetic `leader` creates a throwaway group standing in for "the
-    /// engine's group", a `victim` joins it (pre-fix behavior), and a
-    /// `survivor` is isolated by `isolate_in_process_group` (post-fix). The
-    /// SIGTERM is aimed only at the synthetic group.
     #[cfg(unix)]
     #[tokio::test]
     async fn sigterm_to_engine_group_spares_isolated_child() {
-        // Synthetic stand-in for the engine: its own fresh process group.
         let mut leader = spawn_sleeper(isolate_in_process_group);
         let leader_pid = leader.id().expect("leader pid");
-        let engine_group = leader_pid; // pgid == leader pid (it is the leader)
+        let engine_group = leader_pid;
 
-        // Pre-fix: a child that SHARES the engine's process group.
         let mut victim = spawn_sleeper(|cmd| {
             cmd.process_group(engine_group as i32);
         });
         let victim_pid = victim.id().expect("victim pid");
 
-        // Post-fix: a child isolated into its own group.
         let mut survivor = spawn_sleeper(isolate_in_process_group);
 
         assert_eq!(
@@ -1478,10 +1242,8 @@ mod tests {
             "survivor must be isolated from the engine group"
         );
 
-        // SIGTERM the engine group only — never the test runner's group.
         signal_child_process_group(engine_group, libc::SIGTERM);
 
-        // The victim (shares the group) must die; the survivor must live.
         let victim_died = tokio::time::timeout(std::time::Duration::from_secs(5), victim.wait())
             .await
             .is_ok();
@@ -1500,13 +1262,6 @@ mod tests {
         let _ = survivor.wait().await;
     }
 
-    // ── Graceful group teardown (graceful_kill_child_process_group) ─────────
-    // Best-practice fix for orphaned Playwright browsers: SIGTERM the group
-    // (lets a runner close its detached browsers), grace, then SIGKILL. Both
-    // tests use their OWN isolated group so the signals never reach the test
-    // runner's group.
-
-    /// Terminates a normal (SIGTERM-respecting) group.
     #[cfg(unix)]
     #[tokio::test]
     async fn graceful_kill_reaps_a_normal_group() {
@@ -1522,9 +1277,6 @@ mod tests {
         );
     }
 
-    /// The SIGKILL fallback is load-bearing: a group leader that IGNORES SIGTERM
-    /// must still be reaped after the grace. `perl` ignores TERM and sleeps;
-    /// skipped if perl isn't on the host (the property is platform-independent).
     #[cfg(unix)]
     #[tokio::test]
     async fn graceful_kill_force_kills_a_sigterm_ignoring_group() {
@@ -1539,7 +1291,6 @@ mod tests {
             return;
         };
         let pid = child.id().expect("child pid");
-        // Let perl install its SIGTERM-ignore handler before we signal.
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         graceful_kill_child_process_group(pid, std::time::Duration::from_millis(300)).await;
         let reaped = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())

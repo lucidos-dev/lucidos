@@ -38,7 +38,8 @@ fn awaited_pairing(start: Option<RemoteStart>) -> Option<Box<RemoteStartAsk>> {
     })
 }
 
-const ACK_REMOTE_START: &str = "remote_start";
+pub(crate) const ACK_REMOTE_START: &str = "remote_start";
+pub(crate) const REMOTE_START_STARTED: &str = "Started.";
 
 fn validate_spawn_body(body: &serde_json::Map<String, serde_json::Value>) -> Result<(), ApiError> {
     const FIELDS: &[&str] = &[
@@ -59,6 +60,7 @@ fn validate_spawn_body(body: &serde_json::Map<String, serde_json::Value>) -> Res
         "caller_workspace",
         "caller_thread_id",
         "caller_event_id",
+        "hook_args",
     ];
     if let Some(field) = body.keys().find(|key| !FIELDS.contains(&key.as_str())) {
         return Err(ApiError::bad_request(format!(
@@ -140,6 +142,30 @@ async fn outbound(
     } else {
         String::new()
     };
+    let reply = send_outbound_operation(request, thread, verdict).await?;
+    let mut response = (reply.status, reply.bytes).into_response();
+    if let Some(content_type) = reply.content_type {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type);
+    }
+    Ok(response)
+}
+
+pub(crate) struct OutboundOperationReply {
+    pub(crate) status: StatusCode,
+    pub(crate) json: serde_json::Value,
+    content_type: Option<axum::http::HeaderValue>,
+    bytes: Vec<u8>,
+}
+
+/// Dispatch an operation whose caller provenance and spawn verdict have
+/// already been checked by the engine, without retrying an uncertain outcome.
+pub(crate) async fn send_outbound_operation(
+    request: RoutingRequest,
+    thread: uuid::Uuid,
+    verdict: String,
+) -> Result<OutboundOperationReply, ApiError> {
     let signed =
         super::gateway_stamp::sign_operation(request, thread, verdict).ok_or_else(|| {
             ApiError::new(
@@ -199,19 +225,18 @@ async fn outbound(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| {
+    let json = serde_json::from_slice(&bytes).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             "The operation returned invalid JSON; the operation was not retried.",
         )
     })?;
-    let mut response = (status, bytes).into_response();
-    if let Some(content_type) = content_type {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, content_type);
-    }
-    Ok(response)
+    Ok(OutboundOperationReply {
+        status,
+        json,
+        content_type,
+        bytes,
+    })
 }
 
 const SPAWN_LOCK_CLASS: i32 = 0x7273_706e;
@@ -250,15 +275,19 @@ pub(super) async fn reserve_spawn(
         "SELECT EXISTS(SELECT 1 FROM thread_summaries WHERE thread_id = $1) OR EXISTS(SELECT 1 FROM events WHERE thread_id = $1) OR EXISTS(SELECT 1 FROM events WHERE event_type = 'ThreadQueued' AND payload->'data'->>'thread_id' = $2)",
     ).bind(thread).bind(thread.to_string()).fetch_one(&mut *tx).await.map_err(|e| ApiError::internal(e.to_string()))?;
     if exists {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "A routed spawn can only start a new thread.",
-        ));
+        return Err(existing_routed_spawn());
     }
     Ok(SpawnReservation {
         _admission: admission,
         _transaction: tx,
     })
+}
+
+pub(super) fn existing_routed_spawn() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "A routed spawn can only start a new thread.",
+    )
 }
 
 async fn receive_read(
@@ -393,6 +422,16 @@ async fn receive(
             .as_object_mut()
             .ok_or_else(|| ApiError::internal("The spawn acknowledgment was not an object."))?;
         fields.insert("thread_id".into(), thread);
+        use lucidos_gateway_stamp::workspace_operation::{
+            ACK_SPAWN_WORKSPACE, HEADER_SPAWN_WORKSPACE,
+        };
+        if let Some(id) = parts
+            .headers
+            .get(HEADER_SPAWN_WORKSPACE)
+            .and_then(|value| value.to_str().ok())
+        {
+            fields.insert(ACK_SPAWN_WORKSPACE.into(), id.into());
+        }
         fields.insert(
             ACK_REMOTE_START.into(),
             match &awaited {
@@ -402,7 +441,7 @@ async fn receive(
                      its owner allows it.",
                     pairing.pairing_label
                 ),
-                None => "Started.".into(),
+                None => REMOTE_START_STARTED.into(),
             }
             .into(),
         );
@@ -805,6 +844,9 @@ mod tests {
         }
         let body = serde_json::json!({"message":"Start a task", "thread_id":"00000000-0000-4000-8000-000000000001", "mode":"agent", "coding_agent":"codex", "use_coding_agent":true});
         assert!(validate_spawn_body(body.as_object().unwrap()).is_ok());
+        let mut with_hook_args = body.as_object().unwrap().clone();
+        with_hook_args.insert("hook_args".into(), serde_json::json!({"ticket": "TK-1"}));
+        assert!(validate_spawn_body(&with_hook_args).is_ok());
         for thread in [serde_json::Value::Null, "invalid".into()] {
             let mut invalid = body.as_object().unwrap().clone();
             invalid.insert("thread_id".into(), thread);

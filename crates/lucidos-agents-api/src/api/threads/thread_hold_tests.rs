@@ -47,7 +47,6 @@ async fn hold_reach_and_resume_authority_through_the_router() {
         engine.workspace_path().to_path_buf(),
         std::sync::Arc::new(tokio::sync::Mutex::new(scheduler)),
         chrono::Utc::now(),
-        &crate::net_config::BindChoice::Loopback,
         std::sync::Arc::new(crate::api::hooks::NoEventHooks),
     );
     init_agent_origin_secret("thread-hold-test-secret".into());

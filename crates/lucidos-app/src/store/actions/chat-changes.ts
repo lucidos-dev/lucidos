@@ -211,14 +211,35 @@ export function restoreRestartState(): void {
   }
 }
 
+function isPageHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function fetchChangesWithRetry(): ReturnType<typeof apiFetchChanges> {
+  return apiFetchChanges({ limit: 15 }).catch((e) => {
+    if ((e instanceof DOMException && e.name === 'TimeoutError') || isTransportError(e)) {
+      return apiFetchChanges({ limit: 15 });
+    }
+    throw e;
+  });
+}
+
 export function refreshChangesState(): Promise<void> {
-  return loadSlice('changes_state', changesStateSlice, () => apiFetchChanges({ limit: 15 })
-    .catch(e => {
-      if ((e instanceof DOMException && e.name === 'TimeoutError') || isTransportError(e)) {
-        return apiFetchChanges({ limit: 15 });
-      }
-      throw e;
-    }));
+  return loadSlice('changes_state', changesStateSlice, fetchChangesWithRetry);
+}
+
+async function reconcileChangesAfterTransportDrop(): Promise<boolean> {
+  if (isPageHidden()) {
+    void refreshChangesState();
+    return true;
+  }
+  let reachedServer = false;
+  await loadSlice('changes_state', changesStateSlice, async () => {
+    const state = await fetchChangesWithRetry();
+    reachedServer = true;
+    return state;
+  });
+  return reachedServer || isPageHidden();
 }
 
 export const changesStateSlice: SliceOf<'changes_state'> = {
@@ -281,6 +302,9 @@ export async function applySingleChange(id: string): Promise<void> {
       applyingChangeIds.value = new Set([...applyingChangeIds.value, id]);
     }
   } catch (e) {
+    if (isTransportError(e) && await reconcileChangesAfterTransportDrop()) {
+      return;
+    }
     showToast(errorDetail(e) || 'Failed to apply change', 'error');
   }
 }
@@ -320,6 +344,16 @@ export async function applyAllChanges(): Promise<void> {
   try {
     await apiApplyAll();
   } catch (e) {
+    if (isTransportError(e)) {
+      if (applyAllBatch.value) {
+        void refreshChangesState();
+        return;
+      }
+      if (await reconcileChangesAfterTransportDrop()) {
+        if (!applyAllBatch.value && isPageHidden()) applyAllInProgress.value = false;
+        return;
+      }
+    }
     applyAllInProgress.value = false;
     showToast(errorDetail(e) || 'Failed to apply changes', 'error');
   }

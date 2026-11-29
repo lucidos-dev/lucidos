@@ -69,6 +69,7 @@ function overlaysEqual(a: PanelOverlay, b: PanelOverlay): boolean {
     case 'app-ui': return a.app.id === (b as typeof a).app.id;
     case 'file-preview': return a.path === (b as typeof a).path;
     case 'url-preview': return a.url === (b as typeof a).url;
+    case 'terminal': return a.threadId === (b as typeof a).threadId;
     case 'notification-detail': return a.notification.id === (b as typeof a).notification.id;
     case 'plugin-detail': {
       const bb = b as typeof a;

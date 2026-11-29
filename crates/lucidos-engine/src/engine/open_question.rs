@@ -1,42 +1,25 @@
-//! Read the question a thread's agent is waiting on.
-
 use uuid::Uuid;
 
 use super::permission::PermissionRequest;
 use super::question_park_sql::open_posted_card_sql;
 use super::thread_events::QuestionOption;
 
-/// A question a thread is parked on, as a reader of it needs it.
-///
-/// The event carries resume plumbing beside these four: a Claude Code session
-/// id and a worktree path. Neither means anything to somebody being asked the
-/// question, so neither is here.
-///
-/// `tool_use_id` is here because it is what ANSWERS the question:
-/// `agent_question::answer_pending_question` takes it, and a reader that could
-/// read a question aloud but not settle it would be half a route.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenQuestion {
     pub tool_use_id: String,
     pub question: String,
     pub options: Vec<QuestionOption>,
     pub multi_select: bool,
-    /// A *permission request* (ADR 0664): read back, settled only by the
-    /// caller's own words.
     pub permission_request: Option<OpenRequest>,
 }
 
-/// A permission request a thread is parked on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenRequest {
-    /// An agent prepared it, so the agent's question tool waits on the answer.
     pub awaited: bool,
-    /// The owner's words can answer it. See [`PermissionRequest::words_answer`].
     pub words_answer: bool,
 }
 
 impl OpenRequest {
-    /// The request a `UserQuestionAsked` payload carries, if any.
     pub fn of(payload: &serde_json::Value) -> Option<Self> {
         let request = payload.get("permission_request").filter(|r| !r.is_null())?;
         let has = |key: &str| request.get(key).is_some_and(|v| !v.is_null());
@@ -60,20 +43,6 @@ impl From<&PermissionRequest> for OpenRequest {
     }
 }
 
-/// The posted card this thread waits on, or `None` when no card is open.
-///
-/// It reads the shared open-card predicate (ADR 0803). This answers a
-/// *voice session* opening on a thread whose agent is waiting on a person: the
-/// talker holds no tools, so a question absent from its opening block is one
-/// it cannot go and look up (ADR 0149).
-///
-/// Oldest first: a thread carrying more than one open card answers them in
-/// that order, so the oldest is the one an answer can settle.
-///
-/// A read error, a missing question or a blank one all yield `None`. A call
-/// that opens knowing less beats a call that does not open. A question with no
-/// `tool_use_id` yields `None` too: nothing can answer it, here or anywhere
-/// else, so reading it aloud would only offer the caller a dead end.
 pub async fn open_question(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<OpenQuestion> {
     let sql = format!(
         "SELECT uqa.payload FROM events uqa WHERE {} \

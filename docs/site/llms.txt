@@ -16,7 +16,7 @@
 - A trigger can run a script directly, or start an assistant thread that does the job with every tool the assistant has. That thread can start more threads, including a coding agent.
 - After you create a trigger, it runs unattended. Lucidos ships no triggers of its own: every trigger exists because you asked for it.
 - The assistant can split work across parallel sub-threads and collect the results.
-- Code work goes to a coding agent (Claude Code or Codex) in a separate git worktree. You review the diff and click Apply. From a source checkout, this is how Lucidos changes its own code.
+- Code work goes to a coding agent (Claude Code, Codex or Pi) in a separate git worktree. You review the diff and click Apply. From a source checkout, this is how Lucidos changes its own code.
 
 ## Memory and learning
 

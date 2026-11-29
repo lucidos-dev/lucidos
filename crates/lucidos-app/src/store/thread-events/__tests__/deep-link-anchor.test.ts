@@ -27,15 +27,29 @@ function exchange(starterId: string, stepIds: [string, string, Record<string, un
   } as unknown as Exchange;
 }
 
+function keepAliveCard(id: string): Exchange {
+  return {
+    userEvent: evt('CacheKeepAliveStatusChanged', id),
+    userSeq: ++seq,
+    steps: [],
+  } as unknown as Exchange;
+}
+
 describe('deepLinkAnchorForEvent', () => {
   it('returns the event itself when it is the turn starter', () => {
     const exchanges = [exchange('start-1'), exchange('start-2')];
-    expect(deepLinkAnchorForEvent(exchanges, 'start-2')).toBe('start-2');
+    expect(deepLinkAnchorForEvent(exchanges, 'start-2', false)).toBe('start-2');
   });
 
   it('returns the event itself for a ResponseFailed, which stamps its own card', () => {
     const exchanges = [exchange('start-1', [['ResponseFailed', 'fail-1']])];
-    expect(deepLinkAnchorForEvent(exchanges, 'fail-1')).toBe('fail-1');
+    expect(deepLinkAnchorForEvent(exchanges, 'fail-1', false)).toBe('fail-1');
+  });
+
+  it('drops a standalone CacheKeepAliveStatusChanged when cache cards are hidden, and keeps it when shown', () => {
+    const exchanges = [exchange('start-1'), keepAliveCard('ka-1')];
+    expect(deepLinkAnchorForEvent(exchanges, 'ka-1', false)).toBeNull();
+    expect(deepLinkAnchorForEvent(exchanges, 'ka-1', true)).toBe('ka-1');
   });
 
   it('returns the containing turn for a step that stamps nothing', () => {
@@ -43,42 +57,42 @@ describe('deepLinkAnchorForEvent', () => {
       exchange('start-1'),
       exchange('start-2', [['CodingAgentToolCalled', 'tool-1'], ['CodingAgentIdled', 'idle-1']]),
     ];
-    expect(deepLinkAnchorForEvent(exchanges, 'idle-1')).toBe('start-2');
-    expect(deepLinkAnchorForEvent(exchanges, 'tool-1')).toBe('start-2');
+    expect(deepLinkAnchorForEvent(exchanges, 'idle-1', false)).toBe('start-2');
+    expect(deepLinkAnchorForEvent(exchanges, 'tool-1', false)).toBe('start-2');
   });
 
   it('returns the event itself for a WidgetShown, which stamps its own inline widget', () => {
     const exchanges = [exchange('start-1', [['ToolCalled', 'tool-1'], ['WidgetShown', 'widget-1']])];
-    expect(deepLinkAnchorForEvent(exchanges, 'widget-1')).toBe('widget-1');
+    expect(deepLinkAnchorForEvent(exchanges, 'widget-1', false)).toBe('widget-1');
   });
 
   it('returns null when no turn holds the event', () => {
-    expect(deepLinkAnchorForEvent([exchange('start-1')], 'elsewhere')).toBeNull();
+    expect(deepLinkAnchorForEvent([exchange('start-1')], 'elsewhere', false)).toBeNull();
   });
 
   it('returns null for an event that merely landed in the open turn', () => {
     const exchanges = [
       exchange('question-1', [['BackgroundBashCompleted', 'bash-done-1']]),
     ];
-    expect(deepLinkAnchorForEvent(exchanges, 'bash-done-1')).toBeNull();
+    expect(deepLinkAnchorForEvent(exchanges, 'bash-done-1', false)).toBeNull();
   });
 
   it('keeps the containing turn for the bash START, which the turn caused', () => {
     const exchanges = [
       exchange('start-1', [['BackgroundBashStarted', 'bash-start-1']]),
     ];
-    expect(deepLinkAnchorForEvent(exchanges, 'bash-start-1')).toBe('start-1');
+    expect(deepLinkAnchorForEvent(exchanges, 'bash-start-1', false)).toBe('start-1');
   });
 
   it('still prefers a self-stamped element over the unanchorable rule', () => {
     const exchanges = [exchange('start-1', [['ResponseFailed', 'fail-1']])];
-    expect(deepLinkAnchorForEvent(exchanges, 'fail-1')).toBe('fail-1');
+    expect(deepLinkAnchorForEvent(exchanges, 'fail-1', false)).toBe('fail-1');
   });
 
   it('returns null when the containing turn has no stamped starter', () => {
     const stray = exchange('unused', [['CodingAgentIdled', 'idle-1']]);
     (stray.userEvent as { _eventId?: string })._eventId = undefined;
-    expect(deepLinkAnchorForEvent([stray], 'idle-1')).toBeNull();
+    expect(deepLinkAnchorForEvent([stray], 'idle-1', false)).toBeNull();
   });
 
   it('resolves an id collision to the most recent owner, like the grouping walk', () => {
@@ -86,7 +100,7 @@ describe('deepLinkAnchorForEvent', () => {
       exchange('start-1', [['CodingAgentIdled', 'dup']]),
       exchange('start-2', [['CodingAgentIdled', 'dup']]),
     ];
-    expect(deepLinkAnchorForEvent(exchanges, 'dup')).toBe('start-2');
+    expect(deepLinkAnchorForEvent(exchanges, 'dup', false)).toBe('start-2');
   });
 });
 
@@ -258,6 +272,13 @@ describe('landingTarget from Review', () => {
     const exchanges = [exchange('start-1', [['ResponseFailed', 'fail']]), exchange('start-2')];
     expect(landingTarget(exchanges, 'idle', 'review')).toEqual({ kind: 'turn', eventId: 'start-2' });
     expect(landingTarget(exchanges, 'failed', 'review')).toEqual({ kind: 'turn', eventId: 'start-2' });
+  });
+
+  it('skips a trailing standalone CacheKeepAliveStatusChanged exchange when picking the newest turn', () => {
+    const exchanges = [exchange('start-1'), exchange('start-2'), keepAliveCard('ka-1')];
+    expect(landingTarget(exchanges, 'idle', 'review')).toEqual({ kind: 'turn', eventId: 'start-2' });
+    expect(landingTarget(exchanges, 'idle', 'blocked')).toEqual({ kind: 'turn', eventId: 'start-2' });
+    expect(landingTarget(exchanges, 'failed', 'blocked')).toEqual({ kind: 'card-not-loaded', newestTurnId: 'start-2' });
   });
 });
 

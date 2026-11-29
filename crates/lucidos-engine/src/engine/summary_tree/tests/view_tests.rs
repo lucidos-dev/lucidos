@@ -1,10 +1,3 @@
-//! Memory views and the module switch against a real Postgres.
-//!
-//! - I5: one snapshot, one byte string.
-//! - I6: no view exceeds its budget.
-//! - I7: a turn never waits on the compactor, and Classic holds until the
-//!   workspace's trees are ready.
-
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -26,7 +19,6 @@ use crate::engine::summary_tree::{NodeAddr, SummaryScope};
 use crate::engine::thread_events::EventChannel;
 use crate::test_support::{setup_test_db, teardown_test_db};
 
-/// A built workspace tree over `len` leaves, each line `bytes` long.
 async fn build_workspace(pool: &PgPool, len: u64, bytes: usize) {
     for addr in complete_addresses(len) {
         insert_workspace_node(pool, addr, bytes).await;
@@ -51,7 +43,6 @@ async fn insert_workspace_node(pool: &PgPool, addr: NodeAddr, bytes: usize) {
     .expect("insert node");
 }
 
-/// Settle one more workspace turn at the end, merges included.
 async fn grow_workspace(pool: &PgPool, len: u64, bytes: usize) {
     for addr in complete_addresses(len + 1) {
         if addr.end() == len + 1 {
@@ -64,8 +55,6 @@ fn view_bytes(view: &WorkspaceView) -> usize {
     view.snapshot.text.len() + view.recent.len()
 }
 
-/// I5: another thread's settled turn reaches this thread as a recent line,
-/// and the snapshot every thread of the budget shares keeps its bytes.
 #[tokio::test]
 async fn a_settled_turn_rides_the_recent_block_and_leaves_the_snapshot_alone() {
     let (pool, db_name) = setup_test_db().await;
@@ -98,8 +87,6 @@ async fn a_settled_turn_rides_the_recent_block_and_leaves_the_snapshot_alone() {
     teardown_test_db(&db_name).await;
 }
 
-/// The snapshot rolls over once the recent block passes its cap, and a fresh
-/// epoch starts with no recent lines.
 #[tokio::test]
 async fn the_snapshot_rolls_over_when_the_recent_block_passes_its_cap() {
     let (pool, db_name) = setup_test_db().await;
@@ -125,9 +112,6 @@ async fn the_snapshot_rolls_over_when_the_recent_block_passes_its_cap() {
     teardown_test_db(&db_name).await;
 }
 
-/// Short lines roll the snapshot over by count before they reach its byte cap.
-/// So a rollover appends fewer blocks than a lookback, and the new snapshot's
-/// cache rung still finds the old one in the cache.
 #[tokio::test]
 async fn the_snapshot_rolls_over_before_its_cache_rung_leaves_the_lookback() {
     let (pool, db_name) = setup_test_db().await;
@@ -145,7 +129,6 @@ async fn the_snapshot_rolls_over_before_its_cache_rung_leaves_the_lookback() {
     teardown_test_db(&db_name).await;
 }
 
-/// I6: snapshot and recent block together stay within every budget.
 #[tokio::test]
 async fn no_workspace_view_exceeds_its_budget() {
     let (pool, db_name) = setup_test_db().await;
@@ -169,7 +152,6 @@ async fn no_workspace_view_exceeds_its_budget() {
     teardown_test_db(&db_name).await;
 }
 
-/// A delete before the snapshot's end moves its last leaf, which retires it.
 #[tokio::test]
 async fn a_moved_leaf_retires_the_snapshot() {
     let (pool, db_name) = setup_test_db().await;
@@ -190,8 +172,6 @@ async fn a_moved_leaf_retires_the_snapshot() {
     teardown_test_db(&db_name).await;
 }
 
-/// I7: with nothing built, the thread view reads every entry from its event,
-/// leaves the turn's own message to the request line, and keeps its budget.
 #[tokio::test]
 async fn an_unbuilt_thread_view_reads_its_entries_from_events() {
     let (pool, db_name) = setup_test_db().await;
@@ -231,8 +211,6 @@ async fn an_unbuilt_thread_view_reads_its_entries_from_events() {
     teardown_test_db(&db_name).await;
 }
 
-/// I7: a Tree workspace still runs Classic until its ready flag sets. Only a
-/// ready Tree workspace takes the views.
 #[tokio::test]
 async fn a_workspace_stays_on_classic_until_its_trees_are_ready() {
     let (pool, db_name) = setup_test_db().await;
@@ -248,8 +226,6 @@ async fn a_workspace_stays_on_classic_until_its_trees_are_ready() {
     teardown_test_db(&db_name).await;
 }
 
-/// Tree spends money, so a module the engine cannot read is Classic, whatever
-/// the default. A blip at boot then starts no backfill.
 #[tokio::test]
 async fn an_unreadable_module_is_classic() {
     let (pool, db_name) = setup_test_db().await;
@@ -259,7 +235,6 @@ async fn an_unreadable_module_is_classic() {
     teardown_test_db(&db_name).await;
 }
 
-/// The global `memory_module` row, if one is stored.
 async fn stored_memory_module(pool: &PgPool) -> Option<String> {
     sqlx::query_scalar("SELECT value FROM preferences WHERE key = $1 AND device_id IS NULL")
         .bind(crate::core::prefs::MEMORY_MODULE.key())
@@ -268,8 +243,6 @@ async fn stored_memory_module(pool: &PgPool) -> Option<String> {
         .unwrap()
 }
 
-/// The migration that keeps a used workspace on Classic when the default
-/// became Tree.
 const KEEP_CLASSIC_MIGRATION: &str = include_str!(
     "../../../../../lucidos-core/migrations/20261012130357_keep_classic_memory_for_existing_workspaces.sql"
 );
@@ -281,8 +254,6 @@ async fn run_keep_classic_migration(pool: &PgPool) {
         .expect("the migration runs");
 }
 
-/// A new workspace, and one that only ever booted and so holds just Home,
-/// store nothing. Both run Classic until the memory choice asks the user.
 #[tokio::test]
 async fn the_keep_classic_migration_leaves_an_unused_workspace_unset() {
     let (pool, db_name) = setup_test_db().await;
@@ -299,8 +270,6 @@ async fn the_keep_classic_migration_leaves_an_unused_workspace_unset() {
     teardown_test_db(&db_name).await;
 }
 
-/// A used workspace that never chose keeps Classic, so the upgrade starts no
-/// backfill. A stored choice, either one, is kept.
 #[tokio::test]
 async fn the_keep_classic_migration_pins_a_used_workspace_and_keeps_a_choice() {
     for (stored, expected) in [
@@ -330,8 +299,6 @@ async fn the_keep_classic_migration_pins_a_used_workspace_and_keeps_a_choice() {
     }
 }
 
-/// The compactor starts at boot only on a chosen Tree. A used workspace that
-/// never chose starts none, so it spends nothing before the user answers.
 #[tokio::test]
 async fn the_compactor_does_not_start_unchosen() {
     let (pool, db_name) = setup_test_db().await;
@@ -349,8 +316,6 @@ async fn the_compactor_does_not_start_unchosen() {
     teardown_test_db(&db_name).await;
 }
 
-/// The compactor follows the preference: a change of `memory_module` starts
-/// or stops it, and a reset to unset stops it.
 #[tokio::test]
 async fn the_compactor_runs_only_while_the_module_is_tree() {
     let (pool, db_name) = setup_test_db().await;
@@ -387,7 +352,6 @@ async fn the_compactor_runs_only_while_the_module_is_tree() {
     teardown_test_db(&db_name).await;
 }
 
-/// I15 on Classic: an empty view adds nothing to a coding agent's prompt.
 #[test]
 fn an_empty_view_adds_nothing_to_a_coding_agents_prompt() {
     assert_eq!(coding_agent_section(&WorkspaceView::default()), "");
@@ -403,8 +367,6 @@ fn an_empty_view_adds_nothing_to_a_coding_agents_prompt() {
     assert!(section.contains("lucidos recall zoom --id"));
 }
 
-/// A thread log of `len` entries with every node built, each line about
-/// `line` bytes.
 fn built_thread(
     len: u64,
     line: usize,
@@ -438,8 +400,6 @@ fn built_thread(
     (entries, nodes)
 }
 
-/// The thread view goes in blocks, each ending at a line end, so a cut splits
-/// no line. Its marks are the last whole block and the one a lookback before.
 #[test]
 fn thread_view_marks_fall_on_block_ends() {
     let budget = 65_536;
@@ -454,7 +414,6 @@ fn thread_view_marks_fall_on_block_ends() {
             .lines()
             .filter(|l| l.starts_with('['))
             .count();
-        // The first block also holds the frame's opening line.
         let expected = BLOCK_LINES + usize::from(i == 0);
         assert_eq!(lines, expected, "block {i}");
         from = end;
@@ -470,7 +429,6 @@ fn thread_view_marks_fall_on_block_ends() {
     assert_eq!(pieces.iter().filter(|p| p.1).count(), THREAD_CACHE_RUNGS);
 }
 
-/// A view shorter than one block has nothing to mark.
 #[test]
 fn a_short_thread_view_has_no_block_to_mark() {
     let (entries, nodes) = built_thread(3, 40);
@@ -480,7 +438,6 @@ fn a_short_thread_view_has_no_block_to_mark() {
     assert_eq!(view.pieces(), vec![(view.text.as_str(), false)]);
 }
 
-/// The cache rungs: the last block, then every lookback before it, never block 0.
 #[test]
 fn the_cache_rungs_climb_back_from_the_last_block() {
     assert_eq!(cache_rungs(0, 2), Vec::<usize>::new());
@@ -494,8 +451,6 @@ fn the_cache_rungs_climb_back_from_the_last_block() {
     assert_eq!(cache_rungs(50, 1), vec![50]);
 }
 
-/// Unbuilt entries past the built prefix ride after its lines as raw text.
-/// While they fit the reserve, more of them leave every line of the built prefix alone.
 #[test]
 fn the_unbuilt_tail_leaves_the_built_prefix_alone() {
     let budget = 16_384;
@@ -519,8 +474,6 @@ fn the_unbuilt_tail_leaves_the_built_prefix_alone() {
     assert_eq!(next.text[..prefix_lines], view.text[..prefix_lines]);
 }
 
-/// With the Tree module ready and the coding-agent preference left unset, a
-/// coding agent's appended prompt carries no workspace view.
 #[tokio::test]
 async fn an_unset_coding_agent_preference_adds_no_workspace_view() {
     let (pool, db_name) = setup_test_db().await;
@@ -544,8 +497,6 @@ async fn an_unset_coding_agent_preference_adds_no_workspace_view() {
     teardown_test_db(&db_name).await;
 }
 
-/// With the preference set to a positive value, the workspace view carries
-/// through to the coding agent's appended prompt.
 #[tokio::test]
 async fn a_positive_coding_agent_preference_adds_the_workspace_view() {
     let (pool, db_name) = setup_test_db().await;

@@ -31,7 +31,7 @@ As a **query filter**, "active" is the **union** of the `running` and `waiting_f
 A *trigger* a *plugin* does not own that relies on a file the plugin's update or uninstall removes. Usually one an agent made during the plugin's setup. Lucidos only warns: in the plugin panel, on its receipt, in one notification, and in each later fire. It never edits, pauses or deletes the trigger. The warning ends when the user edits the trigger or the file returns. See `system-knowhow/plugins/three-distribution-shapes.md` § "Affected triggers".
 
 ### Agent archive
-An agent archiving a *thread* itself, through the `threads` tool's `archive` action or `lucidos threads archive`. It reaches only its own thread and its own direct *child threads*. It runs the same *cascading archive* as the Archive button, so the same states refuse it. A *pinned thread* is the one difference: an agent is refused one (`thread_pinned`), and a pinned sub-thread stays open while the rest goes (ADR 0312). A child is archived at once.
+An agent archiving a *thread* itself, through the `threads` tool's `archive` action or `lucidos threads archive`. An agent has archive authority within its subtree, on the owner’s standing instruction, or with a matching permission. It runs the same *cascading archive* as the Archive button, so the same states refuse it. A *pinned thread* is the one difference: an agent is refused one (`thread_pinned`), and a pinned sub-thread stays open while the rest goes (ADR 0312). An eligible target other than the calling thread is archived at once.
 
 An agent's own thread is archived once its turn ends and it has settled, and a new message before then keeps it open. Lucidos never archives a thread by itself, not even after its change is applied (ADR 0310).
 
@@ -103,7 +103,7 @@ The iframe that renders an app's HTML/CSS/JS (from `data/apps/<id>/ui/`) in Luci
 ### API caller
 An external HTTP caller of `/api/v1/...` that did NOT identify as a known actor (`You`, `Lucidos Agent`, `Lucidos Engine`, `System`). It sends no `x-lucidos-device-id` (no browser session) and no `x-lucidos-agent-origin-token` (not a Lucidos-spawned subprocess). UI actor-chip label: "API caller", with a plug; the origin popover shows the User-Agent. The reserved label stops an anonymous mutating POST from impersonating the user as "You".
 
-The venv agent-origin shim (`crates/lucidos-engine/src/runtime/python.rs`) auto-forwards the agent-origin token on Python calls to the engine port. So a `run_python` subprocess that hand-rolls `urllib.request` lands as `Lucidos Agent`, not here. The shim is a `.pth`-loaded `_lucidos_agent_origin` module that survives a host `sitecustomize.py` such as Homebrew's.
+The venv agent-origin shim (`crates/lucidos-runtime/src/runtime/python.rs`) auto-forwards the agent-origin token on Python calls to the engine port. So a `run_python` subprocess that hand-rolls `urllib.request` lands as `Lucidos Agent`, not here. The shim is a `.pth`-loaded `_lucidos_agent_origin` module that survives a host `sitecustomize.py` such as Homebrew's.
 
 <!--gloss-artifact-start-->
 ### Artifact

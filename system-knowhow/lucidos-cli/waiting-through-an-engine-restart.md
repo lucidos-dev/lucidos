@@ -7,23 +7,26 @@ One part of `system-knowhow/lucidos-cli`, which lists every part.
 
 ## Waiting through an engine restart
 
-Engine requests retry refused or unreachable connections with exponential
-backoff, from 100 ms up to 1 second, for 30 seconds by default.
+Engine requests retry refused or unreachable connections and explicit boot
+rejections. The default window is 30 seconds, with exponential backoff
+from 100 ms up to 1 second.
 This lets script triggers and app scripts ride out a normal engine restart.
 Set `LUCIDOS_CLI_CONNECT_WAIT_SECS` to a nonnegative whole number of seconds
 to override the window. `0` disables retries; unset or invalid values use
 the default.
 
-Retries apply to every HTTP method, including mutations, only when a network
-error proves the connection was never established. HTTP error statuses, TLS
-failures, response timeouts and interrupted responses are never retried.
-Engine requests do not follow redirects or use protocol-level automatic retries.
-Streaming request bodies that cannot be cloned are sent only once.
+Retries apply to every HTTP method when the connection failed before sending
+or the engine returned a 503 with `x-lucidos-engine-booting: 1`.
+That response means the engine rejected the request before routing it.
+Other HTTP errors, TLS failures, response timeouts and interrupted responses
+end the attempt. Engine requests do not follow redirects or use protocol-level
+automatic retries. Streaming request bodies that cannot be cloned are sent only once.
 
 Connection and response deadlines remain specific to each command.
 An in-flight attempt can outlast the retry window; no new attempt starts after it.
 Best-effort build-slot announcements and Git diff refreshes do not retry.
-When the window expires, the existing connection error reports the actual elapsed time.
+When the window expires, the CLI reports the last boot rejection or connection error.
+A connection error reports the actual elapsed time.
 
 ## Never post to the engine API as the user, and never route around a tool
 
@@ -123,10 +126,22 @@ dev	Development	5173	healthy	on	user	/home/user/workspaces/dev
 ### `lucidos workspaces targets [--via <gateway>]`
 
 Print the source gateway's routing directory as JSON: local workspace names,
-outgoing gateway names, and available return routes. With `--via`, ask that
-routing gateway for its directory. Use the reported gateway id when labels are
-ambiguous. Discovery reveals no pairing credentials or workspace filesystem
-paths and changes no preferences.
+outgoing gateway names (`outgoing`), and available return routes (`via`). With
+`--via`, ask that routing gateway for its directory. Use the reported gateway id
+when labels are ambiguous. Discovery reveals no pairing credentials or workspace
+filesystem paths and changes no preferences.
+
+The reply also carries contract versions, so a mismatch takes one call to see.
+`workspace_client` at the top is this gateway's workspace-client contract
+(`min`, `max`, `capabilities`). Each `outgoing` entry has its `gateway_protocol`
+and either the `workspace_client` contract its health check reports, or a
+`workspace_client_error` saying why none was read. Two sides whose `min`..`max`
+ranges do not overlap cannot open each other's workspaces: update the older side.
+
+To start a thread on a workspace behind an outgoing pairing, pass
+`--to <workspace>@<pairing>` with no `--via`. `--via` names a return route
+from the `via` list. A `--via` naming an outgoing pairing is refused with the
+`--to` form to use instead.
 
 Routed commands keep the calling thread's source-engine environment. Do not
 point `LUCIDOS_API_BASE_URL` at another engine or copy the origin token there.

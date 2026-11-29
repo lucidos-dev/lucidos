@@ -1,15 +1,10 @@
-//! The ping plan at its margins, for point and distribution estimates, and
-//! under both caps.
-
 use super::*;
 use chrono::Duration;
 
 const MINUTE: f64 = 60.0;
 
-/// A Lucidos Agent prefill pings every 260 s.
 const EVERY: f64 = 260.0;
 
-/// A reread costs 25 pings on Opus.
 const CAP: f64 = 25.0;
 
 const SAFETY: f64 = CAP * EVERY;
@@ -22,8 +17,6 @@ fn after(secs: f64) -> DateTime<Utc> {
     wait_began() + Duration::milliseconds((secs * 1000.0).round() as i64)
 }
 
-/// An estimate stated `stated` seconds into the wait, of a wake `expected`
-/// seconds later, with `buckets` as `(minutes from the statement, odds)`.
 fn estimate(stated: f64, expected: f64, buckets: &[(f64, f64)]) -> WakeEstimate {
     let distribution: Vec<WakeBucket> = buckets
         .iter()
@@ -80,8 +73,6 @@ fn with_no_estimate_the_bare_reread_cap_applies() {
     );
 }
 
-/// The release thread: about 60 minutes plans to 75, about 17 pings of the
-/// 20 the saving margin allows. About 90 minutes plans nothing.
 #[test]
 fn a_point_estimate_plans_to_the_overrun_margin() {
     let hour = estimate(0.0, 60.0 * MINUTE, &[]);
@@ -98,7 +89,6 @@ fn a_point_estimate_plans_to_the_overrun_margin() {
     );
 }
 
-/// The plan pings at least once past a near wake.
 #[test]
 fn a_near_wake_gets_one_ping_past_it() {
     let near = estimate(0.0, 300.0, &[]);
@@ -109,8 +99,6 @@ fn a_near_wake_gets_one_ping_past_it() {
     );
 }
 
-/// The saving margin at its edge: a plan of exactly 80% of one reread runs,
-/// and one a second longer sends nothing.
 #[test]
 fn the_saving_margin_holds_at_its_edge() {
     let limit = PLAN_SPEND_SHARE * SAFETY;
@@ -127,8 +115,6 @@ fn the_saving_margin_holds_at_its_edge() {
     );
 }
 
-/// A plan looks forward from its statement: earlier pings are sunk. The
-/// safety cap still dates from the wait start.
 #[test]
 fn a_re_estimate_plans_forward_under_the_safety_cap() {
     assert_plan(
@@ -151,8 +137,6 @@ fn a_re_estimate_plans_forward_under_the_safety_cap() {
     );
 }
 
-/// A wake expected after the wait's timeout plans to the timeout, which wakes
-/// the thread anyway.
 #[test]
 fn a_wake_past_the_timeout_plans_to_the_timeout() {
     let timeout = 40.0 * MINUTE;
@@ -168,8 +152,6 @@ fn a_wake_past_the_timeout_plans_to_the_timeout() {
     );
 }
 
-/// Whatever the estimate, no plan pings past the timeout or the safety cap,
-/// and none spends past the saving margin from its statement.
 #[test]
 fn no_plan_passes_either_cap_or_the_saving_margin() {
     let timeout = 70.0 * MINUTE;
@@ -192,7 +174,6 @@ fn no_plan_passes_either_cap_or_the_saving_margin() {
     }
 }
 
-/// The decision's buckets, every one listed, most of the odds on one span.
 fn buckets(weights: &[(f64, f64)]) -> Vec<(f64, f64)> {
     [
         5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 240.0, 1440.0,
@@ -205,9 +186,6 @@ fn buckets(weights: &[(f64, f64)]) -> Vec<(f64, f64)> {
     .collect()
 }
 
-/// A distribution pings to the bucket end with the best expected saving.
-/// Here the 45-minute end covers every wake for the same pings as any later
-/// one, and the earlier tie wins.
 #[test]
 fn a_distribution_plans_the_best_expected_saving() {
     let wake = estimate(0.0, 25.0 * MINUTE, &buckets(&[(30.0, 0.9), (45.0, 0.1)]));
@@ -221,8 +199,6 @@ fn a_distribution_plans_the_best_expected_saving() {
     );
 }
 
-/// The release thread's odds as a distribution: most of them past an hour.
-/// No bucket end saves anything under the margins, so no pings go out.
 #[test]
 fn a_distribution_that_saves_nothing_sends_no_pings() {
     let wake = estimate(
@@ -237,7 +213,6 @@ fn a_distribution_that_saves_nothing_sends_no_pings() {
     );
 }
 
-/// A distribution with no weight reads as its point.
 #[test]
 fn a_weightless_distribution_reads_as_its_point() {
     let wake = estimate(0.0, 60.0 * MINUTE, &buckets(&[]));
@@ -256,12 +231,9 @@ fn the_uniform_helpers_hold_at_their_edges() {
     assert_eq!(uniform_cdf(10.0, 20.0, 25.0), 1.0);
     assert_eq!(uniform_capped_mean(10.0, 20.0, 5.0), 5.0);
     assert_eq!(uniform_capped_mean(10.0, 20.0, 30.0), 15.0);
-    // Half the wakes come by 15 (mean 12.5), and half are capped there.
     assert!((uniform_capped_mean(10.0, 20.0, 15.0) - 13.75).abs() < 1e-9);
 }
 
-/// The guard claims one re-estimate per estimate. A finished ask stays asked,
-/// and a newer estimate may ask again.
 #[test]
 fn the_re_estimate_guard_asks_once_per_estimate() {
     let guard = ReEstimates::default();

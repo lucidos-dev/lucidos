@@ -66,6 +66,7 @@ export function prefillNewChatDestination(
   threadId: string,
   picks: NewChatPicks,
   source?: string,
+  signal?: AbortSignal,
 ): Promise<void> | void {
   const agent = picks.coding_agent || undefined;
   const folder = picks.folder || undefined;
@@ -86,6 +87,7 @@ export function prefillNewChatDestination(
   if (folder === undefined) return aimDraft(threadId, backend, null);
 
   const settle = (resolution: FolderResolution): void => {
+    if (signal?.aborted) return;
     if ('problem' in resolution) {
       showToast(`Couldn't preselect folder "${folder}"${from}: ${resolution.problem}`, 'error');
     }

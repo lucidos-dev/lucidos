@@ -1,4 +1,4 @@
-//! A message's client event id is accepted once.
+//! INVARIANT: A message's client event id is accepted once.
 //!
 //! A client that loses the reply to `POST /api/v1/chat/stream` cannot tell
 //! whether its message arrived, so it may post the same body again. The handler
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-/// How long an accepted id is remembered. Long enough for a user to press
+/// INVARIANT: How long an accepted id is remembered. Long enough for a user to press
 /// Retry, and far longer than a coding-agent turn takes to record its message.
 const REMEMBERED_FOR: Duration = Duration::from_secs(15 * 60);
 
@@ -22,14 +22,16 @@ pub struct AcceptedMessages {
 }
 
 impl AcceptedMessages {
-    /// Record `event_id` as accepted. Returns false when it already was, so the
-    /// caller answers with the original ack instead of starting a turn.
+    pub fn contains(&self, event_id: Uuid) -> bool {
+        lock(&self.accepted_at)
+            .get(&event_id)
+            .is_some_and(|at| at.elapsed() < REMEMBERED_FOR)
+    }
+
     pub fn admit(&self, event_id: Uuid) -> bool {
         self.admit_at(event_id, Instant::now())
     }
 
-    /// Undo an admission whose request then failed before it started anything,
-    /// so the user's retry runs.
     pub fn forget(&self, event_id: Uuid) {
         lock(&self.accepted_at).remove(&event_id);
     }
@@ -45,7 +47,7 @@ impl AcceptedMessages {
     }
 }
 
-/// Is a message with this client event id already recorded? It counts as its
+/// INVARIANT: Is a message with this client event id already recorded? It counts as its
 /// own events row, or as a spawn request still in the Thread Queue. A queued
 /// request writes no row of its own until a slot frees, however long that is.
 pub async fn chat_event_id_is_recorded(
@@ -62,7 +64,6 @@ pub async fn chat_event_id_is_recorded(
     .await
 }
 
-/// A poisoned lock still holds a usable map: an entry is either present or not.
 fn lock(map: &Mutex<HashMap<Uuid, Instant>>) -> MutexGuard<'_, HashMap<Uuid, Instant>> {
     map.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -105,8 +106,6 @@ mod tests {
         assert!(accepted.admit_at(id, start + REMEMBERED_FOR));
     }
 
-    /// A message's own row, and a queued spawn request still waiting for a
-    /// slot, both count as recorded. An id neither holds does not.
     #[tokio::test]
     async fn a_recorded_or_queued_event_id_is_found_and_a_new_one_is_not() {
         use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};

@@ -1,15 +1,10 @@
-//! Background task that re-embeds memory_entries rows whose embedding_model
-//! does not match the currently configured model. Runs at startup; idempotent.
-
 use crate::memory::provider::EmbeddingProvider;
 use crate::memory::PgVectorIndex;
 use std::sync::Arc;
 
-/// Rows fetched and re-embedded per loop iteration. 32 is around the sweet spot
-/// for E5-small batch inference on CPU (plateau begins around 32-64).
 const BATCH_SIZE: i64 = 32;
 
-/// Each row UPDATE is auto-committed independently, so a mid-task crash leaves
+/// INVARIANT: Each row UPDATE is auto-committed independently, so a mid-task crash leaves
 /// a consistent partial state the next run picks up (stale rows keep the old id).
 pub async fn reembed_stale(
     index: &PgVectorIndex,
@@ -59,14 +54,11 @@ pub async fn reembed_stale(
 
         log_legacy!(@Memory, "Re-embed progress: {} / {}", updated, stale_count);
 
-        // Guard against an infinite loop when every row in a batch fails
-        // (e.g. dimension mismatch). The same rows would otherwise be re-fetched forever.
         if batch_updated == 0 {
             log_legacy!(@Memory, "Re-embed aborted: no rows in batch could be updated");
             break;
         }
 
-        // Pace the loop so other DB consumers aren't starved during startup.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
@@ -91,7 +83,6 @@ mod tests {
     use chrono::Utc;
     use uuid::Uuid;
 
-    /// Test embedder that returns a fixed vector and a configurable model id.
     struct StubEmbedder {
         id: String,
         vec: Vec<f32>,
@@ -190,8 +181,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// If every UPDATE in a batch fails (e.g. dimension mismatch), reembed_stale
-    /// must terminate rather than re-fetch the same rows forever.
     #[tokio::test]
     async fn test_reembed_terminates_when_all_updates_fail() {
         let (pool, db_name) = setup_test_db().await;
@@ -213,14 +202,11 @@ mod tests {
             .await
             .unwrap();
 
-        // New embedder returns 7-dim vectors → every UPDATE fails (column is vector(384)).
         let embedder: Arc<dyn EmbeddingProvider> = Arc::new(StubEmbedder {
             id: "new-model".to_string(),
             vec: vec![0.0; 7],
         });
 
-        // If the loop doesn't terminate this hangs the test; tokio::time::timeout
-        // bounds it so a regression is a clear failure rather than an infinite hang.
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             reembed_stale(&index, embedder),

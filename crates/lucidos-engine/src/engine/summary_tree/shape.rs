@@ -1,11 +1,8 @@
-//! Pure tree arithmetic: which nodes a log of `len` entries holds, and which
-//! may start now.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::NodeAddr;
 
-/// Every address a fully built tree over `len` entries holds. Which nodes
+/// INVARIANT: Every address a fully built tree over `len` entries holds. Which nodes
 /// exist is a function of `len` alone, which is what makes a rebuild land on
 /// the same shape (I1).
 pub(crate) fn complete_addresses(len: u64) -> Vec<NodeAddr> {
@@ -22,20 +19,18 @@ pub(crate) fn complete_addresses(len: u64) -> Vec<NodeAddr> {
     out
 }
 
-/// How many unbuilt leaves of a thread may build at once (OptChat §4).
 pub(crate) const LEAF_WINDOW: usize = 8;
 
-/// Whether a tree's leaves wait on the leaves before them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LeafOrder {
-    /// A thread leaf reads the summaries before it as context, so it starts
+    /// INVARIANT: A thread leaf reads the summaries before it as context, so it starts
     /// once fewer than [`LEAF_WINDOW`] leaves before it are unbuilt.
     Windowed,
-    /// A workspace leaf reads nothing of its own tree.
+    /// INVARIANT: A workspace leaf reads nothing of its own tree.
     Any,
 }
 
-/// The unbuilt nodes of a tree over `len` entries. The build loop keeps this
+/// INVARIANT: The unbuilt nodes of a tree over `len` entries. The build loop keeps this
 /// set current, so it never rescans the whole tree to find what may start.
 ///
 /// Merges are ordered by their end. The pump only looks at merges ending at or
@@ -74,23 +69,18 @@ impl Pending {
         }
     }
 
-    /// How many nodes are still unbuilt.
     pub(crate) fn remaining(&self) -> u64 {
         (self.leaves.len() + self.merges.len()) as u64
     }
 
-    /// Whether every node is built.
     pub(crate) fn is_done(&self) -> bool {
         self.leaves.is_empty() && self.merges.is_empty()
     }
 
-    /// The first leaf not built yet, or `len` when every leaf is.
     pub(crate) fn first_unbuilt_leaf(&self) -> u64 {
         self.leaves.first().copied().unwrap_or(self.len)
     }
 
-    /// [`super::fold::built_prefix_end`] without a scan: the prefix ends just
-    /// before the first end an unbuilt node has.
     pub(crate) fn built_prefix_end(&self) -> u64 {
         let leaf_end = self.leaves.first().map(|&i| i + 1);
         let merge_end = self.merges.first().map(|&(end, _)| end);
@@ -101,7 +91,7 @@ impl Pending {
             .map_or(self.len, |end| end - 1)
     }
 
-    /// Up to `room` nodes the compactor may start now (OptChat §4).
+    /// INVARIANT: Up to `room` nodes the compactor may start now (OptChat §4).
     ///
     /// In a tree whose leaves read the lines before them, only the first
     /// [`LEAF_WINDOW`] unbuilt leaves are eligible. A leaf's context stops at

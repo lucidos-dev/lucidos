@@ -85,6 +85,16 @@ describe('classifyPreviewLink', () => {
     expect(classifyPreviewLink('#a%20b', ctx())).toEqual({ kind: 'fragment', id: 'a b' });
   });
 
+  it('uses the declared base before the artifact folder', () => {
+    expect(classifyPreviewLink('guide.html', ctx({ documentBase: 'https://example.com/docs/' })))
+      .toEqual({ kind: 'external', url: 'https://example.com/docs/guide.html' });
+  });
+
+  it('keeps a nested data directory when a declared base points into the data mount', () => {
+    expect(classifyPreviewLink('guide.html', ctx({ documentBase: 'https://localhost:5251/myws/data/reports/data/' })))
+      .toEqual({ kind: 'file', path: 'reports/data/guide.html' });
+  });
+
   it('routes a workspace-qualified thread: link', () => {
     expect(classifyPreviewLink(`thread:dev/${TID}`, ctx())).toEqual({
       kind: 'thread',

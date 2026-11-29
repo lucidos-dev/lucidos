@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
 import { readFileSync, readdirSync } from 'node:fs';
 // @ts-expect-error: same
@@ -20,6 +20,8 @@ vi.mock('./tauri', () => ({ showWorkspaceInNativeWindow }));
 
 const openNewTab = vi.hoisted(() => vi.fn(() => true));
 vi.mock('./newTab', () => ({ openNewTab }));
+
+const setSessionItem = vi.fn();
 
 const openWorkspace = vi.hoisted(() => vi.fn());
 vi.mock('../api/client/control', () => ({ openWorkspace }));
@@ -74,7 +76,11 @@ beforeEach(() => {
   openNewTab.mockClear();
   openNewTab.mockReturnValue(true);
   openWorkspace.mockClear();
+  setSessionItem.mockClear();
+  vi.stubGlobal('sessionStorage', { setItem: setSessionItem });
 });
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe('the default mode', () => {
   it('is a separate window on the desktop client and a switch everywhere else', () => {
@@ -215,6 +221,18 @@ describe('the path and the tab name', () => {
 });
 
 describe('opening in place', () => {
+  it('marks the destination quiet before replacing the document', async () => {
+    await openWorkspaceIn('in-place', 'work');
+    expect(setSessionItem).toHaveBeenCalledExactlyOnceWith('ws:work:lucidos-splash-quiet', '1');
+    expect(setSessionItem).toHaveBeenCalledBefore(openWorkspace);
+  });
+
+  it('leaves the splash flag alone on remote routes', async () => {
+    await openWorkspaceIn('in-place', 'work@peer');
+    expect(setSessionItem).not.toHaveBeenCalled();
+    expect(openWorkspace).toHaveBeenCalledWith('work@peer', undefined);
+  });
+
   it('replaces this document, on every client', async () => {
     await openWorkspaceIn('in-place', 'work');
     expect(openWorkspace).toHaveBeenCalledWith('work', undefined);
@@ -233,6 +251,7 @@ describe('opening separately', () => {
   it('opens a NAMED tab in a browser and never touches the shell', async () => {
     await openWorkspaceIn('separate', 'work');
     expect(openNewTab).toHaveBeenCalledWith('/work/', 'lucidos-ws-work');
+    expect(setSessionItem).not.toHaveBeenCalled();
     expect(showWorkspaceInNativeWindow).not.toHaveBeenCalled();
     expect(openWorkspace).not.toHaveBeenCalled();
   });
@@ -241,6 +260,7 @@ describe('opening separately', () => {
     tauri();
     await openWorkspaceIn('separate', 'work');
     expect(showWorkspaceInNativeWindow).toHaveBeenCalledWith('work', undefined);
+    expect(setSessionItem).not.toHaveBeenCalled();
     expect(openNewTab).not.toHaveBeenCalled();
     expect(openWorkspace).not.toHaveBeenCalled();
   });

@@ -48,6 +48,18 @@ describe('WidgetFrame', () => {
     expect(frames()).toHaveLength(1);
   });
 
+  it('reports an unknown position until the observer for changed visibility answers', () => {
+    const onFrameState = vi.fn();
+    const mount = (visible: boolean) => act(() => {
+      render(<WidgetFrame appId="fare-grid" reveal="on-load" place="inline" size="medium" visible={visible} onFrameState={onFrameState} />, host);
+    });
+    mount(false);
+    expect(onFrameState).toHaveBeenLastCalledWith('off-screen');
+    onFrameState.mockClear();
+    mount(true);
+    expect(onFrameState.mock.calls).toEqual([['unknown'], ['off-screen']]);
+  });
+
   describe('off screen', () => {
     beforeEach(() => { vi.useFakeTimers(); });
     afterEach(() => { vi.useRealTimers(); });

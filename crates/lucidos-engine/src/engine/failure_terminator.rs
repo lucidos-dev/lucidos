@@ -1,8 +1,6 @@
-//! Persist the anchored terminator for a failed turn.
-
 use uuid::Uuid;
 
-/// The failure sibling of `ensure_terminator_emitted`, sharing its gate.
+/// INVARIANT: The failure sibling of `ensure_terminator_emitted`, sharing its gate.
 /// Emits an ANCHORED `ResponseFailed` unless a terminator already landed for
 /// `request_event_id`.
 ///
@@ -33,9 +31,6 @@ pub async fn ensure_failure_terminator_emitted(
     .await;
 }
 
-/// [`ensure_agent_failure_terminator_emitted`] for the error a coding-agent run
-/// returned. A run parked on the owner's card is waiting, not failed, so it
-/// gets no terminator: the card holds the turn.
 pub async fn ensure_run_failure_terminator_emitted(
     bus: &crate::engine::event_bus::EventBus,
     pool: &sqlx::PgPool,
@@ -59,8 +54,6 @@ pub async fn ensure_run_failure_terminator_emitted(
     .await;
 }
 
-/// [`ensure_failure_terminator_emitted`] for a failure that is a coding agent's
-/// own exit, which the card reads from `agent_exit`.
 async fn ensure_agent_failure_terminator_emitted(
     bus: &crate::engine::event_bus::EventBus,
     pool: &sqlx::PgPool,

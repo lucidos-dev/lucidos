@@ -52,18 +52,19 @@ export async function getWorkspaceLabel(): Promise<string | null> {
 }
 
 export const SUBMIT_CHAT_TIMEOUT_MS = 20_000;
+const FIRST_MESSAGE_TIMEOUT_MS = 70_000;
 
 export interface ChatSubmitAck {
   event_id: string;
   compose?: ComposeReportWire;
 }
 
-export async function submitChat(body: ChatRequestBody): Promise<ChatSubmitAck> {
+export async function submitChat(body: ChatRequestBody, firstMessage = Boolean(body.new_thread)): Promise<ChatSubmitAck> {
   const res = await mutatingFetch(`${API}/chat/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    timeoutMs: SUBMIT_CHAT_TIMEOUT_MS,
+    timeoutMs: firstMessage ? FIRST_MESSAGE_TIMEOUT_MS : SUBMIT_CHAT_TIMEOUT_MS,
   });
   await throwIfNotOk(res);
   return res.json();

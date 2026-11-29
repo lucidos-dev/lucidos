@@ -148,22 +148,8 @@ descendants() { # <pid>
     ps -axo pid=,ppid= 2>/dev/null | proc_tree_walk "$1"
 }
 
-# The paths the branch changes against main, committed or not, which is what
-# suite selection reads.
 branch_paths() {
-    local marker overlap
-    if [ -n "${HS_MAIN_CHECK_COVERED:-}" ] &&
-        [[ "$(git -C "$ROOT" symbolic-ref --quiet --short HEAD)" == lane/* ]] &&
-        git -C "$ROOT" diff --quiet HEAD -- &&
-        [ "$("${HS_LUCIDOS_CMD:-lucidos}" hardened tier 2>/dev/null)" = full ] &&
-        marker=$("${HS_LUCIDOS_CMD:-lucidos}" hardened sha 2>/dev/null) &&
-        overlap=$(cd "$ROOT" && "$SCRIPT_DIR/harden-scope.sh" --lane-suite-paths "$marker"); then
-        printf '%s\n' "$overlap"
-        git -C "$ROOT" ls-files -o --exclude-standard
-        return
-    fi
-    git -C "$ROOT" diff --no-renames --name-only "$(git -C "$ROOT" merge-base main HEAD)" --
-    git -C "$ROOT" ls-files -o --exclude-standard
+    hs_branch_paths "$ROOT" "$SCRIPT_DIR/harden-scope.sh"
 }
 
 # The tier this branch runs. No engine to ask and no HARDEN_TIER is the full
@@ -206,7 +192,10 @@ retry_round() { [ -f "$STATE/retry" ]; }
 
 selected_suites() {
     cat "$STATE/suites" 2>/dev/null
-    if [ "$(cat "$STATE/mode" 2>/dev/null)" = early ] && ! retry_round && grep -q -x engine "$STATE/suites" 2>/dev/null; then
+    if [ "$(cat "$STATE/mode" 2>/dev/null)" = early ] && ! retry_round \
+        && { grep -q -x engine "$STATE/suites" 2>/dev/null \
+            || { grep -q -x agents "$STATE/suites" 2>/dev/null \
+                && hs_reach_has "$(hs_state_reach "$STATE" 2>/dev/null)" lucidos-runtime; }; }; then
         grep -q -x driver "$STATE/suites" || echo driver
     fi
 }

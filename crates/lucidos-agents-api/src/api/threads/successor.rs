@@ -93,7 +93,7 @@ pub(in crate::api) async fn thread_context(
         .await
         .map_err(ApiError::db)?;
     let implementer = if is_coding_agent {
-        Some(thread_implementer(&state, thread_id, coding_agent.as_deref()).await?)
+        Some(thread_implementer(&state.engine, thread_id, coding_agent.as_deref()).await?)
     } else {
         None
     };
@@ -222,7 +222,14 @@ pub(in crate::api) struct CheckpointRequest {
 }
 
 async fn floor_rungs(state: &AppState, thread_id: Uuid) -> Result<FloorRungs, ApiError> {
-    let surface = state.engine.thread_coding_agent(thread_id).await.into();
+    let surface = crate::runtime::intelligence_ladder::LadderSurface::try_from(
+        state
+            .engine
+            .thread_coding_agent(thread_id)
+            .await
+            .map_err(ApiError::db)?,
+    )
+    .map_err(ApiError::bad_request)?;
     let ladder =
         intelligence_ladder::load(&state.pool, &state.engine.model_routes(), surface).await;
     let thread = match state
@@ -300,7 +307,9 @@ pub(in crate::api) async fn record_handoff_checkpoint(
         .map_err(ApiError::db)?;
     Ok(Json(ThreadContextResponse {
         context,
-        implementer: Some(thread_implementer(&state, thread_id, coding_agent.as_deref()).await?),
+        implementer: Some(
+            thread_implementer(&state.engine, thread_id, coding_agent.as_deref()).await?,
+        ),
         card: None,
         handoff: Some(verdict),
         ceiling_handoff: None,
@@ -308,19 +317,18 @@ pub(in crate::api) async fn record_handoff_checkpoint(
 }
 
 async fn thread_implementer(
-    state: &AppState,
+    engine: &crate::engine::LucidosEngine,
     thread_id: Uuid,
     coding_agent: Option<&str>,
 ) -> Result<Implementer, ApiError> {
-    let (model, reasoning_effort) = state
-        .engine
+    let coding_agent =
+        crate::runtime::CodingAgent::parse_stored(coding_agent).map_err(ApiError::bad_request)?;
+    let (model, reasoning_effort) = engine
         .cc_thread_runs_on(thread_id)
         .await
         .map_err(ApiError::db)?;
     Ok(Implementer {
-        coding_agent: coding_agent
-            .map(crate::runtime::CodingAgent::parse)
-            .unwrap_or(crate::runtime::CodingAgent::ClaudeCode),
+        coding_agent,
         model,
         reasoning_effort,
     })
@@ -583,11 +591,21 @@ pub(in crate::api) async fn continue_in_successor(
         by: actor.clone(),
     });
     let (thread, _) = hand_off_candidate(&state, thread_id, true).await?;
-    resolve_implementer(
-        &thread_implementer(&state, thread_id, thread.coding_agent.as_deref()).await?,
+    let implementer = resolve_implementer(
+        &thread_implementer(&state.engine, thread_id, thread.coding_agent.as_deref()).await?,
         &request.implementer,
     )
     .map_err(|e| refusal(StatusCode::BAD_REQUEST, "implementer-not-offered", e))?;
+    state
+        .engine
+        .coding_agent_runtime(implementer.coding_agent)
+        .map_err(|error| {
+            refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runtime-unavailable",
+                error,
+            )
+        })?;
     let blocking_policy =
         crate::engine::agent_session::blocking_policy(&state.pool, thread_id).await;
     let path = HandoffPath::of(
@@ -691,14 +709,24 @@ async fn hand_off(
     let (thread, title) =
         hand_off_candidate(state, thread_id, matches!(opening, Opening::Brief { .. })).await?;
     let implementer = resolve_implementer(
-        &thread_implementer(state, thread_id, thread.coding_agent.as_deref()).await?,
+        &thread_implementer(&state.engine, thread_id, thread.coding_agent.as_deref()).await?,
         &requested,
     )
     .map_err(|e| refusal(StatusCode::BAD_REQUEST, "implementer-not-offered", e))?;
+    engine
+        .coding_agent_runtime(implementer.coding_agent)
+        .map_err(|error| {
+            refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runtime-unavailable",
+                error,
+            )
+        })?;
     if from_agent && picked_by_agent {
         crate::api::intelligence_ladder::refuse_off_ladder(
             state,
-            implementer.coding_agent.into(),
+            crate::runtime::intelligence_ladder::LadderSurface::try_from(implementer.coding_agent)
+                .map_err(ApiError::bad_request)?,
             implementer.model.as_deref(),
             implementer.reasoning_effort.as_deref(),
         )
@@ -783,4 +811,27 @@ async fn hand_off(
         implementer,
         starts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::CodingAgent;
+
+    #[tokio::test]
+    async fn pi_next_is_not_a_successor_implementer() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let thread_id = Uuid::new_v4();
+
+        let legacy = thread_implementer(&engine, thread_id, None).await.unwrap();
+        assert_eq!(legacy.coding_agent, CodingAgent::ClaudeCode);
+        assert!(thread_implementer(&engine, thread_id, Some("pi-next"))
+            .await
+            .is_err());
+
+        drop(engine);
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
 }

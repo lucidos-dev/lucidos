@@ -19,6 +19,7 @@ pub(crate) impl LucidosEngine {
         caller_title: Option<&str>,
         route: crate::core::ResolvedModelSelection,
         origin: Option<MessageOrigin>,
+        hook_args: crate::core::event_hooks::HookArgs,
     ) -> Result<(Uuid, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
         let caller_title = super::spawn_naming(caller_title, prompt).caller_title;
 
@@ -57,6 +58,7 @@ pub(crate) impl LucidosEngine {
                         None,
                         crate::engine::FollowUpUrgency::Normal,
                         None,
+                        Some(&hook_args),
                     )
                     .await
                 {

@@ -4,8 +4,6 @@ use crate::test_support::{
     flood_past_bus_capacity, seed_chat_thread, seed_thread_event, setup_test_db, teardown_test_db,
 };
 
-/// I9. A lag that drops a thread's archive still ends that thread's waits, so
-/// none stays live behind the archive for the rescan to deliver.
 #[tokio::test]
 async fn a_lag_that_drops_an_archive_still_ends_the_threads_waits() {
     let (pool, db) = setup_test_db().await;
@@ -34,8 +32,6 @@ async fn a_lag_that_drops_an_archive_still_ends_the_threads_waits() {
     teardown_test_db(&db).await;
 }
 
-/// A live discard ends its thread's waits, and every live frame, that one
-/// included, is still offered to the waits.
 #[tokio::test]
 async fn a_live_discard_ends_the_threads_waits_and_is_offered() {
     let (pool, db) = setup_test_db().await;
@@ -88,8 +84,6 @@ fn sweeps_keep_their_period_and_never_run_back_to_back() {
     assert_eq!(sweep_pause(DEADLINE_SWEEP_INTERVAL * 2), MIN_SWEEP_GAP);
 }
 
-/// The live gate and the replay read the same list, so every event that ends a
-/// thread's waits must be on it.
 #[test]
 fn the_dispatcher_replays_every_event_that_ends_a_threads_waits() {
     let ending = [

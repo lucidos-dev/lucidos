@@ -1,6 +1,6 @@
 import { SETTINGS_SYSTEM_SUBPANEL_ITEMS } from '../../store/store';
 import { openSettingsSubview } from '../../store/actions/menu';
-import { systemPageBadge } from '../../store/systemAttentionBadge';
+import { settingsRowBadge } from '../../store/systemAttentionBadge';
 import { SettingsNavRow } from './SettingsNavRow';
 
 export function SystemSubmenu() {
@@ -10,7 +10,7 @@ export function SystemSubmenu() {
         <SettingsNavRow
           key={key}
           label={label}
-          badge={systemPageBadge(key)}
+          badge={settingsRowBadge(key)}
           onClick={() => openSettingsSubview(key)}
         />
       ))}

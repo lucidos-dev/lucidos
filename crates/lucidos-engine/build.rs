@@ -9,9 +9,6 @@ use build_paths::{git_output, head_trigger_paths, manifest_dir, ENGINE_CRATE_INP
 mod engine_crate_paths;
 use engine_crate_paths::{engine_crates, ENGINE_INVENTORY_INPUTS};
 
-/// Auto-bump CalVer version (YYYY.MM.DD.patch) at build time.
-/// Only bumps when the git HEAD has changed AND engine source files differ
-/// since the last bump. Uses a local stamp file (gitignored) to track state.
 fn main() {
     let manifest_dir = manifest_dir();
     let manifest_dir = manifest_dir.as_path();
@@ -19,21 +16,20 @@ fn main() {
     let version_file = manifest_dir.join("VERSION");
     let stamp_file = manifest_dir.join(".version_stamp");
 
-    // CalVer compares commits. Watching worktree sources here would let
+    // INVARIANT: CalVer compares commits. Watching worktree sources here would let
     // an edit in an upstream crate invalidate the library below it.
     println!("cargo:rerun-if-changed=../../Cargo.lock");
     for path in head_trigger_paths(project_root) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
-    // The engine executable embeds VERSION. Generate it before returning even
+    // INVARIANT: The engine executable embeds VERSION. Generate it before returning even
     // when git is unavailable, as can happen in the Linux packaging container.
     if !version_file.exists() {
         let fallback = format!("{}.0\n", chrono_date_today());
         fs::write(&version_file, &fallback).expect("Failed to create default VERSION");
     }
 
-    // Get current git HEAD commit
     let current_head = match git_output(project_root, &["rev-parse", "HEAD"]) {
         Some(h) => h,
         None => {
@@ -41,24 +37,19 @@ fn main() {
         }
     };
 
-    // Read last-bumped commit hash
     let last_bumped = fs::read_to_string(&stamp_file).unwrap_or_default();
     let last_bumped = last_bumped.trim().to_string();
 
-    // Same commit → no bump needed
     if current_head == last_bumped {
         return;
     }
 
-    // First build in this checkout — stamp file is gitignored so it won't
-    // exist. Just record HEAD without bumping VERSION.
     if last_bumped.is_empty() {
         fs::write(&stamp_file, &current_head).expect("Failed to write version stamp");
         return;
     }
 
     if !has_source_changes_between(&last_bumped, &current_head, project_root) {
-        // Source unchanged — just update stamp
         fs::write(&stamp_file, &current_head).expect("Failed to write version stamp");
         return;
     }
@@ -80,7 +71,6 @@ fn main() {
     fs::write(&stamp_file, &current_head).expect("Failed to write version stamp");
 }
 
-/// Check if engine source files changed between two commits.
 fn has_source_changes_between(old_commit: &str, new_commit: &str, project_root: &Path) -> bool {
     let output = Command::new("git")
         .args([
@@ -105,7 +95,7 @@ fn has_source_changes_between(old_commit: &str, new_commit: &str, project_root: 
             let changes = String::from_utf8_lossy(&o.stdout);
             changes.trim().lines().any(|l| !l.is_empty())
         }
-        _ => true, // If git fails (e.g., force-pushed away old commit), bump to be safe
+        _ => true,
     }
 }
 

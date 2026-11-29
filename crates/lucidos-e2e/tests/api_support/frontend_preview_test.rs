@@ -16,7 +16,7 @@ async fn a_workspace_with_no_preview_says_so_and_offers_nothing_to_open() {
         .expect("Invalid JSON");
 
     assert_eq!(body["running"], false);
-    for absent in ["port", "thread_id", "url", "worktree", "started_at"] {
+    for absent in ["path", "port", "thread_id", "url", "worktree", "started_at"] {
         assert!(
             body.get(absent).is_none(),
             "a stopped preview must not report `{absent}`, got {body}"

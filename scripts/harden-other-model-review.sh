@@ -1,9 +1,10 @@
 #!/bin/bash
 # The other-model review `/harden` launches in Phase 1 and joins in Phase 3.
-# The reviewer is always the model family other than the hardening backend:
+# The reviewer is always a model family other than the hardening backend:
 # Codex reviews a Claude Code run, Claude reviews a Codex run (ADR 0558).
+# Claude reviews a Pi run, or Codex where no Claude CLI is installed (ADR 0831).
 #
-#   ./scripts/harden-other-model-review.sh decide --hardened-by <claude-code|codex>
+#   ./scripts/harden-other-model-review.sh decide --hardened-by <claude-code|codex|pi>
 #       [--docs-only] [--scope FULL|INCREMENTAL|MERGE_ONLY]
 #       [--other-model-base <sha>] [--fix-lines <n>]
 #   ./scripts/harden-other-model-review.sh task-timeout

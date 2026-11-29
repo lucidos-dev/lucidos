@@ -1,19 +1,6 @@
-//! Tests for the resume-path worktree-validity guards
-//! ([`super::is_live_worktree_at`] / [`super::clear_stranded_worktree_dir`]).
-//!
-//! Regression background: a resumed Claude Code session must never run in a
-//! *stranded* directory — present on disk but not a live linked worktree — that
-//! git resolves to the enclosing workspace data repo (`.lucidos/worktrees/*`
-//! sits inside it). That was the "worktree torn down" failure: a cleanup
-//! reclaimed the tree, a resume landed in the leftover dir, and git operated on
-//! the data repo. `is_live_worktree_at` is the reuse gate; on a miss the spawn
-//! path clears the residue and recreates.
-
 use super::common::make_test_repo;
 use super::*;
 
-/// Read a linked worktree's admin dir (`<repo>/.git/worktrees/<name>`) from its
-/// `.git` gitlink file and delete it — the way the cleanup bug strands a tree.
 async fn strand(wt: &std::path::Path) {
     let dotgit = tokio::fs::read_to_string(wt.join(".git"))
         .await
@@ -51,8 +38,6 @@ async fn is_live_worktree_at_true_for_real_worktree() {
     );
 }
 
-/// Commit a `.gitattributes` routing every file through a smudge filter that
-/// always fails, so any checkout in a new worktree of `repo` fails.
 async fn break_checkout(repo: &std::path::Path) {
     tokio::fs::write(repo.join(".gitattributes"), "* filter=boom\n")
         .await
@@ -129,11 +114,6 @@ async fn is_live_worktree_at_false_for_plain_dir_outside_any_repo() {
 
 #[tokio::test]
 async fn is_live_worktree_at_false_for_dir_inside_enclosing_repo() {
-    // The exact incident shape: a directory that physically sits *inside* a git
-    // repo (as `.lucidos/worktrees/*` sits inside the workspace data repo) but
-    // is not itself a worktree. git resolves `--show-toplevel` UP to the
-    // enclosing repo, so the guard must reject it — otherwise a resumed session
-    // would run against that repo.
     let (_tmp, repo) = make_test_repo().await;
     let inside = repo.join("nested-dir");
     tokio::fs::create_dir_all(&inside).await.unwrap();
@@ -171,8 +151,6 @@ async fn is_live_worktree_at_false_for_stranded_admin_dir() {
 
 #[tokio::test]
 async fn clear_stranded_worktree_dir_removes_residue_and_allows_readd() {
-    // A stranded dir occupies the target path; clearing it must let a fresh
-    // `worktree_add` succeed at the same path — the spawn self-heal.
     let (_tmp, repo) = make_test_repo().await;
     let wt_base = tempfile::tempdir().unwrap();
     let wt = wt_base.path().join("thread-heal");
@@ -204,10 +182,6 @@ async fn clear_stranded_worktree_dir_removes_residue_and_allows_readd() {
 
 #[tokio::test]
 async fn clear_stranded_worktree_dir_removes_leftover_nested_in_enclosing_repo() {
-    // The exact incident shape: a leftover directory inside the workspace data
-    // repo (`<repo>/.lucidos/worktrees/thread-*`) that is not a worktree.
-    // `git rev-parse --show-toplevel` resolves UP to the enclosing repo, which
-    // is positive stranding evidence — clear must remove the residue.
     let (_tmp, repo) = make_test_repo().await;
     let inside = repo.join(".lucidos").join("worktrees").join("thread-x");
     tokio::fs::create_dir_all(&inside).await.unwrap();
@@ -228,11 +202,6 @@ async fn clear_stranded_worktree_dir_removes_leftover_nested_in_enclosing_repo()
 
 #[tokio::test]
 async fn clear_stranded_worktree_dir_refuses_a_live_worktree() {
-    // Safety: even if clear is ever called on a path that is actually a live
-    // worktree (e.g. the upstream liveness probe false-negatived on a transient
-    // git hiccup), it must touch NOTHING — not `git worktree remove --force`
-    // (which would discard a dirty tree), not `remove_dir_all`. The positive-
-    // stranding-evidence gate must precede both.
     let (_tmp, repo) = make_test_repo().await;
     let wt_base = tempfile::tempdir().unwrap();
     let wt = wt_base.path().join("thread-live-keep");
@@ -262,15 +231,12 @@ async fn clear_stranded_worktree_dir_refuses_a_live_worktree() {
 
 #[tokio::test]
 async fn clear_stranded_worktree_dir_never_deletes_the_branch() {
-    // Clearing residue must never touch branch refs — committed work lives on
-    // the branch and survives in the main repo even after the tree is gone.
     let (_tmp, repo) = make_test_repo().await;
     let wt_base = tempfile::tempdir().unwrap();
     let wt = wt_base.path().join("thread-keepbranch");
     worktree_add(&repo, &wt, &["-b", "claude-code/keepbranch"])
         .await
         .unwrap();
-    // Put a commit on the branch so it carries real work.
     tokio::fs::write(wt.join("work.txt"), b"committed")
         .await
         .unwrap();
@@ -399,9 +365,6 @@ async fn commit_in_worktree(
         .unwrap()
 }
 
-/// UA-2327. The worktree's own `core.hooksPath` override reads back as the
-/// effective value. A reinstall then kept chaining to `.git/hooks` after the
-/// repo set its own hooks dir.
 #[tokio::test]
 async fn reinstall_follows_the_repos_hooks_path_not_the_worktree_override() {
     let (_tmp, repo) = make_test_repo().await;
@@ -430,9 +393,6 @@ async fn reinstall_follows_the_repos_hooks_path_not_the_worktree_override() {
     );
 }
 
-/// A relative `core.hooksPath` resolves against the worktree root, as git does.
-/// Every hook keeps its arguments, stdin and exit status, and post-commit runs
-/// both the Diff refresh and the repo's own hook.
 #[tokio::test]
 async fn a_relative_repo_hooks_path_runs_every_hook_with_args_and_stdin() {
     let (_tmp, repo) = make_test_repo().await;
@@ -471,7 +431,6 @@ async fn a_relative_repo_hooks_path_runs_every_hook_with_args_and_stdin() {
             log("pre-push")
         ),
     );
-    // A fake `lucidos` on PATH records that the Diff refresh ran.
     let bin = wt_base.path().join("bin");
     write_test_hook(
         &bin,
@@ -533,8 +492,6 @@ async fn a_relative_repo_hooks_path_runs_every_hook_with_args_and_stdin() {
     );
 }
 
-/// git runs no hooks under an empty `core.hooksPath`, so the worktree forwards
-/// to none. The Diff refresh still installs.
 #[tokio::test]
 async fn an_empty_repo_hooks_path_forwards_no_hooks() {
     let (_tmp, repo) = make_test_repo().await;
@@ -589,9 +546,6 @@ async fn an_absolute_repo_hooks_path_failing_pre_commit_blocks_the_commit() {
     );
 }
 
-/// The worktree-local hooks dir replaces the repo's. It once held only
-/// `post-commit`, so a repo's failing `pre-commit` (a secret scanner) no longer
-/// blocked an agent's commit.
 #[tokio::test]
 async fn install_coding_agent_diff_hook_keeps_the_repos_pre_commit_gate() {
     let (_tmp, repo) = make_test_repo().await;
@@ -636,8 +590,6 @@ async fn install_coding_agent_diff_hook_keeps_the_repos_pre_commit_gate() {
         String::from_utf8_lossy(&commit.stderr)
     );
 
-    // The engine's own auto-commit runs outside a session and never ran the
-    // repo's hooks, so a hook cannot refuse an Apply.
     let empty_env = std::ffi::OsStr::new("");
     let commit = git_cmd_env(
         &["commit", "-m", "engine auto-commit"],
@@ -653,9 +605,6 @@ async fn install_coding_agent_diff_hook_keeps_the_repos_pre_commit_gate() {
     );
 }
 
-/// git expands a leading `~/` in `core.hooksPath` before it runs a hook. Read
-/// raw, the engine forwarded to `<worktree>/~/...`, so the repo's hooks were
-/// skipped with no sign.
 #[tokio::test]
 async fn install_coding_agent_diff_hook_forwards_to_a_home_relative_hooks_path() {
     let (_tmp, repo) = make_test_repo().await;

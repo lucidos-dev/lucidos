@@ -1,13 +1,3 @@
-//! Question-lifecycle primitives shared by every `AskUserQuestion` channel:
-//! CC's PreToolUse hook (`lucidos-cli ask-user-question-hook`, served by
-//! `api::internal::ask_user_question`), Codex's `ask_user_question` MCP tool
-//! (`lucidos mcp-permission-server`, same endpoint), and the chat agent's
-//! `ask_user_question` tool
-//! (`engine::agentic_loop_special_tool::handle_chat_ask_user_question`).
-//! All flow through `walk_question_batch` here; all resolve via
-//! `answer_pending_question` here. The HTTP / tool layers stay thin — they
-//! only translate the outcome into their respective wire shapes.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -21,29 +11,12 @@ use crate::engine::thread_events::{
 };
 use crate::engine::{AgentSession, LucidosEngine, QuietPick};
 
-/// Outcome of answering a pending question. Maps to HTTP status codes in the API layer.
 #[derive(Debug)]
 pub enum AnswerResult {
-    /// Answer persisted; any waiting hook has been notified. The Claude Code subprocess
-    /// is already alive and continuing in its existing session.
     Resumed,
-    /// No matching `UserQuestionAsked` for this `tool_use_id`, or already answered.
     Conflict(String),
 }
 
-/// Resolve any pending `UserQuestionAsked` for `thread_id` as `Canceled` so the
-/// QuestionCard renders a "Canceled" badge instead of leaving stale answer
-/// buttons. No-op when there's no pending question. Conflicts (rare race where
-/// the user answered between lookup and emit) are logged and swallowed —
-/// callers should not fail because of them.
-///
-/// Returns `true` when a pending question was actually cancel-stamped (a
-/// `UserQuestionAnswered(Canceled)` was emitted). The cancel/stop handlers fold
-/// this into their `{"canceled": bool}` response so a Stop that only had a
-/// question card to resolve still reports that it did something — the client
-/// then keeps its optimistic state (the card resolution is the incoming event)
-/// rather than treating the click as a stale no-op. A `Conflict` (already
-/// answered) reports `false`: nothing new was emitted.
 pub async fn resolve_pending_question_as_canceled(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -60,7 +33,7 @@ pub async fn resolve_pending_question_as_canceled(
     .await
 }
 
-/// Resolve any pending `UserQuestionAsked` for `thread_id` as `Superseded`,
+/// INVARIANT: Resolve any pending `UserQuestionAsked` for `thread_id` as `Superseded`,
 /// because a follow-up arrived that could not be its answer. Same
 /// swallow-the-conflict contract as [`resolve_pending_question_as_canceled`].
 ///
@@ -95,9 +68,6 @@ pub async fn resolve_pending_question_as_superseded(
     .await
 }
 
-/// Shared body of the two resolve-the-dangling-card helpers. `label` names the
-/// caller in the conflict log, which is the only thing that differs beyond the
-/// kind itself.
 async fn resolve_pending_question_as(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -106,7 +76,7 @@ async fn resolve_pending_question_as(
     actor: Option<MessageOrigin>,
     label: &str,
 ) -> bool {
-    // Retire the queued agent cards first, so the open card's close cannot
+    // INVARIANT: Retire the queued agent cards first, so the open card's close cannot
     // let the card queue post one.
     let mut resolved = false;
     for tool_use_id in waiting_queued_agent_cards(engine.pool(), thread_id).await {
@@ -140,8 +110,6 @@ async fn resolve_card_as(
     }
 }
 
-/// Every *queued card* on `thread_id` that parks an agent call and was never
-/// posted. A queued engine card is left alone: it waits for the owner.
 async fn waiting_queued_agent_cards(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec<String> {
     static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
@@ -162,7 +130,6 @@ async fn waiting_queued_agent_cards(pool: &sqlx::PgPool, thread_id: Uuid) -> Vec
         })
 }
 
-/// The newest unanswered card on `$1`, narrowed by `filter`.
 fn pending_question_sql(filter: &str) -> String {
     format!(
         "SELECT q.payload->>'tool_use_id' \
@@ -178,7 +145,6 @@ fn pending_question_sql(filter: &str) -> String {
 static PENDING_QUESTION_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| pending_question_sql(""));
 
-/// A permission request the engine raised itself stays open past a follow-up.
 static SUPERSEDABLE_QUESTION_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     pending_question_sql(&format!("AND NOT {}", engine_raised_card_sql("q")))
 });
@@ -211,7 +177,7 @@ fn unwrap_tool_use_id_row(
     match result {
         Ok(row) => row.map(|(t,)| t).filter(|t| !t.is_empty()),
         Err(e) => {
-            // Don't silently treat a DB outage as "no pending question" —
+            // INVARIANT: Don't silently treat a DB outage as "no pending question" —
             // that would let the user's free-form text spawn a brand-new CC
             // turn over the unanswered one.
             log_legacy!(
@@ -224,7 +190,7 @@ fn unwrap_tool_use_id_row(
     }
 }
 
-/// Find the `tool_use_id` of the latest unanswered `UserQuestionAsked` for
+/// INVARIANT: Find the `tool_use_id` of the latest unanswered `UserQuestionAsked` for
 /// `thread_id`, if any. One round-trip — the LEFT JOIN filters out questions
 /// that already have a matching answer.
 ///
@@ -246,8 +212,6 @@ pub async fn lookup_pending_question_tool_use_id(
     unwrap_tool_use_id_row(result, thread_id)
 }
 
-/// [`lookup_pending_question_tool_use_id`] for a caller that must not read a
-/// failed lookup as "no open card".
 pub(crate) async fn try_lookup_pending_question_tool_use_id(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -259,7 +223,7 @@ pub(crate) async fn try_lookup_pending_question_tool_use_id(
     Ok(row.map(|(t,)| t).filter(|t| !t.is_empty()))
 }
 
-/// Same as `lookup_pending_question_tool_use_id`, but also excludes questions
+/// INVARIANT: Same as `lookup_pending_question_tool_use_id`, but also excludes questions
 /// the agent has already moved past (terminal events, progression events, or
 /// a replacement question — see `ThreadEvent::QUESTION_OVERTAKEN_EVENT_TYPES`)
 /// before any answer landed.
@@ -292,11 +256,6 @@ pub async fn lookup_active_question_tool_use_id(
     unwrap_tool_use_id_row(result, thread_id)
 }
 
-/// Look up whether `(thread_id, tool_use_id)` has a card, posted or queued,
-/// and (if so) whether it's already been answered. Single round-trip.
-/// Returns `None` when no question exists, `Some(true)` when answered,
-/// `Some(false)` when pending. The EventBus refuses an owner's reply to a
-/// queued card, so only the engine can retire one through here.
 async fn find_pending_question(
     engine: &LucidosEngine,
     thread_id: Uuid,
@@ -321,31 +280,15 @@ async fn find_pending_question(
     Ok(row.map(|(already_answered,)| already_answered))
 }
 
-/// Outcome of `walk_question_batch`. `answer_kinds` is the per-question
-/// `AnswerKind` JSON (Selected / FreeText / MultiSelected / Canceled), in
-/// the same order as the input questions. Callers feed it to
-/// `build_hook_answers` to produce the joined `{question_text: label}` map.
 #[derive(Debug)]
 pub struct QuestionWalkOutcome {
     pub answer_kinds: Vec<serde_json::Value>,
-    /// Every question was answered with *quiet options*, so the caller ends
-    /// the turn instead of handing the answers back to the agent.
     pub quiet: bool,
-    /// The *quiet reply* the picked options carry, when `quiet`.
     pub quiet_reply: Option<String>,
 }
 
-/// Why a `walk_question_batch` call failed. Boxed because no caller today
-/// branches on a variant — both consumers (`api::internal::ask_user_question`
-/// and `agentic_loop_special_tool::handle_chat_ask_user_question`) only
-/// format the error via `Display`. The only legitimate failure mode is
-/// infrastructure (DB / bus / shutdown), which a tool retry won't fix.
-/// Reintroduce a typed enum if a caller ever needs to branch.
 pub(crate) type QuestionWalkError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The chat card's `message`, or `None` when it is absent or blank. Prose
-/// before a tool call may reach the user only as a summary. A tool input
-/// never does, so an answer the card follows belongs here.
 pub fn card_message(tool_args: &serde_json::Value) -> Option<&str> {
     tool_args
         .get("message")
@@ -353,13 +296,12 @@ pub fn card_message(tool_args: &serde_json::Value) -> Option<&str> {
         .filter(|m| !m.trim().is_empty())
 }
 
-/// A card's message, with the turn's meta so it renders in the asking turn.
 pub struct CardMessage<'a> {
     pub text: &'a str,
     pub meta: &'a EventMeta,
 }
 
-/// Shows a card's message as the agent's text. Emit it just before the card:
+/// INVARIANT: Shows a card's message as the agent's text. Emit it just before the card:
 /// a `TextStreamed` after a card overtakes it and disables its buttons.
 pub(crate) async fn emit_card_message(
     bus: &EventBus,
@@ -377,18 +319,12 @@ pub(crate) async fn emit_card_message(
     .map(|_| ())
 }
 
-/// Who asks a question batch, and on what terms.
 pub struct QuestionAsker {
-    /// The Claude Code session to resume. Empty for chat and Codex.
     pub cc_session_id: String,
     pub channel: crate::engine::thread_events::EventChannel,
-    /// Set only when the batch is a permission request the agent prepared.
     pub permission_request: Option<crate::engine::permission::PermissionRequest>,
 }
 
-/// Refuse a batch whose option carries a widget that cannot draw: a
-/// broken or doubled embed, a missing or non-widget id, another thread's
-/// widget that is not reusable, or params its manifest does not take.
 pub(crate) fn check_option_widgets(
     app_manager: &crate::core::AppManager,
     parsed: &[crate::engine::question_parsing::ParsedQuestion],
@@ -428,9 +364,6 @@ pub(crate) fn check_option_widgets(
     Ok(())
 }
 
-/// Refuse a batch whose card message draws a widget named like one of its
-/// options. That sample belongs in the option, where the user picks it. A
-/// list above the card makes them match samples to buttons by name.
 pub(crate) fn check_message_embeds(
     message: Option<&str>,
     parsed: &[crate::engine::question_parsing::ParsedQuestion],
@@ -459,9 +392,6 @@ pub(crate) fn check_message_embeds(
     Ok(())
 }
 
-/// Refuse a card whose non-quiet option carries a quiet reply, or whose every
-/// option is quiet: each pick would end the turn, so an option that promises
-/// work ("Save progress and stop") would never run it.
 pub(crate) fn check_quiet_options(
     parsed: &[crate::engine::question_parsing::ParsedQuestion],
 ) -> Result<(), QuestionWalkError> {
@@ -493,7 +423,7 @@ pub(crate) fn check_quiet_options(
 }
 
 impl LucidosEngine {
-    /// Walk a batch of questions sequentially (one card on screen at a
+    /// INVARIANT: Walk a batch of questions sequentially (one card on screen at a
     /// time), emit `UserQuestionAsked` for each, and block until each is
     /// answered. Crash-recovery fast-path: any prior `UserQuestionAnswered`
     /// from a pre-restart session is returned without re-emitting the
@@ -528,8 +458,6 @@ impl LucidosEngine {
         let mut parsed =
             crate::engine::question_parsing::parse_ask_user_question_inputs(&parser_input);
         let total = parsed.len();
-        // A quiet pick ends the turn, which only one question can mean: a later
-        // card still needs the agent. So a batch carries no quiet option.
         if total > 1 {
             for option in parsed.iter_mut().flat_map(|q| q.options.iter_mut()) {
                 option.quiet = false;
@@ -544,7 +472,7 @@ impl LucidosEngine {
             });
         }
 
-        // Strict enforcement: every question MUST carry a non-empty
+        // INVARIANT: Strict enforcement: every question MUST carry a non-empty
         // `question` field. The schema marks it `required`, but tool-call
         // schemas are advisory — the model can still omit it (that was the
         // "(no question text)" bug). Reject the batch up front — before any
@@ -560,11 +488,6 @@ impl LucidosEngine {
             )
             .into());
         }
-        // A broken option widget, or one drawn in the message instead of its
-        // option, refuses the whole batch before any card is asked (ADR 0415).
-        // So does a card whose every option is quiet.
-        // A batch already asked is a re-fire after a restart: its cards and any
-        // answers stand, whatever happened to a widget since.
         let first_asked = user_question_already_asked(
             self.pool(),
             thread_id,
@@ -579,8 +502,6 @@ impl LucidosEngine {
         }
 
         let mut answer_kinds: Vec<serde_json::Value> = Vec::with_capacity(total);
-        // Where the walk stopped early, and with which kind, so the padding
-        // below repeats that kind rather than assuming a cancel.
         let mut ended_at: Option<(usize, AnswerKind)> = None;
         let mut quiet = true;
         let mut quiet_reply = None;
@@ -588,7 +509,7 @@ impl LucidosEngine {
             let sub_id = synth_question_id(outer_tool_use_id, i);
             let options = q.options.clone();
 
-            // Register FIRST. If the lookup ran first and the user
+            // INVARIANT: Register FIRST. If the lookup ran first and the user
             // answered between lookup and register, the broadcast send
             // would find no subscriber and we'd block forever on `recv`.
             // Registering first guarantees the wake either lands in the
@@ -657,6 +578,7 @@ impl LucidosEngine {
                             multi_select: q.multi_select,
                             owner_approval: None,
                             permission_request: permission_request.clone(),
+                            hook_input: None,
                         },
                         meta: EventMeta {
                             channel: Some(channel),
@@ -673,8 +595,6 @@ impl LucidosEngine {
                 }
             }
 
-            // Block until UserQuestionAnswered fires. No timeout — same as
-            // MCP permission (the user is the rate-limiter).
             let payload = match waiter.recv().await {
                 Ok(p) => p,
                 Err(_) => {
@@ -694,7 +614,7 @@ impl LucidosEngine {
             }
         }
 
-        // Pad the sub_ids the loop short-circuited past with the same kind that
+        // INVARIANT: Pad the sub_ids the loop short-circuited past with the same kind that
         // ended it. Without this, an engine restart between that answer and the
         // caller's next re-entry would re-fire the walk, the per-question
         // crash-recovery lookup would see no answer for the trailing sub_ids,
@@ -704,7 +624,7 @@ impl LucidosEngine {
             let padding = serde_json::to_value(&ending_kind).unwrap_or(serde_json::Value::Null);
             for j in (ended_index + 1)..total {
                 let remaining_sub = synth_question_id(outer_tool_use_id, j);
-                // Carry the padding into the returned kinds too, so the agent
+                // INVARIANT: Carry the padding into the returned kinds too, so the agent
                 // reads the same outcome the events record. Without it,
                 // `build_hook_answers` fills the gap with its `(canceled)`
                 // default, and a superseded batch tells the model its trailing
@@ -739,8 +659,6 @@ impl LucidosEngine {
     }
 }
 
-/// Did the engine word this card, as a *permission request*? `Err` when the
-/// read failed, so a caller deciding who may answer it can fail closed.
 pub async fn is_engine_card(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -758,12 +676,6 @@ pub async fn is_engine_card(
     .await
 }
 
-/// Read the `channel` field from the most recent card, posted or queued, for
-/// `(thread_id, tool_use_id)`. `Ok(None)` covers no matching row, NULL
-/// channel, and unparseable channel string (legacy rows or a hand-edited
-/// payload); callers must default such rows to today's CC behaviour for
-/// back-compat. An unparseable non-NULL string also logs a warning so the
-/// silent dispatch to CC is at least visible to operators.
 pub(crate) async fn lookup_question_channel(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -799,19 +711,6 @@ pub(crate) async fn lookup_question_channel(
     }
 }
 
-/// Decide whether to fire the CC-specific resume side-effects after
-/// emitting `UserQuestionAnswered`. Today those side-effects are:
-///
-/// - emit an empty `CodingAgentPromptSent` so the timeline shows a Thinking
-///   placeholder while CC processes the `tool_result`;
-/// - call `ensure_resume_after_answer`, which may emit `ContinuationRequested` to
-///   respawn the Claude Code subprocess with `--resume`.
-///
-/// The chat agent is in-process: its `ask_user_question` tool blocks on
-/// `QuestionWaitRegistry`, gets woken by the notify path, and returns the
-/// answer as the tool result on the same turn. It needs neither the marker
-/// nor the resume spawn. Legacy rows without a channel default to today's
-/// CC behaviour for back-compat.
 pub(crate) fn should_emit_cc_resume_side_effects(
     channel: Option<crate::engine::thread_events::EventChannel>,
 ) -> bool {
@@ -822,22 +721,10 @@ pub(crate) fn should_emit_cc_resume_side_effects(
     }
 }
 
-/// Per-question `tool_use_id` derived from the outer batch id and the
-/// question's 0-based index. CC sends one outer `tool_use_id` per
-/// `AskUserQuestion` call regardless of how many questions are inside; the
-/// engine renders them sequentially and needs a unique key per individual
-/// question for the wait registry, the answered-already crash-recovery
-/// lookup, and the `events_user_question_answered_unique` partial index.
 pub(crate) fn synth_question_id(outer: &str, index: usize) -> String {
     format!("{outer}#q{index}")
 }
 
-/// The batch-ending `AnswerKind` a persisted answer carries, or `None` when
-/// `walk_question_batch` should keep asking. Two kinds stop the walk, because
-/// both mean the user is done with the whole batch rather than this one card:
-/// `Canceled` (they dismissed it) and `Superseded` (they replied with something
-/// else). The kind comes back out so the padding written for the untouched
-/// sub-ids says the same thing the real answer did.
 pub(crate) fn batch_ending_answer(answer_kind: &serde_json::Value) -> Option<AnswerKind> {
     match answer_kind.get("kind").and_then(|k| k.as_str()) {
         Some("Canceled") => Some(AnswerKind::Canceled),
@@ -846,7 +733,7 @@ pub(crate) fn batch_ending_answer(answer_kind: &serde_json::Value) -> Option<Ans
     }
 }
 
-/// True for the answer kinds that resolve a question with NO engine-driven
+/// INVARIANT: True for the answer kinds that resolve a question with NO engine-driven
 /// resume behind them. `Canceled` tears the thread down, so nothing follows.
 /// `Superseded` is followed by the very message that replaced the question, and
 /// that follow-up drives the next turn itself. Either way the engine must emit
@@ -859,13 +746,11 @@ fn answer_resolves_without_resume(answer: &AnswerKind) -> bool {
     matches!(answer, AnswerKind::Canceled | AnswerKind::Superseded)
 }
 
-/// [`answer_is_quiet`] for an answer still in its persisted JSON form.
 fn answer_value_is_quiet(answer: &serde_json::Value, options: &[QuestionOption]) -> bool {
     serde_json::from_value::<AnswerKind>(answer.clone())
         .is_ok_and(|answer| answer_is_quiet(&answer, options))
 }
 
-/// [`quiet_reply`] for an answer still in its persisted JSON form.
 fn answer_value_quiet_reply(
     answer: &serde_json::Value,
     options: &[QuestionOption],
@@ -875,9 +760,6 @@ fn answer_value_quiet_reply(
         .and_then(|answer| quiet_reply(&answer, options))
 }
 
-/// The *quiet reply* a quiet answer shows in place of an agent turn: the picked
-/// options' replies in option order, joined by a blank line. `None` when the
-/// answer is not quiet or no picked option carries a reply.
 pub(crate) fn quiet_reply(answer: &AnswerKind, options: &[QuestionOption]) -> Option<String> {
     if !answer_is_quiet(answer, options) {
         return None;
@@ -885,7 +767,10 @@ pub(crate) fn quiet_reply(answer: &AnswerKind, options: &[QuestionOption]) -> Op
     let picked = |id: &String| match answer {
         AnswerKind::Selected { option_id } => option_id == id,
         AnswerKind::MultiSelected { option_ids, .. } => option_ids.contains(id),
-        AnswerKind::FreeText { .. } | AnswerKind::Canceled | AnswerKind::Superseded => false,
+        AnswerKind::FreeText { .. }
+        | AnswerKind::HookInput { .. }
+        | AnswerKind::Canceled
+        | AnswerKind::Superseded => false,
     };
     let replies: Vec<&str> = options
         .iter()
@@ -895,9 +780,6 @@ pub(crate) fn quiet_reply(answer: &AnswerKind, options: &[QuestionOption]) -> Op
     (!replies.is_empty()).then(|| replies.join("\n\n"))
 }
 
-/// True when the answer picks only *quiet options*, so the turn ends without
-/// waking the agent. Typed text or an image is a reply the agent must read, so
-/// it always wakes, even beside quiet picks.
 pub(crate) fn answer_is_quiet(answer: &AnswerKind, options: &[QuestionOption]) -> bool {
     let is_quiet = |id: &String| options.iter().any(|o| &o.id == id && o.quiet);
     match answer {
@@ -912,12 +794,13 @@ pub(crate) fn answer_is_quiet(answer: &AnswerKind, options: &[QuestionOption]) -
                 && text.as_deref().is_none_or(|t| t.trim().is_empty())
                 && image_hashes.is_empty()
         }
-        AnswerKind::FreeText { .. } | AnswerKind::Canceled | AnswerKind::Superseded => false,
+        AnswerKind::FreeText { .. }
+        | AnswerKind::HookInput { .. }
+        | AnswerKind::Canceled
+        | AnswerKind::Superseded => false,
     }
 }
 
-/// Most recent `UserQuestionAnswered.answer` for `tool_use_id`, if any. DB
-/// errors propagate so a transient failure isn't read as "no prior answer".
 pub(crate) async fn lookup_existing_answer(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -936,9 +819,6 @@ pub(crate) async fn lookup_existing_answer(
     Ok(row.filter(|v| !v.is_null()))
 }
 
-/// True iff a `UserQuestionAsked` already exists for this `tool_use_id` (used
-/// to suppress duplicate emits on hook re-fire after an engine restart). DB
-/// errors propagate so a transient failure isn't read as "no prior question".
 pub(crate) async fn user_question_already_asked(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -957,9 +837,6 @@ pub(crate) async fn user_question_already_asked(
     .await
 }
 
-/// Resolve a synthesized `opt-N` id to its label from the `question_index`-th
-/// question's options. Falls back to the bare id on miss so the model sees a
-/// recognizable error rather than a silent drop.
 fn lookup_option_label(
     opt_id: &str,
     cc_questions: &serde_json::Value,
@@ -982,7 +859,7 @@ fn lookup_option_label(
         .unwrap_or_else(|| opt_id.to_string())
 }
 
-/// What a superseded question hands back to the agent that asked it. It has to
+/// INVARIANT: What a superseded question hands back to the agent that asked it. It has to
 /// do two jobs at once: stop the model re-asking, and stop it reading the
 /// replacement as an answer to what it asked. The message that superseded the
 /// question is already on its way in. So the tool result only has to point at
@@ -992,32 +869,21 @@ const SUPERSEDED_HOOK_VALUE: &str = "(superseded) The user did not answer this \
     input. Work from that, and do not ask this question again unless it is \
     still open after reading it.";
 
-/// Follows a typed reply that picks no option. The engine records it as the
-/// card's answer, but users often type a new request instead of answering.
-/// Prose before a tool call can reach the user as a one-line note, so the
-/// response goes on the card where the tool allows it.
 pub(crate) const TYPED_REPLY_NOTE: &str = "The user typed this instead of picking an \
     option. It may answer your question, or it may ask or say something else. If it \
     leaves your question open, respond to what they said, then ask the question again. \
     Put that response in the card's `message` field if your tool has one.";
 
-/// How an answer's images are written into the text its agent reads.
 #[derive(Clone, Copy)]
 pub enum AnswerImages<'a> {
-    /// A coding agent opens each image itself, from its blob path under this
-    /// workspace. Its sessions are granted `data/`, so no permission card.
     BlobPaths(&'a std::path::Path),
-    /// The Lucidos Agent receives the images as blocks after the tool result
+    /// INVARIANT: The Lucidos Agent receives the images as blocks after the tool result
     /// (see [`with_answer_images`]). The text is stored and replayed on later
     /// turns, which carry no image, so it must stay true there too.
     AttachedBlocks,
-    /// The Lucidos Agent resumed after a restart. Its turn is rebuilt from
-    /// stored events, and no event carries the image bytes to lift. So the
-    /// text says the images exist and asks for them again.
     Unshown,
 }
 
-/// The lines naming an answer's images, or `None` for an imageless answer.
 fn answer_image_lines(hashes: &[String], images: AnswerImages<'_>) -> Option<String> {
     if hashes.is_empty() {
         return None;
@@ -1055,7 +921,6 @@ fn answer_image_lines(hashes: &[String], images: AnswerImages<'_>) -> Option<Str
     })
 }
 
-/// Join an answer's text and its image lines, skipping whichever is empty.
 fn with_image_lines(text: String, image_lines: Option<String>) -> String {
     match image_lines {
         None => text,
@@ -1064,7 +929,6 @@ fn with_image_lines(text: String, image_lines: Option<String>) -> String {
     }
 }
 
-/// The text the user typed with an answer, or `""` when they typed none.
 fn typed_text(answer_kind: &serde_json::Value) -> &str {
     answer_kind
         .get("text")
@@ -1072,8 +936,6 @@ fn typed_text(answer_kind: &serde_json::Value) -> &str {
         .unwrap_or_default()
 }
 
-/// Append [`TYPED_REPLY_NOTE`] when the answer is typed text that picks no
-/// option.
 fn with_typed_reply_note(value: String, typed_only: bool) -> String {
     match typed_only {
         true => format!("{value}\n\n[{TYPED_REPLY_NOTE}]"),
@@ -1081,7 +943,7 @@ fn with_typed_reply_note(value: String, typed_only: bool) -> String {
     }
 }
 
-/// `Canceled` produces a `(canceled)` marker rather than an empty string —
+/// INVARIANT: `Canceled` produces a `(canceled)` marker rather than an empty string —
 /// an empty answer causes CC's model to read the question as unanswered and
 /// re-invoke the tool in a loop. `Superseded` carries a longer sentence for the
 /// same reason, plus a pointer at the message that replaced the question.
@@ -1143,7 +1005,7 @@ fn answer_kind_to_hook_value(
     }
 }
 
-/// SQL behind [`answered_question_recap`]: every `UserQuestionAsked` of one
+/// INVARIANT: SQL behind [`answered_question_recap`]: every `UserQuestionAsked` of one
 /// batch, joined to its answer, in ask order.
 ///
 /// The batch is matched on the `{outer}#q` prefix (see [`synth_question_id`])
@@ -1162,18 +1024,14 @@ const ANSWERED_BATCH_SQL: &str = "SELECT q.payload->>'question' AS question, \
        AND left(q.payload->>'tool_use_id', length($2)) = $2 \
      ORDER BY q.sequence";
 
-/// One answered sub-question, read back out of the event store.
 #[derive(Debug, sqlx::FromRow)]
 struct AnsweredSubQuestion {
     question: String,
-    /// The `UserQuestionAsked.options` array, needed to turn a persisted
-    /// `opt-N` id back into the label the user actually saw.
     options: serde_json::Value,
-    /// The `UserQuestionAnswered.answer` object (an `AnswerKind`).
     answer: serde_json::Value,
 }
 
-/// How the user produced this answer, said in words the resumed agent cannot
+/// INVARIANT: How the user produced this answer, said in words the resumed agent cannot
 /// misread. The `FreeText` line is the load-bearing one: a typed reply that
 /// happens not to be "Approve" is NOT approval, and an agent resumed next to a
 /// teardown-stamped rejection will otherwise reach for exactly that inference.
@@ -1202,7 +1060,7 @@ fn answer_kind_note(answer_kind: &serde_json::Value) -> &'static str {
     }
 }
 
-/// The user's answer to the most recent question batch on `thread_id`, rendered
+/// INVARIANT: The user's answer to the most recent question batch on `thread_id`, rendered
 /// as `Q:` / `A:` pairs for a resumed coding agent, or `None` when the thread
 /// has no answered question to recap.
 ///
@@ -1233,20 +1091,12 @@ pub async fn answered_question_recap(
     .fetch_optional(pool)
     .await
     .unwrap_or_else(|e| {
-        // A DB error is not "this thread has no answer": say so, and fall
-        // through to the bare continue message rather than inventing silence.
         log_legacy!("[CCQuestion] newest-answer lookup failed for {thread_id}: {e}");
         None
     })
     .flatten()
     .filter(|id| !id.is_empty())?;
 
-    // `{outer}#q{i}` back to `{outer}#q`, the prefix shared by the whole batch.
-    // An id with no `#q` at all yields a prefix nothing can match (`left()`
-    // clamps to the string's length, so `id` never equals `id#q`), and the
-    // caller falls back to the bare continue message. That is only reachable
-    // for rows predating `synth_question_id`, which cannot be the newest answer
-    // on a live continuation, and falling back is the safe direction anyway.
     let (outer, _) = newest.rsplit_once("#q").unwrap_or((newest.as_str(), ""));
     let prefix = format!("{outer}#q");
 
@@ -1265,9 +1115,6 @@ pub async fn answered_question_recap(
 
     let mut out = String::new();
     for row in &rows {
-        // `answer_kind_to_hook_value` resolves `opt-N` against a questions
-        // ARRAY at a given index, so wrap this row's options as a one-entry
-        // array: one definition of option-label resolution, not two.
         let one = serde_json::json!([{ "options": row.options }]);
         let rendered =
             answer_kind_to_hook_value(&row.answer, &one, 0, AnswerImages::BlobPaths(workspace));
@@ -1285,7 +1132,7 @@ pub async fn answered_question_recap(
     Some(out)
 }
 
-/// Build the `{question_text: answer_label}` map both channels send back to
+/// INVARIANT: Build the `{question_text: answer_label}` map both channels send back to
 /// their LLM (CC via the hook tool result; chat via the tool result string).
 /// A question with no collected answer (loop short-circuited on cancel)
 /// surfaces as `(canceled)` so the model never reads it as "unanswered" and
@@ -1302,7 +1149,7 @@ pub fn build_hook_answers(
     };
     let mut map = serde_json::Map::with_capacity(arr.len());
     for (i, q) in arr.iter().enumerate() {
-        // Key on the exact `question` string, untrimmed: Claude Code looks each
+        // INVARIANT: Key on the exact `question` string, untrimmed: Claude Code looks each
         // answer up with `Object.hasOwn` on the string it sent, so a trimmed
         // key reads as "did not answer". The card shows the trimmed text. The
         // "(unknown question)" fallback is defensive only — walk_question_batch
@@ -1331,17 +1178,44 @@ pub fn build_hook_answers(
     serde_json::Value::Object(map)
 }
 
-/// Validate a user-supplied answer against the question's option list and
-/// `multi_select` flag. Pure function; the surrounding I/O lives in
-/// `answer_pending_question`.
-///
-/// - `MultiSelected` requires at least one id, non-empty `text` or an image.
-///   Every id must exist in `options`, and the question must be marked
-///   `multi_select`. The `text` field carries freetext typed in the prompt
-///   textarea while the question was on screen. The prompt-row Submit button
-///   folds it in.
-/// - `Selected`/`FreeText`/`Canceled` are unrestricted here — the existing
-///   pre-validation (option lookup on the hook side) covers their well-formedness.
+fn validate_hook_input(
+    input: &crate::core::event_hooks::HookInputCard,
+    answer: &AnswerKind,
+) -> Result<(), &'static str> {
+    use crate::core::event_hooks::{HOOK_CREATE_OPTION, HOOK_CREATION_VALUE_LIMIT};
+    let valid = match answer {
+        AnswerKind::Canceled => true,
+        AnswerKind::Selected { option_id } => {
+            (option_id == HOOK_CREATE_OPTION && input.create_label.is_some())
+                || input.choice_for_option(option_id).is_some()
+        }
+        AnswerKind::FreeText { text, image_hashes } => {
+            !text.trim().is_empty() && !text.contains('\0') && image_hashes.is_empty()
+        }
+        AnswerKind::HookInput { value, create } => {
+            let valid_value = value.as_ref().is_some_and(|value| {
+                !value.trim().is_empty()
+                    && !value.contains('\0')
+                    && (!create || value.len() <= HOOK_CREATION_VALUE_LIMIT)
+            });
+            if *create {
+                (value.is_none() || valid_value)
+                    && (input.create_label.is_some()
+                        || input
+                            .choices
+                            .iter()
+                            .any(|choice| choice.create && Some(&choice.value) == value.as_ref()))
+            } else {
+                valid_value
+            }
+        }
+        _ => false,
+    };
+    valid
+        .then_some(())
+        .ok_or("Pick an option, enter a text reply, or cancel this hook card.")
+}
+
 pub(crate) fn validate_answer(
     answer: &AnswerKind,
     options: &[QuestionOption],
@@ -1373,8 +1247,6 @@ pub(crate) fn validate_answer(
     Ok(())
 }
 
-/// Refuse an answer naming an image this workspace does not hold, so a card
-/// never records a picture its agent cannot open.
 pub(crate) fn check_answer_images(
     workspace: &std::path::Path,
     answer: &AnswerKind,
@@ -1391,13 +1263,11 @@ pub(crate) fn check_answer_images(
     }
 }
 
-/// Marks a Lucidos Agent tool result whose answer carries images, as
+/// INVARIANT: Marks a Lucidos Agent tool result whose answer carries images, as
 /// `[ANSWER_IMAGES:<hash>,<hash>]\n<result>`. The agentic loop strips it and
 /// attaches the images after the result (`split_tool_result`).
 const ANSWER_IMAGES_PREFIX: &str = "[ANSWER_IMAGES:";
 
-/// Prefix `result` with the images of every answer in the batch, or return it
-/// unchanged when none has any.
 pub fn with_answer_images(result: String, answer_kinds: &[serde_json::Value]) -> String {
     let hashes: Vec<String> = answer_kinds
         .iter()
@@ -1411,16 +1281,12 @@ pub fn with_answer_images(result: String, answer_kinds: &[serde_json::Value]) ->
     format!("{ANSWER_IMAGES_PREFIX}{}]\n{result}", hashes.join(","))
 }
 
-/// Split a [`with_answer_images`] result into its blob hashes and the result.
 pub fn parse_answer_images(result: &str) -> Option<(Vec<String>, &str)> {
     let rest = result.strip_prefix(ANSWER_IMAGES_PREFIX)?;
     let (list, text) = rest.split_once("]\n")?;
     Some((list.split(',').map(str::to_string).collect(), text))
 }
 
-/// Look up `(options, multi_select)` for the most recent card, posted or
-/// queued, matching `tool_use_id` on `thread_id`. Returns the parsed pair so
-/// the validator can run against the canonical persisted shape.
 async fn lookup_question_options(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -1444,16 +1310,6 @@ async fn lookup_question_options(
     }))
 }
 
-/// Persist the user's answer and wake the PreToolUse hook blocked on this
-/// `tool_use_id`. Idempotent: a partial unique index on
-/// `(thread_id, tool_use_id) WHERE event_type='UserQuestionAnswered'` ensures
-/// duplicate concurrent answers reject at the DB layer.
-///
-/// `actor` is the resolved `MessageOrigin` of whoever submitted the answer
-/// (per CLAUDE.md "Mutating endpoints stamp the actor"). Engine-internal
-/// callers — e.g. `archive_thread` synthesizing `AnswerKind::Canceled` —
-/// pass the request actor too; only the resume side-effect uses `None`
-/// because a resumed Claude Code subprocess is engine-driven.
 pub async fn answer_pending_question(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -1464,9 +1320,6 @@ pub async fn answer_pending_question(
     answer_pending_question_with_event_id(engine, thread_id, tool_use_id, answer, actor, None).await
 }
 
-/// [`answer_pending_question`], recorded under the client's own event id. A
-/// person's answer carries one, so its *input sequence* names it (ADR 0449)
-/// and a re-post finds it recorded.
 pub async fn answer_pending_question_with_event_id(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -1488,8 +1341,6 @@ pub async fn answer_pending_question_with_event_id(
     .await
 }
 
-/// [`answer_pending_question_with_event_id`], saying how the owner picked the
-/// option. Only a permission request reads `picked_by`, for its grant receipt.
 pub(crate) async fn answer_pending_question_picked_by(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -1514,8 +1365,6 @@ pub(crate) async fn answer_pending_question_picked_by(
 
 pub use crate::engine::thread_events::composer_submission;
 
-/// HTTP card answers use one atomic urgent append for placement and compose.
-/// `picked_by` says how the owner picked, for a permission request's receipt.
 #[allow(clippy::too_many_arguments)]
 pub async fn answer_pending_question_placed(
     engine: &Arc<LucidosEngine>,
@@ -1552,7 +1401,7 @@ pub async fn answer_pending_question_placed(
         }
     }
 
-    // Read the originating question's channel so we can propagate it onto
+    // INVARIANT: Read the originating question's channel so we can propagate it onto
     // the answer (so the persisted pair shares a wire-channel) and decide
     // whether to fire the CC-specific resume side-effects below. Legacy
     // rows without a channel field default to today's CC behaviour, both
@@ -1571,8 +1420,42 @@ pub async fn answer_pending_question_placed(
             }
         };
     let answer_channel = original_channel.unwrap_or(EventChannel::ClaudeCode);
-    // An engine-raised permission request has no agent waiting on it.
     let pool = engine.pool();
+    let hook_input =
+        sqlx::query_scalar::<_, sqlx::types::Json<crate::core::event_hooks::HookInputCard>>(
+            "SELECT payload->'hook_input' FROM events
+         WHERE thread_id=$1 AND event_type='UserQuestionAsked'
+           AND payload->>'tool_use_id'=$2 AND payload ? 'hook_input'",
+        )
+        .bind(thread_id)
+        .bind(&tool_use_id)
+        .fetch_optional(pool)
+        .await;
+    let hook_input = match hook_input {
+        Ok(input) => input.map(|input| input.0),
+        Err(error) => {
+            log_legacy!("[EventHooks] Could not read the hook card: {error}");
+            return AnswerResult::Conflict("The hook card could not be read.".into());
+        }
+    };
+    let answer = if hook_input.is_some()
+        && matches!(&answer, AnswerKind::Selected { option_id }
+            if option_id == crate::core::event_hooks::HOOK_CANCEL_OPTION)
+    {
+        AnswerKind::Canceled
+    } else {
+        answer
+    };
+    if let Some(input) = &hook_input {
+        if !matches!(actor, Some(MessageOrigin::Device { .. })) {
+            return AnswerResult::Conflict("Only the owner's device can answer this card.".into());
+        }
+        if let Err(error) = validate_hook_input(input, &answer) {
+            return AnswerResult::Conflict(error.into());
+        }
+    } else if matches!(answer, AnswerKind::HookInput { .. }) {
+        return AnswerResult::Conflict("This card does not take hook input.".into());
+    }
     let permission_request =
         match crate::engine::permission::card_request(pool, thread_id, &tool_use_id).await {
             Ok(request) => request,
@@ -1595,18 +1478,16 @@ pub async fn answer_pending_question_placed(
             "This grant review has been retired. Manage grants in Settings → Permissions.".into(),
         );
     }
-    let engine_card = permission_request
-        .as_ref()
-        .is_some_and(|request| request.prepared.is_none());
+    let engine_card = hook_input.is_some()
+        || permission_request
+            .as_ref()
+            .is_some_and(|request| request.prepared.is_none());
     let trigger_grant = permission_request
         .as_ref()
         .filter(|request| request.action.is_trigger_grant());
-    // A start card's answer starts or ends a thread, so only a tap picks it.
     let start_card = permission_request
         .as_ref()
         .filter(|request| request.action == crate::engine::permission::Action::StartRemoteThread);
-    // Stop closes it with `Canceled`. A typed reply or an agent's supersede
-    // would end the start with no pick, so it leaves the card open.
     if start_card.is_some() {
         match answer {
             AnswerKind::Selected { .. }
@@ -1641,7 +1522,7 @@ pub async fn answer_pending_question_placed(
     if let (Some(request), AnswerKind::Selected { option_id }) = (trigger_grant, &answer) {
         use crate::engine::permission::PermissionChoice;
         let choice = request.choices.get(option_id);
-        // A card asked before Allow once left it still offers it. Saving the
+        // INVARIANT: A card asked before Allow once left it still offers it. Saving the
         // grant would make it lasting, so the pick is refused instead.
         if choice.is_some_and(PermissionChoice::is_once) {
             return AnswerResult::Conflict(
@@ -1670,7 +1551,6 @@ pub async fn answer_pending_question_placed(
             trigger_proposal = Some((proposal, decision));
         }
     }
-    // A question that disappeared after the pending lookup is a conflict.
     let (quiet, quiet_reply) =
         match lookup_question_options(engine.pool(), thread_id, &tool_use_id).await {
             Ok(Some((options, multi_select))) => {
@@ -1701,13 +1581,12 @@ pub async fn answer_pending_question_placed(
             }
         };
 
-    // A delivery held behind a chat card needs the agent, so the pick wakes it.
     let quiet = engine_card
         || (quiet
             && (should_emit_cc_resume_side_effects(original_channel)
                 || !has_held_deliveries(engine, thread_id, &tool_use_id).await));
 
-    // Saved first: a pick whose setting did not save must not end the start.
+    // INVARIANT: Saved first: a pick whose setting did not save must not end the start.
     let start_choice = start_card.and_then(|request| match &answer {
         AnswerKind::Selected { option_id } => request.choices.get(option_id).cloned(),
         _ => None,
@@ -1802,9 +1681,13 @@ pub async fn answer_pending_question_placed(
         );
         return AnswerResult::Conflict(format!("Failed to persist answer: {}", e));
     }
+    if hook_input.is_some() {
+        engine
+            .agent_host()
+            .spawn_hook_input_answer(engine, thread_id);
+        return AnswerResult::Resumed;
+    }
     if start_card.is_some() {
-        // The start card grants nothing lasting here: its answer runs or ends
-        // the parked start. A Remember pick saved its setting above.
         engine.agent_host().spawn_remote_start_answer(
             engine,
             thread_id,
@@ -1812,7 +1695,6 @@ pub async fn answer_pending_question_placed(
             actor.clone(),
         );
     } else if let Some(request) = permission_request.filter(|r| !r.action.is_trigger_grant()) {
-        // The answer stands either way, so a failed grant only logs.
         match crate::engine::permission::resolve_answer(
             &engine.event_bus,
             thread_id,
@@ -1825,7 +1707,7 @@ pub async fn answer_pending_question_placed(
         .await
         {
             Ok(resolution) => {
-                // A confirmed batch answers other cards, so it runs after this
+                // INVARIANT: A confirmed batch answers other cards, so it runs after this
                 // answer returns rather than inside it.
                 if request.batch.is_some() {
                     tokio::spawn(crate::engine::permission::batch::run_batch(
@@ -1846,7 +1728,6 @@ pub async fn answer_pending_question_placed(
         return AnswerResult::Resumed;
     }
 
-    // The answer stands either way, so a failed driver take only logs.
     if let (Some(answerer), true) = (actor.as_ref(), answer.is_a_reply()) {
         use crate::engine::thread_users::{notify, take_on_answer, UserNotice};
         let snapshot = crate::gateway_users::current();
@@ -1888,15 +1769,9 @@ pub async fn answer_pending_question_placed(
         }
     }
 
-    // CC-specific resume side-effects: `CodingAgentPromptSent` (timeline
-    // Thinking placeholder while CC processes the tool_result) and the
-    // `ContinuationRequested` spawn (respawn Claude Code subprocess if no live one). The
-    // chat agent is in-process — its `ask_user_question` tool blocks on
-    // `QuestionWaitRegistry`, gets woken below, and returns the answer as
-    // a tool_result on the same turn. Skip both for chat-channel answers.
     if !should_emit_cc_resume_side_effects(original_channel) {
         let had_waiter = notify_and_release_waiter(engine, &tool_use_id, &answer).await;
-        // No live in-process loop means the engine restarted while the card was
+        // INVARIANT: No live in-process loop means the engine restarted while the card was
         // on screen (the chat `ask_user_question` blocks the loop on the wait
         // registry; a restart drops it). Re-enter the loop so answering RESUMES
         // the thread — the chat parity of CC's `--resume`. With a live loop the
@@ -1914,7 +1789,7 @@ pub async fn answer_pending_question_placed(
             )
             .await;
         } else if !had_waiter && !answer_resolves_without_resume(&answer) {
-            // Resume on the ORIGINATING channel — this branch runs for both
+            // INVARIANT: Resume on the ORIGINATING channel — this branch runs for both
             // `Chat` and `Trigger` questions (both skip CC side effects), so a
             // restart-preserved trigger question must resume as `Trigger`, not
             // be misclassified as chat. `answer_channel` is the persisted
@@ -1933,18 +1808,24 @@ pub async fn answer_pending_question_placed(
     }
 
     if !quiet {
-        let coding_agent = engine.thread_coding_agent(thread_id).await;
-        emit_resume_marker_for_cc_answer(
-            &engine.event_bus,
-            thread_id,
-            &answer,
-            actor.clone(),
-            coding_agent,
-        )
-        .await;
+        match engine.thread_coding_agent(thread_id).await {
+            Ok(coding_agent) => {
+                emit_resume_marker_for_cc_answer(
+                    &engine.event_bus,
+                    thread_id,
+                    &answer,
+                    actor.clone(),
+                    coding_agent,
+                )
+                .await;
+            }
+            Err(error) => {
+                crate::log_legacy!("[AgentQuestion] Backend lookup for {thread_id}: {error}");
+            }
+        }
     }
 
-    // Arm the run-loop resume signal on a live subprocess BEFORE waking its hook.
+    // INVARIANT: Arm the run-loop resume signal on a live subprocess BEFORE waking its hook.
     // The answer reaches CC through the PreToolUse hook (notify below), not via
     // `msg_tx`, so it never hits the `msg_rx` arm's `reset_per_turn_flags` — the
     // only place the run loop clears `emitted_terminal_event`. Without this the
@@ -1958,7 +1839,7 @@ pub async fn answer_pending_question_placed(
     let quiet_pick = quiet_wake.then_some(QuietPick { reply: quiet_reply });
     arm_question_resume_if_live(&engine.agent_sessions, thread_id, &answer, quiet_pick).await;
 
-    // Wake the blocked hook (if any). No-op if nothing is registered:
+    // INVARIANT: Wake the blocked hook (if any). No-op if nothing is registered:
     // - The subprocess died with the hook (teardown, restart, kill). Nothing
     //   re-runs that hook: the agent's transcript has already closed the tool
     //   call, so the answer travels instead as the body of the
@@ -1981,8 +1862,6 @@ pub async fn answer_pending_question_placed(
         .await;
     }
 
-    // The human replied, so agent messages held behind the question go now.
-    // A Cancel keeps them held (ADR 0256).
     if answer_releases_held_messages(&answer) {
         engine
             .agent_host()
@@ -1992,7 +1871,7 @@ pub async fn answer_pending_question_placed(
     AnswerResult::Resumed
 }
 
-/// Wake every waiter blocked on `tool_use_id`, then drop the registry
+/// INVARIANT: Wake every waiter blocked on `tool_use_id`, then drop the registry
 /// entry. The broadcast buffers the payload, so a waiter that registered
 /// before the send still receives it after the forget; a waiter that
 /// registers later hits the persisted `UserQuestionAnswered` via the
@@ -2024,27 +1903,14 @@ async fn notify_and_release_waiter(
     had_waiter
 }
 
-/// The `ask_user_question` tool call a restart interrupted — the most recent
-/// one on the thread, read back out of the event store by
-/// [`lookup_interrupted_ask`].
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct InterruptedAsk {
-    /// The `ToolCalled` event id. Pairs the synthetic `ToolResult` back to the
-    /// call so the timeline (and the resume reconstruction) sees a complete
-    /// tool_use/tool_result pair instead of a dangling call.
     #[sqlx(rename = "id")]
     pub(crate) call_event_id: Uuid,
-    /// The `questions` array the tool was called with — `build_hook_answers`
-    /// needs it to turn persisted `option_id`s back into labels.
     pub(crate) questions: serde_json::Value,
-    /// The asking turn's `request_event_id` — the resume anchor. `None` only on
-    /// legacy rows persisted before the loop stamped it.
     pub(crate) request_event_id: Option<Uuid>,
 }
 
-/// Most recent `ToolCalled{ask_user_question}` on `thread_id`, or `None` when
-/// the thread has none (a coding-agent question never emits one — CC/Codex use
-/// `CodingAgentToolCalled` — and neither does a hand-seeded legacy thread).
 pub(crate) async fn lookup_interrupted_ask(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -2068,7 +1934,7 @@ pub(crate) async fn lookup_interrupted_ask(
     })
 }
 
-/// Where the answer-driven resume anchors: on the turn that asked the question
+/// INVARIANT: Where the answer-driven resume anchors: on the turn that asked the question
 /// (so the restart stays invisible), falling back to a fresh Continue boundary
 /// only when there is no turn to continue — a legacy `ToolCalled` with no
 /// `request_event_id`, or no `ToolCalled` at all. Without an anchor the
@@ -2098,52 +1964,14 @@ pub(crate) fn resume_anchor_for_ask(
     }
 }
 
-/// Whether resolving a question with `answer` releases the held messages.
-/// Cancel means stop, so it keeps them held until a human writes again.
 pub fn answer_releases_held_messages(answer: &AnswerKind) -> bool {
     !matches!(answer, AnswerKind::Canceled)
 }
 
-/// Re-enter a chat thread's agentic loop after its `ask_user_question` was
-/// answered with NO live in-process loop — the loop died on an engine restart
-/// while the card was on screen. This is the chat parity of the coding-agent
-/// resume: each lane hands the answer back itself rather than waiting for the
-/// agent to ask again. The coding-agent lane puts it in the `--resume`
-/// message ([`answered_question_recap`]); chat has no subprocess, so we
-/// reconstruct the tool pair and re-run the agentic loop as a continuation.
-///
-/// Emits the `ToolResult{ask_user_question}` the dead loop never got to emit —
-/// pairing the dangling `ToolCalled` with the REAL answer (built from the
-/// persisted sub-answers via `build_hook_answers`), so the resumed turn's
-/// reconstruction shows the answer instead of the "[tool result unavailable:
-/// orphaned]" stub — then spawns the continuation with a short engine note as
-/// the current turn (reusing `spawn_chat_resume`, shared with `continue_chat`).
-///
-/// The resume is anchored on the interrupted turn's OWN `request_event_id`
-/// ([`ChatResumeAnchor::ExistingTurn`], read off the originating
-/// `ToolCalled{ask_user_question}`), so it emits **no** `ContinuationStarted` /
-/// `PromptInjected` boundary: this thread was never aborted (the restart
-/// preserve guard, `question_park_sql::thread_has_unanswered_question`, is what
-/// kept the card live) and the user already did the one thing that was needed —
-/// they answered. Opening the manual-Continue boundary here mislabelled the
-/// resume as "Continued the response" and surfaced a stale "Reminded the model
-/// that no actions had completed" note under an answered card. Anchoring on the
-/// original turn makes the resumed reply group under the question card exactly
-/// as it would have without the restart. A thread that genuinely still needs
-/// user action keeps its abort + Continue button, and Continue still emits the
-/// boundary + reminder ([`ChatResumeAnchor::NewBoundary`]).
-///
-/// The multi-question walk asks one card at a time, so on a mid-batch restart
-/// only the asked-so-far sub-answers exist; `build_hook_answers` fills any
-/// not-yet-asked question with `(canceled)`, and the LLM may re-ask — an
-/// accepted degradation for that rare case (single-question asks resume cleanly).
 async fn resume_chat_after_answer(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
     sub_tool_use_id: &str,
-    // The originating question's channel (`Chat` or `Trigger`) — stamped on the
-    // reconstructed ToolResult and the continuation so a trigger thread's resume
-    // isn't misclassified as chat.
     channel: EventChannel,
     actor: Option<MessageOrigin>,
 ) {
@@ -2152,8 +1980,6 @@ async fn resume_chat_after_answer(
         result is in the tool result above. Continue the turn — do not ask the \
         same question again.";
 
-    // Read before the ToolResult, which would mark every held delivery as
-    // read (ADR 0321).
     let held = crate::engine::held_deliveries::held_deliveries(
         engine.pool(),
         thread_id,
@@ -2163,8 +1989,6 @@ async fn resume_chat_after_answer(
     let anchor =
         emit_restart_orphaned_ask_result(engine, thread_id, sub_tool_use_id, channel).await;
 
-    // `spawn_chat_resume` returns a boxed `dyn Future`, the boundary that breaks
-    // the async recursion cycle (see its doc). So a plain `.await` is Send-safe.
     let note = crate::engine::held_deliveries::resume_note_with_held_deliveries(RESUME_NOTE, &held);
     if let Err(e) = engine
         .agent_host()
@@ -2179,8 +2003,6 @@ async fn resume_chat_after_answer(
     }
 }
 
-/// Whether child reports or wait deliveries wait behind the batch this
-/// question belongs to (ADR 0321).
 async fn has_held_deliveries(engine: &LucidosEngine, thread_id: Uuid, tool_use_id: &str) -> bool {
     let first = synth_question_id(outer_question_id(tool_use_id), 0);
     let held =
@@ -2188,9 +2010,6 @@ async fn has_held_deliveries(engine: &LucidosEngine, thread_id: Uuid, tool_use_i
     !held.wait_texts.is_empty() || held.child_reports > 0
 }
 
-/// Close a chat turn a restart left open, after a quiet answer. Pair the
-/// dangling call with the answer so a later turn reads it. Then end the turn as
-/// the live loop would, on the pick's *quiet reply* or an empty one.
 async fn end_restart_orphaned_turn_quietly(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -2227,7 +2046,6 @@ async fn end_restart_orphaned_turn_quietly(
         .await;
 }
 
-/// The batch id a per-question id (`{outer}#q{i}`) belongs to.
 fn outer_question_id(sub_tool_use_id: &str) -> &str {
     sub_tool_use_id
         .rsplit_once("#q")
@@ -2235,9 +2053,6 @@ fn outer_question_id(sub_tool_use_id: &str) -> &str {
         .unwrap_or(sub_tool_use_id)
 }
 
-/// Emit the `ToolResult{ask_user_question}` that a restart kept the chat loop
-/// from emitting, built from the persisted sub-answers. Returns where a resume
-/// of that turn anchors. A quiet answer emits it and resumes nothing.
 async fn emit_restart_orphaned_ask_result(
     engine: &Arc<LucidosEngine>,
     thread_id: Uuid,
@@ -2254,8 +2069,6 @@ async fn emit_restart_orphaned_ask_result(
         request_event_id,
     }) = ask
     {
-        // Gather the persisted sub-answers in index order, so a multi-question
-        // batch rebuilds its full answer map.
         let mut answer_kinds: Vec<serde_json::Value> = Vec::new();
         let mut i = 0usize;
         loop {
@@ -2267,7 +2080,7 @@ async fn emit_restart_orphaned_ask_result(
                     i += 1;
                 }
                 Ok(None) => break,
-                // A DB error is NOT "no more sub-answers". `lookup_existing_answer`
+                // INVARIANT: A DB error is NOT "no more sub-answers". `lookup_existing_answer`
                 // propagates precisely so a transient failure cannot be read as
                 // "no prior answer", and this used to be a `while let Ok(Some(..))`
                 // that collapsed the two: `build_hook_answers` then fills every
@@ -2303,16 +2116,10 @@ async fn emit_restart_orphaned_ask_result(
                         result: result_str,
                         images: vec![],
                         success: true,
-                        // Pair with the originating ToolCalled so the frontend
-                        // groups it into the question's exchange (and the resume
-                        // reconstruction pairs the tool_use with the real answer).
                         tool_called_event_id: Some(call_event_id),
                     },
                     meta: EventMeta {
                         channel: Some(channel),
-                        // Same turn as the call it answers — a live emit carries
-                        // this too, and it keeps the pair together if the
-                        // `tool_called_event_id` route ever misses.
                         request_event_id,
                         ..EventMeta::NONE
                     },
@@ -2324,31 +2131,12 @@ async fn emit_restart_orphaned_ask_result(
     anchor
 }
 
-/// Emit the empty `CodingAgentPromptSent` "resume marker" that projects to a
-/// `success: null` Thinking step in the timeline (frontend:
-/// thread-events.ts isThinking + resolveLastPendingResponseStep), resolved
-/// by the next CC tool call or text. Without it, the steps area sits empty
-/// during Anthropic's next turn. Empty text skips the redundant
-/// thread_summaries status update — `UserQuestionAnswered` already set it
-/// to Running.
-///
-/// Skipped for `AnswerKind::Canceled`: the cancel-stamp path (HTTP
-/// `claude_code_stop`, `archive_thread`) immediately follows with `stop_agent`,
-/// and `ensure_resume_after_answer` short-circuits the spawn — no next CC
-/// turn ever runs, so the marker would strand as an empty `Thinking ✓`
-/// placeholder under the QuestionCard's own ✓ Cancel state. Returns `true`
-/// when the marker was emitted, `false` when skipped.
-///
-/// Skipped for `AnswerKind::Superseded` for the mirror-image reason: the
-/// follow-up that superseded the question emits its own
-/// `CodingAgentPromptSent` moments later, and that is the placeholder. Emitting
-/// one here would leave two Thinking steps for one turn.
 pub(crate) async fn emit_resume_marker_for_cc_answer(
     bus: &EventBus,
     thread_id: Uuid,
     answer: &AnswerKind,
     actor: Option<MessageOrigin>,
-    // Which backend is processing the answer: CC via its PreToolUse hook or
+    // INVARIANT: Which backend is processing the answer: CC via its PreToolUse hook or
     // via the MCP tool its permission server also exposes, Codex via that same
     // tool under its own mount name. The marker must stamp the real backend or
     // a Codex thread's Thinking placeholder would attribute the next turn to
@@ -2381,7 +2169,7 @@ pub(crate) async fn emit_resume_marker_for_cc_answer(
     true
 }
 
-/// If no live Claude Code subprocess exists for `thread_id`, emit a `ContinuationRequested`
+/// INVARIANT: If no live Claude Code subprocess exists for `thread_id`, emit a `ContinuationRequested`
 /// so the spawn dispatcher boots a fresh subprocess via `--resume`.
 ///
 /// **The answer travels in that continuation's resume message**, built by
@@ -2414,8 +2202,6 @@ async fn ensure_resume_after_answer(
     if answer_resolves_without_resume(answer) {
         return false;
     }
-    // A run still starting, or an apply holding the thread, has no process
-    // that is blocked on this answer. The continuation carries it instead.
     let has_live_subprocess = {
         let sessions = agent_sessions.lock().await;
         sessions
@@ -2437,7 +2223,7 @@ async fn ensure_resume_after_answer(
     true
 }
 
-/// Arm the run-loop resume signal on a *live* coding-agent subprocess so the turn
+/// INVARIANT: Arm the run-loop resume signal on a *live* coding-agent subprocess so the turn
 /// it continues after a question answer re-arms event emission. The answer is
 /// delivered to CC via its PreToolUse hook (`notify_and_release_waiter`), not via
 /// `msg_tx`, so it never reaches the `msg_rx` arm's `reset_per_turn_flags` — the
@@ -2481,7 +2267,6 @@ async fn arm_question_resume_if_live(
     }
 }
 
-// Shared fixtures for tests that park a thread on a coding-agent question.
 #[cfg(any(test, feature = "test-support"))]
 #[path = "agent_question_tests/common.rs"]
 pub mod aq_test_helpers;

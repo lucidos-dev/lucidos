@@ -1,20 +1,3 @@
-//! `Realtime`: the talker as one speech-to-speech model over a WebSocket.
-//!
-//! The first implementation behind the seam (the parent plan's decision 5). It
-//! speaks OpenAI's Realtime API, and nothing above `provider.rs` knows that.
-//!
-//! **Opened with exactly three tools.** [`SessionOpening`] still has no tool
-//! field: the set is built here from the words in `voice/mod.rs`, so nothing
-//! above the seam can add a fourth (ADR 0170).
-//!
-//! **End of turn is semantic.** `semantic_vad` asks the model whether the
-//! caller finished a thought. A silence timer cannot tell a pause from a full
-//! stop, which is the invariant the plan carries.
-//!
-//! **The provider never cuts a reply.** Its VAD hears the talker's own echo
-//! through a phone speaker. So `interrupt_response` is off, and the client's
-//! `barge_in` control is the only cut (ADR 0200).
-
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
@@ -32,28 +15,18 @@ use crate::engine::{ApiUsage, ModalityUsage};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Where the talker lives. The one place a provider host is written down, and
-/// it never leaves the engine (the plan's decision 3).
 const REALTIME_URL: &str = "wss://api.openai.com/v1/realtime";
 
-/// The transcribers that spell their language pin as an array.
+/// INVARIANT: The transcribers that spell their language pin as an array.
 ///
 /// A list, because `transcription()` branches on these ids and the picker in
 /// `VoiceSection.tsx` offers them. That function says what the branch does.
 const LANGUAGES_ARRAY_TRANSCRIBERS: &[&str] = &["gpt-live-transcribe", "gpt-transcribe"];
 
-/// How many talker events may queue before the reader waits.
-///
-/// Audio arrives faster than a caller consumes it, so a little slack keeps the
-/// reader off the critical path. Bounded, because an unbounded channel turns a
-/// stalled caller into unbounded memory.
 const EVENT_QUEUE: usize = 64;
 
-/// The error code the provider sends for a `response.cancel` with no reply in
-/// flight. [`error_events`] says why it is the one error a call survives.
 const CANCEL_FOUND_NO_REPLY: &str = "response_cancel_not_active";
 
-/// A talker reached over OpenAI's Realtime API.
 pub struct RealtimeProvider {
     api_key: String,
     model: String,
@@ -99,9 +72,6 @@ impl VoiceProvider for RealtimeProvider {
             loop {
                 let message = match reader.next().await {
                     Some(Ok(message)) => message,
-                    // A TLS fault, a protocol error or a reset drops the call
-                    // mid-sentence. Unlogged, an operator chasing a recurring
-                    // drop has nothing to grep. `live.rs` logs the same case.
                     Some(Err(e)) => {
                         log_legacy!("[Voice] The Realtime socket failed: {}", e);
                         return;
@@ -155,8 +125,6 @@ impl VoiceSession for RealtimeSession {
 
     async fn speak(&mut self, note: &str) -> Result<(), BoxError> {
         self.append_context(note).await?;
-        // The second frame is the whole difference. Without it the item sits in
-        // the history and the caller hears nothing.
         let frame = json!({ "type": "response.create" });
         self.writer.send(Message::Text(frame.to_string())).await?;
         Ok(())
@@ -172,7 +140,7 @@ impl VoiceSession for RealtimeSession {
             }
         });
         self.writer.send(Message::Text(frame.to_string())).await?;
-        // No `response.create`. The talker already spoke in the turn that made
+        // INVARIANT: No `response.create`. The talker already spoke in the turn that made
         // the call. Asking for another reply here is how the caller gets told
         // twice that work has started.
         Ok(())
@@ -188,19 +156,12 @@ impl VoiceSession for RealtimeSession {
         Ok(())
     }
 
-    /// Close the socket, then take anything the reader had already mapped.
-    ///
-    /// This protocol states its own turn ends, so it rarely holds a sentence
-    /// the way a turn-less one does. Two things it CAN hold are a frame that
-    /// landed as the call loop left, and a transcription completed while the
-    /// line goes. Both are the caller's words.
     async fn close(&mut self) -> Vec<VoiceEvent> {
         let _ = self.writer.close().await;
         drain_held(&mut self.rx).await
     }
 }
 
-/// The opening payload: who the talker is, what audio it speaks, its tools.
 pub fn session_update(opening: &SessionOpening) -> Value {
     json!({
         "type": "session.update",
@@ -216,7 +177,7 @@ pub fn session_update(opening: &SessionOpening) -> Value {
                         "type": "audio/pcm",
                         "rate": opening.audio.sample_rate_hz,
                     },
-                    // Semantic, never a silence timer, and never a cut. See
+                    // INVARIANT: Semantic, never a silence timer, and never a cut. See
                     // the module doc.
                     "turn_detection": {
                         "type": "semantic_vad",
@@ -236,15 +197,8 @@ pub fn session_update(opening: &SessionOpening) -> Value {
     })
 }
 
-/// The tools the talker holds, as this provider spells a function.
-///
-/// Built here from the names in `voice/mod.rs`, so nothing above the seam can
-/// add a fourth.
 fn tools() -> Vec<Value> {
     vec![
-        // One required argument and nothing optional. A model that can leave
-        // the reason out will, and an empty reason is a row that says a wake
-        // happened without saying why.
         function(
             DELEGATE_TOOL,
             DELEGATE_TOOL_DESCRIPTION,
@@ -253,8 +207,6 @@ fn tools() -> Vec<Value> {
                 "A few words on what the user asked for.",
             )),
         ),
-        // Required for the same reason, and it is the whole of the call: an
-        // answer with no choice names nothing.
         function(
             ANSWER_TOOL,
             ANSWER_TOOL_DESCRIPTION,
@@ -263,13 +215,10 @@ fn tools() -> Vec<Value> {
                 "The id of the choice the user picked, copied exactly.",
             )),
         ),
-        // No argument at all. Ending the call carries nothing to record beyond
-        // the fact of it, and an argument a model must invent is one it will.
         function(HANGUP_TOOL, HANGUP_TOOL_DESCRIPTION, None),
     ]
 }
 
-/// One tool, with at most one required string argument.
 fn function(name: &str, description: &str, argument: Option<(&str, &str)>) -> Value {
     let (properties, required) = match argument {
         Some((arg, detail)) => (
@@ -291,22 +240,6 @@ fn function(name: &str, description: &str, argument: Option<(&str, &str)>) -> Va
     })
 }
 
-/// How the caller's audio is turned into text.
-///
-/// A language key is added only when one resolved. Left off, the model
-/// re-guesses per utterance, which is how a Bokmål phrase came back as
-/// Nynorsk. The plan is
-/// `docs/plans/2026-08-29-a-call-speaks-one-language-and-gives-one-answer.md`.
-///
-/// **Which key carries it depends on the model.** The
-/// [`LANGUAGES_ARRAY_TRANSCRIBERS`] read `languages`, an array of codes. Every
-/// other model reads the singular `language`. The provider refuses a payload
-/// holding both, so this writes exactly one of them. An unresolved language
-/// still writes neither.
-///
-/// The workspace's choice arrives on [`SessionOpening::transcriber`]. An empty
-/// one falls back to the catalog default, so it still transcribes rather than
-/// opening a mute call.
 fn transcription(opening: &SessionOpening) -> Value {
     let model = match opening.transcriber.trim() {
         "" => crate::core::prefs::MODEL_VOICE_TRANSCRIBER.default_text(),
@@ -323,8 +256,6 @@ fn transcription(opening: &SessionOpening) -> Value {
     config
 }
 
-/// One appended history item. Append-only: nothing here can edit an earlier
-/// one, and creating an item does not ask the talker to answer it.
 fn history_item(text: &str) -> Value {
     json!({
         "type": "conversation.item.create",
@@ -336,11 +267,6 @@ fn history_item(text: &str) -> Value {
     })
 }
 
-/// Map one provider frame onto zero or more [`VoiceEvent`].
-///
-/// Zero for the frames the seam has no word for, which is most of them: a
-/// realtime API narrates its own state machine, and the seam models a
-/// conversation.
 pub fn map_event(value: &Value) -> Vec<VoiceEvent> {
     let Some(kind) = value.get("type").and_then(Value::as_str) else {
         return vec![];
@@ -357,23 +283,6 @@ pub fn map_event(value: &Value) -> Vec<VoiceEvent> {
                 None => vec![],
             }
         }
-        // A partial, emitted while the caller is still speaking. Which
-        // transcriber is configured decides whether any arrive. A model that
-        // streams none sends only the completed frame below, so silence there
-        // is ordinary.
-        // An EMPTY delta is dropped with an absent one. It carries no words, and
-        // the client draws whatever it is sent: one would flip the bubble from
-        // the pulse to an empty caption with a caret under it.
-        //
-        // **`item_id` is deliberately dropped, and it costs one narrow case.**
-        // This provider transcribes asynchronously, so two items can stream at
-        // once, and the consumer holds one accumulator. Interleaved partials
-        // still reach the right ROW, because the `completed` frames carry the
-        // whole text and supersede them. What is lost is a second item's
-        // partials when the FIRST item completes and the call then ends before
-        // the second one does. Closing that means carrying the stretch through
-        // the seam, the wire and the client. It is a named residual in
-        // `docs/plans/2026-09-14-one-thing-the-caller-said-is-one-row.md`.
         "conversation.item.input_audio_transcription.delta" => {
             match value.get("delta").and_then(Value::as_str) {
                 Some(text) if !text.is_empty() => vec![VoiceEvent::UserTranscript {
@@ -382,14 +291,6 @@ pub fn map_event(value: &Value) -> Vec<VoiceEvent> {
                 _ => vec![],
             }
         }
-        // The caller opened their mouth, which is all this says and all the
-        // floor needs (ADR 0211). It is read here and NOT as an interruption:
-        // see [`done_events`], which explains why mapping it to one would
-        // report a cut on every turn.
-        //
-        // Load-bearing for a transcriber that streams no partials at all. Its
-        // completed frame is asynchronous, so waiting for one drops the reply
-        // to the caller's very first sentence.
         "input_audio_buffer.speech_started" => vec![VoiceEvent::CallerStartedSpeaking],
         "conversation.item.input_audio_transcription.completed" => {
             match value.get("transcript").and_then(Value::as_str) {
@@ -406,7 +307,7 @@ pub fn map_event(value: &Value) -> Vec<VoiceEvent> {
     }
 }
 
-/// What one provider error means to the call.
+/// INVARIANT: What one provider error means to the call.
 ///
 /// A failure, with one exception: a cancel that found no reply to cut. A
 /// barge-in races the reply's own end, so the provider can finish first and
@@ -432,7 +333,7 @@ fn error_events(value: &Value) -> Vec<VoiceEvent> {
     }]
 }
 
-/// One finished tool call, as the seam's own event.
+/// INVARIANT: One finished tool call, as the seam's own event.
 ///
 /// Read from `response.function_call_arguments.done` rather than from
 /// `response.done`, because that frame lands while the talker is still
@@ -462,9 +363,6 @@ fn tool_call(value: &Value) -> Vec<VoiceEvent> {
             reason: argument(value, DELEGATE_REASON_ARG)
                 .unwrap_or_else(|| "the talker gave no reason".to_string()),
         }],
-        // A choice the talker left out is not one the engine can guess at, and
-        // the whole design says it never guesses. Dropped, so the call is
-        // acknowledged by nothing and the talker asks the caller again.
         ANSWER_TOOL => match argument(value, ANSWER_CHOICE_ARG) {
             Some(choice_id) => vec![VoiceEvent::AnswerRequested {
                 tool_call_id,
@@ -486,7 +384,7 @@ fn tool_call(value: &Value) -> Vec<VoiceEvent> {
     }
 }
 
-/// Which tool a call with no `name` was, read off its arguments.
+/// INVARIANT: Which tool a call with no `name` was, read off its arguments.
 ///
 /// Only the two carrying a distinguishing required argument are recoverable,
 /// and each is recovered by the presence of its own. Hanging up is NOT: it
@@ -509,8 +407,6 @@ fn unnamed_tool_call(value: &Value, tool_call_id: String) -> Vec<VoiceEvent> {
     vec![]
 }
 
-/// One string argument off a finished call, trimmed. `None` when the model
-/// left it out, sent something that is not a string, or sent only spaces.
 fn argument(value: &Value, key: &str) -> Option<String> {
     let arguments = value.get("arguments").and_then(Value::as_str)?;
     let parsed = serde_json::from_str::<Value>(arguments).ok()?;
@@ -518,7 +414,7 @@ fn argument(value: &Value, key: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// What one finished response means.
+/// INVARIANT: What one finished response means.
 ///
 /// The status decides. A CANCELLED response is the talker cut off mid-word, so
 /// it reports the interruption as well as the turn: the tokens were spent
@@ -560,7 +456,6 @@ fn decoded_audio(value: &Value) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(delta).ok()
 }
 
-/// What the talker said this turn, gathered from the finished response.
 fn done_transcript(value: &Value) -> String {
     let Some(output) = value.pointer("/response/output").and_then(Value::as_array) else {
         return String::new();
@@ -574,16 +469,6 @@ fn done_transcript(value: &Value) -> String {
         .join(" ")
 }
 
-/// The turn's usage, with the cached and fresh split the plan requires, and the
-/// per-modality split that prices it.
-///
-/// `input_tokens` is a TOTAL that already contains `cached_tokens`, which is
-/// the convention [`ApiUsage`] documents. `cache_creation_tokens` is zero: this
-/// provider charges nothing for a cache write and reports no count for one.
-///
-/// The realtime API bills audio at eight times the text input rate, so the
-/// four flat counts cannot be priced on their own. [`ModalityUsage`] carries
-/// the split, and `done_modality` decides whether the frame reported one.
 fn done_usage(value: &Value) -> ApiUsage {
     let usage = value.pointer("/response/usage");
     let read = |path: &str| -> u32 {
@@ -608,7 +493,7 @@ fn done_usage(value: &Value) -> ApiUsage {
     reported
 }
 
-/// The per-modality breakdown, or `None` when the provider sent no detail.
+/// INVARIANT: The per-modality breakdown, or `None` when the provider sent no detail.
 ///
 /// All-or-nothing, on purpose. Both detail blocks must be present, and a frame
 /// carrying one of them reports `None` rather than half a breakdown. Zeros
@@ -636,15 +521,8 @@ fn done_modality(usage: &Value) -> Option<ModalityUsage> {
     })
 }
 
-/// Log a breakdown whose parts do not sum to the flat totals.
-///
-/// The flat totals win and the parts are stored as reported. Rescaling would
-/// invent numbers no frame carried and would hide the drift from whoever has
-/// to fix it, so this line is the whole response: it is what tells us the
-/// provider changed shape.
 fn warn_on_modality_drift(usage: &ApiUsage) {
     let Some(m) = usage.modality else { return };
-    // Saturating, because a malformed frame must not panic a live call.
     let input = m
         .input_text_tokens
         .saturating_add(m.input_audio_tokens)

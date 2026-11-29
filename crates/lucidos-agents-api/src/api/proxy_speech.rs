@@ -82,7 +82,7 @@ fn speech_request(
     body: &[u8],
 ) -> Option<serde_json::Map<String, Value>> {
     use crate::engine::tools::credentials::host_of;
-    let openai = host_of(crate::llm::openai::OPENAI_DEFAULT_BASE_URL);
+    let openai = host_of(crate::llm::openai_wire::OPENAI_DEFAULT_BASE_URL);
     let path = path.trim_matches('/');
     let speech = path == SPEECH_PATH || path.ends_with(&format!("/{SPEECH_PATH}"));
     if host_of(base_url) != openai || !speech {

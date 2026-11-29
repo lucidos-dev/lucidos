@@ -1,38 +1,8 @@
-//! Bootstrap-time projection seeding for coding-agent sessions.
-//!
-//! Whether the branch holds work is half of `thread_summaries`' change state
-//! (ADR 0400), and drives the WaitingBanner Diff button. Live updates flow through the
-//! coding-agent post-commit hook's direct refresh plus the `ChangeProposed` /
-//! `ChangeApplied` / `ChangeDiscarded` / `ThreadArchived` handlers in
-//! `event_bus_projection_thread.rs`. Those paths are the steady-state truth,
-//! but they only fire when a new hook or event arrives.
-//!
-//! When the engine restarts, no new event fires for an idle CC thread that
-//! already has commits on its branch. The projection row would stay at the
-//! column default (`none`) until the next commit, hiding the Diff button for
-//! a thread that absolutely has a diff to show.
-//!
-//! `seed_branch_work` closes that gap. The CC bootstrap path emits
-//! `SessionStarted` (initial start AND resume both go through
-//! `run_direct_agent` → `run_session`), and immediately afterwards calls this
-//! helper. The git lookup runs OUTSIDE the projection tx — projections must
-//! stay synchronous with the event commit, but seeding is a one-shot side
-//! effect that can happen after the bus emit returns.
-//!
-//! Also invoked by the engine-startup sweep in `agent_recovery` to reconcile
-//! all live CC threads — that's why this lives at the engine top level rather
-//! than under `agent_session/`.
-//!
-//! The seed runs after the SessionStarted bus emit, never inside the
-//! projection tx — `git diff` inside a Postgres tx couples projection
-//! latency to git health and blocks the event commit on a long-running
-//! subprocess.
-
 use sqlx::PgPool;
 use std::path::Path;
 use uuid::Uuid;
 
-/// Reconcile the branch-work half of `thread_id`'s change state against
+/// INVARIANT: Reconcile the branch-work half of `thread_id`'s change state against
 /// the branch's on-disk git state, using the EXACT proposal-worthiness test the
 /// recovery sweep uses: `proposal_files_for_branch` (authored commits ahead of
 /// main AND a non-empty `git diff <default_diff_base>...<branch>`). Writes the

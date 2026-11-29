@@ -107,6 +107,10 @@ if base=$(git -C "$ROOT" merge-base main HEAD 2> "$LOGS/change-discovery-input.l
         GATES="$GATES
 recover-billing python3 scripts/recover-billing_test.py"
     fi
+    if printf '%s\n' "$changed" "$untracked" | grep -E '^scripts/main-check-shadow/' > /dev/null; then
+        GATES="$GATES
+main-check-shadow env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/main-check-shadow"
+    fi
 else
     GATES="$GATES
 change-discovery cat .lucidos/harden-gates/change-discovery-input.log; echo 'ERROR: cannot discover changed paths' >&2; false"

@@ -5,11 +5,36 @@ pub(super) async fn nudge(State(state): State<AppState>) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
+/// INVARIANT: The gateway signals every identity change here: users, and device
+/// names and labels (ADR 0825). Both cached lists are read again.
 pub(super) async fn users_changed(State(state): State<AppState>) -> StatusCode {
     tokio::spawn(async move {
-        announce_users_if_changed(&state.engine.event_bus, crate::gateway_users::refresh()).await;
+        let bus = &state.engine.event_bus;
+        announce_users_if_changed(bus, crate::gateway_users::refresh()).await;
+        announce_renamed_devices(bus, crate::gateway_devices::refresh().await).await;
+        crate::core::devices::DeviceStore::carry_names_over(&state.engine.pool).await;
     });
     StatusCode::ACCEPTED
+}
+
+/// INVARIANT: A name changed on the gateway announces here as `DeviceRenamed`,
+/// with no actor: the change was made elsewhere, and the gateway logs who.
+pub async fn announce_renamed_devices(
+    bus: &crate::engine::event_bus::EventBus,
+    changed: Vec<crate::gateway_devices::DeviceIdentity>,
+) {
+    use crate::engine::event_bus::{BusEvent, SystemEvent};
+    for device in changed {
+        bus.emit_or_log(
+            BusEvent::System(SystemEvent::DeviceRenamed {
+                device_id: device.id,
+                name: device.name,
+                actor: None,
+            }),
+            "[Devices] DeviceRenamed",
+        )
+        .await;
+    }
 }
 
 /// INVARIANT: Announce `UsersChanged` once `changed` says a read brought a different

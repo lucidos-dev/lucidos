@@ -25,12 +25,12 @@ it, and the output names a risk rung for security work or a costly one-way door.
 `--ask` it is offered: the output says which question card to put to the user.
 
 How:
-1. Write a handoff narrative to a file outside the repo, for example under $TMPDIR. It needs \
+1. Write the handoff narrative to `.lucidos/handoff.md` in the current worktree. It needs \
 one markdown heading for each of: Outcomes, Decisions, Gotchas, State, Next step, Files. \
 Write it for a reader with none of this session's context. Cover what was learned, what was \
 settled and why, what bit you, and where things stand. Then name the first step and the files \
 that matter.
-2. Run `lucidos successor start --narrative <file>`. At an automatic checkpoint, add the `--at` \
+2. Run `lucidos successor start --narrative .lucidos/handoff.md`. At an automatic checkpoint, add the `--at` \
 and `--progress` flags `offer` printed.
 3. End your turn. The successor session starts in this thread once it ends, and reads your \
 narrative first.
@@ -300,12 +300,12 @@ fn handoff_steps(
 ) -> String {
     let start = match rung {
         None => format!(
-            "`lucidos successor start --narrative <file> {}`, with no other flags, so the \
+            "`lucidos successor start --narrative .lucidos/handoff.md {}`, with no other flags, so the \
              successor session runs on this thread's implementer.",
             run.flags()
         ),
         Some(rung) => format!(
-            "`lucidos successor start --narrative <file> {} {}`.",
+            "`lucidos successor start --narrative .lucidos/handoff.md {} {}`.",
             run.flags(),
             rung.flags()
         ),
@@ -314,7 +314,8 @@ fn handoff_steps(
         format!(" On the risk rung, name `{}` instead.", risk.flags())
     });
     format!(
-        "1. Write a handoff narrative to a file outside the repo, with the six sections \
+        "1. Write the handoff narrative to `.lucidos/handoff.md` in the current worktree. \
+         Use the six sections \
          `lucidos successor --help` names. Its next step is the step of your flow that follows \
          this checkpoint. Quote your flow's remaining checkpoint instructions in it, so the \
          successor session keeps running them. 2. Run {start}{risk} 3. End your turn: the \
@@ -905,9 +906,11 @@ mod tests {
                 &checkpoint,
             );
             assert!(text.contains("Hand off now and ask nothing"), "{text}");
+            assert!(text.contains("in the current worktree"), "{text}");
+            assert!(text.contains("`.lucidos/handoff.md`"), "{text}");
             assert!(
                 text.contains(&format!(
-                    "lucidos successor start --narrative <file> {} --coding-agent-model \
+                    "lucidos successor start --narrative .lucidos/handoff.md {} --coding-agent-model \
                      floor-model --reasoning-effort e2`",
                     checkpoint.flags()
                 )),
@@ -1004,7 +1007,7 @@ mod tests {
             assert!(text.contains("Hand off now and ask nothing"), "{text}");
             assert!(
                 text.contains(&format!(
-                    "lucidos successor start --narrative <file> {}`, with no other flags",
+                    "lucidos successor start --narrative .lucidos/handoff.md {}`, with no other flags",
                     checkpoint.flags()
                 )),
                 "{text}"
@@ -1044,7 +1047,7 @@ mod tests {
                 assert!(text.contains("Hand off now and ask nothing"), "{text}");
                 assert!(
                     text.contains(&format!(
-                        "lucidos successor start --narrative <file> {}`, with no other flags",
+                        "lucidos successor start --narrative .lucidos/handoff.md {}`, with no other flags",
                         checkpoint.flags()
                     )),
                     "{text}"

@@ -34,10 +34,9 @@ export function pendingChipView(state: PendingUploadState): PendingChipView {
 const RING_RADIUS = 15;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
-function ProgressRing({ ring }: { ring: number | 'spin' }) {
-  const fraction = ring === 'spin' ? 0.25 : ring;
+function ProgressRing({ fraction }: { fraction: number }) {
   return (
-    <svg class={`upload-ring${ring === 'spin' ? ' upload-ring-spin' : ''}`} viewBox="0 0 36 36" aria-hidden="true">
+    <svg class="upload-ring" viewBox="0 0 36 36" aria-hidden="true">
       <circle class="upload-ring-track" cx="18" cy="18" r={RING_RADIUS} />
       <circle
         class="upload-ring-bar"
@@ -98,7 +97,8 @@ export function PendingUploadChip({ upload, onOpen, onRetry, onRemove }: Pending
           aria-valuemax={100}
           aria-valuenow={typeof view.ring === 'number' ? Math.round(view.ring * 100) : undefined}
         >
-          {view.ring !== null && <ProgressRing ring={view.ring} />}
+          {view.ring === 'spin' && <span class="mini-spinner" aria-hidden="true" />}
+          {typeof view.ring === 'number' && <ProgressRing fraction={view.ring} />}
           <span class="upload-caption">{view.caption}</span>
         </div>
       )}

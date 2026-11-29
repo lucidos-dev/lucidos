@@ -43,6 +43,8 @@ const GATED_ROUTES: &[&str] = &[
     "/claude-code/discard",
     "/claude-code/interrupt",
     "/claude-code/stop",
+    "/coding-agents/pi/install",
+    "/coding-agents/pi/remove",
     "/command-checkpoint/undo",
     "/command-permission/consent",
     "/config-changes/:event_id/undo",
@@ -56,6 +58,7 @@ const GATED_ROUTES: &[&str] = &[
     "/devices/:device_id",
     "/devices/:device_id/name",
     "/devices/:device_id/push",
+    "/terminal-suggestions",
     "/disk-usage/cleanup",
     "/disk-usage/worktrees/:thread_id/cleanup",
     "/email/send",
@@ -105,7 +108,6 @@ const GATED_ROUTES: &[&str] = &[
     "/memory/rebuild",
     "/memory/tree-backfill/cap",
     "/models",
-    "/network-config",
     "/notification/native-receipt",
     "/notifications",
     "/notifications/read-all",
@@ -138,6 +140,9 @@ const GATED_ROUTES: &[&str] = &[
     "/providers/chatgpt-plan/sign-out",
     "/providers/claude-gateway/sign-in",
     "/providers/claude-gateway/sign-out",
+    "/providers/github-copilot/device/poll",
+    "/providers/github-copilot/device/start",
+    "/providers/github-copilot/sign-out",
     "/proxy-modules/reload",
     "/push/subscribe",
     "/push/unsubscribe",
@@ -162,6 +167,10 @@ const GATED_ROUTES: &[&str] = &[
     "/threads/:thread_id/background-tasks",
     "/threads/:thread_id/background-tasks/:task_id/stop",
     "/threads/:thread_id/hold",
+    "/threads/:thread_id/terminal",
+    "/threads/:thread_id/terminal/:terminal_id",
+    "/threads/:thread_id/terminal/:terminal_id/ticket",
+    "/threads/:thread_id/terminal/:terminal_id/type",
     "/threads/:thread_id/automation-pause", // INVARIANT: retired alias of /hold.
     "/threads/:thread_id/cache-keep-alive",
     "/threads/:thread_id/context-ceiling",
@@ -320,7 +329,10 @@ const READ_ONLY_SOCKET_ROUTES: &[&str] = &["/ws-echo"];
 
 fn voice_uri(ticket: Option<&str>) -> axum::http::Uri {
     let ticket = ticket.map_or(String::new(), |t| {
-        format!("&{}={t}", crate::voice::QUERY_CALL_TICKET)
+        format!(
+            "&{}={t}",
+            crate::core::subprocess_origin::QUERY_SOCKET_TICKET
+        )
     });
     format!(
         "{}/voice?thread_id={}{ticket}",
@@ -338,7 +350,7 @@ fn matched_voice() -> String {
 #[tokio::test]
 async fn an_unidentified_voice_upgrade_is_refused_though_it_is_a_get() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
-    let tickets = crate::api::voice_ticket::CallTickets::new();
+    let tickets = crate::api::socket_ticket::SocketTickets::new();
     let nobody = axum::http::HeaderMap::new();
 
     for ticket in [None, Some("never-minted")] {
@@ -374,10 +386,14 @@ async fn an_unidentified_voice_upgrade_is_refused_though_it_is_a_get() {
 async fn a_voice_upgrade_is_named_by_its_ticket_but_never_over_the_header() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     crate::test_support::seed_device(&pool, "owners-phone", Some("Mozilla/5.0"), None).await;
-    let tickets = crate::api::voice_ticket::CallTickets::new();
+    let tickets = crate::api::socket_ticket::SocketTickets::new();
     let thread_id = uuid::Uuid::new_v4();
     let ticket = tickets
-        .mint("owners-phone", thread_id, None)
+        .mint(
+            "owners-phone",
+            crate::api::socket_ticket::SocketTarget::Call { thread_id },
+            None,
+        )
         .expect("a ticket");
 
     refuse_unidentified(

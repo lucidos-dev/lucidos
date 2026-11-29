@@ -210,7 +210,7 @@ $ lucidos models update --id z-ai/glm-5.2 --vision true
 ```
 
 A provider is one of `vertex`, `anthropic`, `openai`, `openrouter`, `xai`,
-`opencode-free`, `local`, `claude-gateway`, `chatgpt-plan`.
+`opencode-free`, `local`, `claude-gateway`, `chatgpt-plan`, `github-copilot`.
 
 **A model has an ordered list of routes, one per backend that serves it.**
 Each route names a `provider`, an optional wire `id` (default: the model id),

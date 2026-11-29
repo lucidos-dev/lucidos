@@ -351,12 +351,9 @@
     transition: stroke-dashoffset var(--duration-normal) ease;
 }
 
-.upload-ring-spin {
-    animation: spin 1s linear infinite;
-}
-
-:root[data-motion="reduce"] .upload-ring-spin {
-    animation: none;
+.upload-overlay .mini-spinner {
+    --spinner-color: currentColor;
+    --spinner-size: 1.75rem;
 }
 
 .upload-retry,
@@ -1067,8 +1064,7 @@
 }
 
 .thread-status .mini-spinner {
-    width: 0.7rem;
-    height: 0.7rem;
+    --spinner-size: 0.7rem;
 }
 
 .progress-dot-waiting {

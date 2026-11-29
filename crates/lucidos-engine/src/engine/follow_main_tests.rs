@@ -1,5 +1,3 @@
-//! Policy and build dispatch for following source `main`.
-
 #[tokio::test]
 async fn automatic_build_policy_is_workspace_persistent_and_defaults_to_auto() {
     use crate::core::prefs;
@@ -17,8 +15,6 @@ async fn automatic_build_policy_is_workspace_persistent_and_defaults_to_auto() {
     teardown_test_db(&db).await;
 }
 
-/// Following never switches by itself: the module asks for a build only,
-/// never a restart or a rebuild that aborts one.
 #[test]
 fn following_never_restarts_the_engine() {
     let source = include_str!("follow_main.rs");

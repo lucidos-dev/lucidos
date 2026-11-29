@@ -20,6 +20,7 @@ import { isActiveThemePath, refreshActiveTheme } from './preferences';
 import { refreshWorkspaceFontsIfLoaded } from './workspaceFonts';
 import { refreshClaudeGatewayStatusIfLoaded } from './claudeGateway';
 import { refreshChatGptPlanStatusIfLoaded } from './chatgptPlan';
+import { refreshGitHubCopilotStatusIfLoaded } from './githubCopilot';
 import { removePinnedAppLocal, loadPinnedApps } from './pinnedApps';
 import { loadCredentials } from './credentials';
 import { loadEnvironmentVariables } from './environmentVariables';
@@ -104,6 +105,7 @@ export const PROVIDER_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'provider_enabled_local',
   'provider_enabled_claude_gateway',
   'provider_enabled_chatgpt_plan',
+  'provider_enabled_github_copilot',
   'claude_gateway_url',
 ]);
 
@@ -274,6 +276,16 @@ export function processSSEForReferences(type: string, data: Record<string, unkno
     case 'ChatGptPlanLimitReached':
       refreshChatGptPlanStatusIfLoaded();
       break;
+    case 'GitHubCopilotSignedIn':
+    case 'GitHubCopilotSignedOut':
+      refreshLlmConfigured();
+      refreshGitHubCopilotStatusIfLoaded();
+      break;
+    case 'GitHubCopilotSignInStarted':
+    case 'GitHubCopilotSignInCanceled':
+    case 'GitHubCopilotSignInFailed':
+      refreshGitHubCopilotStatusIfLoaded();
+      break;
     case 'ClaudeGatewaySignInStarted':
     case 'ClaudeGatewaySignInCanceled':
     case 'ClaudeGatewaySignInFailed':
@@ -314,6 +326,8 @@ export function processSSEForReferences(type: string, data: Record<string, unkno
       break;
     case 'WebhookIngressDegraded':
     case 'WebhookIngressRecovered':
+    case 'WebhookIngressUnverified':
+    case 'WebhookIngressVerified':
       void loadWebhookIngress();
       break;
     case 'WebhookDeliveriesRefused':

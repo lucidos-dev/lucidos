@@ -5,8 +5,6 @@ use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-/// A data/ tree under a temp workspace. Each file gets an mtime of
-/// `base + age_rank` seconds in the past, so a larger rank is older.
 struct Workspace {
     dir: TempDir,
 }
@@ -90,7 +88,6 @@ fn matching_ignores_case_beyond_ascii() {
     assert_eq!(ws.hits("élan", TextSearchMode::All)[0].matched, "ÉLAN");
 }
 
-/// Simple case folding is the contract: one character never matches two.
 #[test]
 fn case_folding_never_expands_one_character_into_two() {
     let ws = Workspace::new();
@@ -381,8 +378,6 @@ fn a_workspace_with_no_data_dir_finds_nothing() {
     assert!(ws.hits("needle", TextSearchMode::All).is_empty());
 }
 
-/// Timing against a real workspace, read-only. Point it at one with
-/// `TEXT_SEARCH_TIMING_WORKSPACE=<workspace dir>` and run with `--ignored`.
 #[test]
 #[ignore]
 fn timing_against_a_real_workspace() {

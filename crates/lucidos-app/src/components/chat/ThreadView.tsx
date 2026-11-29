@@ -48,8 +48,10 @@ import { FindBar } from '../shared/FindBar';
 import { isEngineUnreachable } from '../../utils/connectionNotice';
 import { transcriptRenderRequest } from '../../store/actions/transcriptRenderRequest';
 import { lazyComponent } from '../../utils/lazyComponent';
+import { viewportIsMobile } from '../../utils/viewport';
 
 const ThreadUsersPanel = lazyComponent(() => import('./ThreadUsers').then((m) => m.ThreadUsersPanel));
+import { ThreadTerminalButton } from './ThreadTerminalButton';
 const ThreadUsersButton = lazyComponent(() => import('./ThreadUsers').then((m) => m.ThreadUsersButton));
 
 const PERF_GROUP_THRESHOLD_MS = 20;
@@ -985,14 +987,16 @@ export function ThreadView() {
     }
 
     const hasFeed = exchanges.length > 0;
+    const mobile = viewportIsMobile.value;
+    const usersPanel = <ThreadUsersPanel threadId={eventThread.meta.id} />;
     return (
         <div class="thread-view">
             <DesktopThreadTitleBar threadId={eventThread.meta.id} />
-            <ThreadUsersPanel threadId={eventThread.meta.id} />
+            {!mobile && usersPanel}
             <FindBar key="find" surface="thread" scope={`thread:${eventThread.meta.id}`} placeholder="Find in thread" />
             <div ref={setPaneWrap} class="thread-content-wrap has-scroll-indicator" key="wrap">
                 <div class="thread-content visible" key="content" ref={areaRef} tabIndex={0} role="region" aria-label="Thread transcript" data-native-context-menu>
-                    <MobileThreadTitleBar />
+                    <MobileThreadTitleBar usersPanel={mobile ? usersPanel : undefined} />
 
                     {hasFeed ? (
                         <div class="thread-feed" key="feed">
@@ -1052,6 +1056,7 @@ export function DesktopThreadTitleBar({ threadId }: { threadId: string }) {
         <div class={`thread-view-header${scrolledFromTop.value ? ' scrolled' : ''}`}>
             <ThreadTitleMenu thread={thread} title={title} status={threadVisualStatus(thread)} />
             <ThreadTitlePin thread={thread} />
+            <ThreadTerminalButton threadId={threadId} />
             <ThreadUsersButton threadId={threadId} />
         </div>
     );

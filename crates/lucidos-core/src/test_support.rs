@@ -1008,7 +1008,7 @@ pub async fn delete_credential(pool: &PgPool, service_name: &str) {
 
 pub async fn seed_device(pool: &PgPool, id: &str, user_agent: Option<&str>, name: Option<&str>) {
     let (bus, _callback_rx) = EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(pool, &bus, id, user_agent, None, None)
+    crate::core::DeviceStore::register(pool, &bus, id, user_agent, None)
         .await
         .unwrap_or_else(|e| panic!("seed device {id}: {e}"));
     if name.is_some() {
@@ -1076,26 +1076,6 @@ pub async fn seed_oauth_account_with_desired(
 pub async fn seed_preference(pool: &PgPool, key: &str, value: &str) -> Result<(), sqlx::Error> {
     let (bus, _callback_rx) = EventBus::new(pool.clone());
     crate::core::PreferenceStore::set(pool, &bus, key, value, None).await
-}
-
-pub async fn seed_claude_gateway_sign_in(pool: &PgPool, issuer: &str) {
-    use crate::llm::claude_gateway::{account::ClaudeGatewayAccountStore, GatewayOrigin};
-    let (bus, _callback_rx) = EventBus::new(pool.clone());
-    let issuer = GatewayOrigin::parse(issuer).expect("a gateway origin");
-    let tokens = crate::llm::claude_gateway::GrantedTokens {
-        access_token: "gw-token".to_string(),
-        refresh_token: None,
-        token_expiry: None,
-        email: None,
-    };
-    ClaudeGatewayAccountStore::sign_in(pool, &bus, &issuer, &tokens, None)
-        .await
-        .expect("store the sign-in");
-}
-
-pub async fn seed_chatgpt_plan_sign_in(pool: &PgPool, access_token: &str) {
-    let (bus, _callback_rx) = EventBus::new(pool.clone());
-    crate::llm::chatgpt_plan::ChatGptPlanAccountStore::seed_sign_in(pool, &bus, access_token).await;
 }
 
 pub async fn seed_preference_for_device(
@@ -1167,12 +1147,14 @@ pub mod source_scan {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
-    fn source_roots() -> [PathBuf; 3] {
+    fn source_roots() -> [PathBuf; 5] {
         let root = src_root();
         [
             root.clone(),
             root.join("../../lucidos-engine/src"),
             root.join("../../lucidos-agents-api/src"),
+            root.join("../../lucidos-llm-providers/src"),
+            root.join("../../lucidos-runtime/src"),
         ]
     }
 

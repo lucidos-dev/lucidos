@@ -8,6 +8,7 @@ export const PROVIDERS = [
   { value: 'local', label: 'Local (OpenAI-compatible)' },
   { value: 'claude-gateway', label: 'Claude gateway' },
   { value: 'chatgpt-plan', label: 'ChatGPT plan' },
+  { value: 'github-copilot', label: 'GitHub Copilot' },
 ];
 
 export const PROVIDERS_SETTINGS_PATH = 'Settings → Providers';

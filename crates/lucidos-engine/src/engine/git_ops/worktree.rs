@@ -6,7 +6,7 @@ use std::time::Duration;
 const LUCIDOS_HOOKS_PATH: &str = ".lucidos/git-hooks";
 const LUCIDOS_POST_COMMIT_HOOK: &str = "post-commit";
 
-/// The client-side hooks git runs in a worktree, besides `post-commit`. The
+/// INVARIANT: The client-side hooks git runs in a worktree, besides `post-commit`. The
 /// Lucidos hooks dir replaces the repo's, so each gets a stub that forwards to
 /// the repo's own hook. Without them a pre-commit secret scanner silently
 /// stops running on agent commits. `reference-transaction` is left out: it
@@ -27,21 +27,8 @@ const FORWARDED_GIT_HOOKS: &[&str] = &[
     "pre-auto-gc",
 ];
 
-/// How many hex chars of a thread id go into an engine-generated name. Two
-/// names carry it and they must agree: the worktree directory
-/// `thread-<short>` and the `<short>` segment of the thread's branch
-/// (`branch_name::coding_agent_branch_base`). One constant so a branch and its
-/// worktree always show the same id, and reading one tells you the other.
-///
-/// 8 hex is for legibility, not for collision resistance: uniqueness comes
-/// from the thread id itself, and the full id is recorded in the
-/// `CodingAgentIdled` payload for unambiguous lookup.
 pub(crate) const SHORT_THREAD_ID_LEN: usize = 8;
 
-/// The [`SHORT_THREAD_ID_LEN`]-char prefix of a thread id, lowercase hex.
-///
-/// `chars().take` rather than a byte slice: the rule is that a uuid's
-/// ASCII-ness should not be what keeps an index from panicking.
 pub fn short_thread_id(thread_id: uuid::Uuid) -> String {
     thread_id
         .as_simple()
@@ -51,8 +38,6 @@ pub fn short_thread_id(thread_id: uuid::Uuid) -> String {
         .collect()
 }
 
-/// Return the persistent directory for CC worktrees: `<workspace>/.lucidos/worktrees/`.
-/// Creates the directory if it doesn't exist.
 pub fn worktrees_dir(workspace_path: &Path) -> PathBuf {
     let dir = workspace_path.join(crate::paths::WORKTREES_SUBPATH);
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -65,7 +50,6 @@ pub fn worktrees_dir(workspace_path: &Path) -> PathBuf {
     dir
 }
 
-/// Parse `git worktree list --porcelain` output into a branch->path map.
 pub fn parse_worktree_list(output: &str) -> std::collections::HashMap<String, PathBuf> {
     let mut map = std::collections::HashMap::new();
     let mut current_path: Option<String> = None;
@@ -83,7 +67,7 @@ pub fn parse_worktree_list(output: &str) -> std::collections::HashMap<String, Pa
     map
 }
 
-/// Which worktree holds a branch, keeping "could not ask" separate from
+/// INVARIANT: Which worktree holds a branch, keeping "could not ask" separate from
 /// "nothing holds it". The [`GitAnswer`] shape, for a question whose yes-side
 /// carries a path.
 ///
@@ -100,21 +84,16 @@ pub fn parse_worktree_list(output: &str) -> std::collections::HashMap<String, Pa
 /// tabulated in `docs/plans/2026-08-24-find-worktree-for-branch-is-a-tri-state.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeLookup {
-    /// git ran and this worktree has the branch checked out.
     Found(PathBuf),
-    /// git ran and no worktree has the branch checked out.
     NotFound,
-    /// git could not be asked: spawn failure, non-zero exit, or timeout.
     Unknown,
 }
 
-/// One try at `git worktree list`.
 enum WorktreeListAttempt {
     Listed(String),
-    /// git ran and exited non-zero. Removing the last linked worktree deletes
+    /// INVARIANT: git ran and exited non-zero. Removing the last linked worktree deletes
     /// `.git/worktrees` for a moment, so a concurrent list can fail and then pass.
     Refused,
-    /// git could not be run: spawn failure or timeout. Retrying would repeat the wait.
     Unasked,
 }
 
@@ -145,7 +124,6 @@ async fn list_worktrees_once(repo_root: &Path) -> WorktreeListAttempt {
     }
 }
 
-/// Retry a refused listing. `None` means git never produced one.
 async fn list_worktrees_settled<F, Fut>(mut attempt: F) -> Option<String>
 where
     F: FnMut() -> Fut,
@@ -164,11 +142,6 @@ where
     None
 }
 
-/// Ask which worktree currently holds `branch_name`.
-///
-/// A listing git never produced is [`WorktreeLookup::Unknown`], not a
-/// `NotFound`. A non-zero exit is retried first, because it can be a race with
-/// another worktree removal.
 pub async fn find_worktree_for_branch(repo_root: &Path, branch_name: &str) -> WorktreeLookup {
     let Some(listing) = list_worktrees_settled(|| list_worktrees_once(repo_root)).await else {
         return WorktreeLookup::Unknown;
@@ -223,21 +196,11 @@ mod list_retry_tests {
     }
 }
 
-/// Resolve the main working tree starting from the runtime repo root.
-/// Walks `git worktree list --porcelain` (main worktree is always first).
 pub async fn main_worktree() -> PathBuf {
     resolve_main_worktree(&crate::paths::repo_or_workspace_root()).await
 }
 
-/// Resolve the main working tree from a path that might be a git worktree.
-/// `git worktree list --porcelain` always lists the main working tree first.
-/// Falls back to the input path if git isn't available or the path isn't a repo.
-///
-/// If the runtime path no longer exists (e.g., a source checkout was removed),
-/// falls back to `std::env::current_dir()`
-/// which is typically set to the repo root by the startup scripts.
 pub(crate) async fn resolve_main_worktree(path: &Path) -> PathBuf {
-    // If the runtime path no longer exists, try the process working directory.
     let effective_path = if path.exists() {
         path.to_path_buf()
     } else {
@@ -262,7 +225,6 @@ pub(crate) async fn resolve_main_worktree(path: &Path) -> PathBuf {
     match git_cmd(&["worktree", "list", "--porcelain"], &effective_path).await {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            // First "worktree <path>" line is always the main working tree
             if let Some(line) = stdout.lines().find(|l| l.starts_with("worktree ")) {
                 let main_wt = PathBuf::from(line.strip_prefix("worktree ").unwrap());
                 if main_wt != effective_path {
@@ -281,7 +243,7 @@ pub(crate) async fn resolve_main_worktree(path: &Path) -> PathBuf {
     }
 }
 
-/// Create a sparse-checkout worktree narrowed to `data/apps/<app_id>/`. The
+/// INVARIANT: Create a sparse-checkout worktree narrowed to `data/apps/<app_id>/`. The
 /// worktree is anchored at `workspace_root` (the workspace git, not Lucidos
 /// source). After this returns successfully, the worktree has only the app
 /// folder plus top-level files (`.gitignore`, marker file) materialised on
@@ -325,9 +287,6 @@ pub async fn create_sparse_app_worktree(
     create_sparse_app_worktree_from(workspace_root, app_id, branch_name, wt_path, None).await
 }
 
-/// [`create_sparse_app_worktree`], with a fresh branch starting at `base`
-/// rather than the default branch. A legacy successor thread passes its old
-/// thread's last commit.
 pub async fn create_sparse_app_worktree_from(
     workspace_root: &Path,
     app_id: &str,
@@ -339,7 +298,7 @@ pub async fn create_sparse_app_worktree_from(
         .to_str()
         .ok_or_else(|| format!("non-utf8 worktree path: {}", wt_path.display()))?;
 
-    // Step 1: create the worktree without checking anything out. Without
+    // INVARIANT: Step 1: create the worktree without checking anything out. Without
     // --no-checkout, git would materialise every tracked file first and
     // then sparse-checkout would prune — a pointless O(repo) copy before
     // the prune. An existing branch (resume) is checked out as-is; a fresh
@@ -375,7 +334,7 @@ pub async fn create_sparse_app_worktree_from(
         )
         .await?
     };
-    // No cleanup on a failed add. git rolls back the directory its own add
+    // INVARIANT: No cleanup on a failed add. git rolls back the directory its own add
     // created. A `remove --force` here would hit whatever was already at
     // `wt_path`, possibly a live worktree holding the user's work.
     if !add.status.success() {
@@ -383,8 +342,6 @@ pub async fn create_sparse_app_worktree_from(
         return Err(format!("git worktree add failed: {stderr}"));
     }
 
-    // Step 1 succeeded, so this removes a worktree this call created.
-    // Best-effort: the next attempt's add reports anything left over.
     if let Err(e) = check_out_app_cone(wt_path, app_id, branch_name).await {
         let _ = git_cmd(&["worktree", "remove", "--force", wt_str], workspace_root).await;
         return Err(e);
@@ -401,10 +358,8 @@ pub async fn create_sparse_app_worktree_from(
     Ok(!branch_exists)
 }
 
-/// Steps 2 to 4 of [`create_sparse_app_worktree`]. `Err` covers a step that
-/// exited non-zero and one that could not run at all.
 async fn check_out_app_cone(wt_path: &Path, app_id: &str, branch_name: &str) -> Result<(), String> {
-    // Step 2: enable cone-mode sparse-checkout in the new worktree. Cone
+    // INVARIANT: Step 2: enable cone-mode sparse-checkout in the new worktree. Cone
     // mode is the recommended mode — it works at the directory level (not
     // pathspec level) which is exactly what we need to narrow to one
     // `data/apps/<id>/` folder. A timeout here leaves steps 2 and 3 running:
@@ -413,24 +368,14 @@ async fn check_out_app_cone(wt_path: &Path, app_id: &str, branch_name: &str) -> 
     let init = git_cmd(&["sparse-checkout", "init", "--cone"], wt_path).await;
     step_outcome(init, "git sparse-checkout init")?;
 
-    // Step 3: narrow to the app folder. Cone mode also always materialises
-    // top-level files (workspace `.gitignore`, our marker) — so the worktree
-    // root stays usable for `git status` / engine markers even though most
-    // of `data/` is pruned.
     let app_path = format!("data/apps/{app_id}");
     let set = git_cmd(&["sparse-checkout", "set", &app_path], wt_path).await;
     step_outcome(set, "git sparse-checkout set")?;
 
-    // Step 4: now materialise the sparse cone on the branch. Without this,
-    // the worktree HEAD is set but the working tree is empty. A timeout kills
-    // this step, so no checkout keeps writing into the tree the failure path
-    // removes.
     let checkout = git_cmd_kill_on_timeout(&["checkout", branch_name], wt_path).await;
     step_outcome(checkout, &format!("git checkout {branch_name}"))
 }
 
-/// A step that could not run keeps its own error. One that ran and exited
-/// non-zero reports `step` with git's stderr.
 fn step_outcome(out: Result<std::process::Output, String>, step: &str) -> Result<(), String> {
     let out = out?;
     if !out.status.success() {
@@ -440,7 +385,7 @@ fn step_outcome(out: Result<std::process::Output, String>, step: &str) -> Result
     Ok(())
 }
 
-/// Add a git worktree, bridging git-crypt's per-worktree key lookup to the
+/// INVARIANT: Add a git worktree, bridging git-crypt's per-worktree key lookup to the
 /// parent's unlocked key (AGWA/git-crypt#97). Sequence: `worktree add
 /// --no-checkout`, symlink the key dir, `checkout HEAD`. Repos without
 /// git-crypt skip the symlink step.
@@ -456,7 +401,7 @@ pub async fn worktree_add(
         .to_str()
         .ok_or_else(|| format!("non-utf8 worktree path: {}", wt_path.display()))?;
     let mut args: Vec<&str> = vec!["worktree", "add", "--no-checkout"];
-    // Engine-created isolation branches (`-b <name>`) must NOT set up upstream
+    // INVARIANT: Engine-created isolation branches (`-b <name>`) must NOT set up upstream
     // tracking. They're throwaway `lucidos-*` coding-agent branches merged into
     // main locally and never pushed on their own, so tracking config is dead
     // weight — AND it is the ONLY thing `git worktree add` writes to the shared
@@ -482,8 +427,6 @@ pub async fn worktree_add(
             e
         );
     }
-    // Killed on timeout, so no checkout is still writing into the tree the
-    // failure path removes.
     let checkout = git_cmd_kill_on_timeout(&["checkout", "HEAD", "--"], wt_path).await;
     if !matches!(&checkout, Ok(o) if o.status.success()) {
         let created_branch = extra_args
@@ -495,7 +438,7 @@ pub async fn worktree_add(
     checkout
 }
 
-/// Undo a `worktree add --no-checkout` whose checkout failed. A tree left in
+/// INVARIANT: Undo a `worktree add --no-checkout` whose checkout failed. A tree left in
 /// place has an empty index. A later spawn reuses it as live, and the first
 /// `add -A` commits the deletion of every tracked file. This call created the
 /// tree and any `-b` branch moments ago, so removing them deletes no user work.
@@ -524,7 +467,7 @@ fn describe_git_outcome(outcome: &Result<std::process::Output, String>) -> Strin
     }
 }
 
-/// Run `git worktree add <args>` from `repo_root`, first clearing any stale
+/// INVARIANT: Run `git worktree add <args>` from `repo_root`, first clearing any stale
 /// registration. A worktree directory deleted without `git worktree remove`
 /// leaves an entry in `$GIT_DIR/worktrees`; git then refuses to re-add at the
 /// same path with "missing but already registered worktree". Pruning up front
@@ -551,7 +494,7 @@ async fn worktree_add_pruning_stale(
     git_cmd_kill_on_timeout(args, repo_root).await
 }
 
-/// Serialises `git worktree prune` against `git worktree add` in this process.
+/// INVARIANT: Serialises `git worktree prune` against `git worktree add` in this process.
 ///
 /// A prune deletes every `$GIT_DIR/worktrees/<id>` that holds no `gitdir` file,
 /// with no grace period. An add creates that directory a few syscalls BEFORE it
@@ -573,19 +516,11 @@ async fn worktree_add_pruning_stale(
 pub(super) static WORKTREE_ADMIN_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// Clear registrations whose working tree is gone, under
-/// [`WORKTREE_ADMIN_MUTEX`]. A removal that moved a tree aside calls this, so
-/// its branch is no longer checked out anywhere.
 pub(crate) async fn prune_worktrees(repo_root: &Path) {
     let _guard = WORKTREE_ADMIN_MUTEX.lock().await;
     prune_worktrees_locked(repo_root).await;
 }
 
-/// Clear registrations whose working tree is gone. The caller holds
-/// [`WORKTREE_ADMIN_MUTEX`] for the sweep.
-///
-/// It logs a failed prune and carries on, because the caller's own step reports
-/// whatever the leftover garbage then breaks.
 async fn prune_worktrees_locked(repo_root: &Path) {
     match git_cmd_kill_on_timeout(&["worktree", "prune"], repo_root).await {
         Ok(p) if p.status.success() => {}
@@ -661,7 +596,7 @@ async fn link_git_crypt_dir(wt_path: &Path) -> Result<(), String> {
     }
 }
 
-/// True when `wt_path` is a live, linked git worktree rooted at `wt_path`
+/// INVARIANT: True when `wt_path` is a live, linked git worktree rooted at `wt_path`
 /// itself — not a stranded directory, and not a path git resolves *upward* to an
 /// enclosing repository (e.g. the workspace data repo that physically contains
 /// `.lucidos/worktrees/`). A resumed Claude Code session must never run in such
@@ -683,7 +618,7 @@ pub async fn is_live_worktree_at(wt_path: &Path) -> bool {
     worktree_liveness(wt_path).await.or_unknown(true)
 }
 
-/// Tri-state form of [`is_live_worktree_at`]: `Yes` when git confirms the path
+/// INVARIANT: Tri-state form of [`is_live_worktree_at`]: `Yes` when git confirms the path
 /// is its own work tree, `No` when git confirms it is not (no repo at all, or
 /// it resolves upward to an enclosing one), `Unknown` when git could not be
 /// asked.
@@ -708,24 +643,12 @@ pub(crate) async fn worktree_liveness(wt_path: &Path) -> GitAnswer {
     .await
 }
 
-/// Attempts for a shared-`.git/config` write that loses the `.git/config.lock`
-/// race against a concurrent git process.
 const CONFIG_LOCK_RETRIES: u32 = 8;
 
-/// True when a git invocation's stderr is the transient `.git/config.lock`
-/// contention error — git's lockfile fails fast (it does not block) when
-/// another process holds the lock, expecting the caller to retry.
 fn is_config_lock_contention(stderr: &str) -> bool {
     stderr.contains("could not lock config file")
 }
 
-/// Set `key=value` in the repo's SHARED `.git/config`, retrying when a
-/// concurrent git process holds `.git/config.lock`. The engine spawns many
-/// coding-agent worktrees at once, each touching the shared config; git's
-/// lockfile fails fast on contention rather than blocking, so the engine must
-/// retry to be a well-behaved concurrent client. Backoff is jittered so
-/// simultaneous losers don't resynchronize and collide again. The caller is
-/// responsible for ensuring the write is idempotent (safe to repeat).
 async fn set_shared_config_with_lock_retry(
     repo_root: &Path,
     key: &str,
@@ -742,10 +665,7 @@ async fn set_shared_config_with_lock_retry(
             return Err(format!("git config {key} {value} failed: {stderr}"));
         }
         last_err = stderr;
-        // No point sleeping after the final attempt — we're about to give up.
         if attempt + 1 < CONFIG_LOCK_RETRIES {
-            // Grow the base delay with the attempt, plus a random spread so
-            // concurrent losers retry at different moments.
             let base = 20u64 * (attempt as u64 + 1);
             let jitter = rand::thread_rng().gen_range(0..40);
             tokio::time::sleep(Duration::from_millis(base + jitter)).await;
@@ -756,7 +676,7 @@ async fn set_shared_config_with_lock_retry(
     ))
 }
 
-/// Install the per-worktree post-commit hook that lets a coding-agent commit
+/// INVARIANT: Install the per-worktree post-commit hook that lets a coding-agent commit
 /// refresh the visible Diff button immediately, before the turn idles.
 ///
 /// The hook is deliberately worktree-local (`core.hooksPath` in
@@ -776,7 +696,6 @@ pub async fn install_coding_agent_diff_hook(
     }
 
     let hook_dir = wt_path.join(LUCIDOS_HOOKS_PATH);
-    // Never forward into our own dir: a stub would run itself.
     let repo_dir = repo_hooks_dir(wt_path)
         .await?
         .filter(|dir| *dir != hook_dir);
@@ -799,7 +718,7 @@ pub async fn install_coding_agent_diff_hook(
         }
     }
 
-    // `extensions.worktreeConfig` lives in the SHARED `.git/config`, so under
+    // INVARIANT: `extensions.worktreeConfig` lives in the SHARED `.git/config`, so under
     // concurrent coding-agent spawns its write races on `.git/config.lock` the
     // same way the worktree-add tracking write did. It's an idempotent
     // repo-global flag: read it first and skip the write once it's enabled (the
@@ -830,8 +749,6 @@ pub async fn install_coding_agent_diff_hook(
     Ok(())
 }
 
-/// The hooks dir git would use in this worktree without Lucidos, or `None`
-/// when the repo turns hooks off with an empty `core.hooksPath`.
 async fn repo_hooks_dir(wt_path: &Path) -> Result<Option<PathBuf>, String> {
     match repo_hooks_path(wt_path).await? {
         Some(path) if path.is_empty() => Ok(None),
@@ -840,17 +757,8 @@ async fn repo_hooks_dir(wt_path: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
-/// The `core.hooksPath` git would use in this worktree without Lucidos. The
-/// worktree scope holds only the Lucidos override, so it is skipped, and the
-/// other file scopes are read in precedence order. An empty value masks lower
-/// scopes, as in git.
-///
-/// A git call with no answer is an error, never "unset": falling back to the
-/// common hooks dir would silently bypass the repo's own gates.
 async fn repo_hooks_path(wt_path: &Path) -> Result<Option<String>, String> {
     for scope in ["--local", "--global", "--system"] {
-        // `--type=path` expands a leading `~/` the way git does when it runs
-        // hooks. A file scope skips includes unless asked.
         let out = git_cmd(
             &[
                 "config",
@@ -869,7 +777,6 @@ async fn repo_hooks_path(wt_path: &Path) -> Result<Option<String>, String> {
                     String::from_utf8_lossy(&out.stdout).trim().to_string(),
                 ))
             }
-            // Exit 1: the key is not set in this scope.
             Some(1) => {}
             _ => {
                 return Err(format!(
@@ -914,7 +821,7 @@ fn render_coding_agent_diff_hook(chain_hook: Option<&Path>) -> String {
     )
 }
 
-/// A hook that runs `target` with the same arguments and stdin, or does
+/// INVARIANT: A hook that runs `target` with the same arguments and stdin, or does
 /// nothing when the repo has no such hook. `exec` keeps the exit status, which
 /// is what lets a failing `pre-commit` still block the commit.
 ///
@@ -964,7 +871,7 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-/// Remove a *stranded* worktree directory (present on disk but not a live linked
+/// INVARIANT: Remove a *stranded* worktree directory (present on disk but not a live linked
 /// worktree — see [`is_live_worktree_at`]) so a fresh [`worktree_add`] can
 /// recreate it at the same path.
 ///
@@ -982,7 +889,7 @@ pub async fn clear_stranded_worktree_dir(repo_root: &Path, wt_path: &Path) {
         return;
     }
 
-    // Confirm the path is stranded BEFORE touching it. This gate must precede
+    // INVARIANT: Confirm the path is stranded BEFORE touching it. This gate must precede
     // `git worktree remove --force` too, not just the `remove_dir_all` — that
     // command silently discards a live, dirty worktree, so a transient
     // liveness-probe failure upstream must not be able to reach it here.
@@ -1003,14 +910,9 @@ pub async fn clear_stranded_worktree_dir(repo_root: &Path, wt_path: &Path) {
             );
             return;
         }
-        // git ran and confirmed this is not its own work tree: it resolves to
-        // an enclosing repo, or is no repo at all. Leftover residue, safe.
         GitAnswer::No => {}
     }
 
-    // Confirmed stranded. Clear any stale git registration first (so a later
-    // `worktree_add` at this path doesn't trip "already registered"), then the
-    // directory if it survives.
     if let Some(s) = wt_path.to_str() {
         let _ = git_cmd(&["worktree", "remove", "--force", s], repo_root).await;
     }
@@ -1031,7 +933,7 @@ pub async fn clear_stranded_worktree_dir(repo_root: &Path, wt_path: &Path) {
     }
 }
 
-/// Does this worktree have uncommitted changes?
+/// INVARIANT: Does this worktree have uncommitted changes?
 ///
 /// `Unknown` when git could not say, which includes a non-zero `git status`
 /// (the path is no longer a work tree, or a filter such as git-crypt failed on
@@ -1048,8 +950,6 @@ pub(crate) async fn worktree_dirtiness(worktree: &Path) -> GitAnswer {
     .await
 }
 
-/// Get the current branch of a worktree (before it is removed).
-/// Returns `None` if detached HEAD or on error.
 pub async fn worktree_current_branch(worktree_path: &Path) -> Option<String> {
     match git_cmd(&["rev-parse", "--abbrev-ref", "HEAD"], worktree_path).await {
         Ok(o) if o.status.success() => {
@@ -1064,16 +964,6 @@ pub async fn worktree_current_branch(worktree_path: &Path) -> Option<String> {
     }
 }
 
-/// Append each path to the git exclude file that `wt_path` actually reads,
-/// idempotently. Existing entries (custom or previously-added paths) are
-/// preserved; lines already present are skipped. Best-effort: each step logs
-/// and continues on failure so partial success never blocks session start.
-///
-/// Uses `git rev-parse --git-path info/exclude` to locate the file. For a
-/// worktree, git resolves this to the COMMON `.git/info/exclude` (shared
-/// across all worktrees) — git silently ignores per-worktree info/exclude
-/// files, so writing there has no effect on `git status` / `check-ignore`.
-/// Verified empirically against git 2.x.
 pub async fn add_paths_to_worktree_exclude(wt_path: &Path, paths: &[&str]) {
     use tokio::io::AsyncWriteExt;
 
@@ -1149,7 +1039,7 @@ pub async fn add_paths_to_worktree_exclude(wt_path: &Path, paths: &[&str]) {
         .await
     {
         Ok(mut f) => {
-            // A tokio write only queues the bytes on the blocking pool. The
+            // INVARIANT: A tokio write only queues the bytes on the blocking pool. The
             // flush waits for them, so the caller's next `git status` sees them.
             let written = match f.write_all(payload.as_bytes()).await {
                 Ok(()) => f.flush().await,
@@ -1163,7 +1053,7 @@ pub async fn add_paths_to_worktree_exclude(wt_path: &Path, paths: &[&str]) {
     }
 }
 
-/// Hide an engine-injected file that has become *tracked* in the repo from
+/// INVARIANT: Hide an engine-injected file that has become *tracked* in the repo from
 /// `git status` / `git diff`, so a CC session never sees it as a phantom change
 /// it didn't author.
 ///
@@ -1190,8 +1080,6 @@ pub async fn add_paths_to_worktree_exclude(wt_path: &Path, paths: &[&str]) {
 /// `cwd` is the directory the engine wrote the file relative to — CC's cwd: the
 /// app folder for app coding-agent threads, the worktree root otherwise.
 pub(crate) async fn hide_phantom_tracked_skill(cwd: &Path, rel_path: &str) {
-    // Tracked? `ls-files --error-unmatch` exits non-zero for untracked paths;
-    // those are already hidden by `.git/info/exclude`, nothing to do here.
     match git_cmd(&["ls-files", "--error-unmatch", "--", rel_path], cwd).await {
         Ok(o) if o.status.success() => {}
         Ok(_) => return,
@@ -1201,9 +1089,6 @@ pub(crate) async fn hide_phantom_tracked_skill(cwd: &Path, rel_path: &str) {
         }
     }
 
-    // Phantom? `diff --quiet` exits 0 when the working tree matches the index.
-    // Only divergence (the engine's embedded copy over a stale tracked one)
-    // warrants skip-worktree — a clean, legitimately-tracked copy stays editable.
     match git_cmd(&["diff", "--quiet", "--", rel_path], cwd).await {
         Ok(o) if o.status.success() => return,
         Ok(_) => {}
@@ -1224,7 +1109,7 @@ pub(crate) async fn hide_phantom_tracked_skill(cwd: &Path, rel_path: &str) {
     }
 }
 
-/// Best-effort cleanup after a failed coding-agent spawn (`spawn_or_resume`
+/// INVARIANT: Best-effort cleanup after a failed coding-agent spawn (`spawn_or_resume`
 /// errored after the worktree context was resolved). Deletes ONLY what the
 /// failed attempt itself created:
 ///
@@ -1246,11 +1131,10 @@ pub async fn cleanup_failed_spawn(
     worktree_created: bool,
     branch_created: bool,
 ) {
-    // "No worktree in play" counts as gone — the branch (if ours) is free.
     let mut worktree_gone = true;
     if let Some(wt) = worktree_path {
         if !worktree_created {
-            // Don't return early: fall through to the branch arm so a caller
+            // INVARIANT: Don't return early: fall through to the branch arm so a caller
             // passing (worktree_created=false, branch_created=true) doesn't
             // silently leak its created branch contractually. With the
             // worktree kept, `worktree_gone=false` suppresses the delete in
@@ -1356,17 +1240,12 @@ mod config_lock_tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
     }
 
-    /// A held `.git/config.lock` makes `git config` fail fast (it does not
-    /// block); the retry loop must ride it out and succeed once the lock is
-    /// released, rather than surfacing the contention error.
     #[tokio::test]
     async fn shared_config_write_retries_until_lock_released() {
         let (_tmp, repo) = init_repo().await;
         let lock = repo.join(".git/config.lock");
         tokio::fs::write(&lock, b"").await.unwrap();
 
-        // Release shortly after the first attempt fails; the 8-attempt backoff
-        // budget (~1s) comfortably covers a 60ms hold.
         let lock_clone = lock.clone();
         let releaser = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(60)).await;

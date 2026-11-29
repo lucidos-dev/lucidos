@@ -1,15 +1,10 @@
-//! Cache of recall find verdicts.
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::engine::summary_tree::recall::RecallLine;
 
-/// Verdicts the cache keeps before it starts over.
 const FIND_CACHE_ENTRIES: usize = 20_000;
 
-/// Cached `find` verdicts, keyed by query and line. A line's text is part of
-/// the key, so a rebuilt node is judged afresh.
 #[derive(Default)]
 pub struct FindCache(Mutex<HashMap<(String, String, String), f64>>);
 

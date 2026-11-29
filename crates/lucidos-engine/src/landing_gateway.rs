@@ -1,23 +1,7 @@
-//! What landing asks and tells the gateway that spawned this engine (ADR 0589).
-//!
-//! - [`landing_order`]: does `main` land on `origin` first? Only while the
-//!   gateway holds a pairing, in either direction.
-//! - [`report_main_landed`]: a push moved `origin`'s `main`. The gateway then
-//!   nudges every remote gateway it is paired with, so their engines follow at
-//!   once instead of at their next polling round.
-//!
-//! The report is best-effort like `boot_report`: detached, short timeout,
-//! failures logged only. A lost report costs a follower one polling interval.
-//!
-//! Both calls reach the gateway only once [`enable`] has run. `main` calls it
-//! for a gateway-spawned engine. A test inherits the gateway's environment
-//! from the session that runs it, and must never ask or nudge real gateways.
-
 use crate::engine::git_ops::LandingOrder;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The control routes, under the gateway's `/~/api/v1/control` mount.
 const MAIN_LANDED_PATH: &str = "/~/api/v1/control/main-landed";
 const GATEWAY_PAIRINGS_PATH: &str = "/~/api/v1/control/gateway-pairings";
 
@@ -25,14 +9,13 @@ const GATEWAY_TIMEOUT: Duration = Duration::from_secs(5);
 
 static GATEWAY_PORT: OnceLock<String> = OnceLock::new();
 
-/// Talk to the gateway that spawned this engine. No-op without one.
 pub fn enable() {
     if let Ok(port) = std::env::var("LUCIDOS_GATEWAY_PORT") {
         let _ = GATEWAY_PORT.set(port);
     }
 }
 
-/// Origin-first only while the gateway holds a pairing. An engine with no
+/// INVARIANT: Origin-first only while the gateway holds a pairing. An engine with no
 /// gateway is unpaired. A gateway that predates the question has no pairings.
 ///
 /// A packaged install follows releases, not `origin`, so nothing would ever
@@ -77,7 +60,6 @@ async fn gateway_paired(port: &str) -> Result<bool, String> {
     }
 }
 
-/// The machine label used by the gateway when it introduces itself to peers.
 pub(crate) fn local_label() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes within the supplied buffer.
@@ -90,7 +72,6 @@ pub(crate) fn local_label() -> Option<String> {
     (!hostname.is_empty()).then(|| format!("Lucidos on {hostname}"))
 }
 
-/// A push moved `origin`'s `main`. Returns at once.
 pub fn report_main_landed() {
     let Some(port) = GATEWAY_PORT.get().cloned() else {
         return;
@@ -133,7 +114,6 @@ fn gateway_client() -> Result<reqwest::Client, String> {
 mod tests {
     use super::*;
 
-    /// Neither case asks the gateway: the port names nothing that listens.
     #[tokio::test]
     async fn packaged_or_gatewayless_engines_land_local_first() {
         assert_eq!(order_for(true, Some("1")).await, LandingOrder::LocalFirst);

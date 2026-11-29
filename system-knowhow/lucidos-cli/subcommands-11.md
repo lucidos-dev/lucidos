@@ -16,7 +16,8 @@ Record, approve, or query the *plan marker*. Before a *Lucidos-source* coding-ag
 On a calling thread, the marker and its lifecycle event commit atomically. The plan must be committed on that branch; `plan_sha` identifies its git blob. Re-marking reuses an implementation approval when the repository, thread tree, path and plan version match.
 The plan version tolerates the status flip that `approve` writes.
 The CLI reports whether approval carried forward or a new proposal awaits approval.
-When the repository ships prose or em-dash gates, the CLI runs them on the committed plan before recording a marker.
+When the repository ships prose, em-dash or plan-section gates, the CLI runs them on the committed plan before recording a marker.
+The plan-section gate refuses a plan without a `User Journey` and a `Visual Decisions` section.
 If a gate fails, fix the reported issue, commit the plan and mark it again.
 
 `approve` atomically records `PlanApproved` and its scope with the marker transition, refuses a changed proposed revision, and records one approval across concurrent calls or retries. Historical event replay never restores consumed marker permission.
@@ -146,7 +147,7 @@ A refusal reads as an unknown reading, so the thread carries on. A 404 with an e
 An **automatic** checkpoint prints one of these:
 
 - **Hand off at the context ceiling**: the session is past its *context ceiling*, so it hands off here whatever the estimate says. The engine reports `past_ceiling` once the session tops the ceiling in force. That holds mid-turn too, since a checkpoint is a better boundary than the turn end. Hand off as below, on a floor rung if the engine names one.
-- **Hand off**: the estimate pays. Commit, write a *handoff narrative*, then run `lucidos successor start --narrative <file>` with the same `--at` and `--progress` and no implementer flags. The narrative quotes the flow's remaining checkpoint instructions. End the turn.
+- **Hand off**: the estimate pays. Commit and write the *handoff narrative* to `.lucidos/handoff.md` in the current worktree. Run `lucidos successor start --narrative .lucidos/handoff.md` with the same `--at` and `--progress` and no implementer flags. The narrative quotes the flow's remaining checkpoint instructions. End the turn.
 - **Hand off on the floor rung**: the engine named a floor rung. Hand off as above even when the estimate does not pay, adding the `--coding-agent-model` and `--reasoning-effort` the output names.
 - **The risk rung**: when the engine names one, the output adds two tests, and the agent hands off on it instead when the change passes either. Say why in one line. With no other handoff due, carry on unless the change passes a test.
   - **Security work**: a security or authority boundary, secrets, credentials, pairing, sandboxing, or what an agent may do.

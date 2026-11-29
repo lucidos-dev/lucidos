@@ -65,6 +65,7 @@ fn question(id: Uuid) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 

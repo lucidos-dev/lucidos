@@ -37,11 +37,19 @@ omr_unavailable() { # <why>
     return 1
 }
 
-# The reviewer for a hardening backend: always the other model family.
+# The reviewer for a hardening backend: always another model family. A Pi run
+# takes Claude, or Codex where no Claude CLI is installed. Pi reviews nobody.
 omr_reviewer_for() { # <hardened-by>
     case "$1" in
         claude-code) echo codex ;;
         codex) echo claude ;;
+        pi)
+            if omr_claude_binary > /dev/null 2>&1; then
+                echo claude
+            else
+                echo codex
+            fi
+            ;;
         *) return 1 ;;
     esac
 }

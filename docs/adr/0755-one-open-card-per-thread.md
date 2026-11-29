@@ -61,6 +61,11 @@ per card.
   thread is not this kind: it runs an agent turn.
 - Amended by `docs/plans/2026-11-21-engine-cards-and-trust-design.md`, which
   replaced the home-thread review.
+- **"No card goes to the home thread" means no engine-raised card.** An agent
+  turn in Home may ask, and its card posts in Home: the turn is the work that
+  waits on it. Trigger grant requests once refused a Home caller. The owner
+  then had to open a second thread only to tap Allow. Amended by
+  `docs/plans/2026-11-29-trigger-grants-from-home.md`.
 
 ## Alternatives considered
 

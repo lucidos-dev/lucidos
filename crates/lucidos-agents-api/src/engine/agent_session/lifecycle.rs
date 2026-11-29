@@ -459,12 +459,13 @@ pub(super) fn conflict_resolution_cleanup_action(
 ///
 /// Otherwise it is the decision [`conflict_resolution_cleanup_action`] makes:
 /// only a clean `Generated` turn with nothing unmerged completes, and a
-/// pending continuation hands the batch on (`None`). Anything else fails the
-/// batch whole.
+/// pending continuation or starting successor hands the batch on (`None`).
+/// Anything else fails the batch whole.
 pub(super) fn lane_thread_end(
     has_unmerged: bool,
     last_terminal: &Option<TerminalKind>,
     continuation_pending: bool,
+    successor_starting: bool,
     stop: Option<crate::engine::StopReason>,
 ) -> Option<crate::engine::landing_lane::LaneThreadEnd> {
     use crate::engine::landing_lane::{LaneThreadEnd, LANE_THREAD_CLOSED};
@@ -476,6 +477,9 @@ pub(super) fn lane_thread_end(
             return Some(LaneThreadEnd::Failed(LANE_THREAD_CLOSED.to_string()))
         }
         None => {}
+    }
+    if successor_starting && !matches!(last_terminal, Some(TerminalKind::Canceled(_))) {
+        return None;
     }
     match conflict_resolution_cleanup_action(has_unmerged, last_terminal, continuation_pending) {
         ConflictResolutionCleanupAction::Apply => Some(LaneThreadEnd::Completed),
@@ -709,7 +713,7 @@ pub(super) struct TurnTerminal<'a> {
     pub withheld_api_error: &'a mut Option<String>,
 }
 
-pub(crate) const WATCHDOG_INACTIVITY_LIMIT_MS: i64 = 10 * 60 * 1000;
+pub const WATCHDOG_INACTIVITY_LIMIT_MS: i64 = 10 * 60 * 1000;
 
 pub(crate) const WATCHDOG_HUNG_TOOL_CEILING_MS: i64 = 45 * 60 * 1000;
 

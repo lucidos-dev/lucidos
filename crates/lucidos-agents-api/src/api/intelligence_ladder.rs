@@ -55,11 +55,19 @@ async fn intelligence_ladder_route(
     let thread_id = super::parse_optional_uuid(query.thread_id.as_deref())
         .map_err(|_| ApiError::bad_request("thread_id is not a uuid"))?;
     let surface = match thread_id {
-        Some(tid) => state.engine.thread_coding_agent(tid).await.into(),
-        None => query
-            .surface
-            .or(query.coding_agent.map(LadderSurface::from))
-            .unwrap_or(LadderSurface::ClaudeCode),
+        Some(tid) => LadderSurface::try_from(
+            state
+                .engine
+                .thread_coding_agent(tid)
+                .await
+                .map_err(ApiError::db)?,
+        )
+        .map_err(ApiError::bad_request)?,
+        None => match (query.surface, query.coding_agent) {
+            (Some(surface), _) => surface,
+            (None, Some(agent)) => LadderSurface::try_from(agent).map_err(ApiError::bad_request)?,
+            (None, None) => LadderSurface::ClaudeCode,
+        },
     };
     Ok(Json(read_ladder(&state, surface, thread_id).await))
 }

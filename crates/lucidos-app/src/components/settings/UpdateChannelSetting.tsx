@@ -55,7 +55,7 @@ export function UpdateChannelSetting({ check }: { check: ReleaseCheck }) {
       setName(''); setUrl('');
     }
   };
-  return <div data-search-anchor="system:update-channel">
+  return <div data-search-anchor="updates:update-channel">
     <div class="settings-row">
       <span class="settings-row-label">Update channel</span>
       <div class="segmented-control" role="group" aria-label="Update channel">

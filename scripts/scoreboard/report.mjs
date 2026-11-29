@@ -158,14 +158,21 @@ function readCrateGraph() {
 }
 
 export function parseArgs(argv) {
-  const args = { days: 7, json: false, timingsLog: null, cargoSuites: [] };
+  const args = { days: 7, json: false, timingsLog: null, cargoSuites: [], slotLabels: new Map() };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--days') args.days = argv[++i];
     else if (arg === '--json') args.json = true;
     else if (arg === '--timings-log') args.timingsLog = argv[++i];
     else if (arg === '--cargo-suites') args.cargoSuites = (argv[++i] || '').split(/\s+/).filter(Boolean);
-    else if (arg === '-h' || arg === '--help') args.help = true;
+    else if (arg === '--slot-labels') {
+      for (const row of (argv[++i] || '').split('\n').filter(Boolean)) {
+        const [suite, label, extra] = row.split('\t');
+        if (!suite || !label || extra !== undefined) throw new Error('expected tab-separated suite and slot label');
+        if (!args.slotLabels.has(suite)) args.slotLabels.set(suite, []);
+        args.slotLabels.get(suite).push(label);
+      }
+    } else if (arg === '-h' || arg === '--help') args.help = true;
     else throw new Error(`unknown argument '${arg}'\n${USAGE}`);
   }
   if (!/^\d+$/.test(String(args.days))) throw new Error(`--days takes a whole number of days, got '${args.days}'`);
@@ -190,7 +197,7 @@ function main() {
   const report = {
     ...buildScoreboard(events, { observedAt, days: args.days, crates }),
     crate_graph: crates ? 'cargo metadata' : 'unavailable',
-    harden_suites: suiteTimings(events, { observedAt, days: args.days, cargoSuites: args.cargoSuites }),
+    harden_suites: suiteTimings(events, { observedAt, days: args.days, cargoSuites: args.cargoSuites, slotLabels: args.slotLabels }),
     main_check_seconds: groupSummaries(psqlJson(mainCheckSql(since), env), 'outcome', 'seconds'),
     lane_batches: laneBatches(psqlJson(laneBatchSql(since), env)),
     github_build_seconds: githubSection(args.timingsLog, { observedMs, days: args.days }),
@@ -226,6 +233,7 @@ function githubSection(path, window) {
 
 const minutes = (ms) => (ms / 60_000).toFixed(1);
 const fromSeconds = (s) => (s / 60).toFixed(1);
+const seconds = (s) => s.toFixed(1);
 const whole = (ms) => String(Math.round(ms));
 const count = (n) => String(Number(n.toFixed(1)));
 const TEXT_ROWS = 15;
@@ -255,6 +263,9 @@ export function formatText(r) {
   const section = (title) => out.push('', `== ${title}`);
   section(`Delivery: changes that moved in the last ${r.days} days (observed ${r.observed_at})`);
   out.push(`changes ${r.coverage.changes}, lead time known for ${r.coverage.lead_time_known}; unknown: ${counts(r.coverage.lead_time_unknown)}`);
+  if (r.coverage.lead_time_unknown['live-unproven']) {
+    out.push('live-unproven means the available rollout evidence cannot establish when the change first went live.');
+  }
   out.push(`aggregates over fewer than ${r.too_few_below} changes show "too few"; times in minutes`);
   out.push(table(['measure', 'value'], [['lead time', cell(r.lead_time)], ['waits on you', cell(r.waits)]]));
 
@@ -302,6 +313,24 @@ export function formatText(r) {
 
   section('Per suite, full rounds (minutes)');
   out.push(table(['suite', 'run', 'wait', 'failed'], Object.entries(r.harden_suites.suites).map(([s, v]) => [s, cell(v.run_s, fromSeconds), cell(v.wait_s, fromSeconds), v.failed])));
+
+  for (const [suite, lane] of Object.entries(r.harden_suites.lane_waits ?? {})) {
+    section(`Cargo lane wait for ${suite}, full rounds (seconds)`);
+    out.push(`Rounds: ${lane.rounds}. Slot evidence joined for ${lane.slot_join.joined}/${lane.slot_join.eligible} eligible rounds.`);
+    out.push('The parts sum to the total in each round. Their percentiles can come from different rounds.');
+    out.push(table(['component', 'time'], Object.entries(lane.seconds).map(([kind, summary]) => [kind, cell(summary, seconds)])));
+    if (Object.keys(lane.by_predecessor).length) {
+      const predecessors = Object.entries(lane.by_predecessor).map(([name, p]) => [
+        name, p.rounds, cell(p.run_s, seconds), cell(p.slot_wait_s, seconds),
+        `${p.slot_join.joined}/${p.slot_join.eligible}`,
+      ]);
+      out.push(table(['preceding suite', 'rounds', 'run', 'slot wait within run', 'slot joins'], predecessors));
+    }
+    const immediate = Object.entries(lane.immediate_predecessor.counts).map(([name, n]) => `${name} (${n})`).join(', ');
+    if (immediate) {
+      out.push(`Immediate predecessor: ${immediate}. Gap: ${cell(lane.immediate_predecessor.gap_s, seconds)}.`);
+    }
+  }
 
   section('Main check: start to verdict (minutes)');
   out.push(table(['outcome', 'time'], Object.entries(r.main_check_seconds).map(([o, s]) => [o, cell(s, fromSeconds)])));

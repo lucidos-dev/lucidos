@@ -1,7 +1,65 @@
 use super::turn_tail::TurnTail;
 use crate::engine::loaded_knowhow::LoadedKnowhow;
+use crate::engine::LucidosEngine;
 
 const SECTION_PERSIST_MAX: usize = 8_000;
+
+#[easy_ext::ext(StartHookContextExt)]
+pub(crate) impl LucidosEngine {
+    /// Prefer this turn's admitted start. A follow-up also inherits the thread's
+    /// initial workflow, including when its new origin is a continuation event.
+    async fn start_hook_knowhow(&self, thread_id: uuid::Uuid, origin_id: uuid::Uuid) -> String {
+        use crate::engine::thread_events::START_HOOK_KNOWHOW_KEY;
+
+        let found: Result<Option<serde_json::Value>, _> = sqlx::query_scalar(
+            "SELECT payload -> $3::text FROM events
+             WHERE thread_id = $1 AND event_type IN ('MessageReceived', 'TriggerStarted')
+               AND (id = $2 OR id = (
+                   SELECT id FROM events WHERE thread_id = $1
+                     AND event_type IN ('MessageReceived', 'TriggerStarted')
+                   ORDER BY sequence LIMIT 1
+               ))
+               AND payload ? $3::text
+             ORDER BY (id = $2) DESC LIMIT 1",
+        )
+        .bind(thread_id)
+        .bind(origin_id)
+        .bind(START_HOOK_KNOWHOW_KEY)
+        .fetch_optional(self.pool())
+        .await;
+        let ids: Vec<String> = match found {
+            Ok(Some(value)) => serde_json::from_value(value).unwrap_or_default(),
+            Ok(None) => return String::new(),
+            Err(error) => {
+                log_legacy!("[EventHooks] Could not read start knowhow for {thread_id}: {error}");
+                return "The start hook's knowhow could not be read. Tell the user before proceeding with the workflow.".into();
+            }
+        };
+        if ids.is_empty() {
+            return String::new();
+        }
+        let dirs = self.knowhow_dirs();
+        let mut sections = vec!["[KNOW-HOW SELECTED BY A START HOOK]".to_string()];
+        for id in ids {
+            let section = crate::core::knowhow::load_one_knowhow_section(
+                &dirs,
+                self.system_knowhow_dir(),
+                &id,
+            );
+            sections.push(match section {
+                Some(body) if !crate::core::knowhow::knowhow_is_oversized(&body) => body,
+                Some(_) => format!(
+                    "The start hook selected oversized knowhow `{id}`. Tell the user before proceeding with this workflow."
+                ),
+                None => format!(
+                    "The start hook selected knowhow `{id}`, which is unavailable. Tell the user before proceeding with this workflow."
+                ),
+            });
+        }
+        sections.push("[END START HOOK KNOW-HOW]".into());
+        sections.join("\n\n")
+    }
+}
 
 pub(super) fn summarize_user_topics(
     prior: &[crate::core::store::SessionMessage],
@@ -42,6 +100,7 @@ pub(crate) fn build_capture_sections(
     mcp_servers_context: &str,
     mcp_dropped_notice: &str,
     trigger_knowhow_context: &str,
+    start_hook_knowhow: &str,
     setup_reminder: &str,
     thread_depth_context: &str,
     todo_list_block: &str,
@@ -61,7 +120,7 @@ pub(crate) fn build_capture_sections(
         })
     };
 
-    let labeled: [LabeledSection; 23] = [
+    let labeled = [
         LabeledSection {
             name: "System Instructions",
             content: system_prompt,
@@ -149,6 +208,12 @@ pub(crate) fn build_capture_sections(
         LabeledSection {
             name: "Trigger Know-how",
             content: trigger_knowhow_context,
+            role: ContextRole::User,
+            group: Some("Workspace inventory"),
+        },
+        LabeledSection {
+            name: "Start Hook Know-how",
+            content: start_hook_knowhow,
             role: ContextRole::User,
             group: Some("Workspace inventory"),
         },
@@ -333,6 +398,7 @@ pub(crate) struct TurnSections<'a> {
     pub mcp_servers: &'a str,
     pub mcp_dropped_notice: &'a str,
     pub trigger_knowhow: &'a str,
+    pub start_hook_knowhow: &'a str,
     pub setup_reminder: &'a str,
     pub request: &'a str,
     pub tail: TurnTail<'a>,
@@ -360,6 +426,7 @@ pub(crate) fn assemble_turn_text(s: &TurnSections<'_>) -> TurnText {
             s.oauth,
             s.thread_depth,
             s.loaded_knowhow,
+            s.start_hook_knowhow,
         ]),
         volatile: join(&[
             s.recent,

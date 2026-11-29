@@ -135,6 +135,19 @@ async fn an_event_stream_holds_its_count_until_the_body_drops() {
     assert_eq!(traffic.summary(ROUTE), TrafficSummary::default());
 }
 
+#[test]
+fn a_timed_body_preserves_the_end_stream_hint() {
+    let traffic = Arc::<RelayTraffic>::default();
+    for (body, is_empty) in [(Body::empty(), true), (Body::from("hello"), false)] {
+        let response = timed_response(
+            RelayClock::start(Version::HTTP_11, None),
+            traffic.enter(ROUTE, None),
+            Response::new(body),
+        );
+        assert_eq!(response.body().is_end_stream(), is_empty);
+    }
+}
+
 #[tokio::test]
 async fn a_timed_body_keeps_its_size_and_releases_at_its_end() {
     let traffic = Arc::<RelayTraffic>::default();

@@ -26,7 +26,6 @@ export interface NetworkAccessBodyProps {
   busy: boolean;
   onMode: (mode: BindMode) => void;
   onAddress: (address: string) => void;
-  onInherit: (inherit: boolean) => void;
   onFillDetected: () => void;
   onRetry: () => void;
   onCancel: () => void;
@@ -39,7 +38,6 @@ export function networkAccessBody({
   busy,
   onMode,
   onAddress,
-  onInherit,
   onFillDetected,
   onRetry,
   onCancel,
@@ -58,7 +56,7 @@ export function networkAccessBody({
       ? null
       : !isValidBindSelection(draft.mode, draft.address)
         ? 'Enter an IP address'
-        : bindDraftMatchesSaved(draft, editor.config.gateway_bind, editor.config.inherit)
+        : bindDraftMatchesSaved(draft, editor.config.gateway_bind)
           ? 'No changes to save'
           : null;
   const canSave = draft !== null && saveBlockedReason === null;
@@ -125,15 +123,6 @@ export function networkAccessBody({
             )}
           </div>
         </div>
-        <label class="ws-picker-net-toggle">
-          <input
-            type="checkbox"
-            checked={draft?.inherit ?? false}
-            disabled={busy || saving || draft === null}
-            onChange={(e) => onInherit((e.target as HTMLInputElement).checked)}
-          />
-          <span>Engines inherit gateway bind</span>
-        </label>
       </div>
       <div
         class={`ws-picker-net-collapse${phase === 'failed' ? ' is-open' : ''}`}
@@ -154,11 +143,7 @@ export function networkAccessBody({
           </p>
         </div>
       </div>
-      <p class="ws-picker-net-hint">
-        When off, each workspace sets its own engine bind in its Settings →
-        Network access.
-      </p>
-      <p class="ws-picker-net-restart">Takes effect after the gateway / engine restarts.</p>
+      <p class="ws-picker-net-restart">Takes effect after the gateway restarts.</p>
       <div class="ws-picker-confirm-actions">
         {saveBlockedReason && !saving && (
           <span class="ws-picker-net-blocked">{saveBlockedReason}</span>

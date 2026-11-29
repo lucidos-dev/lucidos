@@ -52,6 +52,7 @@ async fn send(engine: Arc<LucidosEngine>, thread_id: Uuid, text: &'static str) {
             None,
             crate::engine::FollowUpUrgency::Normal,
             None,
+            None,
         )
         .await
         .expect("a refused start ends its run without an error, so the queue keeps nothing");
@@ -218,6 +219,7 @@ async fn starting_run_case() {
             None,
             crate::engine::FollowUpUrgency::Normal,
             None,
+            None,
         )
         .await
         .expect("a refused message ends its run without an error");
@@ -254,7 +256,7 @@ async fn allowed_child_case() {
         })
         .await
         .unwrap();
-    let asker = FakeHookAsker::new(HookVerdict::Allowed(Vec::new()));
+    let asker = FakeHookAsker::new(HookVerdict::allowed(Vec::new()));
     engine
         .event_bus
         .install_event_hook_asker(asker.clone())
@@ -293,6 +295,7 @@ async fn allowed_child_case() {
                     None,
                     None,
                     crate::engine::FollowUpUrgency::Normal,
+                    None,
                     None,
                 )
                 .await;

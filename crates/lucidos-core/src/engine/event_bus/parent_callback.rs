@@ -5,7 +5,7 @@ use super::{turn_ended_as_redirect_sql, BusEvent, EmittedEvent, EventBus, Parent
 use crate::engine::continuation_reason::ENGINE_RESTART_INTERRUPT_REASON;
 use crate::engine::thread_events::{
     CancelCause, ChildCompletionStatus, EventMeta, EventWaitCancelCause, ProviderError,
-    ThreadEvent, WakeMode,
+    ThreadEvent, UnproposedReason, WakeMode,
 };
 use crate::engine::thread_lifecycle::{ArchiveState, ChangeStateKind, ThreadStatus};
 
@@ -20,6 +20,7 @@ struct ChildRow {
     holds_live_wait: bool,
     status: ThreadStatus,
     coding_agent_change_state: ChangeStateKind,
+    integrated_hardening_hold: bool,
     parent_is_coding_agent: Option<bool>,
     parent_wake_requested: Option<bool>,
     wake_mode: Option<String>,
@@ -45,6 +46,8 @@ fn child_row_sql() -> String {
             c.live_event_wait_count > 0 AS holds_live_wait, c.status, \
             c.coding_agent_change_state, c.parent_wake_requested, c.wake_mode, \
             c.keep_alive_turn, \
+            (c.coding_agent_integrated AND COALESCE(c.coding_agent_unproposed_reason = $4, FALSE)) \
+                AS integrated_hardening_hold, \
             (c.successor_thread_id IS NOT NULL OR {}) AS handed_off, \
             p.is_coding_agent AS parent_is_coding_agent, \
             {} AS batch_still_working \
@@ -398,6 +401,7 @@ impl EventBus {
             parent_is_coding_agent,
             parent_wake_requested,
             batch_still_working,
+            integrated_hardening_hold,
             ..
         } = row
         else {
@@ -550,6 +554,8 @@ impl EventBus {
 
         let last_response = self.last_response_text(child_thread_id).await;
 
+        let reports_hardening_hold =
+            integrated_hardening_hold && matches!(event, ThreadEvent::CodingAgentIdled { .. });
         let (status, summary, cap) = match event {
             ThreadEvent::CodingAgentIdled {
                 reason: Some(reason),
@@ -562,6 +568,14 @@ impl EventBus {
             ThreadEvent::ResponseAborted { .. } => (
                 ChildCompletionStatus::Interrupted,
                 INTERRUPTED_SUMMARY.to_string(),
+                SUCCESS_SUMMARY_CAP,
+            ),
+            ThreadEvent::CodingAgentIdled { .. } if reports_hardening_hold => (
+                ChildCompletionStatus::Failure,
+                format!(
+                    "Integrated work is held for missing hardening. Ask the child to run /harden and report back.\n\n{}",
+                    last_response.as_deref().unwrap_or_default()
+                ),
                 SUCCESS_SUMMARY_CAP,
             ),
             ThreadEvent::CodingAgentIdled {
@@ -630,12 +644,16 @@ impl EventBus {
                 status,
                 summary: cap_summary(summary, cap),
                 terminal_event_id,
-                delivery: Delivery::for_report(
-                    status,
-                    wake_mode,
-                    parent_wake_requested,
-                    batch_still_working,
-                ),
+                delivery: if reports_hardening_hold {
+                    Delivery::Wake
+                } else {
+                    Delivery::for_report(
+                        status,
+                        wake_mode,
+                        parent_wake_requested,
+                        batch_still_working,
+                    )
+                },
             },
             repeat_head,
         )
@@ -647,6 +665,7 @@ impl EventBus {
             .bind(child_thread_id)
             .bind(crate::core::store::active_thread_statuses())
             .bind(WakeMode::WakeWhenAllDone.as_str())
+            .bind(UnproposedReason::HardeningMissing.as_str())
             .fetch_optional(&self.pool)
             .await
             .unwrap_or_else(|e| {
@@ -837,6 +856,47 @@ impl EventBus {
             card.0.parent_id
         );
         self.deliver_child_completion(card.0, None).await;
+    }
+
+    pub(super) async fn report_refused_child(
+        &self,
+        parent_id: Uuid,
+        child_thread_id: Uuid,
+        wake_mode: Option<WakeMode>,
+        first_message: &str,
+        summary: String,
+    ) {
+        let parent_is_coding_agent = match sqlx::query_scalar(
+            "SELECT is_coding_agent FROM thread_summaries WHERE thread_id = $1",
+        )
+        .bind(parent_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(value)) => value,
+            Ok(None) => return,
+            Err(error) => {
+                crate::log_legacy!(
+                    "[FanOut] Could not look up parent of refused child {child_thread_id}: {error}"
+                );
+                return;
+            }
+        };
+        let status = ChildCompletionStatus::Failure;
+        self.deliver_child_completion(
+            ChildCompletion {
+                child_thread_id,
+                parent_id,
+                parent_is_coding_agent: Some(parent_is_coding_agent),
+                label: child_label(None, Some(first_message.to_owned())),
+                status,
+                summary,
+                terminal_event_id: None,
+                delivery: Delivery::for_report(status, wake_mode, None, false),
+            },
+            None,
+        )
+        .await;
     }
 
     async fn deliver_child_completion(&self, card: ChildCompletion, repeat_head: Option<&str>) {

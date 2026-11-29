@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -20,7 +20,7 @@ use crate::stack::Health;
 use lucidos_gateway_stamp::remote_start::RemoteStartSetting;
 use lucidos_gateway_stamp::WORKSPACE_CALLS_PATH;
 
-pub const GATEWAY_PROTOCOL: u32 = 6;
+pub const GATEWAY_PROTOCOL: u32 = 7;
 
 pub const OPERATIONS_PROTOCOL: u32 = 5;
 
@@ -28,6 +28,9 @@ pub const MANAGE_PROTOCOL: u32 = 4;
 
 /// The first protocol with the control hop, [`crate::gateway_hop::CONTROL`].
 pub const CONTROL_PROTOCOL: u32 = 6;
+
+/// The first protocol with the admin hop, [`crate::gateway_hop::ADMIN`].
+pub const ADMIN_PROTOCOL: u32 = 7;
 
 pub const ROTATE_PATH: &str = "/rotate";
 
@@ -43,9 +46,17 @@ pub const PAIRING_PATH: &str = "/pairing";
 
 pub const WORKSPACES_PATH: &str = "/workspaces";
 
+pub const WORKSPACES_CLAIM_PREFIX: &str = "/~/workspaces";
+
+pub const HEADER_DEVICE_UNREAD: &str = "x-lucidos-device-unread";
+
+pub const HEADER_CLAIM_REFUSED: &str = "x-lucidos-claim-refused";
+
 pub const MANAGE_PATH: &str = "/manage";
 
 pub const CONTROL_PATH: &str = "/control";
+
+pub const ADMIN_PATH: &str = "/admin";
 
 pub fn is_gateway_api_path(path: &str) -> bool {
     path.strip_prefix(GATEWAY_API_ROOT)
@@ -67,9 +78,13 @@ pub struct PairedGateway {
     #[serde(default)]
     pub may_control: bool,
     #[serde(default)]
+    pub may_admin: bool,
+    #[serde(default)]
     pub remote_starts: RemoteStartSetting,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) return_route: Option<crate::return_access::ReturnRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) badge_address: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,19 +109,33 @@ pub struct AuthenticatedGateway {
     pub label: String,
     pub may_manage: bool,
     pub may_control: bool,
+    pub may_admin: bool,
     pub remote_starts: RemoteStartSetting,
+}
+
+impl AuthenticatedGateway {
+    /// The admin grant implies the other two (design decision 5).
+    pub fn manages(&self) -> bool {
+        self.may_manage || self.may_admin
+    }
+
+    pub fn controls(&self) -> bool {
+        self.may_control || self.may_admin
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HopGrants {
     pub manage: bool,
     pub control: bool,
+    pub admin: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HopGrant {
     Manage,
     Control,
+    Admin,
 }
 
 impl HopGrant {
@@ -114,6 +143,7 @@ impl HopGrant {
         match self {
             Self::Manage => "manage",
             Self::Control => "control",
+            Self::Admin => "admin",
         }
     }
 }
@@ -137,6 +167,7 @@ pub struct PairedGatewayStore {
     writing: Mutex<()>,
     pending: Mutex<PendingPairings>,
     receipts: Mutex<crate::return_access::Receipts>,
+    badge_receipts: Mutex<crate::return_access::Receipts<crate::badge_return::BadgeRecipient>>,
     operation_nonces: Mutex<std::collections::HashMap<(String, String), u64>>,
 }
 
@@ -149,6 +180,7 @@ impl PairedGatewayStore {
             writing: Mutex::new(()),
             pending: Mutex::new(PendingPairings::new(PairingKind::Gateway)),
             receipts: Mutex::default(),
+            badge_receipts: Mutex::default(),
             operation_nonces: Mutex::default(),
         })
     }
@@ -212,8 +244,10 @@ impl PairedGatewayStore {
             previous_credential: None,
             may_manage: intent.grants.manage,
             may_control: intent.grants.control,
+            may_admin: intent.grants.admin,
             remote_starts: RemoteStartSetting::default(),
             return_route: None,
+            badge_address: None,
         };
         crate::log_legacy!("[Gateway] paired with a remote gateway: {}", gateway.label);
         self.write(|store| store.gateways.push(gateway))?;
@@ -239,6 +273,14 @@ impl PairedGatewayStore {
     }
 
     pub fn authorize(&self, headers: &HeaderMap) -> Result<Option<AuthenticatedGateway>, String> {
+        self.authenticate(headers, true)
+    }
+
+    pub(crate) fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        record_activity: bool,
+    ) -> Result<Option<AuthenticatedGateway>, String> {
         let Some(digest) = presented_digest(headers) else {
             return Ok(None);
         };
@@ -252,7 +294,7 @@ impl PairedGatewayStore {
                 .as_deref()
                 .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
                 .is_none_or(|at| now.signed_duration_since(at).num_seconds() >= 60);
-            if due {
+            if record_activity && due {
                 gateway.last_used_at = Some(now.to_rfc3339());
             }
             Ok(AuthenticatedGateway {
@@ -260,6 +302,7 @@ impl PairedGatewayStore {
                 label: gateway.label.clone(),
                 may_manage: gateway.may_manage,
                 may_control: gateway.may_control,
+                may_admin: gateway.may_admin,
                 remote_starts: gateway.remote_starts,
             })
         })
@@ -342,6 +385,12 @@ impl PairedGatewayStore {
             .is_ok_and(|store| store.gateways.is_empty())
     }
 
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.gateways
+            .lock()
+            .is_ok_and(|store| store.gateways.iter().any(|gateway| gateway.id == id))
+    }
+
     pub fn unpair(&self, id: &str) -> Result<bool, String> {
         let mut removed = false;
         self.write(|store| {
@@ -367,6 +416,7 @@ impl PairedGatewayStore {
                 match grant {
                     HopGrant::Manage => gateway.may_manage = on,
                     HopGrant::Control => gateway.may_control = on,
+                    HopGrant::Admin => gateway.may_admin = on,
                 }
                 updated = Some(gateway.clone());
             }
@@ -417,6 +467,46 @@ impl PairedGatewayStore {
             }
         })?;
         Ok(found)
+    }
+
+    pub(crate) fn set_badge_address(
+        &self,
+        id: &str,
+        address: Option<String>,
+    ) -> Result<bool, String> {
+        let mut found = false;
+        self.write(|store| {
+            if let Some(gateway) = store.gateways.iter_mut().find(|g| g.id == id) {
+                gateway.badge_address = address;
+                found = true;
+            }
+        })?;
+        Ok(found)
+    }
+
+    pub(crate) fn with_badge_receipts<T>(
+        &self,
+        pairing: &str,
+        f: impl FnOnce(&mut crate::return_access::Receipts<crate::badge_return::BadgeRecipient>) -> T,
+    ) -> Result<T, String> {
+        let gateways = self
+            .gateways
+            .lock()
+            .map_err(|_| "Gateway pairings are unavailable.")?;
+        if !gateways.gateways.iter().any(|g| g.id == pairing) {
+            return Err("This gateway is no longer paired.".into());
+        }
+        let mut receipts = self
+            .badge_receipts
+            .lock()
+            .map_err(|_| "Badge receipts are unavailable.")?;
+        Ok(f(&mut receipts))
+    }
+
+    pub(crate) fn discard_badge_receipt(&self, receipt: &str) {
+        if let Ok(mut receipts) = self.badge_receipts.lock() {
+            receipts.forget(receipt);
+        }
     }
 
     pub(crate) fn accept_operation_nonce(
@@ -493,7 +583,11 @@ impl PairedGatewayStore {
         }
         let _writing = self.writing.lock().map_err(unavailable)?;
         let mut next = self.gateways.lock().map_err(unavailable)?.clone();
+        let previous = next.clone();
         mutate(&mut next);
+        if next == previous {
+            return Ok(());
+        }
         auth::save_store(&next, &self.path)
             .map_err(|e| format!("could not save the paired gateway store: {e}"))?;
         *self.gateways.lock().map_err(unavailable)? = next;
@@ -504,7 +598,11 @@ impl PairedGatewayStore {
 pub fn router(state: GatewayState) -> Router<GatewayState> {
     let v1 = Router::new()
         .route(PAIRING_PATH, get(own_pairing).delete(leave))
-        .route(WORKSPACES_PATH, get(list_workspaces))
+        .route(WORKSPACES_PATH, get(list_peer_workspaces))
+        .route(
+            crate::badge_events::BADGE_EVENTS_PATH,
+            get(crate::badge_events::peer_stream),
+        )
         .route(
             "/operation-challenges",
             post(crate::workspace_operations::challenge),
@@ -520,6 +618,10 @@ pub fn router(state: GatewayState) -> Router<GatewayState> {
         .route(
             "/return-receipts/:receipt",
             post(crate::return_access::redeem_receipt),
+        )
+        .route(
+            "/badge-receipts/:receipt",
+            post(crate::badge_return::redeem),
         )
         .route(crate::nudge::NUDGE_PATH, post(crate::nudge::receive))
         .route(
@@ -554,10 +656,22 @@ pub fn router(state: GatewayState) -> Router<GatewayState> {
             CONTROL_PATH,
             crate::gateway_hop::receiver(&crate::gateway_hop::CONTROL),
         )
+        .nest(
+            ADMIN_PATH,
+            crate::gateway_hop::receiver(&crate::gateway_hop::ADMIN),
+        )
         .route_layer(middleware::from_fn_with_state(state, require_gateway))
+        .route(
+            crate::badge_return::REGISTER_PATH,
+            axum::routing::put(crate::badge_return::register),
+        )
         .route(
             "/return-operation",
             post(crate::workspace_operations::receive_return),
+        )
+        .route(
+            crate::badge_return::LOOKUP_PATH,
+            post(crate::badge_return::receive),
         )
         .route(PAIR_PATH, post(pair))
         .route(ROTATE_PATH, post(rotate));
@@ -744,6 +858,75 @@ pub(crate) async fn list_workspaces(
     )
 }
 
+async fn list_peer_workspaces(
+    State(state): State<GatewayState>,
+    Extension(gateway): Extension<AuthenticatedGateway>,
+    headers: HeaderMap,
+) -> Response {
+    let has_claim = headers.contains_key(crate::relay::HEADER_RELAY_CLAIM)
+        || headers.contains_key(crate::relay::HEADER_RELAY_SIGNATURE);
+    if !has_claim {
+        return list_workspaces(State(state)).await.into_response();
+    }
+    let credential = headers
+        .get(HEADER_GATEWAY_CREDENTIAL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    let claim = match crate::relay::verify_signed_claim(
+        &headers,
+        credential,
+        chrono::Utc::now().timestamp(),
+        |prefix| prefix == WORKSPACES_CLAIM_PREFIX,
+    ) {
+        Ok(claim) => claim,
+        Err(refusal) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    HeaderName::from_static(HEADER_CLAIM_REFUSED),
+                    HeaderValue::from_static("1"),
+                )],
+                refusal.message(),
+            )
+                .into_response();
+        }
+    };
+    let Some(d) = claim.device else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                HeaderName::from_static(HEADER_CLAIM_REFUSED),
+                HeaderValue::from_static("1"),
+            )],
+            crate::relay::ClaimRefusal::NoDevice.message(),
+        )
+            .into_response();
+    };
+    let device = auth::AuthenticatedDevice {
+        id: crate::relay::namespaced_device_id(&gateway.pairing_id, &d.id),
+        label: d.label,
+    };
+    if let Some(user) = crate::relay::signed_user(&headers, credential) {
+        crate::relay::record_relayed_user(&state, &gateway, &device, user);
+    }
+    let rows: Vec<ListedWorkspace> = state
+        .list_status_for_device(Some(&device), true)
+        .await
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    (
+        StatusCode::OK,
+        [(
+            HeaderName::from_static(HEADER_DEVICE_UNREAD),
+            HeaderValue::from_static("1"),
+        )],
+        Json(rows),
+    )
+        .into_response()
+}
+
 async fn leave(
     State(state): State<GatewayState>,
     Extension(gateway): Extension<AuthenticatedGateway>,
@@ -757,11 +940,21 @@ fn end_pairing(state: &GatewayState, id: &str) -> Result<bool, ApiError> {
         .paired_gateways()
         .unpair(id)
         .map_err(ApiError::internal)?;
+    state.device_splices().abort_pairing(id);
     state
         .record(|directory| Ok(directory.pairing_forgotten(id).into_iter().collect()))
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
     Ok(unpaired)
+}
+
+/// The gateway pairing routes the admin hop reaches. No grant switch: the
+/// admin grant lives only on this gateway (design decision 3).
+pub fn admin_hop_routes() -> Router<GatewayState> {
+    Router::new()
+        .route("/gateway-pairing-code", post(gateway_pairing_code))
+        .route("/gateways", get(list_gateways))
+        .route("/gateways/:id", axum::routing::delete(unpair_gateway))
 }
 
 pub fn management_router() -> Router<GatewayState> {
@@ -771,6 +964,7 @@ pub fn management_router() -> Router<GatewayState> {
         .route("/gateways/:id", axum::routing::delete(unpair_gateway))
         .route("/gateways/:id/manage", axum::routing::put(set_manage))
         .route("/gateways/:id/control", axum::routing::put(set_control))
+        .route("/gateways/:id/admin", axum::routing::put(set_admin))
         .route(
             "/gateways/:id/remote-starts",
             axum::routing::put(set_remote_starts),
@@ -786,6 +980,9 @@ struct GatewayCodeQuery {
     /// Start it with the control grant on, as `--control` asks.
     #[serde(default)]
     control: bool,
+    /// Start it with the admin grant on, as `--admin` asks.
+    #[serde(default)]
+    admin: bool,
 }
 
 #[derive(Serialize)]
@@ -797,8 +994,27 @@ struct GatewayCodeBody {
 async fn gateway_pairing_code(
     State(state): State<GatewayState>,
     device: Option<Extension<auth::AuthenticatedDevice>>,
+    hop_caller: Option<Extension<crate::gateway_hop::HopCaller>>,
     axum::extract::Query(query): axum::extract::Query<GatewayCodeQuery>,
 ) -> Result<Json<GatewayCodeBody>, ApiError> {
+    // Every grant lives only on this gateway. A grant minted through a hop
+    // would outlive the caller's own admin grant (ADR 0830).
+    if hop_caller.is_some() && (query.manage || query.control || query.admin) {
+        return Err(ApiError::forbidden(
+            "only a device paired with this gateway can grant another gateway access",
+        ));
+    }
+    let minter = match &hop_caller {
+        Some(Extension(caller)) => {
+            crate::log_legacy!(
+                "[Gateway] '{}' via '{}' minted a gateway pairing secret",
+                caller.device,
+                caller.gateway
+            );
+            pairing::Minter::RemoteDevice
+        }
+        None => crate::pairing_requests::minter(device.as_ref()),
+    };
     let label = query
         .label
         .as_deref()
@@ -812,8 +1028,9 @@ async fn gateway_pairing_code(
             HopGrants {
                 manage: query.manage,
                 control: query.control,
+                admin: query.admin,
             },
-            crate::pairing_requests::minter(device.as_ref()),
+            minter,
         )
         .map_err(ApiError::internal)?;
     Ok(Json(GatewayCodeBody {
@@ -830,6 +1047,7 @@ pub struct GatewayRow {
     pub last_used_at: Option<String>,
     pub may_manage: bool,
     pub may_control: bool,
+    pub may_admin: bool,
     pub remote_starts: RemoteStartSetting,
 }
 
@@ -842,6 +1060,7 @@ impl From<PairedGateway> for GatewayRow {
             last_used_at: g.last_used_at,
             may_manage: g.may_manage,
             may_control: g.may_control,
+            may_admin: g.may_admin,
             remote_starts: g.remote_starts,
         }
     }
@@ -882,6 +1101,19 @@ async fn set_control(
     Json(body): Json<ControlBody>,
 ) -> Result<Json<GatewayRow>, ApiError> {
     set_grant(state, id, HopGrant::Control, body.may_control)
+}
+
+#[derive(Deserialize)]
+struct AdminBody {
+    may_admin: bool,
+}
+
+async fn set_admin(
+    state: State<GatewayState>,
+    id: axum::extract::Path<String>,
+    Json(body): Json<AdminBody>,
+) -> Result<Json<GatewayRow>, ApiError> {
+    set_grant(state, id, HopGrant::Admin, body.may_admin)
 }
 
 fn set_grant(

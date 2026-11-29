@@ -1,24 +1,13 @@
-//! The *model-swap re-entry*. Claude Code swapped the pinned model for
-//! another, so after that turn the engine sends the agent back once. The
-//! agent asks the owner which rung to use instead, and whether to take the
-//! model off the ladder. The engine never edits the ladder by itself.
-
 use crate::runtime::intelligence_ladder::IntelligenceRung;
 use uuid::Uuid;
 
-/// One swap the agent still has to tell the owner about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSwap {
-    /// The rung the session asked for.
     pub requested: IntelligenceRung,
-    /// The model Claude Code ran instead.
     pub served: String,
-    /// The effort the next session on `served` runs at.
     pub served_effort: Option<String>,
 }
 
-/// What the model-swap re-entry tells the agent. `suggestions` are the
-/// ladder's nearest rungs on another model, nearest first.
 pub fn model_swap_reentry_text(swap: &ModelSwap, suggestions: &[IntelligenceRung]) -> String {
     let requested = &swap.requested.model;
     let served = match &swap.served_effort {
@@ -35,8 +24,9 @@ pub fn model_swap_reentry_text(swap: &ModelSwap, suggestions: &[IntelligenceRung
             .join(", ");
         format!(
             "1. Which rung to use instead. Offer these rungs as the options: {options}. Apply \
-             the pick by handing off on it: `lucidos successor start --narrative <file> \
-             --coding-agent-model <model> --reasoning-effort <effort>`."
+             the pick by writing the handoff narrative to `.lucidos/handoff.md` in the current \
+             worktree and handing off on it: `lucidos successor start --narrative \
+             .lucidos/handoff.md --coding-agent-model <model> --reasoning-effort <effort>`."
         )
     };
     format!(
@@ -54,7 +44,7 @@ pub fn model_swap_reentry_text(swap: &ModelSwap, suggestions: &[IntelligenceRung
 }
 
 impl crate::engine::LucidosEngine {
-    /// Send a live session the model-swap re-entry. The `PromptInjected`
+    /// INVARIANT: Send a live session the model-swap re-entry. The `PromptInjected`
     /// anchor starts the exchange its reply groups under.
     pub async fn send_model_swap_reentry(
         &self,
@@ -141,7 +131,10 @@ mod tests {
             text.contains("`claude-opus-5-5=high`, `claude-sonnet-5-5=high`"),
             "{text}"
         );
-        assert!(text.contains("lucidos successor start"), "{text}");
+        assert!(
+            text.contains("lucidos successor start --narrative .lucidos/handoff.md"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "lucidos intelligence-ladder remove-model claude-fable-5-2 --surface claude-code"

@@ -82,6 +82,29 @@ it('records a hide without moving the last heartbeat, then clears it on wake', a
   } finally { stop(); }
 });
 
+it.each([undefined, Symbol('sample'), () => 1])('logs a rejection reason that JSON cannot encode (%s)', async (reason) => {
+  const { startLivenessTracking } = await import('./liveness');
+  const stop = startLivenessTracking();
+  try {
+    const event = Object.assign(new Event('unhandledrejection'), { reason });
+    window.dispatchEvent(event);
+    expect(postClientLog).toHaveBeenCalledWith('error', 'unhandledrejection', expect.objectContaining({
+      message: String(reason),
+    }));
+  } finally { stop(); }
+});
+
+it('separates time the previous page was dead from time the new page spent loading', async () => {
+  const { reportStartupKind } = await import('./liveness');
+  const priorHeartbeat = performance.timeOrigin - 200;
+  localStorage.setItem('lucidos-liveness-heartbeat', JSON.stringify({ ts: priorHeartbeat }));
+  vi.spyOn(Date, 'now').mockReturnValue(priorHeartbeat + 60_000);
+  await reportStartupKind();
+  expect(postClientLog).toHaveBeenCalledWith('lifecycle', 'startup', expect.objectContaining({
+    kind: 'likely_crash', dead_ms: 200, gap_ms: 60_000,
+  }));
+});
+
 it('reports hidden duration without changing the crash classifier', async () => {
   const { reportStartupKind } = await import('./liveness');
   localStorage.setItem('lucidos-liveness-heartbeat', JSON.stringify({ ts: performance.timeOrigin - 200, hiddenAt: performance.timeOrigin - 100 }));

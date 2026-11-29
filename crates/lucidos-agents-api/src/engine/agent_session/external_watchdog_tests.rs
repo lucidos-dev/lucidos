@@ -807,6 +807,7 @@ async fn orphan_pass_leaves_a_question_parked_thread_alone() {
             multi_select: false,
             owner_approval: None,
             permission_request: None,
+            hook_input: None,
             tool_use_id: "tu-park".into(),
             cc_session_id: "sid-test".into(),
             worktree_path: None,

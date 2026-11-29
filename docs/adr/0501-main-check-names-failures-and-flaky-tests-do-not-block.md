@@ -1,4 +1,4 @@
-# 0501: The main check names each failed test, reruns the engine's failures once, and opens a flaky fix thread for a pass with flaky tests; fix threads run on Sonnet at medium effort
+# 0501: The main check names each failed test, reruns the engine's failures once, and opens a flaky fix thread for a pass with flaky tests; fix threads run on Sonnet at high effort
 
 - **Status**: Accepted
 - **Date**: 2026-10-16
@@ -31,7 +31,7 @@ and fix threads run on a mid-tier model.**
 - **The prompt names Linux and forbids the symptom fix.** A timing failure is a
   race to find. Raising a timeout, a retry count or a frame allowance needs a
   measured reason stated in the commit.
-- **Fix threads run on Claude Code, Sonnet 5.5, medium effort.** The engine
+- **Fix threads run on Claude Code, Sonnet 5.5, high effort.** The engine
   passes the implementer when it opens the thread. No other engine turn
   changes. The prompt names a handoff checkpoint, which reads the one existing
   threshold through `lucidos successor offer`.

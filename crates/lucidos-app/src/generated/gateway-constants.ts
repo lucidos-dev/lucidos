@@ -28,5 +28,8 @@ export const REMOTE_ROUTE_SEPARATOR = "@";
 /** `OAUTH_WEB_CALLBACK_PATH` in `lucidos-gateway-constants`. */
 export const OAUTH_WEB_CALLBACK_PATH = "/~/oauth/callback";
 
+/** `RETURN_ADDRESS_UNPROVED` in `lucidos-gateway-constants`. */
+export const RETURN_ADDRESS_UNPROVED = "return-address-unproved";
+
 /** `SIGIL` in `lucidos-gateway-constants`. */
 export const SIGIL = "~";

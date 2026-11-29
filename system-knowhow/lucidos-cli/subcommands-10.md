@@ -165,9 +165,9 @@ The status also prints the *main-check setting*, the main repair state, what it 
 
 Prints the *main-check setting*, one word: `here`, `another-host` or `off`. Unset, the engine prints its default for this checkout. It prints nothing before the engine restored the check. `/harden` reads it to choose the round: under `here` and `another-host` it leaves the slow suites to the main check. Only the user changes it, in Settings → Coding Agents.
 
-### `lucidos hardened mark [--tier fast|full]` / `query` / `sha` / `tier` / `expected-tier` / `integrated-heads`
+### `lucidos hardened mark [--tier fast|full]` / `query` / `sha` / `tier` / `expected-tier` / `reviewed-heads`
 
-Record or read the hardening marker (see *Hardening* in the glossary): the HEAD SHA the last `/harden` run covered on a *Lucidos-source* coding-agent branch, and the tier it ran. Every subcommand resolves repo_root and branch from `$PWD`'s git worktree. They wrap `POST /api/v1/internal/mark-hardened`, `GET /api/v1/internal/hardened-state` and `GET /api/v1/internal/integrated-heads`. `mark` must run from a Lucidos-spawned process (a coding-agent session or an engine-spawned script) or from a shell on the machine holding the machine-local token. The engine refuses anyone else with 403, including a request that came through the gateway.
+Record or read the hardening marker (see *Hardening* in the glossary): the HEAD SHA the last `/harden` run covered on a *Lucidos-source* coding-agent branch, and the tier it ran. Every subcommand resolves repo_root and branch from `$PWD`'s git worktree. They wrap `POST /api/v1/internal/mark-hardened`, `GET /api/v1/internal/hardened-state` and `GET /api/v1/internal/reviewed-heads`. `mark` must run from a Lucidos-spawned process (a coding-agent session or an engine-spawned script) or from a shell on the machine holding the machine-local token. The engine refuses anyone else with 403, including a request that came through the gateway.
 
 ```bash
 lucidos hardened mark              # /harden Phase 5: record HEAD as hardened, full tier
@@ -176,7 +176,7 @@ lucidos hardened query             # FRESH (HEAD matches), STALE (commits since)
 lucidos hardened sha               # the recorded SHA, fresh or stale; exit 1 with no marker
 lucidos hardened tier              # the recorded tier, fast or full; exit 1 with no marker
 lucidos hardened expected-tier     # the tier /harden runs here: fast or full
-lucidos hardened integrated-heads  # your integrated children's hardened heads, one per line
+lucidos hardened reviewed-heads    # heads other runs certified: integrated children's, lane members', one per line
 ```
 
 **A fast marker counts only for an integrated sub-thread.** The engine refuses `--tier fast` on any other branch with a 409, since it would not count there. A full marker counts everywhere. `query` answers for the tier the branch needs, so a fast marker on a branch that needs the full run reads `MISSING`. A branch that lands implementation plans only reads `NOT_NEEDED` in place of `STALE` or `MISSING`: Apply never hardens it, so `/harden` stops there.

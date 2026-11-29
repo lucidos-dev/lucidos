@@ -33,6 +33,23 @@ describe('isTextEntryField', () => {
     expect(isTextEntryField(make('<input>'))).toBe(true);
   });
 
+  it('recognizes fields made in a different window realm', () => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    try {
+      const foreign = frame.contentDocument!;
+      const input = foreign.createElement('input');
+      const textarea = foreign.createElement('textarea');
+      expect(input).not.toBeInstanceOf(HTMLInputElement);
+      expect(textarea).not.toBeInstanceOf(HTMLTextAreaElement);
+      expect(isTextEntryField(input)).toBe(true);
+      expect(isTextEntryField(textarea)).toBe(true);
+      input.type = 'checkbox';
+      expect(isTextEntryField(input)).toBe(false);
+    } finally {
+      frame.remove();
+    }
+  });
+
   it('skips inputs that take no typing, and anything that is not a field', () => {
     for (const type of ['button', 'submit', 'checkbox', 'radio', 'range', 'file', 'hidden']) {
       expect(isTextEntryField(make(`<input type="${type}">`))).toBe(false);
@@ -75,7 +92,7 @@ describe('isKeyCodeTextInsertion', () => {
   });
 
   it('leaves a private-use glyph above the assigned constants alone', () => {
-    expect(isKeyCodeTextInsertion('insertText', char(0xf7ff))).toBe(false);
+    expect(isKeyCodeTextInsertion('insertText', char(0xf748))).toBe(false);
   });
 
   it('leaves ordinary typing and an emoji alone', () => {

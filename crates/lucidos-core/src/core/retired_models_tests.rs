@@ -32,9 +32,10 @@ const SEED_SUCCESSORS: &str = include_str!(
 const RETIRE_SUPERSEDED: &str = include_str!(
     "../../migrations/20261018074151_retire_superseded_models_and_seed_their_successors.sql"
 );
-const LATER_ROUTE_MIGRATIONS: &[&str] = &[include_str!(
-    "../../migrations/20261109174659_add_chatgpt_plan_routes_to_gpt_models.sql"
-)];
+const LATER_ROUTE_MIGRATIONS: &[&str] = &[
+    include_str!("../../migrations/20261109174659_add_chatgpt_plan_routes_to_gpt_models.sql"),
+    include_str!("../../migrations/20261128093000_add_github_copilot_routes.sql"),
+];
 
 const LAST_UNSELF_SEEDED_MIGRATION: &str = "20261018074151";
 

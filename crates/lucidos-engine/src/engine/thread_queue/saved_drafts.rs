@@ -1,10 +1,7 @@
-//! Adopt durable accepted inputs through the queue. Live wakeups
-//! and the periodic drain both reconcile from Postgres, so losing the wakeup
-//! after commit cannot strand an accepted send until the next restart.
 use super::*;
 use crate::engine::thread_events::EventMeta;
 
-/// A validation failure after acceptance still records the exact accepted
+/// INVARIANT: A validation failure after acceptance still records the exact accepted
 /// message. Persist this pair atomically so recovery never mistakes a failed
 /// attachment read for a message that has not yet been dispatched.
 pub(super) fn image_failure_events(
@@ -149,7 +146,7 @@ impl ThreadQueue {
         Ok(())
     }
 
-    /// A process error can follow a durable failed turn. Release capacity
+    /// INVARIANT: A process error can follow a durable failed turn. Release capacity
     /// only when this exact input and its terminal outcome both survived.
     pub(super) async fn recorded_chat_outcome(&self, thread_id: Uuid, message_id: Uuid) -> bool {
         let recorded = sqlx::query_scalar::<_, bool>(
@@ -165,9 +162,6 @@ impl ThreadQueue {
                 .await
     }
 
-    /// A chat request may target a thread that existed before acceptance.
-    /// Its message identity decides whether execution crossed into thread
-    /// recovery. Legacy requests without an identity use the spawn fallback.
     pub(super) async fn queued_chat_message_recorded(
         &self,
         request: &ThreadQueueRequest,
@@ -259,7 +253,7 @@ impl ThreadQueue {
                         continue;
                     }
                 };
-                // Re-read under the manager lock: the initial scan may have
+                // INVARIANT: Re-read under the manager lock: the initial scan may have
                 // raced another drain through admission and completion.
                 let queued: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM thread_queue WHERE id=$1 AND status='queued')",
@@ -315,8 +309,17 @@ pub(super) async fn accepted_input_recorded(
     id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        r#"SELECT EXISTS(SELECT 1 FROM events m WHERE m.id=$1 AND (
-                        NOT (m.payload @> '{"queued_for_permission":true}')
+        r#"SELECT EXISTS(SELECT 1 FROM parked_hook_starts WHERE starter_id=$1)
+                    OR EXISTS (SELECT 1 FROM events e WHERE e.event_type='QueuedMessageRemoved'
+                        AND e.payload->>'removed_message_id'=$1::uuid::text)
+                    OR EXISTS(SELECT 1 FROM events m WHERE m.id=$1 AND (
+                        (m.event_type = 'CodingAgentCommandReceived' AND EXISTS (
+                            SELECT 1 FROM events e WHERE e.thread_id=m.thread_id
+                            AND e.event_type IN ('CodingAgentCommandAnswered', 'AgentSignInRequested')
+                            AND e.payload->>'request_event_id'=m.id::text
+                        ))
+                        OR (m.event_type <> 'CodingAgentCommandReceived'
+                            AND NOT (m.payload @> '{"queued_for_permission":true}'))
                         OR EXISTS (SELECT 1 FROM events e WHERE e.thread_id=m.thread_id AND (
                             (e.event_type IN ('ChatTurnSettingsResolved', 'ResponseFailed')
                                 AND e.payload->>'request_event_id'=m.id::text)
@@ -332,7 +335,6 @@ pub(super) async fn accepted_input_recorded(
     .await
 }
 
-/// A visible message already released its input-order recording barrier.
 pub(super) async fn permission_held_message_exists(
     pool: &sqlx::PgPool,
     message: Uuid,
@@ -346,7 +348,7 @@ pub(super) async fn permission_held_message_exists(
     .await
 }
 
-/// Dispatch permission-held entries in acceptance order even after their
+/// INVARIANT: Dispatch permission-held entries in acceptance order even after their
 /// transcript recording barriers have been released.
 pub(super) async fn follows_permission_held_input(
     pool: &sqlx::PgPool,
@@ -367,13 +369,11 @@ pub(super) async fn follows_permission_held_input(
     .await
 }
 
-/// Events that can free a message waiting on a permission card or its run.
 pub(super) fn may_release_permission_input(event: &ThreadEvent) -> bool {
     crate::engine::card_queue::may_close_a_card(event)
         || matches!(event, ThreadEvent::QueuedMessageRemoved { .. })
 }
 
-/// Record the visible message once while its durable queue entry still owns delivery.
 pub(super) async fn permission_blocks_input(
     bus: &EventBus,
     request: &ThreadQueueRequest,
@@ -404,7 +404,7 @@ pub(super) async fn permission_blocks_input(
     .bind(id)
     .fetch_optional(bus.pool())
     .await?;
-    // An allowed trigger's parked turn owns the resume. A queued send cannot
+    // INVARIANT: An allowed trigger's parked turn owns the resume. A queued send cannot
     // race that resume for the thread and change the agent's trigger scope.
     if recorded == Some(true) {
         return Ok(true);
@@ -418,6 +418,12 @@ pub(super) async fn permission_blocks_input(
         return Ok(false);
     }
     if recorded.is_some() {
+        return Ok(true);
+    }
+    // An engine command has its own turnless transcript event. Recording it
+    // as a permission-held MessageReceived would make it eligible for delivery
+    // to the coding agent while the queue waits.
+    if request.coding_agent_command().is_some() {
         return Ok(true);
     }
     let (event, mut meta) = accepted_message(request)?;

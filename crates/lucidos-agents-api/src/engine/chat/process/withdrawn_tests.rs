@@ -60,6 +60,7 @@ async fn submit(
             None,
             crate::engine::FollowUpUrgency::Normal,
             None,
+            None,
         )
         .await
         .expect("a message the user took back ends its run without an error");
@@ -198,6 +199,7 @@ async fn open_card_case() {
                 multi_select: false,
                 owner_approval: None,
                 permission_request: None,
+                hook_input: None,
             },
             meta: EventMeta {
                 channel: Some(EventChannel::Chat),

@@ -606,7 +606,7 @@ describe('refreshReleaseCheck', () => {
     const opts = lastToastOpts() as { action: { label: string; onClick: () => void } };
     expect(opts.action.label).toBe('How to update');
     opts.action.onClick();
-    expect(mocks.openSettingsSubview).toHaveBeenCalledWith('system-overview');
+    expect(mocks.openSettingsSubview).toHaveBeenCalledWith('updates');
     expect(mocks.installAppUpdateAndRestart).not.toHaveBeenCalled();
   });
 
@@ -631,7 +631,7 @@ describe('refreshReleaseCheck', () => {
     const opts = lastToastOpts() as { action: { label: string; onClick: () => void } };
     expect(opts.action.label).toBe('How to update');
     opts.action.onClick();
-    expect(mocks.openSettingsSubview).toHaveBeenCalledWith('system-overview');
+    expect(mocks.openSettingsSubview).toHaveBeenCalledWith('updates');
     expect(mocks.installAppUpdateAndRestart).not.toHaveBeenCalled();
   });
 
@@ -1169,8 +1169,8 @@ describe('followUpdateRoute', () => {
 
   it('lands on the Maintenance section of Overview on the guide route', async () => {
     await followUpdateRoute('guide');
-    expect(mocks.openSettingsSubview).toHaveBeenCalledWith('system-overview');
-    expect(storeSignals.settingsScrollTarget.value).toBe('system:maintenance');
+    expect(mocks.openSettingsSubview).toHaveBeenCalledWith('updates');
+    expect(storeSignals.settingsScrollTarget.value).toBe('updates:updates');
     expect(mocks.installAppUpdateAndRestart).not.toHaveBeenCalled();
   });
 

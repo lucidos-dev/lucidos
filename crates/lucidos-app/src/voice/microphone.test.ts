@@ -12,6 +12,7 @@ import {
   namedDeviceIsGone,
   openWithFallback,
 } from './microphone';
+import { microphoneRefusal } from './refusals';
 
 function input(deviceId: string, label: string): MediaDeviceInfo {
   return { deviceId, label, kind: 'audioinput', groupId: 'g' } as MediaDeviceInfo;
@@ -47,6 +48,13 @@ describe('namedDeviceIsGone', () => {
   it('recognises both spellings browsers use for an id that resolves to nothing', () => {
     expect(namedDeviceIsGone(refusal('OverconstrainedError'))).toBe(true);
     expect(namedDeviceIsGone(refusal('NotFoundError'))).toBe(true);
+  });
+
+  it('matches OverconstrainedError by name even when it is not a DOMException', () => {
+    const foreign = { name: 'OverconstrainedError' };
+    expect(foreign).not.toBeInstanceOf(DOMException);
+    expect(namedDeviceIsGone(foreign)).toBe(true);
+    expect(microphoneRefusal(foreign)).toBe('No microphone was found on this device.');
   });
 
   it('is not fooled by a refusal that has nothing to do with the id', () => {

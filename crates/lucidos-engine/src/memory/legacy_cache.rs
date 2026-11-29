@@ -1,89 +1,28 @@
-//! One-time migration off the per-workspace embedding-model cache.
-//!
-//! The gateway used to pin every engine's `FASTEMBED_CACHE_DIR` to
-//! `<workspace>/.lucidos/fastembed`, so each workspace on a machine downloaded
-//! and kept its own ~465 MB copy of a byte-identical model. It now inherits one
-//! shared cache instead (see
-//! [`model_download::apply_default_cache_dir`](super::model_download::apply_default_cache_dir)),
-//! which leaves every existing install carrying copies nothing will ever read
-//! again.
-//!
-//! Two best-effort steps run around the background model load, and between them
-//! an upgrade costs no download and reclaims the disk:
-//!
-//! * [`seed_shared_cache_from_legacy`] moves a per-workspace copy into the
-//!   shared location when nothing is there yet. One `rename` preserves the
-//!   `hf-hub` layout (blobs, snapshot symlinks, refs) exactly, so the first
-//!   engine to boot after the upgrade warms the cache and every other workspace
-//!   finds it complete.
-//! * [`reclaim_legacy_cache`] deletes a per-workspace copy once the model has
-//!   demonstrably loaded from somewhere else.
-//!
-//! Neither can fail the boot: both return an outcome, log what they did, and
-//! leave the load to proceed exactly as it would have.
-//!
-//! **What the reclaim is allowed to touch is deliberately narrow**: the one path
-//! the gateway itself created, only when it is a real directory (never a
-//! symlink somebody wired up), and only when the active cache is somewhere else.
-//! An unknown is never a licence to delete (`.claude/rules/rust.md`), and the
-//! thing at stake is a multi-hundred-MB download the user may be offline for.
-
 use std::path::{Path, PathBuf};
 
-/// Where the gateway used to pin each engine's model cache, under the
-/// workspace's own ephemeral `.lucidos/`.
 const LEGACY_SUBPATH: &str = ".lucidos/fastembed";
 
-/// The per-workspace cache path for `workspace`, whether or not it exists.
-///
-/// `pub(crate)` because it is also the last-resort location
-/// [`apply_default_cache_dir`](super::model_download::apply_default_cache_dir)
-/// falls back to when there is no per-user cache root, and the two must name the
-/// same directory or that fallback would look like a leftover to reclaim.
 pub(crate) fn legacy_cache_path(workspace: &Path) -> PathBuf {
     workspace.join(LEGACY_SUBPATH)
 }
 
-/// What [`seed_shared_cache_from_legacy`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SeedOutcome {
-    /// No per-workspace copy to move: the steady state on every boot after the
-    /// first, and on a fresh install.
     NothingToSeed,
-    /// The shared cache already holds files, so the per-workspace copy is
-    /// redundant rather than a seed. [`reclaim_legacy_cache`] deals with it once
-    /// the model has loaded.
     SharedCacheAlreadyPopulated,
-    /// The per-workspace copy IS the shared cache now.
     Seeded,
-    /// The move could not be made (a different filesystem, a permission
-    /// problem, another engine seeding at the same instant). Logged, and the
-    /// caller downloads as it otherwise would.
     Failed,
 }
 
-/// What [`reclaim_legacy_cache`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReclaimOutcome {
-    /// Nothing there: the steady state.
     NothingToReclaim,
-    /// Not a real directory (a symlink, most likely deliberate: the packaged
-    /// e2e run wires one up). Left alone.
     NotADirectory,
-    /// This IS the cache in use, or it contains it (or sits inside it), so
-    /// removing the subtree would take live data with it. Happens when something
-    /// points `FASTEMBED_CACHE_DIR` back at the workspace, and when there was no
-    /// per-user cache root to share so the engine fell back to this very path.
     StillInUse,
-    /// Removed, reclaiming `bytes`.
     Reclaimed { bytes: u64 },
-    /// The removal failed. Logged; the copy simply stays.
     Failed,
 }
 
-/// Total bytes under `dir`, counting symlinks as themselves so `hf-hub`'s
-/// `snapshots/<commit>/<file>` pointers are not summed on top of the
-/// `blobs/<etag>` files they target. `0` for anything unreadable.
 pub(crate) fn dir_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -101,7 +40,7 @@ pub(crate) fn dir_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// Whether two paths OVERLAP: the same directory, or one containing the other.
+/// INVARIANT: Whether two paths OVERLAP: the same directory, or one containing the other.
 ///
 /// Equality alone is not the question, because `remove_dir_all` takes a whole
 /// subtree with it. If the active cache sits INSIDE the legacy path (nothing
@@ -124,18 +63,15 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
-/// Whether `dir` is a real directory (not a symlink to one, and not a file).
 fn is_real_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
 }
 
-/// Whether `dir` holds at least one entry. `false` for a missing or unreadable
-/// directory, which is what makes an absent shared cache seedable.
 fn has_entries(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// Move this workspace's leftover model cache into the shared location, when
+/// INVARIANT: Move this workspace's leftover model cache into the shared location, when
 /// there is one and nothing is there yet.
 ///
 /// This is what makes the upgrade free: the alternative is every existing
@@ -179,8 +115,6 @@ pub fn seed_shared_cache_from_legacy(workspace: &Path, active_cache: &Path) -> S
             SeedOutcome::Seeded
         }
         Err(e) => {
-            // Expected and harmless when another engine seeded first, or when
-            // the workspace and the cache live on different filesystems.
             log_legacy!(
                 @Memory,
                 "Could not move {} to the shared model cache at {}: {}. Falling back to the \
@@ -194,7 +128,7 @@ pub fn seed_shared_cache_from_legacy(workspace: &Path, active_cache: &Path) -> S
     }
 }
 
-/// Delete this workspace's leftover model cache, now that the model has loaded
+/// INVARIANT: Delete this workspace's leftover model cache, now that the model has loaded
 /// from somewhere else.
 ///
 /// Call it ONLY after a provider has actually been built from `active_cache`:
@@ -248,8 +182,6 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// A workspace with a per-workspace cache holding one file, plus a separate
-    /// (empty, unless `populate_shared`) shared cache directory.
     struct Fixture {
         _root: tempfile::TempDir,
         workspace: PathBuf,
@@ -297,13 +229,9 @@ mod tests {
         assert!(!f.shared.exists(), "the seed must not create anything");
     }
 
-    /// The upgrade path that makes this free: the whole tree moves, so no
-    /// existing install re-downloads a model it already has.
     #[test]
     fn the_leftover_copy_becomes_the_shared_cache() {
         let f = Fixture::new().with_legacy_copy();
-        // The applier creates the shared directory empty before the load runs,
-        // which is the shape this has to handle.
         fs::create_dir_all(&f.shared).expect("empty shared cache");
 
         assert_eq!(
@@ -320,8 +248,6 @@ mod tests {
         );
     }
 
-    /// The guard that makes a parallel seed safe: whoever gets there first wins
-    /// and nobody's cache is clobbered.
     #[test]
     fn a_populated_shared_cache_is_never_overwritten() {
         let f = Fixture::new()
@@ -354,8 +280,6 @@ mod tests {
         );
     }
 
-    /// The whole point of the reclaim, and the byte count that makes the log
-    /// line worth reading.
     #[test]
     fn reclaim_removes_the_leftover_copy_and_reports_the_bytes() {
         let f = Fixture::new()
@@ -373,9 +297,6 @@ mod tests {
         );
     }
 
-    /// If something still points the cache at the workspace, that directory is
-    /// the model in use, not a leftover. Deleting it would take memory down and
-    /// cost a fresh download.
     #[test]
     fn reclaim_refuses_while_the_leftover_path_is_the_active_cache() {
         let f = Fixture::new().with_legacy_copy();
@@ -388,10 +309,6 @@ mod tests {
         assert!(f.legacy().join("blobs/etag").exists());
     }
 
-    /// Equality is not enough, because the removal takes a whole subtree. An
-    /// active cache NESTED under the leftover path would be deleted along with
-    /// its parent, costing the user the model they just loaded and breaking the
-    /// next offline boot.
     #[test]
     fn reclaim_refuses_when_the_active_cache_lives_inside_the_leftover() {
         let f = Fixture::new().with_legacy_copy();
@@ -406,8 +323,6 @@ mod tests {
         assert!(f.legacy().join("blobs/etag").exists());
     }
 
-    /// The same guard the other way round: a leftover path that CONTAINS the
-    /// active cache is not a leftover either.
     #[test]
     fn seeding_declines_when_the_two_paths_overlap() {
         let f = Fixture::new().with_legacy_copy();
@@ -421,9 +336,6 @@ mod tests {
         assert!(f.legacy().join("blobs/etag").exists());
     }
 
-    /// Reached through a symlink it is somebody's deliberate wiring (the
-    /// packaged e2e run makes one), and following it would delete a cache that
-    /// lives somewhere else entirely.
     #[cfg(unix)]
     #[test]
     fn reclaim_never_follows_a_symlink() {
@@ -445,10 +357,6 @@ mod tests {
         assert!(f.legacy().exists(), "the link itself stays too");
     }
 
-    /// A removal that cannot happen is reported and survived. Boot never depends
-    /// on this working, and the leftover is dead weight either way, so a
-    /// half-emptied tree is an acceptable end state: what matters is that the
-    /// failure is reported rather than swallowed.
     #[cfg(unix)]
     #[test]
     fn a_removal_that_cannot_happen_is_survived() {
@@ -463,7 +371,6 @@ mod tests {
 
         let outcome = reclaim_legacy_cache(&f.workspace, &f.shared);
 
-        // Restore before asserting, so a failure still leaves a removable tree.
         fs::set_permissions(&parent, original).expect("restore");
         assert_eq!(outcome, ReclaimOutcome::Failed);
         assert!(f.legacy().exists(), "the directory could not be unlinked");

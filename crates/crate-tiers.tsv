@@ -14,6 +14,8 @@ lucidos-e2e	8
 lucidos-engine	4	engine
 lucidos-engine-bin	8	engine
 lucidos-engine-boot	7	leaf
+lucidos-llm-providers	7	leaf
+lucidos-runtime	7	leaf
 lucidos-engine-socket	-1
 lucidos-event-hooks	7	leaf
 lucidos-file-backup-exclusion	-3
@@ -26,6 +28,7 @@ lucidos-home	-3
 lucidos-installs	-2
 lucidos-local-token	-2
 lucidos-loopback-ca	-1
+lucidos-loopback-listener	-3
 lucidos-owner-lock	-3
 lucidos-pg-url	-3
 lucidos-secret-store	-2

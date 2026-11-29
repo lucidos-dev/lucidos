@@ -64,6 +64,19 @@ fn a_folder_above_a_hidden_root_may_only_list() {
 }
 
 #[test]
+fn the_existing_e2e_root_is_writable_under_the_list_only_lucidos_home() {
+    let (_scratch, top, policy) = home();
+    let e2e_root = top.join(".lucidos/e2e-root");
+    std::fs::create_dir(&e2e_root).unwrap();
+    let grants = grants_from(&top, &policy).unwrap();
+    assert_eq!(grant_of(&grants, &e2e_root), Some(Grant::Full));
+    assert_eq!(
+        grant_of(&grants, &top.join(".lucidos")),
+        Some(Grant::ListOnly)
+    );
+}
+
+#[test]
 fn a_workspace_inside_a_hidden_data_dir_stays_usable() {
     let (_scratch, top, policy) = home();
     let grants = grants_from(&top, &policy).unwrap();
@@ -98,4 +111,24 @@ fn each_abi_handles_what_it_defines() {
         ABI1_RIGHTS | REFER | TRUNCATE | IOCTL_DEV
     );
     assert_eq!(Grant::ListOnly.rights(handled_rights(8)), READ_DIR);
+}
+
+#[test]
+fn a_folder_opened_read_only_inside_a_hidden_root_is_the_only_one_readable_there() {
+    let scratch = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    for dir in ["pi/profiles/own", "pi/profiles/other", "pi/releases"] {
+        std::fs::create_dir_all(top.join(dir)).unwrap();
+    }
+    let policy = Policy {
+        hidden: vec![top.join("pi/profiles")],
+        read_only: vec![top.join("pi")],
+        ..Policy::default()
+    }
+    .open_read_only(&top.join("pi/profiles/own"));
+    let grants = grants_from(&top, &policy).unwrap();
+    let g = |rel: &str| grant_of(&grants, &top.join(rel));
+    assert_eq!(g("pi/profiles/own"), Some(Grant::Read));
+    assert_eq!(g("pi/profiles/other"), None);
+    assert_eq!(g("pi/releases"), Some(Grant::Read));
 }

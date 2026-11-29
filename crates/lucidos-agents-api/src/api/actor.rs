@@ -99,21 +99,10 @@
 
 use crate::core::subprocess_origin::{
     subprocess_origin, SubprocessOrigin, HEADER_AGENT_ORIGIN_TOKEN, HEADER_DEVICE_ID,
-    HEADER_DEVICE_LABEL,
 };
 use crate::engine::thread_events::{ActorMode, MessageOrigin, ThreadDirection};
 use sqlx::PgPool;
 use uuid::Uuid;
-
-pub fn pairing_label_for(headers: &axum::http::HeaderMap, device_id: &str) -> Option<String> {
-    if header_str(headers, HEADER_DEVICE_ID).as_deref() != Some(device_id) {
-        return None;
-    }
-    let encoded = header_str(headers, HEADER_DEVICE_LABEL)?;
-    let label = urlencoding::decode(&encoded).ok()?;
-    let label = label.trim();
-    (!label.is_empty()).then(|| label.to_string())
-}
 
 /// Cross-workspace origin info, extracted from request body `caller_*` fields.
 /// `Some(_)` means this is a cross-workspace POST; `None` means same-workspace.
@@ -461,7 +450,6 @@ pub(crate) async fn require_owner_device(
                 event_bus,
                 device_id,
                 header_str(headers, "user-agent").as_deref(),
-                pairing_label_for(headers, device_id).as_deref(),
                 Some(actor.clone()),
             )
             .await;

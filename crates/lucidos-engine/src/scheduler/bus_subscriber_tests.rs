@@ -1,9 +1,3 @@
-//! The scheduler subscriber under a real lag.
-//!
-//! Every test subscribes, emits the real event, floods past `BUS_CAPACITY`,
-//! and hands the first `recv` (a `Lagged`) to the step. No sleep and no timing:
-//! the flood alone decides that the event is gone from the buffer.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -17,7 +11,6 @@ use crate::scheduler::user_tasks::EVENT_TRIGGER_DEPTH;
 use crate::test_support::{flood_past_bus_capacity, setup_test_db, teardown_test_db};
 use crate::triggers::{find_matching_event_triggers, TriggerRun};
 
-/// One offer the step made to the trigger matcher.
 #[derive(Debug, Clone)]
 struct Offer {
     dispatch: TriggerDispatch,
@@ -25,20 +18,15 @@ struct Offer {
     excluded: HashSet<String>,
 }
 
-/// The effects the step asked for. With `queue` set it also stands in for the
-/// Thread Queue: each trigger the matcher would wake gets the `ThreadQueued`
-/// row a real submit writes before it returns.
 struct Recorder {
     configs: TriggerConfigs,
     queue: Option<EventBus>,
-    /// Registered on the first offer, as a trigger created mid-replay is.
     created_on_first_offer: Mutex<Option<TriggerConfig>>,
     offers: Mutex<Vec<Offer>>,
     backup_reloads: AtomicUsize,
 }
 
 impl Recorder {
-    /// The triggers one offer wakes: the live matcher, minus the exclusions.
     fn woken(&self, offer: &Offer) -> Vec<String> {
         let configs = self.configs.read().unwrap();
         find_matching_event_triggers(
@@ -63,7 +51,6 @@ impl Recorder {
             .collect()
     }
 
-    /// Every trigger woken for one source event, across all offers.
     fn woken_for(&self, source_event_id: Uuid) -> Vec<String> {
         self.offers_for(source_event_id)
             .iter()
@@ -108,7 +95,6 @@ impl SchedulerEffects for Arc<Recorder> {
     }
 }
 
-/// The `ThreadQueued` row `ThreadQueue::submit` writes for an event-trigger fire.
 async fn record_fire(bus: &EventBus, trigger_id: &str, source_event_id: Uuid) {
     record_fire_with_retry(bus, trigger_id, source_event_id, None).await;
 }
@@ -143,7 +129,6 @@ async fn record_fire_with_retry(
     .unwrap();
 }
 
-/// An enabled trigger listening for `event_type`.
 fn event_trigger(id: &str, event_type: &str) -> TriggerConfig {
     TriggerConfig {
         provider: None,
@@ -181,7 +166,6 @@ fn event_trigger(id: &str, event_type: &str) -> TriggerConfig {
     }
 }
 
-/// A subscriber with a recorder, its bus receiver, and the group registry.
 struct Harness {
     bus: EventBus,
     pool: PgPool,
@@ -192,12 +176,10 @@ struct Harness {
 }
 
 impl Harness {
-    /// Subscribe first, then build the subscriber, as the engine does.
     async fn new(pool: &PgPool, triggers: Vec<TriggerConfig>) -> Self {
         Self::build(pool, triggers, false).await
     }
 
-    /// [`Self::new`] with the recorder recording fires as the queue does.
     async fn with_queue(pool: &PgPool, triggers: Vec<TriggerConfig>) -> Self {
         Self::build(pool, triggers, true).await
     }
@@ -233,7 +215,6 @@ impl Harness {
         }
     }
 
-    /// Flood, then step on the first `recv`, which must be the lag.
     async fn lag(&mut self) {
         flood_past_bus_capacity(&self.bus);
         let received = self.rx.recv().await;
@@ -244,7 +225,6 @@ impl Harness {
         assert!(self.subscriber.step(received).await.is_continue());
     }
 
-    /// Step through the buffer until the frame for `event_id`, inclusive.
     async fn step_through(&mut self, event_id: Uuid) {
         loop {
             let received = self.rx.recv().await;
@@ -296,7 +276,6 @@ async fn trigger_group_delayed_frames_and_stale_reload_preserve_inline_writes() 
     .await
     .unwrap();
 
-    // Deliver every buffered lifecycle frame only after the inline writes.
     for _ in 0..3 {
         let received = h.rx.recv().await;
         assert!(h.subscriber.step(received).await.is_continue());
@@ -364,7 +343,6 @@ async fn trigger_group_failed_lag_reload_retains_current_projection() {
     teardown_test_db(&db).await;
 }
 
-/// I1. Lag replay wakes a trigger once for a dropped event, even after a rename.
 #[tokio::test]
 async fn a_lag_replays_a_renamed_role_event_for_a_legacy_subscription() {
     use crate::engine::thread_events::{EventMeta, ThreadEvent};
@@ -389,8 +367,6 @@ async fn a_lag_replays_a_renamed_role_event_for_a_legacy_subscription() {
     teardown_test_db(&db).await;
 }
 
-/// I2, backup half. A missed `PreferencesChanged` for the backup schedule
-/// still re-arms the backup loop.
 #[tokio::test]
 async fn a_lag_still_reloads_the_backup_schedule() {
     let (pool, db) = setup_test_db().await;
@@ -413,8 +389,6 @@ async fn a_lag_still_reloads_the_backup_schedule() {
     teardown_test_db(&db).await;
 }
 
-/// I2, group half. The registry's only live writer is this subscriber, so a
-/// missed `TriggerGroupCreated` would leave the panel without the group.
 #[tokio::test]
 async fn a_lag_still_applies_a_dropped_group_change() {
     let (pool, db) = setup_test_db().await;
@@ -442,7 +416,6 @@ async fn a_lag_still_applies_a_dropped_group_change() {
     teardown_test_db(&db).await;
 }
 
-/// I3. A frame handled live, then swept into a lag window, fires once.
 #[tokio::test]
 async fn a_frame_fired_live_is_not_fired_again_by_the_replay() {
     let (pool, db) = setup_test_db().await;
@@ -461,7 +434,6 @@ async fn a_frame_fired_live_is_not_fired_again_by_the_replay() {
     teardown_test_db(&db).await;
 }
 
-/// I3. A recorded fire excludes its trigger from the replay.
 #[tokio::test]
 async fn a_recorded_fire_excludes_its_trigger_from_the_replay() {
     let (pool, db) = setup_test_db().await;
@@ -503,8 +475,6 @@ async fn an_interrupted_fire_retry_keeps_its_source_event_excluded_from_replay()
     teardown_test_db(&db).await;
 }
 
-/// I3. A frame still in the buffer after the lag was covered by the replay,
-/// so it reaches the matcher once, not twice.
 #[tokio::test]
 async fn a_late_buffered_frame_the_replay_covered_is_skipped() {
     let (pool, db) = setup_test_db().await;
@@ -522,8 +492,6 @@ async fn a_late_buffered_frame_the_replay_covered_is_skipped() {
     teardown_test_db(&db).await;
 }
 
-/// I4. A trigger's own fire emitted the event. The replay names it, so the
-/// matcher still leaves it asleep.
 #[tokio::test]
 async fn a_replay_never_wakes_a_trigger_with_its_own_fire() {
     let (pool, db) = setup_test_db().await;
@@ -549,8 +517,6 @@ async fn a_replay_never_wakes_a_trigger_with_its_own_fire() {
     teardown_test_db(&db).await;
 }
 
-/// I4. A replayed event keeps its chain depth, so the depth cap still
-/// engages for a chain that passed through a lag.
 #[tokio::test]
 async fn a_replay_dispatches_at_the_live_depth() {
     let (pool, db) = setup_test_db().await;
@@ -572,8 +538,6 @@ async fn a_replay_dispatches_at_the_live_depth() {
     teardown_test_db(&db).await;
 }
 
-/// I6. A trigger created after the event committed did not exist when the
-/// event happened, so the replay does not wake it.
 #[tokio::test]
 async fn a_replay_never_wakes_a_trigger_created_after_the_event() {
     let (pool, db) = setup_test_db().await;
@@ -598,7 +562,6 @@ async fn a_replay_never_wakes_a_trigger_created_after_the_event() {
     teardown_test_db(&db).await;
 }
 
-/// The stored row of `event_id`, as the replay reads it.
 async fn stored_row(pool: &PgPool, event_id: Uuid) -> StoredTriggerCarrier {
     sqlx::query_as(
         "SELECT id, sequence, event_type, payload, thread_id, trigger_chain_depth, \
@@ -611,8 +574,6 @@ async fn stored_row(pool: &PgPool, event_id: Uuid) -> StoredTriggerCarrier {
     .unwrap()
 }
 
-/// I4 per carrier. A replay builds the same dispatch from the row as the live
-/// frame gave. Each carrier is emitted inside a fire, so every field is set.
 #[tokio::test]
 async fn a_stored_row_dispatches_exactly_like_its_live_frame() {
     use crate::engine::thread_events::{
@@ -685,8 +646,6 @@ async fn a_stored_row_dispatches_exactly_like_its_live_frame() {
     teardown_test_db(&db).await;
 }
 
-/// A frame that reached the subscriber live is decided once, live. A trigger
-/// paused then, and resumed before a later lag, does not fire for it.
 #[tokio::test]
 async fn a_replay_never_redecides_a_frame_seen_live() {
     let (pool, db) = setup_test_db().await;
@@ -710,8 +669,6 @@ async fn a_replay_never_redecides_a_frame_seen_live() {
         .paused = false;
     h.lag().await;
 
-    // `woken_for` would re-decide the live offer against today's registry, so
-    // count offers instead: the replay must not have made a second one.
     assert_eq!(
         h.recorder.offers_for(event_id).len(),
         1,
@@ -721,8 +678,6 @@ async fn a_replay_never_redecides_a_frame_seen_live() {
     teardown_test_db(&db).await;
 }
 
-/// A trigger registered while a replay runs did not exist when the replayed
-/// events happened, so the replay does not wake it.
 #[tokio::test]
 async fn a_replay_never_wakes_a_trigger_created_while_it_runs() {
     let (pool, db) = setup_test_db().await;

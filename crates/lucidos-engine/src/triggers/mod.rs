@@ -11,10 +11,6 @@ pub mod replay;
 pub mod run_history;
 pub mod summary;
 
-/// The subscription primitive a trigger's `on:` list is made of. It lives in
-/// [`crate::core::event_subscription`] rather than here because a thread's
-/// *event wait* subscribes with the same shape and the same matcher; the
-/// re-export keeps trigger code reading in trigger terms.
 pub use crate::core::event_subscription::EventSubscription;
 pub use actor::{ActorField, ACTOR_FIELD_KEY};
 pub use config::{
@@ -34,32 +30,6 @@ pub use summary::{ensure_non_empty_error, ensure_non_empty_summary, script_fallb
 
 use std::collections::HashMap;
 
-/// Find all active (non-paused) event-based triggers that match a given event type and payload.
-///
-/// Returns configs for triggers where:
-/// 1. The trigger is not paused
-/// 2. Its id is not `emitting_trigger_id`
-/// 3. At least one of `trigger.on[*].event_type` matches `event_type`, AND
-///    that entry's condition (if any) evaluates true against `payload`.
-///
-/// `emitting_trigger_id` is the trigger whose fire emitted this event, if any.
-/// It never matches its own event, at any depth. `None` suppresses nobody,
-/// which is the direction to fail in: an extra wake, never a missing one. See
-/// `docs/adr/0137-a-trigger-never-wakes-itself.md`.
-///
-/// Conditions are scoped to each subscription, so a single trigger can listen
-/// for multiple events with different payload shapes without one filter
-/// constraining the other.
-///
-/// The predicate itself is [`EventSubscription::any_matches`], shared verbatim
-/// with the event-wait dispatcher. Do not inline the name comparison or reach
-/// into `condition::evaluate` here: the two dispatch paths agreeing on every
-/// (subscription, event) pair is the whole reason the primitive is shared, and
-/// `matcher_parity_with_the_shared_predicate` below pins it.
-///
-/// The caller is responsible for the subscribability gate
-/// ([`crate::core::event_subscription::is_subscribable`]); see
-/// `trigger_dispatch` in `crates/lucidos-engine/src/scheduler/mod.rs`.
 pub fn find_matching_event_triggers(
     configs: &HashMap<String, TriggerConfig>,
     event_type: &str,
@@ -69,9 +39,6 @@ pub fn find_matching_event_triggers(
     configs
         .values()
         .filter(|t| !t.paused && EventSubscription::any_matches(&t.on, event_type, payload))
-        // Second, so the log names only triggers that really would have woken.
-        // The depth cap and the shutdown gate both log their suppressions, and
-        // a silent one here reads as a trigger that never matched.
         .filter(|t| {
             let is_own_fire = Some(t.id.as_str()) == emitting_trigger_id;
             if is_own_fire {
@@ -133,9 +100,6 @@ mod tests {
         }
     }
 
-    /// The matcher for an event no trigger emitted, which is what an ordinary
-    /// user turn produces. The self-exclusion tests below name an emitter and
-    /// so call the real function.
     fn matching(
         configs: &HashMap<String, TriggerConfig>,
         event_type: &str,
@@ -144,13 +108,6 @@ mod tests {
         find_matching_event_triggers(configs, event_type, payload, None)
     }
 
-    /// I8: the trigger dispatch path must return the same verdict as the shared
-    /// predicate for every (subscription, event) pair, so the event-wait
-    /// dispatcher and this one cannot disagree. The table is owned by
-    /// `core::event_subscription`, which asserts the same cases against
-    /// `EventSubscription::matches` directly; running it through
-    /// `find_matching_event_triggers` is what proves the trigger side did not
-    /// quietly re-implement the comparison.
     #[test]
     fn matcher_parity_with_the_shared_predicate() {
         use crate::core::event_subscription::PARITY_CASES;
@@ -176,15 +133,6 @@ mod tests {
         }
     }
 
-    /// The trigger half of thread scoping. A `condition` naming `thread_id`
-    /// works here for the same reason it works for an *event wait*: the
-    /// scheduler offers the matcher a *matchable payload*, built by the same
-    /// function the wait dispatcher calls, so one `on_event:` filter cannot
-    /// mean two different things depending on which subscriber reads it.
-    ///
-    /// Built through `matchable_thread_payload` rather than a hand-written
-    /// `json!` carrying a `thread_id`, because a literal would pass even if the
-    /// scheduler stopped injecting: no `ThreadEvent` declares the field.
     #[test]
     fn a_trigger_can_scope_on_event_to_one_thread() {
         use crate::core::event_subscription::matchable_thread_payload;
@@ -370,9 +318,6 @@ mod tests {
 
     #[test]
     fn per_subscription_condition_scopes_to_that_event() {
-        // Each entry's condition only filters its own event_type, so an unrelated
-        // sibling event can fire even when the other entry's condition references
-        // fields it doesn't carry.
         let mut configs = HashMap::new();
         configs.insert(
             "per-event".into(),
@@ -399,8 +344,6 @@ mod tests {
         );
     }
 
-    /// Two triggers, both subscribed to `TriggerCompleted`, which is what an
-    /// idle detector's broad subscription looks like.
     fn two_idle_detectors() -> HashMap<String, TriggerConfig> {
         let mut configs = HashMap::new();
         for id in ["idle", "sibling"] {
@@ -412,11 +355,6 @@ mod tests {
         configs
     }
 
-    /// The invariant: a trigger is never woken by an event its own fire
-    /// emitted. Broad-subscribe plus a cheap internal gate is the right shape
-    /// for an idle detector. `TriggerCompleted` is one of the terminator events
-    /// it has to watch, and being a trigger is what makes it emit that event.
-    /// So the engine holds the rule, not the author.
     #[test]
     fn a_trigger_is_not_woken_by_its_own_completion() {
         let configs = two_idle_detectors();
@@ -426,9 +364,6 @@ mod tests {
         assert_eq!(ids, vec!["sibling"], "only the other trigger wakes");
     }
 
-    /// The other half, and the failure that would be worse than the noise: an
-    /// idle detector that stops seeing other triggers finish never registers
-    /// the workspace as idle.
     #[test]
     fn a_trigger_is_still_woken_by_another_triggers_completion() {
         let configs = two_idle_detectors();
@@ -442,10 +377,6 @@ mod tests {
         );
     }
 
-    /// Fail-open. An unstamped frame suppresses nobody, which covers an
-    /// ordinary user turn, an HTTP handler, and work a fire handed off to a
-    /// fresh task. The last one is deliberate: a trigger waiting on a
-    /// coding-agent session it started must still fire.
     #[test]
     fn an_event_no_trigger_emitted_wakes_every_subscriber() {
         let configs = two_idle_detectors();
@@ -453,8 +384,6 @@ mod tests {
         assert_eq!(matches.len(), 2, "no marker, no suppression");
     }
 
-    /// An id that matches no trigger drops nobody either. A deleted trigger's
-    /// last event is the concrete case.
     #[test]
     fn an_unknown_emitter_suppresses_nobody() {
         let configs = two_idle_detectors();

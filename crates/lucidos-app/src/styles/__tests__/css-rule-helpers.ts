@@ -1,13 +1,17 @@
 import { expect } from 'vitest';
 import postcss, { type AtRule, type Container, type Declaration, type Document } from 'postcss';
 // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
-import { readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 // @ts-expect-error: same
 import { dirname, resolve } from 'node:path';
 // @ts-expect-error: same
 import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT: string = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../..');
+
+export function readStyleSheet(path: string): string {
+  return readFileSync(resolve(REPO_ROOT, 'crates/lucidos-app/src/styles', path), 'utf8');
+}
 
 export const ENGINE_SERVED_CSS = [
   'crates/lucidos-agents-api/src/api/sdk_iframe.css',

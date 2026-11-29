@@ -42,6 +42,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it('keeps script-enabled app frames isolated from the shell origin', () => {
+  const sandbox = frameIn(mount('isolated')).getAttribute('sandbox')?.split(/\s+/);
+  expect(sandbox).toContain('allow-scripts');
+  expect(sandbox).not.toContain('allow-same-origin');
+});
+
 describe('AppFrame load probe', () => {
   it('stays quiet for a frame that loads in time', () => {
     const host = mount('fast');

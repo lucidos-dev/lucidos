@@ -3,97 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 pub use super::model_registry_db::{load_from_db, reload};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProviderKind {
-    Vertex,
-    Anthropic,
-    OpenAi,
-    OpenRouter,
-    XAi,
-    /// INVARIANT: OpenCode's free tier on the Zen relay (`https://opencode.ai/zen/v1`),
-    /// served anonymously. The only backend with no credential at all: the relay
-    /// rejects an unrecognized bearer, so the request carries no `Authorization`
-    /// header. Off unless the user opts in.
-    OpenCodeFree,
-    Local,
-    /// INVARIANT: A Claude gateway: the Anthropic Messages API at an organisation's own
-    /// origin, behind its device-code sign-in (`llm::claude_gateway`). Its own
-    /// kind, apart from [`Self::Anthropic`], so each credential stays on its
-    /// own host.
-    ClaudeGateway,
-    /// INVARIANT: The user's ChatGPT plan, through Sign in with ChatGPT
-    /// (`llm::chatgpt_plan`). The OpenAI Responses API with a plan token in
-    /// place of an API key. Its own kind, so a plan token never rides the
-    /// platform key's route, and a platform key never rides this one.
-    ChatGptPlan,
-}
-
-impl ProviderKind {
-    pub const ALL: [Self; 9] = [
-        Self::Vertex,
-        Self::Anthropic,
-        Self::OpenAi,
-        Self::OpenRouter,
-        Self::XAi,
-        Self::OpenCodeFree,
-        Self::Local,
-        Self::ClaudeGateway,
-        Self::ChatGptPlan,
-    ];
-
-    /// INVARIANT: Parse a provider name strictly: `None` for anything that is not one.
-    ///
-    /// Every CHOICE goes through this, never [`Self::parse`]: a request, a
-    /// trigger pin, a remembered pick. A typo there must not become a Vertex
-    /// pin, since a choice is honoured or refused, never substituted.
-    pub fn from_name(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.as_str() == s)
-    }
-
-    pub fn names() -> String {
-        Self::ALL.map(|kind| kind.as_str()).join(", ")
-    }
-
-    pub fn parse(s: &str) -> Self {
-        Self::from_name(s).unwrap_or(Self::Vertex)
-    }
-
-    /// INVARIANT: The `models.provider` column string — inverse of [`Self::parse`]. Used to
-    /// report configured providers over `/health` in the same vocabulary the
-    /// model rows (and the frontend filter) use.
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Vertex => "vertex",
-            Self::Anthropic => "anthropic",
-            Self::OpenAi => "openai",
-            Self::OpenRouter => "openrouter",
-            Self::XAi => "xai",
-            Self::OpenCodeFree => "opencode-free",
-            Self::Local => "local",
-            Self::ClaudeGateway => "claude-gateway",
-            Self::ChatGptPlan => "chatgpt-plan",
-        }
-    }
-
-    pub const fn label(&self) -> &'static str {
-        match self {
-            Self::Vertex => "Vertex",
-            Self::Anthropic => "Anthropic",
-            Self::OpenAi => "OpenAI",
-            Self::OpenRouter => "OpenRouter",
-            Self::XAi => "xAI",
-            Self::OpenCodeFree => "OpenCode",
-            Self::Local => "Local server",
-            Self::ClaudeGateway => "Claude gateway",
-            Self::ChatGptPlan => "ChatGPT",
-        }
-    }
-
-    pub const fn is_free(self) -> bool {
-        matches!(self, Self::OpenCodeFree)
-    }
-}
+pub use lucidos_capabilities::ProviderKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteEntry {
@@ -148,7 +58,7 @@ pub fn empty() -> ModelRegistry {
 /// INVARIANT: Direct non-streaming Gemini 4 output ceiling. Shared with input packing
 /// because these models use one window for input, thinking and answer tokens.
 /// Google Cloud: /models/start/get-started-with-gemini-4.
-pub(crate) fn unified_output_limit(model: &str) -> Option<usize> {
+pub fn unified_output_limit(model: &str) -> Option<usize> {
     match model {
         "gemini-4-neon" => Some(65_536),
         "gemini-4-argon" | "gemini-4-carbon" => Some(32_768),
@@ -431,12 +341,28 @@ pub fn resolve_route(
         };
     }
     match routing.routes.iter().find(|r| is_configured(r.provider)) {
+        Some(route) if route.provider == ProviderKind::GitHubCopilot => Ok(routing
+            .routes
+            .iter()
+            .find(|r| {
+                matches!(
+                    r.provider,
+                    ProviderKind::ClaudeGateway | ProviderKind::ChatGptPlan
+                ) && is_configured(r.provider)
+            })
+            .unwrap_or(route)
+            .clone()),
         Some(route) => Ok(route.clone()),
         None => Err(Unconfigured(
             routing
                 .routes
                 .iter()
-                .find(|r| r.provider != ProviderKind::ChatGptPlan)
+                .find(|r| {
+                    !matches!(
+                        r.provider,
+                        ProviderKind::ChatGptPlan | ProviderKind::GitHubCopilot
+                    )
+                })
                 .or(routing.routes.first())
                 .map_or_else(|| prefix_heuristic(model), |r| r.provider),
         )),
@@ -1252,5 +1178,62 @@ mod tests {
         assert_eq!(declared_window(Some(-1)), None);
         assert_eq!(declared_window(None), None);
         assert_eq!(declared_window(Some(1_048_576)), Some(1_048_576));
+    }
+
+    #[test]
+    fn github_copilot_sits_after_dedicated_plans_and_ahead_of_pay_per_token_apis() {
+        let mut map = HashMap::new();
+        map.insert(
+            "claude-opus-5-5".to_string(),
+            ModelRouting {
+                routes: vec![
+                    RouteEntry::new(ProviderKind::GitHubCopilot, "claude-opus-5.5"),
+                    RouteEntry::new(ProviderKind::Vertex, "claude-opus-5-5"),
+                    RouteEntry::new(ProviderKind::Anthropic, "claude-opus-5-5"),
+                    RouteEntry::new(ProviderKind::ClaudeGateway, "claude-opus-5-5"),
+                ],
+                ..ModelRouting::single(ProviderKind::Vertex, "claude-opus-5-5")
+            },
+        );
+        let reg = Arc::new(RwLock::new(map));
+
+        // Dedicated plan beats GitHub Copilot.
+        let r = resolve_route(
+            &reg,
+            "claude-opus-5-5",
+            None,
+            only(&[ProviderKind::GitHubCopilot, ProviderKind::ClaudeGateway]),
+        )
+        .unwrap();
+        assert_eq!(r.provider, ProviderKind::ClaudeGateway);
+
+        // GitHub Copilot beats pay-per-token APIs.
+        let r = resolve_route(
+            &reg,
+            "claude-opus-5-5",
+            None,
+            only(&[
+                ProviderKind::GitHubCopilot,
+                ProviderKind::Vertex,
+                ProviderKind::Anthropic,
+            ]),
+        )
+        .unwrap();
+        assert_eq!(r.provider, ProviderKind::GitHubCopilot);
+        assert_eq!(r.wire_id, "claude-opus-5.5");
+
+        // Explicit choice overrides GitHub Copilot.
+        let r = resolve_route(
+            &reg,
+            "claude-opus-5-5",
+            Some(ProviderKind::Vertex),
+            only(&[ProviderKind::GitHubCopilot, ProviderKind::Vertex]),
+        )
+        .unwrap();
+        assert_eq!(r.provider, ProviderKind::Vertex);
+
+        // Unconfigured error names Vertex, not GitHub Copilot.
+        let err = resolve_route(&reg, "claude-opus-5-5", None, only(&[])).unwrap_err();
+        assert_eq!(err, Unconfigured(ProviderKind::Vertex));
     }
 }

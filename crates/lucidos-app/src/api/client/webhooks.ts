@@ -98,6 +98,7 @@ export interface WebhookIngressOutage {
 
 export interface WebhookIngress {
   degraded: WebhookIngressOutage | null;
+  unverified: boolean;
 }
 
 export function fetchWebhooks(): Promise<Webhook[]> {

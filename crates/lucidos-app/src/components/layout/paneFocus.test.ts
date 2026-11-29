@@ -333,6 +333,18 @@ describe('visibleFocusables', () => {
     expect(visibleFocusables(container)).toEqual([button]);
   });
 
+  it('skips a visible button explicitly removed from the tab order', () => {
+    const container = document.createElement('div');
+    const mouseOnly = document.createElement('button');
+    const tabbable = document.createElement('button');
+    mouseOnly.tabIndex = -1;
+    stubVisible(mouseOnly);
+    stubVisible(tabbable);
+    container.append(mouseOnly, tabbable);
+
+    expect(visibleFocusables(container)).toEqual([tabbable]);
+  });
+
   it('counts the container itself when it is a tab stop', () => {
     const stop = document.createElement('div');
     stop.tabIndex = 0;

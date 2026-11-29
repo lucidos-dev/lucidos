@@ -110,15 +110,17 @@ fn off_the_runtime<T>(wait: impl FnOnce() -> T) -> T {
     }
 }
 
-pub async fn denial(pid: u32, started: chrono::DateTime<chrono::Utc>) -> Option<String> {
+pub async fn denials(pid: u32, started: chrono::DateTime<chrono::Utc>) -> Option<String> {
     let live = matches!(watch().state, State::Live { .. });
     let deadline = Instant::now() + ARRIVAL_WAIT;
     loop {
-        let found = RECORDS
+        let denials: Vec<String> = RECORDS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .find_map(|(_, line)| seatbelt_denial(line, pid, started));
+            .filter_map(|(_, line)| seatbelt_denial(line, pid, started))
+            .collect();
+        let found = (!denials.is_empty()).then(|| denials.join("\n"));
         if found.is_some() || !live || Instant::now() >= deadline {
             return found;
         }

@@ -438,6 +438,7 @@ pub(crate) impl LucidosEngine {
             .await?;
         read_proposal_hold(
             self.pool(),
+            &self.event_bus,
             thread_id,
             &work.repo_root,
             &work.branch_name,

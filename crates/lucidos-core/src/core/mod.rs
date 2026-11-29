@@ -44,6 +44,7 @@ pub mod models;
 pub mod oauth;
 pub mod oauth_callback;
 pub mod oauth_registry;
+pub mod pi_tools;
 pub mod pinned_apps;
 pub mod plan_status;
 pub mod plugin_catalog_cache;
@@ -534,7 +535,7 @@ pub use webhook_deliveries::DeliveryLedger;
 pub use webhooks::{Webhook, WebhookStore};
 
 #[must_use = "pass it to `commit_index` so a moved HEAD is refused"]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexBase(Option<git2::Oid>);
 
 pub fn reset_index_to_head(
@@ -595,6 +596,8 @@ pub fn retry_while_repo_contended<T>(
         }
     }
 }
+
+pub use lucidos_gateway_constants::DEV_ENGINE_PORT_BASE;
 
 pub fn pin_workspace_vite_port(
     workspace: &std::path::Path,
@@ -1829,6 +1832,7 @@ pub(crate) fn tool_label(name: &str, args: &serde_json::Value) -> Option<String>
             None => "Counting events...".to_string(),
         },
         "list_event_types" => "Listing event types...".to_string(),
+        "terminal_suggestions" => "Suggesting a terminal command...".to_string(),
         "notifications" | "read_notifications" => match args["action"].as_str() {
             Some("mark_read") => "Marking notification read...".to_string(),
             Some("mark_all_read") => "Marking all notifications read...".to_string(),

@@ -30,6 +30,7 @@ fn asked(id: &str) -> ThreadEvent {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     }
 }
 
@@ -44,8 +45,6 @@ fn answered(id: &str) -> ThreadEvent {
     }
 }
 
-/// Only a full-scope approval since the last idle counts, and an open card
-/// keeps the agent waiting for the user.
 #[tokio::test]
 async fn only_this_turns_full_approval_with_no_open_card_counts() {
     let (pool, db) = setup_test_db().await;
@@ -88,8 +87,6 @@ fn only_a_known_diff_without_source_files_leaves_the_plan_unstarted() {
     assert!(!no_source_change(None), "an unknown diff never sends back");
 }
 
-/// The session runner reads the approval before it writes this turn's idle.
-/// After the idle, the query sees no approval and the re-entry never fires.
 #[test]
 fn the_runner_reads_the_approval_before_the_idle() {
     let run =

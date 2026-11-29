@@ -83,7 +83,27 @@ where
     <A::Service as tower::Service<axum::http::Request<hyper::body::Incoming>>>::Future: Send,
     A::Future: Send,
 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    serve_on(
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+        acceptor,
+    )
+    .await
+}
+
+async fn serve_on<A>(listener: std::net::TcpListener, acceptor: A) -> u16
+where
+    A: axum_server::accept::Accept<TcpStream, Router> + Clone + Send + Sync + 'static,
+    A::Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    A::Service: tower::Service<
+            axum::http::Request<hyper::body::Incoming>,
+            Response = axum::response::Response,
+            Error = std::convert::Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    <A::Service as tower::Service<axum::http::Request<hyper::body::Incoming>>>::Future: Send,
+    A::Future: Send,
+{
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         axum_server::from_tcp(listener)
@@ -136,6 +156,26 @@ async fn a_loopback_tls_hello_gets_the_loopback_ca_leaf_while_a_managed_cert_is_
             .unwrap();
         assert_eq!(body(response).await, "Tls", "{host}");
     }
+}
+
+#[tokio::test]
+async fn the_ipv6_loopback_listener_serves_the_loopback_ca_leaf() {
+    let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+        eprintln!("skipped: this host has no IPv6 loopback");
+        return;
+    };
+    let pem = mint(NAME);
+    let port = serve_on(
+        listener,
+        GatewayAcceptor::new(ListenerTls::Managed(store_holding(&pem).await, loopback())),
+    )
+    .await;
+    let response = loopback_client()
+        .get(format!("https://[::1]:{port}/~/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(response).await, "Tls");
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! What a Tree backfill would cost, read before anything is spent.
+//! INVARIANT: What a Tree backfill would cost, read before anything is spent.
 //!
 //! **The counts are real, the sizes approximate.** One pass over `events`
 //! counts each in-scope thread's entries the way [`super::log::project`] makes
@@ -53,68 +53,45 @@ use crate::llm::model_registry::{
 use crate::llm::reasoning::clamp_effort;
 use crate::llm::{ServiceTier, EFFORT_LADDER};
 
-/// A stored payload over this many bytes is surely an entry over
+/// INVARIANT: A stored payload over this many bytes is surely an entry over
 /// [`NODE_BYTES`]: its fields and metadata never take more than the slack.
 const SURE_LONG_BYTES: i64 = NODE_BYTES as i64 + 400;
 
-/// Seconds one call takes, wall clock, for a model with no timed tier.
 const SECS_PER_CALL: Bounds<f64> = Bounds {
     low: 1.0,
     high: 4.0,
 };
 
-/// Days of activity the daily figure averages over.
 const RECENT_DAYS: u64 = 7;
 
-/// Compactor calls one live turn makes, measured on one workspace after its
-/// backfill over three days: 4,012 calls over 525 turns, 1,722 over 171 and
-/// 1,813 over 167. A workspace that never chose has never run the compactor,
-/// so this is the only figure it has.
 pub(crate) const SEED_CALLS_PER_TURN: Bounds<f64> = Bounds {
     low: 7.6,
     high: 10.9,
 };
 
-/// A tier's measured history counting fewer calls than this is too thin to
-/// trust: one unusually long or short call could swing the average either
-/// way. Below it, the tier's seed applies instead.
 const MIN_MEASURED_CALLS: i64 = 20;
 
-/// Entry types only a Lucidos Agent thread logs.
 const AGENT_ONLY: &[&str] = &["ToolCalled", "ToolResult"];
 
-/// Entry types only a coding-agent thread logs.
 const CODING_ONLY: &[&str] = &["UserQuestionAsked", "UserQuestionAnswered"];
 
-/// Deltas joined into another entry, so never one of their own.
 const DELTAS: &[&str] = &["TextStreamed", "CodingAgentTextStreamed"];
 
 const IDLED: &str = "CodingAgentIdled";
 
 pub use crate::engine::thread_events::tree_backfill::{Bounds, EffortCost};
 
-/// What `GET /api/v1/memory/tree-backfill/estimate` serves.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TreeBackfillEstimate {
-    /// Compactor calls the backfill makes.
     pub calls: Bounds<u64>,
-    /// Until turns read the trees, at the default seconds per call: what a
-    /// model the estimate does not price shows.
     pub usable_secs: Bounds<u64>,
-    /// Until every tree is built, at the default seconds per call.
     pub complete_secs: Bounds<u64>,
-    /// Calls a day once the backfill is done, from the last week's activity.
     pub daily_calls: Bounds<u64>,
-    /// Compactor calls one turn makes: [`SEED_CALLS_PER_TURN`].
     pub turn_calls: Bounds<f64>,
-    /// The cost and time of both, for each compactor model, at every reasoning
-    /// tier the compactor preference accepts. A tier the model cannot run is
-    /// priced as the tier routing snaps it to.
     pub costs: Vec<ModelCost>,
 }
 
 impl TreeBackfillEstimate {
-    /// The row for `model` at `effort`, as the Start dialog picks it.
     pub(crate) fn cost_for(&self, model: &str, effort: &str) -> Option<&EffortCost> {
         self.costs
             .iter()
@@ -131,32 +108,24 @@ pub struct ModelCost {
     pub by_effort: Vec<EffortCost>,
 }
 
-/// One tree's leaves, as the estimate weighs them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Leaves {
     pub(crate) count: u64,
-    /// Leaves that surely, and that possibly, cost a call.
     pub(crate) calls: Bounds<u64>,
 }
 
-/// One tree's leaves: all of them, and those of the last [`RECENT_DAYS`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tree {
     pub(crate) all: Leaves,
     pub(crate) recent: Leaves,
-    /// The thread was active within [`READY_DAYS`], so the ready flag waits
-    /// on its tree.
     pub(crate) ready_window: bool,
 }
 
 impl Tree {
-    /// The calls of building the whole tree.
     fn backfill(&self) -> Work {
         tree_work(self.all, merge_count(self.all.count))
     }
 
-    /// Its leaf calls in rounds, [`LEAF_WINDOW`] at a time, which run one
-    /// after another.
     fn chain(&self) -> Bounds<u64> {
         let rounds = |calls: u64| calls.div_ceil(LEAF_WINDOW as u64);
         Bounds {
@@ -165,8 +134,6 @@ impl Tree {
         }
     }
 
-    /// The calls its recent leaves cost: those leaves, and the merges they
-    /// added to the tree.
     fn recent_work(&self) -> Work {
         let before = self.all.count - self.recent.count;
         tree_work(
@@ -176,16 +143,13 @@ impl Tree {
     }
 }
 
-/// Everything the estimate is computed from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub(crate) threads: Vec<Tree>,
     pub(crate) workspace: Tree,
-    /// Model-written nodes already stored, which the backfill skips.
     pub(crate) built: u64,
 }
 
-/// The nodes some amount of compactor work builds with a model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Work {
     calls: Bounds<u64>,
@@ -197,13 +161,10 @@ impl Work {
         self.calls.high += other.calls.high;
     }
 
-    /// The calls' midpoint: the one call count the central figure uses,
-    /// where the low/high bounds instead carry the range.
     fn central_calls(&self) -> u64 {
         (self.calls.low + self.calls.high) / 2
     }
 
-    /// This work less `built` calls already made.
     fn less(self, built: u64) -> Work {
         Work {
             calls: Bounds {
@@ -223,7 +184,6 @@ impl Work {
         }
     }
 
-    /// These nodes as model calls, at `rounds` calls per node.
     fn rounds(self, rounds: f64) -> Work {
         let calls = |nodes: u64| (nodes as f64 * rounds).ceil() as u64;
         Work {
@@ -235,8 +195,6 @@ impl Work {
     }
 }
 
-/// The merges a full tree over `n` leaves holds (`shape::complete_addresses`
-/// less its leaves).
 pub(crate) fn merge_count(n: u64) -> u64 {
     let (mut span, mut merges) = (2, 0);
     while span <= n {
@@ -246,8 +204,6 @@ pub(crate) fn merge_count(n: u64) -> u64 {
     merges
 }
 
-/// A tree's leaf calls, and `merges` merge calls at most. At best each pair
-/// of leaves that costs no call merges for free too.
 fn tree_work(leaves: Leaves, merges: u64) -> Work {
     let free_pairs = leaves.count.saturating_sub(leaves.calls.high) / 2;
     Work {
@@ -258,7 +214,7 @@ fn tree_work(leaves: Leaves, merges: u64) -> Work {
     }
 }
 
-/// A relative thinking-budget weight for each reasoning tier, used only to
+/// INVARIANT: A relative thinking-budget weight for each reasoning tier, used only to
 /// stretch a measured tier's output onto an unmeasured tier above it.
 ///
 /// `none` is true zero: no thinking is requested at that tier, so its weight
@@ -275,7 +231,7 @@ fn tier_weight(effort: &str) -> u32 {
     }
 }
 
-/// `idx_events_summary_compaction_captures`'s predicate, spelled exactly as
+/// INVARIANT: `idx_events_summary_compaction_captures`'s predicate, spelled exactly as
 /// its migration does. A compactor read opens its WHERE with it, so it reads
 /// through that index rather than scanning every event.
 macro_rules! compaction_captures_where {
@@ -285,7 +241,7 @@ macro_rules! compaction_captures_where {
 }
 pub(crate) use compaction_captures_where;
 
-/// Real per-call compactor usage and time, from `ContextCaptured` history:
+/// INVARIANT: Real per-call compactor usage and time, from `ContextCaptured` history:
 /// count and averages of the compactor's calls, per model in `$1` and per
 /// tier. Only timed calls count toward the time.
 ///
@@ -306,27 +262,19 @@ const MEASURED_USAGE_SQL: &str = concat!(
     " AND payload->>'model' = ANY($1) AND payload ? 'usage' GROUP BY 1, 2"
 );
 
-/// The models [`MEASURED_USAGE_SQL`] reads: the compactor's, which the
-/// estimate prices.
 fn compactor_model_ids() -> Vec<&'static str> {
     COMPACTOR_MODELS.iter().map(|m| m.id).collect()
 }
 
-/// What the compactor's history says about one model at one tier. Each half
-/// is absent until it counts [`MIN_MEASURED_CALLS`] calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct TierMeasure {
     pub(crate) usage: Option<MeasuredUsage>,
-    /// Seconds one call took on average.
     pub(crate) secs_per_call: Option<f64>,
 }
 
-/// What the compactor's history says, keyed by model and tier.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Measured {
     pub(crate) tiers: HashMap<(String, String), TierMeasure>,
-    /// Model calls per model-written node, once [`MIN_MEASURED_CALLS`] nodes
-    /// are built.
     pub(crate) rounds_per_node: Option<f64>,
 }
 
@@ -339,7 +287,6 @@ impl Measured {
     }
 }
 
-/// Compactor calls recorded, and nodes a model wrote.
 const ROUNDS_SQL: &str = concat!(
     "SELECT (SELECT count(*) FROM events WHERE ",
     compaction_captures_where!(),
@@ -347,9 +294,6 @@ const ROUNDS_SQL: &str = concat!(
        (SELECT count(*) FROM summary_tree_nodes WHERE model IS NOT NULL)"
 );
 
-/// Measured usage and time for every compactor model and tier, in one query,
-/// and the calls per node. A tier with too few calls gets no entry, and its
-/// seed applies instead.
 pub(crate) async fn measured_for_catalog(pool: &PgPool) -> Result<Measured, sqlx::Error> {
     type Row = (
         String,
@@ -368,7 +312,6 @@ pub(crate) async fn measured_for_catalog(pool: &PgPool) -> Result<Measured, sqlx
         .await?;
     let (calls, nodes): (i64, i64) = sqlx::query_as(ROUNDS_SQL).fetch_one(pool).await?;
     let mut measured = Measured {
-        // A model-written node costs at least one call, whatever the rows say.
         rounds_per_node: (nodes >= MIN_MEASURED_CALLS)
             .then(|| (calls as f64 / nodes as f64).max(1.0)),
         ..Measured::default()
@@ -393,10 +336,9 @@ pub(crate) async fn measured_for_catalog(pool: &PgPool) -> Result<Measured, sqlx
     Ok(measured)
 }
 
-/// One tier's per-call figures, as the estimate prices them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TierPrice {
-    /// Input of the tier the figures were measured at. Its output is not this
+    /// INVARIANT: Input of the tier the figures were measured at. Its output is not this
     /// tier's: `output` is.
     usage: MeasuredUsage,
     output: Bounds<u64>,
@@ -409,13 +351,10 @@ impl TierPrice {
     }
 }
 
-/// `model`'s seed at `tier`, if the comparison measured that tier.
 fn seed(model: &CompactorModel, tier: &str) -> Option<TierSeed> {
     model.seeds.iter().find(|s| s.effort == tier).copied()
 }
 
-/// The nearest tier at or below `tier` that `figure` knows, else the lowest
-/// above it.
 fn nearest<T>(tier: &str, figure: impl Fn(&str) -> Option<T>) -> Option<(&'static str, T)> {
     let effort_step = EFFORT_LADDER.iter().position(|t| *t == tier).unwrap_or(0);
     let found = |t: &&'static str| figure(t).map(|f| (*t, f));
@@ -426,12 +365,6 @@ fn nearest<T>(tier: &str, figure: impl Fn(&str) -> Option<T>) -> Option<(&'stati
         .or_else(|| EFFORT_LADDER[effort_step..].iter().find_map(found))
 }
 
-/// What one call at `tier` costs `model`, in tokens and seconds.
-///
-/// A tier measured in history, or seeded, is exact. Any other tier is a range:
-/// from the nearest measured tier below it, up to that tier's output stretched
-/// by [`tier_weight`]. Seconds scale with output from the nearest timed tier,
-/// since a reply takes longer the more it writes.
 fn tier_price(model: &CompactorModel, measured: &Measured, tier: &str) -> TierPrice {
     let usage_at = |t: &str| {
         measured
@@ -472,9 +405,6 @@ fn tier_price(model: &CompactorModel, measured: &Measured, tier: &str) -> TierPr
     }
 }
 
-/// Seconds to run `calls` [`START_LIMIT`] at a time, never under the longest
-/// `chain` of calls that run one after another. Built nodes shrink `calls`, so
-/// they cap the chain too: no chain outlasts the calls still to make.
 fn run_secs(calls: Bounds<u64>, chain: Bounds<u64>, secs: Bounds<f64>) -> Bounds<u64> {
     let rounds = |calls: u64, chain: u64| calls.div_ceil(START_LIMIT as u64).max(chain.min(calls));
     let secs_for = |rounds: u64, secs: f64| (rounds as f64 * secs).ceil() as u64;
@@ -484,7 +414,6 @@ fn run_secs(calls: Bounds<u64>, chain: Bounds<u64>, secs: Bounds<f64>) -> Bounds
     }
 }
 
-/// The longest chain among `trees`, low and high.
 fn longest_chain<'a>(trees: impl Iterator<Item = &'a Tree>) -> Bounds<u64> {
     trees.fold(Bounds::default(), |longest, tree| Bounds {
         low: longest.low.max(tree.chain().low),
@@ -492,9 +421,6 @@ fn longest_chain<'a>(trees: impl Iterator<Item = &'a Tree>) -> Bounds<u64> {
     })
 }
 
-/// The estimate, from the counts and whatever measured usage is on file.
-/// Pure, so the arithmetic is tested alone. `registry` and `configured` pick
-/// the route each model's calls take, which decides the tiers it can run.
 pub(crate) fn estimate(
     counts: &Counts,
     measured: &Measured,
@@ -517,8 +443,6 @@ pub(crate) fn estimate(
     let ready = ready.less(counts.built).rounds(rounds);
     let daily = recent.per_day().rounds(rounds);
 
-    // A workspace leaf reads no other workspace line, so only threads chain.
-    // A node's follow-up rounds run one after another, so they lengthen it.
     let chain_rounds = |chain: Bounds<u64>| Work { calls: chain }.rounds(rounds).calls;
     let complete_chain = chain_rounds(longest_chain(counts.threads.iter()));
     let ready_chain = chain_rounds(longest_chain(recent_threads()));
@@ -550,7 +474,7 @@ pub(crate) fn estimate(
                         let price = tier_price(model, measured, runs_at);
                         let (backfill_usd, backfill_usd_central) =
                             priced_work(model, &price, backfill_tier, &work);
-                        // Live calls never ask for Flex.
+                        // INVARIANT: Live calls never ask for Flex.
                         let (daily_usd, daily_usd_central) =
                             priced_work(model, &price, None, &daily);
                         let (turn_usd, turn_usd_central) = priced_turn(model, &price);
@@ -578,19 +502,12 @@ pub(crate) fn estimate(
     }
 }
 
-/// The route a model's calls take: the one the router resolves against the
-/// configured providers. With none configured, the model's own first route,
-/// so an estimate read before setup still prices something.
 fn route_for(registry: &ModelRegistry, model: &str, configured: &[ProviderKind]) -> RouteEntry {
     resolve_route(registry, model, None, |kind| configured.contains(&kind))
         .or_else(|_| resolve_route(registry, model, None, |_| true))
         .unwrap_or_else(|_| RouteEntry::new(provider_kind_for(registry, model), model))
 }
 
-/// What `work` costs at `price` on `tier`: the low and high calls at the
-/// tier's low and high output, and the midpoint calls at its central output.
-/// Every figure is calls times one call's price, so the central figure always
-/// lies inside the range.
 fn priced_work(
     model: &CompactorModel,
     price: &TierPrice,
@@ -605,9 +522,6 @@ fn priced_work(
     (range, usd(work.central_calls(), price.central_output()))
 }
 
-/// What one turn costs at `price`, as [`priced_work`] prices work: the seed's
-/// low and high calls at the tier's low and high output, and its midpoint at
-/// the central output. Live calls never ask for Flex.
 fn priced_turn(model: &CompactorModel, price: &TierPrice) -> (Bounds<f64>, f64) {
     let calls = SEED_CALLS_PER_TURN;
     let usd = |calls: f64, output: f64| calls_usd(model, price, None, calls, output);
@@ -619,8 +533,6 @@ fn priced_turn(model: &CompactorModel, price: &TierPrice) -> (Bounds<f64>, f64) 
     (range, central)
 }
 
-/// What `calls` calls cost at `price` on `tier`, each writing `output` tokens.
-/// Cache reads and writes are priced at the model's own rates.
 fn calls_usd(
     model: &CompactorModel,
     price: &TierPrice,
@@ -638,15 +550,12 @@ fn calls_usd(
     model.usd(tokens, tier)
 }
 
-/// One thread's events in one window: the recent days, or before them.
 #[derive(sqlx::FromRow)]
 struct ThreadRow {
     thread_id: Uuid,
     is_coding_agent: bool,
-    /// Active within [`READY_DAYS`], as the compactor's seeding reads it.
     ready_window: bool,
     recent: bool,
-    /// Entries other than replies.
     entries: i64,
     replies: i64,
     idles: i64,
@@ -656,8 +565,6 @@ struct ThreadRow {
 }
 
 impl ThreadRow {
-    /// This window's thread leaves, and the turns it adds to the workspace.
-    /// A coding agent's idle with no reply before it closes a turn of its own.
     fn leaves(&self) -> (Leaves, Leaves) {
         let idle_turns = if self.is_coding_agent {
             (self.idles - self.replies).max(0) as u64
@@ -689,7 +596,6 @@ fn add_leaves(into: &mut Leaves, more: Leaves) {
     into.calls.high += more.calls.high;
 }
 
-/// Read the counts. The three reads are independent, so they run at once.
 pub(crate) async fn counts(pool: &PgPool) -> Result<Counts, sqlx::Error> {
     let (rows, (artifacts, recent_artifacts), built) =
         tokio::try_join!(thread_rows(pool), artifact_writes(pool), built_nodes(pool))?;
@@ -719,8 +625,6 @@ pub(crate) async fn counts(pool: &PgPool) -> Result<Counts, sqlx::Error> {
     Ok(counts)
 }
 
-/// One scan of the thread events, grouped by thread and by whether the
-/// event is recent.
 async fn thread_rows(pool: &PgPool) -> Result<Vec<ThreadRow>, sqlx::Error> {
     let replies: Vec<&str> = TURN_END_EVENT_TYPES
         .iter()
@@ -769,8 +673,6 @@ async fn thread_rows(pool: &PgPool) -> Result<Vec<ThreadRow>, sqlx::Error> {
     .await
 }
 
-/// Artifact writes that get a workspace leaf, all and recent. The workspace
-/// log's own filter applies: binaries and bookkeeping get no leaf.
 async fn artifact_writes(pool: &PgPool) -> Result<(u64, u64), sqlx::Error> {
     let artifact_types: Vec<&str> = WORKSPACE_LEAF_EVENT_TYPES
         .iter()
@@ -807,7 +709,6 @@ async fn artifact_writes(pool: &PgPool) -> Result<(u64, u64), sqlx::Error> {
     Ok((artifacts, recent_artifacts))
 }
 
-/// Model-written nodes already stored.
 async fn built_nodes(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let built: i64 =
         sqlx::query_scalar("SELECT count(*) FROM summary_tree_nodes WHERE model IS NOT NULL")
@@ -816,7 +717,6 @@ async fn built_nodes(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(built as u64)
 }
 
-/// An artifact leaf carries the file's content, so it always costs a call.
 fn artifact_leaves(n: u64) -> Leaves {
     Leaves {
         count: n,
@@ -838,7 +738,7 @@ mod tests {
         super::super::tests::seed(&bus, writer_thread, crate::engine::thread_events::EventChannel::Chat,
             vec![serde_json::json!({"type": "MessageReceived", "text": "save notes", "mode": "human"})]).await;
         let writers = [
-            None, // Forward only: old events keep their positions.
+            None,
             Some(ArtifactWriter::Person),
             Some(ArtifactWriter::Thread),
             Some(ArtifactWriter::App {
@@ -938,8 +838,6 @@ mod tests {
         tree(all, Leaves::default())
     }
 
-    /// No registry row: every model routes by its id's shape, as on a
-    /// workspace whose rows are missing.
     fn estimate_measured(counts: &Counts, measured: &Measured) -> TreeBackfillEstimate {
         estimate(
             counts,
@@ -949,8 +847,6 @@ mod tests {
         )
     }
 
-    /// A history of exactly one call per node, so the arithmetic tests count
-    /// nodes and calls alike.
     fn one_round() -> Measured {
         Measured {
             rounds_per_node: Some(1.0),
@@ -962,7 +858,6 @@ mod tests {
         estimate_measured(counts, &one_round())
     }
 
-    /// History of `usage` for each `(model, tier)`, one call per node.
     fn measured_usage(entries: &[(&str, &str, MeasuredUsage)]) -> Measured {
         Measured {
             rounds_per_node: Some(1.0),
@@ -1024,8 +919,6 @@ mod tests {
         assert!(e.calls.low > 0);
     }
 
-    /// Two long leaves cost two leaf calls and their one merge. Four short
-    /// ones cost one merge at best and three at worst.
     #[test]
     fn short_leaves_merge_free_only_in_the_low_bound() {
         let long = tree_work(leaves(2, 2, 2), merge_count(2));
@@ -1056,8 +949,6 @@ mod tests {
         assert_eq!(done.complete_secs, Bounds { low: 0, high: 0 });
     }
 
-    /// Seven new one-leaf threads add no merge between them; a week of new
-    /// leaves on one long thread adds the merges they close.
     #[test]
     fn daily_merges_stay_inside_each_tree() {
         let single = leaves(1, 1, 1);
@@ -1085,7 +976,6 @@ mod tests {
         );
     }
 
-    /// A partial batch of calls still takes a round.
     #[test]
     fn a_few_calls_still_take_time() {
         let few = Counts {
@@ -1106,10 +996,6 @@ mod tests {
         assert!(usd("gemini-3.8-flash") < usd("claude-sonnet-5-5"));
     }
 
-    /// GPT-6.1 Sol and Sonnet 5.5 share a list price but not a spend: Sonnet
-    /// 5.5 sends more input and writes more output per call. One shared token
-    /// guess priced them identically, so this pins that the seeds tell them
-    /// apart, in the direction the measurements point.
     #[test]
     fn two_models_at_one_price_are_told_apart_by_their_seeds() {
         let list_price = |id: &str| {
@@ -1141,8 +1027,6 @@ mod tests {
         }
     }
 
-    /// Routing snaps `none` up to `low` on a model that always reasons, so
-    /// the estimate must not price a `none` it will never send.
     #[test]
     fn a_tier_the_model_cannot_run_is_priced_as_the_tier_it_runs_at() {
         let e = estimate_with(&Counts {
@@ -1161,7 +1045,6 @@ mod tests {
         }
     }
 
-    /// GPT-6.1 Sol's two routes: OpenAI first, then OpenRouter.
     fn sol_on_openai_and_openrouter() -> ModelRegistry {
         use crate::llm::model_registry::ModelRouting;
         std::sync::Arc::new(std::sync::RwLock::new(
@@ -1183,9 +1066,6 @@ mod tests {
         ))
     }
 
-    /// Prices follow the route the call takes. Through OpenRouter, GPT-6.1 Sol
-    /// tops out at `high`. So `xhigh` and `max` price as `high` there, though
-    /// its first route (OpenAI) offers them.
     #[test]
     fn tiers_are_priced_on_the_configured_route() {
         let registry = sol_on_openai_and_openrouter();
@@ -1213,8 +1093,6 @@ mod tests {
         assert!(cost(&openai, "max") > cost(&openai, "high"));
     }
 
-    /// The price table is one array ([`COMPACTOR_MODELS`]), so this can only
-    /// fail if `estimate()` stops deriving `costs` from it.
     #[test]
     fn costs_cover_exactly_the_compactor_models() {
         let e = estimate_with(&Counts::default());
@@ -1223,8 +1101,6 @@ mod tests {
         assert_eq!(cost_ids, compactor_ids);
     }
 
-    /// On the seeds, a higher reasoning tier never costs less, for the same
-    /// model and the same work. Measured history may say otherwise, and wins.
     #[test]
     fn a_higher_tier_never_costs_less() {
         let e = estimate_with(&Counts {
@@ -1245,8 +1121,6 @@ mod tests {
         }
     }
 
-    /// Measured history replaces the seed for a tier with enough calls. A
-    /// bigger measured average costs more than the same tier's seeded run.
     #[test]
     fn measured_usage_overrides_the_seed() {
         let counts = Counts {
@@ -1270,9 +1144,6 @@ mod tests {
         assert!(measured_cost > seeded_cost);
     }
 
-    /// The central figure and its range are both calls times one call's
-    /// price, so the central figure lies inside the range whatever the
-    /// measurement says.
     #[test]
     fn a_central_figure_never_draws_outside_its_own_range() {
         let counts = Counts {
@@ -1299,8 +1170,6 @@ mod tests {
         }
     }
 
-    /// Each node costs its workspace's calls per node: a line over the limit
-    /// is asked for again. With no history, the seed applies.
     #[test]
     fn calls_count_each_nodes_rounds() {
         let counts = Counts {
@@ -1320,8 +1189,6 @@ mod tests {
         assert_eq!(seeded.high, expected);
     }
 
-    /// A backfill on a route that serves Flex is priced at the Flex rate, as
-    /// the compactor sends it. Live calls stay on the standard rate.
     #[test]
     fn a_backfill_on_a_flex_route_is_priced_at_the_flex_rate() {
         let counts = Counts {
@@ -1356,8 +1223,6 @@ mod tests {
         }
     }
 
-    /// Usable waits on the workspace and the recent threads only. So a long
-    /// old thread moves the time to complete, never the time to usable.
     #[test]
     fn an_old_thread_moves_only_the_time_to_complete() {
         let base = Counts {
@@ -1381,8 +1246,6 @@ mod tests {
         }
     }
 
-    /// Calls run [`START_LIMIT`] at once, but one thread's leaves run
-    /// [`LEAF_WINDOW`] at a time, so its leaf calls set a floor.
     #[test]
     fn the_longest_thread_sets_a_floor_on_the_time_to_complete() {
         let parallel = Counts {
@@ -1408,8 +1271,6 @@ mod tests {
         );
     }
 
-    /// A tier's timed history replaces its seeded seconds per call, for that
-    /// model and tier only.
     #[test]
     fn measured_call_time_sets_that_tiers_durations() {
         let counts = Counts {
@@ -1453,7 +1314,6 @@ mod tests {
         );
     }
 
-    /// On the seeds alone, each tier whose usage differs prices apart.
     #[test]
     fn tiers_with_different_usage_price_apart_on_the_seeds() {
         let e = estimate_with(&Counts {
@@ -1469,8 +1329,6 @@ mod tests {
         }
     }
 
-    /// Time follows the tier: a slower measured tier takes longer, and an
-    /// unmeasured one can take longer than the tier below it.
     #[test]
     fn time_follows_the_tier() {
         let e = estimate_with(&Counts {
@@ -1489,8 +1347,6 @@ mod tests {
         assert!(sol("medium").complete_secs.high > sol("low").complete_secs.high);
     }
 
-    /// An unmeasured tier spans from the nearest measured tier below it up to
-    /// that tier's output stretched by the budget ratio, seconds alike.
     #[test]
     fn an_unmeasured_tier_spans_from_the_tier_below_to_the_stretched_guess() {
         let sol = model("gpt-6.1-sol");
@@ -1517,7 +1373,6 @@ mod tests {
         );
     }
 
-    /// One tier's history prices that tier only.
     #[test]
     fn a_tiers_history_moves_only_that_tier() {
         let counts = Counts {
@@ -1541,9 +1396,6 @@ mod tests {
         assert!(at(&measured, "medium") > at(&seeded, "medium"));
     }
 
-    /// A new workspace has no history, so its backfill and daily figures are
-    /// both $0. Its turn still has a price, for every model and tier, and the
-    /// central figure lies inside the range.
     #[test]
     fn a_fresh_workspace_still_prices_a_turn() {
         let e = estimate_measured(&Counts::default(), &Measured::default());
@@ -1558,9 +1410,6 @@ mod tests {
         }
     }
 
-    /// A turn is priced from the same per-call price as the backfill: the
-    /// seed's calls instead of the backfill's. Gemini 3.8 Flash has no Flex
-    /// rate, so both run at the standard rate here.
     #[test]
     fn a_turn_costs_the_seed_calls_at_the_backfills_price_per_call() {
         let e = estimate_with(&Counts {
@@ -1590,7 +1439,6 @@ mod tests {
         }
     }
 
-    /// One compactor call's capture, shaped as `AuxCapture` writes it.
     async fn insert_compaction_capture(
         pool: &PgPool,
         model: &str,
@@ -1648,8 +1496,6 @@ mod tests {
         .expect("insert");
     }
 
-    /// Measured usage splits out the cache: reads and writes average as parts
-    /// of the input, and a row from before the split counts as neither.
     #[tokio::test]
     async fn measured_usage_splits_out_cache_reads_and_writes() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -1677,8 +1523,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// Calls per node divide the compaction captures by the nodes a model
-    /// wrote, once enough nodes are built.
     #[tokio::test]
     async fn rounds_per_node_divide_captures_by_model_written_nodes() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -1713,8 +1557,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// The central figure prices a cache read below plain input and a cache
-    /// write above it, at the model's own rates.
     #[test]
     fn the_central_figure_prices_cached_input_at_the_models_rates() {
         let sol = model("gpt-6.1-sol");
@@ -1751,11 +1593,6 @@ mod tests {
         assert!((written - (1_000.0 + 5_000.0 * rates.cache.write_5m) * per_token).abs() < 1e-9);
     }
 
-    /// Postgres's `avg(bigint)` is `numeric`, a wire type sqlx cannot decode
-    /// into `f64` uncast. A zero-row average is NULL, so the bug only shows
-    /// with real rows. One query reads every model and tier: an unlabelled row
-    /// counts as `low`, another tier stays out of it, and a thin one gets no
-    /// entry.
     #[tokio::test]
     async fn measured_usage_reads_every_model_in_one_query() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -1793,8 +1630,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// Calls at one tier measure that tier alone: medium's history leaves low
-    /// unmeasured, so low stays on its seed.
     #[tokio::test]
     async fn measured_usage_keeps_each_tier_apart() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -1820,8 +1655,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// Seconds per call average only the timed calls, and a tier needs
-    /// enough of them before its own time replaces its seed.
     #[tokio::test]
     async fn measured_call_time_averages_only_timed_calls() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;
@@ -1841,8 +1674,6 @@ mod tests {
         crate::test_support::teardown_test_db(&db_name).await;
     }
 
-    /// On a history where compaction captures are a sliver, the planner must
-    /// reach them through the partial index, never a scan of every event.
     #[tokio::test]
     async fn measured_usage_reads_through_its_index_on_a_large_history() {
         let (pool, db_name) = crate::test_support::setup_test_db().await;

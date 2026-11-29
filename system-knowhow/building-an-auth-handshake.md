@@ -11,6 +11,10 @@ Model route metadata reports public protocol defaults without resolving credenti
 or refreshing tokens. SDK `modelRequest` builds a payload; sending it through
 `lucidos.proxy` still uses the ordinary proxy authentication path.
 
+Pi authenticates to Lucidos with a key the engine mints once for each pi process.
+The key ends with that process. Lucidos obtains the Google access token through
+the workspace's Vertex provider and keeps that token in the engine.
+
 | Layer | Use for | Per-request work |
 |---|---|---|
 | `static_credential` (kind: `bearer` / `api_key` / `basic` / `query_param`) | A header or query param that doesn't rotate. | None: value baked in. |

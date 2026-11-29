@@ -175,6 +175,9 @@ pub(in crate::api) async fn delete_thread_family(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
+    crate::engine::event_bus::EventBus::lock_card_topology_for_removal(&mut tx)
+        .await
+        .map_err(internal)?;
     let family = load_family(&mut tx, thread_uuid).await.map_err(internal)?;
 
     if let FamilyDecision::Reject { status, body } =
@@ -347,12 +350,12 @@ async fn delete_family_rows(
         .execute(&mut **tx)
         .await?;
 
-    let events = sqlx::query(
-        "DELETE FROM events \
-         WHERE thread_id = ANY($1) OR (aggregate = 'thread' AND aggregate_id = ANY($2))",
-    )
+    let events = sqlx::query(&format!(
+        "DELETE FROM events WHERE {FAMILY_EVENT_PREDICATE}"
+    ))
     .bind(ids)
-    .bind(thread_id_texts(ids))
+    .bind(&thread_texts)
+    .bind(crate::engine::event_bus::SystemEvent::SUB_THREAD_CARD_AGGREGATE)
     .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
@@ -371,16 +374,24 @@ fn thread_id_texts(ids: &[Uuid]) -> Vec<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
 
+const FAMILY_EVENT_PREDICATE: &str =
+    "thread_id = ANY($1) OR (aggregate = 'thread' AND aggregate_id = ANY($2))
+     OR (aggregate = $3 AND (
+         aggregate_id = ANY($2)
+         OR payload#>>'{data,source_thread_id}' = ANY($2)
+         OR payload#>>'{data,child_thread_id}' = ANY($2)
+     ))";
+
 async fn family_event_ids(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ids: &[Uuid],
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT id FROM events \
-         WHERE thread_id = ANY($1) OR (aggregate = 'thread' AND aggregate_id = ANY($2))",
-    )
+    sqlx::query_scalar(&format!(
+        "SELECT id FROM events WHERE {FAMILY_EVENT_PREDICATE}"
+    ))
     .bind(ids)
     .bind(thread_id_texts(ids))
+    .bind(crate::engine::event_bus::SystemEvent::SUB_THREAD_CARD_AGGREGATE)
     .fetch_all(&mut **tx)
     .await
 }

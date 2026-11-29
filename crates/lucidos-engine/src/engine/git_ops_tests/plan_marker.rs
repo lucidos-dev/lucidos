@@ -17,9 +17,6 @@ fn plan_marker_kind_round_trips_known_states() {
 
 #[test]
 fn plan_marker_kind_unknown_defaults_to_planned() {
-    // An unknown/drifted value must not turn into a gate-blocking Missing, so it
-    // parses as the settled (satisfying) Planned state. `proposed` is matched
-    // explicitly, so a drift never masquerades as awaiting-approval.
     assert_eq!(PlanMarkerKind::parse("???"), PlanMarkerKind::Planned);
     assert_eq!(PlanMarkerKind::parse(""), PlanMarkerKind::Planned);
 }
@@ -56,7 +53,6 @@ fn only_unhardened_work_beyond_a_plan_needs_hardening() {
     );
 }
 
-/// Whether the plan floor clears a Lucidos-source branch in this state.
 fn satisfies(state: PlanMarkerState) -> bool {
     use crate::engine::change_ops::{ApplyKindContext, PlanFloor};
     matches!(
@@ -65,10 +61,6 @@ fn satisfies(state: PlanMarkerState) -> bool {
     )
 }
 
-/// The lane is a fourth value, not a reuse of a neighbour. Reusing
-/// `acknowledged_simple` would claim a cross-module security fix is local.
-/// Reusing `planned` would claim a human approved it. Both were available to
-/// the sessions that deadlocked here, and both are lies.
 #[test]
 fn bounded_security_fix_is_its_own_state() {
     assert_eq!(
@@ -84,7 +76,6 @@ fn bounded_security_fix_is_its_own_state() {
         PlanMarkerKind::AcknowledgedSimple
     );
     assert_ne!(PlanMarkerKind::BoundedSecurityFix, PlanMarkerKind::Planned);
-    // It is the only kind carrying a bound for Apply to enforce.
     assert!(PlanMarkerKind::BoundedSecurityFix.is_file_bounded());
     for kind in [
         PlanMarkerKind::Planned,
@@ -95,9 +86,6 @@ fn bounded_security_fix_is_its_own_state() {
     }
 }
 
-/// The bound is what makes the lane bounded. Three shapes are refused before
-/// they reach the database: no list, a list over the cap, and a list on a kind
-/// that cannot enforce one.
 #[test]
 fn validate_plan_files_refuses_a_bound_that_cannot_be_enforced() {
     let one = vec!["a.rs".to_string()];
@@ -137,9 +125,6 @@ fn validate_plan_files_refuses_a_bound_that_cannot_be_enforced() {
     }
 }
 
-/// A write must not smuggle an unknown state past the gate. The lenient
-/// `parse` is for reading a stored row, where drift should not nag. On a write
-/// it would record a typo as `planned`, claiming a human approved.
 #[test]
 fn parse_strict_rejects_what_parse_would_call_planned() {
     assert_eq!(
@@ -150,8 +135,6 @@ fn parse_strict_rejects_what_parse_would_call_planned() {
         PlanMarkerKind::parse_strict("planned"),
         Some(PlanMarkerKind::Planned)
     );
-    // The kebab-case spelling an agent reaches for, since CLAUDE.md makes it
-    // the convention for public API values. Lenient parse calls it `planned`.
     assert_eq!(PlanMarkerKind::parse_strict("bounded-security-fix"), None);
     assert_eq!(
         PlanMarkerKind::parse("bounded-security-fix"),
@@ -162,9 +145,6 @@ fn parse_strict_rejects_what_parse_would_call_planned() {
     assert_eq!(PlanMarkerKind::parse_strict(""), None);
 }
 
-/// A comma-separated `--files` list arrives with the spaces still on it, and
-/// the bound is later compared to git's output with `==`. An untrimmed entry
-/// would match nothing and refuse the apply forever.
 #[test]
 fn validate_plan_files_trims_and_drops_empty_entries() {
     let raw = vec![
@@ -176,20 +156,16 @@ fn validate_plan_files_trims_and_drops_empty_entries() {
         validate_plan_files(PlanMarkerKind::BoundedSecurityFix, &raw),
         Ok(vec!["crates/a.rs".to_string(), "crates/b.rs".to_string()]),
     );
-    // Whitespace-only entries are not a bound, so a list of them is no list.
     assert_eq!(
         validate_plan_files(PlanMarkerKind::BoundedSecurityFix, &["  ".to_string()]),
         Err(PlanMarkerRejection::BoundedFixNeedsFiles),
     );
-    // And a blank entry beside an unbounded kind is still no bound at all.
     assert_eq!(
         validate_plan_files(PlanMarkerKind::Planned, &["".to_string()]),
         Ok(Vec::new()),
     );
 }
 
-/// The Apply floor's own predicate. An empty bound refuses everything, which is
-/// how an unreadable file list fails closed.
 #[test]
 fn bounded_fix_violations_names_only_what_left_the_bound() {
     let bound = vec![
@@ -208,17 +184,12 @@ fn bounded_fix_violations_names_only_what_left_the_bound() {
         vec!["crates/lucidos-app/src/main.tsx".to_string()],
     );
 
-    // A plan file is always in bounds: a session whose fix turned out wider
-    // still has to write one, and that file is how it reports the decision.
     let with_plan = vec![
         "crates/lucidos-agents-api/src/api/proxy.rs".to_string(),
         "docs/plans/2026-08-29-wider.md".to_string(),
     ];
     assert!(bounded_fix_violations(&bound, &with_plan).is_empty());
 
-    // No bound means nothing is in bounds. A row can only reach this state
-    // through drift, since the schema and `validate_plan_files` both refuse an
-    // empty bound, so refusing is the right answer.
     assert_eq!(
         bounded_fix_violations(&[], &strayed).len(),
         2,
@@ -230,17 +201,10 @@ fn bound_of(paths: &[&str]) -> Vec<String> {
     paths.iter().map(|p| p.to_string()).collect()
 }
 
-/// The Apply floor's decision, every arm.
-///
-/// The dirty-file arm is the one that matters most. Apply `git add -A`s the
-/// worktree before merging. Reading only the committed diff therefore let an
-/// out-of-bound edit reach main. It also let a branch with no commits pass on
-/// an empty list.
 #[test]
 fn bounded_fix_refusal_counts_uncommitted_files_and_fails_closed() {
     let bound = bound_of(&["a.rs", "a_tests.rs"]);
 
-    // In bounds, committed and dirty alike.
     assert_eq!(
         bounded_fix_refusal_for(BoundedFixInputs {
             bound: Ok(bound.clone()),
@@ -250,7 +214,6 @@ fn bounded_fix_refusal_counts_uncommitted_files_and_fails_closed() {
         None,
     );
 
-    // Committed out of bounds: refused, and the message names the stray file.
     let refusal = bounded_fix_refusal_for(BoundedFixInputs {
         bound: Ok(bound.clone()),
         committed: Ok(bound_of(&["a.rs", "elsewhere.rs"])),
@@ -259,7 +222,6 @@ fn bounded_fix_refusal_counts_uncommitted_files_and_fails_closed() {
     .expect("a committed file outside the bound must refuse");
     assert!(refusal.contains("elsewhere.rs"), "{refusal}");
 
-    // UNCOMMITTED out of bounds: refused too, because Apply will commit it.
     let refusal = bounded_fix_refusal_for(BoundedFixInputs {
         bound: Ok(bound.clone()),
         committed: Ok(bound_of(&["a.rs"])),
@@ -268,7 +230,6 @@ fn bounded_fix_refusal_counts_uncommitted_files_and_fails_closed() {
     .expect("a dirty file outside the bound lands on main, so it must refuse");
     assert!(refusal.contains("elsewhere.rs"), "{refusal}");
 
-    // A branch with nothing committed, and a dirty tree Apply would commit.
     let refusal = bounded_fix_refusal_for(BoundedFixInputs {
         bound: Ok(bound.clone()),
         committed: Ok(Vec::new()),
@@ -277,7 +238,6 @@ fn bounded_fix_refusal_counts_uncommitted_files_and_fails_closed() {
     .expect("no commits is not the same as nothing landing");
     assert!(refusal.contains("elsewhere.rs"), "{refusal}");
 
-    // Each unreadable input fails closed, and says whose fault it is.
     let engine_fault = bounded_fix_refusal_for(BoundedFixInputs {
         bound: Err("reading the recorded bound failed: pool timeout".into()),
         committed: Ok(bound_of(&["a.rs"])),
@@ -397,8 +357,6 @@ async fn plan_marker_present_after_acknowledged_simple() {
     teardown_test_db(&db_name).await;
 }
 
-/// Unlike the harden marker, the plan gate is binary present/absent — a new
-/// commit after the planning decision must NOT invalidate it.
 #[tokio::test]
 async fn plan_marker_stays_present_after_new_commit() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -472,8 +430,6 @@ async fn plan_marker_consumed_returns_to_missing() {
     teardown_test_db(&db_name).await;
 }
 
-/// I10 (ADR 0505): a re-plan on an approved branch re-proposes it, so the
-/// edit gate closes until the user approves the new plan.
 #[tokio::test]
 async fn re_marking_an_approved_plan_proposes_it_again() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -515,9 +471,6 @@ async fn re_marking_an_approved_plan_proposes_it_again() {
     teardown_test_db(&db_name).await;
 }
 
-/// A plan recorded while an Apply ran belongs to the next round. Its
-/// `proposed` marker must survive, or the approval that follows finds nothing
-/// to flip.
 #[tokio::test]
 async fn consuming_leaves_a_proposed_marker_for_the_approval() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -555,8 +508,6 @@ async fn consuming_leaves_a_proposed_marker_for_the_approval() {
     teardown_test_db(&db_name).await;
 }
 
-/// The upsert path: re-marking the same branch flips the state (e.g. an
-/// acknowledged-simple branch that later grows into a real plan).
 #[tokio::test]
 async fn plan_marker_record_upserts_state() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -598,8 +549,6 @@ async fn plan_marker_record_upserts_state() {
     teardown_test_db(&db_name).await;
 }
 
-/// The skill records `proposed`, which is present-but-not-satisfying: the gate
-/// stays closed until the human approves and the agent flips it to `planned`.
 #[tokio::test]
 async fn proposed_plan_does_not_satisfy_gate_until_approved() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -629,7 +578,6 @@ async fn proposed_plan_does_not_satisfy_gate_until_approved() {
         "a proposed (unapproved) plan must NOT satisfy the gate",
     );
 
-    // Approve flips proposed -> planned and now satisfies the gate.
     let approved = approve_plan(&pool, &repo_path, "feature", None)
         .await
         .unwrap()
@@ -647,9 +595,6 @@ async fn proposed_plan_does_not_satisfy_gate_until_approved() {
     teardown_test_db(&db_name).await;
 }
 
-/// Approve preserves `plan_path` and only ever touches a `proposed` row — it
-/// never fabricates a marker on an unplanned branch nor clobbers a `--simple`
-/// acknowledgment.
 #[tokio::test]
 async fn approve_plan_is_targeted_and_preserves_plan_path() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -657,7 +602,6 @@ async fn approve_plan_is_targeted_and_preserves_plan_path() {
     let (_tmp, repo_path) = make_test_repo().await;
     let head_sha = current_head_sha(&repo_path).await.unwrap();
 
-    // No row: approve is a no-op and must not fabricate a marker.
     assert!(approve_plan(&pool, &repo_path, "feature", None)
         .await
         .unwrap()
@@ -667,7 +611,6 @@ async fn approve_plan_is_targeted_and_preserves_plan_path() {
         PlanMarkerState::Missing,
     );
 
-    // acknowledged_simple: approve must not touch it.
     record_planned(
         &pool,
         &repo_path,
@@ -692,7 +635,6 @@ async fn approve_plan_is_targeted_and_preserves_plan_path() {
         PlanMarkerState::Present(PlanMarkerKind::AcknowledgedSimple),
     );
 
-    // proposed with a plan_path: approve flips and keeps the path.
     record_planned(
         &pool,
         &repo_path,
@@ -725,8 +667,6 @@ async fn approve_plan_is_targeted_and_preserves_plan_path() {
     teardown_test_db(&db_name).await;
 }
 
-/// The lane end to end at the storage layer: the bound survives the round trip,
-/// it reads back only for the bounded kind, and a re-mark widens it.
 #[tokio::test]
 async fn bounded_security_fix_stores_and_returns_its_bound() {
     use crate::test_support::{setup_test_db, teardown_test_db};
@@ -755,6 +695,13 @@ async fn bounded_security_fix_stores_and_returns_its_bound() {
         plan_marker_state(&pool, &repo_path, "feature").await,
         PlanMarkerState::Present(PlanMarkerKind::BoundedSecurityFix),
     );
+    assert_eq!(
+        plan_marker_snapshot(&pool, &repo_path, "feature").await,
+        PlanMarkerSnapshot {
+            state: PlanMarkerState::Present(PlanMarkerKind::BoundedSecurityFix),
+            file_bound: Some(bound.clone()),
+        },
+    );
     assert!(
         satisfies(plan_marker_state(&pool, &repo_path, "feature").await),
         "the lane exists so an unattended run can edit; it must satisfy the gate",
@@ -764,8 +711,6 @@ async fn bounded_security_fix_stores_and_returns_its_bound() {
         Ok(bound.clone())
     );
 
-    // A fix that has to grow re-marks with the full list rather than sneaking
-    // past Apply, so the upsert must replace the bound.
     let wider = vec![
         "crates/lucidos-agents-api/src/api/proxy.rs".to_string(),
         "crates/lucidos-agents-api/src/api/proxy_tests.rs".to_string(),
@@ -788,8 +733,6 @@ async fn bounded_security_fix_stores_and_returns_its_bound() {
         Ok(wider.clone())
     );
 
-    // Re-marking as an ordinary plan must clear the bound, or a later flip back
-    // would inherit a stale one.
     record_planned(
         &pool,
         &repo_path,
@@ -812,9 +755,6 @@ async fn bounded_security_fix_stores_and_returns_its_bound() {
     teardown_test_db(&db_name).await;
 }
 
-/// `record_planned` refuses the same shapes `validate_plan_files` does, so a
-/// caller that skips the endpoint's check still cannot write an unenforceable
-/// bound.
 #[tokio::test]
 async fn record_planned_refuses_an_unenforceable_bound() {
     use crate::test_support::{setup_test_db, teardown_test_db};

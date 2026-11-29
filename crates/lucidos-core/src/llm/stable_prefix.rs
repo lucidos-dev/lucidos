@@ -15,11 +15,11 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::Serialize;
 use serde_json::Value;
 
-pub(crate) fn fingerprint(request: &ClaudeRequest, model: &str) -> Option<String> {
+pub fn fingerprint(request: &ClaudeRequest, model: &str) -> Option<String> {
     fingerprint_through(request, model, request.stable_prefix_end)
 }
 
-pub(crate) fn fingerprint_through(
+pub fn fingerprint_through(
     request: &ClaudeRequest,
     model: &str,
     end: Option<(usize, usize)>,

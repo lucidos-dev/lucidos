@@ -111,11 +111,13 @@ pub mod diagnostic_log;
 pub mod engine;
 pub mod engine_runtime;
 pub mod gateway_auth;
+pub mod gateway_devices;
 pub mod gateway_users;
 pub mod internal_faults;
 pub mod llm;
 pub mod net_config;
 pub mod paths;
+pub mod runtime;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

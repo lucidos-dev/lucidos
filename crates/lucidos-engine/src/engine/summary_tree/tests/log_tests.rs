@@ -1,5 +1,3 @@
-//! The log entry projection, per channel.
-
 use serde_json::json;
 use uuid::Uuid;
 
@@ -52,9 +50,6 @@ fn a_device_actor_names_only_the_human_prompt() {
         .all(|entry| entry.sender_device_id.is_none()));
 }
 
-/// A Lucidos Agent thread logs everything: the user, the tool call, its
-/// result and the reply. The reply's `TextStreamed` and `ResponseGenerated`
-/// carry the same text, and it is logged once.
 #[test]
 fn a_lucidos_agent_turn_logs_at_full_fidelity() {
     let entries = kinds_and_texts(
@@ -84,9 +79,6 @@ fn a_lucidos_agent_turn_logs_at_full_fidelity() {
     );
 }
 
-/// A loaded doc's body rides the loaded-knowhow section and leaves with it, so
-/// the log keeps a pointer. A not-found answer or a failure is no body, and
-/// logs as it is.
 #[test]
 fn a_load_knowhow_result_logs_a_pointer_not_the_body() {
     let body = "[SYSTEM-KNOWHOW: lucidos-cli]\nthe whole recipe";
@@ -118,9 +110,6 @@ fn a_load_knowhow_result_logs_a_pointer_not_the_body() {
     );
 }
 
-/// The loop persists a round's text once per paragraph. The deltas of a
-/// round before a tool call are one entry, and the final round is the
-/// response, logged once.
 #[test]
 fn a_rounds_text_deltas_are_one_entry() {
     let entries = kinds_and_texts(
@@ -148,8 +137,6 @@ fn a_rounds_text_deltas_are_one_entry() {
     );
 }
 
-/// A coding-agent turn logs one prompt and one reply. Its tool traffic and the
-/// narration between tool calls stay out.
 #[test]
 fn a_coding_agent_turn_logs_one_prompt_and_one_reply() {
     let entries = kinds_and_texts(
@@ -179,8 +166,6 @@ fn a_coding_agent_turn_logs_one_prompt_and_one_reply() {
     );
 }
 
-/// A question splits the reply, and the answer is named by its label: the
-/// owner's decision is worth its own entry.
 #[test]
 fn a_coding_agent_question_and_its_answer_are_entries() {
     let entries = kinds_and_texts(
@@ -216,11 +201,6 @@ fn a_coding_agent_question_and_its_answer_are_entries() {
     );
 }
 
-/// A turn is the entries its settle event closed. A second settle event with
-/// nothing new between closes an empty turn.
-/// A prompt names the ActorMode its event recorded: a person's message, an
-/// agent's, a trigger the engine fired, and an image description. A turn that
-/// failed before any reply is its response.
 #[test]
 fn a_prompt_names_its_sender_and_a_failed_turn_is_a_response() {
     let device = json!({"kind": "device", "device_id": "phone"});
@@ -270,8 +250,6 @@ fn turns_cover_the_entries_their_settle_event_closed() {
     assert_eq!(log.entries[3].text, "failed: provider down");
 }
 
-/// An entry is emitted when its last source lands and never revised, so a
-/// longer prefix of events only appends.
 #[test]
 fn the_log_only_grows_at_the_end() {
     let events = stored(vec![
@@ -293,8 +271,6 @@ fn the_log_only_grows_at_the_end() {
     }
 }
 
-/// Every entry has its own source event, which is what realigning a moved
-/// leaf keys on.
 #[test]
 fn no_two_entries_share_a_source_event() {
     let events = stored(vec![
@@ -309,8 +285,6 @@ fn no_two_entries_share_a_source_event() {
     assert_eq!(log.entries[1].text, "half done\n\nfailed: boom");
 }
 
-/// The engine's own acknowledgement of a queued message repeats text the log
-/// already holds, so it is not an entry.
 #[test]
 fn an_injected_acknowledgement_is_not_logged_twice() {
     let entries = kinds_and_texts(
@@ -334,8 +308,6 @@ fn a_long_tool_result_keeps_its_head_and_tail() {
     assert!(capped.chars().count() < 31_000);
 }
 
-/// The projection reads only these types. A new arm in `project` needs its
-/// name here, or the drain never loads its events.
 #[test]
 fn every_projected_type_is_in_a_type_list() {
     for name in [
@@ -356,7 +328,6 @@ fn every_projected_type_is_in_a_type_list() {
 
 #[test]
 fn every_entry_kind_is_listed_once() {
-    // An exhaustive match: a new variant fails to compile until it is listed.
     fn listed(kind: EntryKind) -> bool {
         match kind {
             EntryKind::Prompt(ActorMode::Human | ActorMode::Agent | ActorMode::Engine)

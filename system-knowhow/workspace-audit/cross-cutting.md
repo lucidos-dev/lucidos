@@ -25,6 +25,9 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 
 ## Checks
 
+- **Pi spawn recipes that check the caller's setup.** Pi needs a Vertex provider and a usable pi binary in the destination workspace.
+  Flag a recipe that reads the caller's own Vertex setup as proof the destination can run Pi as **stale**.
+  See `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.
 - **The lander inferred from pairing direction.** Read `lucidos landing setting` in the workspace whose behavior you are auditing.
 - **Fix evidence counted as an owner decision.** Check the kind and origin of `PlanApproved`.
 
@@ -44,12 +47,14 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Check routed recipes against `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § `lucidos workspaces targets` and `system-knowhow/remote-access/settings-access-2.md` § Agent return access.
   Flag credential copying, inferred return grants or remote child callbacks as **broken**.
 
-- **Pairing mistaken for workspace control.** A paired gateway acts on this gateway's workspaces only while its control grant is on.
+- **Pairing mistaken for workspace control.** A paired gateway acts on this gateway's workspaces only while its control or admin grant is on.
   Check recipes against `system-knowhow/remote-access/settings-access-2.md` § Control a remote gateway's workspaces.
-  Flag recipes that pass `lucidos pair --gateway --control` unasked, or expect a remote delete or rename, as **broken**.
+  Flag recipes that pass `lucidos pair --gateway --control` or `--admin` unasked, or expect a remote delete or rename, as **broken**.
 
 - **Direct spawns assumed to verify the calling workspace.** Check recipes against `system-knowhow/lucidos-cli/subcommands-4.md` § `lucidos spawn-thread`.
   Pair gateways to check future calls; retrying the same direct spawn does not establish its identity.
+  Use the returned thread link. The destination workspace ID identifies the thread and says nothing about the caller’s verification.
+  Flag a recipe that spawns into a paired gateway's workspace by absolute path, not `--to <workspace>@<pairing>`, as **stale**.
 
 - **Host-log transfers with simulated consent or blind retries.** Flag agent-authored approvals and retries of uncertain operations as **broken**.
   Check `system-knowhow/lucidos-cli/subcommands-2.md` § `lucidos diagnostic-log prepare-host-transfer` and § `lucidos diagnostic-log host-transfer-status`.
@@ -118,8 +123,12 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 
 - **Trigger runs in Review.** Check for `ThreadReadRequested` before counting a run as requiring a read. Placement in Current and a trigger's call to `request_read` can precede the judge's decision. See [Triggers](../triggers.md).
 
+- **Integrated reports counted as owner work.** Use the thread summary to check whether a read request stands.
+  An integrated child's `ThreadReadRequested` with `parent_report` records a decision without adding a request.
+  A hardening hold alone routes to the parent. See the glossary entries for *Read decision* and *Blocked*.
+
 - **Thread verdicts from history.** Read current `liveness` before calling a thread stalled, failed or done.
-  Use the thread-scoped events header or a thread list/search row; see `system-knowhow/glossary/core-terms-10.md` § Thread liveness.
+  Use the thread-scoped events header, a thread list/search row or `lucidos threads liveness --ids <list>`; see `system-knowhow/glossary/core-terms-10.md` § Thread liveness.
   Flag recipes that count a held thread as waiting on the owner because its turn status still shows an open question.
 
 - **Red main mistaken for a check stop.** Checks continue while red; continued failures retain one repair owner.
@@ -148,6 +157,8 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 - **Agent text standing in for the owner's answer.** Check recipes against `system-knowhow/lucidos-cli/subcommands-8.md` § `lucidos permissions list` and `system-knowhow/lucidos-cli/subcommands-3.md` § `lucidos threads resume [--thread <uuid>]`.
   Only the owner's pick on a permission request or a batch grants, and only the owner resumes a thread on hold.
   A trigger's program or folder grant needs the owner's answer to the engine's permission request.
+  The transcript shows a first message or trigger fire while an event hook waits for an answer.
+  Flag recipes that retry the same start in response to that card as **broken**.
   A trigger intent run that raises a program grant request waits for an answer. Its Allow once covers that run only.
   Only the owner lifts a *trigger deny*, so a recipe that revokes one through the trigger update API is **broken**.
   The owner starts the review of earlier runs with **Check my workspace** in the release notice.
@@ -161,8 +172,15 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 
 - **Pairing links in recipes.** Generate fresh device links with `lucidos pair`; never copy credentials into query URLs or workspace files.
 
+- **An ambiguous mutation result treated as a refusal.** Check the response for the
+  `workspace_repo_busy` reason or the boot rejection marker.
+  Use `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write` for repository refusals.
+  Use `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Waiting through an engine restart for transport and boot outcomes.
+
 - **Cleanup authority.** Workspace review is read-only. Refuse recipes that use local tokens for manual deletion or infer ownership from workspace names.
   Keep the gate’s reason when reporting a delete or bulk archive refusal. A device lookup failure calls for a retry.
+  For agent archive, check the caller's subtree, the owner's standing instruction, or a permission for the target.
+  Flag recipes that treat archive authority as permission to bypass lifecycle or pinned-thread checks as **broken**.
 
 - **Restore authority inferred from a caller-provided workspace.** Review snapshot recipes against `system-knowhow/backups/workspace-snapshots.md` and `system-knowhow/lucidos-cli.md`.
   Flag self-restore instructions or retries after unknown delivery as **broken**.
@@ -210,6 +228,9 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
     `unproposed` and `proposed`, so ask which one the code means. The scan
     finds only the CLI form: read knowhow `threads` calls for `has_diff` by
     hand. Do NOT flag `has_diff` on `CodingAgentDiffChanged`, which is current.
+- **Relay openings counted as a thread's own card history.** `SubThreadCardOpened`
+  carries routing metadata in the `sub_thread_card` aggregate. Read the source
+  thread's events to audit the original card and its resolution.
 - **Removed thread-summary fields still read by workspace code.** A thread
   summary comes from `lucidos.threads.list`, `lucidos threads list` or the
   `threads(action="list")` tool. A removed field reads as `undefined` in JS, so the code
@@ -278,3 +299,7 @@ User-only message delivery intents and transport receipts are internal bookkeepi
 Run `lucidos diagnostic-log query` for runtime evidence and check the reported status of each requested source.
 See [Agent Sandbox](../agent-sandbox.md) for the access rules.
 A maintainer bundle omits legacy log text; its absence does not establish an audit finding.
+
+- **Frontend previews through remote gateways.** Check instructions against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.
+  Flag instructions bypassing trusted pairing or copying device credentials as **broken**.
+  The preview uses the opening gateway origin and requires no extra exposed port.

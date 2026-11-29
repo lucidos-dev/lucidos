@@ -1062,6 +1062,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "list"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "pending-cards"
               }
             ],
             "flags": [],
@@ -1076,6 +1083,17 @@
             ],
             "hidden": false,
             "name": "list"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "after",
+              "help",
+              "wait-id"
+            ],
+            "hidden": false,
+            "name": "pending-cards"
           }
         ],
         "flags": [
@@ -1161,8 +1179,10 @@
               "limit",
               "since",
               "thread-id",
+              "thread-ids",
               "to",
               "type",
+              "types",
               "until",
               "via"
             ],
@@ -1344,6 +1364,81 @@
         "commands": [
           {
             "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "help"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "sign-in"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "sign-out"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "status"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "help"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "domain",
+              "help"
+            ],
+            "hidden": false,
+            "name": "sign-in"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help"
+            ],
+            "hidden": false,
+            "name": "sign-out"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help",
+              "json"
+            ],
+            "hidden": false,
+            "name": "status"
+          }
+        ],
+        "flags": [
+          "help"
+        ],
+        "hidden": false,
+        "name": "github-copilot"
+      },
+      {
+        "aliases": [],
+        "commands": [
+          {
+            "aliases": [],
             "commands": [],
             "flags": [
               "help"
@@ -1430,13 +1525,6 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
-                "name": "integrated-heads"
-              },
-              {
-                "aliases": [],
-                "commands": [],
-                "flags": [],
-                "hidden": false,
                 "name": "mark"
               },
               {
@@ -1445,6 +1533,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "query"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "reviewed-heads"
               },
               {
                 "aliases": [],
@@ -1469,15 +1564,6 @@
             "aliases": [],
             "commands": [],
             "flags": [
-              "help"
-            ],
-            "hidden": false,
-            "name": "integrated-heads"
-          },
-          {
-            "aliases": [],
-            "commands": [],
-            "flags": [
               "help",
               "tier"
             ],
@@ -1492,6 +1578,15 @@
             ],
             "hidden": false,
             "name": "query"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "help"
+            ],
+            "hidden": false,
+            "name": "reviewed-heads"
           },
           {
             "aliases": [],
@@ -1956,6 +2051,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "list"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "pending-cards"
               }
             ],
             "flags": [],
@@ -2064,6 +2166,35 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
+                "name": "sign-in"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "sign-out"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "status"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "github-copilot"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
                 "name": "approve"
               },
               {
@@ -2093,13 +2224,6 @@
                 "commands": [],
                 "flags": [],
                 "hidden": false,
-                "name": "integrated-heads"
-              },
-              {
-                "aliases": [],
-                "commands": [],
-                "flags": [],
-                "hidden": false,
                 "name": "mark"
               },
               {
@@ -2108,6 +2232,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "query"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "reviewed-heads"
               },
               {
                 "aliases": [],
@@ -2144,6 +2275,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "arm"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "choices"
               },
               {
                 "aliases": [],
@@ -2490,6 +2628,13 @@
           },
           {
             "aliases": [],
+            "commands": [],
+            "flags": [],
+            "hidden": true,
+            "name": "pi-gate"
+          },
+          {
+            "aliases": [],
             "commands": [
               {
                 "aliases": [],
@@ -2746,6 +2891,21 @@
             "flags": [],
             "hidden": false,
             "name": "successor"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "suggest"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "terminal"
           },
           {
             "aliases": [],
@@ -3312,6 +3472,18 @@
             "aliases": [],
             "commands": [],
             "flags": [
+              "argument",
+              "help",
+              "query",
+              "slug"
+            ],
+            "hidden": false,
+            "name": "choices"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
               "help",
               "reason",
               "slug"
@@ -3328,6 +3500,13 @@
                 "flags": [],
                 "hidden": false,
                 "name": "arm"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "choices"
               },
               {
                 "aliases": [],
@@ -4133,6 +4312,7 @@
         "aliases": [],
         "commands": [],
         "flags": [
+          "admin",
           "control",
           "gateway",
           "help",
@@ -4220,6 +4400,15 @@
         ],
         "hidden": false,
         "name": "permissions"
+      },
+      {
+        "aliases": [],
+        "commands": [],
+        "flags": [
+          "help"
+        ],
+        "hidden": true,
+        "name": "pi-gate"
       },
       {
         "aliases": [],
@@ -4832,6 +5021,7 @@
           "coding-agent-model",
           "folder",
           "help",
+          "hook-arg",
           "image",
           "insecure-http",
           "integrated",
@@ -4915,6 +5105,49 @@
         ],
         "hidden": false,
         "name": "successor"
+      },
+      {
+        "aliases": [],
+        "commands": [
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "help"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "suggest"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "help"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "command",
+              "help",
+              "label"
+            ],
+            "hidden": false,
+            "name": "suggest"
+          }
+        ],
+        "flags": [
+          "help"
+        ],
+        "hidden": false,
+        "name": "terminal"
       },
       {
         "aliases": [],
@@ -5039,6 +5272,7 @@
               "help",
               "my-children",
               "parent",
+              "parents",
               "source",
               "status",
               "to",
@@ -5292,6 +5526,7 @@
               "limit",
               "my-children",
               "parent",
+              "parents",
               "source",
               "status",
               "to",
@@ -5305,6 +5540,7 @@
             "commands": [],
             "flags": [
               "help",
+              "ids",
               "thread",
               "to",
               "via"
@@ -6463,6 +6699,11 @@
       "NotificationsAllRead",
       "PreferencesChanged",
       "ReleaseNoticeResolved",
+      "PiInstallStarted",
+      "PiDownloadProgressed",
+      "PiInstalled",
+      "PiInstallFailed",
+      "PiRemoved",
       "MemoryRebuildProgress",
       "EmbeddingModelStatusChanged",
       "TreeBackfillProgressed",
@@ -6581,6 +6822,8 @@
       "WebhookDeleted",
       "WebhookIngressDegraded",
       "WebhookIngressRecovered",
+      "WebhookIngressUnverified",
+      "WebhookIngressVerified",
       "WebhookDeliveriesSleptThrough",
       "WebhookDeliveriesRefused",
       "WebhookDeliveriesRecovered",
@@ -6644,6 +6887,7 @@
       "CredentialScopeInferred",
       "OrdinarySubmissionAccepted",
       "DraftSubmissionAccepted",
+      "SubThreadCardOpened",
       "ThreadQueued",
       "ThreadQueueAdmitted",
       "ThreadQueueDropped",
@@ -6654,10 +6898,16 @@
       "RecommendedCleanupProgress",
       "RecommendedCleanupCompleted",
       "RecommendedCleanupFailed",
-      "ThreadEvent"
+      "ThreadEvent",
+      "GitHubCopilotSignedIn",
+      "GitHubCopilotSignedOut",
+      "GitHubCopilotSignInStarted",
+      "GitHubCopilotSignInCanceled",
+      "GitHubCopilotSignInFailed"
     ],
     "thread": [
       "MessageReceived",
+      "HookStartParked",
       "QueuedMessageRemoved",
       "MessageHeld",
       "HeldMessageReleased",
@@ -6773,6 +7023,14 @@
       "PluginInstallRequested",
       "PluginUninstallRequested",
       "EmailConfirmRequested",
+      "CodingAgentCommandReceived",
+      "CodingAgentCommandAnswered",
+      "CodingAgentMcpStatusesReported",
+      "AgentSignInNeeded",
+      "TerminalOpened",
+      "TerminalExited",
+      "TerminalCommandSuggested",
+      "AgentSignInRequested",
       "OAuthAuthorizationRequested",
       "FormRequestResolved",
       "McpConsentRequested",
@@ -6994,6 +7252,7 @@
       "save_thread_image",
       "send_email",
       "send_notification",
+      "terminal_suggestions",
       "thread_queue",
       "threads",
       "todo_write",

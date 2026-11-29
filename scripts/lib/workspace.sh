@@ -1652,7 +1652,7 @@ publish_launch_binary() {
 #
 # `publish_launch_binary` removes its own temp on every failure it can observe,
 # but the engine SIGKILLs the whole build process group when an explicit Rebuild
-# restarts a build (`engine_version::BuildProcessGroupGuard`), and no trap
+# restarts a build (`engine_build::BuildProcessGroupGuard`), and no trap
 # catches SIGKILL. A kill landing inside the copy/sign window therefore strands
 # a `*.tmp.<pid>` that nothing ever collects, and a debug engine binary is
 # ~250 MB of it. Nothing launches from a temp, so this is disk hygiene rather
@@ -2142,9 +2142,10 @@ build_or_find_engine() {
 # ── swap_ports ──────────────────────────────────────────────────────────
 # Dev runtime topology (ADR 0014 §4 — "one engine serves both gateway-fronted
 # and legacy-direct access, per request"):
-#   • ENGINE_PORT  = VITE_PORT (5173+offset), the port the engine binds. Under
-#     the gateway it is LOOPBACK-ONLY, so it answers on this machine alone and
-#     the gateway is the only network door (ADR 0094). Legacy direct-engine mode
+#   • ENGINE_PORT  = VITE_PORT (LUCIDOS_ENGINE_PORT_BASE+offset, ports.sh),
+#     the port the engine binds. Under the gateway it is LOOPBACK-ONLY, so it
+#     answers on this machine alone and the gateway is the only network door
+#     (ADR 0094). Legacy direct-engine mode
 #     binds it network-wide, because there the engine IS the front. This stays
 #     PER-WORKSPACE so multiple engines coexist.
 #   • GATEWAY_PORT = a FIXED machine-global port (DEFAULT_DEV_GATEWAY_PORT;
@@ -2159,7 +2160,7 @@ build_or_find_engine() {
 # (the engine's direct port, so the CLI reaches the engine). Exports env vars.
 swap_ports() {
     ENGINE_PORT="$VITE_PORT"
-    GATEWAY_PORT="${LUCIDOS_DEV_GATEWAY_PORT:-$DEFAULT_DEV_GATEWAY_PORT}"
+    GATEWAY_PORT="$(dev_gateway_port)"
 
     # The ports file records the engine's direct port — the CLI / cross-workspace
     # callers talk to the engine, not the gateway.
@@ -2218,42 +2219,16 @@ enable_clamshell_prevention() {
 }
 
 # ── Network bind (dev) ───────────────────────────────────────────────────
-# The engine and the gateway both default to loopback. Only the GATEWAY opts
-# back into the network here: it authenticates every caller (ADR 0094), so it is
-# the one process that may face one. A directly-launched engine authenticates
-# nobody, so it stays where the engine's own resolver puts it.
-# The private entry network.toml owns the address when it exists. The shell
-# only chooses between pinning a bind and deferring to that resolver.
+# Every engine binds loopback (ADR 0826). Only the GATEWAY opts back into the
+# network here: it authenticates every caller (ADR 0094), so it is the one
+# process that may face one. The private entry network.toml owns the address
+# when it exists. The shell only chooses between pinning a bind and deferring
+# to the gateway's resolver.
 network_toml_exists() {
     [ -f "$(lucidos_private_entry network.toml)" ]
 }
 
-# Bind for a directly-launched engine (start_engine): legacy no-gateway dev
-# (tauri-dev.sh included, under LUCIDOS_NO_GATEWAY) and e2e. Loopback is what
-# makes this port safe to serve
-# unauthenticated, so widening it is a deliberate act by the developer, never a
-# launch-script default. Widened, the engine asks every caller for the local
-# token (ADR 0155), which a browser cannot present.
-#
-# e2e pins loopback instead of deferring, because both suites address the engine
-# as `localhost` and must not inherit a developer's tailnet bind.
-# LUCIDOS_BIND_ADDR rather than LUCIDOS_BIND_LOOPBACK, because the latter
-# doubles as the `behind_gateway` signal. That signal moves the API base URL
-# handed to subprocesses (api/actor.rs) and suppresses the lucidos.toml port pin
-# (engine_impl/construction.rs). LUCIDOS_BIND_ADDR outranks LUCIDOS_BIND_ALL and
-# network.toml alike (crates/lucidos-core/src/net_config.rs), and carries no
-# second meaning.
-apply_dev_engine_bind() {
-    if [ "${SCRIPT_NAME:-}" = "e2e" ]; then
-        export LUCIDOS_BIND_ADDR=127.0.0.1
-        return 0
-    fi
-    # Set nothing. The engine resolves its own bind: an explicit LUCIDOS_BIND_*
-    # from the developer's shell, else ~/.lucidos/network.toml, else loopback.
-    return 0
-}
-
-# Bind for the dev gateway (start_gateway). Same rule, gateway-scoped var.
+# Bind for the dev gateway (start_gateway).
 apply_dev_gateway_bind() {
     if network_toml_exists; then
         unset LUCIDOS_GATEWAY_BIND_ALL  # gateway resolver reads network.toml
@@ -2281,9 +2256,9 @@ apply_dev_gateway_bind() {
 # launch runs this one too.
 engine_health_scheme() { # <port>
     local port="$1" budget="${LUCIDOS_HEALTH_PROBE_TIMEOUT_S:-2}"
-    if curl -sk --max-time "$budget" "https://localhost:$port/api/v1/health" >/dev/null 2>&1; then
+    if curl -fsk --max-time "$budget" "https://localhost:$port/api/v1/health" >/dev/null 2>&1; then
         printf 'https'
-    elif curl -s --max-time "$budget" "http://localhost:$port/api/v1/health" >/dev/null 2>&1; then
+    elif curl -fs --max-time "$budget" "http://localhost:$port/api/v1/health" >/dev/null 2>&1; then
         printf 'http'
     fi
     return 0
@@ -2343,12 +2318,8 @@ engine_pid_of_this_launch() {
 # Reuses an existing healthy engine if one is already running for this workspace.
 # Sets ENGINE_PID.
 start_engine() {
-    # Direct-front launch (legacy no-gateway dev, e2e): the engine IS
-    # the user-facing door on its own port. On loopback it serves every local
-    # caller without a credential, so it stays there unless the developer widens
-    # it deliberately. The gateway path does NOT use this function. It spawns
-    # engines itself with the right bind (see gateway stack.rs spawn_engine).
-    apply_dev_engine_bind
+    # Direct-front launch (legacy no-gateway dev, e2e): the engine IS the
+    # user-facing door on its own port, and it binds loopback (ADR 0826).
 
     # Adopt an engine already healthy on our port instead of spawning a second
     # one. The scheme is probed, never assumed (see engine_health_scheme).
@@ -2390,7 +2361,7 @@ start_engine() {
             echo "       It is healthy over $held_scheme, but no engine holds"
             echo "       $(engine_lock_path "$WORKSPACE"), so this launch cannot adopt it."
         else
-            echo "       and nothing answers /api/v1/health there on http or https."
+            echo "       /api/v1/health returned no successful response over HTTP or HTTPS."
         fi
         echo ""
         echo "  In the normal dev topology the gateway owns this port. Launch"
@@ -2448,22 +2419,25 @@ start_engine() {
     # Ready means the engine of THIS launch owns the workspace and answers. The
     # engine publishes engine.pid itself once it holds the owner lock, so until
     # then the file may still name a predecessor that is draining (ADR 0438).
-    # Polls five times a second, so a boot of a second or two is not rounded
-    # up to the next whole second. Prints one dot a second.
+    # TCP can connect before HTTP is ready. Bound each probe and keep the
+    # overall deadline independent of probe duration.
     echo -n "Waiting for engine"
-    local engine_ready="" tick
-    for tick in $(seq 1 450); do
+    local engine_ready="" deadline=$((SECONDS + 90)) next_dot=$((SECONDS + 1))
+    while [ "$SECONDS" -lt "$deadline" ]; do
         if ! kill -0 "$ENGINE_SUPERVISOR_PID" 2>/dev/null; then
             break
         fi
         ENGINE_PID="$(engine_pid_of_this_launch)"
         if [ -n "$ENGINE_PID" ] \
-            && curl -sk "$PROTO://localhost:$ENGINE_PORT/api/v1/health" >/dev/null 2>&1; then
+            && curl -fsk --max-time 1 "$PROTO://localhost:$ENGINE_PORT/api/v1/health" >/dev/null 2>&1; then
             echo " ready!"
             engine_ready="yes"
             break
         fi
-        [ $((tick % 5)) -ne 0 ] || echo -n "."
+        if [ "$SECONDS" -ge "$next_dot" ]; then
+            echo -n "."
+            next_dot=$((SECONDS + 1))
+        fi
         sleep 0.2
     done
 
@@ -2498,6 +2472,7 @@ start_engine() {
 # The gateway's app-data dir is machine-global (one gateway per machine), so it
 # is keyed off $HOME, not $WORKSPACE. `gateway_data_dir` lives in
 # storage_root.sh, beside the home it defaults under.
+dev_gateway_port() { echo "${LUCIDOS_DEV_GATEWAY_PORT:-$DEFAULT_DEV_GATEWAY_PORT}"; }
 gateway_pidfile()  { echo "$(gateway_data_dir)/gateway.pid"; }
 gateway_log()      { echo "$(gateway_data_dir)/gateway.log"; }
 
@@ -2597,25 +2572,105 @@ desktop_window_url() { # <gateway_mode> <proto> <gateway_port> <ws_id> <engine_p
 # left out, so a re-adopt keeps what the picker set, and a new entry is named
 # after its directory with autostart off.
 #
-# A refusal fails the launch and quotes the gateway. Carrying on would leave a
-# window on a route the gateway does not know.
+# The gateway owns the port it spawns this workspace's engine on, and the launch
+# only proposes one. The gateway may start the engine on its registered port at
+# any time before this adopt: a boot autostart after `-b`, or a lazy start from
+# an open tab. It then refuses to move the running engine. The launch adopts
+# that engine and its port (ADR 0219), so the two always agree. A launch that
+# finds the engine stopped moves it.
+#
+# Any other refusal fails the launch and quotes the gateway. Carrying on would
+# leave a window on a route the gateway does not know.
 adopt_into_gateway() { # [base-url]
-    local base="${1:-$(loopback_origin "$GATEWAY_PORT")}" body response code
-    body="$(python3 -c 'import json, sys; print(json.dumps({"dir": sys.argv[1], "port": int(sys.argv[2])}))' \
-        "$WORKSPACE" "$ENGINE_PORT")"
-    response="$(gateway_curl -s --max-time 10 -w '\n%{http_code}' -X POST \
-        -H 'content-type: application/json' --data "$body" \
-        "$base/~/api/v1/control/workspaces/adopt" 2>/dev/null || true)"
-    code="${response##*$'\n'}"
-    response="${response%$'\n'*}"
-    if [ "$code" != 200 ]; then
-        echo "ERROR: the gateway at $base did not register $WORKSPACE (HTTP ${code:-no answer})." >&2
-        [ -z "$response" ] || echo "       It said: $response" >&2
+    local base="${1:-$(loopback_origin "$GATEWAY_PORT")}" registered
+    if ! post_adopt "$base" "$ENGINE_PORT" && [ "$ADOPT_CODE" = 409 ] \
+        && registered="$(gateway_engine_port_to_follow "$base")"; then
+        echo "[ports] the gateway already runs this workspace's engine on port $registered, so this launch adopts it instead of port $ENGINE_PORT (ADR 0219). A launch that finds it stopped moves it." >&2
+        use_engine_port "$registered"
+        post_adopt "$base" "$ENGINE_PORT" || true
+    fi
+    if [ -z "$GATEWAY_WS_ID" ]; then
+        echo "ERROR: the gateway at $base did not register $WORKSPACE (HTTP ${ADOPT_CODE:-no answer})." >&2
+        [ -z "$ADOPT_RESPONSE" ] || echo "       It said: $ADOPT_RESPONSE" >&2
         return 1
     fi
-    GATEWAY_WS_ID="$(printf '%s' "$response" \
-        | python3 -c 'import json, sys; print(json.load(sys.stdin)["workspace"]["id"])')" || return 1
     echo "Gateway: workspace '$GATEWAY_WS_ID' → engine :$ENGINE_PORT, database $(workspace_database_name), gateway at $base"
+}
+
+# How long a launch waits for an engine the gateway is booting, in probes one
+# second apart. wait_for_workspace_health shares it.
+GATEWAY_ENGINE_BOOT_PROBES=90
+# How many probes a launch waits for the gateway to list a stack it is starting.
+GATEWAY_STACK_LISTING_PROBES=5
+
+# Print the gateway's registered port for this workspace once its engine answers
+# there for this workspace. Fails when the gateway runs no engine for it.
+#
+# A booting engine refuses connections, so the probe repeats while the gateway
+# lists the engine as booting. A start the gateway has not listed yet shows as
+# not started, so a short grace covers it.
+gateway_engine_port_to_follow() { # <base>
+    local probe=0 registered health
+    while [ "$probe" -lt "$GATEWAY_ENGINE_BOOT_PROBES" ]; do
+        read -r registered health <<<"$(gateway_listed_engine "$1")"
+        [ -n "$registered" ] && [ "$registered" != "$ENGINE_PORT" ] || return 1
+        if engine_on_port_serves_workspace "$registered" "$WORKSPACE"; then
+            echo "$registered"
+            return 0
+        fi
+        case "$health" in
+            booting | restoring | healthy) ;;
+            *) [ "$probe" -lt "$GATEWAY_STACK_LISTING_PROBES" ] || return 1 ;;
+        esac
+        probe=$((probe + 1))
+        sleep 1
+    done
+    return 1
+}
+
+# POST the adopt of this workspace at <port> to the gateway at <base>. Sets
+# ADOPT_CODE and ADOPT_RESPONSE, and GATEWAY_WS_ID only on success.
+post_adopt() { # <base> <port>
+    local body response
+    GATEWAY_WS_ID=""
+    body="$(python3 -c 'import json, sys; print(json.dumps({"dir": sys.argv[1], "port": int(sys.argv[2])}))' \
+        "$WORKSPACE" "$2")"
+    response="$(gateway_curl -s --max-time 10 -w '\n%{http_code}' -X POST \
+        -H 'content-type: application/json' --data "$body" \
+        "$1/~/api/v1/control/workspaces/adopt" 2>/dev/null || true)"
+    ADOPT_CODE="${response##*$'\n'}"
+    ADOPT_RESPONSE="${response%$'\n'*}"
+    [ "$ADOPT_CODE" = 200 ] || return 1
+    GATEWAY_WS_ID="$(printf '%s' "$ADOPT_RESPONSE" \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["workspace"]["id"])' 2>/dev/null)" || true
+    [ -n "$GATEWAY_WS_ID" ]
+}
+
+# The port and health the gateway at <base> lists for this workspace. Nothing
+# when no gateway answers or it does not know the workspace.
+gateway_listed_engine() { # <base>
+    gateway_curl -fs --max-time 5 "$1/~/api/v1/control/workspaces" 2>/dev/null \
+        | python3 -c '
+import json, os, sys
+want = os.path.realpath(sys.argv[1])
+try:
+    workspaces = json.load(sys.stdin)["workspaces"]
+except (ValueError, KeyError, TypeError):
+    sys.exit(0)
+for ws in workspaces:
+    if os.path.realpath(ws.get("path", "")) == want:
+        print(ws["port"], ws.get("health", ""))
+        break
+' "$WORKSPACE" 2>/dev/null || true
+}
+
+# Make <port> this launch's engine port, in the environment and the ports file.
+use_engine_port() { # <port>
+    ENGINE_PORT="$1"
+    VITE_PORT="$1"
+    API_PORT="$1"
+    export API_PORT VITE_PORT
+    ports_file_set "$WORKSPACE/.lucidos/ports" "API_PORT=$1" "VITE_PORT=$1"
 }
 
 # Wait for /<slug>/api/v1/health — the engine the gateway spawned.
@@ -2626,10 +2681,10 @@ adopt_into_gateway() { # [base-url]
 # workspace could be reached, which is the whole thing it is here to find out.
 #
 # `gateway_curl`, because the gateway gates every workspace path, health
-# included. A bare curl gets 401 on a healthy engine and waits out all 90 ticks.
+# included. A bare curl gets 401 on a healthy engine and waits out every tick.
 wait_for_workspace_health() {
     echo -n "Waiting for workspace '$GATEWAY_WS_ID' engine"
-    for _ in $(seq 1 90); do
+    for _ in $(seq 1 "$GATEWAY_ENGINE_BOOT_PROBES"); do
         if gateway_curl -fs "$(loopback_origin "$GATEWAY_PORT")/$GATEWAY_WS_ID/api/v1/health" >/dev/null 2>&1; then
             echo " ready!"; return 0
         fi
@@ -2717,13 +2772,10 @@ start_gateway() {
     LUCIDOS_GATEWAY_PG_CONTAINER="$(shared_pg_container)"
     export LUCIDOS_GATEWAY_PG_CONTAINER
     export LUCIDOS_ENGINE_BIN="$ENGINE_BIN"
-    # Nothing sets LUCIDOS_GATEWAY_ENGINE_LOOPBACK here, so the gateway spawns
-    # loopback-only engines in dev exactly as it does packaged. That is the
-    # point: the gateway authenticates every network caller (ADR 0094), and a
-    # network-bound engine port is a way past it. Reaching a workspace from
-    # another device goes through the gateway now, at
-    # `https://<host>:$GATEWAY_PORT/<slug>/`, and pairs. The variable is still
-    # read, so a deployment that needs the old topology can set it to 0.
+    # The gateway spawns loopback-only engines in dev exactly as it does
+    # packaged (ADR 0826). It authenticates every network caller (ADR 0094),
+    # so another device reaches a workspace through it, at
+    # `https://<host>:$GATEWAY_PORT/<slug>/`, and pairs.
     #
     # The gateway itself binds all interfaces in dev, which is now the only
     # network door. It defaults to loopback-only (the packaged security posture;

@@ -1,13 +1,3 @@
-//! Unit tests for the agent's own subscription surface.
-//!
-//! The pure seams are here: what a subscription looks like to the agent, how
-//! the list reads, which `wait_id` / `on` / `all` combinations are legal, and
-//! which subscriptions an `on` stop addresses. The
-//! engine-level halves (thread scoping and the `AgentStandDown` cause) need a
-//! real engine and a real bus, so they live in the e2e-api suite
-//! (`crates/lucidos-e2e/tests/api_support/event_wait_test.rs`), which drives
-//! the same two routes the CLI calls.
-
 use super::*;
 use crate::core::event_subscription::EventSubscription;
 use crate::engine::event_wait::LiveWaits;
@@ -20,10 +10,6 @@ fn sub(event_type: &str, condition: Option<serde_json::Value>) -> EventSubscript
     }
 }
 
-/// A live subscription positioned relative to an explicit `now`, so the age
-/// assertions below are exact rather than a race with the clock: building the
-/// wait and rendering it a microsecond later would floor a 3600s deadline to
-/// 59m.
 fn wait_at(
     now: DateTime<Utc>,
     secs_ago: i64,
@@ -43,10 +29,6 @@ fn wait_at(
     }
 }
 
-// ── the view ────────────────────────────────────────────────────────
-
-/// Every field the agent was asked for and could not answer: which one, what
-/// it watches, why, and both ages.
 #[test]
 fn a_view_carries_what_the_agent_is_asked_about() {
     let now = Utc::now();
@@ -63,9 +45,6 @@ fn a_view_carries_what_the_agent_is_asked_about() {
 
     assert_eq!(view.wait_id, w.wait_id);
     assert_eq!(view.reason, "waiting for the release build to finish");
-    // The condition is not hidden: a subscription that watches a slice of an
-    // event type behaves differently from one that watches all of it, and the
-    // agent has to be able to tell them apart when deciding to re-subscribe.
     assert_eq!(
         view.subscription,
         "ChangeProposed where {\"file_count\":{\"$gt\":0}}"
@@ -74,8 +53,6 @@ fn a_view_carries_what_the_agent_is_asked_about() {
     assert_eq!(view.expires_in, "1h 0m");
 }
 
-/// The two ages are spelled out beside the timestamps because a model is worst
-/// at exactly the arithmetic that decides the answer.
 #[test]
 fn a_span_reads_at_the_granularity_that_decides_something() {
     assert_eq!(humanize_span(Duration::seconds(0)), "0s");
@@ -87,10 +64,6 @@ fn a_span_reads_at_the_granularity_that_decides_something() {
     assert_eq!(humanize_span(Duration::hours(27)), "1d 3h");
 }
 
-/// An overdue deadline reads as `0s`, not as a minus sign the model has to
-/// interpret. It is a real state: the sweep resolves an expiry up to ten
-/// seconds late, so a subscription can genuinely be past its deadline and still
-/// live.
 #[test]
 fn an_overdue_deadline_never_reads_as_negative() {
     assert_eq!(humanize_span(Duration::seconds(-5)), "0s");
@@ -99,11 +72,6 @@ fn an_overdue_deadline_never_reads_as_negative() {
     assert_eq!(EventWaitView::of(&w, now).expires_in, "0s");
 }
 
-// ── the list text ───────────────────────────────────────────────────
-
-/// The empty answer is the one the whole tool exists for. A thread that
-/// believes it is watching and is not is the reported bug, so "none" has to say
-/// what that means rather than just being empty.
 #[test]
 fn an_empty_list_says_nothing_will_reopen_the_thread() {
     let text = render_event_wait_list(&[]);
@@ -141,15 +109,10 @@ fn the_list_names_each_subscription_its_reason_and_both_ages() {
         "{text}"
     );
     assert!(text.contains("armed 1m ago, times out in 1h 0m"), "{text}");
-    // "Each re-opens it once, then is spent" is the fact a re-arm decision turns
-    // on, and the reason a live list is not the same as a standing watch.
     assert!(text.contains("then is spent"), "{text}");
-    // The read hands off to the cancel, including how to stop all of them.
     assert!(text.contains("cancel_event_wait"), "{text}");
     assert!(text.contains("all=true"), "{text}");
 }
-
-// ── the cancel arguments ────────────────────────────────────────────
 
 #[test]
 fn a_cancel_names_one_subscription_an_event_type_or_all_of_them() {
@@ -168,9 +131,6 @@ fn a_cancel_names_one_subscription_an_event_type_or_all_of_them() {
     );
 }
 
-/// No silent default is right for a destructive verb: `all` would stop four
-/// subscriptions when the agent meant one, and a no-op would report success for
-/// nothing.
 #[test]
 fn a_cancel_with_no_target_is_refused_rather_than_defaulted() {
     let err = resolve_cancel_target(None, None, false).unwrap_err();
@@ -178,12 +138,9 @@ fn a_cancel_with_no_target_is_refused_rather_than_defaulted() {
     assert!(err.contains("wait_id"), "{err}");
     assert!(err.contains("on"), "{err}");
     assert!(err.contains("all"), "{err}");
-    // Actionable: it says where to get the id.
     assert!(err.contains("list_event_waits"), "{err}");
 }
 
-/// Every pair, and the triple. They address different sets, so more than one is
-/// a caller that has not decided which set it means.
 #[test]
 fn a_cancel_naming_several_targets_is_refused_as_ambiguous() {
     let id = Uuid::new_v4();
@@ -198,26 +155,16 @@ fn a_cancel_naming_several_targets_is_refused_as_ambiguous() {
     }
 }
 
-/// A whitespace-only `on` is the caller's typo, not an event type nothing is
-/// watching. Reading it as present would refuse with "nothing is watching for
-/// ` `", which reads as a fact about the thread rather than about the call.
 #[test]
 fn a_blank_on_is_absent_rather_than_an_event_type() {
     let err = resolve_cancel_target(None, Some("   "), false).unwrap_err();
     assert!(err.contains("list_event_waits"), "{err}");
-    // And a padded one still names the event type it meant.
     assert_eq!(
         resolve_cancel_target(None, Some("  E2ELockReleased "), false).unwrap(),
         CancelTarget::On("E2ELockReleased".into())
     );
 }
 
-// ── which subscriptions an `on` stop addresses ──────────────────────
-
-/// The name only, ignoring any `condition`. "I no longer need to be told about
-/// X" means every watch that could fire on an X, whatever slice of it each one
-/// asked for: a thread holding a filtered and an unfiltered watch on the same
-/// event would otherwise be left with the filtered one still armed.
 #[test]
 fn an_on_stop_addresses_every_watch_for_that_event_whatever_it_filters() {
     let now = Utc::now();
@@ -240,31 +187,17 @@ fn an_on_stop_addresses_every_watch_for_that_event_whatever_it_filters() {
     assert!(filtered.watches("E2ELockReleased"));
     assert!(!unrelated.watches("E2ELockReleased"));
 
-    // A wait watching SEVERAL event types answers yes to each, so a stand-down
-    // by one of its names ends the whole thing. Intended, and the sharpest
-    // edge on this verb: a wait is one rendezvous with several triggers, spent
-    // by the first match, not several watches sharing a row, so there is no
-    // `ReleasePublished` leg left to deliver once the other is gone. The
-    // alternative is replacing it with a subscription the caller never armed,
-    // and nothing in this family mutates a wait (ADR 0059).
     assert!(among_several.watches("E2ELockReleased"));
     assert!(among_several.watches("ReleasePublished"));
-    // What makes that honest rather than silent: the report names every type it
-    // ended, so the caller reads that the other leg went with it.
     assert_eq!(
         describe_subscriptions(&among_several.on),
         "ReleasePublished or E2ELockReleased"
     );
-    // Exact, not a prefix or a case-fold: event types are exact names
-    // everywhere else, and a loose match here would end a watch nobody named.
     assert!(!unfiltered.watches("E2ELock"));
     assert!(!unfiltered.watches("e2elockreleased"));
     assert!(!unfiltered.watches("E2ELockAcquired"));
 }
 
-/// The success sentence says what is now true AND what it deliberately left
-/// alone, because an agent that reads only the first clause tells the user it
-/// stood everything down.
 #[test]
 fn an_on_stop_counts_the_watches_it_left_standing() {
     let none_left = on_stop_settled("E2ELockReleased", 0);
@@ -279,11 +212,6 @@ fn an_on_stop_counts_the_watches_it_left_standing() {
         .contains("3 other subscription(s) on this thread are still live"));
 }
 
-// ── thread scoping ──────────────────────────────────────────────────
-
-/// The scoping the whole surface rests on: neither verb takes a thread id, and
-/// the cancel re-checks membership under the cache's own lock, so a `wait_id`
-/// lifted from another thread resolves nothing.
 #[tokio::test]
 async fn a_wait_id_from_another_thread_cannot_be_taken() {
     let waits = LiveWaits::new();
@@ -312,8 +240,6 @@ async fn a_wait_id_from_another_thread_cannot_be_taken() {
         .is_some());
 }
 
-/// The list is scoped the same way, and newest first so a thread that
-/// re-subscribed reads its current watch at the top.
 #[tokio::test]
 async fn the_list_is_per_thread_and_newest_first() {
     let waits = LiveWaits::new();
@@ -338,8 +264,6 @@ async fn the_list_is_per_thread_and_newest_first() {
     assert_eq!(names, vec!["Newer", "Older"]);
 }
 
-// ── stopping several of them ────────────────────────────────────────
-
 fn outcome_text(o: CancelEventWaitOutcome) -> (bool, String) {
     match o {
         CancelEventWaitOutcome::Stopped(t) => (true, t),
@@ -347,7 +271,6 @@ fn outcome_text(o: CancelEventWaitOutcome) -> (bool, String) {
     }
 }
 
-/// The `all` scope's own settled sentence, as `cancel_all_for_agent` passes it.
 const ALL_SETTLED: &str = "Nothing is subscribed on this thread any more.";
 
 #[test]
@@ -363,9 +286,6 @@ fn stopping_all_of_them_reports_success_only_when_nothing_is_left() {
     assert!(text.contains("Nothing is subscribed"), "{text}");
 }
 
-/// The success case is the only thing the two scopes say differently, so an
-/// `on` stop reports what it stopped and then its own closing sentence, never
-/// `all`'s claim that the thread is now watching nothing.
 #[test]
 fn stopping_by_event_type_never_claims_the_thread_is_watching_nothing() {
     let (ok, text) = outcome_text(stop_outcome(
@@ -385,10 +305,6 @@ fn stopping_by_event_type_never_claims_the_thread_is_watching_nothing() {
     assert!(text.contains("2 other subscription(s)"), "{text}");
 }
 
-/// **A partial stop is a failure.** An `all` stop is one emit per subscription,
-/// so one can fail while the rest land, and a failed one is re-armed and will
-/// still re-open the thread. Reporting "nothing is subscribed any more" there is
-/// the exact lie this whole surface exists to stop the agent telling.
 #[test]
 fn a_partial_stop_is_refused_and_names_what_is_still_running() {
     let (ok, text) = outcome_text(stop_outcome(
@@ -399,8 +315,6 @@ fn a_partial_stop_is_refused_and_names_what_is_still_running() {
     assert!(!ok, "a subscription that is still live is not a success");
     assert!(text.starts_with("Error:"), "{text}");
     assert!(text.contains("stopped 2 of 3"), "{text}");
-    // Names the survivor, so the agent can tell the user which watch is still
-    // running rather than which ones it managed to stop.
     assert!(text.contains("is still live"), "{text}");
     assert!(text.contains("B"), "{text}");
 }
@@ -420,8 +334,6 @@ fn a_total_failure_says_every_subscription_is_still_running() {
     );
 }
 
-/// Plural agreement, because the sentence is read by a model that will repeat
-/// it to a person.
 #[test]
 fn a_partial_stop_agrees_with_how_many_survived() {
     let (_, one) = outcome_text(stop_outcome(

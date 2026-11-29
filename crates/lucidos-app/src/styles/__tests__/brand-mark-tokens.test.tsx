@@ -9,7 +9,7 @@ import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { LucidosMark } from '../../components/shared/LucidosMark';
-import { CodexIcon } from '../../components/shared/icons';
+import { CodexIcon, PiIcon } from '../../components/shared/icons';
 import { cssRules, styleSheetPaths } from './css-rule-helpers';
 
 const here: string = dirname(fileURLToPath(import.meta.url));
@@ -194,5 +194,35 @@ describe('default agent mark contrast', () => {
         expect((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), `${mark} on ${surface}`).toBeGreaterThanOrEqual(3);
       }
     }
+  });
+});
+
+describe('the Pi mark', () => {
+  it('uses three separate brand tokens and one override for all parts', () => {
+    const host = document.createElement('div');
+    render(<PiIcon />, host);
+    expect([...host.querySelectorAll('path')].map(path => path.getAttribute('fill'))).toEqual([
+      'var(--pi-mark, var(--pi-brand-coral))',
+      'var(--pi-mark, var(--pi-brand-blue))',
+      'var(--pi-mark, var(--pi-brand-gold))',
+    ]);
+    const rules = cssRules(readFileSync(resolve(styles, 'components.css'), 'utf-8'));
+    for (const mode of ['theme', 'muted']) {
+      expect(rules.find(rule => rule.selector === `:root[data-agent-icon-colors="${mode}"] .pi-icon`)?.props.get('--pi-mark'))
+        .toBe(`var(--agent-icon-${mode})`);
+    }
+  });
+
+  it('reads its brand colours from :root, so the icon pins none against a value set above it', () => {
+    const base = cssRules(readFileSync(resolve(styles, 'global/base.css'), 'utf-8'));
+    const rootToken = (name: string) =>
+      base.find(rule => rule.selector === ':root' && rule.atRules === '' && rule.props.has(name))?.props.get(name);
+    expect(rootToken('--pi-brand-coral')).toBe('#f58e81');
+    expect(rootToken('--pi-brand-blue')).toBe('#4896bb');
+    expect(rootToken('--pi-brand-gold')).toBe('#efb750');
+
+    const icon = cssRules(readFileSync(resolve(styles, 'components.css'), 'utf-8'))
+      .filter(rule => rule.selector === '.pi-icon');
+    expect(icon.flatMap(rule => [...rule.props.keys()])).toEqual(['--pi-mark']);
   });
 });

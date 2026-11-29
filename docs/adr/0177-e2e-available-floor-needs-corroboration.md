@@ -4,6 +4,8 @@
   [ADR 0176](0176-available-floor-measures-sustained-scarcity.md))
 - **Date**: 2026-09-09
 
+The standalone swap stop is superseded by [ADR 0839](0839-e2e-swap-growth.md).
+
 ## Context
 
 ADR 0176 gave the available floor a sustain rule. The floor kept stopping

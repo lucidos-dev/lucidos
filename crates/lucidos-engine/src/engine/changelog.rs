@@ -1,4 +1,4 @@
-//! The user-facing changelog, served to the *What's New* panel (Settings >
+//! INVARIANT: The user-facing changelog, served to the *What's New* panel (Settings >
 //! System).
 //!
 //! **The panel answers "what is NEW", so this cannot answer only "what shipped
@@ -37,61 +37,30 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-/// The repo-root `CHANGELOG.md` as of this build. The offline floor.
 const CHANGELOG_MD: &str = include_str!("../../../../CHANGELOG.md");
 
-/// The marker opening a release section. The version digit is checked
-/// separately, so this alone does not identify a header.
 const RELEASE_HEADING_PREFIX: &str = "## v";
 
-/// The published changelog: the public mirror's `main`, which every release
-/// commits this exact file to. The raw host serves the file itself rather than a
-/// page about it, so the same parser reads it.
-///
-/// The hardcoded `https` is correct here and is NOT the thing
-/// `.claude/rules/rust.md` § "never hardcode http/https" forbids. That rule
-/// governs a hop to a co-located Lucidos process, whose scheme follows our own
-/// TLS config. This is a public origin that serves one scheme.
 const PUBLISHED_CHANGELOG_URL: &str =
     "https://raw.githubusercontent.com/lucidos-dev/lucidos/main/CHANGELOG.md";
 
-/// How long the panel may wait on the network before falling through. The user
-/// is watching a skeleton for the whole of it, so it is short.
 const PUBLISHED_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Refuse a body larger than this. The real file is a few hundred kilobytes, and
+/// INVARIANT: Refuse a body larger than this. The real file is a few hundred kilobytes, and
 /// nothing downstream bounds what a wrong origin could hand us.
 const PUBLISHED_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// How long a fetched changelog stands. Releases land days apart and the panel
-/// is not a release monitor, so this is generous.
 const PUBLISHED_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// How long a FAILED fetch stands. Short enough that a laptop opened on a plane
-/// picks the published list up once it lands. Long enough that a dead network is
-/// not re-dialled on every open.
 const PUBLISHED_FAILURE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// One published release, as the What's New panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChangelogRelease {
-    /// The version with no leading `v`, e.g. `0.26.3`. Compared against
-    /// the engine build identity's release client-side to mark the running release.
     pub version: String,
-    /// The release date as written in the heading, or `None` when the heading
-    /// carries only a version.
     pub date: Option<String>,
-    /// The section body as RAW MARKDOWN, heading excluded, with surrounding
-    /// blank lines trimmed. Raw rather than HTML per `.claude/rules/rust.md`:
-    /// the frontend converts.
     pub notes: String,
 }
 
-/// Every release the panel should show, newest first (the file's own order).
-///
-/// Reads the checkout fresh, and asks the network at most once per cache
-/// window. So a release that landed after this binary was built still appears.
-/// See the module docs for the ordering and for what makes it safe.
 pub async fn changelog_releases() -> Vec<ChangelogRelease> {
     let baked = parse_changelog(CHANGELOG_MD);
     let checkout = checkout_changelog().map(|src| parse_changelog(&src));
@@ -99,7 +68,7 @@ pub async fn changelog_releases() -> Vec<ChangelogRelease> {
     select_releases(published, checkout, baked, crate::build_identity().release)
 }
 
-/// The first candidate that still knows `running`, else `baked`.
+/// INVARIANT: The first candidate that still knows `running`, else `baked`.
 ///
 /// Pure, and the whole of the trust rule. "Still knows the release you are
 /// running" is a single check that rejects every way a candidate can be wrong:
@@ -134,25 +103,17 @@ fn select_releases(
     chosen
 }
 
-/// The checkout's `CHANGELOG.md`, or `None` on an install without one.
-///
-/// Read per call rather than cached, the same shape `read_engine_version` in
-/// `api/history.rs` uses, so a pulled release shows up with no engine restart.
 fn checkout_changelog() -> Option<String> {
     let path = crate::paths::repo_root().ok()?.join("CHANGELOG.md");
     std::fs::read_to_string(path).ok()
 }
 
-/// A fetched changelog and when it was fetched. `releases` is `None` for a
-/// failure, which is cached too: see [`PUBLISHED_FAILURE_CACHE_TTL`].
 struct CachedPublished {
     at: Instant,
     releases: Option<Vec<ChangelogRelease>>,
 }
 
 impl CachedPublished {
-    /// A failure expires sooner than a success. A laptop that opened the panel
-    /// offline is then not stuck with that answer for the rest of the day.
     fn is_fresh(&self) -> bool {
         let ttl = if self.releases.is_some() {
             PUBLISHED_CACHE_TTL
@@ -168,7 +129,7 @@ fn published_cache() -> &'static Mutex<Option<CachedPublished>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// The published releases, from the cache when it is fresh and from the network
+/// INVARIANT: The published releases, from the cache when it is fresh and from the network
 /// otherwise. `None` means the fetch did not produce a usable changelog.
 ///
 /// **The lock covers the fetch, deliberately.** It is what makes a cache miss
@@ -192,7 +153,7 @@ async fn published_releases() -> Option<Vec<ChangelogRelease>> {
     releases
 }
 
-/// GET the published changelog. `None` on any failure, having logged it.
+/// INVARIANT: GET the published changelog. `None` on any failure, having logged it.
 ///
 /// Best-effort telemetry's sibling: this enriches a panel that renders
 /// completely without it, so it logs a failure rather than surfacing one. The
@@ -237,7 +198,7 @@ async fn fetch_published_changelog() -> Option<String> {
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            // A truncated body still parses, and its newest releases are intact,
+            // INVARIANT: A truncated body still parses, and its newest releases are intact,
             // so nothing downstream would notice the missing tail. Refuse here.
             Err(e) => {
                 crate::log_legacy!("[Changelog] download failed part-way through: {e}");
@@ -254,24 +215,10 @@ async fn fetch_published_changelog() -> Option<String> {
     }
 }
 
-/// Split a changelog into its release sections.
-///
-/// **Separator-blind by construction.** The headings are written
-/// `## v0.26.3 <separator> 2026-08-11`, and the separator in this repo's file is
-/// an em dash. Nothing here depends on that. The date is not matched against a
-/// separator at all: it is whatever remains once the leading non-alphanumeric
-/// run is dropped. That tolerates an em dash, an en dash, a hyphen, a comma or
-/// nothing, the same posture `release_notes_extract_section`
-/// (scripts/lib/release_notes.sh) takes.
-///
-/// A heading counts as a release only when a DIGIT follows `## v`, so a prose
-/// heading such as `## various notes` stays body text instead of becoming a
-/// release named `arious`.
 fn parse_changelog(src: &str) -> Vec<ChangelogRelease> {
     let mut releases: Vec<ChangelogRelease> = Vec::new();
     let mut body = String::new();
 
-    // Close the section under construction, if any, moving `body` into it.
     fn flush(releases: &mut [ChangelogRelease], body: &mut String) {
         if let Some(last) = releases.last_mut() {
             last.notes = body.trim().to_string();
@@ -289,8 +236,6 @@ fn parse_changelog(src: &str) -> Vec<ChangelogRelease> {
                     notes: String::new(),
                 });
             }
-            // Everything before the first heading (the document's own `#
-            // Changelog` title) has no section to belong to and is dropped.
             None if releases.is_empty() => {}
             None => {
                 body.push_str(line);
@@ -302,20 +247,11 @@ fn parse_changelog(src: &str) -> Vec<ChangelogRelease> {
     releases
 }
 
-/// The version and optional date of a release heading, or `None` when `line` is
-/// not one. Pure, and the whole of the format's definition.
 fn parse_release_heading(line: &str) -> Option<(String, Option<String>)> {
     let rest = line.strip_prefix(RELEASE_HEADING_PREFIX)?;
-    // A digit is what separates `## v0.26.3` from a prose heading opening with
-    // the same three characters.
     if !rest.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    // `splitn` rather than measuring the version and slicing the remainder by
-    // its byte length: `.claude/rules/rust.md` bans byte-index slicing outright,
-    // and while a whitespace-delimited prefix does land on a char boundary, a
-    // form with no index at all cannot be got wrong by the next person to touch
-    // it. The date half is absent for a heading that is only a version.
     let mut parts = rest.splitn(2, char::is_whitespace);
     let version = parts.next()?;
     let date = parts
@@ -333,12 +269,8 @@ fn parse_release_heading(line: &str) -> Option<(String, Option<String>)> {
 mod tests {
     use super::*;
 
-    /// The em dash this repo's changelog separates version from date with,
-    /// written as an escape so this file stays clean under
-    /// `.claude/rules/em-dashes.md`.
     const EM_DASH: char = '\u{2014}';
 
-    /// A stand-in release, so a selection test says only what it is about.
     fn release(version: &str) -> ChangelogRelease {
         ChangelogRelease {
             version: version.to_string(),
@@ -386,16 +318,12 @@ mod tests {
         assert_eq!(versions(&chosen), ["1.5.0", "1.0.0"]);
     }
 
-    /// The offline floor: an install with no checkout and no network still shows
-    /// its own history, which is the whole reason the baked copy stays.
     #[test]
     fn the_baked_copy_answers_when_no_other_source_exists() {
         let chosen = select_releases(None, None, vec![release("1.0.0")], "1.0.0");
         assert_eq!(versions(&chosen), ["1.0.0"]);
     }
 
-    /// A checkout parked on an old branch. Preferring it would delete releases
-    /// from the panel, the running one included, and say nothing about why.
     #[test]
     fn a_candidate_that_has_forgotten_the_running_release_is_refused() {
         let chosen = select_releases(
@@ -414,8 +342,6 @@ mod tests {
         }
     }
 
-    /// The published copy is frozen at its release, so a heading dated on
-    /// `main` afterwards would stay blank in the panel until the next release.
     #[test]
     fn a_date_the_chosen_copy_lacks_is_filled_from_another_copy() {
         let chosen = select_releases(
@@ -428,7 +354,6 @@ mod tests {
         assert_eq!(chosen[1].date.as_deref(), Some("2026-01-01"));
     }
 
-    /// Only a blank is filled. The chosen copy's own date stands.
     #[test]
     fn a_date_the_chosen_copy_has_is_never_overwritten() {
         let chosen = select_releases(
@@ -440,8 +365,6 @@ mod tests {
         assert_eq!(chosen[0].date.as_deref(), Some("2026-01-02"));
     }
 
-    /// What a captive portal or a soft-404 answers with. It parses to no
-    /// releases, so the same rule that catches an old branch catches it.
     #[test]
     fn html_from_a_wrong_origin_is_refused_by_the_same_rule() {
         let html = parse_changelog("<!DOCTYPE html>\n<html><body>nope</body></html>\n");
@@ -453,8 +376,6 @@ mod tests {
     #[test]
     fn the_baked_changelog_parses_into_every_section_it_contains() {
         let releases = parse_changelog(CHANGELOG_MD);
-        // Counted independently of the parser, so a parser that silently
-        // dropped sections could not agree with itself.
         let headings = CHANGELOG_MD
             .lines()
             .filter(|l| {
@@ -484,12 +405,6 @@ mod tests {
         }
     }
 
-    /// The panel marks "you are running this" by matching `LUCIDOS_RELEASE`
-    /// against a version in this list, so a format drift that stopped them
-    /// matching would leave nothing marked and say nothing about why.
-    ///
-    /// It is also what [`select_releases`] trusts a fresher candidate on, so a
-    /// drift here would silently pin every install to its baked copy.
     #[test]
     fn the_newest_baked_release_is_the_one_this_binary_reports_running() {
         let releases = parse_changelog(CHANGELOG_MD);
@@ -525,7 +440,6 @@ mod tests {
         assert_eq!(releases.len(), 2);
         assert_eq!(releases[0].notes, "### Added\n\n- new thing");
         assert_eq!(releases[1].notes, "- old thing");
-        // The document title precedes every section and belongs to none.
         assert!(!releases[0].notes.contains("# Changelog"));
     }
 

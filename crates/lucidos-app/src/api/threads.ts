@@ -1,3 +1,4 @@
+import type { CodingAgent } from './types';
 import { API, ApiError, json, mutatingFetch, throwIfNotOk } from './client';
 import type { ThreadSection, ThreadInitiator, ThreadAggregate, EventWaitSummary, ThreadComposeState } from '../store/thread-events';
 import type { ThreadStatus } from '../generated/thread-lifecycle';
@@ -55,6 +56,7 @@ export interface ThreadSummary {
   summary_version: number;
   coding_agent_change_state: CodingAgentChangeState;
   coding_agent_is_external_repo: boolean;
+  coding_agent_integrated?: boolean;
   last_revived_at: string | null;
   parent_thread_id?: string | null;
   parent_thread_title?: string | null;
@@ -66,8 +68,8 @@ export interface ThreadSummary {
   cc_repo_name?: string | null;
   coding_agent_kind?: 'lucidos' | 'app' | 'external' | null;
   coding_agent_folder?: string | null;
-  coding_agent?: 'claude-code' | 'codex' | null;
-  coding_agents?: Array<'claude-code' | 'codex'>;
+  coding_agent?: CodingAgent | null;
+  coding_agents?: CodingAgent[];
   state: ThreadComposeState;
   compose_text: string;
   compose_images: string[];

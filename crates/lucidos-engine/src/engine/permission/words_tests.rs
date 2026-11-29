@@ -36,7 +36,6 @@ fn words_of(event: &ThreadEvent, meta: &EventMeta) -> Option<OwnerWords> {
     OwnerWords::from_event(Uuid::new_v4(), Uuid::new_v4(), 7, event, meta)
 }
 
-/// Only the caller's own transcript can answer a permission card.
 #[test]
 fn spoken_words_count_and_typed_messages_do_not() {
     assert!(words_of(&typed("yes, continue", Some(device())), &EventMeta::NONE).is_none());
@@ -47,8 +46,6 @@ fn spoken_words_count_and_typed_messages_do_not() {
     assert_eq!(said.text, "go ahead");
 }
 
-/// Words no person typed or said from a device count for nothing: an agent's
-/// message, a talker's relay of a call, an unattested caller and a blank row.
 #[test]
 fn words_from_no_person_count_for_nothing() {
     let mut by_agent = typed("yes", Some(device()));
@@ -104,7 +101,6 @@ fn option(id: &str, label: &str) -> QuestionOption {
     }
 }
 
-/// A request offering once, standing and a refusal, as `words` meets it.
 fn open_request() -> OpenRequest {
     let thread_id = Uuid::new_v4();
     OpenRequest {
@@ -157,8 +153,6 @@ fn answers(choice: &str, probability: f64) -> Answers {
     )
 }
 
-/// The question offers each option the request types, plus one that picks
-/// nothing. A lasting option says it needs words asking for that reach.
 #[test]
 fn the_question_offers_the_typed_options_and_none() {
     let questions = judgment_question(&open_request());
@@ -178,8 +172,6 @@ fn the_question_offers_the_typed_options_and_none() {
     assert!(!rubric("opt-0").contains(LASTING_NOTE));
 }
 
-/// Only a confident pick of a typed option picks it. An unsure pick, the
-/// no-pick answer, an untyped option and a missing answer pick nothing.
 #[test]
 fn only_a_confident_pick_of_a_typed_option_counts() {
     let open = open_request();
@@ -197,7 +189,6 @@ fn only_a_confident_pick_of_a_typed_option_counts() {
     assert_eq!(picked_option(&Answers::default(), &open), None);
 }
 
-/// A judge that answers the same every time, or fails.
 struct Stub(Option<Answers>);
 
 #[async_trait::async_trait]
@@ -218,7 +209,6 @@ impl JudgmentProvider for Stub {
     }
 }
 
-/// Raise a request on `thread` offering a once grant and a refusal.
 async fn raise(bus: &EventBus, thread: Uuid) -> String {
     let card = RequestCard {
         question: "Continue hardening?".into(),
@@ -257,7 +247,6 @@ async fn emit_words(bus: &EventBus, thread: Uuid, text: &str) -> OwnerWords {
     .await
 }
 
-/// Words answer only a request asked before them, and only while it is open.
 #[tokio::test]
 async fn words_answer_only_a_request_asked_before_them() {
     let (pool, db) = setup_test_db().await;
@@ -313,8 +302,6 @@ async fn words_answer_only_a_request_asked_before_them() {
     teardown_test_db(&db).await;
 }
 
-/// The judgment picks an option only when it is sure. A refusal of the
-/// words, an unsure answer and a failed call all pick nothing.
 #[tokio::test]
 async fn only_a_sure_judgment_picks() {
     let (pool, db) = setup_test_db().await;
@@ -349,7 +336,6 @@ async fn only_a_sure_judgment_picks() {
     teardown_test_db(&db).await;
 }
 
-/// A grant picked by words records which words picked it, as its receipt.
 #[tokio::test]
 async fn a_grant_by_words_records_its_receipt() {
     let (pool, db) = setup_test_db().await;
@@ -412,7 +398,6 @@ async fn emit_as(bus: &EventBus, thread: Uuid, event: ThreadEvent, meta: EventMe
     OwnerWords::from_event(thread, emitted.event_id, emitted.seq, &event, &meta).unwrap()
 }
 
-/// A tool-permission card offers every button to a caller's transcript.
 #[tokio::test]
 async fn only_spoken_words_reach_a_tool_permission_card() {
     let (pool, db) = setup_test_db().await;
@@ -488,7 +473,6 @@ async fn only_spoken_words_reach_a_tool_permission_card() {
     teardown_test_db(&db).await;
 }
 
-/// Spoken consent can pick only the scopes stamped on a secret-read card.
 #[tokio::test]
 async fn spoken_words_offer_no_grant_for_a_stamped_secret_read() {
     use crate::engine::thread_events::{GrantOffer, OfferWithheld};

@@ -1,46 +1,19 @@
-//! The disk monitor: watches free space on the workspace volume, sends the
-//! "Low disk space on your machine" notification, and wakes the cleanup
-//! worker when pressure worsens.
-//!
-//! It runs apart from the cleanup cycle on purpose. A full disk is what stalls
-//! Postgres, and the cleanup cycle waits on Postgres for every worktree. So
-//! this task never runs a query: it probes, decides and emits on its own tick.
-//! The one database write is the notification itself, bounded by
-//! [`ALERT_EMIT_TIMEOUT`]. The reasoning and the degraded behaviour are in
-//! `docs/adr/0302-the-disk-monitor-never-waits-on-the-database.md`. The wake
-//! is in memory (ADR 0311).
-
 use super::*;
 
-/// How often the monitor reads free disk. A `statvfs` call is cheap, and free
-/// space can fall from the soft threshold to zero in minutes.
 const DISK_MONITOR_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How far above the soft threshold free disk must recover before the
+/// INVARIANT: How far above the soft threshold free disk must recover before the
 /// alert re-arms. Without the band, a 60 s tick alerts each time free space
 /// jitters across the threshold.
 const REARM_MARGIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Longest wait for the notification to be recorded. On a stalled database the
+/// INVARIANT: Longest wait for the notification to be recorded. On a stalled database the
 /// emit gives up, and the next tick retries with a fresh reading. A stale
 /// number delivered late is the failure this bound prevents.
 const ALERT_EMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Threshold above which Lucidos's own worktree footprint is "meaningful"
-/// in the disk-low notification. Below this, the heads-up message tells the
-/// user the pressure is from their machine overall (other apps), not Lucidos,
-/// so the framing matches reality. 5 GB is roughly one CC session's `target/`
-/// after a Cargo build. Anything noticeably above "one fresh worktree" gets
-/// the cleanup-suggestion variant.
 pub const LARGE_FOOTPRINT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-/// Body for the soft-threshold heads-up.
-///
-/// The body frames the pressure around the user's machine, not Lucidos: the
-/// trigger is system-wide free space, and Lucidos's own footprint is usually a
-/// small slice of it. The two branches differ in the REMEDY, never in the
-/// destination. A large footprint means cleaning here reclaims real space; a
-/// small one means the page is where you confirm the pressure is elsewhere.
 pub(super) fn disk_low_body(
     free_bytes: u64,
     lucidos_bytes: u64,
@@ -65,18 +38,12 @@ pub(super) fn disk_low_body(
     }
 }
 
-/// Where the monitor stands in the current pressure episode. It lives in
-/// memory only: a restart re-arms it, which costs at most one extra alert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AlertState {
-    /// The next reading below the soft threshold sends an alert.
     Armed,
-    /// This episode's alert was recorded. Recovery to the re-arm level ends
-    /// the episode.
     Sent,
 }
 
-/// Task handle returned by [`DiskMonitor::spawn`].
 pub struct DiskMonitor {
     pub(super) bus: Arc<EventBus>,
     pub(super) workspace_root: PathBuf,
@@ -88,13 +55,10 @@ pub struct DiskMonitor {
     pub(super) emit_timeout: Duration,
     pub(super) cleanup_wake: Arc<Notify>,
     alert: AlertState,
-    /// The level of the last successful reading. Memory only: a restart
-    /// starts at `Comfortable`, which costs at most one extra cycle.
     level: PressureLevel,
 }
 
 impl DiskMonitor {
-    /// Build a monitor with production defaults.
     pub(super) fn new(
         bus: Arc<EventBus>,
         workspace_root: PathBuf,
@@ -115,7 +79,6 @@ impl DiskMonitor {
         }
     }
 
-    /// Start the monitor on a tokio task that lives for the engine's lifetime.
     pub fn spawn(
         bus: Arc<EventBus>,
         workspace_root: PathBuf,
@@ -125,9 +88,6 @@ impl DiskMonitor {
         tokio::spawn(async move { monitor.run_loop().await })
     }
 
-    /// Loop forever. The sleep starts only when a check returns, so checks
-    /// never overlap, and a stalled emit holds one check for at most
-    /// [`ALERT_EMIT_TIMEOUT`].
     async fn run_loop(mut self) {
         log_legacy!(
             "[DiskMonitor] starting (interval={:?}, soft_cap={} bytes, rearm_margin={} bytes)",
@@ -141,9 +101,6 @@ impl DiskMonitor {
         }
     }
 
-    /// One reading. A worsening wakes the cleanup worker, and a crossing
-    /// below the soft threshold sends one alert. A failed probe changes
-    /// nothing, so a transient failure neither wakes, sends nor re-arms.
     pub(super) async fn check_once(&mut self) {
         let Some(reading) = (self.free_disk)() else {
             return;
@@ -163,7 +120,7 @@ impl DiskMonitor {
         }
 
         let lucidos_bytes = self.lucidos_footprint_bytes().await;
-        // The footprint walk can take seconds. Decide and report on what is
+        // INVARIANT: The footprint walk can take seconds. Decide and report on what is
         // true now, not on the reading that started this check.
         let Some(fresh) = (self.free_disk)() else {
             return;
@@ -183,8 +140,6 @@ impl DiskMonitor {
         }
     }
 
-    /// Once per worsening, never per tick: a wake per tick would run a full
-    /// cleanup cycle every minute through a long low-disk episode.
     fn wake_cleanup_on_worsening(&mut self, reading: DiskReading) {
         let level =
             DiskPressure::classify(Some(reading), self.soft_cap_bytes, self.hard_cap_bytes).level();
@@ -194,7 +149,6 @@ impl DiskMonitor {
         self.level = level;
     }
 
-    /// The pressure levels of the volume `reading` came from.
     fn thresholds(&self, reading: DiskReading) -> DiskThresholds {
         DiskThresholds::for_reading(Some(reading), self.soft_cap_bytes, self.hard_cap_bytes)
     }
@@ -205,9 +159,6 @@ impl DiskMonitor {
             .saturating_add(self.rearm_margin_bytes)
     }
 
-    /// Bytes held by `thread-<8hex>` worktrees, measured from disk alone.
-    /// Unlike the Disk Usage inventory it counts orphaned directories too,
-    /// since telling them apart needs the database.
     async fn lucidos_footprint_bytes(&self) -> u64 {
         let root = self.workspace_root.clone();
         match tokio::task::spawn_blocking(move || worktree_footprint_bytes(&root)).await {
@@ -219,8 +170,6 @@ impl DiskMonitor {
         }
     }
 
-    /// Record the alert. Returns `false` when the database did not take it
-    /// within [`Self::emit_timeout`], which keeps the alert armed for a retry.
     async fn emit_disk_low_alert(&self, free_bytes: u64, lucidos_bytes: u64) -> bool {
         let free_gb = free_bytes as f64 / BYTES_PER_GB;
         let lucidos_gb = lucidos_bytes as f64 / BYTES_PER_GB;

@@ -1,8 +1,3 @@
-//! Web Push notification support for Lucidos
-//!
-//! Manages VAPID keys, push subscriptions, and sending notifications
-//! to all registered browser endpoints.
-
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -13,7 +8,7 @@ use super::notification_plain_text::plain_text_body;
 use crate::core::secret_store::{PushAuth, Secret, VapidPrivateKey};
 use crate::engine::types::SharedEngine;
 
-/// Spec §3: the engine waits this long for pongs before deciding push.
+/// INVARIANT: Spec §3: the engine waits this long for pongs before deciding push.
 ///
 /// Sized for the slowest real band, a first packet after the phone radio
 /// resumes from idle over a tunnel (1100-1800 ms observed). A deadline inside
@@ -25,7 +20,7 @@ use crate::engine::types::SharedEngine;
 /// costs latency only when a `device_presence` row is stale.
 pub const DEADLINE_MS: u32 = 2000;
 
-/// Spec §2 Step A / §3: how many pongs to wait for, and (via `> 0`) whether to
+/// INVARIANT: Spec §2 Step A / §3: how many pongs to wait for, and (via `> 0`) whether to
 /// run the PresenceCheck at all. The max of the two signals, because each
 /// covers the other's failure:
 ///
@@ -40,7 +35,6 @@ fn expected_pong_count(sse_connections: usize, candidate_count: usize) -> usize 
     sse_connections.max(candidate_count)
 }
 
-/// A browser push subscription (endpoint + encryption keys)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushSubscription {
     pub endpoint: String,
@@ -50,33 +44,23 @@ pub struct PushSubscription {
     pub scope_url: Option<String>,
 }
 
-/// The push subscriptions a push reaches: those whose device has push enabled,
-/// plus legacy rows naming no device.
 const PUSH_ENABLED_FROM: &str = "FROM push_subscriptions ps
      LEFT JOIN devices d ON ps.device_id = d.id
      WHERE ps.device_id IS NULL OR d.push_enabled = true";
 
-/// VAPID key pair for Web Push authentication
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VapidKeys {
-    /// PEM-encoded EC private key
     pub private_key_pem: String,
-    /// Base64url-encoded public key (for the browser)
     pub public_key: String,
 }
 
-/// Manages push subscriptions in PostgreSQL
 pub struct PushSubscriptionStore;
 
 impl PushSubscriptionStore {
-    /// Store a push subscription (upsert by endpoint)
     pub async fn subscribe(
         pool: &PgPool,
         sub: &PushSubscription,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // A browser mints a new endpoint on re-subscribe, so the device's old
-        // row is stale. Without a device_id there is nothing to match on, and
-        // the endpoint upsert below is the whole story.
         if let Some(device_id) = &sub.device_id {
             sqlx::query("DELETE FROM push_subscriptions WHERE device_id = $1")
                 .bind(device_id)
@@ -98,7 +82,6 @@ impl PushSubscriptionStore {
         Ok(())
     }
 
-    /// Remove a push subscription by endpoint
     pub async fn unsubscribe(
         pool: &PgPool,
         endpoint: &str,
@@ -110,12 +93,6 @@ impl PushSubscriptionStore {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Push subscriptions whose device has push enabled, each paired with that
-    /// device's `user_agent`.
-    ///
-    /// The caller gates wake-pushes (Layer 3 in
-    /// `system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac.md` §4.5) on the UA. A row with no
-    /// `device_id`, and a device with no recorded UA, both pair with `None`.
     pub async fn get_push_enabled(
         pool: &PgPool,
     ) -> Result<Vec<(PushSubscription, Option<String>)>, Box<dyn std::error::Error + Send + Sync>>
@@ -156,10 +133,6 @@ impl PushSubscriptionStore {
             .collect())
     }
 
-    /// Push subscriptions for a single device, for the wake-push path. The
-    /// wake reaches one device only, so unjamming its service worker does not
-    /// send every other device a duplicate notification. Empty when the device
-    /// has push disabled or has no subscription.
     pub async fn get_push_enabled_for_device(
         pool: &PgPool,
         device_id: &str,
@@ -199,8 +172,6 @@ impl PushSubscriptionStore {
     }
 }
 
-/// The workspace's VAPID keypair, generated on first use. The private key is
-/// sealed at rest (ADR 0509).
 pub async fn get_or_create_vapid_keys(
     pool: &PgPool,
 ) -> Result<VapidKeys, Box<dyn std::error::Error + Send + Sync>> {
@@ -224,7 +195,7 @@ pub async fn get_or_create_vapid_keys(
     let pub_bytes = verifying_key.to_encoded_point(false);
     let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pub_bytes.as_bytes());
 
-    // A concurrent first use may have stored its pair already. Its pair wins,
+    // INVARIANT: A concurrent first use may have stored its pair already. Its pair wins,
     // so every subscription keeps one signer.
     let created = sqlx::query(
         "INSERT INTO vapid_keys (public_key, private_key_pem) VALUES ($1, $2) \
@@ -256,8 +227,6 @@ async fn stored_vapid_keys(
     }))
 }
 
-/// Send a push notification to all registered subscriptions. With a
-/// `notification_id`, clicking the notification deep-links to it.
 pub fn send_push_to_all(
     engine: &SharedEngine,
     title: &str,
@@ -276,7 +245,7 @@ pub fn send_push_to_all(
     );
 }
 
-/// Start [`fan_out_os_surface`] on its own task and return at once.
+/// INVARIANT: Start [`fan_out_os_surface`] on its own task and return at once.
 ///
 /// **Not async, on purpose.** The fan-out waits on the network, and its
 /// callers must never wait with it. Among them are the EventBus subscriber
@@ -320,7 +289,7 @@ pub fn send_push_to_all_with_app(
     });
 }
 
-/// Await the complete push fan-out for a durable users notice. The worker
+/// INVARIANT: Await the complete push fan-out for a durable users notice. The worker
 /// records completion only after this boundary, never after spawning a task.
 pub(crate) async fn send_user_only_push(
     engine: &SharedEngine,
@@ -345,14 +314,12 @@ pub(crate) async fn send_user_only_push(
     .await
 }
 
-/// `tokio::spawn`, with the caller's event-trigger chain depth scoped onto the
-/// new task.
 fn spawn_carrying_chain_depth(work: impl std::future::Future<Output = ()> + Send + 'static) {
     let depth = crate::scheduler::user_tasks::current_event_trigger_depth();
     tokio::spawn(crate::scheduler::user_tasks::EVENT_TRIGGER_DEPTH.scope(depth, work));
 }
 
-/// Fan out the OS surface for a notification per the §2 matrix in
+/// INVARIANT: Fan out the OS surface for a notification per the §2 matrix in
 /// `system-knowhow/notifications.md`. The PresenceCheck pong protocol (§3) is
 /// the authoritative decision input:
 /// - `push_allowed = false`: a page already handled the notification in the
@@ -377,10 +344,9 @@ async fn fan_out_os_surface(
     tap: crate::scheduler::notifications::Tap,
     durable: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Every surface below shows text verbatim, so none of them gets markdown.
     let body = &plain_text_body(body);
     let pool = engine.pool();
-    // Capture before presence waits and payload serialization. An unreadable
+    // INVARIANT: Capture before presence waits and payload serialization. An unreadable
     // boundary cannot authorize sending work from an unknown era.
     let source_generation = match crate::core::snapshot::boundary::read(pool).await {
         Ok(boundary) => boundary.map(|b| b.restore_id),
@@ -389,7 +355,7 @@ async fn fan_out_os_surface(
             return Err(error.into());
         }
     };
-    // MAY be empty: a desktop-only workspace never creates one, because the
+    // INVARIANT: MAY be empty: a desktop-only workspace never creates one, because the
     // embedded WKWebView cannot subscribe to Web Push. Do NOT bail on empty
     // here. A connected client still needs the toast or the native banner, and
     // the "nobody reachable" bail comes once the client count is known.
@@ -435,8 +401,6 @@ async fn fan_out_os_surface(
     let candidates = match crate::core::DevicePresenceStore::candidates(pool).await {
         Ok(c) => c,
         Err(e) => {
-            // Spec §3 failure handling: with no view of the candidates, the
-            // safer side is to send the push.
             log_legacy!(
                 "[Push] Failed to query device_presence candidates (sending push anyway): {}",
                 e
@@ -448,10 +412,6 @@ async fn fan_out_os_surface(
     let sse_connections = engine.sse_connections.count();
     let expected_pongs = expected_pong_count(sse_connections, candidates.len());
 
-    // Nothing to deliver to at all: no web-push subscription AND nobody
-    // connected or recently heartbeating, so no client for a toast or a native
-    // banner either. Both halves are required, because a connected client with
-    // no subscription anywhere is still a valid recipient.
     if !durable && subs_with_ua.is_empty() && expected_pongs == 0 {
         return Ok(());
     }
@@ -468,7 +428,6 @@ async fn fan_out_os_surface(
         }
     }
 
-    // Pick wake targets before the move below consumes the paired list.
     let wake_targets = pick_mac_chromium_wake_targets(&subs_with_ua);
     let subscriptions: Vec<PushSubscription> =
         subs_with_ua.into_iter().map(|(sub, _)| sub).collect();
@@ -487,7 +446,6 @@ async fn fan_out_os_surface(
     let push_allowed = if let Some(allowed) = prior_decision {
         allowed
     } else if expected_pongs == 0 {
-        // Nobody to pong, so push immediately.
         true
     } else if let Some(nid) = notification_id {
         run_presence_check(
@@ -507,7 +465,6 @@ async fn fan_out_os_surface(
         )
         .await
     } else {
-        // No notification_id to scope the pong by, so the protocol cannot run.
         true
     };
 
@@ -526,7 +483,7 @@ async fn fan_out_os_surface(
         return Ok(());
     }
 
-    // Native desktop surface (§1, §4). A connected Tauri app cannot receive
+    // INVARIANT: Native desktop surface (§1, §4). A connected Tauri app cannot receive
     // the web push below, because its WKWebView has no service-worker push.
     // Browser clients ignore this frame. A Tauri page shows the banner, or
     // the in-app toast if its window came forward since it answered.
@@ -564,8 +521,6 @@ async fn fan_out_os_surface(
             }
         }
     }
-    // Native completion comes from the client after the OS accepts its banner.
-    // A pending native target must not prevent web subscriptions from sending.
     if subscriptions.is_empty() {
         return if native_pending {
             Err("Native delivery awaits client receipt".into())
@@ -574,8 +529,6 @@ async fn fan_out_os_surface(
         };
     }
 
-    // Counts are resolved once per recipient. Failed gateway reads fall back
-    // only to that recipient's own workspace count.
     let unread_counts = unread_counts_by_device(pool, &subscriptions).await;
     let cross_workspace_totals = cross_workspace_unread_totals(&subscriptions).await;
 
@@ -612,7 +565,6 @@ async fn fan_out_os_surface(
                 let target = sub.endpoint.clone();
                 let delivered =
                     fan_out_payload(pool, vec![(sub, payload)], "notification", Some(nid)).await;
-                // Expired subscriptions were removed by the transport; they need no retry.
                 let remains: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM push_subscriptions WHERE endpoint = $1)",
                 )
@@ -641,14 +593,6 @@ async fn fan_out_os_surface(
         fan_out_payload(pool, deliveries, "notification", notification_id).await;
     }
 
-    // Layer 3 of the macOS-Chromium wedge mitigation (see
-    // `system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac.md` §4.5). The wake's only job is to be a
-    // second push event arriving at the service worker, which drains any
-    // queued `notificationclick`.
-    //
-    // Gated on `notification_id`: `send_wake_push_to_device` loads the
-    // persisted notification to build the wake payload, so a wake without an
-    // id has nothing to mirror.
     if let Some(nid) = notification_id {
         schedule_mac_chromium_wakes(
             engine.clone(),
@@ -687,25 +631,8 @@ pub async fn record_push_receipt(
     Ok(())
 }
 
-/// Delay between the original push and the follow-up wake-push (Layer 3 in
-/// `system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac.md` §4.5).
-///
-/// Short enough that a click queued in the wedged service worker drains before
-/// the user gives up on the dead tap. Long enough that Chrome does not
-/// coalesce the two into one event, which would defeat the point: the wake
-/// must be a separate push dispatch to resurrect the worker.
 const MAC_CHROMIUM_WAKE_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Spawn one delayed wake-push per device id. Fire and forget: the wake is
-/// best-effort, and a dropped one leaves the next genuine push to the device
-/// to drain the queued click. Durable notices restrict the endpoints to those
-/// delivered in this attempt.
-///
-/// **Surviving engine shutdown is incidental, never guaranteed.** The spawned
-/// task holds an `Arc<LucidosEngine>`, but its `JoinHandle` is dropped, so a
-/// runtime drop aborts it at the next `await` whatever the strong count.
-/// Graceful shutdown usually outlasts the sleep, so the wake usually completes
-/// anyway.
 fn schedule_mac_chromium_wakes(
     engine: SharedEngine,
     source_generation: Option<uuid::Uuid>,
@@ -752,8 +679,6 @@ fn schedule_mac_chromium_wakes(
     }
 }
 
-/// The push group a notification's row recorded. A lookup that fails sends an
-/// ordinary push, which still reaches everyone it should.
 async fn read_push_group(
     pool: &PgPool,
     notification_id: Option<uuid::Uuid>,
@@ -767,9 +692,6 @@ async fn read_push_group(
         })
 }
 
-/// Who a notification's OS push reaches: the audience its row recorded
-/// (ADR 0623). A push with no notification works the audience out from the
-/// thread it opens. A failed lookup aborts delivery rather than widening it.
 async fn push_audience(
     pool: &PgPool,
     notification_id: Option<uuid::Uuid>,
@@ -788,7 +710,6 @@ async fn push_audience(
     }
 }
 
-/// What a page needs to put a notification on screen as an in-app toast.
 struct ToastContent<'a> {
     notification_id: uuid::Uuid,
     title: &'a str,
@@ -800,14 +721,6 @@ struct ToastContent<'a> {
     audience: Option<Vec<String>>,
 }
 
-/// Broadcast a PresenceCheck and wait up to `DEADLINE_MS` for every candidate
-/// device to pong. Returns the `push_allowed` decision per §2 Step A: true iff
-/// no pong reports that the page handled the notification. The tracker closes
-/// the slot as it decides.
-///
-/// The check carries the toast. A page shows it, auto-reads, or holds it for
-/// the badge BEFORE it answers. So the push is suppressed only on a page's
-/// word that the reader already has the notification (system-knowhow/notifications/3-the-presencecheck-protocol.md §3-§4).
 async fn run_presence_check(
     event_bus: &crate::engine::event_bus::EventBus,
     presence_tracker: &crate::engine::presence_tracker::PresenceTracker,
@@ -835,8 +748,6 @@ async fn run_presence_check(
         ))
         .await
     {
-        // No page knows to pong, so no informed decision is possible. With no
-        // pongs the decision sends the push, the safer side.
         log_legacy!("[Push] Failed to broadcast PresenceCheck: {}", e);
         return presence_tracker.decide(notification_id);
     }
@@ -850,16 +761,6 @@ async fn run_presence_check(
     presence_tracker.decide(notification_id)
 }
 
-/// Broadcast a [`SystemEvent::NativePushRequested`] so a connected Tauri
-/// desktop app renders a native macOS banner for an allowed push.
-///
-/// The desktop counterpart of the web-push fan-out. A Tauri app's WKWebView
-/// cannot subscribe to Web Push, so the engine reaches it over the already-open
-/// SSE stream. Browser pages ignore the frame. A Tauri page shows the banner
-/// when it is not active, and the in-app toast when it is (§4 row matrix).
-///
-/// Non-fatal, and the worst case is the desktop user seeing only the bell
-/// badge. See `system-knowhow/notifications/1-conceptual-model.md` §1, `system-knowhow/notifications/3-the-presencecheck-protocol.md` §4.
 #[allow(clippy::too_many_arguments)]
 async fn emit_native_push_requested(
     event_bus: &crate::engine::event_bus::EventBus,
@@ -891,17 +792,6 @@ async fn emit_native_push_requested(
     Ok(())
 }
 
-/// Broadcast a [`SystemEvent::NativePushDismissRequested`] so a connected Tauri
-/// desktop app REMOVES banners for a notification just read on any device.
-/// `Some(id)` removes one banner; `None` removes all.
-///
-/// The macOS-desktop-only half of cross-device dismiss. Browser pages ignore
-/// it: the open web cannot silently remove a Web Push banner, and Safari
-/// revokes a subscription after three silent pushes.
-///
-/// Non-fatal, and the worst case is a stale OS banner the user swipes away.
-/// See `system-knowhow/notifications/3-the-presencecheck-protocol.md` §4 and
-/// `docs/plans/2026-05-18-cross-device-notification-dismiss-design.md`.
 pub async fn emit_native_push_dismiss_requested(
     event_bus: &crate::engine::event_bus::EventBus,
     notification_id: Option<uuid::Uuid>,
@@ -926,14 +816,6 @@ pub async fn emit_native_push_dismiss_requested(
     }
 }
 
-/// Whether a device is affected by Chromium #370536109, the macOS-Chromium
-/// dispatcher bug that silently queues `notificationclick` until a new push
-/// event drains the service worker.
-///
-/// This gates the Layer 3 wake-push (`system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac.md` §4.5),
-/// so every other browser avoids an extra push per notification. The UA is
-/// stored on the `devices` row at register time, so the decision needs no
-/// per-push round trip to the page.
 fn is_mac_chromium(user_agent: &str) -> bool {
     user_agent.contains("Macintosh")
         && user_agent.contains("Chrome/")
@@ -942,16 +824,6 @@ fn is_mac_chromium(user_agent: &str) -> bool {
         && !user_agent.contains("iPod")
 }
 
-/// The deduplicated device ids that should receive a follow-up wake-push.
-///
-/// **Dedup matters.** Two tabs on one device produce two subscriptions sharing
-/// a `device_id`, and `send_wake_push_to_device` already fans out to eligible
-/// subscriptions on the device. Once is enough to drain the queued
-/// `notificationclick`.
-///
-/// A subscription with no `device_id`, or a device with no recorded
-/// `user_agent`, is skipped: neither can be targeted confidently, and the next
-/// genuine push drains the queue instead.
 fn pick_mac_chromium_wake_targets(
     subs_with_ua: &[(PushSubscription, Option<String>)],
 ) -> Vec<String> {
@@ -972,21 +844,11 @@ fn pick_mac_chromium_wake_targets(
     out
 }
 
-/// Whether a scheduled wake push should still fire once its delay elapses.
-///
-/// A wake push exists to resurrect a wedged service worker (Chromium
-/// #370536109) so a queued `notificationclick` drains. A notification already
-/// marked `read` proves the tap landed, so the worker was not wedged. Waking
-/// then has nothing to drain, and macOS stacks a fresh banner rather than
-/// replacing the one the tap closed.
-///
-/// The caller re-fetches the live read state at fire time, because the tap
-/// lands DURING the wake delay. See `system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac.md` §4.5.
 fn wake_still_needed(notification: &crate::scheduler::notifications::Notification) -> bool {
     !notification.read
 }
 
-/// Send a wake-push to a single device, the workaround for Chromium #370536109.
+/// INVARIANT: Send a wake-push to a single device, the workaround for Chromium #370536109.
 /// Returns how many subscriptions it delivered to, `0` when skipped.
 ///
 /// The payload carries the SAME content as the original, so Chrome counts the
@@ -1001,7 +863,7 @@ async fn send_wake_push_to_device(
     endpoints: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
     let pool = engine.pool();
-    // This provenance was captured before scheduling the timer, never adopted
+    // INVARIANT: This provenance was captured before scheduling the timer, never adopted
     // from the current workspace after its delay.
     let reader = crate::gateway_users::Reader::of(
         Some(&crate::engine::thread_events::MessageOrigin::Device {
@@ -1016,8 +878,6 @@ async fn send_wake_push_to_device(
             None => return Ok(0),
         };
 
-    // Re-checked at fire time: a tap during the wake delay marks the
-    // notification read, and the wake would only re-pop it as a fresh banner.
     if !wake_still_needed(&notification) {
         return Ok(0);
     }
@@ -1051,69 +911,26 @@ async fn send_wake_push_to_device(
     Ok(fan_out_payload(pool, deliveries, "wake", Some(notification_id)).await)
 }
 
-/// Default notification tag — used when `notification_id` is absent so the
-/// browser still deduplicates repeat pushes for the same logical channel.
-/// `sw.js` carries a copy, pinned by a test because a service worker served raw
-/// cannot import it.
 const DEFAULT_NOTIFICATION_TAG: &str = "lucidos-notification";
 
-/// Top-level magic that opts the payload into Declarative Web Push parsing
-/// (RFC 8030 homage). Required by Safari 18.5+ to read `notification.navigate`
-/// for the tap path even though the iOS SW `push` handler may still run. See
-/// `system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac.md` §4.5.
 const DECLARATIVE_WEB_PUSH_MAGIC: i64 = 8030;
 
-/// Hard ceiling the web-push transport enforces, in BYTES of the plaintext
-/// handed to `set_payload`.
-///
-/// Measured against the crate, not assumed. The check runs BEFORE encryption
-/// on the serialized JSON envelope, so the encrypted size never enters into
-/// it. Do not trust the crate's own error text, which reports a different
-/// number in a different unit.
-/// `s4_5_crate_ceiling_constant_matches_what_build_actually_enforces` pins
-/// this from both sides, so a crate bump fails a test instead of silently
-/// dropping pushes.
 const MAX_PUSH_PAYLOAD_BYTES: usize = 3052;
 
-/// Reserve a payload we had to truncate leaves below [`MAX_PUSH_PAYLOAD_BYTES`].
-///
-/// Correctness does not rest on it: [`fit_payload_body`] searches on the REAL
-/// serialized length, so the fit is exact rather than estimated. This is
-/// deliberate slack, so a body we already had to cut is not also sitting one
-/// byte under the transport's limit. A payload that fits without truncation is
-/// measured against the full ceiling and passed through untouched.
 const PUSH_PAYLOAD_SAFETY_MARGIN_BYTES: usize = 64;
 
-/// What a TRUNCATED payload aims for: the hard ceiling less the reserve above.
-/// [`fit_payload_body`] falls back to the hard ceiling when the envelope alone
-/// already eats into the reserve, so the slack can never cost deliverable text.
 const TRUNCATED_PAYLOAD_TARGET_BYTES: usize =
     MAX_PUSH_PAYLOAD_BYTES - PUSH_PAYLOAD_SAFETY_MARGIN_BYTES;
 
-/// Appended to a body the size guard had to cut, so the banner reads as
-/// truncated instead of as a sentence that stops mid-word. The full text is
-/// always intact in the notification row: the push is a banner, not the content
-/// of record.
 const TRUNCATION_MARKER: &str = "…";
 
-/// How far back from the cut point [`truncate_body_to_bytes`] will look for a
-/// whitespace boundary. Snapping to one keeps the banner from ending mid-word;
-/// beyond this distance the lost text costs more than the ragged edge.
 const TRUNCATION_WHITESPACE_LOOKBACK: usize = 96;
 
-/// Cut `body` down to at most `budget` BYTES, [`TRUNCATION_MARKER`] included.
-///
-/// UTF-8 safe by construction: the cut lands on a char boundary, so the
-/// multi-byte characters real bodies carry are never split. A whitespace
-/// boundary within [`TRUNCATION_WHITESPACE_LOOKBACK`] bytes of the cut wins,
-/// so the banner ends on a word.
 fn truncate_body_to_bytes(body: &str, budget: usize) -> String {
     if body.len() <= budget {
         return body.to_string();
     }
     if budget < TRUNCATION_MARKER.len() {
-        // No room even for the marker. Drop the body; the rest of the envelope
-        // (title, navigate, tag, badge) still carries a usable banner.
         return String::new();
     }
     let mut cut = body.floor_char_boundary(budget - TRUNCATION_MARKER.len());
@@ -1128,7 +945,7 @@ fn truncate_body_to_bytes(body: &str, budget: usize) -> String {
     out
 }
 
-/// Build a push payload whose serialized form is guaranteed to fit
+/// INVARIANT: Build a push payload whose serialized form is guaranteed to fit
 /// [`MAX_PUSH_PAYLOAD_BYTES`], shrinking the BODY (and only the body) by as
 /// much as it takes.
 ///
@@ -1152,31 +969,19 @@ fn fit_payload_body(
 ) -> serde_json::Value {
     let rendered_len = |candidate_body: &str| build(candidate_body).to_string().len();
 
-    // The common case renders the envelope ONCE and hands that same value
-    // back, so there is no second build on the hot path.
     let full = build(body);
     if full.to_string().len() <= MAX_PUSH_PAYLOAD_BYTES {
         return full;
     }
 
-    // Everything the body shares the ceiling with, measured for THIS
-    // subscription. Used to pick the target and to report the overhead. The
-    // search below does not trust it as an arithmetic budget.
     let envelope_len = rendered_len("");
 
-    // Aim for the reserve when there is room for one, and for the hard ceiling
-    // when the envelope already eats into it. The reserve is deliberate slack,
-    // and slack must never cost the user deliverable text.
     let target = if envelope_len <= TRUNCATED_PAYLOAD_TARGET_BYTES {
         TRUNCATED_PAYLOAD_TARGET_BYTES
     } else {
         MAX_PUSH_PAYLOAD_BYTES
     };
 
-    // Largest byte budget whose rendered payload still fits the target. `lo`
-    // holds the best budget known to fit, `hi` the smallest known not to. When
-    // even an empty body overshoots, `lo` stays 0 and the branch below reports
-    // it.
     let (mut lo, mut hi) = (0usize, body.len());
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
@@ -1202,9 +1007,6 @@ fn fit_payload_body(
             envelope_len
         );
     } else {
-        // Nothing left to give: the envelope alone overshoots. Returned anyway,
-        // so the send loop's last-resort arm reports the real per-subscription
-        // failure.
         log_legacy!(
             "[Push] Cannot fit the {} payload for this subscription: {} B with the body dropped \
              entirely, over the {} B ceiling. The envelope alone (title plus deep-link URLs) is \
@@ -1217,12 +1019,6 @@ fn fit_payload_body(
     payload
 }
 
-/// Build the `key=value&…` deep-link param string shared by both navigate URL
-/// forms. Empty when there is nothing to deep-link, so callers fall back to a
-/// bare `/`.
-///
-/// The `tap` JSON is emitted only for non-modal kinds. Modal-kind URLs stay
-/// short, and the page demotes a missing `tap` param to the modal default.
 fn build_navigate_params(
     source_generation: Option<uuid::Uuid>,
     notification_id: Option<uuid::Uuid>,
@@ -1306,7 +1102,7 @@ fn normalize_scope_url(scope_url: &str) -> Option<String> {
     }
 }
 
-/// Chrome service-worker navigate URL: a **hash** URL, read off
+/// INVARIANT: Chrome service-worker navigate URL: a **hash** URL, read off
 /// `notification.data.navigate` by the `notificationclick` handler.
 ///
 /// It feeds only the COLD `clients.openWindow()` path. A warm tab is routed by
@@ -1324,9 +1120,6 @@ fn navigate_url_sw(params: &str) -> String {
     }
 }
 
-/// Read what `reader` has not read, for the declarative `app_badge` field.
-/// Best-effort: a query failure logs and returns `None`, so the push still
-/// goes out (just without touching the badge that one time).
 async fn read_unread_count(
     pool: &sqlx::PgPool,
     reader: &crate::gateway_users::Reader,
@@ -1340,12 +1133,10 @@ async fn read_unread_count(
     }
 }
 
-/// Each subscribed device's own unread count: on a team gateway every user
-/// badges what they have not read.
 async fn unread_counts_by_device(
     pool: &sqlx::PgPool,
     subscriptions: &[PushSubscription],
-) -> std::collections::HashMap<(Option<String>, BadgeScope), Option<i64>> {
+) -> BadgeCounts {
     let Some(snapshot) = crate::gateway_users::known() else {
         return Default::default();
     };
@@ -1365,26 +1156,22 @@ async fn unread_counts_by_device(
     counts
 }
 
-/// How long the engine waits for the gateway's cross-workspace unread total
+/// INVARIANT: How long the engine waits for the gateway's cross-workspace unread total
 /// before badging its own count. A push must never sit behind a badge
 /// refinement, so this is shorter than `workspace_label`'s deadline: the hop
 /// is one loopback request.
 const GATEWAY_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
-/// Who served the install a subscription belongs to, which decides what its
-/// app-icon badge counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum BadgeScope {
-    /// A direct engine port, or a legacy row with no scope: this workspace.
     Own,
-    /// This engine's gateway: every workspace on that origin.
     Gateway,
-    /// Another gateway relaying this workspace under `/<slug>@<gateway>/`.
-    /// That origin's icon counts workspaces this engine cannot see.
     Relayed,
 }
 
-/// Classify a subscription's recorded service-worker scope.
+type BadgeCounts = std::collections::HashMap<(Option<String>, BadgeScope), Option<i64>>;
+
+/// INVARIANT: Classify a subscription's recorded service-worker scope.
 ///
 /// `scope_url` is the SW scope the page captured, validated at subscribe time
 /// against the forwarded prefix. It is `https://host/<slug>/` behind the
@@ -1408,13 +1195,12 @@ fn badge_scope(scope_url: Option<&str>) -> BadgeScope {
     }
 }
 
-/// The `app_badge` value one subscription should carry: the cross-workspace
+/// INVARIANT: The `app_badge` value one subscription should carry: the cross-workspace
 /// total for a gateway-served install, this workspace's own unread count for
-/// a direct one. `None` leaves the badge untouched, as for a relayed install.
+/// a direct one. A relayed install uses the total from its origin gateway.
 ///
-/// The aggregate falls back to the own count rather than to nothing. An
-/// unreachable gateway then leaves the icon slightly low, instead of frozen at
-/// whatever the previous push wrote.
+/// A local gateway lookup can fall back to the workspace count. A missing
+/// relayed total leaves the badge untouched.
 fn app_badge_for(
     scope_url: Option<&str>,
     own_unread: Option<i64>,
@@ -1423,28 +1209,24 @@ fn app_badge_for(
     match badge_scope(scope_url) {
         BadgeScope::Own => own_unread,
         BadgeScope::Gateway => cross_workspace_total.or(own_unread),
-        BadgeScope::Relayed => None,
+        BadgeScope::Relayed => cross_workspace_total,
     }
 }
 
-/// Both normal and wake fan-outs resolve each payload's badge through this path.
 fn badge_deliveries(
     subscriptions: Vec<PushSubscription>,
-    own: &std::collections::HashMap<(Option<String>, BadgeScope), Option<i64>>,
-    gateway: &std::collections::HashMap<String, Option<i64>>,
+    own: &BadgeCounts,
+    gateway: &BadgeCounts,
     payload: impl Fn(&PushSubscription, Option<i64>) -> serde_json::Value,
 ) -> Vec<(PushSubscription, String)> {
     subscriptions
         .into_iter()
         .map(|sub| {
+            let key = (sub.device_id.clone(), badge_scope(sub.scope_url.as_deref()));
             let badge = app_badge_for(
                 sub.scope_url.as_deref(),
-                own.get(&(sub.device_id.clone(), badge_scope(sub.scope_url.as_deref())))
-                    .copied()
-                    .flatten(),
-                sub.device_id
-                    .as_ref()
-                    .and_then(|id| gateway.get(id).copied().flatten()),
+                own.get(&key).copied().flatten(),
+                gateway.get(&key).copied().flatten(),
             );
             let body = payload(&sub, badge).to_string();
             (sub, body)
@@ -1452,8 +1234,6 @@ fn badge_deliveries(
         .collect()
 }
 
-/// Gateway fallbacks require a known recipient. Direct single-reader installs
-/// use the same shared reader as their inbox.
 fn badge_reader(
     device_id: Option<&str>,
     scope: BadgeScope,
@@ -1479,10 +1259,7 @@ fn badge_reader(
     Some(crate::gateway_users::Reader::of(Some(&actor), snapshot))
 }
 
-/// Fresh totals, deduplicated by recipient within this fan-out.
-async fn cross_workspace_unread_totals(
-    subscriptions: &[PushSubscription],
-) -> std::collections::HashMap<String, Option<i64>> {
+async fn cross_workspace_unread_totals(subscriptions: &[PushSubscription]) -> BadgeCounts {
     gateway_unread_totals_at(
         subscriptions,
         crate::core::base_path::gateway_port().as_deref(),
@@ -1493,38 +1270,43 @@ async fn cross_workspace_unread_totals(
 async fn gateway_unread_totals_at(
     subscriptions: &[PushSubscription],
     gateway_port: Option<&str>,
-) -> std::collections::HashMap<String, Option<i64>> {
+) -> BadgeCounts {
     let Some(port) = gateway_port else {
         return Default::default();
     };
     let recipients: std::collections::BTreeSet<_> = subscriptions
         .iter()
-        .filter(|sub| badge_scope(sub.scope_url.as_deref()) == BadgeScope::Gateway)
-        .filter_map(|sub| sub.device_id.as_deref().filter(|id| !id.is_empty()))
+        .filter_map(|sub| {
+            let scope = badge_scope(sub.scope_url.as_deref());
+            let id = sub.device_id.as_deref().filter(|id| !id.is_empty())?;
+            (scope != BadgeScope::Own).then_some((id, scope))
+        })
         .collect();
-    futures::future::join_all(recipients.into_iter().map(|id| async move {
-        let count =
-            match tokio::time::timeout(GATEWAY_TOTAL_TIMEOUT, ask_gateway_unread_total(port, id))
-                .await
-            {
-                Ok(count) => count,
-                Err(_) => {
-                    log_legacy!(
-                        "[Push] gateway unread total timed out; badging the recipient's own count"
-                    );
-                    None
-                }
-            };
-        (id.to_owned(), count)
+    futures::future::join_all(recipients.into_iter().map(|(id, scope)| async move {
+        let count = match tokio::time::timeout(
+            GATEWAY_TOTAL_TIMEOUT,
+            ask_gateway_unread_total(port, id, scope == BadgeScope::Relayed),
+        )
+        .await
+        {
+            Ok(count) => count,
+            Err(_) => {
+                log_legacy!("[Push] gateway unread total timed out");
+                None
+            }
+        };
+        ((Some(id.to_owned()), scope), count)
     }))
     .await
     .into_iter()
     .collect()
 }
 
-/// The hop itself, unbounded: [`gateway_unread_totals_at`] owns the
-/// deadline.
-async fn ask_gateway_unread_total(gateway_port: &str, recipient_device_id: &str) -> Option<i64> {
+async fn ask_gateway_unread_total(
+    gateway_port: &str,
+    recipient_device_id: &str,
+    relayed: bool,
+) -> Option<i64> {
     let client = match crate::gateway_auth::client_builder().build() {
         Ok(client) => client,
         Err(e) => {
@@ -1539,12 +1321,13 @@ async fn ask_gateway_unread_total(gateway_port: &str, recipient_device_id: &str)
         "{}/~/api/v1/control/unread-total",
         lucidos_local_token::client::origin(gateway_port)
     );
-    let resp = match client
+    let mut request = client
         .get(&url)
-        .query(&[("recipient-device-id", recipient_device_id)])
-        .send()
-        .await
-    {
+        .query(&[("recipient-device-id", recipient_device_id)]);
+    if relayed {
+        request = request.query(&[("relayed", true)]);
+    }
+    let resp = match request.send().await {
         Ok(resp) => resp,
         Err(e) => {
             log_legacy!(
@@ -1571,8 +1354,6 @@ async fn ask_gateway_unread_total(gateway_port: &str, recipient_device_id: &str)
     parse_unread_total(&body)
 }
 
-/// Pull the aggregate out of the gateway's `{"total": N}` answer. Pure, so the
-/// wire contract is pinned without a live gateway.
 fn parse_unread_total(body: &str) -> Option<i64> {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()?
@@ -1580,7 +1361,7 @@ fn parse_unread_total(body: &str) -> Option<i64> {
         .as_i64()
 }
 
-/// Build a `wake: true` push payload from a stored notification.
+/// INVARIANT: Build a `wake: true` push payload from a stored notification.
 ///
 /// Mirrors `build_push_payload` field for field. The one wire difference is
 /// the top-level `wake: true` flag, a sibling of `web_push` rather than a
@@ -1622,12 +1403,6 @@ fn build_wake_payload(
     )
 }
 
-/// [`build_push_payload`] with the body fitted to the transport ceiling, and
-/// the notification's push group stamped on before each measurement.
-///
-/// Every send path builds through this. `build_push_payload` stays the pure
-/// envelope builder underneath, so the wire shape is testable without the size
-/// guard in the way. It is also what [`fit_payload_body`] re-renders.
 #[allow(clippy::too_many_arguments)]
 fn build_push_payload_fitted(
     source_generation: Option<uuid::Uuid>,
@@ -1662,20 +1437,6 @@ fn build_push_payload_fitted(
     })
 }
 
-/// Build the JSON payload delivered to the push transport.
-///
-/// The wire shape is the Declarative Web Push envelope.
-/// `system-knowhow/notifications/4-5-service-worker-wedge-mitigation-stac.md` § Layer 1 writes it out field by field,
-/// with each client's handling and one tested dead end nobody should retry.
-///
-/// **Two navigate URL forms, same params.** `notification.navigate` is what
-/// iOS Safari reads, an absolute query URL when the subscription has a stored
-/// scope. `notification.data.navigate` is what the Chrome SW reads, a hash
-/// URL. See [`navigate_url_ios`] / [`navigate_url_sw`] for why they differ.
-///
-/// `tap` is ALWAYS encoded in the `data` block, because the page's dispatcher
-/// routes on `tap.kind`. Modal-kind taps are left out of the `navigate` URL to
-/// keep it short, and the page demotes a missing `tap` to modal.
 #[allow(clippy::too_many_arguments)]
 fn build_push_payload(
     source_generation: Option<uuid::Uuid>,
@@ -1732,7 +1493,7 @@ fn build_push_payload(
         "tap".into(),
         serde_json::to_value(tap).expect("Tap serializes infallibly"),
     );
-    // HASH form, so the Chrome SW reads the engine-built URL straight off
+    // INVARIANT: HASH form, so the Chrome SW reads the engine-built URL straight off
     // `event.notification.data` for the cold `clients.openWindow()` path
     // instead of rebuilding it. Warm taps route via postMessage.
     data.insert("navigate".into(), serde_json::Value::String(navigate_sw));
@@ -1742,14 +1503,14 @@ fn build_push_payload(
         "notification": {
             "title": title,
             "body": body,
-            // QUERY form: iOS Safari's declarative-push navigation needs a
+            // INVARIANT: QUERY form: iOS Safari's declarative-push navigation needs a
             // cross-document URL to navigate an open window.
             "navigate": navigate_ios,
             "tag": tag,
             "data": serde_json::Value::Object(data),
         },
     });
-    // Top-level `app_badge`, a sibling of `web_push` rather than a field
+    // INVARIANT: Top-level `app_badge`, a sibling of `web_push` rather than a field
     // inside the notification object. iOS Safari reads it in its parent
     // process and badges the installed PWA without running the service
     // worker. That is the only badge path for a closed iOS PWA. The Chrome SW
@@ -1764,10 +1525,6 @@ fn build_push_payload(
     payload
 }
 
-/// Send each payload to its subscription. `kind` appears in log lines.
-/// Non-fatal: a per-subscription failure is logged and the rest still send.
-/// Under `e2e-test-hooks` the network send becomes a `push_log` write, so
-/// browser e2e tests assert delivery without waiting on APNs or FCM.
 async fn fan_out_payload(
     pool: &PgPool,
     deliveries: Vec<(PushSubscription, String)>,
@@ -1785,7 +1542,6 @@ async fn fan_out_payload(
     }
 }
 
-// The e2e call site selects the push log, but Clippy still checks this transport.
 #[cfg_attr(feature = "e2e-test-hooks", allow(dead_code))]
 async fn fan_out_to_web_push(
     pool: &PgPool,
@@ -1818,7 +1574,7 @@ async fn fan_out_to_web_push(
             &sub_info,
         ) {
             Ok(mut builder) => {
-                // FCM and Apple both require the VAPID `sub` claim, as a valid
+                // INVARIANT: FCM and Apple both require the VAPID `sub` claim, as a valid
                 // mailto: or https: URL. Apple rejects localhost.
                 builder.add_claim("sub", "mailto:push@lucidos.app");
                 match builder.build() {
@@ -1845,11 +1601,6 @@ async fn fan_out_to_web_push(
         let message = match msg_builder.build() {
             Ok(m) => m,
             Err(e) => {
-                // Genuine last resort. The builders already truncate the body
-                // to fit `MAX_PUSH_PAYLOAD_BYTES`, so reaching here means
-                // something the guard cannot shrink: an oversized title, bad
-                // subscription keys, an unparseable endpoint. Say plainly that
-                // this device gets NOTHING.
                 log_legacy!(
                     "[Push] NO {} push delivered to {} ({} B payload): the encrypted message \
                      could not be built: {}. The notification row and bell badge are \
@@ -1877,7 +1628,7 @@ async fn fan_out_to_web_push(
     outcome.delivered
 }
 
-/// How long one subscription's send may take before the fan-out gives up on it.
+/// INVARIANT: How long one subscription's send may take before the fan-out gives up on it.
 ///
 /// The transport sets no deadline of its own: web-push documents its client's
 /// `send` as "Never times out", and isahc bounds only the connect. A socket that
@@ -1885,15 +1636,13 @@ async fn fan_out_to_web_push(
 /// good. Generous, because a phone radio waking from idle is slow but not dead.
 const PUSH_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What one pass over the subscriptions achieved.
 #[derive(Debug, Default, PartialEq)]
 struct SendOutcome {
     delivered: usize,
-    /// Endpoints the push service answered 410 Gone for, to unsubscribe.
     stale_endpoints: Vec<String>,
 }
 
-/// Send to every subscription at once, each bounded by [`PUSH_SEND_TIMEOUT`],
+/// INVARIANT: Send to every subscription at once, each bounded by [`PUSH_SEND_TIMEOUT`],
 /// so the whole pass takes at most one deadline however many devices are quiet.
 ///
 /// `send` builds one subscription's request and returns `None` when it could
@@ -1928,7 +1677,6 @@ where
             }
             Ok(Err(e)) => {
                 let err_str = e.to_string();
-                // 410 Gone means the subscription is no longer valid.
                 if err_str.contains("410") || err_str.contains("Gone") {
                     log_legacy!(
                         "[Push] Subscription expired (410), will remove: {}",
@@ -1956,7 +1704,6 @@ where
     outcome
 }
 
-/// The start of a subscription's endpoint, short enough for a log line.
 fn endpoint_label(sub: &PushSubscription) -> &str {
     &sub.endpoint[..sub.endpoint.floor_char_boundary(60)]
 }
@@ -1969,15 +1716,11 @@ async fn fan_out_to_push_log(
     notification_id: Option<uuid::Uuid>,
 ) -> usize {
     let Some(nid) = notification_id else {
-        // No notification_id to attribute the log row to, and a test cannot
-        // assert on an untagged row.
         return 0;
     };
     let mut delivered = 0usize;
     for (sub, payload) in &deliveries {
         let endpoint_label = endpoint_label(sub);
-        // A row without a device_id cannot be attributed, so the test log
-        // holds only rows a test can assert against.
         let Some(device_id) = sub.device_id.as_deref() else {
             continue;
         };

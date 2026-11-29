@@ -18,6 +18,26 @@ const unset: ExternalAddressInfo = {
 const set: ExternalAddressInfo = { ...unset, external_address: 'https://lucidos.example.com', source: 'file' };
 
 describe('ExternalAddressSection', () => {
+  it('keeps the search anchor available before and after the read, including failure', () => {
+    const host = document.createElement('div');
+    const states = [
+      { status: 'not-loaded' }, { status: 'loading' }, { status: 'failed', error: 'Offline' },
+      { status: 'loaded', data: unset },
+    ] as const;
+    try {
+      for (const info of states) {
+        render(h(ExternalAddressSection, { available: true, info, tailnetDefault: null, onSaved: () => {} }), host);
+        expect(host.querySelector('[data-search-anchor="access:external-address"]')?.textContent).toContain('External address');
+      }
+      render(h(ExternalAddressSection, {
+        available: false, info: { status: 'not-loaded' }, tailnetDefault: null, onSaved: () => {},
+      }), host);
+      expect(host.querySelector('[data-search-anchor="access:external-address"]')).not.toBeNull();
+    } finally {
+      render(null, host);
+    }
+  });
+
   it.each([true, false])('shows the gateway scope when gateway controls are available: %s', (available) => {
     const host = document.createElement('div');
     try {

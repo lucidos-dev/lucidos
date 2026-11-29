@@ -51,3 +51,7 @@ export function notifyRows({ peers, remotePeers, ownUnread, ownId, ownName }: No
   return rows;
 }
 
+export function computeUnreadBadgeTotal(input: NotifyRowsInput): number {
+  return notifyRows(input).reduce((sum, row) => sum + row.count, 0);
+}
+

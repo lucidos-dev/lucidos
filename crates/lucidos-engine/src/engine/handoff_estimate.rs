@@ -1,15 +1,3 @@
-//! The *handoff estimate*: does a handoff pay at a *handoff checkpoint*? Each
-//! model call left saves the gap between this context and a fresh one. The
-//! handoff costs the narrative and writing the fresh context.
-//!
-//! The engine alone decides, and it names no checkpoint: a flow passes the
-//! name. The CLI prints the verdict and compares nothing (ADR 0505).
-//!
-//! The price of a handoff depends on the old thread's prompt cache. While it
-//! is warm, the old agent writes the narrative and rereads its whole context
-//! to do so. Once it is cold, the successor starts from a *handoff brief* and
-//! the old thread wakes nothing, but staying would rewrite its context in full.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -27,23 +15,16 @@ use crate::runtime::CodingAgent;
 
 pub use crate::engine::thread_events::HANDOFF_FLOOR_TOKENS;
 
-/// Main-session calls one unit of work takes, when history is thin.
 pub const CALLS_PER_UNIT_FALLBACK: f64 = 40.0;
 
-/// A successor's context at its tenth call, when history is thin.
 pub const FRESH_TOKENS_FALLBACK: f64 = 60_000.0;
 
-/// The output tokens a *handoff narrative* takes to write.
 const NARRATIVE_OUTPUT_TOKENS: f64 = 4_000.0;
 
-/// The checkpoint name the Successor card's reading pools its history under.
 pub const CARD_CHECKPOINT: &str = "successor-card";
 
-/// The longest checkpoint name a flow may pass.
 const MAX_NAME_LEN: usize = 64;
 
-/// A checkpoint's name, as a flow passes it: lowercase letters, digits and
-/// hyphens, starting with a letter or digit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct CheckpointName(String);
@@ -73,7 +54,6 @@ impl CheckpointName {
 
 pub use crate::engine::thread_events::checkpoint::CheckpointProgress;
 
-/// One checkpoint run, as the flow names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointRun {
     pub name: CheckpointName,
@@ -81,7 +61,6 @@ pub struct CheckpointRun {
 }
 
 impl CheckpointRun {
-    /// Parse the wire pair a flow passes.
     pub fn parse(name: &str, progress: Option<&str>) -> Result<Self, String> {
         Ok(Self {
             name: CheckpointName::parse(name)?,
@@ -89,19 +68,16 @@ impl CheckpointRun {
         })
     }
 
-    /// The units of work left: `total - done`, else one.
     pub fn units_left(&self) -> u32 {
         self.progress.map_or(1, |p| p.units_left())
     }
 }
 
-/// Whether the old thread's prompt cache is warm when a handoff starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CacheWarmth {
     Warm,
     Cold,
-    /// No evidence gives the cache's lifetime, so it may be either.
     Unknown,
 }
 
@@ -115,14 +91,12 @@ impl CacheWarmth {
     }
 }
 
-/// Whether `thread_id`'s prompt cache is warm now.
 pub async fn cache_warmth(pool: &PgPool, thread_id: Uuid) -> Result<CacheWarmth, sqlx::Error> {
     Ok(CacheWarmth::of_remaining(
         cache_remaining(pool, thread_id).await?,
     ))
 }
 
-/// What the estimate weighed, so a reader can check the verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct HandoffEstimate {
     pub pays: bool,
@@ -131,16 +105,10 @@ pub struct HandoffEstimate {
     pub calls_per_unit: f64,
     pub calls_left: f64,
     pub fresh_tokens: f64,
-    /// USD staying saves by handing off: the calls left on a fresh context,
-    /// and, on a cold cache, the next call's full rewrite of the old one.
     pub saving_usd: f64,
-    /// USD the handoff costs: the fresh context's write, and on a warm cache
-    /// the narrative turn, which rereads the old context and writes the
-    /// narrative.
     pub cost_usd: f64,
 }
 
-/// The estimate itself, a pure function of its inputs.
 pub(crate) fn estimate(
     context_tokens: u64,
     price: &ModelPrice,
@@ -162,7 +130,7 @@ pub(crate) fn estimate(
         CacheWarmth::Cold => {
             saving_usd += context_tokens as f64 * per_token(price.cache.write_5m);
         }
-        // Neither a narrative turn's warm read nor a cold rewrite can be
+        // INVARIANT: Neither a narrative turn's warm read nor a cold rewrite can be
         // claimed, so only the calls left weigh. The handoff takes the brief.
         CacheWarmth::Unknown => {}
     }
@@ -178,7 +146,6 @@ pub(crate) fn estimate(
     }
 }
 
-/// The default and risk choices on another installed backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OtherBackendRungs {
     pub coding_agent: CodingAgent,
@@ -187,9 +154,6 @@ pub struct OtherBackendRungs {
 }
 
 impl OtherBackendRungs {
-    /// What `ladder` offers. A rung on a model the backend `refused` (it
-    /// substituted another) is never offered, so a refused default offers
-    /// nothing.
     pub fn on_ladder(
         ladder: &IntelligenceLadder,
         refused: impl Fn(CodingAgent, &str) -> bool,
@@ -214,15 +178,10 @@ impl OtherBackendRungs {
     }
 }
 
-/// The rungs a checkpoint run that declares the *default floor* offers a
-/// thread. The agent hands off onto one of them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FloorRungs {
-    /// The surface's default rung, for a thread below it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_rung: Option<IntelligenceRung>,
-    /// The rung just above the default, never the top, for a thread below
-    /// it. The agent takes it for security work or a costly one-way door.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk_rung: Option<IntelligenceRung>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -230,8 +189,6 @@ pub struct FloorRungs {
 }
 
 impl FloorRungs {
-    /// What `on`, the rungs that are on from least to most intelligent,
-    /// offers a thread at `thread_at`, with the default at `default_at`.
     pub(crate) fn offered(
         on: &[IntelligenceRung],
         default_at: Option<usize>,
@@ -249,10 +206,6 @@ impl FloorRungs {
         }
     }
 
-    /// What `ladder` offers a thread on `thread`. A ladder that does not
-    /// climb offers nothing: its order says nothing about intelligence. A
-    /// rung on a model the backend `refused` (it substituted another) is
-    /// never offered.
     pub fn on_ladder(
         ladder: &IntelligenceLadder,
         thread: Option<&IntelligenceRung>,
@@ -280,27 +233,18 @@ impl FloorRungs {
     }
 }
 
-/// The engine's verdict for one thread at one checkpoint run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HandoffVerdict {
     pub name: CheckpointName,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<CheckpointProgress>,
-    /// `None` when the engine could not make a reading: no context size yet,
-    /// or a model with no price row. The agent then carries on.
     pub pays: Option<bool>,
     pub estimate: Option<HandoffEstimate>,
-    /// The session is past its *context ceiling* (ADR 0629), so the run hands
-    /// off whatever `pays` says.
     pub past_ceiling: bool,
-    /// Empty unless the run declared the default floor, and the thread can
-    /// hand off and holds no open change.
     #[serde(flatten)]
     pub rungs: FloorRungs,
 }
 
-/// What a checkpoint run read off its thread, which its record keeps so a
-/// later median can pool on it.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Readings {
     context_tokens: Option<u64>,
@@ -308,8 +252,6 @@ struct Readings {
     reasoning_effort: Option<String>,
 }
 
-/// The verdict for `thread_id` at `run`. A thread that cannot hand off never
-/// pays.
 pub async fn handoff_verdict(
     pool: &PgPool,
     thread_id: Uuid,
@@ -353,8 +295,6 @@ async fn verdict_from(
     })
 }
 
-/// What the estimate reads off a thread and its history, before the units
-/// left and the warmth are known.
 struct EstimateInputs {
     context_tokens: u64,
     price: ModelPrice,
@@ -375,8 +315,6 @@ impl EstimateInputs {
     }
 }
 
-/// `None` when the engine cannot make a reading: no context size yet, or a
-/// model with no price row.
 async fn estimate_inputs(
     pool: &PgPool,
     thread_id: Uuid,
@@ -409,38 +347,22 @@ async fn estimate_inputs(
     }))
 }
 
-/// The tokens a *Stay here* hides the Successor card for: it comes back once
-/// the thread has grown this much past the size it was declined at.
 pub const OFFER_DECLINE_HOLD_TOKENS: u64 = 100_000;
 
-/// Whether a decline at `declined_at` still hides the card at `current`
-/// tokens. A context that shrank below it (a compaction) lifts the hold.
 pub(crate) fn offer_held_back(declined_at: Option<u64>, current: u64) -> bool {
     declined_at
         .is_some_and(|d| (d..=d.saturating_add(OFFER_DECLINE_HOLD_TOKENS)).contains(&current))
 }
 
-/// The Successor card's reading: whether a handoff pays on either cache
-/// state, so the card flips from warm to cold with no second read.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct CardVerdict {
-    /// The card shows while the cache is warm.
     pub warm: bool,
-    /// The card shows once the cache is cold, or at once when its lifetime is
-    /// unknown.
     pub cold: bool,
-    /// When the cache goes cold, `None` when it already is or its lifetime is
-    /// unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cold_at: Option<DateTime<Utc>>,
-    /// How many times a fresh thread's context the old one holds, for the
-    /// card's "each reply costs about Nx".
     pub fresh_ratio: f64,
 }
 
-/// The Successor card's verdict for `thread_id`, `None` when the engine can
-/// make no reading. The card never shows on a thread that cannot hand off,
-/// one holding an open change, or one the user declined it on lately.
 pub async fn card_verdict(
     pool: &PgPool,
     thread_id: Uuid,
@@ -477,10 +399,6 @@ pub async fn card_verdict(
     }))
 }
 
-/// Record `run` on `thread_id` as a `HandoffCheckpointReached`, and return
-/// its verdict. The record is the sample a later median reads. `floor` is
-/// `Some` when the run declares the default floor, holding the rungs the
-/// ladder offers.
 pub async fn record_checkpoint(
     bus: &EventBus,
     pool: &PgPool,
@@ -523,7 +441,7 @@ async fn read_thread(pool: &PgPool, thread_id: Uuid) -> Result<Readings, sqlx::E
     })
 }
 
-/// Whether `thread_id` holds a change the user may be applying: a pending
+/// INVARIANT: Whether `thread_id` holds a change the user may be applying: a pending
 /// one, one applying now, or one in the landing lane. A handoff starts new
 /// work on the branch, so an Apply waiting on this hardening would fail.
 async fn holds_open_change(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx::Error> {
@@ -539,7 +457,6 @@ async fn holds_open_change(pool: &PgPool, thread_id: Uuid) -> Result<bool, sqlx:
     Ok(open || crate::engine::handoff_state::awaits_landing(pool, thread_id).await?)
 }
 
-/// The repository `thread_id` works in, which a median pools on.
 async fn thread_repo(pool: &PgPool, thread_id: Uuid) -> Result<Option<String>, sqlx::Error> {
     let sql = format!(
         "SELECT {} FROM thread_summaries t WHERE t.thread_id = $1",
@@ -552,7 +469,6 @@ async fn thread_repo(pool: &PgPool, thread_id: Uuid) -> Result<Option<String>, s
         .flatten())
 }
 
-/// The model of `thread_id`'s latest main-session call in its current session.
 pub(crate) async fn thread_model(
     pool: &PgPool,
     thread_id: Uuid,
@@ -570,9 +486,6 @@ pub(crate) async fn thread_model(
         .flatten())
 }
 
-/// `thread_id`'s *effort in force*: the reasoning effort its latest
-/// main-session call ran at. Before a call records one, the effort its
-/// settings last named. A settings event can be a pick no call ran at yet.
 pub(crate) async fn thread_effort_in_force(
     pool: &PgPool,
     thread_id: Uuid,

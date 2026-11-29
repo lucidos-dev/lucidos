@@ -3,6 +3,8 @@
 - **Status**: Accepted
 - **Date**: 2026-08-08
 
+- **Preview amendment**: [ADR 0828](0828-frontend-preview-through-the-gateway.md) replaces the preview port, Vite authentication and certificate handoff with a private socket behind the gateway.
+
 ## Context
 
 A design conversation about the app header hit the wall every design

@@ -134,11 +134,13 @@ export async function openAppById(
   appId: string,
   source?: string,
   fragment?: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const from = source ? ` (requested by ${source})` : '';
   let apps = appsList.value;
   if (apps.status !== 'loaded') {
     await loadApps();
+    if (signal?.aborted) return false;
     apps = appsList.value;
   }
   if (apps.status !== 'loaded') {
@@ -149,6 +151,7 @@ export async function openAppById(
   if (!app) {
     const snapshot = appsList.value;
     await loadApps();
+    if (signal?.aborted) return false;
     const refreshed = appsList.value;
     if (refreshed.status === 'loaded') {
       app = refreshed.data.find((s) => s.id === appId);
@@ -164,9 +167,12 @@ export async function openAppById(
     return true;
   }
   try {
-    openApp(await getAppApi(appId), fragment);
+    const fetched = await getAppApi(appId);
+    if (signal?.aborted) return false;
+    openApp(fetched, fragment);
     return true;
   } catch (error) {
+    if (signal?.aborted) return false;
     if (!(error instanceof ApiError && error.httpCode === 404)) {
       showToast(`Couldn't open app "${appId}"${from}: ${errorDetail(error)}`, 'error');
       return false;

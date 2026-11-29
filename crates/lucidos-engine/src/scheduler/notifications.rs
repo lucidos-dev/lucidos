@@ -1,19 +1,20 @@
-//! Notification storage
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
-use crate::engine::thread_events::MessageOrigin;
+use crate::engine::event_bus::{
+    BusEvent, EmittedEvent, EventBus, LagReplay, ReplayScope, SystemEvent,
+};
+use crate::engine::question_park_sql::PERMISSION_PROMPT_EVENT_TYPES;
+use crate::engine::thread_events::{MessageOrigin, ThreadEvent};
 use crate::gateway_users::Reader;
 
 pub use crate::engine::thread_events::notification::{
     NavigateTarget, NavigateUi, PushGroup, Tap, UNWATCH_PUSH_ACTION,
 };
 
-/// The tap a producer gets when it supplied none.
+/// INVARIANT: The tap a producer gets when it supplied none.
 ///
 /// `Navigate` to the source event when the notification names one, `Modal`
 /// otherwise. An `event_id` is the producer saying there is a specific thing to
@@ -39,7 +40,7 @@ pub fn default_tap(link_thread: Option<Uuid>, link_event: Option<Uuid>) -> Tap {
     }
 }
 
-/// Settle a thread-targeted tap's `id` before the notification is written.
+/// INVARIANT: Settle a thread-targeted tap's `id` before the notification is written.
 ///
 /// A notification is persisted AND pushed, so a tap naming no real thread is
 /// already wrong by the time anyone can see it: the OS banner carries it to a
@@ -76,7 +77,7 @@ pub fn resolve_thread_tap_id(tap: &mut Tap, caller: Option<Uuid>) -> Result<(), 
     Ok(())
 }
 
-/// Refuse a tap kind that only the engine may write. A caller-written
+/// INVARIANT: Refuse a tap kind that only the engine may write. A caller-written
 /// `RestoreSnapshot` would put any snapshot behind the "Undo restore"
 /// confirmation, and an `UndoConfigChange` any event behind "Undo". The engine
 /// emits its own straight to the bus.
@@ -93,7 +94,7 @@ pub fn refuse_engine_only_tap(tap: &Tap) -> Result<(), String> {
     }
 }
 
-/// Refuse a notification that points at an event its thread does not hold.
+/// INVARIANT: Refuse a notification that points at an event its thread does not hold.
 ///
 /// The page resolves an anchor only inside the thread it opens, so any other
 /// event can never render there. A trigger fired by a domain event hit this: it
@@ -156,46 +157,24 @@ pub async fn verify_event_anchors(
 
 pub use crate::engine::thread_events::notification::SettingsPage;
 
-/// A notification sent to the user
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Notification {
     pub id: Uuid,
     pub task_id: Option<Uuid>,
     pub app_id: Option<String>,
-    /// Originating thread, when the notification has one. Drives the inbox
-    /// modal's "Open thread" button. Engine sets this from `link_thread` —
-    /// the same value that powers push deep-linking and presence-based push
-    /// suppression.
     pub thread_id: Option<Uuid>,
-    /// Specific event UUID inside `thread_id` to deep-link to. When set, both
-    /// the inbox modal's "Open thread" button and a tap with
-    /// `Tap::Navigate { to: { target: Thread, .. } }` push scroll and briefly
-    /// pulse this event on land. Typically points at the `UserQuestionAsked`
-    /// or `CodingAgentPermissionRequest` row the user should answer.
     pub event_id: Option<Uuid>,
     pub title: String,
     pub message: String,
     pub read: bool,
     pub created_at: DateTime<Utc>,
-    /// Where a tap lands. Stored as JSONB; see [`Tap`] for the wire shape.
-    /// The `Json<Tap>` newtype handles the JSONB encode/decode; the field
-    /// reads back as a plain `Tap` to call sites via the `Deref` extraction
-    /// below in the `FromRow` decode.
     #[sqlx(json)]
     pub tap: Tap,
 }
 
-/// Storage for notifications
 pub struct NotificationStore;
 
 impl NotificationStore {
-    /// Insert a notification with a custom timestamp (for backdating).
-    ///
-    /// The single insert path. A callerless `Utc::now()` wrapper used to sit
-    /// beside it, stamping `created_at` off the host clock. The dedup windows
-    /// in `scheduler/backup.rs` and `scheduler/user_tasks.rs` compare that
-    /// column against the Postgres clock (ADR 0053).
-    // One arg per persisted column; matches the `notifications` row schema 1:1.
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_with_timestamp(
         pool: &PgPool,
@@ -242,7 +221,6 @@ impl NotificationStore {
         })
     }
 
-    /// Whether this reader has already handled a notification.
     pub async fn is_read(pool: &PgPool, id: Uuid, reader: &Reader) -> Result<bool, sqlx::Error> {
         Ok(sqlx::query_scalar(&format!(
             "SELECT {} FROM notifications n WHERE n.id = $1",
@@ -255,7 +233,6 @@ impl NotificationStore {
         .unwrap_or(true))
     }
 
-    /// Count what `reader` has not read (no cap: the real total).
     pub async fn count_unread(pool: &PgPool, reader: &Reader) -> Result<i64, sqlx::Error> {
         sqlx::query_scalar(&format!(
             "SELECT COUNT(*) FROM notifications n WHERE NOT {}",
@@ -266,11 +243,6 @@ impl NotificationStore {
         .await
     }
 
-    /// Notifications newest first, as `reader` reads them.
-    ///
-    /// `filter` — `"unread"` returns only unread; anything else returns all.
-    /// `before_ts` — cursor: only rows with `created_at < $ts` (for infinite scroll).
-    /// `limit` — max rows to return.
     pub async fn get_filtered(
         pool: &PgPool,
         reader: &Reader,
@@ -292,7 +264,6 @@ impl NotificationStore {
         .await
     }
 
-    /// Notifications created at or before a timestamp (for time travel).
     pub async fn get_all_before(
         pool: &PgPool,
         reader: &Reader,
@@ -310,11 +281,6 @@ impl NotificationStore {
         .await
     }
 
-    /// Record one read for `reader`. Returns `true` only when the notification
-    /// moved from unread to read for them.
-    ///
-    /// **Private on purpose**: [`Self::mark_read`] is the reachable mutator,
-    /// and it emits.
     async fn mark_read_row(
         pool: &PgPool,
         reader: &Reader,
@@ -344,11 +310,6 @@ impl NotificationStore {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Record a read of everything `reader` has not read, returning how many
-    /// moved.
-    ///
-    /// **Private on purpose**: [`Self::mark_all_read`] is the reachable
-    /// mutator, and it emits.
     async fn mark_all_read_rows(pool: &PgPool, reader: &Reader) -> Result<u64, sqlx::Error> {
         let result = match reader {
             Reader::Team => {
@@ -372,7 +333,7 @@ impl NotificationStore {
         Ok(result.rows_affected())
     }
 
-    /// Mark a notification read for `reader` and announce it. The only way to
+    /// INVARIANT: Mark a notification read for `reader` and announce it. The only way to
     /// flip one.
     ///
     /// `NotificationRead` fires only when the row really moved from unread to
@@ -400,8 +361,6 @@ impl NotificationStore {
         Ok(marked)
     }
 
-    /// Mark everything `reader` has not read and announce it once. Returns how
-    /// many moved; announces nothing when the inbox was already clear.
     pub async fn mark_all_read(
         pool: &PgPool,
         event_bus: &EventBus,
@@ -420,7 +379,100 @@ impl NotificationStore {
         Ok(count)
     }
 
-    /// One notification, as `reader` reads it.
+    /// INVARIANT: Mark every unread notification anchored to `event_id` read.
+    ///
+    /// Matches either `notifications.event_id` or a `navigate` tap's
+    /// `to.event_id`. Announces `NotificationRead` and
+    /// `NativePushDismissRequested` for each row that moved from unread to
+    /// read.
+    pub async fn mark_read_for_event(
+        pool: &PgPool,
+        event_bus: &EventBus,
+        reader: &Reader,
+        event_id: Uuid,
+        actor: Option<MessageOrigin>,
+    ) -> Result<u64, sqlx::Error> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT n.id FROM notifications n \
+             WHERE (n.event_id = $1 \
+                    OR (n.tap->>'kind' = 'navigate' AND n.tap->'to'->>'event_id' = $2)) \
+               AND NOT {}",
+            read_by("$3")
+        ))
+        .bind(event_id)
+        .bind(event_id.to_string())
+        .bind(reader.devices())
+        .fetch_all(pool)
+        .await?;
+
+        let mut marked = 0u64;
+        for id in ids {
+            if Self::mark_read(pool, event_bus, reader, id, actor.clone()).await? {
+                crate::scheduler::push::emit_native_push_dismiss_requested(
+                    event_bus,
+                    Some(id),
+                    reader,
+                )
+                .await;
+                marked += 1;
+            }
+        }
+        Ok(marked)
+    }
+
+    /// INVARIANT: Resolving a question or permission card clears its unread
+    /// notifications for everyone.
+    ///
+    /// Matches every card event sharing `(thread_id, id_field, id_value)` so
+    /// notifications anchored to an earlier `UserQuestionQueued` row clear too.
+    pub async fn mark_read_for_answered_card(
+        pool: &PgPool,
+        event_bus: &EventBus,
+        thread_id: Uuid,
+        event_types: &[&str],
+        id_field: &str,
+        id_value: &str,
+        actor: Option<MessageOrigin>,
+    ) {
+        let card_event_ids: Result<Vec<Uuid>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT id FROM events \
+             WHERE thread_id = $1 AND event_type = ANY($2) \
+               AND payload->>$3 = $4",
+        )
+        .bind(thread_id)
+        .bind(event_types)
+        .bind(id_field)
+        .bind(id_value)
+        .fetch_all(pool)
+        .await;
+
+        match card_event_ids {
+            Ok(ids) => {
+                for card_event_id in ids {
+                    if let Err(e) = Self::mark_read_for_event(
+                        pool,
+                        event_bus,
+                        &Reader::Team,
+                        card_event_id,
+                        actor.clone(),
+                    )
+                    .await
+                    {
+                        crate::log_legacy!(
+                            "[Notifications] Could not mark notifications read for answered card \
+                             {id_value} ({card_event_id}) on {thread_id}: {e}"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                crate::log_legacy!(
+                    "[Notifications] Could not look up card event {id_value} on {thread_id}: {e}"
+                );
+            }
+        }
+    }
+
     pub async fn get_by_id(
         pool: &PgPool,
         reader: &Reader,
@@ -436,8 +488,6 @@ impl NotificationStore {
         .await
     }
 
-    /// The devices a notification was sent to. `None` is the whole team, and
-    /// so is a notification that no longer exists.
     pub async fn audience(
         pool: &PgPool,
         notification_id: Uuid,
@@ -451,8 +501,6 @@ impl NotificationStore {
         )
     }
 
-    /// The push group a notification belongs to. `None` for an ordinary one,
-    /// and for one that no longer exists.
     pub async fn push_group(
         pool: &PgPool,
         notification_id: Uuid,
@@ -467,10 +515,6 @@ impl NotificationStore {
     }
 }
 
-/// Whether `notifications n` is read, for the reader whose devices bind at
-/// `devices` (a `text[]`, NULL for the team). A user has read what the
-/// shared flag marks, what any of their devices read, and what was sent to
-/// other users only.
 fn read_by(devices: &str) -> String {
     format!(
         "(CASE WHEN {devices}::text[] IS NULL THEN n.read ELSE ( \
@@ -482,7 +526,6 @@ fn read_by(devices: &str) -> String {
     )
 }
 
-/// Every notification row with `read` as the reader at `devices` reads it.
 fn select_as_read_by(devices: &str) -> String {
     format!(
         "SELECT n.id, n.task_id, n.app_id, n.thread_id, n.event_id, n.title, n.message, \
@@ -490,6 +533,81 @@ fn select_as_read_by(devices: &str) -> String {
          FROM notifications n",
         read_by(devices)
     )
+}
+
+fn card_resolved_event_types() -> Vec<&'static str> {
+    PERMISSION_PROMPT_EVENT_TYPES
+        .iter()
+        .map(|(_, resolved)| *resolved)
+        .chain(["UserQuestionAnswered"])
+        .collect()
+}
+
+/// Subscribe to card-resolution events and mark notifications anchored to
+/// each resolved question or permission card read.
+pub fn spawn_answered_card_read_subscriber(
+    bus: EventBus,
+    pool: PgPool,
+) -> tokio::task::JoinHandle<()> {
+    let (mut rx, mut replay) = LagReplay::subscribe(
+        &bus,
+        ReplayScope::Workspace,
+        Some(card_resolved_event_types()),
+    );
+    tokio::spawn(async move {
+        while let Some(frames) = replay.read(rx.recv().await, &pool).await {
+            for frame in frames {
+                mark_read_for_resolved_frame(&pool, &bus, &frame).await;
+            }
+        }
+    })
+}
+
+async fn mark_read_for_resolved_frame(pool: &PgPool, bus: &EventBus, frame: &EmittedEvent) {
+    let BusEvent::Thread {
+        thread_id,
+        event,
+        meta,
+    } = &frame.typed
+    else {
+        return;
+    };
+    let actor = meta.actor.clone();
+    match event {
+        ThreadEvent::UserQuestionAnswered { tool_use_id, .. } => {
+            NotificationStore::mark_read_for_answered_card(
+                pool,
+                bus,
+                *thread_id,
+                &["UserQuestionAsked", "UserQuestionQueued"],
+                "tool_use_id",
+                tool_use_id,
+                actor,
+            )
+            .await;
+        }
+        ThreadEvent::CommandPermissionResolved { request_id, .. }
+        | ThreadEvent::CodingAgentPermissionResolved { request_id, .. }
+        | ThreadEvent::McpPermissionResolved { request_id, .. } => {
+            let resolved_type = event.event_type();
+            if let Some((request_type, _)) = PERMISSION_PROMPT_EVENT_TYPES
+                .iter()
+                .find(|(_, resolved)| *resolved == resolved_type)
+            {
+                NotificationStore::mark_read_for_answered_card(
+                    pool,
+                    bus,
+                    *thread_id,
+                    &[request_type],
+                    "request_id",
+                    request_id,
+                    actor,
+                )
+                .await;
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -550,8 +668,6 @@ mod tests {
         assert_eq!(v["kind"], "navigate");
         assert_eq!(v["to"]["target"], "app");
         assert_eq!(v["to"]["app_id"], "habit-tracker");
-        // An app tap that names no place inside the app writes no key, so the
-        // shape stored before `fragment` existed is still the shape produced.
         assert!(v["to"].get("fragment").is_none());
     }
 
@@ -589,8 +705,6 @@ mod tests {
 
     #[test]
     fn tap_navigate_app_deserializes_without_a_fragment() {
-        // Every notification row written before the field existed. It must read
-        // back as `None` rather than failing the whole tap.
         let t: Tap = serde_json::from_value(serde_json::json!({
             "kind": "navigate",
             "to": {"target": "app", "app_id": "habit-tracker"}
@@ -604,8 +718,6 @@ mod tests {
 
     #[test]
     fn tap_navigate_kebab_case_targets() {
-        // new-app / new-trigger / new-chat / thread-queue all serialize
-        // kebab-case on the wire.
         for (target, wire) in [
             (NavigateTarget::NewApp, "new-app"),
             (NavigateTarget::NewTrigger, "new-trigger"),
@@ -625,10 +737,6 @@ mod tests {
 
     #[test]
     fn tap_deserialize_none_coerces_to_modal() {
-        // The retired `{"kind":"none"}` kind is no longer produced, but historical
-        // NotificationCreated events + notifications rows still carry it. It must
-        // deserialize (as Modal) and re-serialize as `{"kind":"modal"}`, so a
-        // projection rebuild never re-emits `none`.
         let t: Tap = serde_json::from_value(serde_json::json!({"kind": "none"})).unwrap();
         assert_eq!(t, Tap::Modal);
         assert_eq!(
@@ -652,11 +760,6 @@ mod tests {
             _ => panic!("expected Navigate"),
         }
     }
-
-    // Strict deserialization — only the canonical {kind, to?} object form is
-    // accepted. Legacy bare strings ('modal' / 'none' / 'open_app' /
-    // 'open_thread') are rejected; workspaces with stale taps must migrate
-    // via system-knowhow/workspace-audit/triggers.md.
 
     #[test]
     fn tap_deserializes_canonical_modal_object() {
@@ -700,10 +803,6 @@ mod tests {
 
     #[test]
     fn tap_rejects_legacy_bare_string_none_but_coerces_the_object() {
-        // The retired `none` OBJECT (`{"kind":"none"}`) is coerced to Modal (see
-        // tap_deserialize_none_coerces_to_modal), but the legacy BARE STRING
-        // `"none"` must still be rejected loudly (the strict-tap guard). The
-        // two must never be conflated.
         let bare: Result<Tap, _> = serde_json::from_str("\"none\"");
         assert!(
             bare.is_err(),
@@ -725,7 +824,6 @@ mod tests {
 
     #[test]
     fn tap_serializes_to_canonical_form_only() {
-        // Outbound is always the structured form.
         assert_eq!(
             serde_json::to_string(&Tap::Modal).unwrap(),
             r#"{"kind":"modal"}"#
@@ -751,9 +849,6 @@ mod tests {
         }
     }
 
-    /// A thread alone is provenance, not intent: the engine stamps it on every
-    /// `send_notification`. Navigating on it would send a summary notification
-    /// into the middle of its own trigger's transcript.
     #[test]
     fn default_tap_needs_both_a_thread_and_an_event() {
         let id = Uuid::new_v4();
@@ -779,8 +874,6 @@ mod tests {
         }
     }
 
-    /// The alias is what an agent already writes for the `events` tool. So it
-    /// resolves here too, rather than being stored as a dead deep link.
     #[test]
     fn the_alias_resolves_to_the_calling_thread() {
         let caller = Uuid::new_v4();
@@ -792,8 +885,6 @@ mod tests {
         }
     }
 
-    /// A script POSTing to `/api/v1/notifications` has no thread of its own, so
-    /// an alias there would name whichever one the engine happened to serve.
     #[test]
     fn the_alias_is_refused_without_a_calling_thread() {
         let mut tap = thread_tap("current");
@@ -820,8 +911,6 @@ mod tests {
         }
     }
 
-    /// The advice fits the surface. Only a caller with a thread of its own can
-    /// spend the alias, so offering it to one that cannot is a second dead end.
     #[test]
     fn only_a_thread_bound_caller_is_offered_the_alias() {
         let with_caller =
@@ -839,8 +928,6 @@ mod tests {
         assert_eq!(tap_id(&tap), Some(id.as_str()));
     }
 
-    /// Only a thread target names a thread. A modal carries no id, and an app
-    /// id is a directory name.
     #[test]
     fn every_other_target_is_left_alone() {
         let mut modal = Tap::Modal;
@@ -859,9 +946,6 @@ mod tests {
         assert_eq!(tap_id(&app), Some("not-a-uuid"));
     }
 
-    /// A thread tap with no id at all is as dead as one with a bad id, and this
-    /// row is stored and pushed. Leaving it to the page-side router puts
-    /// `Navigation target missing thread id` on a banner nobody can repair.
     #[test]
     fn a_thread_tap_with_no_id_is_refused_too() {
         let mut idless = Tap::Navigate {
@@ -886,10 +970,6 @@ mod tests {
         refuse_engine_only_tap(&Tap::Modal).unwrap();
         refuse_engine_only_tap(&default_tap(Some(Uuid::new_v4()), None)).unwrap();
     }
-
-    // -----------------------------------------------------------------------
-    // Per-user read state (ADR 0623)
-    // -----------------------------------------------------------------------
 
     fn sam(device_id: &str) -> Reader {
         Reader::User {
@@ -919,8 +999,6 @@ mod tests {
         id
     }
 
-    /// Sam reading on one device reads for Sam's other device, and leaves
-    /// Kim's unread count alone. The team's flag stays unread too.
     #[tokio::test]
     async fn a_read_by_one_person_leaves_the_others_unread() {
         let (pool, db) = setup_test_db().await;
@@ -979,7 +1057,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// The projection stores the push group, so the wake push can rebuild it.
     #[tokio::test]
     async fn a_notification_keeps_its_push_group() {
         use crate::engine::event_bus::{BusEvent, SystemEvent};
@@ -1022,8 +1099,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// A notification sent to Kim only is never unread for Sam, and one the
-    /// whole team read before users existed stays read for everyone.
     #[tokio::test]
     async fn a_notification_outside_the_audience_reads_as_read() {
         let (pool, db) = setup_test_db().await;
@@ -1058,12 +1133,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    // -----------------------------------------------------------------------
-    // SettingsPage
-    // -----------------------------------------------------------------------
-
-    /// A view outside the router's set toasts "Unknown settings section", so
-    /// both the tap and the body link would be dead ends.
     #[test]
     fn every_settings_page_is_a_renderable_view() {
         for page in SettingsPage::ALL {
@@ -1085,18 +1154,12 @@ mod tests {
         assert_eq!(to.settings_view.as_deref(), Some("backup"));
     }
 
-    /// The OS banner, the toast and the inbox row strip markdown. They must
-    /// still read the route, and never show the link syntax.
     #[test]
     fn a_settings_link_reads_as_its_route_in_plain_text() {
         let body = format!("Open {} to retry.", SettingsPage::BACKUP.link());
         let plain = crate::scheduler::notification_plain_text::plain_text_body(&body);
         assert_eq!(plain, "Open Settings → System → Backup to retry.");
     }
-
-    // -----------------------------------------------------------------------
-    // verify_event_anchors
-    // -----------------------------------------------------------------------
 
     async fn seed_event(pool: &PgPool, event_type: &str, thread_id: Option<Uuid>) -> Uuid {
         let id = Uuid::new_v4();
@@ -1131,10 +1194,6 @@ mod tests {
         }
     }
 
-    /// The reported bug. A trigger fired by a domain event passed that event's
-    /// id, as its `## Triggering Event` block offered. The tap then opened the
-    /// trigger's own thread, which cannot show a workspace event. So the reader
-    /// met "That event is not shown in this thread".
     #[tokio::test]
     async fn a_domain_event_anchor_is_refused_and_named() {
         let (pool, db) = setup_test_db().await;
@@ -1215,8 +1274,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// An explicit tap carries its own pair, which is checked on its own. The
-    /// row's `thread_id` is provenance and may name a different thread.
     #[tokio::test]
     async fn an_explicit_tap_is_checked_against_its_own_thread() {
         let (pool, db) = setup_test_db().await;
@@ -1277,7 +1334,6 @@ mod tests {
             .await
             .expect("the check ran")
             .expect("nothing to check");
-        // An event with no thread to live in is ignored, as it always was.
         verify_event_anchors(&pool, None, Some(Uuid::new_v4()), &Tap::Modal)
             .await
             .expect("the check ran")
@@ -1287,11 +1343,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    // -----------------------------------------------------------------------
-    // 20260918051213_repair_alias_notification_tap_thread_ids.sql
-    // -----------------------------------------------------------------------
-
-    /// The shipped file, so there is no second copy that can drift.
     const REPAIR_ALIAS_TAPS: &str = include_str!(
         "../../../lucidos-core/migrations/20260918051213_repair_alias_notification_tap_thread_ids.sql"
     );
@@ -1326,14 +1377,6 @@ mod tests {
         .0
     }
 
-    /// The rows the old producers wrote are already in every inbox, and the
-    /// engine-side guard cannot reach back for them. Each one's own `thread_id`
-    /// is the value its tap should have carried, so the repair is not a guess.
-    ///
-    /// The last two rows are why the predicate matches the ALIAS rather than
-    /// "fails a uuid regex". Each holds a real uuid in a form `Uuid::parse_str`
-    /// takes and a hyphen-only regex does not. A broader predicate would
-    /// re-point a working deep link at a different thread.
     #[tokio::test]
     async fn the_migration_repairs_the_alias_and_destroys_nothing_else() {
         let (pool, db) = setup_test_db().await;
@@ -1437,13 +1480,242 @@ mod tests {
             "neither is a padded one"
         );
 
-        // Every repaired row must still decode, or the inbox 500s on exactly
-        // the rows the migration touched. It must also need no caller, which is
-        // what says the alias is gone rather than merely rewritten.
         let repaired: Tap = serde_json::from_value(tap_of(&pool, aliased).await).expect("decodes");
         let mut settled = repaired.clone();
         resolve_thread_tap_id(&mut settled, None).expect("a repaired tap needs no caller");
         assert_eq!(settled, repaired);
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn mark_read_for_event_marks_matching_notifications_and_emits_notification_read() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _cb) = EventBus::new(pool.clone());
+        let mut rx = bus.subscribe();
+        let thread_id = Uuid::new_v4();
+        let card_event_id = Uuid::new_v4();
+        let other_event_id = Uuid::new_v4();
+
+        // Notification matched via both event_id column and tap.
+        let by_col = Uuid::new_v4();
+        bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+            id: by_col.to_string(),
+            title: "Card waiting".into(),
+            message: "Needs answer".into(),
+            task_id: None,
+            app_id: None,
+            thread_id: Some(thread_id.to_string()),
+            event_id: Some(card_event_id.to_string()),
+            tap: default_tap(Some(thread_id), Some(card_event_id)),
+            actor: None,
+            audience: None,
+            push_group: None,
+        }))
+        .await
+        .unwrap();
+
+        // Notification matched via tap.to.event_id alone (event_id column NULL).
+        let by_tap = Uuid::new_v4();
+        bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+            id: by_tap.to_string(),
+            title: "Tap-only card waiting".into(),
+            message: "Needs answer".into(),
+            task_id: None,
+            app_id: None,
+            thread_id: Some(thread_id.to_string()),
+            event_id: None,
+            tap: default_tap(Some(thread_id), Some(card_event_id)),
+            actor: None,
+            audience: None,
+            push_group: None,
+        }))
+        .await
+        .unwrap();
+
+        // Unrelated notification on the same thread with a different event_id.
+        let other_event = Uuid::new_v4();
+        bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+            id: other_event.to_string(),
+            title: "Other event".into(),
+            message: "Unrelated".into(),
+            task_id: None,
+            app_id: None,
+            thread_id: Some(thread_id.to_string()),
+            event_id: Some(other_event_id.to_string()),
+            tap: default_tap(Some(thread_id), Some(other_event_id)),
+            actor: None,
+            audience: None,
+            push_group: None,
+        }))
+        .await
+        .unwrap();
+
+        // Unrelated modal notification on the same thread with no event_id.
+        let modal = Uuid::new_v4();
+        bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+            id: modal.to_string(),
+            title: "Summary".into(),
+            message: "Done".into(),
+            task_id: None,
+            app_id: None,
+            thread_id: Some(thread_id.to_string()),
+            event_id: None,
+            tap: Tap::Modal,
+            actor: None,
+            audience: None,
+            push_group: None,
+        }))
+        .await
+        .unwrap();
+
+        // Drain the NotificationCreated frames so we only observe NotificationRead below.
+        while rx.try_recv().is_ok() {}
+
+        let actor = Some(MessageOrigin::Device {
+            device_id: "owner-phone".into(),
+        });
+        let marked = NotificationStore::mark_read_for_event(
+            &pool,
+            &bus,
+            &Reader::Team,
+            card_event_id,
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(marked, 2);
+
+        assert!(NotificationStore::is_read(&pool, by_col, &Reader::Team)
+            .await
+            .unwrap());
+        assert!(NotificationStore::is_read(&pool, by_tap, &Reader::Team)
+            .await
+            .unwrap());
+        assert!(
+            NotificationStore::is_read(&pool, by_col, &kim())
+                .await
+                .unwrap(),
+            "team-wide read clears the notification for every user"
+        );
+        assert!(
+            !NotificationStore::is_read(&pool, other_event, &Reader::Team)
+                .await
+                .unwrap(),
+            "unrelated event notification must stay unread"
+        );
+        assert!(
+            !NotificationStore::is_read(&pool, modal, &Reader::Team)
+                .await
+                .unwrap(),
+            "unrelated modal notification on the same thread must stay unread"
+        );
+
+        let mut announced = std::collections::BTreeSet::new();
+        let mut dismissed = std::collections::BTreeSet::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev.typed {
+                BusEvent::System(SystemEvent::NotificationRead { id, .. }) => {
+                    announced.insert(id);
+                }
+                BusEvent::System(SystemEvent::NativePushDismissRequested {
+                    notification_id: Some(id),
+                    ..
+                }) => {
+                    dismissed.insert(id.to_string());
+                }
+                _ => {}
+            }
+        }
+        let expected = std::collections::BTreeSet::from([by_col.to_string(), by_tap.to_string()]);
+        assert_eq!(announced, expected);
+        assert_eq!(dismissed, expected);
+
+        // Idempotent on second call.
+        assert_eq!(
+            NotificationStore::mark_read_for_event(
+                &pool,
+                &bus,
+                &Reader::Team,
+                card_event_id,
+                actor,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(rx.try_recv().is_err());
+
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn mark_read_for_answered_card_clears_queued_and_asked_anchors() {
+        let (pool, db) = setup_test_db().await;
+        let (bus, _cb) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        let queued_id = Uuid::new_v4();
+        let asked_id = Uuid::new_v4();
+        let tool_use_id = "tu-queued-and-asked";
+
+        sqlx::query(
+            "INSERT INTO events (id, aggregate_id, aggregate, event_type, thread_id, payload) \
+             VALUES ($1, $2, 'thread', 'UserQuestionQueued', $2, $3), \
+                    ($4, $2, 'thread', 'UserQuestionAsked', $2, $3)",
+        )
+        .bind(queued_id)
+        .bind(thread_id)
+        .bind(serde_json::json!({ "tool_use_id": tool_use_id }))
+        .bind(asked_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let queued_notice = Uuid::new_v4();
+        let asked_notice = Uuid::new_v4();
+        for (notice_id, anchor_id) in [(queued_notice, queued_id), (asked_notice, asked_id)] {
+            bus.emit(BusEvent::System(SystemEvent::NotificationCreated {
+                id: notice_id.to_string(),
+                title: "Question waiting".into(),
+                message: "Needs answer".into(),
+                task_id: None,
+                app_id: None,
+                thread_id: Some(thread_id.to_string()),
+                event_id: Some(anchor_id.to_string()),
+                tap: default_tap(Some(thread_id), Some(anchor_id)),
+                actor: None,
+                audience: None,
+                push_group: None,
+            }))
+            .await
+            .unwrap();
+        }
+
+        NotificationStore::mark_read_for_answered_card(
+            &pool,
+            &bus,
+            thread_id,
+            &["UserQuestionAsked", "UserQuestionQueued"],
+            "tool_use_id",
+            tool_use_id,
+            None,
+        )
+        .await;
+
+        assert!(
+            NotificationStore::is_read(&pool, queued_notice, &Reader::Team)
+                .await
+                .unwrap(),
+            "notification anchored to UserQuestionQueued should be marked read"
+        );
+        assert!(
+            NotificationStore::is_read(&pool, asked_notice, &Reader::Team)
+                .await
+                .unwrap(),
+            "notification anchored to UserQuestionAsked should be marked read"
+        );
 
         pool.close().await;
         teardown_test_db(&db).await;

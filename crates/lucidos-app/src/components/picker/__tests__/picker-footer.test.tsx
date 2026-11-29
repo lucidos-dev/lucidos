@@ -2,6 +2,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { ComponentChildren, VNode } from 'preact';
 import { pickerFooter, type FooterMode, type PickerFooterProps } from '../PickerFooter';
+import { Disclosure } from '../../shared/Disclosure';
+import { findByClass } from '../../layout/__tests__/vnodeWalk';
 import type { WorkspaceStatus } from '../../../api/client/control';
 import { restoreBlocker, EMPTY_RESTORE_DRAFT, IDLE_RESTORE_UPLOAD, type RestoreDraft } from '../workspaceForms';
 import { EMPTY_REMOTE_GATEWAY_DRAFT, TRUST_NOTE } from '../../settings/remoteGatewayForm';
@@ -152,6 +154,22 @@ describe('the restore form explains itself', () => {
     const text = render({ mode: 'restore' });
     expect(text).toContain('<HiddenFileInput>');
     expect(text).toMatch(/<label class="ws-picker-restore-drop[^"]*"[^>]*><HiddenFileInput>/);
+  });
+
+  it.each(['Enter', ' '])('opens the nested file input with %j on the focusable label', (key) => {
+    const click = vi.fn();
+    const preventDefault = vi.fn();
+    const querySelector = vi.fn(() => ({ click }));
+    const disclosures = (footer({ mode: 'restore' }).props.children as VNode[])
+      .filter(node => node && node.type === Disclosure);
+    const [label] = disclosures.flatMap(node => findByClass(node.props.children, 'ws-picker-restore-drop'));
+    expect(label.props.tabIndex).toBe(0);
+    expect(label.props.role).toBe('button');
+    expect(label.props.onKeyDown).toBeTypeOf('function');
+    (label.props.onKeyDown as (event: unknown) => void)({ key, preventDefault, currentTarget: { querySelector } });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(querySelector).toHaveBeenCalledWith('input');
+    expect(click).toHaveBeenCalledOnce();
   });
 
   it('marks a chosen file as chosen', () => {

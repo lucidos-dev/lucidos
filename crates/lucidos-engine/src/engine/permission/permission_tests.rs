@@ -9,8 +9,6 @@ fn device() -> MessageOrigin {
     }
 }
 
-/// The host transfer broker's target includes an immutable source manifest
-/// and recipient. An owner grant is durable, thread-bound and single-use.
 #[tokio::test]
 async fn host_log_transfer_consent_cannot_be_forged_retargeted_or_replayed() {
     let (pool, db) = setup_test_db().await;
@@ -60,8 +58,6 @@ async fn host_log_transfer_consent_cannot_be_forged_retargeted_or_replayed() {
             .unwrap(),
         Resolution::Granted(_)
     ));
-    // A fresh EventBus uses persisted events/projections, not an in-memory
-    // approval cached by the process that raised the card.
     let (reopened, _reopened_rx) = EventBus::new(pool.clone());
     assert!(live_permission(&pool, &user(other), action, Some(scope))
         .await
@@ -98,8 +94,6 @@ fn grant(lifetime: Lifetime, holder: Holder) -> PermissionChoice {
     PermissionChoice::grant(lifetime, holder)
 }
 
-/// Raise a request for `action` on `thread` offering `options`, and return its
-/// card id with the request the card carries.
 async fn raise(
     bus: &EventBus,
     thread: Uuid,
@@ -144,7 +138,6 @@ fn user(thread: Uuid) -> PermissionUser {
     }
 }
 
-/// Resolve `answer` as a tap, the way the card's own buttons do.
 async fn tap(
     bus: &EventBus,
     thread: Uuid,
@@ -156,8 +149,6 @@ async fn tap(
     resolve_answer(bus, thread, card, request, answer, actor, PickedBy::Tap).await
 }
 
-/// [`tap`], after recording the owner's answer as the answer path does. That
-/// closes the card, so the thread's next card posts rather than queues.
 async fn answer_and_tap(
     bus: &EventBus,
     thread: Uuid,
@@ -192,8 +183,6 @@ async fn granted_count(pool: &sqlx::PgPool, thread: Uuid) -> i64 {
     .unwrap()
 }
 
-/// A device's pick of a once option grants a permission the gate finds, and
-/// the first spend ends it. A second spend does not land.
 #[tokio::test]
 async fn a_once_grant_covers_one_action() {
     let (pool, db) = setup_test_db().await;
@@ -245,8 +234,6 @@ async fn a_once_grant_covers_one_action() {
     teardown_test_db(&db).await;
 }
 
-/// A revoke that lands before the spend wins: the spend fails, records
-/// nothing, and the permission keeps its revoked reason.
 #[tokio::test]
 async fn a_revoked_grant_never_spends() {
     let (pool, db) = setup_test_db().await;
@@ -292,8 +279,6 @@ async fn a_revoked_grant_never_spends() {
     teardown_test_db(&db).await;
 }
 
-/// Only a device's pick of a granting option grants. An agent's pick, the
-/// refusing option and a typed reply all record nothing.
 #[tokio::test]
 async fn only_an_owner_pick_of_a_grant_grants() {
     let (pool, db) = setup_test_db().await;
@@ -364,8 +349,6 @@ async fn only_an_owner_pick_of_a_grant_grants() {
     teardown_test_db(&db).await;
 }
 
-/// A permission covers exactly its action, breadth and holder. A lasting
-/// grant is used before a once grant beside it, so the once grant survives.
 #[tokio::test]
 async fn a_permission_covers_exactly_its_scope() {
     let (pool, db) = setup_test_db().await;
@@ -422,9 +405,6 @@ async fn a_permission_covers_exactly_its_scope() {
     teardown_test_db(&db).await;
 }
 
-/// A breadth narrows a grant: it covers its own breadth only, while a grant
-/// with no breadth covers every breadth. A workspace grant reaches every
-/// thread, and a trigger grant only that trigger's runs.
 #[tokio::test]
 async fn breadth_and_holders_narrow_a_grant() {
     let (pool, db) = setup_test_db().await;
@@ -501,8 +481,6 @@ async fn breadth_and_holders_narrow_a_grant() {
     teardown_test_db(&db).await;
 }
 
-/// A revoke ends a standing grant once. Revoking it again, or revoking an
-/// unknown id, records nothing.
 #[tokio::test]
 async fn a_revoke_ends_a_standing_grant() {
     let (pool, db) = setup_test_db().await;
@@ -555,7 +533,6 @@ async fn a_revoke_ends_a_standing_grant() {
     teardown_test_db(&db).await;
 }
 
-/// An *until the plan lands* grant ends when its thread's change applies.
 #[tokio::test]
 async fn a_landed_plan_ends_its_grants() {
     let (pool, db) = setup_test_db().await;
@@ -594,8 +571,6 @@ async fn a_landed_plan_ends_its_grants() {
     teardown_test_db(&db).await;
 }
 
-/// A spoken pick names its transcript row when it has one. The call talker's
-/// pick has none, and a receipt written before either shape still reads.
 #[test]
 fn a_spoken_pick_names_its_transcript_row_only_when_it_has_one() {
     let row = Uuid::new_v4();
@@ -619,7 +594,6 @@ fn a_spoken_pick_names_its_transcript_row_only_when_it_has_one() {
     assert_eq!(stored, judged);
 }
 
-/// A title stays on one line and inert inside the card's bold sentence.
 #[test]
 fn a_target_title_stays_on_one_line_and_inert() {
     assert_eq!(one_line("a\n\n**b**"), "a \\*\\*b\\*\\*");

@@ -430,7 +430,7 @@ describe('startFreshDraft', () => {
     expect(resolveScope(focusedThreadId.value)).toEqual({ kind: 'app', appId: 'habit-tracker' });
   });
 
-  it('keeps a legacy thread with no backend on Claude Code, whatever was picked last', () => {
+  it('retains the new draft selection when the old thread has no recorded backend', () => {
     const source = makeActiveThread({ id: 'old', channel: 'claude_code', composeText: 'Next' });
     threadMap.value = new Map([['old', source]]);
     focusedThreadId.value = 'old';
@@ -438,7 +438,7 @@ describe('startFreshDraft', () => {
 
     startFreshDraft(source.meta);
 
-    expect(resolveCodingAgent(focusedThreadId.value)).toBe('claude-code');
+    expect(resolveCodingAgent(focusedThreadId.value)).toBe('codex');
   });
 });
 

@@ -7,11 +7,12 @@ const app = fileURLToPath(new URL('..', import.meta.url));
 const css = ['global/shared-components.css', 'header.css', 'header-mark.css', 'panels/shell.css', 'badges.css']
   .map(path => readFileSync(resolve(app, 'src/styles', path), 'utf8')).join('\n');
 const icons = readFileSync(resolve(app, 'src/components/shared/icons.tsx'), 'utf8');
-const glyphs = ['ReloadIcon', 'HourglassIcon'].map(name => {
-  const svg = icons.match(new RegExp(`export function ${name}\\(\\)[\\s\\S]*?(<svg[\\s\\S]*?</svg>)`))?.[1];
-  if (!svg) throw new Error(`Missing ${name}`);
-  return svg;
-});
+const hourglass = icons.match(/export function HourglassIcon\(\)[\s\S]*?(<svg[\s\S]*?<\/svg>)/)?.[1];
+if (!hourglass) throw new Error('Missing HourglassIcon');
+const SPINNER = '<span class="mini-spinner"></span>';
+const glyphs = [SPINNER, `<span class="brand-badge-queued">${hourglass}</span>`];
+const FAINT_RING_INK = 25;
+const GLYPH_INK = 128;
 
 test.use({ deviceScaleFactor: 2, reducedMotion: 'no-preference' });
 
@@ -29,19 +30,19 @@ for (const trim of [true, false]) test(`icon squares and padded ink, text trim $
       document.documentElement.style.fontSize = `${16 * scale / 100}px`;
       const host = document.querySelector<HTMLElement>('[data-icon-probe]')!;
       const samples = [];
-      for (const [index, svg] of glyphs.entries()) {
+      for (const [index, glyph] of glyphs.entries()) {
         for (const font of ['Arial', 'Times New Roman', 'monospace']) {
           host.innerHTML = `<span class="badge brand-badge badge-icon" aria-hidden="true"
-            style="font-family:${font}"><span class="brand-badge-${index ? 'queued' : 'spinner'}">${svg}</span></span>`;
+            style="font-family:${font}">${glyph}</span>`;
           document.documentElement.dataset.motion = 'reduce';
           const badge = host.querySelector<HTMLElement>('.badge')!;
           const box = badge.getBoundingClientRect();
-          const icon = badge.querySelector('svg')!.getBoundingClientRect();
+          const icon = badge.firstElementChild!.getBoundingClientRect();
           samples.push({ font, index, width: box.width, height: box.height,
             dx: icon.x + icon.width / 2 - box.x - box.width / 2,
             dy: icon.y + icon.height / 2 - box.y - box.height / 2,
             iconWidth: icon.width, iconHeight: icon.height,
-            animation: getComputedStyle(badge.firstElementChild!).animationName });
+            animation: getComputedStyle(badge.firstElementChild!, index ? null : '::after').animationName });
         }
       }
       return samples;
@@ -56,32 +57,31 @@ for (const trim of [true, false]) test(`icon squares and padded ink, text trim $
     }
   }
 
-  for (const scale of [100, 137.5]) for (const [index, svg] of glyphs.entries()) {
+  for (const scale of [100, 137.5]) for (const [index, glyph] of glyphs.entries()) {
     for (const angle of index ? [0] : [0, 45, 90, 135]) for (const offset of [0, 0.25, 0.5, 0.75]) {
-      const rotation = await page.evaluate(({ scale, svg, index, angle, offset }) => {
+      const rotation = await page.evaluate(({ scale, glyph, angle, offset }) => {
         document.documentElement.style.fontSize = `${16 * scale / 100}px`;
         document.documentElement.dataset.motion = 'full';
         const host = document.querySelector<HTMLElement>('[data-icon-probe]')!;
         host.style.left = `${40 + offset}px`;
         host.style.top = `${40 + offset}px`;
-        host.innerHTML = `<span class="badge brand-badge badge-icon"><span
-          class="brand-badge-${index ? 'queued' : 'spinner'}">${svg}</span></span>`;
-        const spin = host.querySelector<HTMLElement>('.brand-badge-spinner');
+        host.innerHTML = `<style>.mini-spinner::after {
+          animation-delay: -${angle / 360}s; animation-play-state: paused; }</style>
+          <span class="badge brand-badge badge-icon">${glyph}</span>`;
+        const spin = host.querySelector<HTMLElement>('.mini-spinner');
         if (spin) {
-          spin.style.animationDelay = `-${angle / 360}s`;
-          spin.style.animationPlayState = 'paused';
-          const matrix = new DOMMatrixReadOnly(getComputedStyle(spin).transform);
+          const matrix = new DOMMatrixReadOnly(getComputedStyle(spin, '::after').transform);
           return { a: matrix.a, b: matrix.b };
         }
         return null;
-      }, { scale, svg, index, angle, offset });
+      }, { scale, glyph, angle, offset });
       if (!index) {
         expect(rotation).not.toBeNull();
         expect(rotation!.a).toBeCloseTo(Math.cos(angle * Math.PI / 180), 4);
         expect(rotation!.b).toBeCloseTo(Math.sin(angle * Math.PI / 180), 4);
       }
       const png = await page.locator('[data-icon-probe]').screenshot({ animations: 'allow' });
-      const ink = await page.evaluate(async b64 => {
+      const ink = await page.evaluate(async ({ b64, inkFloor }) => {
         const img = new Image();
         img.src = `data:image/png;base64,${b64}`;
         await img.decode();
@@ -96,11 +96,12 @@ for (const trim of [true, false]) test(`icon squares and padded ink, text trim $
         for (let y = 0; y < img.height; y++) for (let x = 0; x < img.width; x++) {
           const i = (y * img.width + x) * 4;
           if (data[i + 1] > 50 || data[i + 2] > 50) continue;
-          for (const bounds of data[i] > 128 ? [pill, ink] : [pill]) {
+          const red = data[i] - Math.max(data[i + 1], data[i + 2]);
+          for (const bounds of red > inkFloor ? [pill, ink] : [pill]) {
             bounds[0] = Math.min(bounds[0], x); bounds[1] = Math.min(bounds[1], y);
             bounds[2] = Math.max(bounds[2], x); bounds[3] = Math.max(bounds[3], y);
           }
-          if (data[i] > 128) points.push([x, y]);
+          if (red > inkFloor) points.push([x, y]);
         }
         const cx = (pill[0] + pill[2]) / 2, cy = (pill[1] + pill[3]) / 2;
         const diameter = pill[2] - pill[0] + 1;
@@ -108,7 +109,7 @@ for (const trim of [true, false]) test(`icon squares and padded ink, text trim $
           dy: ((ink[1] + ink[3]) / 2 - cy) / 2,
           clearance: (diameter / 2 - Math.max(...points.map(([x, y]) => Math.hypot(x - cx, y - cy)))) / 2,
           diameter: diameter / 2 };
-      }, png.toString('base64'));
+      }, { b64: png.toString('base64'), inkFloor: index ? GLYPH_INK : FAINT_RING_INK });
       const label = `${scale}% icon ${index} angle ${angle} offset ${offset}`;
       expect(ink.pixels, label).toBeGreaterThan(0);
       expect(Math.abs(ink.dx), label).toBeLessThanOrEqual(0.5);

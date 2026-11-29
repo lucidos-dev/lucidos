@@ -2,7 +2,6 @@ use super::*;
 
 pub(crate) use crate::core::git::test_support::make_test_repo;
 
-/// Run git in `dir` and return its stdout. Panics when git fails.
 pub(crate) async fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
     let out = git_cmd(args, dir).await.unwrap();
     assert!(
@@ -13,8 +12,6 @@ pub(crate) async fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A bare `origin`, the checkout under test, and a second clone that plays
-/// another gateway pushing to the same `origin`.
 pub(crate) struct OriginFixture {
     _tmp: tempfile::TempDir,
     pub(crate) origin: std::path::PathBuf,
@@ -64,8 +61,6 @@ impl OriginFixture {
         git_ok(dir, &["config", "user.name", "Test"]).await;
     }
 
-    /// The other clone commits `file` on its `main` and pushes it. Returns
-    /// the new `origin/main`.
     pub(crate) async fn other_pushes(&self, file: &str, text: &str) -> String {
         git_ok(&self.other, &["pull", "--ff-only", "origin", "main"]).await;
         std::fs::write(self.other.join(file), text).unwrap();
@@ -87,7 +82,6 @@ impl OriginFixture {
         git_ok(&self.repo, &["rev-parse", "main"]).await
     }
 
-    /// Point `origin` at a path that does not exist, as an unreachable host.
     pub(crate) async fn cut_origin(&self) {
         let gone = self.origin.with_file_name("gone.git");
         git_ok(
@@ -97,7 +91,6 @@ impl OriginFixture {
         .await;
     }
 
-    /// Let `origin` refuse every push, as a server that rejects the update.
     pub(crate) fn refuse_pushes(&self) {
         let hook = self.origin.join("hooks").join("pre-receive");
         std::fs::write(&hook, "#!/bin/sh\necho refused by test >&2\nexit 1\n").unwrap();
@@ -105,7 +98,6 @@ impl OriginFixture {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Refuse a push while another is in flight, as GitHub's ref lock does.
     pub(crate) fn refuse_overlapping_pushes(&self) {
         let hook = self.origin.join("hooks").join("pre-receive");
         std::fs::write(

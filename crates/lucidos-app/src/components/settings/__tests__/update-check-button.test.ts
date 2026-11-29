@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const PAGE = readFileSync(resolve(here, '..', 'SystemPage.tsx'), 'utf8');
+const PAGE = readFileSync(resolve(here, '..', 'UpdatesPage.tsx'), 'utf8');
 
 function stripComments(src: string): string {
   return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^\\:])\/\/.*$/gm, '$1');
@@ -36,7 +36,7 @@ describe('the update-check button', () => {
 
   it('keeps a live run outside the capability gate', () => {
     expect(page).toMatch(/\{updateNarration\s*\n\s*\?/);
-    expect(page).toMatch(/:\s*offersUpdateControl &&/);
+    expect(page).toContain('{(updateNarration || offersUpdateControl) && (');
   });
 
   it('refuses a second check while one is running', () => {

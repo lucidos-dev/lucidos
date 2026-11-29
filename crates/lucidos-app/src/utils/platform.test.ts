@@ -6,6 +6,7 @@ import {
   isMobileDeviceUserAgent,
   describeDeviceUserAgent,
   isWebKitUserAgent,
+  cameraIsAvailableIn,
 } from './platform';
 
 const UA = {
@@ -135,5 +136,15 @@ describe('isTauriPreGatewayEntryFor', () => {
     expect(
       isTauriPreGatewayEntryFor({ isTauri: false, protocol: 'https:', hostname: 'app.example.com' }),
     ).toBe(false);
+  });
+});
+
+describe('cameraIsAvailableIn', () => {
+  it('requires both getUserMedia and a secure context', () => {
+    const mediaDevices = { getUserMedia: () => Promise.resolve(null) };
+    expect(cameraIsAvailableIn({ mediaDevices, secureContext: true })).toBe(true);
+    expect(cameraIsAvailableIn({ mediaDevices, secureContext: false })).toBe(false);
+    expect(cameraIsAvailableIn({ mediaDevices: undefined, secureContext: true })).toBe(false);
+    expect(cameraIsAvailableIn({ mediaDevices: {}, secureContext: true })).toBe(false);
   });
 });

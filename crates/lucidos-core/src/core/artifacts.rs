@@ -160,6 +160,11 @@ pub struct ArtifactManager {
     repo: Arc<Mutex<Repository>>,
 }
 
+struct PreparedDirtyIndex {
+    base: super::IndexBase,
+    entries: Vec<git2::IndexEntry>,
+}
+
 impl ArtifactManager {
     pub fn new(workspace_path: PathBuf) -> Result<Self, git2::Error> {
         let artifacts_path = workspace_path.join(ARTIFACTS_DIR);
@@ -499,56 +504,101 @@ impl ArtifactManager {
         .unwrap()
     }
 
-    /// INVARIANT: Stage and commit all dirty files under data/ (artifacts, apps, etc.).
-    /// Returns Some(commit_sha) if there were changes, None if clean.
+    /// INVARIANT: Prepare the data/ index without the repo lock, then rescan and
+    /// commit under the lock. The rescan sees the finished merge tree.
     ///
-    /// Holds the workspace repo lock for the real lifetime of the snapshot.
-    /// Staging all of `data/` records anything missing from the working tree as a
-    /// deletion, so a snapshot taken while a merge has published `main` but not
-    /// yet synced the repo root commits the just-merged files as deleted, onto
-    /// main. The guard is MOVED INTO the blocking closure rather than held around
-    /// the `await`, because `spawn_blocking` cannot be cancelled: a caller whose
-    /// future is dropped (the 30s ceiling in `Engine::commit_dirty_logged`, or
-    /// any other cancellation) would otherwise free the exclusion with this
-    /// closure still writing the index.
-    ///
-    /// The lock lives here, so no caller can scope it too narrowly. A caller
-    /// must therefore NOT hold it across this call.
+    /// Acquire the guard between blocking tasks so cancelling preparation cannot
+    /// queue a lock acquisition. Once acquired, the blocking writer owns the
+    /// guard until it returns, even if the caller stops waiting.
     pub async fn commit_all_dirty(&self, message: &str) -> Result<Option<String>, git2::Error> {
+        let workspace = self.workspace_path.clone();
+        let prepared = tokio::task::spawn_blocking(move || Self::prepare_dirty_index(&workspace))
+            .await
+            .unwrap();
+
         let held = crate::core::repository_lock::lock_workspace_repo().await;
         let repo = self.repo.clone();
         let message = message.to_string();
         tokio::task::spawn_blocking(move || {
-            // INVARIANT: Rebound so it is captured by the closure and dropped when the
-            // closure returns, on every path out of it. That drop point is the
-            // whole guarantee.
-            let _held = held;
-            // INVARIANT: The lock excludes the engine's own writers, not a git process
-            // outside it. That process can still lock the index, or move HEAD
-            // between the parent read and the commit. See
-            // `retry_while_repo_contended`.
-            super::retry_while_repo_contended(|| {
-                let repo = repo.lock().unwrap();
-                let mut index = repo.index()?;
-                let base = super::reset_index_to_head(&repo, &mut index)?;
-
-                index.add_all([super::DATA_DIR], git2::IndexAddOption::DEFAULT, None)?;
-                index.write()?;
-
-                let tree_id = index.write_tree()?;
-                if let Ok(head) = repo.head() {
-                    if let Ok(head_commit) = head.peel_to_commit() {
-                        if head_commit.tree()?.id() == tree_id {
-                            return Ok(None);
-                        }
-                    }
-                }
-
-                super::commit_index(&repo, &message, base).map(Some)
-            })
+            let repo = repo.lock().unwrap();
+            // Preparation can race a writer. The locked scan remains authoritative.
+            Self::commit_dirty_index(&repo, prepared.ok(), &message, &held)
         })
         .await
         .unwrap()
+    }
+
+    fn prepare_dirty_index(workspace: &Path) -> Result<PreparedDirtyIndex, git2::Error> {
+        let repo = Repository::open(workspace)?;
+        let real_index = repo.index()?;
+        let real_path = real_index
+            .path()
+            .ok_or_else(|| git2::Error::from_str("workspace has no index path"))?;
+
+        // INVARIANT: libgit2's stat refresh writes the supplied index to disk.
+        // Use a private copy so preparation can never publish a workspace index.
+        let scratch = tempfile::tempdir().map_err(|e| {
+            git2::Error::from_str(&format!("create temporary workspace index: {e}"))
+        })?;
+        let scratch_path = scratch.path().join("index");
+        match fs::copy(real_path, &scratch_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(git2::Error::from_str(&format!("copy workspace index: {e}"))),
+        }
+        let mut index = git2::Index::open(&scratch_path)?;
+        repo.set_index(&mut index)?;
+        let base = super::reset_index_to_head(&repo, &mut index)?;
+        repo.diff_index_to_workdir(
+            Some(&index),
+            Some(
+                git2::DiffOptions::new()
+                    .pathspec(super::DATA_DIR)
+                    .update_index(true),
+            ),
+        )?;
+        let entries = index
+            .iter()
+            .filter(|entry| entry.path.starts_with(b"data/"))
+            .collect();
+        Ok(PreparedDirtyIndex { base, entries })
+    }
+
+    fn commit_dirty_index(
+        repo: &Repository,
+        mut prepared: Option<PreparedDirtyIndex>,
+        message: &str,
+        _held: &WorkspaceRepoLock,
+    ) -> Result<Option<String>, git2::Error> {
+        super::retry_while_repo_contended(|| {
+            let mut index = repo.index()?;
+            index.read(true)?;
+            let base = super::reset_index_to_head(repo, &mut index)?;
+            if let Some(prepared) = prepared
+                .take()
+                .filter(|prepared| base.0.is_some() && prepared.base == base)
+            {
+                // INVARIANT: Reuse only the stats that libgit2 refreshed without
+                // changing the tree. The locked scan stages edits and additions.
+                for entry in prepared.entries {
+                    index.add(&entry)?;
+                }
+            }
+
+            index.add_all([super::DATA_DIR], git2::IndexAddOption::DEFAULT, None)?;
+            index.write()?;
+
+            let tree_id = index.write_tree()?;
+            if let Ok(head) = repo.head() {
+                if let Ok(head_commit) = head.peel_to_commit() {
+                    if head_commit.tree()?.id() == tree_id {
+                        return Ok(None);
+                    }
+                }
+            }
+
+            super::commit_index(repo, message, base).map(Some)
+        })
     }
 
     pub fn artifact_exists(&self, relative_path: &str) -> bool {
@@ -799,6 +849,184 @@ impl ArtifactManager {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn index_mtime(repo: &Repository, path: &Path) -> i32 {
+        repo.index()
+            .unwrap()
+            .get_path(path, 0)
+            .unwrap()
+            .mtime
+            .seconds()
+    }
+
+    #[tokio::test]
+    async fn auto_commit_persists_the_stat_refresh_without_creating_a_commit() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        let path = Path::new("data/artifacts/touched.txt");
+        manager.write_artifact("touched.txt", "same bytes").unwrap();
+        assert!(manager.commit_all_dirty("seed").await.unwrap().is_some());
+        let before = index_mtime(&Repository::open(dir.path()).unwrap(), path);
+        touch_without_editing(&dir.path().join(path));
+
+        assert!(manager.commit_all_dirty("refresh").await.unwrap().is_none());
+        assert_eq!(
+            index_mtime(&Repository::open(dir.path()).unwrap(), path),
+            before + 60
+        );
+    }
+
+    fn touch_without_editing(path: &Path) {
+        let file = fs::File::open(path).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(modified + std::time::Duration::from_secs(60))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_commit_prepares_under_contention_without_writing_the_workspace_index() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        manager.write_artifact("touched.txt", "same bytes").unwrap();
+        manager.commit_all_dirty("seed").await.unwrap();
+        touch_without_editing(&dir.path().join(ARTIFACTS_DIR).join("touched.txt"));
+        let index_path = Repository::open(dir.path()).unwrap().path().join("index");
+        let before = fs::read(&index_path).unwrap();
+
+        let _held = super::super::repository_lock::lock_workspace_repo().await;
+        let path = dir.path().to_path_buf();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || ArtifactManager::prepare_dirty_index(&path)),
+        )
+        .await
+        .expect("preparation must finish without the repo lock")
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(fs::read(&index_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn auto_commit_restages_after_the_merge_tree_sync() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
+        let path = Path::new("data/artifacts/merged.txt");
+        let held = super::super::repository_lock::lock_workspace_repo().await;
+        let mut index = repo.index().unwrap();
+        let base = super::super::reset_index_to_head(&repo, &mut index).unwrap();
+        fs::write(dir.path().join(path), "merged").unwrap();
+        index.add_path(path).unwrap();
+        index.write().unwrap();
+        super::super::commit_index(&repo, "merge advances HEAD", base).unwrap();
+        fs::remove_file(dir.path().join(path)).unwrap();
+
+        manager.write_artifact("dirty.txt", "dirty").unwrap();
+        let prepared = ArtifactManager::prepare_dirty_index(dir.path()).unwrap();
+        fs::write(dir.path().join(path), "merged").unwrap();
+        let commit = ArtifactManager::commit_dirty_index(&repo, Some(prepared), "auto", &held)
+            .unwrap()
+            .unwrap();
+
+        let tree = repo
+            .find_commit(commit.parse().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
+        assert!(tree.get_path(path).is_ok());
+        assert!(tree.get_path(Path::new("data/artifacts/dirty.txt")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn auto_commit_keeps_a_single_path_deletion_between_phases() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        let path = Path::new("data/artifacts/doomed.txt");
+        manager.write_artifact("doomed.txt", "seed").unwrap();
+        manager.commit_all_dirty("seed").await.unwrap();
+        manager.write_artifact("doomed.txt", "edited").unwrap();
+        manager.write_artifact("dirty.txt", "dirty").unwrap();
+
+        let prepared = ArtifactManager::prepare_dirty_index(dir.path()).unwrap();
+        let held = super::super::repository_lock::lock_workspace_repo().await;
+        let repo = Repository::open(dir.path()).unwrap();
+        fs::remove_file(dir.path().join(path)).unwrap();
+        let deletion = manager
+            .commit_removal("artifacts/doomed.txt", false, "delete doomed")
+            .await
+            .unwrap();
+        let commit = ArtifactManager::commit_dirty_index(&repo, Some(prepared), "auto", &held)
+            .unwrap()
+            .unwrap();
+
+        let head = repo.find_commit(commit.parse().unwrap()).unwrap();
+        assert_eq!(head.parent_id(0).unwrap().to_string(), deletion);
+        let tree = head.tree().unwrap();
+        assert!(tree.get_path(path).is_err());
+        assert!(tree.get_path(Path::new("data/artifacts/dirty.txt")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn auto_commit_applies_current_ignore_rules_to_new_paths() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        manager
+            .commit_all_dirty("warm up ignore cache")
+            .await
+            .unwrap();
+        manager
+            .write_artifact("temporary.txt", "temporary")
+            .unwrap();
+        let prepared = ArtifactManager::prepare_dirty_index(dir.path()).unwrap();
+        fs::write(
+            dir.path().join(ARTIFACTS_DIR).join(".gitignore"),
+            "temporary.txt\n",
+        )
+        .unwrap();
+        let held = super::super::repository_lock::lock_workspace_repo().await;
+        let repo = manager.repo.lock().unwrap();
+        let commit = ArtifactManager::commit_dirty_index(&repo, Some(prepared), "auto", &held)
+            .unwrap()
+            .unwrap();
+
+        let tree = repo
+            .find_commit(commit.parse().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
+        assert!(tree
+            .get_path(Path::new("data/artifacts/temporary.txt"))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn auto_commit_applies_current_attributes_to_tracked_edits() {
+        let dir = tempdir().unwrap();
+        let manager = ArtifactManager::new(dir.path().to_path_buf()).unwrap();
+        manager.write_artifact("example.txt", "seed\n").unwrap();
+        manager.commit_all_dirty("seed").await.unwrap();
+        manager.write_artifact("example.txt", "edited\r\n").unwrap();
+
+        let prepared = ArtifactManager::prepare_dirty_index(dir.path()).unwrap();
+        fs::write(
+            dir.path().join(ARTIFACTS_DIR).join(".gitattributes"),
+            "example.txt text eol=lf\n",
+        )
+        .unwrap();
+        let held = super::super::repository_lock::lock_workspace_repo().await;
+        let repo = manager.repo.lock().unwrap();
+        let commit = ArtifactManager::commit_dirty_index(&repo, Some(prepared), "auto", &held)
+            .unwrap()
+            .unwrap();
+        drop(repo);
+        assert_eq!(
+            manager
+                .read_artifact_at_commit("example.txt", &commit)
+                .unwrap(),
+            b"edited\n"
+        );
+    }
 
     fn read_back(manager: &ArtifactManager, relative_path: &str) -> String {
         fs::read_to_string(

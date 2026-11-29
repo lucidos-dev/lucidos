@@ -1,14 +1,9 @@
-//! Projected workspace listing read through the local gateway.
-
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Deadline for the whole lookup, both protocol attempts included.
 pub const GATEWAY_DEADLINE: Duration = Duration::from_secs(5);
 
-/// One row of the listing. Deserializing the gateway's row into this type is
-/// the projection: serde drops every field not named here.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct ListedWorkspace {
     pub id: String,
@@ -17,13 +12,10 @@ pub struct ListedWorkspace {
     port: u16,
     health: String,
     autostart: bool,
-    /// Who made it, as the gateway's registry records it. An older gateway
+    /// INVARIANT: Who made it, as the gateway's registry records it. An older gateway
     /// sends none, which reads as `unknown`: protected.
     #[serde(default = "unknown_origin")]
     pub(crate) origin: String,
-    /// The gateway's own verb split. It decides whether an agent may delete
-    /// or restore it, and whether stop, start, autostart and rename skip the
-    /// card.
     #[serde(default)]
     pub machine_made: bool,
 }
@@ -129,8 +121,6 @@ mod tests {
         assert!(!rows[0].machine_made);
     }
 
-    /// A refusing or absent gateway must not read as a machine with no
-    /// workspaces.
     #[tokio::test]
     async fn a_refusing_or_absent_gateway_is_an_error_not_an_empty_list() {
         let refusing = stand_in_gateway("nope", StatusCode::FORBIDDEN).await;

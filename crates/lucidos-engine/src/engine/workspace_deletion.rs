@@ -1,5 +1,3 @@
-//! Confirmed batch deletion through the local gateway's workspace broker.
-
 use super::gateway_control::{post_control, ControlRefusal, BROKER_DEADLINE};
 use super::permission::batch::BatchItemOutcome;
 use super::workspace_classification::MISSING_GATEWAY;

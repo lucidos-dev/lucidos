@@ -1,15 +1,3 @@
-//! Thread search: text plus semantic merge, with the score combination and
-//! dampening that keeps a focused thread above a catch-all, and the ranking
-//! that puts title hits first and newer hits above older ones.
-//!
-//! Lives on the engine rather than behind the HTTP handler because it has two
-//! consumers with nothing else in common. `/api/v1/threads/search` and the
-//! SearchEverywhere endpoint serve the UI's search box; the grouped `threads`
-//! tool's `search` action serves the agent, which is how it answers "we talked
-//! about this" (`list` filters by status and channel and can never find a
-//! topic). Only conversational data crosses HTTP in this codebase, so the
-//! agent path calls straight in here rather than to a route.
-
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -19,20 +7,15 @@ use crate::memory::{
     EmbeddingProvider, MemorySource, RETRIEVAL_MIN_IMPORTANCE, RETRIEVAL_MIN_SIMILARITY,
 };
 
-/// Weight applied to semantic similarity when combining with a text score.
+/// INVARIANT: Weight applied to semantic similarity when combining with a text score.
 /// Chosen so that `SEMANTIC_WEIGHT * 1.0` (best possible semantic) stays
 /// strictly below the 0.7 text content-match floor in `search_threads_by_text`,
 /// keeping pure-semantic noise from outranking legitimate keyword hits.
 const SEMANTIC_WEIGHT: f64 = 0.5;
 
-/// Threads at or below this size keep their full text-match score. Larger
-/// catch-all threads (e.g. one that accidentally accumulates 2000+ events of
-/// unrelated work) get score scaled by `threshold / count`: hyperbolic decay
-/// so a couple of incidental keyword matches don't put them above focused
-/// thematic threads.
 pub(super) const TEXT_MATCH_DAMPEN_THRESHOLD: i64 = 100;
 
-/// Upper bound on how many memory events the semantic search returns before
+/// INVARIANT: Upper bound on how many memory events the semantic search returns before
 /// thread-level aggregation. Multilingual-e5 has a ~0.85 cosine noise floor
 /// so a top-N of 20 fills with full-concept matches and crowds out partial
 /// matches (e.g. a thread with separate father-only and eye-only facts).
@@ -40,9 +23,6 @@ pub(super) const TEXT_MATCH_DAMPEN_THRESHOLD: i64 = 100;
 /// gives such threads a chance to surface.
 const SEMANTIC_CANDIDATE_LIMIT: usize = 200;
 
-/// Scale a score by age: `score * (0.5 + 0.5 * exp(-age_days / 14))`. A hit
-/// from today keeps its score and a months-old one keeps half. Items with no
-/// timestamp keep their score.
 pub fn recency_boost(score: f64, last_activity: Option<chrono::DateTime<chrono::Utc>>) -> f64 {
     match last_activity {
         Some(ts) => {
@@ -53,8 +33,6 @@ pub fn recency_boost(score: f64, last_activity: Option<chrono::DateTime<chrono::
     }
 }
 
-/// The text score a hit ranks by. Only a hit outside the title is dampened: a
-/// title naming the query is no incidental keyword, however long the thread.
 pub(super) fn text_hit_score(score: f64, message_count: i64, title: TitleMatch) -> f64 {
     match title {
         TitleMatch::None => dampen_text_score(score, message_count),
@@ -62,20 +40,15 @@ pub(super) fn text_hit_score(score: f64, message_count: i64, title: TitleMatch) 
     }
 }
 
-/// What a hit ranks by, strongest field first. The first two are hard tiers.
 pub(super) struct RankKey {
-    /// An old thread titled with the query outranks a fresh one that only
-    /// mentions it.
     pub(super) title: TitleMatch,
-    /// The text arm found it. Recency must never lift a meaning-only hit over
+    /// INVARIANT: The text arm found it. Recency must never lift a meaning-only hit over
     /// a real word match, the promise `SEMANTIC_WEIGHT` exists to keep.
     pub(super) text_hit: bool,
-    /// Already recency-boosted.
     pub(super) score: f64,
     pub(super) last_activity: chrono::DateTime<chrono::Utc>,
 }
 
-/// Best first.
 pub(super) fn rank_order(a: &RankKey, b: &RankKey) -> std::cmp::Ordering {
     b.title
         .cmp(&a.title)
@@ -84,9 +57,6 @@ pub(super) fn rank_order(a: &RankKey, b: &RankKey) -> std::cmp::Ordering {
         .then_with(|| b.last_activity.cmp(&a.last_activity))
 }
 
-/// Reduce a text-match score for threads larger than the threshold so a few
-/// incidental keyword hits in a giant catch-all thread can't outrank a
-/// focused short thread that's actually about the topic.
 pub(super) fn dampen_text_score(score: f64, message_count: i64) -> f64 {
     let count = message_count.max(1) as f64;
     let threshold = TEXT_MATCH_DAMPEN_THRESHOLD as f64;
@@ -97,7 +67,7 @@ pub(super) fn dampen_text_score(score: f64, message_count: i64) -> f64 {
     }
 }
 
-/// Combine text and semantic similarity into a single ranking score.
+/// INVARIANT: Combine text and semantic similarity into a single ranking score.
 ///
 /// Text matches always outrank pure semantic noise: multilingual-e5-small
 /// produces a ~0.85+ similarity floor for any query, so a raw MAX would let
@@ -111,13 +81,6 @@ pub(super) fn combined_score(text: Option<f64>, semantic: Option<f64>) -> f64 {
     }
 }
 
-/// Run text + semantic thread search and merge results. Combines scores so
-/// text matches always rank above pure semantic noise (see `combined_score`),
-/// then ranks by `rank_order`: title hits, then word hits, then meaning-only
-/// hits, with newer hits boosted within each. The returned scores carry that
-/// boost.
-/// Empty/whitespace queries return an empty vec. Used by both
-/// `/api/v1/threads/search` and the SearchEverywhere `/api/v1/search` endpoint.
 pub async fn combined_thread_search(
     engine: &LucidosEngine,
     query: &str,
@@ -203,7 +166,7 @@ pub async fn combined_thread_search(
         }
     }
 
-    // The text hits are the first `text_hit_count` entries: semantic-only hits
+    // INVARIANT: The text hits are the first `text_hit_count` entries: semantic-only hits
     // were appended after them.
     let mut ranked: Vec<_> = merged
         .into_iter()
@@ -220,7 +183,7 @@ pub async fn combined_thread_search(
         })
         .collect();
     ranked.sort_by(|(a, _), (b, _)| rank_order(a, b));
-    // Deliberately NOT truncated to `limit` here. `limit` bounds each ARM, so
+    // INVARIANT: Deliberately NOT truncated to `limit` here. `limit` bounds each ARM, so
     // two arms that agree on nothing return up to 2 x limit between them. The
     // callers that PROMISE a maximum apply it themselves, which is the only
     // place the promise exists.

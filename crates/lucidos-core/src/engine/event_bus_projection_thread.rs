@@ -259,6 +259,17 @@ impl EventBus {
                 } else {
                     (0, msg_initiator)
                 };
+                let already_counted: bool = if parent_thread_id.is_some() {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM thread_summaries
+                         WHERE thread_id = $1 AND message_count = 0 AND parent_callback_pending)",
+                    )
+                    .bind(thread_id)
+                    .fetch_one(&mut **tx)
+                    .await?
+                } else {
+                    false
+                };
                 // INVARIANT: An integrated child is integrated from its first row, so a
                 // first run that fails before `SessionStarted` still reads it.
                 // Only a spawning message carries a parent link.
@@ -266,12 +277,20 @@ impl EventBus {
                     Some(_) => queued_spawn_is_integrated(tx, thread_id).await?,
                     None => false,
                 };
+                let backend = meta.initial_coding_agent.map(|agent| agent.as_str());
                 sqlx::query(&format!(
-                    r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, message_count, parent_thread_id, spawning_event_id, depth, status, last_revived_at, state, parent_callback_pending, wake_mode, coding_agent_integrated, successor_of)
+                    r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, message_count, parent_thread_id, spawning_event_id, depth, status, last_revived_at, state, parent_callback_pending, wake_mode, coding_agent_integrated, successor_of, coding_agent, coding_agents)
                        VALUES ($1, $2, $3, $6, NOW(), NOW(), 1, $4, $7, $5, {RUNNING}, NOW(), 'active', $4 IS NOT NULL, $9, $10,
-                               (SELECT s.thread_id FROM thread_summaries s WHERE s.successor_thread_id = $1 LIMIT 1))
+                               (SELECT s.thread_id FROM thread_summaries s WHERE s.successor_thread_id = $1 LIMIT 1),
+                               $12::text, CASE WHEN $12::text IS NULL THEN ARRAY[]::text[] ELSE ARRAY[$12::text] END)
                        ON CONFLICT (thread_id) DO UPDATE
                        SET last_activity = NOW(),
+                           coding_agent = COALESCE($12, thread_summaries.coding_agent),
+                           coding_agents = CASE
+                               WHEN $12::text IS NULL OR $12::text = ANY(thread_summaries.coding_agents)
+                               THEN thread_summaries.coding_agents
+                               ELSE array_append(thread_summaries.coding_agents, $12::text)
+                           END,
                            parent_callback_pending = CASE WHEN $4 IS NOT NULL THEN TRUE ELSE thread_summaries.parent_callback_pending END,
                            -- Monotone, as in the `SessionStarted` arm.
                            coding_agent_integrated = thread_summaries.coding_agent_integrated OR $10,
@@ -319,10 +338,11 @@ impl EventBus {
                 .bind(wake_mode.map(|m| m.as_str()))
                 .bind(integrated_spawn)
                 .bind(meta.queued_for_permission)
+                .bind(backend)
                 .execute(&mut **tx)
                 .await?;
 
-                if let Some(pid) = parent_thread_id {
+                if let Some(pid) = parent_thread_id.filter(|_| !already_counted) {
                     hold_parent_recount_lock(tx, thread_id).await?;
                     sqlx::query(
                         "UPDATE thread_summaries SET active_children_count = active_children_count + 1, \
@@ -331,7 +351,7 @@ impl EventBus {
                     .bind(pid)
                     .execute(&mut **tx)
                     .await?;
-                } else if !meta.queued_for_permission {
+                } else if parent_thread_id.is_none() && !meta.queued_for_permission {
                     // INVARIANT: Follow-up MessageReceived: payload's parent_thread_id
                     // is set only on the spawning message, so a follow-up
                     // bypasses the inline +1 above and must re-increment
@@ -747,12 +767,13 @@ impl EventBus {
 
             ThreadEvent::ThreadArchiveRequested => Vec::new(),
 
-            ThreadEvent::ThreadReadRequested { .. } => {
+            ThreadEvent::ThreadReadRequested { parent_report } => {
                 sqlx::query(
                     "UPDATE thread_summaries SET read_requested = TRUE, reply_seen_devices = '{}' \
-                     WHERE thread_id = $1",
+                     WHERE thread_id = $1 AND NOT ($2 AND coding_agent_integrated)",
                 )
                 .bind(thread_id)
+                .bind(parent_report)
                 .execute(&mut **tx)
                 .await?;
                 Vec::new()
@@ -1762,6 +1783,34 @@ impl EventBus {
                 .await?;
                 a_call_makes_the_thread_real(tx, thread_id).await?
             }
+            ThreadEvent::CodingAgentCommandReceived { text, agent, repo_id, app_folder, .. } => {
+                sqlx::query(&format!(
+                    r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, last_user_action, message_count, status, state, has_response, is_coding_agent, coding_agent, cc_repo_id, coding_agent_kind, coding_agent_folder)
+                       VALUES ($1, $2, 'claude_code', 'user', NOW(), NOW(), NOW(), 0, {IDLE}, 'active', TRUE, TRUE, $3, $4,
+                               CASE WHEN $5::text IS NOT NULL THEN 'app' END, $5)
+                       ON CONFLICT (thread_id) DO UPDATE
+                       SET last_activity = NOW(),
+                           last_user_action = NOW(),
+                           first_message = COALESCE(thread_summaries.first_message, EXCLUDED.first_message),
+                           source = CASE WHEN thread_summaries.state = 'composing' THEN EXCLUDED.source ELSE thread_summaries.source END,
+                           is_coding_agent = TRUE,
+                           coding_agent = COALESCE(thread_summaries.coding_agent, EXCLUDED.coding_agent),
+                           cc_repo_id = COALESCE(thread_summaries.cc_repo_id, EXCLUDED.cc_repo_id),
+                           coding_agent_kind = COALESCE(thread_summaries.coding_agent_kind, EXCLUDED.coding_agent_kind),
+                           coding_agent_folder = COALESCE(thread_summaries.coding_agent_folder, EXCLUDED.coding_agent_folder),
+                           has_response = thread_summaries.has_response OR thread_summaries.state = 'composing',
+                           state = 'active'
+                       WHERE thread_summaries.state != 'discarded'"#
+                ))
+                .bind(thread_id)
+                .bind(text)
+                .bind(agent.as_str())
+                .bind(repo_id)
+                .bind(app_folder)
+                .execute(&mut **tx)
+                .await?;
+                Vec::new()
+            }
             ThreadEvent::UserOnlyMessagePosted { text, .. } => {
                 sqlx::query(&format!(
                     r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, last_user_action, message_count, status, state, has_response)
@@ -1827,7 +1876,14 @@ impl EventBus {
             | ThreadEvent::PluginInstallRequested { .. }
             | ThreadEvent::PluginUninstallRequested { .. }
             | ThreadEvent::EmailConfirmRequested { .. }
+            | ThreadEvent::CodingAgentCommandAnswered { .. }
+            | ThreadEvent::CodingAgentMcpStatusesReported { .. }
+            | ThreadEvent::AgentSignInNeeded { .. }
+            | ThreadEvent::TerminalOpened { .. }
+            | ThreadEvent::TerminalExited { .. }
+            | ThreadEvent::TerminalCommandSuggested { .. }
             | ThreadEvent::OAuthAuthorizationRequested { .. }
+            | ThreadEvent::AgentSignInRequested { .. }
             | ThreadEvent::FormRequestResolved { .. }
             | ThreadEvent::McpConsentRequested { .. }
             | ThreadEvent::UserQuestionQueued { .. }
@@ -1911,6 +1967,7 @@ impl EventBus {
             | ThreadEvent::MergeConflictDetected { .. }
             | ThreadEvent::ChangeApplyFailed { .. }
             | ThreadEvent::TriggerRunInterrupted { .. }
+            | ThreadEvent::HookStartParked { .. }
             | ThreadEvent::CodingAgentBillingObserved { .. } => Vec::new(),
         };
 

@@ -1,3 +1,5 @@
+import { usePiUsable } from './usePiUsable';
+import { CODING_AGENT_NAME } from '../../utils/formatChannel';
 import { useRef } from 'preact/hooks';
 import type { CodingAgent } from '../../api/types';
 import { repositories, appsList, enginePackaged, settingsScrollTarget } from '../../store/store';
@@ -73,6 +75,12 @@ export function retryFailedDestinationLists(
   if (appsList.value.status === 'failed') deps.loadAppsList();
 }
 
+export function composeCodingAgentOptions(piUsable: boolean) {
+  return (Object.keys(CODING_AGENT_NAME) as CodingAgent[])
+    .filter(value => value !== 'pi' || piUsable)
+    .map(value => ({ value, label: CODING_AGENT_NAME[value] }));
+}
+
 export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
   threadId: string | null;
   toggleMode: ComposeMode;
@@ -113,6 +121,8 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
   const userName = dest.kind === 'user' ? users.find(p => p.id === dest.userId)?.name : undefined;
 
   const value = destinationToOptionValue(dest);
+  const { usable: piUsable, recheck: recheckPi } = usePiUsable(dest.kind === 'coding');
+  const agent = resolveCodingAgent(threadId);
 
   return (
     <>
@@ -132,13 +142,12 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
         />
         {dest.kind === 'coding' && (
           <Dropdown
-            options={[
-              { value: 'claude-code', label: 'Claude Code' },
-              { value: 'codex', label: 'Codex' },
-            ]}
-            value={resolveCodingAgent(threadId)}
+            options={composeCodingAgentOptions(piUsable)}
+            value={agent}
+            placeholder={agent === 'pi' && !piUsable ? 'Pi unavailable' : undefined}
             onChange={(v) => { handleComposeCodingAgentSelection(threadId, v); }}
             class="compose-coding-agent-chip"
+            onOpen={recheckPi}
             restoreFocusOnSelect={false}
             markCurrent={false}
           />

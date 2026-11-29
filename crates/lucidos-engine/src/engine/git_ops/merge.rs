@@ -5,18 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// What a catch-up reports when `main` gained commits that conflict with the
-/// branch. Wrappers add context around it, so match with
-/// [`is_concurrent_main_conflict`], never by prefix.
 pub(crate) const CONCURRENT_MAIN_CONFLICT: &str = "New conflicts from concurrent main changes";
 
-/// Whether an apply failed because a change that landed meanwhile conflicts
-/// with this one. Apply All retries such a change once (ADR 0314).
 pub(crate) fn is_concurrent_main_conflict(error: &str) -> bool {
     error.contains(CONCURRENT_MAIN_CONFLICT)
 }
 
-/// Whether a conflict resolution merged the `main` it was asked to merge.
+/// INVARIANT: Whether a conflict resolution merged the `main` it was asked to merge.
 ///
 /// Asked of the sha `main` had when the resolution began, never of `main` now.
 /// Another change may land while the agent works, and the catch-up that
@@ -40,16 +35,6 @@ pub async fn resolution_merged_main(
     .or_unknown(false)
 }
 
-/// Re-merge main into a branch to catch up with any concurrent changes.
-/// No-op when main hasn't moved. Aborts and returns Err on conflicts.
-///
-/// Private to this module ON PURPOSE, which is what keeps ADR 0241 true rather
-/// than merely remembered. Apply is the only engine path that may merge `main`
-/// into a thread's branch, and both callers below are Apply's. The agent's own
-/// merge at the start of `/harden` (ADR 0345) is not engine code. A
-/// session-path caller would have to widen this visibility first, and that is
-/// the moment to re-read the ADR. `git_ops/mod.rs` re-exports `merge::*`, so
-/// private here also means absent from the crate-wide surface.
 async fn catchup_with_main(
     worktree_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -65,8 +50,6 @@ async fn catchup_with_main(
     }
 }
 
-/// Read `main` and the branch, then fast-forward `main` to the branch. The
-/// caller's repo lock keeps both reads and the ref move on one `main`.
 pub(crate) async fn ff_main_to_branch(
     held: &WorkspaceRepoLock,
     repo_root: &Path,
@@ -79,7 +62,7 @@ pub(crate) async fn ff_main_to_branch(
     ff_main_to_locked(held, repo_root, &branch_sha, &main_sha).await
 }
 
-/// Fast-forward refs/heads/main to `branch_sha` using update-ref, then sync the
+/// INVARIANT: Fast-forward refs/heads/main to `branch_sha` using update-ref, then sync the
 /// repo-root working tree to it. Works whether HEAD is detached or on a branch.
 /// Returns (pre_sha, post_sha) on success.
 ///
@@ -92,16 +75,10 @@ pub(crate) async fn ff_main_to_locked(
     branch_sha: &str,
     main_sha: &str,
 ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
-    // An unresolved ref reaches here as an empty string: `branch_head_sha`
-    // answers `None`, and the caller applies `unwrap_or_default`. Otherwise a
-    // `merge-base` that also failed leaves both sides empty, the ff-ability
-    // guard below compares equal, and an `update-ref` fires on refs nobody
-    // could resolve.
     if branch_sha.is_empty() || main_sha.is_empty() {
         return Err("Cannot fast-forward: could not resolve the branch and main revisions".into());
     }
 
-    // Verify ff-ability: main must be an ancestor of the branch
     let merge_base = git_cmd(&["merge-base", "main", branch_sha], repo_root)
         .await
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -115,7 +92,6 @@ pub(crate) async fn ff_main_to_locked(
         .into());
     }
 
-    // Atomically advance refs/heads/main (old-value guard prevents races)
     match git_cmd(
         &["update-ref", "refs/heads/main", branch_sha, main_sha],
         repo_root,
@@ -123,7 +99,7 @@ pub(crate) async fn ff_main_to_locked(
     .await
     {
         Ok(o) if o.status.success() => {
-            // update-ref only moves the ref pointer -- it doesn't touch the working
+            // INVARIANT: update-ref only moves the ref pointer -- it doesn't touch the working
             // tree or index. `checkout -f main` both attaches HEAD to main (in case
             // it was detached, e.g. by a failed `pull --rebase`) and resets the
             // working tree + index to match the new main.
@@ -142,7 +118,7 @@ pub(crate) async fn ff_main_to_locked(
                     Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
                     Err(e) => Some(e),
                 };
-            // A sync that still fails after the lock-file waits FAILS the merge
+            // INVARIANT: A sync that still fails after the lock-file waits FAILS the merge
             // rather than reporting a clean apply over a tree it knows is stale.
             // A failed apply is recoverable: main carries the commits, so a
             // re-apply takes the already-merged idempotent path. Silently
@@ -172,9 +148,6 @@ pub(crate) async fn ff_main_to_locked(
     }
 }
 
-/// Catch up with main, then fast-forward main to the branch, all under one hold
-/// of the merge and repo locks. On success, deletes the branch.
-/// Returns (pre_merge_sha, post_merge_sha) on success for revert tracking.
 pub async fn catchup_and_ff_to_main(
     repo_root: &Path,
     worktree_path: &Path,
@@ -198,19 +171,6 @@ pub(crate) async fn catchup_and_ff_to_main_under(
     Ok(shas)
 }
 
-/// Catch up in the merge worktree, then fast-forward main to the temp branch,
-/// all under one hold of the merge and repo locks.
-/// Returns (pre_merge_sha, post_merge_sha) on success for revert tracking.
-///
-/// Throwaway state is reclaimed on BOTH exits, and only when it really is
-/// throwaway. `temp_branch != feature_branch` means the merge ran in a Tier-3
-/// temp worktree on a `merge-tmp/` branch this attempt created, so the tree and
-/// both branches go. Equal names mean the session ran in the THREAD's own
-/// worktree on the REAL change branch (Tier 2, and a pruned-temp re-attach).
-/// Neither is this call's to delete: a session teardown never reclaims a
-/// worktree (ADR 0035), and dropping the change branch costs the thread its
-/// resumability the way `SessionEndAction::KeepEmptyBranch` describes. The
-/// Tier-2 fast path in `apply_change` keeps both for exactly that reason.
 pub async fn ff_merge_to_main(
     repo_root: &Path,
     wt_path: &str,
@@ -232,7 +192,7 @@ pub async fn ff_merge_to_main(
             } else {
                 let _ = git_cmd(&["worktree", "remove", "--force", wt_path], repo_root).await;
                 let _ = git_cmd(&["branch", "-D", temp_branch], repo_root).await;
-                // `-d`, not `-D`: git itself refuses to drop a branch main lacks.
+                // INVARIANT: `-d`, not `-D`: git itself refuses to drop a branch main lacks.
                 let _ = git_cmd(&["branch", "-d", feature_branch], repo_root).await;
             }
             return Ok(shas);
@@ -240,7 +200,7 @@ pub async fn ff_merge_to_main(
         Err(e) => e,
     };
 
-    // The merge failed. Clean up ONLY throwaway temp state: on a Tier-2 (or
+    // INVARIANT: The merge failed. Clean up ONLY throwaway temp state: on a Tier-2 (or
     // pruned-temp re-attach) resolution `temp_branch == feature_branch`, i.e. the
     // session ran in the THREAD's own worktree on the REAL change branch, so
     // removing the worktree and force-deleting the branch here would destroy the
@@ -260,8 +220,6 @@ pub async fn ff_merge_to_main(
     Err(err)
 }
 
-/// [`ff_merge_to_main`]'s locked part: catch up, check the resolution kept the
-/// change, then move `main`.
 async fn catch_up_and_publish(
     held: &WorkspaceRepoLock,
     repo_root: &Path,
@@ -281,7 +239,7 @@ async fn catch_up_and_publish(
     ff_main_to_branch(held, repo_root, temp_branch).await
 }
 
-/// Whether a Tier-3 temp branch holds every commit of the change branch.
+/// INVARIANT: Whether a Tier-3 temp branch holds every commit of the change branch.
 ///
 /// The temp branch starts at `main` and only the resolving agent merges the
 /// change in, so a turn that skipped the merge leaves it out. `or_unknown(false)`:
@@ -299,9 +257,6 @@ async fn temp_branch_contains_change(
     .or_unknown(false)
 }
 
-/// Push `main` to `origin` in the background, for an Apply outside the landing
-/// lane. A repository without `origin` pushes nothing. A failed push emits
-/// `MainPushFailed`, so the user sees it (ADR 0589).
 pub fn push_main_in_background(repo_root: &Path, bus: &EventBus) {
     let repo_root = repo_root.to_path_buf();
     let bus = bus.clone();
@@ -320,8 +275,6 @@ pub fn push_main_in_background(repo_root: &Path, bus: &EventBus) {
     });
 }
 
-/// Push `main` to `origin`. `None` when it went, or when there is no `origin`.
-/// Otherwise why it failed. An unanswered remote check counts as a failure.
 pub(super) async fn push_main(repo_root: &Path) -> Option<String> {
     match origin_remote(repo_root).await {
         GitAnswer::No => return None,
@@ -345,13 +298,11 @@ pub(super) async fn push_main(repo_root: &Path) -> Option<String> {
     }
 }
 
-/// Characters that can continue a git ref name. Used to tell a mention of
-/// `feature` from one of `feature-2`, which merely contains it.
 fn is_ref_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')
 }
 
-/// Does `line` mention `needle` as a whole ref token, i.e. not flanked by
+/// INVARIANT: Does `line` mention `needle` as a whole ref token, i.e. not flanked by
 /// characters that would make it part of a longer branch name?
 ///
 /// A plain `line.contains(branch)` is wrong here and the consequence is severe.
@@ -379,7 +330,7 @@ fn mentions_ref(line: &str, needle: &str) -> bool {
         if bounded_left && bounded_right {
             return true;
         }
-        // Overlapping occurrences are possible, so step past this match's FIRST
+        // INVARIANT: Overlapping occurrences are possible, so step past this match's FIRST
         // CHARACTER rather than to `end`. By character, not by byte: git allows
         // non-ASCII branch names (an adopted renegade branch in an external repo
         // can carry one), and `start + 1` would land mid-codepoint and panic the
@@ -389,38 +340,24 @@ fn mentions_ref(line: &str, needle: &str) -> bool {
     false
 }
 
-/// Check if a git log --oneline merge entry represents merging `branch_name` INTO main,
-/// not the reverse (merging main into the branch). Git merge commit messages follow these patterns:
-/// - "abc1234 Merge branch 'feature-branch'" -- branch merged into current (main)
-/// - "abc1234 Merge feature-branch: description" -- branch merged with custom message
-/// - "abc1234 Merge branch 'main' into feature-branch" -- WRONG direction (main into branch)
-///
-/// Both halves match on whole ref tokens (see [`mentions_ref`]), so a sibling
-/// branch that merely contains this one's name neither counts as a merge of it
-/// nor suppresses one.
 pub(crate) fn is_merge_of_branch_into_main(line: &str, branch_name: &str) -> bool {
     if !mentions_ref(line, branch_name) {
         return false;
     }
-    // Reject "into <branch>" pattern -- that's merging something INTO the branch, not FROM it
     if mentions_ref(line, &format!("into {}", branch_name)) {
         return false;
     }
     true
 }
 
-/// What the leftover rebase directories are, once git has answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StaleRebase {
-    /// git aborted the rebase, and the directories went with it.
     Aborted,
-    /// git ran and refused, so what is left on disk is residue.
     Residue,
-    /// git could not be asked, so nothing is known about the state.
     Unanswered,
 }
 
-/// Classify a `git rebase --abort` result. Pure, so the `Unanswered` arm is
+/// INVARIANT: Classify a `git rebase --abort` result. Pure, so the `Unanswered` arm is
 /// unit-testable without starving a real git process.
 ///
 /// `Err` is a spawn failure or the [`GIT_TIMEOUT`] ceiling, which a live rebase
@@ -436,7 +373,7 @@ pub(crate) fn classify_rebase_abort(result: &Result<std::process::Output, String
     }
 }
 
-/// Clean up stale git state and re-attach HEAD to main if needed.
+/// INVARIANT: Clean up stale git state and re-attach HEAD to main if needed.
 ///
 /// A Claude Code session (or any git operation) can leave behind:
 /// 1. A stale rebase -- `.git/rebase-merge/` or `.git/rebase-apply/` exists
@@ -484,7 +421,7 @@ pub(crate) async fn ensure_head_on_main(repo_root: &Path) {
         }
     }
 
-    // `or_unknown(true)`: only a positive "HEAD is detached" may reach the
+    // INVARIANT: `or_unknown(true)`: only a positive "HEAD is detached" may reach the
     // `checkout -f` below, which discards whatever is uncommitted in the repo
     // root's working tree. A timed-out `symbolic-ref` used to resolve to
     // `false` here, so a saturated host could force-checkout main over the
@@ -495,9 +432,6 @@ pub(crate) async fn ensure_head_on_main(repo_root: &Path) {
         .or_unknown(true);
     if !head_ok {
         log_legacy!("[Changes] HEAD is detached -- re-attaching to main");
-        // Same lock contention as the sync in ff_main_to_locked: a detached HEAD that
-        // stays detached because a concurrent artifact commit held a lock makes
-        // every later `git status` report false dirty files.
         match git_cmd_await_lock_file(&["checkout", "-f", "main"], repo_root).await {
             Ok(o) if o.status.success() => {}
             Ok(o) => log_legacy!(
@@ -509,16 +443,12 @@ pub(crate) async fn ensure_head_on_main(repo_root: &Path) {
     }
 }
 
-/// Detect the default branch from `origin` for an external repo.
-/// Returns `Some("origin/main")` (or whatever the default is) when the remote exists,
-/// or `None` when there is no `origin` remote (so the worktree will branch from HEAD).
 pub(crate) async fn detect_origin_default_branch(repo_root: &Path) -> Option<String> {
     if !origin_remote(repo_root).await.or_unknown(false) {
         log_legacy!("[Changes] No 'origin' remote found -- will branch from HEAD");
         return None;
     }
 
-    // Fetch latest from origin so we branch from up-to-date default branch
     match git_cmd(&["fetch", "origin"], repo_root).await {
         Ok(o) if o.status.success() => {}
         Ok(o) => log_legacy!(
@@ -536,8 +466,6 @@ pub(crate) async fn detect_origin_default_branch(repo_root: &Path) -> Option<Str
         }
     };
 
-    // Fast-forward the local default branch to match origin so diffs and merges
-    // use the latest state.  "origin/main" -> local branch "main".
     let local_branch = remote_ref.strip_prefix("origin/").unwrap_or(&remote_ref);
     let current_branch = git_cmd(&["rev-parse", "--abbrev-ref", "HEAD"], repo_root)
         .await
@@ -547,7 +475,6 @@ pub(crate) async fn detect_origin_default_branch(repo_root: &Path) -> Option<Str
 
     match current_branch.as_deref() {
         Some(b) if b == local_branch => {
-            // We're on the default branch -- merge ff-only to update it in place
             match git_cmd(&["merge", "--ff-only", &remote_ref], repo_root).await {
                 Ok(o) if o.status.success() => log_legacy!(
                     "[Changes] Fast-forwarded local {} to {}",
@@ -563,7 +490,7 @@ pub(crate) async fn detect_origin_default_branch(repo_root: &Path) -> Option<Str
             }
         }
         Some(_) => {
-            // Not on the default branch. A local fetch moves the ref only on a
+            // INVARIANT: Not on the default branch. A local fetch moves the ref only on a
             // fast-forward, so unpushed local commits are never rewound. It
             // also refuses a branch checked out in another worktree.
             let refspec = format!("refs/remotes/{remote_ref}:refs/heads/{local_branch}");
@@ -582,10 +509,6 @@ pub(crate) async fn detect_origin_default_branch(repo_root: &Path) -> Option<Str
             }
         }
         None => {
-            // git could not say which branch the repo root is on, so neither
-            // arm above is known to fit. Leave the local ref alone; worktrees
-            // branch from a slightly older base, which both arms already treat
-            // as an acceptable outcome.
             log_legacy!(
                 "[Changes] Could not read the current branch; leaving local {} alone (worktree will branch from {})",
                 local_branch,
@@ -597,7 +520,7 @@ pub(crate) async fn detect_origin_default_branch(repo_root: &Path) -> Option<Str
     Some(remote_ref)
 }
 
-/// Resolve the git ref a freshly-spawned coding-agent worktree must branch from.
+/// INVARIANT: Resolve the git ref a freshly-spawned coding-agent worktree must branch from.
 ///
 /// The new worktree's branch must NEVER inherit whatever the shared repo
 /// checkout happens to have at `HEAD`. A primary checkout parked on an unrelated
@@ -620,21 +543,11 @@ pub async fn resolve_worktree_base(repo_root: &Path, is_external_repo: bool) -> 
     }
 }
 
-/// If `branch_name` was already merged into main as a `--no-ff` merge commit,
-/// return `(pre_merge_sha, post_merge_sha)` where:
-///   - `pre_merge_sha`  = the merge commit's first parent (main before the merge)
-///   - `post_merge_sha` = the merge commit itself
-///
-/// Returns `None` if no such merge commit is found in the recent main history.
-/// Used by `apply_change` to make Apply idempotent when the branch was merged
-/// out-of-band (e.g. by an agentic loop running `git merge` directly).
 pub(crate) async fn find_branch_merge_in_main(
     repo_root: &Path,
     branch_name: &str,
 ) -> Option<(String, String)> {
     let base = default_local_branch(repo_root).await;
-    // `--format=%H %s` keeps full 40-char SHAs (unlike --oneline) so the result
-    // is suitable for git plumbing (rev-parse, log -1, diff range, etc.).
     let log_output = git_cmd(
         &["log", "--merges", "--format=%H %s", "-500", &base],
         repo_root,
@@ -663,15 +576,6 @@ pub(crate) async fn find_branch_merge_in_main(
     Some((parent1, merge_sha))
 }
 
-/// Detect the local default branch name (e.g. `main`, `master`, `develop`, `trunk`).
-///
-/// External repos may use any default branch name. `origin/HEAD` is the
-/// authoritative source; the `main`/`master` heuristic is a fallback for
-/// repos without a remote (test fixtures, fresh init).
-///
-/// Result is cached per `repo_root` for `DEFAULT_BRANCH_CACHE_TTL` (60s) to
-/// keep the cleanup worker from forking 2 git subprocesses per worktree per
-/// tick; default-branch changes are rare enough that a 60s lag is invisible.
 pub async fn default_local_branch(repo_root: &Path) -> String {
     let key = tokio::fs::canonicalize(repo_root)
         .await
@@ -688,9 +592,6 @@ async fn resolve_default_local_branch(repo_root: &Path) -> String {
     default_local_branch_from(&RefFacts::read(repo_root).await)
 }
 
-/// `origin/HEAD`'s branch when it exists locally, else `main`, else `master`.
-/// Falls back to the `"main"` guess, which [`default_diff_base`] never trusts
-/// without checking the ref exists.
 fn default_local_branch_from(facts: &RefFacts) -> String {
     let origin_head = facts
         .origin_head
@@ -704,24 +605,13 @@ fn default_local_branch_from(facts: &RefFacts) -> String {
         .to_string()
 }
 
-/// The branch facts the default-branch questions need, read in one launch.
-///
-/// Each launch costs tens of milliseconds on a busy macOS host, and these
-/// questions sit on the Diff button's critical path. Keep them to one launch.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct RefFacts {
-    /// Commit sha of every `refs/heads/*` and `refs/remotes/origin/*` ref.
     shas: HashMap<String, String>,
-    /// The branch `refs/remotes/origin/HEAD` points at, e.g. `develop`. `None`
-    /// when that branch is gone from the remote, which then names no default.
     origin_head: Option<String>,
 }
 
 impl RefFacts {
-    /// A launch that fails or times out reads as a repo with no refs. The
-    /// default branch is then the `"main"` guess, and the diff base the
-    /// primary worktree's tip. Neither authorizes a destructive step: a merge
-    /// into a missing `main` fails, and a diff base only changes what is shown.
     pub(crate) async fn read(repo_root: &Path) -> Self {
         let format = "--format=%(refname)%00%(objectname)%00%(symref)";
         let args = [
@@ -768,13 +658,9 @@ impl RefFacts {
     }
 }
 
-/// What [`default_diff_base`] can settle from [`RefFacts`] alone, and the two
-/// cases that need one more launch.
 #[derive(Debug, PartialEq)]
 pub(crate) enum DiffBase {
     Settled(String),
-    /// Both exist at different commits: `local` unless it has diverged from
-    /// `remote_tracking`, which takes a `merge-base --is-ancestor`.
     LocalUnlessDiverged {
         local: String,
         remote_tracking: String,
@@ -786,7 +672,6 @@ pub(crate) fn diff_base_from(facts: &RefFacts) -> DiffBase {
     let local = default_local_branch_from(facts);
     let remote_tracking = format!("origin/{local}");
     if let Some(local_sha) = facts.local(&local) {
-        // Equal shas are trivially "not diverged", so they skip the launch.
         return match facts.remote(&local) {
             Some(remote_sha) if remote_sha != local_sha => DiffBase::LocalUnlessDiverged {
                 local,
@@ -804,35 +689,6 @@ pub(crate) fn diff_base_from(facts: &RefFacts) -> DiffBase {
     }
 }
 
-/// Resolve the base ref the Diff button should diff a coding-agent thread's
-/// branch against — the point its eventual PR/merge diverges from.
-///
-/// Defaults to the local default branch (e.g. `main`). That is the right base
-/// when the engine has applied work locally that hasn't been pushed yet: the
-/// local branch is then *linearly ahead* of `origin/<default>`, and diffing
-/// against it keeps already-merged commits out of the thread's diff (see
-/// `diff_base_is_local_main_when_origin_is_behind`).
-///
-/// But when the local default branch has *diverged* from the remote-tracking
-/// ref — its history was rewritten so `origin/<default>` is no longer an
-/// ancestor of it (a repo migration, a force-pull, or a rebase landed on the
-/// user's local `main`) — the merge-base with the thread branch collapses to an
-/// ancient commit and the diff balloons with unrelated churn. Then fall back to
-/// `origin/<default>`, which still holds the branch's true fork point, so the
-/// diff matches what the host (GitHub, …) computes for the PR.
-///
-/// Repos with no `origin` remote (test fixtures, fresh init) keep the local
-/// branch name.
-///
-/// When the local default branch does NOT exist at all, the base must still
-/// resolve to a real ref — otherwise the Diff button's `<base>...<branch>` range
-/// errors with `fatal: unknown revision`. This is the external-repo case: a repo
-/// whose canonical branch was never checked out locally (the coding-agent
-/// worktree branched straight off `origin/<default>`), especially one whose
-/// default is neither `main` nor `master`, where [`default_local_branch`] falls
-/// through to its hardcoded `"main"` guess. We fall back to `origin/<default>`
-/// (the branch's true fork point) and ultimately to `HEAD`, never handing back a
-/// phantom branch name.
 pub async fn default_diff_base(repo_root: &Path) -> String {
     match diff_base_from(&RefFacts::read(repo_root).await) {
         DiffBase::Settled(base) => base,
@@ -846,7 +702,7 @@ pub async fn default_diff_base(repo_root: &Path) -> String {
                 remote_tracking
             }
         }
-        // Last resort (no origin, non-main/master default, e.g. a local
+        // INVARIANT: Last resort (no origin, non-main/master default, e.g. a local
         // `trunk`): the PRIMARY worktree's tip commit. Deliberately NOT the
         // string `"HEAD"`. Inside a linked coding-agent worktree, `HEAD` is the
         // thread's OWN branch, so `HEAD...HEAD` would render an empty diff.
@@ -856,11 +712,6 @@ pub async fn default_diff_base(repo_root: &Path) -> String {
     }
 }
 
-/// The primary (main) worktree's tip commit SHA. `git worktree list
-/// --porcelain` always lists the primary worktree first, so its `HEAD <sha>`
-/// line is the repo's checked-out base commit even when this is called from a
-/// linked worktree whose own `HEAD` is a feature branch. `None` when the command
-/// fails or emits no `HEAD` line.
 async fn primary_worktree_head(repo_root: &Path) -> Option<String> {
     let o = git_cmd(&["worktree", "list", "--porcelain"], repo_root)
         .await
@@ -873,7 +724,7 @@ async fn primary_worktree_head(repo_root: &Path) -> Option<String> {
         .find_map(|l| l.strip_prefix("HEAD ").map(str::to_owned))
 }
 
-/// `true` if `git_ref` resolves to a commit in `repo_root`.
+/// INVARIANT: `true` if `git_ref` resolves to a commit in `repo_root`.
 ///
 /// `or_unknown(false)`: both directions fail safely at its call site.
 /// `worktree_add` either tries `-b` on an existing branch or checks out a
@@ -886,14 +737,6 @@ pub(crate) async fn git_ref_exists(repo_root: &Path, git_ref: &str) -> bool {
         .or_unknown(false)
 }
 
-/// `true` if `ancestor` is an ancestor of `descendant` (i.e. `descendant`'s
-/// history contains `ancestor`). Mirrors `git merge-base --is-ancestor`, whose
-/// exit status is 0 for yes and 1 for no. A commit is its own ancestor, so
-/// equal refs return `true`.
-///
-/// `or_unknown(false)`: its only caller is `default_diff_base`, where a
-/// `false` means "assume the local default diverged" and diff against
-/// `origin/<default>` instead. That is a read-only choice of base.
 async fn is_ancestor(repo_root: &Path, ancestor: &str, descendant: &str) -> bool {
     git_answer(
         &["merge-base", "--is-ancestor", ancestor, descendant],
@@ -922,10 +765,6 @@ fn insert_default_branch_cache(key: PathBuf, branch: &str) {
     }
 }
 
-/// Read `origin/HEAD` and return the local branch name (e.g. `"develop"`).
-/// Returns `None` if the remote ref is unset or doesn't have the expected
-/// `refs/remotes/origin/` prefix. Does NOT verify the local ref exists —
-/// callers that need that should check it themselves.
 async fn read_origin_head_ref(repo_root: &Path) -> Option<String> {
     let o = git_cmd(&["symbolic-ref", "refs/remotes/origin/HEAD"], repo_root)
         .await
@@ -939,7 +778,7 @@ async fn read_origin_head_ref(repo_root: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Free the paths of the Tier-3 temp merge pair a previous attempt left
+/// INVARIANT: Free the paths of the Tier-3 temp merge pair a previous attempt left
 /// behind. Apply's slow path calls it before it reuses them. The startup sweep
 /// and the stranded-duty close call it before they null the row's merge
 /// columns, the only pointer at the pair.
@@ -956,7 +795,7 @@ pub(crate) async fn clear_temp_merge_state(
     change_branch: &str,
     tag: &str,
 ) -> Result<(), String> {
-    // A directory git does not confirm as its own tree resolves to the
+    // INVARIANT: A directory git does not confirm as its own tree resolves to the
     // enclosing repo, so no git call may run inside it.
     if worktree.exists() {
         match worktree_liveness(worktree).await {
@@ -979,9 +818,6 @@ pub(crate) async fn clear_temp_merge_state(
     }
 }
 
-/// The refusal for a pair whose work Lucidos cannot keep by itself, so a
-/// retry meets the same state. A refusal after the snapshot is the exception:
-/// the snapshot changed the tree, so its work is staged and maybe committed.
 fn left_in_place(worktree: &Path, why: &str) -> String {
     format!(
         "The previous merge attempt at {} may hold work, but {why}. Lucidos left it in place: \
@@ -990,7 +826,6 @@ fn left_in_place(worktree: &Path, why: &str) -> String {
     )
 }
 
-/// The refusal for a probe that did not answer. Nothing was touched.
 fn check_again(worktree: &Path) -> String {
     format!(
         "Lucidos could not check the previous merge attempt at {}. Try Apply again.",
@@ -1031,7 +866,7 @@ async fn temp_merge_state_holds_work(
     .or_unknown(true)
 }
 
-/// Delete a pair that holds no work: abort the merge, remove the temp
+/// INVARIANT: Delete a pair that holds no work: abort the merge, remove the temp
 /// worktree, delete the temp branch. Returns whether both deletions landed.
 /// It removes only the pair `MergeResolutionStarted` recorded, never the
 /// thread's own worktree.
@@ -1052,7 +887,6 @@ async fn remove_temp_merge_state(
             log_legacy!("{} Removed temp merge worktree {}", tag, worktree);
             true
         }
-        // A stat, not a git probe: the directory is either there or it is not.
         Err(_) if !std::path::Path::new(worktree).exists() => true,
         Err(e) => {
             log_legacy!(
@@ -1070,7 +904,7 @@ async fn remove_temp_merge_state(
             true
         }
         Err(e) => {
-            // `or_unknown(true)` keeps an unanswered probe on the "still
+            // INVARIANT: `or_unknown(true)` keeps an unanswered probe on the "still
             // there" side, so an unreachable git never buys a claim of
             // success.
             let still_there = git_answer(&["rev-parse", "--verify", "--quiet", temp_branch], repo)
@@ -1090,11 +924,9 @@ async fn remove_temp_merge_state(
     worktree_gone && branch_gone
 }
 
-/// What a kept merge branch carries after the temp branch's name, before a
-/// stamp: `merge-tmp/<id>-kept-<millis>`.
 pub(crate) const KEPT_MERGE_SUFFIX: &str = "-kept-";
 
-/// Keep a pair's work on a kept merge branch. Uncommitted changes become one
+/// INVARIANT: Keep a pair's work on a kept merge branch. Uncommitted changes become one
 /// commit first, conflict markers included, since this branch never lands.
 /// Then the temp branch is renamed, which frees its name.
 ///
@@ -1112,7 +944,6 @@ async fn keep_temp_merge_work(
 ) -> Result<(), String> {
     let temp_ref = format!("refs/heads/{temp_branch}");
     if worktree.exists() {
-        // A detached HEAD exits non-zero, which is a no, not a failed probe.
         let on_temp_branch = git_answer_with(&["symbolic-ref", "-q", "HEAD"], worktree, |o| {
             String::from_utf8_lossy(&o.stdout).trim() == temp_ref
         })
@@ -1154,11 +985,10 @@ async fn keep_temp_merge_work(
     Ok(())
 }
 
-/// Whether `worktree` holds a nested repository: untracked, or a gitlink with
+/// INVARIANT: Whether `worktree` holds a nested repository: untracked, or a gitlink with
 /// its own `.git`, such as an initialised submodule. A gitlink keeps only a
 /// commit id, so deleting the tree would lose that repository's own work.
 async fn holds_nested_repository(worktree: &Path) -> GitAnswer {
-    // `ls-files --others` lists an untracked nested repository as `dir/`.
     let untracked = git_answer_when_ok(
         &["ls-files", "--others", "--exclude-standard", "-z"],
         worktree,
@@ -1181,7 +1011,7 @@ async fn holds_nested_repository(worktree: &Path) -> GitAnswer {
     .await
 }
 
-/// Commit everything uncommitted in `worktree`. Judged by re-reading the
+/// INVARIANT: Commit everything uncommitted in `worktree`. Judged by re-reading the
 /// tree, not by exit codes: `git add -A` exits non-zero after staging all it
 /// could, as `commit_worktree_or_err` documents.
 async fn snapshot_uncommitted_work(worktree: &Path) -> Result<(), String> {

@@ -24,6 +24,10 @@ POST /api/v1/changes/{change_id}/apply
 An Apply attempt on a pending change records `ChangeApplyRequested` on its thread.
 Use the response and subsequent change events to determine the outcome.
 
+An armed Apply shadow hook observes the built-in plan check's marker and
+landing files. Its verdict is logged for comparison. The built-in check
+still determines whether Apply can proceed.
+
 ## Response shape
 
 Always JSON, with four HTTP statuses.

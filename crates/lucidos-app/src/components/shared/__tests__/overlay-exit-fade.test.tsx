@@ -30,6 +30,7 @@ function Dialog({ open = true, keepMounted = false, backdrop = true }: {
       dataRole="test-dialog"
     >
       <input data-role="test-input" />
+      <select aria-label="Frequency"><option>Daily</option><option>Weekly</option></select>
       <iframe src="about:blank" />
     </Overlay>
   );
@@ -87,18 +88,39 @@ describe('a backdrop modal fades out', () => {
 
   it('draws a copy nothing can reach: inert, hidden, and unmatched by a lookup', () => {
     render(<Dialog />, host);
+    const input = host.querySelector('input')!;
+    input.id = 'live-input';
+    input.setAttribute('autofocus', '');
     render(null, host);
     const [drawing] = drawings();
     expect(drawing.hasAttribute('inert')).toBe(true);
     expect(drawing.getAttribute('aria-hidden')).toBe('true');
-    expect(drawing.querySelector('[data-role], [data-overlay-panel]')).toBeNull();
+    expect(drawing.querySelector('[id], [data-role], [data-overlay-panel], [autofocus]')).toBeNull();
   });
 
-  it('keeps what the user typed', () => {
+  it('puts a frozen drawing before the live container, so reopening paints over it', () => {
+    render(<Dialog keepMounted />, host);
+    const live = host.querySelector('.test-overlay')!;
+    render(<Dialog keepMounted open={false} />, host);
+    expect(drawings()[0].nextElementSibling).toBe(live);
+    render(<Dialog keepMounted />, host);
+    expect(drawings()[0].nextElementSibling).toBe(live);
+  });
+
+  it('captures the live text, selection and scroll offsets before unmount', () => {
     render(<Dialog />, host);
-    host.querySelector<HTMLInputElement>('input')!.value = 'Weekly report';
+    host.querySelector('input')!.value = 'Weekly report';
+    host.querySelector('select')!.value = 'Weekly';
+    const panel = host.querySelector('.test-dialog')!;
+    panel.scrollTop = 42;
+    panel.scrollLeft = 13;
     render(null, host);
-    expect(drawings()[0].querySelector('input')!.value).toBe('Weekly report');
+    const drawn = drawings()[0];
+    expect(drawn.querySelector('input')!.value).toBe('Weekly report');
+    expect(drawn.querySelector('select')!.value).toBe('Weekly');
+    const frozenPanel = drawn.querySelector('.test-dialog')!;
+    expect(frozenPanel.scrollTop).toBe(42);
+    expect(frozenPanel.scrollLeft).toBe(13);
   });
 
   it('never copies an iframe, which would load its page again', () => {

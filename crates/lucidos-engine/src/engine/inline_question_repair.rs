@@ -23,27 +23,13 @@
 //!   detector still runs and re-routes the question through
 //!   `walk_question_batch`.
 
-/// What the detector found.
 #[derive(Debug, Clone)]
 pub enum InlineQuestionLeak {
-    /// A payload that parsed AND passed the same validation
-    /// `walk_question_batch` applies. The caller synthesises a real tool call
-    /// from it, so the user gets the clickable card the model meant to ask for.
     Dispatch {
-        /// The questions array, ready to wrap as `{"questions": ...}` for
-        /// `parse_ask_user_question_inputs`.
         questions_json: serde_json::Value,
-        /// The assistant text minus the leaked block and any whitespace that
-        /// would otherwise dangle.
         cleaned_text: String,
     },
-    /// A wrapper tag whose body is not a dispatchable payload: prose, malformed
-    /// JSON, or a payload the downstream walk would reject. The tag is stripped
-    /// and the body kept as ordinary prose, so the user still reads the
-    /// question and can answer by typing. The caller also forces a bounded
-    /// re-ask, giving the model one chance to produce a real card.
     Degenerate {
-        /// The assistant text with the tags removed and the body left in place.
         cleaned_text: String,
     },
 }
@@ -51,13 +37,6 @@ pub enum InlineQuestionLeak {
 const OPEN: &str = "<ask_user_question>";
 const CLOSE: &str = "</ask_user_question>";
 
-/// Scan `text` for a leaked `ask_user_question`.
-///
-/// The wrapper tag is tried first. With no tag outside a code region, an
-/// unfenced payload sitting alone at the end of the response is tried instead.
-///
-/// Returns `None` when neither matches, and the caller falls back to normal
-/// handling.
 pub fn detect_inline_ask_user_question(text: &str) -> Option<InlineQuestionLeak> {
     match first_leaked_tag(text) {
         Some(open_at) => Some(detect_tagged(text, open_at)),
@@ -65,16 +44,13 @@ pub fn detect_inline_ask_user_question(text: &str) -> Option<InlineQuestionLeak>
     }
 }
 
-/// Where the first genuinely leaked opening tag starts. A tag inside a code
-/// region is the model demonstrating the format, so it is skipped rather than
-/// abandoning the scan: an explainer can quote the tag and still leak one.
 fn first_leaked_tag(text: &str) -> Option<usize> {
     text.match_indices(OPEN)
         .map(|(at, _)| at)
         .find(|at| !inside_code(text, *at))
 }
 
-/// True when `at` sits inside a code region: all four markdown forms, since a
+/// INVARIANT: True when `at` sits inside a code region: all four markdown forms, since a
 /// quoted example in any of them is prose we must not eat.
 ///
 /// - A fence, backtick or tilde. An odd count before `at` leaves one open.
@@ -99,13 +75,8 @@ fn inside_code(text: &str, at: usize) -> bool {
     line_prefix.matches('`').count() % 2 == 1
 }
 
-/// Classify a wrapper tag known to start at `open_at`. Always a leak, because
-/// the model typed the tool's own tag: the only question is whether its body
-/// can be dispatched.
 fn detect_tagged(text: &str, open_at: usize) -> InlineQuestionLeak {
     let body_start = open_at + OPEN.len();
-    // An unterminated tag runs to the end of the text. The model still typed
-    // the tag, so this is a leak; the body is whatever followed.
     let (body, close_end) = match text[body_start..].find(CLOSE) {
         Some(close_rel) => {
             let body_end = body_start + close_rel;
@@ -119,14 +90,13 @@ fn detect_tagged(text: &str, open_at: usize) -> InlineQuestionLeak {
             questions_json,
             cleaned_text: splice_out(text, open_at, close_end, ""),
         },
-        // Keep the body: it is the only question the turn asked.
         None => InlineQuestionLeak::Degenerate {
             cleaned_text: splice_out(text, open_at, close_end, body),
         },
     }
 }
 
-/// Scan for a payload the model emitted with no wrapper tag at all, sitting
+/// INVARIANT: Scan for a payload the model emitted with no wrapper tag at all, sitting
 /// alone at the end of the response. Three anchors carry the false-positive
 /// guard: the candidate runs to the end of the text, it is a single-key
 /// `questions` object, and it is outside any code region.
@@ -149,7 +119,7 @@ fn detect_bare_payload(text: &str) -> Option<InlineQuestionLeak> {
     })
 }
 
-/// The EARLIEST line-anchored `{` from which the whole rest of `text` parses as
+/// INVARIANT: The EARLIEST line-anchored `{` from which the whole rest of `text` parses as
 /// one JSON value, with its offset. Line-anchored, so a brace mid-sentence
 /// cannot start a candidate. Earliest rather than last makes the match greedy:
 /// a candidate that swallows trailing prose fails to parse and is skipped, so
@@ -164,7 +134,7 @@ fn trailing_json_object(text: &str) -> Option<(usize, &str)> {
         .find(|(_, body)| serde_json::from_str::<serde_json::Value>(body).is_ok())
 }
 
-/// Parse `body` and return the questions array, but only when the payload would
+/// INVARIANT: Parse `body` and return the questions array, but only when the payload would
 /// survive the walk. Accepts a bare JSON array, or an object whose ONLY
 /// top-level key is `questions`. Returns `None` for anything else.
 ///
@@ -189,8 +159,6 @@ fn dispatchable_questions(body: &str) -> Option<serde_json::Value> {
     Some(questions)
 }
 
-/// Replace `text[cut_from..cut_to]` with `replacement`, collapsing the
-/// whitespace that would otherwise dangle where the block was.
 fn splice_out(text: &str, cut_from: usize, cut_to: usize, replacement: &str) -> String {
     let before = text[..cut_from].trim_end();
     let after = text[cut_to..].trim_start();
@@ -201,7 +169,7 @@ fn splice_out(text: &str, cut_from: usize, cut_to: usize, replacement: &str) -> 
         .join("\n\n")
 }
 
-/// Cheap substring check the streaming callback runs on every token delta.
+/// INVARIANT: Cheap substring check the streaming callback runs on every token delta.
 /// Returns `true` once the buffer holds the opening fragment of the tag. The
 /// closing `>` is not required, so suppression starts before the body arrives.
 /// Once true, the callback stops emitting `CumulativeTextUpdated` and

@@ -27,7 +27,8 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # E2E_WORKSPACE to the sandbox is load-bearing: the real `_e2e_list_orphans`
 # reads the engine of <E2E_WORKSPACE>, so without this the test could detect,
 # and SIGUSR1, a real running e2e engine.
-TMPROOT="$(mktemp -d -t lucidos-e2e-lock-test.XXXXXX)"
+TMPROOT="$(mktemp -d -t e2e-lock.XXXXXX)"
+export LUCIDOS_E2E_ROOT="$TMPROOT/root"
 export E2E_LOCK_DIR_OVERRIDE="$TMPROOT/lock-dir"
 # Test 9 runs a real entry script, which would otherwise hand off to GitHub.
 export LUCIDOS_E2E_LOCAL=1
@@ -895,6 +896,50 @@ out="$(acquire_e2e_slots e2e-browser shared 2>&1; echo "rc=$?")"
 assert_eq "rc=$E2E_LOCK_BUSY_EXIT" "$(printf '%s\n' "$out" | tail -1)" "the same checkout is refused as busy"
 assert_eq "0" "$([ -f "$SLOT2_LOCK" ] && echo 1 || echo 0)" "and takes no slot"
 if [[ "$out" == *"This checkout already runs e2e"* ]]; then pass "the refusal says why"; else fail "refusal was: $out"; fi
+reset_lock_dir
+
+echo "Test 9g: a slot lock write failure is a hard error"
+blocked_dir="$TMPROOT/blocked-locks"
+touch "$blocked_dir"
+out="$(E2E_LOCK_DIR_OVERRIDE="$blocked_dir" acquire_e2e_slots e2e-browser shared 2>&1; echo "rc=$?")"
+assert_eq "rc=1" "$(printf '%s\n' "$out" | tail -1)" "slot lock write failure exits 1"
+if [[ "$out" == *"cannot write"*"$blocked_dir"* && "$out" != *"every e2e slot is taken"* ]]; then
+    pass "the error names the lock directory"
+else
+    fail "unexpected lock error: $out"
+fi
+
+echo "Test 9h: the root probe runs before any slot is taken"
+blocked_root="$TMPROOT/blocked"
+touch "$blocked_root"
+out="$(E2E_ROOT="$blocked_root" acquire_e2e_slots e2e-browser exclusive 2>&1; echo "rc=$?")"
+assert_eq "rc=1" "$(printf '%s\n' "$out" | tail -1)" "root probe failure exits 1"
+if [[ "$out" == *"cannot write the e2e root $blocked_root"* ]]; then
+    pass "the root probe names the blocked root"
+else
+    fail "unexpected root error: $out"
+fi
+assert_eq "0" "$({ [ -f "$SLOT1_LOCK" ] || [ -f "$SLOT2_LOCK" ]; } && echo 1 || echo 0)" \
+    "the failed root probe leaves both slots free"
+reset_lock_dir
+
+echo "Test 9i: a lock released during acquisition can be taken"
+hold_slot "$SLOT1_LOCK" "$SLEEPER_PID"
+out="$(
+    eval "$(declare -f _e2e_lock_write | sed '1s/_e2e_lock_write/_real_lock_write/')"
+    # shellcheck disable=SC2329 # Called by acquire_e2e_slots.
+    _e2e_lock_write() {
+        if [ -f "$1" ]; then
+            rm -f "$1"
+            return 1
+        fi
+        _real_lock_write "$@"
+    }
+    acquire_e2e_slots e2e-browser shared
+    echo "rc=$? ws=$E2E_WORKSPACE pid=$(lock_pid "$SLOT1_LOCK")"
+    release_e2e_lock
+)"
+assert_eq "rc=0 ws=$TMPROOT/e2e-ws pid=$$" "$out" "acquisition retries the released slot"
 reset_lock_dir
 
 # ── 10-18. The lock announces itself (the E2ELock* domain events) ────────

@@ -1,6 +1,6 @@
 import { API, json } from './_core';
 
-export async function mintCallTicket(threadId: string): Promise<string> {
+export async function mintSocketTicket(threadId: string): Promise<string> {
   const { ticket } = await json<{ ticket: string; expires_in_secs: number }>(
     `${API}/voice/ticket`,
     {

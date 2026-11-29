@@ -81,6 +81,7 @@ export interface ThreadsListOptions {
   source?: string;
   limit?: number;
   parent?: string;
+  parents?: string[];
 }
 
 function buildListQuery(opts?: ThreadsListOptions): string {
@@ -91,6 +92,7 @@ function buildListQuery(opts?: ThreadsListOptions): string {
   if (opts.source) params.set('source', opts.source);
   if (opts.limit !== undefined) params.set('limit', String(opts.limit));
   if (opts.parent) params.set('parent', opts.parent);
+  if (opts.parents !== undefined) params.set('parents', opts.parents?.join(',') ?? '');
   const s = params.toString();
   return s ? `?${s}` : '';
 }
@@ -107,6 +109,11 @@ export const threads = {
 
   liveness(threadId: string): Promise<ThreadLiveness> {
     return request<ThreadLiveness>(`/threads/${encodeURIComponent(threadId)}/liveness`);
+  },
+
+  livenessBatch(threadIds: string[]): Promise<Record<string, ThreadLiveness>> {
+    const params = new URLSearchParams({ ids: threadIds.join(',') });
+    return request<Record<string, ThreadLiveness>>(`/threads/liveness?${params}`);
   },
 
   users,

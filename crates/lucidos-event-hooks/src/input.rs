@@ -1,30 +1,125 @@
-use lucidos_core::core::event_hooks::PendingEvent;
+use lucidos_core::core::event_hooks::{
+    hook_card_creation_key, hook_creation_key, hook_reply_key, HookArgs, HookArgument,
+    PendingEvent, HOOK_CREATION_VALUE_LIMIT,
+};
 use lucidos_core::core::redact_subprocess_output_in_json;
 use serde::Serialize;
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct HookInput {
     event_type: String,
     payload: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    arguments: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    create_arguments: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    reply_arguments: Value,
+    #[serde(skip)]
+    pub(crate) secrets: Vec<String>,
 }
 
 impl HookInput {
-    pub async fn read(pool: &sqlx::PgPool, pending: &PendingEvent) -> Result<Self, String> {
+    pub async fn read(
+        pool: &sqlx::PgPool,
+        pending: &PendingEvent,
+        arguments: &HookArgs,
+        creations: &HookArgs,
+        replies: &HookArgs,
+    ) -> Result<Self, String> {
         let secrets = lucidos_engine::engine::engine_impl::stored_secret_values(pool)
             .await
             .map_err(|e| format!("the stored secrets to mask could not be read: {e}"))?;
-        Ok(Self::masked(pending, &secrets))
+        let mut input = Self::masked_with_args(pending, arguments, &secrets);
+        if input.payload.get("change_context") != pending.payload.get("change_context") {
+            return Err("stored secret masking changed the change facts".to_string());
+        }
+        if !creations.is_empty() {
+            input.create_arguments = serde_json::json!(creations);
+            redact_subprocess_output_in_json(&mut input.create_arguments, &secrets);
+        }
+        if !replies.is_empty() {
+            input.reply_arguments = serde_json::json!(replies);
+            redact_subprocess_output_in_json(&mut input.reply_arguments, &secrets);
+        }
+        input.secrets = secrets;
+        Ok(input)
     }
 
+    #[cfg(test)]
     pub(crate) fn masked(pending: &PendingEvent, secrets: &[String]) -> Self {
+        Self::masked_with_args(pending, &HookArgs::new(), secrets)
+    }
+
+    fn masked_with_args(pending: &PendingEvent, arguments: &HookArgs, secrets: &[String]) -> Self {
         let mut payload = pending.payload.clone();
         redact_subprocess_output_in_json(&mut payload, secrets);
+        let mut arguments = if arguments.is_empty() {
+            Value::Null
+        } else {
+            serde_json::json!(arguments)
+        };
+        redact_subprocess_output_in_json(&mut arguments, secrets);
         Self {
+            arguments,
+            create_arguments: Value::Null,
+            reply_arguments: Value::Null,
+            secrets: Vec::new(),
             event_type: pending.event_type.clone(),
             payload,
         }
     }
+}
+
+pub(crate) fn declared_args<'a>(
+    supplied: &HookArgs,
+    names: impl IntoIterator<Item = &'a str>,
+) -> HookArgs {
+    names
+        .into_iter()
+        .filter_map(|name| {
+            supplied
+                .get_key_value(name)
+                .map(|(name, value)| (name.clone(), value.clone()))
+        })
+        .collect()
+}
+
+pub(crate) fn declared_creations<'a>(
+    supplied: &HookArgs,
+    slug: &str,
+    arguments: impl IntoIterator<Item = (&'a str, &'a HookArgument)>,
+) -> HookArgs {
+    arguments
+        .into_iter()
+        .filter_map(|(name, argument)| {
+            if let Some(value) = supplied.get(&hook_card_creation_key(slug, name)) {
+                return (value.len() <= HOOK_CREATION_VALUE_LIMIT && !value.contains('\0'))
+                    .then(|| (name.to_owned(), value.clone()));
+            }
+            argument.create_label.as_ref()?;
+            let value = supplied.get(&hook_creation_key(slug, name))?;
+            let value = value.trim();
+            (!value.is_empty() && value.len() <= HOOK_CREATION_VALUE_LIMIT && !value.contains('\0'))
+                .then(|| (name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+pub(crate) fn declared_replies<'a>(
+    supplied: &HookArgs,
+    slug: &str,
+    names: impl IntoIterator<Item = &'a str>,
+) -> HookArgs {
+    names
+        .into_iter()
+        .filter_map(|name| {
+            supplied
+                .get(&hook_reply_key(slug, name))
+                .map(|value| (name.to_owned(), value.clone()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -43,6 +138,31 @@ mod tests {
             value: value.to_string(),
             actor: None,
         })
+    }
+
+    #[test]
+    fn hook_input_contains_only_declared_arguments_and_masks_secrets() {
+        let pending = PendingEvent {
+            event_type: "MessageReceived".into(),
+            payload: json!({ "first_message": true }),
+        };
+        let supplied = HookArgs::from([
+            ("ticket".into(), "TK-42".into()),
+            ("account".into(), SECRET.into()),
+            ("unrelated".into(), "skip".into()),
+        ]);
+        let passed = declared_args(&supplied, ["ticket", "account"]);
+        let input = serde_json::to_value(HookInput::masked_with_args(
+            &pending,
+            &passed,
+            &[SECRET.to_string()],
+        ))
+        .unwrap();
+        assert_eq!(
+            input["arguments"],
+            json!({ "ticket": "TK-42", "account": REDACTED_MARKER })
+        );
+        assert_eq!(input["payload"], pending.payload);
     }
 
     #[test]
@@ -129,11 +249,39 @@ mod tests {
         .unwrap();
 
         let pending = PendingEvent::of(&note_event(&format!("token {SECRET}")));
-        let input = HookInput::read(&pool, &pending).await.unwrap();
+        let input = HookInput::read(
+            &pool,
+            &pending,
+            &HookArgs::new(),
+            &HookArgs::new(),
+            &HookArgs::new(),
+        )
+        .await
+        .unwrap();
         let input = serde_json::to_string(&input).unwrap();
         assert!(!input.contains(SECRET), "{input}");
         assert!(input.contains("\"name\":\"NOTE\""), "{input}");
 
         lucidos_core::test_support::teardown_test_db(&db).await;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn creation_values_are_given_only_to_the_declaring_hook() {
+    let mut argument = lucidos_core::core::event_hooks::HookArgument {
+        label: "Ticket".into(),
+        choices_script: Some("choices.py".into()),
+        create_label: Some("Ticket title".into()),
+    };
+    let supplied = HookArgs::from([
+        ("new:gate:ticket".into(), "New issue".into()),
+        ("new:other:ticket".into(), "Another issue".into()),
+    ]);
+    assert_eq!(
+        declared_creations(&supplied, "gate", [("ticket", &argument)]),
+        HookArgs::from([("ticket".into(), "New issue".into())]),
+    );
+    argument.create_label = None;
+    assert!(declared_creations(&supplied, "gate", [("ticket", &argument)]).is_empty());
 }

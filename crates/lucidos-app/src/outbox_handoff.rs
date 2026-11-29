@@ -163,6 +163,19 @@ mod tests {
     }
 
     #[test]
+    fn one_acknowledgment_removes_only_one_matching_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = payload_path(dir.path());
+        append(&path, "taken".into()).unwrap();
+        let take = load(&path).unwrap();
+        append(&path, "stored since".into()).unwrap();
+        append(&path, "taken".into()).unwrap();
+
+        acknowledge(&path, &take).unwrap();
+        assert_eq!(load(&path).unwrap(), ["stored since", "taken"]);
+    }
+
+    #[test]
     fn a_corrupt_file_is_an_error_never_an_empty_list() {
         let dir = tempfile::tempdir().unwrap();
         let path = payload_path(dir.path());
@@ -198,6 +211,24 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(store(dir.path(), Some("unsent".into())).is_err());
         assert!(!handoff_done(dir.path()));
+
+        std::fs::remove_file(&path).unwrap();
+        store(dir.path(), Some("unsent".into())).unwrap();
+        assert!(handoff_done(dir.path()));
+        assert_eq!(load(&path).unwrap(), ["unsent"]);
+    }
+
+    #[test]
+    fn a_payload_write_replaces_the_file_instead_of_truncating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = payload_path(dir.path());
+        append(&path, "first".into()).unwrap();
+        let previous = dir.path().join("previous.json");
+        std::fs::hard_link(&path, &previous).unwrap();
+
+        append(&path, "second".into()).unwrap();
+        assert_eq!(load(&previous).unwrap(), ["first"]);
+        assert_eq!(load(&path).unwrap(), ["first", "second"]);
     }
 
     #[cfg(unix)]

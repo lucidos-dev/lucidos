@@ -60,7 +60,10 @@ describe('useInlineRename', () => {
     hook.setDraft('Nightly');
     await settle();
 
-    await Promise.all([hook.commit(), hook.commit(), hook.commit()]);
+    const commit = hook.commit;
+    await Promise.all([commit(), commit()]);
+    await settle();
+    await commit();
 
     expect(rename).toHaveBeenCalledTimes(1);
     expect(rename).toHaveBeenCalledWith('Nightly');
@@ -79,7 +82,7 @@ describe('useInlineRename', () => {
     expect(hook.renaming).toBe(false);
   });
 
-  it('closes the field even when the rename rejects', async () => {
+  it('closes the field after a rejection and permits another attempt', async () => {
     rename.mockRejectedValueOnce(new Error('engine said no'));
     hook.open();
     await settle();
@@ -91,6 +94,14 @@ describe('useInlineRename', () => {
 
     expect(hook.renaming).toBe(false);
     expect(hook.draft).toBe('Nightly CI');
+
+    hook.open();
+    await settle();
+    hook.setDraft('Nightly again');
+    await settle();
+    await hook.commit();
+    expect(rename).toHaveBeenCalledTimes(2);
+    expect(rename).toHaveBeenLastCalledWith('Nightly again');
   });
 
   it('follows the served value while idle, and holds the draft while open', async () => {

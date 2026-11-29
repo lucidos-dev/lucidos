@@ -399,6 +399,7 @@ pub(crate) impl LucidosEngine {
                     None,
                     crate::engine::FollowUpUrgency::Normal,
                     None,
+                    None,
                 )
                 .await;
             if let Err(e) = delivered {
@@ -466,7 +467,8 @@ pub(crate) impl LucidosEngine {
                 .filter(|s| s.is_live())
                 .map(|s| (s.coding_agent, s.is_in_flight()));
             match state {
-                Some((CodingAgent::ClaudeCode, _)) | Some((CodingAgent::Codex, false)) => return,
+                Some((CodingAgent::ClaudeCode | CodingAgent::Pi, _))
+                | Some((CodingAgent::Codex, false)) => return,
                 Some((CodingAgent::Codex, true)) => {}
                 None if started.elapsed() >= AGENT_START_GRACE => return,
                 None => {}

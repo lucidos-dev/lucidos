@@ -127,7 +127,10 @@ impl PermissionChoice {
 /// card? Only the owner's device answers one. The legacy key keeps a card
 /// asked before permission requests closed to everyone else.
 pub fn engine_card_sql(alias: &str) -> String {
-    format!("({alias}.payload ? 'permission_request' OR {alias}.payload ? 'owner_approval')")
+    format!(
+        "({alias}.payload ? 'permission_request' OR {alias}.payload ? 'owner_approval' \
+         OR {alias}.payload ? 'hook_input')"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

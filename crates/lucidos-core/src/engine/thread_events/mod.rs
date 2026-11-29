@@ -72,7 +72,10 @@ pub use cause::{
 };
 pub use channel::{EventChannel, FireRetry, RetryOf, RetrySkipReason, TriggerInvocation};
 pub use dashboard::{ArrangedTile, Dashboard, LegacyArrangedTile, WidgetParams};
-pub use event::{AgentDraft, BackgroundWaitTiming, RecoveredCompose, ThreadEvent};
+pub use event::{
+    AgentDraft, AgentSignInTarget, BackgroundWaitTiming, CodingAgentCommand,
+    CodingAgentMcpServerStatus, RecoveredCompose, TerminalExitCause, ThreadEvent,
+};
 pub use event_impl::{
     not_an_engine_turn_idle_sql, CEILING_REENTRY_IDLE_REASON, KEEP_ALIVE_ENDING_EVENT_TYPES,
     KEEP_ALIVE_IDLE_REASON,
@@ -87,7 +90,7 @@ pub use memory::{
     CorrectedMemory, EmbeddingModelLoadState, EmbeddingModelStatus, MemoryEntry, MemorySource,
     RecalledMemory,
 };
-pub use meta::EventMeta;
+pub use meta::{EventMeta, START_HOOK_KNOWHOW_KEY};
 pub use plan::{ChangeContent, PlanApprovalKind, PlanKind, PlanScope};
 pub use provider_error::{ProviderError, ProviderErrorCode};
 pub use question::composer_submission;

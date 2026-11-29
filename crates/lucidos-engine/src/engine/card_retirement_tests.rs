@@ -1,5 +1,3 @@
-//! A card nobody waits for closes as `Superseded` (ADR 0803).
-
 use super::*;
 use crate::engine::agent_host::NoAgentHost;
 use crate::engine::event_bus::BusEvent;
@@ -69,7 +67,6 @@ async fn superseded(engine: &LucidosEngine, thread_id: Uuid, card: &str) -> bool
     .unwrap()
 }
 
-/// An archive retires the open card and the one queued behind it.
 #[tokio::test]
 async fn archiving_retires_every_card() {
     let (_pool, db) = setup_test_db().await;
@@ -91,8 +88,6 @@ async fn archiving_retires_every_card() {
     )
     .await
     .unwrap();
-    // Lifecycle refuses to archive a thread waiting on its owner, so the test
-    // hands the event in directly.
     retire_unwanted_cards(&engine, thread_id, &ThreadEvent::ThreadArchived)
         .await
         .unwrap();
@@ -101,8 +96,6 @@ async fn archiving_retires_every_card() {
     teardown_test_db(&db).await;
 }
 
-/// A turn-holding card retires when its turn ends. A card that waits for the
-/// owner past a turn's end stays.
 #[tokio::test]
 async fn a_turn_end_retires_only_the_card_it_held() {
     let (_pool, db) = setup_test_db().await;
@@ -136,8 +129,6 @@ async fn a_turn_end_retires_only_the_card_it_held() {
     teardown_test_db(&db).await;
 }
 
-/// The boot sweep retires a stored step card and the step card queued behind
-/// it. An ordinary card on the same thread stays.
 #[tokio::test]
 async fn the_boot_sweep_retires_only_step_cards() {
     let (_pool, db) = setup_test_db().await;

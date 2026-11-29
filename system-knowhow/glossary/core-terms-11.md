@@ -70,7 +70,7 @@ Everything else is unchanged. Long-term memory, the conversation history and eve
 
 The objective is focus, not a smaller bill: clutter is out of the agent's way. The cost is a re-fetch, a round to read back a result the agent needed and did not write down. Nothing is lost, since the event store holds it all.
 
-*Coding-agent threads* are out of scope, since Claude Code and Codex build their own context. The *context-handling benchmark* measures whether the mode becomes the default. There is no bar to clear: ADR 0110 retired those, and a human reads the axes.
+*Coding-agent threads* are out of scope, since each coding agent builds its own context. The *context-handling benchmark* measures whether the mode becomes the default. There is no bar to clear: ADR 0110 retired those, and a human reads the axes.
 
 ### Context panel
 The `[CONTEXT PANEL]` block of a *self-curated context mode* prompt, appended to the newest message every round. It states how full the prompt is, as a percentage and a token count. Then what is resident, what is held open and its cost, and what a budget pass let go. Then the rounds until the next sweep, stated once. Then one row per addressable item: its *handle*, size, age in rounds, and rounds left.

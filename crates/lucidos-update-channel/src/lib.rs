@@ -7,7 +7,7 @@ pub use version::{is_upgrade, is_valid_version, ORDERED_VERSIONS};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use url::{Host, Url};
+use url::{Host, Position, Url};
 
 pub const GATEWAY_STATUS_PATH: &str = "/~/api/v1/control/gateway/status";
 
@@ -25,14 +25,10 @@ impl UpdateAddress {
         if raw.is_empty() {
             return Ok(None);
         }
-        let refuse = |why: &str| Err(format!("{RULE} ({why}): {raw}"));
-        let url = match Url::parse(raw) {
-            Ok(url) => url,
-            Err(e) => return refuse(&format!("not an absolute URL, {e}")),
-        };
+        let url = Url::parse(raw).map_err(|e| format!("{RULE} (not an absolute URL, {e})"))?;
         match transport_fault(&url) {
             None => Ok(Some(Self(url))),
-            Some(why) => refuse(&why),
+            Some(why) => Err(format!("{RULE} ({why}): {}", url_for_diagnostics(&url))),
         }
     }
 
@@ -57,8 +53,23 @@ pub const BUNDLE_RULE: &str =
 pub fn check_bundle_url(url: &Url) -> Result<(), String> {
     match transport_fault(url) {
         None => Ok(()),
-        Some(why) => Err(format!("{BUNDLE_RULE} ({why}): {url}")),
+        Some(why) => Err(format!(
+            "{BUNDLE_RULE} ({why}): {}",
+            url_for_diagnostics(url)
+        )),
     }
+}
+
+/// Describe the destination without userinfo, query parameters, or fragments.
+pub fn url_for_diagnostics(url: &Url) -> String {
+    if !url.has_host() {
+        return format!("{}:", url.scheme());
+    }
+    format!(
+        "{}{}",
+        &url[..Position::BeforeUsername],
+        &url[Position::BeforeHost..Position::AfterPath]
+    )
 }
 
 fn transport_fault(url: &Url) -> Option<String> {
@@ -191,16 +202,59 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_url_keeps_the_same_transport_rule() {
-        let check = |raw: &str| check_bundle_url(&Url::parse(raw).unwrap());
-        check("https://github.com/o/r/releases/download/v1/Lucidos.app.tar.gz").unwrap();
-        check("http://127.0.0.1:5173/api/v1/data/artifacts/releases/rc/Lucidos.app.tar.gz")
-            .unwrap();
-        let refused = check("http://cdn.example.com/Lucidos.app.tar.gz").unwrap_err();
-        assert!(refused.starts_with(BUNDLE_RULE), "{refused}");
-        assert!(refused.contains("loopback"), "{refused}");
-        check("https://user@example.com/Lucidos.app.tar.gz").unwrap_err();
-        check("file:///tmp/Lucidos.app.tar.gz").unwrap_err();
+    fn address_and_bundle_urls_follow_the_same_transport_rule() {
+        for (origin, fault) in [
+            ("https://example.com", None),
+            ("http://localhost:5173", None),
+            ("http://127.0.0.1:5173", None),
+            ("http://[::1]:5173", None),
+            ("http://example.com", Some("loopback")),
+            ("http://127.0.0.2", Some("loopback")),
+            ("http://[::2]", Some("loopback")),
+            ("https://user@example.com", Some("credentials")),
+            ("https://:password@example.com", Some("credentials")),
+            ("http://user:password@localhost", Some("credentials")),
+            ("ftp://example.com", Some("scheme")),
+        ] {
+            let address = format!("{origin}/latest.json");
+            let bundle = Url::parse(&format!("{origin}/Lucidos.app.tar.gz")).unwrap();
+            let address = UpdateAddress::parse(&address);
+            let download = check_bundle_url(&bundle);
+            if let Some(reason) = fault {
+                let address = address.unwrap_err();
+                let download = download.unwrap_err();
+                assert!(address.starts_with(RULE) && address.contains(reason));
+                assert!(download.starts_with(BUNDLE_RULE) && download.contains(reason));
+            } else {
+                assert!(address.unwrap().is_some(), "{origin}");
+                assert_eq!(download, Ok(()), "{origin}");
+            }
+        }
+        assert!(check_bundle_url(&Url::parse("file:///tmp/Lucidos.app.tar.gz").unwrap()).is_err());
+    }
+
+    #[test]
+    fn bundle_and_feed_errors_omit_credentials() {
+        let username = "sample-login";
+        let password = "sample-password";
+        let destination = "example.com:8443/releases/file";
+        let raw = format!("https://{username}:{password}@{destination}");
+        let url = Url::parse(&raw).unwrap();
+
+        for error in [check_bundle_url(&url).unwrap_err(), refused(&raw)] {
+            assert!(error.contains("credentials"), "{error}");
+            assert!(error.contains(destination), "{error}");
+            assert!(!error.contains(username), "{error}");
+            assert!(!error.contains(password), "{error}");
+        }
+    }
+
+    #[test]
+    fn malformed_address_errors_omit_the_unparsed_input() {
+        let error = refused("https://sample-login:sample-password@example.com:invalid/latest.json");
+        assert!(error.contains("invalid port"), "{error}");
+        assert!(!error.contains("sample-login"), "{error}");
+        assert!(!error.contains("sample-password"), "{error}");
     }
 }
 

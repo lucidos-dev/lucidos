@@ -10,9 +10,9 @@ export const STATUS_SWAP_MS = 150;
 const FORMED_CLASS_SELECTOR = '.boot-splash-formed';
 // Set on <html> by the quiet script in index.html's <head>. It marks a document
 // whose load CONTINUES a session rather than starting one, so it carries no mark.
-// Two triggers: a user-requested refresh (permanent) and a notification-tap
-// deep link (whose URL form is the temporary half, tracked at
-// docs/temporary-measures.md § "Cross-document notification-tap reload on iOS").
+// A user-requested refresh, an in-place local workspace switch or a notification
+// tap can use it. The notification URL form is temporary, tracked at
+// docs/temporary-measures.md § "Cross-document notification-tap reload on iOS".
 // The cover itself is permanent either way: do NOT delete it with that measure.
 const QUIET_ATTRIBUTE = 'data-boot-splash-quiet';
 
@@ -70,6 +70,7 @@ export function setBootStatus(text: string): void {
   window.clearTimeout(pendingSwap);
   const write = () => {
     el.textContent = text;
+    el.classList.remove('notification-progress-status');
     el.classList.toggle(SWAP_CLASS, false);
     el.classList.toggle('boot-splash-status-shown', text.length > 0);
     el.classList.toggle('boot-splash-status-report', text.includes('\n'));

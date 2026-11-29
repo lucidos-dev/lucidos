@@ -7,7 +7,7 @@ One part of `system-knowhow/coding-agent-events`, which lists every part.
 
 ## Resume-time notes prepended to the next prompt
 
-`--resume` replays the prior conversation, but NOT what changed on disk or in `main` since. So on resume the engine prepends up to three short `[Note from engine: …]` blocks to the user's next message. They are NOT persisted events. They ride only on the in-memory prompt text, built in `build_resume_prompt_text` for both Claude Code and Codex. On a resume they appear only when the user's message is non-empty:
+`--resume` replays the prior conversation, but NOT what changed on disk or in `main` since. So on resume the engine prepends up to three short `[Note from engine: …]` blocks to the user's next message. They are NOT persisted events. They ride only on the in-memory prompt text, built in `build_resume_prompt_text` for every backend. On a resume they appear only when the user's message is non-empty:
 
 - **Branch adoption**: the worktree was switched to a new branch holding the agent's prior work; the engine adopts it and says so.
 - **Side branch**, in place of adoption: a Lucidos-source thread's worktree is on a branch the agent cut from its own. The engine keeps tracking the thread's branch, which is what Apply lands, and tells the agent to switch back before it finishes.

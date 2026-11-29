@@ -1,3 +1,4 @@
+pub mod chat_image;
 pub mod consumption_claim;
 pub mod continuation_reason;
 pub mod event_bus;

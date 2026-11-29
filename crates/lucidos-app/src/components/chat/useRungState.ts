@@ -22,7 +22,6 @@ import { openIntelligenceLadder } from '../../store/actions/menu';
 import { displayModelName } from '../../store/thread-events/exchange';
 import { LADDER_LINK_VALUE, rungListRows } from './rungRows';
 import { shownRung, stepTargets, type ShownRung } from './rungControlParts';
-import { menuCodingAgent } from './ControlMenuTrigger';
 import { CODING_AGENT_NAME } from './agentExitCopy';
 import { askRungSwitch, registerSendGate } from './rungSwitch';
 import { continueInSuccessor } from '../../store/actions/successor';
@@ -61,15 +60,14 @@ const NO_DATA: RungData = {
 export interface RungStateProps {
   threadId?: string;
   composeThreadId?: string;
-  codingAgent?: CodingAgent | null;
+  codingAgent: CodingAgent;
 }
 
-export function useRungState({ threadId, composeThreadId, codingAgent }: RungStateProps) {
+export function useRungState({ threadId, composeThreadId, codingAgent: agent }: RungStateProps) {
   const loadSeqRef = useRef(0);
   const retryTimerRef = useRef<number | null>(null);
   const retryCountRef = useRef(0);
   const inCompose = !threadId;
-  const agent = menuCodingAgent(codingAgent, threadId, composeThreadId);
   const requestKey = threadId ?? `compose:${scopeToRepoId(resolveScope(composeThreadId)) ?? ''}:${agent}`;
   const read = useSignal<Loadable<RungData>>(cachedRead(requestKey));
   const sending = useSignal(false);

@@ -552,8 +552,7 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
 
 .thread-row-title-text > .thread-status .mini-spinner,
 .thread-title-text > .thread-status .mini-spinner {
-    width: 0.5rem;
-    height: 0.5rem;
+    --spinner-size: 0.6rem;
 }
 
 .thread-row-title-text > .thread-status-idle,
@@ -1147,6 +1146,25 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
     .thread-view-header .thread-view-header-actions .icon-btn:focus-visible {
         opacity: 1;
     }
+}
+
+.thread-view-header .thread-view-header-actions .thread-terminal-button[data-live] {
+    opacity: 1;
+}
+
+.thread-terminal-button {
+    position: relative;
+}
+
+.thread-terminal-live-dot {
+    position: absolute;
+    top: 0.25rem;
+    right: 0.25rem;
+    width: 0.4375rem;
+    height: 0.4375rem;
+    border-radius: var(--radius-round);
+    background: var(--accent-green);
+    box-shadow: 0 0 0 1px var(--bg-secondary);
 }
 
 @media (hover: none) {

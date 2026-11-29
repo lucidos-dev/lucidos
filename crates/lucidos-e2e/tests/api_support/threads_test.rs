@@ -176,6 +176,9 @@ async fn disk_usage_cleanup_refuses_an_unknown_action() {
 #[tokio::test]
 async fn thread_save_and_unsave() {
     let client = user_client().await;
+    let pool = sqlx::PgPool::connect(&db_url())
+        .await
+        .expect("Failed to connect to E2E workspace database");
     let marker = unique_marker("api-save");
 
     let chat_url = format!("{}/api/v1/chat/stream", base_url());
@@ -190,10 +193,10 @@ async fn thread_save_and_unsave() {
         .await
         .expect("Chat request failed");
 
-    let threads = poll_threads_until_archive(&client, 30).await;
-    let thread_id = threads["archive"].as_array().unwrap()[0]["thread_id"]
-        .as_str()
-        .unwrap();
+    let thread_id = poll_thread_summary_by_marker(&pool, &marker, 30)
+        .await
+        .thread_id
+        .to_string();
 
     let save_url = format!("{}/api/v1/threads/save", base_url());
     let save_body = serde_json::json!({ "thread_id": thread_id });
@@ -230,7 +233,7 @@ async fn thread_save_and_unsave() {
     assert!(
         saved
             .iter()
-            .any(|t| t["thread_id"].as_str() == Some(thread_id)),
+            .any(|t| t["thread_id"].as_str() == Some(thread_id.as_str())),
         "Thread should appear in saved list"
     );
 
@@ -260,6 +263,9 @@ async fn thread_save_and_unsave() {
 #[tokio::test]
 async fn test_pin_into_a_custom_folder() {
     let client = user_client().await;
+    let pool = sqlx::PgPool::connect(&db_url())
+        .await
+        .expect("Failed to connect to E2E workspace database");
     let marker = unique_marker("api-folder");
     client
         .post(format!("{}/api/v1/chat/stream", base_url()))
@@ -270,10 +276,9 @@ async fn test_pin_into_a_custom_folder() {
         .send()
         .await
         .expect("Chat request failed");
-    let threads = poll_threads_until_archive(&client, 30).await;
-    let thread_id = threads["archive"].as_array().unwrap()[0]["thread_id"]
-        .as_str()
-        .unwrap()
+    let thread_id = poll_thread_summary_by_marker(&pool, &marker, 30)
+        .await
+        .thread_id
         .to_string();
 
     let prefs_url = format!("{}/api/v1/preferences?key=thread_folders", base_url());

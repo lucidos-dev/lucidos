@@ -63,7 +63,6 @@ pub(crate) async fn verify_submit_draft_transports(engine: Arc<crate::engine::Lu
         engine.workspace_path().to_path_buf(),
         Arc::new(tokio::sync::Mutex::new(scheduler)),
         chrono::Utc::now(),
-        &crate::net_config::BindChoice::Loopback,
         std::sync::Arc::new(crate::api::hooks::NoEventHooks),
     );
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))

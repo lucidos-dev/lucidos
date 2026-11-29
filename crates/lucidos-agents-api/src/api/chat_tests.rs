@@ -19,7 +19,7 @@ async fn stop_restores_before_canceling_a_live_turn_and_still_cancels_on_restore
     )
     .await;
     let bus = &engine.event_bus;
-    crate::core::DeviceStore::register(&pool, bus, "stop-browser", None, None, None)
+    crate::core::DeviceStore::register(&pool, bus, "stop-browser", None, None)
         .await
         .unwrap();
     for full in [false, true] {
@@ -408,7 +408,7 @@ fn a_follow_up_is_not_judged_here() {
 
 #[test]
 fn a_new_coding_agent_thread_with_an_unoffered_model_is_refused() {
-    let err = require_offered_coding_agent_model(false, Some(true), None, Some("claude-sonnet-9"))
+    let err = resolve_coding_agent_spawn_model(false, Some(true), None, Some("claude-sonnet-9"))
         .expect_err("an id no list offers must fail the create");
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -422,8 +422,23 @@ fn a_new_coding_agent_thread_with_an_unoffered_model_is_refused() {
 }
 
 #[test]
+fn a_new_coding_agent_spawn_uses_the_receiving_pickers_canonical_model() {
+    assert_eq!(
+        resolve_coding_agent_spawn_model(
+            false,
+            Some(true),
+            Some(crate::runtime::CodingAgent::Pi),
+            Some("NEON")
+        )
+        .unwrap()
+        .as_deref(),
+        Some("gemini-4-neon")
+    );
+}
+
+#[test]
 fn the_route_checks_the_model_against_the_requested_backend() {
-    let err = require_offered_coding_agent_model(
+    let err = resolve_coding_agent_spawn_model(
         false,
         Some(true),
         Some(crate::runtime::CodingAgent::Codex),
@@ -436,14 +451,14 @@ fn the_route_checks_the_model_against_the_requested_backend() {
 #[test]
 fn a_follow_up_on_a_started_thread_keeps_an_unlisted_model() {
     assert!(
-        require_offered_coding_agent_model(true, Some(true), None, Some("claude-sonnet-9")).is_ok()
+        resolve_coding_agent_spawn_model(true, Some(true), None, Some("claude-sonnet-9")).is_ok()
     );
 }
 
 #[test]
 fn a_model_on_a_chat_agent_request_is_not_judged_here() {
     for use_coding_agent in [None, Some(false)] {
-        assert!(require_offered_coding_agent_model(
+        assert!(resolve_coding_agent_spawn_model(
             false,
             use_coding_agent,
             None,
@@ -457,7 +472,7 @@ fn a_model_on_a_chat_agent_request_is_not_judged_here() {
 fn an_offered_or_absent_model_passes() {
     for model in [None, Some(""), Some("claude-opus-5-5[1m]"), Some("haiku")] {
         assert!(
-            require_offered_coding_agent_model(false, Some(true), None, model).is_ok(),
+            resolve_coding_agent_spawn_model(false, Some(true), None, model).is_ok(),
             "{model:?}"
         );
     }
@@ -469,9 +484,8 @@ fn the_tool_the_route_and_the_picker_share_one_list() {
     let offered = coding_agent_model_options(CodingAgent::ClaudeCode);
     let tool = validate_coding_agent_model(CodingAgent::ClaudeCode, Some("claude-sonnet-9"))
         .expect_err("no row offers it");
-    let route =
-        require_offered_coding_agent_model(false, Some(true), None, Some("claude-sonnet-9"))
-            .expect_err("the route refuses the same id");
+    let route = resolve_coding_agent_spawn_model(false, Some(true), None, Some("claude-sonnet-9"))
+        .expect_err("the route refuses the same id");
     assert_eq!(route.message, tool);
 
     let listed = tool
@@ -500,6 +514,7 @@ fn the_tool_the_route_and_the_picker_share_one_list() {
 
 fn base_req(mode: ActorMode) -> ChatRequest {
     ChatRequest {
+        hook_args: Default::default(),
         message: "hi".into(),
         model: None,
         app_context: None,
@@ -1420,7 +1435,7 @@ fn a_team_send_takes_the_authenticated_device_over_the_body() {
 async fn a_stale_body_id_beside_a_stamped_header_is_the_stamped_device() {
     let (pool, db) = crate::test_support::setup_test_db().await;
     let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
-    crate::core::DeviceStore::register(&pool, &bus, "old-window", None, None, None)
+    crate::core::DeviceStore::register(&pool, &bus, "old-window", None, None)
         .await
         .unwrap();
     let h = crate::api::gateway_stamp::test_support::stamped_device_headers("new-window");
@@ -1793,6 +1808,7 @@ async fn caller_without_a_lane_case() {
             None,
             crate::engine::FollowUpUrgency::Normal,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1809,4 +1825,19 @@ async fn caller_without_a_lane_case() {
         );
     }
     crate::test_support::teardown_test_db(&db).await;
+}
+
+#[test]
+fn pi_next_thread_backend_is_refused_even_without_a_requested_agent() {
+    let (status, message) = validate_thread_continuity(
+        Some("claude_code"),
+        None,
+        Some("pi-next"),
+        Some(true),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(message.contains("pi-next"));
 }

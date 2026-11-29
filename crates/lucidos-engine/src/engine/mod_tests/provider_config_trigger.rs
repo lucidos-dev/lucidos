@@ -1,9 +1,7 @@
-//! What the provider config subscriber rebuilds on, and what it ignores.
-
 use crate::core::prefs;
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::provider_config_trigger;
-use crate::llm::claude_gateway::account::ClaudeGatewaySignOutReason;
+use crate::engine::provider_events::ClaudeGatewaySignOutReason;
 
 fn pref(key: &str) -> BusEvent {
     BusEvent::System(SystemEvent::PreferencesChanged {
@@ -20,8 +18,6 @@ fn credential(service: &str) -> BusEvent {
     })
 }
 
-/// A provider credential still triggers a rebuild, which is the behaviour that
-/// predates preference-driven providers.
 #[test]
 fn a_provider_credential_triggers_a_rebuild() {
     for service in crate::llm::PROVIDER_CREDENTIAL_SERVICES {
@@ -31,9 +27,6 @@ fn a_provider_credential_triggers_a_rebuild() {
     }
 }
 
-/// The boot pass scopes a legacy `local` key after the first build, and that
-/// build dropped the key as out of scope. Without a rebuild here, local chat
-/// runs keyless until the next restart.
 #[test]
 fn an_inferred_provider_scope_triggers_a_rebuild() {
     let inferred = BusEvent::System(SystemEvent::CredentialScopeInferred {
@@ -45,8 +38,6 @@ fn an_inferred_provider_scope_triggers_a_rebuild() {
     assert!(trigger.is_some_and(|t| t.contains("local")));
 }
 
-/// The keyless tier has no credential, so its toggle is the only thing that can
-/// install it. Without this arm, turning it on would need a restart.
 #[test]
 fn a_provider_preference_triggers_a_rebuild() {
     for key in [
@@ -59,8 +50,6 @@ fn a_provider_preference_triggers_a_rebuild() {
     }
 }
 
-/// A Claude gateway sign-in or sign-out installs or drops the gateway. A
-/// token refresh announces nothing, so it rebuilds nothing.
 #[test]
 fn a_claude_gateway_sign_in_or_out_triggers_a_rebuild() {
     let issuer = "https://gateway.example".to_string();
@@ -82,8 +71,6 @@ fn a_claude_gateway_sign_in_or_out_triggers_a_rebuild() {
     assert!(provider_config_trigger(&pref(prefs::CLAUDE_GATEWAY_URL.key())).is_some());
 }
 
-/// A ChatGPT plan sign-in or sign-out installs or drops the plan. A limit
-/// pause rebuilds nothing: the pause outlives every build.
 #[test]
 fn a_chatgpt_plan_sign_in_or_out_triggers_a_rebuild() {
     for event in [
@@ -92,7 +79,7 @@ fn a_chatgpt_plan_sign_in_or_out_triggers_a_rebuild() {
             actor: None,
         },
         SystemEvent::ChatGptPlanSignedOut {
-            reason: crate::llm::chatgpt_plan::ChatGptPlanSignOutReason::Rejected,
+            reason: crate::engine::provider_events::ChatGptPlanSignOutReason::Rejected,
             actor: None,
         },
     ] {
@@ -105,9 +92,6 @@ fn a_chatgpt_plan_sign_in_or_out_triggers_a_rebuild() {
     assert!(provider_config_trigger(&BusEvent::System(paused)).is_none());
 }
 
-/// Every other preference leaves the provider alone. The bus carries one on
-/// almost every settings change, and rebuilding on each would discard warm
-/// Vertex tokens for nothing.
 #[test]
 fn an_unrelated_preference_does_not_trigger_a_rebuild() {
     for key in [
@@ -121,7 +105,6 @@ fn an_unrelated_preference_does_not_trigger_a_rebuild() {
     }
 }
 
-/// A credential for something that is not a provider is ignored too.
 #[test]
 fn a_non_provider_credential_does_not_trigger_a_rebuild() {
     for service in ["github", "google", "slack"] {

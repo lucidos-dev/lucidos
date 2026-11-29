@@ -1,6 +1,3 @@
-//! The scheduler's rules, one test each: one check at a time, one red at a
-//! time, coalescing, and nothing started by a clock or by itself.
-
 use super::*;
 
 fn id(n: u8) -> Uuid {
@@ -25,7 +22,6 @@ fn failed(fix: u8) -> Verdict {
     }
 }
 
-/// A check running from `a` to `b`, as check 1.
 fn running_a_to_b() -> MainCheck {
     let mut check = MainCheck::default();
     assert_eq!(
@@ -35,7 +31,6 @@ fn running_a_to_b() -> MainCheck {
     check
 }
 
-/// A red check 1 from `a` to `b`, with fix thread 9.
 fn red_a_to_b() -> MainCheck {
     let mut check = running_a_to_b();
     assert!(check.ended(id(1), failed(9), Some("b"), id(2)).is_empty());
@@ -251,8 +246,6 @@ fn nothing_starts_when_main_has_not_moved_past_the_base() {
     );
 }
 
-/// Git could not read `main` as a pass came in. The landing during the run
-/// stays owed rather than read as "nothing new".
 #[test]
 fn a_pass_with_main_unknown_keeps_the_landings_behind_it_owed() {
     let mut check = running_a_to_b();
@@ -267,7 +260,6 @@ fn a_pass_with_main_unknown_keeps_the_landings_behind_it_owed() {
     );
 }
 
-/// A fix landing closes its red even when no check can start.
 #[test]
 fn a_fix_landing_with_main_unknown_closes_the_red_and_starts_nothing() {
     let mut check = red_a_to_b();
@@ -341,8 +333,6 @@ fn passed_flaky(fix: u8) -> Verdict {
     }
 }
 
-/// A pass with flaky tests is a pass: it opens the flaky fix thread and
-/// holds no check, so the next landing starts one at once.
 #[test]
 fn a_flaky_pass_opens_a_flaky_fix_thread_and_holds_no_check() {
     let mut check = running_a_to_b();
@@ -363,7 +353,6 @@ fn a_flaky_pass_opens_a_flaky_fix_thread_and_holds_no_check() {
     );
 }
 
-/// Only a change from the flaky fix thread closes it.
 #[test]
 fn only_a_landing_from_the_flaky_thread_closes_it() {
     let mut check = running_a_to_b();
@@ -374,8 +363,6 @@ fn only_a_landing_from_the_flaky_thread_closes_it() {
     assert!(check.flaky_fix().is_none());
 }
 
-/// The flaky thread and the red are independent: a red opens beside an open
-/// flaky thread, and neither closes the other.
 #[test]
 fn a_red_reuses_the_open_flaky_repair() {
     let mut check = running_a_to_b();

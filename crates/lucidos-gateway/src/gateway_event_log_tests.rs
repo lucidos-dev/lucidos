@@ -271,6 +271,7 @@ fn a_relayed_user_is_recorded_only_when_it_changes() {
         name: "Sam".into(),
         via: "laptop".into(),
         emails: vec!["sam@example.com".into()],
+        label: "Phone".into(),
     };
     let event = directory.relayed_seen(seen.clone()).unwrap();
     directory.apply(&LoggedEvent::now(event));
@@ -297,6 +298,7 @@ fn an_ended_pairing_takes_only_its_own_relayed_users() {
             name: "Sam".into(),
             via: via.into(),
             emails: vec![],
+            label: "Phone".into(),
         };
         let event = directory.relayed_seen(seen).unwrap();
         directory.apply(&LoggedEvent::now(event));
@@ -408,6 +410,7 @@ fn a_pre_rename_log_is_rewritten_once_and_replays_to_the_same_state() {
                 name: "Kim".into(),
                 via: "A".into(),
                 emails: Vec::new(),
+                label: String::new(),
             },
         },
     ]);

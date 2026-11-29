@@ -1,8 +1,5 @@
-//! The fixture the frontend's `title_rank` twin is held to.
-
 use super::*;
 
-/// Every case the frontend twin is held to.
 const CASES: &[(&str, &str)] = &[
     ("Settings", "settings"),
     ("Fix  Search", " fix search "),
@@ -19,11 +16,8 @@ const CASES: &[(&str, &str)] = &[
     ("Ümlaut über alles", "über"),
     ("naïveÜber", "über"),
     ("Café 2", "2"),
-    // Matches never overlap, so the word start at 3 is never reached.
     ("xa-a-a", "a-a"),
-    // A combining vowel sign is alphabetic, so it is no word boundary.
     ("राम", "म"),
-    // Whitespace is the Unicode White_Space property on both sides.
     ("a\u{85}b", "a b"),
     ("a\u{feff}b", "a b"),
 ];

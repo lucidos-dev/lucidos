@@ -1,4 +1,4 @@
-import type { ComponentType } from 'preact';
+import type { ComponentChildren, ComponentType } from 'preact';
 import { scrolledFromTop } from '../chat/scrollState';
 import { SearchIcon } from '../shared/icons';
 import { SearchField } from '../shared/SearchField';
@@ -146,7 +146,7 @@ export function MobileDotIndicator() {
   );
 }
 
-export function MobileThreadTitleBar() {
+export function MobileThreadTitleBar({ usersPanel }: { usersPanel?: ComponentChildren } = {}) {
   const threadId = focusedThreadId.value;
   const eventThread = threadId ? threadMap.value.get(threadId) : undefined;
   if (!threadId || !eventThread) return null;
@@ -160,6 +160,7 @@ export function MobileThreadTitleBar() {
     >
       <ThreadTitleMenu thread={eventThread} title={threadTitle} status={threadVisualStatus(eventThread)} />
       <ThreadUsersButton threadId={threadId} />
+      {usersPanel && <div class="mobile-thread-users-panel">{usersPanel}</div>}
     </div>
   );
 }

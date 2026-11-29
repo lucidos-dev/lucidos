@@ -131,6 +131,7 @@ The file `data/hooks/<slug>/hook.toml` that declares an *event hook*. You write 
 - `event_type`: the event's name, a thread event or a persisted system event.
 - `condition` (optional): a payload filter in the *event subscription* syntax. Lucidos checks it before it starts the script.
 - `script`: a `.py` or `.sh` file inside the hook's folder, named by its path from there.
+- `arguments` (optional): named picks for a pending event. Each declares a label and can name a choices script in the hook's folder.
 - `timeout_secs` (optional): 10 seconds by default, at most 60.
 
 `lucidos hooks list` shows every definition, valid or not, with its problems. An unknown key, an event no hook can name, a bad condition or a missing script each make it invalid.
@@ -139,8 +140,8 @@ See also: *event hook*, *field path*.
 ### Hook answer
 What an *event hook*'s script decides about one pending event. The script runs as a trigger script does. It reads the hook's slug and the event on stdin, with every stored secret masked out. It prints one JSON object, and its `answer` key names the answer:
 
-- `allow`, with an optional `events` list of domain events to record beside the event;
-- `needs-input`, naming the `argument` it needs. It refuses for now, since no surface offers hook arguments yet;
+- `allow`, with an optional `events` list of domain events to record beside the event. On a first message or trigger start, an allowing hook can supply a `knowhow` ID for context in the admitted thread;
+- `needs-input`, naming the `argument` it needs. A first message or trigger fire stays visible in the transcript and waits on an ordinary question card. Proposal and Apply checks refuse.
 - `refuse`, with a `reason`.
 
 A hook fails closed. A crash, a run past its `timeout_secs`, or output that is no answer each count as a refusal. An event Lucidos records itself is no answer, so a hook returns domain events only.

@@ -284,9 +284,7 @@ now (§4) is not homework.
   knowhow. The trigger looks knowhow up itself at fire time.
 - Write the knowhow as you go, in their vocabulary, not yours.
 
-When you finish, tell them what exists now and **link every app as a clickable
-`app:<id>` markdown link**, e.g. `[Reading Queue](app:reading-queue)`. A bare
-name is not a link, and they will not find it.
+When you finish, link the apps and triggers they can use.
 
 Say plainly when the first trigger will fire. A trigger they do not expect is
 worse than no trigger.

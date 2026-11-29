@@ -216,6 +216,7 @@ start_host_load_sampler
 # since the previous boundary over its own instantaneous reading. Purely
 # additive: with no sampler the boundary behaves exactly as it did before.
 # Reaped by the same stop_e2e_background_guards as the two above.
+report_host_memory_start
 start_host_memory_sampler
 
 if [ -n "${LUCIDOS_E2E_UMBRELLA:-}" ]; then
@@ -1081,7 +1082,6 @@ EOF
     PROJECT_RCS=()
     overall_rc=0
     echo ""
-    report_host_memory_start
     for i in "${!PROJECTS[@]}"; do
         project="${PROJECTS[$i]}"
         if [ -n "$MEMORY_STOPPED" ]; then

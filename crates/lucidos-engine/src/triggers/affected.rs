@@ -1,18 +1,8 @@
-//! **Affected triggers**: triggers a plugin does not own that rely on a path
-//! the plugin's update or uninstall removes. The match is heuristic, so the
-//! result only ever warns (ADR 0131). Nothing here edits, pauses or deletes a
-//! trigger (ADR 0019).
-//!
-//! Plan: `docs/plans/2026-10-21-warn-triggers-on-plugin-knowhow-removal.md`.
-
 use super::config::{TriggerConfig, TriggerRun};
 pub use crate::engine::thread_events::affected_trigger::{
     AffectedPath, AffectedReason, AffectedTrigger,
 };
 
-/// Every trigger that relies on one of `removed`, sorted by name. A trigger
-/// owned by `plugin_id` is skipped: that plugin ships its intent and knowhow
-/// together, and its own re-sync or delete handles it.
 pub fn affected_triggers<'a>(
     removed: &[String],
     triggers: impl IntoIterator<Item = &'a TriggerConfig>,
@@ -65,9 +55,6 @@ fn reason_for(trigger: &TriggerConfig, path: &str) -> Option<AffectedReason> {
     None
 }
 
-/// The forms a run can name `path` in: itself, under `data/`, without `.md`,
-/// and its `load_knowhow` id when that id has a slash. A one-word id is too
-/// loose to count on its own.
 fn path_forms(path: &str) -> Vec<String> {
     let mut forms = vec![path.to_string(), format!("data/{path}")];
     if let Some(stem) = path.strip_suffix(".md") {
@@ -79,7 +66,6 @@ fn path_forms(path: &str) -> Vec<String> {
     forms
 }
 
-/// The `load_knowhow` id of a knowhow file, given its path without `.md`.
 fn knowhow_id(stem: &str) -> Option<String> {
     let segments: Vec<&str> = stem.split('/').collect();
     match segments.as_slice() {
@@ -100,8 +86,6 @@ fn names_path(text: &str, path: &str) -> bool {
         .any(|form| contains_token(text, form))
 }
 
-/// True when `needle` occurs in `text` with a path boundary on both sides, so
-/// `x.md` never matches inside `x-v2.md` or `old/x.md`.
 fn contains_token(text: &str, needle: &str) -> bool {
     let is_path_char = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '/');
     text.match_indices(needle).any(|(start, _)| {
@@ -110,7 +94,6 @@ fn contains_token(text: &str, needle: &str) -> bool {
         let open = before.is_none_or(|c| !is_path_char(c) && c != '.');
         let close = match after.next() {
             None => true,
-            // A sentence-ending full stop closes, an extension does not.
             Some('.') => after.next().is_none_or(|c| !c.is_alphanumeric()),
             Some(c) => !is_path_char(c),
         };
@@ -118,7 +101,6 @@ fn contains_token(text: &str, needle: &str) -> bool {
     })
 }
 
-/// True when `path` sits in a `knowhow/` folder under `apps/<app>/`.
 fn is_app_knowhow(path: &str, app: &str) -> bool {
     let Some(rest) = path
         .strip_prefix("apps/")
@@ -136,24 +118,18 @@ fn is_trigger_knowhow(path: &str, slug: &str) -> bool {
     !slug.is_empty() && path.starts_with(&format!("triggers/{slug}/knowhow/"))
 }
 
-/// A removed path a trigger still relies on when it fires, and what removed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovedKnowhow {
     pub path: String,
-    /// "the Token Cost update to v0.6.0", or "uninstalling token-cost".
     pub removed_by: String,
 }
 
-/// The removed paths `trigger_id` relies on at fire time. A path counts when a
-/// plugin event newer than the trigger's last edit lists it, and it is still
-/// missing under `data_dir`. Derived from the events table and the disk only,
-/// so it survives a restart.
 pub async fn removed_knowhow(
     pool: &sqlx::PgPool,
     data_dir: &std::path::Path,
     trigger_id: &str,
 ) -> Result<Vec<RemovedKnowhow>, sqlx::Error> {
-    // Two `TriggerUpdated` shapes do not count as an edit, since neither means
+    // INVARIANT: Two `TriggerUpdated` shapes do not count as an edit, since neither means
     // anyone looked at the know-how. Pause and resume carry only `paused`, and
     // the `previous` config the writer adds. A
     // plugin resync re-registers the trigger and carries `plugin_id`.
@@ -213,7 +189,6 @@ fn removal_label(event_type: &str, data: &serde_json::Value) -> String {
 mod tests {
     use super::*;
 
-    /// The real Token Cost trigger's intent, which names no path.
     const TOKEN_COST_INTENT: &str = "Check the official model prices against my Token Cost \
         price table and tell me about any price that changed.";
     const DAILY: &str = "apps/token-cost/knowhow/daily-price-check.md";
@@ -492,7 +467,6 @@ mod tests {
             let (bus, _rx) = EventBus::new(pool.clone());
             let data = tempfile::tempdir().unwrap();
             emit(&bus, update_removing_daily("t1")).await;
-            // The trigger writer adds the config before the change as `previous`.
             for paused in [true, false] {
                 let pause = json!({
                     "trigger_id": "t1", "paused": paused, "previous": { "name": "A" },

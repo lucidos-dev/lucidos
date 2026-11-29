@@ -88,6 +88,7 @@ secret_columns! {
     ChatGptPlanIdToken => "chatgpt_plan_accounts"."id_token", Text, empty: false, discard: DeleteRow;
     ChatGptPlanAccessToken => "chatgpt_plan_accounts"."access_token", Text, empty: false, discard: DeleteRow;
     ChatGptPlanRefreshToken => "chatgpt_plan_accounts"."refresh_token", Text, empty: false, discard: DeleteRow;
+    GitHubCopilotOAuthToken => "github_copilot_accounts"."oauth_token", Text, empty: false, discard: DeleteRow;
 }
 
 pub struct EmailPassword;

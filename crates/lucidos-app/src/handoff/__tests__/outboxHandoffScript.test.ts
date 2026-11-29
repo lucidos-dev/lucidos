@@ -5,6 +5,7 @@ import {
   OUTBOX_HANDOFF_MESSAGES,
   OUTBOX_IMPORT_PATH,
   decodeNativeOutbox,
+  outboxRecordCount,
   type OutboxExport,
 } from '../outboxHandoff';
 import { unsentRecord, uploadRecord } from './fixtures';
@@ -25,14 +26,16 @@ function load(): Handoff {
 type FakeStore = unknown[] | { keys: unknown[]; values: unknown[] };
 
 function fakeIdb(dbs: Record<string, Record<string, FakeStore>>, listed = Object.keys(dbs)) {
+  const abortUpgrade = vi.fn<(name: string) => void>();
   return {
+    abortUpgrade,
     databases: async () => listed.map((name) => ({ name, version: 1 })),
     open(name: string) {
       const request: Record<string, unknown> & { onsuccess?: () => void; onerror?: () => void; onupgradeneeded?: () => void } = {};
       setTimeout(() => {
         const stores = dbs[name];
         if (!stores) {
-          request.transaction = { abort: () => {} };
+          request.transaction = { abort: () => abortUpgrade(name) };
           request.onupgradeneeded?.();
           request.onerror?.();
           return;
@@ -124,6 +127,31 @@ describe('outbox hand-off page', () => {
     expect(exported.kind).toBe(OUTBOX_HANDOFF_MESSAGES.export);
     expect(exported.workspaces.map((w) => [w.workspaceId, w.unsentMessages.length, w.pendingUploads.length]))
       .toEqual([['dev', 1, 1], [null, 1, 0]]);
+  });
+
+  it('aborts the upgrade when a listed database has since disappeared', async () => {
+    const name = 'lucidos-unsent-messages:gone';
+    const db = fakeIdb({}, [name]);
+    expect((await load().exportOutbox(db)).workspaces).toEqual([]);
+    expect(db.abortUpgrade).toHaveBeenCalledExactlyOnceWith(name);
+  });
+
+  it('shows the same count the importer will acknowledge for mixed records', async () => {
+    const db = fakeIdb({
+      'lucidos-unsent-messages:dev': { messages: [unsentRecord('e1')] },
+      'lucidos-pending-uploads:dev': { uploads: [uploadRecord('u1')] },
+      'lucidos-restore-generation:dev': {
+        observations: { keys: ['workspace'], values: [{ generation: 3, recoveries: [] }] },
+        'upload-bytes': { keys: [['u1', 0]], values: [{ bytes: new ArrayBuffer(2) }] },
+      },
+    });
+    const handoff = load();
+    const h = harness(db);
+    const exported = await handoff.exportOutbox(db);
+    const count = outboxRecordCount(exported);
+    expect(count).toBe(3);
+    await handoff.start(h.deps);
+    expect(h.last().text).toContain(`${count} unsent items`);
   });
 
   it('carries a restore journal with its keys, and counts each observation', async () => {

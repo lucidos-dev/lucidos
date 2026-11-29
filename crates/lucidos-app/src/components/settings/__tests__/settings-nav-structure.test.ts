@@ -158,7 +158,6 @@ describe('Settings leaf-setting reachability', () => {
     ['Timezone', 'locale:timezone'],
     ['Coding agent binaries', 'coding-agents:binaries'],
     ['Repositories', 'coding-agents:repositories'],
-    ['Network bind', 'access:network'],
   ];
 
   it.each(MOVED)('still renders %s', (_label, anchor) => {

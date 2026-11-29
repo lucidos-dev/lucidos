@@ -2,10 +2,10 @@ import type { CacheKeepAliveStatus } from '../../generated/thread-event-wire';
 import { EVENT_CLASSIFICATION } from '../../generated/thread-lifecycle';
 import { instantMicros } from '../../utils/isoInstant';
 import { eventWaitProjection } from './event-waits';
-import { findQuestionAnswer, isAgentReplyText, modeToInitiator, parentToolUseIdOf } from './exchange';
+import { changePanelHasContinuation, findQuestionAnswer, isAgentReplyText, isChangeLifecycleEvent, modeToInitiator, parentToolUseIdOf } from './exchange';
 import { isOneUtterance, joinSpoken } from './spokenMerge';
-import { CONTINUATION_EFFORT_RESTART_REASON, SIDE_QUESTION_TYPES, LEGACY_WIDGET_PIN_TYPES, isEngineRaisedCard, isFormRequest, isRedirectCancel, isSideQuestionEvent, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
-import { applyAggregateToThread, updatesLastActivity } from './thread-meta';
+import { CONTINUATION_EFFORT_RESTART_REASON, SIDE_QUESTION_TYPES, LEGACY_WIDGET_PIN_TYPES, isChildNote, isEngineRaisedCard, isFormRequest, isRedirectCancel, isSideQuestionEvent, isTurnlessBoundary, isUserStoppedWait, wakesNoAgent } from './thread-event-types';
+import { applyAggregateToThread, terminalProjection, updatesLastActivity } from './thread-meta';
 import type { Exchange, TypedAnswer } from './exchange';
 import type { MessageOrigin, SequencedEvent, StoredEvent, ThreadEvent, TransientEvent } from './thread-event-types';
 import { KEEP_ALIVE_ENDING_EVENT_TYPES, KEEP_ALIVE_IDLE_REASON, QUESTION_OVERTAKEN_EVENT_TYPES } from '@lucidos/engine-constants';
@@ -365,6 +365,7 @@ export const EXCHANGE_START_TYPES: ReadonlySet<string> = new Set([
   'ChildReportFiled',
   'SpokenMessageReceived',
   'UserOnlyMessagePosted',
+  'CodingAgentCommandReceived',
 ]);
 
 export function isExchangeStartEvent(event: { type: string; cause?: string }): boolean {
@@ -399,6 +400,7 @@ export const BOUNDARY_CONTINUATION_HANDOFF: ReadonlyMap<string, ContinuationHand
   ['ChildThreadDetached', 'own-arm'],
   ['ChildReportFiled', 'own-arm'],
   ['UserOnlyMessagePosted', 'own-arm'],
+  ['CodingAgentCommandReceived', 'own-arm'],
 ]);
 
 function boundaryTakesTheTurn(type: string, previous: Exchange): boolean {
@@ -441,6 +443,7 @@ function formRequestOwner(exchanges: Exchange[], requestId: string): Exchange | 
 }
 
 const NON_EXCHANGE_METADATA_EVENTS: ReadonlySet<string> = new Set([
+  'CodingAgentMcpStatusesReported',
   ...Object.entries(EVENT_CLASSIFICATION)
     .filter(([evt, cls]) => cls === 'metadata' && evt.startsWith('Thread'))
     .map(([evt]) => evt),
@@ -553,7 +556,7 @@ function isKeepAliveTurnEvent(thread: ThreadState, event: StoredEvent): boolean 
 
 export function hasContentEvents(events: Map<number, StoredEvent>): boolean {
   for (const event of events.values()) {
-    if (EVENT_CLASSIFICATION[event.type] !== 'metadata') return true;
+    if (event.type === 'CodingAgentCommandReceived' || event.type === 'HookStartParked' || EVENT_CLASSIFICATION[event.type] !== 'metadata') return true;
   }
   return false;
 }
@@ -736,6 +739,25 @@ function stillRunning(exchange: Exchange): boolean {
   return !latestRunSteps(exchange).some(({ event }) => TERMINAL_EVENT_TYPES.has(event.type));
 }
 
+function hasNonChildStep(exchange: Exchange): boolean {
+  return exchange.steps.some(({ event }) => !isChildNote(event));
+}
+
+function canTakeChildNote(exchange: Exchange): boolean {
+  const anchor = exchange.userEvent;
+  if (exchangeHoldsNoTurn(exchange) || dividerStillAwaitsUser(exchange) || exchange.continuationMoved) return false;
+  if (TERMINAL_EVENT_TYPES.has(anchor.type)) return false;
+  if (anchor.type === 'UserQuestionAsked') {
+    const answer = findQuestionAnswer(exchange, anchor.tool_use_id)?.answer.kind;
+    if (wakesNoAgent(anchor) || answer === 'Canceled' || answer === 'Superseded') return false;
+  }
+  if (isChangeLifecycleEvent(anchor) && !changePanelHasContinuation(exchange)) return false;
+  if ((anchor.type === 'MissingHardeningDetected' || anchor.type === 'MergeConflictDetected')
+    && !exchange.steps.some(isLoopStep)) return false;
+  return !latestRunSteps(exchange).some(({ event }) =>
+    TERMINAL_EVENT_TYPES.has(event.type) || event.type === 'SessionEnded' || event.type === 'EventWaitStarted');
+}
+
 function settlesEndedTurn(event: StoredEvent): boolean {
   if (event.type === 'CodingAgentIdled') return true;
   return onCodingAgentChannel(event)
@@ -745,9 +767,9 @@ function settlesEndedTurn(event: StoredEvent): boolean {
 
 function turnSettledLate(state: GroupFoldState, current: Exchange | null, event: StoredEvent): Exchange | null {
   if (!settlesEndedTurn(event)) return null;
-  if (current?.userEvent.type !== 'MessageReceived' || current.steps.length > 0) return null;
+  if (current?.userEvent.type !== 'MessageReceived' || hasNonChildStep(current)) return null;
   let i = state.exchanges.indexOf(current) - 1;
-  while (i >= 0 && state.exchanges[i].steps.length === 0) i--;
+  while (i >= 0 && !hasNonChildStep(state.exchanges[i])) i--;
   const previous = state.exchanges[i];
   if (!previous) return null;
   const run = latestRunSteps(previous);
@@ -941,7 +963,7 @@ export function isUningestedMessage(exchange: Exchange): boolean {
 }
 
 function isLoopStep({ event }: SequencedEvent): boolean {
-  return !VOICE_ONLY_STEP_TYPES.has(event.type) && !UNANCHORABLE_ASYNC_EVENTS.has(event.type);
+  return !isChildNote(event) && !VOICE_ONLY_STEP_TYPES.has(event.type) && !UNANCHORABLE_ASYNC_EVENTS.has(event.type);
 }
 
 export function messageReadTimestamp(exchange: Exchange): string | undefined {
@@ -950,7 +972,7 @@ export function messageReadTimestamp(exchange: Exchange): string | undefined {
 }
 
 export function isWaitingTypedMessage(exchange: Exchange): boolean {
-  if (!isUningestedMessage(exchange)) return false;
+  if (exchange.hookStart || !isUningestedMessage(exchange)) return false;
   return !(exchange.userEvent as { voice_session_id?: string }).voice_session_id;
 }
 
@@ -1114,7 +1136,14 @@ function reanchorAboveSpeechAndQueue(exchanges: Exchange[], exchange: Exchange):
   if (from === -1) return;
   let wall = exchanges.length;
   for (let i = from + 1; i < exchanges.length; i++) {
-    if (isCallerUtterance(exchanges[i].userEvent) || exchanges[i].awaitingRead) {
+    const next = exchanges[i];
+    const anchor = next.userEvent;
+    const queuedWake = anchor.type === 'PromptInjected'
+      && anchor.origin?.kind === 'engine'
+      && anchor.origin.reason.kind === 'event_wait'
+      && !next.inputRead
+      && !hasNonChildStep(next);
+    if (isCallerUtterance(anchor) || next.awaitingRead || queuedWake) {
       wall = i;
       break;
     }
@@ -1225,6 +1254,39 @@ function foldEvent(
 ): void {
   const { exchanges, toolCallOwners, chatToolCallOwners, questionDividerOwners, permissionDividerOwners, reqIdRedirect } = state;
   let current = state.current;
+  if (event.type === 'HookStartParked') {
+    const starter = event.starter as Extract<ThreadEvent, { type: 'MessageReceived' | 'TriggerStarted' }>;
+    if (starter?.type !== 'MessageReceived' && starter?.type !== 'TriggerStarted') return;
+    const exchange: Exchange = {
+      userEvent: { ...starter, created: event.created, _eventId: event.starter_id },
+      userSeq: seq,
+      steps: [],
+      continuationMoved: true,
+      hookStart: 'parked',
+    };
+    exchanges.push(exchange);
+    touched?.add(exchange);
+    return;
+  }
+  if (event._eventId && (
+    event.type === 'MessageReceived' || event.type === 'TriggerStarted' || event.type === 'ResponseFailed'
+  )) {
+    const parked = findExchangeByAnchorId(exchanges, event._eventId);
+    if (parked?.hookStart === 'parked') {
+      parked.hookStart = 'settled';
+      const continuation = reqIdRedirect.get(event._eventId) ?? parked;
+      if (event.type === 'ResponseFailed') {
+        appendStep(continuation, seq, event);
+        touched?.add(continuation);
+      } else {
+        parked.userEvent = { ...event, created: parked.userEvent.created };
+        state.current = continuation;
+      }
+      if (continuation === parked) parked.continuationMoved = undefined;
+      touched?.add(parked);
+      return;
+    }
+  }
   {
     const reqId = rerunReqIdOf(event);
     if ((event.type === 'ResponseGenerated' || event.type === 'ResponseFailed') && reqId) {
@@ -1264,7 +1326,8 @@ function foldEvent(
     }
     if (event.type === 'CodingAgentInputRead') {
       const read = exchanges.find(ex => ex.userEvent._eventId === event.input_event_id);
-      if (read && !read.inputRead) {
+      const firstRead = !!read && !read.inputRead;
+      if (firstRead) {
         read.inputRead = event;
         touched?.add(read);
       }
@@ -1273,6 +1336,11 @@ function foldEvent(
         for (const message of state.unreadMessages.splice(0, at + 1)) {
           message.awaitingRead = undefined;
           touched?.add(message);
+        }
+      }
+      if (read && (at !== -1 || (firstRead && current !== read))) {
+        if (current && current !== read && hasNonChildStep(current) && stillRunning(current)) {
+          handOverTheTurn(state, current, read, touched);
         }
         current = takeTurnFromQueue(state, read);
       }
@@ -1428,6 +1496,25 @@ function foldEvent(
         return;
       }
     }
+    if (
+      event.type === 'CodingAgentCommandAnswered'
+      || event.type === 'AgentSignInRequested'
+      || event.type === 'TerminalCommandSuggested'
+    ) {
+      const commandId = requestEventIdOf(event);
+      const command = commandId ? findExchangeByAnchorId(exchanges, commandId) : null;
+      if (command?.userEvent.type === 'CodingAgentCommandReceived') {
+        command.steps.push({ seq, event });
+        touched?.add(command);
+        return;
+      }
+    }
+    if (event.type === 'AgentSignInRequested') {
+      const signIn: Exchange = { userEvent: event, userSeq: seq, steps: [{ seq, event }] };
+      exchanges.push(signIn);
+      touched?.add(signIn);
+      return;
+    }
     if (event.type === 'FormRequestResolved') {
       const owner = formRequestOwner(exchanges, event.request_id);
       if (owner) {
@@ -1443,6 +1530,14 @@ function foldEvent(
       if (event._eventId) reqIdRedirect.set(event._eventId, current);
       touched?.add(current);
       return;
+    }
+    if (isChildNote(event)) {
+      const turn = chatTurnQueuedBehind(state, current, event) ?? current;
+      if (turn && canTakeChildNote(turn) && !parkedCard(exchanges)) {
+        turn.steps.push({ seq, event });
+        touched?.add(turn);
+        return;
+      }
     }
     const restarted = foldsAsEffortRestart(state, event);
     if (restarted) {
@@ -1525,6 +1620,8 @@ function foldEvent(
       }
       if (event.type === 'UserQuestionAsked' && event.tool_use_id) {
         questionDividerOwners.set(event.tool_use_id, current);
+        const starterId = event.hook_input?.starter_id;
+        if (starterId) reqIdRedirect.set(starterId, current);
       } else if (
         (event.type === 'CodingAgentPermissionRequest'
           || event.type === 'CommandPermissionRequested'
@@ -1558,7 +1655,7 @@ function foldEvent(
         state.turnDividers.set(state.lastChatTurnReqId, current);
       }
     } else if (event.type === 'CodingAgentUserMessageSent') {
-      if (current && current.userEvent.type === 'MessageReceived' && current.steps.length === 0) {
+      if (current && current.userEvent.type === 'MessageReceived' && !hasNonChildStep(current)) {
         return;
       }
       const text = (event as { text: string }).text;
@@ -1738,7 +1835,7 @@ export function handleEvent(
       thread.liveReply = undefined;
       thread.unclaimedUtterances = [];
     }
-    if ((event.type === 'MessageReceived' || event.type === 'PromptInjected' || event.type === 'UserOnlyMessagePosted') && thread.pendingUserMessages.length > 0) {
+    if ((event.type === 'MessageReceived' || event.type === 'PromptInjected' || event.type === 'UserOnlyMessagePosted' || event.type === 'CodingAgentCommandReceived') && thread.pendingUserMessages.length > 0) {
       if (eventId) {
         const idx = thread.pendingUserMessages.findIndex(p => p.eventId === eventId);
         if (idx !== -1) {
@@ -1747,6 +1844,16 @@ export function handleEvent(
         }
       } else {
         thread.pendingUserMessages.shift();
+        clearedPendingUserMessage = true;
+      }
+    }
+    const parkedStarter = event.type === 'HookStartParked'
+      ? event.starter_id
+      : event.type === 'UserQuestionAsked' ? event.hook_input?.starter_id : undefined;
+    if (parkedStarter) {
+      const idx = thread.pendingUserMessages.findIndex(p => p.eventId === parkedStarter);
+      if (idx !== -1) {
+        thread.pendingUserMessages.splice(idx, 1);
         clearedPendingUserMessage = true;
       }
     }
@@ -1764,6 +1871,9 @@ export function handleEvent(
       metaChanged = true;
     }
     if (eventWaitProjection(thread.meta, event)) {
+      metaChanged = true;
+    }
+    if (terminalProjection(thread.meta, event, seq)) {
       metaChanged = true;
     }
     if (event.type === 'QueuedMessageRemoved' && thread.pendingUserMessages.length > 0) {

@@ -148,8 +148,6 @@ mod routing {
         .unwrap();
     }
 
-    /// Where a fire landed: `None` for a new thread, else the continued one.
-    /// It does what a real fire does up to releasing its claim.
     async fn fire(pool: &sqlx::PgPool, bus: &EventBus, payload: &Value) -> Option<Uuid> {
         let spec = spec(json!(["ticket.id"]));
         let target = resolve_fire_target(pool, Some(&spec), Some(payload))
@@ -158,7 +156,6 @@ mod routing {
         match target {
             FireTarget::NewThread(claim) => {
                 let claim = claim.expect("the payload yields a key");
-                // Widen the race window: the claim must hold across real work.
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 emit(bus, Uuid::new_v4(), trigger_started(Some(&claim.key))).await;
                 None
@@ -189,7 +186,6 @@ mod routing {
         .await
         .unwrap();
         assert_eq!(fire(&pool, &bus, &payload).await, Some(first));
-        // A continuing fire's own TriggerStarted carries no key, and keeps it.
         emit(&bus, first, trigger_started(None)).await;
         assert_eq!(threads_holding(&pool, r#"["T-1"]"#).await, 1);
 
@@ -234,8 +230,6 @@ mod routing {
         teardown_test_db(&db).await;
     }
 
-    /// An unattended run lands in Archive when it finishes, with no
-    /// `ThreadArchived`. Its root thread is still open, so the key stays.
     #[tokio::test]
     async fn a_finished_unattended_run_keeps_the_key() {
         let (pool, db) = setup_test_db().await;

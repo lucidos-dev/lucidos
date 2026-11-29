@@ -137,6 +137,8 @@ A gateway pairing opens B's workspaces, not B's users and devices. The
 B's devices. They may add, rename and remove B's users and their emails, and
 move a device to another user. Nothing else on B is reachable this way:
 pairing codes, gateway pairings, the external address and updates stay on B.
+The *admin grant* opens those (§ Manage a remote gateway as its own device
+would).
 
 - **Off by default**, for every pairing, old and new. B's user turns it on
   for one paired gateway. `lucidos pair --gateway --manage` mints a secret
@@ -175,8 +177,9 @@ reaches B's people, the other B's disk and memory.
   it first, then opens it over the relay. An action B refuses stays off, and
   the footer says why: the grant is off, B needs an update, or B is silent.
 - **Nothing destructive is reachable.** Delete, Trash, rename, snapshot
-  restore, adoption, pairing, the external address, TLS, updates and settings
-  stay with B's own devices.
+  restore and adoption stay with B's own devices. Pairing, the external
+  address, TLS, updates and settings do too, unless the pairing also carries
+  the *admin grant*.
 - **A calls** `/~/api/v1/remote-gateways/<name>/control/<call>`, where
   `<call>` is the same path as on B's own `/~/api/v1/control/`:
   `workspaces` (list and create), `workspaces/<id>/start`,
@@ -197,6 +200,32 @@ reaches B's people, the other B's disk and memory.
   the page was a proxy's body-size refusal, so the upload still shrinks.
 - **B's log names each change** with the device on A and the gateway it came
   through, for example `control POST /workspaces by 'My iPhone' via 'Gateway A'`.
+
+#### Manage a remote gateway as its own device would
+
+The *admin grant* lets devices on A use B's Settings **Gateway** group as a
+device paired with B would. It includes the manage and control grants.
+
+- **Off by default**, for every pairing, old and new. Only a device paired
+  with B turns it on, with the third switch on its row under Pair a gateway.
+  While it is on, the other two switches show on and locked.
+- **Pair a gateway ticks grants up front.** Three switches above **Create a
+  gateway secret** choose the grants the new pairing starts with.
+  `lucidos pair --gateway --admin` does the same.
+- **A calls** `/~/api/v1/remote-gateways/<name>/admin/<call>`, where `<call>`
+  is the path under B's own `/~/api/v1/`: `control/gateway/status`,
+  `control/gateway/reload`, `control/gateway/check-updates`,
+  `control/release-check`, `control/installs`, `control/engine-builds`,
+  `control/engine-builds/switch-running`, `control/network-config`,
+  `control/external-address`, `control/tls`, `control/tailnet-status`,
+  `auth/devices`, `auth/users`, `auth/gateway-pairing-code`, `auth/gateways`
+  (list) and `auth/gateways/<id>` (unpair).
+- **No grant is reachable from A.** The grant switches stay off the hop, and a
+  secret minted through it cannot start with any grant. Such a secret
+  needs no Allow on B, and B's log names the device and gateway that minted it.
+- **Refusals** are `admin-not-granted` (403), plus the manage hop's others.
+- **Both gateways need protocol 7.** Settings does not yet open B's Access and
+  Updates & Installs pages through the hop.
 
 **A remote behind an access proxy.** Prefer a tailnet address when both
 machines have one. Otherwise enter the remote's HTTPS address and add its
@@ -225,8 +254,9 @@ up to ten minutes, ending the overlap when the candidate is first used.
 **Pair a gateway** also shows when each paired gateway last used its grant.
 Unpair remains immediate revocation; device credentials are unchanged.
 
-**A remote workspace has no voice.** A relays pages and requests, but no
-call, so the call toggle is absent there. Settings → Models → Voice says why.
+Paired gateways relay voice and thread terminal connections. Both gateways
+must support WebSocket relay. If a connection check fails, the client explains
+what to check. The workspace's Voice and Terminal settings still apply.
 
 While a gateway holds a pairing, in either direction, its engines land a
 change on `origin` first and follow `origin`'s `main` (*origin-first
@@ -268,7 +298,7 @@ is listed as "Paired device".
 
 That *pairing label* is fixed: revoke and pair again to change it. The name on
 the **Devices** row is not. Click it and type, and the row shows that from then
-on.
+on. The gateway keeps the name, so a rename shows in every workspace on it.
 
 **One rule names a device everywhere.** It is the typed name, else the pairing label.
 Else it is the browser and machine from its user-agent plus the start of its id, as
@@ -276,9 +306,10 @@ in "Chrome on Mac (109371a3)". Failing all three, it is `device-` plus the
 first eight characters of its id. The Devices row, a message's Origin popover,
 an actor chip and the agent's list of your devices all follow it.
 
-The gateway
-passes the pairing label to the workspace on every request. A device reached
-straight on an engine port has no pairing label and skips that step.
+The gateway holds every device's typed name and pairing label, and each
+workspace reads them from it. A workspace keeps only its own device state:
+push, presence, subscriptions and preferences. Revoking a device forgets its
+name too.
 
 A message's Origin shows the device's current name, so a rename reaches older
 messages too. The device you read on is marked "(this device)". The whole id
@@ -286,13 +317,15 @@ never shows: it is unreadable, and at that length it wraps.
 
 ### The tailnet-status endpoint
 
-`GET /api/v1/tailnet-status` puts the Tailscale row in a browser. It returns
-two fields, each a string or null:
+`GET /~/api/v1/control/tailnet-status` puts the Tailscale row in a browser.
+The gateway answers it, once for every workspace it serves, and it needs a
+paired device's credential like the rest of the control API. It returns
+three fields, each a string or null:
 
 | Field | Meaning |
 |---|---|
 | `magic_dns_name` | The name Tailscale reports, no scheme. Null off a tailnet, and null with MagicDNS turned off |
-| `workspace_serve_url` | The `https://<name>/<slug>/` URL, published only once verified |
+| `serve_origin` | The `https://<name>[:port]` origin of a `tailscale serve` route to this gateway, published only once verified. The page appends the workspace's own path |
 | `reason` | Why the machine has no tailnet address, in one sentence. Null when it has one |
 
 Only the machine can ask Tailscale for the name, so a browser has no other way
@@ -300,17 +333,16 @@ to learn it. The plain-HTTP row prefers the name over the bare
 `100.x` address: it resolves anywhere on the tailnet, and a person can retype
 it on another device.
 
-**`workspace_serve_url` is verified end to end, never inferred from a
+**`serve_origin` is verified end to end, never inferred from a
 listener.** With two gateways (443 fronting 5252, 8443 fronting 5251), a live
-443 can belong to one that has never heard of this slug. So the engine reads
-its own gateway's `instance_id` from `/~/api/v1/health` over loopback. It then
-fetches the same public path at the candidate origin, with TLS validated, and
-publishes the URL only when the ids match.
+443 can belong to the other one. So the gateway fetches `/~/api/v1/health` at
+each candidate origin (ports 443, 8443 and 10000), with TLS validated. It
+publishes the lowest port whose `instance_id` is its own.
 
-That gateway launched this engine
-under the slug, so a match is proof. The probe presents no credential: a serve
-route can proxy anywhere (ADR 0602). No candidate is probed unless Tailscale can
-issue a certificate for the name (`CertDomains`), and every probe is bounded.
+The probe presents no credential: a serve route can proxy anywhere (ADR 0602).
+No candidate is probed unless Tailscale can issue a certificate for the name
+(`CertDomains`), and every probe is bounded. The answer is reused for five
+seconds.
 
 It is a separate route from `network-config` on purpose: the bind editor
 fetches that one too, and must not pay for asking Tailscale and a round trip.

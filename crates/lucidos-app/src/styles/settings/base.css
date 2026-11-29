@@ -34,6 +34,10 @@
     margin-bottom: 0;
 }
 
+.settings-section.settings-gateway-switcher {
+    padding-bottom: 1rem;
+}
+
 .settings-section-title {
     font-size: var(--font-size-sm);
     font-weight: 600;

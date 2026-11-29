@@ -337,7 +337,7 @@ impl StampAuthority {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support {
     use super::*;
 
@@ -363,6 +363,7 @@ pub(crate) mod test_support {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn diagnostic_headers(
         origin: &str,
         delivery_key: &str,
@@ -386,6 +387,7 @@ pub(crate) mod test_support {
         headers
     }
 
+    #[cfg(test)]
     pub(crate) fn session_device_headers(device_id: &str) -> axum::http::HeaderMap {
         let authority = authority();
         let session = authority
@@ -426,6 +428,7 @@ pub(crate) mod test_support {
         headers
     }
 
+    #[cfg(test)]
     pub(crate) fn stamped_workspace_call_headers(
         caller_workspace: &str,
         caller_thread_id: Option<Uuid>,

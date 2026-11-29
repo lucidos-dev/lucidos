@@ -5,7 +5,10 @@ describe('idle prefetch', () => {
     vi.resetModules();
     vi.useFakeTimers();
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
 
   const lazy = () => ({ preload: vi.fn(() => Promise.resolve()) });
 
@@ -18,6 +21,17 @@ describe('idle prefetch', () => {
     startIdlePrefetch();
     vi.runAllTimers();
     expect(a.preload).toHaveBeenCalledTimes(1);
+  });
+
+  it('still prefetches on a later task when the browser has no idle callback', async () => {
+    vi.stubGlobal('requestIdleCallback', undefined);
+    const { prefetchWhenIdle, startIdlePrefetch } = await import('./idlePrefetch');
+    const surface = lazy();
+    prefetchWhenIdle(surface);
+    startIdlePrefetch();
+    expect(surface.preload).not.toHaveBeenCalled();
+    vi.runAllTimers();
+    expect(surface.preload).toHaveBeenCalledTimes(1);
   });
 
   it('loads a surface registered after the splash lifted, without a second start', async () => {

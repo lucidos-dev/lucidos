@@ -1,21 +1,12 @@
-//! Restart-abort and graceful shutdown of active threads, browser, agent sessions.
-//!
-//! Part of the `LucidosEngine` inherent impl, split from engine_impl.rs.
-
 use super::super::*;
 
 impl LucidosEngine {
-    /// Mark the engine as shutting down / restarting. Idempotent: the flag is
-    /// never cleared because the process is on its way out. Called at the very
-    /// start of both shutdown paths (the `main.rs` signal handler and
-    /// `abort_in_flight_for_restart`), so no trigger fire starts once any
-    /// terminator cleanup event is emitted.
     pub fn mark_shutting_down(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// True once shutdown / restart has begun. Every trigger-fire path reads
+    /// INVARIANT: True once shutdown / restart has begun. Every trigger-fire path reads
     /// this one signal: event dispatch, both cron paths, and the Thread Queue's
     /// admission. A fire started now would call back into the HTTP API being
     /// torn down, producing a spurious "<trigger> failed" push.
@@ -23,7 +14,7 @@ impl LucidosEngine {
         self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Teardown-time boundary emission for the *Switch to new version* flow.
+    /// INVARIANT: Teardown-time boundary emission for the *Switch to new version* flow.
     /// Called from `main.rs::shutdown_signal` at ACTUAL engine teardown (the
     /// SIGUSR1 graceful shutdown), NOT at switch-request time — so nothing shows
     /// "Switched/Aborted" while the old engine is still alive through a dev
@@ -48,17 +39,11 @@ impl LucidosEngine {
         self: &std::sync::Arc<Self>,
         actor: Option<crate::engine::thread_events::MessageOrigin>,
     ) {
-        // Stop the scheduler firing event-triggers before we emit the abort
+        // INVARIANT: Stop the scheduler firing event-triggers before we emit the abort
         // events below — those would otherwise fan out to triggers whose
         // scripts hit the API mid-restart and fail.
         self.mark_shutting_down();
 
-        // `all_cc_thread_ids` covers idle coding-agent sessions too — their run loop
-        // stays registered in `active_threads` between turns, so they show up
-        // in `processing_thread_ids()` and must be excluded from the chat
-        // bucket. `cc_thread_ids` (in-flight only) and `external_emitted_flags`
-        // drive the pre-emit; the flag tells `run_session`'s classify/safety
-        // paths to skip a duplicate emit (see `external_terminal_emitted`).
         let (all_cc_thread_ids, cc_thread_ids, external_emitted_flags): (
             std::collections::HashSet<uuid::Uuid>,
             Vec<uuid::Uuid>,
@@ -68,7 +53,6 @@ impl LucidosEngine {
             let all = guard.keys().copied().collect();
             let (ids, flags) = guard
                 .iter()
-                // An apply's hold runs no turn, so there is nothing to abort.
                 .filter(|(_, s)| {
                     s.is_in_flight() && !matches!(s.phase, crate::engine::SessionPhase::Applying)
                 })
@@ -80,7 +64,7 @@ impl LucidosEngine {
         let chat_thread_ids =
             partition_chat_thread_ids(&self.processing_thread_ids(), &all_cc_thread_ids);
 
-        // ---- Chat threads ---------------------------------------------------
+        // INVARIANT: ---- Chat threads ---------------------------------------------------
         // Resolve each thread's anchor in parallel, because sequential awaits
         // would serialize N round-trips on a busy restart. The running turn
         // recorded its own `request_event_id` on the handle, so the abort
@@ -105,13 +89,6 @@ impl LucidosEngine {
             }))
             .await;
         for (thread_id, originating_event_id) in chat_thread_ids.iter().zip(chat_originating_ids) {
-            // Same preserve guard as the coding-agent branch below: a chat thread
-            // parked on an unanswered question is preserved (no boundary abort) so
-            // its card stays answerable and answering resumes. The chat agent's
-            // `ask_user_question` blocks the loop on the same wait registry as CC,
-            // so a question-parked chat thread is still in `processing_thread_ids()`
-            // and would otherwise get the device "Paused by restart" abort here
-            // (the reproduced chat screenshot). `None` channel = chat bucket.
             let boundary = emit_teardown_abort_unless_question_parked(
                 &self.pool,
                 &self.event_bus,
@@ -122,21 +99,12 @@ impl LucidosEngine {
                 actor.clone(),
             )
             .await;
-            // Drop the thread from `active_threads` so the subsequent
-            // `shutdown_active_threads` sweep doesn't see it in
-            // `processing_thread_ids()` and emit a second System abort on top
-            // of the device "Paused by restart" panel we persisted. CC's side of
-            // this is the `external_terminal_emitted` flag on `AgentSession`
-            // because `run_session` keeps running and re-reads it; the chat
-            // loop has no equivalent re-read — it just exits when its token
-            // is cancelled, so eviction is enough. An unwritten abort keeps the
-            // thread, so that sweep writes it with the same teardown actor.
             if boundary.settles_turn() {
                 self.force_evict_chat_thread(*thread_id);
             }
         }
 
-        // ---- CC threads -----------------------------------------------------
+        // INVARIANT: ---- CC threads -----------------------------------------------------
         // Pre-emit ONLY the boundary `ResponseAborted{actor: device}` so the
         // post-restart timeline reads "Paused by restart" on the AbortPanel.
         // The synthetic `CodingAgentIdled{engine_restart_interrupt}` that
@@ -202,60 +170,17 @@ impl LucidosEngine {
         .await;
     }
 
-    /// Emit ResponseAborted for all active non-CC threads during engine shutdown.
-    /// CC threads are handled separately by `shutdown_agent_sessions`.
-    ///
-    /// After emitting, cancels all threads so their tasks can clean up. The
-    /// agentic loop's cancel arm fires moments later, and the abort is anchored
-    /// on the in-flight turn (`in_flight_request_event_id`) precisely so the
-    /// idempotency gate in `emit_response_canceled` recognises it and skips that
-    /// second emit. Until 2026-08-06 this path stamped no `request_event_id` at
-    /// all, nothing could match, and the transcript grew a "Response canceled"
-    /// boundary next to the interruption on a shutdown the user never cancelled.
-    /// The verdict is unaffected either way: `thread_summaries.status` keeps the
-    /// abort's, because the `ResponseCanceled` projection arm is
-    /// `preserving_verdict`.
-    ///
-    /// Stamps the **teardown's** actor, the same one
-    /// `abort_in_flight_for_restart` pre-emitted with, read back off the engine
-    /// via `teardown_actor()`. A user-driven restart therefore settles a thread
-    /// reached only by this fallback at `'paused'` with an auto-resume, exactly
-    /// like one the pre-emit knew about; a teardown nobody requested has no actor
-    /// to read, falls back to `MessageOrigin::system()` (System on the
-    /// AbortPanel: the host system killed these responses) and settles
-    /// `'failed'`, which is what puts it in the needs-attention count.
-    ///
-    /// This fallback hardcoded `MessageOrigin::system()` until 2026-08-07, and
-    /// the doc here argued that was fine because no resume gate picks up a
-    /// system-actor abort. That is a description of the consequence, not a
-    /// reason: the actor decides the verdict
-    /// (`AbortCause::promises_auto_resume`), so hardcoding it made ONE user
-    /// switch produce two different verdicts depending only on whether a thread
-    /// became in-flight before or after the pre-emit's `processing_thread_ids()`
-    /// snapshot. A chat thread re-entered by an `await_event` delivery 1.5s into a
-    /// switch got "Response interrupted" and a manual Continue while its two
-    /// siblings got "Paused by restart" and resumed by themselves. See
-    /// `docs/plans/2026-08-07-teardown-actor-is-one-value-for-the-whole-teardown.md`.
     pub async fn shutdown_active_threads(&self) {
         let active_ids = self.processing_thread_ids();
         if active_ids.is_empty() {
             return;
         }
-        // Resolved once for the whole sweep: it is one teardown, so it is one
-        // actor, and re-reading per thread could only introduce a way for two
-        // threads in the same sweep to disagree.
         let actor = self
             .teardown_actor()
             .unwrap_or_else(crate::engine::thread_events::MessageOrigin::system);
-        // CC threads (in-flight or idle) are handled by shutdown_agent_sessions.
         let all_cc_thread_ids: std::collections::HashSet<uuid::Uuid> =
             self.agent_sessions.lock().await.keys().copied().collect();
         for thread_id in partition_chat_thread_ids(&active_ids, &all_cc_thread_ids) {
-            // Preserve guard (defense-in-depth): a thread parked on an unanswered
-            // question is a resumable checkpoint, never aborted. `abort_in_flight_for_restart`
-            // already skips + evicts these on the user-switch path; this covers a
-            // thread that reached `processing_thread_ids()` after that pre-emit.
-            // Same shared predicate as every other restart-abort path.
             if crate::engine::question_park_sql::thread_has_unanswered_question(
                 &self.pool, thread_id,
             )
@@ -278,7 +203,6 @@ impl LucidosEngine {
                 crate::engine::thread_events::CHAT_ORIGINATING_EVENT_TYPES,
             )
             .await;
-            // Direct .emit (not emit_response_aborted): wants the Err for the per-thread log below.
             if let Err(e) = self
                 .event_bus
                 .emit(crate::engine::event_bus::BusEvent::Thread {
@@ -314,12 +238,8 @@ impl LucidosEngine {
         }
     }
 
-    /// Gracefully stop all running coding-agent sessions.
-    /// Sends interrupt to active sessions, waits for them to produce
-    /// a Result event and go idle (persisting cc_session_id in CodingAgentIdled),
-    /// then cancels remaining sessions.
     pub async fn shutdown_agent_sessions(&self) {
-        // Mark all sessions as shutting down and collect their interrupt/stop handles.
+        // INVARIANT: Mark all sessions as shutting down and collect their interrupt/stop handles.
         // The flag is what makes the teardown boundary an abort rather than a cancel:
         // `stop_terminal_kind` reads it and yields `Aborted(EngineShutdown)`, which the
         // frontend renders as "Response interrupted" and recovery reads back as the
@@ -363,7 +283,7 @@ impl LucidosEngine {
             sessions.len()
         );
 
-        // Phase 1: Interrupt all active sessions (like pressing Esc).
+        // INVARIANT: Phase 1: Interrupt all active sessions (like pressing Esc).
         // This makes CC stop current work and emit a Result event, which triggers
         // CodingAgentIdled (with cc_session_id) to be persisted to DB.
         //
@@ -411,7 +331,6 @@ impl LucidosEngine {
             }
         }
 
-        // Phase 2: Poll until all sessions are gone or 10 seconds elapse.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let remaining = self.agent_sessions.lock().await.len();
@@ -423,15 +342,11 @@ impl LucidosEngine {
                     "[Shutdown] {} session(s) still active after timeout — force-stopping",
                     remaining
                 );
-                // The stop arm reads `is_shutdown=true` (set above) and emits
-                // `Aborted(EngineShutdown)` for actively-working sessions, nothing
-                // for idle sessions — never `ResponseCanceled` here.
                 for (tid, _, stop, _) in &sessions {
                     if self.agent_sessions.lock().await.contains_key(tid) {
                         stop.notify_one();
                     }
                 }
-                // Brief wait for stop cleanup
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 break;
             }
@@ -442,59 +357,21 @@ impl LucidosEngine {
     }
 }
 
-/// What [`emit_teardown_abort_unless_question_parked`] did with one thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeardownBoundary {
-    /// Parked on an unanswered question, so no abort was written.
     Preserved,
-    /// The boundary abort persisted.
     Aborted,
-    /// The abort failed to persist. The thread still owes its terminal.
     Unwritten,
 }
 
 impl TeardownBoundary {
-    /// Whether the thread needs no other shutdown terminal. Only then may a
-    /// caller suppress the session's own abort or evict the chat thread.
     pub fn settles_turn(self) -> bool {
         self != Self::Unwritten
     }
 }
 
-/// How many times the teardown writes one boundary abort before giving up.
 const TEARDOWN_ABORT_ATTEMPTS: u32 = 3;
 
-/// Teardown boundary emit for one in-flight thread — coding-agent OR chat:
-/// emits the `ResponseAborted { cause: EngineShutdown, actor }` that
-/// post-restart recovery reads as "user-initiated switch" — UNLESS the thread
-/// is parked on an unanswered question, which is preserved instead.
-///
-/// A question-parked thread is a stable, resumable checkpoint (decision 7 of
-/// `docs/plans/2026-07-01-new-engine-version-switch-flow.md`): it survives any
-/// restart as `waiting_for_user_answer` with its card answerable, and answering
-/// resumes (coding agents via `ContinuationRequested` → `--resume`; chat via
-/// the answer-resume path in `answer_pending_question`). The session cannot be
-/// filtered out by `is_in_flight()` — the subprocess/loop is alive MID-TURN,
-/// blocked inside the AskUserQuestion hook / `walk_question_batch` — so without
-/// this check the boundary abort landed on every user switch: it rendered
-/// "interrupted" over the live card and, worse, counted as a terminal in
-/// recovery's `thread_has_unanswered_question`, defeating the preserve guard.
-///
-/// `channel` selects the bucket: `Some(EventChannel::ClaudeCode)` for a
-/// coding-agent thread (empty `text`), `None` for a chat thread (which carries
-/// the human-readable interrupted text). Both consult the SAME shared
-/// `thread_has_unanswered_question` predicate — the DRY guard so a chat and a
-/// coding-agent restart can't diverge on what "parked" means.
-///
-/// For coding-agent threads the caller sets the session's
-/// `external_terminal_emitted` flag when [`TeardownBoundary::settles_turn`]
-/// holds. A preserved session still sees the shutdown interrupt. Only the flag
-/// keeps its Result classify and stop arm from writing the skipped abort.
-///
-/// An `Unwritten` result leaves the flag clear. The session's own shutdown
-/// abort then carries the same teardown actor, so recovery still reads a
-/// switch. A failed write once set the flag anyway, and recovery read a user
-/// switch as a crash.
 pub async fn emit_teardown_abort_unless_question_parked(
     pool: &sqlx::PgPool,
     event_bus: &crate::engine::event_bus::EventBus,
@@ -515,7 +392,6 @@ pub async fn emit_teardown_abort_unless_question_parked(
     }
     let mut attempt = 1;
     loop {
-        // Direct .emit (not emit_response_aborted): the retry reads the Err.
         let outcome = event_bus
             .emit(crate::engine::event_bus::BusEvent::Thread {
                 thread_id,
@@ -564,9 +440,6 @@ pub async fn emit_teardown_abort_unless_question_parked(
     }
 }
 
-/// Whether Postgres rolled the whole transaction back: a deadlock or a
-/// serialization failure (SQLSTATE class 40). Nothing persisted, so writing
-/// the event again cannot write it twice.
 fn rolled_back(err: &(dyn std::error::Error + 'static)) -> bool {
     err.downcast_ref::<sqlx::Error>()
         .and_then(|e| match e {

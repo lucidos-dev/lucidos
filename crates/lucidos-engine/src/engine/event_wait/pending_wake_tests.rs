@@ -1,5 +1,3 @@
-//! What the expected wake decision reads, and where it reads nothing.
-
 use chrono::{Duration, Utc};
 use uuid::Uuid;
 
@@ -65,8 +63,6 @@ async fn emit(bus: &EventBus, thread_id: Uuid, channel: EventChannel, event: Thr
     .unwrap();
 }
 
-/// The keep-alive pings only for waits on keep-warm kinds, so only those
-/// count as pending.
 #[test]
 fn only_keep_warm_waits_count() {
     let waits = keep_warm_waits(vec![
@@ -79,8 +75,6 @@ fn only_keep_warm_waits_count() {
     assert_eq!(waits[0].reason, "the release build");
 }
 
-/// A thread with nothing keep-warm pending, a Codex thread and an unattended
-/// trigger thread owe no expected wake. Every other agent with a wait does.
 #[tokio::test]
 async fn only_a_kept_thread_with_something_pending_reads_its_work() {
     let (pool, db) = setup_test_db().await;
@@ -150,8 +144,6 @@ async fn only_a_kept_thread_with_something_pending_reads_its_work() {
     teardown_test_db(&db).await;
 }
 
-/// A working child that reports is pending work. A `no-wake` child never
-/// wakes the thread, so it is not.
 #[tokio::test]
 async fn a_reporting_child_is_pending_and_a_no_wake_child_is_not() {
     let (pool, db) = setup_test_db().await;
@@ -210,8 +202,6 @@ async fn a_reporting_child_is_pending_and_a_no_wake_child_is_not() {
     teardown_test_db(&db).await;
 }
 
-/// Children that all wait on a person keep nobody warm, so nothing is
-/// pending. Beside a working child, such a child still reads as context.
 #[tokio::test]
 async fn children_that_all_wait_on_a_person_are_not_pending() {
     let (pool, db) = setup_test_db().await;
@@ -255,8 +245,6 @@ async fn children_that_all_wait_on_a_person_are_not_pending() {
     teardown_test_db(&db).await;
 }
 
-/// The decision sees its own misses: an estimate that passed while this wait
-/// ran. A future estimate has not missed yet.
 #[tokio::test]
 async fn an_estimate_that_passed_reads_as_a_miss() {
     let (pool, db) = setup_test_db().await;

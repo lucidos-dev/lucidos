@@ -1,4 +1,4 @@
-//! Release notices: the one-time instructions a release hands the user.
+//! INVARIANT: Release notices: the one-time instructions a release hands the user.
 //!
 //! `release-notices.toml` at the repo root is the authored source, and it is
 //! `include_str!`d here. So a running engine serves the copy it was BUILT with,
@@ -35,58 +35,36 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{OnceLock, RwLock};
 
-/// The authored notices as of this build. Read that file's own header before
+/// INVARIANT: The authored notices as of this build. Read that file's own header before
 /// adding one: its order is load-bearing.
 const RELEASE_NOTICES_TOML: &str = include_str!("../../../../release-notices.toml");
 
-/// One authored notice, exactly as `release-notices.toml` carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseNoticeItem {
-    /// Stable forever. The workspace cursor is this string.
+    /// INVARIANT: Stable forever. The workspace cursor is this string.
     pub id: String,
-    /// The release this applies FROM, plain semver. A floor, not a stamp: the
-    /// notice is invisible until the engine reports this version or newer.
     pub since: String,
     pub title: String,
-    /// RAW markdown, per `.claude/rules/rust.md`: the frontend converts.
     pub body: String,
     pub summary: String,
-    /// Section-qualified workspace audit checks.
     #[serde(default, skip_serializing)]
     pub checks: Vec<String>,
-    /// An additional request in the reader's words.
     #[serde(default, skip_serializing)]
     pub action: Option<String>,
-    /// What must be true of the workspace for the notice to show. The engine
-    /// decides, so a client never sees it.
     #[serde(default, skip_serializing)]
     pub only_when: Option<NoticeCondition>,
-    /// The id of a later notice that replaces this one. Once that notice is
-    /// meant for the workspace, this one is hidden. The engine decides.
     #[serde(default, skip_serializing)]
     pub superseded_by: Option<String>,
 }
 
-/// A fact about the workspace a notice can require, named in kebab-case in
-/// the file. An unknown name fails the parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NoticeCondition {
-    /// The workspace chose the Classic memory module. One that never chose
-    /// gets the memory choice instead.
     OnClassicMemory,
-    /// The workspace holds at least one intent: an app intent or a trigger's
-    /// procedure file.
     HasIntents,
-    /// A live trigger without the coding-agent grant has started a
-    /// coding-agent thread, so its next such run is refused.
     HasUngrantedCodingAgentTrigger,
-    /// The workspace never set `command_guard`, so the guard turns on with
-    /// this release, and it holds something the guard treats differently: a
-    /// trigger, an MCP server nobody approved, or no command judge model.
     CommandGuardTurnsOn,
-    /// This workspace has a trigger with retired category grants.
     HasLegacyTriggerGrants,
 }
 
@@ -102,34 +80,23 @@ impl NoticeCondition {
     }
 }
 
-/// The workspace facts every [`NoticeCondition`] reads, gathered once per
-/// request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoticeFacts {
-    /// The stored choice, `None` while the workspace has never chosen.
     pub(crate) memory_module: Option<MemoryModule>,
-    /// Whether the intent registry finds any intent under the data directory.
     pub(crate) has_intents: bool,
-    /// Whether an ungranted live trigger has started a coding-agent thread.
     pub(crate) has_ungranted_coding_agent_trigger: bool,
-    /// Whether [`NoticeCondition::CommandGuardTurnsOn`] holds.
     pub(crate) command_guard_turns_on: bool,
     pub(crate) has_legacy_trigger_grants: bool,
 }
 
-/// What the default-on command guard changes here that only the running
-/// engine knows. The API layer reads it, so [`NoticeFacts::read`] stays
-/// testable on a bare pool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GuardExposure {
-    /// A registered MCP server whose launch line nobody approved.
     pub unapproved_mcp_server: bool,
-    /// No provider serves a command judge model.
     pub judge_unresolved: bool,
 }
 
 impl NoticeFacts {
-    /// An unreadable memory module reads as Classic, which shows the Tree
+    /// INVARIANT: An unreadable memory module reads as Classic, which shows the Tree
     /// notice: the recoverable direction. An unreadable trigger history shows
     /// the coding-agent grant notice, and an unreadable guard row the command
     /// guard notice, for the same reason.
@@ -175,8 +142,6 @@ pub fn has_legacy_trigger_grants(configs: &RwLock<HashMap<String, TriggerConfig>
         .any(|config| !config.side_effect_grant.is_empty())
 }
 
-/// Whether the workspace has no `command_guard` row, so it follows the
-/// default. An explicit `false` keeps the guard off and owes no notice.
 async fn command_guard_never_set(pool: &PgPool) -> bool {
     prefs::COMMAND_GUARD
         .try_stored(pool)
@@ -199,8 +164,6 @@ fn workspace_has_intents(workspace_path: &Path) -> bool {
     !IntentStore::load_all(&workspace_path.join(crate::core::DATA_DIR)).is_empty()
 }
 
-/// Every live trigger without the coding-agent grant. A deleted trigger is
-/// off the registry, and nobody can grant it.
 fn ungranted_trigger_ids(trigger_configs: &RwLock<HashMap<String, TriggerConfig>>) -> Vec<String> {
     trigger_configs
         .read()
@@ -214,7 +177,7 @@ fn ungranted_trigger_ids(trigger_configs: &RwLock<HashMap<String, TriggerConfig>
         .unwrap_or_default()
 }
 
-/// Whether a fire of one of `trigger_ids` has a coding-agent thread below it
+/// INVARIANT: Whether a fire of one of `trigger_ids` has a coding-agent thread below it
 /// in the callback tree. The spawn gate also traces top spawns, but that walk
 /// reads every origin event, too slow for each page load. A trigger whose only
 /// coding agents are top spawns hears from the gate's refusal notification.
@@ -242,7 +205,6 @@ async fn any_started_a_coding_agent(
     .await
 }
 
-/// The file's top level: a single array of tables, `[[item]]`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoticeFile {
@@ -250,7 +212,6 @@ struct NoticeFile {
     item: Vec<ReleaseNoticeItem>,
 }
 
-/// One visible item and its answer state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoticeItemState {
     #[serde(flatten)]
@@ -258,7 +219,6 @@ pub struct NoticeItemState {
     pub resolved: bool,
 }
 
-/// A release and its visible items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReleaseNotice {
     pub since: String,
@@ -267,7 +227,6 @@ pub struct ReleaseNotice {
     pub action_prompt: Option<String>,
 }
 
-/// The flat row older desktop clients still read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoticeState {
     #[serde(flatten)]
@@ -279,23 +238,16 @@ pub struct NoticeState {
     pub action_deferred: bool,
 }
 
-/// What both surfaces are drawn from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NoticeView {
     pub releases: Vec<ReleaseNotice>,
     pub owed_through: Option<String>,
-    /// The combined prompt for the currently owed items.
     pub action_prompt: Option<String>,
     // Compatibility for older desktop frontends (docs/temporary-measures.md).
     pub notices: Vec<NoticeState>,
     pub next_id: Option<String>,
 }
 
-/// Every notice in `src`, in file order, or the first authoring mistake.
-///
-/// Validation lives here rather than in a test, so a hand-edited file cannot
-/// half work. [`all`] logs a rejection and serves nothing, which is the safe
-/// direction: no modal beats a modal built from a half-read file.
 pub fn parse(src: &str) -> Result<Vec<ReleaseNoticeItem>, String> {
     let file: NoticeFile = toml::from_str(src).map_err(|e| format!("not valid TOML: {e}"))?;
     let mut previous: Option<Version> = None;
@@ -342,7 +294,6 @@ pub fn parse(src: &str) -> Result<Vec<ReleaseNoticeItem>, String> {
                 notice.since
             )
         })?;
-        // Non-decreasing rather than increasing: one release may carry several.
         if previous
             .as_ref()
             .is_some_and(|p| is_upgrade(&since.to_string(), &p.to_string()))
@@ -358,7 +309,6 @@ pub fn parse(src: &str) -> Result<Vec<ReleaseNoticeItem>, String> {
                     "{at} names superseded_by = {by:?}, which is not a later notice"
                 ));
             };
-            // Hiding a notice must never take its button away.
             if notice
                 .action
                 .as_ref()
@@ -381,7 +331,6 @@ fn single_line(text: &str) -> bool {
     !text.trim().is_empty() && !text.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
-/// The authored notices, parsed once. Empty when the file did not validate.
 pub fn all() -> &'static [ReleaseNoticeItem] {
     static NOTICES: OnceLock<Vec<ReleaseNoticeItem>> = OnceLock::new();
     NOTICES.get_or_init(|| match parse(RELEASE_NOTICES_TOML) {
@@ -393,12 +342,6 @@ pub fn all() -> &'static [ReleaseNoticeItem] {
     })
 }
 
-/// The release this engine reports to the notice sequence, or why it cannot.
-///
-/// ONE definition, because two let the startup stamp and the HTTP surface
-/// disagree about which notices exist. A fresh workspace would then be placed
-/// behind a notice the panel already offers, and meet its modal on first run.
-/// That is the whole thing [`fresh_workspace_stamp`] exists to prevent.
 pub fn running_release() -> Result<Version, String> {
     reported_release(
         crate::build_identity().release,
@@ -406,7 +349,7 @@ pub fn running_release() -> Result<Version, String> {
     )
 }
 
-/// The release an engine on `release`, built `dirty`, reports for this purpose.
+/// INVARIANT: The release an engine on `release`, built `dirty`, reports for this purpose.
 ///
 /// A release-dirty stable build counts as the NEXT PATCH. Such a build is past the
 /// published snapshot by definition, so a notice written for the release it is
@@ -427,23 +370,15 @@ pub(crate) fn reported_release(release: &str, dirty: bool) -> Result<Version, St
     Ok(version)
 }
 
-/// Has the release an engine reports as `running` reached `notice`?
 fn applies_to(notice: &ReleaseNoticeItem, running: &Version) -> bool {
     Version::parse(&notice.since)
         .is_ok_and(|since| !is_upgrade(&running.to_string(), &since.to_string()))
 }
 
-/// Is `notice` meant for this workspace: reached by the release, and its
-/// condition, if any, holding?
 fn meant_for(notice: &ReleaseNoticeItem, running: &Version, facts: &NoticeFacts) -> bool {
     applies_to(notice, running) && notice.only_when.is_none_or(|c| c.holds(facts))
 }
 
-/// Does `notice` show to this workspace: meant for it, and not replaced by a
-/// later notice that is meant for it too?
-///
-/// The single hiding rule. Everything it hides is unlisted, unowed and
-/// unanswerable, answered or not: the cursor cannot tell an answer from a skip.
 fn shown(
     notice: &ReleaseNoticeItem,
     notices: &[ReleaseNoticeItem],
@@ -453,7 +388,7 @@ fn shown(
     meant_for(notice, running, facts) && !superseded(notice, notices, running, facts)
 }
 
-/// Is any notice down `notice`'s `superseded_by` chain meant for this
+/// INVARIANT: Is any notice down `notice`'s `superseded_by` chain meant for this
 /// workspace? A link whose condition fails still passes the chain on, so a
 /// replacement two steps later hides it too. [`parse`] only accepts later
 /// ids, so the walk ends.
@@ -476,11 +411,6 @@ fn superseded(
     false
 }
 
-/// Where the cursor sits in `notices`: the count of entries it has answered.
-///
-/// An id the file no longer carries reads as nothing answered. That needs an
-/// entry deleted or renamed, which the file's header forbids. Showing a notice
-/// twice is the recoverable direction. Swallowing one silently is not.
 fn answered_count(notices: &[ReleaseNoticeItem], cursor: Option<&str>) -> usize {
     cursor
         .and_then(|id| notices.iter().position(|n| n.id == id))
@@ -527,7 +457,6 @@ fn action_prompt<'a>(items: impl IntoIterator<Item = &'a ReleaseNoticeItem>) -> 
     (!paragraphs.is_empty()).then(|| paragraphs.join("\n\n"))
 }
 
-/// Both surfaces, for one workspace on one release.
 pub fn view(
     notices: &[ReleaseNoticeItem],
     running: &Version,
@@ -597,7 +526,7 @@ pub fn view(
     }
 }
 
-/// The stamp a workspace with no content starts at, or `None` when the running
+/// INVARIANT: The stamp a workspace with no content starts at, or `None` when the running
 /// release has reached no notice yet.
 ///
 /// A fresh workspace has nothing to audit and no settings to migrate, so it
@@ -614,7 +543,6 @@ fn fresh_workspace_stamp(notices: &[ReleaseNoticeItem], running: &Version) -> Op
         .map(|n| n.id.clone())
 }
 
-/// Accept the last item in a matching snapshot, or the first item for an older client.
 pub(crate) fn advanced_cursor(
     notices: &[ReleaseNoticeItem],
     running: &Version,
@@ -634,55 +562,35 @@ pub(crate) fn advanced_cursor(
     matches.then(|| id.to_owned())
 }
 
-/// This workspace's cursor, or `None` when it has answered nothing.
-///
-/// A database failure reads as `None`, which owes the reader the full visible
-/// list. That is the recoverable direction, and it is loud: the alternative
-/// swallows an instruction and says nothing.
 pub async fn stored_cursor(pool: &PgPool) -> Option<String> {
     prefs::RELEASE_NOTICE_CURSOR.stored(pool).await
 }
 
-/// The placement itself, with the running release passed in so it can be
-/// exercised against a release the build is not on.
-///
-/// Only a workspace with NO content is stamped, past everything visible. That
-/// is what keeps a modal off the first-run welcome.
-///
-/// A used workspace is left with no cursor, so it owes every visible notice,
-/// oldest first. The alternative stamps it past the releases it has run. That
-/// reads `since` as the release a notice shipped with, and it is a floor. The
-/// sequence starts the day this engine first boots, whatever release the
-/// workspace is on, so nothing told it anything before that. See ADR 0130.
 pub async fn place_workspace(pool: &PgPool, notices: &[ReleaseNoticeItem], running: &Version) {
     if notices.is_empty() {
         return;
     }
     let stored = stored_cursor(pool).await;
-    // Present and known: this workspace is already in the sequence.
     if stored.iter().any(|id| notices.iter().any(|n| &n.id == id)) {
         return;
     }
-    let has_threads =
-        // The home thread does not count: boot creates it in every workspace,
-        // so it says nothing about whether this one was ever used (ADR 0362).
-        match sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM thread_summaries WHERE NOT is_home)",
-        )
-        .fetch_one(pool)
-        .await
-        {
-            Ok(has_threads) => has_threads,
-            Err(e) => {
-                // Placing on a guess would either stamp a real workspace silent
-                // or open a modal over a first run. Skip, and let the next boot
-                // ask again.
-                crate::log_legacy!(
-                    "[ReleaseNotices] could not tell whether the workspace has threads: {e}"
-                );
-                return;
-            }
-        };
+    let has_threads = match sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM thread_summaries WHERE NOT is_home)",
+    )
+    .fetch_one(pool)
+    .await
+    {
+        Ok(has_threads) => has_threads,
+        Err(e) => {
+            // INVARIANT: Placing on a guess would either stamp a real workspace silent
+            // or open a modal over a first run. Skip, and let the next boot
+            // ask again.
+            crate::log_legacy!(
+                "[ReleaseNotices] could not tell whether the workspace has threads: {e}"
+            );
+            return;
+        }
+    };
     if has_threads {
         return;
     }
@@ -695,7 +603,7 @@ pub async fn place_workspace(pool: &PgPool, notices: &[ReleaseNoticeItem], runni
     }
 }
 
-/// Record that the workspace has answered `id`, and say whether it moved.
+/// INVARIANT: Record that the workspace has answered `id`, and say whether it moved.
 ///
 /// Checks the owed sequence with [`advanced_cursor`], so
 /// the caller announces only a real change.
@@ -741,23 +649,16 @@ mod tests {
         Version::parse(s).unwrap()
     }
 
-    /// The dev half. Nobody's engine reports an unreleased version, so without
-    /// this a notice written for the next release can be read only in the file.
     #[test]
     fn a_dirty_build_reports_the_release_it_is_becoming() {
         assert_eq!(reported_release("0.38.2", true).unwrap(), v("0.38.3"));
     }
 
-    /// The other half, and the one that must not move: a shipped install is
-    /// never dirty, so a notice reaches a user exactly on its own release.
     #[test]
     fn a_clean_build_reports_the_release_it_is_on() {
         assert_eq!(reported_release("0.38.2", false).unwrap(), v("0.38.2"));
     }
 
-    /// One patch, never a free pass. A notice held back for a later minor stays
-    /// held back on a dev build too. The later minor is derived, so the release
-    /// line catching up to it never turns this into an unsynced literal.
     #[test]
     fn a_dirty_build_does_not_reach_a_notice_floored_further_out() {
         let reported = reported_release("0.38.2", true).unwrap();
@@ -790,8 +691,6 @@ mod tests {
         assert!(applies_to(&notice("a", "1.0.0+z"), &v("1.0.0+a")));
     }
 
-    /// The stamp and the surfaces read one release, so a fresh workspace is
-    /// placed past every notice the panel would offer it.
     #[tokio::test]
     async fn a_fresh_workspace_is_stamped_at_the_release_the_surfaces_report() {
         let (pool, db_name) = setup_test_db().await;
@@ -805,7 +704,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A notice with no action, which is the shape most of them have.
     fn notice(id: &str, since: &str) -> ReleaseNoticeItem {
         ReleaseNoticeItem {
             id: id.to_string(),
@@ -848,7 +746,6 @@ mod tests {
         ..TREE
     };
 
-    /// `a` and `c` for everybody, with `b` only for a Classic workspace.
     fn b_only_on_classic() -> Vec<ReleaseNoticeItem> {
         let mut notices = three();
         notices[1].only_when = Some(NoticeCondition::OnClassicMemory);
@@ -862,8 +759,6 @@ mod tests {
         assert_eq!(view.next_id.as_deref(), Some("c"));
     }
 
-    /// A workspace that never chose runs Classic, but the memory choice asks
-    /// it. So the notice telling it that it stays on Classic is not owed.
     #[test]
     fn a_workspace_that_never_chose_is_not_owed_the_classic_notice() {
         let view = view(&b_only_on_classic(), &v("3.0.0"), &NEVER_CHOSE, Some("a"));
@@ -878,8 +773,6 @@ mod tests {
         assert_eq!(view.next_id.as_deref(), Some("b"));
     }
 
-    /// The hidden notice is skipped, never waited on, and answering past it is
-    /// the ordinary next answer.
     #[test]
     fn a_hidden_notice_never_blocks_the_ones_after_it() {
         let notices = b_only_on_classic();
@@ -900,8 +793,6 @@ mod tests {
         );
     }
 
-    /// A fresh workspace picks Classic or Tree in the memory choice. Stamping
-    /// short of a trailing Classic notice would show it the day it picks Classic.
     #[test]
     fn the_fresh_workspace_stamp_covers_a_conditional_notice() {
         let mut notices = three();
@@ -924,7 +815,6 @@ mod tests {
     fn legacy_trigger_grant_notice_condition_parses() {
         let source = include_str!("../../../../release-notices.toml");
         let mut notices = parse(source).unwrap();
-        // The file grows at its end, so the test stops at the pair it checks.
         let pair_end = notices
             .iter()
             .position(|n| n.id == "trigger-category-grants-ended")
@@ -958,7 +848,6 @@ mod tests {
         assert!(!notice.body.contains("thread:"));
     }
 
-    /// A typo would otherwise show the notice to everybody.
     #[test]
     fn an_unknown_condition_is_refused() {
         let src = "[[item]]\nid = \"a\"\nsince = \"1.0.0\"\ntitle = \"A\"\nbody = \"x\"\nsummary = \"Nothing to do.\"\n\
@@ -966,7 +855,6 @@ mod tests {
         assert!(parse(src).is_err());
     }
 
-    /// The engine decides, so the response shape stays what clients read.
     #[test]
     fn a_condition_stays_off_the_wire() {
         let mut notice = notice("a", "1.0.0");
@@ -975,7 +863,6 @@ mod tests {
         assert!(json.get("only_when").is_none(), "{json}");
     }
 
-    /// The Tree notice's whole point: a workspace already on Tree never sees it.
     #[test]
     fn the_shipped_tree_notice_shows_only_on_classic() {
         let notices = parse(RELEASE_NOTICES_TOML).unwrap();
@@ -986,7 +873,6 @@ mod tests {
         assert_eq!(tree.only_when, Some(NoticeCondition::OnClassicMemory));
     }
 
-    /// `a` and `c` for everybody, with `b` only for a workspace with an intent.
     fn b_only_with_intents() -> Vec<ReleaseNoticeItem> {
         let mut notices = three();
         notices[1].only_when = Some(NoticeCondition::HasIntents);
@@ -1017,7 +903,6 @@ mod tests {
         );
     }
 
-    /// The fact reads the intent registry, so a trigger procedure counts too.
     #[test]
     fn a_workspace_has_intents_once_the_registry_finds_one() {
         let ws = tempfile::tempdir().unwrap();
@@ -1045,7 +930,6 @@ mod tests {
         assert_eq!(intents.only_when, Some(NoticeCondition::HasIntents));
     }
 
-    /// `a` and `c` for everybody, with `b` only where a trigger needs a grant.
     fn b_only_with_an_ungranted_trigger() -> Vec<ReleaseNoticeItem> {
         let mut notices = three();
         notices[1].only_when = Some(NoticeCondition::HasUngrantedCodingAgentTrigger);
@@ -1109,9 +993,6 @@ mod tests {
         assert_eq!(ids(&hidden), ["a", "c"]);
     }
 
-    /// I9: the shipped notice names its condition and runs only the targeted
-    /// audit checks, never the full audit. It links every setting the flip
-    /// leaves to the owner, so each choice is one tap away.
     #[test]
     fn the_shipped_command_guard_notice_is_conditional_and_targeted() {
         let notices = parse(RELEASE_NOTICES_TOML).unwrap();
@@ -1131,7 +1012,6 @@ mod tests {
         }
     }
 
-    /// `c` replaces `a`.
     fn c_supersedes_a() -> Vec<ReleaseNoticeItem> {
         let mut notices = three();
         notices[0].superseded_by = Some("c".to_string());
@@ -1154,8 +1034,6 @@ mod tests {
         );
     }
 
-    /// Until the release reaches the replacement, the old notice is the only
-    /// word on the subject.
     #[test]
     fn a_superseder_not_yet_reached_hides_nothing() {
         let view = view(&c_supersedes_a(), &v("2.0.0"), &TREE, None);
@@ -1174,8 +1052,6 @@ mod tests {
         );
     }
 
-    /// `a` → `b` → `c`, where `b` is Classic-only: `c` still replaces `a` on
-    /// Tree, or `a` would show beside its own replacement.
     #[test]
     fn supersession_passes_through_a_link_whose_condition_fails() {
         let mut notices = c_supersedes_a();
@@ -1186,8 +1062,6 @@ mod tests {
         assert_eq!(ids(&view(&notices, &v("2.0.0"), &TREE, None)), ["a"]);
     }
 
-    /// The cursor cannot tell an answer from a skip, so the page drops an
-    /// answered superseded notice rather than claim it was read.
     #[test]
     fn an_answered_superseded_notice_leaves_the_page_too() {
         let view = view(&c_supersedes_a(), &v("3.0.0"), &TREE, Some("b"));
@@ -1195,7 +1069,6 @@ mod tests {
         assert!(view.notices[0].item.resolved);
     }
 
-    /// A workspace that answered `a` before `c` shipped is still past it.
     #[test]
     fn a_cursor_on_a_superseded_notice_keeps_its_place() {
         let view = view(&c_supersedes_a(), &v("3.0.0"), &TREE, Some("a"));
@@ -1235,7 +1108,6 @@ mod tests {
         )
     }
 
-    /// Hiding a notice must never take its button away.
     #[test]
     fn a_superseder_must_carry_the_replaced_action() {
         assert!(parse(&superseded_action_src("")).is_err(), "no action");
@@ -1284,7 +1156,6 @@ mod tests {
         );
     }
 
-    /// The cursor IS the id, so a reused one would resolve two notices at once.
     #[test]
     fn a_reused_id_is_refused() {
         let src = "[[item]]\nid = \"a\"\nsince = \"1.0.0\"\ntitle = \"A\"\nbody = \"x\"\nsummary = \"Nothing to do.\"\n\n\
@@ -1292,7 +1163,6 @@ mod tests {
         assert!(parse(src).unwrap_err().contains("reuses an id"));
     }
 
-    /// File order is the reading order, so it has to agree with release order.
     #[test]
     fn an_entry_older_than_the_one_above_it_is_refused() {
         let src = "[[item]]\nid = \"a\"\nsince = \"2.0.0\"\ntitle = \"A\"\nbody = \"x\"\nsummary = \"Nothing to do.\"\n\n\
@@ -1307,7 +1177,6 @@ mod tests {
         assert_eq!(parse(src).unwrap().len(), 2);
     }
 
-    /// An empty prompt would draw a button that does nothing.
     #[test]
     fn an_empty_action_is_refused() {
         let src = "[[item]]\nid = \"a\"\nsince = \"2.0.0\"\ntitle = \"A\"\nbody = \"x\"\nsummary = \"Nothing to do.\"\n\
@@ -1327,8 +1196,6 @@ mod tests {
         assert!(parse(src).unwrap_err().contains("empty title or body"));
     }
 
-    /// The shipped file is parsed at runtime with no chance to report a problem,
-    /// so its validity is pinned here instead.
     #[test]
     fn the_shipped_file_validates() {
         parse(RELEASE_NOTICES_TOML).expect("release-notices.toml must validate");
@@ -1429,9 +1296,7 @@ mod tests {
             advanced_cursor(notices, &running, facts, None, "c", Some(ids))
         };
         assert_eq!(answer(&notices, &TREE, &shown).as_deref(), Some("c"));
-        // An item became visible while the modal was open.
         assert_eq!(answer(&notices, &CLASSIC, &shown), None);
-        // A hidden item cannot be included.
         assert_eq!(
             answer(&notices, &TREE, &["a".into(), "b".into(), "c".into()]),
             None
@@ -1441,8 +1306,6 @@ mod tests {
         assert_eq!(answer(&appended, &TREE, &shown), None);
     }
 
-    /// A notice authored for the release being prepared must not reach the dev
-    /// workspaces running the release before it.
     #[test]
     fn a_notice_newer_than_the_running_release_is_invisible() {
         let view = view(&three(), &v("2.0.0"), &CLASSIC, None);
@@ -1458,8 +1321,6 @@ mod tests {
         assert_eq!(resolved, [true, false, false]);
     }
 
-    /// The panel keeps every visible notice, answered or not, so an instruction
-    /// the reader walked past is still findable.
     #[test]
     fn answering_the_last_notice_empties_the_modal_but_not_the_panel() {
         let view = view(&three(), &v("3.0.0"), &CLASSIC, Some("c"));
@@ -1479,8 +1340,6 @@ mod tests {
         view.notices.iter().map(|s| s.action_deferred).collect()
     }
 
-    /// A workspace that skipped releases owes several audit notices. One audit
-    /// at the end covers them all, so only the last draws the button.
     #[test]
     fn owed_notices_sharing_an_action_draw_it_once_on_the_last() {
         let notices = vec![
@@ -1504,8 +1363,6 @@ mod tests {
         );
     }
 
-    /// Deferring to a notice the release has not reached would hide the button
-    /// with nothing to carry it.
     #[test]
     fn an_action_is_not_deferred_to_a_notice_not_yet_visible() {
         let notices = vec![
@@ -1518,8 +1375,6 @@ mod tests {
         );
     }
 
-    /// A user who upgrades every release answers each audit notice in turn, and
-    /// each one keeps its button.
     #[test]
     fn a_resolved_notice_never_defers_and_is_never_deferred_to() {
         let notices = vec![
@@ -1538,7 +1393,6 @@ mod tests {
         assert_eq!(view.next_id.as_deref(), Some("a"));
     }
 
-    /// A workspace with nothing in it has nothing to audit, so it starts level.
     #[test]
     fn a_fresh_workspace_is_stamped_past_the_current_release() {
         let stamp = fresh_workspace_stamp(&three(), &v("3.0.0"));
@@ -1549,9 +1403,6 @@ mod tests {
         );
     }
 
-    /// Its silence covers only the notices it started level with. The next
-    /// release still reaches it, which is what makes the stamp safe. A notice
-    /// the running release has not reached is never stamped over.
     #[test]
     fn a_fresh_workspace_still_hears_from_the_next_release() {
         let stamp = fresh_workspace_stamp(&three(), &v("2.0.0"));
@@ -1573,8 +1424,6 @@ mod tests {
         );
     }
 
-    /// A second client, still showing the modal it opened before the first one
-    /// answered, must not re-open what has already been walked past.
     #[test]
     fn answering_an_older_notice_never_moves_the_cursor_back() {
         assert_eq!(
@@ -1603,26 +1452,18 @@ mod tests {
         );
     }
 
-    /// Nothing the surfaces draw can name an unreleased notice, so this is a
-    /// hand-made request. Letting it through would jump the cursor over that
-    /// notice, and the release that ships it would then never show it.
     #[test]
     fn a_notice_this_release_has_not_reached_cannot_be_answered() {
         assert_eq!(
             advanced_cursor(&three(), &v("2.0.0"), &CLASSIC, Some("a"), "c", None),
             None
         );
-        // The same id, once the release reaches it and it is the one owed.
         assert_eq!(
             advanced_cursor(&three(), &v("3.0.0"), &CLASSIC, Some("b"), "c", None).as_deref(),
             Some("c")
         );
     }
 
-    /// The ordering guarantee, held at the write rather than only in the UI.
-    /// The panel disables a queued notice's button, but the endpoint is
-    /// reachable without the panel, and the cursor jumps to whatever id it is
-    /// given. Answering "c" while "b" is owed would mark "b" answered too.
     #[test]
     fn a_notice_whose_turn_has_not_come_cannot_be_answered() {
         assert_eq!(
@@ -1635,7 +1476,6 @@ mod tests {
         );
     }
 
-    /// A thread under `parent`, fired by `trigger_id`, a coding agent or not.
     async fn add_thread_in_tree(
         pool: &PgPool,
         parent: Option<uuid::Uuid>,
@@ -1706,8 +1546,6 @@ mod tests {
             .has_ungranted_coding_agent_trigger
     }
 
-    /// I9: each exposure counts on its own, and only while the workspace
-    /// follows the default.
     #[tokio::test]
     async fn the_command_guard_turns_on_only_without_a_row_and_with_an_exposure() {
         let (pool, db_name) = setup_test_db().await;
@@ -1736,8 +1574,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A coding agent two threads below the fire still counts, and a trigger
-    /// whose fires never started one does not.
     #[tokio::test]
     async fn an_ungranted_trigger_counts_once_its_tree_holds_a_coding_agent() {
         let (pool, db_name) = setup_test_db().await;
@@ -1760,7 +1596,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The invariant the stamp exists for: nothing stacks over a first run.
     #[tokio::test]
     async fn a_workspace_with_no_threads_is_stamped_and_owes_nothing() {
         let (pool, db_name) = setup_test_db().await;
@@ -1776,10 +1611,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The bug this rule replaced. A used workspace was stamped past every
-    /// notice older than the release it booted on, so the only notice authored
-    /// so far reached nobody. It has been told nothing, so it owes the whole
-    /// backlog, oldest first.
     #[tokio::test]
     async fn a_used_workspace_is_left_owing_the_oldest_visible_notice() {
         let (pool, db_name) = setup_test_db().await;
@@ -1796,8 +1627,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The placement runs on every boot, so it has to be a no-op after the
-    /// first. Re-deriving would walk a workspace back through what it answered.
     #[tokio::test]
     async fn a_workspace_already_in_the_sequence_is_left_alone() {
         let (pool, db_name) = setup_test_db().await;
@@ -1808,10 +1637,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A stored id this build cannot place reads as nothing answered, so the
-    /// workspace owes everything visible again. The value itself is left as it
-    /// is: a used workspace has no stamp to correct it with, and rewriting it
-    /// could only invent a position nobody reached.
     #[tokio::test]
     async fn a_used_workspace_with_an_unplaceable_cursor_owes_everything_again() {
         let (pool, db_name) = setup_test_db().await;
@@ -1830,8 +1655,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// The repair migration's own SQL, so the fixtures below check what ships
-    /// rather than a copy of it that can drift.
     const REPAIR_SQL: &str = include_str!(
         "../../../lucidos-core/migrations/20260825153250_clear_seeded_release_notice_cursor.sql"
     );
@@ -1843,8 +1666,6 @@ mod tests {
             .expect("the repair migration must run");
     }
 
-    /// The only durable trace of a real answer, and what the repair reads to
-    /// tell one from a stamp nobody asked for.
     async fn add_an_answer_event(pool: &PgPool) {
         sqlx::query(
             "INSERT INTO events (id, event_type, payload, aggregate, aggregate_id) \
@@ -1857,8 +1678,6 @@ mod tests {
         .expect("insert ReleaseNoticeResolved");
     }
 
-    /// The workspaces this fix exists for. The stamp goes, and the placement
-    /// that runs later in the same boot leaves them owing the backlog.
     #[tokio::test]
     async fn the_repair_clears_a_stamp_a_used_workspace_never_answered() {
         let (pool, db_name) = setup_test_db().await;
@@ -1876,8 +1695,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// Re-asking somebody who already did the work is the one thing the repair
-    /// must never do.
     #[tokio::test]
     async fn the_repair_keeps_a_cursor_the_user_answered() {
         let (pool, db_name) = setup_test_db().await;
@@ -1893,8 +1710,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A fresh workspace's stamp is correct, so the repair leaves it. Clearing
-    /// it would open a modal over the first-run welcome.
     #[tokio::test]
     async fn the_repair_keeps_a_fresh_workspaces_stamp() {
         let (pool, db_name) = setup_test_db().await;
@@ -1925,12 +1740,6 @@ mod tests {
         teardown_test_db(&db_name).await;
     }
 
-    /// A write that cannot read the current position must not guess one.
-    ///
-    /// `stored_cursor` answers a DISPLAY with `None` on a failed read, which is
-    /// the safe direction for a list. Reused here it would read as "nothing
-    /// answered". The first notice would then look owed, and the write would
-    /// rewind the cursor onto it, re-opening everything after.
     #[tokio::test]
     async fn a_cursor_read_that_fails_refuses_the_write() {
         let (pool, db_name) = setup_test_db().await;
@@ -1959,9 +1768,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("system-knowhow/{id}.md must exist: {e}"))
         }
 
-        /// A knowhow file's frontmatter `description`, lowercased. That line is what
-        /// the engine splices into the routing list, so it is the half a prompt has
-        /// to meet.
         fn knowhow_description(id: &str) -> String {
             knowhow_source(id)
                 .lines()
@@ -1970,18 +1776,8 @@ mod tests {
                 .to_lowercase()
         }
 
-        /// An action SENDS its sentence as an ordinary message, so the knowhow meant
-        /// to answer it has to route on the words that sentence uses.
-        ///
-        /// Nothing else holds the two together. Reword either side alone and the
-        /// button still works, still starts a thread, and quietly gets a general
-        /// answer instead of the recipe. Same shape as
-        /// `setup_interview_route_matches_the_frontend_seeded_prompt`, which pins
-        /// the welcome button against its own knowhow.
         #[test]
         fn every_action_prompt_routes_to_the_knowhow_meant_to_answer_it() {
-            // Notice id, the knowhow that must answer it, and the words both sides
-            // have to keep. A word here is one the description ROUTES on.
             let routes: [(&str, &str, &[&str]); 2] = [
                 (
                     "run-a-workspace-audit",
@@ -2013,8 +1809,6 @@ mod tests {
             }
         }
 
-        /// A targeted run picks its check by the name the prompt uses. Rename the
-        /// check alone and the button falls back to a guess, or the full pass.
         #[test]
         fn a_targeted_action_names_a_check_its_audit_section_owns() {
             let notices = parse(RELEASE_NOTICES_TOML).expect("release-notices.toml must validate");

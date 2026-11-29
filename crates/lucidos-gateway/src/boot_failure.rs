@@ -86,8 +86,13 @@ mod tests {
     }
 
     #[test]
-    fn giving_up_drops_the_promise_of_another_attempt() {
-        let f = BootFailure::retrying("The Docker daemon is not running yet.", 5, 5).gave_up(5);
+    fn giving_up_reuses_the_raw_cause_not_the_previous_retry_message() {
+        let cause = "The Docker daemon is not running yet.";
+        let retrying = BootFailure::retrying(cause, 2, 5);
+        assert_eq!(retrying.cause, cause);
+        assert!(retrying.message().contains("attempt 2 of 5"));
+
+        let f = retrying.gave_up(5);
         assert!(f.is_terminal(), "a spent budget stops the supervisor");
         assert_eq!(
             f.message(),

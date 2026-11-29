@@ -1,11 +1,3 @@
-//! The **continue key** (ADR 0623): an opaque string a trigger builds from a
-//! fire's payload, so later fires about the same thing reach the same thread.
-//!
-//! The engine never parses a key and never names a source. A key spec lists
-//! payload paths in the syntax trigger conditions use, and the key is the JSON
-//! array of the values they resolve to. `system-knowhow/triggers.md`
-//! § "Continue key" is the author's guide.
-
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -16,11 +8,9 @@ use uuid::Uuid;
 
 use crate::core::event_subscription::condition;
 
-/// The most parts a spec may have, and the most paths one part may try.
 const MAX_PARTS: usize = 8;
 const MAX_PATHS_PER_PART: usize = 8;
 
-/// One part of a key: a single payload path, or alternatives tried in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ContinueKeyPart {
@@ -36,7 +26,6 @@ impl ContinueKeyPart {
         }
     }
 
-    /// The part's value: the first path that resolves to a non-empty scalar.
     fn value_in(&self, payload: &Value) -> Option<String> {
         self.paths()
             .iter()
@@ -44,13 +33,11 @@ impl ContinueKeyPart {
     }
 }
 
-/// A trigger's key spec. Every part must resolve, or the fire has no key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ContinueKeySpec(pub Vec<ContinueKeyPart>);
 
 impl ContinueKeySpec {
-    /// Parse a submitted spec. `null` and `[]` mean no spec, which clears one.
     pub fn parse(field: Option<&Value>) -> Result<Option<Self>, String> {
         let Some(field) = field.filter(|v| !v.is_null()) else {
             return Ok(None);
@@ -71,7 +58,6 @@ impl ContinueKeySpec {
             .map(|parts| Some(Self(parts)))
     }
 
-    /// Refuse a spec on a script trigger: a script fire starts no thread.
     pub fn check_run(spec: Option<&Self>, run: &crate::triggers::TriggerRun) -> Result<(), String> {
         match (spec, run) {
             (Some(_), crate::triggers::TriggerRun::Script { .. }) => Err(
@@ -82,7 +68,7 @@ impl ContinueKeySpec {
         }
     }
 
-    /// Read a stored spec. A malformed one reads as none, so one bad event
+    /// INVARIANT: Read a stored spec. A malformed one reads as none, so one bad event
     /// row cannot wedge the trigger registry.
     pub(crate) fn from_stored(field: Option<&Value>, trigger_id: &str) -> Option<Self> {
         Self::parse(field).unwrap_or_else(|e| {
@@ -91,7 +77,6 @@ impl ContinueKeySpec {
         })
     }
 
-    /// The key this payload yields, or `None` when any part has no value.
     pub fn key_for(&self, payload: &Value) -> Option<String> {
         let values = self
             .0
@@ -134,7 +119,7 @@ fn scalar_text(value: &Value) -> Option<String> {
     }
 }
 
-/// The open thread holding `key`, if any. Archiving a thread clears its key,
+/// INVARIANT: The open thread holding `key`, if any. Archiving a thread clears its key,
 /// so every row that holds one is open.
 pub(crate) async fn open_thread_for_key(
     pool: &sqlx::PgPool,
@@ -146,7 +131,7 @@ pub(crate) async fn open_thread_for_key(
         .await
 }
 
-/// Exclusive use of one key, from the lookup until the new thread's
+/// INVARIANT: Exclusive use of one key, from the lookup until the new thread's
 /// `TriggerStarted` records it. Two racing fires therefore never both start
 /// a thread for the same key. In memory by design: a restart ends every fire
 /// that holds one, and the key itself lives in `thread_summaries`.
@@ -163,7 +148,6 @@ pub(crate) async fn claim(key: String) -> ContinueKeyClaim {
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A lock only the map still holds guards nothing.
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         locks.entry(key.clone()).or_default().clone()
     };
@@ -173,17 +157,11 @@ pub(crate) async fn claim(key: String) -> ContinueKeyClaim {
     }
 }
 
-/// Where an intent fire lands.
 pub enum FireTarget {
-    /// A new thread. A keyed fire carries its claim until the thread records
-    /// the key.
     NewThread(Option<ContinueKeyClaim>),
-    /// The open thread that already holds the fire's key.
     Continue(Uuid),
 }
 
-/// Decide where a fire lands. An unkeyed fire, or one whose payload yields no
-/// key, always starts a new thread.
 pub(crate) async fn resolve_fire_target(
     pool: &sqlx::PgPool,
     spec: Option<&ContinueKeySpec>,

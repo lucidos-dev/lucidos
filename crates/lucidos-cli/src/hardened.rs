@@ -246,8 +246,8 @@ fn expected_tier(body: &serde_json::Value) -> &str {
     non_empty_str(body, "expected_tier").unwrap_or(Tier::Full.as_wire())
 }
 
-pub(crate) fn cmd_integrated_heads(ws: &Workspace) -> Result<(), BoxError> {
-    let (url, _branch, body) = fetch_for_branch(ws, "integrated-heads")?;
+pub(crate) fn cmd_reviewed_heads(ws: &Workspace) -> Result<(), BoxError> {
+    let (url, _branch, body) = fetch_for_branch(ws, "reviewed-heads")?;
     let heads = body
         .get("heads")
         .and_then(|v| v.as_array())

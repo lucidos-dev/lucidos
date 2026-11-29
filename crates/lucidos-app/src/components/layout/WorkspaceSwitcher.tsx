@@ -145,7 +145,8 @@ export interface SwitcherListProps {
   remote: readonly RemoteGatewayView[];
   remoteError: string | null;
   order: readonly string[];
-  onOpenRemote: (route: string, mode: WorkspaceOpenMode) => void;
+  openingRoute?: string;
+  onOpenRemote: (route: string, mode: WorkspaceOpenMode, booting: boolean) => void;
 }
 
 type RemoteSwitcherEntry = Extract<OrderedWorkspace<WorkspaceStatus>, { kind: 'remote' }>;
@@ -160,6 +161,7 @@ function remoteShutReason(view: RemoteGatewayView): string {
 
 function remoteSwitcherRow({ key: route, workspace: w, view }: RemoteSwitcherEntry, props: SwitcherListProps) {
   const { currentId, onOpenRemote } = props;
+  const opening = props.openingRoute === route;
   const state = workspaceState(w);
   const reachable = remoteWorkspaceOpenable(view, w);
   const status = reachable ? workspaceStateLabel(w) : remoteShutReason(view);
@@ -199,19 +201,26 @@ function remoteSwitcherRow({ key: route, workspace: w, view }: RemoteSwitcherEnt
   const activate = (e: MouseEvent) => {
     e.preventDefault();
     const mode = openModeForClick(e);
-    if (mode !== null) onOpenRemote(route, mode);
+    if (!opening && mode !== null) onOpenRemote(route, mode, state === 'booting');
   };
   return (
     <a
       class="brand-menu-ws-row"
       role="menuitem"
       href={`/${route}/`}
-      aria-label={`Switch to ${w.name} on ${view.gateway} · ${status}`}
+      aria-label={`Switch to ${w.name} on ${view.gateway} · ${opening ? 'Opening…' : status}`}
+      aria-busy={opening || undefined}
+      aria-disabled={opening || undefined}
       onClick={activate}
       onAuxClick={middleClickActivates(state) ? middleClickHandler(activate) : undefined}
       key={route}
     >
       {body}
+      {opening && (
+        <span class="brand-menu-ws-opening running-shimmer" role="status">
+          Opening…
+        </span>
+      )}
     </a>
   );
 }
@@ -383,6 +392,7 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
     manageHref,
   );
   const contextId = useSignal<string | null>(null);
+  const opening = useSignal<{ route: string } | null>(null);
 
   useEffect(() => {
     if (!expanded.value) return;
@@ -397,6 +407,10 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
       cachedRemote.current = data;
       rememberRemoteListings(data);
       remote.value = { status: 'loaded', data };
+      if (!data.some((view) => view.workspaces.length > 0)) return;
+      void import('../../utils/remoteWorkspaceOpen').then(({ warmRemoteWorkspaces }) => {
+        if (live) warmRemoteWorkspaces(data, WORKSPACE_ID);
+      }).catch(() => {});
     }).catch((e) => {
       if (!live) return;
       const failure = { status: 'failed' as const, error: errorDetail(e) };
@@ -415,7 +429,10 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
         if (!live) return;
         list.value = toFailed(e);
       });
-    return () => { live = false; };
+    return () => {
+      live = false;
+      opening.value = null;
+    };
   }, [expanded.value]);
 
   const loading = list.value.status === 'not-loaded' || list.value.status === 'loading';
@@ -429,6 +446,34 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
       showToast(`Could not open ${w.name}: ${errorDetail(e)}`, 'error');
     });
   };
+
+  function onOpenRemote(route: string, mode: WorkspaceOpenMode, booting: boolean): void {
+    if (opening.value !== null) return;
+    const report = (e: unknown) => showToast(`Could not open ${route}: ${errorDetail(e)}`, 'error');
+    if (mode === 'separate' || booting) {
+      onClose();
+      void openWorkspaceIn(mode, route).catch(report);
+      return;
+    }
+    const attempt = { route };
+    opening.value = attempt;
+    contextId.value = null;
+    const active = () => opening.value === attempt;
+    void import('../../utils/remoteWorkspaceOpen').then(({ openRemoteInPlace }) => {
+      if (active()) return openRemoteInPlace(route, active);
+    }).then(async (mismatch) => {
+      if (!active() || !mismatch) return;
+      const { showWorkspaceClientMismatch } = await import('../shared/WorkspaceClientMismatchDialog');
+      if (!active()) return;
+      opening.value = null;
+      onClose();
+      void showWorkspaceClientMismatch(mismatch).catch(report);
+    }).catch((e: unknown) => {
+      if (!active()) return;
+      opening.value = null;
+      report(e);
+    });
+  }
 
   return (
     <>
@@ -463,12 +508,8 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
             remote: remote.value.status === 'loaded' ? remote.value.data : cachedRemote.current,
             remoteError: remote.value.status === 'failed' ? remote.value.error : null,
             order: order.value,
-            onOpenRemote: (route, mode) => {
-              onClose();
-              void openWorkspaceIn(mode, route).catch((e: unknown) => {
-                showToast(`Could not open ${route}: ${errorDetail(e)}`, 'error');
-              });
-            },
+            openingRoute: opening.value?.route,
+            onOpenRemote,
           })}
         </LoadingFade>
       </Disclosure>

@@ -92,6 +92,7 @@ fn human_only_preference(
 const APP_REFUSED_PREFERENCES: &[&str] = &[
     crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key(),
     crate::core::prefs::CODING_AGENT_CODEX_PATH.key(),
+    crate::core::prefs::CODING_AGENT_PI_PATH.key(),
     crate::core::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE.key(),
     crate::core::prefs::OPENCODE_FREE_ENABLED.key(),
 ];

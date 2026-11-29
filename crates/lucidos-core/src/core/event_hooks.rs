@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -19,12 +21,122 @@ pub const HOOK_DEFINITION_FILE: &str = "hook.toml";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct HookArgument {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices_script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookChoice {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookInputCard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter_id: Option<Uuid>,
+    pub hook: String,
+    pub argument: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_label: Option<String>,
+    pub choices_timeout_secs: u64,
+    pub choices: Vec<HookChoice>,
+}
+
+pub const HOOK_CANCEL_OPTION: &str = "hook-cancel";
+pub const HOOK_CREATE_OPTION: &str = "hook-create";
+
+impl HookInputCard {
+    pub fn choice_for_option(&self, id: &str) -> Option<&HookChoice> {
+        let index = id.strip_prefix("hook-choice-")?.parse::<usize>().ok()?;
+        self.choices.get(index).filter(|choice| {
+            !choice.value.trim().is_empty()
+                && !choice.value.contains('\0')
+                && (!choice.create || choice.value.len() <= HOOK_CREATION_VALUE_LIMIT)
+        })
+    }
+
+    pub fn question_options(&self) -> Vec<crate::engine::thread_events::QuestionOption> {
+        use crate::engine::thread_events::QuestionOption;
+
+        self.choices
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| {
+                (
+                    format!("hook-choice-{index}"),
+                    choice.label.clone(),
+                    choice.description.clone(),
+                )
+            })
+            .chain(
+                self.create_label
+                    .iter()
+                    .map(|label| (HOOK_CREATE_OPTION.into(), label.clone(), None)),
+            )
+            .chain(std::iter::once((
+                HOOK_CANCEL_OPTION.into(),
+                "Cancel".into(),
+                None,
+            )))
+            .map(|(id, label, description)| QuestionOption {
+                id,
+                label,
+                description,
+                preview: None,
+                widget: None,
+                quiet: false,
+                quiet_reply: None,
+            })
+            .collect()
+    }
+}
+
+#[derive(Serialize)]
+pub struct HookChoiceContext<'a> {
+    pub text: &'a str,
+    pub event_type: &'a str,
+    pub thread_id: &'a str,
+}
+
+pub const HOOK_CHOICE_LIMIT: usize = 40;
+pub const HOOK_CHOICE_QUERY_LIMIT: usize = 256;
+pub const HOOK_CREATION_VALUE_LIMIT: usize = 256;
+
+pub type HookArgs = BTreeMap<String, String>;
+
+pub fn hook_creation_key(slug: &str, argument: &str) -> String {
+    format!("new:{slug}:{argument}")
+}
+
+pub fn hook_card_creation_key(slug: &str, argument: &str) -> String {
+    format!("create:{slug}:{argument}")
+}
+
+pub fn hook_reply_key(slug: &str, argument: &str) -> String {
+    format!("reply:{slug}:{argument}")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookDefinition {
     pub name: String,
     pub event_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<Value>,
     pub script: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub arguments: BTreeMap<String, HookArgument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
 }
@@ -87,10 +199,15 @@ pub trait EventHooks: Send + Sync {
     }
 }
 
+pub const PROPOSAL_CHECK_EVENT: &str = "ChangeProposalChecked";
+pub const APPLY_CHECK_EVENT: &str = "ChangeApplyChecked";
+
 pub const ASKED_EVENT_TYPES: &[&str] = &[
     "ChangeApplyRequested",
     "ChangeProposed",
-    "MessageReceived",
+    PROPOSAL_CHECK_EVENT,
+    APPLY_CHECK_EVENT,
+    FIRST_MESSAGE_EVENT_TYPE,
     "TriggerStarted",
 ];
 
@@ -98,6 +215,14 @@ pub const ASKED_EVENT_TYPES: &[&str] = &[
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
 pub const TIMEOUT_CEILING_SECS: u64 = 60;
+
+pub fn effective_timeout(timeout_secs: Option<u64>) -> Duration {
+    Duration::from_secs(
+        timeout_secs
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(1, TIMEOUT_CEILING_SECS),
+    )
+}
 
 pub const FIRST_MESSAGE_EVENT_TYPE: &str = "MessageReceived";
 
@@ -166,19 +291,50 @@ pub enum RefusalCause {
 pub struct HookAsk<'a> {
     pub hook: &'a ArmedHook,
     pub pending: &'a PendingEvent,
+    pub arguments: &'a HookArgs,
     pub chain_depth: u32,
+    pub can_answer: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookVerdict {
     Skipped,
-    Allowed(Vec<ReturnedEvent>),
+    Allowed {
+        events: Vec<ReturnedEvent>,
+        knowhow: Option<String>,
+    },
     Refused(Refusal),
+    NeedsInput {
+        argument: String,
+        label: String,
+        create_label: Option<String>,
+        choices_timeout_secs: u64,
+        choices: Vec<HookChoice>,
+    },
+}
+
+impl HookVerdict {
+    pub fn allowed(events: Vec<ReturnedEvent>) -> Self {
+        Self::Allowed {
+            events,
+            knowhow: None,
+        }
+    }
 }
 
 #[async_trait]
 pub trait EventHookAsker: Send + Sync {
     async fn ask(&self, ask: HookAsk<'_>) -> HookVerdict;
+
+    async fn choices(
+        &self,
+        _hook: &ArmedHook,
+        _name: &str,
+        _query: &str,
+        _context: Option<HookChoiceContext<'_>>,
+    ) -> Result<Vec<HookChoice>, String> {
+        Err("No event hook choices runner is installed.".into())
+    }
 }
 
 pub const HOOK_AGGREGATE: &str = "event_hook";
@@ -295,6 +451,7 @@ mod tests {
             slug: "gate".into(),
             event_kind: HookedEventKind::Thread,
             definition: HookDefinition {
+                arguments: Default::default(),
                 name: "Gate".into(),
                 event_type: "MessageReceived".into(),
                 condition: None,

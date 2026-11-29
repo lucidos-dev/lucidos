@@ -15,11 +15,8 @@ fn cron(exprs: &[&str]) -> Vec<cron::Schedule> {
 const OSLO: chrono_tz::Tz = chrono_tz::Europe::Oslo;
 const GRACE: Duration = Duration::minutes(super::super::MISSED_TASK_GRACE_MINUTES);
 
-// ── The planner ─────────────────────────────────────────────────────────
-
 #[test]
 fn a_daily_slot_the_mac_slept_through_is_reported() {
-    // 07:00 Oslo is 06:00 UTC in November. Opened at 09:00, two hours late.
     let plan = plan_missed_slots(
         &cron(&["0 0 7 * * *"]),
         OSLO,
@@ -71,7 +68,6 @@ fn a_gap_of_several_days_is_one_report() {
 
 #[test]
 fn two_expressions_on_one_instant_count_it_once() {
-    // Tuesday 3 November is a weekday, so both expressions name 07:00.
     let plan = plan_missed_slots(
         &cron(&["0 0 7 * * *", "0 0 7 * * 1-5"]),
         OSLO,
@@ -99,7 +95,6 @@ fn interleaved_expressions_merge_in_order() {
         utc("2026-11-03T08:00:00Z"),
         GRACE,
     );
-    // 19:00 on the 1st and 2nd, 07:00 on the 2nd and 3rd.
     assert_eq!(
         plan,
         SlotPlan::Report(SkippedSlots {
@@ -147,7 +142,6 @@ fn the_floor_itself_is_not_a_missed_slot_and_now_is() {
 
 #[test]
 fn a_slot_exactly_one_grace_old_is_reported_not_fired() {
-    // The old startup catch-up fired only on `delay < grace`.
     let slot = utc("2026-11-03T06:00:00Z");
     assert_eq!(
         plan_missed_slots(
@@ -164,8 +158,6 @@ fn a_slot_exactly_one_grace_old_is_reported_not_fired() {
         })
     );
 }
-
-// ── The floor ───────────────────────────────────────────────────────────
 
 const NOW: &str = "2026-11-03T08:00:00Z";
 
@@ -276,7 +268,6 @@ fn a_resumed_trigger_reports_nothing_from_its_paused_period() {
 
 #[test]
 fn a_late_wake_after_a_recorded_run_settles_nothing() {
-    // The slot ran (late) before the runner noticed it overslept.
     let slot = utc("2026-11-03T06:00:00Z");
     let now = slot + Duration::hours(2);
     let floors = SlotFloors {
@@ -289,8 +280,6 @@ fn a_late_wake_after_a_recorded_run_settles_nothing() {
         SlotPlan::Nothing
     );
 }
-
-// ── The notice ──────────────────────────────────────────────────────────
 
 #[test]
 fn the_notice_names_the_trigger_and_the_slots_in_its_timezone() {
@@ -313,8 +302,6 @@ fn the_notice_names_the_trigger_and_the_slots_in_its_timezone() {
     assert!(body.contains("Fri 30 Oct 07:00"), "{body}");
     assert!(body.contains("Tue 3 Nov 07:00"), "{body}");
 }
-
-// ── Against the store ───────────────────────────────────────────────────
 
 const TRIGGER: &str = "99999999-9999-9999-9999-999999999999";
 
@@ -361,7 +348,6 @@ async fn the_floors_come_from_the_trigger_history_and_the_restore_boundary() {
         serde_json::json!({ "type": "TriggerSlotsSkipped", "data": { "last_slot": "2026-10-07T06:00:00Z" } }),
     )
     .await;
-    // Another trigger's history never leaks in.
     seed_trigger_event(
         &pool,
         "other",
@@ -383,7 +369,6 @@ async fn the_floors_come_from_the_trigger_history_and_the_restore_boundary() {
         }
     );
 
-    // The in-memory run counts when it is the later one.
     let later = utc("2026-10-06T06:00:02Z");
     assert_eq!(
         load_slot_floors(&pool, TRIGGER, Some(later))
@@ -430,7 +415,6 @@ async fn a_reported_gap_is_reported_once_across_restarts() {
     let schedules = cron(&["0 0 7 * * *"]);
     let now = utc(NOW);
 
-    // Two boots over the same gap.
     for _ in 0..2 {
         let floors = load_slot_floors(&pool, TRIGGER, None).await.unwrap();
         if let SlotPlan::Report(slots) =

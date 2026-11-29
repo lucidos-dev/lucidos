@@ -28,6 +28,7 @@ static ASK_ADMISSION: Mutex<()> = Mutex::const_new(());
 pub(crate) enum SideQuestionAgent {
     ClaudeCode,
     Codex,
+    Pi,
     Lucidos,
 }
 
@@ -38,9 +39,10 @@ fn agent_for(row: Option<ThreadRow>) -> Result<SideQuestionAgent, &'static str> 
         None => Err(NO_SUCH_THREAD),
         Some((_, _, state)) if state == "composing" => Err(NO_SUCH_THREAD),
         Some((source, coding_agent, _)) if source == "claude_code" => {
-            match CodingAgent::parse(coding_agent.as_deref().unwrap_or_default()) {
+            match CodingAgent::parse_stored(coding_agent.as_deref()).map_err(|_| NO_SUCH_THREAD)? {
                 CodingAgent::ClaudeCode => Ok(SideQuestionAgent::ClaudeCode),
                 CodingAgent::Codex => Ok(SideQuestionAgent::Codex),
+                CodingAgent::Pi => Ok(SideQuestionAgent::Pi),
             }
         }
         Some(_) => Ok(SideQuestionAgent::Lucidos),
@@ -262,20 +264,20 @@ pub(crate) impl LucidosEngine {
             self.answer_codex_side_question(thread_id, question, image_hashes, deadline)
                 .await
         } else {
-            match load_images(self.workspace_path(), image_hashes) {
-                Err(failure) => Err(failure),
-                Ok(images) => {
-                    if agent == SideQuestionAgent::ClaudeCode {
-                        self.answer_claude_code_side_question(
-                            thread_id, question, &images, deadline,
-                        )
+            match (load_images(self.workspace_path(), image_hashes), agent) {
+                (Err(failure), _) => Err(failure),
+                (Ok(images), SideQuestionAgent::ClaudeCode) => {
+                    self.answer_claude_code_side_question(thread_id, question, &images, deadline)
                         .await
-                    } else {
-                        self.answer_lucidos_side_question(thread_id, question, &images, deadline)
-                            .await
-                            .map_err(SideQuestionFailure::Failed)
-                    }
                 }
+                (Ok(images), SideQuestionAgent::Pi) => {
+                    self.answer_pi_side_question(thread_id, question, &images, deadline)
+                        .await
+                }
+                (Ok(images), _) => self
+                    .answer_lucidos_side_question(thread_id, question, &images, deadline)
+                    .await
+                    .map_err(SideQuestionFailure::Failed),
             }
         };
         let settled = settled_event(side_question_id, &outcome);
@@ -288,11 +290,16 @@ pub(crate) impl LucidosEngine {
         thread_id: Uuid,
         agent: SideQuestionAgent,
     ) -> Result<bool, SideQuestionFailure> {
-        if agent == SideQuestionAgent::Codex {
+        let stored = match agent {
+            SideQuestionAgent::Codex => Some(CodingAgent::Codex),
+            SideQuestionAgent::Pi => Some(CodingAgent::Pi),
+            SideQuestionAgent::ClaudeCode | SideQuestionAgent::Lucidos => None,
+        };
+        if let Some(coding_agent) = stored {
             return Ok(super::resume::lookup_latest_session_id_for_agent(
                 self.pool(),
                 thread_id,
-                CodingAgent::Codex,
+                coding_agent,
             )
             .await
             .is_some());
@@ -364,10 +371,11 @@ pub(crate) impl LucidosEngine {
     ) -> Result<String, SideQuestionFailure> {
         let copy = self.session_copy(thread_id).await?;
         let args = copy.spawn_args(self.workspace_path(), thread_id);
-        let reply =
-            crate::runtime::claude_code::ask_side_question(args, question, images, deadline)
-                .await
-                .map_err(|e| SideQuestionFailure::Failed(e.to_string()))?;
+        let reply = self
+            .agent_backend
+            .ask_claude_side_question(args, question, images, deadline)
+            .await
+            .map_err(|e| SideQuestionFailure::Failed(e.to_string()))?;
         crate::engine::AuxCapture::new(
             &self.event_bus,
             thread_id,
@@ -402,14 +410,57 @@ pub(crate) impl LucidosEngine {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let reply = crate::runtime::codex_side_question::ask_side_question(
-            copy.spawn_args(self.workspace_path(), thread_id),
-            question,
-            &paths,
-            deadline,
+        let reply = self
+            .agent_backend
+            .ask_codex_side_question(
+                copy.spawn_args(self.workspace_path(), thread_id),
+                question,
+                &paths,
+                deadline,
+            )
+            .await
+            .map_err(|e| SideQuestionFailure::Failed(e.to_string()))?;
+        crate::engine::AuxCapture::new(
+            &self.event_bus,
+            thread_id,
+            crate::engine::ContextPurpose::SideQuestion,
         )
-        .await
-        .map_err(|e| SideQuestionFailure::Failed(e.to_string()))?;
+        .record_usage(
+            &copy.model_of(&reply),
+            question.chars().count(),
+            reply.usage,
+        )
+        .await;
+        reply.answer.map_err(SideQuestionFailure::Failed)
+    }
+
+    async fn answer_pi_side_question(
+        &self,
+        thread_id: Uuid,
+        question: &str,
+        images: &[ChatImage],
+        deadline: tokio::time::Instant,
+    ) -> Result<String, SideQuestionFailure> {
+        let copy = self.session_copy_for(thread_id, CodingAgent::Pi).await?;
+        let args = copy.spawn_args(self.workspace_path(), thread_id);
+        let configured = self.configured_provider_kinds();
+        let wire_family = args
+            .model
+            .map(|m| crate::runtime::resolve_pi_wire_family(self.model_registry(), &configured, m))
+            .unwrap_or(crate::runtime::pi_session_keys::PiWireFamily::Vertex);
+        let reply = self
+            .agent_backend
+            .ask_pi_side_question(
+                args,
+                self.pi_session_keys(),
+                wire_family,
+                question,
+                images,
+                deadline,
+            )
+            .await
+            .map_err(|e| SideQuestionFailure::Failed(e.to_string()))?;
+        // INVARIANT: The counts are the model route's, summed over the copy's calls.
         crate::engine::AuxCapture::new(
             &self.event_bus,
             thread_id,
@@ -435,21 +486,20 @@ pub(crate) impl LucidosEngine {
         coding_agent: CodingAgent,
     ) -> Result<SessionCopy, SideQuestionFailure> {
         let pool = self.pool();
-        let recorded_pin = if coding_agent == CodingAgent::ClaudeCode {
-            super::lookup_pinned_cc_config_dir(pool, thread_id)
+        let recorded_pin = match coding_agent {
+            CodingAgent::ClaudeCode => super::lookup_pinned_cc_config_dir(pool, thread_id)
                 .await
                 .map_err(|e| {
                     SideQuestionFailure::Failed(format!("Could not read the thread: {e}"))
-                })?
-        } else {
-            None
+                })?,
+            CodingAgent::Codex | CodingAgent::Pi => None,
         };
         let pinned_dir = recorded_pin.as_ref().map(|pin| pin.dir.as_str());
         let session_id = match coding_agent {
             CodingAgent::ClaudeCode => {
                 super::resume::resume_sid_for_account(pool, thread_id, pinned_dir).await
             }
-            CodingAgent::Codex => {
+            CodingAgent::Codex | CodingAgent::Pi => {
                 super::resume::lookup_latest_session_id_for_agent(pool, thread_id, coding_agent)
                     .await
             }
@@ -498,6 +548,7 @@ pub(crate) impl LucidosEngine {
                         .await
                 }
                 CodingAgent::Codex => crate::core::prefs::CODING_AGENT_CODEX_PATH.read(pool).await,
+                CodingAgent::Pi => crate::core::prefs::CODING_AGENT_PI_PATH.read(pool).await,
             },
             permission_mode: crate::core::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE
                 .stored(pool)
@@ -506,6 +557,20 @@ pub(crate) impl LucidosEngine {
             sandbox,
         })
     }
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn answer_codex_side_question_for_test(
+    engine: &LucidosEngine,
+    thread_id: Uuid,
+    question: &str,
+    hashes: &[String],
+    deadline: tokio::time::Instant,
+) -> Result<String, SideQuestionFailure> {
+    engine
+        .answer_codex_side_question(thread_id, question, hashes, deadline)
+        .await
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@
   [0267](0267-frontend-preview-authenticates-through-the-gateway.md),
   [0600](0600-gateway-managed-certificates-from-tailscaled.md)
 
+- **Preview amendment**: [ADR 0828](0828-frontend-preview-through-the-gateway.md) replaces the preview port, Vite authentication and certificate handoff with a private socket behind the gateway.
+
 ## Context
 
 The packaged desktop window loaded `http://localhost:<port>`. WebKit speaks

@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import type { CodingAgent, IntelligenceLadder, LadderSurface } from '../../../api/types';
+import type { CodingAgentLadderSurface, IntelligenceLadder, LadderSurface } from '../../../api/types';
 
 const ladder = (surface: LadderSurface, flags: { customised: boolean; climbs: boolean }): IntelligenceLadder => ({
   surface,
@@ -20,7 +20,7 @@ const { getCodingAgentLadder, sortLadder } = vi.hoisted(() => ({
   getCodingAgentLadder: vi.fn(),
   sortLadder: vi.fn(async (_surface: LadderSurface) => ({ rungs: [] })),
 }));
-getCodingAgentLadder.mockImplementation(async (agent: CodingAgent) =>
+getCodingAgentLadder.mockImplementation(async (agent: CodingAgentLadderSurface) =>
   ladder(agent, agent === 'claude-code' ? { customised: true, climbs: false } : { customised: false, climbs: true }));
 
 vi.mock('../../../api/client', async (importOriginal) => ({
@@ -71,4 +71,10 @@ it('asks the engine to sort that ladder when Sort by intelligence is tapped', as
   expect(button.textContent).toBe('Sort by intelligence');
   await act(async () => { button.click(); });
   expect(sortLadder).toHaveBeenCalledExactlyOnceWith('claude-code');
+});
+
+it('shows the Pi ladder with the name from the coding-agent catalog', async () => {
+  await mount();
+  expect(getCodingAgentLadder).toHaveBeenCalledWith('pi');
+  expect(section('Pi')).toBeDefined();
 });

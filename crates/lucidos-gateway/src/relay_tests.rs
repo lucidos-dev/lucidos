@@ -202,6 +202,26 @@ fn engine(seen: Seen, held: tokio::sync::oneshot::Receiver<()>) -> axum::Router 
             }
             match req.uri().path() {
                 "/" => ([(header::CONTENT_TYPE, "text/html")], PAGE).into_response(),
+                "/api/v1/voice" | "/api/v1/threads/t/terminal/s/socket" => {
+                    let mut req = req;
+                    let upgrade = hyper::upgrade::on(&mut req);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut stream = hyper_util::rt::TokioIo::new(upgrade.await.unwrap());
+                        let mut bytes = [0; 4];
+                        if stream.read_exact(&mut bytes).await.is_ok() {
+                            stream.write_all(&bytes).await.unwrap();
+                        }
+                        let _ = stream.read(&mut bytes).await;
+                    });
+                    Response::builder()
+                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                        .header(header::CONNECTION, "upgrade")
+                        .header(header::UPGRADE, "websocket")
+                        .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                        .body(Body::empty())
+                        .unwrap()
+                }
                 "/api/v1/gz" => (
                     [
                         (header::CONTENT_TYPE, "application/json"),
@@ -289,7 +309,7 @@ async fn paired_with_engine_token(
     let (release, held) = tokio::sync::oneshot::channel();
     let engine_dir = test_engine::scratch();
     let b_dir = tempfile::tempdir().unwrap();
-    let b = GatewayState::for_tests_with(Some(b_dir.path().to_path_buf()), token, false);
+    let b = GatewayState::for_tests_with(Some(b_dir.path().to_path_buf()), token);
     b.set_route_for_test(
         "dev",
         test_engine::serve(&engine_dir, make_engine(seen.clone(), held)),
@@ -400,6 +420,132 @@ async fn body_bytes(response: Response) -> Vec<u8> {
         .await
         .unwrap()
         .to_vec()
+}
+
+#[tokio::test]
+async fn terminal_and_voice_upgrades_cross_both_gateways_and_close_on_revoke() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let p = paired().await;
+    let a = serve_https(crate::server::gateway_router(p.a.clone()));
+    let client = lucidos_local_token::client::client_builder()
+        .http1_only()
+        .build()
+        .unwrap();
+    let origin = format!("https://localhost:{}", a.port());
+    let mut sockets = Vec::new();
+    for path in ["/api/v1/voice", "/api/v1/threads/t/terminal/s/socket"] {
+        let response = client
+            .get(format!("{origin}/dev@cloud{path}?ticket=fixture"))
+            .header(header::COOKIE, p.cookie())
+            .header(header::ORIGIN, &origin)
+            .header(header::CONNECTION, "keep-alive, Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(crate::stack::HEADER_DEVICE_ID, "spoofed")
+            .header("x-forwarded-prefix", "/spoofed/")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            response.headers()["sec-websocket-accept"],
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        let mut stream = response.upgrade().await.unwrap();
+        stream.write_all(b"echo").await.unwrap();
+        let mut echoed = [0; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_exact(&mut echoed),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&echoed, b"echo");
+        sockets.push(stream);
+
+        let seen = p.last_seen().unwrap();
+        let device = namespaced_device_id(&p.pairing_id, "device-1");
+        assert!(
+            seen.starts_with(&format!(
+                "get {path}?ticket=fixture
+"
+            )),
+            "{seen}"
+        );
+        assert!(
+            seen.contains(&format!("{}: {device}", crate::stack::HEADER_DEVICE_ID)),
+            "{seen}"
+        );
+        assert!(seen.contains("x-forwarded-prefix: /dev@cloud/"), "{seen}");
+        assert!(!seen.contains("spoofed"), "{seen}");
+    }
+    let leave =
+        p.a.peer_connection()
+            .request(
+                &p.a.remote_gateways().list()[0],
+                reqwest::Method::DELETE,
+                &format!(
+                    "{GATEWAY_API_PREFIX}{}",
+                    crate::gateway_protocol::PAIRING_PATH
+                ),
+            )
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(leave.status(), StatusCode::NO_CONTENT);
+    for mut socket in sockets {
+        let mut byte = [0];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), socket.read(&mut byte))
+            .await
+            .expect("unpairing closes the relayed socket");
+        assert!(
+            matches!(read, Ok(0))
+                || read
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected a closed socket, got {read:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn b_checks_pairing_and_claim_before_forwarding_a_websocket() {
+    let p = paired().await;
+    let path = format!("{GATEWAY_API_PREFIX}{RELAY_PATH}/dev/api/v1/voice");
+    let stale = signed(
+        &claim("/dev@cloud/", 0, Some(device("device-1"))),
+        &p.credential,
+    );
+    let current = signed(
+        &claim(
+            "/dev@cloud/",
+            chrono::Utc::now().timestamp(),
+            Some(device("device-1")),
+        ),
+        &p.credential,
+    );
+    let client = lucidos_local_token::client::client_builder()
+        .http1_only()
+        .build()
+        .unwrap();
+    for (credential, headers) in [("unpaired", current), (p.credential.as_str(), stale)] {
+        let request = client.get(format!("{}{path}", p.b_address));
+        let response = crate::remote_gateways::tests::proxy_headers()
+            .apply(request)
+            .header(HEADER_GATEWAY_CREDENTIAL, credential)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(p.last_seen().is_none());
+    }
 }
 
 #[tokio::test]
@@ -615,9 +761,9 @@ async fn an_unknown_remote_gateway_is_a_404_and_reaches_nothing() {
 #[tokio::test]
 async fn an_unreachable_remote_gateway_sends_a_page_load_to_the_list() {
     let p = paired().await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("https://localhost:{}", closed.local_addr().unwrap().port());
-    drop(closed);
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = format!("https://{}", reserved.local_addr().unwrap());
     p.a.remote_gateways()
         .add(RemoteGateway {
             gateway_id: None,
@@ -802,6 +948,7 @@ async fn an_ended_pairing_records_no_relayed_user() {
         label: "laptop".into(),
         may_manage: false,
         may_control: false,
+        may_admin: false,
         remote_starts: Default::default(),
     };
     let device = AuthenticatedDevice {
@@ -1149,14 +1296,60 @@ async fn a_burst_shares_one_probe_and_a_navigation_always_probes() {
 }
 
 #[tokio::test]
+async fn a_preflight_navigation_reuses_the_binding_and_refuses_a_changed_peer() {
+    let page = &[("sec-fetch-dest", "document")];
+    for trusted in [false, true] {
+        let (p, _, changed) = counted().await;
+        p.a.remote_gateways()
+            .set_trusted_pairing("cloud", trusted)
+            .unwrap();
+        let health = p.device_get("/dev@cloud/api/v1/health", &[]).await;
+        assert_eq!(health.status(), StatusCode::OK);
+        changed.store(true, Ordering::SeqCst);
+        p.b.set_route_for_test("dev", p.b.engine_address("dev").unwrap());
+
+        let refused = p.device_get("/dev@cloud/?preflight=1", page).await;
+        assert_eq!(refused.status(), StatusCode::SEE_OTHER);
+        let location = refused.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("/~/?pick&"));
+        assert!(location.contains("binding-changed=1"));
+        assert_eq!(
+            p.device_get("/dev@cloud/?preflight=1", page).await.status(),
+            StatusCode::OK
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_plain_preflight_read_does_not_start_a_stopped_workspace() {
+    let p = paired().await;
+    p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
+        "dev".into(),
+        "Dev".into(),
+        51996,
+    ));
+    p.b.stop_workspace("dev", None).await.unwrap();
+    let response = p.device_get("/dev@cloud/api/v1/health", &[]).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers()[crate::server::WORKSPACE_STATE_HEADER],
+        crate::server::WORKSPACE_STOPPED
+    );
+    assert!(p.b.engine_address("dev").is_none());
+}
+
+#[tokio::test]
 async fn b_refuses_a_cached_verdict_once_its_engine_changes_or_stops() {
     let (p, _, changed) = counted().await;
     let path = "/dev@cloud/api/v1/threads/list";
     assert_eq!(p.device_get(path, &[]).await.status(), StatusCode::OK);
     changed.store(true, Ordering::SeqCst);
     p.b.set_route_for_test("dev", p.b.engine_address("dev").unwrap());
-    let refused = p.device_get(path, &[]).await.status();
-    assert_eq!(refused, StatusCode::UPGRADE_REQUIRED);
+    let refused = p.device_get(path, &[]).await;
+    assert_eq!(refused.status(), StatusCode::UPGRADE_REQUIRED);
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes(refused).await).unwrap();
+    assert_eq!(body["error"], "workspace_client_mismatch");
+    assert_eq!(body["binding_changed"], true);
     assert_eq!(p.device_get(path, &[]).await.status(), StatusCode::OK);
     p.b.register_for_test(crate::registry::Workspace::gateway_provisioned(
         "dev".into(),

@@ -41,6 +41,24 @@ describe('primaryPointerIsDown', () => {
     dispatch('pointerup', { isPrimary: false });
     expect(primaryPointerIsDown()).toBe(true);
   });
+
+  it('is cleared when the last touch lifts, even if pointerup never follows', () => {
+    dispatch('pointerdown');
+    dispatch('touchend', { touches: [] });
+    expect(primaryPointerIsDown()).toBe(false);
+  });
+
+  it('stays down when one finger lifts while another touch remains', () => {
+    dispatch('pointerdown');
+    dispatch('touchend', { touches: [{}] });
+    expect(primaryPointerIsDown()).toBe(true);
+  });
+
+  it('is cleared by a final touchcancel', () => {
+    dispatch('pointerdown');
+    dispatch('touchcancel', { touches: [] });
+    expect(primaryPointerIsDown()).toBe(false);
+  });
 });
 
 describe('afterPressSettles', () => {
@@ -90,5 +108,29 @@ describe('afterPressSettles', () => {
     dispatch('pointerup');
     vi.runAllTimers();
     expect(fn).toHaveBeenCalledOnce();
+  });
+
+  it('settles when the last touch lifts even without pointerup or click', () => {
+    vi.useFakeTimers();
+    const fn = vi.fn();
+    dispatch('pointerdown');
+    afterPressSettles(fn);
+    dispatch('touchend', { touches: [{}] });
+    vi.runAllTimers();
+    expect(fn).not.toHaveBeenCalled();
+    dispatch('touchend', { touches: [] });
+    vi.runAllTimers();
+    expect(fn).toHaveBeenCalledOnce();
+  });
+
+  it('settles when the page hides while a press is held', () => {
+    vi.useFakeTimers();
+    const fn = vi.fn();
+    dispatch('pointerdown');
+    afterPressSettles(fn);
+    window.dispatchEvent(new Event('pagehide'));
+    vi.runAllTimers();
+    expect(fn).toHaveBeenCalledOnce();
+    expect(primaryPointerIsDown()).toBe(false);
   });
 });

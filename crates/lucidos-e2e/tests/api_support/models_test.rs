@@ -17,6 +17,15 @@ async fn find_model(client: &reqwest::Client, api: &str, id: &str) -> Option<ser
         .cloned()
 }
 
+fn route_for<'a>(model: &'a serde_json::Value, provider: &str) -> &'a serde_json::Value {
+    model["routes"]
+        .as_array()
+        .expect("routes array")
+        .iter()
+        .find(|route| route["provider"] == provider)
+        .unwrap_or_else(|| panic!("{} must have a {provider} route", model["id"]))
+}
+
 async fn delete_model(client: &reqwest::Client, api: &str, id: &str) {
     client
         .delete(format!("{}/api/v1/models", api))
@@ -103,64 +112,50 @@ async fn context_window_round_trips_over_http() {
 }
 
 #[tokio::test]
-async fn every_model_declares_the_reasoning_tiers_its_provider_supports() {
+async fn seeded_model_routes_declare_their_supported_reasoning_tiers() {
     let client = user_client().await;
     let api = base_url();
+    let all_tiers = &["none", "low", "medium", "high", "xhigh", "max"];
+    let low_to_max = &["low", "medium", "high", "xhigh", "max"];
+    let none_to_high = &["none", "low", "medium", "high"];
 
-    for (id, expected) in [
-        (
-            "claude-opus-5",
-            vec!["none", "low", "medium", "high", "xhigh", "max"],
-        ),
-        (
-            "claude-haiku-5-5",
-            vec!["none", "low", "medium", "high", "xhigh", "max"],
-        ),
-        (
-            "claude-fable-5-1",
-            vec!["low", "medium", "high", "xhigh", "max"],
-        ),
-        (
-            "claude-opus-5-5",
-            vec!["low", "medium", "high", "xhigh", "max"],
-        ),
-        (
-            "claude-sonnet-5-5",
-            vec!["low", "medium", "high", "xhigh", "max"],
-        ),
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("claude-opus-5", "vertex", all_tiers),
+        ("claude-haiku-5-5", "vertex", all_tiers),
+        ("claude-fable-5-1", "anthropic", low_to_max),
+        ("claude-opus-5-5", "vertex", low_to_max),
+        ("claude-opus-5-5", "github-copilot", low_to_max),
+        ("claude-sonnet-5-5", "vertex", low_to_max),
+        ("claude-sonnet-5-5", "github-copilot", low_to_max),
         (
             "claude-sonnet-4-6",
-            vec!["none", "low", "medium", "high", "max"],
+            "vertex",
+            &["none", "low", "medium", "high", "max"],
         ),
+        ("gemini-3-flash-preview", "vertex", none_to_high),
+        ("gemini-3.8-flash", "vertex", &["low", "medium", "high"]),
+        ("gpt-5.6-sol", "chatgpt-plan", all_tiers),
+        ("gpt-6-astra", "chatgpt-plan", all_tiers),
         (
-            "gemini-3-flash-preview",
-            vec!["none", "low", "medium", "high"],
+            "gpt-5.5",
+            "chatgpt-plan",
+            &["none", "low", "medium", "high", "xhigh"],
         ),
-        ("gemini-3.8-flash", vec!["low", "medium", "high"]),
-        (
-            "gpt-5.6-sol",
-            vec!["none", "low", "medium", "high", "xhigh", "max"],
-        ),
-        (
-            "gpt-6-astra",
-            vec!["none", "low", "medium", "high", "xhigh", "max"],
-        ),
-        ("gpt-5.5", vec!["none", "low", "medium", "high", "xhigh"]),
-        ("z-ai/glm-5.2", vec!["none", "low", "medium", "high"]),
-        ("grok-4.6", vec!["none", "low", "medium", "high"]),
-        ("x-preview-f-free", vec!["low", "high", "max"]),
-        ("laguna-s-2.1-free", vec!["none", "low", "medium", "high"]),
-    ] {
+        ("z-ai/glm-5.2", "openrouter", none_to_high),
+        ("grok-4.6", "xai", none_to_high),
+        ("grok-4.6", "github-copilot", none_to_high),
+        ("x-preview-f-free", "opencode-free", &["low", "high", "max"]),
+        ("laguna-s-2.1-free", "opencode-free", none_to_high),
+    ];
+    for &(id, provider, expected) in cases {
         let m = find_model(&client, &api, id)
             .await
             .unwrap_or_else(|| panic!("{id} must be seeded in the e2e workspace"));
-        let tiers: Vec<&str> = m["routes"][0]["reasoning_efforts"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{id} must carry reasoning_efforts on its route"))
-            .iter()
-            .map(|v| v.as_str().expect("tier is a string"))
-            .collect();
-        assert_eq!(tiers, expected, "{id}");
+        assert_eq!(
+            route_for(&m, provider)["reasoning_efforts"],
+            json!(expected),
+            "{id} via {provider}"
+        );
     }
 }
 
@@ -207,18 +202,19 @@ async fn seeded_grok_models_report_xai_and_their_declared_windows() {
     let client = user_client().await;
     let api = base_url();
 
-    for (id, window) in [
-        ("grok-4.6", 500_000),
-        ("grok-4.5", 500_000),
-        ("grok-4.20", 2_000_000),
-        ("grok-4.3", 1_000_000),
+    for (id, window, primary) in [
+        ("grok-4.6", 500_000, "github-copilot"),
+        ("grok-4.5", 500_000, "github-copilot"),
+        ("grok-4.20", 2_000_000, "xai"),
+        ("grok-4.3", 1_000_000, "xai"),
     ] {
         let m = find_model(&client, &api, id)
             .await
             .unwrap_or_else(|| panic!("{id} must be seeded in the e2e workspace"));
-        assert_eq!(m["routes"][0]["provider"], "xai", "{id}");
+        assert_eq!(m["routes"][0]["provider"], primary, "{id}");
         assert_eq!(m["source"], "builtin", "{id}");
         assert_eq!(m["routes"][0]["context_window"], window, "{id}");
+        assert_eq!(route_for(&m, "xai")["context_window"], window, "{id}");
     }
 }
 
@@ -251,7 +247,7 @@ async fn a_bare_xai_grok_and_an_openrouter_grok_coexist() {
     let via_openrouter = find_model(&client, &api, prefixed)
         .await
         .expect("the prefixed id must list as its own row");
-    assert_eq!(bare["routes"][0]["provider"], "xai");
+    route_for(&bare, "xai");
     assert_eq!(via_openrouter["routes"][0]["provider"], "openrouter");
 
     delete_model(&client, &api, prefixed).await;

@@ -152,6 +152,7 @@ pub enum CacheKeepAliveStatus {
 pub enum CacheKeepAliveNotKeptReason {
     /// A Codex thread, which is never beaten.
     Codex,
+    Pi,
     /// The `cache_keep_alive_mode` preference is `off`.
     Off,
     /// Every working child is `no-wake`, so no finish would read the cache.
@@ -234,6 +235,7 @@ impl CacheKeepAliveStatus {
             Self::NotKept {
                 reason:
                     CacheKeepAliveNotKeptReason::Codex
+                    | CacheKeepAliveNotKeptReason::Pi
                     | CacheKeepAliveNotKeptReason::Off
                     | CacheKeepAliveNotKeptReason::NothingPending
                     | CacheKeepAliveNotKeptReason::UnattendedTrigger,

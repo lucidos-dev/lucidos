@@ -1,6 +1,7 @@
 import { apiUrl, dataMountUrl, getBaseUrl, request, requestText, requestVoid } from './_fetch';
 import { assertArray } from './_validate';
 import { capabilityCarrier } from './frameCapability';
+import { DATA_MUTATION_RESPONSE_DEADLINE_MS } from './generated/engine-constants';
 import { parseAppId } from './scroll';
 
 export interface WriteResult {
@@ -31,13 +32,13 @@ export const data = {
       method: 'PUT',
       headers: { 'Content-Type': 'text/plain' },
       body: content,
-    });
+    }, DATA_MUTATION_RESPONSE_DEADLINE_MS);
   },
 
   delete(path: string): Promise<void> {
     return requestVoid('/data/' + encodePathSegments(path), {
       method: 'DELETE',
-    });
+    }, DATA_MUTATION_RESPONSE_DEADLINE_MS);
   },
 
   list(pattern?: string): Promise<string[]> {

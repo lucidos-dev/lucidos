@@ -68,12 +68,10 @@ pub fn err_no_lucidos_source() -> FolderResolutionError {
      claim you can change Lucidos itself here, and do not tell the user to Apply \
      or restart for such a change. What DOES work: `folder=\"data/apps/<id>\"` to \
      edit an installed app, or `folder=<repo name>` for a repository registered \
-     via `manage_repositories`. Changing Lucidos itself requires an engine \
-     running from a Lucidos source checkout (a dev build). That is another \
-     install, which `run_coding_agent(workspace=…)` cannot reach. If the user \
-     has such a workspace, route the work there with `run_bash`: `lucidos \
-     spawn-thread --to <absolute workspace path> --coding-agent \
-     claude-code|codex --message '<task>'`. This refusal does not block it."
+     via `manage_repositories`. To edit Lucidos, find a known source workspace \
+     and its pairing in knowhow or the outgoing list from `lucidos workspaces targets`. \
+     Use `run_coding_agent(workspace=\"<workspace>@<pairing>\", relation=\"top\", \
+     coding_agent=..., model=...)` with the user's picks."
         .into()
 }
 
@@ -587,7 +585,11 @@ mod tests {
         );
         assert!(
             msg.contains("ON THIS INSTALL")
-                && msg.contains("lucidos spawn-thread --to <absolute workspace path>"),
+                && msg.contains(
+                    r#"run_coding_agent(workspace="<workspace>@<pairing>", relation="top","#
+                )
+                && msg.contains("coding_agent=..., model=...")
+                && msg.contains("lucidos workspaces targets"),
             "refusal must scope itself and name the route to another install: {msg}"
         );
     }

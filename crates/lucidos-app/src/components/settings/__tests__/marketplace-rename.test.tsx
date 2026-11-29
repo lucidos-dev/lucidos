@@ -100,6 +100,18 @@ describe('renaming a marketplace', () => {
     expect(mockAddPluginMarketplace).toHaveBeenCalledWith(SOURCE, 'Example marketplace');
   });
 
+  it('focuses the already mounted field within the rename click', async () => {
+    const field = nameField();
+    expect(field.tabIndex).toBe(-1);
+    expect(field.getAttribute('aria-hidden')).toBe('true');
+    renameButton().click();
+    expect(document.activeElement).toBe(field);
+    await settle();
+    expect(nameField()).toBe(field);
+    expect(field.tabIndex).toBe(0);
+    expect(field.getAttribute('aria-hidden')).toBe('false');
+  });
+
   it('offers no field for the URL, which is read-only text', () => {
     expect(row().querySelectorAll('input')).toHaveLength(1);
     expect(row().querySelector('code.app-store-source-value')?.textContent).toBe(SOURCE);

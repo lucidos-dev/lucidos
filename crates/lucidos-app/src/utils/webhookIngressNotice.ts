@@ -4,6 +4,8 @@ import { formatDurationPhrase } from './formatTime';
 
 export const FAMILY_LABEL: Record<WebhookIngressFamily, string> = { ipv4: 'IPv4', ipv6: 'IPv6' };
 
+export const UNVERIFIED_INGRESS_NOTICE = 'Public webhook ingress is unverified';
+
 const PROBE_INTERVAL = 'every 15 minutes';
 
 export function ingressFamiliesPhrase(families: WebhookIngressFamily[]): string {

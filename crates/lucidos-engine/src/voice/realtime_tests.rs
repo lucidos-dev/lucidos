@@ -19,8 +19,6 @@ fn speaking(preference: &str) -> SessionOpening {
     }
 }
 
-/// One named transcriber, told one language. The pair the language key branches
-/// on, so both halves have to vary together.
 fn transcribing(model: &str, preference: &str) -> SessionOpening {
     SessionOpening {
         transcriber: model.to_string(),
@@ -33,17 +31,12 @@ fn transcription_of(opening: &SessionOpening) -> serde_json::Value {
     session_update(opening)["session"]["audio"]["input"]["transcription"].clone()
 }
 
-/// The defect this fixed. Left to guess, the transcriber picks a language per
-/// utterance, and a Bokmål phrase came back as Nynorsk.
 #[test]
 fn a_resolved_language_pins_the_transcriber() {
     assert_eq!(transcription_of(&speaking("Norwegian"))["language"], "no");
     assert_eq!(transcription_of(&speaking("Nynorsk"))["language"], "nn");
 }
 
-/// The second model in the loop reaches the wire. Before this it was a const,
-/// so a workspace could name a transcriber and still be transcribed by the old
-/// one.
 #[test]
 fn the_configured_transcriber_is_the_one_asked_for() {
     let picked = SessionOpening {
@@ -53,8 +46,6 @@ fn the_configured_transcriber_is_the_one_asked_for() {
     assert_eq!(transcription_of(&picked)["model"], "gpt-live-transcribe");
 }
 
-/// An opening that names none still transcribes. A mute call is the worse
-/// outcome, and a blank row is a cleared field rather than a choice.
 #[test]
 fn an_unnamed_transcriber_falls_back_rather_than_going_mute() {
     for blank in ["", "   "] {
@@ -69,8 +60,6 @@ fn an_unnamed_transcriber_falls_back_rather_than_going_mute() {
     }
 }
 
-/// A name nobody can map, and an unset preference, both leave the payload as
-/// it was. A typo in Settings must not break a call.
 #[test]
 fn an_unresolved_language_leaves_the_transcriber_alone() {
     let untouched = transcription_of(&opening());
@@ -78,9 +67,6 @@ fn an_unresolved_language_leaves_the_transcriber_alone() {
     assert_eq!(transcription_of(&speaking("Klingon")), untouched);
 }
 
-/// The current transcribers spell the same pin as an array, which OpenAI
-/// documents for both. The default is one of them, so every call that names a
-/// language takes this branch.
 #[test]
 fn the_current_transcribers_take_their_language_as_an_array() {
     for model in ["gpt-live-transcribe", "gpt-transcribe"] {
@@ -92,8 +78,6 @@ fn the_current_transcribers_take_their_language_as_an_array() {
         .contains(&crate::core::prefs::MODEL_VOICE_TRANSCRIBER.default_text()));
 }
 
-/// Every other model keeps the singular key, unchanged. The provider refuses a
-/// payload holding both, so neither branch may write the other one's key.
 #[test]
 fn every_other_transcriber_keeps_the_singular_language() {
     for model in ["gpt-realtime-whisper", "some-new-transcriber"] {
@@ -103,9 +87,6 @@ fn every_other_transcriber_keeps_the_singular_language() {
     }
 }
 
-/// An unset Locale and a name nobody can map both pin nothing, whichever model
-/// transcribes. An empty array would be a language set the provider cannot
-/// satisfy, which is worse than letting it guess.
 #[test]
 fn an_unresolved_language_writes_neither_key_whichever_model_transcribes() {
     for model in ["gpt-transcribe", "gpt-realtime-whisper"] {
@@ -117,9 +98,6 @@ fn an_unresolved_language_writes_neither_key_whichever_model_transcribes() {
     }
 }
 
-/// The structural guarantee, checked on the wire. Three tools: one asks for
-/// work, one answers what is waiting, one hangs up. A fourth entry here is a
-/// talker that can act, which is the thing ADR 0149 exists to prevent.
 #[test]
 fn the_talker_is_opened_with_its_three_tools_and_no_more() {
     let payload = session_update(&opening());
@@ -144,13 +122,6 @@ fn the_talker_is_opened_with_its_three_tools_and_no_more() {
     }
 }
 
-/// One required argument each, so neither call can land saying nothing. An
-/// optional reason is an empty `WorkDelegated` row waiting to happen, and an
-/// optional choice is an answer that settles nothing.
-///
-/// The property is checked BY NAME against `required`, not just counted. Under
-/// `additionalProperties: false` a schema whose one property is named something
-/// else than the one required leaves the model nothing valid to send.
 #[test]
 fn the_asking_and_answering_tools_each_take_one_required_argument() {
     let payload = session_update(&opening());
@@ -172,8 +143,6 @@ fn the_asking_and_answering_tools_each_take_one_required_argument() {
     }
 }
 
-/// Hanging up carries nothing to record beyond the fact of it, and an argument
-/// a model must invent is one it will.
 #[test]
 fn the_hangup_tool_takes_nothing() {
     let parameters = session_update(&opening())["session"]["tools"][2]["parameters"].clone();
@@ -184,16 +153,11 @@ fn the_hangup_tool_takes_nothing() {
         .is_empty());
 }
 
-/// The talker decides, so the provider must be free to call any of them.
-/// `required` would make every turn a tool call, which is the bug that
-/// delegation replaced.
 #[test]
 fn the_talker_chooses_whether_to_call_anything() {
     assert_eq!(session_update(&opening())["session"]["tool_choice"], "auto");
 }
 
-/// The wake has to reach the engine while the talker is still speaking. This
-/// frame is what carries it; `response.done` would cost a spoken turn.
 #[test]
 fn a_finished_tool_call_delegates_before_the_turn_ends() {
     let frame = serde_json::json!({
@@ -211,8 +175,6 @@ fn a_finished_tool_call_delegates_before_the_turn_ends() {
     );
 }
 
-/// An answer carries the choice id through untouched. Nothing here reads it:
-/// the engine looks it up against what is still open.
 #[test]
 fn an_answer_carries_the_choice_the_talker_handed_back() {
     let frame = serde_json::json!({
@@ -230,7 +192,6 @@ fn an_answer_carries_the_choice_the_talker_handed_back() {
     );
 }
 
-/// A hangup carries only its own id, and that is the whole of it.
 #[test]
 fn a_hangup_carries_nothing_but_its_id() {
     let frame = serde_json::json!({
@@ -247,8 +208,6 @@ fn a_hangup_carries_nothing_but_its_id() {
     );
 }
 
-/// A reason the talker left out still delegates. The caller's question running
-/// late beats it never running, and the row says the reason was missing.
 #[test]
 fn a_delegation_with_no_reason_still_goes_through() {
     for arguments in ["{}", "{\"reason\":\"  \"}", "not json"] {
@@ -267,8 +226,6 @@ fn a_delegation_with_no_reason_still_goes_through() {
     }
 }
 
-/// An answer naming no choice is dropped, not guessed at. The whole design is
-/// that the engine never picks, and an id it invented would be a pick.
 #[test]
 fn an_answer_with_no_choice_settles_nothing() {
     for arguments in ["{}", "{\"choice\":\"  \"}", "not json"] {
@@ -282,8 +239,6 @@ fn an_answer_with_no_choice_settles_nothing() {
     }
 }
 
-/// A function call naming something else is a fourth tool appearing, and the
-/// design says there are three. It is dropped rather than routed.
 #[test]
 fn a_call_to_a_tool_the_talker_does_not_hold_is_ignored() {
     let frame = serde_json::json!({
@@ -295,8 +250,6 @@ fn a_call_to_a_tool_the_talker_does_not_hold_is_ignored() {
     assert!(map_event(&frame).is_empty());
 }
 
-/// A call with no id cannot be resolved, so it is dropped rather than left
-/// dangling in the talker's history.
 #[test]
 fn a_tool_call_with_no_id_is_dropped() {
     let frame = serde_json::json!({
@@ -307,8 +260,6 @@ fn a_tool_call_with_no_id_is_dropped() {
     assert!(map_event(&frame).is_empty());
 }
 
-/// End of turn is semantic, never a silence timer. A pause mid-thought must
-/// not read as a finished sentence.
 #[test]
 fn end_of_turn_is_decided_semantically() {
     let payload = session_update(&opening());
@@ -318,8 +269,6 @@ fn end_of_turn_is_decided_semantically() {
     );
 }
 
-/// Only the client cuts a reply (ADR 0200). Left at the provider's default,
-/// its own VAD hears the talker's echo and cancels the reply mid-sentence.
 #[test]
 fn the_provider_never_cuts_its_own_reply() {
     let payload = session_update(&opening());
@@ -329,16 +278,12 @@ fn the_provider_never_cuts_its_own_reply() {
     );
 }
 
-/// The honesty constraint reaches the session, since it is what stops a
-/// tool-less talker inventing an answer.
 #[test]
 fn the_instructions_reach_the_opening_payload() {
     let payload = session_update(&opening());
     assert_eq!(payload["session"]["instructions"], "You are Lucidos.");
 }
 
-/// The resident block is a history ITEM, not part of the instructions. That is
-/// what lets a refresh append beside it instead of rewriting it.
 #[test]
 fn the_resident_block_opens_the_history_rather_than_the_instructions() {
     let payload = session_update(&opening());
@@ -353,8 +298,6 @@ fn the_resident_block_opens_the_history_rather_than_the_instructions() {
     );
 }
 
-/// The usage split the plan requires: a total that contains the cached count,
-/// and no cache-write count, because this provider charges for none.
 #[test]
 fn a_finished_turn_reports_the_cached_and_fresh_split() {
     let done = serde_json::json!({
@@ -377,17 +320,12 @@ fn a_finished_turn_reports_the_cached_and_fresh_split() {
             assert_eq!(usage.output_tokens, 64);
             assert_eq!(usage.cache_read_tokens, 1024);
             assert_eq!(usage.cache_creation_tokens, 0);
-            // This frame carries no output detail, so it prices nothing.
-            // `a_half_reported_split_is_no_split` states why that is `None`.
             assert_eq!(usage.modality, None);
         }
         other => panic!("expected a finished turn, got {:?}", other),
     }
 }
 
-/// A full frame, as the realtime API sends one. Every count has to land, since
-/// audio bills at eight times the text input rate and a blended total cannot
-/// be priced.
 #[test]
 fn a_finished_turn_reports_the_modality_split() {
     let done = serde_json::json!({
@@ -432,8 +370,6 @@ fn a_finished_turn_reports_the_modality_split() {
     );
 }
 
-/// The three sums the breakdown promises. A consumer prices the parts and
-/// reports the totals, so a split that does not add up double-bills the turn.
 #[test]
 fn the_parts_add_up_to_the_totals() {
     let done = serde_json::json!({
@@ -465,9 +401,6 @@ fn the_parts_add_up_to_the_totals() {
     );
 }
 
-/// No detail blocks at all. The four flat counts still parse, and the
-/// breakdown is absent rather than zeroed: a struct of zeros would read as a
-/// real turn that was all cache and spoke nothing.
 #[test]
 fn a_frame_with_no_detail_reports_no_split() {
     let done = serde_json::json!({
@@ -482,12 +415,6 @@ fn a_frame_with_no_detail_reports_no_split() {
     assert_eq!(usage.modality, None);
 }
 
-/// Input detail with no output detail. The breakdown is all-or-nothing, so the
-/// input half is dropped too.
-///
-/// It is the safe direction. Half a breakdown reports zero spoken audio on a
-/// turn that spoke, and the consumer cannot tell that zero from a real one. A
-/// missing breakdown it can tell, and it falls back to the flat totals.
 #[test]
 fn a_half_reported_split_is_no_split() {
     let done = serde_json::json!({
@@ -506,9 +433,6 @@ fn a_half_reported_split_is_no_split() {
     assert_eq!(usage.modality, None);
 }
 
-/// A provider whose parts do not sum to its totals. Both are stored exactly as
-/// reported. Rescaling would invent numbers no frame carried, and it would
-/// hide the drift from whoever has to fix it.
 #[test]
 fn a_split_that_disagrees_is_stored_unrescaled() {
     let done = serde_json::json!({
@@ -556,10 +480,6 @@ fn a_finished_user_utterance_becomes_one_turn() {
     );
 }
 
-/// The caller's words while they are still saying them.
-///
-/// The provider streams these and the engine dropped every one, so the
-/// transcript pulsed until the turn ended instead of filling in.
 #[test]
 fn a_caller_partial_becomes_one_transcript_event() {
     let frame = serde_json::json!({
@@ -574,11 +494,6 @@ fn a_caller_partial_becomes_one_transcript_event() {
     );
 }
 
-/// A frame with no words carries nothing to draw, so it is dropped rather than
-/// forwarded as an empty caption.
-///
-/// An EMPTY `delta` counts as none. The client draws whatever it is sent, so
-/// one would swap the caller's pulse for a blank caption with a caret.
 #[test]
 fn a_partial_with_no_words_is_dropped() {
     let absent = serde_json::json!({
@@ -593,7 +508,6 @@ fn a_partial_with_no_words_is_dropped() {
     assert_eq!(map_event(&empty), vec![]);
 }
 
-/// A provider error must reach the caller as a failure rather than as silence.
 #[test]
 fn an_error_frame_names_what_went_wrong() {
     let frame = serde_json::json!({
@@ -608,8 +522,6 @@ fn an_error_frame_names_what_went_wrong() {
     );
 }
 
-/// A barge-in cancel that lost the race to the reply's own end keeps the call
-/// up. The provider answers it with an error frame, but the session is fine.
 #[test]
 fn a_cancel_that_found_no_reply_is_not_a_failure() {
     let frame = serde_json::json!({
@@ -626,8 +538,6 @@ fn a_cancel_that_found_no_reply_is_not_a_failure() {
     assert_eq!(map_event(&frame), vec![]);
 }
 
-/// Only that one code is spared. Any other error under the same type still
-/// ends the call, because a fatal one swallowed is worse than a loud teardown.
 #[test]
 fn another_invalid_request_error_still_ends_the_call() {
     let frame = serde_json::json!({
@@ -646,14 +556,6 @@ fn another_invalid_request_error_still_ends_the_call() {
     );
 }
 
-/// A caller starting to speak is NOT an interruption. `speech_started` fires on
-/// every utterance, including the first word of a call with nothing playing.
-/// Mapping it would report the talker cut off on every turn.
-///
-/// It is not nothing either, which is the half that changed. It says the caller
-/// opened their mouth, and that is the floor's one opener no transcriber can
-/// withhold (ADR 0211). A transcriber that streams no partials at all would
-/// otherwise drop the reply to the caller's first sentence whole.
 #[test]
 fn the_caller_starting_to_speak_is_its_own_event_and_not_an_interruption() {
     let frame = serde_json::json!({ "type": "input_audio_buffer.speech_started" });
@@ -661,8 +563,6 @@ fn the_caller_starting_to_speak_is_its_own_event_and_not_an_interruption() {
     assert!(!map_event(&frame).contains(&VoiceEvent::Interrupted));
 }
 
-/// A cancelled response IS one. It still reports the turn, because the tokens
-/// were spent whether or not anybody heard the words.
 #[test]
 fn a_cancelled_response_reports_the_interruption_and_still_bills_it() {
     let frame = serde_json::json!({
@@ -681,8 +581,6 @@ fn a_cancelled_response_reports_the_interruption_and_still_bills_it() {
     }
 }
 
-/// A failed response is not a quiet turn end. Reading it as one leaves the
-/// caller listening to silence with nothing said.
 #[test]
 fn a_failed_response_is_a_failure_rather_than_a_turn() {
     let frame = serde_json::json!({
@@ -700,8 +598,6 @@ fn a_failed_response_is_a_failure_rather_than_a_turn() {
     );
 }
 
-/// A response with no status reads as completed. A provider that stops sending
-/// the field then degrades to the ordinary turn rather than to a failure.
 #[test]
 fn a_response_with_no_status_is_an_ordinary_turn() {
     let frame = serde_json::json!({ "type": "response.done", "response": {} });
@@ -711,9 +607,6 @@ fn a_response_with_no_status_is_an_ordinary_turn() {
     ));
 }
 
-/// A realtime API narrates its own state machine, and the seam models a
-/// conversation. Most frames therefore map to nothing, and must not be
-/// forwarded as an empty event.
 #[test]
 fn a_frame_the_seam_has_no_word_for_maps_to_nothing() {
     for kind in [
@@ -727,22 +620,6 @@ fn a_frame_the_seam_has_no_word_for_maps_to_nothing() {
     }
 }
 
-/// The one test that talks to the real provider. Only it can tell us the
-/// opening payload above is still a shape the API accepts.
-///
-/// Ignored, because it needs a credential and a network. Run it deliberately:
-///
-/// ```text
-/// cargo test -p lucidos-engine --lib voice::realtime -- --ignored --nocapture
-/// ```
-///
-/// It opens a session, sends both opening payloads, and listens. A pass means
-/// the provider refused neither and held the socket open. A refusal arrives as
-/// an `error` frame within a second, and an unknown field in either payload is
-/// a refusal. No audio, so the call costs a handshake.
-///
-/// Skips itself with a printed line when no key is configured, rather than
-/// failing: a machine with no OpenAI key is not a broken one.
 #[tokio::test]
 #[ignore]
 async fn a_real_session_accepts_the_opening_payload() {
@@ -755,8 +632,6 @@ async fn a_real_session_accepts_the_opening_payload() {
         .unwrap_or_else(|_| "gpt-realtime-2.1".to_string());
     crate::log_legacy!("opening a session on {}", model);
 
-    // The default transcriber with a language pinned, so the run also asks
-    // whether the provider takes that model's `languages` array.
     let pinned = SessionOpening {
         transcriber: crate::core::prefs::MODEL_VOICE_TRANSCRIBER
             .default_text()
@@ -781,12 +656,6 @@ async fn a_real_session_accepts_the_opening_payload() {
     session.close().await;
 }
 
-/// A call with no `name` is routed by its argument rather than dropped.
-///
-/// The code this replaced treated a missing name as a delegation, because
-/// dropping the frame loses the caller's question outright. Three tools end
-/// that assumption, so the two carrying a distinguishing required argument are
-/// recovered from it instead.
 #[test]
 fn an_unnamed_call_is_recovered_from_the_argument_it_carries() {
     let delegating = serde_json::json!({
@@ -816,9 +685,6 @@ fn an_unnamed_call_is_recovered_from_the_argument_it_carries() {
     );
 }
 
-/// Hanging up is NOT recovered from an unnamed call. It takes no argument, so
-/// an empty or unreadable payload looks exactly like one. Guessing there would
-/// end a call the caller never asked to end.
 #[test]
 fn an_unnamed_call_with_nothing_readable_is_dropped_rather_than_read_as_a_hangup() {
     for arguments in ["{}", "not json", "{\"something\":\"else\"}"] {

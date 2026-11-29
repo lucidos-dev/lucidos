@@ -51,19 +51,16 @@ PY
     done
 }
 
-# Probe the engine /health endpoint for a workspace's API port. Echoes the
-# raw JSON body and returns 0 when the engine answers; returns non-zero when
-# unreachable (or no port given). This is the reachability source of truth:
-# the engine lock says which process owns the workspace, not whether it answers
-# yet. See the callers in show_workspace_status / json_workspace_status.
+# Return the health JSON on a successful probe. Health shows whether an engine
+# is serving. The engine lock identifies the process that owns the workspace.
 _engine_health_json() {
     local port="$1" out
     [ -z "$port" ] && return 1
-    if out=$(curl -sk --connect-timeout 2 --max-time 3 "https://localhost:$port/api/v1/health" 2>/dev/null); then
+    if out=$(curl -fsk --connect-timeout 2 --max-time 3 "https://localhost:$port/api/v1/health" 2>/dev/null); then
         printf '%s' "$out"
         return 0
     fi
-    if out=$(curl -s --connect-timeout 2 --max-time 3 "http://localhost:$port/api/v1/health" 2>/dev/null); then
+    if out=$(curl -fs --connect-timeout 2 --max-time 3 "http://localhost:$port/api/v1/health" 2>/dev/null); then
         printf '%s' "$out"
         return 0
     fi
@@ -125,12 +122,8 @@ show_workspace_status() {
         api_healthy="1"
     fi
 
-    # Engine status: reachability first, then the owner. Serving is what
-    # "running" means to a caller; the pid only adds detail. An engine that owns
-    # the workspace but does NOT answer gets its own line rather than a bare
-    # RUNNING, because that is a boot in progress or a wedged engine, and
-    # either way the workspace can't be opened yet. The pid is trusted only
-    # while the engine holds its lock (ADR 0438).
+    # Report a workspace as running once health succeeds. A failed probe with
+    # a held owner lock means the workspace cannot yet be opened (ADR 0438).
     local pid
     pid="$(engine_live_pid "$ws")"
     if [ -n "$api_healthy" ]; then
@@ -140,7 +133,7 @@ show_workspace_status() {
             echo "  Engine:    RUNNING (serving on $api_port; no engine holds this workspace's lock)"
         fi
     elif [ -n "$pid" ]; then
-        echo "  Engine:    NOT SERVING (PID $pid owns the workspace, no /health on ${api_port:-?})"
+        echo "  Engine:    NOT SERVING (PID $pid owns the workspace, health probe failed on ${api_port:-?})"
     else
         echo "  Engine:    STOPPED"
     fi
@@ -310,7 +303,8 @@ fi
 # The dev gateway's loopback door, and the CA its TLS comes from. The probe
 # trusts only that CA, so a squatter on the port reads as not responding.
 show_gateway_status() {
-    local port="${LUCIDOS_DEV_GATEWAY_PORT:-$DEFAULT_DEV_GATEWAY_PORT}" ca
+    local port ca
+    port="$(dev_gateway_port)"
     ca="$(loopback_ca_cert)"
     if loopback_curl -fsS -o /dev/null --connect-timeout 2 --max-time 3 \
         "$(loopback_origin "$port")/~/api/v1/health" 2>/dev/null; then

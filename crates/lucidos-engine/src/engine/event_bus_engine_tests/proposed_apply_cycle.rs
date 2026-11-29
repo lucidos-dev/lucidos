@@ -2,17 +2,6 @@ use super::*;
 use crate::core::changes::ChangeStatus;
 use crate::engine::thread_lifecycle::ThreadStatus;
 
-/// Locks in the split: `CodingAgentIdled` never makes a thread `proposed`,
-/// even when its `has_changes` payload is true. It records `unproposed` work;
-/// only a pending change, which `ChangeProposed` writes, makes it `proposed`.
-/// The production CC lifecycle ships the two together: the idle, then the
-/// engine's ChangeProposed. The projection treats them as independent writes:
-/// mid-session commits against a formal review-ready proposal.
-///
-/// Without this, drift returns: an idle payload could imply "ready for
-/// review" without the engine actually emitting the formal proposal event,
-/// and `coding_agent_requires_restart` could lag behind a fresh proposal
-/// because it was last set from a stale CodingAgentIdled.
 #[tokio::test]
 async fn coding_agent_idled_does_not_set_proposed_until_change_proposed() {
     let (pool, db_name) = setup_test_db().await;
@@ -21,7 +10,6 @@ async fn coding_agent_idled_does_not_set_proposed_until_change_proposed() {
 
     start_cc_session(&bus, thread_id, "claude-code/split", None).await;
 
-    // Step 1: CC idles with has_changes=true (mid-loop, before formal proposal).
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::CodingAgentIdled {
@@ -41,10 +29,6 @@ async fn coding_agent_idled_does_not_set_proposed_until_change_proposed() {
     .await
     .unwrap();
 
-    // Asserts the SPLIT: CodingAgentIdled alone records unproposed work (so
-    // Apply / Discard buttons don't appear), and the row stays at
-    // 'idle'. The is_external flag DOES flow through (it's a property of the
-    // session binding, not a proposal-lifecycle signal).
     let (status, is_external): (String, bool) = sqlx::query_as(
         "SELECT status, coding_agent_is_external_repo FROM thread_summaries WHERE thread_id = $1",
     )
@@ -63,14 +47,8 @@ async fn coding_agent_idled_does_not_set_proposed_until_change_proposed() {
     );
     assert!(!is_external, "is_external_repo=false in payload");
 
-    // Step 2: ChangeProposed fires — the formal "ready for review" event.
     emit_change_proposed(&bus, thread_id, "claude-code/split", true).await;
 
-    // Now the thread is proposed; status stays 'idle': a proposed change is
-    // an artifact for review, not a parked loop. The pending-review
-    // affordance surfaces via the change state (and `is_blocking` clause 3),
-    // not via status. The restart flag comes from THIS event's payload, not
-    // the prior CodingAgentIdled.
     let status: String =
         sqlx::query_scalar("SELECT status FROM thread_summaries WHERE thread_id = $1")
             .bind(thread_id)
@@ -93,11 +71,6 @@ async fn coding_agent_idled_does_not_set_proposed_until_change_proposed() {
     teardown_test_db(&db_name).await;
 }
 
-/// Persisted thread events broadcast on the bus carry the post-event projection
-/// snapshot in `EmittedEvent.aggregate`. Frontend uses this to update
-/// `thread.meta` directly instead of looking up SECTION_TRANSITIONS / STATUS_TRANSITIONS.
-/// Read-your-write semantics: the snapshot reflects the state AFTER this event's
-/// projection update, fetched inside the same transaction as the INSERT.
 #[tokio::test]
 async fn sse_thread_event_carries_aggregate() {
     let (pool, db_name) = setup_test_db().await;
@@ -107,7 +80,6 @@ async fn sse_thread_event_carries_aggregate() {
 
     start_cc_session(&bus, thread_id, "claude-code/agg-test", None).await;
 
-    // Drain the start events so we observe only the cancel.
     while rx.try_recv().is_ok() {}
 
     bus.emit(BusEvent::Thread {
@@ -140,12 +112,10 @@ async fn sse_thread_event_carries_aggregate() {
     );
     assert_eq!(agg.thread_id, thread_id.to_string());
 
-    // Verify SSE JSON serialization carries the aggregate too.
     let sse = evt.to_sse_json();
     let v: serde_json::Value = serde_json::from_str(&sse).unwrap();
     assert_eq!(v["data"]["aggregate"]["section"], "inbox");
     assert_eq!(v["data"]["aggregate"]["status"], "idle");
-    // Aggregate must NOT carry compose fields (live drafts have their own cadence).
     assert!(v["data"]["aggregate"].get("composeText").is_none());
     assert!(v["data"]["aggregate"].get("composeImages").is_none());
 
@@ -153,10 +123,6 @@ async fn sse_thread_event_carries_aggregate() {
     teardown_test_db(&db_name).await;
 }
 
-/// CodingAgentIdled with has_changes=true (followed by the synthetic
-/// ChangeProposed emitted by `emit_cc_idle`) must set
-/// the proposed change state and leave status at 'idle' — a proposed
-/// change is an artifact for review, not a parked loop (Option B).
 #[tokio::test]
 async fn claude_code_idled_with_changes_sets_proposed_keeps_idle() {
     let (pool, db_name) = setup_test_db().await;
@@ -183,10 +149,6 @@ async fn claude_code_idled_with_changes_sets_proposed_keeps_idle() {
     teardown_test_db(&db_name).await;
 }
 
-/// External repo CC threads must never get ChangeProposed. The runtime skips
-/// propose_change for external repos, so this test verifies the invariant:
-/// CodingAgentIdled(has_changes=true, is_external_repo=true) sets the flags
-/// correctly, but no changes row exists — meaning Apply/Discard won't appear.
 #[tokio::test]
 async fn external_repo_idle_with_changes_never_shows_apply_discard() {
     let (pool, db_name) = setup_test_db().await;
@@ -214,11 +176,6 @@ async fn external_repo_idle_with_changes_never_shows_apply_discard() {
     .await
     .unwrap();
 
-    // External-repo threads stay 'idle' under the split model — the runtime
-    // never emits ChangeProposed for external repos, and the change state
-    // is now ChangeProposed-driven. The is_external flag still flows from the
-    // CodingAgentIdled payload. The "no Apply/Discard buttons" guarantee comes
-    // from the absent ChangeProposed event (asserted below).
     let (status, has_changes, is_external): (String, bool, bool) = sqlx::query_as(
             "SELECT status, coding_agent_change_state = 'proposed', coding_agent_is_external_repo FROM thread_summaries WHERE thread_id = $1"
         ).bind(thread_id).fetch_one(&pool).await.unwrap();
@@ -235,9 +192,6 @@ async fn external_repo_idle_with_changes_never_shows_apply_discard() {
         "coding_agent_is_external_repo reflects the payload"
     );
 
-    // The key invariant: no ChangeProposed event should exist for external repos.
-    // The runtime skips propose_change, so no changes row is created.
-    // Without a pending change, resolve_actions returns [Archive], not [Apply, Discard].
     let change_proposed_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM events WHERE thread_id = $1 AND event_type = 'ChangeProposed'",
     )
@@ -255,9 +209,6 @@ async fn external_repo_idle_with_changes_never_shows_apply_discard() {
     teardown_test_db(&db_name).await;
 }
 
-/// Full apply cycle: idle(changes) → apply → idle(no changes) → must end idle.
-/// Simulates the exact sequence from apply_now_success: emit_change_applied then
-/// reset_worktree_and_idle. The thread must not get stuck in 'waiting'.
 #[tokio::test]
 async fn full_apply_cycle_ends_idle_not_waiting() {
     let (pool, db_name) = setup_test_db().await;
@@ -398,17 +349,6 @@ async fn full_apply_cycle_ends_idle_not_waiting() {
     teardown_test_db(&db_name).await;
 }
 
-/// Regression: a `ChangeApplied` emitted with `actor: Some(MessageOrigin::Device)`
-/// must persist that actor verbatim into the events table. The frontend reads
-/// `payload->'actor'` to render the chip ("You" / the device's name). When the
-/// stored payload is missing the actor or has it as `null`, the
-/// `actorInitiator` fallback in `thread-events.ts` collapses to "Lucidos
-/// Engine", which is the user-visible bug behind Task 4 of the
-/// mode-driven-actor-chip plan. This test pins the lower-level contract that
-/// the EventBus persistence pipeline preserves the actor field, so that when
-/// the call sites in `apply_change` / `end_stale_waiting_session` /
-/// `spawn_hardening_session` are correctly wired, the user actor reaches the
-/// frontend.
 #[tokio::test]
 async fn change_applied_persists_device_actor_in_payload() {
     let (pool, db_name) = setup_test_db().await;
@@ -472,9 +412,6 @@ async fn change_applied_persists_device_actor_in_payload() {
     teardown_test_db(&db_name).await;
 }
 
-/// Two engines on one database each hold their own apply claims, so the claim
-/// cannot stop both from applying one change. The database refuses the second
-/// `ChangeApplied` (ADR 0442).
 #[tokio::test]
 async fn the_database_refuses_a_second_change_applied_for_one_change() {
     let (pool, db_name) = setup_test_db().await;
@@ -514,13 +451,6 @@ async fn the_database_refuses_a_second_change_applied_for_one_change() {
     teardown_test_db(&db_name).await;
 }
 
-/// Tier 3 slow-path regression: when `apply_change` hands the merge off to a
-/// fresh Claude Code subprocess, the user's actor is parked in `pending_apply_actors`
-/// keyed by `change_id`. The cleanup in `agent_session::run_session` takes it
-/// back out and stamps it on the resulting `ChangeApplied`. This test exercises
-/// the stash → take → emit chain end-to-end (DB roundtrip), without spawning
-/// CC, and asserts the persisted event carries the device — guarding against
-/// any regression that drops the actor across the async gap.
 #[tokio::test]
 async fn slow_path_change_applied_carries_stashed_apply_actor() {
     use crate::engine::pending_apply_actors::PendingApplyActors;
@@ -535,10 +465,8 @@ async fn slow_path_change_applied_carries_stashed_apply_actor() {
         device_id: "iphone-slow-path".into(),
     };
 
-    // Apply call site stashes the actor by change_id before spawning CC for the merge.
     stash.stash(change_id, device.clone());
 
-    // Cleanup site (post-merge) takes it back out and stamps it on ChangeApplied.
     let recovered = stash.take(change_id);
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -583,8 +511,6 @@ async fn slow_path_change_applied_carries_stashed_apply_actor() {
         Some("iphone-slow-path"),
     );
 
-    // Take is one-shot: a second cleanup pass (e.g. retried apply) sees None
-    // and falls back to the engine attribution rather than double-stamping.
     assert!(
         stash.take(change_id).is_none(),
         "stash entry must be consumed after first take"
@@ -594,33 +520,14 @@ async fn slow_path_change_applied_carries_stashed_apply_actor() {
     teardown_test_db(&db_name).await;
 }
 
-/// Propose-time reconcile (Invariants 1 & 2) at the projection level.
-///
-/// A coding-agent thread had a pending change on branch A (a merge-conflict
-/// re-run left it orphaned). When `propose_change` proposes on a NEW branch B,
-/// it enforces "≤1 pending change per thread" by discarding A's pending change
-/// BEFORE emitting the new `ChangeProposed`. This models that exact sequence and
-/// locks the two guarantees:
-///   1. Only branch B's change is left pending — the orphan is gone, so the
-///      frontend's `hasPendingChanges` no longer suppresses Archive.
-///   2. the thread is proposed afterwards, because branch B's change
-///      is still pending and the flag follows the pending rows.
-///
-/// This is the exact stuck state from thread `a4d52fd0` — two pending change
-/// rows across branches, one applied, one orphaned pending — reduced to its
-/// projection contract. See
-/// docs/plans/2026-07-01-orphaned-pending-change-blocks-archive.md.
 #[tokio::test]
 async fn propose_time_reconcile_keeps_single_pending_and_proposed_flag() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _cb) = EventBus::new(pool.clone());
     let thread_id = Uuid::new_v4();
 
-    // Old branch A: a pending change (the orphan-to-be).
     let change_a = seed_pending_change(&bus, thread_id, "claude-code/old-A").await;
 
-    // New branch B proposal. `propose_change` reconciles FIRST — (a) discard the
-    // stale other-branch change …
     bus.emit(BusEvent::Thread {
         thread_id,
         event: ThreadEvent::ChangeDiscarded {
@@ -632,7 +539,6 @@ async fn propose_time_reconcile_keeps_single_pending_and_proposed_flag() {
     })
     .await
     .unwrap();
-    // … (b) THEN emit the new branch's ChangeProposed.
     let change_b = Uuid::new_v4();
     bus.emit(BusEvent::Thread {
         thread_id,
@@ -657,7 +563,6 @@ async fn propose_time_reconcile_keeps_single_pending_and_proposed_flag() {
     .await
     .unwrap();
 
-    // Invariant 1: exactly one pending change, on the new branch.
     let pending: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT id, branch_name FROM changes WHERE thread_id = $1 AND status = 'pending' \
          ORDER BY created_at",
@@ -678,7 +583,6 @@ async fn propose_time_reconcile_keeps_single_pending_and_proposed_flag() {
     );
     assert_eq!(pending[0].1, "claude-code/new-B");
 
-    // The orphan is discarded (not lingering as pending).
     let a_status: ChangeStatus = sqlx::query_scalar("SELECT status FROM changes WHERE id = $1")
         .bind(change_a)
         .fetch_one(&pool)
@@ -690,7 +594,6 @@ async fn propose_time_reconcile_keeps_single_pending_and_proposed_flag() {
         "the stale branch-A change must be discarded"
     );
 
-    // Invariant 2: the proposed state reflects the NEW change (discard-before-propose).
     let proposed: bool = sqlx::query_scalar(
         "SELECT coding_agent_change_state = 'proposed' FROM thread_summaries WHERE thread_id = $1",
     )
@@ -708,14 +611,6 @@ async fn propose_time_reconcile_keeps_single_pending_and_proposed_flag() {
     teardown_test_db(&db_name).await;
 }
 
-/// Source-order guard for the propose-time reconcile ORDERING (Invariant 2).
-///
-/// `propose_change` cannot be exercised through a live `LucidosEngine` (nothing
-/// in the crate builds one outside `main.rs`), so — as with the merge-helper
-/// signature test — we pin the load-bearing property structurally: the sibling
-/// reconcile call must appear BEFORE the `ChangeProposed` emit. If a refactor
-/// reorders them, `ChangeDiscarded`'s `ClearAll` would wipe the change state
-/// the proposal just set, and the Diff button with it.
 #[test]
 fn propose_change_reconciles_stale_branches_before_change_proposed_emit() {
     let src = include_str!("../change_ops/propose.rs");
@@ -733,17 +628,6 @@ fn propose_change_reconciles_stale_branches_before_change_proposed_emit() {
     );
 }
 
-/// Guard where the apply-time net (`discard_orphaned_pending_siblings`) lives.
-///
-/// It belongs inside `apply_change` — gated on a real `ApplyStatus::Applied`
-/// transition — so every caller (HTTP handler, the no-live `apply_now` fast /
-/// stale paths, the Apply-All driver, the post-hardening re-entry) reconciles
-/// uniformly and correctly. It must ALSO live in `apply_now_success` (the live
-/// in-place merge path bypasses `apply_change`). It must NOT be scattered into
-/// the HTTP handler (an ungated call there discarded a newer sibling on a `Noop`
-/// re-apply — data loss) and must NOT be wired into the shared
-/// `emit_change_applied` (the external-repo archive loop calls that per pending
-/// change, so reconciling there would double-terminate siblings).
 #[test]
 fn apply_time_reconcile_lives_in_apply_change_gated_not_in_handler_or_emitter() {
     let apply = include_str!("../change_ops/apply.rs");
@@ -775,22 +659,6 @@ fn apply_time_reconcile_lives_in_apply_change_gated_not_in_handler_or_emitter() 
     );
 }
 
-/// Guard where the apply-time dev refresh (background engine rebuild /
-/// served-`dist` re-snapshot) lives.
-///
-/// The mirror image of the reconcile guard above: this one must live in EXACTLY
-/// ONE place — hanging off the shared `emit_change_applied`, the single emit
-/// every merge path performs exactly once. It used to sit on the `apply_change`
-/// wrapper instead, which three merge paths bypass (`apply_now_success` for the
-/// live in-place merge, the async in-place conflict recovery, and the Tier-2/3
-/// conflict-resolution cleanup in `run_session/completion.rs`) — so an
-/// engine-affecting Apply from a live coding-agent session merged with no
-/// rebuild started, no building spinner, and a "Switch to new version" offering
-/// a binary older than the merge.
-///
-/// One site keeps one decision. A second rebuild site only joins the build in
-/// flight (ADR 0412). A second re-snapshot site still supersedes the refresh
-/// in flight, and waits out the build-watch again.
 #[test]
 fn apply_time_dev_refresh_lives_only_on_the_shared_change_applied_emit() {
     let emitters = include_str!("../change_ops_emitters.rs");
@@ -829,9 +697,6 @@ fn apply_time_dev_refresh_lives_only_on_the_shared_change_applied_emit() {
     }
 }
 
-/// Guard that the post-apply dev refresh runs only for a `ChangeApplied` that
-/// persisted. `emit_or_log` throws the outcome away, so emitting through it and
-/// refreshing unconditionally would start a rebuild for an event that failed.
 #[test]
 fn post_apply_refresh_runs_only_for_the_accepted_change_applied() {
     let emitters = include_str!("../change_ops_emitters.rs");
@@ -856,15 +721,6 @@ fn post_apply_refresh_runs_only_for_the_accepted_change_applied() {
     );
 }
 
-/// Guard that every merge path clears the applied branch's harden and plan
-/// markers, from one place.
-///
-/// The branch outlives the apply, and a stale harden marker still counts as
-/// hardened. Without the clear, the thread's NEXT change rides the old plan
-/// approval and `/harden` run (ADR 0249). Gated on the accepted emit, so a
-/// failed emit cannot wipe a marker recorded for newer work. The live
-/// half is the API e2e test
-/// `a_parents_commits_after_an_apply_come_back_as_a_new_change`.
 #[test]
 fn every_apply_clears_the_branch_gate_markers_from_the_shared_emit() {
     let emitters = include_str!("../change_ops_emitters.rs");
@@ -902,14 +758,6 @@ fn every_apply_clears_the_branch_gate_markers_from_the_shared_emit() {
     }
 }
 
-/// Guard that `discard_change` feeds the Apply-All driver a terminal signal.
-///
-/// When the sibling reconcile (or a concurrent user discard) drops a change that
-/// is a live Apply-All batch member, the driver must be told so the batch
-/// advances. Otherwise it spawns `apply_change` on the now-`discarded` row, which
-/// returns `Err` with no terminal event — the batch never completes and the
-/// "Applying changes…" toast sticks forever. Symmetric to `emit_change_applied`'s
-/// `notify_apply_all(Applied …)` (a no-op for non-members).
 #[test]
 fn discard_change_notifies_apply_all_driver_so_batch_advances() {
     let discard = include_str!("../change_ops/discard.rs");
@@ -921,10 +769,6 @@ fn discard_change_notifies_apply_all_driver_so_batch_advances() {
 }
 
 mod guard_tests {
-    /// `ChangeApplied` is built in one place, the emitter that takes the change's
-    /// `ApplyClaim`. Every apply claims before it reads the row. So a second
-    /// `ChangeApplied` for one change cannot happen, and the bus needs no filter
-    /// for it (ADR 0442). A second construction site would bypass the claim.
     #[test]
     fn change_applied_is_built_only_by_the_claim_holding_emitter() {
         let builders: Vec<String> = crate::test_support::source_scan::production_sources()

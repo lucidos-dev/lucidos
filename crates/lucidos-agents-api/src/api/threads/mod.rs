@@ -45,8 +45,6 @@ pub(super) use list::{
     read_filter_facets,
 };
 pub(super) use search::search_threads;
-#[cfg(test)]
-pub(crate) use submit_draft::tests::verify_submit_draft_transports;
 
 fn parse_thread_id(raw: &str) -> Result<Uuid, (StatusCode, String)> {
     Uuid::parse_str(raw).map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid thread_id: {e}")))
@@ -180,6 +178,10 @@ pub(super) fn router() -> Router<super::AppState> {
             post(actions::cancel_thread_event_waits_for_agent),
         )
         .route(
+            "/threads/:thread_id/event-waits/:wait_id/pending-cards",
+            get(actions::pending_thread_event_wait_cards),
+        )
+        .route(
             "/threads/:thread_id/event-waits/:wait_id/cancel",
             post(actions::cancel_thread_event_wait),
         )
@@ -236,6 +238,7 @@ pub(super) fn router() -> Router<super::AppState> {
             "/threads/:thread_id/cache-warmth",
             get(cache_warmth::get_cache_warmth),
         )
+        .route("/threads/liveness", get(liveness::get_liveness_batch))
         .route("/threads/:thread_id/liveness", get(liveness::get_liveness))
         .route(
             "/threads/:thread_id/context-ceiling",
@@ -304,6 +307,9 @@ pub(super) fn router() -> Router<super::AppState> {
         )
         .route("/threads/:id/blobs", post(super::blobs::post_blob))
 }
+
+#[cfg(test)]
+pub(crate) use submit_draft::tests::verify_submit_draft_transports;
 
 #[cfg(test)]
 #[path = "tests.rs"]

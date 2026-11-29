@@ -178,6 +178,7 @@ async fn raise(
             multi_select: false,
             owner_approval: None,
             permission_request: Some(request),
+            hook_input: None,
         },
         meta: EventMeta {
             channel: Some(channel),

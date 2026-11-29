@@ -11,6 +11,8 @@ survived. Close to Menu Bar already retained every app window (ADR 0141).
 
 ## Decision
 
+See [ADR 0816](0816-dismissed-windows-leave-the-arrangement.md) for how individual closes leave the arrangement.
+
 An ordinary packaged close hides any top-level Lucidos app window and retains
 its page. Individual close and Close to Menu Bar share the hide operation,
 including per-window inactive presence and watchdog hide intent.

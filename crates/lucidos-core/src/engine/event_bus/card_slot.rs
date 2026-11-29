@@ -27,6 +27,10 @@ pub(super) fn prompt_request_id(event: &ThreadEvent) -> Option<&str> {
     }
 }
 
+pub(super) fn can_open_card(event: &ThreadEvent) -> bool {
+    matches!(event, ThreadEvent::UserQuestionAsked { .. }) || prompt_request_id(event).is_some()
+}
+
 pub fn prompt_resolution_id(event: &ThreadEvent) -> Option<&str> {
     match event {
         ThreadEvent::CodingAgentPermissionResolved { request_id, .. }
@@ -115,4 +119,52 @@ async fn card_event_exists(
     .bind(tool_use_id)
     .fetch_one(conn)
     .await
+}
+
+/// First persisted post for this logical card. The caller holds the source
+/// thread append lock. A retry can retain its existing source-event behavior
+/// while the opening keeps the first post's identity.
+pub(super) async fn first_opening(
+    tx: &mut PgConnection,
+    thread_id: Uuid,
+    event_id: Uuid,
+    event: &ThreadEvent,
+    resolved_in_batch: &[String],
+) -> Result<Option<super::SubThreadCardKind>, sqlx::Error> {
+    use super::SubThreadCardKind::{PermissionRequest, Question};
+
+    let (key, id, kind) = match event {
+        ThreadEvent::UserQuestionAsked {
+            tool_use_id,
+            permission_request,
+            ..
+        } => (
+            "tool_use_id",
+            tool_use_id.as_str(),
+            if permission_request.is_some() {
+                PermissionRequest
+            } else {
+                Question
+            },
+        ),
+        _ => {
+            let Some(id) =
+                prompt_request_id(event).filter(|id| !resolved_in_batch.iter().any(|r| r == id))
+            else {
+                return Ok(None);
+            };
+            ("request_id", id, PermissionRequest)
+        }
+    };
+    let first: Uuid = sqlx::query_scalar(
+        "SELECT id FROM events WHERE aggregate = 'thread' AND aggregate_id = $1
+         AND event_type = $2 AND payload->>$3 = $4 ORDER BY sequence LIMIT 1",
+    )
+    .bind(thread_id.to_string())
+    .bind(event.event_type())
+    .bind(key)
+    .bind(id)
+    .fetch_one(tx)
+    .await?;
+    Ok((first == event_id).then_some(kind))
 }

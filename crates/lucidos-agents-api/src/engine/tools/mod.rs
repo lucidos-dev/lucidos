@@ -795,7 +795,7 @@ pub(crate) impl LucidosEngine {
         }
     }
 
-    /// LLM tool: archive the calling thread or one of its direct children
+    /// LLM tool: archive the calling thread or another thread it has authority over
     /// (ADR 0310). The caller is `execute_tool`'s ambient thread, as for
     /// detach, so the model picks the target but never who it is.
     async fn execute_archive_thread(
@@ -803,33 +803,35 @@ pub(crate) impl LucidosEngine {
         args: &serde_json::Value,
         caller_thread_id: uuid::Uuid,
     ) -> ToolOutcome {
-        use crate::engine::chat::agent_archive::{AgentArchiveAck, AgentArchiveError};
+        use crate::engine::chat::agent_archive::AgentArchiveAck;
+        use crate::engine::thread_events::agent_thread_actor;
 
         let raw_id = args
             .get("thread_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                "Error: archive needs a thread_id: 'current' for this thread, or a direct \
-                 child's uuid from the threads tool's 'list' action with my_children: true."
-                    .to_string()
+                "Error: archive needs a thread_id: 'current' or a thread UUID.".to_string()
             })?;
         let target =
             crate::engine::thread_events::resolve_thread_id_arg(raw_id, Some(caller_thread_id))
                 .map_err(|e| format!("Error: {e}"))?;
 
-        match self.archive_as_agent(Some(caller_thread_id), target).await {
+        self.refuse_tool_without_authority(caller_thread_id, Some(target), Action::Archive)
+            .await?;
+        match self
+            .archive_as_agent(
+                Some(caller_thread_id),
+                target,
+                Some(agent_thread_actor(caller_thread_id)),
+            )
+            .await
+        {
             Ok(AgentArchiveAck::Requested { .. }) => Ok(
                 "This thread will be archived once this turn ends and it has settled. A new \
                  message into it before then keeps it open."
                     .to_string(),
             ),
             Ok(AgentArchiveAck::Archived(outcome)) => describe_agent_archive(target, outcome),
-            Err(
-                e @ (AgentArchiveError::NotYourThread(_) | AgentArchiveError::UnknownThread(_)),
-            ) => Err(format!(
-                "Error: {e} List your own children with the threads tool's 'list' action \
-                     and my_children: true."
-            )),
             Err(e) => Err(format!("Error: {e}")),
         }
     }
@@ -901,7 +903,7 @@ pub(crate) impl LucidosEngine {
             .list_thread_summaries(crate::core::store::ThreadSummaryFilters {
                 status,
                 sources: sources.as_deref(),
-                parent,
+                parents: parent.as_ref().map(std::slice::from_ref),
                 has_draft: bool_arg(args, "has_draft")?,
                 change_state: change_state_arg(args)?,
                 limit,
@@ -929,7 +931,7 @@ pub(crate) impl LucidosEngine {
             .count_thread_summaries(crate::core::store::ThreadSummaryFilters {
                 status,
                 sources: sources.as_deref(),
-                parent,
+                parents: parent.as_ref().map(std::slice::from_ref),
                 has_draft: bool_arg(args, "has_draft")?,
                 change_state: change_state_arg(args)?,
                 limit: 0,

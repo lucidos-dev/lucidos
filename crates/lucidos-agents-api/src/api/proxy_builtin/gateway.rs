@@ -1,17 +1,23 @@
 use super::*;
+use crate::engine::provider_host::{GatewayProxyAccess, WorkspaceProviders};
 use crate::llm::anthropic_wire::{parse_context_suffix, ANTHROPIC_BETA_1M_CONTEXT};
-use crate::llm::claude_gateway::{served_models::ServedModels, GatewayAccess, GatewayOrigin};
+use crate::llm::provider_factory::GatewayOrigin;
 use crate::proxy_auth_layer::BodyView;
 
 pub(super) async fn resolve(
     engine: &Arc<crate::engine::LucidosEngine>,
 ) -> Result<BuiltinTarget, (StatusCode, String)> {
-    resolve_for(engine.pool(), &engine.claude_gateway_access).await
+    let providers = engine.workspace_providers.as_ref();
+    resolve_for(engine.pool(), providers, |origin| {
+        providers.gateway_proxy_access(&engine.provider_context, origin)
+    })
+    .await
 }
 
 async fn resolve_for(
     pool: &sqlx::PgPool,
-    factory: &crate::llm::claude_gateway::GatewayAccessFactory,
+    providers: &dyn WorkspaceProviders,
+    access: impl FnOnce(GatewayOrigin) -> Arc<dyn GatewayProxyAccess>,
 ) -> Result<BuiltinTarget, (StatusCode, String)> {
     let url = prefs::CLAUDE_GATEWAY_URL
         .try_read(pool)
@@ -25,8 +31,8 @@ async fn resolve_for(
             )
         })?;
     let origin = GatewayOrigin::parse(&url).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-    let access = factory(origin.clone());
-    let account = crate::llm::claude_gateway::account::ClaudeGatewayAccountStore::get(pool)
+    let matching_account = providers
+        .gateway_has_matching_account(pool, &origin)
         .await
         .map_err(|e| {
             (
@@ -34,7 +40,7 @@ async fn resolve_for(
                 format!("Could not read the Claude gateway sign-in: {e}"),
             )
         })?;
-    if account.is_none_or(|account| account.issuer != origin.as_str()) {
+    if !matching_account {
         return Err(unconfigured_msg(
             "claude-gateway",
             "a matching sign-in",
@@ -46,23 +52,21 @@ async fn resolve_for(
     }
     Ok((
         origin.api_base_url(),
-        vec![Arc::new(GatewayLayer::new(origin, access))],
+        vec![Arc::new(GatewayLayer::new(origin.clone(), access(origin)))],
     ))
 }
 
 pub(super) struct GatewayLayer {
     base: String,
-    access: Arc<dyn GatewayAccess>,
-    served: ServedModels,
+    access: Arc<dyn GatewayProxyAccess>,
     bearer: tokio::sync::Mutex<Option<(String, bool)>>,
 }
 
 impl GatewayLayer {
-    pub(super) fn new(origin: GatewayOrigin, access: Arc<dyn GatewayAccess>) -> Self {
+    pub(super) fn new(origin: GatewayOrigin, access: Arc<dyn GatewayProxyAccess>) -> Self {
         Self {
             base: origin.api_base_url(),
             access,
-            served: ServedModels::new(origin),
             bearer: tokio::sync::Mutex::new(None),
         }
     }
@@ -120,10 +124,9 @@ impl AuthLayer for GatewayLayer {
         if let Some((token, true)) = kept.as_ref() {
             self.access.renew_rejected(token).await.map_err(failed)?;
         }
-        let policy = self.access.managed_settings().await.map_err(failed)?;
         let (wire_id, token) = self
-            .served
-            .wire_id(model, self.access.as_ref(), policy.as_ref())
+            .access
+            .wire_id_and_bearer(model)
             .await
             .map_err(failed)?;
         let (listed, one_million) = parse_context_suffix(&wire_id);

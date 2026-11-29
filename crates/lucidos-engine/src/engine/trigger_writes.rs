@@ -1,4 +1,4 @@
-//! The write chokepoint for trigger lifecycle events: emit, then leave the
+//! INVARIANT: The write chokepoint for trigger lifecycle events: emit, then leave the
 //! trigger registry consistent before returning.
 //!
 //! Sibling of [`crate::engine::trigger_group_writes`], which does the same for
@@ -56,18 +56,19 @@ use crate::triggers::registry::materialize_trigger_event;
 use crate::triggers::TriggerConfig;
 use uuid::Uuid;
 
-/// The payload key holding a trigger's config before an update or delete, as
-/// a created payload. Undo writes it back (ADR 0623).
 pub(crate) const PREVIOUS_KEY: &str = "previous";
 
-/// Which lifecycle event a trigger write records, and the only way to reach
-/// the matching `SystemEvent::Trigger*` constructor.
+pub const GRANTS_NEED_A_THREAD: &str = "A trigger grant card posts in the agent thread that asks \
+     for it, Home included. Ask from that thread with `folder_grants` or `program_grants` on the \
+     trigger create or update call, or with `lucidos ask-permission grant-trigger-folders` or \
+     `grant-trigger-programs`.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerWrite {
     Created,
     Updated,
     Deleted,
-    /// Pause. Distinct from an `Updated` carrying `{"paused": true}` only in
+    /// INVARIANT: Pause. Distinct from an `Updated` carrying `{"paused": true}` only in
     /// provenance; both land on the same registry field. The engine emits this
     /// one from the thread-queue overflow guard and the legacy migration; the
     /// user-facing pause and resume both go through `Updated`.
@@ -80,7 +81,6 @@ pub enum TriggerWrite {
 }
 
 impl TriggerWrite {
-    /// The event name, for logs and for the registry's own dispatch.
     pub(crate) fn event_type(self) -> &'static str {
         match self {
             Self::Created => "TriggerCreated",
@@ -121,22 +121,16 @@ impl TriggerWrite {
     }
 }
 
-/// Everything a trigger write touches: where the event goes, and the two
-/// halves of the *trigger registry* it must leave consistent. Grouped because
-/// they always travel together, and because the Thread Queue holds exactly this
-/// trio without holding a strong engine handle.
 pub struct TriggerRegistryWriter<'a> {
     pub event_bus: &'a EventBus,
     pub trigger_configs: &'a RwLock<HashMap<String, TriggerConfig>>,
     pub workspace_path: &'a Path,
-    /// Serializes emit + apply so the registry is written in the order the log
+    /// INVARIANT: Serializes emit + apply so the registry is written in the order the log
     /// records. See `LucidosEngine::trigger_write_lock` for what goes wrong
     /// without it.
     pub write_lock: &'a tokio::sync::Mutex<()>,
 }
 
-/// The exact trigger config change an owner sees and answers. Stored as the
-/// prepared request's breadth so answering never re-reads a widening history.
 #[derive(Serialize, Deserialize)]
 pub struct TriggerGrantProposal {
     trigger_id: String,
@@ -155,7 +149,6 @@ enum ProposedGrants {
 }
 
 impl TriggerGrantProposal {
-    /// Build the same card for a prepared ask and a trigger write.
     pub fn card(&self, config: &TriggerConfig, caller: Uuid, reason: Option<&str>) -> RequestCard {
         let programs: &[String] = match &self.grants {
             ProposedGrants::Programs(programs) | ProposedGrants::Named { programs, .. } => programs,
@@ -235,17 +228,12 @@ impl TriggerGrantProposal {
     }
 }
 
-/// What the owner picked on an asked-ahead trigger grant card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TriggerGrantDecision {
-    /// Always allow: the entries join the trigger's grants.
     Allow,
-    /// Always deny: the entries join the trigger's denies.
     Deny,
 }
 
-/// The update that moves `config` to `next`'s grants and denies, with the
-/// config before it for Undo.
 fn deny_payload(config: &TriggerConfig, next: &TriggerConfig) -> Value {
     serde_json::json!({
         "trigger_id": config.id,
@@ -257,7 +245,7 @@ fn deny_payload(config: &TriggerConfig, next: &TriggerConfig) -> Value {
     })
 }
 
-/// Additions named by a caller. They stay separate from the durable grant lists
+/// INVARIANT: Additions named by a caller. They stay separate from the durable grant lists
 /// until the owner approves the resulting card.
 #[derive(Default, Deserialize)]
 pub struct RequestedTriggerGrants {
@@ -332,8 +320,6 @@ fn program_pattern(program: &str) -> String {
 }
 
 impl TriggerRegistryWriter<'_> {
-    /// Build a proposal from recorded tool results or engine-raised folder
-    /// refusal cards for this trigger. The caller supplies no grant facts.
     pub async fn propose_grants(
         &self,
         config: &TriggerConfig,
@@ -349,8 +335,6 @@ impl TriggerRegistryWriter<'_> {
                 use crate::llm::tool_names::{
                     RUN_BASH, RUN_BASH_BACKGROUND, RUN_PYTHON, RUN_PYTHON_BACKGROUND,
                 };
-                // A successful result records dispatch. A call without its
-                // result, or a refusal, is only an attempt.
                 let calls: Vec<(String, Value)> = sqlx::query_as(
                     "SELECT DISTINCT call.payload->>'name', call.payload->'args'
                        FROM events run
@@ -461,7 +445,6 @@ impl TriggerRegistryWriter<'_> {
             .is_some_and(|path| named_folder(path, self.workspace_path).as_ref() == Ok(grant))
     }
 
-    /// Validate every named scope, then keep only the additions.
     pub fn propose_named_grants(
         &self,
         config: &TriggerConfig,
@@ -516,16 +499,14 @@ impl TriggerRegistryWriter<'_> {
         &self,
         thread_id: Uuid,
     ) -> Result<Option<EventChannel>, sqlx::Error> {
-        let source: Option<String> = sqlx::query_scalar(
-            "SELECT source FROM thread_summaries WHERE thread_id = $1 AND NOT is_home",
-        )
-        .bind(thread_id)
-        .fetch_optional(self.event_bus.pool())
-        .await?;
+        let source: Option<String> =
+            sqlx::query_scalar("SELECT source FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_optional(self.event_bus.pool())
+                .await?;
         Ok(source.map(|source| EventChannel::from_wire(&source).unwrap_or(EventChannel::Chat)))
     }
 
-    /// Record the owner's answer and the trigger update as one append.
     pub(crate) async fn record_grant_answer(
         &self,
         proposal: TriggerGrantProposal,
@@ -545,7 +526,7 @@ impl TriggerRegistryWriter<'_> {
             .unwrap()
             .get(&proposal.trigger_id)
             .cloned();
-        // A deny only takes power away, so a changed definition refuses only a grant.
+        // INVARIANT: A deny only takes power away, so a changed definition refuses only a grant.
         let Some(config) = config.filter(|config| {
             matches!(decision, TriggerGrantDecision::Deny)
                 || config.definition_digest() == proposal.definition_digest
@@ -606,7 +587,6 @@ impl TriggerRegistryWriter<'_> {
                         next.folder_grants.push(grant);
                     }
                 }
-                // No deny lists: the update drops any deny these grants name.
                 serde_json::json!({
                     "trigger_id": config.id, "program_grants": next.program_grants,
                     "folder_grants": next.folder_grants, PREVIOUS_KEY: config.to_created_payload(),
@@ -626,9 +606,6 @@ impl TriggerRegistryWriter<'_> {
         Ok(true)
     }
 
-    /// Record the owner's Always deny for `programs` and `folders` on one
-    /// trigger, dropping any grant they name. A deny only takes power away,
-    /// so a changed definition does not refuse it.
     pub(crate) async fn deny(
         &self,
         trigger_id: &str,
@@ -659,7 +636,6 @@ impl TriggerRegistryWriter<'_> {
         Ok(true)
     }
 
-    /// Append an owner-approved grant against the definition on the card.
     pub(crate) async fn append_program_grant(
         &self,
         trigger_id: &str,
@@ -762,7 +738,7 @@ impl TriggerRegistryWriter<'_> {
         Ok(true)
     }
 
-    /// Mint this trigger's slug and write it, both under the one guard.
+    /// INVARIANT: Mint this trigger's slug and write it, both under the one guard.
     ///
     /// The slug is the `data/triggers/<slug>/` directory segment, so two
     /// triggers must never share one. Minting it outside the lock does not
@@ -785,7 +761,7 @@ impl TriggerRegistryWriter<'_> {
             .await
     }
 
-    /// Emit a trigger lifecycle event and materialize it into the registry
+    /// INVARIANT: Emit a trigger lifecycle event and materialize it into the registry
     /// before returning, so the caller's next read observes its own write.
     ///
     /// A failed emit propagates and applies nothing. Arms no cron job: that
@@ -798,7 +774,7 @@ impl TriggerRegistryWriter<'_> {
         payload: Value,
         actor: Option<MessageOrigin>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Held across both steps: `emit` broadcasts before it returns, so an
+        // INVARIANT: Held across both steps: `emit` broadcasts before it returns, so an
         // unguarded writer can be preempted between emitting and applying,
         // and then land its older payload on top of a newer writer's.
         let _guard = self.write_lock.lock().await;
@@ -806,11 +782,6 @@ impl TriggerRegistryWriter<'_> {
             .await
     }
 
-    /// [`write`](Self::write) only when `applies` holds for the trigger's
-    /// current config, judged under the guard. `Ok(false)` when it does not.
-    ///
-    /// A create keeps the payload's slug unless another trigger now holds
-    /// it, and then mints a fresh one, so two triggers never share a slug.
     pub(crate) async fn write_if(
         &self,
         write: TriggerWrite,
@@ -842,7 +813,7 @@ impl TriggerRegistryWriter<'_> {
         Ok(true)
     }
 
-    /// Save a creation or edit and publish its grant card before the scheduler
+    /// INVARIANT: Save a creation or edit and publish its grant card before the scheduler
     /// sees the new definition. The payload never carries requested grants.
     pub async fn write_with_requested_grants(
         &self,
@@ -876,13 +847,11 @@ impl TriggerRegistryWriter<'_> {
                 _ => return Err("A trigger grant requires a create or update".into()),
             };
             if let Some(proposal) = self.propose_named_grants(&next, requested)? {
-                let caller = host.ok_or(
-                    "Request trigger grants from the thread creating or editing the trigger.",
-                )?;
+                let caller = host.ok_or(GRANTS_NEED_A_THREAD)?;
                 let channel = self
                     .grant_card_channel(caller)
                     .await?
-                    .ok_or("Request trigger grants from a work thread outside Home.")?;
+                    .ok_or(GRANTS_NEED_A_THREAD)?;
                 let (words, request) = proposal.card(&next, caller, None).into_parts();
                 let question = ThreadEvent::UserQuestionAsked {
                     tool_use_id: format!(
@@ -897,6 +866,7 @@ impl TriggerRegistryWriter<'_> {
                     multi_select: false,
                     owner_approval: None,
                     permission_request: Some(request),
+                    hook_input: None,
                 };
                 let meta = EventMeta {
                     channel: Some(channel),
@@ -951,7 +921,7 @@ impl TriggerRegistryWriter<'_> {
                     let mut next = previous.clone();
                     next.apply_update(payload);
                     if previous.unowned_edit_clears_grants(&next) {
-                        // A grant may have arrived after the caller read the
+                        // INVARIANT: A grant may have arrived after the caller read the
                         // trigger. Check again under this writer's lock.
                         TriggerConfig::clear_grants_in(payload);
                     }
@@ -973,7 +943,7 @@ impl TriggerRegistryWriter<'_> {
         );
     }
 
-    /// The caller holds the trigger write lock across emission and apply.
+    /// INVARIANT: The caller holds the trigger write lock across emission and apply.
     async fn emit_then_apply(
         &self,
         write: TriggerWrite,
@@ -988,10 +958,6 @@ impl TriggerRegistryWriter<'_> {
         Ok(())
     }
 
-    /// Fire-and-forget [`write`](Self::write). `module` is the per-call-site log
-    /// tag, e.g. `"[Triggers]"`; the event name is appended, so failures land as
-    /// `[EventBus] [Triggers] TriggerUpdated emit failed: …` and stay greppable
-    /// by module.
     pub(crate) async fn write_or_log(
         &self,
         write: TriggerWrite,
@@ -1012,7 +978,6 @@ impl TriggerRegistryWriter<'_> {
 }
 
 impl LucidosEngine {
-    /// The engine's own bus, registry and workspace as a [`TriggerRegistryWriter`].
     pub fn trigger_registry_writer(&self) -> TriggerRegistryWriter<'_> {
         TriggerRegistryWriter {
             event_bus: &self.event_bus,
@@ -1022,12 +987,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Sugar over [`TriggerRegistryWriter::write`].
-    ///
-    /// Pairs with [`emit_trigger_write_or_log`](Self::emit_trigger_write_or_log)
-    /// exactly as `EventBus::emit` pairs with `emit_or_log`: take the `Result`
-    /// when the caller can report the failure, take the logging variant when it
-    /// cannot.
     pub async fn emit_trigger_write(
         &self,
         write: TriggerWrite,
@@ -1040,7 +999,6 @@ impl LucidosEngine {
             .await
     }
 
-    /// Sugar over [`TriggerRegistryWriter::write_or_log`].
     pub async fn emit_trigger_write_or_log(
         &self,
         write: TriggerWrite,
@@ -1067,10 +1025,6 @@ mod tests {
         TriggerWrite::Disabled,
     ];
 
-    /// Every `TriggerWrite` must name an event the registry actually
-    /// materializes, or a write would persist and change nothing in memory.
-    /// The reverse does not hold: `TriggerEnabled` is materialized for replay
-    /// of old logs but nothing writes it, which is why it has no variant.
     #[test]
     fn every_write_names_an_event_the_registry_applies() {
         let named: Vec<&str> = ALL_WRITES.iter().map(|k| k.event_type()).collect();
@@ -1094,8 +1048,6 @@ mod tests {
         );
     }
 
-    /// The event a write builds must carry the id and payload it was given, and
-    /// must report the same `event_type` the registry will dispatch on.
     #[test]
     fn a_write_builds_the_event_it_names() {
         for kind in ALL_WRITES {
@@ -1181,20 +1133,6 @@ mod tests {
         teardown_test_db(&db).await;
     }
 
-    /// Two writers race on one trigger. Every write must land, and the registry
-    /// must end where the *event log* ends, not wherever the last writer to be
-    /// scheduled happened to leave it.
-    ///
-    /// **What this does and does not prove.** It asserts against the
-    /// highest-sequence event in the log rather than an expected value, so it
-    /// catches any coarse reordering (an apply moved off the write path, a
-    /// dropped write, a torn merge). It does NOT reliably reproduce the
-    /// hazard the write lock exists for: that window is the few instructions
-    /// between `emit` broadcasting and the caller applying, with no await in
-    /// between, so hitting it needs the writer's thread to be descheduled
-    /// there while the other writer completes three DB round-trips. Multi-
-    /// threaded so the window is at least open; the guarantee itself comes
-    /// from the lock holding the pair, not from this test going green.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_writes_leave_the_registry_where_the_log_ends() {
         use crate::test_support::{setup_test_db, teardown_test_db};
@@ -1232,8 +1170,6 @@ mod tests {
         .await
         .expect("create");
 
-        // Two writers, interleaved renames. Each await point is a chance for
-        // the other to slip between an emit and its apply.
         let mut handles = Vec::new();
         for writer_id in 0..2 {
             let (bus, configs, ws, write_lock) =
@@ -1286,18 +1222,10 @@ mod tests {
     mod guard_tests {
         use super::*;
 
-        /// Source-scan tripwire, in the repo's existing idiom (see
-        /// `core::announced_surfaces_tests`). A new emitter that hands a trigger
-        /// lifecycle event straight to the bus compiles cleanly and passes review.
-        /// It reintroduces the stale-read race, and nothing at the call site looks
-        /// wrong. The only reliable guard is mechanical: the constructors live
-        /// here, and nowhere else.
         #[test]
         fn only_the_chokepoint_constructs_a_trigger_lifecycle_event() {
             use crate::test_support::source_scan::production_sources;
 
-            // The subscriber has to name the variants to *destructure* them off the
-            // broadcast; it never builds one.
             const ALLOWED: [&str; 2] = ["engine/trigger_writes.rs", "scheduler/bus_subscriber.rs"];
 
             let mut offenders: Vec<String> = Vec::new();
@@ -1306,8 +1234,6 @@ mod tests {
                     continue;
                 }
                 for event in TRIGGER_LIFECYCLE_EVENTS {
-                    // `SystemEvent::TriggerX {` is construction; a match arm spells
-                    // `SystemEvent::TriggerX { .. }` and carries no field.
                     let ctor = format!("SystemEvent::{} {{", event);
                     if text.contains(&ctor) && !text.contains(&format!("{} .. }}", ctor)) {
                         offenders.push(format!("{rel}: {event}"));

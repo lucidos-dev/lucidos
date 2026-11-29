@@ -7,6 +7,7 @@
 
 use crate::auth;
 use crate::error::ApiError;
+use crate::gateway_hop::HopCaller;
 use crate::net_config;
 use crate::peers;
 use crate::release_check::ConfigWriteError;
@@ -50,8 +51,53 @@ pub fn hop_routes() -> Router<GatewayState> {
     )
 }
 
+/// The admin hop's share of this router: the gateway's own status, updates
+/// and network settings, as the Settings Gateway group shows them (design
+/// decision 3). No workspace route: those are the control hop's.
+pub fn admin_hop_routes() -> Router<GatewayState> {
+    Router::new()
+        // Gateway self-update: is a rebuilt binary waiting, and adopt it (re-exec).
+        .route("/gateway/status", get(gateway_status))
+        .route("/gateway/reload", post(gateway_reload))
+        // Ask the release check to poll now (ADR 0108). Kept off
+        // `/gateway/status`, which the picker hits every 2s and which must
+        // never wait on an outbound request.
+        .route("/gateway/check-updates", post(gateway_check_updates))
+        // Write the machine-global release-check preference. The matching READ
+        // is the `release_check` field on `/gateway/status`, so there is one
+        // place the frontend gets the whole answer.
+        .route("/release-check", put(set_release_check_config))
+        // Every Lucidos install on this machine. Kept off `/gateway/status`,
+        // because this one walks directories.
+        .route("/installs", get(list_installs))
+        // The machine-global gateway bind. The picker's Network access control
+        // writes ~/.lucidos/network.toml here.
+        .route(
+            "/network-config",
+            get(network_config).put(set_network_config),
+        )
+        // The external address (ADR 0550), stored in that same file. A save
+        // probes the address, and only "another gateway answered" refuses it.
+        .route(
+            "/external-address",
+            get(external_address).put(set_external_address),
+        )
+        // Which engine build each workspace runs, and adopt the newest on the
+        // running ones (ADR 0824). Stopped workspaces are never started.
+        .route("/engine-builds", get(engine_builds))
+        .route("/engine-builds/switch-running", post(switch_running_builds))
+        // What the gateway serves over HTTPS, and why not when it does not.
+        .route("/tls", get(tls_status))
+        // This machine's tailnet name and verified `tailscale serve` origin.
+        .route(
+            "/tailnet-status",
+            get(crate::tailnet_status::tailnet_status),
+        )
+}
+
 pub fn router() -> Router<GatewayState> {
     shared_routes()
+        .merge(admin_hop_routes())
         .route("/workspaces", get(list).post(create))
         .route("/workspace-order", put(set_workspace_order))
         .route("/cleanup", get(cleanup_review))
@@ -74,14 +120,11 @@ pub fn router() -> Router<GatewayState> {
         // reads it on its nudge and its periodic tick. That local read sums
         // what each row subscription holds. A device's own total asks engines.
         .route("/unread-total", get(unread_total))
+        .route(
+            crate::badge_events::BADGE_EVENTS_PATH,
+            get(crate::badge_events::client_stream),
+        )
         .route("/diagnostic-log", get(crate::diagnostic_log::query))
-        // Gateway self-update: is a rebuilt binary waiting, and adopt it (re-exec).
-        .route("/gateway/status", get(gateway_status))
-        .route("/gateway/reload", post(gateway_reload))
-        // Ask the release check to poll now (ADR 0108). Kept off
-        // `/gateway/status`, which the picker hits every 2s and which must
-        // never wait on an outbound request.
-        .route("/gateway/check-updates", post(gateway_check_updates))
         // The update relay (ADR 0338). The desktop client beats here, and a
         // session that cannot install asks it to.
         .route("/desktop-client/heartbeat", post(desktop_client_heartbeat))
@@ -100,31 +143,9 @@ pub fn router() -> Router<GatewayState> {
         // Is Lucidos slow, and why (ADRs 0274, 0283)? The cached answer only,
         // since every workspace window polls it.
         .route("/slowness", get(slowness_status))
-        // Every Lucidos install on this machine. Kept off `/gateway/status`
-        // for the same reason as the line above: this one walks directories.
-        .route("/installs", get(list_installs))
         // Where one named workspace lives when THIS gateway does not serve it.
         // A lookup, never a listing: see `crate::peers`.
         .route("/workspace-location", get(workspace_location))
-        // Write the machine-global release-check preference. The matching READ
-        // is the `release_check` field on `/gateway/status`, so there is one
-        // place the frontend gets the whole answer.
-        .route("/release-check", put(set_release_check_config))
-        // Machine-global network bind (the gateway's own bind + the engine
-        // inherit toggle) — the picker's Network access control writes
-        // ~/.lucidos/network.toml here.
-        .route(
-            "/network-config",
-            get(network_config).put(set_network_config),
-        )
-        // The external address (ADR 0550), stored in that same file. A save
-        // probes the address, and only "another gateway answered" refuses it.
-        .route(
-            "/external-address",
-            get(external_address).put(set_external_address),
-        )
-        // What the gateway serves over HTTPS, and why not when it does not.
-        .route("/tls", get(tls_status))
         .route("/workspaces/:id/snapshot-restore", post(snapshot_restore))
         .route(
             "/workspaces/:id/snapshot-restore-caller",
@@ -571,6 +592,8 @@ async fn set_workspace_order(
 struct UnreadTotalQuery {
     #[serde(rename = "recipient-device-id")]
     recipient_device_id: Option<String>,
+    #[serde(default)]
+    relayed: bool,
 }
 
 /// Background callers can select a paired recipient. Browser callers can only
@@ -587,18 +610,14 @@ async fn unread_total(
                 "recipient selection requires a local process",
             ));
         }
-        let Some(paired) = state
-            .paired_devices()
-            .devices
-            .into_iter()
-            .find(|d| d.id == id)
-        else {
+        if query.relayed {
+            let total = crate::badge_return::unread_total(&state, &id).await;
+            return Ok(Json(json!({ "total": total })));
+        }
+        let Some(device) = paired_badge_device(&state, &id) else {
             return Ok(Json(json!({ "total": null })));
         };
-        Some(auth::AuthenticatedDevice {
-            id: paired.id,
-            label: paired.label,
-        })
+        Some(device)
     } else if let Some(Extension(device)) = device {
         Some(device)
     } else if local.is_some() {
@@ -606,14 +625,64 @@ async fn unread_total(
     } else {
         return Err(ApiError::forbidden("an authenticated reader is required"));
     };
-    let rows = state
-        .list_status_for_device(recipient.as_ref(), false)
+    let total =
+        unread_total_for_device(&state, recipient.as_ref(), REMOTE_UNREAD_TOTAL_TIMEOUT).await;
+    Ok(Json(json!({ "total": total })))
+}
+
+pub(crate) fn paired_badge_device(
+    state: &GatewayState,
+    id: &str,
+) -> Option<auth::AuthenticatedDevice> {
+    state
+        .paired_devices()
+        .devices
+        .into_iter()
+        .find(|device| device.id == id)
+        .map(|device| auth::AuthenticatedDevice {
+            id: device.id,
+            label: device.label,
+        })
+}
+
+/// Bound peer lookups so slow or offline peers do not drop local unreads.
+const REMOTE_UNREAD_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// One shared gateway total for a device: local healthy workspaces plus
+/// reachable paired remote workspaces for that same device.
+pub(crate) async fn unread_total_for_device(
+    state: &GatewayState,
+    device: Option<&auth::AuthenticatedDevice>,
+    remote_timeout: std::time::Duration,
+) -> Option<u64> {
+    let (local_rows, remote_listings) =
+        futures::future::join(state.list_status_for_device(device, false), async {
+            if device.is_some() {
+                crate::remote_workspaces::list_for_device_with_timeout(
+                    state,
+                    device,
+                    remote_timeout.min(REMOTE_UNREAD_TOTAL_TIMEOUT),
+                )
+                .await
+            } else {
+                Vec::new()
+            }
+        })
         .await;
-    let total = rows
+    let mut total = local_rows
         .iter()
         .filter(|row| row.health == crate::stack::Health::Healthy)
-        .try_fold(0u64, |sum, row| sum.checked_add(row.unread_count?));
-    Ok(Json(json!({ "total": total })))
+        .try_fold(0u64, |sum, row| sum.checked_add(row.unread_count?))?;
+    for listing in remote_listings {
+        if let crate::remote_workspaces::Listing::Reachable { workspaces } = listing.listing {
+            for w in workspaces {
+                if let Some(count) = w.unread_count {
+                    total = total.checked_add(count)?;
+                }
+            }
+        }
+    }
+    Some(total)
 }
 
 async fn create(
@@ -740,6 +809,26 @@ async fn gateway_status(State(state): State<GatewayState>) -> Json<Value> {
         "release_check": state.release_check().snapshot(),
         "update_relay": state.update_relay().snapshot(std::time::Instant::now()),
     }))
+}
+
+/// GET /~/api/v1/control/engine-builds: the newest engine build, and the one
+/// each workspace runs.
+async fn engine_builds(
+    State(state): State<GatewayState>,
+) -> Json<crate::engine_builds::EngineBuilds> {
+    Json(crate::engine_builds::list(&state).await)
+}
+
+/// POST /~/api/v1/control/engine-builds/switch-running: restart every running
+/// workspace that is behind, as its own Switch would. The caller's device
+/// rides along, so in-flight coding threads resume as after a Switch.
+async fn switch_running_builds(
+    State(state): State<GatewayState>,
+    device: Option<Extension<auth::AuthenticatedDevice>>,
+    hop_caller: Option<Extension<HopCaller>>,
+) -> Json<crate::engine_builds::SwitchOutcome> {
+    let requested_by = requesting_device(device.as_deref(), hop_caller.as_deref());
+    Json(crate::engine_builds::switch_all_running(&state, requested_by).await)
 }
 
 /// POST /~/api/v1/control/desktop-client/heartbeat: the desktop client says it
@@ -969,26 +1058,22 @@ async fn gateway_reload(State(state): State<GatewayState>) -> Result<StatusCode,
 struct NetworkConfigBody {
     /// `loopback` | `all` | a literal IP. Validated server-side.
     gateway_bind: String,
-    /// Whether every workspace engine inherits this gateway bind (vs reads its
-    /// own per-workspace `network_bind` preference).
-    inherit: bool,
 }
 
-/// GET /~/api/v1/control/network-config — the machine-global gateway bind +
-/// engine-inherit toggle (from `~/.lucidos/network.toml`) plus a best-effort
-/// Tailscale `100.x` hint, for the picker's Network access control.
+/// GET /~/api/v1/control/network-config: the machine-global gateway bind
+/// (from `~/.lucidos/network.toml`) plus a best-effort Tailscale `100.x` hint,
+/// for the picker's Network access control.
 async fn network_config() -> Json<Value> {
     let net = net_config::read_network_toml();
     Json(json!({
         "gateway_bind": net.gateway_bind.unwrap_or_else(|| "loopback".to_string()),
-        "inherit": net.engine_inherit,
         "detected_tailscale_ip": net_config::detect_tailscale_ipv4().await,
     }))
 }
 
 /// PUT /~/api/v1/control/network-config — write the machine-global config.
 /// Validated server-side (loopback / all / a parseable IP); takes effect only
-/// after a gateway / engine restart (a live socket cannot be re-bound).
+/// after a gateway restart (a live socket cannot be re-bound).
 async fn set_network_config(Json(body): Json<NetworkConfigBody>) -> Result<StatusCode, ApiError> {
     net_config::validate_bind_input(&body.gateway_bind).map_err(ApiError::bad_request)?;
     // Normalize keyword case so the stored value is canonical.
@@ -1000,7 +1085,6 @@ async fn set_network_config(Json(body): Json<NetworkConfigBody>) -> Result<Statu
     // Only the bind changes, so the external addresses stored beside it stay.
     net_config::update_network_toml(|net| {
         net.gateway_bind = Some(gateway_bind);
-        net.engine_inherit = body.inherit;
     })
     .map_err(|e| ApiError::internal(format!("failed to write network.toml: {e}")))?;
     Ok(StatusCode::NO_CONTENT)
@@ -1141,9 +1225,10 @@ async fn rename(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The device the caller is on, as `enforce` AUTHENTICATED it. Absent for every
-/// non-browser client (the dev launcher, `stop.sh`, the packaged smoke test),
-/// which is what keeps those teardowns unattributed.
+/// The device the caller is on, as `enforce` AUTHENTICATED it, or a hop
+/// caller's device as `require_grant` verified it from the signed claim.
+/// Absent for every non-browser client (the dev launcher, `stop.sh`, the
+/// packaged smoke test), which is what keeps those teardowns unattributed.
 ///
 /// Read from the request extension, never from the inbound header, for the same
 /// reason [`crate::proxy`] re-injects rather than forwards. This value reaches
@@ -1151,8 +1236,13 @@ async fn rename(
 /// `switch_was_user_initiated`. A client-chosen one would let any paired caller
 /// attribute a restart, and the auto-resume it authorizes, to any device it
 /// cared to name.
-fn requesting_device(device: Option<&auth::AuthenticatedDevice>) -> Option<&str> {
-    device.map(|d| d.id.as_str())
+fn requesting_device<'a>(
+    device: Option<&'a auth::AuthenticatedDevice>,
+    hop_caller: Option<&'a HopCaller>,
+) -> Option<&'a str> {
+    device
+        .map(|d| d.id.as_str())
+        .or(hop_caller.map(|c| c.device_id.as_str()))
 }
 
 async fn restart(
@@ -1162,7 +1252,7 @@ async fn restart(
 ) -> Result<StatusCode, ApiError> {
     reject_invalid_id(&id)?;
     state
-        .restart_workspace(&id, requesting_device(device.as_deref()))
+        .restart_workspace(&id, requesting_device(device.as_deref(), None))
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(StatusCode::ACCEPTED)
@@ -1194,10 +1284,14 @@ async fn stop(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
     device: Option<Extension<auth::AuthenticatedDevice>>,
+    hop_caller: Option<Extension<HopCaller>>,
 ) -> Result<StatusCode, ApiError> {
     reject_invalid_id(&id).map_err(ApiError::unchanged)?;
     state
-        .stop_workspace(&id, requesting_device(device.as_deref()))
+        .stop_workspace(
+            &id,
+            requesting_device(device.as_deref(), hop_caller.as_deref()),
+        )
         .await?;
     Ok(StatusCode::ACCEPTED)
 }
@@ -1510,14 +1604,28 @@ mod authz_tests {
             id: "device-1".into(),
             label: "My iPhone".into(),
         };
-        assert_eq!(requesting_device(Some(&device)), Some("device-1"));
+        assert_eq!(requesting_device(Some(&device), None), Some("device-1"));
     }
 
     #[test]
     fn requesting_device_is_absent_for_a_caller_that_proved_no_device() {
         // The dev launcher, `stop.sh` and the packaged smoke test all land here.
         // Their teardowns stay unattributed rather than borrowing a name.
-        assert_eq!(requesting_device(None), None);
+        assert_eq!(requesting_device(None, None), None);
+    }
+
+    #[test]
+    fn requesting_device_names_a_hop_caller_by_its_namespaced_id() {
+        // ADR 0824: a switch through the admin hop resumes coding threads too.
+        let caller = HopCaller {
+            device_id: "pairing-1:device-1".into(),
+            device: "My iPhone".into(),
+            gateway: "Gateway A".into(),
+        };
+        assert_eq!(
+            requesting_device(None, Some(&caller)),
+            Some("pairing-1:device-1")
+        );
     }
 
     // ── The plane behind the real router ────────────────────────────────────
@@ -1577,6 +1685,8 @@ mod authz_tests {
         ("PUT", "/~/api/v1/control/external-address"),
         // A read whose error can name this machine's tailnet and data path.
         ("GET", "/~/api/v1/control/tls"),
+        // A read that names this machine's tailnet.
+        ("GET", "/~/api/v1/control/tailnet-status"),
         // A read, and still behind the credential: it enumerates this user's
         // install paths, launch agents and data directories.
         ("GET", "/~/api/v1/control/installs"),

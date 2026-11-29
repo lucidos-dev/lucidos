@@ -1,4 +1,4 @@
-//! Generates `<workspace>/.lucidos/cc-settings.json` — the config CC reads via
+//! INVARIANT: Generates `<workspace>/.lucidos/cc-settings.json` — the config CC reads via
 //! `--settings` to discover our `PreToolUse` hook on `AskUserQuestion`. The
 //! hook invokes `lucidos ask-user-question-hook` (a sibling subcommand on the
 //! same `lucidos` CLI binary the engine already prepends to CC's PATH for the
@@ -12,11 +12,11 @@
 
 use std::path::{Path, PathBuf};
 
-pub(crate) fn cc_settings_path_for_workspace(workspace_root: &Path) -> PathBuf {
+pub fn cc_settings_path_for_workspace(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".lucidos/cc-settings.json")
 }
 
-/// How long a coding agent waits for the user's answer, in seconds: 24 hours.
+/// INVARIANT: How long a coding agent waits for the user's answer, in seconds: 24 hours.
 /// The user may take minutes or hours. Every agent-side cap on that wait is
 /// lifted to this one value: CC's PreToolUse hook timeout (default 60 s), its
 /// `MCP_TOOL_TIMEOUT` and `MCP_TIMEOUT`, Codex's `tool_timeout_sec`, and the
@@ -24,32 +24,10 @@ pub(crate) fn cc_settings_path_for_workspace(workspace_root: &Path) -> PathBuf {
 /// shorter one forces a retry, which surfaces a duplicate card.
 pub const USER_ANSWER_WAIT_SECS: u64 = 86_400;
 
-/// The one working directory a CC session gets beyond its own worktree:
-/// [`crate::core::DATA_DIR`], holding the artifacts, knowhow, apps and triggers
-/// an agent reaches from a worktree that is their sibling. `.lucidos/` stays
-/// out, so a sibling thread's worktree still needs a card.
-///
-/// It needs granting because CC's path check runs BEFORE allow-rule matching,
-/// and never marks an outside-the-working-directories ask rule-overridable. No
-/// `cc-allowed-tools` entry can suppress that card.
-///
-/// `canonicalize` does the three jobs Codex's `sandbox_writable_roots` needs it
-/// for. It proves the dir exists. It makes the path ABSOLUTE, which matters
-/// because a relative `LUCIDOS_WORKSPACE` is routine and CC resolves a relative
-/// entry against the worktree. And it resolves symlinks, as CC's own matching
-/// does.
-///
-/// Resolving means a `data` symlink decides the grant's width, so
-/// [`grants_more_than_the_data_tree`] draws the same line for both back ends. A
-/// relocated tree stays granted; one widened onto the workspace root is
-/// refused. Every refusal grants nothing and logs why, costing the user the
-/// cards they had before rather than the spawn.
 fn widened_directories(workspace_root: &Path) -> Vec<PathBuf> {
     let data_dir = workspace_root.join(crate::core::DATA_DIR);
     match std::fs::canonicalize(&data_dir).ok().filter(|d| d.is_dir()) {
-        Some(dir)
-            if crate::runtime::codex::grants_more_than_the_data_tree(&dir, workspace_root) =>
-        {
+        Some(dir) if crate::core::grants::grants_more_than_the_data_tree(&dir, workspace_root) => {
             crate::log_legacy!(
                 "[CcSettings] {} resolves to {}, which contains the workspace. Refusing to \
                  grant it: Claude Code will keep asking before it reaches the workspace's \
@@ -71,29 +49,8 @@ fn widened_directories(workspace_root: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// The OS temp directory, where agents write throwaway files. Distinct from
-/// Lucidos *scratch* (`core::TMP_DIR`, under the workspace), which the glossary
-/// owns; this one belongs to the machine.
 const OS_TMP_DIR: &str = "/tmp";
 
-/// [`OS_TMP_DIR`] and `$TMPDIR` as CC should see them: each resolved path, plus
-/// the literal beside it when the two differ. The prompt steers scratch files
-/// to `${TMPDIR:-/tmp}`, which on macOS is the per-user temp dir (ADR 0456).
-///
-/// Why it is granted: an `Edit` outside the session's working directories asks
-/// with reason `workingDir`, and CC honours no bare `Edit` allow rule in any
-/// mode. So a write there cards every time and nothing can pre-approve it.
-///
-/// Why BOTH strings: on macOS `/tmp` is a symlink to `/private/tmp`, on Linux
-/// it is a real directory. CC resolves paths before comparing them, so either
-/// form should match on its own. Emitting both costs one string and removes any
-/// dependence on which side it resolves first.
-///
-/// No width check, unlike [`widened_directories`]. That one guards a path a
-/// `data` symlink can aim anywhere. This is a fixed constant naming one
-/// directory, so there is nothing for a user to point elsewhere. An
-/// unresolvable path grants nothing and logs why, costing the user the cards
-/// they had before rather than the spawn.
 fn os_tmp_directories() -> Vec<PathBuf> {
     os_tmp_directories_with(std::env::var_os("TMPDIR"))
 }
@@ -119,7 +76,7 @@ fn os_tmp_directories_with(tmpdir: Option<std::ffi::OsString>) -> Vec<PathBuf> {
     granted
 }
 
-/// Render the settings file. The `permissions` key is omitted entirely when the
+/// INVARIANT: Render the settings file. The `permissions` key is omitted entirely when the
 /// slice is empty, so the file never names a directory that is not there.
 ///
 /// No `model` or `effortLevel` key, ever. CC ranks this file (its
@@ -127,17 +84,11 @@ fn os_tmp_directories_with(tmpdir: Option<std::ffi::OsString>) -> Vec<PathBuf> {
 /// override the user's CC config for every unpinned session. Without them CC
 /// resolves as it does outside Lucidos: `--model`, then `ANTHROPIC_MODEL`, then
 /// the settings files, then its built-in default.
-pub(crate) fn build_cc_settings_json(additional_directories: &[PathBuf]) -> String {
+pub fn build_cc_settings_json(additional_directories: &[PathBuf]) -> String {
     let mut settings = serde_json::json!({
         "hooks": {
             "PreToolUse": [
                 {
-                    // CC's NATIVE question tool only. The MCP one it can also
-                    // reach (`CC_MCP_ASK_USER_QUESTION_TOOL`) needs no hook: it
-                    // calls the same internal endpoint over MCP itself. Both
-                    // names are in `runtime::is_user_question_tool`, which is
-                    // about what the ENGINE does with the resulting tool_use;
-                    // this matcher is about which tool CC has to stop for.
                     "matcher": crate::runtime::CC_NATIVE_ASK_USER_QUESTION_TOOL,
                     "hooks": [{
                         "type": "command",
@@ -169,20 +120,6 @@ pub(crate) fn build_cc_settings_json(additional_directories: &[PathBuf]) -> Stri
                     }]
                 },
                 {
-                    "matcher": "Edit",
-                    "hooks": [{
-                        "type": "command",
-                        "command": "lucidos cc-plan-gate"
-                    }]
-                },
-                {
-                    "matcher": "Write",
-                    "hooks": [{
-                        "type": "command",
-                        "command": "lucidos cc-plan-gate"
-                    }]
-                },
-                {
                     "matcher": "*",
                     "hooks": [{
                         "type": "command",
@@ -204,9 +141,6 @@ pub(crate) fn build_cc_settings_json(additional_directories: &[PathBuf]) -> Stri
     settings.to_string()
 }
 
-/// The hook refusing every other tool call while the agent's own question is
-/// open (ADR 0803). It reads the session transcript, so it costs a process
-/// start and no engine call.
 fn question_guard_command() -> String {
     use crate::engine::question_park_sql::OPEN_QUESTION_TOOL_REFUSAL;
     format!(
@@ -217,10 +151,6 @@ fn question_guard_command() -> String {
     )
 }
 
-/// Claude Code's own skills that Lucidos has no use for, so their listing stays
-/// out of every session's fixed prompt. `loop` needs the cron tools, which
-/// `claude_code::DISALLOWED_TOOLS` removes; the others tune a CLI the user does
-/// not drive from here. Each is `off`: hidden from the model and from the user's `/name`.
 const HIDDEN_SKILLS: [&str; 4] = [
     "loop",
     "workflow-authoring",
@@ -228,7 +158,7 @@ const HIDDEN_SKILLS: [&str; 4] = [
     "keybindings-help",
 ];
 
-/// Add `skillOverrides` for [`HIDDEN_SKILLS`]. CC lists skills in the prompt
+/// INVARIANT: Add `skillOverrides` for [`HIDDEN_SKILLS`]. CC lists skills in the prompt
 /// prefix, so a side question's copy must hide the same set as its session or
 /// the prompt cache misses.
 fn hide_unused_skills(settings: &mut serde_json::Value) {
@@ -239,18 +169,10 @@ fn hide_unused_skills(settings: &mut serde_json::Value) {
         .into();
 }
 
-/// Turn Claude Code's own sandbox off, whatever the user's settings say. Its
-/// seatbelt cannot nest inside Lucidos's (ADR 0645), so every sandboxed Bash
-/// call would fail. Both files carry it, since CC names its sandbox in the
-/// prompt, and a side question must share its session's prefix.
 fn turn_off_own_sandbox(settings: &mut serde_json::Value) {
     settings["sandbox"] = serde_json::json!({ "enabled": false });
 }
 
-/// Add the `permissions.additionalDirectories` grant, or nothing for an empty
-/// slice, so the file never names a directory that is not there. CC names
-/// these directories in its system prompt, so every settings file a session
-/// or its side-question copy runs under must grant the same set.
 fn grant_directories(settings: &mut serde_json::Value, additional_directories: &[PathBuf]) {
     if !additional_directories.is_empty() {
         settings["permissions"] = serde_json::json!({
@@ -262,14 +184,13 @@ fn grant_directories(settings: &mut serde_json::Value, additional_directories: &
     }
 }
 
-/// Every directory a CC session is granted beyond its worktree.
 fn granted_directories(workspace_root: &Path) -> Vec<PathBuf> {
     let mut granted = widened_directories(workspace_root);
     granted.extend(os_tmp_directories());
     granted
 }
 
-/// Write `body` to `path` whole. The temp name is unique, so two writers of
+/// INVARIANT: Write `body` to `path` whole. The temp name is unique, so two writers of
 /// the same file never rename each other's half-written copy into place.
 async fn write_whole(
     path: &Path,
@@ -284,7 +205,7 @@ async fn write_whole(
     Ok(())
 }
 
-pub(crate) async fn write_cc_settings(
+pub async fn write_cc_settings(
     workspace_root: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let path = cc_settings_path_for_workspace(workspace_root);
@@ -297,15 +218,14 @@ pub(crate) async fn write_cc_settings(
     Ok(())
 }
 
-/// The settings a side question's session copy runs under.
-pub(crate) fn cc_side_question_settings_path_for_workspace(workspace_root: &Path) -> PathBuf {
+pub fn cc_side_question_settings_path_for_workspace(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".lucidos/cc-side-question-settings.json")
 }
 
-/// Render a side question's settings: one PreToolUse hook refusing every tool,
+/// INVARIANT: Render a side question's settings: one PreToolUse hook refusing every tool,
 /// plus the session's own directory grants. The hook command single-quotes the
 /// refusal for the shell, so the refusal must hold no single quote.
-pub(crate) fn build_cc_side_question_settings_json(additional_directories: &[PathBuf]) -> String {
+pub fn build_cc_side_question_settings_json(additional_directories: &[PathBuf]) -> String {
     let refusal = serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -331,8 +251,7 @@ pub(crate) fn build_cc_side_question_settings_json(additional_directories: &[Pat
     settings.to_string()
 }
 
-/// Write a side question's settings and return their path.
-pub(crate) async fn write_cc_side_question_settings(
+pub async fn write_cc_side_question_settings(
     workspace_root: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let path = cc_side_question_settings_path_for_workspace(workspace_root);
@@ -341,12 +260,20 @@ pub(crate) async fn write_cc_side_question_settings(
     Ok(path)
 }
 
+pub fn has_plan_gate(settings: &serde_json::Value, tool: &str) -> bool {
+    settings["hooks"]["PreToolUse"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["matcher"] == tool)
+        .flat_map(|entry| entry["hooks"].as_array().into_iter().flatten())
+        .any(|hook| hook["type"] == "command" && hook["command"] == "lucidos cc-plan-gate")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A side question must not run a single tool, whatever the model tries,
-    /// and its refusal must reach CC as a valid PreToolUse deny.
     #[test]
     fn side_question_settings_refuse_every_tool() {
         let json = build_cc_side_question_settings_json(&[PathBuf::from("/w/data")]);
@@ -365,8 +292,6 @@ mod tests {
         assert!(parsed.get("hooks").unwrap().get("Stop").is_none());
     }
 
-    /// CC names the granted directories in its system prompt, so the copy must
-    /// grant exactly what the session does or the prompt cache misses.
     #[test]
     fn side_question_settings_grant_the_sessions_directories() {
         let dirs = [PathBuf::from("/w/data"), PathBuf::from("/tmp")];
@@ -377,8 +302,6 @@ mod tests {
         assert_eq!(session["permissions"], copy["permissions"]);
     }
 
-    /// The skill listing is part of the prompt prefix, so the side-question copy
-    /// must hide exactly what the session hides, and nothing beyond the four.
     #[test]
     fn both_files_turn_off_claude_codes_own_sandbox() {
         for body in [
@@ -413,9 +336,6 @@ mod tests {
         }
     }
 
-    /// The engine's settings file outranks the user's own CC settings, so a
-    /// default here would silently override the model and effort they chose.
-    /// `CcSettingsScope::resolve` also relies on it to skip this file.
     #[test]
     fn json_carries_no_model_or_effort_default() {
         let json = build_cc_settings_json(&[]);
@@ -449,9 +369,6 @@ mod tests {
 
     #[test]
     fn json_registers_pretooluse_hook_for_bash_guard() {
-        // Without the Bash matcher, an in-CC `ps | grep cargo | xargs kill`
-        // would once again kill every concurrent CC. Regression test for the
-        // 2026-05-10 incident.
         let json = build_cc_settings_json(&[]);
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         let entries = parsed["hooks"]["PreToolUse"].as_array().expect("array");
@@ -470,11 +387,6 @@ mod tests {
 
     #[test]
     fn json_registers_pretooluse_hook_for_read_coerce() {
-        // The model occasionally sends `"offset": "16384"` (string) instead
-        // of a number; CC's input validator then fails the call. The
-        // `cc-read-coerce` hook absorbs that via the `updatedInput` mechanism
-        // before validation runs. Without the matcher wired here, the
-        // workaround never fires.
         let json = build_cc_settings_json(&[]);
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         let entries = parsed["hooks"]["PreToolUse"].as_array().expect("array");
@@ -489,9 +401,6 @@ mod tests {
         );
     }
 
-    /// A background subagent dies when the engine kills Claude Code at idle,
-    /// so its report never arrives. Without this matcher a session can end
-    /// its turn on one and leave the thread done with no changes.
     #[test]
     fn json_registers_pretooluse_hook_for_agent_guard() {
         let json = build_cc_settings_json(&[]);
@@ -509,37 +418,23 @@ mod tests {
     }
 
     #[test]
-    fn json_registers_plan_gate_hook_on_edit_and_write() {
-        // The implementation-plan pre-edit gate is the sole hook on both Edit
-        // and Write (the cc-edit-preread Read-before-Edit guard was removed —
-        // CC enforces Read-before-Edit natively). The marker must be checked
-        // before any edit.
-        let json = build_cc_settings_json(&[]);
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let entries = parsed["hooks"]["PreToolUse"].as_array().expect("array");
+    fn repository_settings_register_the_plan_gate_for_file_edits() {
+        let repository: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../.claude/settings.json")).unwrap();
+        let managed: serde_json::Value =
+            serde_json::from_str(&build_cc_settings_json(&[])).unwrap();
         for tool in ["Edit", "Write"] {
-            let entry = entries
-                .iter()
-                .find(|e| e["matcher"] == tool)
-                .unwrap_or_else(|| panic!("must register a {tool} matcher"));
-            let hooks = entry["hooks"].as_array().expect("hooks array");
             assert!(
-                hooks.iter().any(|h| h["command"] == "lucidos cc-plan-gate"),
-                "{tool} matcher must include the cc-plan-gate hook so the \
-                 implementation-plan marker is enforced before edits",
+                has_plan_gate(&repository, tool),
+                "{tool} must check the plan marker"
             );
-            // The removed preread guard must not reappear.
             assert!(
-                !hooks
-                    .iter()
-                    .any(|h| h["command"] == "lucidos cc-edit-preread"),
-                "{tool} matcher must NOT carry the removed cc-edit-preread hook",
+                !has_plan_gate(&managed, tool),
+                "{tool} must check the marker once"
             );
         }
     }
 
-    /// Every tool passes the question guard, which names both question tools
-    /// and carries the refusal in one single-quoted shell word (ADR 0803).
     #[test]
     fn json_registers_the_question_guard_on_every_tool() {
         use crate::engine::question_park_sql::OPEN_QUESTION_TOOL_REFUSAL;
@@ -597,9 +492,6 @@ mod tests {
         );
     }
 
-    /// The whole point of the widening. A `cd` into the workspace data dir
-    /// raises a card no allow rule can suppress, so the directory is granted as
-    /// a working directory instead.
     #[test]
     fn widened_scope_is_the_workspace_data_dir_and_nothing_else() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -612,24 +504,11 @@ mod tests {
         );
     }
 
-    /// `LUCIDOS_WORKSPACE` is used verbatim and is routinely relative: the
-    /// Makefile passes `./test-workspace`, and the boot fallback is
-    /// `./workspace`. CC resolves a relative entry against the worktree. A
-    /// relative grant would open a hole somewhere meaningless, leave the real
-    /// `data/` carding, and show nothing to say it had happened.
-    ///
-    /// A tempdir path is absolute already, so a test built on one cannot fail.
-    /// This one enters the tempdir and passes a genuinely relative root.
     #[test]
     fn widened_scope_entry_is_absolute_even_for_a_relative_workspace() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path().join("test-workspace");
         std::fs::create_dir_all(workspace.join("data")).expect("data dir");
-        // `set_current_dir` is process-global. `cargo test` runs the whole
-        // crate's tests as threads in ONE process, so the window is shared with
-        // every test in `lucidos-engine`, not just this module. It is the only
-        // `set_current_dir` in the crate today. Adding a second, or a test that
-        // resolves a relative path, needs a shared lock rather than this note.
         let restore = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(dir.path()).expect("enter tempdir");
         let granted = widened_directories(Path::new("./test-workspace"));
@@ -647,9 +526,6 @@ mod tests {
         );
     }
 
-    /// Neither the workspace root nor `.lucidos/` may be granted. Either one
-    /// would let a session walk into a sibling thread's worktree with no card,
-    /// which is the scope this change deliberately did not take.
     #[test]
     fn widened_scope_covers_neither_the_root_nor_dot_lucidos() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -664,9 +540,6 @@ mod tests {
         }
     }
 
-    /// Relocating `data/` onto another disk is a supported layout, and Codex
-    /// already grants it. Refusing every symlink would card one back end and
-    /// not the other for the same workspace.
     #[test]
     fn widened_scope_grants_a_relocated_data_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -682,9 +555,6 @@ mod tests {
         );
     }
 
-    /// A `data` symlink resolving to the workspace root, or above it, would hand
-    /// over `.lucidos/` and every sibling worktree. The shared predicate refuses
-    /// it.
     #[test]
     fn widened_scope_refuses_a_data_symlink_onto_the_workspace_root() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -697,10 +567,6 @@ mod tests {
         );
     }
 
-    /// Pointing `data` INTO the engine's runtime dir reaches a sibling thread's
-    /// worktree. It is never an ancestor of the workspace, so the up-only
-    /// version of the predicate granted it. The doc comment above promises
-    /// `.lucidos/` stays out, and this holds it to that.
     #[test]
     fn widened_scope_refuses_a_data_symlink_into_a_sibling_worktree() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -714,10 +580,6 @@ mod tests {
         );
     }
 
-    /// A settings file naming a directory that is not there could break CC's
-    /// startup. No data dir means nothing to reach, so no data entry is
-    /// written. Scratch is unconditional and unaffected, which is why this
-    /// asserts on the entries rather than on the key's absence.
     #[tokio::test]
     async fn a_missing_data_dir_grants_no_data_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -735,7 +597,6 @@ mod tests {
         }
     }
 
-    /// The whole granted set, as CC reads it out of the written file.
     fn granted_entries(parsed: &serde_json::Value) -> Vec<String> {
         parsed["permissions"]["additionalDirectories"]
             .as_array()
@@ -747,8 +608,6 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// An `Edit` under the OS temp dir cards with reason `workingDir`, and no
-    /// bare `Edit` allow rule can suppress it, so the directory is granted.
     #[tokio::test]
     async fn the_os_tmp_dir_is_granted_unconditionally() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -764,9 +623,6 @@ mod tests {
         );
     }
 
-    /// On macOS `/tmp` is a symlink to `/private/tmp`, so reusing the data
-    /// dir's symlink refusal here would grant nothing on every Mac. Every
-    /// entry names the same real directory.
     #[test]
     fn os_tmp_entries_all_name_the_same_real_directory() {
         let entries = os_tmp_directories_with(None);
@@ -785,8 +641,6 @@ mod tests {
         }
     }
 
-    /// The literal joins the resolved path only when the two differ. A platform
-    /// where `/tmp` is real gets one entry, not a duplicate pair.
     #[test]
     fn os_tmp_emits_the_literal_only_when_it_differs() {
         let entries = os_tmp_directories_with(None);
@@ -799,8 +653,6 @@ mod tests {
         );
     }
 
-    /// The prompt steers scratch to `${TMPDIR:-/tmp}`, so a session may write
-    /// there without a card, as it may in `/tmp`.
     #[test]
     fn the_per_user_temp_dir_is_granted_beside_os_tmp() {
         let tmpdir = tempfile::tempdir().unwrap();
@@ -808,7 +660,6 @@ mod tests {
         let real = std::fs::canonicalize(tmpdir.path()).unwrap();
         assert!(entries.contains(&real), "{entries:?}");
         assert!(entries.len() > os_tmp_directories_with(None).len());
-        // An unset or empty TMPDIR grants only the OS temp dir.
         assert_eq!(
             os_tmp_directories_with(Some(std::ffi::OsString::new())),
             os_tmp_directories_with(None)

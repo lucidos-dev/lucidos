@@ -1,4 +1,3 @@
-//! Recoverable mention effects released only by recorded message events.
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -9,8 +8,6 @@ pub const DELIVERY_LOCK: i64 = 706467821;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// One worker handles both live notices and notices left by a stopped engine.
-/// The task holds a weak reference so it does not keep an engine alive.
 pub fn start(engine: &SharedEngine) {
     let engine = Arc::downgrade(engine);
     tokio::spawn(async move {
@@ -47,14 +44,14 @@ where
     let pending: Vec<(Uuid, sqlx::types::Json<UserOnlyMessageNotice>)> = sqlx::query_as(
         "SELECT n.event_id, n.notice FROM user_only_message_notices n \
          JOIN events e ON e.id = n.event_id \
-         WHERE NOT n.completed AND n.retry_after <= now() AND e.event_type IN ('UserOnlyMessagePosted', 'MessageReceived', 'UserQuestionAnswered') \
+         WHERE NOT n.completed AND n.retry_after <= now() AND e.event_type IN ('UserOnlyMessagePosted', 'MessageReceived', 'UserQuestionAnswered', 'CodingAgentCommandReceived') \
          ORDER BY e.sequence LIMIT 50",
     )
     .fetch_all(pool)
     .await?;
     let mut failure = None;
     for (id, notice) in pending {
-        // The transaction owns only a lock, not the side effects: each completed
+        // INVARIANT: The transaction owns only a lock, not the side effects: each completed
         // notification stays committed if the worker dies before the notice does.
         let mut lock = pool.begin().await?;
         let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
@@ -150,7 +147,6 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        // A new worker has no memory of the interrupted attempt.
         drain_with(&pool, |notice| {
             assert_eq!(notice.event_id, Some(id));
             async {

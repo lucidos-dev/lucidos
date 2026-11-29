@@ -2,6 +2,16 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
+import { toasts } from '../../store/store';
+import { listRemoteWorkspaces } from '../../api/client/control';
+
+const replaceDocument = vi.hoisted(() => vi.fn());
+const showWorkspaceClientMismatch = vi.hoisted(() => vi.fn(async (_mismatch: unknown) => {}));
+vi.mock('../../utils/documentNavigation', async (original) => ({
+  ...await original<typeof import('../../utils/documentNavigation')>(),
+  replaceDocument,
+}));
+vi.mock('../shared/WorkspaceClientMismatchDialog', () => ({ showWorkspaceClientMismatch }));
 
 const platform = vi.hoisted(() => ({ isTauri: true, isStandalone: false }));
 vi.mock('../../utils/platform', async () => ({
@@ -35,15 +45,18 @@ const { rememberWorkspaceSwitcherExpanded } = await import('../../utils/lastWork
 
 const container = document.createElement('div');
 
-afterEach(() => {
+afterEach(async () => {
   act(() => render(null, container));
+  await vi.dynamicImportSettled();
   platform.isStandalone = false;
+  vi.unstubAllGlobals();
+  toasts.value = [];
   vi.clearAllMocks();
 });
 
-async function remoteRow(): Promise<HTMLElement> {
+async function remoteRow(onClose = vi.fn()): Promise<HTMLElement> {
   rememberWorkspaceSwitcherExpanded(true);
-  await act(async () => { render(<WorkspacesMenuRow onClose={() => {}} />, container); });
+  await act(async () => { render(<WorkspacesMenuRow onClose={onClose} />, container); });
   let row: HTMLElement | null = null;
   await vi.waitFor(() => {
     row = container.querySelector<HTMLElement>('a.brand-menu-ws-row[href="/dev@cloud/"]');
@@ -105,10 +118,69 @@ it('keeps the row of the remote workspace this window serves inert', async () =>
   expect(onOpenRemote).not.toHaveBeenCalled();
 });
 
-it('still switches a browser tab in place, as a local row does', async () => {
+it('switches a browser tab in place after the remote answers', async () => {
   platform.isTauri = false;
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('ok')));
   const row = await remoteRow();
   act(() => { row.click(); });
-  expect(openWorkspace).toHaveBeenCalledWith('dev@cloud', undefined);
+  await vi.waitFor(() => expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1'));
   expect(showWorkspaceInNativeWindow).not.toHaveBeenCalled();
+});
+
+it('keeps the startup navigation available for a booting workspace', async () => {
+  platform.isTauri = false;
+  vi.mocked(listRemoteWorkspaces).mockResolvedValueOnce([
+    { gateway: 'cloud', state: 'reachable', workspaces: [
+      { id: 'dev', name: 'dev', health: 'booting' },
+    ] },
+  ]);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('starting', { status: 503 })));
+  const row = await remoteRow();
+  act(() => row.click());
+  expect(openWorkspace).toHaveBeenCalledExactlyOnceWith('dev@cloud', undefined);
+  expect(replaceDocument).not.toHaveBeenCalled();
+});
+
+it.each([200, 426, 503])('keeps the menu open during a remote preflight that returns %i', async (status) => {
+  platform.isTauri = false;
+  let finish: (response: Response) => void = () => {};
+  const fetchHealth = vi.fn(() => new Promise<Response>((resolve) => { finish = resolve; }));
+  vi.stubGlobal('fetch', fetchHealth);
+  const onClose = vi.fn();
+  const row = await remoteRow(onClose);
+  await vi.dynamicImportSettled();
+  act(() => row.click());
+  const openingLabel = row.querySelector('.brand-menu-ws-opening');
+  expect(openingLabel?.textContent?.trim()).toBe('Opening…');
+  expect(openingLabel?.classList.contains('running-shimmer')).toBe(true);
+  expect(row.querySelector('.mini-spinner')).toBeNull();
+  await vi.dynamicImportSettled();
+  expect(fetchHealth).toHaveBeenCalledOnce();
+  expect(replaceDocument).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+
+  const order: string[] = [];
+  if (status === 426) {
+    onClose.mockImplementation(() => { order.push('close'); });
+    showWorkspaceClientMismatch.mockImplementationOnce(async () => { order.push('mismatch'); });
+  }
+
+  const body = status === 426 ? JSON.stringify({
+    error: 'workspace_client_mismatch', incompatible: 'dev@cloud', behind: 'this-gateway', ours: 2, theirs: '3-3',
+  }) : 'unavailable';
+  await act(async () => finish(new Response(body, { status })));
+  if (status === 200) {
+    await vi.waitFor(() => expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1'));
+    expect(onClose).not.toHaveBeenCalled();
+  } else if (status === 426) {
+    await vi.waitFor(() => expect(showWorkspaceClientMismatch).toHaveBeenCalledOnce());
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(order).toEqual(['close', 'mismatch']);
+    expect(row.textContent).not.toContain('Opening…');
+  } else {
+    await vi.waitFor(() => expect(row.getAttribute('aria-disabled')).toBeNull());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(toasts.value[0]?.message).toContain('Could not open dev@cloud');
+    expect(row.textContent).not.toContain('Opening…');
+  }
 });

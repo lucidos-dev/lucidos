@@ -1,23 +1,16 @@
-//! Engine construction & startup wiring (new, spawn consumers, cc-commands cache).
-//!
-//! Part of the `LucidosEngine` inherent impl, split from engine_impl.rs.
-
 use super::super::*;
 
 impl LucidosEngine {
     pub const DEFAULT_REPO_NAME: &'static str = "Lucidos";
 
-    /// The shared liveness probe for worktree reclaimers.
     pub fn worktree_cleanup_active_threads(&self) -> Arc<dyn worktree_cleanup::ActiveThreads> {
         Arc::new(worktree_cleanup::EngineActiveThreads::new(
             self.agent_sessions.clone(),
             self.bash_background.clone(),
+            self.terminals.clone(),
         ))
     }
 
-    /// Start the parent callback listener. Must be called after Arc::new(engine).
-    /// Takes the mpsc receiver that was stashed during construction and spawns
-    /// a task that resumes parent threads when child threads complete.
     pub fn start_parent_callback_listener(self: &Arc<Self>) {
         let rx = PARENT_CALLBACK_RX.with(|cell| cell.borrow_mut().take());
         let Some(mut rx) = rx else {
@@ -50,7 +43,7 @@ impl LucidosEngine {
                             cb.child_thread_id,
                             e
                         );
-                        // The card already marked the parent awake, so a
+                        // INVARIANT: The card already marked the parent awake, so a
                         // failure here would leave it reading "Requesting"
                         // with no turn behind it until the next boot. Report
                         // the failure instead: `ResponseFailed` settles the
@@ -82,13 +75,6 @@ impl LucidosEngine {
         });
     }
 
-    /// Drain the spawn dispatcher's outbound channel and actuate each
-    /// [`SpawnRequest`] against `run_direct_agent`. Started once at engine
-    /// boot, after `SpawnDispatcher::spawn(..)` returns the receiver end.
-    ///
-    /// A continue request re-enters `run_direct_agent` with `--resume` against
-    /// the existing session id. Its input comes from `resume_input`, else the
-    /// reason's continuation text (`continue_input_for_reason`).
     pub fn start_spawn_request_consumer(
         self: &Arc<Self>,
         mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::engine::event_bus::SpawnRequest>,
@@ -110,14 +96,6 @@ impl LucidosEngine {
                                 event_id
                             );
 
-                            // Load the originating ContinuationRequested's actor +
-                            // reason. The actor stamps the resume boundary so
-                            // it reads "You restarted" rather than "System".
-                            // The reason gates the boundary itself: only the
-                            // user-clicked-continue path opens a "Resumed
-                            // after engine restart" exchange — an
-                            // `answered_after_idle` continuation belongs
-                            // inside the existing AskUserQuestion exchange.
                             let (continue_actor, continue_reason): (
                                 Option<crate::engine::thread_events::MessageOrigin>,
                                 Option<String>,
@@ -155,15 +133,11 @@ impl LucidosEngine {
                                 }
                             };
 
-                            // Claimed before anything is emitted. A second Continue
-                            // click finds this run's entry and opens no exchange.
                             let mut claim = loop {
                                 match engine.claim_thread_for_spawn(thread_id, None).await {
                                     Ok(Some(claim)) => break Ok(claim),
                                     Err(e) => break Err(e),
                                     Ok(None) => {
-                                        // A live run holds the thread, and reads
-                                        // the input as a follow-up.
                                         let input = engine
                                             .agent_host()
                                             .continue_input_for_reason(
@@ -188,20 +162,10 @@ impl LucidosEngine {
                                             );
                                             return;
                                         }
-                                        // The run let go meanwhile: claim again.
                                     }
                                 }
                             };
 
-                            // ContinuationStarted opens the resume exchange in
-                            // the timeline before any CC text streams. CC's
-                            // own `--resume` system carries the prior context
-                            // to the model, so no engine note (unlike the
-                            // chat/rerun path). Skipped for non-recovery
-                            // continuations (answered_after_idle) so the
-                            // follow-up CC events fold into the existing
-                            // AskUserQuestion exchange instead of being
-                            // mislabeled "Resumed after engine restart".
                             if claim.is_ok()
                                 && crate::engine::continuation_reason::continue_should_open_resume_exchange(
                                     continue_reason.as_deref(),
@@ -215,12 +179,6 @@ impl LucidosEngine {
                                             event: crate::engine::thread_events::ThreadEvent::ContinuationStarted {
                                                 branch: String::new(),
                                                 origin: None,
-                                                // Forward the originating reason so the
-                                                // timeline labels the resume honestly:
-                                                // user_clicked_continue = real restart
-                                                // resume; auto_recovery_after_hang = a
-                                                // local hang/stray-signal interrupt, NOT
-                                                // a restart.
                                                 reason: continue_reason.clone(),
                                                 resumed_abort_id: None,
                                             },
@@ -237,7 +195,7 @@ impl LucidosEngine {
                                     .await;
                             }
 
-                            // Re-attach an in-flight conflict-resolution duty.
+                            // INVARIANT: Re-attach an in-flight conflict-resolution duty.
                             // A stray-killed merge session's completion hands
                             // off instead of aborting (see
                             // `ConflictResolutionCleanupAction::HandOff`), so
@@ -253,8 +211,6 @@ impl LucidosEngine {
                                     continue_reason.as_deref(),
                                 )
                                 .await;
-                            // The duty carries the change's apply claim. One that
-                            // another apply holds is that apply's to finish.
                             let conflict_claim = match conflict_duty.as_ref() {
                                 Some((change, _)) => {
                                     let claim = engine
@@ -283,8 +239,6 @@ impl LucidosEngine {
                             let conflict_worktree =
                                 conflict_duty.as_ref().map(|(_, pair)| pair.clone());
 
-                            // Resolve the latest Claude Code session id from the events
-                            // table so `--resume` lands on the prior conversation.
                             let resume_sid =
                                 crate::engine::session_queries::lookup_latest_cc_session_id(
                                     engine.pool(),
@@ -293,7 +247,7 @@ impl LucidosEngine {
                                 .await;
                             let request_id = uuid::Uuid::new_v4();
                             let cancel_token = tokio_util::sync::CancellationToken::new();
-                            // Reason-dependent, and guaranteed non-empty by
+                            // INVARIANT: Reason-dependent, and guaranteed non-empty by
                             // `continue_input_for_reason` (see
                             // CONTINUE_RESUME_USER_MESSAGE's doc for the
                             // empty-stdin zombie write-up). An
@@ -375,10 +329,6 @@ impl LucidosEngine {
                                 }
                             };
 
-                            // What to do next is decided by the pure
-                            // `continue_recovery` (see its doc for why the retry
-                            // is mandatory and one-shot); this block only
-                            // actuates it.
                             use crate::engine::continuation_reason::ContinueRecovery;
                             let mut retried = false;
                             let err_text =
@@ -434,7 +384,6 @@ impl LucidosEngine {
                                                 conflict_worktree.clone(),
                                                 None,
                                                 None,
-                                                // No sid — the one we had is dead.
                                                 None,
                                                 None,
                                                 None,
@@ -453,7 +402,7 @@ impl LucidosEngine {
                                 ContinueRecovery::Settle => true,
                                 ContinueRecovery::Nothing | ContinueRecovery::RetryFresh => false,
                             };
-                            // A turn this continuation owned says why it failed:
+                            // INVARIANT: A turn this continuation owned says why it failed:
                             // a spawn refusal, or the CLI's own exit. Land that as
                             // the turn's failure while the claim still holds, so no
                             // new turn can start under it. A failed claim owned no
@@ -470,7 +419,6 @@ impl LucidosEngine {
                                 )
                                 .await;
                             }
-                            // Let go before the settle, which claims the thread itself.
                             drop(claim);
                             if settle {
                                 let e = final_err.as_deref().unwrap_or_default();
@@ -480,7 +428,7 @@ impl LucidosEngine {
                                     event_id,
                                     e
                                 );
-                                // Fail-loud backstop for a re-attached duty:
+                                // INVARIANT: Fail-loud backstop for a re-attached duty:
                                 // the resumed session died before its
                                 // completion could settle the merge (spawn
                                 // failure, DB error, missing merge worktree
@@ -518,7 +466,7 @@ impl LucidosEngine {
                                     }
                                 }
 
-                                // Zombie-`running` backstop. A continuation is
+                                // INVARIANT: Zombie-`running` backstop. A continuation is
                                 // engine-driven: nothing else is watching it. The
                                 // in-memory watchdogs only scan live
                                 // `agent_sessions`, and
@@ -560,9 +508,6 @@ impl LucidosEngine {
                                     ),
                                 }
                             }
-                            // A follow-up that reached the resumed session as
-                            // it went idle comes back as an orphan. Dropping
-                            // it leaves the user's message unanswered.
                             if let Ok(res) = result {
                                 if !res.orphaned_injections.is_empty() {
                                     engine
@@ -583,7 +528,7 @@ impl LucidosEngine {
         });
     }
 
-    /// Try to re-attach an in-flight conflict-resolution duty to a `Continue`
+    /// INVARIANT: Try to re-attach an in-flight conflict-resolution duty to a `Continue`
     /// spawn: the pending change whose `MergeConflictDetected` pairing is
     /// still open, plus the worktree the resumed merge runs in — the
     /// temp-worktree shape from the change row when recorded and still on
@@ -628,11 +573,6 @@ impl LucidosEngine {
                 return None;
             }
         };
-        // Temp-worktree shape (Tier 3) only when the recorded path is still a
-        // LIVE worktree (git-aware check, not a bare is_dir — a pruned admin
-        // entry with the directory left behind would hand CC a cwd whose git
-        // commands resolve to the enclosing repo). A dead one falls through
-        // to the branch lookup instead.
         let recorded = match change.merge_worktree() {
             Some(merge) => {
                 let p = PathBuf::from(&merge.path);
@@ -656,7 +596,7 @@ impl LucidosEngine {
                     Some((p, change.branch_name.clone()))
                 }
                 crate::engine::git_ops::WorktreeLookup::NotFound => None,
-                // Closing the duty runs `merge --abort`, `worktree remove
+                // INVARIANT: Closing the duty runs `merge --abort`, `worktree remove
                 // --force` and `branch -D` on the recorded temp pair, then
                 // writes MergeResolutionCleared and ChangeApplyFailed. None of
                 // that may ride on a probe that never ran. The duty stays
@@ -694,13 +634,6 @@ impl LucidosEngine {
         }
     }
 
-    /// Fail-loud backstop for a conflict-resolution duty that can no longer
-    /// be carried by a continuation: stop any in-progress merge (a temp
-    /// pair's work goes to a kept merge branch), then emit
-    /// the closing pair (`MergeResolutionCleared` + `ChangeApplyFailed`) the
-    /// hand-off deliberately deferred — stamped with the parked apply actor —
-    /// so the apply resolves with a visible failure instead of dangling as an
-    /// eternally-"applying" pending change.
     async fn close_stranded_conflict_duty(
         &self,
         thread_id: Uuid,
@@ -714,7 +647,6 @@ impl LucidosEngine {
             why
         );
         let temp_pair = change.merge_worktree();
-        // The temp pair's merge is `clear_temp_merge_state`'s to keep or abort.
         if let Some(wt) = merge_worktree.filter(|wt| {
             temp_pair
                 .as_ref()
@@ -722,7 +654,7 @@ impl LucidosEngine {
         }) {
             let _ = crate::engine::git_ops::git_cmd(&["merge", "--abort"], wt).await;
         }
-        // The MergeResolutionCleared below nulls the row's merge columns —
+        // INVARIANT: The MergeResolutionCleared below nulls the row's merge columns —
         // the startup stale-merge cleanup keys on them, so any recorded
         // Tier-3 temp state must be cleared NOW or the temp worktree +
         // branch leak with no pointer left anywhere (the completion Abort
@@ -762,49 +694,71 @@ impl LucidosEngine {
         .await;
     }
 
-    /// Builds the LLM provider from `provider_ctx` only after the secret store
-    /// key loads, because a stored provider key is a sealed secret (ADR 0509).
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn new(
         workspace_path: PathBuf,
         database_url: &str,
         provider_ctx: crate::llm::ProviderBuildContext,
         agent_host: Arc<dyn agent_host::AgentHost>,
+        workspace_providers: Box<dyn provider_host::WorkspaceProviders>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        crate::core::snapshot::boot_guard::ensure_normal_boot(database_url)?;
-        Self::new_inner(workspace_path, database_url, provider_ctx, agent_host, None).await
+        Self::new_with_settlement(
+            workspace_path,
+            database_url,
+            provider_ctx,
+            agent_host,
+            workspace_providers,
+            Arc::new(crate::runtime::StubAgentBackend),
+            None,
+            &restore_boot::NormalRestoreSettlement,
+        )
+        .await
     }
 
-    /// Only restricted, owner-locked verification can mint this capability.
-    pub async fn new_with_restore(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_settlement(
         workspace_path: PathBuf,
         database_url: &str,
         provider_ctx: crate::llm::ProviderBuildContext,
         agent_host: Arc<dyn agent_host::AgentHost>,
-        restore_boot: crate::core::snapshot::first_boot::VerifiedRestoreBoot<'_>,
+        workspace_providers: Box<dyn provider_host::WorkspaceProviders>,
+        agent_backend: Arc<dyn AgentBackend>,
+        restore_boot: Option<crate::core::snapshot::first_boot::VerifiedRestoreBoot<'_>>,
+        settlement: &dyn restore_boot::RestoreSettlement,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        restore_boot.validate_binding(&workspace_path, database_url)?;
+        match &restore_boot {
+            Some(restore_boot) => restore_boot.validate_binding(&workspace_path, database_url)?,
+            None => crate::core::snapshot::boot_guard::ensure_normal_boot(database_url)?,
+        }
         Self::new_inner(
             workspace_path,
             database_url,
             provider_ctx,
             agent_host,
-            Some(restore_boot),
+            workspace_providers,
+            agent_backend,
+            restore_boot,
+            settlement,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn new_inner(
         workspace_path: PathBuf,
         database_url: &str,
         provider_ctx: crate::llm::ProviderBuildContext,
         agent_host: Arc<dyn agent_host::AgentHost>,
+        workspace_providers: Box<dyn provider_host::WorkspaceProviders>,
+        agent_backend: Arc<dyn AgentBackend>,
         restore_boot: Option<crate::core::snapshot::first_boot::VerifiedRestoreBoot<'_>>,
+        settlement: &dyn restore_boot::RestoreSettlement,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        // Install the subprocess-origin token before anything spawns a
+        // INVARIANT: Install the subprocess-origin token before anything spawns a
         // subprocess. See `api::actor` module docs.
         crate::core::subprocess_origin::init_agent_origin_secret(Uuid::new_v4().to_string());
 
-        // Snapshot BEFORE `ArtifactManager::new` runs, because that call
+        // INVARIANT: Snapshot BEFORE `ArtifactManager::new` runs, because that call
         // git-inits the workspace itself if `.git/` is missing. We use this
         // flag below to decide whether to pin the allocated vite port — only
         // brand-new workspaces should get an auto-pinned `lucidos.toml`.
@@ -812,9 +766,6 @@ impl LucidosEngine {
 
         let artifact_manager = ArtifactManager::new(workspace_path.clone())?;
 
-        // Ensure .gitignore contains every engine-managed entry. Idempotent:
-        // creates the file on first boot, appends new entries (e.g. data/blobs/)
-        // on existing workspaces, no-ops once everything is already in place.
         if let Err(e) = crate::core::ensure_workspace_gitignore_entries(&workspace_path) {
             log_legacy!(
                 "[Startup] Failed to ensure workspace .gitignore entries: {}",
@@ -822,10 +773,6 @@ impl LucidosEngine {
             );
         }
 
-        // `.lucidos/` can still hold a legacy `backup.key` (ADR 0509), so it
-        // must not reach a Time Machine snapshot (ADR 0153). Runs on every
-        // boot, which is what converges a workspace created before the ADR.
-        // Silent once correct, and never fatal.
         match crate::core::ensure_state_dir_excluded_from_file_backup(&workspace_path) {
             Ok(true) => log_legacy!("[Startup] Excluded .lucidos/ from file-level backup"),
             Ok(false) => {}
@@ -835,20 +782,6 @@ impl LucidosEngine {
             ),
         }
 
-        // First-ever boot: pin the allocated vite port to `lucidos.toml` and
-        // commit it. That keeps the workspace out of an untracked-and-dirty
-        // state, and survives later `~/.lucidos/port-registry` drift.
-        //
-        // Skipped in three cases. Tauri / Docker run with `LUCIDOS_API_PORT`
-        // unset, and `lucidos.toml` is a dev-mode concept `ports.sh` consumes.
-        // A sub-5173 value is one `_validate_vite_port` would later reject.
-        // And a gateway-fronted engine's port is not the user-facing one, so
-        // pinning it would poison the next allocation.
-        //
-        // `LUCIDOS_BIND_LOOPBACK` is that gateway signal, set for dev and
-        // packaged alike since ADR 0096. See the Open Questions in
-        // docs/plans/2026-08-27-direct-engine-binds-loopback.md: dev's port IS
-        // the vite port, so this skip may now be wrong for dev.
         let behind_gateway = std::env::var("LUCIDOS_BIND_LOOPBACK")
             .is_ok_and(|v| crate::core::prefs::env_switch_is_on(&v));
         if workspace_was_uninitialized && !behind_gateway {
@@ -856,7 +789,7 @@ impl LucidosEngine {
                 .ok()
                 .and_then(|s| s.parse::<u16>().ok())
             {
-                Some(vite_port) if vite_port >= 5173 => {
+                Some(vite_port) if vite_port >= crate::core::DEV_ENGINE_PORT_BASE => {
                     match crate::core::pin_workspace_vite_port(&workspace_path, vite_port) {
                         Ok(true) => log_legacy!(
                             "[Startup] Pinned vite port {} in lucidos.toml",
@@ -867,8 +800,9 @@ impl LucidosEngine {
                     }
                 }
                 Some(vite_port) => log_legacy!(
-                    "[Startup] LUCIDOS_API_PORT={} is below the 5173 minimum scripts/lib/ports.sh accepts — skipping lucidos.toml port pin",
-                    vite_port
+                    "[Startup] LUCIDOS_API_PORT={} is below the {} minimum scripts/lib/ports.sh accepts, skipping lucidos.toml port pin",
+                    vite_port,
+                    crate::core::DEV_ENGINE_PORT_BASE
                 ),
                 None => log_legacy!(
                     "[Startup] LUCIDOS_API_PORT not set or invalid — skipping lucidos.toml port pin"
@@ -876,14 +810,12 @@ impl LucidosEngine {
             }
         }
 
-        // Migrate legacy prompts/ directories to intents/ (idempotent)
         crate::core::migrate_prompts_to_intents(&workspace_path);
 
-        // Single shared connection pool for the entire engine
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(50)
             .acquire_timeout(std::time::Duration::from_secs(60))
-            // Every workspace's engine shares one Postgres, and each backend
+            // INVARIANT: Every workspace's engine shares one Postgres, and each backend
             // costs it ~20 MB, so a burst must not keep its backends open.
             // sqlx hands out the oldest idle connection first, so steady light
             // traffic keeps every one warm and idle_timeout alone never fires.
@@ -893,7 +825,6 @@ impl LucidosEngine {
             .max_lifetime(std::time::Duration::from_secs(300))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    // Tune HNSW search: higher ef_search = better recall at slight latency cost
                     sqlx::query("SET hnsw.ef_search = 100")
                         .execute(&mut *conn)
                         .await?;
@@ -903,8 +834,6 @@ impl LucidosEngine {
             .connect(database_url)
             .await?;
 
-        // A database migrated before whose migration table is gone was wiped.
-        // Migrating it would open the workspace blank, so stop and say so.
         if let Some(message) = crate::core::migration_marker::refuse_wiped_database(
             &workspace_path,
             database_url,
@@ -916,7 +845,6 @@ impl LucidosEngine {
             return Err(message.into());
         }
 
-        // Run sqlx migrations before any schema init calls
         crate::boot_report::report(crate::boot_report::MIGRATING);
         let migrator = &crate::core::store::MIGRATOR;
         let migrate_started = std::time::Instant::now();
@@ -926,7 +854,7 @@ impl LucidosEngine {
             migrate_started.elapsed().as_millis()
         );
         if let Err(e) = migrated {
-            // Some migration failures are TERMINAL — no respawn fixes them — and
+            // INVARIANT: Some migration failures are TERMINAL — no respawn fixes them — and
             // the most common is an app DOWNGRADE onto a database a newer Lucidos
             // already migrated (`VersionMissing`). Translate those into something
             // the user can act on and hand it to the gateway BEFORE we exit, or
@@ -949,8 +877,6 @@ impl LucidosEngine {
         }
         crate::core::snapshot::restore_database::finish_access_after_migrations(&pool).await?;
         crate::core::migration_marker::record_migrated(&workspace_path, database_url, &pool).await;
-        // Every stored secret is sealed. Without its key the engine refuses to
-        // serve, because serving would lose them (ADR 0509).
         match crate::core::secret_store::boot::load_workspace_key(&pool, database_url).await {
             Ok(None) => {}
             Ok(Some(message)) => {
@@ -971,39 +897,30 @@ impl LucidosEngine {
                 return Err(e);
             }
         }
-        // Every user-entered secret lives only in `credentials`. Older rows
-        // move there now that the key can open them.
         crate::core::secret_store::one_home::move_at_boot(&pool).await?;
         crate::core::backup::key::move_legacy_file_at_boot(&workspace_path);
-        // Subprocesses sign in as the agent role, which cannot read a secret
+        // INVARIANT: Subprocesses sign in as the agent role, which cannot read a secret
         // column. Without it, boot fails rather than hand out this role.
         let workspace_origin = std::env::var("LUCIDOS_WORKSPACE_ORIGIN").ok();
         crate::core::set_agent_database_url(
             crate::core::agent_role::provision(&pool, database_url, workspace_origin.as_deref())
                 .await?,
         );
-        // The boot load in main.rs ran before this migrator. On a fresh database
+        // INVARIANT: The boot load in main.rs ran before this migrator. On a fresh database
         // it found no `models` table, and every model would read as unknown.
         crate::llm::model_registry::reload(&provider_ctx.model_registry, &pool).await;
-        // The router reads it from its first call, so a restart keeps the
-        // not-found window (ADR 0403).
         crate::engine::aux_purpose::seed_not_served(&pool, &provider_ctx.not_served).await;
 
         let event_store = EventStore::new(pool.clone());
 
-        // EventBus must exist before `image_described_backfill` runs so the
-        // backfill can route through `replay_historical_event` instead of
-        // bypassing the bus.
         let (event_bus, parent_callback_rx) = event_bus::EventBus::new(pool.clone());
-        // Restored apply authority must be durably ended before any boot job
+        // INVARIANT: Restored apply authority must be durably ended before any boot job
         // or subscriber can dispatch work. A failure keeps normal boot closed.
-        crate::engine::restore_boot::settle_before_dispatch(&event_bus, restore_boot.as_ref())
-            .await?;
-        crate::engine::restore_boot::complete_before_dispatch(&event_bus, restore_boot).await?;
+        settlement.settle(&event_bus, restore_boot).await?;
         crate::core::secret_reference::install_notice_bus(&event_bus);
         crate::runtime::agent_sandbox::install_notice_bus(&event_bus);
-        // Recover durable archive jobs under both locks before HTTP or the
-        // scheduler can start another archive operation. Reuse this slot in Engine.
+        // INVARIANT: Recover durable archive jobs under both locks before live HTTP
+        // routes or the scheduler can start another archive operation.
         let archive_job_slot = crate::core::snapshot::ArchiveJobSlot::default();
         crate::core::snapshot::service::Session::recover_at_boot(
             database_url,
@@ -1013,10 +930,10 @@ impl LucidosEngine {
         )
         .await?;
 
-        // One-shot, idempotent: convert legacy base64 image payloads
+        // INVARIANT: One-shot, idempotent: convert legacy base64 image payloads
         // (MessageReceived.user_images, thread_summaries.compose_images) to
         // content-addressed blobs under data/blobs/ + hash-array fields.
-        // Synchronous before HTTP bind so readers never see a mixed shape.
+        // Run before publishing the live router so readers never see a mixed shape.
         // Re-runs are no-ops once the gate query matches zero rows.
         match crate::core::image_migration::migrate_legacy_image_payloads(&pool, &workspace_path)
             .await
@@ -1030,13 +947,6 @@ impl LucidosEngine {
             Err(e) => log_legacy!("[ImageMigration] failed: {}", e),
         }
 
-        // One-shot, idempotent: emit `ImageDescribed` events for legacy
-        // `MessageReceived` rows that still carry the deprecated
-        // `image_description` payload field. Post-refactor, the agentic
-        // loop emits `ImageDescribed` directly via EventBus; this catches
-        // up old rows so consumers can read through the new path uniformly.
-        // Stable v5 ids derived from `(source_event_id, hash)` — re-runs
-        // collide on the primary key and `ON CONFLICT DO NOTHING` skips.
         match crate::core::image_described_backfill::backfill_image_described_from_legacy_payload(
             &pool,
             &event_bus,
@@ -1051,10 +961,6 @@ impl LucidosEngine {
             Err(e) => log_legacy!("[ImageDescribedBackfill] failed: {}", e),
         }
 
-        // One-shot, idempotent: the SQL backfill in migration
-        // 20260429214800 only read `payload->>'trigger_id'` and missed legacy
-        // `task_id` events, leaving `thread_summaries.trigger_id` NULL on every
-        // pre-rename trigger thread. Recover from the events table first…
         let from_events = event_store.backfill_trigger_id_from_events().await?;
         if from_events > 0 {
             log_legacy!(
@@ -1063,9 +969,6 @@ impl LucidosEngine {
             );
         }
 
-        // …then translate any v5 hashes the pre-fix scheduler stamped into
-        // `trigger_id` back to the raw `config.id` so the dropdown filter matches.
-        // Subsequent runs update zero rows.
         let backfilled = event_store.backfill_trigger_id_v5_to_config_id().await?;
         if backfilled > 0 {
             log_legacy!(
@@ -1074,10 +977,6 @@ impl LucidosEngine {
             );
         }
 
-        // One-shot, idempotent: repos added before the `RepositoryAdded` event
-        // existed have no name in `repositories` (once removed) or the event
-        // log, so the filter showed their UUID. Recover the name from the path
-        // basename preserved in `changes.repo_root`.
         let repo_names = event_store.backfill_repo_names_from_changes().await?;
         if repo_names > 0 {
             log_legacy!(
@@ -1085,11 +984,9 @@ impl LucidosEngine {
                 repo_names
             );
         }
-        let python_runtime = PythonRuntime::new(workspace_path.clone())?;
+        let python_runtime = agent_backend.new_python(workspace_path.clone())?;
         let repo_root = git_ops::main_worktree().await;
 
-        // The built-in widgets ship in `system-widgets/`, resolved exactly like
-        // `system-knowhow/` below (ADR 0415).
         let (system_widgets_dir, system_widgets_warning) = crate::core::resolve_system_widgets_dir(
             std::env::var(crate::core::system_widgets::SYSTEM_WIDGETS_DIR.env_var)
                 .ok()
@@ -1103,7 +1000,7 @@ impl LucidosEngine {
         let app_manager =
             Arc::new(AppManager::new(&workspace_path)?.with_system_widgets(system_widgets_dir));
 
-        // The embedding model that powers vector memory is a multi-hundred-MB
+        // INVARIANT: The embedding model that powers vector memory is a multi-hundred-MB
         // HuggingFace download on a cold cache (and a non-trivial ONNX load even
         // when warm), so it must NEVER block boot — a workspace should open
         // immediately regardless of the model. Construction fills the slot EMPTY;
@@ -1114,17 +1011,12 @@ impl LucidosEngine {
         // build skips recall — see `memory::EmbedderSlot`).
         let embedder = crate::memory::embedder_slot::EmbedderSlot::empty();
 
-        let browser_runtime = BrowserRuntime::new(workspace_path.clone(), pool.clone());
+        let browser_runtime = agent_backend.new_browser(workspace_path.clone(), pool.clone());
 
-        // Resolve the OpenAI key once: a stored `openai` credential (Settings →
-        // Providers) is preferred, then the OPENAI_API_KEY launch env var, then a
-        // key auto-detected from the Codex CLI's auth file (apikey login) as the
-        // lowest-precedence fallback. Used for the image provider.
-        let openai_api_key = crate::llm::openai::openai_api_key(&pool)
+        let openai_api_key = crate::llm::provider_credentials::openai_api_key(&pool)
             .await
             .map(|(key, _source)| key);
 
-        // Memory index uses PostgreSQL + pgvector for vector search
         let memory_index = match PgVectorIndex::new(pool.clone()).await {
             Ok(index) => {
                 let count = index.len().await.unwrap_or(0);
@@ -1140,16 +1032,9 @@ impl LucidosEngine {
             }
         };
 
-        // The startup re-embed sweep is NOT run here: the slot boots empty (the
-        // model loads in the background), so every batch would just error
-        // EMBEDDER_UNAVAILABLE. `spawn_embedder_load` runs the same sweep once it
-        // installs the model.
-
-        // Load user profile from artifacts, or use empty if doesn't exist
         let user_profile =
             crate::engine::user_profile::UserProfileCache::load_from_workspace(&workspace_path);
 
-        // Load user timezone from database, environment, or leave empty (LLM will ask)
         let user_timezone = crate::core::prefs::TIMEZONE
             .stored(&pool)
             .await
@@ -1161,7 +1046,6 @@ impl LucidosEngine {
             log_legacy!("[Engine] User timezone: {}", user_timezone);
         }
 
-        // Load user language preference from database
         let user_language = crate::core::prefs::LANGUAGE
             .stored(&pool)
             .await
@@ -1173,13 +1057,6 @@ impl LucidosEngine {
             log_legacy!("[Engine] User language: {}", user_language);
         }
 
-        // Resolve the engine-shipped `system-knowhow/` reference set. In a packaged
-        // build the launcher stages it as a bundle resource and points
-        // LUCIDOS_SYSTEM_KNOWHOW_DIR at it; dev/e2e leave the env var unset and fall
-        // back to the source checkout's `<repo_root>/system-knowhow`. A set-but-missing
-        // env var (mis-staged bundle) resolves to unavailable with a loud warning
-        // rather than a bogus repo-root fallback. See
-        // docs/plans/2026-07-07-package-system-knowhow-resource.md.
         let (system_knowhow_dir, system_knowhow_warning) = crate::core::resolve_system_knowhow_dir(
             std::env::var(crate::core::system_knowhow::SYSTEM_KNOWHOW_DIR.env_var)
                 .ok()
@@ -1191,27 +1068,8 @@ impl LucidosEngine {
             log_legacy!("{}", warning);
         }
 
-        // Register the Lucidos repo so it appears in the Files view without manual
-        // setup. Its id is derived from the repo's root-commit SHA (read from
-        // disk), so a registry wipe / re-seed always recomputes the SAME id —
-        // coding-agent threads bound to it never orphan.
-        //
-        // DEV-ONLY: gate on a genuine source checkout, via the shared
-        // `has_lucidos_source()` predicate (the same signal behind the `/health`
-        // `packaged` flag and the chat agent's coding-surface prompt — one
-        // definition, so the three can't drift). On a packaged build it is false
-        // and the `repo_root` above — from `main_worktree()` — falls back to the
-        // workspace dir. Registering THAT under the reserved name "Lucidos" would
-        // mis-label the user's workspace as the platform source (then hidden by
-        // the compose picker's reserved-name handling). There is no Lucidos
-        // source on packaged, so skip both the registration and the
-        // source-thread backfill below.
         if crate::paths::has_lucidos_source() {
             let default_repo_root_commit = git_ops::root_commit_sha(&repo_root).await;
-            // Engine-internal registration, so no actor. `register` announces
-            // it only if the row was actually created or moved, which keeps a
-            // plain restart from emitting `RepositoryAdded` (and re-firing
-            // every trigger listening on it) every single boot.
             if let Err(e) = crate::core::repositories::RepositoryStore::register(
                 &pool,
                 &event_bus,
@@ -1229,7 +1087,7 @@ impl LucidosEngine {
                 );
             }
 
-            // One-time, marker-guarded: re-point coding-agent threads orphaned by
+            // INVARIANT: One-time, marker-guarded: re-point coding-agent threads orphaned by
             // the old random-UUID registry onto the default repo's deterministic
             // id (every lucidos/legacy thread targets the Lucidos source by
             // definition). Must run AFTER `RepositoryStore::register` above so
@@ -1254,15 +1112,9 @@ impl LucidosEngine {
             log_legacy!("[Startup] Packaged build (no source checkout) — skipping Lucidos source repo registration");
         }
 
-        // Auto-commit safe files (docs) if dirty — a dirty working tree blocks
-        // change apply/revert which require a clean state.
         auto_commit_safe_files_if_dirty(&repo_root).await;
 
-        // Orphaned Claude Code worktrees (in-flight sessions interrupted by crash)
-        // are recovered after engine creation by calling recover_orphaned_worktrees().
-        // Idle sessions stay idle — they're shown in the WAITING UI on reload.
-
-        // Must run before list_pending()-based reconciliation below, so any
+        // INVARIANT: Must run before list_pending()-based reconciliation below, so any
         // recovered pending row is visible to the stale-branch discard.
         match event_bus
             .changes_projection()
@@ -1274,10 +1126,6 @@ impl LucidosEngine {
             Err(e) => log_legacy!("[Startup] rebuild_missing_from_events failed: {}", e),
         }
 
-        // Clean up stale merge worktrees left by crashed apply_change operations.
-        // The merge stays in the worktree; the change stays pending so the user can retry.
-        // DB error on this read degrades to "skip cleanup this boot" — the next
-        // restart retries, and the worktrees stay on disk until then.
         let stale_merges = match event_bus.changes_projection().with_merge_worktree().await {
             Ok(v) => v,
             Err(e) => {
@@ -1288,7 +1136,7 @@ impl LucidosEngine {
                 Vec::new()
             }
         };
-        // A restore may keep temp merge trees. If its record cannot be read,
+        // INVARIANT: A restore may keep temp merge trees. If its record cannot be read,
         // keep every tree this boot: an unreadable file must neither authorize
         // deletion nor stop the engine from starting.
         let database_options = pool.connect_options();
@@ -1349,7 +1197,7 @@ impl LucidosEngine {
 
         crate::engine::in_place_merge::end_interrupted_applies(&pool, &event_bus).await;
 
-        // Surface — but do NOT discard — pending changes whose branches no
+        // INVARIANT: Surface — but do NOT discard — pending changes whose branches no
         // longer exist. The user resolves these from Review explicitly; the
         // engine never auto-discards on the user's behalf. Apply on a
         // missing-branch row will fail with a useful error and the user
@@ -1366,18 +1214,7 @@ impl LucidosEngine {
             }
         };
         for change in stale {
-            // Ask the change's OWN repo, not the Lucidos source worktree. An app
-            // coding-agent change carries `repo_root = <workspace>` and an
-            // external-repo one carries that repo, so probing `repo_root` here
-            // asked the wrong git for a branch it was never going to have, and
-            // logged the missing-branch alarm for every such change on every
-            // boot. The stale_merges loop above already does this correctly.
             let change_repo = std::path::PathBuf::from(&change.repo_root);
-            // `or_unknown(true)`: a probe that could not run is UNKNOWN, never a
-            // "no". `git_cmd` returns `Err` for a spawn failure AND for its 30s
-            // timeout, and boot competes with every other startup sweep for the
-            // machine, so reading a timeout as "the branch is gone" would print a
-            // false missing-branch alarm on exactly the boots that are busiest.
             let branch_ok = crate::engine::git_ops::git_answer(
                 &["rev-parse", "--verify", &change.branch_name],
                 &change_repo,
@@ -1403,22 +1240,15 @@ impl LucidosEngine {
             crate::core::user_dir::ensure_git_init(ud);
         }
 
-        // Permission grants used to be machine-global. Seed every workspace
-        // that existed when they stopped being so, once per machine (ADR 0095).
-        // Writes no table, so there is no event: `core/announced_surfaces.rs`
-        // states that migrations sit outside the announcement rule.
         crate::core::grants::migration::run(user_dir.as_deref(), &workspace_path);
 
-        // One factory, so every gateway access shares one refresh lock. The
+        // INVARIANT: One factory, so every gateway access shares one refresh lock. The
         // runtime credential subscriber rebuilds from the same context, so a
         // hot-swapped provider matches a fresh boot.
-        let claude_gateway_access = claude_gateway_access_factory(pool.clone(), event_bus.clone());
-        let plan_access = chatgpt_plan_access(pool.clone(), event_bus.clone());
-        let provider_build_ctx = crate::llm::ProviderBuildContext {
-            claude_gateway_access: Some(claude_gateway_access.clone()),
-            chatgpt_plan_access: Some(plan_access.clone()),
-            ..provider_ctx
-        };
+        let workspace_providers: Arc<dyn provider_host::WorkspaceProviders> =
+            workspace_providers.into();
+        let mut provider_build_ctx = provider_ctx;
+        workspace_providers.bind_workspace(&pool, &event_bus, &mut provider_build_ctx);
         let crate::llm::ProviderBuildContext {
             vertex_project_id,
             vertex_location,
@@ -1426,27 +1256,25 @@ impl LucidosEngine {
             model_registry,
             ..
         } = provider_build_ctx.clone();
+        let provider_build_ctx = Arc::new(provider_build_ctx);
 
         let crate::llm::ProviderBuildOutcome {
             llm,
             web_search,
             selection,
-        } = crate::llm::build_active_provider(Some(&pool), &provider_build_ctx).await?;
+        } = workspace_providers
+            .build_active(Some(&pool), &provider_build_ctx)
+            .await?;
         log_legacy!("[Startup] LLM provider installed: {:?}", selection);
 
-        // Wrap the active provider in the swappable handle BEFORE the struct is
+        // INVARIANT: Wrap the active provider in the swappable handle BEFORE the struct is
         // assembled, so the credential subscriber below shares the very handle
         // stored on `Self.llm` and its writes are seen by every read site.
         let llm_handle: Arc<std::sync::RwLock<Arc<dyn LlmProvider>>> =
             Arc::new(std::sync::RwLock::new(llm));
-        // Same treatment for the search chain: one handle, shared with the
-        // subscriber, so a credential change reaches every read site.
         let web_search_handle: Arc<std::sync::RwLock<Arc<crate::llm::WebSearchChain>>> =
             Arc::new(std::sync::RwLock::new(web_search));
 
-        // Kept out of the ctx move below: the engine holds its own handle to the
-        // same shared map so the context trimmer can read each model's declared
-        // context window.
         let engine_model_registry = model_registry.clone();
 
         spawn_vertex_region_subscriber(
@@ -1455,39 +1283,27 @@ impl LucidosEngine {
             pool.clone(),
         );
         spawn_models_registry_subscriber(event_bus.subscribe(), model_registry, pool.clone());
-        crate::engine::claude_gateway_sign_in::spawn_url_change_sign_out(
-            event_bus.subscribe(),
-            pool.clone(),
+        crate::scheduler::notifications::spawn_answered_card_read_subscriber(
             event_bus.clone(),
-        );
-        crate::llm::claude_gateway::gateway_managed_settings::spawn_refresh_task(
-            event_bus.subscribe(),
             pool.clone(),
-            event_bus.clone(),
-            claude_gateway_access.clone(),
         );
-        crate::llm::claude_gateway::telemetry::exporter::spawn_exporter(
-            event_bus.subscribe(),
-            pool.clone(),
-            claude_gateway_access.clone(),
-        )
-        .await;
+        workspace_providers.start_gateway_watchers(&pool, &event_bus, &provider_build_ctx);
+        workspace_providers
+            .start_gateway_telemetry(&pool, &event_bus, &provider_build_ctx)
+            .await;
 
-        // Hot-swap the active LLM provider when a provider credential or a
-        // provider preference changes at runtime, which is the whole point of
-        // booting unconfigured. NOT spawned under LUCIDOS_MODEL=mock, so the
-        // mock is never swapped to or from (mock isolation).
         if !provider_build_ctx.model_is_mock {
             spawn_provider_config_subscriber(
                 event_bus.subscribe(),
                 llm_handle.clone(),
                 web_search_handle.clone(),
                 pool.clone(),
-                provider_build_ctx,
+                provider_build_ctx.clone(),
+                workspace_providers.clone(),
             );
         }
 
-        // Build the wasmtime engine ONCE — both `proxy_modules` (compiled
+        // INVARIANT: Build the wasmtime engine ONCE — both `proxy_modules` (compiled
         // here at startup) and `WasmSignerLayer::apply` (instantiated
         // per-request in `proxy.rs`) MUST share this same engine.
         // wasmtime interns `FuncType` identity per-engine, so a separate
@@ -1498,20 +1314,16 @@ impl LucidosEngine {
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?,
         );
 
-        // Shared with SchedulerManager AND the Thread Queue (drain consults
+        // INVARIANT: Shared with SchedulerManager AND the Thread Queue (drain consults
         // trigger pause/deletion state), so all three see one registry.
         let trigger_configs: Arc<
             std::sync::RwLock<HashMap<String, crate::triggers::TriggerConfig>>,
         > = Arc::new(std::sync::RwLock::new(HashMap::new()));
-        // Shared with the Thread Queue too: its overflow guard performs a real
+        // INVARIANT: Shared with the Thread Queue too: its overflow guard performs a real
         // trigger write, and a lock only the engine held would not serialize it.
         let trigger_write_lock = Arc::new(tokio::sync::Mutex::new(()));
-        // Shared with the Thread Queue, which holds trigger fires once it is
-        // set. One atomic, so the queue and the scheduler read the same signal.
         let shutting_down = Arc::new(AtomicBool::new(false));
 
-        // Thread Queue admission control. Policy is event-sourced — the
-        // latest CapacityPolicyChanged event is the configuration.
         let capacity_policy = thread_queue::ThreadQueue::load_policy(&pool).await;
         let thread_queue_manager = Arc::new(thread_queue::ThreadQueue::new(
             pool.clone(),
@@ -1532,14 +1344,28 @@ impl LucidosEngine {
             );
         }
 
+        let pi_session_keys = crate::runtime::pi_session_keys::PiSessionKeys::default();
+        let coding_agent_ctx = crate::runtime::CodingAgentContext {
+            event_bus: event_bus.clone(),
+            pi_session_keys: pi_session_keys.clone(),
+            model_registry: engine_model_registry.clone(),
+            llm: llm_handle.clone(),
+        };
+        let agent_runtimes: HashMap<CodingAgent, Arc<dyn AgentRuntime>> = CodingAgent::ALL
+            .into_iter()
+            .map(|agent| (agent, agent_backend.coding_agent(agent, &coding_agent_ctx)))
+            .collect();
+        let agent_registry =
+            crate::runtime::AgentRegistry::from_backend(&agent_backend, &coding_agent_ctx);
         Ok(Self {
             agent_host,
+            agent_backend,
             artifact_manager,
             event_store,
             python_runtime,
             browser_runtime,
             app_manager,
-            // The swappable provider handle, shared with the credential
+            // INVARIANT: The swappable provider handle, shared with the credential
             // subscriber spawned above (built before this struct so both sides
             // hold the same lock).
             llm: llm_handle,
@@ -1550,7 +1376,8 @@ impl LucidosEngine {
             vertex_location,
             vertex_token_cache,
             model_registry: engine_model_registry,
-            claude_gateway_access,
+            provider_context: provider_build_ctx,
+            workspace_providers,
             openai_api_key,
             summarizing_threads: Default::default(),
             rebuilding_memory: AtomicBool::new(false),
@@ -1567,6 +1394,9 @@ impl LucidosEngine {
             head_sha_cache: std::sync::Mutex::new(Default::default()),
             self_heal_state: std::sync::Mutex::new(Default::default()),
             background_build: Default::default(),
+            engine_build_runner: Box::new(
+                crate::engine::engine_version::UnregisteredEngineBuildRunner,
+            ),
             build_process_group: std::sync::atomic::AtomicU32::new(0),
             served_frontend: std::sync::OnceLock::new(),
             api_router: std::sync::OnceLock::new(),
@@ -1606,9 +1436,6 @@ impl LucidosEngine {
                             m
                         }
                         Err(e) => {
-                            // A bad .wasm shouldn't take the engine down — log
-                            // loud, start with an empty map. Operators fix it
-                            // and POST /api/v1/proxy-modules/reload (Phase 9).
                             log_legacy!(
                                 "[Startup] WASM auth module load failed at {}: {} \
                                  (proceeding with no signer modules)",
@@ -1629,7 +1456,7 @@ impl LucidosEngine {
             user_language: tokio::sync::RwLock::new(user_language),
             input_order: event_bus.input_order.clone(),
             event_bus: {
-                // parent_callback_rx is stored temporarily in a thread-local;
+                // INVARIANT: parent_callback_rx is stored temporarily in a thread-local;
                 // it's extracted and wired up after Arc::new(engine) via start_parent_callback_listener().
                 PARENT_CALLBACK_RX.with(|cell| cell.borrow_mut().replace(parent_callback_rx));
                 event_bus
@@ -1646,25 +1473,20 @@ impl LucidosEngine {
             pending_captures: Arc::default(),
             pending_widget_fits: Arc::default(),
             widget_fit_sessions: Arc::default(),
-            claude_gateway_sign_in: Arc::default(),
-            chatgpt_plan_sign_in: Arc::default(),
-            chatgpt_plan_access: plan_access,
             event_hook_catalog: std::sync::OnceLock::new(),
             pending_installs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_uninstalls: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             frontend_origin: std::sync::Mutex::new(None),
             agent_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            sign_in_contexts: Default::default(),
             sent_device_contexts: Arc::default(),
             apply_claims: Arc::default(),
             view_snapshots: Default::default(),
             find_cache: Default::default(),
             session_spawn_gate: Default::default(),
-            agent_runtimes: {
-                let mut m: HashMap<CodingAgent, Arc<dyn AgentRuntime>> = HashMap::new();
-                m.insert(CodingAgent::ClaudeCode, Arc::new(ClaudeCodeRuntime));
-                m.insert(CodingAgent::Codex, Arc::new(CodexRuntime));
-                m
-            },
+            agent_runtimes,
+            agent_registry,
+            pi_session_keys,
             live_waits: Arc::new(crate::engine::event_wait::LiveWaits::new()),
             keep_alive_beats: Default::default(),
             keep_alive_durations: Default::default(),
@@ -1724,11 +1546,11 @@ impl LucidosEngine {
             trigger_group_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             trigger_write_lock,
             bash_background: crate::engine::bash_background::BackgroundBashRegistry::new(),
+            terminals: crate::engine::terminal::TerminalRegistry::new(),
             thread_queue: thread_queue_manager,
         })
     }
 
-    /// Load CC commands cache from `.lucidos/cc-commands.json` (survives engine restarts).
     fn load_cc_commands_cache(workspace: &std::path::Path) -> HashMap<String, CcCommandsInfo> {
         let path = workspace.join(".lucidos/cc-commands.json");
         match std::fs::read_to_string(&path) {
@@ -1740,14 +1562,11 @@ impl LucidosEngine {
         }
     }
 }
-/// What startup did with one stale temp merge pair.
 enum TempMergeCleanup {
-    /// A snapshot restore kept the pair, so startup left it alone.
     Retained,
     Cleared(Result<(), String>),
 }
 
-/// Clear a crashed apply's temp merge pair unless a snapshot restore kept it.
 async fn clear_unretained_temp_merge_state(
     repo: &std::path::Path,
     worktree: &std::path::Path,

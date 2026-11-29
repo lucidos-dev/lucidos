@@ -1,6 +1,3 @@
-//! `AuxCall::resolve` against a router, end to end: what it picks, what the
-//! router receives, and what the cost record names.
-
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -12,18 +9,13 @@ use crate::llm::not_served::NotServedLedger;
 use crate::llm::provider::{LlmResponse, Message, ModelSelection, TokenCallback, ToolDefinition};
 use crate::test_support::{aux_captures, setup_test_db, teardown_test_db};
 
-/// A router holding `configured`, recording the model and cap each request
-/// reached it with.
 struct StubRouter {
     configured: Vec<ProviderKind>,
     default_model: &'static str,
-    /// Models it answers not-found for, as a retired model's provider does.
     refusing: Vec<&'static str>,
     seen: Mutex<Vec<(Option<String>, Option<Duration>)>>,
-    /// The generation rule each request carried.
     rules: Mutex<Vec<GenerationRule>>,
     forced_tools: Mutex<Vec<Option<String>>>,
-    /// Marked on each refusal, as the router marks its own.
     ledger: NotServedLedger,
 }
 
@@ -32,7 +24,6 @@ impl StubRouter {
         Self::defaulting_to(configured, "claude-opus-5-5")
     }
 
-    /// A router whose own default, `LUCIDOS_MODEL` in production, is `model`.
     fn defaulting_to(configured: &[ProviderKind], model: &'static str) -> Arc<Self> {
         Arc::new(Self {
             configured: configured.to_vec(),
@@ -45,7 +36,6 @@ impl StubRouter {
         })
     }
 
-    /// A router holding `configured` whose provider no longer serves `models`.
     fn refusing(configured: &[ProviderKind], models: &[&'static str]) -> Arc<Self> {
         Arc::new(Self {
             configured: configured.to_vec(),
@@ -143,8 +133,6 @@ async fn memory_extraction_does_not_force_an_always_thinking_successor() {
     teardown_test_db(&db_name).await;
 }
 
-/// An Anthropic-only install: no Vertex, no extractor. The summary still runs,
-/// on Sonnet 5.5, with the purpose's attempt cap, and its cost names Sonnet.
 #[tokio::test]
 async fn an_install_without_vertex_runs_and_records_the_model_it_ran() {
     let (pool, db_name) = setup_test_db().await;
@@ -184,9 +172,6 @@ async fn an_install_without_vertex_runs_and_records_the_model_it_ran() {
     teardown_test_db(&db_name).await;
 }
 
-/// A Vertex project refusing the background default: the call that hits the
-/// 404 retries on the next model and records it, and the next call starts
-/// there (I4, I6).
 #[tokio::test]
 async fn a_retired_default_moves_on_and_the_next_call_starts_there() {
     let (pool, db_name) = setup_test_db().await;
@@ -238,8 +223,6 @@ async fn a_retired_default_moves_on_and_the_next_call_starts_there() {
     .expect("the observation");
     assert_eq!(moved.as_deref(), Some(next));
 
-    // Haiku 4.5, which Haiku 5.5 retired, is still reachable on Vertex. A
-    // default never steps back to it (I4).
     let following = AuxCall::resolve(&pool, &registry, router.clone(), purpose).await;
     assert_eq!(following.selection().model, next);
     assert_eq!(following.selection().source, ModelSource::Default);
@@ -248,8 +231,6 @@ async fn a_retired_default_moves_on_and_the_next_call_starts_there() {
     teardown_test_db(&db_name).await;
 }
 
-/// A stored pick its provider refuses fails, and nothing moves it to another
-/// recommended model (I2). The router may move it only within its lineage.
 #[tokio::test]
 async fn a_retired_stored_pick_fails_without_moving() {
     let (pool, db_name) = setup_test_db().await;
@@ -286,10 +267,6 @@ async fn a_retired_stored_pick_fails_without_moving() {
     teardown_test_db(&db_name).await;
 }
 
-/// The migration moved a judge stored on `old` to its successor `new`, which
-/// this install's provider refuses. The judge runs `old` rather than failing,
-/// and the next selection names what runs: the model the router sends (I1,
-/// I6, I7).
 #[tokio::test]
 async fn a_judge_on_a_refused_successor_runs_the_earlier_generation() {
     use crate::llm::routing::lineage_stub::{lineage_registry, lineage_router};
@@ -337,8 +314,6 @@ async fn a_judge_on_a_refused_successor_runs_the_earlier_generation() {
     teardown_test_db(&db_name).await;
 }
 
-/// The selection reads the router it is handed, so a credential added at
-/// runtime moves the very next call.
 #[tokio::test]
 async fn a_swapped_router_moves_the_next_call() {
     let (pool, db_name) = setup_test_db().await;
@@ -366,8 +341,6 @@ async fn a_swapped_router_moves_the_next_call() {
     teardown_test_db(&db_name).await;
 }
 
-/// A mock engine runs these calls on its chat model, the mock, so an e2e run
-/// spends nothing and the record names the mock.
 #[tokio::test]
 async fn a_mock_engine_runs_on_its_mock() {
     let (pool, db_name) = setup_test_db().await;
@@ -396,9 +369,6 @@ async fn a_mock_engine_runs_on_its_mock() {
     teardown_test_db(&db_name).await;
 }
 
-/// With nothing recommended reachable and no `chat_model` stored, the call
-/// runs on the model turns run on: the router's own default. The catalog's
-/// chat default names a model this install cannot reach.
 #[tokio::test]
 async fn the_last_resort_is_the_model_turns_run_on() {
     let (pool, db_name) = setup_test_db().await;
@@ -412,8 +382,6 @@ async fn the_last_resort_is_the_model_turns_run_on() {
     teardown_test_db(&db_name).await;
 }
 
-/// With no recommended model that reads images reachable, image description
-/// falls back to the chat model only to refuse it. Titles still run on it.
 #[tokio::test]
 async fn image_description_refuses_a_text_only_chat_model() {
     let (pool, db_name) = setup_test_db().await;
@@ -438,7 +406,6 @@ async fn image_description_refuses_a_text_only_chat_model() {
     teardown_test_db(&db_name).await;
 }
 
-/// A chat model that reads images is a fallback image description runs on.
 #[tokio::test]
 async fn image_description_runs_on_a_chat_model_that_reads_images() {
     let (pool, db_name) = setup_test_db().await;
@@ -463,8 +430,6 @@ async fn image_description_runs_on_a_chat_model_that_reads_images() {
     teardown_test_db(&db_name).await;
 }
 
-/// A stored pick that cannot read images is refused by name, as the user's
-/// own choice.
 #[tokio::test]
 async fn a_stored_text_only_pick_is_refused_by_name() {
     let (pool, db_name) = setup_test_db().await;
@@ -487,8 +452,6 @@ async fn a_stored_text_only_pick_is_refused_by_name() {
     teardown_test_db(&db_name).await;
 }
 
-/// Settings once stored `default` for "the extractor's own model". That
-/// reads as unset now, never as a model named `default`.
 #[tokio::test]
 async fn a_stored_default_reads_as_unset() {
     let (pool, db_name) = setup_test_db().await;
@@ -504,8 +467,6 @@ async fn a_stored_default_reads_as_unset() {
     teardown_test_db(&db_name).await;
 }
 
-/// A stored `model_memory` and `reasoning_memory` bind extraction alone. The
-/// other memory tasks resolve their own defaults, model and effort.
 #[tokio::test]
 async fn a_stored_memory_pair_binds_extraction_alone() {
     let (pool, db_name) = setup_test_db().await;
@@ -562,8 +523,6 @@ async fn a_stored_memory_pair_binds_extraction_alone() {
     teardown_test_db(&db_name).await;
 }
 
-/// A task's own tier binds its recommended models. Any other model, picked
-/// with no tier, runs at its default effort, or sends none without one.
 #[tokio::test]
 async fn a_task_tier_binds_only_its_recommended_models() {
     let (pool, db_name) = setup_test_db().await;
@@ -600,8 +559,6 @@ async fn a_task_tier_binds_only_its_recommended_models() {
     teardown_test_db(&db_name).await;
 }
 
-/// With the guard and its judge on, an install no judge model reaches refuses
-/// the turn and names the fix. Anthropic alone reaches Haiku 5.5 (I5).
 #[tokio::test]
 async fn a_guarded_turn_refuses_only_without_a_judge_model() {
     let (pool, db_name) = setup_test_db().await;
@@ -624,8 +581,6 @@ async fn a_guarded_turn_refuses_only_without_a_judge_model() {
     teardown_test_db(&db_name).await;
 }
 
-/// A System One judge the owner picked resolves the judge where no chat judge
-/// model does. It then runs alone, never on the chat model (I4).
 #[tokio::test]
 async fn a_picked_system_one_judge_resolves_without_a_chat_judge_model() {
     use crate::core::AuthType;
@@ -653,8 +608,6 @@ async fn a_picked_system_one_judge_resolves_without_a_chat_judge_model() {
     teardown_test_db(&db_name).await;
 }
 
-/// The judge switched off is an explicit choice: the static lists decide, and
-/// no turn is refused for the judge model (I6).
 #[tokio::test]
 async fn a_turn_with_the_judge_off_never_refuses() {
     let (pool, db_name) = setup_test_db().await;
@@ -668,8 +621,6 @@ async fn a_turn_with_the_judge_off_never_refuses() {
     teardown_test_db(&db_name).await;
 }
 
-/// A stored judge model no configured provider serves refuses by name. It is
-/// never moved to a measured default.
 #[tokio::test]
 async fn an_unserved_judge_pick_refuses_by_name() {
     let (pool, db_name) = setup_test_db().await;
@@ -690,7 +641,6 @@ async fn an_unserved_judge_pick_refuses_by_name() {
     teardown_test_db(&db_name).await;
 }
 
-/// An e2e engine on the mock judges on the mock, so it never refuses.
 #[tokio::test]
 async fn a_mock_engine_never_refuses_a_guarded_turn() {
     let (pool, db_name) = setup_test_db().await;

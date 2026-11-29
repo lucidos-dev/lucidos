@@ -46,6 +46,8 @@ function appTitle(app: App, short: boolean): string {
   return `${app.name} (widget from ${origin})`;
 }
 
+const TERMINAL_TITLE = 'Terminal';
+
 function contentTitle(short: boolean): string {
   const settingsLabel: (key: SettingsNavKey) => string | undefined =
     short ? settingsSubviewShortLabel : settingsSubviewLabel;
@@ -78,6 +80,7 @@ function contentTitle(short: boolean): string {
     return `Notification - ${overlay.notification.title}`;
   }
   if (overlay?.type === 'plugin-detail') return overlay.name;
+  if (overlay?.type === 'terminal') return TERMINAL_TITLE;
   if (!overlay && active === 'settings' && settingsSubview.value !== 'main') {
     return settingsLabel(settingsSubview.value) || '';
   }
@@ -108,6 +111,7 @@ export function navEntryTitle(entry: NavEntry): string {
   if (overlay?.type === 'url-preview') return getHostname(overlay.url);
   if (overlay?.type === 'notification-detail') return overlay.notification.title || 'Notification';
   if (overlay?.type === 'plugin-detail') return overlay.name;
+  if (overlay?.type === 'terminal') return TERMINAL_TITLE;
   if (!overlay && entry.menuItem === 'settings' && entry.settingsSubview !== 'main') {
     return settingsSubviewLabel(entry.settingsSubview) || 'Settings';
   }
@@ -132,6 +136,7 @@ export function navEntryCategory(entry: NavEntry): string {
   if (overlay?.type === 'url-preview') return 'web';
   if (overlay?.type === 'notification-detail') return 'notifications';
   if (overlay?.type === 'plugin-detail') return 'plugins';
+  if (overlay?.type === 'terminal') return 'terminal';
   return entry.menuItem;
 }
 

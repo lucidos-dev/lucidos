@@ -1,4 +1,3 @@
-pub mod anthropic;
 pub mod anthropic_wire;
 pub mod api_usage;
 mod aux_provider;
@@ -9,14 +8,12 @@ pub mod cache_lifetime;
 pub mod cache_probe;
 pub mod call_trace;
 pub mod cc_model_discovery;
-pub mod chatgpt_plan;
 pub mod chatgpt_plan_error;
-pub mod claude_gateway;
+pub mod chatgpt_plan_pause;
 pub mod claude_model;
-pub(crate) mod claude_prefill;
 pub mod coding_agent_models;
 pub mod context_tokens;
-pub mod image;
+pub mod github_copilot;
 pub mod intelligence_rungs;
 pub mod judgment;
 pub mod metered;
@@ -27,53 +24,48 @@ pub mod model_prices;
 pub mod model_registry;
 pub mod model_registry_db;
 pub mod not_served;
-pub mod openai;
 pub mod openai_wire;
 pub mod prefill;
 pub mod provider;
-pub mod provider_build;
 pub mod provider_credentials;
 pub mod provider_error;
+pub mod provider_factory;
+pub mod provider_preferences;
 pub mod provider_selection;
 pub mod reasoning;
 pub mod routing;
 pub mod served_model;
 pub mod spend_cap;
-pub(crate) mod stable_prefix;
+#[doc(hidden)]
+pub mod stable_prefix;
 pub mod tool_names;
 pub mod tools;
 pub mod unconfigured;
 pub mod usage_wire;
 pub mod validate;
-pub mod vertex;
 pub mod vertex_auth;
 pub mod vertex_defaults;
 pub mod web_search;
 
-pub use anthropic::AnthropicProvider;
 pub use aux_provider::{AuxProvider, NotServedReport};
-pub use image::{ImageProvider, ImageSize};
 pub use judgment::{
     Answers, ChoiceAnswer, Judgment, JudgmentProvider, NoulCriteria, Question, SystemOneProvider,
     JEV_DEFAULT_MODEL,
 };
 pub use model_registry::{ModelRegistry, ProviderKind};
 pub use not_served::ModelNotServed;
-pub use openai::OpenAiProvider;
 pub use openai_wire::OPENAI_DEFAULT_BASE_URL;
 pub use provider::{
     CacheMode, ContentBlock, LlmProvider, Message, MessageContent, ModelSelection, ServiceTier,
     TokenCallback, ToolCall,
-};
-pub use provider_build::{
-    build_active_provider, ProviderBuildContext, ProviderBuildOutcome,
-    PROVIDER_CREDENTIAL_SERVICES, PROVIDER_PREFERENCE_KEYS,
 };
 pub use provider_credentials::{
     resolve_anthropic_auth, resolve_bearer_key, resolve_openai_api_key, AnthropicAuth,
     AnthropicAuthSource, OpenAiKeySource, OPENAI_API_KEY_ENV,
 };
 pub use provider_error::{ProviderError, ProviderErrorKind};
+pub use provider_factory::{ImageProvider, ImageSize, ProviderBuildContext, ProviderBuildOutcome};
+pub use provider_preferences::{PROVIDER_CREDENTIAL_SERVICES, PROVIDER_PREFERENCE_KEYS};
 pub use provider_selection::{select_provider, ProviderSelection, ProviderSelectionInputs};
 pub use reasoning::{supported_efforts, EFFORT_LADDER};
 pub use routing::{RoutingBackends, RoutingProvider};
@@ -82,7 +74,6 @@ pub use tools::{
     get_save_thread_image_tool, get_view_image_tool, ToolCapabilities,
 };
 pub use unconfigured::{UnconfiguredProvider, NO_PROVIDER_MESSAGE};
-pub use vertex::VertexProvider;
 pub use web_search::{WebSearchChain, WebSearchProvider, NO_SEARCH_BACKEND};
 
 use std::time::Duration;
@@ -209,7 +200,7 @@ pub fn log_retry(model: &str, reason: &str, attempt: u32, delay: Duration) {
     );
 }
 
-pub(crate) async fn retry_after_stream_error(
+pub async fn retry_after_stream_error(
     model: &str,
     err: &(dyn std::error::Error + Send + Sync + 'static),
     attempt: u32,
@@ -223,7 +214,7 @@ pub(crate) async fn retry_after_stream_error(
     true
 }
 
-pub(crate) fn error_is_retryable(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+pub fn error_is_retryable(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     match err.downcast_ref::<ProviderError>() {
         Some(ProviderError {
             kind: ProviderErrorKind::Unknown(_),
@@ -235,7 +226,7 @@ pub(crate) fn error_is_retryable(err: &(dyn std::error::Error + Send + Sync + 's
     }
 }
 
-pub(crate) fn stream_failure(
+pub fn stream_failure(
     err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
     rendered_any: bool,
     provider_tag: &str,
@@ -270,7 +261,7 @@ pub fn with_retry_context(err: impl std::fmt::Display, attempts: u32) -> String 
     }
 }
 
-pub(crate) fn retry_failure(
+pub fn retry_failure(
     err: Box<dyn std::error::Error + Send + Sync>,
     attempts: u32,
 ) -> Box<dyn std::error::Error + Send + Sync> {
@@ -292,13 +283,13 @@ pub(crate) fn retry_failure(
 /// event. Bounding it converts that hang into a normal retryable network error.
 pub(crate) const STREAM_HEADER_TIMEOUT_SECS: u64 = 120;
 
-pub(crate) enum StreamSend {
+pub enum StreamSend {
     Got(reqwest::Response),
     Retry,
     Failed(Box<dyn std::error::Error + Send + Sync>),
 }
 
-pub(crate) async fn send_streaming_request(
+pub async fn send_streaming_request(
     builder: reqwest::RequestBuilder,
     model: &str,
     attempt: u32,
@@ -318,7 +309,7 @@ pub(crate) async fn send_streaming_request(
 /// Per request rather than per client, because the router's backends are
 /// shared by turns and auxiliary calls. The request's timeout overrides the
 /// client's, so a 900s client still gives up within an auxiliary budget.
-pub(crate) fn cap_attempt(
+pub fn cap_attempt(
     builder: reqwest::RequestBuilder,
     attempt_timeout: Option<Duration>,
 ) -> reqwest::RequestBuilder {
@@ -396,7 +387,7 @@ pub fn clamp_provider_token_count(n: u64, source: &str) -> u32 {
 /// U+FFFD, which silently corrupts the model's text. Complete characters go to
 /// `out` and the incomplete tail waits in `carry` for the next chunk. A byte
 /// that can never start a character is replaced, as `from_utf8_lossy` would.
-pub(crate) fn push_utf8_chunk(carry: &mut Vec<u8>, chunk: &[u8], out: &mut String) {
+pub fn push_utf8_chunk(carry: &mut Vec<u8>, chunk: &[u8], out: &mut String) {
     carry.extend_from_slice(chunk);
     loop {
         let (valid, bad_len) = match std::str::from_utf8(carry.as_slice()) {

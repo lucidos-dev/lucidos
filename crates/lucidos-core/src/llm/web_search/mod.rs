@@ -1,13 +1,3 @@
-mod anthropic;
-mod chatgpt_plan;
-pub(crate) mod openai;
-mod vertex;
-
-pub use anthropic::AnthropicServerToolSearch;
-pub use chatgpt_plan::ChatGptPlanSearch;
-pub use openai::OpenAiResponsesSearch;
-pub use vertex::VertexGroundingSearch;
-
 use async_trait::async_trait;
 use std::sync::Arc;
 
@@ -41,7 +31,7 @@ pub trait WebSearchProvider: Send + Sync {
     }
 }
 
-pub(crate) const SEARCH_SYSTEM_PROMPT: &str =
+pub const SEARCH_SYSTEM_PROMPT: &str =
     "You are a web search assistant. Search the web thoroughly and return comprehensive, \
      detailed results with sources. Focus on finding and presenting relevant information from \
      search results rather than answering from your own knowledge.";
@@ -57,7 +47,7 @@ pub(crate) const SEARCH_SYSTEM_PROMPT: &str =
 /// returned by callers as `Ok`, because a genuinely empty search is a success
 /// and must stop the chain rather than falling through (see
 /// [`WebSearchChain::search`]).
-pub(super) fn format_search_result(answer: &str, sources: &[(String, String)]) -> String {
+pub fn format_search_result(answer: &str, sources: &[(String, String)]) -> String {
     let answer = answer.trim();
     if answer.is_empty() && sources.is_empty() {
         return "No search results found.".to_string();

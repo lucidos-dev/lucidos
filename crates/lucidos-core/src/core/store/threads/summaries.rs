@@ -152,13 +152,24 @@ impl EventStore {
         base_ids: &[String],
         max_family: i64,
     ) -> Result<Vec<ThreadSummary>, Box<dyn std::error::Error + Send + Sync>> {
-        if base_ids.is_empty() {
+        let base_uuids: Vec<uuid::Uuid> = base_ids
+            .iter()
+            .filter_map(|id| {
+                let uuid = uuid::Uuid::parse_str(id).ok()?;
+                let canonical = uuid
+                    .as_hyphenated()
+                    .encode_lower(&mut uuid::Uuid::encode_buffer())
+                    == id;
+                canonical.then_some(uuid)
+            })
+            .collect();
+        if base_uuids.is_empty() {
             return Ok(Vec::new());
         }
         let sql = format!(
             "WITH RECURSIVE family AS ( \
                 SELECT thread_id, parent_thread_id FROM thread_summaries \
-                    WHERE thread_id::text = ANY($1) \
+                    WHERE thread_id = ANY($1) \
                 UNION \
                 SELECT t.thread_id, t.parent_thread_id FROM thread_summaries t \
                 INNER JOIN family f \
@@ -167,13 +178,13 @@ impl EventStore {
             ) \
             SELECT {} FROM thread_summaries t \
             WHERE t.thread_id IN (SELECT thread_id FROM family) \
-                AND t.thread_id::text != ALL($1) \
+                AND t.thread_id != ALL($1) \
             ORDER BY t.last_activity DESC \
             LIMIT $2",
             THREAD_COLS.as_str(),
         );
         let rows = sqlx::query_as::<_, ThreadRow>(&sql)
-            .bind(base_ids)
+            .bind(&base_uuids)
             .bind(max_family)
             .fetch_all(&self.pool)
             .await?;
@@ -234,21 +245,21 @@ impl EventStore {
     /// One row per thread against a table of thousands, versus a correlated
     /// scan of every question ever asked.
     ///
-    /// **Two axes, and BOTH are needed.** `state` covers a discarded or
+    /// **Three gates apply.** `awaits_owner_answer_sql` excludes held threads
+    /// whose open card asks nobody. `state` covers a discarded or
     /// still-composing draft. `archive_state` covers an archived thread, which
-    /// keeps `state = 'active'` on purpose, so a `state` filter alone lets
-    /// every archived thread through. Either way the user put the thread down,
-    /// and a card still open on it is waiting on nobody.
+    /// keeps `state = 'active'` on purpose. In all three cases the user put the
+    /// thread down, and a card still open on it is waiting on nobody.
     pub async fn titles_awaiting_answer(
         &self,
         limit: i64,
     ) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
         let rows: Vec<(Option<String>,)> = sqlx::query_as(&format!(
             "SELECT title FROM thread_summaries \
-             WHERE status = {} \
+             WHERE {} \
                AND state = 'active' AND archive_state = 'inbox' \
              ORDER BY last_activity DESC LIMIT $1",
-            ThreadStatus::WaitingForUserAnswer.sql_literal(),
+            crate::engine::thread_lifecycle::awaits_owner_answer_sql(""),
         ))
         .bind(limit)
         .fetch_all(&self.pool)
@@ -314,7 +325,7 @@ impl EventStore {
             .bind(statuses)
             .bind(negate)
             .bind(filters.sources)
-            .bind(filters.parent)
+            .bind(filters.parents)
             .bind(filters.has_draft)
             .bind(filters.change_state.map(ChangeStateKind::as_str))
             .bind(filters.limit)
@@ -363,7 +374,7 @@ impl EventStore {
             .bind(statuses)
             .bind(negate)
             .bind(filters.sources)
-            .bind(filters.parent)
+            .bind(filters.parents)
             .bind(filters.has_draft)
             .bind(filters.change_state.map(ChangeStateKind::as_str))
             .fetch_one(&self.pool)

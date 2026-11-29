@@ -64,7 +64,7 @@ export function isTriggerGrantSelection(event: Extract<ThreadEvent, { type: 'Use
 }
 
 export function isEngineRaisedCard(event: Extract<ThreadEvent, { type: 'UserQuestionAsked' }>): boolean {
-  return event.permission_request !== undefined && event.permission_request.prepared === undefined;
+  return !!event.hook_input || (event.permission_request !== undefined && event.permission_request.prepared === undefined);
 }
 
 export function wakesNoAgent(event: Extract<ThreadEvent, { type: 'UserQuestionAsked' }>): boolean {
@@ -79,6 +79,7 @@ export const FORM_REQUEST_TYPES = [
   'PluginUninstallRequested',
   'EmailConfirmRequested',
   'OAuthAuthorizationRequested',
+  'AgentSignInRequested',
 ] as const;
 
 export type FormRequestEvent = Extract<
@@ -188,13 +189,19 @@ export function isUserStoppedWait(event: { type: string; cause?: string }): bool
   return event.type === 'EventWaitCanceled' && event.cause === 'user_stop';
 }
 
+export function isChildNote(event: { type: string }): boolean {
+  return event.type === 'ChildThreadStopped'
+    || event.type === 'ChildThreadDetached'
+    || event.type === 'ChildReportFiled';
+}
+
 export function isTurnlessBoundary(event: { type: string; cause?: string }): boolean {
   return isUserStoppedWait(event)
-    || event.type === 'ChildThreadStopped'
-    || event.type === 'ChildThreadDetached'
-    || event.type === 'ChildReportFiled'
+    || isChildNote(event)
     || event.type === 'CacheKeepAliveStatusChanged'
-    || event.type === 'UserOnlyMessagePosted';
+    || event.type === 'UserOnlyMessagePosted'
+    || event.type === 'CodingAgentCommandReceived'
+    || event.type === 'AgentSignInRequested';
 }
 
 export function awaitedSubject(reason: string): string {

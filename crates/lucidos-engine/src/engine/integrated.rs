@@ -1,4 +1,4 @@
-//! *Integrated sub-threads*: coding-agent sub-threads spawned to fold into
+//! INVARIANT: *Integrated sub-threads*: coding-agent sub-threads spawned to fold into
 //! their parent's branch. Each runs the fast tier of `/harden`, proposes
 //! nothing, and hands its branch up. The parent's agent merges it, and the
 //! parent's own `/harden` reviews only what no fast tier reviewed.
@@ -13,13 +13,12 @@ use uuid::Uuid;
 
 use crate::core::store::integrated::SESSION_BRANCH_JOIN;
 
-/// The thread whose newest session named branch `$1`, joined as `p`.
 const BRANCH_THREAD: &str = "SELECT p.* FROM events e \
      JOIN thread_summaries p ON p.thread_id = e.thread_id \
      WHERE e.event_type = 'SessionStarted' AND e.payload->>'branch' = $1 \
      ORDER BY e.sequence DESC LIMIT 1";
 
-/// Whether `thread_id` is an integrated sub-thread. A failed read answers no:
+/// INVARIANT: Whether `thread_id` is an integrated sub-thread. A failed read answers no:
 /// the work is then held for hardening or proposed, never handed up unseen.
 pub async fn thread_is_integrated(pool: &sqlx::PgPool, thread_id: Uuid) -> bool {
     read_thread_is_integrated(pool, thread_id)
@@ -30,8 +29,6 @@ pub async fn thread_is_integrated(pool: &sqlx::PgPool, thread_id: Uuid) -> bool 
         })
 }
 
-/// Read the durable integration flag. Callers that gate side effects can
-/// refuse on a read error instead of treating the thread as independent.
 pub async fn read_thread_is_integrated(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
@@ -45,7 +42,7 @@ pub async fn read_thread_is_integrated(
     .unwrap_or(false))
 }
 
-/// The tier `/harden` runs on `branch_name`: fast while an integrated
+/// INVARIANT: The tier `/harden` runs on `branch_name`: fast while an integrated
 /// sub-thread's branch is handed up, full for every other. A branch with a
 /// pending or set-aside change of its own is applied directly, so Apply's
 /// full marker must be reachable. A branch no session names, or a failed
@@ -71,10 +68,6 @@ pub async fn expected_harden_tier(pool: &sqlx::PgPool, branch_name: &str) -> Har
     }
 }
 
-/// The heads the `/harden` runs of `branch_name`'s integrated children
-/// certified. Every commit under one was reviewed by its child's run, so the
-/// parent's review skips it (`scripts/harden-scope.sh`). A marker of either
-/// tier counts, stale or fresh: the head it names was reviewed either way.
 pub async fn integrated_child_heads(
     pool: &sqlx::PgPool,
     branch_name: &str,
@@ -92,24 +85,17 @@ pub async fn integrated_child_heads(
     .await
 }
 
-/// What an integrated spawn request names, for [`integrated_spawn_refusal`].
 pub struct IntegratedSpawn {
     pub has_parent: bool,
     pub coding_agent: bool,
-    /// The child targets the Lucidos source repo: no app folder, no external
-    /// repo.
     pub lucidos_source: bool,
-    /// The parent is a Lucidos-source coding-agent thread.
     pub parent_is_lucidos_coding_agent: bool,
     pub thread_exists: bool,
-    /// A `mode=human` send. It starts at once rather than through the Thread
+    /// INVARIANT: A `mode=human` send. It starts at once rather than through the Thread
     /// Queue, and only the queued request carries the flag.
     pub human_mode: bool,
 }
 
-/// Why an integrated spawn is refused, or `None` when it may go ahead. An
-/// integrated child merges into its parent's branch, so both must be
-/// Lucidos-source coding-agent threads, and the child must be new.
 pub fn integrated_spawn_refusal(spawn: &IntegratedSpawn) -> Option<&'static str> {
     if spawn.thread_exists {
         return Some("`integrated` starts a new thread. It cannot change an existing one.");

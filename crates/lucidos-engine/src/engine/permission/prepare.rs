@@ -1,11 +1,3 @@
-//! A *permission request* an agent asks on its own question tool.
-//!
-//! A question card belongs to the turn that asks it, so the card rides the
-//! agent's blocking question tool. `lucidos ask-permission` records a
-//! `PermissionRequestPrepared` and prints its id. The agent then asks its
-//! question tool with that id as its only question, and [`prepared_ask`] swaps
-//! in the engine's card. The tool result carries the owner's pick.
-
 use uuid::Uuid;
 
 use super::{PermissionRequest, RequestCard};
@@ -15,13 +7,9 @@ use crate::engine::thread_events::{EventMeta, ThreadEvent};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The refusal of an agent's ask with the id of a card Lucidos raised. The
-/// card is on screen, or posts when the turn ends.
 pub const ENGINE_CARD_REFUSAL: &str =
     "Lucidos already raised that card for the owner. End your turn and let the owner answer it.";
 
-/// Record `card` as a request prepared on `thread_id`, and return the id the
-/// agent asks with.
 pub async fn prepare_request(
     bus: &EventBus,
     thread_id: Uuid,
@@ -43,20 +31,15 @@ pub async fn prepare_request(
     Ok(request_id)
 }
 
-/// What a question batch an agent asked turns out to be.
 #[derive(Debug)]
 pub enum PreparedAsk {
-    /// An ordinary question card.
     Ordinary,
-    /// An ask naming a prepared request: the engine's card replaces it.
     Request {
         request: PermissionRequest,
         questions: serde_json::Value,
     },
 }
 
-/// Whether the ask names a permission request, valid or not. Exactly these
-/// asks never come back from [`prepared_ask`] as `Ordinary`.
 pub fn names_permission_request(questions: &serde_json::Value) -> bool {
     question_texts(questions)
         .iter()
@@ -74,7 +57,7 @@ fn question_texts(questions: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Is this ask a prepared permission request? An agent asks one by putting
+/// INVARIANT: Is this ask a prepared permission request? An agent asks one by putting
 /// the id `lucidos ask-permission` printed as its only question. The request
 /// must be prepared on this same thread, after the last snapshot restore.
 ///
@@ -135,8 +118,6 @@ pub async fn prepared_ask(
     let unreadable = |e: serde_json::Error| format!("The permission request is unreadable: {e}");
     let request: PermissionRequest = serde_json::from_value(request).map_err(unreadable)?;
     let card: super::PreparedCard = serde_json::from_value(card).map_err(unreadable)?;
-    // The walk parses these same words again, so its ids must be the ones
-    // the request keys its choices by.
     let ids: std::collections::BTreeSet<String> = super::parsed_options(&card)
         .into_iter()
         .map(|o| o.id)

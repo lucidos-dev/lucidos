@@ -20,7 +20,7 @@ impl Workspace {
         if let Some(base) = &self.api_base_override {
             return base.clone();
         }
-        format!("{}://localhost:{}", self.proto, self.api_port)
+        lucidos_local_token::client::engine_origin(&self.proto, self.api_port)
     }
 }
 
@@ -291,7 +291,7 @@ mod tests {
         .unwrap();
         let ws = resolve(tmp.path(), None).unwrap();
         assert_eq!(ws.proto, "http");
-        assert_eq!(ws.base_url(), "http://localhost:5177");
+        assert_eq!(ws.base_url(), "http://127.0.0.1:5177");
     }
 
     #[test]
@@ -300,7 +300,7 @@ mod tests {
         write_ports(tmp.path(), 5177);
         let ws = resolve(tmp.path(), None).unwrap();
         assert_eq!(ws.proto, "https");
-        assert_eq!(ws.base_url(), "https://localhost:5177");
+        assert_eq!(ws.base_url(), "https://127.0.0.1:5177");
     }
 
     #[test]
@@ -366,6 +366,6 @@ mod tests {
             proto: "https".to_string(),
             api_base_override: None,
         };
-        assert_eq!(ws.base_url(), "https://localhost:5177");
+        assert_eq!(ws.base_url(), "https://127.0.0.1:5177");
     }
 }

@@ -368,8 +368,7 @@ Use numbered rc builds to test successive changes through the packaged app's
 real updater (ADR 0727). Local serves the packaged Apple Silicon macOS app on
 the release machine. The installed app must already support named update channels.
 
-1. Select **Local** in **Settings > System > Overview > Maintenance > Update
-   channel**, or run `lucidos update-channel set local`.
+1. Select **Local** in **Settings > Updates & Installs > Update channel**, or run `lucidos update-channel set local`.
 2. Run `scripts/release.sh --verify-build --rc <target>`, where `<target>` is the next `X.Y.Z` final version.
    The script allocates `X.Y.Z-rc.1`, builds it and stages it on Local automatically.
 3. Click **Check for Updates**, install the newer build and let it relaunch.
@@ -796,7 +795,7 @@ silent `await` reads as a frozen app, which is exactly how it behaved while the
 plugin's progress callbacks were discarded. Every step now emits an
 `app-update-progress` Tauri event carrying an `AppUpdatePhase` frame, and the page
 turns it into a live toast (message + spinner + a determinate `.progress-bar`) and
-mirrors it in **Settings → System → Overview**, which shares one derivation
+mirrors it in **Settings → Updates & Installs**, which shares one derivation
 (`appUpdateNarration`) so the two surfaces cannot disagree:
 
 | Phase | Shown as | Cancellable |
@@ -928,7 +927,7 @@ class of difference caused:
   chat/scheduled scripts. So `psql "$LUCIDOS_DATABASE_URL"` works in packaged
   CC/Codex threads (ADR 0481).
 - **Access shows only reachable URLs.** The "Local network" row derives
-  from the configured gateway bind (`GET /api/v1/network-config`): loopback
+  from the configured gateway bind (`GET /~/api/v1/control/network-config`): loopback
   (the packaged default) shows guidance linking the Network access section
   instead of a dead `http://<lan-ip>` URL; `all` shows the detected LAN URL;
   a specific-IP bind shows that IP. Plain-HTTP rows carry the "no PWA/push"

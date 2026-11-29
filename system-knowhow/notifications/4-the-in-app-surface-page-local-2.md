@@ -51,7 +51,8 @@ its page and existing workspace connection. Close to Menu Bar hides all app
 windows through the same operation. Each hide marks only its own window
 inactive for notification presence and records its watchdog hide intent.
 The last visible app window disappearing leaves the client in the menu bar.
-Reopen reuses retained windows; a notification tap targets only its workspace.
+Reopen restores parked windows and skips individually closed windows (ADR 0816).
+A notification tap can still reuse a closed window on its workspace.
 
 Native hide/show intent also has its own per-window bridge:
 `get_native_window_shown` seeds it and `native-window-shown` publishes transitions.

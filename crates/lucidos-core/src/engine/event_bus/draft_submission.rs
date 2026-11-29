@@ -104,6 +104,7 @@ impl EventBus {
         }
         match &prepared.queue_request {
             ThreadQueueRequest::AgentChat {
+                hook_args,
                 user_addressing,
                 message,
                 thread_id,
@@ -128,6 +129,7 @@ impl EventBus {
                 coding_agent,
                 ..
             } if *thread_id == prepared.request.thread_id
+                && hook_args == &current.selection().hook_args
                 && message == &current.report().text
                 && image_hashes == &current.report().image_hashes
                 && user_addressing.is_none()
@@ -194,15 +196,14 @@ impl EventBus {
                 if coding {
                     let backend = coding_agent.ok_or("draft_coding_backend_missing")?;
                     let bound = if active {
-                        // INVARIANT: NULL alone is the legacy Claude Code binding. Unknown
-                        // stored values must not inherit parse()'s tolerant fallback.
-                        Some(match bound_backend.as_deref() {
-                            None | Some("claude-code") => {
-                                crate::engine::thread_events::CodingAgent::ClaudeCode
-                            }
-                            Some("codex") => crate::engine::thread_events::CodingAgent::Codex,
-                            Some(_) => return Err("draft_coding_backend_unsupported".into()),
-                        })
+                        // INVARIANT: NULL alone is the legacy Claude Code binding. An unknown
+                        // stored value is refused, never read as Claude Code.
+                        Some(
+                            crate::engine::thread_events::CodingAgent::parse_stored(
+                                bound_backend.as_deref(),
+                            )
+                            .map_err(|_| "draft_coding_backend_unsupported")?,
+                        )
                     } else {
                         None
                     };

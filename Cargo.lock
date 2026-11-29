@@ -4805,7 +4805,6 @@ dependencies = [
  "glob",
  "hmac",
  "image",
- "jwt-simple",
  "kamadak-exif",
  "lettre",
  "libc",
@@ -4914,7 +4913,6 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "bytes",
- "chromiumoxide",
  "chrono",
  "chrono-tz",
  "cron",
@@ -4961,6 +4959,7 @@ dependencies = [
  "rayon",
  "regex",
  "reqwest 0.12.28",
+ "rustix 1.1.4",
  "rustls",
  "semver",
  "serde",
@@ -4994,21 +4993,26 @@ dependencies = [
 name = "lucidos-engine-bin"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "axum-server",
  "chrono",
  "clap",
  "dotenvy",
  "fastembed",
  "futures",
+ "image",
  "lucidos-agents-api",
  "lucidos-engine",
  "lucidos-engine-boot",
  "lucidos-engine-socket",
  "lucidos-event-hooks",
  "lucidos-home",
+ "lucidos-llm-providers",
  "lucidos-local-token",
+ "lucidos-loopback-listener",
  "lucidos-owner-lock",
  "lucidos-pg-url",
+ "lucidos-runtime",
  "regex",
  "reqwest 0.12.28",
  "serde",
@@ -5018,6 +5022,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "tower",
  "uuid",
 ]
 
@@ -5025,7 +5030,9 @@ dependencies = [
 name = "lucidos-engine-boot"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "dotenvy",
+ "fs2",
  "libc",
  "lucidos-capabilities",
  "lucidos-core",
@@ -5115,6 +5122,7 @@ dependencies = [
  "lucidos-installs",
  "lucidos-local-token",
  "lucidos-loopback-ca",
+ "lucidos-loopback-listener",
  "lucidos-owner-lock",
  "lucidos-pg-url",
  "lucidos-secret-store",
@@ -5193,6 +5201,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-llm-providers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "jwt-simple",
+ "lucidos-core",
+ "lucidos-engine",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
 name = "lucidos-local-token"
 version = "0.1.0"
 dependencies = [
@@ -5224,6 +5255,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucidos-loopback-listener"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "lucidos-owner-lock"
 version = "0.1.0"
 dependencies = [
@@ -5237,6 +5275,37 @@ version = "0.1.0"
 dependencies = [
  "tempfile",
  "urlencoding",
+]
+
+[[package]]
+name = "lucidos-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chromiumoxide",
+ "chrono",
+ "fs2",
+ "futures",
+ "libc",
+ "lucidos-agent-sandbox",
+ "lucidos-build-slot",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "lucidos-local-token",
+ "pulldown-cmark",
+ "regex",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

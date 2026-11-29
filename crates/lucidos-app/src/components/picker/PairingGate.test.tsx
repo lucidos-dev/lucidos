@@ -4,6 +4,14 @@ import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { PairingGate } from './PairingGate';
+import { dismissBootSplash, handOverBootOwnership } from '../../utils/bootSplash';
+import { resetPairingCodeSeedForTest } from '../../utils/pairingCodeSeed';
+
+vi.mock('../../utils/bootSplash', async (original) => ({
+  ...await original<typeof import('../../utils/bootSplash')>(),
+  dismissBootSplash: vi.fn(),
+  handOverBootOwnership: vi.fn(),
+}));
 
 const secret = 'ldp_abcdefghijklmnopqrstuvwxyz';
 const rejection = 'That pairing secret is invalid, expired or already used. Create a new pairing code and try again.';
@@ -21,7 +29,56 @@ afterEach(() => {
   act(() => render(null, container));
   container.remove();
   vi.unstubAllGlobals();
+  vi.clearAllMocks();
   fetchMock.mockReset();
+  resetPairingCodeSeedForTest();
+  localStorage.clear();
+  history.replaceState(null, '', '/');
+});
+
+it.each(['focusin', 'click'])('moves an interior caret to the last digit on %s', async (event) => {
+  const code = container.querySelector<HTMLInputElement>('#pairing-code')!;
+  await act(async () => {
+    code.value = '1234';
+    code.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  code.setSelectionRange(1, 1);
+  code.dispatchEvent(new Event(event));
+  expect(code.selectionStart).toBe(4);
+  expect(code.selectionEnd).toBe(4);
+});
+
+it('renders the picker rather than an unusable form when the session probe fails', async () => {
+  act(() => render(null, container));
+  fetchMock.mockRejectedValueOnce(new Error('gateway unavailable'));
+  await act(async () => render(<PairingGate><div>Workspace picker</div></PairingGate>, container));
+  await vi.waitFor(() => expect(container.textContent).toBe('Workspace picker'));
+  expect(container.querySelector('form')).toBeNull();
+});
+
+it('redeems a launch code once before showing the form, then shows the expiry refusal', async () => {
+  act(() => render(null, container));
+  vi.mocked(dismissBootSplash).mockClear();
+  vi.mocked(handOverBootOwnership).mockClear();
+  resetPairingCodeSeedForTest();
+  history.replaceState(null, '', '/~/#pair=12345678');
+  let rejectCode!: (response: Response) => void;
+  fetchMock.mockResolvedValueOnce(Response.json({ paired: false }));
+  fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { rejectCode = resolve; }));
+  await act(async () => render(<PairingGate><div /></PairingGate>, container));
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/~/api/v1/auth/pair', expect.objectContaining({
+    method: 'POST',
+    body: expect.stringContaining('12345678'),
+  })));
+  expect(handOverBootOwnership).toHaveBeenCalledOnce();
+  expect(dismissBootSplash).not.toHaveBeenCalled();
+  expect(container.querySelector('form')).toBeNull();
+  await act(async () => rejectCode(Response.json({ error: 'Code expired.' }, { status: 400 })));
+  await vi.waitFor(() => {
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('Code expired.');
+    expect(dismissBootSplash).toHaveBeenCalledOnce();
+  });
+  expect(fetchMock).toHaveBeenCalledTimes(3);
 });
 
 async function submitSecret(text: string) {

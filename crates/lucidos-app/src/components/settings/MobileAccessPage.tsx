@@ -17,8 +17,16 @@ import {
   type ConnectInfo,
   type TailscaleInfo,
 } from '../../utils/tauri';
-import { getNetworkConfig, getTailnetStatus } from '../../api/client';
-import { getExternalAddress, getGatewayTls, type ExternalAddressInfo, type GatewayTls } from '../../api/client/control';
+import {
+  getExternalAddress,
+  getGatewayNetworkConfig,
+  getGatewayTailnetStatus,
+  getGatewayTls,
+  type ExternalAddressInfo,
+  type GatewayNetworkConfig,
+  type GatewayTailnetStatus,
+  type GatewayTls,
+} from '../../api/client/control';
 import { GatewayHttpsRow } from './GatewayHttpsRow';
 import { SCOPE_PATH, WORKSPACE_ID } from '../../utils/basePath';
 import { Explainer } from '../shared/Explainer';
@@ -30,9 +38,7 @@ import { PairGatewaySection, RemoteGatewaysSection } from './GatewayPairingSecti
 import { PairDeviceSection } from './PairDeviceSection';
 import { PairingRequestsSection } from './PairingRequestsSection';
 import { ExternalAddressSection } from './ExternalAddressSection';
-import { NetworkAccessPage } from './NetworkAccessPage';
 import type { PairTarget } from './PairDeviceSection';
-import type { NetworkConfigResponse, TailnetStatusResponse } from '../../api/types';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
 import { usePanelRefresh } from '../../hooks/usePanelRefresh';
 import { loadingIfFresh, toFailed } from '../../store/types';
@@ -102,14 +108,6 @@ export function workspaceUrlAt(origin: string, scope: string): string {
 
 export function originAtHost(here: { protocol: string; port: string }, host: string): string {
   return `${here.protocol}//${host}${here.port ? `:${here.port}` : ''}`;
-}
-
-export function servingBind(
-  config: { engine_bind: string; inherit: boolean; gateway_bind: string },
-  behindGateway: boolean,
-): string {
-  if (behindGateway) return config.gateway_bind;
-  return config.inherit ? config.gateway_bind : config.engine_bind;
 }
 
 export type ConnectUrlRow = { label: string; url: string; hint: string };
@@ -337,7 +335,7 @@ function HostTailnetRow({
         The machine running Lucidos holds the tailnet address <strong>{state.ip}</strong>.{' '}
         {reachable
         ? 'It is listening on that address, so any device signed in to the same tailnet can reach it there over plain HTTP.'
-        : 'It is NOT listening on that address though, so nothing off this machine can connect to it there yet: allow it in Network access, which takes effect after a restart.'}{' '}
+        : 'It is NOT listening on that address though, so nothing off this machine can connect to it there yet: allow it in the workspace picker\'s Network access control, which takes effect after a restart.'}{' '}
         Adding HTTPS with <code>tailscale serve</code> is what enables the installable app and
         push. That needs the Tailscale command-line tool, and it works whatever the address above
         says, since it proxies from this machine to <code>127.0.0.1</code>.
@@ -438,10 +436,22 @@ function DeviceStepsSection({ state }: { state: DeviceSetupState }) {
 }
 
 export function MobileAccessPage() {
+  if (gatewayIsOurOrigin) return <GatewayAccessPage />;
+  return (
+    <div class="settings-section">
+      <div class="settings-section-desc">
+        No gateway serves this workspace, so there is no pairing, address or Tailscale state to
+        show. Open it through the Lucidos gateway to manage access.
+      </div>
+    </div>
+  );
+}
+
+function GatewayAccessPage() {
   const showMachineHalf = isTauri() && enginePackaged.value;
   const [connectInfo, setConnectInfo] = useState<Loadable<ConnectInfo>>({ status: 'not-loaded' });
-  const [netConfig, setNetConfig] = useState<Loadable<NetworkConfigResponse>>({ status: 'not-loaded' });
-  const [tailnetStatus, setTailnetStatus] = useState<Loadable<TailnetStatusResponse>>({ status: 'not-loaded' });
+  const [netConfig, setNetConfig] = useState<Loadable<GatewayNetworkConfig>>({ status: 'not-loaded' });
+  const [tailnetStatus, setTailnetStatus] = useState<Loadable<GatewayTailnetStatus>>({ status: 'not-loaded' });
   const [externalAddress, setExternalAddressState] = useState<Loadable<ExternalAddressInfo>>({ status: 'not-loaded' });
   const [gatewayTls, setGatewayTls] = useState<Loadable<GatewayTls>>({ status: 'not-loaded' });
   const [busy, setBusy] = useState<null | 'up'>(null);
@@ -453,7 +463,7 @@ export function MobileAccessPage() {
     netConfig.status === 'loaded' &&
     tailnetStatus.status === 'loaded' &&
     (!showMachineHalf || connectInfo.status === 'loaded') &&
-    (!gatewayIsOurOrigin || gatewayTls.status === 'loaded' || gatewayTls.status === 'failed');
+    (gatewayTls.status === 'loaded' || gatewayTls.status === 'failed');
   const showLoading = useDelayedFlag(!addressesReady);
 
   const tailnet = tailnetStatus.status === 'loaded' ? tailnetStatus.data : null;
@@ -469,8 +479,7 @@ export function MobileAccessPage() {
     hostTailnetIp: host.kind === 'on-tailnet' ? host.ip : null,
     hostMagicDnsName: tailnet?.magic_dns_name ?? null,
   });
-  const bind =
-    netConfig.status === 'loaded' ? servingBind(netConfig.data, WORKSPACE_ID !== null) : '';
+  const bind = netConfig.status === 'loaded' ? netConfig.data.gateway_bind : '';
   const tailnetReachable =
     host.kind === 'on-tailnet' &&
     tailnetAddressIsServed(bind, host.ip, window.location.hostname);
@@ -494,11 +503,11 @@ export function MobileAccessPage() {
     if (addressesHit || addressesFailed) setAddressesOpen(true);
   }, [addressesHit, addressesFailed]);
   const external = externalAddress.status === 'loaded' ? externalAddress.data.external_address : null;
-  const tailnetInput = (status: TailnetStatusResponse): TailnetInput => ({
+  const tailnetInput = (status: GatewayTailnetStatus): TailnetInput => ({
     here: window.location,
     tailnetIp: host.kind === 'on-tailnet' ? host.ip : null,
     magicDnsName: status.magic_dns_name,
-    workspaceServeUrl: status.workspace_serve_url,
+    workspaceServeUrl: status.serve_origin === null ? null : workspaceUrlAt(status.serve_origin, SCOPE_PATH),
     gatewayHttps: gatewayTls.status === 'loaded' ? gatewayTls.data.https_origin : null,
     bind,
   });
@@ -507,7 +516,6 @@ export function MobileAccessPage() {
     : null;
 
   function pairTarget(): PairTarget {
-    if (!gatewayIsOurOrigin) return { kind: 'none' };
     if (connectReadsError !== null || externalAddress.status === 'failed' || gatewayTls.status === 'failed') {
       return { kind: 'unknown' };
     }
@@ -525,27 +533,25 @@ export function MobileAccessPage() {
 
   const reload = useCallback((): Promise<unknown> => {
     setNetConfig(loadingIfFresh);
-    const reads: Promise<void>[] = [getNetworkConfig().then(
+    const reads: Promise<void>[] = [getGatewayNetworkConfig().then(
       (data) => setNetConfig({ status: 'loaded', data }),
       (e) => setNetConfig(toFailed(e)),
     )];
     setTailnetStatus(loadingIfFresh);
-    reads.push(getTailnetStatus().then(
+    reads.push(getGatewayTailnetStatus().then(
       (data) => setTailnetStatus({ status: 'loaded', data }),
       (e) => setTailnetStatus(toFailed(e)),
     ));
-    if (gatewayIsOurOrigin) {
-      setExternalAddressState(loadingIfFresh);
-      reads.push(getExternalAddress().then(
-        (data) => setExternalAddressState({ status: 'loaded', data }),
-        (e) => setExternalAddressState(toFailed(e)),
-      ));
-      setGatewayTls(loadingIfFresh);
-      reads.push(getGatewayTls().then(
-        (data) => setGatewayTls({ status: 'loaded', data }),
-        (e) => setGatewayTls(toFailed(e)),
-      ));
-    }
+    setExternalAddressState(loadingIfFresh);
+    reads.push(getExternalAddress().then(
+      (data) => setExternalAddressState({ status: 'loaded', data }),
+      (e) => setExternalAddressState(toFailed(e)),
+    ));
+    setGatewayTls(loadingIfFresh);
+    reads.push(getGatewayTls().then(
+      (data) => setGatewayTls({ status: 'loaded', data }),
+      (e) => setGatewayTls(toFailed(e)),
+    ));
     if (!showMachineHalf) return Promise.all(reads);
     setConnectInfo(loadingIfFresh);
     reads.push(getConnectInfo().then(
@@ -776,7 +782,7 @@ export function MobileAccessPage() {
           1. The machine running Lucidos
         </div>
         {hostSection()}
-        {gatewayIsOurOrigin && <GatewayHttpsRow tls={gatewayTls} />}
+        <GatewayHttpsRow tls={gatewayTls} />
       </div>
 
       <div class="settings-section">
@@ -787,8 +793,6 @@ export function MobileAccessPage() {
       </div>
 
       <DeviceStepsSection state={device} />
-
-      <NetworkAccessPage />
 
       <ExternalAddressSection
         available={gatewayIsOurOrigin}

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
 const GATEWAY: &[&str] = &["trusted-remote-client", "opaque-remote-content"];
 const ENGINE: &[&str] = &["workspace-api-v1"];
 /// The engine calls its gateway at the https loopback origin. An older engine
@@ -87,14 +87,14 @@ mod tests {
     fn engine_requires_range_and_capabilities() {
         let mut c = ClientContract::engine();
         c.min = 0;
-        c.max = 2;
+        c.max = VERSION + 1;
         assert!(c.supports_engine());
-        c.min = 2;
+        c.min = VERSION + 1;
         assert!(!c.supports_engine());
-        c.min = 1;
-        c.max = 0;
+        c.min = VERSION;
+        c.max = VERSION - 1;
         assert!(!c.supports_engine());
-        c.max = 1;
+        c.max = VERSION;
         c.capabilities.clear();
         assert!(!c.supports_engine());
     }

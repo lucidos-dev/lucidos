@@ -30,6 +30,7 @@ fn user_question_asked_serialization() {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     };
     let v = serde_json::to_value(&event).unwrap();
     assert_eq!(v["type"], "UserQuestionAsked");
@@ -107,6 +108,7 @@ fn user_question_asked_empty_options_skipped() {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     };
     let v = serde_json::to_value(&event).unwrap();
     assert!(
@@ -130,6 +132,7 @@ fn user_question_asked_event_type() {
         multi_select: false,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     };
     assert_eq!(event.event_type(), "UserQuestionAsked");
     assert!(event.is_persisted(), "UserQuestionAsked must be persisted");
@@ -146,6 +149,7 @@ fn user_question_asked_carries_multi_select() {
         multi_select: true,
         owner_approval: None,
         permission_request: None,
+        hook_input: None,
     };
     let v = serde_json::to_value(&event).unwrap();
     assert_eq!(v["multi_select"], true);

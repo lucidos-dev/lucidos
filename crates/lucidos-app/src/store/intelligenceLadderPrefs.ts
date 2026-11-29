@@ -1,29 +1,29 @@
+import { AGENT_CATALOG, type RegisteredAgentId } from '@lucidos/agent-catalog';
 import {
   PREF_CHAT_MODEL,
   PREF_CHAT_REASONING_EFFORTS,
   PREF_INTELLIGENCE_LADDER_CHAT,
-  PREF_INTELLIGENCE_LADDER_CLAUDE_CODE,
-  PREF_INTELLIGENCE_LADDER_CODEX,
   PREF_LONG_PROMPT_SHARE,
-  PREF_MODEL_CLAUDE_CODE,
-  PREF_MODEL_CODEX,
-  PREF_REASONING_CLAUDE_CODE,
-  PREF_REASONING_CODEX,
 } from '@lucidos/preference-catalog';
-import type { CodingAgent } from '../api/types';
+import type { CodingAgentLadderSurface } from '../api/types';
 
-export const LADDER_PREFS: Record<CodingAgent, { ladder: string; model: string; effort: string }> = {
-  'claude-code': {
-    ladder: PREF_INTELLIGENCE_LADDER_CLAUDE_CODE.key,
-    model: PREF_MODEL_CLAUDE_CODE.key,
-    effort: PREF_REASONING_CLAUDE_CODE.key,
-  },
-  codex: {
-    ladder: PREF_INTELLIGENCE_LADDER_CODEX.key,
-    model: PREF_MODEL_CODEX.key,
-    effort: PREF_REASONING_CODEX.key,
-  },
-};
+type AssertExact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
+const _CATALOG_MATCHES_LADDER_SURFACES: AssertExact<
+  RegisteredAgentId,
+  CodingAgentLadderSurface
+> = true;
+void _CATALOG_MATCHES_LADDER_SURFACES;
+
+export const LADDER_PREFS = Object.fromEntries(
+  AGENT_CATALOG.map((agent) => [
+    agent.id,
+    {
+      ladder: agent.prefs.ladder,
+      model: agent.prefs.defaultModel,
+      effort: agent.prefs.defaultEffort,
+    },
+  ]),
+) as Record<CodingAgentLadderSurface, { ladder: string; model: string; effort: string }>;
 
 export const CHAT_LADDER_PREF = PREF_INTELLIGENCE_LADDER_CHAT.key;
 

@@ -10,7 +10,7 @@ One part of `system-knowhow/glossary`, which lists every part.
 ### Successor session
 A fresh coding-agent session that carries on a heavy thread's work in the same thread, with a clean context. It starts from a *handoff narrative*, or a *handoff brief* when the prompt cache is cold or a resume failed. A *New session* card in state "Handed off" marks where it began. It names the checkpoint, with the opening message folded under it. A request typed at the *Successor card* starts the session as the user's own message, above that card.
 
-It may run on another implementer, Claude Code or Codex. The branch, the change and the parent's wait stay with the thread. A thread may hand off any number of times.
+It may run on another implementer, Claude Code, Codex or Pi. The branch, the change and the parent's wait stay with the thread. A thread may hand off any number of times.
 
 Five moments start one:
 
@@ -61,10 +61,10 @@ The coding agent that builds a thread's work: a backend, a model and a reasoning
 A plan card recommends one for the *successor session*, as an *intelligence rung* on the *intelligence ladder*. It always does when the *handoff estimate* pays, beside the thread's own. Otherwise it offers a lower rung, or a higher one for a hard plan. `lucidos successor start` takes the choice as `--coding-agent`, `--coding-agent-model` and `--reasoning-effort`.
 
 ### Default implementer
-The model and effort a coding-agent thread runs on when nobody picked one. Claude Code's comes from the `model_claude_code` and `reasoning_claude_code` *preferences*, Opus 5.5 at medium unless the owner changed it. Codex's comes from `model_codex` and `reasoning_codex`, GPT-6.2 Sol at medium unless the owner changed it. Lucidos pins it at spawn, so neither Claude Code's settings file nor Codex's config file decides a Lucidos thread's model.
+The model and effort a coding-agent thread runs on when nobody picked one. Claude Code's comes from the `model_claude_code` and `reasoning_claude_code` *preferences*, Opus 5.5 at medium unless the owner changed it. Codex's comes from `model_codex` and `reasoning_codex`, GPT-6.2 Sol at medium unless the owner changed it. Pi uses `model_pi` and `reasoning_pi`, Gemini 4 Neon at medium unless the owner changed it. Lucidos pins the choice at spawn.
 
 ### Intelligence ladder
-One *ladder surface*'s model options, ordered from least to most intelligent, each an *intelligence rung*. There is one each for the Lucidos Agent, Claude Code and Codex. The shipped ladder uses Lucidos's estimates, weighted toward Artificial Analysis, to compare intelligence and cost.
+One *ladder surface*'s model options, ordered from least to most intelligent, each an *intelligence rung*. There is one each for the Lucidos Agent, Claude Code, Codex and Pi. The shipped ladder uses Lucidos’s estimates, weighted toward Artificial Analysis, to compare intelligence and cost.
 A shipped rung is on when no eligible pair dominates it. The default stays on whenever available, even on a customised ladder. Shipped updates leave the saved list alone.
 
 For the Lucidos Agent, eligibility follows the workspace's configured routes, supported efforts and known account availability.
@@ -109,7 +109,7 @@ Both profiles smooth downward fluctuations within a model: higher effort never g
 Coding agents rank their rungs on `coding`. The Lucidos Agent's ladder ranks on `general`.
 
 ### Ladder surface
-A place that picks from its own *intelligence ladder*: the Lucidos Agent, Claude Code and Codex. The UI names each by its agent, so the Lucidos Agent's ladder is never "the chat ladder". Its wire and storage key stays `chat` (`--surface chat`, `intelligence_ladder_chat`). The surfaces share one set of rung estimates, and each keeps its own on-list: the shipped one, or the owner's edit.
+A place that picks from its own *intelligence ladder*: the Lucidos Agent, Claude Code, Codex and Pi. The UI names each by its agent, so the Lucidos Agent's ladder is never "the chat ladder". Its wire and storage key stays `chat` (`--surface chat`, `intelligence_ladder_chat`). The surfaces share one set of rung estimates, and each keeps its own on-list: the shipped one, or the owner's edit.
 
 ### Long-prompt share
 The share of coding-agent calls whose prompt passes 100k tokens. Some models, such as Haiku 5.5, bill the whole call higher past that line, so their cost *band* rises with it. Lucidos measures it from the last 30 days of Claude Code calls. The slider in Settings → Intelligence overrides it, saved as the `long_prompt_share` *preference*.

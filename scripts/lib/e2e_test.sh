@@ -792,8 +792,8 @@ test_ensure_workspace_running_builds_the_frontend_before_the_engine() {
     # served, so every spec grades the PREVIOUS build and says nothing about it.
     # The engine BUILD still comes first: it writes the generated files the
     # frontend build reads. Stubs only, in a subshell: the steps announce
-    # themselves and nothing is booted. The health curl answers no, so the
-    # start branch is the one run.
+    # themselves and nothing is booted. Health returns 503, which curl only
+    # reports as a failure with -f.
     local order
     order="$(
         e2e_workspace_env() { VITE_PORT=65000; PROTO=http; }
@@ -804,7 +804,13 @@ test_ensure_workspace_running_builds_the_frontend_before_the_engine() {
         attach_e2e_gateway() { echo "gateway"; }
         mint_e2e_stamp_key() { echo "stamp"; }
         start_engine() { echo "engine"; }
-        curl() { if [[ "$*" == *health* ]]; then return 1; fi; echo "<!DOCTYPE html>"; }
+        curl() {
+            if [[ "$*" == *health* ]]; then
+                [[ "$1" != -*f* ]] || return 22
+            else
+                echo "<!DOCTYPE html>"
+            fi
+        }
         ensure_workspace_running 2>/dev/null | grep -E '^(build|frontend|gateway|stamp|engine)$' | tr '\n' ' '
     )"
 

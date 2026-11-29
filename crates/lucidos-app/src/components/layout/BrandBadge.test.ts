@@ -218,7 +218,7 @@ describe('BrandBadge', () => {
 
   it('spins while an Apply All runs', () => {
     applyAllInProgress.value = true;
-    expect(findByClass(BrandBadge(), 'brand-badge-spinner')).toHaveLength(1);
+    expect(findByClass(BrandBadge(), 'mini-spinner')).toHaveLength(1);
   });
 
   it('draws a still queued glyph instead of the spinner while the build is queued', () => {
@@ -229,7 +229,7 @@ describe('BrandBadge', () => {
       pendingCommits: null,
       queuedBehind: ['make lint'],
     };
-    expect(findByClass(BrandBadge(), 'brand-badge-spinner')).toHaveLength(0);
+    expect(findByClass(BrandBadge(), 'mini-spinner')).toHaveLength(0);
     expect(findByClass(BrandBadge(), 'brand-badge-queued')).toHaveLength(1);
     expect(findByClass(BrandBadge(), 'badge-icon')).toHaveLength(1);
     engineBuildDetail.value = null;
@@ -238,13 +238,13 @@ describe('BrandBadge', () => {
   it('draws no glyph in the pending state', () => {
     engineVersionPending.value = true;
     expect(findByClass(BrandBadge(), 'brand-badge-dot')).toHaveLength(1);
-    expect(findByClass(BrandBadge(), 'brand-badge-spinner')).toHaveLength(0);
+    expect(findByClass(BrandBadge(), 'mini-spinner')).toHaveLength(0);
   });
 
 
   it('remounts the spinner whenever the visible mobile pane changes', () => {
     engineBuilding.value = true;
-    const spinnerKey = () => findByClass(BrandBadge(), 'brand-badge-spinner')[0]?.key;
+    const spinnerKey = () => findByClass(BrandBadge(), 'mini-spinner')[0]?.key;
     mobileView.value = 'thread';
     const onThread = spinnerKey();
     mobileView.value = 'threads';
@@ -298,7 +298,7 @@ describe('UnreadBrandBadge', () => {
   it('coexists with the engine state badge rather than replacing it', () => {
     servedUnreadNotifications.value = { status: 'loaded', data: notes(3) };
     engineBuilding.value = true;
-    expect(findByClass(BrandBadge(), 'brand-badge-spinner'),
+    expect(findByClass(BrandBadge(), 'mini-spinner'),
       'the spinner must survive an unread count').toHaveLength(1);
     expect(unread(), 'and the count must survive the spinner').toBeDefined();
   });

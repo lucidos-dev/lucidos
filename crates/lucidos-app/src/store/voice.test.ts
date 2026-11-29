@@ -65,7 +65,7 @@ function fixture(opts: { resolveThread?: () => string; awaitThread?: () => Promi
       releases++;
     },
     openAudio: () => Promise.resolve(device()),
-    mintCallTicket: () => Promise.resolve('ticket'),
+    mintSocketTicket: () => Promise.resolve('ticket'),
     openSocket: (threadId, _ticket, socketHandlers) => {
       dialled.push(threadId);
       handlers = socketHandlers;

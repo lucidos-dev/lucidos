@@ -129,7 +129,7 @@ describe('computeHiddenArchivedThreads', () => {
         const a = inArchive('a', { parentId: 'b' });
         const b = inArchive('b', { parentId: 'a' });
         const graph = computeFamilyGraph([a, b]);
-        const { hidden } = computeHiddenArchivedThreads([a, b], graph);
+        const { hidden } = computeHiddenArchivedThreads([a, b], graph, new Map([['a', 'current']]));
 
         expect(hidden.size).toBe(0);
     });

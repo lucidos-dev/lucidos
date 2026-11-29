@@ -102,6 +102,16 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_dirty_rebuild_of_the_running_commit_is_an_upgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("lucidos-gateway");
+        let running = "aa7075ee2";
+        let dirty = "aa7075ee2-0badc0ffee123456";
+        assert!(!disk_id_is_upgrade(&exe, running, running).await);
+        assert!(disk_id_is_upgrade(&exe, dirty, running).await);
+    }
+
     #[test]
     fn repo_root_above_finds_the_scripts_marker() {
         let tmp = tempfile::tempdir().unwrap();
