@@ -361,7 +361,7 @@ describe('the drift check shape diff', () => {
   });
 
   it('places every flag the engine spawns Claude Code with', () => {
-    const source = readFileSync(join(__dirname, '../../../lucidos-runtime/src/runtime/claude_code.rs'), 'utf8');
+    const source = readFileSync(join(__dirname, '../../../lucidos-agent-claude-code/src/claude_code.rs'), 'utf8');
     const start = source.indexOf('fn build_command_with_settings(');
     const body = source.slice(start, source.indexOf('\n}\n', start));
     const engineFlags = [...new Set(body.match(/"--[a-z-]+"/g)!.map((f) => f.slice(1, -1)))].sort();

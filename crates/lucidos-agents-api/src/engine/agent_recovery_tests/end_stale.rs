@@ -305,7 +305,8 @@ mod app_thread_stale_settle {
 
         let repo = stale_session_repo(Some("app"), false, &lucidos, &workspace);
         remove_discarded_stale_worktree(&workspace, &wt).await;
-        let delete_root = stale_discard_branch_delete_root(true, &repo, BRANCH)
+        let registry = crate::runtime::AgentRegistry::test_builtin();
+        let delete_root = stale_discard_branch_delete_root(true, &repo, BRANCH, &registry)
             .expect("a Discard on an owned repo authorizes the delete");
         git_cmd(&["branch", "-D", BRANCH], delete_root)
             .await

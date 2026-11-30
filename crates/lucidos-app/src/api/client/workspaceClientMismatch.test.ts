@@ -18,9 +18,9 @@ it('routes a remote mismatch to the picker once and preserves request failure', 
     behind: 'this-gateway',
     ours: 2,
     theirs: '3-4',
-    release: '0.63.0',
+    release: '9.9.9',
   }), { status: 426 });
   await expect(throwIfNotOk(reply())).rejects.toBeInstanceOf(ApiError);
   await expect(throwIfNotOk(reply())).rejects.toBeInstanceOf(ApiError);
-  expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/~/?pick&incompatible=demo%40cloud&behind=this-gateway&ours=2&theirs=3-4&release=0.63.0');
+  expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/~/?pick&incompatible=demo%40cloud&behind=this-gateway&ours=2&theirs=3-4&release=9.9.9');
 });

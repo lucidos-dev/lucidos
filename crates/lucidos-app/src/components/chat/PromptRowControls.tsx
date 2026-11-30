@@ -4,18 +4,18 @@ import { tooltipWithShortcut } from '../../store/actions/keybindings';
 import { focusedThreadId, showToast, threadMap } from '../../store/store';
 import type { ThreadState } from '../../store/thread-events/thread-meta';
 import type { HeaderActionSpec } from '../layout/headerActions';
-import { SideQuestionIcon } from '../shared/icons';
+import { SideQuestionIcon, SlashCommandIcon } from '../shared/icons';
 import { callToggleAction } from './CallToggle';
 import { pressCallToggle } from '../../store/voice';
 import { openSettingsSubview } from '../../store/actions/menu';
 import { voiceEnabled } from '../../store/actions/preferences';
 import { callIsOffered } from '../../voice/callOffer';
 import { resolveCodingAgent } from '../../store/composeSelections';
-import { effectiveCodingAgentBackend, hasNativeSlashMenu } from './promptToggleMode';
+import { effectiveCodingAgentBackend, hasCommandMenu } from './promptToggleMode';
 import { lazyComponent } from '../../utils/lazyComponent';
 import { codingAgentCommandsReady, codingAgentFoldOpenRequest, pressControlMenu } from './controlMenuRequests';
 import {
-  CODING_AGENT_MENU_FOLD_KEY, CodingAgentIcon, ControlMenuTrigger, codingAgentMenuLabel, menuCodingAgent,
+  CODING_AGENT_MENU_FOLD_KEY, ControlMenuTrigger, codingAgentMenuLabel, menuCodingAgent,
   type CodingAgentMenuProps,
 } from './ControlMenuTrigger';
 
@@ -26,7 +26,7 @@ function CodingAgentMenuPlaceholder({ codingAgent, threadId, composeThreadId, fo
   return (
     <div class="control-menu" {...rowAttrs}>
       <ControlMenuTrigger label={codingAgentMenuLabel(agent)} onClick={(e) => pressControlMenu('coding-agent', e.currentTarget as Element)}>
-        <CodingAgentIcon agent={agent} />
+        <SlashCommandIcon />
       </ControlMenuTrigger>
     </div>
   );
@@ -38,13 +38,13 @@ export const LazyCodingAgentControlMenu = lazyComponent(
 );
 
 export function codingAgentMenuAction(agent: CodingAgent): HeaderActionSpec | null {
-  if (!hasNativeSlashMenu(agent)) return null;
+  if (!hasCommandMenu(agent)) return null;
   return {
     key: CODING_AGENT_MENU_FOLD_KEY,
     dataRole: 'coding-agent-menu',
     extraClass: codingAgentCommandsReady.value ? 'commands-btn commands-btn-active' : 'commands-btn',
     label: codingAgentMenuLabel(agent),
-    icon: () => <CodingAgentIcon agent={agent} />,
+    icon: () => <SlashCommandIcon />,
     onMenuClick: (anchor) => { if (anchor) codingAgentFoldOpenRequest.value = anchor; },
   };
 }

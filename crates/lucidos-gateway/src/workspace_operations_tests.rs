@@ -778,6 +778,8 @@ async fn a_return_receipt_from_before_the_routing_gateway_restart_is_refused() {
 
 #[tokio::test]
 async fn targets_report_each_side_s_workspace_client_contract() {
+    use lucidos_gateway_stamp::workspace_client::{MIN_SUPPORTED_VERSION, VERSION};
+
     let (a, _a_dir) = isolated();
     let (b, _b_dir) = isolated();
     let (c, _c_dir) = isolated();
@@ -793,9 +795,11 @@ async fn targets_report_each_side_s_workspace_client_contract() {
     )
     .unwrap();
 
-    let version = lucidos_gateway_stamp::workspace_client::VERSION;
-    assert_eq!(body["workspace_client"]["min"], version, "{body}");
-    assert_eq!(body["workspace_client"]["max"], version, "{body}");
+    assert_eq!(
+        body["workspace_client"]["min"], MIN_SUPPORTED_VERSION,
+        "{body}"
+    );
+    assert_eq!(body["workspace_client"]["max"], VERSION, "{body}");
     let outgoing = body["outgoing"].as_array().unwrap();
     let named = |name: &str| {
         outgoing
@@ -803,7 +807,12 @@ async fn targets_report_each_side_s_workspace_client_contract() {
             .find(|g| g["name"] == name)
             .unwrap_or_else(|| panic!("{name} listed: {body}"))
     };
-    assert_eq!(named("b")["workspace_client"]["max"], version, "{body}");
+    assert_eq!(
+        named("b")["workspace_client"]["min"],
+        MIN_SUPPORTED_VERSION,
+        "{body}"
+    );
+    assert_eq!(named("b")["workspace_client"]["max"], VERSION, "{body}");
     assert!(named("b").get("workspace_client_error").is_none(), "{body}");
     assert!(named("c").get("workspace_client").is_none(), "{body}");
     assert!(

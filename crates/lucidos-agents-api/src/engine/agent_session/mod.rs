@@ -21,7 +21,6 @@ mod spawn;
 pub(crate) mod spawn_claim;
 pub(crate) mod spawn_dispatcher;
 pub(crate) mod spawn_gate;
-#[cfg(test)]
 mod start_failure;
 pub(crate) mod stranded_follow_ups;
 mod text_buffer;

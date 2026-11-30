@@ -199,8 +199,10 @@ pub(crate) impl LucidosEngine {
         &self,
         requested: Option<crate::runtime::CodingAgent>,
     ) -> Result<crate::runtime::CodingAgent, String> {
-        let installed =
-            crate::runtime::installed_coding_agents(self.pool(), &self.model_routes()).await;
+        let installed = self
+            .agent_registry()
+            .installed_coding_agents(self.pool(), &self.model_routes())
+            .await;
         pick_installed_coding_agent(requested, |agent| installed.contains(&agent))
     }
 }

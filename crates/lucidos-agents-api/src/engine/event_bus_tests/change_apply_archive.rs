@@ -482,7 +482,7 @@ async fn startup_skips_already_resolved_permission_requests() {
 
 #[tokio::test]
 async fn typed_message_supersedes_pending_permission() {
-    use crate::engine::cc_permission::{
+    use crate::engine::agent_permission::{
         resolve_pending_permissions_as_superseded, PermissionAnswer, PermissionEntry,
         PermissionState, SUPERSEDED_REASON,
     };
@@ -587,7 +587,7 @@ async fn typed_message_supersedes_pending_permission() {
 
 #[tokio::test]
 async fn supersede_is_noop_when_no_pending_permission() {
-    use crate::engine::cc_permission::{
+    use crate::engine::agent_permission::{
         resolve_pending_permissions_as_superseded, PermissionState,
     };
     use std::sync::Mutex;
@@ -793,7 +793,7 @@ async fn permission_resolution_does_not_resurrect_idle_thread() {
 
 #[tokio::test]
 async fn idle_sweep_clears_pending_permission_without_resurrecting() {
-    use crate::engine::cc_permission::{
+    use crate::engine::agent_permission::{
         resolve_pending_permissions_as_session_ended, PermissionAnswer, PermissionEntry,
         PermissionState, SESSION_ENDED_REASON,
     };

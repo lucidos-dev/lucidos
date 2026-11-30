@@ -577,6 +577,7 @@ async fn running_engine_contract_is_checked_fresh_and_rejects_malformed_support(
         StatusCode::OK
     );
     let version = lucidos_gateway_stamp::workspace_client::VERSION;
+    let minimum = lucidos_gateway_stamp::workspace_client::MIN_SUPPORTED_VERSION;
     for (invalid, side, range) in [
         (serde_json::json!({}), "remote-engine", String::new()),
         (
@@ -597,7 +598,7 @@ async fn running_engine_contract_is_checked_fresh_and_rejects_malformed_support(
         (
             serde_json::json!({"workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::gateway()}),
             "remote-engine",
-            format!("{version}-{version}"),
+            format!("{minimum}-{version}"),
         ),
         (
             serde_json::json!({"padding": "x".repeat(crate::remote_browser::MAX_CLIENT_HEALTH_BYTES + 1), "workspace_client": lucidos_gateway_stamp::workspace_client::ClientContract::engine()}),
@@ -613,6 +614,19 @@ async fn running_engine_contract_is_checked_fresh_and_rejects_malformed_support(
         assert!(location.contains(&format!("behind={side}&")));
         assert!(location.contains(&format!("theirs={range}&")));
     }
+    *health.lock().unwrap() = serde_json::json!({"workspace_client": {
+        "min": 3, "max": 3, "capabilities": ["workspace-api-v1"]
+    }});
+    assert_eq!(
+        p.device_get("/dev@cloud/", PAGE_LOAD).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        p.device_get("/dev@cloud/api/v1/threads/list", &[])
+            .await
+            .status(),
+        StatusCode::OK
+    );
     *health.lock().unwrap() = serde_json::json!({"workspace_client": {
         "min": 0, "max": version + 1, "capabilities": ["workspace-api-v1", "future-addition"]
     }});

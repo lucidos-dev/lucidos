@@ -333,8 +333,7 @@ export type BillingProvider =
 
 /** Why a waiting thread gets no keep-alive. */
 export type CacheKeepAliveNotKeptReason =
-  | 'codex'
-  | 'pi'
+  | 'unsupported_agent'
   | 'off'
   | 'no_wake_children'
   | 'children_awaiting_user'

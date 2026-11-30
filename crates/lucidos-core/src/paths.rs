@@ -36,12 +36,6 @@ pub fn path_is_in_cc_worktree(path: &Path) -> bool {
     comps.windows(marker.len()).any(|w| w == marker.as_slice())
 }
 
-pub fn managed_claude_code_settings_path() -> PathBuf {
-    lucidos_claude_code_managed::managed_settings_path(Path::new(
-        lucidos_claude_code_managed::MANAGED_DIR,
-    ))
-}
-
 pub fn user_cache_root_from(xdg_cache_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match xdg_cache_home.filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir),

@@ -17,6 +17,7 @@ const chevronCss = styles('chat/input-messages.css');
 
 const TOUCH = '@media (pointer: coarse)';
 const REACH = '.scroll-to-top::before, .scroll-to-bottom::before, .follow-toggle::before';
+const BOTTOM_REACH = '.scroll-to-bottom::before, .follow-toggle::before';
 const SURFACE = '.scroll-to-top, .scroll-to-bottom, .follow-toggle';
 const CHEVRONS = '.scroll-to-top, .scroll-to-bottom';
 const SIDE_BY_SIDE = '.thread-pane:has(.scroll-to-bottom.visible) .follow-toggle';
@@ -33,8 +34,17 @@ function rem(value: string | undefined): number {
   return parseFloat(value!);
 }
 
+const baseRoot = (): Map<string, string> => rule(baseCss, ':root');
 const touchRoot = (): Map<string, string> => rule(baseCss, ':root', TOUCH);
 const reach = (): number => rem(touchRoot().get('--scroll-chevron-reach'));
+
+function resolveBaseRem(value: string | undefined): number {
+  if (value && /^var\((--[\w-]+)\)$/.test(value)) {
+    const token = /^var\((--[\w-]+)\)$/.exec(value)![1];
+    return resolveBaseRem(baseRoot().get(token));
+  }
+  return rem(value);
+}
 
 describe('the scroll chevrons reach past their circle on touch', () => {
   it('make a target of at least 44px, plus a margin, at the 16px root', () => {
@@ -43,6 +53,8 @@ describe('the scroll chevrons reach past their circle on touch', () => {
     const border = /^(\d+)px /.exec(rule(chevronCss, SURFACE).get('border') ?? '')?.[1];
     expect(border, 'the circle\'s border is no longer a px width').toBeDefined();
     expect((box + 2 * reach()) * 16 - 2 * Number(border)).toBeGreaterThan(44);
+    const composerGap = resolveBaseRem(baseRoot().get('--scroll-chevron-inset'));
+    expect((box + reach() + composerGap) * 16 - 2 * Number(border)).toBeGreaterThan(44);
   });
 
   it('is a transparent overlay derived from the reach, on touch only', () => {
@@ -53,7 +65,7 @@ describe('the scroll chevrons reach past their circle on touch', () => {
     expect(before.has('background'), 'the reach is never painted').toBe(false);
     expect(cssRules(chevronCss).filter(r => r.selector.includes('::before') && /scroll-to-|follow-toggle/.test(r.selector))
       .map(r => r.selector))
-      .toEqual([REACH, '.scroll-to-bottom::before', SIDE_BY_SIDE_REACH]);
+      .toEqual([REACH, BOTTOM_REACH, '.scroll-to-bottom::before', SIDE_BY_SIDE_REACH]);
   });
 
   it('takes no tap while its chevron is hidden', () => {
@@ -74,11 +86,19 @@ describe('the scroll chevrons reach past their circle on touch', () => {
 
   it('stops at the gap each button keeps to the chrome beside it', () => {
     expect(rule(chevronCss, '.follow-toggle').get('bottom')).toBe('calc(100% + var(--scroll-chevron-inset))');
-    const composerGap = rem(rule(baseCss, ':root').get('--scroll-chevron-inset'));
+    expect(rule(chevronCss, BOTTOM_REACH, TOUCH).get('bottom')).toBe('calc(-1 * var(--scroll-chevron-inset))');
     const upTop = rule(mobileCss, '.mobile-swipe-pane .scroll-to-top', '@media (--phone-layout)').get('top') ?? '';
     const upGap = rem(/\+ ([\d.]+rem)\)$/.exec(upTop)?.[1]);
-    expect(reach()).toBeLessThanOrEqual(composerGap);
     expect(reach()).toBeLessThanOrEqual(upGap);
+  });
+
+  it('shares the composer dropdowns bottom gap and side inset', () => {
+    expect(baseRoot().get('--scroll-chevron-inset')).toBe('var(--space-sm)');
+    const togglesPad = rule(chevronCss, '.input-toggles-wrapper').get('padding') ?? '';
+    expect(togglesPad).toContain('var(--space-sm) var(--composer-control-inset)');
+    const rightDecl = rule(chevronCss, SURFACE).get('right') ?? '';
+    expect(rightDecl).toContain('var(--composer-control-inset)');
+    expect(rightDecl).toContain('var(--turn-body-inset)');
   });
 
   it('meets, never overlaps, between the down chevron and the follow toggle', () => {
@@ -97,11 +117,14 @@ describe('the scroll chevrons reach past their circle on touch', () => {
     expect(rule(chevronCss, SIDE_BY_SIDE_REACH, TOUCH).get('left')).toBe(far);
     expect(touchRoot().get('--scroll-chevron-pair-far-reach')?.replace(/\s+/g, ' '))
       .toBe('calc( 1.5 * var(--scroll-chevron-reach) - var(--scroll-chevron-stack-gap) / 2)');
-    const gap = rem(rule(baseCss, ':root').get('--scroll-chevron-stack-gap'));
+    const gap = rem(baseRoot().get('--scroll-chevron-stack-gap'));
     const box = rem(rule(mobileCss, ':root').get('--mobile-header-icon-box'));
     const border = Number(/^(\d+)px /.exec(rule(chevronCss, SURFACE).get('border') ?? '')?.[1]);
     expect((box + gap / 2 + (1.5 * reach() - gap / 2)) * 16 - 2 * border).toBeGreaterThanOrEqual(44);
-    const rightInset = rem(/^calc\(([\d.]+rem) \+/.exec(rule(chevronCss, SURFACE).get('right') ?? '')?.[1]);
+    const gutter = resolveBaseRem(baseRoot().get('--space-md'));
+    const bodyInset = resolveBaseRem(baseRoot().get('--turn-body-inset'));
+    const controlInset = resolveBaseRem(baseRoot().get('--composer-control-inset'));
+    const rightInset = gutter + bodyInset + controlInset;
     expect(1.5 * reach() - gap / 2).toBeLessThan(rightInset);
   });
 });

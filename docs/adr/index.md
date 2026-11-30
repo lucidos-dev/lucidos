@@ -844,3 +844,4 @@ Create an entry with `./scripts/adr-new.sh`, never by hand. See
 - [0840: A thread link resolves through an outgoing gateway pairing first, and a peer-install jump needs a tap](0840-cross-gateway-link-prefers-a-gateway-pairing.md)
 - [0841: Show parked starts in chat and let hooks hand off workflows through knowhow](0841-regular-starts-with-hook-knowhow.md)
 - [0842: Prove a gateway return address before saving it](0842-prove-gateway-return-addresses.md)
+- [0843: Adopt AGENTS.md and .agents/ as the canonical repo agent layout with .claude/ symlinks](0843-canonical-agents-md-and-dot-agents-layout.md)

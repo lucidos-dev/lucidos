@@ -35,6 +35,12 @@ the network hop does not remove that browser authority.
    Missing or mismatched inventories fail visibly rather than serving stale
    assets or falling through to B. Source, DMG and headless installs use the
    same contract, without requiring identical build ids.
+   The advertised range covers verified wire compatibility. The installed
+   asset manifest still identifies a single client build contract. When a new
+   wire shape can be requested explicitly, retain the old default to serve
+   clients across the compatibility window. Test both upgrade directions
+   before widening the range.
+
 3. Within a contract version, backend changes preserve existing field meanings,
    request semantics, SSE events and capability behavior. Additive optional
    features negotiate capabilities. Removing/changing a required field, route,

@@ -31,7 +31,7 @@ test.describe('CC permission prompt — Allow / Deny flow', () => {
     psql([
       `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, is_coding_agent, active_children_count) VALUES ('${threadId}', 'CC Permission E2E ${suffix}', 'claude_code', '${now}', 1, false, false, 'running', 'inbox', true, 0)`,
       `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${msgEventId}', 'MessageReceived', '{"text":"edit my skill","channel":"claude_code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
-      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${sessionStartedId}', 'SessionStarted', '{"session_id":"sess-perm-e2e-${suffix}"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
+      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${sessionStartedId}', 'SessionStarted', '{"session_id":"sess-perm-e2e-${suffix}","coding_agent":"claude-code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
     ].join(';\n'));
 
     const apiContext = await pwRequest.newContext({
@@ -105,7 +105,7 @@ test.describe('CC permission prompt — Allow / Deny flow', () => {
     psql([
       `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, is_coding_agent, active_children_count) VALUES ('${threadId}', 'CC Permission Deny E2E ${suffix}', 'claude_code', '${now}', 1, false, false, 'running', 'inbox', true, 0)`,
       `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${msgEventId}', 'MessageReceived', '{"text":"do something risky","channel":"claude_code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
-      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${sessionStartedId}', 'SessionStarted', '{"session_id":"sess-deny-e2e-${suffix}"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
+      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${sessionStartedId}', 'SessionStarted', '{"session_id":"sess-deny-e2e-${suffix}","coding_agent":"claude-code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
     ].join(';\n'));
 
     const apiContext = await pwRequest.newContext({
@@ -192,7 +192,7 @@ test.describe('CC permission prompt — Allow / Deny flow', () => {
     psql([
       `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, is_coding_agent, active_children_count) VALUES ('${threadId}', 'CC Permission Keyboard E2E ${suffix}', 'claude_code', '${now}', 1, false, false, 'running', 'inbox', true, 0)`,
       `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'MessageReceived', '{"text":"edit my file","channel":"claude_code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
-      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'SessionStarted', '{"session_id":"sess-perm-kbd-e2e-${suffix}"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
+      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'SessionStarted', '{"session_id":"sess-perm-kbd-e2e-${suffix}","coding_agent":"claude-code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
     ].join(';\n'));
 
     const apiContext = await pwRequest.newContext({
@@ -274,7 +274,7 @@ test.describe('CC permission prompt — Allow / Deny flow', () => {
     psql([
       `INSERT INTO thread_summaries (thread_id, title, source, last_activity, message_count, is_saved, has_response, status, archive_state, is_coding_agent, active_children_count) VALUES ('${threadId}', 'CC Always Allow E2E ${suffix}', 'claude_code', '${now}', 1, false, false, 'running', 'inbox', true, 0)`,
       `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'MessageReceived', '{"text":"run a skill","channel":"claude_code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
-      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'SessionStarted', '{"session_id":"sess-aa-e2e-${suffix}"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
+      `INSERT INTO events (id, event_type, payload, created, aggregate, aggregate_id, thread_id) VALUES ('${randomUUID()}', 'SessionStarted', '{"session_id":"sess-aa-e2e-${suffix}","coding_agent":"claude-code"}'::jsonb, '${now}', 'thread', '${threadId}', '${threadId}')`,
     ].join(';\n'));
 
     const apiContext = await pwRequest.newContext({

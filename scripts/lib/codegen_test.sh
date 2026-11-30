@@ -198,6 +198,9 @@ expect_eq "engine crate inventory is compile-only" "" \
 printf '%s: %s\n' "$R/target/debug/x" "$R/crates/lucidos-app/VERSION" > "$TMP/frontend-version.d"
 expect_eq "embedded frontend version is compile-only" "" \
     "$(codegen_undeclared_inputs "$R" "$TMP/frontend-version.d")"
+printf '%s: %s\n' "$R/target/debug/x" '.claude/skills/lucidos-cli/SKILL.md' > "$TMP/skill.d"
+expect_eq "an embedded skill through the Claude adapter is compile-only" "" \
+    "$(codegen_undeclared_inputs "$R" "$TMP/skill.d")"
 expect_eq "declared inputs pass" "" \
     "$(codegen_undeclared_inputs "$R" "$BIN.d")"
 printf '%s: %s %s %s %s\n' "$R/target/debug/x" \

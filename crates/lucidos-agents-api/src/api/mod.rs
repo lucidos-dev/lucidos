@@ -25,8 +25,6 @@ pub(crate) mod diff;
 mod disk_usage;
 pub mod engine_socket;
 mod github_copilot;
-mod pi_install;
-mod pi_model_route;
 pub use gateway_signals::{announce_renamed_devices, announce_users_if_changed};
 pub(crate) mod error;
 mod file_response;
@@ -1108,6 +1106,47 @@ fn serve_shell(static_dir: &std::path::Path, prefix: &str) -> Response {
 
 pub(crate) const API_BODY_LIMIT: usize = 100 * 1024 * 1024;
 
+fn driver_routes(state: &AppState) -> Router<AppState> {
+    use crate::runtime::agent_driver::AgentRouteContext;
+    use axum::response::IntoResponse;
+
+    fn attest_owner(
+        headers: &axum::http::HeaderMap,
+        message: &'static str,
+    ) -> Result<(), Box<axum::response::Response>> {
+        actor::require_attested_owner(headers, message)
+            .map_err(|error| Box::new(error.into_response()))
+    }
+
+    let pool = state.pool.clone();
+    let context = AgentRouteContext {
+        engine: state.engine.clone(),
+        pool: state.pool.clone(),
+        attest_owner,
+        owner_actor: std::sync::Arc::new(move |headers, message| {
+            let pool = pool.clone();
+            Box::pin(async move {
+                attest_owner(&headers, message).map_err(|response| *response)?;
+                actor::require_user_actor(&headers, &pool, None)
+                    .await
+                    .map_err(IntoResponse::into_response)
+            })
+        }),
+        vertex_fallback_cache: proxy_builtin::PROXY_VERTEX_TOKEN_CACHE.clone(),
+    };
+    state
+        .engine
+        .agent_registry()
+        .iter()
+        .fold(Router::new(), |router, driver| {
+            router.merge(
+                driver
+                    .extra_routes(context.clone())
+                    .with_state::<AppState>(()),
+            )
+        })
+}
+
 pub(crate) fn api_routes(state: &AppState) -> Router {
     // INVARIANT: ALL routes live under `/api/v1/`: see `.claude/rules/rust.md`
     // § API URL Conventions.
@@ -1128,8 +1167,7 @@ pub(crate) fn api_routes(state: &AppState) -> Router {
         .merge(hooks::router())
         .merge(chat::router())
         .merge(claude_code::router())
-        .merge(pi_install::router())
-        .merge(pi_model_route::router())
+        .merge(driver_routes(state))
         .merge(claude_gateway::router())
         .merge(chatgpt_plan::router())
         .merge(github_copilot::router())

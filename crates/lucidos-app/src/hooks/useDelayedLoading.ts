@@ -1,9 +1,8 @@
 import { useState, useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import type { Loadable } from '../store/types';
+import { LOADER_MIN_VISIBLE_MS, SPINNER_DELAY_MS } from '../utils/loadingTiming';
 
-export const SPINNER_DELAY_MS = 300;
-
-export const LOADER_MIN_VISIBLE_MS = 500;
+export { LOADER_MIN_VISIBLE_MS, SPINNER_DELAY_MS };
 
 export function delayedFlagEffect(
   active: boolean,

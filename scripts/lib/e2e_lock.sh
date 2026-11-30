@@ -27,7 +27,7 @@
 # A REFUSED RUN GIVES UP, IT NEVER WAITS (ADR 0541). The refusal exits
 # $E2E_LOCK_BUSY_EXIT, which /harden reads as a skip: the main check runs the
 # specs after landing. Waiting for a release parked a dozen threads at once.
-# .claude/skills/e2e-lock-busy/ carries the agent-facing rule.
+# .agents/skills/e2e-lock-busy/ carries the agent-facing rule.
 #
 # Taking the lock stands the acquiring thread's own watch for E2ELockReleased
 # down (`_e2e_stand_down_lock_waits`), so a watch armed before ADR 0541 cannot
@@ -1060,7 +1060,7 @@ EOF
     echo "  - A committed selection: rerun it on GitHub with --github."
     echo "  - Otherwise give up. Rely on the other tests and the main check, which"
     echo "    runs every spec after landing, and report that this spec did not run."
-    echo "Full rule: .claude/skills/e2e-lock-busy/SKILL.md"
+    echo "Full rule: .agents/skills/e2e-lock-busy/SKILL.md"
     echo ""
     echo "Lock file: $lock_file"
     return "$E2E_LOCK_BUSY_EXIT"

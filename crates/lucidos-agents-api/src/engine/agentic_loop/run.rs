@@ -1986,7 +1986,8 @@ pub(crate) impl LucidosEngine {
                 let open_question = if tool_call.name == tn::ASK_USER_QUESTION {
                     None
                 } else {
-                    crate::engine::cc_permission::open_question_refusal(&self.pool, thread_id).await
+                    crate::engine::agent_permission::open_question_refusal(&self.pool, thread_id)
+                        .await
                 };
                 let decision = match (&execution_sandbox, open_question) {
                     (_, Some(reason)) => {

@@ -193,6 +193,44 @@ it('says the managed pi is back when the Pi path is cleared', async () => {
   expect(toasts.value.map(t => t.message)).toEqual(['Pi path cleared. Lucidos manages pi again']);
 });
 
+it('keeps a path typed before the field has painted', async () => {
+  render(<AgentBinaryPath pref="coding_agent_pi_path" label="Pi" stored="" placeholder="" onChanged={() => {}} />, host);
+  const input = host.querySelector('input')!;
+  input.value = '/opt/pi';
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 150)); });
+  expect(input.value).toBe('/opt/pi');
+  expect(buttonNamed('Save')?.disabled).toBe(false);
+});
+
+it('empties the field when the saved path is cleared', async () => {
+  const props = { pref: 'coding_agent_codex_path', label: 'Codex', placeholder: '', onChanged: () => {} };
+  await act(async () => render(<AgentBinaryPath {...props} stored="" />, host));
+  const input = host.querySelector('input')!;
+  await act(async () => {
+    input.value = '/opt/codex';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => render(<AgentBinaryPath {...props} stored="/opt/codex" />, host));
+  await act(async () => buttonNamed('Clear')!.click());
+  await act(async () => render(<AgentBinaryPath {...props} stored="" />, host));
+  expect(input.value).toBe('');
+});
+
+it('follows a path saved elsewhere after its own save', async () => {
+  const props = { pref: 'coding_agent_codex_path', label: 'Codex', placeholder: '', onChanged: () => {} };
+  await act(async () => render(<AgentBinaryPath {...props} stored="" />, host));
+  const input = host.querySelector('input')!;
+  await act(async () => {
+    input.value = '/opt/codex';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => render(<AgentBinaryPath {...props} stored="/opt/codex" />, host));
+  await act(async () => render(<AgentBinaryPath {...props} stored="/opt/other" />, host));
+  expect(input.value).toBe('/opt/other');
+  expect(buttonNamed('Save')?.disabled).toBe(true);
+});
+
 it('keeps the auto-detect wording for a backend Lucidos finds on its own', async () => {
   await act(async () => render(
     <AgentBinaryPath pref="coding_agent_codex_path" label="Codex" stored="/opt/codex" placeholder="" onChanged={() => {}} />,
@@ -200,4 +238,38 @@ it('keeps the auto-detect wording for a backend Lucidos finds on its own', async
   ));
   await act(async () => buttonNamed('Clear')!.click());
   expect(toasts.value.map(t => t.message)).toEqual(['Codex path cleared \u2014 auto-detecting again']);
+});
+
+it('keeps a path the user typed when the stored path is read after the edit', async () => {
+  const draw = (stored: string) => render(
+    <AgentBinaryPath pref="coding_agent_pi_path" label="Pi" stored={stored} placeholder="" onChanged={() => {}} />,
+    host,
+  );
+  await act(async () => draw(''));
+  const input = host.querySelector('input')!;
+  await act(async () => {
+    input.value = '/my/pi';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => draw('/late/pi'));
+  expect(host.querySelector('input')?.value).toBe('/my/pi');
+  expect(buttonNamed('Save')?.disabled).toBe(false);
+});
+
+it('follows the stored path again once a saved edit matches it', async () => {
+  const draw = (stored: string) => render(
+    <AgentBinaryPath pref="coding_agent_pi_path" label="Pi" stored={stored} placeholder="" onChanged={() => {}} />,
+    host,
+  );
+  await act(async () => draw(''));
+  const input = host.querySelector('input')!;
+  await act(async () => {
+    input.value = ' /my/pi ';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => buttonNamed('Save')!.click());
+  await act(async () => draw('/my/pi'));
+  await act(async () => draw(''));
+  expect(host.querySelector('input')?.value).toBe('');
+  expect(buttonNamed('Save')?.disabled).toBe(true);
 });

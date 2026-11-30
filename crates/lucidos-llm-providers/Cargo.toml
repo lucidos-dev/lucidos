@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+lucidos-claude-code-managed = { path = "../lucidos-claude-code-managed" }
 lucidos-core = { path = "../lucidos-core" }
 lucidos-engine = { path = "../lucidos-engine" }
 async-trait = "0.1"

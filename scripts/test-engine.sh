@@ -17,7 +17,7 @@
 #   - isolation is by name + port + image; nothing else touches this container.
 #
 # This script NEVER broad-kills. (The previous test-engine.sh was deleted for
-# `pkill -f cognos-engine`, which killed unrelated processes — see CLAUDE.md
+# `pkill -f cognos-engine`, which killed unrelated processes — see AGENTS.md
 # "Never kill broadly".) It only ever touches its own `lucidos-pg-test`
 # container by exact name.
 #

@@ -15,8 +15,31 @@ fn api_dir() -> PathBuf {
 }
 
 pub(crate) fn scan_api_routes() -> Vec<RouteHit> {
+    scan_routes_in(&api_dir())
+}
+
+pub(crate) fn scan_driver_routes() -> Vec<RouteHit> {
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut found = Vec::new();
-    let mut stack = vec![api_dir()];
+    for entry in std::fs::read_dir(crates).expect("crates dir is readable") {
+        let entry = entry.expect("crate dir entry");
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("lucidos-agent-")
+        {
+            let src = entry.path().join("src");
+            if src.is_dir() {
+                found.extend(scan_routes_in(&src));
+            }
+        }
+    }
+    found
+}
+
+fn scan_routes_in(root: &std::path::Path) -> Vec<RouteHit> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
     while let Some(next) = stack.pop() {
         for entry in std::fs::read_dir(&next).expect("api dir is readable") {
             let path = entry.expect("dir entry").path();
@@ -33,11 +56,7 @@ pub(crate) fn scan_api_routes() -> Vec<RouteHit> {
             if name == "route_scan.rs" {
                 continue;
             }
-            let label = path
-                .strip_prefix(api_dir())
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
+            let label = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
             let src = std::fs::read_to_string(&path).expect("source is readable");
             collect_routes(&src, &label, &mut found);
         }

@@ -4075,7 +4075,7 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   `the_git_root_is_canonicalized_too_not_just_the_data_root`. Re-flag only if
   the git root ever starts coming from somewhere other than git's own
   resolution (e.g. a config-supplied path).
-  (`crates/lucidos-runtime/src/runtime/codex.rs`.)
+  (`crates/lucidos-agent-codex/src/codex.rs`.)
 
 - **`TriggerRunHistory.created_at` is DB-clock on purpose, and its
   fail-open case is accepted.** A reviewer who has just read the clock-skew

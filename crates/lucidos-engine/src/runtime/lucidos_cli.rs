@@ -214,16 +214,9 @@ pub(crate) fn workspace_script_env_vars(
     vars
 }
 
-pub const LUCIDOS_CLI_SKILL: &str = include_str!("../../../../.claude/skills/lucidos-cli/SKILL.md");
+pub const LUCIDOS_CLI_SKILL: &str = include_str!("../../../../.agents/skills/lucidos-cli/SKILL.md");
 
 pub const LUCIDOS_CLI_SKILL_REL_PATH: &str = ".claude/skills/lucidos-cli/SKILL.md";
-
-/// The folder that holds a worktree's skills, the lucidos-cli skill among them.
-pub fn skills_dir(worktree: &Path) -> Option<PathBuf> {
-    let dir = worktree.join(LUCIDOS_CLI_SKILL_REL_PATH);
-    let dir = dir.ancestors().nth(2)?;
-    dir.is_dir().then(|| dir.to_path_buf())
-}
 
 /// INVARIANT: Give a CC session the lucidos-cli skill. Who owns the file decides how.
 ///

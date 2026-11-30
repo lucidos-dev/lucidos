@@ -5,8 +5,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::core::grants::GrantFile;
+use crate::engine::agent_permission::{DedupKey, PermissionAnswer, PermissionState};
 use crate::engine::card_queue;
-use crate::engine::cc_permission::{DedupKey, PermissionAnswer, PermissionState};
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::permission::tool_grants::{self, AnsweredBy};
 use crate::engine::thread_events::AllowScope;
@@ -251,7 +251,7 @@ pub async fn recover_orphan_mcp_permission_requests(pool: &sqlx::PgPool, event_b
             thread_id,
             request_id,
             false,
-            Some(crate::engine::cc_permission::RESTART_CLOSED_REASON.to_string()),
+            Some(crate::engine::agent_permission::RESTART_CLOSED_REASON.to_string()),
             None,
             EventMeta::NONE,
             "[Recovery] McpPermissionResolved (orphan)",

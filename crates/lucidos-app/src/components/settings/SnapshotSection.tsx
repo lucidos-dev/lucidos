@@ -9,9 +9,11 @@ import { useVersionedRefresh } from '../../hooks/useVersionedRefresh';
 import { formatBytes } from '../../utils/formatBytes';
 import { errorDetail } from '../../utils/errorDetail';
 import { restoreFailureMessage } from '../../store/actions/restore-snapshot';
+import { Disclosure } from '../shared/Disclosure';
 import { Explainer } from '../shared/Explainer';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadingFade } from '../shared/LoadingFade';
+import { SectionHeader } from '../shared/SectionHeader';
 import { ListSkeletonOf, SkText } from '../shared/Skeleton';
 
 interface Snapshot {
@@ -28,11 +30,12 @@ interface Snapshot {
 export function SnapshotSection() {
   const [list, setList] = useState<Loadable<Snapshot[]>>({ status: 'not-loaded' });
   const [working, setWorking] = useState(false);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const ticket = useRef(0);
   const showLoading = useDelayedLoading(list);
   const refresh = useCallback(async () => {
     const current = ++ticket.current;
-    setList(previous => previous.status === 'loaded' ? previous : { status: 'loading' });
+    setList(previous => previous.status === 'loaded' || previous.status === 'failed' ? previous : { status: 'loading' });
     try {
       const data = await json<Snapshot[]>(`${API}/snapshots`);
       if (current === ticket.current) setList({ status: 'loaded', data });
@@ -76,34 +79,43 @@ export function SnapshotSection() {
     }
   }
   const entries = list.status === 'loaded' ? list.data : null;
+  const open = userOpen ?? (list.status === 'failed' || (entries !== null && entries.length > 0));
   return <div class="settings-section">
-    <h2>Workspace snapshots <Explainer title="Workspace snapshots">
-      <p>Local copies of this workspace's database and files, on this machine. Snapshots need the existing secret keys and cannot replace an off-machine backup.</p>
-      <p>Keep protects a snapshot from automatic retention. A recovery snapshot preserves the workspace before a restore.</p>
-    </Explainer></h2>
-    <div class="list-row"><div class="list-row-info">
-      {entries && <><strong>{entries.length} snapshots</strong><div class="list-row-details list-row-details-prose">
-        {formatBytes(entries.reduce((total, entry) => total + entry.components.reduce((sum, part) => sum + part.bytes, 0), 0))} on this machine
-      </div></>}
-    </div><div class="list-row-actions"><button class="action-btn" disabled={working}
-      onClick={() => void perform(async () => {
-        await action('POST', '', { keep: false });
-        showToast('Snapshot capture started', 'success', { title: 'Workspace snapshots' });
-      })}>Create snapshot</button></div></div>
-    {list.status === 'failed' ? <LoadableError noun="workspace snapshots" error={list.error} onRetry={() => void refresh()} />
-      : <LoadingFade showSkeleton={showLoading} skeleton={<ListSkeletonOf count={2} row={() => <SnapshotRow />} />}>
-        {entries && (entries.length === 0 ? <div class="empty-state">No workspace snapshots yet.</div>
-          : entries.map(entry => <SnapshotRow key={entry.handle} entry={entry} disabled={working}
-            onKeep={() => void perform(async () => { await action('PATCH', `/${encodeURIComponent(entry.handle)}`, { keep: !entry.keep }); await refresh(); })}
-            onRestore={() => void perform(async () => { await restore(entry); })}
-            onDelete={() => void perform(async () => {
-              const checkGeneration = requestGenerationGuard();
-              if (!await showConfirm('Delete this snapshot permanently?', 'Delete snapshot', { variant: 'danger' })) return;
-              checkGeneration();
-              await action('DELETE', `/${encodeURIComponent(entry.handle)}`);
-              await refresh();
-            })} />))}
-      </LoadingFade>}
+    <SectionHeader
+      title="Workspace snapshots"
+      count={entries?.length}
+      collapsed={!open}
+      onToggle={() => setUserOpen(!open)}
+      actions={<Explainer title="Workspace snapshots">
+        <p>Local point-in-time copies of this workspace's database and files, kept on this machine for rollback. Snapshots need the existing secret keys and do not replace off-machine cloud Backup.</p>
+        <p>Keep protects a snapshot from automatic retention. A recovery snapshot preserves the workspace before a restore.</p>
+      </Explainer>}
+    />
+    <Disclosure open={open}>
+      <div class="list-row"><div class="list-row-info">
+        {entries && <><strong>{entries.length} snapshots</strong><div class="list-row-details list-row-details-prose">
+          {formatBytes(entries.reduce((total, entry) => total + entry.components.reduce((sum, part) => sum + part.bytes, 0), 0))} on this machine
+        </div></>}
+      </div><div class="list-row-actions"><button class="action-btn" disabled={working}
+        onClick={() => void perform(async () => {
+          await action('POST', '', { keep: false });
+          showToast('Snapshot capture started', 'success', { title: 'Workspace snapshots' });
+        })}>Create snapshot</button></div></div>
+      {list.status === 'failed' ? <LoadableError noun="workspace snapshots" error={list.error} onRetry={() => void refresh()} />
+        : <LoadingFade showSkeleton={showLoading} skeleton={<ListSkeletonOf count={2} row={() => <SnapshotRow />} />}>
+          {entries && (entries.length === 0 ? <div class="empty-state">No workspace snapshots yet.</div>
+            : entries.map(entry => <SnapshotRow key={entry.handle} entry={entry} disabled={working}
+              onKeep={() => void perform(async () => { await action('PATCH', `/${encodeURIComponent(entry.handle)}`, { keep: !entry.keep }); await refresh(); })}
+              onRestore={() => void perform(async () => { await restore(entry); })}
+              onDelete={() => void perform(async () => {
+                const checkGeneration = requestGenerationGuard();
+                if (!await showConfirm('Delete this snapshot permanently?', 'Delete snapshot', { variant: 'danger' })) return;
+                checkGeneration();
+                await action('DELETE', `/${encodeURIComponent(entry.handle)}`);
+                await refresh();
+              })} />))}
+        </LoadingFade>}
+    </Disclosure>
   </div>;
 }
 

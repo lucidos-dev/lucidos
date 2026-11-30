@@ -4,8 +4,6 @@ import { resolveCodingAgent } from '../../store/composeSelections';
 import { keepFocusOnPress } from '../../utils/dom';
 import { CODING_AGENT_NAME } from '../../utils/formatChannel';
 
-export { CodingAgentIcon } from '../shared/ThreadTypeIcon';
-
 export function menuCodingAgent(codingAgent: CodingAgent | null | undefined, threadId?: string, composeThreadId?: string): CodingAgent | undefined {
   return codingAgent ?? (threadId ? undefined : resolveCodingAgent(composeThreadId));
 }

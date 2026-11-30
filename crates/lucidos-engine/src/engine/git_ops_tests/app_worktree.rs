@@ -3,7 +3,7 @@ use super::*;
 
 fn app_branch(app_id: &str) -> String {
     coding_agent_branch_base(
-        crate::runtime::CodingAgent::ClaudeCode,
+        &crate::runtime::CodingAgent::ClaudeCode.agent_id(),
         &BranchScope::App(app_id.to_string()),
         "add-streaks",
         uuid::Uuid::new_v4(),

@@ -1,5 +1,6 @@
 import { ThreadStatusIcon } from '../shared/ThreadStatusIcon';
 import { ThreadIcon } from '../shared/ThreadIcon';
+import { CodingAgentPill } from '../shared/CodingAgentPill';
 import type { VisualStatus } from '../shared/threadVisualStatus';
 import { PinThreadButton } from '../shared/PinThreadButton';
 import { threadIsPinnable } from '../../store/actions/threadActions';
@@ -7,7 +8,18 @@ import { ThreadOverflowMenu } from '../shared/ThreadOverflowMenu';
 import { revealThreadInFolders } from '../drawer/ThreadDrawer';
 import { isElementVisible } from '../../utils/elementVisibility';
 import { openFind } from '../../store/actions/find-bar';
+import { threadMap } from '../../store/store';
+import { resolveCodingAgent } from '../../store/composeSelections';
+import { effectiveCodingAgentBackend } from './promptToggleMode';
 import type { ThreadState } from '../../store/thread-events';
+
+export function ThreadHarnessBadge({ threadId }: { threadId: string }) {
+  const thread = threadMap.value.get(threadId);
+  if (!thread) return null;
+  const agent = effectiveCodingAgentBackend(thread, resolveCodingAgent(threadId));
+  if (!agent) return null;
+  return <CodingAgentPill agent={agent} class="thread-harness-badge" />;
+}
 
 export function ThreadTitlePin({ thread }: { thread: ThreadState }) {
   const { id, saved } = thread.meta;

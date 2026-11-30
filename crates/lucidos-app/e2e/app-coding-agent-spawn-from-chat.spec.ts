@@ -50,7 +50,7 @@ test.describe('App coding-agent thread — compose destination picker', () => {
       expect(JSON.parse(mode!).type).toBe('coding_agent');
 
       await expect(
-        page.locator('.compose-coding-agent-chip .dropdown-sizer > :first-child:visible').first(),
+        page.locator('.compose-coding-agent-pills button.coding-agent-pill[aria-pressed="true"]:visible').first(),
       ).toHaveText('Claude Code');
     } finally {
       fixture.cleanup();

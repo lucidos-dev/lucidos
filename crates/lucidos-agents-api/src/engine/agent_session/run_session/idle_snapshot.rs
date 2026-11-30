@@ -23,10 +23,10 @@ pub(crate) impl LucidosEngine {
             }
             _ => None,
         };
-        crate::engine::cc_permission::resolve_pending_permissions_as_session_ended(
+        crate::engine::agent_permission::resolve_pending_permissions_as_session_ended(
             self.pool(),
             &self.event_bus,
-            &self.pending_cc_permission,
+            &self.pending_agent_permission,
             thread_id,
             None,
         )

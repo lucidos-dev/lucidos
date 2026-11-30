@@ -47,6 +47,14 @@ describe('shared surface details', () => {
     expect(props(surface, '.surface-body + .surface-foot')?.get('padding-top')).toBe('calc(var(--surface-inset) - var(--focus-ring-width))');
   });
 
+  it('keeps the progress dialog bottom inset on the frame in every phase', () => {
+    const components = sheet('components.css');
+    expect(props(components, '.progress-dialog')?.get('padding-bottom')).toBe('var(--surface-inset)');
+    for (const section of ['.surface-body', '.surface-foot']) {
+      expect(props(components, `.progress-dialog > ${section}:last-child`)?.get('padding-bottom')).toBe('0');
+    }
+  });
+
   it.each(['.text-input:focus', '.input-with-action:focus-within', '.dropdown-input-wrap:focus-within'])
     ('draws a flush focus band with a forced-colors outline on %s', selector => {
       const focus = props(sheet('global/text-input.css'), selector);

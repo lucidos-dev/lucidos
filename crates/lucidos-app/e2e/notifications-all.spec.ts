@@ -249,7 +249,7 @@ test.describe('Notification deep-link to an event in an unfocused thread', () =>
         }
         await expect(cover).toBeVisible();
         const status = cover.getByRole('status');
-        await expect(status).toHaveText('Opening notification…');
+        await expect(status).toHaveText('Opening notification');
         await expect(status).toHaveCSS('animation-name', reduced ? 'none' : 'notification-progress-shimmer');
       } finally {
         release();

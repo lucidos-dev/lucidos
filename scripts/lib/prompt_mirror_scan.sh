@@ -9,7 +9,7 @@
 # WHY A MIRROR EXISTS AT ALL. Two instruction surfaces reach a coding-agent
 # session unconditionally: the engine system prompt
 # (crates/lucidos-agents-api/src/engine/agent_session/prompts.rs, system-prompt
-# authority) and the always-loaded set (CLAUDE.md plus the unscoped rules, a
+# authority) and the always-loaded set (AGENTS.md plus the unscoped rules, a
 # user message). `docs/agent-config.md` § Which surface owns a rule splits them
 # by session truth versus repo truth, and the normal case is that a rule lands
 # on exactly one. Stating it twice is what this repo already did by accident for
@@ -24,17 +24,17 @@
 #     (external_repo, app_worktree, and both recovery variants), and a broad
 #     kill from any of them destroys every other workspace's engine just the
 #     same.
-#   - CLAUDE.md is the only surface reaching a hand-run `claude` in this repo,
+#   - AGENTS.md is the only surface reaching a hand-run `claude` in this repo,
 #     which gets no engine prompt. That session IS gated by
 #     `.claude/hooks/pre-kill.sh`, registered in the repo's own
 #     `.claude/settings.json`, so the prohibition explaining the refusal has to
-#     be reachable from CLAUDE.md.
+#     be reachable from AGENTS.md.
 #
 # That rule is the process-safety prohibition (ADR 0025). The engine prompt
-# carries the full text, CLAUDE.md carries a one-line prohibition, and this gate
+# carries the full text, AGENTS.md carries a one-line prohibition, and this gate
 # fails if either half goes missing.
 #
-# WHY SHELL AND NOT A RUST TEST. The failure mode is a CLAUDE.md-only edit,
+# WHY SHELL AND NOT A RUST TEST. The failure mode is a AGENTS.md-only edit,
 # which never triggers `cargo test`. `/harden` Phase 4.5 runs this for every
 # diff including docs-only, which is precisely the diff that can break it. It
 # also reaches Codex, which has no PreToolUse hooks.
@@ -43,7 +43,7 @@
 # carries the prohibition's vocabulary (the tokens below) and still phrases it
 # as a prohibition (a negation near the `pkill` mention). It does NOT check that
 # the two copies say the same thing in the same words, deliberately: the engine
-# copy is a full paragraph and the CLAUDE.md copy is one line, and pinning exact
+# copy is a full paragraph and the AGENTS.md copy is one line, and pinning exact
 # wording would force churn on every reword while catching nothing real. Same
 # posture as check-em-dashes.sh, which checks characters rather than meaning.
 #
@@ -55,7 +55,7 @@
 # The two surfaces, relative to the repo root.
 PROMPT_MIRROR_FILES=(
     "crates/lucidos-agents-api/src/engine/agent_session/prompts.rs"
-    "CLAUDE.md"
+    "AGENTS.md"
 )
 
 # The command the negation has to sit next to, and the token the phrasing check

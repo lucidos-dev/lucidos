@@ -1,7 +1,4 @@
 use super::{thread_liveness::thread_is_running, LucidosEngine};
-use crate::core::grants::GrantFile;
-use crate::engine::event_bus::EventBus;
-use crate::engine::permission::tool_grants;
 use crate::engine::thread_events::MessageOrigin;
 use crate::engine::types::CcCommandsInfo;
 use std::collections::HashMap;
@@ -11,52 +8,15 @@ use uuid::Uuid;
 
 pub(crate) mod control;
 pub(crate) mod merge_session;
-mod model_discovery;
-pub use model_discovery::start_cc_model_discovery;
-pub(crate) use model_discovery::CcModelDiscoveryExt;
 pub(crate) mod spawn;
 
 pub(crate) fn lookup_repo_commands_in_cache(
     cache: &HashMap<String, CcCommandsInfo>,
     repo_path: &str,
+    agent_id: &crate::runtime::AgentId,
 ) -> CcCommandsInfo {
-    cache.get(repo_path).cloned().unwrap_or_default()
-}
-
-pub(crate) const ENGINE_ALLOWED_TOOLS: &[&str] = &[
-    "Bash(lucidos request-read:*)",
-    "Bash(lucidos expect-wake:*)",
-];
-
-pub(crate) async fn cc_allowed_tools(bus: &EventBus) -> String {
-    allowed_tools_flag(
-        tool_grants::granted_lines(bus, GrantFile::CodingAgentTools, None)
-            .await
-            .standing,
-    )
-}
-
-pub(crate) fn allowed_tools_flag(grants: Vec<String>) -> String {
-    let grants = grants.into_iter().filter(|pattern| {
-        let engine_only = only_the_engine_may_match(pattern);
-        if engine_only {
-            log_legacy!(
-                "[ClaudeCode] Left {} out of --allowedTools: Claude Code would match it unchecked",
-                pattern
-            );
-        }
-        !engine_only
-    });
-    ENGINE_ALLOWED_TOOLS
-        .iter()
-        .map(|tool| tool.to_string())
-        .chain(grants)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn only_the_engine_may_match(pattern: &str) -> bool {
-    pattern == "Bash" || pattern.starts_with("Bash(")
+    let key = crate::runtime::agent_commands::commands_cache_key(repo_path, agent_id);
+    cache.get(&key).cloned().unwrap_or_default()
 }
 
 pub(crate) fn hardening_succeeded(cancel_token_cancelled: bool, marker_present: bool) -> bool {

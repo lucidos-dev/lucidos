@@ -94,7 +94,7 @@ export interface WarmthTtl {
 }
 
 export async function fetchCacheWarmth(threadId: string): Promise<CacheWarmth> {
-  return json<CacheWarmth>(`${API}/threads/${encodeURIComponent(threadId)}/cache-warmth`);
+  return json<CacheWarmth>(`${API}/threads/${encodeURIComponent(threadId)}/cache-warmth?generic_keep_alive_reason=true`);
 }
 
 export async function switchCacheKeepAlive(threadId: string, state: 'off' | 'on'): Promise<void> {

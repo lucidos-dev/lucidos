@@ -84,7 +84,7 @@ test_linux_runs_here() {
     else
         fail "ignored filters did not reach the test harness"
     fi
-    if grep '^engine-tests ' "$LOG" | grep -q 'engine::cc_permission::tests::live_session_uses_spawn_policy_after_preference_changes'; then
+    if grep '^engine-tests ' "$LOG" | grep -q 'engine::agent_permission::tests::live_session_uses_spawn_policy_after_preference_changes'; then
         pass "the live-session policy regression runs"
     else
         fail "the live-session policy regression is missing"

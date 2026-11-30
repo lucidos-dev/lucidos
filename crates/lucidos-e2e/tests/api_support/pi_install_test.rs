@@ -4,7 +4,9 @@ use crate::support::{
 };
 use axum::{http::StatusCode, routing::get, Router};
 use lucidos_engine::core::prefs::CODING_AGENT_PI_PATH;
-use lucidos_engine::engine::pi_install::pin;
+use lucidos_engine::engine::managed_binary::BinaryLayout;
+#[path = "../../../lucidos-agent-pi/src/install_pin.rs"]
+mod pin;
 use serde_json::{json, Value};
 use std::{fs, io, path::PathBuf, process::Command, time::Duration};
 use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
@@ -69,9 +71,13 @@ impl Fixture {
     }
 
     fn assert_no_install(&self) {
-        assert!(lucidos_engine::engine::pi_install::installed(&self.root)
-            .unwrap()
-            .is_none());
+        assert!((BinaryLayout {
+            archive_root: pin::BINARY_NAME,
+            executable: pin::BINARY_NAME
+        })
+        .installed(&self.root)
+        .unwrap()
+        .is_none());
         let releases = self.root.join("releases");
         assert!(!releases.exists() || fs::read_dir(releases).unwrap().next().is_none());
     }

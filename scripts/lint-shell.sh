@@ -8,7 +8,7 @@
 # shell script in this repo carries a .sh extension (there are no extensionless
 # ones), so that glob is exact — and self-maintaining: a script added anywhere,
 # in any directory, is linted the day it is committed. A hand-written list is
-# the failure mode `.claude/rules/` already documents, where a rule silently
+# the failure mode `.agents/rules/` already documents, where a rule silently
 # fails to cover a new file and looks exactly like a rule that does not exist.
 #
 # Flags live in the tracked .shellcheckrc at the repo root, deliberately NOT in

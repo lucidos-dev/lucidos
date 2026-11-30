@@ -241,11 +241,15 @@ async fn floor_rungs(state: &AppState, thread_id: Uuid) -> Result<FloorRungs, Ap
         (Some(model), Some(effort)) => Some(IntelligenceRung::new(&model, &effort)),
         _ => None,
     };
-    let refused = intelligence_ladder::is_refused;
+    let registry = state.engine.agent_registry();
+    let refused = |agent: crate::runtime::CodingAgent, model: &str| {
+        registry.is_model_refused(&agent.agent_id(), model)
+    };
     let mut rungs = FloorRungs::on_ladder(&ladder, thread.as_ref(), refused);
-    rungs.other_backends = intelligence_ladder::other_backend_ladders(
+    rungs.other_backends = intelligence_ladder::other_backend_ladders_with_registry(
         &state.pool,
         &state.engine.model_routes(),
+        registry,
         &ladder,
     )
     .await

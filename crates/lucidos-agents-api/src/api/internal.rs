@@ -1,7 +1,7 @@
 use super::*;
 use crate::api::error::ApiError;
 use crate::diagnostic_log::CLIENT_LOG_MAX_BATCH;
-use crate::engine::cc_permission::{prompt_coding_agent_permission, CodingAgentPermissionInput};
+use crate::engine::agent_permission::{prompt_coding_agent_permission, CodingAgentPermissionInput};
 use crate::engine::claude_code::control::ControlExt;
 use crate::engine::event_bus::BusEvent;
 use crate::engine::git_ops::{PlanApprovalError, PlanMarkerKind};
@@ -39,7 +39,7 @@ fn should_auto_allow(tool_name: &str) -> bool {
 ///
 /// The dedup / session-allow / emit / wait core is shared with the Codex
 /// app-server approval bridge — see
-/// `engine::cc_permission::prompt_coding_agent_permission`. This handler
+/// `engine::agent_permission::prompt_coding_agent_permission`. This handler
 /// only adds the CC-specific auto-allow gate and the HTTP wire shape.
 pub(super) async fn permission_prompt(
     State(state): State<AppState>,
@@ -76,7 +76,7 @@ pub(super) async fn permission_prompt(
         .into_response();
     }
 
-    let worktree_path = crate::engine::cc_permission::lookup_session_worktree(
+    let worktree_path = crate::engine::agent_permission::lookup_session_worktree(
         &state.engine.agent_sessions,
         thread_id,
     )
@@ -85,7 +85,7 @@ pub(super) async fn permission_prompt(
     let outcome = prompt_coding_agent_permission(
         state.engine.pool(),
         &state.engine.event_bus,
-        &state.engine.pending_cc_permission,
+        &state.engine.pending_agent_permission,
         &state.workspace_path,
         worktree_path.as_deref(),
         Some(&state.engine),

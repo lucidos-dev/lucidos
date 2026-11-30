@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import type { GwRestoreStatus } from '../../api/client/control';
+import { LOADER_MIN_VISIBLE_MS, SPINNER_DELAY_MS } from '../../hooks/useDelayedLoading';
 import { recallLastWorkspaceCount, rememberLastWorkspace } from '../../utils/lastWorkspace';
 
 const replaceDocument = vi.hoisted(() => vi.fn());
@@ -81,22 +82,35 @@ it.each([
   fetchHealth.mockImplementation(async () => new Response('ok'));
   fetchHealth.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
   const row = await mount();
+  vi.useFakeTimers();
   act(() => row.click());
-  expect(row.textContent).toContain('Opening…');
-  expect(row.querySelector('.mini-spinner')).not.toBeNull();
+  expect(row.getAttribute('aria-disabled')).toBe('true');
+  expect(row.getAttribute('aria-busy')).toBe('true');
+  expect(row.textContent).not.toContain('Opening');
+  expect(row.querySelector('.mini-spinner')).toBeNull();
   expect(replaceDocument).not.toHaveBeenCalled();
   expect(fetchHealth).toHaveBeenCalledTimes(6);
 
-  await act(async () => finish(new Response(body, { status })));
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  expect(row.textContent).toContain('Opening');
+  expect(row.textContent).not.toContain('Opening…');
+  expect(row.querySelector('.mini-spinner')).not.toBeNull();
+
+  await act(async () => {
+    finish(new Response(body, { status }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
   if (outcome === 'success') {
-    await vi.waitFor(() => expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev-0@cloud/?preflight=1'));
-    expect(row.textContent).toContain('Opening…');
-  } else if (outcome === 'mismatch') {
-    await vi.waitFor(() => expect(showWorkspaceClientMismatch).toHaveBeenCalledOnce());
     expect(replaceDocument).not.toHaveBeenCalled();
-    expect(row.textContent).not.toContain('Opening…');
+    await act(async () => { await vi.advanceTimersByTimeAsync(LOADER_MIN_VISIBLE_MS); });
+    expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev-0@cloud/?preflight=1');
+    expect(row.textContent).toContain('Opening');
+  } else if (outcome === 'mismatch') {
+    expect(showWorkspaceClientMismatch).toHaveBeenCalledOnce();
+    expect(replaceDocument).not.toHaveBeenCalled();
+    expect(row.textContent).not.toContain('Opening');
   } else {
-    await vi.waitFor(() => expect(container.querySelector('.ws-picker-error')?.textContent).toContain('Could not open Dev 0 on cloud'));
+    expect(container.querySelector('.ws-picker-error')?.textContent).toContain('Could not open Dev 0 on cloud');
     expect(replaceDocument).not.toHaveBeenCalled();
     expect(row.getAttribute('aria-disabled')).toBeNull();
   }

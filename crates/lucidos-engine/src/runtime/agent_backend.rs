@@ -10,22 +10,16 @@ use sqlx::PgPool;
 
 use crate::core::script_output::ScriptSuccess;
 use crate::engine::event_bus::EventBus;
-use crate::engine::types::ChatImage;
-use crate::llm::cc_model_discovery::CcModelCache;
 use crate::llm::model_registry::ModelRegistry;
 use crate::llm::LlmProvider;
 
-use super::agent_runtime::{
-    AgentBinaryStatus, AgentRuntime, CodingAgent, SessionCopyAsk, SessionCopyReply, SpawnArgs,
-};
-use super::agent_sandbox::{Sandbox, SandboxedCommand};
-use super::pi_session_keys::{PiSessionKeys, PiWireFamily};
+use super::agent_runtime::{AgentBinaryStatus, AgentRuntime, CodingAgent, SpawnArgs};
+use super::agent_sandbox::Sandbox;
 
 /// Shared engine handles a coding-agent driver needs when constructed.
 #[derive(Clone)]
 pub struct CodingAgentContext {
     pub event_bus: EventBus,
-    pub pi_session_keys: PiSessionKeys,
     pub model_registry: ModelRegistry,
     pub llm: Arc<std::sync::RwLock<Arc<dyn LlmProvider>>>,
 }
@@ -114,45 +108,6 @@ pub trait BrowserBackend: Send + Sync {
 pub trait AgentBackend: Send + Sync {
     fn coding_agent(&self, agent: CodingAgent, ctx: &CodingAgentContext) -> Arc<dyn AgentRuntime>;
 
-    async fn ask_claude_side_question(
-        &self,
-        args: SpawnArgs<'_>,
-        question: &str,
-        images: &[ChatImage],
-        deadline: tokio::time::Instant,
-    ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>>;
-
-    async fn ask_codex_side_question(
-        &self,
-        args: SpawnArgs<'_>,
-        question: &str,
-        image_paths: &[PathBuf],
-        deadline: tokio::time::Instant,
-    ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>>;
-
-    async fn ask_pi_side_question(
-        &self,
-        args: SpawnArgs<'_>,
-        keys: &PiSessionKeys,
-        wire_family: PiWireFamily,
-        question: &str,
-        images: &[ChatImage],
-        deadline: tokio::time::Instant,
-    ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>>;
-
-    async fn ask_session_copy(
-        &self,
-        args: SpawnArgs<'_>,
-        text: &str,
-        images: &[ChatImage],
-        copy: SessionCopyAsk,
-    ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>>;
-
-    async fn probe_cc_models(
-        &self,
-        args: SpawnArgs<'_>,
-    ) -> Result<CcModelCache, Box<dyn std::error::Error + Send + Sync>>;
-
     async fn detect_agent_binary_with_version(
         &self,
         agent: CodingAgent,
@@ -165,8 +120,9 @@ pub trait AgentBackend: Send + Sync {
         args: &SpawnArgs<'_>,
     ) -> std::io::Result<Vec<(OsString, OsString)>>;
 
-    fn claude_auth_status_command(&self, args: &SpawnArgs<'_>)
-        -> std::io::Result<SandboxedCommand>;
+    fn sweep_stale_session_files(&self, agent: CodingAgent, workspace_path: &Path) {
+        let _ = (agent, workspace_path);
+    }
 
     fn new_python(&self, workspace_path: PathBuf) -> Result<Arc<dyn PythonBackend>, String>;
 
@@ -209,55 +165,6 @@ impl AgentBackend for StubAgentBackend {
         Arc::new(StubAgentRuntime(agent))
     }
 
-    async fn ask_claude_side_question(
-        &self,
-        _args: SpawnArgs<'_>,
-        _question: &str,
-        _images: &[ChatImage],
-        _deadline: tokio::time::Instant,
-    ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>> {
-        Err("StubAgentBackend::ask_claude_side_question called without a runtime driver".into())
-    }
-
-    async fn ask_codex_side_question(
-        &self,
-        _args: SpawnArgs<'_>,
-        _question: &str,
-        _image_paths: &[PathBuf],
-        _deadline: tokio::time::Instant,
-    ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>> {
-        Err("StubAgentBackend::ask_codex_side_question called without a runtime driver".into())
-    }
-
-    async fn ask_pi_side_question(
-        &self,
-        _args: SpawnArgs<'_>,
-        _keys: &PiSessionKeys,
-        _wire_family: PiWireFamily,
-        _question: &str,
-        _images: &[ChatImage],
-        _deadline: tokio::time::Instant,
-    ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>> {
-        Err("StubAgentBackend::ask_pi_side_question called without a runtime driver".into())
-    }
-
-    async fn ask_session_copy(
-        &self,
-        _args: SpawnArgs<'_>,
-        _text: &str,
-        _images: &[ChatImage],
-        _copy: SessionCopyAsk,
-    ) -> Result<SessionCopyReply, Box<dyn std::error::Error + Send + Sync>> {
-        Err("StubAgentBackend::ask_session_copy called without a runtime driver".into())
-    }
-
-    async fn probe_cc_models(
-        &self,
-        _args: SpawnArgs<'_>,
-    ) -> Result<CcModelCache, Box<dyn std::error::Error + Send + Sync>> {
-        Err("StubAgentBackend::probe_cc_models called without a runtime driver".into())
-    }
-
     async fn detect_agent_binary_with_version(
         &self,
         agent: CodingAgent,
@@ -272,15 +179,6 @@ impl AgentBackend for StubAgentBackend {
         _args: &SpawnArgs<'_>,
     ) -> std::io::Result<Vec<(OsString, OsString)>> {
         Ok(Vec::new())
-    }
-
-    fn claude_auth_status_command(
-        &self,
-        _args: &SpawnArgs<'_>,
-    ) -> std::io::Result<SandboxedCommand> {
-        Err(std::io::Error::other(
-            "StubAgentBackend::claude_auth_status_command called without a runtime driver",
-        ))
     }
 
     fn new_python(&self, workspace_path: PathBuf) -> Result<Arc<dyn PythonBackend>, String> {
@@ -422,7 +320,6 @@ mod tests {
             Arc::new(crate::llm::mock::MockProvider::new("mock".to_string()));
         let ctx = CodingAgentContext {
             event_bus,
-            pi_session_keys: PiSessionKeys::default(),
             model_registry: ModelRegistry::default(),
             llm: Arc::new(std::sync::RwLock::new(llm_provider)),
         };

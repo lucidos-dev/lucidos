@@ -320,7 +320,11 @@ pub(crate) impl LucidosEngine {
         Ok(RungPickOutcome::Recorded)
     }
 
-    async fn cc_categorized_commands(&self, thread_id: Uuid) -> CcCommandsResult {
+    async fn cc_categorized_commands(
+        &self,
+        thread_id: Uuid,
+        agent_id: &crate::runtime::AgentId,
+    ) -> CcCommandsResult {
         let guard = self.agent_sessions.lock().await;
         if let Some(s) = guard.get(&thread_id) {
             let has_active = s.is_live();
@@ -334,10 +338,17 @@ pub(crate) impl LucidosEngine {
             drop(guard);
             if info.builtin_commands.is_empty() && info.skill_commands.is_empty() {
                 if let Some(repo_key) = repo_key {
-                    let cache = self.cc_commands_cache.read().await;
-                    if let Some(cached) = cache.get(&repo_key) {
-                        info.builtin_commands = cached.builtin_commands.clone();
-                        info.skill_commands = cached.skill_commands.clone();
+                    let cached = {
+                        let cache = self.cc_commands_cache.read().await;
+                        lookup_repo_commands_in_cache(&cache, &repo_key, agent_id)
+                    };
+                    if !cached.builtin_commands.is_empty() || !cached.skill_commands.is_empty() {
+                        info = cached;
+                    } else if let Some(discovered) = self
+                        .agent_registry
+                        .discover_repo_commands(agent_id, Path::new(&repo_key))
+                    {
+                        info = discovered;
                     }
                 }
             }
@@ -371,8 +382,17 @@ pub(crate) impl LucidosEngine {
         .ok()
         .flatten();
         let info = if let Some(repo_key) = repo_root {
-            let cache = self.cc_commands_cache.read().await;
-            lookup_repo_commands_in_cache(&cache, &repo_key)
+            let cached = {
+                let cache = self.cc_commands_cache.read().await;
+                lookup_repo_commands_in_cache(&cache, &repo_key, agent_id)
+            };
+            if !cached.builtin_commands.is_empty() || !cached.skill_commands.is_empty() {
+                cached
+            } else {
+                self.agent_registry
+                    .discover_repo_commands(agent_id, Path::new(&repo_key))
+                    .unwrap_or_default()
+            }
         } else {
             // INVARIANT: Thread has no recorded repo (no `changes` row yet) — return
             // empty rather than leaking another repo's skills.
@@ -387,9 +407,22 @@ pub(crate) impl LucidosEngine {
         }
     }
 
-    async fn cc_commands_for_repo(&self, repo_path: &Path) -> CcCommandsResult {
-        let cache = self.cc_commands_cache.read().await;
-        let info = lookup_repo_commands_in_cache(&cache, &repo_path.to_string_lossy());
+    async fn cc_commands_for_repo(
+        &self,
+        repo_path: &Path,
+        agent_id: &crate::runtime::AgentId,
+    ) -> CcCommandsResult {
+        let cached = {
+            let cache = self.cc_commands_cache.read().await;
+            lookup_repo_commands_in_cache(&cache, &repo_path.to_string_lossy(), agent_id)
+        };
+        let info = if !cached.builtin_commands.is_empty() || !cached.skill_commands.is_empty() {
+            cached
+        } else {
+            self.agent_registry
+                .discover_repo_commands(agent_id, repo_path)
+                .unwrap_or_default()
+        };
         CcCommandsResult {
             info,
             has_active_session: false,

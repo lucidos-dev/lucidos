@@ -66,6 +66,9 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Flag scripts or recipes expecting it to work without a browser as **broken**.
   Reference: `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.media`.
 
+- **Cache warmth.** Request `generic_keep_alive_reason=true` for `unsupported_agent`.
+  Across releases, accept legacy `codex` and `pi` too.
+
 - **Ceiling handoffs assumed to need Continue.** Check recipes against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos successor start`.
   Interrupted work continues after the agent's narrative turn; natural turn ends and engine briefs wait for input.
   Flag unconditional Continue instructions as **stale**.

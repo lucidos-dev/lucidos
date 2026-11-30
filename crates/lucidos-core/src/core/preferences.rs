@@ -977,6 +977,35 @@ async fn resolve_text(pool: &PgPool, spec: &PrefSpec) -> Result<String, sqlx::Er
     }
 }
 
+/// Read a text preference by its [`prefs::PrefSpec`], following defaults and
+/// inheritance chains identically to [`Pref<Text>::read`].
+pub async fn read_pref_text(pool: &PgPool, spec: &prefs::PrefSpec) -> String {
+    resolve_text(pool, spec).await.unwrap_or_else(|e| {
+        log_read_failure(spec.key, &e);
+        match spec.default {
+            PrefDefault::Value(v) => v.to_string(),
+            _ => String::new(),
+        }
+    })
+}
+
+/// Read an optional preference by key, returning `None` when unset or blank.
+pub async fn read_pref_optional(pool: &PgPool, key: &str) -> Option<String> {
+    let stored = PreferenceStore::get(pool, key).await.unwrap_or_else(|e| {
+        log_read_failure(key, &e);
+        None
+    });
+    nonblank(stored)
+}
+
+/// Fallible variant of [`read_pref_optional`] for API handlers that propagate DB errors.
+pub async fn try_read_pref_optional(
+    pool: &PgPool,
+    key: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    Ok(nonblank(PreferenceStore::get(pool, key).await?))
+}
+
 impl Pref<Text> {
     /// INVARIANT: `stored` when it is a valid value, else the default. Only for a spec
     /// whose default is a value: an inherited default needs the database, so

@@ -3,65 +3,47 @@
 How this repo's Claude Code, Codex and Pi configuration is put together, what each
 layer costs, and the gate that keeps it honest.
 
-**This page is for maintainers, not for a session.** It is deliberately not a
-rule and not a skill, so it never enters an agent's context. Content that
-explains the configuration belongs here; content that instructs an agent
-belongs in `CLAUDE.md`, in `.claude/rules/`, or in a skill. Putting the
-explanation in front of the agent is how `CLAUDE.md` grew 98% in the seven
-weeks to 2026-08-06.
+**This page is for maintainers.** It explains where instructions live and how they load. Put instructions in the working agreement, a rule, or a skill instead.
 
 ## The four layers
 
-Every coding-agent session assembles its instructions from four places. They
-differ in when they load, what authority they carry, and what they cost.
+| Layer | Canonical location | When it loads |
+|---|---|---|
+| Engine system prompt | `crates/lucidos-agents-api/src/engine/agent_session/prompts.rs` | Every Lucidos-managed session; absent in a manual launch. |
+| Always-loaded instructions | `AGENTS.md` and unscoped `.agents/rules/*.md` | The agreement loads at startup. See below for which agents load the rules. |
+| Path-scoped rules | `.agents/rules/*.md` with `paths:` | On a matching file read or through rule lookup. |
+| Skills and commands | `.agents/skills/*/SKILL.md` and `.agents/commands/*.md` | Skill descriptions load at discovery. Read the body or command on invocation. |
 
-| Layer | Where | Loads | Authority |
+The engine system prompt outranks repository instructions. See [Which surface owns a rule](#which-surface-owns-a-rule) before adding either.
+
+### Backend parity
+
+`AGENTS.md` is the only root working agreement. Do not add a `CLAUDE.md` copy. Three relative symlinks expose the same files to Claude Code: `.claude/{skills,rules,commands}` point to `../.agents/{skills,rules,commands}` respectively. Only Claude Code's settings and hooks live directly under `.claude/`.
+
+| Surface | Claude Code | Codex | Pi |
 |---|---|---|---|
-| Engine system prompt | `crates/lucidos-agents-api/src/engine/agent_session/prompts.rs` | every session | system prompt |
-| Always-loaded instructions | `CLAUDE.md` + unscoped `.claude/rules/*.md` | every session | user message, after the system prompt (system prompt for a verified Claude Code session, below) |
-| Path-scoped rules | `.claude/rules/*.md` with `paths:` | when Claude reads a matching file | user message |
-| Skills | `.claude/skills/*/SKILL.md`, `.claude/commands/*.md` | description every session, body on invocation | user message |
+| Working agreement | Verified in 2.1.332: native `AGENTS.md` when `CLAUDE.md` is absent. | Native `AGENTS.md`. | Native `AGENTS.md`. |
+| Unscoped and scoped rules | Native through `.claude/rules/`. Scoped rules load on matching reads. | Run `./scripts/rules-for.sh`. | Run `./scripts/rules-for.sh`. |
+| Skills | Native discovery through `.claude/skills/`. | Native discovery in `.agents/skills/`. | Manual Pi discovers `.agents/skills/`. Lucidos Pi passes `.claude/skills/` with `--skill`. |
+| Repo commands | Native slash commands through `.claude/commands/`. | Read the playbook in `.agents/commands/`. | Read the playbook in `.agents/commands/`. |
+| Repo hooks and `permissions.deny` | Registered by `.claude/settings.json`, including for manual launches. | Does not run those hooks or read those settings. | Does not run those hooks or read those settings. |
+| Lucidos plan gate | Checks before a source edit and at Apply. | Checks at Apply. | Checks before a source edit and at Apply. |
+| Em dashes | Claude Code hook and shared hardening gate. | Shared hardening gate. | Shared hardening gate. |
 
-Three consequences worth holding on to.
+In Lucidos, `/harden` runs the same shared checks on all three backends. `./scripts/check-skills.sh` checks frontmatter, adapters and root agreement uniqueness. `./scripts/check-em-dashes.sh` checks added lines and branch commit subjects and bodies. In a manual checkout, run the shared scripts directly. Thread tools, plan markers and hardened markers require a Lucidos thread.
 
-**The engine prompt outranks `CLAUDE.md`.** Claude Code delivers `CLAUDE.md` as
-a user message *after* the system prompt, while the engine appends its rules to
-the system prompt itself. Where the two say the same thing, the engine copy is
-the authoritative one. They should almost never say the same thing: see
-§ Which surface owns a rule.
+### Engine driver boundary
 
-**A verified Claude Code session gets the always-loaded set in the system prompt.**
-Claude Code's user message names the worktree. Every fresh session therefore
-rewrote it to the prompt cache. The engine checks the *mirror key* of the session's
-files and Claude Code version. When it is verified, the engine excludes those
-files from Claude Code's loading. It appends them after the engine prompt,
-where the cache shares them across worktrees.
+ADR 0513 describes cache sharing for verified Claude Code startup instructions. The mirror compares its contents with Claude Code's transcript before taking over native loading. `startup_instructions/mod.rs` loads `CLAUDE.md`, or `AGENTS.md` when `CLAUDE.md` is absent, matching Claude Code 2.1.332. `codex.rs` keeps its `CLAUDE.md` fallback for external user repos that lack `AGENTS.md`.
 
-Verification compares the engine's mirror with Claude
-Code's own transcript record (ADR 0513). An unverified session loads them as
-described above.
-
-**Codex reads the working agreement through its project-doc fallback.** Codex reads
-`CLAUDE.md`. Both Codex drivers point codex's project-doc fallback list at it
-(`CODEX_PROJECT_DOC_FALLBACKS` in `crates/lucidos-runtime/src/runtime/codex.rs`,
-with `CODEX_PROJECT_DOC_MAX_BYTES` raising codex's 32 KiB cap to 65,536 so the
-tail rules are not silently truncated). That is how ADR 0004 got CC parity for
-the working agreement without shipping an `AGENTS.md`. What a Codex session does
-*not* get is the unscoped `.claude/rules/*.md`, so the em-dash rule and the
-private-data rule bind it only through `/harden` and the release guard, after
-the fact.
-
-**Only the engine prompt and the always-loaded set are unconditional.** Those
-two are the entire budget an agent pays before it has read a line of code.
-Everything else is earned: a path-scoped rule arrives with a matching Read, a
-skill body arrives with an invocation.
+Other driver work includes automatic rule injection, the Codex pre-edit plan check and process guard parity. It also includes matching Claude Code's read denies in Codex and Pi. The repo adapters and shared gates do not implement those driver checks. See [ADR 0843](adr/0843-canonical-agents-md-and-dot-agents-layout.md).
 
 ## Where a new instruction goes
 
 Ask when it has to be true.
 
 - **Before any file is touched**, or it governs prose and chat replies rather
-  than code: `CLAUDE.md` or an unscoped rule. This is the expensive slot.
+  than code: `AGENTS.md` or an unscoped rule. This is the expensive slot.
   Safety rules and cross-cutting prose rules live here because they genuinely
   cannot be gated on a path. If the rule is about the *session* rather than the
   repository, it belongs in the engine prompt instead: see the next section.
@@ -87,30 +69,26 @@ that decides the owner:
 > **Is this true because the engine spawned this session, or is it true of the
 > repository?**
 
-**Session truth goes in the engine system prompt**, and `CLAUDE.md` says nothing
-about it. You are in a worktree on this branch; ending your turn kills your
+**Session truth goes in the engine system prompt**, not `AGENTS.md`. You are in a worktree on this branch; ending your turn kills your
 process group; your commits become a pending change the user Applies; your
 reasoning is not rendered; the question tool parks the thread; the plan and
 harden markers gate Apply. None of that is knowable from the repository, and the
 engine prompt is the only surface that reaches a session with no checkout.
 
-**Repo truth goes in `CLAUDE.md`**, and the engine prompt says nothing about it.
-Conventions, code style, test selection, architecture, naming, and the local
-hazards of specific repo scripts. It reaches Claude Code, Codex and Pi, so despite
-the name it is already the backend-agnostic surface.
+**Repo truth goes in `AGENTS.md` and its rules**, not the engine prompt. This includes conventions, code style, test selection and repo script hazards.
 
 Two asymmetries make this test decide cases rather than merely describe them.
 
 - **Four of the seven prompt flavors have no Lucidos checkout.**
   `external_repo`, `app_worktree`, and both recovery variants. An app worktree
   is a sparse checkout of the *workspace* git narrowed to one app folder, so it
-  has no `CLAUDE.md` and no `scripts/`. A rule those sessions must obey can live
+  has no Lucidos working agreement or `scripts/`. A rule those sessions must obey can live
   only in the engine prompt.
 - **A hand-run `claude` in this repo gets no engine prompt.** Check where the
   enforcing hook is registered before deciding. A hook in the repo's own
   `.claude/settings.json` (`pre-kill.sh`, `pre-push.sh`, `em-dashes.sh`)
   fires for that session, so the rule explaining the refusal must be reachable
-  from `CLAUDE.md`. A hook registered only in the engine-generated
+  from `AGENTS.md`. A hook registered only in the engine-generated
   `.lucidos/cc-settings.json` (`cc-plan-gate`) never fires there, which is what
   makes the plan-marker rule pure session truth.
 
@@ -120,13 +98,9 @@ Where both asymmetries apply at once, no single surface reaches everyone the
 rule binds, and it has to be stated twice. Exactly one rule is in that position:
 the process-safety prohibition (never broad-kill `lucidos-engine`, ADR 0025). It
 binds no-checkout sessions, which only the engine prompt reaches, and it is
-enforced for a hand-run `claude` by `pre-kill.sh`, which only `CLAUDE.md`
-explains.
+enforced for a hand-run `claude` by `pre-kill.sh`, which `AGENTS.md` explains.
 
-So the engine prompt carries the full text and `CLAUDE.md` carries a one-line
-prohibition. `./scripts/check-prompt-mirror.sh` fails if either half goes
-missing, and `/harden` Phase 4.5 runs it for every diff, including the
-`CLAUDE.md`-only edit that no `cargo test` would catch.
+The engine prompt carries the full rule. `AGENTS.md` carries a short prohibition. `/harden` runs `./scripts/check-prompt-mirror.sh` on every diff to check both.
 
 **A second mirror needs the same proof**: name the populations the rule binds,
 show that no single surface covers them, and extend the guard in the same
@@ -142,15 +116,20 @@ The routing decided on 2026-08-06, as calibration for the next case.
 | Never start a stack from a worktree (ADR 0021) | engine | Session truth, and a hand-run `claude` is not in a worktree, so it is not bound. |
 | Never hand-roll HTTP to the engine API (ADR 0050) | engine | Session truth. The incident narrative lives in the ADR, not in front of a session. |
 | Raise a user-reaching product finding you won't fix, never bury it (ADR 0239) | engine | Session truth. It is true because the engine gave the session the question tool; the incident lives in the ADR. |
-| Commit cadence, no pull requests | engine | Session truth, and never duplicated. `CLAUDE.md`'s conventional-commits bullet is commit *message format*, a different rule, and its "not PR-based" mention is rationale inside the GitHub-Actions bullet, load-bearing for a different claim. |
+| Commit cadence, no pull requests | engine | Session truth. The conventional-commits rule in `AGENTS.md` governs message format, not commit cadence. |
 | Never kill broadly (ADR 0025) | **both** | The one mirror, guarded by `check-prompt-mirror.sh`. |
-| A `scripts/lib/*_test.sh` run can kill a live engine | `CLAUDE.md` | Repo truth about specific repo scripts, which no-checkout sessions do not have. |
-| Test selection, code style, naming, `Edit` needs a fresh `Read` | `CLAUDE.md` | Repo truth. |
+| A `scripts/lib/*_test.sh` run can kill a live engine | `AGENTS.md` | Repo truth about specific scripts. |
+| Test selection, code style, naming, `Edit` needs a fresh `Read` | `AGENTS.md` | Repo truth. |
 
 ## Rule scoping
 
-A rule file in `.claude/rules/` is loaded one of two ways, decided by its
-frontmatter.
+A rule in `.agents/rules/` is either unscoped or path-scoped.
+
+If the agent does not load rules automatically, run `./scripts/rules-for.sh` and read the listed unscoped rules. Pass repo-relative paths to add matching scoped rules, including paths you will create. Multiple paths return the union without duplicates. For example:
+
+```bash
+./scripts/rules-for.sh scripts/rules-for.sh crates/lucidos-core/src/net_config.rs
+```
 
 - **Path-conditional**: the file declares a `paths:` list, and Claude Code
   loads it when Claude reads a file matching one of the patterns. This is the
@@ -171,7 +150,7 @@ Two limits to design around:
 
 - **A path-scoped rule arrives only once Claude reads a matching file.** So it
   is not in context while the change is being planned. Anything that must be
-  true *before* the first edit belongs in `CLAUDE.md` or an unscoped rule.
+  true *before* the first edit belongs in `AGENTS.md` or an unscoped rule.
 - **Rules load on read, not on write.** Creating a new file from scratch does
   not pull in the rule that covers it (claude-code#23478, closed without a
   fix). A "when creating a file, always X" rule written as a path-scoped rule
@@ -233,7 +212,7 @@ script can skip the dev-runtime rule and vice versa. The cost is a maintenance
 obligation: a new script under `scripts/` matches neither rule until its path
 is added to the right one, and a rule that silently fails to load looks exactly
 like a rule that does not exist. Add the path in the same change that adds the
-script. That obligation is restated in `CLAUDE.md` because it binds before any
+script. That obligation is restated in `AGENTS.md` because it binds before any
 file is touched.
 
 ## The context budget
@@ -276,7 +255,7 @@ Pi has no permission system of its own. The Lucidos gate extension checks calls 
 Pi does not run a repository’s Claude Code hooks.
 The driver waits for the extension’s handshake before sending the first prompt.
 
-Pi’s own discovery of skills is off. The driver names the worktree’s skills folder with `--skill`.
+The driver disables Pi's own skill discovery and passes the `.claude/skills/` adapter with `--skill`.
 Pi’s prompt rules sit beside the other backends’ in `append_backend_rules`.
 See [ADR 0831](adr/0831-pi-as-third-coding-agent.md).
 

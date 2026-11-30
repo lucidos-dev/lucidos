@@ -43,6 +43,19 @@ pub enum PermissionModel {
     GateExtension,
 }
 
+/// How a picked skill from the command menu is inserted into the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkillInvocation {
+    /// No command or skill menu.
+    #[default]
+    None,
+    /// Insert as `/<name>` (for example Claude Code and Codex).
+    Slash,
+    /// Insert as `/skill:<name>` (for example Pi).
+    SkillPrefix,
+}
+
 /// Pure data contract describing what a registered coding-agent driver supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct AgentCapabilities {
@@ -56,6 +69,7 @@ pub struct AgentCapabilities {
     pub supports_model_discovery: bool,
     pub supports_managed_install: bool,
     pub permission_model: PermissionModel,
+    pub skill_invocation: SkillInvocation,
 }
 
 /// Static metadata describing a registered coding agent for frontend codegen
@@ -121,11 +135,13 @@ mod tests {
             supports_model_discovery: true,
             supports_managed_install: false,
             permission_model: PermissionModel::SandboxApproval,
+            skill_invocation: SkillInvocation::SkillPrefix,
         };
         let value = serde_json::to_value(caps).expect("serializes");
         assert_eq!(value["sign_in_kind"], "cli-login");
         assert_eq!(value["mcp_sign_in_trigger"], "on-status-report");
         assert_eq!(value["permission_model"], "sandbox-approval");
+        assert_eq!(value["skill_invocation"], "skill-prefix");
         assert_eq!(value["supports_side_questions"], true);
         assert_eq!(value["supports_managed_install"], false);
 
@@ -139,6 +155,7 @@ mod tests {
         assert_eq!(caps.sign_in_kind, SignInKind::None);
         assert_eq!(caps.mcp_sign_in_trigger, McpSignInTrigger::None);
         assert_eq!(caps.permission_model, PermissionModel::HookAndFlags);
+        assert_eq!(caps.skill_invocation, SkillInvocation::None);
         assert!(!caps.supports_side_questions);
         assert!(!caps.supports_session_copy);
         assert!(!caps.supports_cache_keep_alive);

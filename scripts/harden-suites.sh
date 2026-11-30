@@ -195,7 +195,7 @@ selected_suites() {
     if [ "$(cat "$STATE/mode" 2>/dev/null)" = early ] && ! retry_round \
         && { grep -q -x engine "$STATE/suites" 2>/dev/null \
             || { grep -q -x agents "$STATE/suites" 2>/dev/null \
-                && hs_reach_has "$(hs_state_reach "$STATE" 2>/dev/null)" lucidos-runtime; }; }; then
+                && hs_reach_has "$(hs_state_reach "$STATE" 2>/dev/null)" lucidos-agent-codex; }; }; then
         grep -q -x driver "$STATE/suites" || echo driver
     fi
 }

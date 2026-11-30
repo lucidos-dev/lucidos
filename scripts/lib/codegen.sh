@@ -23,6 +23,9 @@ CODEGEN_INPUT_ROOTS=(
     scripts/lib/codegen.sh
     scripts/lib/codegen_blocks.py
     packages/lucidos-sdk/src/index.ts
+    crates/lucidos-agent-claude-code
+    crates/lucidos-agent-codex
+    crates/lucidos-agent-pi
     crates/lucidos-agent-sandbox
     crates/lucidos-agents-api
     crates/lucidos-build-slot
@@ -76,16 +79,16 @@ CODEGEN_COMPILE_ONLY=(
     .gitattributes
     scripts/lib/merge_drivers.sh
     crates/lucidos-app/src/utils/dataPathPrefixes.ts
-    .claude/skills/lucidos-cli/SKILL.md
+    .agents/skills/lucidos-cli/SKILL.md
     CHANGELOG.md
     RELEASE
     release-notices.toml
     crates/lucidos-app/public/
     crates/lucidos-app/src/assets/fonts/
     crates/lucidos-app/src/styles/global/
-    .claude/skills/run-e2e/SKILL.md
-    .claude/skills/run-tests/SKILL.md
-    .claude/skills/update-lucidos-models/estimate_rungs.py
+    .agents/skills/run-e2e/SKILL.md
+    .agents/skills/run-tests/SKILL.md
+    .agents/skills/update-lucidos-models/estimate_rungs.py
     crates/lucidos-app/dev-build-watch.mjs
     crates/lucidos-app/e2e/fake-claude-code/claude.mjs
     crates/lucidos-app/e2e/themes/
@@ -390,6 +393,8 @@ codegen_undeclared_inputs() { # <root> <dep-info>
             BEGIN { n = split(ENVIRON["CODEGEN_COVERED"], c, "\n") }
             $0 == "crates/lucidos-core" { next }
             {
+                # Rust still embeds skill files through the compatibility link.
+                sub(/^\.claude\/skills\//, ".agents/skills/")
                 for (i = 1; i <= n; i++) {
                     if (c[i] == "") continue
                     if ($0 == c[i] || index($0, c[i] (c[i] ~ /\/$/ ? "" : "/")) == 1) next

@@ -23,8 +23,8 @@ fail() { echo "  FAIL: $*"; FAIL=$((FAIL + 1)); }
 SANDBOX="$(mktemp -d)"
 trap 'rm -rf "$SANDBOX"' EXIT
 
-PLAN_SKILL=".claude/skills/implementation-plan/SKILL.md"
-HARDEN=".claude/commands/harden.md"
+PLAN_SKILL=".agents/skills/implementation-plan/SKILL.md"
+HARDEN=".agents/commands/harden.md"
 FLOWS="system-knowhow/coding-agent-flows"
 
 # flow_block <name> <body>: a marked block, as a default and its copies carry it.

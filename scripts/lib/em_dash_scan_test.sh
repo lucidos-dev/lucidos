@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests for the em-dash gate (`.claude/rules/em-dashes.md`): the shared
+# Tests for the em-dash gate (`.agents/rules/em-dashes.md`): the shared
 # library scripts/lib/em_dash_scan.sh, the review-time CLI
 # scripts/check-em-dashes.sh, and the write-time hook
 # .claude/hooks/em-dashes.sh.
@@ -315,6 +315,36 @@ test_path_scope() {
     commit "remove scoped fixtures"
 }
 
+test_commit_messages() {
+    echo "test: review-time scanning includes commit subjects and bodies"
+    git -C "$REPO" checkout -qb message-fixture main
+    git -C "$REPO" commit -q --allow-empty -m "Base${EM}message"
+    git -C "$REPO" branch message-base
+    git -C "$REPO" commit -q --allow-empty -m "Allowed ${EM} punctuation and 1${EN}2"
+    run_cli --base message-base
+    if [ "$CLI_RC" -eq 0 ]; then
+        pass "spaced and en dashes pass, and the base message is not scanned"
+    else
+        fail "expected no commit hits, rc=$CLI_RC out=$CLI_OUT"
+    fi
+    git -C "$REPO" commit -q --allow-empty -m "Bad${EM}subject" -m "A body ${BAR} line"
+    local sha
+    sha=$(git -C "$REPO" rev-parse --short HEAD)
+    run_cli --base message-base
+    if [ "$CLI_RC" -eq 1 ] && [[ "$CLI_OUT" == *"commit $sha:1:Bad"* && "$CLI_OUT" == *"commit $sha:3:A body"* ]]; then
+        pass "subject and body hits name the message, line and commit"
+    else
+        fail "expected both commit hits, rc=$CLI_RC out=$CLI_OUT"
+    fi
+    run_cli --base message-base --path clean.md
+    if [ "$CLI_RC" -eq 0 ]; then
+        pass "single-file mode remains limited to that file"
+    else
+        fail "expected no file hit, rc=$CLI_RC out=$CLI_OUT"
+    fi
+    git -C "$REPO" checkout -q feature
+}
+
 # ── Write-time hook ──────────────────────────────────────────────────────
 
 test_hook_blocks_edit_adding_a_dash() {
@@ -513,6 +543,7 @@ test_en_dash_is_not_flagged
 test_uncommitted_and_untracked_are_scanned
 test_clean_branch_exits_zero
 test_path_scope
+test_commit_messages
 test_untracked_enumeration_failure_is_not_clean
 test_unresolvable_base_fails_closed
 

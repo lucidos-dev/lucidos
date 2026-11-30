@@ -28,7 +28,7 @@ import { pickAnswer } from './QuestionCard';
 import { followAnsweredQuestion, followCanceledTurn, followSentMessage, followSideQuestion } from './scrollState';
 import { CaptureIcon, CheckIcon, ImageIcon, CameraIcon, FileIcon, CloseIcon, ClearIcon, GlobeIcon, SendArrowIcon, StopIcon, WarningIcon } from '../shared/icons';
 import { BlobImage } from '../shared/BlobImage';
-import { closeControlMenus, codingAgentMenuOpenRequest, rungFoldOpenRequest } from './controlMenuRequests';
+import { closeControlMenus, codingAgentCommandsReady, codingAgentMenuOpenRequest, rungFoldOpenRequest } from './controlMenuRequests';
 import {
   codingAgentMenuAction, composerRowMembers, isComposeContext, LazyCodingAgentControlMenu, PromptActionsRight, promptRowToggles,
   sideQuestionToggleAction,
@@ -62,7 +62,7 @@ import { threadEntryFocusTarget } from './choiceCardNav';
 import { focusIntoPane } from '../layout/paneFocus';
 import { syncTextareaValue, promptCaretRequest, requestPromptCaret, placeTextareaCaret } from './promptValueSync';
 import { endPromptHistory, sentPrompts, stepPromptHistory } from './promptHistory';
-import { effectiveCodingAgentBackend, effectiveSendMode, hasNativeSlashMenu } from './promptToggleMode';
+import { effectiveCodingAgentBackend, effectiveSendMode, hasCommandMenu } from './promptToggleMode';
 import { resizeTextarea, remeasureTextarea, isTextareaHeightAnimating, useFontMetricsResize, useWidthRemeasure, animateTextareaHeightFrom, easeEmptiedTextarea, remeasureTextareaForPlaceholder } from './promptResize';
 import { isMobile } from '../../utils/viewport';
 import { cameraIsAvailable } from '../../utils/platform';
@@ -568,8 +568,9 @@ export function PromptInput() {
     setMention(mentionsEnabled.value ? mentionQueryAt(val, el.selectionStart ?? val.length) : null);
     const tid = focusedThreadId.value;
     const thread = tid ? threadMap.value.get(tid) : undefined;
-    const isClaudeCodeMode = hasNativeSlashMenu(effectiveCodingAgentBackend(thread, resolveCodingAgent(tid)));
-    if (opensSlashMenu(val, isClaudeCodeMode)) {
+    const hasSlashMenu = hasCommandMenu(effectiveCodingAgentBackend(thread, resolveCodingAgent(tid)))
+      && codingAgentCommandsReady.value;
+    if (opensSlashMenu(val, hasSlashMenu)) {
       writeComposerValue(el, '');
       autoResize();
       codingAgentMenuOpenRequest.value = '';
@@ -1174,20 +1175,22 @@ export function PromptInput() {
           <span class="url-context-label">{panelTitle.value || 'Page content'}</span>
         </div>
       )}
-      <Disclosure key="side-question-mode" open={sideQuestionMode}>
-        <div class="side-question-mode-pill" data-role="side-question-mode">
-          <span>Side question</span>
-          <button
-            type="button"
-            class="icon-btn side-question-mode-leave"
-            aria-label="Back to a normal message"
-            data-tooltip="Back to a normal message"
-            onClick={() => setSideQuestionMode(false)}
-          >
-            <CloseIcon />
-          </button>
-        </div>
-      </Disclosure>
+      <div key="side-question-mode-slot" class="side-question-mode-slot">
+        <Disclosure key="side-question-mode" open={sideQuestionMode}>
+          <div class="side-question-mode-pill" data-role="side-question-mode">
+            <span>Side question</span>
+            <button
+              type="button"
+              class="icon-btn side-question-mode-leave"
+              aria-label="Back to a normal message"
+              data-tooltip="Back to a normal message"
+              onClick={() => setSideQuestionMode(false)}
+            >
+              <CloseIcon />
+            </button>
+          </div>
+        </Disclosure>
+      </div>
       <MentionSuggestions key="mentions" candidates={mentionOffer} onPick={pickMention} />
       <HoldStrip key="hold" />
       <NotReadyStrip key="not-ready" />

@@ -42,6 +42,7 @@ const CONSUMER_EXEMPT: Record<string, Exemption> = {
   'components/plugins/CatalogScanFailure.tsx': { tag: 'single-value', why: 'a failure notice beside a list with its own skeleton' },
   'components/settings/PairDeviceSection.tsx': { tag: 'working-state', why: 'mints a pairing code on a button press' },
   'components/settings/PairingRequestsSection.tsx': { tag: 'single-value', why: 'the section stays absent until a request waits; an empty list, the usual answer, draws nothing' },
+  'components/settings/RetainedRestoreSources.tsx': { tag: 'single-value', why: 'the section stays absent until a restore leaves saved items or fails; an empty list, the usual answer, draws nothing' },
   'components/settings/CacheKeepAliveSection.tsx': { tag: 'structure-first', why: 'LoadableToggle holds both switches and defers their values' },
   'components/settings/DebuggingSection.tsx': { tag: 'structure-first', why: 'LoadableToggle holds the switch and defers its value' },
   'components/settings/JudgmentModelRow.tsx': { tag: 'structure-first', why: 'real picker row; defers which choices it offers' },

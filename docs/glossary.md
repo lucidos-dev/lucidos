@@ -98,7 +98,7 @@ Lucidos ships no client id of its own. See ADR 0636.
 ### Auto-compact trial (mechanism)
 The user-facing *auto-compact trial* is defined in `system-knowhow/glossary.md`. The arm is SHA-256 over the *thread family* root's uuid, and a workspace `CLAUDE_CODE_AUTO_COMPACT_WINDOW` records as arm `override`. Under `ab` a thread keeps the arm its first `SessionStarted` recorded, so a detach that moves its root does not move it.
 
-One `AutoCompactSetting` per spawn feeds both the env var and `SessionStarted.auto_compact_window` / `auto_compact_arm`, so the record cannot disagree with the process. `CodingAgentCompacted` records where compaction really fired. Codex is out of scope. Code: `engine/auto_compact_trial.rs`. The decision rule is fixed in `docs/plans/2026-10-13-auto-compact-trial-and-successor-threads.md`. A temporary measure.
+One `AutoCompactSetting` per spawn feeds both the env var and `SessionStarted.auto_compact_window` / `auto_compact_arm`, so the record cannot disagree with the process. `CodingAgentCompacted` records where compaction really fired. Codex is out of scope. Code: `crates/lucidos-agent-claude-code/src/auto_compact_trial.rs`. The decision rule is fixed in `docs/plans/2026-10-13-auto-compact-trial-and-successor-threads.md`. A temporary measure.
 
 ### Thread family
 A thread, the thread it reports to or continues, and so on back to the first one, the **family root**. `engine::thread_family::family_root` walks `parent_thread_id`, then `successor_of`. The *auto-compact trial* assigns its arm per family, so every sub-thread and every legacy *successor thread* shares its root's arm. A *successor session* stays in its thread, so it keeps the arm without the walk.
@@ -162,6 +162,13 @@ instance per workspace. It constructs coding-agent runtimes, Python and browser
 runtimes, side-question runners, model probes, and binary detection. Distinct
 from a thread's coding agent backend (Claude Code, Codex, or Pi), which names
 which agent CLI a session runs.
+
+### Managed binary installer
+
+The engine component that installs a coding agent's machine-wide binary.
+It verifies the pinned archive before unpacking and publishes a versioned
+path. The driver supplies the release spec and decides whether the binary
+is usable in the workspace.
 
 ### Provider error
 `llm::ProviderError`: how every failed model call reads, whichever provider
@@ -591,15 +598,13 @@ It rescans the working tree, then writes the index and commits any tree
 changes. The rescan sees files synced by a merge before it releases the lock.
 
 ### Always-loaded set
-`CLAUDE.md` plus every `.claude/rules/*.md` carrying no `paths:` frontmatter: the instructions that enter a coding-agent session unconditionally, as a user message after the system prompt. One of the two unconditional layers, the other being the *engine system prompt*, and together they are the whole budget an agent pays before reading a line of code. Measured and gated by `scripts/check-context-budget.sh` on two arms: total size against `CONTEXT_BUDGET_CEILING` (a ratchet, lowering needs no ceremony and raising needs a reason in the commit message), and membership against `CONTEXT_BUDGET_EXPECTED_ALWAYS`, which is the regression detector for a rule meant to be path-scoped that silently became resident (the four ways that happens: a `globs:` key, a `path:` typo, a `paths:` of exactly `**`, and frontmatter that never closes). The set is not uniform in reach: `CLAUDE.md` alone also reaches a *Codex session*, because both Codex drivers point codex's project-doc fallback list at it (`CODEX_PROJECT_DOC_FALLBACKS`), while the unscoped rule files reach *Claude Code* only. It owns *repo truth*; session truth belongs to the *engine system prompt*, and `docs/agent-config.md` § Which surface owns a rule states the split.
-
-For a Claude Code session with a verified *mirror key*, the set arrives in the system prompt instead, as *startup instructions* (ADR 0513).
+The repo instructions intended for every coding-agent session: `AGENTS.md` and the unscoped rules under `.agents/rules/`. All three backends load the agreement natively. Claude Code also loads the rules natively; Codex and Pi can list them with `./scripts/rules-for.sh`. `scripts/check-context-budget.sh` checks size and membership. The set owns *repo truth*; the *engine system prompt* owns session truth. See [Agent configuration](agent-config.md).
 
 ### Scoped rule ceiling
 The byte limit on one path-scoped `.claude/rules/*.md` file, `CONTEXT_BUDGET_SCOPED_CEILING` in `scripts/lib/context_budget.sh`. Claude Code injects a scoped rule whole on the first matching Read, and again after each compaction. Its size is re-read on every later call. `scripts/check-context-budget.sh` fails a rule over the ceiling unless `CONTEXT_BUDGET_SCOPED_EXCEPTIONS` lists it at its measured size, and fails a listed rule that fits again. The *always-loaded set* is bounded by total size instead. See `docs/agent-config.md` § The per-file ceiling.
 
 ### Startup instructions
-What Claude Code loads at session start: the user file, `CLAUDE.md` in the worktree and its parent directories, the unscoped `.claude/rules/*.md`, imports and the local file. Claude Code records them as the `instructions` attachment of its transcript. `runtime/startup_instructions/` mirrors that loading in Rust.
+What Claude Code loads at session start, as recorded in the transcript's `instructions` attachment. This includes user and project instructions, unscoped rules, imports and local instructions. `runtime/startup_instructions/` mirrors that loading in Rust, loading `CLAUDE.md` or `AGENTS.md` when `CLAUDE.md` is absent. See [ADR 0843](adr/0843-canonical-agents-md-and-dot-agents-layout.md).
 
 For a session whose *mirror key* is verified, Lucidos lists the files in `claudeMdExcludes`. It appends the rendered block to the shared system prompt, so the prompt cache serves them across worktrees. Otherwise Claude Code loads them as before. A *temporary measure* (ADR 0513).
 
@@ -613,7 +618,7 @@ The block of rules the engine appends to an *agent session*'s system prompt. It 
 
 There are seven flavors, one per session shape: Lucidos-source worktree, external repo, app worktree, their three recovery variants, and conflict resolution. Each is assembled from shared consts plus per-flavor inline text. `append_backend_rules` adds the backend-specific tail and swaps the Claude-style question rule for the Codex one.
 
-It is the only instruction surface reaching a session with **no Lucidos checkout**: the external-repo and app-worktree flavors, four of the seven, where no `CLAUDE.md` exists to read. It owns *session truth*, meaning anything true only because the engine spawned this session; repo truth belongs to the *always-loaded set*. Size is ratcheted per flavor by a test in `prompts.rs` driving `all_prompt_flavors()`, the engine-side counterpart of `check-context-budget.sh`.
+It is the only instruction surface reaching a session with **no Lucidos checkout**: the external-repo and app-worktree flavors, which lack this repository's working agreement. It owns *session truth*, meaning anything true only because the engine spawned this session; repo truth belongs to the *always-loaded set*. Size is ratcheted per flavor by a test in `prompts.rs` driving `all_prompt_flavors()`, the engine-side counterpart of `check-context-budget.sh`.
 
 ### Always-on engine service
 In a packaged macOS desktop build, the *Workspace gateway* runs as a persistent launchd **LaunchAgent** (`~/Library/LaunchAgents/com.lucidos.engine.plist`, `RunAtLoad` + `KeepAlive`), independent of any window, so triggers, scheduled tasks, *agent sessions*, and mobile push keep running headless in **every** registered workspace after the UI is closed. The desktop **service** role (`Lucidos --service`, run by launchd via `run_service` in `crates/lucidos-app/src/desktop.rs`) spawns + supervises the standalone **`lucidos-gateway`** binary on the *stable gateway port*; the gateway in turn owns one shared Postgres cluster, provisions one database per workspace, and spawns one `lucidos-engine` per workspace (by path via `LUCIDOS_ENGINE_BIN`). The **client** role (the GUI app, `launch`) installs/bootstraps the *service agent* and the *login agent*, waits for `/~/api/v1/health`, then points the window at a workspace (`/<slug>/`) or the picker (`/~/`). Closing the window (red X / Cmd+W / Cmd+Q) leaves the service running: the client uses a **menu-bar (tray) model** and stays resident in the menu bar; only the explicit **Quit and Stop Background Service** action (menu-bar tray + app menu, `launchctl bootout`) stops it (tearing down the gateway *and* its spawned engines). Mobile devices reach the gateway over Tailscale (`serve`, tailnet-private; see **Settings → Access**, `crates/lucidos-app/src/mobile.rs`). Supersedes the single-engine-on-the-stable-port model (ADR 0014 refines 0013 refines 0012). Dev runs the same gateway (`scripts/web-dev.sh`), Docker-backed shared Postgres; `LUCIDOS_NO_GATEWAY=1` falls back to the legacy single-engine launcher.
@@ -1668,11 +1673,11 @@ The row is a synthetic `SpokenReplyGenerated` marked `_liveReply`, appended past
 See also: *live utterance*, *live speech mark*, *call phase*, ADR 0174.
 
 ### Session copy
-What answers a Claude Code *side question*: the thread's own `claude` command, resumed with `--no-session-persistence` under a settings file whose PreToolUse hook refuses every tool. It keeps the session's tools and appended system prompt, so it reads the transcript from the prompt cache. It writes nothing back to the session (ADR 0324). A *copy beat* asks one too. Code: `SessionCopy` and `session_copy` in `engine/agent_session/side_question.rs`, `ask_session_copy` in `runtime/claude_code.rs`, which `ask_side_question` wraps.
+What answers a Claude Code *side question*: the thread's own `claude` command, resumed with `--no-session-persistence` under a settings file whose PreToolUse hook refuses every tool. It keeps the session's tools and appended system prompt, so it reads the transcript from the prompt cache. It writes nothing back to the session (ADR 0324). A *copy beat* asks one too. Code: `SessionCopy` and `session_copy` in `engine/agent_session/side_question.rs`, `ask_session_copy` in `crates/lucidos-agent-claude-code/src/claude_code.rs`, which `ask_side_question` wraps.
 
 Codex side questions use the same resolved session settings with an ephemeral `thread/fork` in a short-lived app-server, including when the main session uses exec. They never resume the main rollout. Copy beats remain Claude Code only.
 
-Only the Lucidos tool guard and admin-managed hooks run in the fork. Before forking, `hooks/list` supplies keys for disabling non-managed hooks through `hooks.state`. After forking, verification rejects any enabled non-managed hook except the trusted guard before starting a turn. Failures ask the user to update Codex. See ADRs 0684, 0695 and `runtime/codex_side_question.rs`.
+Only the Lucidos tool guard and admin-managed hooks run in the fork. Before forking, `hooks/list` supplies keys for disabling non-managed hooks through `hooks.state`. After forking, verification rejects any enabled non-managed hook except the trusted guard before starting a turn. Failures ask the user to update Codex. See ADRs 0684, 0695 and `crates/lucidos-agent-codex/src/codex_side_question.rs`.
 
 ### Session spawn gate
 
@@ -1839,7 +1844,7 @@ See also: `docs/plans/2026-08-04-choice-card-keyboard-focus.md`.
 The *agent session* when its *coding agent* is *Claude Code*; the sibling term for `CodingAgent::Codex` is *Codex session* (see entry). Often shortened to *CC session* in conversation, comments, and commit messages. Prefer *agent session* when the discussion is agent-agnostic (the runtime map, the spawn dispatcher, recovery semantics that apply to any *CodingAgent*); reach for *Claude Code session* (or *CC session*) only when the behavior is CC-specific — `--resume` flag semantics, the `/harden` gate, the stop-reminder hook, the `cc_session_id` field on interception events. No extra mechanics beyond *agent session*; same subprocess + worktree pairing.
 
 ### Codex session
-The *agent session* when its *coding agent* is *Codex* (`CodingAgent::Codex`, `CodexRuntime` in `crates/lucidos-runtime/src/runtime/codex.rs`). Two drivers sit behind one runtime, selected by `LUCIDOS_CODEX_PROTOCOL` (ADR 0005). The default **app-server driver** (`runtime/codex_app_server.rs`) holds one persistent `codex app-server` child per session over line-delimited JSON-RPC on stdio. It handles `thread/start`, `thread/resume`, `turn/start`, per-token streaming (`item/agentMessage/delta`), graceful `turn/interrupt`, and approval requests bridged to PermissionCard (`approvalPolicy: on-request`). The **exec escape hatch** (`LUCIDOS_CODEX_PROTOCOL=exec`, `runtime/codex.rs`) runs one `codex exec --json` child per turn and resumes via `codex exec resume <thread_id>`. It is non-interactive, with the sandbox as the only guard.
+The *agent session* when its *coding agent* is *Codex* (`CodingAgent::Codex`, `CodexRuntime` in `crates/lucidos-agent-codex/src/codex.rs`). Two drivers sit behind one runtime, selected by `LUCIDOS_CODEX_PROTOCOL` (ADR 0005). The default **app-server driver** (`crates/lucidos-agent-codex/src/codex_app_server.rs`) holds one persistent `codex app-server` child per session over line-delimited JSON-RPC on stdio. It handles `thread/start`, `thread/resume`, `turn/start`, per-token streaming (`item/agentMessage/delta`), graceful `turn/interrupt`, and approval requests bridged to PermissionCard (`approvalPolicy: on-request`). The **exec escape hatch** (`LUCIDOS_CODEX_PROTOCOL=exec`, `crates/lucidos-agent-codex/src/codex.rs`) runs one `codex exec --json` child per turn and resumes via `codex exec resume <thread_id>`. It is non-interactive, with the sandbox as the only guard.
 
 Both share the Codex thread id on the `cc_session_id` plumbing, so a thread can switch protocols between sessions. Both use `--sandbox workspace-write` with network enabled plus `CodexConfig.sandbox_writable_roots` for the shared git dir and workspace `data/` tree (ADR 0004 §4). Both mount the `lucidos` MCP server for `ask_user_question`, so QuestionCards work on either protocol. Neither supports slash commands or skills. Tool activity surfaces as Codex item types (`command_execution`, `file_change`, `mcp_tool_call`, `web_search`, `todo_list`) on the same `CodingAgent*` events.
 
@@ -1966,7 +1971,7 @@ A path that cannot be resolved, or that resolves outside the root, reads as outs
 
 ### Attended command gate
 
-The fifth and last gate in `cc_permission::prompt_coding_agent_permission` (`attended_command_allowed`, ADR 0005's 2026-09-21 and 2026-10-22 addenda). Alone among the five it reads what a command DOES, rather than what was granted. It places an attended coding-agent command through the *command classifier*, and skips the *coding-agent permission card* on an allowing lane. Every other outcome cards, and nothing here auto-denies.
+The fifth and last gate in `agent_permission::prompt_coding_agent_permission` (`attended_command_allowed`, ADR 0005's 2026-09-21 and 2026-10-22 addenda). Alone among the five it reads what a command DOES, rather than what was granted. It places an attended coding-agent command through the *command classifier*, and skips the *coding-agent permission card* on an allowing lane. Every other outcome cards, and nothing here auto-denies.
 
 Scope depends on *coding-agent auto-answer*, which never reads `command_guard`. Off: a Codex `command_execution` sandbox escape skips its card on `Settled(Safe)`. A Claude Code `Bash` card never enters the gate, because the tool is missing from a `--allowedTools` list the user curates. On: both tools skip the card on `Safe` or `ReversibleDanger`. `file_change` and the file tools are outside the gate either way.
 
@@ -2168,7 +2173,7 @@ The command head a permission card's narrow and session buttons name, and the he
 The two lanes derive it differently. A chat card (`CommandPermissionRequested`) takes the first head, after a leading `cd` into the workspace root drops (`command_guard::first_command_token`). A coding-agent card (`CodingAgentPermissionRequest`) takes the first head the Safe fast path does not settle, else the first head (`command_guard::grant_head`). A read before the command that carded therefore never takes the button. A trusted repo script's head is its worktree-relative path, such as `./scripts/check.sh`. `grant_covers_command` matches it: each segment is granted or Safe, and at least one is granted.
 
 ### Grant offer
-The grant patterns a permission card offers: `broad`, `narrow` and `session`, one per "Always allow"-style button. The engine stamps it on `CodingAgentPermissionRequest` and `CommandPermissionRequested` as `grant_offer`, and keeps a pattern only when storing it would cover that same request. The card renders exactly these buttons, and the consent endpoint stores exactly the clicked pattern. So no button stores a dead line (ADR 0571). A secret read offers no pattern and carries `withheld: "secret-read"`, so the card says why it offers only Allow once. Code: `cc_permission::grant_offer`, `command_permission::command_card_offer`, `claude_code::GrantOffer`.
+The grant patterns a permission card offers: `broad`, `narrow` and `session`, one per "Always allow"-style button. The engine stamps it on `CodingAgentPermissionRequest` and `CommandPermissionRequested` as `grant_offer`, and keeps a pattern only when storing it would cover that same request. The card renders exactly these buttons, and the consent endpoint stores exactly the clicked pattern. So no button stores a dead line (ADR 0571). A secret read offers no pattern and carries `withheld: "secret-read"`, so the card says why it offers only Allow once. Code: `agent_permission::grant_offer`, `command_permission::command_card_offer`, `claude_code::GrantOffer`.
 
 ### File-level backup
 A backup taken by the operating system or a third-party product that copies files off the machine: Time Machine, restic, borg. Distinct from a Lucidos **backup**, which is the workspace's own age archive (ADR 0520) with a `pg_dump` inside it.
@@ -2903,9 +2908,9 @@ The `[1m]` suffix on a Claude Code model id, as in `claude-opus-5-5[1m]`. It nam
 
 
 ### Discovered model list
-The Claude Code `/model` rows as Claude Code itself reports them, ahead of the hand-kept `runtime/cc_menu_options.json`. The engine asks a cold Claude Code process with an `initialize` control request and no prompt, so it costs no tokens (`runtime::claude_code::probe_cc_models`). The reply's `models` array is the list; the signed-in account in the same reply is dropped by the typed rows.
+The Claude Code `/model` rows as Claude Code itself reports them, ahead of the hand-kept `runtime/cc_menu_options.json`. The engine asks a cold Claude Code process with an `initialize` control request and no prompt, so it costs no tokens (`lucidos_agent_claude_code::claude_code::probe_cc_models`). The reply's `models` array is the list; the signed-in account in the same reply is dropped by the typed rows.
 
-It is cached in `.lucidos/cc-models.json` (`runtime::cc_model_discovery`). A background probe refreshes it when missing, a day old, or when a session's handshake names a new Claude Code version or another live account. The *offered model list* is this list first, then each curated row Claude Code did not list. A model it accepts but omits stays offered (ADR 0488). A discovered row wins on its value.
+It is cached in `.lucidos/cc-models.json` (`lucidos_agent_claude_code::model_discovery`). A background probe refreshes it when missing, a day old, or when a session's handshake names a new Claude Code version or another live account. The *offered model list* is this list first, then each curated row Claude Code did not list. A model it accepts but omits stays offered (ADR 0488). A discovered row wins on its value.
 
 A curated row with `offered: false` is overlay only. It keeps its context window for a thread already on it. It is never listed or accepted for a new spawn, even when Claude Code lists it. The tool, the `chat_submit` route behind `lucidos spawn-thread` and the picker all read the offered list. Until the first probe succeeds the offered curated rows are the whole list, and the curated JSON stays the context-window overlay. `GET /api/v1/claude-code/commands` reports which one is in force as `models_provenance`.
 
@@ -3612,8 +3617,8 @@ The deterministic enforcement of `.claude/rules/em-dashes.md`. A banned dash is 
 
 - **One definition.** `banned()` in `scripts/lib/em_dash_scan.sh`, which also owns the characters (as byte escapes) and the advice text.
 - **Write time.** `.claude/hooks/em-dashes.sh`, a `PreToolUse` hook on `Edit`, `Write` and `Bash`. The `Bash` arm covers `git commit`. It fails **open**, so a hook bug cannot brick a session.
-- **Review time.** `scripts/check-em-dashes.sh`, in `/harden` Phase 4.5 on every diff. It covers Codex, which has no hooks, and fails **closed**.
-- **Added lines only.** The rule is not retroactive. Rewording a line that keeps an unspaced dash counts as adding one.
+- **Review time.** `scripts/check-em-dashes.sh` runs in `/harden` Phase 4.5 on every backend and fails **closed**.
+- **Branch scope.** The gate checks added lines and each branch commit's subject and body. Rewording a line that keeps an unspaced dash counts as adding one.
 - **No exemption list**, by design. Tested by `scripts/lib/em_dash_scan_test.sh`.
 
 The chat renderer also spaces an unspaced dash that slips through (`spaceUnspacedEmDashes`). ADR 0332 records why spaced is allowed.
@@ -3621,7 +3626,7 @@ The chat renderer also spaces an unspaced dash that slips through (`spaceUnspace
 ### Early suite run
 The Phase 4.5 test suites that `/harden` starts at the Phase 1 kickoff, alongside the review phases, via `scripts/harden-suites.sh start --early`. Its result counts only if every path changed since its start commit is on the harden safe-path allowlist (`HARDEN_SAFE_PATHS` in `scripts/lib/harden_suites.sh`). Any other change voids it, and the suites run again. A fix outside the allowlist stops the run before the edit.
 
-The run skips the two Codex driver test modules, which `wait` runs alone after the *other-model review* ends. Codex-backend runs have no early start. See [ADR 0292](adr/0292-harden-early-suite-run.md).
+The run skips the two Codex driver test modules, which `wait` runs alone after the *other-model review* ends. Codex and Pi start suites in Phase 4.5. See [ADR 0292](adr/0292-harden-early-suite-run.md).
 
 ### Covered round
 A `/harden` round in a workspace whose *main-check setting* is `here` or `another-host`. It runs a fast set, and the main check runs the slow suites after landing: the full engine suite, the crate suites a change reaches only through a dependency, and every browser spec. In their place it runs `engine-touched` and `script-libs`. A workspace set to `off` runs the full round. See [ADR 0694](adr/0694-harden-round-in-minutes.md).
@@ -5671,7 +5676,7 @@ The kind of irreversible real-world side-effect a command may perform (`SideEffe
 ### Persisted allow
 A workspace-wide permission grant: what the two **"Always allow"** buttons on a coding-agent permission card record. `AllowScope::Narrow` / `AllowScope::Broad` in `engine/claude_code.rs`, recorded as a standing *tool grant* in the coding-agent lane (`cc-allowed-tools`). The sibling lanes are `agent-allowed-commands` and `mcp-allowed-tools`, all three per workspace since ADR 0095.
 
-**Two consumers, and that is what makes the click bind now.** Claude Code gets the standing grants as `--allowedTools` at spawn, after `ENGINE_ALLOWED_TOOLS`: the commands the engine's own prompt runs on every turn, such as `lucidos request-read`. Each gets no card even in a workspace that has granted nothing. The flag is frozen for that subprocess's life. `cc_permission::persisted_allow_covers` checks the grants fresh on every prompt, before CC's own gate. Until ADR 0125 only the first consumer existed, so a click took effect one session late and the user was re-asked seconds after granting.
+**Two consumers, and that is what makes the click bind now.** Claude Code gets the standing grants as `--allowedTools` at spawn, after `ENGINE_ALLOWED_TOOLS`: the commands the engine's own prompt runs on every turn, such as `lucidos request-read`. Each gets no card even in a workspace that has granted nothing. The flag is frozen for that subprocess's life. `agent_permission::persisted_allow_covers` checks the grants fresh on every prompt, before CC's own gate. Until ADR 0125 only the first consumer existed, so a click took effect one session late and the user was re-asked seconds after granting.
 
 The engine honours a stored pattern **only where `derive_allow_pattern` would have produced it for that same request**, at `Broad` or `Narrow`. `None` at both scopes means no stored line covers the request: a bare `Edit` / `Write` / `NotebookEdit` / `ExitPlanMode` line, a Codex backend tool, or a risky command. That last is a `Bash` command that may write under `.claude/` or `.git/` (ADR 0634). A command additionally takes the per-segment rule of `command_guard::grant_covers_command`. The gate sits below the unattended fast path, so a grant never answers for a trigger-rooted session.
 See also: *session allow*, `docs/adr/0125-engine-gate-enforces-the-workspace-allowlist.md`.
@@ -5802,7 +5807,7 @@ Its changing glyph is a **deliberate exception** to the paragraph above. The pai
 
 ### Source of truth
 PostgreSQL (the `events` table + projections) plus the filesystem (`data/artifacts/`, `data/apps/`, `data/knowhow/`, `data/triggers/`, `data/config/`, `data/auth-modules/`, `data/scripts/`, `data/themes/`). In-memory state is **cache or active runtime only**: the engine must be restartable at any time without losing user-visible state.
-See also: `CLAUDE.md` § "Engine Statelessness".
+See also: [Engine Statelessness](../AGENTS.md#engine-statelessness).
 
 ### SystemEvent
 The workspace-wide event enum. Each variant is its own `SystemEvent::Variant` — grouping is provided by `aggregate()` ("trigger", "app", …), **not** by an `event_type: String` discriminator. `DomainEvent` is one variant among many; never use it as a generic wrapper. Every variant is past-tense (the events-only model — see user-facing *Event*); persistence is set per-variant via `SystemEvent::is_persisted()`.
@@ -6642,7 +6647,7 @@ no drawn caret. Code: `utils/drawnCaret.ts`.
 See also: ADR 0317, `docs/temporary-measures.md` § Drawn caret.
 
 ### Repo directory grant
-A directory outside a repo that the repo's own committed `.claude/settings.json` grants its Claude Code sessions, through a relative `permissions.additionalDirectories` entry such as `../sibling-repo/`. From a worktree that entry names nothing, so the engine resolves it against the main checkout and passes it as `--add-dir` (`engine/repo_directory_grants.rs`). Not a *permission grant*: the repo decides it, not a click, and nothing is stored.
+A directory outside a repo that the repo's own committed `.claude/settings.json` grants its Claude Code sessions, through a relative `permissions.additionalDirectories` entry such as `../sibling-repo/`. From a worktree that entry names nothing, so the engine resolves it against the main checkout and passes it as `--add-dir` (`crates/lucidos-agent-claude-code/src/repo_directory_grants.rs`). Not a *permission grant*: the repo decides it, not a click, and nothing is stored.
 
 See also: ADR 0327.
 

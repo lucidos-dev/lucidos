@@ -1,0 +1,33 @@
+//! Claude Code coding-agent driver, runtime, settings, and model discovery.
+//!
+//! Tier-7 leaf crate: only `lucidos-engine-bin` may depend on this crate.
+
+pub(crate) use lucidos_core::core;
+pub(crate) use lucidos_core::llm;
+pub(crate) use lucidos_core::log_legacy;
+pub(crate) use lucidos_engine::engine;
+pub(crate) use lucidos_engine::runtime;
+#[cfg(test)]
+pub(crate) use lucidos_engine::test_support;
+
+pub mod auto_compact_trial;
+pub mod cc_settings;
+pub mod claude_code;
+pub mod driver;
+pub mod model_discovery;
+pub mod notes;
+pub(crate) mod parse;
+pub(crate) mod renewal_diagnostics;
+pub mod repo_directory_grants;
+pub(crate) mod startup_instructions;
+
+pub use claude_code::ClaudeCodeRuntime;
+pub use driver::ClaudeCodeDriver;
+
+#[cfg(test)]
+mod auto_compact_family_tests;
+
+#[cfg(test)]
+mod tests {
+    mod driver_contract;
+}

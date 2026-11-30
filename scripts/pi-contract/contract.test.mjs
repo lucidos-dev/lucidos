@@ -22,7 +22,7 @@ import { spawnPi } from './pi-rpc.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BIN = process.env.PI_CONTRACT_BIN;
-const EXTENSION = join(HERE, '../../crates/lucidos-runtime/src/runtime/pi_gate_extension.ts');
+const EXTENSION = join(HERE, '../../crates/lucidos-agent-pi/src/pi_gate_extension.ts');
 const NONCE = 'contract-nonce';
 const PROOF_KEY = 'lucidos-gate';
 const CONTRACT_MODEL = 'contract/contract-model';
@@ -418,6 +418,15 @@ test('the working agreement in the worktree reaches the model', async (t) => {
   f.server.script(text('hello'));
   await turn(pi, 'hi');
   assert.match(JSON.stringify(f.server.state.requests[0].body.systemInstruction), /WORKING-AGREEMENT-MARKER/);
+});
+
+test('AGENTS.md in the worktree reaches the model', async (t) => {
+  const f = await fixture(t);
+  writeFileSync(join(f.dirs.cwd, 'AGENTS.md'), 'AGENTS-AGREEMENT-MARKER\n');
+  const pi = f.spawn();
+  f.server.script(text('hello'));
+  await turn(pi, 'hi');
+  assert.match(JSON.stringify(f.server.state.requests[0].body.systemInstruction), /AGENTS-AGREEMENT-MARKER/);
 });
 
 test('the Gemini 4 ids resolve offline with the reasoning levels Lucidos lists', async (t) => {
@@ -1197,4 +1206,85 @@ test('custom anthropic-messages models honour adaptive thinking compat and think
   const hiddenBody = requests.at(-1);
   assert.equal(hiddenBody.thinking?.type, 'adaptive', JSON.stringify(hiddenBody));
   assert.equal(hiddenBody.thinking?.budget_tokens, undefined, JSON.stringify(hiddenBody));
+});
+
+test('custom openai-completions and openai-responses models forward maxTokens and report length truncation', async (t) => {
+  const f = await fixture(t);
+  const requests = [];
+  const completionsSse = [
+    'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gemini-4-neon","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n',
+    'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"gemini-4-neon","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":100,"completion_tokens":16384,"total_tokens":16484}}\n\n',
+    'data: [DONE]\n\n',
+  ].join('');
+  const responsesSse = [
+    'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}\n\n',
+    'event: response.content_part.added\ndata: {"type":"response.content_part.added","part":{"type":"output_text","text":""}}\n\n',
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n',
+    'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}}\n\n',
+    'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,"input_tokens_details":{"cached_tokens":0}}}}\n\n',
+  ].join('');
+  const openaiServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      requests.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(req.url.includes('/responses') ? responsesSse : completionsSse);
+    });
+  });
+  await new Promise((resolve) => openaiServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => openaiServer.close(resolve)));
+  const { port } = openaiServer.address();
+
+  const geminiModel = {
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    reasoning: true,
+    input: ['text', 'image'],
+    contextWindow: 200000,
+    maxTokens: 65536,
+  };
+  writeFileSync(
+    join(f.dirs.agent, 'models.json'),
+    JSON.stringify({
+      providers: {
+        'contract-completions': {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          api: 'openai-completions',
+          apiKey: 'contract-key',
+          models: [geminiModel],
+        },
+        'contract-responses': {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          api: 'openai-responses',
+          apiKey: 'contract-key',
+          models: [geminiModel],
+        },
+      },
+    }),
+  );
+
+  const completions = f.spawn({ model: 'contract-completions/gemini-4-neon' });
+  const completionsRecords = await turn(completions, 'hi');
+  await completions.close();
+
+  const completionsBody = requests.at(-1).body;
+  assert.equal(
+    completionsBody.max_completion_tokens ?? completionsBody.max_tokens,
+    65536,
+    JSON.stringify(completionsBody),
+  );
+  const lengthMessage = completionsRecords
+    .filter((r) => r.type === 'message_end' && r.message.role === 'assistant')
+    .at(-1).message;
+  assert.equal(lengthMessage.stopReason, 'length', JSON.stringify(lengthMessage));
+  assert.equal(lengthMessage.usage?.output, 16384, JSON.stringify(lengthMessage));
+  assert.deepEqual(completionsRecords.at(-1), { type: 'agent_settled', aborted: false });
+
+  const responses = f.spawn({ model: 'contract-responses/gemini-4-neon' });
+  await turn(responses, 'hi');
+  await responses.close();
+
+  const responsesBody = requests.at(-1).body;
+  assert.equal(responsesBody.max_output_tokens, 65536, JSON.stringify(responsesBody));
 });

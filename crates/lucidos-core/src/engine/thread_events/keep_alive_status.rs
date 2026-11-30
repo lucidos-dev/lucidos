@@ -150,9 +150,9 @@ pub enum CacheKeepAliveStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheKeepAliveNotKeptReason {
-    /// A Codex thread, which is never beaten.
-    Codex,
-    Pi,
+    /// A coding-agent backend whose capabilities do not support cache keep-alive.
+    #[serde(alias = "codex", alias = "pi")]
+    UnsupportedAgent,
     /// The `cache_keep_alive_mode` preference is `off`.
     Off,
     /// Every working child is `no-wake`, so no finish would read the cache.
@@ -228,14 +228,13 @@ impl CacheKeepAliveStatus {
     }
 
     /// The status the thread's projection holds. A reason that names no wait
-    /// (`codex`, `off`, `nothing_pending`, `unattended_trigger`) records nothing:
+    /// (`unsupported_agent`, `off`, `nothing_pending`, `unattended_trigger`) records nothing:
     /// the cache-warmth route says it, and no card or panel section follows.
     pub fn recorded(self) -> Option<Self> {
         match self {
             Self::NotKept {
                 reason:
-                    CacheKeepAliveNotKeptReason::Codex
-                    | CacheKeepAliveNotKeptReason::Pi
+                    CacheKeepAliveNotKeptReason::UnsupportedAgent
                     | CacheKeepAliveNotKeptReason::Off
                     | CacheKeepAliveNotKeptReason::NothingPending
                     | CacheKeepAliveNotKeptReason::UnattendedTrigger,

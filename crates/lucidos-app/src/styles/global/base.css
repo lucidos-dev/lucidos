@@ -90,7 +90,8 @@ html {
     --scroll-chevron-size: 1.5rem;
     --scroll-chevron-glyph: var(--icon-size-md);
     --scroll-chevron-top: 0.75rem;
-    --scroll-chevron-inset: 0.75rem;
+    --scroll-chevron-inset: var(--space-sm);
+    --composer-control-inset: 0.125rem;
     --scroll-chevron-stack-gap: 0.5rem;
     --prompt-fade: 1rem;
     --transcript-end-reserve: calc(

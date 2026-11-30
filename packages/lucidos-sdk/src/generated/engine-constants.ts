@@ -5,7 +5,7 @@
 // crates/lucidos-engine/src.
 
 /** `VERSION` in `../../lucidos-gateway-stamp/src/workspace_client.rs`. */
-export const WORKSPACE_CLIENT_VERSION = 3;
+export const WORKSPACE_CLIENT_VERSION = 4;
 
 /** `CLIENT_LOG_MAX_BATCH` in `api/internal.rs`. */
 export const CLIENT_LOG_MAX_BATCH = 100;

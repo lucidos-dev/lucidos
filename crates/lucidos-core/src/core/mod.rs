@@ -1366,7 +1366,7 @@ fn unquote_shell_word(s: &str) -> Option<Cow<'_, str>> {
 /// when `name` is not shaped like one. Every surface uses that naming: the
 /// engine's own MCP client, Claude Code natively, and Codex, whose
 /// `mcp_tool_call` item is deliberately rebuilt into the same shape
-/// (`runtime/codex_parse.rs`). Both description paths split it here so the two
+/// (`crates/lucidos-agent-codex/src/codex_parse.rs`). Both description paths split it here so the two
 /// can't drift.
 fn mcp_tool_suffix(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("mcp__")?;

@@ -90,7 +90,7 @@ fn intelligence_label(ladder: &IntelligenceLadder, model: &str, effort: &str) ->
 
 #[test]
 fn the_refresh_script_counts_bands_on_the_engine_grid() {
-    let script = include_str!("../../../../.claude/skills/update-lucidos-models/estimate_rungs.py");
+    let script = include_str!("../../../../.agents/skills/update-lucidos-models/estimate_rungs.py");
     for line in [
         format!("COST_STEPS_PER_DOUBLING = {COST_STEPS_PER_DOUBLING}\n"),
         format!("TIME_STEPS_PER_DOUBLING = {TIME_STEPS_PER_DOUBLING}\n"),

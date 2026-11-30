@@ -104,12 +104,9 @@ mod guard_tests {
             ("api/proxy_script_runner.rs", &[]),
             ("engine/agent_session/background_task.rs", &[]),
             ("mcp/client.rs", &[]),
-            ("runtime/claude_code.rs", &[]),
-            (
-                "runtime/codex.rs",
-                &["tokio::process::Command::new(\"true\")"],
-            ),
-            ("runtime/codex_app_server.rs", &[]),
+            ("claude_code.rs", &[]),
+            ("codex.rs", &["tokio::process::Command::new(\"true\")"]),
+            ("codex_app_server.rs", &[]),
             ("core/shell.rs", &[]),
         ];
         for (file, allowed) in covered {

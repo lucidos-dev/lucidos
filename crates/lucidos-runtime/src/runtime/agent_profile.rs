@@ -6,35 +6,22 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::agent_sandbox::SandboxedCommand;
 use super::{CodingAgent, SpawnArgs};
 
 /// The thread's CLI executable with its working directory, sandbox and
 /// account environment, and no arguments yet.
-pub fn agent_command(agent: CodingAgent, args: &SpawnArgs<'_>) -> io::Result<SandboxedCommand> {
+pub fn agent_command(agent: CodingAgent, _args: &SpawnArgs<'_>) -> io::Result<SandboxedCommand> {
     match agent {
-        CodingAgent::ClaudeCode => super::claude_code::auth_command(args),
+        CodingAgent::ClaudeCode => Err(io::Error::other(
+            "The Claude Code profile is served by lucidos-agent-claude-code",
+        )),
         CodingAgent::Pi => Err(io::Error::other("The Pi profile is unavailable")),
-        CodingAgent::Codex => {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let binary = super::codex::resolve_codex_binary(
-                home.as_deref(),
-                args.binary_override.map(Path::new),
-            );
-            let (env, removed) = super::codex::baked_lucidos_env(
-                args,
-                super::lucidos_cli::lucidos_cli_dir(),
-                &args.sandbox,
-            );
-            let mut cmd = args.sandbox.command(binary)?;
-            cmd.envs(env).current_dir(args.worktree_path);
-            for key in removed {
-                cmd.env_remove(key);
-            }
-            Ok(cmd)
-        }
+        CodingAgent::Codex => Err(io::Error::other(
+            "The Codex profile is served by lucidos-agent-codex",
+        )),
     }
 }
 
@@ -58,25 +45,13 @@ fn profile_env_of(agent: CodingAgent, cmd: &SandboxedCommand) -> Vec<(OsString, 
             .filter(|dir| !dir.is_empty())
             .map(|dir| vec![("CLAUDE_CONFIG_DIR".into(), dir)])
             .unwrap_or_default(),
-        CodingAgent::Codex => vec![("CODEX_HOME".into(), codex_home(cmd).into_os_string())],
-        CodingAgent::Pi => Vec::new(),
+        CodingAgent::Codex | CodingAgent::Pi => Vec::new(),
     }
 }
 
 /// The program the agent's CLI runs, by absolute path when resolved.
 pub fn program(cmd: &SandboxedCommand) -> PathBuf {
     PathBuf::from(cmd.as_std().get_program())
-}
-
-/// The final environment is the authority for Codex's profile, including
-/// an explicit workspace CODEX_HOME.
-pub fn codex_home(cmd: &SandboxedCommand) -> PathBuf {
-    final_env(cmd, "CODEX_HOME")
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(
-            || PathBuf::from(final_env(cmd, "HOME").unwrap_or_default()).join(".codex"),
-            PathBuf::from,
-        )
 }
 
 /// A variable as the spawned child would see it: the command's own value,
@@ -124,25 +99,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_home_follows_the_command_then_home() {
-        let explicit = command_with(&[
-            ("CODEX_HOME", Some("/srv/codex")),
-            ("HOME", Some("/home/user")),
-        ]);
-        assert_eq!(
-            profile_env_of(CodingAgent::Codex, &explicit),
-            vec![("CODEX_HOME".into(), "/srv/codex".into())]
-        );
-        let defaulted = command_with(&[("CODEX_HOME", Some("")), ("HOME", Some("/home/user"))]);
-        assert_eq!(
-            profile_env_of(CodingAgent::Codex, &defaulted),
-            vec![("CODEX_HOME".into(), "/home/user/.codex".into())]
-        );
-    }
-
-    #[test]
     fn pi_exports_no_profile_env_without_error() {
-        let dir = Path::new("/tmp");
+        let dir = std::path::Path::new("/tmp");
         let context = crate::engine::sign_in_contexts::SignInContext {
             agent: CodingAgent::Pi,
             cwd: dir.to_path_buf(),

@@ -1024,6 +1024,22 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn the_bundle_executable_uses_the_package_name_not_the_product_name() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let executable = Path::new(BUNDLE_MAIN_EXECUTABLE);
+        assert_eq!(executable.parent(), Some(Path::new("Contents/MacOS")));
+        assert_eq!(
+            executable.file_name().and_then(|name| name.to_str()),
+            Some(env!("CARGO_PKG_NAME"))
+        );
+        assert_ne!(
+            executable.file_name().and_then(|name| name.to_str()),
+            config["productName"].as_str()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn the_plugin_resolves_a_bundle_exe_to_the_bundle_root() {
         let exe = Path::new("/Users/me/Applications/Lucidos.app").join(BUNDLE_MAIN_EXECUTABLE);
         let resolved = tauri_plugin_updater::extract_path_from_executable(&exe)

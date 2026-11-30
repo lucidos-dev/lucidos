@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.63.0 — 2026-11-30
+
+### Added
+
+- **Command menus for every coding agent.** Codex and Pi threads get a command menu, like Claude Code. It lists the repository's commands and skills, and a pick inserts `/<name>` for Claude Code and Codex, or `/skill:<name>` for Pi.
+- **Skills and commands in `.agents/`.** Lucidos finds a repository's skills and commands in `.agents/skills` and `.agents/commands` as well as `.claude/`, and lists each name once.
+
+### Changed
+
+- Pick the coding agent for a new thread with pills next to the destination picker. They share its row when there is room and sit above it on a narrow screen.
+- The thread header shows a pill that names the coding agent running the thread.
+- The prompt box's command menu button shows a slash keycap.
+- The loading cover waits a moment before it shows, then stays up at least half a second, so a quick load does not flash. Its status chip sits frosted over the dimmed screen.
+- The Opening label for a remote workspace shows only when opening takes a moment, and stays long enough to read.
+
+### Fixed
+
+- A binary path typed in Settings > Coding Agents is kept, and Save works. After a save or a clear, the field follows the stored path again.
+- When Pi cannot start, the thread says so and offers an Open Pi settings button.
+- Pi respects each model's output limit and says when a reply was cut off at that limit. A side question cut off at the limit keeps the text it got.
+- A question card shows after the text the agent wrote before it, not ahead of it.
+- Question and permission cards show their body in threads that never recorded which coding agent ran them.
+- The progress dialog keeps its bottom inset.
+- When a view opens in a hidden pane while you type, a toast names it and its Show button brings it forward.
+- A workspace on a paired gateway one client version apart opens instead of being refused. When versions are too far apart, the message names which side is older.
+- Settings > Backup lists Backup first, keeps a failed section open while it retries, and folds Workspace snapshots when there are none.
 ## v0.62.0 — 2026-11-29
 
 ### Added

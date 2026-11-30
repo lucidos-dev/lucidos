@@ -333,48 +333,31 @@ pub(super) async fn claude_code_commands(
             .coding_agent
             .unwrap_or(crate::runtime::CodingAgent::ClaudeCode),
     };
+    let agent_id = coding_agent.agent_id();
     let default_implementer =
-        crate::runtime::intelligence_ladder::default_implementer(&state.pool, coding_agent)
-            .await
-            .map(|d| serde_json::json!({"model": d.model, "effort": d.effort}));
-    let ladder_rungs = crate::runtime::intelligence_ladder::load(
+        crate::runtime::intelligence_ladder::default_implementer_with_registry(
+            &state.pool,
+            &state.engine.agent_registry,
+            &agent_id,
+        )
+        .await
+        .map(|d| serde_json::json!({"model": d.model, "effort": d.effort}));
+    let ladder_rungs = crate::runtime::intelligence_ladder::load_with_registry(
         &state.pool,
         &state.engine.model_routes(),
+        &state.engine.agent_registry,
         crate::runtime::intelligence_ladder::LadderSurface::try_from(coding_agent)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     )
     .await
     .on_intelligence_rungs();
-    let fixed_commands = match coding_agent {
-        crate::runtime::CodingAgent::ClaudeCode => None,
-        crate::runtime::CodingAgent::Codex => Some(crate::runtime::codex_command_definitions()),
-        crate::runtime::CodingAgent::Pi => Some(crate::runtime::pi_command_definitions()),
-    };
-    if let Some(control_commands) = fixed_commands {
-        let (current_model, current_effort) = match tid {
-            Some(tid) => state.engine.cc_thread_settings(tid).await,
-            None => (None, None),
-        };
-        let has_active_session = match tid {
-            Some(tid) => {
-                let guard = state.engine.agent_sessions.lock().await;
-                guard.get(&tid).is_some_and(|s| s.is_live())
-            }
-            None => false,
-        };
-        return Ok(Json(serde_json::json!({
-            "control_commands": control_commands,
-            "builtin_commands": [],
-            "skill_commands": [],
-            "current_model": current_model,
-            "current_reasoning_effort": current_effort,
-            "has_active_session": has_active_session,
-            "default_implementer": default_implementer,
-            "ladder_rungs": ladder_rungs,
-        })));
-    }
+    let control_commands = state
+        .engine
+        .agent_registry
+        .command_definitions(&agent_id)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let res = if let Some(tid) = tid {
-        state.engine.cc_categorized_commands(tid).await
+        state.engine.cc_categorized_commands(tid, &agent_id).await
     } else {
         // INVARIANT: Compose-view: resolve repo_id (possibly empty/missing) to a path
         // and look up just that repo's cache. Never fall back to "first
@@ -394,10 +377,13 @@ pub(super) async fn claude_code_commands(
             }
             _ => state.engine.repo_root().to_path_buf(),
         };
-        state.engine.cc_commands_for_repo(&repo_path).await
+        state
+            .engine
+            .cc_commands_for_repo(&repo_path, &agent_id)
+            .await
     };
-    Ok(Json(serde_json::json!({
-        "control_commands": crate::runtime::cc_command_definitions(),
+    let mut body = serde_json::json!({
+        "control_commands": control_commands,
         "builtin_commands": res.info.builtin_commands,
         "skill_commands": res.info.skill_commands,
         "current_model": res.current_model,
@@ -405,8 +391,11 @@ pub(super) async fn claude_code_commands(
         "has_active_session": res.has_active_session,
         "default_implementer": default_implementer,
         "ladder_rungs": ladder_rungs,
-        "models_provenance": crate::runtime::cc_model_discovery::provenance(),
-    })))
+    });
+    if let Some(provenance) = state.engine.agent_registry.models_provenance(&agent_id) {
+        body["models_provenance"] = provenance;
+    }
+    Ok(Json(body))
 }
 
 #[derive(Deserialize)]
@@ -473,45 +462,54 @@ pub(super) async fn claude_code_interrupt(
     }
 }
 
-#[derive(Serialize)]
-pub(super) struct AgentBinariesResponse {
-    claude_code: crate::runtime::AgentBinaryStatus,
-    codex: crate::runtime::AgentBinaryStatus,
-}
-
 pub(super) async fn coding_agent_binaries(
     State(state): State<AppState>,
-) -> Result<Json<AgentBinariesResponse>, (StatusCode, String)> {
-    use crate::core::prefs::{self, Optional, Pref};
-    let read_override = |pref: &'static Pref<Optional>| {
-        let pool = state.pool.clone();
-        async move {
-            pref.try_read(&pool).await.map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to read {}: {e}", pref.key()),
-                )
-            })
-        }
-    };
-    let claude_override = read_override(&prefs::CODING_AGENT_CLAUDE_PATH).await?;
-    let codex_override = read_override(&prefs::CODING_AGENT_CODEX_PATH).await?;
-    let (claude_code, codex) = tokio::join!(
-        state.engine.agent_backend.detect_agent_binary_with_version(
-            crate::runtime::CodingAgent::ClaudeCode,
-            claude_override.as_deref(),
-        ),
-        state.engine.agent_backend.detect_agent_binary_with_version(
-            crate::runtime::CodingAgent::Codex,
-            codex_override.as_deref(),
-        ),
-    );
-    Ok(Json(AgentBinariesResponse { claude_code, codex }))
+) -> Result<
+    Json<std::collections::BTreeMap<String, crate::runtime::AgentBinaryStatus>>,
+    (StatusCode, String),
+> {
+    let mut overrides = Vec::new();
+    for driver in state.engine.agent_registry().iter() {
+        let key = driver.binary_path_pref_key();
+        let override_path = if !key.is_empty() {
+            crate::core::preferences::try_read_pref_optional(&state.pool, key)
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to read {key}: {e}"),
+                    )
+                })?
+        } else {
+            None
+        };
+        overrides.push((driver, override_path));
+    }
+
+    let futures = overrides
+        .into_iter()
+        .map(|(driver, override_path)| async move {
+            let status_key = driver.catalog_entry().status_key;
+            let status = driver.detect_binary(override_path.as_deref()).await;
+            (status_key, status)
+        });
+    let statuses: std::collections::BTreeMap<String, crate::runtime::AgentBinaryStatus> =
+        futures::future::join_all(futures)
+            .await
+            .into_iter()
+            .collect();
+    Ok(Json(statuses))
 }
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/coding-agents/binaries", get(coding_agent_binaries))
+        .route("/coding-agents/stop", post(claude_code_stop))
+        .route("/coding-agents/interrupt", post(claude_code_interrupt))
+        .route("/coding-agents/control", post(claude_code_control))
+        .route("/coding-agents/commands", get(claude_code_commands))
+        .route("/coding-agents/apply-now", post(claude_code_apply_now))
+        .route("/coding-agents/discard", post(claude_code_discard))
         .route("/claude-code/stop", post(claude_code_stop))
         .route("/claude-code/interrupt", post(claude_code_interrupt))
         .route("/claude-code/control", post(claude_code_control))

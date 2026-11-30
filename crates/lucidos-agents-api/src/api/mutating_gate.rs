@@ -18,7 +18,7 @@ pub(super) fn mounted_route(matched: &str) -> &str {
 /// INVARIANT: Routes that must answer a caller holding none of the four credentials.
 ///
 /// Matched on the ROUTE, never the request URI, so `/webhooks/:id/deliver` is
-/// one entry rather than a prefix comparison a real path could slip past. Five
+/// one entry rather than a prefix comparison a real path could slip past. Four
 /// classes, each stating the credential it cannot present:
 ///
 /// - **Identity arrives in the body.** `caller_workspace` names another
@@ -28,8 +28,6 @@ pub(super) fn mounted_route(matched: &str) -> &str {
 /// - **Third-party ingress.** A sender that is not Lucidos holds no Lucidos
 ///   credential. Webhook delivery authenticates by HMAC over the body, and the
 ///   proxy forwards elsewhere and emits no actor-bearing event.
-/// - **A session key.** pi presents only the key of its own session, in Vertex's
-///   API-key header. The route checks it and emits no actor-bearing event.
 /// - **A worker caller.** Two conditions together: no device id is reachable
 ///   where it runs, AND the route already works with no actor. A service worker
 ///   and the SSE worker have no `localStorage`. `sw.js` is the only caller of
@@ -53,10 +51,6 @@ pub(super) const EXEMPT_ROUTES: &[&str] = &[
     "/internal/client-logs",
     "/presence-pong",
     "/notification/read",
-    crate::runtime::pi_session_keys::VERTEX_CALL_ROUTE,
-    crate::runtime::pi_session_keys::ANTHROPIC_CALL_ROUTE,
-    crate::runtime::pi_session_keys::OPENAI_RESPONSES_CALL_ROUTE,
-    crate::runtime::pi_session_keys::OPENAI_COMPLETIONS_CALL_ROUTE,
 ];
 
 fn is_exempt(route: &str) -> bool {
@@ -77,12 +71,13 @@ async fn refuse_unidentified(
     matched: Option<&str>,
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
+    driver_exemptions: &[&str],
 ) -> Result<(), super::error::ApiError> {
     let Some(matched) = matched else {
         return Ok(());
     };
     let route = mounted_route(matched);
-    if !request_mutates(method, route) || is_exempt(route) {
+    if !request_mutates(method, route) || is_exempt(route) || driver_exemptions.contains(&route) {
         return Ok(());
     }
     let generation = if MUTATING_SOCKET_ROUTES.contains(&route) {
@@ -139,6 +134,7 @@ pub(crate) async fn enforce_caller_identified(
         matched.as_deref(),
         request.headers(),
         request.uri(),
+        &state.engine.agent_registry().mutating_gate_exempt_routes(),
     )
     .await
     {

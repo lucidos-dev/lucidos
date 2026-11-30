@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+
 pub const TRIAL_WINDOW_TOKENS: u64 = 400_000;
 
 pub const TRIAL_MODES: &[&str] = &[
@@ -40,4 +42,19 @@ pub enum AutoCompactArm {
     Control,
     Window,
     Override,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoCompactSetting {
+    pub arm: AutoCompactArm,
+    pub window: Option<u64>,
+}
+
+impl AutoCompactSetting {
+    pub fn engine_window(&self) -> Option<u64> {
+        match self.arm {
+            AutoCompactArm::Window => self.window,
+            AutoCompactArm::Control | AutoCompactArm::Override => None,
+        }
+    }
 }

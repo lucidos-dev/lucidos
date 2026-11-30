@@ -5,7 +5,7 @@
 # Hermetic. Every case runs against a throwaway git repo holding a COPY of the
 # script and its library, with the ceiling and the expected-membership list
 # patched per case. Nothing reads the real tree, so no test outcome moves when
-# CLAUDE.md gains or loses a paragraph. The one exception is the last case,
+# AGENTS.md gains or loses a paragraph. The one exception is the last case,
 # which deliberately asserts the real tree passes its own gate.
 #
 # The classifier cases are the ones that matter. Every way a rule can be
@@ -199,7 +199,7 @@ patch_lib() {
 make_repo() {
     local dir="$1" ceiling="$2"
     shift 2
-    mkdir -p "$dir/scripts/lib" "$dir/.claude/rules"
+    mkdir -p "$dir/scripts/lib" "$dir/.agents/rules"
     cp "$CLI" "$dir/scripts/check-context-budget.sh"
     cp "$SCRIPT_DIR/context_budget.sh" "$dir/scripts/lib/context_budget.sh"
     chmod +x "$dir/scripts/check-context-budget.sh"
@@ -236,10 +236,10 @@ run_cli() {
 
 # 1. Under ceiling, membership exact: clean.
 R="$TMP/clean"
-make_repo "$R" 1000 "CLAUDE.md" ".claude/rules/always.md"
-printf 'short root instructions\n' >"$R/CLAUDE.md"
-printf '# Always\n\nresident on purpose\n' >"$R/.claude/rules/always.md"
-printf -- '---\npaths:\n  - "src/**"\n---\n\n# Scoped\n' >"$R/.claude/rules/scoped.md"
+make_repo "$R" 1000 "AGENTS.md" ".agents/rules/always.md"
+printf 'short root instructions\n' >"$R/AGENTS.md"
+printf '# Always\n\nresident on purpose\n' >"$R/.agents/rules/always.md"
+printf -- '---\npaths:\n  - "src/**"\n---\n\n# Scoped\n' >"$R/.agents/rules/scoped.md"
 commit_all "$R"
 run_cli "$R"
 OUT="$CLI_OUT"
@@ -255,8 +255,8 @@ esac
 
 # 2. Over ceiling: blocked, and the message names the overshoot.
 R="$TMP/over"
-make_repo "$R" 40 "CLAUDE.md"
-printf 'x%.0s' $(seq 1 200) >"$R/CLAUDE.md"
+make_repo "$R" 40 "AGENTS.md"
+printf 'x%.0s' $(seq 1 200) >"$R/AGENTS.md"
 commit_all "$R"
 run_cli "$R"
 OUT="$CLI_OUT"
@@ -273,9 +273,9 @@ esac
 # 3. An undeclared resident rule: blocked even though the total is tiny. This
 #    is the globs-regression arm, and the one the size arm cannot catch.
 R="$TMP/undeclared"
-make_repo "$R" 100000 "CLAUDE.md"
-printf 'root\n' >"$R/CLAUDE.md"
-printf -- '---\nglobs:\n  - "src/**"\n---\n\n# Meant to be scoped\n' >"$R/.claude/rules/leaky.md"
+make_repo "$R" 100000 "AGENTS.md"
+printf 'root\n' >"$R/AGENTS.md"
+printf -- '---\nglobs:\n  - "src/**"\n---\n\n# Meant to be scoped\n' >"$R/.agents/rules/leaky.md"
 commit_all "$R"
 run_cli "$R"
 OUT="$CLI_OUT"
@@ -296,8 +296,8 @@ esac
 # 4. A declared file that is no longer resident: also blocked, so the expected
 #    list cannot quietly go stale.
 R="$TMP/missing"
-make_repo "$R" 100000 "CLAUDE.md" ".claude/rules/retired.md"
-printf 'root\n' >"$R/CLAUDE.md"
+make_repo "$R" 100000 "AGENTS.md" ".agents/rules/retired.md"
+printf 'root\n' >"$R/AGENTS.md"
 commit_all "$R"
 run_cli "$R"
 OUT="$CLI_OUT"
@@ -314,9 +314,9 @@ esac
 # 5. A rule that becomes scoped is caught by the same arm: the declared entry
 #    stops being resident, which is a real change and must be acknowledged.
 R="$TMP/newly-scoped"
-make_repo "$R" 100000 "CLAUDE.md" ".claude/rules/was-always.md"
-printf 'root\n' >"$R/CLAUDE.md"
-printf -- '---\npaths:\n  - "src/**"\n---\n\n# Now scoped\n' >"$R/.claude/rules/was-always.md"
+make_repo "$R" 100000 "AGENTS.md" ".agents/rules/was-always.md"
+printf 'root\n' >"$R/AGENTS.md"
+printf -- '---\npaths:\n  - "src/**"\n---\n\n# Now scoped\n' >"$R/.agents/rules/was-always.md"
 commit_all "$R"
 run_cli "$R"
 OUT="$CLI_OUT"
@@ -328,8 +328,8 @@ fi
 
 # 6. --report never fails, even over ceiling.
 R="$TMP/report"
-make_repo "$R" 10 "CLAUDE.md"
-printf 'x%.0s' $(seq 1 500) >"$R/CLAUDE.md"
+make_repo "$R" 10 "AGENTS.md"
+printf 'x%.0s' $(seq 1 500) >"$R/AGENTS.md"
 commit_all "$R"
 run_cli "$R" --report
 OUT="$CLI_OUT"
@@ -344,15 +344,15 @@ case "$OUT" in
 esac
 
 # 6b. The scoped arm. Each case holds one scoped rule and an always-loaded
-#     CLAUDE.md, so only the per-file ceiling can fail.
+#     AGENTS.md, so only the per-file ceiling can fail.
 scoped_repo() {
     local dir="$1" rule_bytes="$2"
-    make_repo "$dir" 100000 "CLAUDE.md"
-    printf 'root\n' >"$dir/CLAUDE.md"
+    make_repo "$dir" 100000 "AGENTS.md"
+    printf 'root\n' >"$dir/AGENTS.md"
     {
         printf -- '---\npaths:\n  - "src/**"\n---\n'
         printf 'x%.0s' $(seq 1 "$rule_bytes")
-    } >"$dir/.claude/rules/big.md"
+    } >"$dir/.agents/rules/big.md"
     commit_all "$dir"
 }
 RULE_BYTES="$(printf -- '---\npaths:\n  - "src/**"\n---\n' | wc -c | tr -d ' ')"
@@ -386,7 +386,7 @@ fi
 # An exception at the rule's size passes.
 R="$TMP/scoped-excepted"
 SIZE=$((RULE_BYTES + 400))
-SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".claude/rules/big.md:$SIZE" scoped_repo "$R" 400
+SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".agents/rules/big.md:$SIZE" scoped_repo "$R" 400
 run_cli "$R"
 if [ "$CLI_RC" -eq 0 ]; then
     pass "a scoped rule at its listed exception passes"
@@ -397,7 +397,7 @@ fi
 # An exception the rule has outgrown fails, and names the exceeded limit.
 R="$TMP/scoped-grown"
 SIZE=$((RULE_BYTES + 400 - 1))
-SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".claude/rules/big.md:$SIZE" scoped_repo "$R" 400
+SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".agents/rules/big.md:$SIZE" scoped_repo "$R" 400
 run_cli "$R"
 OUT="$CLI_OUT"
 if [ "$CLI_RC" -ne 0 ]; then
@@ -413,7 +413,7 @@ esac
 # A rule that shrank below its listed size still passes: lowering is free.
 R="$TMP/scoped-shrunk"
 SIZE=$((RULE_BYTES + 900))
-SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".claude/rules/big.md:$SIZE" scoped_repo "$R" 400
+SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".agents/rules/big.md:$SIZE" scoped_repo "$R" 400
 run_cli "$R"
 if [ "$CLI_RC" -eq 0 ]; then
     pass "a scoped rule under its listed exception passes"
@@ -423,7 +423,7 @@ fi
 
 # A stale exception fails: the rule fits under the ceiling, so the entry goes.
 R="$TMP/scoped-stale"
-SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".claude/rules/big.md:900" scoped_repo "$R" 50
+SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".agents/rules/big.md:900" scoped_repo "$R" 50
 run_cli "$R"
 OUT="$CLI_OUT"
 if [ "$CLI_RC" -ne 0 ]; then
@@ -438,7 +438,7 @@ esac
 
 # An exception for a file that no longer exists fails the same way.
 R="$TMP/scoped-gone"
-SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".claude/rules/gone.md:900" scoped_repo "$R" 50
+SCOPED_CEILING=300 SCOPED_EXCEPTIONS=".agents/rules/gone.md:900" scoped_repo "$R" 50
 run_cli "$R"
 OUT="$CLI_OUT"
 if [ "$CLI_RC" -ne 0 ]; then
@@ -453,9 +453,9 @@ esac
 
 # An always-loaded file skips this arm: only its total is bounded.
 R="$TMP/scoped-skips-always"
-SCOPED_CEILING=100 make_repo "$R" 100000 "CLAUDE.md" ".claude/rules/resident.md"
-printf 'x%.0s' $(seq 1 500) >"$R/CLAUDE.md"
-printf 'x%.0s' $(seq 1 500) >"$R/.claude/rules/resident.md"
+SCOPED_CEILING=100 make_repo "$R" 100000 "AGENTS.md" ".agents/rules/resident.md"
+printf 'x%.0s' $(seq 1 500) >"$R/AGENTS.md"
+printf 'x%.0s' $(seq 1 500) >"$R/.agents/rules/resident.md"
 commit_all "$R"
 run_cli "$R"
 if [ "$CLI_RC" -eq 0 ]; then
@@ -489,8 +489,8 @@ esac
 #    one line before that message could print. It still exited non-zero, so the
 #    gate stayed fail-closed, but with the wrong diagnosis.
 EMPTY="$TMP/empty-tree"
-make_repo "$EMPTY" 100000 "CLAUDE.md"
-rm -f "$EMPTY/CLAUDE.md"
+make_repo "$EMPTY" 100000 "AGENTS.md"
+rm -f "$EMPTY/AGENTS.md"
 printf 'not an instruction file\n' >"$EMPTY/other.txt"
 commit_all "$EMPTY"
 SCAN_OUT="$(cd "$EMPTY" && bash -c 'set -uo pipefail; source scripts/lib/context_budget.sh; context_budget_scan "$PWD"' 2>&1)"

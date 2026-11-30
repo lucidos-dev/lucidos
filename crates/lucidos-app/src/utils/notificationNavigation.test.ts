@@ -7,7 +7,9 @@ import { dirname, resolve } from 'node:path';
 // @ts-expect-error
 import { fileURLToPath } from 'node:url';
 import { EVENT_RESOLVE_MAX_WAIT_MS } from '../components/chat/deepLinkBudget';
+import { LOADER_MIN_VISIBLE_MS, SPINNER_DELAY_MS } from './loadingTiming';
 import {
+  cancelNotificationNavigation,
   HEIGHT_PIN_VAR,
   ROTATION_SETTLE_MS,
   trackNotificationNavigation,
@@ -33,15 +35,57 @@ afterEach(() => {
 });
 
 describe('notification navigation cover', () => {
-  it('covers the resumed page immediately and waits for landing and paint', async () => {
+  it('never mounts the cover when navigation lands before the 300ms delay', async () => {
     vi.useFakeTimers();
     const landing = pendingLanding();
     const tracked = trackNotificationNavigation(() => landing.promise);
-    expect(cover()?.textContent).toBe('Opening notification…');
-    await vi.advanceTimersByTimeAsync(100);
-    expect(cover()).not.toBeNull();
+    expect(cover()).toBeNull();
+    await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS - 1);
+    expect(cover()).toBeNull();
     landing.finish();
     await vi.advanceTimersByTimeAsync(100);
+    await tracked;
+    expect(cover()).toBeNull();
+  });
+
+  it('reveals the frosted chip after 300ms and holds it for the 500ms floor', async () => {
+    vi.useFakeTimers();
+    const landing = pendingLanding();
+    const tracked = trackNotificationNavigation(() => landing.promise);
+    expect(cover()).toBeNull();
+    await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS);
+    expect(cover()?.querySelector('.notification-progress-chip [role="status"]')?.textContent).toBe('Opening notification');
+    await vi.advanceTimersByTimeAsync(50);
+    landing.finish();
+    await vi.advanceTimersByTimeAsync(LOADER_MIN_VISIBLE_MS - 100);
+    expect(cover()).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(100);
+    await tracked;
+    expect(cover()).toBeNull();
+  });
+
+  it('clears the cover right after landing and paint once the 500ms floor has already elapsed', async () => {
+    vi.useFakeTimers();
+    const landing = pendingLanding();
+    const tracked = trackNotificationNavigation(() => landing.promise);
+    await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS + LOADER_MIN_VISIBLE_MS);
+    expect(cover()).not.toBeNull();
+    landing.finish();
+    await vi.advanceTimersByTimeAsync(50);
+    await tracked;
+    expect(cover()).toBeNull();
+  });
+
+  it('cancels immediately during the minimum-visible floor', async () => {
+    vi.useFakeTimers();
+    const landing = pendingLanding();
+    const tracked = trackNotificationNavigation(() => landing.promise);
+    await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS);
+    expect(cover()).not.toBeNull();
+    landing.finish();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(cover()).not.toBeNull();
+    cancelNotificationNavigation();
     await tracked;
     expect(cover()).toBeNull();
   });
@@ -66,7 +110,7 @@ describe('notification navigation cover', () => {
     const second = trackNotificationNavigation(() => latest.promise);
     const rejected = expect(second).rejects.toThrow('Offline');
     old.finish();
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS);
     await first;
     expect(cover()).not.toBeNull();
     latest.fail(new Error('Offline'));
@@ -83,6 +127,7 @@ describe('notification navigation cover', () => {
 
     const landing = pendingLanding();
     const tracked = trackNotificationNavigation(() => landing.promise);
+    await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS);
     const el = cover() as HTMLElement | null;
     expect(el?.style.getPropertyValue('--boot-splash-height')).toBe('812px');
 
@@ -91,7 +136,7 @@ describe('notification navigation cover', () => {
     expect(el?.style.getPropertyValue('--boot-splash-height')).toBe('402px');
 
     landing.finish();
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(LOADER_MIN_VISIBLE_MS + 100);
     await tracked;
     expect(cover()).toBeNull();
   });
@@ -111,6 +156,7 @@ describe('notification navigation cover', () => {
     try {
       const landing = pendingLanding();
       const tracked = trackNotificationNavigation(() => landing.promise);
+      await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS);
       const el = cover() as HTMLElement;
       expect(el.style.getPropertyValue('--boot-splash-height')).toBe('812px');
 
@@ -124,7 +170,7 @@ describe('notification navigation cover', () => {
       expect(el.style.getPropertyValue('--boot-splash-height')).toBe('402px');
 
       landing.finish();
-      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(LOADER_MIN_VISIBLE_MS + 100);
       await tracked;
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect;

@@ -31,7 +31,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/e2e_lock.sh"
 
 # The two Codex driver modules. An early run skips them and `wait` starts them
 # alone once the other-model review ends: their timeouts fail under load.
-HS_DRIVER_MODULES="runtime::codex::driver_tests runtime::codex_app_server::driver_tests"
+HS_DRIVER_MODULES="codex::driver_tests codex_app_server::driver_tests"
 
 # The Rust suites the main check's crates job runs, on Linux and macOS, with
 # the commands hs_suite_command gives them (scripts/e2e-github-shard.sh).
@@ -243,7 +243,7 @@ crates/lucidos-agents-api/src/engine/successor_tests.rs 7
 crates/lucidos-wire-codegen/src/tests.rs 1
 crates/lucidos-core/src/engine/thread_lifecycle_tests/invariants.rs 1
 crates/lucidos-engine/src/engine/approved_plan_tests.rs 3
-crates/lucidos-runtime/src/runtime/startup_instructions/tests.rs 3'
+crates/lucidos-agent-claude-code/src/startup_instructions/tests.rs 3'
 
 # Print "path count" for each source file that may read a safe path and is not
 # in HS_READ_CHECK_KNOWN at that count. Returns 1 when it prints anything, and
@@ -307,7 +307,8 @@ hs_changed_paths() { # <root> <start-sha> <untracked-at-start-file>
 
 # Read paths on stdin and print each as a normalised repo-relative path:
 # the root prefix stripped, and `.` and `..` segments resolved. A line may
-# carry more tab-separated fields after the path, which pass through.
+# carry more tab-separated fields after the path, which pass through. Include
+# the canonical path for inputs still named through a Claude Code adapter.
 hs_normalize_paths() { # <root>
     awk -v root="$1/" '
         {
@@ -321,7 +322,12 @@ hs_normalize_paths() { # <root>
             }
             out = ""
             for (i = 1; i <= k; i++) out = out (i > 1 ? "/" : "") seg[i]
-            if (out != "") print out rest
+            if (out == "") next
+            print out rest
+            if (out ~ /^\.claude\/(skills|rules|commands)\//) {
+                sub(/^\.claude\//, ".agents/", out)
+                print out rest
+            }
         }'
 }
 
@@ -472,7 +478,13 @@ crates/lucidos-llm-providers/src crates/lucidos-engine
 crates/lucidos-llm-providers/src crates/lucidos-agents-api
 crates/lucidos-runtime/src crates/lucidos-core
 crates/lucidos-runtime/src crates/lucidos-engine
-crates/lucidos-runtime/src crates/lucidos-agents-api'
+crates/lucidos-runtime/src crates/lucidos-agents-api
+crates/lucidos-agent-claude-code/src crates/lucidos-core
+crates/lucidos-agent-claude-code/src crates/lucidos-engine
+crates/lucidos-agent-claude-code/src crates/lucidos-agents-api
+crates/lucidos-agent-codex/src crates/lucidos-core
+crates/lucidos-agent-codex/src crates/lucidos-engine
+crates/lucidos-agent-codex/src crates/lucidos-agents-api'
 
 # Print "<path><TAB><crate dir>" for each path that a member's build compiles
 # in from outside its own directory. A dep-info file belongs to the members
@@ -786,7 +798,7 @@ hs_script_lib_tests() { # changed paths on stdin
             scripts/lint-shell.sh) t=scripts/lib/lint_shell_test.sh ;;
             scripts/with-build-slot.sh) t=scripts/lib/with_build_slot_test.sh ;;
             scripts/build-prerequisites.sh) t=scripts/lib/build_prerequisites_test.sh ;;
-            scripts/check-plan-sections.sh | .claude/skills/implementation-plan/SKILL.md) t=scripts/lib/check_plan_sections_test.sh ;;
+            scripts/check-plan-sections.sh | .agents/skills/implementation-plan/SKILL.md) t=scripts/lib/check_plan_sections_test.sh ;;
             scripts/archive-landed-plans.sh) t=scripts/lib/plan_archive_test.sh ;;
             scripts/dev-prerequisites.sh | scripts/lib/dev_prerequisites.sh) t=scripts/lib/dev_prerequisites_test.sh ;;
             scripts/lib/*_test.sh) t=$p ;;
@@ -860,7 +872,7 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
         esac
         if hs_is_listed "$p" "$HS_GATEWAY_PINNED"; then gateway=1; fi
         case "$p" in
-            .claude/skills/update-lucidos-models/* | docs/plans/rung-estimate-inputs/* | crates/lucidos-core/src/llm/rung_estimates.json) rung_estimates=1 ;;
+            .agents/skills/update-lucidos-models/* | docs/plans/rung-estimate-inputs/* | crates/lucidos-core/src/llm/rung_estimates.json) rung_estimates=1 ;;
             scripts/codegen.sh | scripts/lib/codegen*.sh | scripts/lib/codegen_blocks.py | crates/lucidos-engine/build.rs | crates/lucidos-core/build.rs) codegen=1 ;;
             install.sh | uninstall.sh | scripts/lib/service.sh | scripts/lib/stage_runtime*.sh | \
                 scripts/lib/stage_runtime*.py | scripts/lib/linux_dev_install_test.py | scripts/build-headless.sh | scripts/lib/install_test.sh | \
@@ -1067,7 +1079,7 @@ hs_engine_tests_command() { # <names-file> <suite>
     case "$2" in
         core) package=" --core" ;;
         engine) package=" --engine" ;;
-        driver) package=" --package lucidos-runtime" ;;
+        driver) package=" --package lucidos-agent-codex" ;;
         agents) package=" --agents" ;;
     esac
     echo "./scripts/test-engine.sh$package -- -- --exact $(tr '\n' ' ' < "$1" | sed 's/ *$//')"
@@ -1225,12 +1237,12 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
             ;;
         core) echo "./scripts/test-engine.sh --core" ;;
         agents)
-            local extra has_runtime="" cmd="./scripts/test-engine.sh --agents"
+            local extra has_codex="" cmd="./scripts/test-engine.sh --agents"
             for extra in $(hs_extra_engine_libraries "$(hs_state_reach "$state" 2>/dev/null)"); do
                 cmd="$cmd --package $extra"
-                [ "$extra" = lucidos-runtime ] && has_runtime=1
+                [ "$extra" = lucidos-agent-codex ] && has_codex=1
             done
-            if [ "$mode" = early ] && [ -n "$has_runtime" ]; then
+            if [ "$mode" = early ] && [ -n "$has_codex" ]; then
                 for m in $HS_DRIVER_MODULES; do skips="$skips --skip $m"; done
                 cmd="$cmd -- --$skips"
             fi
@@ -1244,7 +1256,7 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
         engine-filtered) echo "./scripts/test-engine.sh -- -- $(hs_engine_filters "$state/test-inputs" < "$state/paths")" ;;
         engine-touched) hs_engine_touched_command "$state" ;;
         script-libs) hs_script_libs_command "$state" ;;
-        driver) echo "./scripts/test-engine.sh --package lucidos-runtime -- -- $HS_DRIVER_MODULES" ;;
+        driver) echo "./scripts/test-engine.sh --package lucidos-agent-codex -- -- $HS_DRIVER_MODULES" ;;
         ts) echo "cd crates/lucidos-app && npx tsc --noEmit && npm test --ignore-scripts && npx vite build" ;;
         vite) echo "cd crates/lucidos-app && npx vite build" ;;
         vitest) echo "cd crates/lucidos-app && npm test --ignore-scripts" ;;
@@ -1260,7 +1272,7 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
         # passing run at this commit it exits 75, and the agent then runs
         # `lucidos confinement-tests run` in the foreground.
         confinement) echo "bash scripts/lib/confinement_tests_test.sh && ./scripts/confinement-tests.sh --hold-secs 0 --commit $(cat "$state/start-sha")" ;;
-        rung-estimates) echo "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .claude/skills/update-lucidos-models -p test_estimate_rungs.py" ;;
+        rung-estimates) echo "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .agents/skills/update-lucidos-models -p test_estimate_rungs.py" ;;
         codegen) hs_fixture_command scripts/lib/codegen_test.sh scripts/lib/codegen_blocks_test.sh ;;
         *)
             echo "unknown suite: $suite" >&2

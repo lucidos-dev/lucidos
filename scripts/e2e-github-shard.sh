@@ -705,14 +705,14 @@ run_frontend_suites() (
 )
 
 # The script suites test the libraries as a developer's host runs them, so
-# none may see what this shard set for its own builds, nor GitHub's own
+# none may see what this shard or lib/e2e.sh set for builds, nor GitHub's own
 # variables: each suite sets the ones it tests.
 run_script_suites() {
     local -a unset_args=()
     local name
     for name in $(compgen -e); do
         case "$name" in
-            GITHUB_* | RUNNER_* | CI | LUCIDOS_* | HOST_LOAD_* | ENGINE_CARGO_PROFILE | CARGO_BUILD_JOBS)
+            GITHUB_* | RUNNER_* | CI | LUCIDOS_* | HOST_LOAD_* | ENGINE_* | RELEASE | CARGO_BUILD_JOBS)
                 unset_args+=(-u "$name") ;;
         esac
     done
@@ -763,6 +763,11 @@ cmd_run() {
             # codegen_test reads the real checkout's dependency graph with
             # `cargo metadata --offline`, which needs the registry on disk.
             run_setup_step "$out" "$id" cargo fetch --locked || return
+            # check_skills and rules_for import yaml and picomatch from the root
+            # node_modules. warm_npm needs ensure_npm_deps from lib/e2e.sh.
+            # shellcheck source=scripts/lib/e2e.sh
+            source "$SCRIPT_DIR/lib/e2e.sh"
+            run_setup_step "$out" "$id" warm_npm || return
             cmd=(run_script_suites)
             ;;
         confinement)

@@ -19,9 +19,10 @@ interface RemoteWorkspaceRowBodyProps {
   actions: ComponentChildren;
   startsFirst?: boolean;
   opening?: boolean;
+  showOpening?: boolean;
 }
 
-export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMenu, actions, startsFirst = false, opening = false }: RemoteWorkspaceRowBodyProps) {
+export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMenu, actions, startsFirst = false, opening = false, showOpening = false }: RemoteWorkspaceRowBodyProps) {
   const route = remoteWorkspaceRoute(view, w);
   const state = workspaceState(w);
   const fault = workspaceFaultNote(w);
@@ -62,12 +63,12 @@ export function RemoteWorkspaceRowBody({ view, workspace: w, onOpen, onContextMe
           <span class="ws-picker-name">
             {w.name} <span class="ws-picker-gateway-tag">@{view.gateway}</span>
           </span>
-          {opening ? <span class="ws-picker-address" role="status">Opening…</span>
+          {showOpening ? <span class="ws-picker-address" role="status">Opening</span>
             : view.host ? <span class="ws-picker-address ws-picker-host">On {view.host}</span>
             : <span class="ws-picker-address">{route}</span>}
         </div>
         <div class="ws-picker-actions" onClick={(e) => e.stopPropagation()} onAuxClick={(e) => e.stopPropagation()}>
-          {opening ? <span class="mini-spinner ws-picker-opening-spinner" aria-hidden="true" /> : actions}
+          {showOpening ? <span class="mini-spinner ws-picker-opening-spinner" aria-hidden="true" /> : actions}
         </div>
       </div>
       {fault && <p class="ws-picker-row-note">{fault}</p>}

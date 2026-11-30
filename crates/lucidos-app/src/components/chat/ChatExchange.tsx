@@ -656,6 +656,7 @@ export interface InitiatorDescriptor {
   variant: InitiatorVariant;
   icon: ComponentChildren;
   label: string;
+  narrated?: boolean;
   status?: ComponentChildren;
   summary?: string;
   details?: ComponentChildren;
@@ -715,10 +716,10 @@ function actorVariant(actor: Parameters<typeof actorInitiator>[0]): InitiatorVar
   return originMode(actor) === 'agent' ? 'lucidos' : 'system';
 }
 
-export function actorInitiator(actor: MessageOrigin | undefined): { icon: ComponentChildren; label: string } {
+export function actorInitiator(actor: MessageOrigin | undefined): { icon: ComponentChildren; label: string; narrated?: boolean } {
   if (actor?.kind === 'system') return { icon: <PowerIcon />, label: SYSTEM_LABEL };
   if (actor?.kind === 'device') return { icon: <UserIcon />, label: 'You' };
-  if (actor?.kind === 'unattested_caller') return { icon: null, label: unattestedCallerLabel(actor, actor.claimed_device_id ? turnDeviceName(actor.claimed_device_id, { knownOnly: true }) : undefined) };
+  if (actor?.kind === 'unattested_caller') return { icon: null, narrated: true, label: unattestedCallerLabel(actor, actor.claimed_device_id ? turnDeviceName(actor.claimed_device_id, { knownOnly: true }) : undefined) };
   switch (originMode(actor)) {
     case 'human':  return { icon: <ApiPlugIcon />, label: API_CALLER_LABEL };
     case 'agent':  return { icon: <LucidosGlyph />, label: LUCIDOS_AGENT_LABEL };
@@ -739,9 +740,9 @@ function withoutActorHeader(
   starter: StoredEvent,
   card: { turn: BoundaryTurn; actions?: ComponentChildren },
 ): InitiatorDescriptor {
-  const narrated = d.label === ENGINE_LABEL || d.label === SYSTEM_LABEL || d.icon === null;
+  const narrated = d.label === ENGINE_LABEL || d.label === SYSTEM_LABEL || d.narrated === true;
   if (!narrated) return d;
-  const summary = d.summary ?? (d.icon === null ? d.label : undefined);
+  const summary = d.summary ?? (d.narrated ? d.label : undefined);
   if (!summary) return { ...d, chromeless: true };
   return { ...d, chromeless: true, summary: undefined, details: boundaryCard(starter, summary, { carried: d.details, ...card }) };
 }
@@ -754,7 +755,7 @@ function boundaryTurnOf(status: ExchangeStatus): BoundaryTurn {
 }
 
 function actionInitiator(label: string, details?: ComponentChildren): InitiatorDescriptor {
-  return { variant: 'system', icon: null, label, details };
+  return { variant: 'system', icon: null, narrated: true, label, details };
 }
 
 type DividerTerminalKind = 'canceled' | 'superseded' | 'dropped' | 'waiting';
@@ -829,7 +830,7 @@ export function describeInitiator(
       status: <SpokenChip />,
     });
   }
-  if (exchange.continuationFragment) return { variant: 'system', icon: null, label: '' };
+  if (exchange.continuationFragment) return { variant: 'system', icon: null, narrated: true, label: '' };
   const summary = initiatorSummary(exchange);
   switch (ev.type) {
     case 'TriggerStarted':

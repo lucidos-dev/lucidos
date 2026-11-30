@@ -220,7 +220,7 @@ fi
 
 echo "=== 5. Origin-only push and mirror refusal ==="
 BARE_ORIGIN="$WORK/origin.git"
-git init -q --bare "$BARE_ORIGIN"
+git init -q --bare -b main "$BARE_ORIGIN"
 git -C "$REPO1" remote add origin "$BARE_ORIGIN"
 
 if ORIGIN_REMOTE=origin plan_archive_push "$REPO1" plans-archive; then

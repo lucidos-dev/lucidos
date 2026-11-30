@@ -15,6 +15,7 @@ export interface AgentCapabilities {
   readonly supports_model_discovery: boolean;
   readonly supports_managed_install: boolean;
   readonly permission_model: "hook-and-flags" | "sandbox-approval" | "gate-extension";
+  readonly skill_invocation: "none" | "slash" | "skill-prefix";
 }
 
 export const AGENT_CATALOG = [
@@ -34,6 +35,7 @@ export const AGENT_CATALOG = [
       supports_model_discovery: true,
       supports_managed_install: false,
       permission_model: "hook-and-flags",
+      skill_invocation: "slash",
     },
     prefs: {
       binaryPath: "coding_agent_claude_path",
@@ -59,6 +61,7 @@ export const AGENT_CATALOG = [
       supports_model_discovery: false,
       supports_managed_install: false,
       permission_model: "sandbox-approval",
+      skill_invocation: "slash",
     },
     prefs: {
       binaryPath: "coding_agent_codex_path",
@@ -84,6 +87,7 @@ export const AGENT_CATALOG = [
       supports_model_discovery: false,
       supports_managed_install: true,
       permission_model: "gate-extension",
+      skill_invocation: "skill-prefix",
     },
     prefs: {
       binaryPath: "coding_agent_pi_path",

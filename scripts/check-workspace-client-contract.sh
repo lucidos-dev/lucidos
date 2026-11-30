@@ -9,9 +9,9 @@
 # /api/v1 route table, the thread and system event names, and the generated
 # wire files. The record sits beside VERSION and names the VERSION it saw.
 #
-# Any difference fails. A breaking change bumps VERSION in
-# crates/lucidos-gateway-stamp/src/workspace_client.rs first. A compatible
-# change keeps it. Both then run --accept and commit the record.
+# Any difference fails. For a breaking change, bump VERSION and raise
+# MIN_SUPPORTED_VERSION past the contracts the change breaks. A compatible
+# change can keep both. Run --accept and commit the record.
 # Missing inputs fail closed. No cargo or network access.
 set -euo pipefail
 MODE=check
@@ -33,7 +33,10 @@ import sys
 MODE = sys.argv[1]
 STAMP = pathlib.Path('crates/lucidos-gateway-stamp/src/workspace_client.rs')
 RECORD = pathlib.Path('crates/lucidos-gateway-stamp/workspace-client-surface.txt')
-ROUTES = pathlib.Path('crates/lucidos-agents-api/src')
+ROUTES = [
+    pathlib.Path('crates/lucidos-agents-api/src'),
+    *sorted(pathlib.Path('crates').glob('lucidos-agent-*/src')),
+]
 SURFACE = pathlib.Path('docs/generated/agent-surface.json')
 WIRE = [pathlib.Path('crates/lucidos-app/src/generated/thread-event-wire.ts'),
         pathlib.Path('crates/lucidos-app/src/generated/thread-lifecycle.ts')]
@@ -45,10 +48,10 @@ def fail(message):
     raise SystemExit('workspace-client-contract: ' + message)
 
 
-def version():
-    found = re.search(r'^pub const VERSION: u32 = (\d+);', STAMP.read_text(), re.M)
+def version_constant(name):
+    found = re.search(rf'^pub const {name}: u32 = (\d+);', STAMP.read_text(), re.M)
     if not found:
-        fail(f'no VERSION in {STAMP}')
+        fail(f'no {name} in {STAMP}')
     return found.group(1)
 
 
@@ -83,7 +86,7 @@ def methods(text, start):
 
 def routes():
     lines = set()
-    files = sorted(ROUTES.rglob('*.rs'))
+    files = sorted(path for root in ROUTES for path in root.rglob('*.rs'))
     if not files:
         fail(f'no sources under {ROUTES}')
     for path in files:
@@ -114,7 +117,15 @@ def wire():
 
 
 try:
-    current = [f'version {version()}', *routes(), *events(), *wire()]
+    version = int(version_constant("VERSION"))
+    minimum = int(version_constant("MIN_SUPPORTED_VERSION"))
+    if minimum > version:
+        fail('MIN_SUPPORTED_VERSION must not exceed VERSION')
+    current = [
+        f'version {version}',
+        f'minimum {minimum}',
+        *routes(), *events(), *wire(),
+    ]
 except (OSError, KeyError, ValueError) as error:
     fail(f'unreadable input: {error}')
 body = '\n'.join(current) + '\n'
@@ -134,6 +145,6 @@ diff = ''.join(difflib.unified_diff(recorded.splitlines(True), body.splitlines(T
                                     str(RECORD), 'tree', n=0))
 sys.stderr.write(diff)
 fail('the wire surface changed. Breaking for an older client? Bump VERSION in '
-     f'{STAMP} first. Then run ./scripts/check-workspace-client-contract.sh --accept '
-     'and commit the record.')
+     f'{STAMP} and raise MIN_SUPPORTED_VERSION past the contracts it breaks. '
+     'Then run ./scripts/check-workspace-client-contract.sh --accept and commit the record.')
 PY

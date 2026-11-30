@@ -6,5 +6,5 @@ live data, and any local browser/testing setup. That content is intentionally
 omitted from the public release.
 
 If you are working in this repository, use this file for your own local notes,
-and see [`CLAUDE.md`](CLAUDE.md) § Working in a Workspace for the general rules it
+and see [`AGENTS.md`](AGENTS.md) § Working in a Workspace for the general rules it
 makes concrete (reads are always fine; mutations need ownership + confirmation).

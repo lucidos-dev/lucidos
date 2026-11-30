@@ -146,6 +146,7 @@ export interface SwitcherListProps {
   remoteError: string | null;
   order: readonly string[];
   openingRoute?: string;
+  openingShown?: boolean;
   onOpenRemote: (route: string, mode: WorkspaceOpenMode, booting: boolean) => void;
 }
 
@@ -162,6 +163,7 @@ function remoteShutReason(view: RemoteGatewayView): string {
 function remoteSwitcherRow({ key: route, workspace: w, view }: RemoteSwitcherEntry, props: SwitcherListProps) {
   const { currentId, onOpenRemote } = props;
   const opening = props.openingRoute === route;
+  const showOpening = opening && Boolean(props.openingShown);
   const state = workspaceState(w);
   const reachable = remoteWorkspaceOpenable(view, w);
   const status = reachable ? workspaceStateLabel(w) : remoteShutReason(view);
@@ -208,7 +210,7 @@ function remoteSwitcherRow({ key: route, workspace: w, view }: RemoteSwitcherEnt
       class="brand-menu-ws-row"
       role="menuitem"
       href={`/${route}/`}
-      aria-label={`Switch to ${w.name} on ${view.gateway} · ${opening ? 'Opening…' : status}`}
+      aria-label={`Switch to ${w.name} on ${view.gateway} · ${showOpening ? 'Opening' : status}`}
       aria-busy={opening || undefined}
       aria-disabled={opening || undefined}
       onClick={activate}
@@ -216,9 +218,9 @@ function remoteSwitcherRow({ key: route, workspace: w, view }: RemoteSwitcherEnt
       key={route}
     >
       {body}
-      {opening && (
+      {showOpening && (
         <span class="brand-menu-ws-opening running-shimmer" role="status">
-          Opening…
+          Opening
         </span>
       )}
     </a>
@@ -392,7 +394,7 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
     manageHref,
   );
   const contextId = useSignal<string | null>(null);
-  const opening = useSignal<{ route: string } | null>(null);
+  const opening = useSignal<{ id: object; route: string; shown: boolean } | null>(null);
 
   useEffect(() => {
     if (!expanded.value) return;
@@ -455,12 +457,15 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
       void openWorkspaceIn(mode, route).catch(report);
       return;
     }
-    const attempt = { route };
-    opening.value = attempt;
+    const id = {};
+    opening.value = { id, route, shown: false };
     contextId.value = null;
-    const active = () => opening.value === attempt;
+    const active = () => opening.value?.id === id;
+    const reveal = () => {
+      if (active()) opening.value = { id, route, shown: true };
+    };
     void import('../../utils/remoteWorkspaceOpen').then(({ openRemoteInPlace }) => {
-      if (active()) return openRemoteInPlace(route, active);
+      if (active()) return openRemoteInPlace(route, active, reveal);
     }).then(async (mismatch) => {
       if (!active() || !mismatch) return;
       const { showWorkspaceClientMismatch } = await import('../shared/WorkspaceClientMismatchDialog');
@@ -509,6 +514,7 @@ export function WorkspacesMenuRow({ onClose }: { onClose: () => void }) {
             remoteError: remote.value.status === 'failed' ? remote.value.error : null,
             order: order.value,
             openingRoute: opening.value?.route,
+            openingShown: opening.value?.shown,
             onOpenRemote,
           })}
         </LoadingFade>

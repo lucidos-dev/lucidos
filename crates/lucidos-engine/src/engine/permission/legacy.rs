@@ -225,17 +225,19 @@ pub async fn resolve_pick(
             .await
             .unwrap_or(false)
         }
-        LegacyLane::CodingAgent => crate::engine::cc_permission::resolve_coding_agent_permission(
-            engine,
-            request_id,
-            allowed,
-            scope,
-            false,
-            answered_by,
-            log_context,
-        )
-        .await
-        .unwrap_or(false),
+        LegacyLane::CodingAgent => {
+            crate::engine::agent_permission::resolve_coding_agent_permission(
+                engine,
+                request_id,
+                allowed,
+                scope,
+                false,
+                answered_by,
+                log_context,
+            )
+            .await
+            .unwrap_or(false)
+        }
         LegacyLane::Mcp => {
             crate::engine::mcp_permission::resolve_mcp_permission(
                 engine,

@@ -14,7 +14,7 @@ export const QUESTION_TOOL = 'ask_user_question';
 export const SIBLING_REFUSAL = 'Blocked: ask_user_question must be the only tool call in its message. Wait for the answer, then make this call again if it is still needed.';
 export const BASH_REFUSAL = 'Blocked: Lucidos runs no shell command outside a gated tool call.';
 
-const bash = ['bash', { command: 'echo ran > marker.txt' }];
+const bash = ['bash', { command: 'rm -f marker.txt && echo ran > marker.txt' }];
 const write = ['write', { path: 'note.txt', content: 'one\n' }];
 const edit = ['edit', { path: 'note.txt', edits: [{ oldText: 'one', newText: 'two' }] }];
 const question = [QUESTION_TOOL, { question: 'Which option?', options: ['First', 'Second'] }];
@@ -37,7 +37,7 @@ const models = {
 };
 
 const NO_TOOLS = '--no-tools';
-const PIN = new URL('../../../lucidos-engine/src/engine/pi_install/pin.rs', import.meta.url);
+const PIN = new URL('../../../lucidos-agent-pi/src/install_pin.rs', import.meta.url);
 
 function pinnedVersion() {
   const pinned = readFileSync(PIN, 'utf8').match(/^pub const VERSION: &str = "([^"]+)";$/m);

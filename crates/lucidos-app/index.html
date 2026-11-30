@@ -625,10 +625,20 @@
       }
       .boot-splash-status.boot-splash-status-shown { opacity: 1; }
       .notification-navigation-cover { pointer-events: auto; }
-      .notification-navigation-cover::before { background: var(--bg-primary); }
-      .notification-navigation-cover .boot-splash-status {
+      .notification-navigation-cover::before { background: var(--scrim); }
+      .notification-progress-chip {
+        padding: 8px 16px;
+        border-radius: var(--radius-control, 8px);
+        background: color-mix(in srgb, var(--bg-primary) 78%, transparent);
         color: var(--text-primary);
-        transition: none;
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        font-family: var(--font-ui, inherit);
+        font-size: var(--font-size-md, 15px);
+        line-height: 1.4;
+      }
+      .notification-progress-chip .notification-progress-status {
+        display: inline-block;
       }
       /* The notification status can paint before the application CSS loads. */
       @keyframes notification-progress-shimmer {
@@ -923,7 +933,7 @@
         if (splash) {
           var status = splash.querySelector('.boot-splash-status');
           if (status && d.hasAttribute('data-boot-notification')) {
-            status.textContent = 'Opening notification…';
+            status.textContent = 'Opening notification';
             status.classList.add('notification-progress-status');
           } else if (status) {
             status.textContent = '';

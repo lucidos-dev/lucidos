@@ -7,7 +7,7 @@
 # Do NOT restate the ceiling or the expected file list anywhere else, reference
 # this file.
 #
-# WHY A GATE AND NOT A NORM. `CLAUDE.md` went from 19,417 chars on 2026-06-15 to
+# WHY A GATE AND NOT A NORM. `AGENTS.md` went from 19,417 chars on 2026-06-15 to
 # 38,355 on 2026-08-06: +98% in seven weeks, close to linear. Everyone appends,
 # nobody deletes, and the documented "keep it under 200 lines" guidance does not
 # bite here because this repo writes long paragraphs: 151 lines currently carry
@@ -37,7 +37,7 @@
 #      not see it, because a scoped rule is not resident.
 #
 # Deliberately NOT counted in the total: path-scoped rules (arm 3 bounds each
-# one), skill bodies (they load on invocation), and nested CLAUDE.md files
+# one), skill bodies (they load on invocation), and nested AGENTS.md files
 # (this repo has none; if one appears, the membership arm reports it).
 #
 # The engine system prompt is the OTHER unconditional surface, and it is gated
@@ -61,20 +61,20 @@ CONTEXT_BUDGET_CEILING=51150
 # comfortably under the ceiling. Adding a name here is the deliberate act of
 # saying "this must be in front of the agent before it touches any file".
 #
-# `CLAUDE.md` plus rules that genuinely cannot be gated on a path:
+# `AGENTS.md` plus rules that genuinely cannot be gated on a path:
 # safety rules and rules that govern prose and chat replies as well as code.
-# Each rule states why it always loads; see `.claude/rules/`.
+# Each rule states why it always loads; see `.agents/rules/`.
 # shellcheck disable=SC2034 # read by scripts/check-context-budget.sh, which sources this file
 CONTEXT_BUDGET_EXPECTED_ALWAYS=(
-    "CLAUDE.md"
-    ".claude/rules/build-for-users.md"
-    ".claude/rules/glossary.md"
-    ".claude/rules/em-dashes.md"
-    ".claude/rules/no-private-data.md"
-    ".claude/rules/philosophy.md"
-    ".claude/rules/prose.md"
-    ".claude/rules/temporary-measures.md"
-    ".claude/rules/one-definition-per-value.md"
+    "AGENTS.md"
+    ".agents/rules/build-for-users.md"
+    ".agents/rules/glossary.md"
+    ".agents/rules/em-dashes.md"
+    ".agents/rules/no-private-data.md"
+    ".agents/rules/philosophy.md"
+    ".agents/rules/prose.md"
+    ".agents/rules/temporary-measures.md"
+    ".agents/rules/one-definition-per-value.md"
 )
 
 # Byte ceiling for ONE path-scoped rule. A RATCHET, like the one above: lowering
@@ -88,7 +88,7 @@ CONTEXT_BUDGET_SCOPED_CEILING=16000
 # stale entry, so the list can only shorten.
 # shellcheck disable=SC2034 # read by scripts/check-context-budget.sh, which sources this file
 CONTEXT_BUDGET_SCOPED_EXCEPTIONS=(
-    ".claude/rules/front-door.md:31677"
+    ".agents/rules/front-door.md:31677"
 )
 
 # Printed verbatim by the gate so the fix is always spelled the same way.
@@ -195,15 +195,15 @@ _context_budget_scan_rules() {
 
     # Pathspecs are a directory and a filename, with the `.md` filter applied
     # here: git's wildmatch treats `*` inconsistently across versions for a
-    # nested `.claude/rules/**/*.md`, and rules are discovered recursively.
-    git -C "$root" ls-files 'CLAUDE.md' '.claude/rules/' 2>/dev/null | {
+    # nested `.agents/rules/**/*.md`, and rules are discovered recursively.
+    git -C "$root" ls-files 'AGENTS.md' '.agents/rules/' 2>/dev/null | {
         while IFS= read -r file; do
             case "$file" in
                 *.md) ;;
                 *) continue ;;
             esac
-            # CLAUDE.md has no frontmatter contract; it is always resident.
-            if [ "$file" = "CLAUDE.md" ] || context_budget_is_always_loaded "$root/$file"; then
+            # AGENTS.md has no frontmatter contract; it is always resident.
+            if [ "$file" = "AGENTS.md" ] || context_budget_is_always_loaded "$root/$file"; then
                 loaded=always
             else
                 loaded=scoped

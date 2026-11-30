@@ -317,8 +317,9 @@ const SLASH_COMMANDS_RULE: &str = "\n\n\
     SLASH COMMANDS: Prompts here may tell you to run a slash command such as `/harden`. That \
     is Claude Code skill syntax; you have no slash-command runtime — each one is a repo-owned \
     playbook file you execute by reading it and following its steps: `/harden` = \
-    `.claude/commands/harden.md`, `/code-review` = `.claude/skills/code-review/SKILL.md` (the \
-    general shape: `.claude/commands/<name>.md` or `.claude/skills/<name>/SKILL.md`). Running \
+    `.claude/commands/harden.md`, `/code-review` = `.claude/skills/code-review/SKILL.md` (check \
+    `.agents/commands/<name>.md` or `.agents/skills/<name>/SKILL.md`, then \
+    `.claude/commands/<name>.md` or `.claude/skills/<name>/SKILL.md`). Running \
     `/harden` to completion is what records the hardened marker (the playbook uses the \
     `lucidos hardened` CLI; check state with `lucidos hardened query`) — never claim hardening \
     is done while that marker is missing. Skip a playbook step \
@@ -390,14 +391,17 @@ macro_rules! tool_question_rule {
 const CODEX_ASK_USER_QUESTION_RULE: &str =
     tool_question_rule!("`ask_user_question` tool (on the `lucidos` MCP server)");
 
-const PI_ASK_USER_QUESTION_RULE: &str = tool_question_rule!("`ask_user_question` tool");
+const BACKEND_QUESTION_RULE_TEMPLATE: &str = tool_question_rule!("{question_tool}");
 
-const PI_TOOLS_RULE: &str = "\n\n\
-    PI TOOLS: Your tools are `read`, `bash`, `edit`, `write` and `ask_user_question`. Lucidos \
-    checks every tool call before it runs, and a refused call returns the reason as its \
-    result. Never repeat a refused call unchanged: change the call, or ask the user. You have \
-    no sub-agents and no web search tool. Where a rule here names a Claude Code tool, use \
-    yours: `Read` is `read`, `Bash` is `bash`, `Edit` is `edit` and `Write` is `write`.";
+#[cfg(test)]
+#[path = "../../../../lucidos-agent-pi/src/prompt.rs"]
+mod test_prompt_rules;
+
+#[cfg(test)]
+fn pi_ask_user_question_rule() -> String {
+    BACKEND_QUESTION_RULE_TEMPLATE
+        .replace("{question_tool}", test_prompt_rules::RULES.question_tool)
+}
 
 const NOTES_REACH_USER_SENTENCE: &str = notes_reach_user_sentence!();
 
@@ -422,9 +426,9 @@ const REASONING_NOT_VISIBLE_RULE: &str = concat!(
 
 pub(crate) fn with_notes_visibility(
     prompt: String,
-    notes: crate::runtime::claude_code_notes::NotesVisibility,
+    notes: crate::runtime::NotesVisibility,
 ) -> String {
-    use crate::runtime::claude_code_notes::NotesVisibility;
+    use crate::runtime::NotesVisibility;
     match notes {
         NotesVisibility::Shown => prompt,
         NotesVisibility::Hidden => prompt.replace(NOTES_REACH_USER_SENTENCE, NOTES_HIDDEN_SENTENCE),
@@ -692,14 +696,10 @@ impl SessionContext {
     }
 }
 
-pub(super) fn prompt_cache_section(
-    repo_ttl: CacheTtl,
-    coding_agent: crate::runtime::CodingAgent,
-) -> String {
-    let lifetime = match coding_agent {
-        crate::runtime::CodingAgent::ClaudeCode => repo_ttl.lifetime(),
-        crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => None,
-    };
+pub(super) fn prompt_cache_section(repo_ttl: CacheTtl, supports_cache_keep_alive: bool) -> String {
+    let lifetime = supports_cache_keep_alive
+        .then(|| repo_ttl.lifetime())
+        .flatten();
     match lifetime {
         Some(lifetime) => format!(
             "PROMPT CACHE: Your prompt cache lives {}. Keep every blocking call, subagents \
@@ -727,7 +727,8 @@ fn branch_section(branch: &str, base_ref: Option<&str>) -> String {
 
 pub(super) struct SpawnPromptInputs<'a> {
     pub(super) flavor: String,
-    pub(super) coding_agent: crate::runtime::CodingAgent,
+    pub(super) capabilities: crate::runtime::AgentCapabilities,
+    pub(super) extra_rules: Option<crate::runtime::agent_driver::AgentPromptRules>,
     pub(super) workspace_sections: &'a [&'a str],
     pub(super) branch: &'a str,
     pub(super) base_ref: Option<&'a str>,
@@ -738,7 +739,11 @@ pub(super) struct SpawnPromptInputs<'a> {
 }
 
 pub(super) fn spawn_prompts(inputs: SpawnPromptInputs<'_>) -> (String, SessionContext) {
-    let mut system_prompt = append_backend_rules(inputs.flavor, inputs.coding_agent);
+    let mut system_prompt = append_backend_rules_for_capabilities(
+        inputs.flavor,
+        inputs.capabilities,
+        inputs.extra_rules,
+    );
     for section in inputs.workspace_sections {
         system_prompt.push_str(section);
     }
@@ -750,28 +755,18 @@ pub(super) fn spawn_prompts(inputs: SpawnPromptInputs<'_>) -> (String, SessionCo
         inputs.branch,
     ));
     context.push(inputs.sub_thread_section);
-    context.push(&prompt_cache_section(inputs.cache_ttl, inputs.coding_agent));
+    context.push(&prompt_cache_section(
+        inputs.cache_ttl,
+        inputs.capabilities.supports_cache_keep_alive,
+    ));
     (system_prompt, context)
 }
 
-/// INVARIANT: Append backend-specific rules — plus the backend-independent
-/// [`REASONING_NOT_VISIBLE_RULE`], which rides every prompt here — to a finished
-/// system prompt — the single
-/// point where the coding-agent backends diverge. Claude Code prompts gain
-/// [`PERMISSION_CONFIG_RULE`] (the `--allowedTools` / standing grants
-/// mechanics are CC-only); Codex prompts replace [`ASK_USER_QUESTION_RULE`]
-/// with [`CODEX_ASK_USER_QUESTION_RULE`] and append [`codex_exec_question_rule`]
-/// and [`CODEX_CLI_RULE`]. Pi prompts take [`PI_ASK_USER_QUESTION_RULE`] and
-/// [`PI_TOOLS_RULE`], and find the CLI through the lucidos-cli skill. Each
-/// backend gets ONLY its own section: the CC permission-config rule would be
-/// misleading noise on a Codex session, which surfaces permissions through its
-/// sandbox + approval-policy model (approval cards raised by the app-server),
-/// not `--allowedTools`.
-/// Called from [`spawn_prompts`] with the backend `run_direct_agent` already
-/// resolved. Do NOT re-query `thread_summaries` here.
-pub(super) fn append_backend_rules(
+/// Append shared permission guidance and any rules supplied by the driver.
+pub(super) fn append_backend_rules_for_capabilities(
     prompt: String,
-    coding_agent: crate::runtime::CodingAgent,
+    capabilities: crate::runtime::AgentCapabilities,
+    extra_rules: Option<crate::runtime::agent_driver::AgentPromptRules>,
 ) -> String {
     let prompt = format!(
         "{prompt}{REASONING_NOT_VISIBLE_RULE}{SHOWING_AN_IMAGE_RULE}\
@@ -781,13 +776,18 @@ pub(super) fn append_backend_rules(
          {SUCCESSOR_SESSION_RULE}{CHECKPOINT_AND_PAUSE_RULE}",
         user_facing_links = crate::engine::user_facing_links::USER_FACING_LINKS
     );
-    match coding_agent {
-        crate::runtime::CodingAgent::ClaudeCode => format!("{prompt}{PERMISSION_CONFIG_RULE}"),
-        crate::runtime::CodingAgent::Pi => {
-            let prompt = prompt.replace(ASK_USER_QUESTION_RULE, PI_ASK_USER_QUESTION_RULE);
-            format!("{prompt}{PI_TOOLS_RULE}{SLASH_COMMANDS_RULE}")
+    if let Some(rules) = extra_rules {
+        let question =
+            BACKEND_QUESTION_RULE_TEMPLATE.replace("{question_tool}", rules.question_tool);
+        let prompt = prompt.replace(ASK_USER_QUESTION_RULE, &question);
+        return format!("{prompt}{}{SLASH_COMMANDS_RULE}", rules.extra);
+    }
+    match capabilities.permission_model {
+        crate::runtime::PermissionModel::HookAndFlags => {
+            format!("{prompt}{PERMISSION_CONFIG_RULE}")
         }
-        crate::runtime::CodingAgent::Codex => {
+        crate::runtime::PermissionModel::GateExtension => prompt,
+        crate::runtime::PermissionModel::SandboxApproval => {
             let prompt = prompt.replace(ASK_USER_QUESTION_RULE, CODEX_ASK_USER_QUESTION_RULE);
             let exec_question_rule = codex_exec_question_rule();
             format!("{prompt}{exec_question_rule}{CODEX_CLI_RULE}{SLASH_COMMANDS_RULE}")
@@ -795,8 +795,23 @@ pub(super) fn append_backend_rules(
     }
 }
 
+#[cfg(test)]
+pub(super) fn append_backend_rules(
+    prompt: String,
+    coding_agent: crate::runtime::CodingAgent,
+) -> String {
+    let capabilities = crate::runtime::AgentRegistry::test_builtin()
+        .capabilities(&coding_agent.agent_id())
+        .unwrap_or_default();
+    append_backend_rules_for_capabilities(
+        prompt,
+        capabilities,
+        (coding_agent == crate::runtime::CodingAgent::Pi).then_some(test_prompt_rules::RULES),
+    )
+}
+
 fn codex_exec_question_rule() -> String {
-    let wait_ms = crate::engine::cc_settings::USER_ANSWER_WAIT_SECS * 1000;
+    let wait_ms = crate::runtime::USER_ANSWER_WAIT_SECS * 1000;
     format!(
         "\n\nASKING FROM EXEC: when an `exec` cell calls `ask_user_question`, make its first line \
          `// @exec: {{\"yield_time_ms\": {wait_ms}}}`, so it blocks until the user answers. \
@@ -1148,7 +1163,7 @@ mod tests {
 
     #[test]
     fn only_codex_learns_to_hold_a_question_cell_open() {
-        let wait_ms = crate::engine::cc_settings::USER_ANSWER_WAIT_SECS * 1000;
+        let wait_ms = crate::runtime::USER_ANSWER_WAIT_SECS * 1000;
         let pragma = format!("// @exec: {{\"yield_time_ms\": {wait_ms}}}");
         let codex = append_backend_rules(String::new(), crate::runtime::CodingAgent::Codex);
         let claude = append_backend_rules(String::new(), crate::runtime::CodingAgent::ClaudeCode);
@@ -1161,8 +1176,8 @@ mod tests {
         use crate::runtime::CodingAgent::{ClaudeCode, Codex, Pi};
         let base = worktree_system_prompt("dev");
         let pi = append_backend_rules(base.clone(), Pi);
-        assert!(pi.contains(PI_ASK_USER_QUESTION_RULE));
-        assert!(pi.contains(PI_TOOLS_RULE));
+        assert!(pi.contains(&pi_ask_user_question_rule()));
+        assert!(pi.contains(test_prompt_rules::PI_TOOLS_RULE));
         assert!(pi.contains(SLASH_COMMANDS_RULE));
         assert!(
             !pi.contains(ASK_USER_QUESTION_RULE),
@@ -1173,10 +1188,11 @@ mod tests {
         assert!(!pi.contains(CODEX_CLI_RULE));
         assert!(!pi.contains("@exec"));
         for other in [ClaudeCode, Codex] {
-            assert!(!append_backend_rules(base.clone(), other).contains(PI_TOOLS_RULE));
+            assert!(!append_backend_rules(base.clone(), other)
+                .contains(test_prompt_rules::PI_TOOLS_RULE));
         }
         assert_eq!(
-            PI_ASK_USER_QUESTION_RULE.replacen(
+            pi_ask_user_question_rule().replacen(
                 "`ask_user_question` tool",
                 "`ask_user_question` tool (on the `lucidos` MCP server)",
                 1
@@ -1190,8 +1206,6 @@ mod tests {
     fn the_read_decision_command_is_allowed_without_a_card() {
         assert!(READ_DECISION_RULE.contains("`lucidos request-read yes|no`"));
         assert!(READ_DECISION_RULE.contains("No if you only point at an open card in this"));
-        assert!(crate::engine::claude_code::ENGINE_ALLOWED_TOOLS
-            .contains(&"Bash(lucidos request-read:*)"));
     }
 
     #[test]
@@ -1346,12 +1360,16 @@ mod tests {
     #[test]
     fn two_sessions_in_one_workspace_share_the_appended_prompt() {
         let workspace_sections = ["\n\nLITERACY", "\n\nMEMORY", "\n\nWIDGETS"];
+        let registry = crate::runtime::AgentRegistry::test_builtin();
         for (flavor, base) in all_prompt_flavors() {
             for (agent, label) in all_backends() {
+                let capabilities = registry.capabilities(&agent.agent_id()).unwrap_or_default();
                 let session = |branch, base_ref, sub_thread_section, cache_ttl| {
                     spawn_prompts(SpawnPromptInputs {
                         flavor: base.clone(),
-                        coding_agent: agent,
+                        capabilities,
+                        extra_rules: (agent == crate::runtime::CodingAgent::Pi)
+                            .then_some(test_prompt_rules::RULES),
                         workspace_sections: &workspace_sections,
                         branch,
                         base_ref,
@@ -1399,10 +1417,9 @@ mod tests {
 
     #[test]
     fn the_cache_section_states_a_known_lifetime() {
-        use crate::runtime::CodingAgent::ClaudeCode;
         for lifetime in CacheLifetime::ALL {
             for ttl in [CacheTtl::Reported(lifetime), CacheTtl::Requested(lifetime)] {
-                let section = prompt_cache_section(ttl, ClaudeCode);
+                let section = prompt_cache_section(ttl, true);
                 assert!(
                     section.contains(&format!("lives {}.", lifetime.lifetime_words())),
                     "{ttl:?}: {section}"
@@ -1417,20 +1434,19 @@ mod tests {
 
     #[test]
     fn the_cache_section_states_an_unknown_lifetime() {
-        use crate::runtime::CodingAgent::{ClaudeCode, Codex};
         let one_hour = CacheTtl::Reported(CacheLifetime::OneHour);
-        for (ttl, agent) in [
-            (CacheTtl::Unknown, ClaudeCode),
-            (CacheTtl::Unknown, Codex),
-            (one_hour, Codex),
+        for (ttl, supports_keep_alive) in [
+            (CacheTtl::Unknown, true),
+            (CacheTtl::Unknown, false),
+            (one_hour, false),
         ] {
-            let section = prompt_cache_section(ttl, agent);
+            let section = prompt_cache_section(ttl, supports_keep_alive);
             assert_eq!(
                 section,
                 "PROMPT CACHE: Lucidos does not know how long your prompt cache lives. Keep \
                  every blocking call, subagents included, under 4 minutes: that fits the \
                  shortest lifetime a provider documents.",
-                "{ttl:?}/{agent:?}"
+                "{ttl:?}/{supports_keep_alive}"
             );
         }
     }
@@ -2217,7 +2233,7 @@ mod tests {
 
     #[test]
     fn a_hidden_notes_session_reads_the_hard_rule_in_place_of_the_note_sentence() {
-        use crate::runtime::claude_code_notes::NotesVisibility::{Hidden, Shown};
+        use crate::runtime::NotesVisibility::{Hidden, Shown};
         for (label, base) in all_prompt_flavors() {
             let built = append_backend_rules(base, crate::runtime::CodingAgent::ClaudeCode);
             let hidden = with_notes_visibility(built.clone(), Hidden);
@@ -2974,7 +2990,7 @@ mod tests {
         for rule in [
             ASK_USER_QUESTION_RULE,
             CODEX_ASK_USER_QUESTION_RULE,
-            PI_ASK_USER_QUESTION_RULE,
+            pi_ask_user_question_rule().as_str(),
         ] {
             assert!(
                 !rule.contains("fresh session"),

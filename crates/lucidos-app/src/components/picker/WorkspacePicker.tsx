@@ -306,7 +306,7 @@ export function WorkspacePicker() {
   const remoteAsk = useRef<((fresh?: boolean) => Promise<void>) | null>(null);
   const ticksSinceRemoteAsk = useRef(0);
   const busy = useSignal(false);
-  const openingRemote = useSignal<string | null>(null);
+  const openingRemote = useSignal<{ id: object; route: string; shown: boolean } | null>(null);
   const warmedRemotes = useRef(false);
   const skeletonRowsRef = useRef<number | undefined>(undefined);
   const footerMode = useSignal<FooterMode>('none');
@@ -1046,12 +1046,17 @@ export function WorkspacePicker() {
         });
         return;
       }
-      openingRemote.value = key;
+      const id = {};
+      openingRemote.value = { id, route: key, shown: false };
       menuOpenId.value = null;
+      const active = () => openingRemote.value?.id === id;
+      const reveal = () => {
+        if (active()) openingRemote.value = { id, route: key, shown: true };
+      };
       void withBusy(async () => {
         try {
-          const mismatch = await openRemoteInPlace(key, () => openingRemote.value === key);
-          if (!mismatch || openingRemote.value !== key) return;
+          const mismatch = await openRemoteInPlace(key, active, reveal);
+          if (!mismatch || !active()) return;
           openingRemote.value = null;
           void showWorkspaceClientMismatch(mismatch).catch((e: unknown) => {
             error.value = errorDetail(e);
@@ -1067,7 +1072,8 @@ export function WorkspacePicker() {
         view={view}
         workspace={w}
         startsFirst={startsFirst}
-        opening={openingRemote.value === key}
+        opening={openingRemote.value?.route === key}
+        showOpening={openingRemote.value?.route === key && openingRemote.value.shown}
         onOpen={(_route, mode) => openRemote(mode)}
         onContextMenu={(e) => openRowMenu(e, key)}
         actions={(

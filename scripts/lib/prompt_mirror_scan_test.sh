@@ -4,13 +4,13 @@
 #
 # Hermetic. Every CLI case runs against a throwaway git repo holding a COPY of
 # the script and its library, with fixture files at the two real paths. Nothing
-# reads the real tree, so no outcome moves when CLAUDE.md or prompts.rs is
+# reads the real tree, so no outcome moves when AGENTS.md or prompts.rs is
 # reworded. The one exception is the last case, which deliberately asserts the
 # real tree passes its own gate.
 #
 # The cases that matter are the two fail arms, one per surface, because the
 # whole point of the gate is that neither half can vanish quietly. The
-# CLAUDE.md-only arm is the one no `cargo test` would ever reach.
+# AGENTS.md-only arm is the one no `cargo test` would ever reach.
 #
 # The split-line case is not padding: in prompts.rs the prohibition is a Rust
 # string literal broken across continuation lines, so "NEVER use" and "pkill"
@@ -136,7 +136,7 @@ const PROCESS_SAFETY: &str = "NEVER use \
     `pkill -f lucidos-engine`, `killall lucidos-engine`, or any broad kill.";
 '
 # shellcheck disable=SC2016 # fixture prose: the backticks are literal markdown, not command substitution
-GOOD_CLAUDE='# CLAUDE.md
+GOOD_CLAUDE='# AGENTS.md
 
 - **Never kill broadly.** NEVER use `pkill`, `killall`, or a broad kill on
   `lucidos-engine` (ADR 0025).
@@ -147,7 +147,7 @@ make_tree() {
     local dir="$1" engine="$2" claude="$3"
     mkdir -p "$dir/$(dirname "$ENGINE_PATH")"
     [ "$engine" = "SKIP" ] || printf '%s' "$engine" >"$dir/$ENGINE_PATH"
-    [ "$claude" = "SKIP" ] || printf '%s' "$claude" >"$dir/CLAUDE.md"
+    [ "$claude" = "SKIP" ] || printf '%s' "$claude" >"$dir/AGENTS.md"
 }
 
 # scan_case <name> <expected verdict line, tab-joined> <engine> <claude>
@@ -165,17 +165,17 @@ scan_case() {
     fi
 }
 
-scan_case "both-halves-present" "ok\t$ENGINE_PATH\nok\tCLAUDE.md" \
+scan_case "both-halves-present" "ok\t$ENGINE_PATH\nok\tAGENTS.md" \
     "$GOOD_ENGINE" "$GOOD_CLAUDE"
-scan_case "claude-half-deleted" "ok\t$ENGINE_PATH\ntokens\tCLAUDE.md\tpkill,killall,lucidos-engine" \
-    "$GOOD_ENGINE" '# CLAUDE.md
+scan_case "claude-half-deleted" "ok\t$ENGINE_PATH\ntokens\tAGENTS.md\tpkill,killall,lucidos-engine" \
+    "$GOOD_ENGINE" '# AGENTS.md
 
 Nothing about process safety at all.
 '
-scan_case "claude-file-missing" "ok\t$ENGINE_PATH\nabsent\tCLAUDE.md" \
+scan_case "claude-file-missing" "ok\t$ENGINE_PATH\nabsent\tAGENTS.md" \
     "$GOOD_ENGINE" "SKIP"
 # shellcheck disable=SC2016 # fixture prose: the backticks are literal, mirroring how the real rule is written
-scan_case "engine-half-softened" "phrase\t$ENGINE_PATH\nok\tCLAUDE.md" \
+scan_case "engine-half-softened" "phrase\t$ENGINE_PATH\nok\tAGENTS.md" \
     'const NOTE: &str = "You can stop things with `pkill -f lucidos-engine` or `killall`.";
 ' "$GOOD_CLAUDE"
 
@@ -224,22 +224,22 @@ else
     fail "both halves present exited $CLI_RC: $CLI_OUT"
 fi
 
-# 2. The CLAUDE.md half deleted. THE case that motivates a shell gate: a
+# 2. The AGENTS.md half deleted. THE case that motivates a shell gate: a
 #    docs-only edit, which never runs cargo test.
 R="$TMP/cli-no-claude"
-make_repo "$R" "$GOOD_ENGINE" '# CLAUDE.md
+make_repo "$R" "$GOOD_ENGINE" '# AGENTS.md
 
 Someone deduplicated a little too enthusiastically.
 '
 run_cli "$R"
 if [ "$CLI_RC" -ne 0 ]; then
-    pass "missing CLAUDE.md half is blocked"
+    pass "missing AGENTS.md half is blocked"
 else
-    fail "missing CLAUDE.md half passed: $CLI_OUT"
+    fail "missing AGENTS.md half passed: $CLI_OUT"
 fi
 case "$CLI_OUT" in
-    *"CLAUDE.md"*) pass "the message names the surface that lost it" ;;
-    *) fail "the message does not name CLAUDE.md: $CLI_OUT" ;;
+    *"AGENTS.md"*) pass "the message names the surface that lost it" ;;
+    *) fail "the message does not name AGENTS.md: $CLI_OUT" ;;
 esac
 
 # 3. The engine half deleted.

@@ -997,6 +997,16 @@ fn files_require_restart_for_the_gateway_bundled_app_document() {
     ]));
 }
 
+#[test]
+fn files_require_restart_for_the_engine_bundled_lucidos_cli_skill() {
+    assert!(files_require_restart(&[
+        ".agents/skills/lucidos-cli/SKILL.md".into()
+    ]));
+    assert!(!files_require_restart(&[
+        ".agents/skills/bugfix/SKILL.md".into()
+    ]));
+}
+
 #[tokio::test]
 async fn worktree_add_creates_branch_without_upstream_tracking() {
     let (_tmp, repo) = make_test_repo().await;
@@ -1242,10 +1252,27 @@ mod guard_tests {
                     }
                     let source = std::fs::read_to_string(&path).unwrap();
                     for literal in include.captures_iter(&production_source(&source)) {
-                        let target = path.parent().unwrap().join(&literal[1]);
-                        let target = target.canonicalize().unwrap_or_else(|e| {
-                            panic!("{} embeds {target:?}: {e}", path.display())
-                        });
+                        let raw = path.parent().unwrap().join(&literal[1]);
+                        let mut lexical = std::path::PathBuf::new();
+                        for comp in raw.components() {
+                            match comp {
+                                std::path::Component::CurDir => {}
+                                std::path::Component::ParentDir => {
+                                    lexical.pop();
+                                }
+                                other => lexical.push(other),
+                            }
+                        }
+                        let target = raw
+                            .canonicalize()
+                            .unwrap_or_else(|e| panic!("{} embeds {raw:?}: {e}", path.display()));
+                        assert_eq!(
+                            lexical,
+                            target,
+                            "{} embeds {} via a symlink; point at the canonical path instead",
+                            path.display(),
+                            &literal[1]
+                        );
                         let relative = target.strip_prefix(&root).unwrap();
                         embedded.push(relative.to_string_lossy().replace('\\', "/"));
                     }

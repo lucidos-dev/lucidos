@@ -227,11 +227,44 @@ export async function hideDashboardRail(page: Page): Promise<void> {
   }, DASHBOARD_RAIL_SHOWN_KEY);
 }
 
+declare global {
+  interface Window {
+    deliverStreamFrame?: (frame: unknown) => void;
+  }
+}
+
+export async function tapEventStream(page: Page, dropFrameTypes: string[]): Promise<void> {
+  await page.addInitScript((dropped) => {
+    Object.defineProperty(window, 'SharedWorker', { value: undefined });
+    window.EventSource = class extends EventSource {
+      constructor(url: string | URL, options?: EventSourceInit) {
+        super(url, options);
+        if (!new URL(url, location.href).pathname.endsWith('/api/v1/events')) return;
+        let handler: ((event: MessageEvent) => void) | null = null;
+        Object.defineProperty(this, 'onmessage', {
+          get: () => handler,
+          set: (next: ((event: MessageEvent) => void) | null) => {
+            handler = next && ((event) => {
+              if (dropped.includes(JSON.parse(event.data as string).type)) return;
+              next(event);
+            });
+          },
+        });
+        window.deliverStreamFrame = (frame) => this.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify(frame),
+        }));
+        this.addEventListener('message', (event) => handler?.(event as MessageEvent));
+      }
+    };
+  }, dropFrameTypes);
+}
+
 export async function mockChangesState(
   page: Page,
   state: unknown,
   opts: { changesDelayMs?: number } = {},
 ): Promise<{ reads: () => number }> {
+  await tapEventStream(page, ['ChangesUpdated']);
   let reads = 0;
   await page.route('**/api/v1/changes*', async (route) => {
     reads++;

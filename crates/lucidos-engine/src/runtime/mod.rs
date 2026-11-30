@@ -6,18 +6,16 @@ pub mod agent_registry;
 pub mod agent_run_marker;
 pub mod agent_runtime;
 pub mod agent_sign_in;
+pub mod binary_probe;
 pub use crate::core::agent_sandbox;
 pub use crate::engine::thread_events::billing_provider;
 pub mod browser_state;
-pub use crate::llm::cc_model_discovery;
 pub mod chat_ladder;
 mod chat_ladder_policy;
-pub use lucidos_core::runtime::claude_code_notes;
 pub(crate) mod compile_mode;
 pub mod intelligence_ladder;
 mod intelligence_ladder_policy;
 pub mod lucidos_cli;
-pub mod pi_session_keys;
 pub mod pty;
 pub mod spawn_env;
 #[cfg(any(test, feature = "test-support"))]
@@ -37,8 +35,7 @@ pub use agent_backend::StubAgentBackend;
 pub use agent_backend::{AgentBackend, BrowserBackend, CodingAgentContext, PythonBackend};
 pub use agent_commands::{
     cc_command_definitions, codex_command_definitions, normalize_cc_model_id,
-    pi_command_definitions, reconcile_cc_model, resolve_pi_wire_family, substituted_cc_model,
-    CcSettingsScope,
+    pi_command_definitions, reconcile_cc_model, substituted_cc_model, CcSettingsScope,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use agent_driver::StubAgentDriver;
@@ -49,12 +46,15 @@ pub use agent_runtime::{
     AgentRuntime, CodingAgent, ControlRequest, InputWithdrawal, RunningAgent, SessionContextBlock,
     SessionCopyAsk, SessionCopyReply, SpawnArgs, WithdrawRequest, CC_MCP_ASK_USER_QUESTION_TOOL,
     CC_NATIVE_ASK_USER_QUESTION_TOOL, CC_PERMISSION_PROMPT_TOOL, CODEX_ASK_USER_QUESTION_TOOL,
-    UNREQUESTED_INTERRUPT_ERROR,
+    UNREQUESTED_INTERRUPT_ERROR, USER_ANSWER_WAIT_SECS,
+};
+pub use binary_probe::{
+    detect_agent_binary_with_version, probe_agent_version, probe_agent_version_command,
 };
 pub use browser_state::{BrowserLogins, HeadlessBlocklist};
 pub use lucidos_core::runtime::GROUP_TEARDOWN_GRACE;
 pub use lucidos_core::runtime::{
-    AgentCapabilities, AgentId, McpSignInTrigger, PermissionModel, SignInKind,
+    AgentCapabilities, AgentId, McpSignInTrigger, NotesVisibility, PermissionModel, SignInKind,
 };
 
 pub mod claude_code {
@@ -162,82 +162,17 @@ pub fn is_packaged() -> bool {
     std::env::var_os("LUCIDOS_PACKAGED").is_some_and(|v| v == "1")
 }
 
-/// INVARIANT: Effective resolution of a coding agent's CLI binary — the payload of
-/// `GET /api/v1/coding-agents/binaries` (Settings → Coding Agents). Live
-/// detection, recomputed per request: only an explicit user override is ever
-/// persisted (the `coding_agent_*_path` preference), so a Homebrew upgrade or
-/// installer move self-heals instead of leaving a stale stored path.
-pub async fn installed_coding_agents(
-    pool: &sqlx::PgPool,
-    routes: &intelligence_ladder::ModelRoutes,
-) -> Vec<CodingAgent> {
-    let mut installed = Vec::new();
-    for agent in CodingAgent::ALL {
-        if coding_agent_is_installed_and_usable(pool, agent, routes).await {
-            installed.push(agent);
-        }
-    }
-    installed
-}
-
-pub async fn coding_agent_is_installed_and_usable(
-    pool: &sqlx::PgPool,
-    agent: CodingAgent,
-    routes: &intelligence_ladder::ModelRoutes,
-) -> bool {
-    let path = match agent {
-        CodingAgent::ClaudeCode => {
-            crate::core::prefs::CODING_AGENT_CLAUDE_PATH
-                .read(pool)
-                .await
-        }
-        CodingAgent::Codex => crate::core::prefs::CODING_AGENT_CODEX_PATH.read(pool).await,
-        CodingAgent::Pi => {
-            let Ok(path) = crate::core::prefs::CODING_AGENT_PI_PATH
-                .try_read(pool)
-                .await
-            else {
-                return false;
-            };
-            return match crate::engine::pi_install::managed::root() {
-                Ok(root) => {
-                    crate::engine::pi_install::managed::usable(&root, path.as_deref(), routes).await
-                }
-                Err(_) => false,
-            };
-        }
-    };
-    detect_agent_binary(agent, path.as_deref()).valid
-}
-
 pub fn detect_agent_binary(agent: CodingAgent, override_path: Option<&str>) -> AgentBinaryStatus {
     if agent == CodingAgent::Pi {
-        use crate::engine::pi_install::managed;
-        return match managed::root().and_then(|root| managed::resolve(&root, override_path)) {
-            Ok(binary) => AgentBinaryStatus {
-                valid: binary.is_some(),
-                path: binary.as_ref().map(|b| b.path.display().to_string()),
-                source: if override_path.is_some() {
-                    "override"
-                } else {
-                    "managed"
-                },
-                version: binary.and_then(|b| b.version),
-                error: None,
-            },
-            Err(error) => AgentBinaryStatus {
-                path: override_path.map(str::to_owned),
-                source: if override_path.is_some() {
-                    "override"
-                } else {
-                    "managed"
-                },
-                valid: false,
-                version: None,
-                error: Some(error.to_string()),
-            },
+        return AgentBinaryStatus {
+            valid: false,
+            path: None,
+            source: "managed",
+            version: None,
+            error: None,
         };
     }
+
     if let Some(raw) = override_path {
         let (label, pref_key) = match agent {
             CodingAgent::ClaudeCode => (
@@ -386,26 +321,39 @@ mod tests {
     }
 
     fn discovered_picker() -> Vec<CcMenuOption> {
-        let row = |value: &str, runs: &str| {
-            serde_json::json!({
-                "value": value,
-                "resolvedModel": runs,
-                "displayName": value,
-                "supportsEffort": true,
-                "supportedEffortLevels": ["low", "high"],
-            })
+        let row = |value: &str, runs: &str, tiers: &[&str]| CcMenuOption {
+            value: value.to_string(),
+            label: value.to_string(),
+            resolved_model: Some(runs.to_string()),
+            description: String::new(),
+            context_window: None,
+            supported_models: None,
+            reasoning_efforts: Some(tiers.iter().map(|t| (*t).to_string()).collect()),
+            default_effort: None,
+            offered: true,
         };
-        let reply = serde_json::json!({ "models": [
-            row("default", "claude-opus-5-5[1m]"),
-            row("sonnet", "claude-sonnet-5[1m]"),
-            row("claude-fable-5-1", "claude-fable-5-1"),
-            row("opus", "claude-opus-5-5[1m]"),
-            { "value": "haiku", "resolvedModel": "claude-haiku-4-5", "displayName": "Haiku 4.5" },
-            row("claude-opus-5-5[1m]", "claude-opus-5-5[1m]"),
-        ]});
-        cc_model_discovery::menu_options(
-            &cc_model_discovery::parse_initialize_models(&reply).expect("recorded reply parses"),
-        )
+        vec![
+            row("default", "claude-opus-5-5[1m]", &["low", "high"]),
+            row("sonnet", "claude-sonnet-5[1m]", &["low", "high"]),
+            row("claude-fable-5-1", "claude-fable-5-1", &["low", "high"]),
+            row("opus", "claude-opus-5-5[1m]", &["low", "high"]),
+            CcMenuOption {
+                value: "haiku".to_string(),
+                label: "Haiku 4.5".to_string(),
+                resolved_model: Some("claude-haiku-4-5".to_string()),
+                description: String::new(),
+                context_window: None,
+                supported_models: None,
+                reasoning_efforts: Some(Vec::new()),
+                default_effort: None,
+                offered: true,
+            },
+            row(
+                "claude-opus-5-5[1m]",
+                "claude-opus-5-5[1m]",
+                &["low", "high"],
+            ),
+        ]
     }
 
     #[test]
@@ -563,8 +511,18 @@ mod tests {
     }
 
     fn incident_picker() -> Vec<CcMenuOption> {
-        let row = |value: &str, runs: &str| serde_json::json!({ "value": value, "resolvedModel": runs, "displayName": value });
-        let reply = serde_json::json!({ "models": [
+        let row = |value: &str, runs: &str| CcMenuOption {
+            value: value.to_string(),
+            label: value.to_string(),
+            resolved_model: Some(runs.to_string()),
+            description: String::new(),
+            context_window: None,
+            supported_models: None,
+            reasoning_efforts: None,
+            default_effort: None,
+            offered: true,
+        };
+        vec![
             row("default", "claude-opus-5-5[1m]"),
             row("opus", "claude-opus-5-5[1m]"),
             row("claude-sonnet-5-5", "claude-sonnet-5-5"),
@@ -572,10 +530,7 @@ mod tests {
             row("claude-sonnet-4-6", "claude-sonnet-4-6"),
             row("claude-sonnet-4-6[1m]", "claude-sonnet-4-6[1m]"),
             row("haiku", "claude-haiku-4-5"),
-        ]});
-        cc_model_discovery::menu_options(
-            &cc_model_discovery::parse_initialize_models(&reply).expect("recorded reply parses"),
-        )
+        ]
     }
 
     fn picker_listing_withdrawn_models() -> Vec<CcMenuOption> {

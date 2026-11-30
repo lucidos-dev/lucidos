@@ -35,10 +35,34 @@ it('reviews unknown-owner originals and copies only a reference to an unsent dra
   expect(focusThreadOrBootstrap).toHaveBeenCalledWith('review-draft');
 });
 
+it('stays hidden when there are no saved drafts on this device', async () => {
+  vi.mocked(readRetainedRestoreSources).mockResolvedValue([]);
+  await act(async () => { render(<RetainedRestoreSources />, host); });
+  await act(async () => {});
+  expect(host.querySelector('.retained-restore-sources')).toBeNull();
+  expect(host.textContent).toBe('');
+});
+
 it('shows a journal read failure instead of an empty list', async () => {
   vi.mocked(readRetainedRestoreSources).mockRejectedValue(new Error('journal unavailable'));
   await act(async () => { render(<RetainedRestoreSources />, host); });
   await act(async () => {});
+  expect(host.querySelector('.retained-restore-sources')).not.toBeNull();
+  expect(host.textContent).toContain('Saved before restore');
   expect(host.textContent).toContain('journal unavailable');
-  expect(host.textContent).not.toContain('No preserved sources');
+});
+
+it('keeps the section visible while retrying a failed journal read', async () => {
+  let resolveRetry!: (value: ReturnType<typeof restoreSourceReview>) => void;
+  vi.mocked(readRetainedRestoreSources)
+    .mockRejectedValueOnce(new Error('journal unavailable'))
+    .mockImplementationOnce(() => new Promise(resolve => { resolveRetry = resolve; }));
+  await act(async () => { render(<RetainedRestoreSources />, host); });
+  await act(async () => {});
+  const retry = [...host.querySelectorAll('button')].find(b => b.textContent === 'Retry')!;
+  await act(async () => { retry.click(); });
+  expect(host.querySelector('.retained-restore-sources')).not.toBeNull();
+  expect(host.textContent).toContain('journal unavailable');
+  await act(async () => { resolveRetry([]); });
+  expect(host.querySelector('.retained-restore-sources')).toBeNull();
 });

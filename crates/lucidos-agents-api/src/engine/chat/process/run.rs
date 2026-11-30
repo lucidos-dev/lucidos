@@ -798,10 +798,10 @@ pub(super) impl LucidosEngine {
             )
             .await
             {
-                crate::engine::cc_permission::resolve_pending_permissions_as_superseded(
+                crate::engine::agent_permission::resolve_pending_permissions_as_superseded(
                     self.pool(),
                     &self.event_bus,
-                    &self.pending_cc_permission,
+                    &self.pending_agent_permission,
                     thread_id,
                     origin.clone(),
                 )

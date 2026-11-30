@@ -1,5 +1,7 @@
 use super::{quoted, REGENERATE};
-use lucidos_core::runtime::{AgentCatalogEntry, McpSignInTrigger, PermissionModel, SignInKind};
+use lucidos_core::runtime::{
+    AgentCatalogEntry, McpSignInTrigger, PermissionModel, SignInKind, SkillInvocation,
+};
 
 fn sign_in_kind_wire(kind: SignInKind) -> &'static str {
     match kind {
@@ -22,6 +24,14 @@ fn permission_model_wire(model: PermissionModel) -> &'static str {
         PermissionModel::HookAndFlags => "hook-and-flags",
         PermissionModel::SandboxApproval => "sandbox-approval",
         PermissionModel::GateExtension => "gate-extension",
+    }
+}
+
+fn skill_invocation_wire(invocation: SkillInvocation) -> &'static str {
+    match invocation {
+        SkillInvocation::None => "none",
+        SkillInvocation::Slash => "slash",
+        SkillInvocation::SkillPrefix => "skill-prefix",
     }
 }
 
@@ -48,6 +58,7 @@ pub fn render(entries: &[AgentCatalogEntry]) -> String {
     out.push_str(
         "  readonly permission_model: \"hook-and-flags\" | \"sandbox-approval\" | \"gate-extension\";\n",
     );
+    out.push_str("  readonly skill_invocation: \"none\" | \"slash\" | \"skill-prefix\";\n");
     out.push_str("}\n\n");
 
     out.push_str("export const AGENT_CATALOG = [\n");
@@ -104,6 +115,10 @@ pub fn render(entries: &[AgentCatalogEntry]) -> String {
         out.push_str(&format!(
             "      permission_model: {},\n",
             quoted(permission_model_wire(caps.permission_model))
+        ));
+        out.push_str(&format!(
+            "      skill_invocation: {},\n",
+            quoted(skill_invocation_wire(caps.skill_invocation))
         ));
         out.push_str("    },\n");
         out.push_str("    prefs: {\n");

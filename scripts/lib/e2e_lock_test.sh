@@ -27,7 +27,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # E2E_WORKSPACE to the sandbox is load-bearing: the real `_e2e_list_orphans`
 # reads the engine of <E2E_WORKSPACE>, so without this the test could detect,
 # and SIGUSR1, a real running e2e engine.
-TMPROOT="$(mktemp -d -t e2e-lock.XXXXXX)"
+TMPROOT="$(mktemp -d "${TMPDIR:-/tmp}/e2el.XXXXXX")"
 export LUCIDOS_E2E_ROOT="$TMPROOT/root"
 export E2E_LOCK_DIR_OVERRIDE="$TMPROOT/lock-dir"
 # Test 9 runs a real entry script, which would otherwise hand off to GitHub.

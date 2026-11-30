@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PIN="$ROOT/crates/lucidos-engine/src/engine/pi_install/pin.rs"
+PIN="$ROOT/crates/lucidos-agent-pi/src/install_pin.rs"
 CONTRACT="$ROOT/scripts/pi-contract/run.sh"
 VERSION="${1:?Usage: bump-pi.sh VERSION [--sha256sums FILE]}"
 shift
@@ -189,7 +189,7 @@ ACTUAL_SHA256="$(sha256_of "$ARCHIVE")" || fail "could not hash $ARCHIVE_NAME"
 UNPACKED="$SCRATCH/unpacked"
 mkdir "$UNPACKED" "$SCRATCH/home" "$SCRATCH/empty"
 # An install refuses an archive that system tar unpacks. These are the rules of
-# `unpack` in crates/lucidos-engine/src/engine/pi_install/mod.rs, or stricter.
+# `unpack` in crates/lucidos-engine/src/engine/managed_binary/mod.rs, or stricter.
 python3 -I - "$ARCHIVE" > "$SCRATCH/archive-refusal" <<'PY' ||
 import posixpath, sys, tarfile
 

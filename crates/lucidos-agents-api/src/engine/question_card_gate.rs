@@ -466,6 +466,10 @@ pub(crate) struct ChatRound<'a> {
     pub(crate) progress_notes: &'a [String],
 }
 
+/// INVARIANT: Always awaits `text_persisted` before checking the gate or letting
+/// the caller emit `UserQuestionAsked`. Skipping the wait on a passing card lets
+/// `UserQuestionAsked` land before the pre-tool `CodingAgentTextStreamed` flush.
+/// The later text then overtakes the open card in the UI and un-parks the thread.
 pub(crate) async fn refuse_coding_agent_card(
     pool: &PgPool,
     thread_id: Uuid,
@@ -473,7 +477,6 @@ pub(crate) async fn refuse_coding_agent_card(
     questions: &serde_json::Value,
     text_persisted: impl std::future::Future<Output = ()>,
 ) -> Option<Refusal> {
-    refuse_card(pool, thread_id, tool_use_id, questions, None, None).await?;
     text_persisted.await;
     refuse_card(pool, thread_id, tool_use_id, questions, None, None).await
 }

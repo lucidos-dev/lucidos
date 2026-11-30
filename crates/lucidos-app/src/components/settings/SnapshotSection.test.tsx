@@ -53,11 +53,44 @@ it('refuses a restore when its generation changes while confirmation is open', a
   expect(mutatingFetch).not.toHaveBeenCalled();
 });
 
+it('starts collapsed when empty and expands on toggle', async () => {
+  vi.mocked(json).mockResolvedValue([]);
+  await open();
+  const toggle = host.querySelector('.list-section-toggle') as HTMLButtonElement;
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  await act(async () => { toggle.click(); });
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(host.textContent).toContain('No workspace snapshots yet.');
+});
+
+it('starts open when snapshots exist', async () => {
+  await open();
+  const toggle = host.querySelector('.list-section-toggle') as HTMLButtonElement;
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+});
+
 it('shows a failed snapshot read without presenting an empty list', async () => {
   vi.mocked(json).mockRejectedValue(new Error('Snapshot service unavailable'));
   await open();
+  const toggle = host.querySelector('.list-section-toggle') as HTMLButtonElement;
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
   expect(host.textContent).toContain('Snapshot service unavailable');
   expect(host.textContent).not.toContain('No workspace snapshots yet');
+});
+
+it('keeps the section open while retrying a failed snapshot read', async () => {
+  let resolveRetry!: (value: unknown) => void;
+  vi.mocked(json)
+    .mockRejectedValueOnce(new Error('Snapshot service unavailable'))
+    .mockImplementationOnce(() => new Promise(resolve => { resolveRetry = resolve; }));
+  await open();
+  const retry = [...host.querySelectorAll('button')].find(b => b.textContent === 'Retry')!;
+  await act(async () => { retry.click(); });
+  const toggle = host.querySelector('.list-section-toggle') as HTMLButtonElement;
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(host.textContent).toContain('Snapshot service unavailable');
+  await act(async () => { resolveRetry([]); });
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
 });
 
 it('uses the gateway-stamped identity on a direct engine URL', async () => {

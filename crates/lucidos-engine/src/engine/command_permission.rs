@@ -7,8 +7,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::core::grants::GrantFile;
+use crate::engine::agent_permission::{
+    DedupKey, PermissionAnswer, PermissionEntry, PermissionState,
+};
 use crate::engine::card_queue;
-use crate::engine::cc_permission::{DedupKey, PermissionAnswer, PermissionEntry, PermissionState};
 use crate::engine::command_guard::{
     self, Catastrophe, CommandSite, GuardDecision, JudgeInput, JudgedClassification, RiskLane,
     SideEffectCategory, StaticVerdict, TrustedHeads,
@@ -520,7 +522,7 @@ pub async fn recover_orphan_command_permission_requests(pool: &sqlx::PgPool, eve
             thread_id,
             request_id,
             false,
-            Some(crate::engine::cc_permission::RESTART_CLOSED_REASON.to_string()),
+            Some(crate::engine::agent_permission::RESTART_CLOSED_REASON.to_string()),
             None,
             None,
             EventMeta::NONE,

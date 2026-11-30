@@ -761,9 +761,9 @@ async fn an_unknown_remote_gateway_is_a_404_and_reaches_nothing() {
 #[tokio::test]
 async fn an_unreachable_remote_gateway_sends_a_page_load_to_the_list() {
     let p = paired().await;
-    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
-    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = format!("https://{}", reserved.local_addr().unwrap());
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("https://{}", closed.local_addr().unwrap());
+    drop(closed);
     p.a.remote_gateways()
         .add(RemoteGateway {
             gateway_id: None,
@@ -865,6 +865,68 @@ fn credential_and_claim(credential: &str, claim: &RelayClaim, key: &str) -> Head
 
 fn fresh(device: Option<AuthenticatedDevice>) -> RelayClaim {
     claim("/dev@cloud/", chrono::Utc::now().timestamp(), device)
+}
+
+#[tokio::test]
+async fn a_contract_three_gateway_can_probe_and_relay_to_an_updated_peer() {
+    use crate::remote_browser::{advertised_contract, contract_binding, ClientContract};
+
+    let p = paired().await;
+    let client = lucidos_local_token::client::client_builder()
+        .build()
+        .unwrap();
+    let health = client
+        .get(format!(
+            "{}{}",
+            p.b_address,
+            crate::peers::GATEWAY_HEALTH_PATH
+        ))
+        .header("x-proxy-token", "proxy-secret")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let gateway = advertised_contract(&serde_json::from_slice(&health).unwrap()).unwrap();
+    let (claim, mut headers) = signed_claim_headers(
+        &p.a,
+        &p.credential,
+        "/dev@cloud/".into(),
+        Some(device("device-1")),
+    )
+    .unwrap();
+    headers.insert(HEADER_GATEWAY_CREDENTIAL, p.credential.parse().unwrap());
+    let engine = client
+        .get(format!(
+            "{}{GATEWAY_API_PREFIX}{RELAY_PATH}/dev/~client",
+            p.b_address
+        ))
+        .header("x-proxy-token", "proxy-secret")
+        .headers(headers.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    let engine: ClientContract = serde_json::from_slice(&engine).unwrap();
+
+    for contract in [&gateway, &engine] {
+        assert!((contract.min..=contract.max).contains(&3));
+    }
+    let binding = contract_binding(&gateway, &engine);
+    let signature = sign_contract(&p.credential, &claim, &binding);
+    headers.insert(HEADER_RELAY_CONTRACT, signature.parse().unwrap());
+    assert_eq!(
+        to_b(&p, "/dev/api/v1/threads/list", headers).await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

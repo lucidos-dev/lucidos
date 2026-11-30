@@ -1354,8 +1354,8 @@ async fn a_batch_pick_of_an_always_allow_grants_nothing() {
 
 #[tokio::test]
 async fn a_confirmed_batch_answers_tool_cards_and_permission_requests_as_the_owner() {
+    use crate::engine::agent_permission::{DedupKey, PermissionAnswer, PermissionEntry};
     use crate::engine::agent_question::answer_pending_question;
-    use crate::engine::cc_permission::{DedupKey, PermissionAnswer, PermissionEntry};
     use crate::engine::permission::live_permission;
     use crate::engine::permission::thread_user;
 
@@ -1837,8 +1837,8 @@ async fn prepared_batches_run_on_both_question_routes() {
 
 #[tokio::test]
 async fn a_confirmed_batch_marks_notifications_for_answered_cards_read() {
+    use crate::engine::agent_permission::{DedupKey, PermissionEntry};
     use crate::engine::agent_question::answer_pending_question;
-    use crate::engine::cc_permission::{DedupKey, PermissionEntry};
     use crate::engine::event_bus::SystemEvent;
     use crate::gateway_users::Reader;
     use crate::scheduler::notifications::{default_tap, NotificationStore, Tap};

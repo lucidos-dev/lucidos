@@ -2,10 +2,9 @@
 #
 # check-em-dashes.sh: fail if this branch ADDS an unspaced U+2014 EM DASH or any
 # U+2015 HORIZONTAL BAR. The deterministic review-time half of
-# `.claude/rules/em-dashes.md`; the write-time half is the Claude Code hook
+# `.agents/rules/em-dashes.md`; the write-time half is the Claude Code hook
 # `.claude/hooks/em-dashes.sh`, which stops the text before it is ever
-# written. This one is what covers Codex (no hooks), a hand edit, and anything
-# that reached disk some other way.
+# written. This gate covers Codex, Pi and hand edits.
 #
 #   ./scripts/check-em-dashes.sh                 # vs the merge-base with main
 #   ./scripts/check-em-dashes.sh --base <ref>    # vs another base
@@ -16,8 +15,8 @@
 #
 # DIFF-SCOPED, ADDED LINES ONLY. Roughly 29,000 lines in the tree already carry
 # the character and the rule is deliberately not retroactive, so a file that is
-# merely touched reports nothing for the dashes it already had. A line this
-# branch adds or rewords is a hit: touch a line and you own it.
+# merely touched reports nothing for the dashes it already had. The unscoped
+# check also scans the subject and body of each commit since the merge base.
 #
 # Exit status: 0 clean, 1 hits found OR the scan could not run. A gate that
 # cannot run must never read as clean.
@@ -87,7 +86,12 @@ if [ -z "$BASE_COMMIT" ]; then
     exit 1
 fi
 
-HITS="$( { em_dash_scan_diff "$BASE_COMMIT" "$REPO_ROOT" "$SCAN_PATH" && em_dash_scan_untracked "$REPO_ROOT" "$SCAN_PATH"; } )"
+scan() {
+    em_dash_scan_diff "$BASE_COMMIT" "$REPO_ROOT" "$SCAN_PATH" || return 1
+    em_dash_scan_untracked "$REPO_ROOT" "$SCAN_PATH" || return 1
+    [ -n "$SCAN_PATH" ] || em_dash_scan_commit_messages "$BASE_COMMIT" "$REPO_ROOT"
+}
+HITS="$(scan)"
 SCAN_RC=$?
 if [ "$SCAN_RC" -ne 0 ]; then
     echo "ERROR: the em-dash scan failed (status $SCAN_RC), so nothing was verified." >&2
@@ -95,7 +99,7 @@ if [ "$SCAN_RC" -ne 0 ]; then
 fi
 
 if [ -z "$HITS" ]; then
-    echo "✓ no unspaced em dashes added since $(git -C "$REPO_ROOT" rev-parse --short "$BASE_COMMIT")"
+    echo "✓ no banned dashes added since $(git -C "$REPO_ROOT" rev-parse --short "$BASE_COMMIT")"
     exit 0
 fi
 
@@ -111,7 +115,8 @@ COUNT="$(printf '%s\n' "$HITS" | wc -l | tr -d ' ')"
     echo "Allowed: an em dash with a space on both sides, and U+2013 EN DASH."
     echo "No file type and no context is exempt, code comments and error strings included."
     echo
-    echo "Only lines this branch ADDS or REWORDS are checked. Lines that already"
-    echo "carried the character and were not touched are not your problem here."
+    echo "The scan covers added or reworded file lines and new commit messages."
+    echo "For commit messages, amend HEAD or reword earlier commits with git rebase -i."
+    echo "With --path, only the named file is checked."
 } >&2
 exit 1

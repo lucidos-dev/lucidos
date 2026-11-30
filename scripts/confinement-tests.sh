@@ -42,7 +42,7 @@ run_tests() {
         "$ROOT/scripts/test-engine.sh" -- -- --ignored \
             runtime::python::sandbox_regression_tests core::agent_sandbox::tests:: runtime::agent_sandbox_boundary_tests:: \
             runtime::browser::session::tests::the_agent_browser_ \
-            engine::cc_permission::tests::live_session_uses_spawn_policy_after_preference_changes
+            engine::agent_permission::tests::live_session_uses_spawn_policy_after_preference_changes
 }
 
 # Exits 75 when the sandbox could not apply here: nothing was tested.

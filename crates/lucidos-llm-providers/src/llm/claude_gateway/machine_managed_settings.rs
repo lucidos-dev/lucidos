@@ -10,7 +10,10 @@ use super::GatewayOrigin;
 const GATEWAY_URL_KEY: &str = "forceLoginGatewayUrl";
 
 pub fn suggested_url() -> Option<String> {
-    suggested_url_in(&crate::paths::managed_claude_code_settings_path())
+    let path = lucidos_claude_code_managed::managed_settings_path(Path::new(
+        lucidos_claude_code_managed::MANAGED_DIR,
+    ));
+    suggested_url_in(&path)
 }
 
 fn suggested_url_in(path: &Path) -> Option<String> {

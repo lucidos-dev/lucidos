@@ -1205,7 +1205,7 @@ describe('index.html inline boot splash', () => {
     it('quiets the splash and flattens both canvas layers on a tap', () => {
       const boot = runQuietBoot('https://host/myws/?notification=n1&thread=t1&tap=%7B%7D');
       expect(boot.quiet).toBe(true);
-      expect(boot.status.textContent).toBe('Opening notification…');
+      expect(boot.status.textContent).toBe('Opening notification');
       expect(boot.statusShimmers()).toBe(true);
       expect(boot.statusShown()).toBe(true);
       expect(boot.rootBackground()).toBe('#07172e');

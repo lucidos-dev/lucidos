@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Canonical prose measurement: the SINGLE source of truth for the deterministic
-# side of the prose rule (see `.claude/rules/prose.md`). Sourced by:
+# side of the prose rule (see `.agents/rules/prose.md`). Sourced by:
 #   - .claude/hooks/prose.sh          (write-time PreToolUse gate)
 #   - scripts/check-prose.sh          (diff-scoped gate, /harden Phase 4.5)
 #   - scripts/lib/prose_scan_test.sh  (its test)
@@ -43,7 +43,7 @@ PROSE_MAX_SENTENCE_WORDS=25
 PROSE_MAX_PARAGRAPH_SENTENCES=6
 
 # shellcheck disable=SC2034 # printed by both consumers
-PROSE_ADVICE='Cut it, or move the content to a doc, an ADR or a plan and link there. See .claude/rules/prose.md.'
+PROSE_ADVICE='Cut it, or move the content to a doc, an ADR or a plan and link there. See .agents/rules/prose.md.'
 
 # prose_kind <path>
 # Which checks apply to this path: `md` (sentence + paragraph), `src` (all
@@ -75,7 +75,7 @@ prose_kind() {
 # with no opener in front of it. It then reads as prose, which is a false
 # BLOCK: exactly the kind that gets a gate switched off. The first line this
 # gate ever judged was one of these (a row added to a `bash` block in
-# `.claude/rules/dev-runtime.md`). Whenever the real file is available, its
+# `.agents/rules/dev-runtime.md`). Whenever the real file is available, its
 # fences are authoritative and this mask is used instead of the toggle.
 prose_fenced_lines() {
     [ -f "$1" ] || return 0

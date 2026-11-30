@@ -1,8 +1,12 @@
+import type { SkillInvocation } from './promptToggleMode';
+
 export interface SlashFilter {
   query: string;
   args: string;
   nameEnded: boolean;
 }
+
+export type CommandItemKind = 'command' | 'skill';
 
 export function parseSlashFilter(filter: string): SlashFilter {
   const text = filter.trimStart();
@@ -20,7 +24,13 @@ export function filterSlashCommands(commands: string[], filter: string): string[
   });
 }
 
-export function slashCommandText(name: string, filter: string): string {
+export function slashCommandText(
+  name: string,
+  filter: string,
+  kind: CommandItemKind = 'command',
+  invocation: SkillInvocation = 'slash',
+): string {
   const { args } = parseSlashFilter(filter);
-  return args ? `/${name} ${args}` : `/${name}`;
+  const prefix = kind === 'skill' && invocation === 'skill-prefix' ? '/skill:' : '/';
+  return args ? `${prefix}${name} ${args}` : `${prefix}${name}`;
 }

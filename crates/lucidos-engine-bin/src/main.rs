@@ -456,21 +456,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default());
     let agent_backend: Arc<dyn lucidos_engine::runtime::AgentBackend> =
         Arc::new(lucidos_runtime::LocalAgentBackend);
-    let mut engine = lucidos_engine_boot::construction::construct_engine(
+    let extracted_drivers: Vec<Arc<dyn lucidos_engine::runtime::CodingAgentDriver>> = vec![
+        Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
+        Arc::new(lucidos_agent_codex::CodexDriver::new()),
+        Arc::new(lucidos_agent_pi::PiDriver::new()),
+    ];
+    let engine = lucidos_engine_boot::construction::construct_engine(
         workspace_path.clone(),
         &database_url,
         provider_ctx,
         agent_host,
         workspace_providers,
-        Arc::clone(&agent_backend),
+        agent_backend,
+        extracted_drivers,
         restore_boot,
     )
     .await?;
-    let agent_registry = lucidos_engine::runtime::AgentRegistry::from_backend(
-        &agent_backend,
-        &engine.coding_agent_context(),
-    );
-    engine.register_agent_registry(agent_registry);
     lucidos_engine::internal_faults::start(&workspace_path, engine.event_bus.clone());
     log_legacy!("[Startup] PostgreSQL connected");
     boot_stages.lap("engine setup");
@@ -735,9 +736,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     lucidos_engine::engine::todo_consumer::spawn(shared_engine.clone());
     boot_stages.lap("summary resets");
 
-    lucidos_runtime::runtime::claude_code::sweep_stale_session_files(
-        shared_engine.workspace_path(),
-    );
+    for driver in shared_engine.agent_registry().iter() {
+        driver.sweep_stale_session_files(shared_engine.workspace_path());
+    }
 
     let recovering_threads =
         lucidos_agents_api::engine::agent_recovery::recover_orphaned_worktrees(&shared_engine)
@@ -900,7 +901,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     lucidos_agents_api::engine::successor::start_pending_successor_sessions(shared_engine.clone())
         .await;
 
-    lucidos_agents_api::engine::agent_recovery::start_cc_model_discovery(&shared_engine).await;
+    shared_engine.agent_registry().start_model_discovery(
+        shared_engine.pool().clone(),
+        shared_engine.workspace_path().to_path_buf(),
+    );
 
     let cleanup_wake = std::sync::Arc::new(tokio::sync::Notify::new());
     lucidos_engine::engine::worktree_cleanup::WorktreeCleanup::spawn(

@@ -1,4 +1,5 @@
 import { EVENT_RESOLVE_MAX_WAIT_MS } from '../components/chat/deepLinkBudget';
+import { LOADER_MIN_VISIBLE_MS, SPINNER_DELAY_MS } from './loadingTiming';
 import { repaintLandedContent } from './pageResume';
 
 let active: AbortController | undefined;
@@ -64,23 +65,46 @@ export async function trackNotificationNavigation(
   cancelNotificationNavigation();
   const controller = new AbortController();
   active = controller;
-  const cover = document.createElement('div');
-  cover.className = 'notification-navigation-cover';
-  cover.setAttribute('data-notification-progress', '');
-  const status = document.createElement('div');
-  status.className = 'boot-splash-status boot-splash-status-shown notification-progress-status';
-  status.setAttribute('role', 'status');
-  status.textContent = 'Opening notification…';
-  cover.append(status);
-  document.body.append(cover);
-  const unpin = pinCoverHeight(cover);
-
   const { signal } = controller;
+
+  let cover: HTMLDivElement | undefined;
+  let unpin: (() => void) | undefined;
+  let shownAt: number | null = null;
   let frame = 0;
+  let floorTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const teardownCover = () => {
+    unpin?.();
+    unpin = undefined;
+    cover?.remove();
+    cover = undefined;
+  };
+
+  const revealTimer = window.setTimeout(() => {
+    if (signal.aborted) return;
+    const el = document.createElement('div');
+    el.className = 'notification-navigation-cover';
+    el.setAttribute('data-notification-progress', '');
+    const chip = document.createElement('div');
+    chip.className = 'notification-progress-chip';
+    const status = document.createElement('span');
+    status.className = 'notification-progress-status';
+    status.setAttribute('role', 'status');
+    status.textContent = 'Opening notification';
+    chip.append(status);
+    el.append(chip);
+    document.body.append(el);
+    cover = el;
+    unpin = pinCoverHeight(el);
+    shownAt = Date.now();
+  }, SPINNER_DELAY_MS);
+
   signal.addEventListener('abort', () => {
-    unpin();
-    cover.remove();
+    clearTimeout(revealTimer);
+    clearTimeout(floorTimer);
+    teardownCover();
   }, { once: true });
+
   let timedOut = false;
   const timeout = window.setTimeout(() => {
     timedOut = true;
@@ -90,18 +114,29 @@ export async function trackNotificationNavigation(
     const canceled = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
     await Promise.race([land(signal), canceled]);
     clearTimeout(timeout);
+    clearTimeout(revealTimer);
     if (!signal.aborted) {
       repaintLandedContent();
       const painted = new Promise<void>(resolve => {
         frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => resolve()); });
       });
       await Promise.race([painted, canceled]);
+      if (shownAt !== null && !signal.aborted) {
+        const remaining = LOADER_MIN_VISIBLE_MS - Math.max(0, Date.now() - shownAt);
+        if (remaining > 0) {
+          const floor = new Promise<void>(resolve => {
+            floorTimer = setTimeout(resolve, remaining);
+          });
+          await Promise.race([floor, canceled]);
+        }
+      }
     }
   } finally {
+    clearTimeout(revealTimer);
+    clearTimeout(floorTimer);
     clearTimeout(timeout);
     cancelAnimationFrame(frame);
-    unpin();
-    cover.remove();
+    teardownCover();
     if (active === controller) active = undefined;
   }
   if (timedOut) throw new Error('The destination took too long to load.');

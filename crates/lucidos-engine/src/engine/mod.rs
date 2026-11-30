@@ -14,23 +14,21 @@ pub mod approved_plan;
 pub mod archive_family;
 pub mod archive_family_rules;
 pub mod archive_policy;
-pub mod auto_compact_trial;
 pub mod aux_purpose;
 mod background_build;
 pub mod bash_background;
 pub mod bash_background_recovery;
 pub mod branch_recovery_queries;
 pub(crate) mod build_deferral;
+pub mod managed_binary;
 pub mod model_swap;
-pub mod pi_install;
 pub mod sign_in_contexts;
 pub mod terminal;
 pub mod thread_hold;
 pub use build_deferral::BuildRequest;
+pub mod agent_permission;
 pub mod cache_ttl;
-pub mod cc_permission;
 pub mod cc_question_wait;
-pub mod cc_settings;
 pub mod change_ops;
 pub use change_ops::{apply_claim::ApplyClaim, LiveSessionInfo};
 pub use pending_handoff::Implementer;
@@ -123,7 +121,6 @@ pub mod proxy_wasm_signer;
 pub mod question_flushes;
 pub mod read_request;
 pub mod release_notices;
-pub mod repo_directory_grants;
 pub mod reviewed_heads;
 pub(crate) mod session_capture_sql;
 pub mod session_claim;
@@ -846,7 +843,6 @@ pub struct LucidosEngine {
     /// Generic coding-agent driver registry keyed by opaque `AgentId`.
     pub agent_registry: crate::runtime::AgentRegistry,
     /// The keys live Pi sessions present to the engine's model route.
-    pub(crate) pi_session_keys: crate::runtime::pi_session_keys::PiSessionKeys,
     pub session_spawn_gate: session_spawn_gate::SessionSpawnGate,
     /// The system prompt each thread's latest Claude Code spawn appended. A
     /// side question's session copy appends the same one, so its prompt prefix
@@ -874,20 +870,20 @@ pub struct LucidosEngine {
     pub cc_startup_semaphore: Arc<tokio::sync::Semaphore>,
     /// MCP server manager — handles lifecycle, tool discovery, and tool calls
     pub mcp_manager: crate::mcp::McpManager,
-    /// Pending CC permission prompts, deduped by `(thread, tool, input)` so
-    /// CC's parallel/repeat tool calls collapse onto one card. See
-    /// `cc_permission` module docs.
-    pub pending_cc_permission: Arc<std::sync::Mutex<cc_permission::PermissionState>>,
+    /// Pending coding-agent permission prompts, deduped by `(thread, tool, input)` so
+    /// parallel/repeat tool calls collapse onto one card. See
+    /// `agent_permission` module docs.
+    pub pending_agent_permission: Arc<std::sync::Mutex<agent_permission::PermissionState>>,
     /// Pending command-guard permission prompts (ADR 0002) — the chat mirror of
-    /// `pending_cc_permission`, using the same dedup / session-allow mechanism.
+    /// `pending_agent_permission`, using the same dedup / session-allow mechanism.
     /// The chat agent's loop blocks in-process on the entry's broadcast rather
     /// than over MCP. See `command_permission` + `command_guard`.
-    pub pending_command_permission: Arc<std::sync::Mutex<cc_permission::PermissionState>>,
+    pub pending_command_permission: Arc<std::sync::Mutex<agent_permission::PermissionState>>,
     /// Pending MCP permission prompts (chat) — the chat mirror of
     /// `pending_command_permission` for MCP server tool calls, using the same
     /// dedup / session-allow mechanism. The chat agent's loop blocks in-process
     /// on the entry's broadcast. See `mcp_permission`.
-    pub pending_mcp_permission: Arc<std::sync::Mutex<cc_permission::PermissionState>>,
+    pub pending_mcp_permission: Arc<std::sync::Mutex<agent_permission::PermissionState>>,
     /// Rendezvous map for the AskUserQuestion PreToolUse hook — the hook's
     /// long-poll handler waits on a receiver here; `answer_pending_question`
     /// notifies it when the user picks an answer. See `cc_question_wait` docs.
@@ -2062,9 +2058,6 @@ mod taken_back_message_tests;
 
 #[cfg(test)]
 mod session_scope_integration_tests;
-
-#[cfg(test)]
-mod auto_compact_family_tests;
 
 #[cfg(test)]
 mod resume_history_tests;

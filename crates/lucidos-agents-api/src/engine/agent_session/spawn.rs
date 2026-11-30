@@ -70,7 +70,7 @@ impl FreshBranch<'_> {
     pub(super) async fn allocate(&self) -> String {
         allocate_coding_agent_branch(
             self.repo_root,
-            self.agent,
+            &self.agent.agent_id(),
             &self.scope,
             self.thread_name,
             self.thread_id,

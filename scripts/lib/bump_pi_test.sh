@@ -11,10 +11,10 @@ trap 'rm -rf "$SCRATCH"' EXIT
 REPO="$SCRATCH/repo"
 CONTRACT_DIR="$REPO/scripts/pi-contract"
 mkdir -p "$CONTRACT_DIR" "$SCRATCH/bin" "$SCRATCH/tmp" \
-    "$REPO/crates/lucidos-engine/src/engine/pi_install"
+    "$REPO/crates/lucidos-agent-pi/src"
 cp "$ROOT/scripts/bump-pi.sh" "$REPO/scripts/"
-PIN="$REPO/crates/lucidos-engine/src/engine/pi_install/pin.rs"
-cp "$ROOT/crates/lucidos-engine/src/engine/pi_install/pin.rs" "$PIN"
+PIN="$REPO/crates/lucidos-agent-pi/src/install_pin.rs"
+cp "$ROOT/crates/lucidos-agent-pi/src/install_pin.rs" "$PIN"
 SUMS="$SCRATCH/SHA256SUMS"
 RELEASE="$SCRATCH/release.json"
 export BUMP_PI_TEST_DIR="$SCRATCH"
@@ -98,7 +98,7 @@ fixture() {
         : > "$SCRATCH/tree/$beside"
         members+=("$beside")
     fi
-    tar -czf "$SCRATCH/archive.tar.gz" -C "$SCRATCH/tree" "${members[@]}"
+    COPYFILE_DISABLE=1 tar -czf "$SCRATCH/archive.tar.gz" -C "$SCRATCH/tree" "${members[@]}"
     python3 - "$PIN" "$version" "$SCRATCH" <<'PY'
 import hashlib, json, pathlib, re, sys
 source = pathlib.Path(sys.argv[1]).read_text()

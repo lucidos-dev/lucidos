@@ -258,8 +258,9 @@ pub(crate) fn stale_discard_branch_delete_root<'a>(
     discard: bool,
     repo: &'a StaleSessionRepo,
     branch: &str,
+    agent_registry: &crate::runtime::AgentRegistry,
 ) -> Option<&'a Path> {
-    if !discard || !crate::engine::git_ops::is_coding_agent_branch(branch) {
+    if !discard || !crate::engine::git_ops::is_coding_agent_branch(branch, agent_registry) {
         return None;
     }
     match repo {
@@ -693,26 +694,33 @@ mod tests {
 
     #[test]
     fn stale_discard_deletes_a_branch_only_on_all_three_facts() {
+        let registry = crate::runtime::AgentRegistry::new(
+            vec![std::sync::Arc::new(
+                crate::runtime::agent_driver::StubAgentDriver::new("stub-agent"),
+            )],
+            crate::core::coding_agent::AgentId::new("stub-agent").unwrap(),
+        )
+        .unwrap();
         let owned = StaleSessionRepo::Owned(workspace_root());
-        let branch = "lucidos-claude-code-app-habit-tracker-add-streaks-ae6846f4";
+        let branch = "lucidos-stub-agent-app-habit-tracker-add-streaks-ae6846f4";
 
         assert_eq!(
-            stale_discard_branch_delete_root(true, &owned, branch),
+            stale_discard_branch_delete_root(true, &owned, branch, &registry),
             Some(workspace_root().as_path()),
             "a Discard on an app thread deletes its branch in the workspace git"
         );
         assert_eq!(
-            stale_discard_branch_delete_root(false, &owned, branch),
+            stale_discard_branch_delete_root(false, &owned, branch, &registry),
             None,
             "an Apply or Stop deletes nothing: only Discard asks for the work to go"
         );
         assert_eq!(
-            stale_discard_branch_delete_root(true, &StaleSessionRepo::External, branch),
+            stale_discard_branch_delete_root(true, &StaleSessionRepo::External, branch, &registry),
             None,
             "an external root was never resolved, so it authorizes no delete"
         );
         assert_eq!(
-            stale_discard_branch_delete_root(true, &owned, "main"),
+            stale_discard_branch_delete_root(true, &owned, "main", &registry),
             None,
             "a branch the engine did not create is not this settle's to delete"
         );

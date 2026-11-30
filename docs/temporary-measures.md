@@ -57,6 +57,20 @@ entry's removal condition should name them).
 
 ## 1. Temporary measures & workarounds
 
+### Legacy `.claude/` path normalization in codegen and harden-suites
+
+- **Added:** 2026-11-29
+- **Lives in:** `codegen_undeclared_inputs` in `scripts/lib/codegen.sh` and
+  `hs_normalize_paths` in `scripts/lib/harden_suites.sh`.
+- **Impermanent because:** Vitest fixtures and remaining `.claude/` path
+  references still read through the symlinks until the Rust-lanes track updates
+  them to `.agents/`.
+- **Removal / resolution condition:** Every remaining fixture and script input
+  points at `.agents/` directly. Verify `scripts/lib/codegen_test.sh` and
+  `scripts/lib/harden_suites_test.sh` pass after removing both rewrites.
+- **Status:** `active`.
+- **Investigation:** n/a. Tracked under `docs/plans/2026-11-29-coding-agent-dev-parity.md`.
+
 ### Main check shadow comparison
 
 - **Added:** 2026-11-26
@@ -2110,7 +2124,7 @@ outside the retired probe.
 - **Added:** 2026-08-02
 - **Lives in:** `CC_BYTE_STREAM_IDLE_TIMEOUT_MS` and the
   `CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS` env write in `build_command`
-  (`crates/lucidos-runtime/src/runtime/claude_code.rs`); the ordering invariant is
+  (`crates/lucidos-agent-claude-code/src/claude_code.rs`); the ordering invariant is
   asserted against `agent_session::lifecycle::WATCHDOG_INACTIVITY_LIMIT_MS` in
   `crates/lucidos-engine-bin/tests/runtime_integration_tests.rs`.
 - **Impermanent because:** it works around an upstream client default. Claude Code
@@ -2583,14 +2597,14 @@ outside the retired probe.
   `docs/plans/2026-10-16-tell-the-agent-when-its-notes-are-hidden.md` and
   `docs/plans/2026-10-31-claude-code-notes-hidden-until-one-arrives.md`.
 - **Lives in:** four sites.
-  - `crates/lucidos-core/src/runtime/claude_code_notes.rs`: the spawn verdict
+  - `crates/lucidos-agent-claude-code/src/notes.rs`: the spawn verdict
     from the spawn model.
   - `with_notes_visibility`, `NOTES_HIDDEN_SENTENCE` and the two reminders in
     `engine/agent_session/prompts.rs`, applied in
     `engine/agent_session/run_session/run.rs`.
-  - `CcStreamState::notes_proven` in `runtime/claude_code_parse.rs`.
-  - `NotesReminderDue` in `runtime/agent_runtime.rs`, led by `lead_input` in
-    `runtime/claude_code.rs`.
+  - `CcStreamState::notes_proven` in `crates/lucidos-agent-claude-code/src/parse.rs`.
+  - `NotesReminderDue` in `crates/lucidos-agent-claude-code/src/notes.rs`, led by `lead_input` in
+    `crates/lucidos-agent-claude-code/src/claude_code.rs`.
 - **Impermanent because (works around):** an always-thinking model returns its
   notes before a tool call as an empty `thinking` block unless the request sets
   `thinking.display: "updates"`. Nothing at spawn says whether Claude Code did.
@@ -2778,8 +2792,8 @@ outside the retired probe.
 ### Claude Code startup instructions ride the system prompt
 
 - **Added:** 2026-10-17
-- **Lives in:** `plan_startup` in `crates/lucidos-runtime/src/runtime/claude_code.rs`,
-  and `crates/lucidos-runtime/src/runtime/startup_instructions/`.
+- **Lives in:** `plan_startup` in `crates/lucidos-agent-claude-code/src/claude_code.rs`,
+  and `crates/lucidos-agent-claude-code/src/startup_instructions/`.
 - **Impermanent because:** Claude Code puts CLAUDE.md and the unscoped rules into
   its first user message, which names the worktree. Every fresh session rewrites
   about 26k tokens to the prompt cache. The mirror moves them into the shared
@@ -2934,14 +2948,14 @@ condition; fix the condition rather than acting on it.
 ### CC `is_error: true` + `subtype: "success"` contradiction (no fabricated failure)
 
 - **Added:** 2026-07-02
-- **Lives in:** `crates/lucidos-runtime/src/runtime/claude_code_parse.rs` (the
+- **Lives in:** `crates/lucidos-agent-claude-code/src/parse.rs` (the
   `"result"` arm's error derivation), covered by
   `parse_result_is_error_with_success_subtype_yields_no_error`,
   `parse_result_is_error_with_success_subtype_and_text_yields_no_error`,
   `parse_result_is_error_success_subtype_preserves_api_error_result_text`,
   `parse_result_is_error_success_subtype_ignores_incidental_api_error_mention`,
   and `parse_result_is_error_with_no_subtype_and_no_errors_yields_no_error` in
-  `crates/lucidos-runtime/src/runtime/claude_code_tests/parsing.rs`.
+  `crates/lucidos-agent-claude-code/src/tests/parsing.rs`.
 - **Impermanent because (tolerates):** Claude Code sometimes stamps its final
   `result` event with `is_error: true` while *also* labelling the turn
   structurally successful (`subtype: "success"`, or an absent subtype) and
@@ -3595,7 +3609,9 @@ event that retires it.
   `From`/`TryFrom` impls in `crates/lucidos-core/src/core/coding_agent.rs`;
   `LegacyCodingAgentDriver` in `crates/lucidos-engine/src/runtime/agent_driver.rs`;
   `AgentRegistry::from_backend` and `AgentRegistry::get_legacy` in
-  `crates/lucidos-engine/src/runtime/agent_registry.rs`.
+  `crates/lucidos-engine/src/runtime/agent_registry.rs`;
+  registry-less wrappers `derive_allow_pattern` and `input_touches_protected_path` in
+  `crates/lucidos-engine/src/engine/coding_command_grants.rs`.
 - **What it is:** A Step 1 adapter that wraps the existing `CodingAgent` enum
   and `AgentBackend` runtimes behind `CodingAgentDriver` and `AgentRegistry`.
 - **Impermanent because:** The engine isolation plan retires `CodingAgent` in
@@ -3731,11 +3747,13 @@ event that retires it.
 - **Lives in:**
   - `crates/lucidos-core/src/core/preference_catalog.rs`: the
     `CODING_AGENT_AUTO_COMPACT_TRIAL` handle.
-  - `crates/lucidos-engine/src/engine/auto_compact_trial.rs`: the arm and
+  - `crates/lucidos-agent-claude-code/src/auto_compact_trial.rs`: the arm and
     the window.
-  - `runtime/claude_code.rs` (`build_command_with_settings`): the env var.
+  - `crates/lucidos-agent-claude-code/src/claude_code.rs` (`build_command_with_settings`): the env var.
   - `engine/agent_session/run_session/run.rs`: where each Claude Code spawn
     resolves its setting.
+  - `crates/lucidos-engine/src/runtime/agent_driver.rs` and
+    `agent_registry.rs`: the `supports_auto_compact` driver hook.
   - `SessionStarted.auto_compact_window` and `auto_compact_arm`: the record.
 - **Impermanent because:** the trial decides whether Claude Code sessions
   default to a 400k auto-compact window. Plan and decision rule:
@@ -4527,11 +4545,11 @@ measure now eligible for removal** — search this file for the id to find them 
   Scope narrowed 2026-07-07: **Claude Code only.** The Codex half of the same
   feature is live — codex's default `model_reasoning_summary` emits no
   reasoning notifications, so both Codex drivers now request `detailed`
-  (`CODEX_REASONING_SUMMARY`, `runtime/codex.rs`) and Codex threads stream
+  (`CODEX_REASONING_SUMMARY`, `crates/lucidos-agent-codex/src/codex.rs`) and Codex threads stream
   reasoning summaries into `CodingAgentThoughtStreamed`.
 - **Lives in:** n/a (investigation). The feature code is correct and stays — the
   `CodingAgentThoughtStreamed` capture in
-  `crates/lucidos-runtime/src/runtime/claude_code_parse.rs` (`stream_event` arm) and
+  `crates/lucidos-agent-claude-code/src/parse.rs` (`stream_event` arm) and
   the timeline render. Nothing here is a removable crutch; the paired parser
   field-name correction (`delta.text` → `delta.thinking`) is a permanent fix.
 - **Impermanent because:** The `CodingAgentThoughtStreamed` feature (surface the

@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useState } from 'preact/hooks';
 import { setPreference, deletePreference } from '../../api/client';
+import { useServerBackedField } from '../../hooks/useServerBackedField';
 import { showToast } from '../../store/store';
 import { errorDetail } from '../../utils/errorDetail';
 import { SkBlock } from '../shared/Skeleton';
+
+function samePath(a: string, b: string): boolean {
+  return a.trim() === b.trim();
+}
 
 export function AgentBinaryPath({ pref, label, stored, placeholder, clearedToast, onChanged }: {
   pref: string;
@@ -12,11 +17,8 @@ export function AgentBinaryPath({ pref, label, stored, placeholder, clearedToast
   clearedToast?: string;
   onChanged: () => void;
 }) {
-  const [input, setInput] = useState(stored);
+  const [input, setInput] = useServerBackedField(stored, samePath);
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    setInput(stored);
-  }, [stored]);
 
   const save = useCallback(async () => {
     const value = input.trim();
@@ -46,13 +48,14 @@ export function AgentBinaryPath({ pref, label, stored, placeholder, clearedToast
         return;
       }
       showToast(clearedToast ?? `${label} path cleared — auto-detecting again`, 'success');
+      setInput('');
       onChanged();
     } catch (e) {
       showToast(`Failed to clear ${label} path: ${errorDetail(e)}`, 'error');
     } finally {
       setBusy(false);
     }
-  }, [pref, label, clearedToast, onChanged]);
+  }, [pref, label, clearedToast, onChanged, setInput]);
 
   const trimmed = input.trim();
   const dirty = trimmed !== stored;

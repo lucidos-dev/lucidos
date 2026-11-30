@@ -7,7 +7,7 @@ import { spawnPi } from '../../../../scripts/pi-contract/pi-rpc.mjs';
 import { BASH_REFUSAL, COMMAND_ENV, NONCE_ENV, PROOF_KEY, QUESTION_TOOL, SIBLING_REFUSAL } from './pi.mjs';
 
 const repo = resolve(__dirname, '../../../..');
-const runtime = join(repo, 'crates/lucidos-runtime/src/runtime');
+const runtime = join(repo, 'crates/lucidos-agent-pi/src');
 const extension = join(runtime, 'pi_gate_extension.ts');
 const fake = join(__dirname, 'pi.mjs');
 const fixtures: Array<() => Promise<void>> = [];

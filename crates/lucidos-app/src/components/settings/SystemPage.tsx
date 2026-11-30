@@ -83,7 +83,7 @@ export function SystemPage({ panel }: { panel: SystemPanel }) {
       case 'release-notices': return <ReleaseNoticesPage />;
       case 'whats-new': return <WhatsNewPage />;
       case 'thread-queue': return <ThreadQueueView />;
-      case 'backup': return <><SnapshotSection /><BackupSection /><RetainedRestoreSources /></>;
+      case 'backup': return <><BackupSection /><SnapshotSection /><RetainedRestoreSources /></>;
       case 'memory': return <MemoryPage />;
       case 'disk-usage': return <DiskUsagePage />;
       case 'prompt-footprint': return <PromptFootprintPage />;

@@ -75,8 +75,8 @@ async fn coding_agent_folder(
     };
     let args = context.spawn_args(engine.workspace_path(), thread_id);
     let profile = engine
-        .agent_backend
-        .profile_env(agent, &args)
+        .agent_registry
+        .profile_env(&agent.agent_id(), &args)
         .map_err(|e| FolderError::Failed(e.to_string()))?;
     Ok(TerminalFolder {
         cwd: context.cwd.clone(),
@@ -102,14 +102,17 @@ async fn durable_context(
         } else {
             FolderError::NoWorkingFolder
         })?;
-    let account_pin = match agent {
-        CodingAgent::ClaudeCode => {
-            crate::engine::agent_session::lookup_pinned_cc_config_dir(engine.pool(), thread_id)
-                .await
-                .map_err(|e| failed(&e))?
-                .map(|pin| pin.resolve(user_env))
-        }
-        CodingAgent::Codex | CodingAgent::Pi => None,
+    let account_pin = if engine
+        .agent_registry
+        .capabilities(&agent.agent_id())
+        .is_some_and(|c| c.supports_account_pin)
+    {
+        crate::engine::agent_session::lookup_pinned_cc_config_dir(engine.pool(), thread_id)
+            .await
+            .map_err(|e| failed(&e))?
+            .map(|pin| pin.resolve(user_env))
+    } else {
+        None
     };
     let sandbox =
         crate::runtime::agent_sandbox::Sandbox::resolve(engine.pool(), engine.workspace_path())
@@ -119,7 +122,7 @@ async fn durable_context(
         agent,
         cwd,
         user_env: user_env.to_vec(),
-        binary_override: agent_sign_in::configured_binary_override(engine.pool(), agent).await,
+        binary_override: agent_sign_in::configured_binary_override(engine, agent).await,
         account_pin,
         sandbox,
     })

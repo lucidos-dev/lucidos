@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # check-prose.sh: fail if this branch ADDS prose that breaks one of the four
-# limits in `.claude/rules/prose.md`. The deterministic review-time half of that
+# limits in `.agents/rules/prose.md`. The deterministic review-time half of that
 # rule; the write-time half is the Claude Code hook `.claude/hooks/prose.sh`,
 # which stops the text before it is ever written. This one is what covers Codex
 # (no hooks), a hand edit, and anything that reached disk some other way.

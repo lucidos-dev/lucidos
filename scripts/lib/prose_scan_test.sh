@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests for the prose gate (`.claude/rules/prose.md`): the shared library
+# Tests for the prose gate (`.agents/rules/prose.md`): the shared library
 # scripts/lib/prose_scan.sh, the review-time CLI scripts/check-prose.sh, and the
 # write-time hook .claude/hooks/prose.sh.
 #

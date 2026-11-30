@@ -96,8 +96,10 @@ describe('the composer row order', () => {
     expect(order(false)).not.toContain(CODING_AGENT_MENU_FOLD_KEY);
   });
 
-  it('offers no coding-agent menu to Codex', () => {
-    expect(codingAgentMenuAction('codex')).toBeNull();
+  it('offers the coding-agent menu to every agent with a command menu capability', () => {
+    expect(codingAgentMenuAction('claude-code')).not.toBeNull();
+    expect(codingAgentMenuAction('codex')).not.toBeNull();
+    expect(codingAgentMenuAction('pi')).not.toBeNull();
   });
 });
 

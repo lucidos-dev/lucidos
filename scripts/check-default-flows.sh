@@ -9,8 +9,8 @@
 # file holding an opening marker line must carry that block byte for byte.
 # A default flow no copy carries fails too. Lucidos's own copies are required:
 #
-#   implementation-plan  .claude/skills/implementation-plan/SKILL.md
-#   hardening            .claude/commands/harden.md
+#   implementation-plan  .agents/skills/implementation-plan/SKILL.md
+#   hardening            .agents/commands/harden.md
 #
 # Fix a failure by copying the knowhow block back, or by changing the default
 # in the knowhow and every copy together.
@@ -29,8 +29,8 @@ fi
 FLOWS_DIR="system-knowhow/coding-agent-flows"
 OPEN_LINE='^<!-- default-flow: [a-z0-9-]+ -->$'
 REQUIRED=(
-    "implementation-plan .claude/skills/implementation-plan/SKILL.md"
-    "hardening .claude/commands/harden.md"
+    "implementation-plan .agents/skills/implementation-plan/SKILL.md"
+    "hardening .agents/commands/harden.md"
 )
 
 hits=""

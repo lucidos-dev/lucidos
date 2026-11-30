@@ -114,8 +114,45 @@ pub fn curated_cc_model_options() -> &'static [CcMenuOption] {
 static OFFERED_CURATED_CC_MODEL_OPTIONS: std::sync::LazyLock<std::sync::Arc<[CcMenuOption]>> =
     std::sync::LazyLock::new(|| offered_cc_model_options(None));
 
+type DiscoveredOptionsProvider = fn() -> Option<std::sync::Arc<[CcMenuOption]>>;
+type RefusedModelChecker = fn(&str) -> bool;
+
+static DISCOVERED_CC_OPTIONS_PROVIDER: std::sync::RwLock<Option<DiscoveredOptionsProvider>> =
+    std::sync::RwLock::new(None);
+static CC_MODEL_REFUSED_CHECKER: std::sync::RwLock<Option<RefusedModelChecker>> =
+    std::sync::RwLock::new(None);
+
+/// Register the runtime discovery provider for Claude Code models.
+pub fn register_discovered_cc_options_provider(provider: DiscoveredOptionsProvider) {
+    let mut guard = DISCOVERED_CC_OPTIONS_PROVIDER
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(provider);
+}
+
+/// Register the predicate that reports whether a Claude Code model was
+/// recently refused by the CLI.
+pub fn register_cc_model_refused_checker(checker: RefusedModelChecker) {
+    let mut guard = CC_MODEL_REFUSED_CHECKER
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(checker);
+}
+
+/// Whether `model` was recently refused by Claude Code.
+pub fn is_cc_model_refused(model: &str) -> bool {
+    let checker = *CC_MODEL_REFUSED_CHECKER
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    checker.is_some_and(|f| f(model))
+}
+
 pub fn cc_model_options() -> std::sync::Arc<[CcMenuOption]> {
-    super::cc_model_discovery::offered_options()
+    let provider = *DISCOVERED_CC_OPTIONS_PROVIDER
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    provider
+        .and_then(|f| f())
         .unwrap_or_else(|| OFFERED_CURATED_CC_MODEL_OPTIONS.clone())
 }
 
@@ -128,7 +165,7 @@ pub fn cc_model_options() -> std::sync::Arc<[CcMenuOption]> {
 /// a withdrawn model stays withdrawn whatever Claude Code lists.
 ///
 /// A model Claude Code substituted stays offered: the owner decides whether
-/// it leaves the ladder (`cc_model_discovery::is_refused`).
+/// it leaves the ladder (`is_cc_model_refused`, backed by `lucidos-agent-claude-code`).
 pub fn offered_cc_model_options(
     discovered: Option<&[CcMenuOption]>,
 ) -> std::sync::Arc<[CcMenuOption]> {

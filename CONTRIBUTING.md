@@ -75,8 +75,8 @@ can run side by side. The README covers prerequisites (Rust, Docker, Node.js, an
 LLM provider), port assignment, and local HTTPS.
 
 The working conventions for the codebase (Rust, events, migrations, frontend,
-testing) live in [`CLAUDE.md`](CLAUDE.md) and the rule files under
-[`.claude/rules/`](.claude/rules/). They apply to humans and AI coding agents.
+testing) live in [`AGENTS.md`](AGENTS.md) and the rule files under
+[`.agents/rules/`](.agents/rules/). They apply to humans and AI coding agents.
 Read the ones for the area you change.
 
 ## Branch and PR flow
@@ -120,7 +120,7 @@ the change needs it.
 A change to a documented surface updates the matching `system-knowhow/*.md`
 **in the same commit**. Documented surfaces include event types, the JS SDK, the
 CLI, the plugin manifest, and glossary terms. The engine LLM reads these files.
-[`.claude/rules/system-knowhow.md`](.claude/rules/system-knowhow.md) spells out
+[`.agents/rules/system-knowhow.md`](.agents/rules/system-knowhow.md) spells out
 the rule.
 
 ## Sign your work (DCO)
@@ -166,7 +166,7 @@ above run it for you.
 > Don't run bare `cargo test -p lucidos-engine`. The integration tests need a
 > real Postgres, and `make test` (`./scripts/test-engine.sh`) provisions one.
 > Without it, every DB-backed test panics on connect. See
-> [`.claude/rules/testing.md`](.claude/rules/testing.md).
+> [`.agents/rules/testing.md`](.agents/rules/testing.md).
 
 A bug fix comes with a failing test that the fix turns green. A refactor that
 changes data flow needs integration tests as well as unit tests.

@@ -499,7 +499,10 @@ describe('the Prompt cache section', () => {
     expect(detail('restarted')).toContain('Lucidos restarted since the last request');
     expect(detail('model_changed')).toContain('The model or reasoning effort changed');
     expect(detail('beat_missed')).toContain('A ping missed the cache');
-    expect(detail('codex')).toContain('Codex sessions get no keep-alive');
+    expect(detail('unsupported_agent')).toContain('This coding agent gets no keep-alive');
+    expect(detail('codex' as CacheKeepAliveNotKeptReason)).toContain('This coding agent gets no keep-alive');
+    expect(detail('pi' as CacheKeepAliveNotKeptReason)).toContain('This coding agent gets no keep-alive');
+    expect(detail('future_reason' as CacheKeepAliveNotKeptReason)).toContain('unknown reason');
   });
 
   it('carries the per-thread switch while it keeps the cache warm, and nowhere else', () => {

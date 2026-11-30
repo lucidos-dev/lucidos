@@ -1027,7 +1027,7 @@ async fn probe(
             crate::proxy::starting_page(&label)
         }
         Ok(Ok(crate::remote_browser::EngineClientProbe::Ready(engine)))
-            if engine.supports_engine() =>
+            if engine.supports_engine_with_gateway(&gateway) =>
         {
             use lucidos_gateway_stamp::workspace_client::{
                 CLAIM_BOUND_CONTRACT, PEER_SERVED_CLIENT,

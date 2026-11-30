@@ -160,7 +160,8 @@ test.describe('The floating scroll chevrons take a near miss', () => {
     for (const [scale, rootPx] of SCALES) {
       await setScale(page, scale, rootPx);
       const circle = await lengthPx(page, 'var(--scroll-chevron-size)');
-      const inset = await lengthPx(page, '1.125rem');
+      const inset = await lengthPx(page, 'calc(var(--thread-pane-gutter) + var(--turn-body-inset) + var(--composer-control-inset))');
+      const composerGap = await lengthPx(page, 'var(--scroll-chevron-inset)');
       const offsets = NEAR_MISSES.map(d => (d * rootPx) / 16);
       for (const c of CHEVRONS) {
         await parkCounterUnder(page, c.sel);
@@ -181,6 +182,7 @@ test.describe('The floating scroll chevrons take a near miss', () => {
         const halfGap = (await lengthPx(page, 'var(--scroll-chevron-stack-gap)')) / 2;
         for (const d of offsets) {
           for (const side of ['left', 'right', 'above', 'below']) {
+            if (c.name === 'down' && side === 'below' && d >= composerGap) continue;
             const facing = c.name === 'down' && side === 'left';
             if (facing && d === halfGap) continue;
             const owner = facing && d > halfGap ? 'follow toggle' : `${c.name} chevron`;

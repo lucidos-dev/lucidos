@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/lucidos-agent-claude-code",
+    "crates/lucidos-agent-codex",
+    "crates/lucidos-agent-pi",
     "crates/lucidos-agent-sandbox",
     "crates/lucidos-build-slot",
     "crates/lucidos-capabilities",

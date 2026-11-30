@@ -470,7 +470,7 @@ schema=$(
 )
 expect_eq "the shared schema" "$schema" "$(cat "$HOME/schema")"
 expect_has "the prompt names the frozen range" "$MAIN_SHA...$HEAD_SHA" "$(cat "$HOME/prompt")"
-expect_has "the prompt points at the skill" ".claude/skills/code-review/SKILL.md" "$(cat "$HOME/prompt")"
+expect_has "the prompt points at the skill" ".agents/skills/code-review/SKILL.md" "$(cat "$HOME/prompt")"
 expect_has "the prompt asks for the proof" "changed_files" "$(cat "$HOME/prompt")"
 expect_has "the prompt lists files as the proof check does" \
     "git -c core.quotePath=false diff --no-renames --name-only $MAIN_SHA...$HEAD_SHA" "$(cat "$HOME/prompt")"
@@ -798,7 +798,7 @@ expect_eq "flags after the prompt" \
     "$(sed -n '3,$p' "$FAKE_ARGS" | tr '\n' ' ' | sed 's/ $//')"
 expect_eq "print mode first" "-p" "$(sed -n 1p "$FAKE_ARGS")"
 expect_has "the prompt names the frozen range" "$MAIN_SHA...$HEAD_SHA" "$(sed -n 2p "$FAKE_ARGS")"
-expect_has "the prompt points at the skill" ".claude/skills/code-review/SKILL.md" "$(sed -n 2p "$FAKE_ARGS")"
+expect_has "the prompt points at the skill" ".agents/skills/code-review/SKILL.md" "$(sed -n 2p "$FAKE_ARGS")"
 expect_has "the prompt asks for the proof" "changed_files" "$(sed -n 2p "$FAKE_ARGS")"
 expect_has "the prompt lists files as the proof check does" \
     "git -c core.quotePath=false diff --no-renames --name-only $MAIN_SHA...$HEAD_SHA" "$(sed -n 2p "$FAKE_ARGS")"

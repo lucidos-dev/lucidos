@@ -16,7 +16,7 @@ const TONE_SHEETS = ['styles/global/host-components.css', 'styles/panels/shell.c
 
 const TOGGLE_CLASSES = ['icon-btn', 'pin-btn'];
 
-const PRESSED_CHOICES = ['question-option', 'pill-bar-btn', 'segmented-btn', '[data-role="call-toggle"]', 'terminal-key'];
+const PRESSED_CHOICES = ['question-option', 'pill-bar-btn', 'segmented-btn', 'coding-agent-pill', '[data-role="call-toggle"]', 'terminal-key'];
 
 const RETIRED_ON_CLASSES = /\.(?:filter-active|view-selector-active)(?![\w-])/;
 

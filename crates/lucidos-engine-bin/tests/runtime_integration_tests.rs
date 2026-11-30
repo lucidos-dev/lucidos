@@ -24,7 +24,7 @@ use lucidos_runtime::LocalAgentBackend;
 #[test]
 fn build_command_raises_cc_byte_idle_deadline_past_the_engine_watchdog() {
     let ms =
-        lucidos_runtime::runtime::claude_code::build_command_test_support::byte_idle_deadline();
+        lucidos_agent_claude_code::claude_code::build_command_test_support::byte_idle_deadline();
     for (name, engine_limit) in [
         ("in-loop inactivity watchdog", WATCHDOG_INACTIVITY_LIMIT_MS),
         ("external watchdog", EXTERNAL_WATCHDOG_LIMIT_MS),
@@ -264,8 +264,8 @@ async fn codex_side_question_records_its_resolved_model_and_cost() {
     let script = workspace.path().join("codex-stub.sh");
     let guard_reply = serde_json::json!({"id":6,"result":{"data":[{"errors":[],"hooks":[{
         "eventName":"preToolUse","handlerType":"command",
-        "command":lucidos_runtime::runtime::codex_side_question::TOOL_GUARD_COMMAND,
-        "key":lucidos_runtime::runtime::codex_side_question::GUARD_KEY,"isManaged":false,
+        "command":lucidos_agent_codex::codex_side_question::TOOL_GUARD_COMMAND,
+        "key":lucidos_agent_codex::codex_side_question::GUARD_KEY,"isManaged":false,
         "matcher":"*","async":false,"enabled":true,"trustStatus":"trusted"
     }]}]}})
     .to_string()
@@ -324,6 +324,11 @@ done
         std::sync::Arc::new(lucidos_agents_api::engine::agent_recovery::EngineAgentHost),
         Box::new(lucidos_engine::engine::provider_test_support::TestProviders::default()),
         std::sync::Arc::new(LocalAgentBackend),
+        vec![
+            std::sync::Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
+            std::sync::Arc::new(lucidos_agent_codex::CodexDriver::new()),
+            std::sync::Arc::new(lucidos_agent_pi::PiDriver::new()),
+        ],
         None,
     )
     .await

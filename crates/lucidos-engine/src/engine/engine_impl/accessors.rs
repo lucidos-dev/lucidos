@@ -53,13 +53,19 @@ impl LucidosEngine {
             .is_some_and(|s| s.is_live())
     }
 
-    pub async fn upsert_cc_commands_cache(&self, repo_key: String, info: CcCommandsInfo) {
+    pub async fn upsert_cc_commands_cache(
+        &self,
+        repo_key: String,
+        agent_id: &lucidos_core::runtime::AgentId,
+        info: CcCommandsInfo,
+    ) {
+        let cache_key = crate::runtime::agent_commands::commands_cache_key(&repo_key, agent_id);
         let json = {
             let mut cache = self.cc_commands_cache.write().await;
-            if cache.get(&repo_key) == Some(&info) {
+            if cache.get(&cache_key) == Some(&info) {
                 return;
             }
-            cache.insert(repo_key, info);
+            cache.insert(cache_key, info);
             match serde_json::to_string(&*cache) {
                 Ok(json) => Some(json),
                 Err(e) => {
@@ -86,10 +92,6 @@ impl LucidosEngine {
 
     pub fn vertex_token_cache(&self) -> Option<crate::llm::vertex_auth::TokenCache> {
         self.vertex_token_cache.clone()
-    }
-
-    pub fn pi_session_keys(&self) -> &crate::runtime::pi_session_keys::PiSessionKeys {
-        &self.pi_session_keys
     }
 
     pub fn resolve_data_path(
@@ -939,19 +941,6 @@ impl LucidosEngine {
 
     pub fn agent_registry(&self) -> &crate::runtime::AgentRegistry {
         &self.agent_registry
-    }
-
-    pub fn register_agent_registry(&mut self, registry: crate::runtime::AgentRegistry) {
-        self.agent_registry = registry;
-    }
-
-    pub fn coding_agent_context(&self) -> crate::runtime::CodingAgentContext {
-        crate::runtime::CodingAgentContext {
-            event_bus: self.event_bus.clone(),
-            pi_session_keys: self.pi_session_keys.clone(),
-            model_registry: self.model_registry.clone(),
-            llm: self.llm.clone(),
-        }
     }
 
     pub fn coding_agent_driver(

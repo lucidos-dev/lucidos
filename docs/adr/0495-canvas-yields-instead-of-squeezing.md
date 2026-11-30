@@ -61,7 +61,10 @@ clamp at three moments, and the screen was wrong at every moment in between.
   toggle, a content navigation, both double-clicks, and `⌘⇧↵` from the Canvas.
   Restoring the default split there would yield again and do nothing visible.
   The one exception is an agent navigation while the reader types: the swap
-  would hide the field being edited, so the Canvas stays yielded.
+  would hide the field being edited, so the Canvas stays yielded. It never
+  stays yielded silently. An info toast names what opened, and its Show
+  action makes the swap. Without it the view opened in a hidden pane and the
+  navigation looked lost, since the composer holds focus by default.
 - **`⌘⇧↵` from the Conversation is a no-op while the Canvas has yielded.** The
   Conversation already fills the split, and there is no split to restore.
 - **The Home rail toggle never shrinks away.** With the Canvas hidden, it docks

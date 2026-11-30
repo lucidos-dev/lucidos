@@ -135,7 +135,7 @@ fn claude_tiers(model: &str) -> &'static [&'static str] {
 /// `PUT /api/v1/preferences` and `POST /api/v1/chat/stream`'s `reasoning_effort`
 /// do not, so an arbitrary string really does reach here. Dropping it lets the
 /// provider apply its own default, matching what `validate_codex_effort`
-/// (`runtime/codex.rs`) does with the same input on the coding-agent side.
+/// (`crates/lucidos-agent-codex/src/codex.rs`) does with the same input on the coding-agent side.
 pub fn clamp_effort<'a>(effort: &'a str, provider: ProviderKind, model: &str) -> Option<&'a str> {
     let target = rung(effort)?;
     let supported = supported_efforts(provider, model);

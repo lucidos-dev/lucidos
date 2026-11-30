@@ -1147,7 +1147,7 @@ pub mod source_scan {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
-    fn source_roots() -> [PathBuf; 5] {
+    fn source_roots() -> [PathBuf; 7] {
         let root = src_root();
         [
             root.clone(),
@@ -1155,6 +1155,8 @@ pub mod source_scan {
             root.join("../../lucidos-agents-api/src"),
             root.join("../../lucidos-llm-providers/src"),
             root.join("../../lucidos-runtime/src"),
+            root.join("../../lucidos-agent-claude-code/src"),
+            root.join("../../lucidos-agent-codex/src"),
         ]
     }
 

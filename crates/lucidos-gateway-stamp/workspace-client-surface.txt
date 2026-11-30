@@ -1,4 +1,5 @@
-version 3
+version 4
+minimum 3
 nest /api/v1
 route /:app_id/ get
 route /:app_id/*path get
@@ -787,5 +788,5 @@ event thread WidgetUnpinned
 event thread WorkDelegated
 event thread WorkingUnderstandingWritten
 event thread WorktreeCleaned
-wire crates/lucidos-app/src/generated/thread-event-wire.ts e73cbd73dcd6831e998ef029f49a7dd1d659f14c1eefcbfd3cdb37a68d3912a1
+wire crates/lucidos-app/src/generated/thread-event-wire.ts c7d24d91c4724d88b0dfcce2e8d0478ab574dbc9b4f486ff58cf34b8bc129e30
 wire crates/lucidos-app/src/generated/thread-lifecycle.ts ef637d7faf95b4bc084df19c2cd5066de49bf33a870522fba97fd3ba41548bba

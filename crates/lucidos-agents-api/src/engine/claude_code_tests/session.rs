@@ -194,7 +194,7 @@ async fn resume_falls_back_when_branch_deleted() {
 
     let new_branch = crate::engine::git_ops::allocate_coding_agent_branch(
         repo,
-        crate::runtime::CodingAgent::ClaudeCode,
+        &crate::runtime::CodingAgent::ClaudeCode.agent_id(),
         &crate::engine::git_ops::BranchScope::Repo(
             crate::engine::git_ops::BranchScope::LUCIDOS_REPO.to_string(),
         ),

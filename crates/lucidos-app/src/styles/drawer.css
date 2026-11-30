@@ -940,6 +940,18 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
     margin-top: max(0px, calc((var(--title-line-box) - var(--title-icon-box)) / 2));
 }
 
+.mobile-thread-title-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem 0.75rem;
+    flex: 0 0 100%;
+    min-width: 0;
+}
+
+.mobile-thread-title-bar .thread-title {
+    flex: 0 1 auto;
+}
+
 .mobile-thread-title-row .thread-title-menu {
     padding-block: max(0px, calc((var(--title-icon-box) - var(--title-line-box)) / 2));
 }
@@ -1117,6 +1129,11 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+.thread-harness-badge {
+    align-self: center;
+    margin-left: -0.25rem;
 }
 
 .thread-view-header .icon-btn.header-icon {

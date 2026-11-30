@@ -740,11 +740,11 @@ fn held(sent: &SentDeviceContexts) -> HeldBlocks<'_> {
 
 #[test]
 fn only_a_claude_code_conversation_is_trusted_to_hold_the_block() {
-    use crate::runtime::CodingAgent;
     let sent = SentDeviceContexts::default();
-    let held_by = |agent| HeldBlocks::for_agent(&sent, agent, Some("session-1"), &[]).conversation;
-    assert_eq!(held_by(CodingAgent::ClaudeCode), Some("session-1"));
-    assert_eq!(held_by(CodingAgent::Codex), None);
+    let held_by =
+        |supports| HeldBlocks::for_agent(&sent, supports, Some("session-1"), &[]).conversation;
+    assert_eq!(held_by(true), Some("session-1"));
+    assert_eq!(held_by(false), None);
 }
 
 async fn thread_with_context_to_prepend(
@@ -1518,7 +1518,7 @@ mod run_loop_rule_tests {
 
     #[test]
     fn init_reconciles_the_model_against_the_supplied_alias() {
-        at("let norm = crate::runtime::reconcile_cc_model(");
+        at("let norm = self.agent_registry.reconcile_model_id(");
         assert!(has(RUN_SRC, "normalized_model = Some(norm);"));
     }
 

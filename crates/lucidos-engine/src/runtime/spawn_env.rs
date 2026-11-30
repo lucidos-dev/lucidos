@@ -534,6 +534,89 @@ pub(crate) fn agent_compile_env(
     env
 }
 
+pub use lucidos_core::runtime::GROUP_TEARDOWN_GRACE;
+
+/// How long a child whose stdout closed gets to exit on its own before the
+/// driver tears it down. A dying process closes its stdout before the OS can
+/// report it gone, so without this wait a stray kill reads as engine teardown.
+pub const EXIT_AFTER_STDOUT_EOF_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A child process group armed for emergency teardown on drop — e.g. when its
+/// caller goes away before normal teardown runs (browser abandons request).
+pub struct ColdProcessGroup(pub Option<u32>);
+
+impl ColdProcessGroup {
+    /// Hand the leader's pid to the normal teardown, which reaps it.
+    pub fn disarm(&mut self) -> Option<u32> {
+        self.0.take()
+    }
+}
+
+/// Kill a cold process group and reap its leader, whatever the exchange did.
+/// Signals the group only while the leader is unreaped: a reaped pid may be
+/// recycled.
+pub async fn tear_down_cold_child(
+    mut group: ColdProcessGroup,
+    child: &mut tokio::process::Child,
+    what: &str,
+) {
+    if let (Some(pid), Ok(None)) = (group.disarm(), child.try_wait()) {
+        kill_child_process_group_now(pid);
+    }
+    let _ = child.start_kill();
+    if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+        .await
+        .is_err()
+    {
+        crate::log_legacy!("[AgentRuntime] {what} process did not exit after SIGKILL");
+    }
+}
+
+impl Drop for ColdProcessGroup {
+    fn drop(&mut self) {
+        // Armed means nothing has reaped the leader yet, so its pid is still ours.
+        if let Some(pid) = self.0 {
+            kill_child_process_group_now(pid);
+        }
+    }
+}
+
+/// Format a child process exit status for diagnostic logging so the exit
+/// log never silently drops information.
+pub fn format_exit_status(wait_result: &std::io::Result<std::process::ExitStatus>) -> String {
+    match wait_result {
+        Err(e) => format!("wait_err: {e}"),
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = status.signal() {
+                    return match crate::core::shell::signal_name(sig) {
+                        Some(name) => format!("signal={name} ({sig})"),
+                        None => format!("signal={sig}"),
+                    };
+                }
+                if let Some(code) = status.code() {
+                    if (129..=159).contains(&code) {
+                        if let Some(name) = crate::core::shell::signal_name(code - 128) {
+                            return format!("exit={code} (probable {name})");
+                        }
+                    }
+                    return format!("exit={code}");
+                }
+                "no_status".to_string()
+            }
+            #[cfg(not(unix))]
+            {
+                match status.code() {
+                    Some(code) => format!("exit={code}"),
+                    None => "no_status".to_string(),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::agent_run_marker::AgentRun;
@@ -744,10 +827,15 @@ mod tests {
 
     #[test]
     fn the_shared_env_contract_never_sets_the_auto_compact_window() {
-        use crate::engine::auto_compact_trial::{decide, TrialMode, AUTO_COMPACT_WINDOW_ENV};
+        use crate::engine::thread_events::auto_compact::{
+            AutoCompactArm, AutoCompactSetting, AUTO_COMPACT_WINDOW_ENV,
+        };
         let workspace = tempfile::TempDir::new().expect("tempdir");
         let mut args = spawn_args_for(uuid::Uuid::new_v4(), workspace.path());
-        args.auto_compact = decide(TrialMode::On, None, uuid::Uuid::new_v4());
+        args.auto_compact = Some(AutoCompactSetting {
+            arm: AutoCompactArm::Window,
+            window: Some(150_000),
+        });
         let mut cmd = tokio::process::Command::new("true");
         apply_lucidos_env(
             &mut cmd,

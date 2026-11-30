@@ -1384,6 +1384,24 @@ test_the_scripts_job_hides_the_runner_settings() {
     fi
 }
 
+test_the_scripts_job_hides_what_the_e2e_library_exports() {
+    echo "test: the script suites never see the build settings sourcing the e2e library exports"
+    local shard="$SCRIPT_DIR/../e2e-github-shard.sh" fake="$SANDBOX/fake-scripts-e2e" seen
+    mkdir -p "$fake"
+    printf '#!/bin/sh\nenv\n' >"$fake/test-scripts.sh"
+    chmod +x "$fake/test-scripts.sh"
+    # shellcheck disable=SC2016 # the child bash expands its own arguments
+    seen="$(bash -c \
+        'source "$1"; source "$3" >/dev/null 2>&1; SCRIPT_DIR="$2"; run_script_suites' _ "$shard" "$fake" "$SCRIPT_DIR/e2e.sh")"
+    if printf '%s\n' "$seen" | grep -q -E '^(RELEASE|ENGINE_[A-Z_]*)='; then
+        fail "the suites saw: $(printf '%s\n' "$seen" | grep -E '^(RELEASE|ENGINE_[A-Z_]*)=' | tr '\n' ' ')"
+    elif printf '%s\n' "$seen" | grep -q '^PATH='; then
+        pass "no e2e build setting reaches the suites"
+    else
+        fail "the suites lost PATH too"
+    fi
+}
+
 test_the_crates_job_runs_every_crate_suite_past_a_failure() {
     echo "test: the crates job runs each crate suite /harden would, and a failure fails it without stopping it"
     local shard="$SCRIPT_DIR/../e2e-github-shard.sh" stub="$SANDBOX/crate-stub" ran="$SANDBOX/crate-ran" rc=0 want
@@ -1721,6 +1739,30 @@ test_every_suite_that_spawns_a_coding_agent_prepares_the_host() {
             fail "the $suite shard does not call prepare_coding_agent_host"
         fi
     done
+}
+
+test_the_scripts_shard_installs_the_node_dependencies_its_suites_import() {
+    echo "test: the scripts arm of cmd_run runs warm_npm with ensure_npm_deps loaded, before its suites"
+    local shard="$SCRIPT_DIR/../e2e-github-shard.sh" out="$SANDBOX/scripts-npm-out" rc=0
+    E2E_GITHUB_OUT="$out" bash -c '
+        source "$1"
+        export_coverage_request() { :; }
+        use_e2e_profile() { :; }
+        stand_down_shared_host_guards() { :; }
+        run_setup_step() {
+            [ "$3" = warm_npm ] || return 0
+            declare -F ensure_npm_deps >/dev/null || return 127
+            echo warm_npm >>"$E2E_GITHUB_OUT/steps"
+        }
+        run_script_suites() { echo suites >>"$E2E_GITHUB_OUT/steps"; }
+        mkdir -p "$E2E_GITHUB_OUT"
+        cmd_run scripts-linux scripts
+    ' _ "$shard" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] && [ "$(tr '\n' ' ' <"$out/steps" 2>/dev/null)" = "warm_npm suites " ]; then
+        pass "the scripts shard installs node dependencies, then runs its suites"
+    else
+        fail "rc=$rc, steps='$(tr '\n' ' ' <"$out/steps" 2>&1)': check_skills and rules_for cannot import yaml or picomatch"
+    fi
 }
 
 test_the_api_shard_gives_the_engine_a_gateway_identity() {
@@ -2188,6 +2230,7 @@ test_the_crates_job_runs_every_crate_suite_past_a_failure
 test_the_frontend_job_runs_both_checks_past_a_failure
 test_the_report_counts_the_frontend_suite
 test_the_scripts_job_hides_the_runner_settings
+test_the_scripts_job_hides_what_the_e2e_library_exports
 test_confinement_has_its_own_job_and_keeps_the_verdict
 test_the_plan_puts_webkit_on_macos_and_respects_test_ignore
 test_the_plan_gives_desktop_webkit_one_macos_shard
@@ -2200,6 +2243,7 @@ test_the_plan_refuses_a_real_claude_code_spec
 test_the_fake_installs_only_on_a_runner_and_never_over_a_claude
 test_the_runner_checkout_gets_a_main_and_an_existing_one_never_moves
 test_every_suite_that_spawns_a_coding_agent_prepares_the_host
+test_the_scripts_shard_installs_the_node_dependencies_its_suites_import
 test_the_api_shard_gives_the_engine_a_gateway_identity
 test_the_build_job_stands_down_the_shared_host_guards
 test_a_runner_build_compiles_live

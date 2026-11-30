@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
+pub const MIN_SUPPORTED_VERSION: u32 = 3;
 const GATEWAY: &[&str] = &["trusted-remote-client", "opaque-remote-content"];
 const ENGINE: &[&str] = &["workspace-api-v1"];
 /// The engine calls its gateway at the https loopback origin. An older engine
@@ -21,7 +22,7 @@ pub struct ClientContract {
 impl ClientContract {
     fn new(capabilities: &[&str]) -> Self {
         Self {
-            min: VERSION,
+            min: MIN_SUPPORTED_VERSION,
             max: VERSION,
             capabilities: capabilities.iter().map(|s| (*s).into()).collect(),
         }
@@ -43,15 +44,25 @@ impl ClientContract {
         self.capabilities.iter().any(|c| c == capability)
     }
 
-    fn supports(&self, required: &[&str]) -> bool {
-        self.min <= VERSION && VERSION <= self.max && required.iter().all(|r| self.has(r))
+    fn supports(&self, required: &[&str], min: u32, max: u32) -> bool {
+        self.min.max(min) <= self.max.min(max) && required.iter().all(|r| self.has(r))
     }
 
     pub fn supports_gateway(&self) -> bool {
-        self.supports(GATEWAY)
+        self.supports(GATEWAY, MIN_SUPPORTED_VERSION, VERSION)
     }
+
     pub fn supports_engine(&self) -> bool {
-        self.supports(ENGINE)
+        self.supports(ENGINE, MIN_SUPPORTED_VERSION, VERSION)
+    }
+
+    pub fn supports_engine_with_gateway(&self, gateway: &Self) -> bool {
+        gateway.supports_gateway()
+            && self.supports(
+                ENGINE,
+                MIN_SUPPORTED_VERSION.max(gateway.min),
+                VERSION.min(gateway.max),
+            )
     }
 }
 
@@ -84,6 +95,31 @@ mod tests {
     }
 
     #[test]
+    fn all_three_participants_need_a_common_version() {
+        let current_gateway = ClientContract::gateway();
+        let current_engine = ClientContract::engine();
+        let old_gateway = ClientContract {
+            min: 3,
+            max: 3,
+            ..ClientContract::gateway()
+        };
+        let old_engine = ClientContract {
+            min: 3,
+            max: 3,
+            ..ClientContract::engine()
+        };
+        let exact_four_gateway = ClientContract {
+            min: 4,
+            max: 4,
+            ..ClientContract::gateway()
+        };
+
+        assert!(current_engine.supports_engine_with_gateway(&old_gateway));
+        assert!(old_engine.supports_engine_with_gateway(&current_gateway));
+        assert!(!old_engine.supports_engine_with_gateway(&exact_four_gateway));
+    }
+
+    #[test]
     fn engine_requires_range_and_capabilities() {
         let mut c = ClientContract::engine();
         c.min = 0;
@@ -91,8 +127,8 @@ mod tests {
         assert!(c.supports_engine());
         c.min = VERSION + 1;
         assert!(!c.supports_engine());
-        c.min = VERSION;
-        c.max = VERSION - 1;
+        c.min = MIN_SUPPORTED_VERSION;
+        c.max = MIN_SUPPORTED_VERSION - 1;
         assert!(!c.supports_engine());
         c.max = VERSION;
         c.capabilities.clear();

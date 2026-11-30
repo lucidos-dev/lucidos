@@ -14,7 +14,7 @@ pub const NOTES_NOW_SHOWN_REMINDER: &str = concat!(
     "\n</system-reminder>"
 );
 
-pub(crate) const NOTES_HIDDEN_AGAIN_REMINDER: &str = "<system-reminder>\nUpdate: your notes count \
+pub const NOTES_HIDDEN_AGAIN_REMINDER: &str = "<system-reminder>\nUpdate: your notes count \
     as hidden again until one arrives. Text you write in a message that also calls a tool may \
     NEVER reach the user. Put what they must read in a message that calls no tool, or on the \
     question card, once.\n</system-reminder>";

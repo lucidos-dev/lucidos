@@ -664,7 +664,7 @@ fn both_session_exits_reach_the_api_drop_auto_resume() {
          notices, which is the bug this whole feature exists to fix.",
     );
     let teardown = arm
-        .find("self.upsert_cc_commands_cache(repo_key, info)")
+        .find("self.upsert_cc_commands_cache(")
         .expect("the idle-exit arm must still tear the session down before returning");
     let drain = arm
         .find("let orphans = lost_followups_to_orphans(")

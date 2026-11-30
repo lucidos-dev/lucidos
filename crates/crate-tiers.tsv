@@ -1,5 +1,8 @@
 # Workspace package, dependency tier, optional engine or leaf role
 # Shared support crates sit below the numbered engine tiers.
+lucidos-agent-claude-code	7	leaf
+lucidos-agent-codex	7	leaf
+lucidos-agent-pi	7	leaf
 lucidos-agent-sandbox	-3
 lucidos-agents-api	6	engine
 lucidos-app	4

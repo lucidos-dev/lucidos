@@ -8,7 +8,7 @@
 #   ./scripts/check-prompt-mirror.sh --report   # print the verdicts, never fail
 #
 # Run by `/harden` Phase 4.5 for EVERY diff, including docs-only ones. A
-# docs-only diff is precisely how the CLAUDE.md half disappears, and no
+# docs-only diff is precisely how the AGENTS.md half disappears, and no
 # `cargo test` runs for it.
 #
 # WHOLE-TREE, NOT DIFF-SCOPED, matching check-context-budget.sh and for the same

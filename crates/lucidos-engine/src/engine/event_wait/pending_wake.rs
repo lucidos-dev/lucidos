@@ -8,7 +8,6 @@ use super::{describe_subscriptions, LiveWait};
 use crate::engine::bash_background::TaskProgress;
 use crate::engine::thread_events::{WakeMode, WakeSource};
 use crate::engine::thread_lifecycle::ThreadStatus;
-use crate::runtime::CodingAgent;
 
 const MISSES_SHOWN: i64 = 5;
 
@@ -54,13 +53,15 @@ struct ThreadRow {
 }
 
 impl ThreadRow {
-    fn agent(&self) -> Option<WaitAgent> {
+    fn agent(&self, registry: &crate::runtime::AgentRegistry) -> Option<WaitAgent> {
         match (self.is_coding_agent, self.coding_agent.as_deref()) {
             (false, _) => Some(WaitAgent::Lucidos),
-            (true, agent) => match CodingAgent::parse_stored(agent) {
-                Ok(CodingAgent::ClaudeCode) => Some(WaitAgent::ClaudeCode),
-                Ok(CodingAgent::Codex | CodingAgent::Pi) | Err(_) => None,
-            },
+            (true, agent) => registry
+                .parse_stored(agent)
+                .ok()
+                .and_then(|id| registry.capabilities(&id))
+                .filter(|caps| caps.supports_cache_keep_alive)
+                .map(|_| WaitAgent::CodingAgent),
         }
     }
 }
@@ -90,6 +91,7 @@ pub(super) async fn read_pending_wake(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
     waits: Vec<PendingWait>,
+    agent_registry: &crate::runtime::AgentRegistry,
 ) -> Result<Option<PendingWake>, sqlx::Error> {
     let Some(thread) = sqlx::query_as::<_, ThreadRow>(&format!(
         "SELECT ts.is_coding_agent, ts.coding_agent, {} AS unattended_trigger \
@@ -102,7 +104,10 @@ pub(super) async fn read_pending_wake(
     else {
         return Ok(None);
     };
-    let Some(agent) = thread.agent().filter(|_| !thread.unattended_trigger) else {
+    let Some(agent) = thread
+        .agent(agent_registry)
+        .filter(|_| !thread.unattended_trigger)
+    else {
         return Ok(None);
     };
     let children: Vec<PendingChild> = sqlx::query_as::<_, ChildRow>(
@@ -188,12 +193,17 @@ impl crate::engine::LucidosEngine {
             return None;
         }
         let live = self.live_waits.for_thread(thread_id).await;
-        let mut pending = read_pending_wake(&self.pool, thread_id, keep_warm_waits(live.clone()))
-            .await
-            .unwrap_or_else(|e| {
-                crate::log_legacy!("[ExpectedWake] Pending work of {thread_id} unreadable: {e}");
-                None
-            })?;
+        let mut pending = read_pending_wake(
+            &self.pool,
+            thread_id,
+            keep_warm_waits(live.clone()),
+            self.agent_registry(),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            crate::log_legacy!("[ExpectedWake] Pending work of {thread_id} unreadable: {e}");
+            None
+        })?;
         let durations = self.keep_alive_durations.current();
         pending.history = pending
             .wait_types(&live)

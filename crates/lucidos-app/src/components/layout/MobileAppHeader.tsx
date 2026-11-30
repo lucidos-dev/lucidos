@@ -14,7 +14,7 @@ import { threadSearchQuery, mobileView, MOBILE_VIEWS, focusedThreadId, threadMap
 import { navigateToPane } from '../../store/actions/pane';
 import { useThreadSearch } from '../../hooks/useThreadSearch';
 import { ThreadFilterButton, ThreadGroupingButton, ThreadsPaneTitle } from './ThreadsHeaderControls';
-import { ThreadTitleMenu } from '../chat/ThreadTitle';
+import { ThreadHarnessBadge, ThreadTitleMenu } from '../chat/ThreadTitle';
 import { lazyComponent } from '../../utils/lazyComponent';
 
 const ThreadUsersButton = lazyComponent(() => import('../chat/ThreadUsers').then((m) => m.ThreadUsersButton));
@@ -158,8 +158,11 @@ export function MobileThreadTitleBar({ usersPanel }: { usersPanel?: ComponentChi
       class={`mobile-thread-title-row${scrolledFromTop.value ? ' scrolled' : ''}`}
       data-scroller-pinned
     >
-      <ThreadTitleMenu thread={eventThread} title={threadTitle} status={threadVisualStatus(eventThread)} />
-      <ThreadUsersButton threadId={threadId} />
+      <div class="mobile-thread-title-bar">
+        <ThreadTitleMenu thread={eventThread} title={threadTitle} status={threadVisualStatus(eventThread)} />
+        <ThreadHarnessBadge threadId={threadId} />
+        <ThreadUsersButton threadId={threadId} />
+      </div>
       {usersPanel && <div class="mobile-thread-users-panel">{usersPanel}</div>}
     </div>
   );

@@ -251,7 +251,7 @@ omr_codex_run() { # <base> <head>
     git clone --quiet --shared --no-checkout "$(git rev-parse --show-toplevel)" "$tree" || return
     git -C "$tree" checkout --quiet --detach "$2" || return
     printf '%s\n' "$OMR_FINDINGS_SCHEMA" > "$schema" || return
-    printf '%s\n' "Review the change $1...$2 in this repository, a snapshot of the branch under review. Read its commit log (git log $1..$2) and its diff (${OMR_DIFF[*]} $1...$2). Follow .claude/skills/code-review/SKILL.md at effort high as the other-model reviewer: run its correctness angles and its verification, read any file you need, and change nothing. Return the findings that survive, with an empty list when none do. $(omr_proof_ask "$1" "$2")" |
+    printf '%s\n' "Review the change $1...$2 in this repository, a snapshot of the branch under review. Read its commit log (git log $1..$2) and its diff (${OMR_DIFF[*]} $1...$2). Follow .agents/skills/code-review/SKILL.md at effort high as the other-model reviewer: run its correctness angles and its verification, read any file you need, and change nothing. Return the findings that survive, with an empty list when none do. $(omr_proof_ask "$1" "$2")" |
         codex exec -C "$tree" --sandbox "$OMR_CODEX_SANDBOX" -c 'approval_policy="never"' \
             --ephemeral --json --output-schema "$schema" -
 }
@@ -403,7 +403,7 @@ omr_claude_run() { # <base> <head>
         git log --format='commit %H%n%n    %s%n' "$1..$2" &&
             "${OMR_DIFF[@]}" "$1...$2"
     } > "$OMR_CLAUDE_DIFF" || return
-    "$OMR_CLAUDE_BIN" -p "Review the change in $OMR_CLAUDE_DIFF, which holds the commit log and the diff of $1...$2 in this repository. Follow .claude/skills/code-review/SKILL.md at effort high as the other-model reviewer: run its correctness angles and its verification, read any file you need, and change nothing. Return the findings that survive as structured output, with an empty list when none do. $(omr_proof_ask "$1" "$2")" \
+    "$OMR_CLAUDE_BIN" -p "Review the change in $OMR_CLAUDE_DIFF, which holds the commit log and the diff of $1...$2 in this repository. Follow .agents/skills/code-review/SKILL.md at effort high as the other-model reviewer: run its correctness angles and its verification, read any file you need, and change nothing. Return the findings that survive as structured output, with an empty list when none do. $(omr_proof_ask "$1" "$2")" \
         --output-format json --json-schema "$OMR_FINDINGS_SCHEMA" \
         --model opus --effort high \
         --tools Read,Grep,Glob --permission-mode dontAsk --permission-prompts none \

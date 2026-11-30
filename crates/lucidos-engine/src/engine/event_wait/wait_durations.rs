@@ -326,7 +326,7 @@ struct DurationRow {
 impl DurationRow {
     fn agent(&self) -> WaitAgent {
         if self.is_coding_agent {
-            WaitAgent::ClaudeCode
+            WaitAgent::CodingAgent
         } else {
             WaitAgent::Lucidos
         }

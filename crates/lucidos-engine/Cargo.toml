@@ -54,7 +54,6 @@ lucidos-pg-url = { path = "../lucidos-pg-url" }
 lucidos-agent-sandbox = { path = "../lucidos-agent-sandbox" }
 lucidos-gateway-constants = { path = "../lucidos-gateway-constants" }
 lucidos-capabilities = { path = "../lucidos-capabilities" }
-lucidos-claude-code-managed = { path = "../lucidos-claude-code-managed" }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
 # pg-embed removed - using Docker PostgreSQL with pgvector
 # `vendored-openssl` statically links OpenSSL into the binary for the

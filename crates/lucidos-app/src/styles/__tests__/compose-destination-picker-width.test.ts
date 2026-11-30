@@ -36,10 +36,11 @@ function declarationsOf(selector: string, layout: Layout): Record<string, string
 }
 
 describe('the compose destination picker on desktop', () => {
-  it('keeps the row at its content width', () => {
+  it('keeps the row at its content width and wraps pills above when narrow', () => {
     const row = declarationsOf(ROW, 'any');
     expect(row['width']).toBeUndefined();
     expect(row['align-self']).toBeUndefined();
+    expect(row['flex-wrap']).toBe('wrap-reverse');
   });
 
   it('does not grow the picker or its trigger', () => {
@@ -63,7 +64,10 @@ describe('the compose destination picker on a phone', () => {
     expect(declarationsOf(TRIGGER, 'phone')['width']).toBe('100%');
   });
 
-  it('leaves the coding-agent chip beside it at its own content width', () => {
-    expect(declarationsOf('.compose-coding-agent-chip', 'any')['flex-shrink']).toBe('0');
+  it('places the coding-agent pills in their own scrollable flex row with focus-ring room', () => {
+    const pills = declarationsOf('.compose-coding-agent-pills', 'any');
+    expect(pills['display']).toBe('flex');
+    expect(pills['overflow-x']).toBe('auto');
+    expect(pills['padding']).toContain('var(--focus-ring-width)');
   });
 });

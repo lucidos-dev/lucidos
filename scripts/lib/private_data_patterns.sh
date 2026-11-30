@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Canonical private-data patterns — the SINGLE source of truth for the
 # deterministic side of the no-private-data rule (see
-# `.claude/rules/no-private-data.md`). Sourced by:
+# `.agents/rules/no-private-data.md`). Sourced by:
 #   - scripts/release-to-lucidos.sh  (the fail-closed pre-publish guard)
 #   - scripts/lib/release_scrub_guard_test.sh  (its hermetic test)
 # Do NOT copy these regexes anywhere else — reference this file. The semantic
@@ -222,7 +222,7 @@ PRIVATE_DATA_HOMEPATH_ALLOW_RE="${PRIVATE_DATA_HOMEPATH_BOUNDARY_RE}${PRIVATE_DA
 # release stubs its content, so both token blocks are already gone from the
 # tree the guard scans.
 PRIVATE_DATA_SELF_EXCLUDE=(
-  ':(exclude).claude/rules/no-private-data.md'
+  ':(exclude).agents/rules/no-private-data.md'
   ':(exclude)scripts/lib/private_data_patterns.sh'
   ':(exclude)scripts/lib/release_scrub_guard_test.sh'
 )

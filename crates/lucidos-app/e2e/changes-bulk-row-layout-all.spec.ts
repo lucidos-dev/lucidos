@@ -137,6 +137,22 @@ test.describe('Changes panel bulk row', () => {
     await openChanges(page, CHANGES_STATE, { changesDelayMs: 1500 });
   });
 
+  test('a live ChangesUpdated frame leaves the mocked state alone', async ({ page, isMobile }) => {
+    test.skip(isMobile, 'desktop layout');
+    await page.setViewportSize({ width: 1000, height: 800 });
+    const rows = await openChanges(page, CHANGES_STATE);
+    await expect.poll(() => page.evaluate(() => !!window.deliverStreamFrame)).toBe(true);
+    await page.evaluate(() => {
+      window.deliverStreamFrame!({
+        type: 'ChangesUpdated',
+        data: { pending: [], applied: [], set_aside: [], restart_required: false, restart_groups: [] },
+      });
+      return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    });
+    await expect(rows[0]).toBeVisible();
+    await expect(rows[1]).toBeVisible();
+  });
+
   for (const w of WIDTHS) {
     test(`both sections' bulk rows fit a ${w.name} pane`, async ({ page, isMobile }, testInfo) => {
       test.skip(isMobile !== w.mobile, `${w.name} belongs to the ${w.mobile ? 'mobile' : 'desktop'} layout`);

@@ -34,6 +34,9 @@ crate-graph-fixtures ./scripts/lib/check_crate_graph_test.sh
 codegen-inputs ./scripts/check-codegen-inputs.sh
 adr ./scripts/check-adrs.sh
 context-budget ./scripts/check-context-budget.sh
+skills ./scripts/check-skills.sh
+skills-fixtures ./scripts/lib/check_skills_test.sh
+rules-for-fixtures ./scripts/lib/rules_for_test.sh
 prompt-mirror ./scripts/check-prompt-mirror.sh
 build-script-paths ./scripts/check-build-script-paths.sh
 e2e-workflow ./scripts/check-e2e-workflow.sh

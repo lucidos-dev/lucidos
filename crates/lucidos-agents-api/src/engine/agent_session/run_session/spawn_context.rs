@@ -588,18 +588,23 @@ pub(crate) impl LucidosEngine {
         );
         let memory = self.coding_agent_memory().await;
         let widgets = self.coding_agent_widgets();
-        let cache_ttl = match (coding_agent, &resume_session_id) {
-            (crate::runtime::CodingAgent::ClaudeCode, None) => {
-                crate::engine::cache_ttl::repo_cache_ttl(&self.pool, repo_id.as_deref()).await
-            }
-            (crate::runtime::CodingAgent::ClaudeCode, Some(_))
-            | (crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi, _) => {
-                crate::engine::cache_ttl::CacheTtl::Unknown
-            }
+        let capabilities = self
+            .agent_registry()
+            .capabilities(&coding_agent.agent_id())
+            .unwrap_or_default();
+        let cache_ttl = if capabilities.supports_cache_keep_alive && resume_session_id.is_none() {
+            crate::engine::cache_ttl::repo_cache_ttl(&self.pool, repo_id.as_deref()).await
+        } else {
+            crate::engine::cache_ttl::CacheTtl::Unknown
         };
+        let extra_rules = self
+            .agent_registry()
+            .get_legacy(coding_agent)
+            .and_then(|driver| driver.extra_prompt_rules());
         let (system_prompt, session_context) = spawn_prompts(SpawnPromptInputs {
             flavor: system_prompt,
-            coding_agent,
+            capabilities,
+            extra_rules,
             workspace_sections: &[&literacy, &memory, &widgets],
             branch: &branch_name,
             base_ref: base_ref.as_deref(),

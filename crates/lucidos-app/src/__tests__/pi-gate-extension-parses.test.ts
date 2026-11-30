@@ -8,7 +8,7 @@ import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const EXTENSION = resolve(here, '../../../lucidos-runtime/src/runtime/pi_gate_extension.ts');
+const EXTENSION = resolve(here, '../../../lucidos-agent-pi/src/pi_gate_extension.ts');
 
 describe('the pi gate extension', () => {
   const source: string = readFileSync(EXTENSION, 'utf8');

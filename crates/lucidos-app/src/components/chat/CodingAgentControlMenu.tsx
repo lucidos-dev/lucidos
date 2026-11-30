@@ -4,9 +4,10 @@ import { useEffect, useRef } from 'preact/hooks';
 import { showToast, codingAgentSessionVersion, scopeToRepoId, engineRestarting } from '../../store/store';
 import { resolveScope } from '../../store/composeSelections';
 import { sendMessage } from '../../store/actions/chat';
-import { hasNativeSlashMenu } from './promptToggleMode';
+import { hasCommandMenu, skillInvocationFor } from './promptToggleMode';
 import { fetchCodingAgentCommands, type CodingAgentCommandsResponse } from '../../api/client';
 import { isTextInput, keepFocusOnPress } from '../../utils/dom';
+import { CODING_AGENT_NAME } from '../../utils/formatChannel';
 import { hasCoarsePointer, viewportIsMobile } from '../../utils/viewport';
 import { errorDetail } from '../../utils/errorDetail';
 import { Overlay } from '../shared/Overlay';
@@ -15,14 +16,15 @@ import { whenStepSettled } from '../../hooks/panelStepMorph';
 import { useFocusWhenPlaced } from '../../hooks/useFocusWhenPlaced';
 import { keyboardHolder, returnKeyboard } from '../shared/keyboardHandoff';
 import { ControlFilter, FrontendPreviewSection, controlMenuParts } from './controlMenuParts';
-import { filterSlashCommands, slashCommandText } from './slashCommandFilter';
+import { filterSlashCommands, slashCommandText, type CommandItemKind } from './slashCommandFilter';
 import {
   codingAgentCommandsReady, codingAgentFoldOpenRequest, codingAgentMenuOpenRequest, takeControlMenuPress,
   useControlMenuCloseRequests,
 } from './controlMenuRequests';
 import {
-  CodingAgentIcon, ControlMenuTrigger, codingAgentMenuLabel, menuCodingAgent, type CodingAgentMenuProps,
+  ControlMenuTrigger, codingAgentMenuLabel, menuCodingAgent, type CodingAgentMenuProps,
 } from './ControlMenuTrigger';
+import { SlashCommandIcon } from '../shared/icons';
 import { visibleMoreTrigger } from './promptFocus';
 import { usePendingOpen } from '../../hooks/usePendingOpen';
 import { loadFrontendPreview } from '../../store/actions/frontend-preview';
@@ -34,11 +36,12 @@ export function menuTakesFocus(opts: { coarsePointer: boolean; typed: boolean; k
 }
 
 interface CommandCache {
+  key: string;
   builtin: string[];
   skill: string[];
 }
 
-const NO_COMMANDS: CommandCache = { builtin: [], skill: [] };
+const NO_COMMANDS: CommandCache = { key: '', builtin: [], skill: [] };
 
 const commandCache = signal<Loadable<CommandCache>>({ status: 'not-loaded' });
 
@@ -49,7 +52,7 @@ function hasAnyCommands(builtin: string[], skill: string[]): boolean {
   return builtin.length > 0 || skill.length > 0;
 }
 
-type ListItem = { name: string };
+type ListItem = { name: string; kind: CommandItemKind };
 
 export function CodingAgentControlMenu(props: CodingAgentMenuProps) {
   const codingAgent = menuCodingAgent(props.codingAgent, props.threadId, props.composeThreadId);
@@ -70,15 +73,19 @@ function KnownCodingAgentControlMenu({
   const loadSeqRef = useRef(0);
   const pendingOpen = usePendingOpen();
   const open = useSignal(false);
-  const cached = loadedOr(commandCache.peek(), NO_COMMANDS);
+  const inCompose = !threadId;
+  const composeRepoId = inCompose ? (scopeToRepoId(resolveScope(composeThreadId)) ?? '') : null;
+  const activeCacheKey = `${resolvedCodingAgent}:${threadId ?? ''}:${composeRepoId ?? ''}`;
+  const rawCached = loadedOr(commandCache.peek(), NO_COMMANDS);
+  const cached = rawCached.key === activeCacheKey ? rawCached : NO_COMMANDS;
   const builtinCommands = useSignal<string[]>(cached.builtin);
   const skillCommands = useSignal<string[]>(cached.skill);
   const filter = useSignal('');
   const highlightIndex = useSignal(-1);
-  const inCompose = !threadId;
-  const isClaudeCode = hasNativeSlashMenu(resolvedCodingAgent);
-  const effectiveBuiltinCommands = isClaudeCode ? builtinCommands.value : [];
-  const effectiveSkillCommands = isClaudeCode ? skillCommands.value : [];
+  const skillInvocation = skillInvocationFor(resolvedCodingAgent);
+  const supportsCommandMenu = hasCommandMenu(resolvedCodingAgent);
+  const effectiveBuiltinCommands = supportsCommandMenu ? builtinCommands.value : [];
+  const effectiveSkillCommands = supportsCommandMenu ? skillCommands.value : [];
   const commandsReady = hasAnyCommands(effectiveBuiltinCommands, effectiveSkillCommands);
 
   function clearRetryTimer() {
@@ -103,10 +110,12 @@ function KnownCodingAgentControlMenu({
       .then((res: CodingAgentCommandsResponse) => {
         if (seq !== loadSeqRef.current) return;
         const slashReady = hasAnyCommands(res.builtin_commands, res.skill_commands);
-        const prev = loadedOr(commandCache.value, NO_COMMANDS);
+        const rawPrev = loadedOr(commandCache.value, NO_COMMANDS);
+        const prev = rawPrev.key === activeCacheKey ? rawPrev : NO_COMMANDS;
         commandCache.value = {
           status: 'loaded',
           data: {
+            key: activeCacheKey,
             builtin: slashReady ? res.builtin_commands : prev.builtin,
             skill: slashReady ? res.skill_commands : prev.skill,
           },
@@ -116,7 +125,7 @@ function KnownCodingAgentControlMenu({
           skillCommands.value = res.skill_commands;
           retryCountRef.current = 0;
         } else {
-          if (isClaudeCode && threadId && retryCountRef.current < MAX_EMPTY_RETRIES) {
+          if (supportsCommandMenu && threadId && retryCountRef.current < MAX_EMPTY_RETRIES) {
             retryCountRef.current++;
             retryTimerRef.current = window.setTimeout(loadCommands, RETRY_DELAY_MS);
           }
@@ -159,7 +168,15 @@ function KnownCodingAgentControlMenu({
 
   useEffect(() => {
     retryCountRef.current = 0;
-    if (threadId) loadCommands();
+    if (threadId) {
+      const current = loadedOr(commandCache.peek(), NO_COMMANDS);
+      if (current.key !== activeCacheKey) {
+        commandCache.value = { status: 'not-loaded' };
+        builtinCommands.value = [];
+        skillCommands.value = [];
+      }
+      loadCommands();
+    }
     return clearRetryTimer;
   }, [threadId, resolvedCodingAgent]);
 
@@ -186,7 +203,7 @@ function KnownCodingAgentControlMenu({
     if (!folded || !anchor) return;
     codingAgentFoldOpenRequest.value = null;
     if (!untracked(() => codingAgentCommandsReady.value)) {
-      showToast('Claude Code commands are still loading', 'info');
+      showToast(`${CODING_AGENT_NAME[resolvedCodingAgent]} commands are still loading`, 'info');
       return;
     }
     foldAnchorRef.current = anchor;
@@ -211,7 +228,6 @@ function KnownCodingAgentControlMenu({
     }
   });
 
-  const composeRepoId = inCompose ? (scopeToRepoId(resolveScope(composeThreadId)) ?? '') : null;
   useEffect(() => {
     if (composeRepoId === null) return;
     commandCache.value = { status: 'not-loaded' };
@@ -288,19 +304,22 @@ function KnownCodingAgentControlMenu({
     highlightIndex.value = -1;
   }
 
-  function sendSlashCommand(cmd: string) {
-    if (!isClaudeCode) return;
-    const text = slashCommandText(cmd, filter.value);
+  function sendSlashCommand(item: ListItem) {
+    if (!supportsCommandMenu) return;
+    const text = slashCommandText(item.name, filter.value, item.kind, skillInvocation);
     close();
     sendMessage(text, undefined, { useCodingAgent: true }).catch((err) => {
-      showToast(`Failed to send /${cmd}: ${errorDetail(err)}`, 'error');
+      showToast(`Failed to send ${text}: ${errorDetail(err)}`, 'error');
     });
   }
 
   const filteredBuiltin = filterSlashCommands(effectiveBuiltinCommands, filter.value);
   const filteredSkills = filterSlashCommands(effectiveSkillCommands, filter.value);
 
-  const flatItems: ListItem[] = [...filteredBuiltin, ...filteredSkills].map(name => ({ name }));
+  const flatItems: ListItem[] = [
+    ...filteredBuiltin.map((name): ListItem => ({ name, kind: 'command' })),
+    ...filteredSkills.map((name): ListItem => ({ name, kind: 'skill' })),
+  ];
 
   function handleKeyDown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -311,7 +330,7 @@ function KnownCodingAgentControlMenu({
     if (e.key === 'Enter') {
       if (highlightIndex.value >= 0 && highlightIndex.value < flatItems.length) {
         e.preventDefault();
-        sendSlashCommand(flatItems[highlightIndex.value].name);
+        sendSlashCommand(flatItems[highlightIndex.value]);
       }
       return;
     }
@@ -329,11 +348,21 @@ function KnownCodingAgentControlMenu({
   }
 
   const sections: { label: string; items: ListItem[] }[] = [];
-  if (filteredBuiltin.length > 0) sections.push({ label: 'Commands', items: filteredBuiltin.map(name => ({ name })) });
-  if (filteredSkills.length > 0) sections.push({ label: 'Skills', items: filteredSkills.map(name => ({ name })) });
+  if (filteredBuiltin.length > 0) {
+    sections.push({
+      label: 'Commands',
+      items: filteredBuiltin.map((name): ListItem => ({ name, kind: 'command' })),
+    });
+  }
+  if (filteredSkills.length > 0) {
+    sections.push({
+      label: 'Skills',
+      items: filteredSkills.map((name): ListItem => ({ name, kind: 'skill' })),
+    });
+  }
 
   function flatIndex(item: ListItem): number {
-    return flatItems.findIndex(fi => fi.name === item.name);
+    return flatItems.findIndex(fi => fi.name === item.name && fi.kind === item.kind);
   }
 
   return (
@@ -349,7 +378,7 @@ function KnownCodingAgentControlMenu({
               openMenu();
             }}
           >
-            <CodingAgentIcon agent={resolvedCodingAgent} />
+            <SlashCommandIcon />
           </ControlMenuTrigger>
         </div>
       )}
@@ -381,13 +410,13 @@ function KnownCodingAgentControlMenu({
                 const idx = flatIndex(item);
                 return (
                   <button
-                    key={item.name}
+                    key={`${item.kind}:${item.name}`}
                     class={`control-item${idx === highlightIndex.value ? ' control-item-active' : ''}`}
                     onMouseDown={keepFocusOnPress}
-                    onClick={() => sendSlashCommand(item.name)}
+                    onClick={() => sendSlashCommand(item)}
                     onMouseEnter={() => { highlightIndex.value = idx; }}
                   >
-                    {`/${item.name}`}
+                    {slashCommandText(item.name, '', item.kind, skillInvocation)}
                   </button>
                 );
               })}

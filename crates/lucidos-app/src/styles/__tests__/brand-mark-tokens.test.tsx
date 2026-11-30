@@ -136,10 +136,10 @@ describe('the agent icon colors setting', () => {
     return rule!.props;
   };
   const flatLooks = ':root:is([data-agent-icon-colors="theme"], [data-agent-icon-colors="muted"]) ';
-  const iconSlots = ':is(.thread-row-agent, .response-executor-icon, .initiator-icon, .nav-history-icon)';
+  const iconSlots = ':is(.thread-row-agent, .response-executor-icon, .initiator-icon, .nav-history-icon, .coding-agent-pill)';
 
   it('maps each flat look to its own theme token on the icon itself, so scoped theme overrides reach it', () => {
-    const flatTargets = ':is(.thread-row-agent, .response-executor-icon, .initiator-icon, .nav-history-icon, .lucidos-agent-flat)';
+    const flatTargets = ':is(.thread-row-agent, .response-executor-icon, .initiator-icon, .nav-history-icon, .coding-agent-pill, .lucidos-agent-flat)';
     expect(props(`:root[data-agent-icon-colors="theme"] ${flatTargets}`).get('--agent-icon-flat')).toBe('var(--agent-icon-theme)');
     expect(props(`:root[data-agent-icon-colors="muted"] ${flatTargets}`).get('--agent-icon-flat')).toBe('var(--agent-icon-muted)');
   });

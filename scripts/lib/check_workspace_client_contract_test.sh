@@ -26,7 +26,7 @@ class Contract(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
         subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
-        self.put(STAMP, 'pub const VERSION: u32 = 1;\n')
+        self.put(STAMP, 'pub const VERSION: u32 = 1;\npub const MIN_SUPPORTED_VERSION: u32 = 1;\n')
         self.put(API, 'Router::new()\n    .route("/threads", get(list).post(create))\n'
                       '    .route(\n        "/threads/:id",\n        axum::routing::get(move || { map.get(1) }),\n    );\n'
                       '#[cfg(test)]\nmod tests { fn t() { Router::new().route("/throwaway", get(x)); } }\n')
@@ -56,6 +56,7 @@ class Contract(unittest.TestCase):
         self.accept()
         record = (self.root / RECORD).read_text().splitlines()
         self.assertIn('version 1', record)
+        self.assertIn('minimum 1', record)
         self.assertIn('route /threads get,post', record)
         self.assertIn('route /threads/:id get', record)
         self.assertNotIn('throwaway', '\n'.join(record))
@@ -78,10 +79,16 @@ class Contract(unittest.TestCase):
 
     def test_version_bump_alone_still_needs_the_record(self):
         self.accept()
-        self.put(STAMP, 'pub const VERSION: u32 = 2;\n')
+        self.put(STAMP, 'pub const VERSION: u32 = 2;\npub const MIN_SUPPORTED_VERSION: u32 = 1;\n')
         self.assertIn('+version 2', self.check(1))
         self.accept()
         self.check(0)
+
+    def test_minimum_change_needs_the_record(self):
+        self.put(STAMP, 'pub const VERSION: u32 = 2;\npub const MIN_SUPPORTED_VERSION: u32 = 1;\n')
+        self.accept()
+        self.put(STAMP, 'pub const VERSION: u32 = 2;\npub const MIN_SUPPORTED_VERSION: u32 = 2;\n')
+        self.assertIn('+minimum 2', self.check(1))
 
     def test_missing_or_malformed_inputs_fail_closed(self):
         self.accept()

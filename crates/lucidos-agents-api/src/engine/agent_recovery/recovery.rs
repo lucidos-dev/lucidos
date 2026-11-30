@@ -336,7 +336,9 @@ pub(crate) impl LucidosEngine {
                 .await;
         }
 
-        if let Some(delete_root) = stale_discard_branch_delete_root(discard, &repo, &branch_name) {
+        if let Some(delete_root) =
+            stale_discard_branch_delete_root(discard, &repo, &branch_name, self.agent_registry())
+        {
             if let Err(e) = git_ran_ok(&["branch", "-D", &branch_name], delete_root).await {
                 log_legacy!("[Recovery] Failed to delete branch {}: {}", branch_name, e);
             }
@@ -511,8 +513,10 @@ pub(crate) impl LucidosEngine {
                     branch = Some(b.to_string());
                 } else if line.is_empty() {
                     if let (Some(ref wt), Some(ref br)) = (&worktree_path, &branch) {
-                        if (crate::engine::git_ops::is_coding_agent_branch(br)
-                            || crate::engine::git_ops::is_lane_branch(br))
+                        if (crate::engine::git_ops::is_coding_agent_branch(
+                            br,
+                            self.agent_registry(),
+                        ) || crate::engine::git_ops::is_lane_branch(br))
                             && wt.starts_with(&ws_worktrees_prefix)
                         {
                             let marker_path = PathBuf::from(wt).join(WORKTREE_WORKSPACE_MARKER);

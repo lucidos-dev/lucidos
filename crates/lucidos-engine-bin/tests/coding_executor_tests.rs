@@ -157,6 +157,11 @@ async fn new_coding_test_engine(
             Arc::new(lucidos_agents_api::engine::agent_recovery::EngineAgentHost),
             Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default()),
             Arc::new(lucidos_runtime::LocalAgentBackend),
+            vec![
+                Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
+                Arc::new(lucidos_agent_codex::CodexDriver::new()),
+                Arc::new(lucidos_agent_pi::PiDriver::new()),
+            ],
             None,
         )
         .await

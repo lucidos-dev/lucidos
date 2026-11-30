@@ -3346,6 +3346,21 @@ mod tests {
     }
 
     #[test]
+    fn retry_phases_preserve_the_startup_clock_origin() {
+        let status = StartupStatus::default();
+        let began = status.inner.lock().unwrap().began;
+        for phase in [
+            StartupPhase::WaitingForGateway,
+            StartupPhase::EnsuringService,
+        ] {
+            status.enter(phase);
+            let progress = status.inner.lock().unwrap();
+            assert_eq!(progress.phase, phase);
+            assert_eq!(progress.began, began);
+        }
+    }
+
+    #[test]
     fn a_failure_recorded_while_ensuring_survives_into_the_wait() {
         let status = StartupStatus::default();
         status.enter(StartupPhase::EnsuringService);
@@ -3454,6 +3469,24 @@ mod tests {
     }
 
     #[test]
+    fn repeated_log_reads_count_every_boot_since_the_client_started_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SERVICE_ERR_LOG);
+        let mut log = crashing_boot(1);
+        std::fs::write(&path, &log).unwrap();
+        let tail = ServiceLogTail::start(&path);
+        assert_eq!(tail.read(), ServiceBootReport::default());
+
+        log.push_str(&crashing_boot(2));
+        std::fs::write(&path, &log).unwrap();
+        assert_eq!(tail.read().boots, 1);
+
+        log.push_str(&crashing_boot(3));
+        std::fs::write(&path, &log).unwrap();
+        assert_eq!(tail.read().boots, 2);
+    }
+
+    #[test]
     fn a_log_with_a_bad_byte_in_it_is_still_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SERVICE_ERR_LOG);
@@ -3548,6 +3581,12 @@ mod tests {
 
     #[test]
     fn a_slow_boot_is_left_alone() {
+        const {
+            assert!(
+                SERVICE_CRASH_LOOP_BOOTS >= 3,
+                "two boots must stay below the crash-loop threshold so slow boots are not misread as crash loops"
+            );
+        }
         let status = StartupStatus::default();
         let log = Path::new("/tmp/does-not-matter.log");
         for boots in [0usize, 1, SERVICE_CRASH_LOOP_BOOTS - 1] {
@@ -3606,6 +3645,13 @@ mod tests {
             gateway_main.contains(&format!("[gateway] {BOOT_FAILED_MARKER}")),
             "lucidos-gateway must still stamp `[gateway] {BOOT_FAILED_MARKER}` on a fatal boot"
         );
+    }
+
+    #[test]
+    fn the_service_and_tauri_use_the_same_bundle_identifier() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["identifier"].as_str(), Some(BUNDLE_IDENTIFIER));
     }
 
     #[test]
@@ -4154,6 +4200,22 @@ mod tests {
             forms.len() <= 2,
             "one form, or one plus the resolved: {forms:?}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_relaunch_probe_accepts_the_resolved_form_of_a_symlinked_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("lucidos-app");
+        std::fs::write(&exe, b"fixture").unwrap();
+        let alias = tmp.path().join("lucidos-app-alias");
+        std::os::unix::fs::symlink(&exe, &alias).unwrap();
+        let resolved = exe.canonicalize().unwrap();
+        let forms = relaunched_exe_forms(&alias);
+        assert_eq!(forms, [alias.clone(), resolved.clone()]);
+        let pattern = running_pattern(&forms, &[]).unwrap();
+        assert!(ere_matches(&pattern, alias.to_str().unwrap()));
+        assert!(ere_matches(&pattern, resolved.to_str().unwrap()));
     }
 
     #[cfg(target_os = "macos")]

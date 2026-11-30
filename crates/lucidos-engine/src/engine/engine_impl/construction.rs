@@ -709,6 +709,7 @@ impl LucidosEngine {
             agent_host,
             workspace_providers,
             Arc::new(crate::runtime::StubAgentBackend),
+            Vec::new(),
             None,
             &restore_boot::NormalRestoreSettlement,
         )
@@ -723,6 +724,7 @@ impl LucidosEngine {
         agent_host: Arc<dyn agent_host::AgentHost>,
         workspace_providers: Box<dyn provider_host::WorkspaceProviders>,
         agent_backend: Arc<dyn AgentBackend>,
+        extracted_drivers: Vec<Arc<dyn crate::runtime::CodingAgentDriver>>,
         restore_boot: Option<crate::core::snapshot::first_boot::VerifiedRestoreBoot<'_>>,
         settlement: &dyn restore_boot::RestoreSettlement,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -737,6 +739,7 @@ impl LucidosEngine {
             agent_host,
             workspace_providers,
             agent_backend,
+            extracted_drivers,
             restore_boot,
             settlement,
         )
@@ -751,6 +754,7 @@ impl LucidosEngine {
         agent_host: Arc<dyn agent_host::AgentHost>,
         workspace_providers: Box<dyn provider_host::WorkspaceProviders>,
         agent_backend: Arc<dyn AgentBackend>,
+        extracted_drivers: Vec<Arc<dyn crate::runtime::CodingAgentDriver>>,
         restore_boot: Option<crate::core::snapshot::first_boot::VerifiedRestoreBoot<'_>>,
         settlement: &dyn restore_boot::RestoreSettlement,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -1344,19 +1348,30 @@ impl LucidosEngine {
             );
         }
 
-        let pi_session_keys = crate::runtime::pi_session_keys::PiSessionKeys::default();
         let coding_agent_ctx = crate::runtime::CodingAgentContext {
             event_bus: event_bus.clone(),
-            pi_session_keys: pi_session_keys.clone(),
             model_registry: engine_model_registry.clone(),
             llm: llm_handle.clone(),
         };
+        let agent_registry = crate::runtime::AgentRegistry::with_drivers_and_legacy_backend(
+            extracted_drivers,
+            &agent_backend,
+            &coding_agent_ctx,
+        );
         let agent_runtimes: HashMap<CodingAgent, Arc<dyn AgentRuntime>> = CodingAgent::ALL
             .into_iter()
-            .map(|agent| (agent, agent_backend.coding_agent(agent, &coding_agent_ctx)))
+            .filter_map(|agent| {
+                agent_registry.get_legacy(agent).map(|driver| {
+                    (
+                        agent,
+                        crate::runtime::agent_driver::DriverRuntimeAdapter::wrap(
+                            agent,
+                            Arc::clone(driver),
+                        ),
+                    )
+                })
+            })
             .collect();
-        let agent_registry =
-            crate::runtime::AgentRegistry::from_backend(&agent_backend, &coding_agent_ctx);
         Ok(Self {
             agent_host,
             agent_backend,
@@ -1419,6 +1434,7 @@ impl LucidosEngine {
             thread_completion: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cc_commands_cache: tokio::sync::RwLock::new(Self::load_cc_commands_cache(
                 &workspace_path,
+                agent_registry.legacy_default_id(),
             )),
             proxy_modules: {
                 migrate_legacy_auth_modules_dir(&workspace_path);
@@ -1486,7 +1502,6 @@ impl LucidosEngine {
             session_spawn_gate: Default::default(),
             agent_runtimes,
             agent_registry,
-            pi_session_keys,
             live_waits: Arc::new(crate::engine::event_wait::LiveWaits::new()),
             keep_alive_beats: Default::default(),
             keep_alive_durations: Default::default(),
@@ -1504,14 +1519,14 @@ impl LucidosEngine {
             turn_start_gate: Default::default(),
             cc_startup_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             mcp_manager,
-            pending_cc_permission: Arc::new(std::sync::Mutex::new(
-                cc_permission::PermissionState::default(),
+            pending_agent_permission: Arc::new(std::sync::Mutex::new(
+                agent_permission::PermissionState::default(),
             )),
             pending_command_permission: Arc::new(std::sync::Mutex::new(
-                cc_permission::PermissionState::default(),
+                agent_permission::PermissionState::default(),
             )),
             pending_mcp_permission: Arc::new(std::sync::Mutex::new(
-                cc_permission::PermissionState::default(),
+                agent_permission::PermissionState::default(),
             )),
             question_wait_registry: cc_question_wait::QuestionWaitRegistry::new(),
             pending_apply_actors: pending_apply_actors::PendingApplyActors::default(),
@@ -1551,13 +1566,30 @@ impl LucidosEngine {
         })
     }
 
-    fn load_cc_commands_cache(workspace: &std::path::Path) -> HashMap<String, CcCommandsInfo> {
+    fn load_cc_commands_cache(
+        workspace: &std::path::Path,
+        legacy_default: &lucidos_core::runtime::AgentId,
+    ) -> HashMap<String, CcCommandsInfo> {
         let path = workspace.join(".lucidos/cc-commands.json");
         match std::fs::read_to_string(&path) {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_else(|e| {
-                log_legacy!("[ClaudeCode] Failed to parse CC commands cache: {}", e);
-                HashMap::new()
-            }),
+            Ok(json) => {
+                let raw: HashMap<String, CcCommandsInfo> = serde_json::from_str(&json)
+                    .unwrap_or_else(|e| {
+                        log_legacy!("[ClaudeCode] Failed to parse CC commands cache: {}", e);
+                        HashMap::new()
+                    });
+                raw.into_iter()
+                    .map(|(k, v)| {
+                        (
+                            crate::runtime::agent_commands::normalize_commands_cache_key(
+                                &k,
+                                legacy_default,
+                            ),
+                            v,
+                        )
+                    })
+                    .collect()
+            }
             Err(_) => HashMap::new(),
         }
     }

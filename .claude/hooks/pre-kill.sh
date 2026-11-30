@@ -57,7 +57,7 @@ for var in LUCIDOS_HOST_PID LUCIDOS_FRONTEND_PID; do
     fi
 done
 
-# 2) Broad pkill/killall against the engine binary name. CLAUDE.md already
+# 2) Broad pkill/killall against the engine binary name. AGENTS.md already
 # warns these exclude ancestors on macOS, so the caller survives while every
 # sibling workspace's engine dies.
 for cmd_name in pkill killall; do

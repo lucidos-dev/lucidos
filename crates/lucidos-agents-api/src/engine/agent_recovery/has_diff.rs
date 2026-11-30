@@ -19,7 +19,7 @@ use uuid::Uuid;
 /// INVARIANT: Re-emit `CodingAgentPermissionResolved` for every persisted
 /// `CodingAgentPermissionRequest` that has no paired resolution.
 ///
-/// `pending_cc_permission` lives only in memory, so any Claude Code subprocess that
+/// `pending_agent_permission` lives only in memory, so any Claude Code subprocess that
 /// was blocked on a permission card before an engine restart is dead — the
 /// MCP HTTP request was severed, the in-memory waiter is gone, and any
 /// subsequent click on the (still rendered) PermissionCard hits a 404 from
@@ -62,12 +62,12 @@ pub async fn recover_orphan_cc_permission_requests(
     );
 
     for (thread_id, request_id) in rows {
-        crate::engine::cc_permission::emit_coding_agent_permission_resolved(
+        crate::engine::agent_permission::emit_coding_agent_permission_resolved(
             event_bus,
             thread_id,
             request_id,
             false,
-            Some(crate::engine::cc_permission::RESTART_CLOSED_REASON.to_string()),
+            Some(crate::engine::agent_permission::RESTART_CLOSED_REASON.to_string()),
             None,
             None,
             EventMeta::NONE,

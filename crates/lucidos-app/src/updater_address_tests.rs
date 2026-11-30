@@ -468,8 +468,12 @@ fn the_same_bundle_verifies_under_its_own_key() {
 
 #[test]
 fn an_offer_naming_a_plain_http_bundle_elsewhere_is_refused() {
-    let err = fetch_through_the_address(&mock_app(Some(FIXTURE_PUBKEY.trim())), "example.com")
-        .expect_err("a plain-http bundle on another host must be refused");
+    let app = mock_app(Some(FIXTURE_PUBKEY.trim()));
+    let source = UpdateSource::Address(serve_fixture("example.com"));
+    let updater = updater_for(app.handle(), &source).unwrap();
+    let Err(err) = tauri::async_runtime::block_on(check_offer(&updater)) else {
+        panic!("a plain-http bundle on another host must be refused before download");
+    };
     assert!(
         err.starts_with(lucidos_update_channel::BUNDLE_RULE),
         "{err}"

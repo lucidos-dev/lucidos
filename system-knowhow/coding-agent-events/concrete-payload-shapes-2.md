@@ -66,7 +66,7 @@ A `file_change` is the awkward one. `item/fileChange/requestApproval` carries on
 
 **The agent's own words.** A shell command carries the agent's one line on what it does and why. Claude Code sends it as `input.description` on `Bash`, and Codex as `input.reason` on `command_execution`. The card leads with that line and shows the full command under it. A notification built from this event should prefer it too, since `summary` carries the whole command. Either field can be absent, so fall back to `summary`.
 
-**Supersession.** If the user types a new message while a permission card is pending, the engine resolves the card as `allowed: false` (`reason: "Superseded by a new message"`). It then routes the typed text to the coding agent as a normal follow-up. So the thread is not left stuck on `waiting_for_user_answer` while the agent moves on. This mirrors the AskUserQuestion path, where typing becomes a `FreeText` answer, but a permission has no answer, so it is denied. Emitted from `resolve_pending_permissions_as_superseded` (`engine/cc_permission.rs`).
+**Supersession.** If the user types a new message while a permission card is pending, the engine resolves the card as `allowed: false` (`reason: "Superseded by a new message"`). It then routes the typed text to the coding agent as a normal follow-up. So the thread is not left stuck on `waiting_for_user_answer` while the agent moves on. This mirrors the AskUserQuestion path, where typing becomes a `FreeText` answer, but a permission has no answer, so it is denied. Emitted from `resolve_pending_permissions_as_superseded` (`engine/agent_permission.rs`).
 
 **A parent's `follow_up_child_thread` does NOT take that path.** Only a human's
 message supersedes a pending permission card. An agent-sent message to a
@@ -144,7 +144,7 @@ So the engine answers first. A **file write whose target resolves inside the ses
 - Any `.git` path component still renders a card, checked before *and* after symlink resolution. Git metadata is not in the reviewed diff, and a written hook would run on the next commit.
 - Commands (`Bash` / `command_execution`) are never covered by this check. A workspace grant decides them (below).
 
-A write **outside** the worktree, such as the user's global `~/.claude/settings.json`, still asks. See `cc_permission::{worktree_write_auto_allowed, path_inside_worktree}`.
+A write **outside** the worktree, such as the user's global `~/.claude/settings.json`, still asks. See `agent_permission::{worktree_write_auto_allowed, path_inside_worktree}`.
 
 **Two folders join the worktree as *working directories*.** The engine grants them in `cc-settings.json`, so reaching either raises no card: the workspace's `data/` tree, and the OS temp dir. The `--permission-mode` above is a preference, the *coding-agent permission mode*. Under `auto`, Claude Code's own classifier decides instead of carding.
 
@@ -158,7 +158,7 @@ It honours a stored pattern only where `derive_allow_pattern` would have produce
 
 A bare `Edit` / `Write` / `NotebookEdit` / `ExitPlanMode` line covers nothing. Only the bare `Bash` line covers a `Bash` or Codex command that may write under `.claude/` or `.git/`. A `Bash(<head>:*)` line never does, so its card offers "Always allow" alone.
 
-Every `file_change` still cards. A command that names those paths is covered when every segment only reads, such as `grep -n x .claude/rules/a.md | head` (ADR 0634). A catastrophic command is still denied, whatever the file says. See `cc_permission::persisted_allow_covers` and ADR 0125.
+Every `file_change` still cards. A command that names those paths is covered when every segment only reads, such as `grep -n x .claude/rules/a.md | head` (ADR 0634). A catastrophic command is still denied, whatever the file says. See `agent_permission::persisted_allow_covers` and ADR 0125.
 
 **The engine decides a card's buttons.** It stamps them on the request event as `grant_offer`: a `broad`, `narrow` and `session` pattern, each present only when storing it would cover this same request. The card renders exactly those, and a click stores exactly the stamped pattern. So no button stores a line that covers nothing (ADR 0571).
 

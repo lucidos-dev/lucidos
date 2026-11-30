@@ -1016,7 +1016,8 @@ impl LucidosEngine {
         .fetch_optional(self.pool())
         .await?
         .flatten();
-        let agent = coding_command_agent(recorded.as_deref(), *coding_agent)?;
+        let agent =
+            coding_command_agent(recorded.as_deref(), *coding_agent, self.agent_registry())?;
         let origin_recorded: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM events WHERE id=$1 AND event_type='CodingAgentCommandReceived')",
         )
@@ -1654,25 +1655,40 @@ mod tests {
 fn coding_command_agent(
     recorded: Option<&str>,
     requested: Option<crate::runtime::CodingAgent>,
+    registry: &crate::runtime::AgentRegistry,
 ) -> Result<crate::runtime::CodingAgent, String> {
     use crate::runtime::CodingAgent;
     match recorded {
-        Some(value) => CodingAgent::parse_stored(Some(value)),
-        None => Ok(requested.unwrap_or(CodingAgent::LEGACY_DEFAULT)),
+        Some(value) => {
+            let id = registry.parse_stored(Some(value))?;
+            CodingAgent::from_agent_id(&id).ok_or_else(|| format!("unknown coding agent `{id}`"))
+        }
+        None => {
+            if let Some(agent) = requested {
+                Ok(agent)
+            } else {
+                let id = registry.legacy_default_id();
+                CodingAgent::from_agent_id(id)
+                    .ok_or_else(|| format!("unknown legacy default coding agent `{id}`"))
+            }
+        }
     }
 }
 
 #[cfg(test)]
 #[test]
 fn pi_next_queued_command_cannot_change_backend() {
-    use crate::runtime::CodingAgent;
+    use crate::runtime::{AgentRegistry, CodingAgent};
+    let registry = AgentRegistry::test_builtin();
     assert_eq!(
-        coding_command_agent(None, None),
+        coding_command_agent(None, None, &registry),
         Ok(CodingAgent::ClaudeCode)
     );
     assert_eq!(
-        coding_command_agent(None, Some(CodingAgent::Codex)),
+        coding_command_agent(None, Some(CodingAgent::Codex), &registry),
         Ok(CodingAgent::Codex)
     );
-    assert!(coding_command_agent(Some("pi-next"), Some(CodingAgent::ClaudeCode)).is_err());
+    assert!(
+        coding_command_agent(Some("pi-next"), Some(CodingAgent::ClaudeCode), &registry).is_err()
+    );
 }

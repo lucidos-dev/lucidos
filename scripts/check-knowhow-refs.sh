@@ -12,7 +12,7 @@
 # holds the section, in every tracked file except docs/plans/, docs/adr/,
 # CHANGELOG.md and applied migrations. A section is a heading, the text before
 # its first colon, a `§N` or `N.` number, or a bold lead-in.
-# Semantic currency still needs the review in .claude/rules/system-knowhow.md.
+# Semantic currency still needs the review in .agents/rules/system-knowhow.md.
 
 set -uo pipefail
 
@@ -68,6 +68,7 @@ PREFIXES = (
     "docs/",
     "scripts/",
     "packages/",
+    ".agents/",
     ".claude/",
     "system-knowhow/",
 )
@@ -672,7 +673,7 @@ for problem in problems:
 sys.stderr.write(
     "\nsystem-knowhow/ ships to every install and the engine LLM reads it as\n"
     "fact. Fix the pointer, or the name, rather than the check. The rule is\n"
-    ".claude/rules/system-knowhow.md.\n\n"
+    ".agents/rules/system-knowhow.md.\n\n"
 )
 sys.exit(1)
 PYTHON

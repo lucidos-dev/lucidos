@@ -7,7 +7,6 @@ pub mod cache_lifetime;
 /// `docs/temporary-measures.md`.
 pub mod cache_probe;
 pub mod call_trace;
-pub mod cc_model_discovery;
 pub mod chatgpt_plan_error;
 pub mod chatgpt_plan_pause;
 pub mod claude_model;

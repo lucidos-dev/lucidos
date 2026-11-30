@@ -3,7 +3,7 @@
 # check-context-budget.sh: fail if the always-loaded instruction set has grown
 # past its ceiling, if a rule that should be path-scoped has silently become
 # resident, or if a path-scoped rule is over its per-file ceiling. The
-# deterministic half of "keep CLAUDE.md small"; the semantic half is a judgment
+# deterministic half of "keep AGENTS.md small"; the semantic half is a judgment
 # call this script cannot make, so it only measures.
 #
 #   ./scripts/check-context-budget.sh            # gate
@@ -64,10 +64,10 @@ if [ "$SCAN_RC" -ne 0 ]; then
     exit 1
 fi
 if [ -z "$SCAN" ]; then
-    # CLAUDE.md alone guarantees a non-empty result in this repo, so an empty
+    # AGENTS.md alone guarantees a non-empty result in this repo, so an empty
     # scan means discovery broke, not that the tree is admirably lean.
     echo "ERROR: the context-budget scan found no always-loaded files at all." >&2
-    echo "       CLAUDE.md should always be one, so discovery is broken." >&2
+    echo "       AGENTS.md should always be one, so discovery is broken." >&2
     exit 1
 fi
 

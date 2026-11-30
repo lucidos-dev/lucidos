@@ -19,7 +19,7 @@ const EMBEDDED_FILES: &[&str] = &[
     "RELEASE",
     "CHANGELOG.md",
     "release-notices.toml",
-    ".claude/skills/lucidos-cli/SKILL.md",
+    ".agents/skills/lucidos-cli/SKILL.md",
     "crates/lucidos-app/VERSION",
     "crates/lucidos-app/index.html",
     "crates/lucidos-app/public/favicon.svg",

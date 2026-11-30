@@ -1759,7 +1759,7 @@ async fn the_query_reads_a_claude_code_progress_note() {
 }
 
 #[tokio::test]
-async fn the_second_look_waits_for_the_loop_to_persist_the_text() {
+async fn the_gate_waits_for_the_loop_to_persist_text_before_checking() {
     let (pool, db) = setup_test_db().await;
     let t = Uuid::new_v4();
     insert(
@@ -1786,15 +1786,15 @@ async fn the_second_look_waits_for_the_loop_to_persist_the_text() {
 
     parked
         .await
-        .expect("the first look refused, and the gate waits for the loop's signal");
-    assert!(!gate.is_finished(), "no second look before the signal");
+        .expect("the gate waits for the loop's flush signal before checking");
+    assert!(!gate.is_finished(), "no gate check before the signal");
 
     cc_text(&pool, t, "The linker ran out of memory.").await;
     release.send(()).expect("the gate still waits");
     assert_eq!(
         gate.await.expect("gate task"),
         None,
-        "the second look reads the text the user read"
+        "the gate reads the persisted text after the signal"
     );
 
     teardown_test_db(&db).await;
@@ -1850,6 +1850,58 @@ async fn a_card_waits_for_its_own_question_tool_use() {
     let last = wait(flushes.ask("codex-q-3"));
     flushes.loop_ended();
     last.await.expect("an ended loop releases every waiter");
+}
+
+#[tokio::test]
+async fn a_passing_card_still_waits_for_the_loop_to_persist_text() {
+    let (pool, db) = setup_test_db().await;
+    let t = Uuid::new_v4();
+    insert(
+        &pool,
+        t,
+        "MessageReceived",
+        json!({ "text": "I like the first one but its not really true to our style?", "mode": "human" }),
+    )
+    .await;
+    cc_tool(&pool, t, "Bash").await;
+    insert(
+        &pool,
+        t,
+        "CodingAgentToolResult",
+        json!({
+            "name": "ask_user_question",
+            "tool_use_id": "call_refused",
+            "result": format!("{REFUSAL_MARKER} Since the user's last input, they have read nothing from you.")
+        }),
+    )
+    .await;
+
+    let (parked_tx, parked) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let gate = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            refuse_coding_agent_card(&pool, t, "call_retry", &json!([]), async move {
+                let _ = parked_tx.send(());
+                let _ = released.await;
+            })
+            .await
+        }
+    });
+
+    parked
+        .await
+        .expect("even on a retry that would pass, the gate must wait for pre-card text to flush");
+    assert!(
+        !gate.is_finished(),
+        "must not emit UserQuestionAsked before the session loop flushes pre-card text"
+    );
+
+    cc_text(&pool, t, "You're right — here are three native variants.").await;
+    release.send(()).expect("the gate still waits");
+    assert_eq!(gate.await.expect("gate task"), None);
+
+    teardown_test_db(&db).await;
 }
 
 #[test]

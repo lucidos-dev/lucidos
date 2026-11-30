@@ -250,7 +250,7 @@ export function presentThreadNavigation(
   const fromApp = sourceThreadId === NIL_THREAD_ID;
   if (fromApp || sourceThreadId === focusedThreadId.value) {
     const source = fromApp ? 'an app' : formatThreadLabel(sourceThreadId);
-    holdFocusedPaneWhileTyping();
+    holdFocusedPaneWhileTyping(`Opened ${describeNavTarget(nav)} in the Canvas (requested by ${source})`);
     const pending = handleNavigationRequest(nav, { source });
     if (pending) void pending.then(releaseTypingHold, releaseTypingHold);
     else releaseTypingHold();

@@ -6,6 +6,7 @@ use crate::core::event_subscription::EventSubscription;
 use crate::engine::event_bus::{BusEvent, EventBus};
 use crate::engine::expected_wake::{record_agent_expected_wake, ExpectedWake};
 use crate::engine::thread_events::{ActorMode, EventChannel, EventMeta, ThreadEvent};
+use crate::runtime::CodingAgent;
 use crate::test_support::{setup_test_db, start_cc_session, teardown_test_db};
 
 fn live(watches: &[&str]) -> LiveWait {
@@ -79,15 +80,18 @@ fn only_keep_warm_waits_count() {
 async fn only_a_kept_thread_with_something_pending_reads_its_work() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
+    let registry = crate::runtime::AgentRegistry::test_builtin();
     let waits = || keep_warm_waits(vec![live(&["BackgroundBashCompleted"])]);
 
     let chat = Uuid::new_v4();
     emit(&bus, chat, EventChannel::Chat, message("release it", None)).await;
     assert_eq!(
-        read_pending_wake(&pool, chat, Vec::new()).await.unwrap(),
+        read_pending_wake(&pool, chat, Vec::new(), &registry)
+            .await
+            .unwrap(),
         None
     );
-    let read = read_pending_wake(&pool, chat, waits())
+    let read = read_pending_wake(&pool, chat, waits(), &registry)
         .await
         .unwrap()
         .unwrap();
@@ -103,11 +107,11 @@ async fn only_a_kept_thread_with_something_pending_reads_its_work() {
     )
     .await;
     start_cc_session(&bus, cc, "claude-code/test", None).await;
-    let read = read_pending_wake(&pool, cc, waits())
+    let read = read_pending_wake(&pool, cc, waits(), &registry)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(read.agent, WaitAgent::ClaudeCode);
+    assert_eq!(read.agent, WaitAgent::CodingAgent);
 
     sqlx::query("UPDATE thread_summaries SET coding_agent = $2 WHERE thread_id = $1")
         .bind(cc)
@@ -115,7 +119,12 @@ async fn only_a_kept_thread_with_something_pending_reads_its_work() {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(read_pending_wake(&pool, cc, waits()).await.unwrap(), None);
+    assert_eq!(
+        read_pending_wake(&pool, cc, waits(), &registry)
+            .await
+            .unwrap(),
+        None
+    );
 
     let trigger = Uuid::new_v4();
     emit(
@@ -131,12 +140,14 @@ async fn only_a_kept_thread_with_something_pending_reads_its_work() {
         .await
         .unwrap();
     assert_eq!(
-        read_pending_wake(&pool, trigger, waits()).await.unwrap(),
+        read_pending_wake(&pool, trigger, waits(), &registry)
+            .await
+            .unwrap(),
         None
     );
 
     assert_eq!(
-        read_pending_wake(&pool, Uuid::new_v4(), waits())
+        read_pending_wake(&pool, Uuid::new_v4(), waits(), &registry)
             .await
             .unwrap(),
         None
@@ -172,8 +183,11 @@ async fn a_reporting_child_is_pending_and_a_no_wake_child_is_not() {
         .execute(&pool)
         .await
         .unwrap();
+    let registry = crate::runtime::AgentRegistry::test_builtin();
     assert_eq!(
-        read_pending_wake(&pool, parent, Vec::new()).await.unwrap(),
+        read_pending_wake(&pool, parent, Vec::new(), &registry)
+            .await
+            .unwrap(),
         None
     );
 
@@ -191,7 +205,7 @@ async fn a_reporting_child_is_pending_and_a_no_wake_child_is_not() {
         .execute(&pool)
         .await
         .unwrap();
-    let read = read_pending_wake(&pool, parent, Vec::new())
+    let read = read_pending_wake(&pool, parent, Vec::new(), &registry)
         .await
         .unwrap()
         .unwrap();
@@ -228,14 +242,17 @@ async fn children_that_all_wait_on_a_person_are_not_pending() {
         }
     };
 
+    let registry = crate::runtime::AgentRegistry::test_builtin();
     child("ask about the version", ThreadStatus::WaitingForUserAnswer).await;
     assert_eq!(
-        read_pending_wake(&pool, parent, Vec::new()).await.unwrap(),
+        read_pending_wake(&pool, parent, Vec::new(), &registry)
+            .await
+            .unwrap(),
         None
     );
 
     child("build the arm64 tarball", ThreadStatus::Running).await;
-    let read = read_pending_wake(&pool, parent, Vec::new())
+    let read = read_pending_wake(&pool, parent, Vec::new(), &registry)
         .await
         .unwrap()
         .unwrap();
@@ -269,8 +286,9 @@ async fn an_estimate_that_passed_reads_as_a_miss() {
         .await
         .unwrap();
 
+    let registry = crate::runtime::AgentRegistry::test_builtin();
     let waits = keep_warm_waits(vec![live(&["BackgroundBashCompleted"])]);
-    let read = read_pending_wake(&pool, thread_id, waits)
+    let read = read_pending_wake(&pool, thread_id, waits, &registry)
         .await
         .unwrap()
         .unwrap();

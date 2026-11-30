@@ -756,15 +756,6 @@ fn take_pending_native_taps(workspace: Option<String>) -> Vec<serde_json::Value>
     notifications::take_pending_taps(workspace.as_deref())
 }
 
-/// Should this launch put its window on screen?
-///
-/// `main` is declared `"visible": false` and shown from here instead, so the ONE
-/// launch that wants no window never has to flash one first. That launch is the
-/// login agent's, which passes [`desktop::LOGIN_FLAG`] and comes up
-/// menu-bar-only.
-///
-/// In dev the answer is always yes. `install_tray` is skipped there, so a hidden
-/// dev window would have nothing to reopen it.
 fn should_show_window_at_startup(args: &[std::ffi::OsString], is_dev: bool) -> bool {
     is_dev
         || !args
@@ -782,19 +773,6 @@ fn should_show_window_at_startup(args: &[std::ffi::OsString], is_dev: bool) -> b
 /// window is up long before recovery looks at it.
 const STARTUP_SHOW_FALLBACK: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The one-shot gate on the deferred startup show.
-///
-/// `main` stays hidden until the frontend says it has something to paint. A cold
-/// launch then never shows a window holding nothing but the window-layer tint.
-/// Two racers end that wait, and both are required: the frontend's
-/// [`window_ready_to_show`], and the [`STARTUP_SHOW_FALLBACK`] timer covering a
-/// frontend that never signals. Whichever arrives first shows the window and the
-/// other is a no-op, so a user who has since dismissed it does not get it back.
-///
-/// `wanted` is the launch decision and it gates BOTH racers. It starts false, so
-/// a missing `arm` shows no window rather than defeating the login-start
-/// suppression. Being menu-bar-only gates them too, which covers a dismissal
-/// that lands inside the wait (see [`StartupShow::claim`]).
 struct StartupShow {
     wanted: AtomicBool,
     shown: AtomicBool,
@@ -814,15 +792,6 @@ impl StartupShow {
             .store(wanted, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// True for exactly one caller of an armed gate, false for every caller of
-    /// an unarmed one. The racers are indistinguishable here: first one wins,
-    /// which is what makes both arrival orders safe.
-    ///
-    /// `menu_bar_only` stands both of them down, and is read BEFORE the one-shot
-    /// is consumed so a legitimate later show can still have it. The app menu is
-    /// live from the moment the event loop starts, so a user can drop the client
-    /// to `Accessory` inside the wait. Showing then would put a window on screen
-    /// with no Dock tile, behind the other apps and with an unclickable menu bar.
     fn claim(&self, menu_bar_only: bool) -> bool {
         self.wanted.load(std::sync::atomic::Ordering::SeqCst)
             && !menu_bar_only
@@ -1823,6 +1792,16 @@ mod tests {
             !gate.claim(false),
             "the late ready signal must not show it again"
         );
+    }
+
+    #[test]
+    fn the_startup_show_stays_hidden_until_the_gate_is_armed() {
+        let gate = StartupShow::new();
+        assert!(!gate.claim(false));
+        assert!(!gate.claim(false));
+        gate.arm(true);
+        assert!(gate.claim(false));
+        assert!(!gate.claim(false));
     }
 
     #[test]

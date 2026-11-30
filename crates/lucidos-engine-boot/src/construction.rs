@@ -7,7 +7,7 @@ use lucidos_engine::engine::{
     LucidosEngine,
 };
 use lucidos_engine::llm::ProviderBuildContext;
-use lucidos_engine::runtime::AgentBackend;
+use lucidos_engine::runtime::{AgentBackend, CodingAgentDriver};
 use std::{path::PathBuf, sync::Arc};
 
 #[allow(clippy::too_many_arguments)]
@@ -18,6 +18,7 @@ pub async fn construct_engine(
     agent_host: Arc<dyn AgentHost>,
     workspace_providers: Box<dyn WorkspaceProviders>,
     agent_backend: Arc<dyn AgentBackend>,
+    extracted_drivers: Vec<Arc<dyn CodingAgentDriver>>,
     restore_boot: Option<VerifiedRestoreBoot<'_>>,
 ) -> Result<LucidosEngine, Box<dyn std::error::Error + Send + Sync>> {
     let mut engine = LucidosEngine::new_with_settlement(
@@ -27,6 +28,7 @@ pub async fn construct_engine(
         agent_host,
         workspace_providers,
         agent_backend,
+        extracted_drivers,
         restore_boot,
         &BootRestoreSettlement,
     )

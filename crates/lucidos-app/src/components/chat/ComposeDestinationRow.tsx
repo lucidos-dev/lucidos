@@ -20,6 +20,7 @@ import {
 } from '../../store/composeDestination';
 import { buildDestinationOptions } from './composeDestinationOptions';
 import { Dropdown } from '../shared/Dropdown';
+import { CodingAgentPill } from '../shared/CodingAgentPill';
 import { focusPromptNow } from './promptFocus';
 
 type DestinationSelectionDeps = {
@@ -123,6 +124,8 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
   const value = destinationToOptionValue(dest);
   const { usable: piUsable, recheck: recheckPi } = usePiUsable(dest.kind === 'coding');
   const agent = resolveCodingAgent(threadId);
+  const agentOptions = composeCodingAgentOptions(piUsable);
+  const piUnavailable = agent === 'pi' && !piUsable;
 
   return (
     <>
@@ -136,21 +139,33 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
             handleComposeDestinationSelection(threadId, v);
           }}
           class="compose-destination-picker"
-          onOpen={retryFailedDestinationLists}
+          onOpen={() => {
+            retryFailedDestinationLists();
+            if (dest.kind === 'coding') recheckPi();
+          }}
           restoreFocusOnSelect={false}
           markCurrent={false}
         />
         {dest.kind === 'coding' && (
-          <Dropdown
-            options={composeCodingAgentOptions(piUsable)}
-            value={agent}
-            placeholder={agent === 'pi' && !piUsable ? 'Pi unavailable' : undefined}
-            onChange={(v) => { handleComposeCodingAgentSelection(threadId, v); }}
-            class="compose-coding-agent-chip"
-            onOpen={recheckPi}
-            restoreFocusOnSelect={false}
-            markCurrent={false}
-          />
+          <div class="compose-coding-agent-pills" role="group" aria-label="Coding agent">
+            {agentOptions.map((option) => (
+              <CodingAgentPill
+                key={option.value}
+                agent={option.value}
+                label={option.label}
+                active={agent === option.value}
+                onClick={() => { handleComposeCodingAgentSelection(threadId, option.value); }}
+              />
+            ))}
+            {piUnavailable && (
+              <CodingAgentPill
+                agent="pi"
+                label="Pi unavailable"
+                active
+                disabled
+              />
+            )}
+          </div>
         )}
       </div>
     </>

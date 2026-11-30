@@ -63,10 +63,8 @@ impl crate::engine::LucidosEngine {
         )
         .await;
         let refused = |model: &str| {
-            crate::runtime::intelligence_ladder::is_refused(
-                crate::runtime::CodingAgent::ClaudeCode,
-                model,
-            )
+            self.agent_registry()
+                .is_model_refused(&crate::runtime::CodingAgent::ClaudeCode.agent_id(), model)
         };
         let text =
             model_swap_reentry_text(swap, &ladder.swap_suggestions(&swap.requested, refused));

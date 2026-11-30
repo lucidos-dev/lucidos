@@ -53,6 +53,6 @@ describe('compose destination picker retries a failed list on open', () => {
 
   it('wires the retry to the destination picker opening', () => {
     const composeDropdowns = composeRowSource.match(/<Dropdown[\s\S]*?\/>/g) ?? [];
-    expect(composeDropdowns[0]).toMatch(/class="compose-destination-picker"[\s\S]*onOpen=\{retryFailedDestinationLists\}/);
+    expect(composeDropdowns[0]).toMatch(/class="compose-destination-picker"[\s\S]*onOpen=\{[\s\S]*retryFailedDestinationLists/);
   });
 });

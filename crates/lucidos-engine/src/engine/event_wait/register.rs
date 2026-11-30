@@ -12,7 +12,6 @@ use crate::core::event_subscription::{
 use crate::engine::event_bus::committed_event_horizon;
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 use crate::engine::LucidosEngine;
-use crate::runtime::CodingAgent;
 
 pub use crate::core::event_subscription::limits::MAX_TIMEOUT_SECS;
 pub(crate) use crate::core::event_subscription::limits::{
@@ -180,10 +179,13 @@ impl LucidosEngine {
         .ok()?;
         match row? {
             (false, _) => Some(WaitAgent::Lucidos),
-            (true, agent) => match CodingAgent::parse_stored(agent.as_deref()) {
-                Ok(CodingAgent::ClaudeCode) => Some(WaitAgent::ClaudeCode),
-                Ok(CodingAgent::Codex | CodingAgent::Pi) | Err(_) => None,
-            },
+            (true, agent) => self
+                .agent_registry()
+                .parse_stored(agent.as_deref())
+                .ok()
+                .and_then(|id| self.agent_registry().capabilities(&id))
+                .filter(|caps| caps.supports_cache_keep_alive)
+                .map(|_| WaitAgent::CodingAgent),
         }
     }
 
@@ -458,7 +460,7 @@ pub(super) fn expected_wake_request_text(
         WaitAgent::Lucidos => {
             "Before this turn ends, call expect_wake with when you expect to wake."
         }
-        WaitAgent::ClaudeCode => {
+        WaitAgent::CodingAgent => {
             "Before you finish, run `lucidos expect-wake <duration> --reason \"...\"` with \
              when you expect to wake."
         }

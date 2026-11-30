@@ -1,16 +1,18 @@
+import { AGENT_CATALOG, type AgentCapabilities } from '@lucidos/agent-catalog';
 import type { ThreadComposeState, ThreadMeta } from '../../store/thread-events';
 import { type ComposeMode, currentComposeMode } from '../../store/actions/compose';
 import { getDraft } from '../../store/composeDrafts';
 import type { CodingAgent } from '../../api/types';
 
-const NATIVE_SLASH_MENU: Record<CodingAgent, boolean> = {
-  'claude-code': true,
-  codex: false,
-  pi: false,
-};
+export type SkillInvocation = AgentCapabilities['skill_invocation'];
 
-export function hasNativeSlashMenu(agent: CodingAgent | null | undefined): boolean {
-  return agent != null && NATIVE_SLASH_MENU[agent];
+export function skillInvocationFor(agent: CodingAgent | null | undefined): SkillInvocation {
+  if (agent == null) return 'none';
+  return AGENT_CATALOG.find((entry) => entry.id === agent)?.capabilities.skill_invocation ?? 'none';
+}
+
+export function hasCommandMenu(agent: CodingAgent | null | undefined): boolean {
+  return skillInvocationFor(agent) !== 'none';
 }
 
 interface ComposeFocus {

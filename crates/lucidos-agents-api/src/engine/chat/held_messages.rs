@@ -183,7 +183,7 @@ pub(crate) async fn message_is_held(
         return true;
     }
     let waiting =
-        match crate::engine::cc_permission::has_pending_permission_card(pool, thread_id).await {
+        match crate::engine::agent_permission::has_pending_permission_card(pool, thread_id).await {
             Ok(true) => Ok(true),
             Ok(false) => has_unreleased_held_messages(pool, thread_id).await,
             Err(e) => Err(e),

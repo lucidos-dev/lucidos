@@ -170,10 +170,11 @@ printf '%s\n' CHANGELOG.md crates/lucidos-core/src/llm/cc_menu_options.json \
 printf '%s\n' crates/lucidos-core/src/llm/cc_menu_options.json > "$TMP/cli-inputs"
 # The files a Vitest test reads, as `start` records them from hs_vitest_inputs.
 printf '%s\n' crates/lucidos-agents-api/src/api \
-    crates/lucidos-core/src/engine/event_bus_system_event.rs .claude/rules/frontend.md > "$TMP/vitest-inputs"
+    crates/lucidos-core/src/engine/event_bus_system_event.rs .claude/rules/frontend.md \
+    | hs_normalize_paths "$TMP" > "$TMP/vitest-inputs"
 # A workspace graph shaped like the real one, as `start` records it: the engine
 # has four dependents, and the gateway, app and CLI have none.
-printf 'lucidos-agent-sandbox\tcrates/lucidos-agent-sandbox\t\nlucidos-app\tcrates/lucidos-app\tlucidos-home\nlucidos-capabilities\tcrates/lucidos-capabilities\t\nlucidos-cli\tcrates/lucidos-cli\tlucidos-capabilities lucidos-home\nlucidos-agents-api\tcrates/lucidos-agents-api\tlucidos-engine\nlucidos-e2e\tcrates/lucidos-e2e\tlucidos-agents-api lucidos-engine lucidos-local-token\nlucidos-core\tcrates/lucidos-core\tlucidos-agent-sandbox lucidos-home lucidos-local-token\nlucidos-engine\tcrates/lucidos-engine\tlucidos-core\nlucidos-engine-bin\tcrates/lucidos-engine-bin\tlucidos-agents-api lucidos-engine lucidos-local-token lucidos-llm-providers lucidos-runtime\nlucidos-llm-providers\tcrates/lucidos-llm-providers\tlucidos-engine lucidos-core\nlucidos-runtime\tcrates/lucidos-runtime\tlucidos-engine lucidos-core\nlucidos-gateway\tcrates/lucidos-gateway\tlucidos-home\nlucidos-home\tcrates/lucidos-home\t\nlucidos-local-token\tcrates/lucidos-local-token\tlucidos-home\n' > "$TMP/sel-graph"
+printf 'lucidos-agent-codex\tcrates/lucidos-agent-codex\tlucidos-engine lucidos-core\nlucidos-agent-pi\tcrates/lucidos-agent-pi\tlucidos-engine lucidos-core\nlucidos-agent-sandbox\tcrates/lucidos-agent-sandbox\t\nlucidos-app\tcrates/lucidos-app\tlucidos-home\nlucidos-capabilities\tcrates/lucidos-capabilities\t\nlucidos-cli\tcrates/lucidos-cli\tlucidos-capabilities lucidos-home\nlucidos-agents-api\tcrates/lucidos-agents-api\tlucidos-engine\nlucidos-e2e\tcrates/lucidos-e2e\tlucidos-agents-api lucidos-engine lucidos-local-token\nlucidos-core\tcrates/lucidos-core\tlucidos-agent-sandbox lucidos-home lucidos-local-token\nlucidos-engine\tcrates/lucidos-engine\tlucidos-core\nlucidos-engine-bin\tcrates/lucidos-engine-bin\tlucidos-agent-codex lucidos-agent-pi lucidos-agents-api lucidos-engine lucidos-local-token lucidos-llm-providers lucidos-runtime\nlucidos-llm-providers\tcrates/lucidos-llm-providers\tlucidos-engine lucidos-core\nlucidos-runtime\tcrates/lucidos-runtime\tlucidos-engine lucidos-core\nlucidos-gateway\tcrates/lucidos-gateway\tlucidos-home\nlucidos-home\tcrates/lucidos-home\t\nlucidos-local-token\tcrates/lucidos-local-token\tlucidos-home\n' > "$TMP/sel-graph"
 printf 'CHANGELOG.md\tcrates/lucidos-engine\ncrates/lucidos-llm-providers/src/llm/openai/responses.rs\tcrates/lucidos-core\ncrates/lucidos-llm-providers/src/llm/openai/responses.rs\tcrates/lucidos-engine\n' > "$TMP/sel-owners"
 ALL_SUITES="lint-static lint-rust crates gateway cli app-lib eval core engine agents confinement"
 select_cfg() { # [drift-file] [tier]
@@ -288,7 +289,7 @@ expect_eq "proc tree" "lint-static harden-suites" "$(select_for scripts/lib/proc
 expect_eq "release" "lint-static release" "$(select_for scripts/lib/release_draft.sh)"
 expect_eq "self" "lint-static harden-suites" "$(select_for scripts/lib/harden_suites.sh)"
 expect_eq "fast tier keeps estimate guards" "rung-estimates" "$(hs_fast_tier_suite rung-estimates)"
-expect_eq "rung estimator tests" "rung-estimates" "$(select_for .claude/skills/update-lucidos-models/test_estimate_rungs.py)"
+expect_eq "rung estimator tests" "rung-estimates" "$(select_for .agents/skills/update-lucidos-models/test_estimate_rungs.py)"
 expect_eq "rung input refresh" "rung-estimates" "$(select_for docs/plans/rung-estimate-inputs/aa_coding.csv)"
 expect_has "rung suite runs Python regressions" "unittest discover" "$(hs_suite_command rung-estimates normal "$TMP")"
 expect_eq "harden scope" "lint-static harden-scope" "$(select_for scripts/harden-scope.sh)"
@@ -319,7 +320,7 @@ expect_eq "sdk iframe css" "lint-static lint-rust crates eval agents vitest" "$(
 expect_eq "a Rust file a Vitest test reads" "lint-static lint-rust crates eval core engine agents vitest" \
     "$(select_for crates/lucidos-core/src/engine/event_bus_system_event.rs)"
 expect_eq "a Rust file no Vitest test reads" "lint-static lint-rust crates eval engine agents" "$(select_for crates/lucidos-engine/src/engine/other.rs)"
-expect_eq "a rule a Vitest test reads" "vitest" "$(select_for .claude/rules/frontend.md)"
+expect_eq "a rule a Vitest test reads" "vitest" "$(select_for .agents/rules/frontend.md)"
 expect_eq "a deleted file under a named directory" "lint-static lint-rust crates eval agents vitest" \
     "$(select_for crates/lucidos-agents-api/src/api/gone.rs)"
 expect_eq "ts already runs Vitest" "lint-static lint-rust crates eval core engine agents ts first-paint" \
@@ -405,7 +406,7 @@ expect_eq "fast: the app crate drops its tests" "lint-static lint-rust" "$(selec
 expect_eq "fast: the cli crate drops its tests" "lint-static lint-rust" "$(select_fast crates/lucidos-cli/src/main.rs)"
 expect_eq "fast: ts keeps tsc, Vitest and vite build, drops first-paint" "ts" "$(select_fast crates/lucidos-app/src/a.ts)"
 expect_eq "fast: css keeps vite build" "vite" "$(select_fast crates/lucidos-app/src/a.css)"
-expect_eq "fast: a rule a Vitest test reads keeps Vitest" "vitest" "$(select_fast .claude/rules/frontend.md)"
+expect_eq "fast: a rule a Vitest test reads keeps Vitest" "vitest" "$(select_fast .agents/rules/frontend.md)"
 expect_eq "fast: shell keeps the shell lint" "lint-static" "$(select_fast scripts/foo.sh)"
 expect_eq "fast: the installer drops its suites" "lint-static" "$(select_fast install.sh)"
 expect_eq "fast: the release path drops its suites" "lint-static" "$(select_fast scripts/release.sh)"
@@ -753,26 +754,35 @@ mkdir -p "$CMD_STATE"
 echo abc123 > "$CMD_STATE/start-sha"
 command_for() { HS_STUB_CMD='' hs_suite_command "$1" "$2" "$CMD_STATE"; }
 early_engine="$(command_for engine early)"
-expect_has "early engine skips codex driver" "--skip runtime::codex::driver_tests" "$early_engine"
-expect_has "early engine skips app-server driver" "--skip runtime::codex_app_server::driver_tests" "$early_engine"
-expect_eq "early engine passes the skips after the filter separators" "./scripts/test-engine.sh --engine -- -- --skip runtime::codex::driver_tests --skip runtime::codex_app_server::driver_tests" "$early_engine"
+expect_has "early engine skips codex driver" "--skip codex::driver_tests" "$early_engine"
+expect_has "early engine skips app-server driver" "--skip codex_app_server::driver_tests" "$early_engine"
+expect_eq "early engine passes the skips after the filter separators" "./scripts/test-engine.sh --engine -- -- --skip codex::driver_tests --skip codex_app_server::driver_tests" "$early_engine"
 expect_eq "normal engine skips nothing" "./scripts/test-engine.sh --engine" "$(command_for engine normal)"
 cp "$TMP/sel-graph" "$CMD_STATE/crate-graph"
 cp "$TMP/sel-owners" "$CMD_STATE/compile-owners"
 : > "$CMD_STATE/compile-inputs"
 : > "$CMD_STATE/test-inputs"
 paths_are() { printf '%s\n' "$@" > "$CMD_STATE/paths"; }
-paths_are crates/lucidos-runtime/src/a.rs
-expect_eq "early agents with lucidos-runtime skips the codex driver modules" \
-    "./scripts/test-engine.sh --agents --package lucidos-runtime -- -- --skip runtime::codex::driver_tests --skip runtime::codex_app_server::driver_tests" \
+pi_gate_extension=crates/lucidos-agent-pi/src/pi_gate_extension.ts
+printf '%s\n' "$pi_gate_extension" > "$CMD_STATE/compile-inputs"
+printf '%s\t%s\n' "$pi_gate_extension" crates/lucidos-agent-pi >> "$CMD_STATE/compile-owners"
+paths_are "$pi_gate_extension"
+expect_eq "Pi code selects the Pi driver library" \
+    "./scripts/test-engine.sh --agents --package lucidos-agent-pi" \
+    "$(command_for agents normal)"
+: > "$CMD_STATE/compile-inputs"
+
+paths_are crates/lucidos-agent-codex/src/a.rs
+expect_eq "early agents with lucidos-agent-codex skips the codex driver modules" \
+    "./scripts/test-engine.sh --agents --package lucidos-agent-codex -- -- --skip codex::driver_tests --skip codex_app_server::driver_tests" \
     "$(command_for agents early)"
-expect_eq "normal agents with lucidos-runtime skips nothing" \
-    "./scripts/test-engine.sh --agents --package lucidos-runtime" \
+expect_eq "normal agents with lucidos-agent-codex skips nothing" \
+    "./scripts/test-engine.sh --agents --package lucidos-agent-codex" \
     "$(command_for agents normal)"
 paths_are crates/lucidos-gateway/src/a.rs
 expect_eq "a gateway edit lints the gateway alone" "make lint-rust CLIPPY_SCOPE='-p lucidos-gateway'" "$(command_for lint-rust normal)"
 paths_are crates/lucidos-engine/src/a.rs
-expect_eq "an engine edit lints its dependents too" "make lint-rust CLIPPY_SCOPE='-p lucidos-agents-api -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-llm-providers -p lucidos-runtime'" "$(command_for lint-rust normal)"
+expect_eq "an engine edit lints its dependents too" "make lint-rust CLIPPY_SCOPE='-p lucidos-agent-codex -p lucidos-agent-pi -p lucidos-agents-api -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-llm-providers -p lucidos-runtime'" "$(command_for lint-rust normal)"
 expect_eq "an orchestration edit compiles only its test binary" \
     "./scripts/test-engine.sh --package lucidos-engine -- -- guard_tests a" "$(command_for engine-touched normal)"
 paths_are crates/lucidos-core/src/b.rs
@@ -803,7 +813,7 @@ expect_eq "an explicit filter keeps all libraries alongside a module filter" \
     "$(command_for engine-touched normal)"
 paths_are crates/lucidos-home/src/a.rs
 expect_eq "a leaf-dependency edit lints each crate that reaches it" \
-    "make lint-rust CLIPPY_SCOPE='-p lucidos-agents-api -p lucidos-app -p lucidos-cli -p lucidos-core -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-gateway -p lucidos-home -p lucidos-llm-providers -p lucidos-local-token -p lucidos-runtime'" "$(command_for lint-rust normal)"
+    "make lint-rust CLIPPY_SCOPE='-p lucidos-agent-codex -p lucidos-agent-pi -p lucidos-agents-api -p lucidos-app -p lucidos-cli -p lucidos-core -p lucidos-e2e -p lucidos-engine -p lucidos-engine-bin -p lucidos-gateway -p lucidos-home -p lucidos-llm-providers -p lucidos-local-token -p lucidos-runtime'" "$(command_for lint-rust normal)"
 paths_are crates/lucidos-home/src/a.rs crates/lucidos-capabilities/src/a.rs crates/lucidos-agent-sandbox/src/a.rs
 expect_eq "reaching every member lints the workspace" "make lint-rust" "$(command_for lint-rust normal)"
 for p in Cargo.lock Cargo.toml .cargo/config.toml rust-toolchain.toml clippy.toml Makefile crates/vendor/x/src/lib.rs; do
@@ -891,7 +901,7 @@ expect_eq "a closed card: the not-run exit" 75 "$(confinement_suite_rc "the owne
 expect_eq "a refusal fails" 1 "$(confinement_suite_rc "an inherited engine refuses" 1)"
 expect_eq "a granted run passes with the task" 0 "$(confinement_suite_rc "the task exited 0" 0)"
 expect_has "driver names both modules" \
-    "runtime::codex::driver_tests runtime::codex_app_server::driver_tests" \
+    "codex::driver_tests codex_app_server::driver_tests" \
     "$(command_for driver early)"
 printf '%s\n' system-knowhow/a.md > "$CMD_STATE/paths"
 expect_has "engine-filtered carries filters" "-- -- always_loaded" "$(command_for engine-filtered normal)"
@@ -1874,7 +1884,7 @@ if [ -f "$STUB_DIR/driver.ran" ]; then fail "a retry round ran the driver"; else
 
 echo "a retried driver run waits for the other-model review, then runs once"
 reset_stub
-printf '%s\n' "engine engine::a::tests::x" "driver runtime::codex::driver_tests::y" > "$REPO/.lucidos/harden-retry"
+printf '%s\n' "engine engine::a::tests::x" "driver codex::driver_tests::y" > "$REPO/.lucidos/harden-retry"
 echo "running 1 test" > "$STUB_DIR/engine.say"
 mkdir -p "$REPO/.lucidos" && echo "{}" > "$REPO/.lucidos/other-model-review.out"
 hs start > "$TMP/out" 2>&1
@@ -1890,7 +1900,7 @@ rm -f "$REPO/.lucidos/other-model-review.out" "$STUB_DIR/engine.say"
 
 echo "a retried driver run alone still starts"
 reset_stub
-echo "driver runtime::codex::driver_tests::y" > "$REPO/.lucidos/harden-retry"
+echo "driver codex::driver_tests::y" > "$REPO/.lucidos/harden-retry"
 hs start > /dev/null 2>&1
 out="$(hs wait --budget 20)"
 expect_eq "a driver-only retry passes to a rerun" 2 "$?"

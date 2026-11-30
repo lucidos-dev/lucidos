@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 
 export function useServerBackedField<T>(
   serverValue: T,
@@ -7,6 +7,9 @@ export function useServerBackedField<T>(
   const [draft, setDraft] = useState<{ touched: false } | { touched: true; value: T }>({
     touched: false,
   });
+  useEffect(() => {
+    if (draft.touched && isEqual(draft.value, serverValue)) setDraft({ touched: false });
+  }, [serverValue]);
   const set = (next: T): void => {
     setDraft(isEqual(next, serverValue) ? { touched: false } : { touched: true, value: next });
   };

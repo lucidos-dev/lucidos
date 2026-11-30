@@ -2,14 +2,16 @@
 //! orchestration crates.
 
 pub mod capabilities;
-pub mod claude_code_notes;
+pub mod notes_visibility;
 
 pub use crate::core::coding_agent::AgentId;
 pub use crate::engine::thread_events::CodingAgent;
 pub use crate::engine::thread_events::CodingAgentMcpServerStatus as McpServerStatus;
 pub use capabilities::{
     AgentCapabilities, AgentCatalogEntry, McpSignInTrigger, PermissionModel, SignInKind,
+    SkillInvocation,
 };
+pub use notes_visibility::NotesVisibility;
 
 /// Grace a cancelled coding-agent process group gets to tear itself down
 /// (SIGTERM) before the engine force-kills it (SIGKILL). Sized for a Playwright

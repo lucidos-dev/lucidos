@@ -5131,7 +5131,7 @@ const PRIVILEGE_WORDS: [&str; 3] = ["sudo", "doas", "su"];
 /// ask separately.
 ///
 /// The one caller is the attended command gate
-/// (`cc_permission::attended_command_allowed`), which waves a classified command
+/// (`agent_permission`), which waves a classified command
 /// past its permission card. Reading a root-only file is not the same act as
 /// reading the agent's own, so that gate asks this first.
 ///

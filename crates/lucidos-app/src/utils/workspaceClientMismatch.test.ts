@@ -9,12 +9,12 @@ describe('workspace client mismatch', () => {
     ['remote-engine', null, "Update the workspace engine for 'demo--two' on 'cloud'."],
   ])('carries the %s diagnosis from a data response to the picker', (behind, theirs, action) => {
     const mismatch = readWorkspaceClientMismatch({
-      error: 'workspace_client_mismatch', incompatible: 'demo--two@cloud', behind, ours: 2, theirs, release: '0.63.0',
+      error: 'workspace_client_mismatch', incompatible: 'demo--two@cloud', behind, ours: 2, theirs, release: '9.9.9',
     })!;
     const href = mismatchPickerHref(mismatch);
     expect(mismatchFromPickerQuery(href.slice(href.indexOf('?')))).toEqual(mismatch);
     const message = mismatchMessage(mismatch);
-    expect(message).toContain('This gateway (0.63.0) speaks workspace-client contract 2.');
+    expect(message).toContain('This gateway (9.9.9) speaks workspace-client contract 2.');
     expect(message).toContain(action);
     if (theirs === null) expect(message).toContain('unknown contract version');
   });

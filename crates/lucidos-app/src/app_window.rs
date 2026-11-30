@@ -895,16 +895,16 @@ mod tests {
 
     #[test]
     fn a_page_the_right_size_in_the_wrong_corner_owes_a_refit() {
-        assert!(!webview_fills_window(
-            size(2560, 1410),
-            size(2560, 1410),
-            at(40, 0)
-        ));
-        assert!(!webview_fills_window(
-            size(2560, 1410),
-            size(2560, 1410),
-            at(0, -40)
-        ));
+        let window = size(2560, 1410);
+        let tol = REFIT_TOLERANCE_PX as i32;
+        let over = (REFIT_TOLERANCE_PX + 1) as i32;
+        assert!(webview_fills_window(window, window, at(tol, -tol)));
+        for (x, y) in [(over, 0), (-over, 0), (0, over), (0, -over)] {
+            assert!(
+                !webview_fills_window(window, window, at(x, y)),
+                "offset ({x}, {y}) needs a refit despite matching size"
+            );
+        }
     }
 
     fn frame() -> window_restore::RememberedFrame {
@@ -941,10 +941,14 @@ mod tests {
 
     #[test]
     fn a_fresh_label_is_one_a_restore_accepts_and_never_recurs() {
-        let first = fresh_app_window_label();
+        let first = label_for_new_window(None, |_| false);
         assert!(is_restorable_label(&first));
         assert!(is_app_window(&first));
-        assert_ne!(first, fresh_app_window_label());
+        assert_ne!(
+            first,
+            label_for_new_window(None, |_| false),
+            "the next unsaved window cannot reuse a closed window's label"
+        );
     }
 
     #[test]

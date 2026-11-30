@@ -521,6 +521,15 @@ mod guard_tests {
             }
             found.entry(hit.path).or_default().extend(hit.methods);
         }
+        for hit in crate::api::route_scan::scan_driver_routes() {
+            assert!(
+                !hit.path.is_empty(),
+                "{}::{} must register its driver route with a literal path",
+                hit.file,
+                hit.func
+            );
+            found.entry(hit.path).or_default().extend(hit.methods);
+        }
         found
     }
 

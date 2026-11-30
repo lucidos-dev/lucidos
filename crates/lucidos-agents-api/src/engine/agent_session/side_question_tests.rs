@@ -11,22 +11,28 @@ fn row(source: &str, coding_agent: Option<&str>) -> Option<ThreadRow> {
 
 #[test]
 fn all_agents_take_side_questions() {
+    let registry = crate::runtime::AgentRegistry::test_builtin();
+    let cc = crate::core::coding_agent::AgentId::new("claude-code").unwrap();
+    let codex = crate::core::coding_agent::AgentId::new("codex").unwrap();
     assert_eq!(
-        agent_for(row("claude_code", Some("claude-code"))),
-        Ok(SideQuestionAgent::ClaudeCode)
+        agent_for(row("claude_code", Some("claude-code")), &registry),
+        Ok(SideQuestionAgent::CodingAgent(cc.clone()))
     );
     assert_eq!(
-        agent_for(row("claude_code", None)),
-        Ok(SideQuestionAgent::ClaudeCode)
+        agent_for(row("claude_code", None), &registry),
+        Ok(SideQuestionAgent::CodingAgent(cc))
     );
     assert_eq!(
-        agent_for(row("claude_code", Some("codex"))),
-        Ok(SideQuestionAgent::Codex)
+        agent_for(row("claude_code", Some("codex")), &registry),
+        Ok(SideQuestionAgent::CodingAgent(codex))
     );
-    assert_eq!(agent_for(row("chat", None)), Ok(SideQuestionAgent::Lucidos));
-    assert_eq!(agent_for(None), Err(NO_SUCH_THREAD));
+    assert_eq!(
+        agent_for(row("chat", None), &registry),
+        Ok(SideQuestionAgent::Lucidos)
+    );
+    assert_eq!(agent_for(None, &registry), Err(NO_SUCH_THREAD));
     let draft = Some(("chat".to_string(), None, "composing".to_string()));
-    assert_eq!(agent_for(draft), Err(NO_SUCH_THREAD));
+    assert_eq!(agent_for(draft, &registry), Err(NO_SUCH_THREAD));
 }
 
 #[test]
@@ -70,16 +76,21 @@ async fn a_codex_thread_is_accepted_without_recording_during_admission() {
     seed_thread(&pool, claude, "claude_code", "claude-code").await;
     let before = event_count(&pool).await;
 
+    let registry = crate::runtime::AgentRegistry::test_builtin();
     assert_eq!(
-        check_thread(&pool, codex).await,
-        Ok(SideQuestionAgent::Codex)
+        check_thread(&pool, codex, &registry).await,
+        Ok(SideQuestionAgent::CodingAgent(
+            crate::core::coding_agent::AgentId::new("codex").unwrap()
+        ))
     );
     assert_eq!(
-        check_thread(&pool, claude).await,
-        Ok(SideQuestionAgent::ClaudeCode)
+        check_thread(&pool, claude, &registry).await,
+        Ok(SideQuestionAgent::CodingAgent(
+            crate::core::coding_agent::AgentId::new("claude-code").unwrap()
+        ))
     );
     assert_eq!(
-        check_thread(&pool, Uuid::new_v4()).await,
+        check_thread(&pool, Uuid::new_v4(), &registry).await,
         Err(SideQuestionFailure::Refused(NO_SUCH_THREAD))
     );
     assert_eq!(event_count(&pool).await, before);
@@ -330,9 +341,25 @@ async fn an_ask_waiting_for_admission_rechecks_the_id_once_admitted() {
 
 #[test]
 fn a_pi_thread_asks_pi_and_an_unknown_backend_is_refused() {
-    assert!(matches!(
-        agent_for(row("claude_code", Some("pi"))),
-        Ok(SideQuestionAgent::Pi)
-    ));
-    assert!(agent_for(row("claude_code", Some("pi-next"))).is_err());
+    let registry = crate::runtime::AgentRegistry::test_builtin();
+    assert_eq!(
+        agent_for(row("claude_code", Some("pi")), &registry),
+        Ok(SideQuestionAgent::CodingAgent(
+            crate::core::coding_agent::AgentId::new("pi").unwrap()
+        ))
+    );
+    assert!(agent_for(row("claude_code", Some("pi-next")), &registry).is_err());
+
+    // A driver whose capabilities omit supports_side_questions is refused.
+    let no_side_q = crate::runtime::AgentRegistry::new(
+        vec![std::sync::Arc::new(
+            crate::runtime::agent_driver::StubAgentDriver::new("stub-no-sq"),
+        )],
+        crate::core::coding_agent::AgentId::new("stub-no-sq").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        agent_for(row("claude_code", Some("stub-no-sq")), &no_side_q),
+        Err(NO_SUCH_THREAD)
+    );
 }

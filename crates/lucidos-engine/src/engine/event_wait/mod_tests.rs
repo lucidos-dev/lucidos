@@ -274,7 +274,7 @@ fn the_expected_wake_request_names_each_agents_call_and_the_history() {
         lucidos.contains("Half ended within about 9 min"),
         "{lucidos}"
     );
-    let cc = expected_wake_request_text(WaitAgent::ClaudeCode, None);
+    let cc = expected_wake_request_text(WaitAgent::CodingAgent, None);
     assert!(cc.contains("`lucidos expect-wake <duration>"), "{cc}");
     assert!(cc.contains("No past waits like this one"), "{cc}");
 }

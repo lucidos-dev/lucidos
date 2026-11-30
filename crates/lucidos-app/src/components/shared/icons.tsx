@@ -858,3 +858,12 @@ export function ReuseIcon() {
     </svg>
   );
 }
+
+export function SlashCommandIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="3" y="3" width="18" height="18" rx="3" />
+      <line x1="14.5" y1="7" x2="9.5" y2="17" />
+    </svg>
+  );
+}

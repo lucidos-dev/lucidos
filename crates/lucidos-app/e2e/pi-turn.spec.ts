@@ -1,7 +1,7 @@
 import { expect, piRow, setPiOverride, test } from './pi-fixture';
 import {
   navigateToApp, newThread, openSettingsView, openThreadDrawer, pickComposeDestination,
-  pickDropdownOption, sendFollowUp, sendMessageCapturingThreadId,
+  sendFollowUp, sendMessageCapturingThreadId,
 } from './helpers';
 
 test('Pi runs a Gemini turn, uses the permission and question cards, and fails after removal', async ({ page, request }) => {
@@ -22,7 +22,7 @@ test('Pi runs a Gemini turn, uses the permission and question cards, and fails a
     await setPiOverride(piRow(page));
     await newThread(page);
     await pickComposeDestination(page);
-    await pickDropdownOption(page, '.compose-coding-agent-chip', 'Pi');
+    await page.locator('.compose-coding-agent-pills button.coding-agent-pill:visible', { hasText: 'Pi' }).click();
     await page.getByRole('button', { name: /Choose model and effort|Model and effort:.*Choose another/ }).click();
     await page.locator('.control-item:visible', { hasText: /Gemini 4.* · / }).first().click();
 
@@ -32,8 +32,8 @@ test('Pi runs a Gemini turn, uses the permission and question cards, and fails a
 
     await sendFollowUp(page, '[pi:bash]');
     const permission = page.locator('.permission-body:visible');
-    await expect(permission).toContainText('echo ran > marker.txt', { timeout: 30_000 });
-    await permission.getByRole('button', { name: 'Allow once', exact: true }).click();
+    await expect(permission).toContainText('rm -f marker.txt && echo ran > marker.txt', { timeout: 30_000 });
+    await permission.getByRole('button', { name: 'Allow this permission request once', exact: true }).click();
     await expect(reply.getByText('Pi finished.', { exact: true })).toBeVisible({ timeout: 30_000 });
     await expect.poll(async () => {
       const response = await request.get(`/api/v1/threads/${threadId}/events?include_context=true`);
@@ -41,12 +41,12 @@ test('Pi runs a Gemini turn, uses the permission and question cards, and fails a
       const body = await response.json();
       const events = Array.isArray(body) ? body : body.events ?? [];
       return events.some((event: { event_type?: string; payload?: { name?: string; result?: string } }) =>
-        event.event_type === 'CodingAgentToolResult' && event.payload?.name === 'Bash' && event.payload.result === '');
+        event.event_type === 'CodingAgentToolResult' && event.payload?.name === 'command_execution' && event.payload.result === '');
     }).toBe(true);
 
     await sendFollowUp(page, '[pi:question]');
     const question = page.locator('.question-body:visible').filter({ hasText: 'Which option?' });
-    await question.getByRole('button', { name: 'Second', exact: true }).click({ timeout: 30_000 });
+    await question.getByRole('button', { name: 'Answer: Second', exact: true }).click({ timeout: 30_000 });
     await expect(reply.getByText(/Second/)).toBeVisible({ timeout: 30_000 });
 
     await sendFollowUp(page, '[pi:fail]');
@@ -61,11 +61,9 @@ test('Pi runs a Gemini turn, uses the permission and question cards, and fails a
 
     await newThread(page);
     await pickComposeDestination(page);
-    await page.locator('.compose-coding-agent-chip .dropdown-trigger:visible').click();
-    const options = page.locator('.dropdown-menu:visible .dropdown-option');
-    await expect(options.getByText('Claude Code', { exact: true })).toBeVisible();
-    await expect(options.getByText('Pi', { exact: true })).toHaveCount(0);
-    await page.keyboard.press('Escape');
+    const pills = page.locator('.compose-coding-agent-pills button.coding-agent-pill:visible');
+    await expect(pills.filter({ hasText: 'Claude Code' })).toBeVisible();
+    await expect(pills.filter({ hasText: /^Pi$/ })).toHaveCount(0);
 
     await openThreadDrawer(page);
     await page.locator(`[data-thread-nav="${threadId}"]:visible`).first().click();
@@ -75,7 +73,7 @@ test('Pi runs a Gemini turn, uses the permission and question cards, and fails a
     await expect(piRow(page).getByRole('status')).toContainText('Not installed');
   } finally {
     try {
-      if (threadId) expect((await request.delete(`/api/v1/threads/${threadId}`)).ok()).toBeTruthy();
+      if (threadId) expect((await request.post('/api/v1/threads/archive', { data: { thread_id: threadId } })).ok()).toBeTruthy();
     } finally {
       const restored = await Promise.all([
         request.put(grants, { data: { contents } }),

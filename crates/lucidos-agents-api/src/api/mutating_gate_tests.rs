@@ -43,8 +43,13 @@ const GATED_ROUTES: &[&str] = &[
     "/claude-code/discard",
     "/claude-code/interrupt",
     "/claude-code/stop",
+    "/coding-agents/apply-now",
+    "/coding-agents/control",
+    "/coding-agents/discard",
+    "/coding-agents/interrupt",
     "/coding-agents/pi/install",
     "/coding-agents/pi/remove",
+    "/coding-agents/stop",
     "/command-checkpoint/undo",
     "/command-permission/consent",
     "/config-changes/:event_id/undo",
@@ -361,6 +366,7 @@ async fn an_unidentified_voice_upgrade_is_refused_though_it_is_a_get() {
             Some(&matched_voice()),
             &nobody,
             &voice_uri(ticket),
+            &[],
         )
         .await
         .expect_err("an unidentified voice upgrade must be refused");
@@ -375,6 +381,7 @@ async fn an_unidentified_voice_upgrade_is_refused_though_it_is_a_get() {
         Some(&list),
         &nobody,
         &list.parse().expect("a valid URI"),
+        &[],
     )
     .await
     .expect("an ordinary read names nobody and passes");
@@ -403,6 +410,7 @@ async fn a_voice_upgrade_is_named_by_its_ticket_but_never_over_the_header() {
         Some(&matched_voice()),
         &axum::http::HeaderMap::new(),
         &voice_uri(Some(&ticket)),
+        &[],
     )
     .await
     .expect("a live ticket identifies the caller");
@@ -423,6 +431,7 @@ async fn a_voice_upgrade_is_named_by_its_ticket_but_never_over_the_header() {
         Some(&matched_voice()),
         &forged,
         &voice_uri(Some(&ticket)),
+        &[],
     )
     .await
     .expect_err("the ticket must not stand in for the header's device");
@@ -431,12 +440,48 @@ async fn a_voice_upgrade_is_named_by_its_ticket_but_never_over_the_header() {
     crate::test_support::teardown_test_db(&db_name).await;
 }
 
+#[tokio::test]
+async fn a_driver_exemption_applies_only_to_its_registered_route() {
+    let (pool, db) = crate::test_support::setup_test_db().await;
+    let tickets = crate::api::socket_ticket::SocketTickets::new();
+    let headers = axum::http::HeaderMap::new();
+    let driver_routes = ["/coding-agents/example/call"];
+    for (route, exempt) in [
+        ("/coding-agents/example/call", true),
+        ("/coding-agents/example/call-extra", false),
+    ] {
+        let mounted = format!("{}{route}", crate::net_config::API_V1_PREFIX);
+        let result = refuse_unidentified(
+            &pool,
+            &tickets,
+            &Method::POST,
+            Some(&mounted),
+            &headers,
+            &mounted.parse().unwrap(),
+            &driver_routes,
+        )
+        .await;
+        assert_eq!(result.is_ok(), exempt, "{mounted}");
+    }
+    pool.close().await;
+    crate::test_support::teardown_test_db(&db).await;
+}
+
 mod guard_tests {
     use super::*;
+
+    // The Pi driver checks a session key inside each of these handlers.
+    const DRIVER_EXEMPT_ROUTES: &[&str] = &[
+        "/coding-agents/pi/vertex/publishers/google/models/:call",
+        "/coding-agents/pi/anthropic/v1/messages",
+        "/coding-agents/pi/openai-responses/responses",
+        "/coding-agents/pi/openai-completions/chat/completions",
+    ];
 
     fn registered_mutating_routes() -> BTreeSet<String> {
         crate::api::route_scan::scan_api_routes()
             .into_iter()
+            .chain(crate::api::route_scan::scan_driver_routes())
             .filter(|hit| {
                 hit.methods.contains("ANY")
                     || MUTATING
@@ -468,7 +513,9 @@ mod guard_tests {
 
         let unaccounted: Vec<&String> = registered
             .iter()
-            .filter(|r| !gated.contains(*r) && !is_exempt(r))
+            .filter(|r| {
+                !gated.contains(*r) && !is_exempt(r) && !DRIVER_EXEMPT_ROUTES.contains(&r.as_str())
+            })
             .collect();
         assert!(
             unaccounted.is_empty(),
@@ -487,10 +534,10 @@ mod guard_tests {
     #[test]
     fn every_exemption_names_a_route_that_exists() {
         let registered = registered_mutating_routes();
-        for route in EXEMPT_ROUTES {
+        for route in EXEMPT_ROUTES.iter().chain(DRIVER_EXEMPT_ROUTES) {
             assert!(
                 registered.contains(*route),
-                "`is_exempt` names {route}, which no api module registers as mutating"
+                "Exempt route {route} has no mutating registration"
             );
         }
     }

@@ -14,7 +14,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const CRATES = resolve(here, '../../../../..');
 
 const engineText = [
-  'lucidos-engine/src/engine/cc_permission.rs',
+  'lucidos-engine/src/engine/agent_permission.rs',
   'lucidos-engine/src/engine/command_permission.rs',
   'lucidos-engine/src/engine/mcp_permission.rs',
   'lucidos-agents-api/src/engine/agent_recovery/has_diff.rs',
@@ -35,7 +35,7 @@ describe('the engine still writes the words the UI matches on', () => {
     expect(engineText).toContain(opening);
   });
 
-  it.each(['cc_permission', 'command_permission', 'mcp_permission'])('marks a Deny written by %s as the user’s choice', (module) => {
+  it.each(['agent_permission', 'command_permission', 'mcp_permission'])('marks a Deny written by %s as the user’s choice', (module) => {
     const source = readFileSync(resolve(CRATES, `lucidos-engine/src/engine/${module}.rs`), 'utf8');
     const reason = /\bconst DENIAL_REASON: &str = "([^"]+)";/.exec(source)?.[1];
     expect(reason).toBeTruthy();

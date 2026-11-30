@@ -12,8 +12,8 @@ pub enum CardAsk {
 
 /// INVARIANT: The question tool uses a coding-agent session loop has handled, each after
 /// it persisted the text written before it. A card's gate waits here for its
-/// own tool use before the second look. One per session, ephemeral: a restart
-/// ends the loop and every waiter with it.
+/// own tool use before checking the gate or emitting `UserQuestionAsked`. One
+/// per session, ephemeral: a restart ends the loop and every waiter with it.
 #[derive(Debug, Default)]
 pub struct QuestionFlushes {
     state: std::sync::Mutex<Flushed>,

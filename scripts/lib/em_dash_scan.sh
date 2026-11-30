@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Canonical em-dash detection: the SINGLE source of truth for the
 # deterministic side of the em-dash rule (see
-# `.claude/rules/em-dashes.md`). Sourced by:
+# `.agents/rules/em-dashes.md`). Sourced by:
 #   - .claude/hooks/em-dashes.sh           (write-time PreToolUse gate)
 #   - scripts/check-em-dashes.sh           (diff-scoped gate, /harden Phase 4.5)
 #   - scripts/lib/em_dash_scan_test.sh     (its test)
@@ -26,7 +26,7 @@ EM_DASH_U2015=$'\xe2\x80\x95' # U+2015 HORIZONTAL BAR, a lookalike, always banne
 # One sentence, shared by every failure message so the fix is always spelled the
 # same way. Callers print it verbatim.
 # shellcheck disable=SC2034 # printed by both consumers: check-em-dashes.sh and .claude/hooks/em-dashes.sh
-EM_DASH_ADVICE='Put a space on both sides of the em dash, or use a comma, a colon, parentheses or two sentences. See .claude/rules/em-dashes.md.'
+EM_DASH_ADVICE='Put a space on both sides of the em dash, or use a comma, a colon, parentheses or two sentences. See .agents/rules/em-dashes.md.'
 
 # The one definition of a banned dash, as an awk function every scan below
 # prepends to its program. A line is banned when it carries U+2015 at all, or a
@@ -152,6 +152,20 @@ em_dash_scan_diff() {
     fi
     printf '%s\n' "$out" | em_dash_filter_diff "$scope"
 }
+
+# em_dash_scan_commit_messages <base-commit> [repo-root]
+# NUL framing keeps body lines separate from commit IDs, even with empty messages.
+em_dash_scan_commit_messages() (
+    set -o pipefail
+    local base="$1" repo="${2:-.}" sha message
+    git -C "$repo" log -z --no-notes --no-show-signature --no-color --encoding=UTF-8 \
+        --format='%h%x00%B' "$base..HEAD" -- | while IFS= read -r -d '' sha; do
+        IFS= read -r -d '' message || return 1
+        printf '%s\n' "$message" | em_dash_awk '
+            banned($0) { printf "commit %s:%d:%s\n", sha, FNR, $0 }
+        ' sha="$sha" || return 1
+    done
+)
 
 # em_dash_scan_untracked [repo-root] [path]
 # Print `path:line:content` for every banned dash in an untracked file.

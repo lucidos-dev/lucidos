@@ -10,6 +10,8 @@ const WARMTH: CacheWarmth = {
   ttl: { lifetime: '5m', evidence: 'reported' },
 };
 
+const CACHE_WARMTH_URL = /\/api\/v1\/threads\/[^/]+\/cache-warmth(\?|$)/;
+
 test.use({ serviceWorkers: 'block' });
 
 const SHORT_WINDOW_PX = 420;
@@ -68,7 +70,7 @@ test.describe('the cache-warm line gaps', () => {
       const res = await apiRequest(page).put(`/api/v1/preferences?key=${key}`, { data: { value } });
       expect(res.ok(), `${key}=${value}`).toBe(true);
     }
-    await page.route('**/api/v1/threads/*/cache-warmth', (route) => route.fulfill({ json: WARMTH }));
+    await page.route(CACHE_WARMTH_URL, (route) => route.fulfill({ json: WARMTH }));
   });
 
   test.afterEach(() => {

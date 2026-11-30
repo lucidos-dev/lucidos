@@ -276,12 +276,12 @@ mod guard_tests {
             ),
             ("system-knowhow/lucidos-cli.md", cli_doc.as_str()),
             (
-                ".claude/skills/run-e2e/SKILL.md",
-                include_str!("../../../../../.claude/skills/run-e2e/SKILL.md"),
+                ".agents/skills/run-e2e/SKILL.md",
+                include_str!("../../../../../.agents/skills/run-e2e/SKILL.md"),
             ),
             (
-                ".claude/skills/run-tests/SKILL.md",
-                include_str!("../../../../../.claude/skills/run-tests/SKILL.md"),
+                ".agents/skills/run-tests/SKILL.md",
+                include_str!("../../../../../.agents/skills/run-tests/SKILL.md"),
             ),
         ];
         for (path, text) in copies {

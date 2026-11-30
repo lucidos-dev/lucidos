@@ -82,7 +82,7 @@ pub async fn record(
 /// INVARIANT: Persist the line stamped by the card before releasing its blocked command.
 pub async fn record_card_rule(
     engine: &crate::engine::LucidosEngine,
-    entry: &crate::engine::cc_permission::PermissionEntry,
+    entry: &crate::engine::agent_permission::PermissionEntry,
     by: &AnsweredBy,
 ) -> Result<String, BoxError> {
     let line = entry

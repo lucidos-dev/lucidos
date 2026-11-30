@@ -15,9 +15,31 @@ fn now() -> DateTime<Utc> {
 
 const MINUTE: f64 = 60.0;
 
+const CC_AGENT: Agent = Agent::CodingAgent {
+    supports_cache_keep_alive: true,
+    supports_session_copy: true,
+};
+
+const UNSUPPORTED_AGENT: Agent = Agent::CodingAgent {
+    supports_cache_keep_alive: false,
+    supports_session_copy: false,
+};
+
+async fn read_test_candidates(
+    pool: &sqlx::PgPool,
+    waiting: &[Uuid],
+) -> Result<Vec<CandidateRow>, sqlx::Error> {
+    read_candidates(
+        pool,
+        waiting,
+        &crate::runtime::AgentRegistry::test_builtin(),
+    )
+    .await
+}
+
 fn due() -> Candidate {
     Candidate {
-        agent: Agent::ClaudeCode,
+        agent: CC_AGENT,
         claim: ThreadClaim::Free,
         awaiting_user: false,
         parked: None,
@@ -188,10 +210,10 @@ fn every_condition_can_stop_a_beat() {
         (
             "a Codex thread",
             Candidate {
-                agent: Agent::Codex,
+                agent: UNSUPPORTED_AGENT,
                 ..due()
             },
-            skip(SkipReason::Codex),
+            skip(SkipReason::UnsupportedAgent),
         ),
         (
             "a trigger thread no person has written in",
@@ -531,10 +553,10 @@ fn every_condition_can_stop_a_parked_beat() {
         (
             "a Codex thread",
             Candidate {
-                agent: Agent::Codex,
+                agent: UNSUPPORTED_AGENT,
                 ..parked()
             },
-            skip(SkipReason::Codex),
+            skip(SkipReason::UnsupportedAgent),
         ),
         (
             "a park that outlived its session",
@@ -832,7 +854,7 @@ fn a_learned_caps_odds_count_its_own_hours() {
         (0..30)
             .map(|_| WaitSample::at_noon(300.0))
             .chain((0..50).map(|_| evening(f64::INFINITY)))
-            .map(|sample| (WaitAgent::ClaudeCode, question, sample)),
+            .map(|sample| (WaitAgent::CodingAgent, question, sample)),
     );
     let c = learning_at(1, 0, 100.0, 100.0);
     let CacheKeepAliveStatus::Warming {
@@ -1132,7 +1154,7 @@ async fn the_ttl_comes_from_the_latest_session_write() {
     let (bus, _rx) = EventBus::new(pool.clone());
     let thread_id = Uuid::new_v4();
     start_cc_session(&bus, thread_id, "claude-code/ttl", None).await;
-    let ttl = || async { read_candidates(&pool, &[thread_id]).await.unwrap()[0].cache_ttl() };
+    let ttl = || async { read_test_candidates(&pool, &[thread_id]).await.unwrap()[0].cache_ttl() };
     assert_eq!(ttl().await, CacheTtl::Unknown, "no capture yet");
 
     seed_thread_event(&bus, thread_id, capture_writing(40_000, 40_000, false)).await;
@@ -1209,7 +1231,7 @@ async fn the_model_comes_from_the_latest_session_write() {
     let thread_id = Uuid::new_v4();
     start_cc_session(&bus, thread_id, "claude-code/model", None).await;
     let model = || async {
-        let row = read_candidates(&pool, &[thread_id])
+        let row = read_test_candidates(&pool, &[thread_id])
             .await
             .unwrap()
             .remove(0);
@@ -1325,7 +1347,7 @@ async fn the_schedule_comes_back_from_persisted_events() {
         .await
         .unwrap();
 
-    let rows = read_candidates(&pool, &[thread_id]).await.unwrap();
+    let rows = read_test_candidates(&pool, &[thread_id]).await.unwrap();
     assert_eq!(rows.len(), 1);
     let secs = rows[0].secs_since_request.expect("a request ran");
     assert!(
@@ -1388,7 +1410,7 @@ async fn a_child_counts_as_working_only_while_it_runs() {
         .unwrap();
 
     let children_of_parent = || async {
-        read_candidates(&pool, &[])
+        read_test_candidates(&pool, &[])
             .await
             .unwrap()
             .into_iter()
@@ -1448,7 +1470,7 @@ async fn a_child_between_successor_sessions_still_works() {
         .await
         .unwrap();
 
-    let row = read_candidates(&pool, &[])
+    let row = read_test_candidates(&pool, &[])
         .await
         .unwrap()
         .into_iter()
@@ -1492,7 +1514,7 @@ async fn a_real_turn_mid_wait_moves_no_wait_on_children() {
     let spawned_turn_end = seed_thread_event(&bus, parent, real_idle()).await;
     age(&pool, spawned_turn_end, 30.0 * MINUTE).await;
     let parent_row = || async {
-        read_candidates(&pool, &[])
+        read_test_candidates(&pool, &[])
             .await
             .unwrap()
             .into_iter()
@@ -1550,7 +1572,7 @@ async fn a_no_wake_child_keeps_nobody_warm() {
                 .execute(&pool)
                 .await
                 .unwrap();
-            read_candidates(&pool, &[])
+            read_test_candidates(&pool, &[])
                 .await
                 .unwrap()
                 .into_iter()
@@ -1618,7 +1640,10 @@ fn status_kind_for(rule: GiveUpRule, c: &Candidate, beat: &Beat) -> StatusKind {
     use CacheKeepAliveNotKeptReason as Reason;
     if matches!(rule, GiveUpRule::Off) {
         return StatusKind::NotKept(match c.agent {
-            Agent::Codex => Reason::Codex,
+            Agent::CodingAgent {
+                supports_cache_keep_alive: false,
+                ..
+            } => Reason::UnsupportedAgent,
             _ => Reason::Off,
         });
     }
@@ -1654,8 +1679,7 @@ fn status_kind_for(rule: GiveUpRule, c: &Candidate, beat: &Beat) -> StatusKind {
         Beat::Skip(SkipReason::Restarted | SkipReason::NoCopyPrompt) => {
             StatusKind::NotKept(Reason::Restarted)
         }
-        Beat::Skip(SkipReason::Codex) => StatusKind::NotKept(Reason::Codex),
-        Beat::Skip(SkipReason::Pi) => StatusKind::NotKept(Reason::Pi),
+        Beat::Skip(SkipReason::UnsupportedAgent) => StatusKind::NotKept(Reason::UnsupportedAgent),
         Beat::Skip(SkipReason::UnattendedTrigger) => StatusKind::NotKept(Reason::UnattendedTrigger),
         Beat::Skip(SkipReason::Disabled) => StatusKind::NotKept(Reason::Off),
         Beat::Skip(SkipReason::AwaitingUser | SkipReason::NothingToWaitFor) => {
@@ -1679,7 +1703,7 @@ fn one_candidate_per_verdict() -> Vec<Candidate> {
             ..due()
         },
         Candidate {
-            agent: Agent::Codex,
+            agent: UNSUPPORTED_AGENT,
             ..due()
         },
         Candidate {
@@ -3247,7 +3271,7 @@ async fn a_copy_beat_moves_the_request_anchor_but_not_the_parked_clock() {
     let turn = seed_thread_event(&bus, thread_id, turn_capture(10_000)).await;
     age(&pool, turn, 600.0).await;
     let row = || async {
-        read_candidates(&pool, &[thread_id])
+        read_test_candidates(&pool, &[thread_id])
             .await
             .unwrap()
             .remove(0)
@@ -3299,7 +3323,7 @@ async fn the_candidate_and_the_cache_warm_line_agree_on_the_last_refresh() {
     let sub_agent = seed_thread_event(&bus, thread_id, capture_writing(1_000, 0, true)).await;
     age(&pool, sub_agent, 10.0).await;
     let candidate_secs = || async {
-        read_candidates(&pool, &[thread_id])
+        read_test_candidates(&pool, &[thread_id])
             .await
             .unwrap()
             .remove(0)
@@ -3346,7 +3370,7 @@ async fn a_parked_session_is_a_candidate_with_its_card() {
     start_cc_session(&bus, thread_id, "claude-code/parked", None).await;
     seed_thread_event(&bus, thread_id, turn_capture(1_000)).await;
     let candidate = || async {
-        read_candidates(&pool, &[])
+        read_test_candidates(&pool, &[])
             .await
             .unwrap()
             .into_iter()
@@ -3397,7 +3421,7 @@ async fn a_held_parked_session_is_not_a_candidate() {
     seed_thread_event(&bus, thread_id, question_asked()).await;
     set_status(&pool, thread_id, ThreadStatus::WaitingForUserAnswer).await;
     let is_candidate = || async {
-        read_candidates(&pool, &[])
+        read_test_candidates(&pool, &[])
             .await
             .unwrap()
             .iter()
@@ -3486,7 +3510,7 @@ fn one_ping_history() -> WaitDurations {
                 day: chrono::NaiveDate::from_ymd_opt(2026, 10, 1 + i % 7).expect("a date"),
             };
             (
-                WaitAgent::ClaudeCode,
+                WaitAgent::CodingAgent,
                 question,
                 WaitSample { secs: 300.0, start },
             )
@@ -3512,7 +3536,7 @@ async fn question_cap(pool: &sqlx::PgPool, thread_id: Uuid, history: &WaitDurati
     candidate_row(pool, thread_id)
         .await
         .expect("a parked session")
-        .parked_cap(Agent::ClaudeCode, ParkedCard::Question, history)
+        .parked_cap(CC_AGENT, ParkedCard::Question, history)
 }
 
 #[tokio::test]
@@ -3612,12 +3636,12 @@ fn the_status_names_why_nothing_keeps_a_thread_warm() {
         (
             "a Codex thread",
             Candidate {
-                agent: Agent::Codex,
+                agent: UNSUPPORTED_AGENT,
                 ..parked()
             },
             GiveUpRule::PingPlan,
-            Reason::Codex,
-            Some(SkipReason::Codex),
+            Reason::UnsupportedAgent,
+            Some(SkipReason::UnsupportedAgent),
         ),
         (
             "the mode off",
@@ -3690,7 +3714,7 @@ fn the_status_names_why_nothing_keeps_a_thread_warm() {
 fn a_reason_that_names_no_wait_records_nothing() {
     use CacheKeepAliveNotKeptReason as Reason;
     for reason in [
-        Reason::Codex,
+        Reason::UnsupportedAgent,
         Reason::Off,
         Reason::NothingPending,
         Reason::UnattendedTrigger,
@@ -3875,7 +3899,9 @@ async fn the_copy_spend_counts_a_multi_frame_beat_once() {
 #[tokio::test]
 async fn a_thread_that_does_not_exist_is_not_a_candidate() {
     let (pool, db_name) = setup_test_db().await;
-    let rows = read_candidates(&pool, &[Uuid::new_v4()]).await.unwrap();
+    let rows = read_test_candidates(&pool, &[Uuid::new_v4()])
+        .await
+        .unwrap();
     assert!(rows.is_empty());
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -3934,10 +3960,10 @@ fn the_switch_leaves_the_other_skips_alone() {
         ),
         (
             Candidate {
-                agent: Agent::Codex,
+                agent: UNSUPPORTED_AGENT,
                 ..due()
             },
-            SkipReason::Codex,
+            SkipReason::UnsupportedAgent,
         ),
     ];
     for (c, reason) in cases {
@@ -4035,7 +4061,7 @@ fn a_warming_status_carries_the_odds_of_its_cap() {
     let c = due();
     let history = WaitDurations::from_samples([30.0, 400.0, 50_000.0].map(|secs| {
         (
-            WaitAgent::ClaudeCode,
+            WaitAgent::CodingAgent,
             wait_type(&c).expect("a wait"),
             WaitSample::at_noon(secs),
         )
@@ -4064,7 +4090,7 @@ fn a_closed_status_carries_the_odds_and_interval_of_its_cap() {
     let c = due();
     let history = WaitDurations::from_samples([30.0, 400.0, 50_000.0].map(|secs| {
         (
-            WaitAgent::ClaudeCode,
+            WaitAgent::CodingAgent,
             wait_type(&c).expect("a wait"),
             WaitSample::at_noon(secs),
         )
@@ -4243,7 +4269,7 @@ async fn a_beat_is_never_a_real_request() {
 }
 
 async fn candidate_row(pool: &sqlx::PgPool, thread_id: Uuid) -> Option<CandidateRow> {
-    read_candidates(pool, &[thread_id])
+    read_test_candidates(pool, &[thread_id])
         .await
         .unwrap()
         .into_iter()
@@ -4989,7 +5015,7 @@ async fn a_lucidos_agent_thread_is_a_candidate() {
     age(&pool, done, 120.0).await;
     let row = |rows: Vec<CandidateRow>| rows.into_iter().find(|r| r.thread_id == thread_id);
 
-    let waiting = row(read_candidates(&pool, &[thread_id]).await.unwrap())
+    let waiting = row(read_test_candidates(&pool, &[thread_id]).await.unwrap())
         .expect("a waiting Lucidos Agent thread is a candidate");
     assert!(!waiting.is_coding_agent);
     assert!(waiting.secs_since_request.is_some());
@@ -4998,14 +5024,14 @@ async fn a_lucidos_agent_thread_is_a_candidate() {
 
     seed_thread_event(&bus, thread_id, question_asked()).await;
     set_status(&pool, thread_id, ThreadStatus::WaitingForUserAnswer).await;
-    let parked = row(read_candidates(&pool, &[]).await.unwrap())
+    let parked = row(read_test_candidates(&pool, &[]).await.unwrap())
         .expect("a Lucidos Agent thread on its card is a candidate");
     assert!(parked.awaiting_user);
     assert_eq!(parked.parked_card(), Some(ParkedCard::Question));
 
     set_status(&pool, thread_id, ThreadStatus::Idle).await;
     assert!(
-        row(read_candidates(&pool, &[]).await.unwrap()).is_none(),
+        row(read_test_candidates(&pool, &[]).await.unwrap()).is_none(),
         "an idle thread with nothing pending waits for nothing"
     );
 
@@ -5760,7 +5786,7 @@ async fn an_expected_wake_counts_for_the_wait_its_turn_covered() {
 }
 
 async fn picked(pool: &sqlx::PgPool, thread: Uuid) -> bool {
-    read_candidates(pool, &[thread])
+    read_test_candidates(pool, &[thread])
         .await
         .unwrap()
         .iter()
@@ -5858,12 +5884,61 @@ async fn copy_beats_record_billing_even_without_an_answer() {
 }
 
 #[test]
-fn pi_and_unknown_backends_never_get_keep_alive() {
-    assert_eq!(Agent::from_stored_backend(None).unwrap(), Agent::ClaudeCode);
-    assert!(Agent::from_stored_backend(Some("pi-next")).is_err());
+fn unsupported_and_unknown_backends_never_get_keep_alive() {
+    let registry = crate::runtime::AgentRegistry::test_builtin();
+    let (default_agent, _) = Agent::from_stored_backend(None, &registry).unwrap();
+    assert_eq!(default_agent, CC_AGENT);
+    assert!(Agent::from_stored_backend(Some("pi-next"), &registry).is_err());
+
+    let (pi_agent, _) = Agent::from_stored_backend(Some("pi"), &registry).unwrap();
     let candidate = Candidate {
-        agent: Agent::from_stored_backend(Some("pi")).unwrap(),
+        agent: pi_agent,
         ..due()
     };
-    assert!(matches!(decide(&candidate), Beat::Skip(SkipReason::Pi)));
+    assert!(matches!(
+        decide(&candidate),
+        Beat::Skip(SkipReason::UnsupportedAgent)
+    ));
+
+    // Capability-driven: a custom stub driver gets keep-alive iff its
+    // capabilities advertise supports_cache_keep_alive.
+    let custom_registry =
+        crate::runtime::AgentRegistry::new(
+            vec![
+                std::sync::Arc::new(
+                    crate::runtime::agent_driver::StubAgentDriver::new("stub-warm")
+                        .with_capabilities(lucidos_core::runtime::AgentCapabilities {
+                            supports_cache_keep_alive: true,
+                            supports_session_copy: false,
+                            ..Default::default()
+                        }),
+                ),
+                std::sync::Arc::new(
+                    crate::runtime::agent_driver::StubAgentDriver::new("stub-cold")
+                        .with_capabilities(lucidos_core::runtime::AgentCapabilities {
+                            supports_cache_keep_alive: false,
+                            supports_session_copy: false,
+                            ..Default::default()
+                        }),
+                ),
+            ],
+            lucidos_core::runtime::AgentId::new("stub-warm").unwrap(),
+        )
+        .unwrap();
+    let (warm_agent, _) = Agent::from_stored_backend(Some("stub-warm"), &custom_registry).unwrap();
+    let (cold_agent, _) = Agent::from_stored_backend(Some("stub-cold"), &custom_registry).unwrap();
+    assert_eq!(
+        decide(&Candidate {
+            agent: warm_agent,
+            ..due()
+        }),
+        Beat::Send(BeatRoute::Resume)
+    );
+    assert_eq!(
+        decide(&Candidate {
+            agent: cold_agent,
+            ..due()
+        }),
+        Beat::Skip(SkipReason::UnsupportedAgent)
+    );
 }

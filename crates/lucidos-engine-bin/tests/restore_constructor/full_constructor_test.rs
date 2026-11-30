@@ -213,6 +213,11 @@ async fn full_constructor_completes_restore_in_isolated_process() {
         std::sync::Arc::new(engine::agent_recovery::EngineAgentHost),
         Box::new(lucidos_llm_providers::engine::provider_adapters::ProviderAdapters::default()),
         std::sync::Arc::new(lucidos_runtime::LocalAgentBackend),
+        vec![
+            std::sync::Arc::new(lucidos_agent_claude_code::ClaudeCodeDriver::new()),
+            std::sync::Arc::new(lucidos_agent_codex::CodexDriver::new()),
+            std::sync::Arc::new(lucidos_agent_pi::PiDriver::new()),
+        ],
         Some(verified),
     )
     .await

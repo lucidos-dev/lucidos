@@ -3138,6 +3138,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "getopts"
+version = "0.2.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfe4fbac503b8d1f88e6676011885f34b7174f46e59956bba534ba83abded4df"
+dependencies = [
+ "unicode-width",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4635,6 +4644,76 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
+name = "lucidos-agent-claude-code"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "libc",
+ "lucidos-agent-sandbox",
+ "lucidos-build-slot",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "lucidos-agent-codex"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "libc",
+ "lucidos-agent-sandbox",
+ "lucidos-build-slot",
+ "lucidos-core",
+ "lucidos-diagnostic-log",
+ "lucidos-engine",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "lucidos-agent-pi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures",
+ "lucidos-core",
+ "lucidos-engine",
+ "lucidos-home",
+ "lucidos-local-token",
+ "reqwest 0.12.28",
+ "semver",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "lucidos-agent-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -4810,7 +4889,6 @@ dependencies = [
  "libc",
  "lucidos-agent-sandbox",
  "lucidos-capabilities",
- "lucidos-claude-code-managed",
  "lucidos-diagnostic-log",
  "lucidos-engine-socket",
  "lucidos-file-backup-exclusion",
@@ -4891,6 +4969,7 @@ dependencies = [
  "lucidos-gateway-stamp",
  "lucidos-local-token",
  "reqwest 0.12.28",
+ "semver",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
@@ -4934,7 +5013,6 @@ dependencies = [
  "lucidos-agent-sandbox",
  "lucidos-build-slot",
  "lucidos-capabilities",
- "lucidos-claude-code-managed",
  "lucidos-core",
  "lucidos-diagnostic-log",
  "lucidos-engine-socket",
@@ -5001,6 +5079,9 @@ dependencies = [
  "fastembed",
  "futures",
  "image",
+ "lucidos-agent-claude-code",
+ "lucidos-agent-codex",
+ "lucidos-agent-pi",
  "lucidos-agents-api",
  "lucidos-engine",
  "lucidos-engine-boot",
@@ -5211,6 +5292,7 @@ dependencies = [
  "chrono",
  "futures",
  "jwt-simple",
+ "lucidos-claude-code-managed",
  "lucidos-core",
  "lucidos-engine",
  "reqwest 0.12.28",
@@ -6883,9 +6965,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9f068eba8e7071c5f9511831b44f32c740d5adf574e990f946ddb53db2f314e"
 dependencies = [
  "bitflags 2.11.0",
+ "getopts",
  "memchr",
+ "pulldown-cmark-escape",
  "unicase",
 ]
+
+[[package]]
+name = "pulldown-cmark-escape"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 
 [[package]]
 name = "pulley-interpreter"

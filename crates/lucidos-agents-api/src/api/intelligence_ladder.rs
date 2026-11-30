@@ -77,8 +77,13 @@ pub(super) async fn read_ladder(
     surface: LadderSurface,
     thread_id: Option<uuid::Uuid>,
 ) -> LadderResponse {
-    let ladder =
-        intelligence_ladder::load(&state.pool, &state.engine.model_routes(), surface).await;
+    let ladder = intelligence_ladder::load_with_registry(
+        &state.pool,
+        &state.engine.model_routes(),
+        &state.engine.agent_registry,
+        surface,
+    )
+    .await;
     let current = match thread_id {
         Some(tid) => match state.engine.cc_thread_settings(tid).await {
             (Some(model), Some(effort)) => Some(CurrentIntelligenceRung {
@@ -91,9 +96,10 @@ pub(super) async fn read_ladder(
         None => None,
     };
     let other_backend_ladders = if thread_id.is_some() {
-        intelligence_ladder::other_backend_ladders(
+        intelligence_ladder::other_backend_ladders_with_registry(
             &state.pool,
             &state.engine.model_routes(),
+            &state.engine.agent_registry,
             &ladder,
         )
         .await
@@ -123,9 +129,10 @@ pub(crate) async fn refuse_off_ladder(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(), ApiError> {
-    intelligence_ladder::check_agent_pick(
+    intelligence_ladder::check_agent_pick_with_registry(
         &state.pool,
         &state.engine.model_routes(),
+        &state.engine.agent_registry,
         surface,
         model,
         effort,

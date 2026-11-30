@@ -128,9 +128,16 @@ impl ContractMismatch<'_> {
             )
                 .into_response();
         }
-        let (side, theirs) = match self.gateway.as_ref().filter(|c| c.supports_gateway()) {
-            Some(_) => ("remote-engine", self.engine.as_ref()),
-            None => ("remote-gateway", self.gateway.as_ref()),
+        let engine_ahead_of_peer = self
+            .gateway
+            .as_ref()
+            .zip(self.engine.as_ref())
+            .is_some_and(|(gateway, engine)| engine.supports_engine() && gateway.max < engine.min);
+        let (side, theirs) = match self.gateway.as_ref() {
+            Some(gateway) if gateway.supports_gateway() && !engine_ahead_of_peer => {
+                ("remote-engine", self.engine.as_ref())
+            }
+            gateway => ("remote-gateway", gateway),
         };
         let behind = if theirs.is_some_and(|c| c.min > VERSION) {
             "this-gateway"
@@ -141,11 +148,8 @@ impl ContractMismatch<'_> {
             && self
                 .gateway
                 .as_ref()
-                .is_some_and(ClientContract::supports_gateway)
-            && self
-                .engine
-                .as_ref()
-                .is_some_and(ClientContract::supports_engine);
+                .zip(self.engine.as_ref())
+                .is_some_and(|(gateway, engine)| engine.supports_engine_with_gateway(gateway));
         let theirs = theirs.map(|c| format!("{}-{}", c.min, c.max));
         let incompatible = format!("{}@{}", self.slug, self.remote);
         if matches!(audience, MismatchAudience::Document) {
@@ -432,8 +436,8 @@ mod tests {
     #[tokio::test]
     async fn gateway_mismatch_identifies_the_older_side_for_documents_and_data() {
         let older = ClientContract {
-            min: VERSION - 1,
-            max: VERSION - 1,
+            min: 2,
+            max: 2,
             ..contract()
         };
         let newer = ClientContract {
@@ -484,6 +488,32 @@ mod tests {
             assert_eq!(query["behind"], behind);
             assert_eq!(query["theirs"], theirs.as_deref().unwrap_or(""));
         }
+    }
+
+    #[tokio::test]
+    async fn disjoint_peer_contracts_identify_the_older_peer_gateway() {
+        let mismatch = ContractMismatch {
+            slug: "dev",
+            remote: "cloud",
+            gateway: Some(ClientContract {
+                min: 3,
+                max: 3,
+                ..contract()
+            }),
+            engine: Some(ClientContract {
+                min: 4,
+                max: 4,
+                ..ClientContract::engine()
+            }),
+            binding_changed: false,
+        };
+        let response = mismatch.response(MismatchAudience::Data);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["behind"], "remote-gateway");
+        assert_eq!(body["theirs"], "3-3");
     }
 
     #[test]

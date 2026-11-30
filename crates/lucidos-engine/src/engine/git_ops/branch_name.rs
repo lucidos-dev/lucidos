@@ -1,16 +1,12 @@
 use super::{git_cmd, short_thread_id, GIT_TIMEOUT};
 use crate::core::slug::{slugify_kebab, truncate_slug};
-use crate::runtime::CodingAgent;
+use crate::runtime::AgentRegistry;
+use lucidos_core::runtime::AgentId;
 use std::collections::HashSet;
 use std::path::Path;
 use uuid::Uuid;
 
 pub const LUCIDOS_BRANCH_PREFIX: &str = "lucidos-";
-
-/// INVARIANT: Legacy prefix for coding-agent branches created before the thread-named
-/// scheme. Still recognised forever: old branches are never renamed, and one may
-/// hold committed work that has not been applied yet.
-pub(crate) const LEGACY_BRANCH_PREFIX: &str = "claude-code/";
 
 const MAX_SLUG_CHARS: usize = 48;
 
@@ -39,12 +35,12 @@ impl BranchScope {
 
 /// INVARIANT: Is this a branch the engine created for a coding-agent thread?
 ///
-/// Accepts the current `lucidos-` shape and the legacy `claude-code/` one. Used
-/// by the orphan-recovery worktree scan to tell its own branches from a user's;
-/// recovery applies the workspace-marker check on top, so this is a filter, not
-/// an authorization.
-pub fn is_coding_agent_branch(branch: &str) -> bool {
-    branch.starts_with(LUCIDOS_BRANCH_PREFIX) || branch.starts_with(LEGACY_BRANCH_PREFIX)
+/// Accepts the current `lucidos-` shape and any legacy prefix declared by a
+/// registered driver in `registry`. Orphan recovery uses this to separate
+/// engine branches from a user's. Recovery still checks the workspace marker on
+/// top, so this is a filter, not an authorization.
+pub fn is_coding_agent_branch(branch: &str, registry: &AgentRegistry) -> bool {
+    branch.starts_with(LUCIDOS_BRANCH_PREFIX) || registry.is_legacy_branch(branch)
 }
 
 pub use crate::core::git::{is_lane_branch, lane_branch};
@@ -60,7 +56,7 @@ pub(crate) fn branch_slug(thread_name: &str) -> String {
 }
 
 pub(crate) fn coding_agent_branch_base(
-    agent: CodingAgent,
+    agent: &AgentId,
     scope: &BranchScope,
     slug: &str,
     thread_id: Uuid,
@@ -182,7 +178,7 @@ async fn existing_branches_for(repo_root: &Path, base: &str) -> Option<HashSet<S
 /// create is the source of truth, this is only a good first guess.
 pub async fn allocate_coding_agent_branch(
     repo_root: &Path,
-    agent: CodingAgent,
+    agent: &AgentId,
     scope: &BranchScope,
     thread_name: &str,
     thread_id: Uuid,
@@ -218,34 +214,38 @@ mod tests {
         Uuid::parse_str("401a2d19-1111-2222-3333-444444444444").unwrap()
     }
 
+    fn agent(id: &str) -> AgentId {
+        AgentId::new(id).expect("valid agent id")
+    }
+
     #[test]
     fn base_carries_agent_and_scope() {
         assert_eq!(
             coding_agent_branch_base(
-                CodingAgent::ClaudeCode,
+                &agent("stub-alpha"),
                 &BranchScope::Repo("Lucidos".into()),
                 "fix-auth-timeout",
                 id()
             ),
-            "lucidos-claude-code-repo-lucidos-fix-auth-timeout-401a2d19"
+            "lucidos-stub-alpha-repo-lucidos-fix-auth-timeout-401a2d19"
         );
         assert_eq!(
             coding_agent_branch_base(
-                CodingAgent::ClaudeCode,
+                &agent("stub-alpha"),
                 &BranchScope::App("habit-tracker".into()),
                 "add-streaks",
                 id()
             ),
-            "lucidos-claude-code-app-habit-tracker-add-streaks-401a2d19"
+            "lucidos-stub-alpha-app-habit-tracker-add-streaks-401a2d19"
         );
         assert_eq!(
             coding_agent_branch_base(
-                CodingAgent::Codex,
+                &agent("stub-beta"),
                 &BranchScope::Repo("example-repo".into()),
                 "fix-auth",
                 id()
             ),
-            "lucidos-codex-repo-example-repo-fix-auth-401a2d19"
+            "lucidos-stub-beta-repo-example-repo-fix-auth-401a2d19"
         );
     }
 
@@ -253,8 +253,8 @@ mod tests {
     fn identical_prompts_from_different_threads_derive_different_names() {
         let scope = BranchScope::Repo("lucidos".into());
         let slug = branch_slug("you are one of six parallel partitions");
-        let a = coding_agent_branch_base(CodingAgent::ClaudeCode, &scope, &slug, Uuid::new_v4());
-        let b = coding_agent_branch_base(CodingAgent::ClaudeCode, &scope, &slug, Uuid::new_v4());
+        let a = coding_agent_branch_base(&agent("stub-alpha"), &scope, &slug, Uuid::new_v4());
+        let b = coding_agent_branch_base(&agent("stub-alpha"), &scope, &slug, Uuid::new_v4());
         assert_ne!(a, b, "the thread id must separate two identical prompts");
     }
 
@@ -263,7 +263,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let workspace = std::path::Path::new("/tmp/does-not-need-to-exist");
         let branch = coding_agent_branch_base(
-            CodingAgent::ClaudeCode,
+            &agent("stub-alpha"),
             &BranchScope::Repo("lucidos".into()),
             "fix-auth",
             thread_id,
@@ -294,12 +294,12 @@ mod tests {
     fn base_keeps_its_shape_when_the_scope_name_slugifies_away() {
         assert_eq!(
             coding_agent_branch_base(
-                CodingAgent::ClaudeCode,
+                &agent("stub-alpha"),
                 &BranchScope::Repo("日本語".into()),
                 "fix-thing",
                 id()
             ),
-            "lucidos-claude-code-repo-fix-thing-401a2d19"
+            "lucidos-stub-alpha-repo-fix-thing-401a2d19"
         );
     }
 
@@ -310,12 +310,12 @@ mod tests {
         assert_eq!(branch_slug("!!!"), "thread");
         assert_eq!(
             coding_agent_branch_base(
-                CodingAgent::ClaudeCode,
+                &agent("stub-alpha"),
                 &BranchScope::Repo("lucidos".into()),
                 &branch_slug("🎉🎉🎉"),
                 id()
             ),
-            "lucidos-claude-code-repo-lucidos-thread-401a2d19"
+            "lucidos-stub-alpha-repo-lucidos-thread-401a2d19"
         );
     }
 
@@ -406,27 +406,50 @@ mod tests {
         assert!(!branch_name_is_taken(""));
     }
 
+    fn test_registry() -> AgentRegistry {
+        let driver = std::sync::Arc::new(
+            crate::runtime::agent_driver::StubAgentDriver::new("stub-alpha")
+                .with_legacy_branch_prefixes(&["legacy-agent/"]),
+        );
+        AgentRegistry::new(vec![driver], agent("stub-alpha")).expect("valid registry")
+    }
+
     #[test]
     fn recognises_both_the_current_and_legacy_prefixes() {
+        let registry = test_registry();
         assert!(is_coding_agent_branch(
-            "lucidos-claude-code-repo-lucidos-fix"
+            "lucidos-stub-alpha-repo-lucidos-fix",
+            &registry,
         ));
-        assert!(is_coding_agent_branch("lucidos-codex-app-habit-tracker-x"));
-        assert!(is_coding_agent_branch("claude-code/20260804-141257-e96461"));
-        assert!(is_coding_agent_branch("claude-code/app/habit-tracker/x"));
-        assert!(!is_coding_agent_branch("main"));
-        assert!(!is_coding_agent_branch("feature/lucidos-integration"));
-        assert!(!is_coding_agent_branch("merge-tmp/abc"));
-        assert!(!is_coding_agent_branch("e2e-test/abc"));
+        assert!(is_coding_agent_branch(
+            "lucidos-stub-beta-app-habit-tracker-x",
+            &registry,
+        ));
+        assert!(is_coding_agent_branch(
+            "legacy-agent/20260804-141257-e96461",
+            &registry,
+        ));
+        assert!(is_coding_agent_branch(
+            "legacy-agent/app/habit-tracker/x",
+            &registry,
+        ));
+        assert!(!is_coding_agent_branch("main", &registry));
+        assert!(!is_coding_agent_branch(
+            "feature/lucidos-integration",
+            &registry,
+        ));
+        assert!(!is_coding_agent_branch("merge-tmp/abc", &registry));
+        assert!(!is_coding_agent_branch("e2e-test/abc", &registry));
     }
 
     #[test]
     fn a_lane_branch_names_its_batch() {
+        let registry = test_registry();
         let batch = Uuid::new_v4();
         let branch = lane_branch(batch);
         assert!(is_lane_branch(&branch));
         assert_eq!(lane_branch_batch(&branch), Some(batch));
-        assert!(!is_coding_agent_branch(&branch));
+        assert!(!is_coding_agent_branch(&branch, &registry));
         assert!(!is_lane_branch("lane/not-a-batch"));
         assert!(!is_lane_branch("main"));
     }

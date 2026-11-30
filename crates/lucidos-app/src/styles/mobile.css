@@ -1027,7 +1027,8 @@
         translate: 0 max(0rem, calc(var(--mobile-prompt-offset, 0rem) - var(--safe-area-bottom)));
     }
 
-    :root[data-mobile-dynamic-bars] .mobile-swipe-pane .thread-pane:not(.compose-empty) .follow-toggle {
+    :root[data-mobile-dynamic-bars] .mobile-swipe-pane .thread-pane:not(.compose-empty) .follow-toggle,
+    :root[data-mobile-dynamic-bars] .mobile-swipe-pane .thread-pane:not(.compose-empty) .side-question-mode-slot {
         translate: 0 calc(-1 * min(var(--mobile-prompt-offset, 0rem), var(--safe-area-bottom)));
     }
 

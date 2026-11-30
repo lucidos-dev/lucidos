@@ -17,7 +17,7 @@ import { currentCacheCards } from '../../store/actions/preferences';
 import { CacheWarmLine, cacheWarmLineEligible } from './CacheKeepAlive';
 import { sideQuestionsFor } from '../../store/sideQuestions';
 import { threadVisualStatus } from '../shared/threadVisualStatus';
-import { ThreadTitleMenu, ThreadTitlePin } from './ThreadTitle';
+import { ThreadHarnessBadge, ThreadTitleMenu, ThreadTitlePin } from './ThreadTitle';
 import { MobileThreadTitleBar } from '../layout/MobileAppHeader';
 import { computeExchanges, deepLinkTargetIndex, exchangeKey, drawnResponseEvents, hasContentEvents, turnBodyFolded, type Exchange } from '../../store/thread-events';
 import { rowsDrawnByClamp } from '../../store/event-rendering';
@@ -1055,6 +1055,7 @@ export function DesktopThreadTitleBar({ threadId }: { threadId: string }) {
     return (
         <div class={`thread-view-header${scrolledFromTop.value ? ' scrolled' : ''}`}>
             <ThreadTitleMenu thread={thread} title={title} status={threadVisualStatus(thread)} />
+            <ThreadHarnessBadge threadId={threadId} />
             <ThreadTitlePin thread={thread} />
             <ThreadTerminalButton threadId={threadId} />
             <ThreadUsersButton threadId={threadId} />

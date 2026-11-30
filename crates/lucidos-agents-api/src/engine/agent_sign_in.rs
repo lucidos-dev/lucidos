@@ -5,10 +5,12 @@ use crate::engine::thread_events::{
     AgentSignInTarget, CodingAgentCommand, CodingAgentMcpServerStatus, EventMeta, ThreadEvent,
 };
 use crate::engine::{LucidosEngine, SharedEngine};
+use crate::runtime::agent_registry::AgentRegistry;
 use crate::runtime::agent_runtime::McpServerStatus;
 use crate::runtime::agent_sandbox::SandboxedCommand;
 use crate::runtime::agent_sign_in::{self, SignInReason};
 use crate::runtime::CodingAgent;
+use crate::runtime::{McpSignInTrigger, SignInKind};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,21 +26,22 @@ pub(crate) enum ContextError {
     Database(sqlx::Error),
 }
 
-/// Where a sign-in suggestion goes: the thread's events, and the registry
-/// that later recognises the typed command.
+/// Where a sign-in suggestion goes: the thread's events, the registry
+/// that later recognises the typed command, and the agent driver registry.
 #[derive(Clone, Copy)]
 pub(crate) struct SuggestionSink<'a> {
     pub bus: &'a EventBus,
     pub posted: &'a PostedSignIns,
+    pub registry: &'a AgentRegistry,
 }
 
 /// Which MCP servers a session still owes a sign-in suggestion, at most one
-/// per server per session (ADR 0823). For Claude Code a status report only
-/// updates the list, and a tool call on a listed server posts. Codex hides a
-/// signed-out server's tools, so its report posts.
+/// per server per session (ADR 0823). Driven by [`McpSignInTrigger`]:
+/// `OnToolCall` updates the list on report and posts on a tool call;
+/// `OnStatusReport` posts immediately on report.
 #[derive(Debug)]
 pub(crate) struct McpSignInWatch {
-    agent: CodingAgent,
+    trigger: McpSignInTrigger,
     servers: Vec<McpServerStatus>,
     posted: HashSet<String>,
     /// `None` once a report has arrived. Before that, the MCP tool calls the
@@ -47,9 +50,9 @@ pub(crate) struct McpSignInWatch {
 }
 
 impl McpSignInWatch {
-    pub(crate) fn new(agent: CodingAgent) -> Self {
+    pub(crate) fn new(trigger: McpSignInTrigger) -> Self {
         Self {
-            agent,
+            trigger,
             servers: Vec::new(),
             posted: HashSet::new(),
             calls_before_report: Some(Vec::new()),
@@ -59,6 +62,11 @@ impl McpSignInWatch {
     /// Replace the servers with the latest report's. Returns the servers it
     /// now owes a suggestion, each with its reason.
     pub(crate) fn report(&mut self, servers: &[McpServerStatus]) -> Vec<(String, SignInReason)> {
+        if self.trigger == McpSignInTrigger::None {
+            self.servers.clear();
+            self.calls_before_report = None;
+            return Vec::new();
+        }
         self.servers = servers.to_vec();
         let earlier = self.calls_before_report.take().unwrap_or_default();
         let mut owed: Vec<_> = earlier
@@ -66,10 +74,7 @@ impl McpSignInWatch {
             .filter_map(|tool| self.take_tool_call(tool))
             .map(|server| (server, SignInReason::ToolCall))
             .collect();
-        if match self.agent {
-            CodingAgent::Codex => true,
-            CodingAgent::ClaudeCode | CodingAgent::Pi => false,
-        } {
+        if self.trigger == McpSignInTrigger::OnStatusReport {
             for server in self.servers.iter().filter(|server| server.needs_sign_in) {
                 if self.posted.insert(server.name.clone()) {
                     owed.push((server.name.clone(), SignInReason::Reported));
@@ -84,6 +89,9 @@ impl McpSignInWatch {
     /// wins before the sign-in check, so a call on a connected `calendar__work`
     /// is never taken for a signed-out `calendar`.
     pub(crate) fn take_tool_call(&mut self, tool: &str) -> Option<String> {
+        if self.trigger == McpSignInTrigger::None {
+            return None;
+        }
         if let Some(earlier) = self.calls_before_report.as_mut() {
             if tool.starts_with("mcp__") {
                 earlier.push(tool.to_string());
@@ -127,8 +135,13 @@ pub(crate) async fn post_suggestion(
         reason,
         gateway,
     } = offer;
-    let Some(built) = agent_sign_in::suggestion(agent, target, reason, gateway, binary_override)
-    else {
+    let Some(built) = sink.registry.sign_in_suggestion(
+        &agent.agent_id(),
+        target,
+        reason,
+        gateway,
+        binary_override,
+    ) else {
         crate::log!(
             "[AgentSignIn] No sign-in command for {} on {}",
             lucidos_diagnostic_log::private(agent.as_str().to_string()),
@@ -194,24 +207,53 @@ pub(crate) async fn answer_command(
                     name: server.name.clone(),
                 })
                 .collect();
-            (message, servers.map(|servers| servers.0))
+            (message.to_string(), servers.map(|servers| servers.0))
         }
         CodingAgentCommand::Login => {
-            let message = match agent {
-                CodingAgent::Codex => "Codex model sign-in is available from the Codex CLI.",
-                CodingAgent::Pi => {
-                    "Pi uses the workspace's configured providers (Settings → Providers)."
+            let agent_id = agent.agent_id();
+            let driver = engine.agent_registry.get(&agent_id);
+            let caps = driver.map(|d| d.capabilities()).unwrap_or_default();
+            let display_name = driver.map_or(agent.display_name(), |d| d.display_name());
+            let message: String = match caps.sign_in_kind {
+                SignInKind::None => format!(
+                    "{display_name} uses the workspace's configured providers (Settings → Providers)."
+                ),
+                SignInKind::McpOnly => {
+                    format!("{display_name} model sign-in is available from the {display_name} CLI.")
                 }
-                CodingAgent::ClaudeCode => match claude_login(engine, thread_id).await? {
-                    ClaudeLogin::Provider => {
-                        "This Claude profile requires sign-in through its configured provider."
+                SignInKind::CliLogin if caps.supports_account_pin => {
+                    match claude_login(engine, thread_id).await? {
+                        ClaudeLogin::Provider => {
+                            "This Claude profile requires sign-in through its configured provider."
+                                .to_string()
+                        }
+                        login => {
+                            gateway = login == ClaudeLogin::Gateway;
+                            sign_ins.push(AgentSignInTarget::ModelLogin);
+                            IN_TERMINAL.to_string()
+                        }
                     }
-                    login => {
-                        gateway = login == ClaudeLogin::Gateway;
+                }
+                SignInKind::CliLogin => {
+                    if driver
+                        .and_then(|d| {
+                            d.sign_in_suggestion(
+                                &AgentSignInTarget::ModelLogin,
+                                SignInReason::Requested,
+                                false,
+                                None,
+                            )
+                        })
+                        .is_some()
+                    {
                         sign_ins.push(AgentSignInTarget::ModelLogin);
-                        IN_TERMINAL
+                        IN_TERMINAL.to_string()
+                    } else {
+                        format!(
+                            "{display_name} model sign-in is available from the {display_name} CLI."
+                        )
                     }
-                },
+                }
             };
             (message, None)
         }
@@ -226,7 +268,7 @@ pub(crate) async fn answer_command(
             thread_id,
             event: ThreadEvent::CodingAgentCommandAnswered {
                 agent,
-                message: message.into(),
+                message,
                 servers,
             },
             meta: meta.clone(),
@@ -241,6 +283,7 @@ pub(crate) async fn answer_command(
             SuggestionSink {
                 bus: &engine.event_bus,
                 posted: &engine.sign_in_contexts.posted(),
+                registry: &engine.agent_registry,
             },
             thread_id,
             SignInOffer {
@@ -273,7 +316,10 @@ async fn claude_login(engine: &LucidosEngine, thread_id: Uuid) -> Result<ClaudeL
         Err(_) => return Ok(ClaudeLogin::Direct),
     };
     let args = context.spawn_args(engine.workspace_path(), thread_id);
-    let Ok(command) = engine.agent_backend.claude_auth_status_command(&args) else {
+    let Some(Ok(command)) = engine
+        .agent_registry()
+        .auth_status_command(&crate::runtime::CodingAgent::ClaudeCode.agent_id(), &args)
+    else {
         return Ok(ClaudeLogin::Direct);
     };
     let Some(status) = claude_status(command).await else {
@@ -299,23 +345,18 @@ pub(crate) async fn binary_override(
 ) -> Option<String> {
     match remembered_context(engine, thread_id).await {
         Some(context) if context.agent == agent => context.binary_override,
-        _ => configured_binary_override(engine.pool(), agent).await,
+        _ => configured_binary_override(engine, agent).await,
     }
 }
 
 pub(crate) async fn configured_binary_override(
-    pool: &sqlx::PgPool,
+    engine: &LucidosEngine,
     agent: CodingAgent,
 ) -> Option<String> {
-    match agent {
-        CodingAgent::ClaudeCode => {
-            crate::core::prefs::CODING_AGENT_CLAUDE_PATH
-                .read(pool)
-                .await
-        }
-        CodingAgent::Codex => crate::core::prefs::CODING_AGENT_CODEX_PATH.read(pool).await,
-        CodingAgent::Pi => crate::core::prefs::CODING_AGENT_PI_PATH.read(pool).await,
-    }
+    let key = engine
+        .agent_registry
+        .binary_path_pref_key(&agent.agent_id())?;
+    crate::core::preferences::read_pref_optional(engine.pool(), key).await
 }
 
 async fn remembered_context(engine: &LucidosEngine, thread_id: Uuid) -> Option<SignInContext> {
@@ -379,16 +420,18 @@ pub(crate) async fn sign_in_context(
     if recorded_agent.as_deref() != Some(agent.as_str()) {
         return Err(ContextError::WrongAgent);
     }
-    if match agent {
-        CodingAgent::ClaudeCode => false,
-        CodingAgent::Codex | CodingAgent::Pi => true,
-    } || crate::engine::session_queries::lookup_latest_session_id_for_agent(
-        engine.pool(),
-        thread_id,
-        agent,
-    )
-    .await
-    .is_none()
+    let supports_account_pin = engine
+        .agent_registry
+        .capabilities(&agent.agent_id())
+        .is_some_and(|c| c.supports_account_pin);
+    if !supports_account_pin
+        || crate::engine::session_queries::lookup_latest_session_id_for_agent(
+            engine.pool(),
+            thread_id,
+            agent,
+        )
+        .await
+        .is_none()
     {
         return Err(ContextError::Unavailable);
     }
@@ -416,7 +459,7 @@ pub(crate) async fn sign_in_context(
         agent,
         cwd,
         user_env,
-        binary_override: configured_binary_override(engine.pool(), agent).await,
+        binary_override: configured_binary_override(engine, agent).await,
         account_pin,
         sandbox,
     })
@@ -505,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_status_report_alone_owes_no_suggestion() {
-        let mut watch = McpSignInWatch::new(CodingAgent::ClaudeCode);
+        let mut watch = McpSignInWatch::new(McpSignInTrigger::OnToolCall);
         watch.report(&[status("calendar", true), status("search", false)]);
         assert_eq!(watch.take_tool_call("Bash"), None);
         assert_eq!(watch.take_tool_call("mcp__search__query"), None);
@@ -514,7 +557,7 @@ mod tests {
 
     #[test]
     fn a_tool_call_on_a_server_needing_sign_in_is_owed_once() {
-        let mut watch = McpSignInWatch::new(CodingAgent::ClaudeCode);
+        let mut watch = McpSignInWatch::new(McpSignInTrigger::OnToolCall);
         watch.report(&[status("calendar", true), status("search", false)]);
         assert_eq!(
             watch
@@ -529,7 +572,7 @@ mod tests {
 
     #[test]
     fn a_server_signed_in_since_is_owed_nothing() {
-        let mut watch = McpSignInWatch::new(CodingAgent::ClaudeCode);
+        let mut watch = McpSignInWatch::new(McpSignInTrigger::OnToolCall);
         watch.report(&[status("calendar", true)]);
         watch.report(&[status("calendar", false)]);
         assert_eq!(watch.take_tool_call("mcp__calendar__list_events"), None);
@@ -537,7 +580,7 @@ mod tests {
 
     #[test]
     fn a_call_before_the_first_report_is_owed_when_it_arrives() {
-        let mut watch = McpSignInWatch::new(CodingAgent::ClaudeCode);
+        let mut watch = McpSignInWatch::new(McpSignInTrigger::OnToolCall);
         assert_eq!(watch.take_tool_call("mcp__calendar__list_events"), None);
         assert_eq!(watch.take_tool_call("mcp__search__query"), None);
         assert_eq!(
@@ -550,7 +593,7 @@ mod tests {
 
     #[test]
     fn the_longest_matching_server_name_wins() {
-        let mut watch = McpSignInWatch::new(CodingAgent::ClaudeCode);
+        let mut watch = McpSignInWatch::new(McpSignInTrigger::OnToolCall);
         watch.report(&[status("calendar", true), status("calendar__work", true)]);
         assert_eq!(
             watch
@@ -568,7 +611,7 @@ mod tests {
 
     #[test]
     fn a_call_on_a_connected_longer_name_owes_nothing() {
-        let mut watch = McpSignInWatch::new(CodingAgent::ClaudeCode);
+        let mut watch = McpSignInWatch::new(McpSignInTrigger::OnToolCall);
         assert_eq!(
             watch.take_tool_call("mcp__calendar__work__list_events"),
             None
@@ -584,11 +627,18 @@ mod tests {
 
     #[test]
     fn a_codex_report_owes_each_server_once() {
-        let mut watch = McpSignInWatch::new(CodingAgent::Codex);
+        let mut watch = McpSignInWatch::new(McpSignInTrigger::OnStatusReport);
         assert_eq!(
             watch.report(&[status("calendar", true), status("search", false)]),
             vec![("calendar".to_string(), SignInReason::Reported)]
         );
+        assert!(watch.report(&[status("calendar", true)]).is_empty());
+        assert_eq!(watch.take_tool_call("mcp__calendar__list_events"), None);
+    }
+
+    #[test]
+    fn trigger_none_owes_no_sign_in() {
+        let mut watch = McpSignInWatch::new(McpSignInTrigger::None);
         assert!(watch.report(&[status("calendar", true)]).is_empty());
         assert_eq!(watch.take_tool_call("mcp__calendar__list_events"), None);
     }
@@ -651,6 +701,7 @@ mod tests {
                 SuggestionSink {
                     bus: &engine.event_bus,
                     posted: &engine.sign_in_contexts.posted(),
+                    registry: &engine.agent_registry,
                 },
                 thread_id,
                 SignInOffer {

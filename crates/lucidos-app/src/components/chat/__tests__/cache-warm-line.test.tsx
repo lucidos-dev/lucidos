@@ -325,7 +325,7 @@ async function clickLink(label: string): Promise<void> {
 describe('the cache-warm card on a thread nothing keeps warm', () => {
   const reasons = [
     ['off', 'The cache keep-alive is off.'],
-    ['codex', 'Codex sessions get no keep-alive: their cache cannot be kept warm this way.'],
+    ['unsupported_agent', 'This coding agent gets no keep-alive: its cache cannot be kept warm this way.'],
     ['restarted', 'Lucidos restarted since the last request, so a ping would not match the cache.'],
     ['uncacheable_provider', 'Lucidos cannot safely prefill this prompt cache.'],
     ['provider_paused', 'Pings on this provider are paused after a failed ping.'],
@@ -389,7 +389,7 @@ describe('the cache-warm card on a thread nothing keeps warm', () => {
 describe('the cache-warm card settings link', () => {
   const cases: [string, CacheKeepAliveStatus][] = [
     ['off', { state: 'not_kept', reason: 'off' }],
-    ['codex', { state: 'not_kept', reason: 'codex' }],
+    ['unsupported_agent', { state: 'not_kept', reason: 'unsupported_agent' }],
     ['restarted', { state: 'not_kept', reason: 'restarted' }],
     ['past_give_up_time', { state: 'not_kept', reason: 'past_give_up_time' }],
     ['nothing_pending', NOTHING_PENDING],

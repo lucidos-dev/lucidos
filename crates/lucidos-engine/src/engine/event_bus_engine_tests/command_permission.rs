@@ -1,5 +1,7 @@
 use super::*;
-use crate::engine::cc_permission::{DedupKey, PermissionAnswer, PermissionEntry, PermissionState};
+use crate::engine::agent_permission::{
+    DedupKey, PermissionAnswer, PermissionEntry, PermissionState,
+};
 use crate::engine::command_permission::{
     recover_orphan_command_permission_requests, resolve_pending_command_permissions_as_superseded,
     SUPERSEDED_REASON,
@@ -124,7 +126,7 @@ async fn startup_resolves_orphan_command_permission_request() {
     .unwrap();
     assert_eq!(
         reason.as_deref(),
-        Some(crate::engine::cc_permission::RESTART_CLOSED_REASON),
+        Some(crate::engine::agent_permission::RESTART_CLOSED_REASON),
         "the card says a restart closed it, the reason every lane's sweep shares"
     );
 

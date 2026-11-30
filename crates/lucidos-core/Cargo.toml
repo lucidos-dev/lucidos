@@ -12,7 +12,6 @@ e2e-test-hooks = []
 
 [dependencies]
 lucidos-installs = { path = "../lucidos-installs" }
-lucidos-claude-code-managed = { path = "../lucidos-claude-code-managed" }
 lucidos-engine-socket = { path = "../lucidos-engine-socket" }
 lucidos-owner-lock = { path = "../lucidos-owner-lock" }
 lucidos-agent-sandbox = { path = "../lucidos-agent-sandbox" }

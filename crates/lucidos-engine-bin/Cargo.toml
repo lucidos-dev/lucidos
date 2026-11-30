@@ -30,6 +30,9 @@ e2e-test-hooks = ["lucidos-agents-api/e2e-test-hooks"]
 real-embedder-tests = ["lucidos-agents-api/real-embedder-tests"]
 
 [dependencies]
+lucidos-agent-claude-code = { path = "../lucidos-agent-claude-code" }
+lucidos-agent-codex = { path = "../lucidos-agent-codex" }
+lucidos-agent-pi = { path = "../lucidos-agent-pi" }
 lucidos-agents-api = { path = "../lucidos-agents-api" }
 lucidos-engine = { path = "../lucidos-engine" }
 lucidos-engine-boot = { path = "../lucidos-engine-boot" }
@@ -64,6 +67,8 @@ toml = { version = "0.8", optional = true }
 
 [dev-dependencies]
 image = "0.25"
+lucidos-agent-claude-code = { path = "../lucidos-agent-claude-code", features = ["test-support"] }
+lucidos-agent-codex = { path = "../lucidos-agent-codex", features = ["test-support"] }
 lucidos-agents-api = { path = "../lucidos-agents-api", features = ["test-support"] }
 lucidos-engine = { path = "../lucidos-engine", features = ["test-support"] }
 lucidos-runtime = { path = "../lucidos-runtime", features = ["test-support"] }

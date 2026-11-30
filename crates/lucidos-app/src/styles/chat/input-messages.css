@@ -10,9 +10,9 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 0.25rem;
+    gap: 0.375rem;
     width: 100%;
-    padding: 0.375rem 0 var(--space-sm) 0.125rem;
+    padding: 0.375rem 0 var(--space-sm) var(--composer-control-inset);
     transition: opacity var(--duration-slow) ease;
 }
 
@@ -25,6 +25,7 @@
 
 .compose-destination-row {
     display: flex;
+    flex-wrap: wrap-reverse;
     align-items: center;
     gap: 0.375rem;
     max-width: 100%;
@@ -61,8 +62,26 @@
     text-overflow: ellipsis;
 }
 
-.compose-coding-agent-chip {
-    flex-shrink: 0;
+.compose-coding-agent-pills {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    max-width: calc(100% + 2 * var(--focus-ring-width));
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    padding: calc(var(--focus-ring-width) + var(--pill-bar-hit-slop, 0rem)) var(--focus-ring-width);
+    margin: calc(-1 * (var(--focus-ring-width) + var(--pill-bar-hit-slop, 0rem))) calc(-1 * var(--focus-ring-width));
+}
+
+.compose-coding-agent-pills::-webkit-scrollbar {
+    display: none;
+}
+
+@media (pointer: coarse) {
+    .compose-coding-agent-pills {
+        --pill-bar-hit-slop: 0.375rem;
+    }
 }
 
 .compose-destination-caption {
@@ -234,22 +253,50 @@
     color: var(--text-muted);
 }
 
+.side-question-mode-slot {
+    position: absolute;
+    bottom: calc(100% + var(--scroll-chevron-inset));
+    left: calc(var(--turn-body-inset) + var(--composer-control-inset));
+    z-index: calc(var(--z-float) + 1);
+    pointer-events: none;
+    transition: translate var(--bars-glide-duration, 0s) ease;
+}
+.prompt-area:has([data-overlay-panel]):not(:has(.modal-overlay)) .side-question-mode-slot {
+    z-index: auto;
+}
 .side-question-mode-pill {
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
-    margin-bottom: 0.375rem;
-    padding: 0.125rem 0.125rem 0.125rem 0.625rem;
-    background: color-mix(in srgb, var(--accent) 15%, var(--bg-secondary));
-    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--bg-secondary));
-    border-radius: calc(var(--radius-control) * 2);
+    height: var(--scroll-chevron-size);
+    padding: 0 0.25rem 0 0.625rem;
+    background: color-mix(in srgb, var(--bg-secondary) 50%, transparent);
+    backdrop-filter: blur(0.5rem);
+    -webkit-backdrop-filter: blur(0.5rem);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-round);
     font-size: var(--font-size-sm);
-    color: var(--text-primary);
+    color: var(--accent);
+    box-shadow: var(--shadow-sm);
+    opacity: 0.85;
+    transition: opacity var(--duration-normal), background-color var(--duration-fast),
+        border-color var(--duration-fast);
+}
+@media (hover: hover) {
+    .side-question-mode-pill:hover {
+        opacity: 1;
+        background: var(--bg-hover);
+        border-color: var(--text-muted);
+    }
+}
+:root:not([data-overlay-open]) .side-question-mode-pill {
+    pointer-events: auto;
 }
 .side-question-mode-leave {
     width: 1.25rem;
     height: 1.25rem;
     padding: 0;
+    color: var(--text-secondary);
 }
 
 .image-preview-strip {
@@ -592,20 +639,6 @@
     align-items: center;
 }
 
-.commands-btn {
-    --run-ink: calc(var(--icon-size-lg) * 0.75);
-    --mark-art-fill: 0.75;
-}
-
-.commands-btn .claude-icon {
-    --mark-art-fill: 0.997;
-}
-
-.icon-btn.header-icon.commands-btn svg {
-    width: calc(var(--run-ink) / var(--mark-art-fill));
-    height: calc(var(--run-ink) / var(--mark-art-fill));
-}
-
 .commands-btn:not(.commands-btn-active) {
     opacity: 0.45;
 }
@@ -806,7 +839,10 @@
 .scroll-to-bottom,
 .follow-toggle {
     position: absolute;
-    right: calc(1.125rem + var(--phone-side-inset));
+    right: max(
+        calc(var(--thread-pane-gutter) + var(--scrollbar-gutter-width) + var(--turn-body-inset) + var(--composer-control-inset)),
+        calc(50% - var(--content-max-width) / 2 + var(--scrollbar-gutter-width) / 2 + var(--turn-body-inset) + var(--composer-control-inset))
+    );
     width: var(--scroll-chevron-size);
     height: var(--scroll-chevron-size);
     padding: 0;
@@ -854,7 +890,7 @@
 @supports (anchor-name: --prompt-box) {
     .compose-empty .follow-toggle { bottom: calc(anchor(--prompt-box top) + var(--scroll-chevron-inset)); }
     .compose-empty .prompt-input-container > :has(~ .prompt-box) {
-        max-width: calc(100% - var(--scroll-chevron-size) - var(--scroll-chevron-stack-gap));
+        max-width: calc(100% - var(--scroll-chevron-size) - var(--scroll-chevron-stack-gap) - var(--composer-control-inset));
     }
 }
 
@@ -874,6 +910,11 @@
         inset: calc(-1 * var(--scroll-chevron-reach));
     }
 
+    .scroll-to-bottom::before,
+    .follow-toggle::before {
+        bottom: calc(-1 * var(--scroll-chevron-inset));
+    }
+
     .scroll-to-bottom::before {
         left: calc(-0.5 * var(--scroll-chevron-stack-gap) - 1px);
         right: calc(-1 * var(--scroll-chevron-pair-far-reach));
@@ -885,12 +926,6 @@
 }
 
 @media (--desktop-layout) {
-    .scroll-to-top,
-    .scroll-to-bottom,
-    .follow-toggle {
-        right: max(1.5rem, calc(50% - var(--content-max-width) / 2 + 0.75rem));
-    }
-
     .thread-content {
         -webkit-mask:
             linear-gradient(to bottom, rgb(0 0 0 / var(--thread-top-fade-floor, 0)) 0, #000 var(--thread-top-fade))

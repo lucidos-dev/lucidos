@@ -11,7 +11,7 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLI="$SCRIPT_DIR/../check-plan-sections.sh"
-SKILL="$SCRIPT_DIR/../../.claude/skills/implementation-plan/SKILL.md"
+SKILL="$SCRIPT_DIR/../../.agents/skills/implementation-plan/SKILL.md"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 

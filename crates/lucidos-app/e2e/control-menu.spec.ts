@@ -1,6 +1,6 @@
 import { test, expect, Page } from './fixtures';
 import {
-  apiRequest, assertHealthy, blurActiveElement, closeComposerFold, COMPOSER_FOLD_TRIGGER, codingAgentCommandsReady, composerControl, ensureOnThreadPane,
+  apiRequest, assertHealthy, blurActiveElement, closeComposerFold, codingAgentCommandsReady, composerControl, ensureOnThreadPane,
   getHeaderTop, navigateToApp, newThread, pickComposeDestination, pickDropdownOption,
   ensureSlashCommandsReported, openRungList, sendMessage, uniqueMessage, waitForActionPanel, waitForVisibleInput,
 } from './helpers';
@@ -80,7 +80,7 @@ test.describe('Coding-agent control menu', () => {
     expect(value).toBe('');
   });
 
-  test('Codex Lucidos-source draft has no `/` button and posts coding_agent=codex', async ({ page }) => {
+  test('Codex Lucidos-source draft has a command button and posts coding_agent=codex', async ({ page }) => {
     const commandUrls: string[] = [];
     let sentBody: Record<string, unknown> | null = null;
     let chatRequestFulfilled = false;
@@ -113,10 +113,9 @@ test.describe('Coding-agent control menu', () => {
     await expect(input).toHaveAttribute('data-thread-id', /.+/, { timeout: 5_000 });
 
     await pickComposeDestination(page, 'Lucidos source');
-    await pickDropdownOption(page, '.compose-coding-agent-chip', 'Codex');
-    await expect(
-      page.locator('.compose-coding-agent-chip .dropdown-sizer > :first-child:visible').first(),
-    ).toHaveText('Codex');
+    const codexPill = page.locator('.compose-coding-agent-pills button.coding-agent-pill:visible', { hasText: 'Codex' });
+    await codexPill.click();
+    await expect(codexPill).toHaveAttribute('aria-pressed', 'true');
 
     await openRungList(page);
     await page.keyboard.press('Escape');
@@ -125,19 +124,8 @@ test.describe('Coding-agent control menu', () => {
       return url.searchParams.get('repo_id') === ''
         && url.searchParams.get('coding_agent') === 'codex';
     })).toBe(true);
-    await expect(page.locator('.prompt-actions-row .commands-btn:visible')).toHaveCount(0);
-    const more = page.locator(COMPOSER_FOLD_TRIGGER).first();
-    if (await more.count() > 0) {
-      await more.click();
-      await expect(page.locator('.thread-overflow-menu')).toBeVisible();
-      await expect(page.locator('.thread-overflow-menu .commands-btn')).toHaveCount(0);
-      await closeComposerFold(page);
-    }
-
-    await typeSlash(page);
-    await page.waitForTimeout(250);
-    await expect(page.locator('.control-dropdown:visible')).toHaveCount(0);
-    await expect(await waitForVisibleInput(page)).toHaveValue('/');
+    await expect(await composerControl(page, '.commands-btn')).toBeVisible();
+    await closeComposerFold(page);
 
     await sendMessage(page, `Say exactly: "codex ${msg}" and nothing else. Do not create any files.`);
     await expect.poll(() => sentBody?.coding_agent ?? null, { timeout: 5_000 }).toBe('codex');

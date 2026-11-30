@@ -95,8 +95,7 @@ pub use crate::core::git::{
     probe_merge, MergeProbe,
 };
 pub(crate) use crate::core::git::{
-    git_cmd_env_timeout, git_cmd_kill_on_timeout, git_main_worktree, lucidos_identity_env,
-    GIT_TIMEOUT,
+    git_cmd_env_timeout, git_cmd_kill_on_timeout, lucidos_identity_env, GIT_TIMEOUT,
 };
 
 /// INVARIANT: Answer to a yes/no question the engine asks git.

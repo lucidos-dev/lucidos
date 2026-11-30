@@ -4,6 +4,7 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { toasts } from '../../store/store';
 import { listRemoteWorkspaces } from '../../api/client/control';
+import { LOADER_MIN_VISIBLE_MS, SPINNER_DELAY_MS } from '../../hooks/useDelayedLoading';
 
 const replaceDocument = vi.hoisted(() => vi.fn());
 const showWorkspaceClientMismatch = vi.hoisted(() => vi.fn(async (_mismatch: unknown) => {}));
@@ -48,6 +49,7 @@ const container = document.createElement('div');
 afterEach(async () => {
   act(() => render(null, container));
   await vi.dynamicImportSettled();
+  vi.useRealTimers();
   platform.isStandalone = false;
   vi.unstubAllGlobals();
   toasts.value = [];
@@ -149,15 +151,21 @@ it.each([200, 426, 503])('keeps the menu open during a remote preflight that ret
   const onClose = vi.fn();
   const row = await remoteRow(onClose);
   await vi.dynamicImportSettled();
+  vi.useFakeTimers();
   act(() => row.click());
-  const openingLabel = row.querySelector('.brand-menu-ws-opening');
-  expect(openingLabel?.textContent?.trim()).toBe('Opening…');
-  expect(openingLabel?.classList.contains('running-shimmer')).toBe(true);
-  expect(row.querySelector('.mini-spinner')).toBeNull();
   await vi.dynamicImportSettled();
+  expect(row.getAttribute('aria-disabled')).toBe('true');
+  expect(row.getAttribute('aria-busy')).toBe('true');
+  expect(row.querySelector('.brand-menu-ws-opening')).toBeNull();
   expect(fetchHealth).toHaveBeenCalledOnce();
   expect(replaceDocument).not.toHaveBeenCalled();
   expect(onClose).not.toHaveBeenCalled();
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+  const openingLabel = row.querySelector('.brand-menu-ws-opening');
+  expect(openingLabel?.textContent?.trim()).toBe('Opening');
+  expect(openingLabel?.classList.contains('running-shimmer')).toBe(true);
+  expect(row.querySelector('.mini-spinner')).toBeNull();
 
   const order: string[] = [];
   if (status === 426) {
@@ -168,19 +176,25 @@ it.each([200, 426, 503])('keeps the menu open during a remote preflight that ret
   const body = status === 426 ? JSON.stringify({
     error: 'workspace_client_mismatch', incompatible: 'dev@cloud', behind: 'this-gateway', ours: 2, theirs: '3-3',
   }) : 'unavailable';
-  await act(async () => finish(new Response(body, { status })));
+  await act(async () => {
+    finish(new Response(body, { status }));
+    await vi.advanceTimersByTimeAsync(0);
+  });
   if (status === 200) {
-    await vi.waitFor(() => expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1'));
+    expect(replaceDocument).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(LOADER_MIN_VISIBLE_MS); });
+    expect(replaceDocument).toHaveBeenCalledExactlyOnceWith('/dev@cloud/?preflight=1');
     expect(onClose).not.toHaveBeenCalled();
   } else if (status === 426) {
-    await vi.waitFor(() => expect(showWorkspaceClientMismatch).toHaveBeenCalledOnce());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(showWorkspaceClientMismatch).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();
     expect(order).toEqual(['close', 'mismatch']);
-    expect(row.textContent).not.toContain('Opening…');
+    expect(row.textContent).not.toContain('Opening');
   } else {
-    await vi.waitFor(() => expect(row.getAttribute('aria-disabled')).toBeNull());
+    expect(row.getAttribute('aria-disabled')).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
     expect(toasts.value[0]?.message).toContain('Could not open dev@cloud');
-    expect(row.textContent).not.toContain('Opening…');
+    expect(row.textContent).not.toContain('Opening');
   }
 });

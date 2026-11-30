@@ -43,8 +43,7 @@ function rereadWhat(contextTokens: number): string {
 }
 
 const NOT_KEPT_REASON: Record<CacheKeepAliveNotKeptReason, string> = {
-  pi: 'Pi sessions get no keep-alive.',
-  codex: 'Codex sessions get no keep-alive: their cache cannot be kept warm this way.',
+  unsupported_agent: 'This coding agent gets no keep-alive: its cache cannot be kept warm this way.',
   off: 'The cache keep-alive is off.',
   no_wake_children: 'These sub-threads finish without waking this thread, so nothing would read a warm cache.',
   children_awaiting_user: 'The sub-threads are waiting on you. Pings start again if your answer comes while the cache is still warm.',
@@ -64,11 +63,20 @@ const NOT_KEPT_REASON: Record<CacheKeepAliveNotKeptReason, string> = {
   beat_missed: 'A ping missed the cache, so this wait is not kept warm.',
 };
 
+const LEGACY_NOT_KEPT_REASON: Record<string, string> = {
+  codex: NOT_KEPT_REASON.unsupported_agent,
+  pi: NOT_KEPT_REASON.unsupported_agent,
+};
+
+const UNKNOWN_NOT_KEPT_REASON = 'The prompt cache is not kept warm for an unknown reason.';
+
 function notKeptReason(status: Status<'not_kept'>): string {
   if (status.reason === 'pings_paused' && status.until !== undefined) {
     return `Pings to this model's provider kept missing the cache, so they pause until ${clock(status.until)}.`;
   }
-  return `${NOT_KEPT_REASON[status.reason]}${planSentence(status.cap_source)}`;
+  const reasonText =
+    NOT_KEPT_REASON[status.reason] ?? LEGACY_NOT_KEPT_REASON[status.reason] ?? UNKNOWN_NOT_KEPT_REASON;
+  return `${reasonText}${planSentence(status.cap_source)}`;
 }
 
 function capSourcePhrase(source: CapSource): string {

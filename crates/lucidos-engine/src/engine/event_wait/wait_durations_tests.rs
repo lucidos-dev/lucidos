@@ -7,7 +7,7 @@ use crate::test_support::{seed_thread_event, setup_test_db, start_cc_session, te
 use uuid::Uuid;
 
 const QUESTION: WaitType = WaitType::Parked(ParkedCard::Question);
-const CC: WaitAgent = WaitAgent::ClaudeCode;
+const CC: WaitAgent = WaitAgent::CodingAgent;
 
 #[test]
 fn the_odds_count_each_wait_in_its_slot() {
@@ -551,7 +551,7 @@ async fn a_cards_wait_ends_at_the_next_real_request() {
         ThreadEvent::CodingAgentPermissionResolved {
             request_id: "perm-ended".to_string(),
             allowed: false,
-            reason: Some(crate::engine::cc_permission::SESSION_ENDED_REASON.to_string()),
+            reason: Some(crate::engine::agent_permission::SESSION_ENDED_REASON.to_string()),
             persist_scope: None,
             standing_deny: None,
         },

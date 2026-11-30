@@ -43,3 +43,4 @@ image = "0.25"
 # `signers/*/foo.wasm` artifacts built by `./signers/build-all.sh`.
 bytes = "1"
 axum = "0.7"
+semver = "1"

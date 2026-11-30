@@ -1,32 +1,8 @@
-use super::*;
 use crate::engine::coding_command_grants::{
     command_grant_head, derive_allow_pattern, input_touches_protected_path,
 };
 use crate::engine::command_guard::TrustedHeads;
 use crate::engine::thread_events::AllowScope;
-
-#[test]
-fn allowed_tools_flag_allows_only_engine_tools_with_no_grants() {
-    assert_eq!(
-        allowed_tools_flag(Vec::new()),
-        ENGINE_ALLOWED_TOOLS.join(","),
-        "a workspace with no grants allows only the engine's own tools"
-    );
-}
-
-#[test]
-fn engine_allowed_tools_keep_the_lines_the_engine_asks_for() {
-    for line in [
-        "Bash(lucidos request-read:*)",
-        "Bash(lucidos expect-wake:*)",
-    ] {
-        assert!(ENGINE_ALLOWED_TOOLS.contains(&line), "{line}");
-    }
-}
-
-fn lines(body: &str) -> Vec<String> {
-    crate::core::grants::parse_patterns(body)
-}
 
 #[test]
 fn derive_allow_pattern_codex_persists_claude_codes_bash_lines() {
@@ -191,25 +167,6 @@ fn derive_allow_pattern_reads_through_a_nested_shell_and_never_stores_one() {
             );
         }
     }
-}
-
-#[test]
-fn allowed_tools_flag_drops_a_line_that_names_a_shell_or_an_exec_wrapper() {
-    let body = "Bash\nBash(git:*)\nBash(rm:*)\nBash(find:*)\nBash(python3:*)\nBash(bash:*)\nBash(zsh:*)\nBash(timeout:*)\nRead\n\
-                 Bash(/bin/bash:*)\nBash(\\bash:*)\nBash(sudo rm:*)\nBash(eval:*)\nBash(env)\n";
-    let result = allowed_tools_flag(lines(body));
-
-    let mut want = ENGINE_ALLOWED_TOOLS.to_vec();
-    want.push("Read");
-    assert_eq!(result, want.join(","));
-}
-
-#[test]
-fn allowed_tools_flag_drops_a_path_line() {
-    let body = "Bash(./scripts/check.sh:*)\nBash(scripts/check.sh:*)\nBash(/tmp/x.sh:*)\n\
-                 Bash(check.sh:*)\nBash(git:*)\n";
-    let want = ENGINE_ALLOWED_TOOLS.to_vec();
-    assert_eq!(allowed_tools_flag(lines(body)), want.join(","));
 }
 
 #[test]
@@ -770,20 +727,6 @@ fn derive_allow_pattern_session_other_tool_falls_back_to_bare_name() {
 }
 
 #[test]
-fn allowed_tools_flag_keeps_grants_in_order_after_the_engine_tools() {
-    let body =
-        "# header comment\n\nBash\nRead\n  Edit  \n# inline comment\nSkill(superpowers:*)\n\n";
-
-    assert_eq!(
-        allowed_tools_flag(lines(body)),
-        format!(
-            "{},Read,Edit,Skill(superpowers:*)",
-            ENGINE_ALLOWED_TOOLS.join(",")
-        ),
-    );
-}
-
-#[test]
 fn a_write_under_pi_project_config_is_a_protected_path() {
     for command in [
         "echo x > .pi/extensions/gate.ts",
@@ -827,10 +770,7 @@ fn a_pi_bash_call_asks_under_the_name_a_stored_bash_line_covers() {
     )
     .expect("a readable bash call")
     .expect("bash needs permission");
-    assert_eq!(
-        ask.tool_name,
-        crate::engine::coding_command_grants::CODEX_COMMAND_TOOL
-    );
+    assert_eq!(ask.tool_name, "command_execution");
     for (scope, stored) in [
         (AllowScope::Narrow, "Bash(git:*)"),
         (AllowScope::Broad, "Bash"),
@@ -845,7 +785,7 @@ fn a_pi_bash_call_asks_under_the_name_a_stored_bash_line_covers() {
 #[test]
 fn every_pi_file_tool_asks_under_a_name_the_worktree_fast_path_reads() {
     use crate::core::pi_tools::{permission_ask, PiTool};
-    use crate::engine::cc_permission::worktree_write_auto_allowed;
+    use crate::engine::agent_permission::worktree_write_auto_allowed;
 
     let root = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(root.path()).unwrap();

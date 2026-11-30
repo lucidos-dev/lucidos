@@ -4,7 +4,7 @@ use super::*;
 use crate::core::grants::GrantFile;
 use crate::core::mcp_servers::validate_server_id;
 use crate::core::{McpServer, McpServerStore};
-use crate::engine::cc_permission::resolve_coding_agent_permission;
+use crate::engine::agent_permission::resolve_coding_agent_permission;
 use crate::engine::permission::tool_grants::AnsweredBy;
 use crate::engine::thread_events::AllowScope;
 use crate::engine::thread_events::{EventMeta, McpEnablementSource};
@@ -40,7 +40,7 @@ pub(super) async fn submit_mcp_consent(
 ) -> impl IntoResponse {
     let card_thread = state
         .engine
-        .pending_cc_permission
+        .pending_agent_permission
         .lock()
         .unwrap()
         .thread_of(&body.request_id);

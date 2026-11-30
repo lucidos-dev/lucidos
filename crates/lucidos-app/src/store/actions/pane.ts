@@ -4,7 +4,7 @@ import {
   MOBILE_VIEWS, PANE_INDEX, PANE_COUNT, type MobileView,
   focusedPane, type FocusedPane,
   activeMenuItem, panelOverlay, settingsSubview,
-  drawerGrouping, setDrawerGrouping, showToast,
+  drawerGrouping, setDrawerGrouping, showToast, dismissToast,
 } from '../store';
 import { setDashboardRailShown } from '../dashboardRail';
 import { contentViewKey } from '../../components/layout/contentViewKey';
@@ -61,30 +61,41 @@ export function revealContentPane() {
     performance.now(),
     contentViewKey(activeMenuItem.value, panelOverlay.value, settingsSubview.value),
   );
-  const typing = takeTypingHold();
-  if (!typing) focusedPane.value = 'content';
-  if (drawnSplitRatio.value >= 1 && (!typing || splitFitsBoth())) {
-    setSplitRatio(contentShownRatio(splitFitsBoth()));
+  const hold = takeTypingHold();
+  if (!hold) {
+    focusedPane.value = 'content';
+    dismissToast(HELD_REVEAL_TOAST_KEY);
+  }
+  if (drawnSplitRatio.value >= 1) {
+    if (!hold || splitFitsBoth()) setSplitRatio(contentShownRatio(splitFitsBoth()));
+    else showToast(hold.offer, 'info', { key: HELD_REVEAL_TOAST_KEY, action: { label: 'Show', onClick: revealContentPane } });
   }
   reconcilePaneFocus('content');
 }
 
-let typingHold: Element | null = null;
+const HELD_REVEAL_TOAST_KEY = 'held-content-reveal';
 
-export function holdFocusedPaneWhileTyping(): void {
+interface TypingHold {
+  field: Element;
+  offer: string;
+}
+
+let typingHold: TypingHold | null = null;
+
+export function holdFocusedPaneWhileTyping(offer: string): void {
   const active = document.activeElement;
   const pane = active && isTextInput(active) ? paneHolding(active) : null;
-  typingHold = pane !== null && pane !== 'content' ? active : null;
+  typingHold = active && pane !== null && pane !== 'content' ? { field: active, offer } : null;
 }
 
 export function releaseTypingHold(): void {
   typingHold = null;
 }
 
-function takeTypingHold(): boolean {
+function takeTypingHold(): TypingHold | null {
   const hold = typingHold;
   typingHold = null;
-  return !!hold && hold === document.activeElement;
+  return hold?.field === document.activeElement ? hold : null;
 }
 
 export function revealThreadPane(): void {

@@ -70,14 +70,12 @@ describe('compose destination final selection focus', () => {
 
   it('keeps keyboard selection from restoring focus to the compose dropdown trigger', () => {
     const composeDropdowns = composeRowSource.match(/<Dropdown[\s\S]*?\/>/g) ?? [];
-    expect(composeDropdowns.length).toBeGreaterThanOrEqual(2);
+    expect(composeDropdowns.length).toBe(1);
     expect(composeDropdowns[0]).toMatch(/class="compose-destination-picker"[\s\S]*restoreFocusOnSelect=\{false\}/);
-    expect(composeDropdowns[1]).toMatch(/class="compose-coding-agent-chip"[\s\S]*restoreFocusOnSelect=\{false\}/);
   });
 
-  it('does not mark the last-used option in the compose destination or coding-agent pickers', () => {
+  it('does not mark the last-used option in the compose destination picker', () => {
     const composeDropdowns = composeRowSource.match(/<Dropdown[\s\S]*?\/>/g) ?? [];
     expect(composeDropdowns[0]).toMatch(/class="compose-destination-picker"[\s\S]*markCurrent=\{false\}/);
-    expect(composeDropdowns[1]).toMatch(/class="compose-coding-agent-chip"[\s\S]*markCurrent=\{false\}/);
   });
 });
