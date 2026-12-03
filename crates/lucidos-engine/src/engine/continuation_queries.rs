@@ -40,7 +40,7 @@ pub async fn thread_has_unactuated_continuation(pool: &PgPool, thread_id: Uuid) 
              WHERE e.aggregate_id = $1 \
                AND e.event_type = 'ContinuationRequested' \
                AND e.aggregate = 'thread' \
-               AND t.source = 'claude_code' \
+               AND t.source IN ('coding_agent', 'claude_code') \
                AND t.status = {} \
                AND NOT EXISTS ( \
                    SELECT 1 FROM events e2 \

@@ -21,6 +21,23 @@ CEILINGS = Path("crates/crate-size-ceilings.tsv")
 GRAPH_BASELINE = Path("crates/crate-graph-baseline.tsv")
 ROOT_CRATE = "lucidos-engine-bin"
 FRONT_DOOR = {"lucidos-gateway", "lucidos-cli"}
+# Narrow guard (ADR 0845): engine-tier production code outside coding_agent.rs
+# and agent_registry.rs may hold CodingAgent values, but must not branch on
+# concrete CodingAgent variants for behaviour.
+CODING_AGENT_VARIANT = r"CodingAgent::(?:ClaudeCode|Codex|Pi)\b"
+CODING_AGENT_BRANCH_RE = re.compile(
+    rf"(?:"
+    rf"{CODING_AGENT_VARIANT}[^\n]*=>|"
+    rf"(?:==|!=)\s*{CODING_AGENT_VARIANT}|"
+    rf"{CODING_AGENT_VARIANT}\s*(?:==|!=)|"
+    rf"\bmatches!\s*\([^\n]*{CODING_AGENT_VARIANT}|"
+    rf"\bif\s+let\s+[^\n]*{CODING_AGENT_VARIANT}"
+    rf")"
+)
+CODING_AGENT_BRANCH_ALLOWLIST = {
+    "crates/lucidos-core/src/core/coding_agent.rs",
+    "crates/lucidos-engine/src/runtime/agent_registry.rs",
+}
 FILE_MODULE = re.compile(
     r'(?m)^[ \t]*(?P<attrs>(?:#\[[^\n]*\][ \t\r\n]*)*)'
     r'(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+(?P<name>\w+)[ \t]*;'
@@ -342,6 +359,75 @@ def size_check(packages, root, reset=None):
     return errors
 
 
+def _strip_cfg_test_blocks(source):
+    out, i, n = [], 0, len(source)
+    while i < n:
+        match = re.search(r"#\[cfg\(test\)\]", source[i:])
+        if not match:
+            out.append(source[i:])
+            break
+        out.append(source[i:i + match.start()])
+        j, depth, saw_brace = i + match.end(), 0, False
+        while j < n:
+            ch = source[j]
+            if ch == "\n":
+                out.append("\n")
+            if ch == "{":
+                depth += 1
+                saw_brace = True
+            elif ch == "}":
+                depth -= 1
+                if saw_brace and depth == 0:
+                    j += 1
+                    break
+            elif ch == ";" and not saw_brace:
+                j += 1
+                break
+            j += 1
+        i = j
+    return "".join(out)
+
+
+def _strip_line_comments_and_strings(line):
+    line = re.sub(r"//.*$", "", line)
+    return re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+
+
+def _is_test_rust_path(rel_posix):
+    parts = Path(rel_posix).parts
+    name = parts[-1]
+    return (
+        "tests" in parts
+        or any(part.endswith("_tests") for part in parts[:-1])
+        or name == "tests.rs"
+        or name.endswith("_test.rs")
+        or name.endswith("_tests.rs")
+        or name.endswith("test_support.rs")
+    )
+
+
+def coding_agent_branch_errors(packages, tiers, root):
+    for name, (_, role) in sorted(tiers.items()):
+        if role != "engine" or name == ROOT_CRATE or name not in packages:
+            continue
+        src_dir = Path(packages[name]["manifest_path"]).parent / "src"
+        if not src_dir.is_dir():
+            continue
+        for path in sorted(src_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if rel in CODING_AGENT_BRANCH_ALLOWLIST or _is_test_rust_path(rel):
+                continue
+            prod = _strip_cfg_test_blocks(path.read_text(encoding="utf-8", errors="ignore"))
+            for lineno, raw_line in enumerate(prod.splitlines(), 1):
+                code = _strip_line_comments_and_strings(raw_line)
+                if CODING_AGENT_BRANCH_RE.search(code):
+                    yield (
+                        f"{rel}:{lineno}: engine crate branches on CodingAgent variant "
+                        "(behaviour belongs in CodingAgentDriver; see ADR 0845): "
+                        f"{raw_line.strip()}"
+                    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("check", choices=("tiers", "size", "graph", "engine-packages"))
@@ -374,6 +460,7 @@ def main():
         if args.check == "tiers":
             tiers = read_map(TIER_MAP.read_text(), TIER_MAP, ("engine", "leaf"))
             errors = list(tier_errors(packages, tiers))
+            errors.extend(coding_agent_branch_errors(packages, tiers, root))
         elif args.check == "graph":
             snapshot = graph_snapshot(packages, root)
             if args.json:

@@ -403,7 +403,8 @@ fn compose_update_sql() -> String {
                         ELSE '{{}}'::jsonb END) || $5::jsonb END,
                 compose_updated_at = now(),
                 source = CASE $4::text
-                    WHEN 'claude_code' THEN 'claude_code'
+                    WHEN 'claude_code' THEN 'coding_agent'
+                    WHEN 'coding_agent' THEN 'coding_agent'
                     WHEN 'lucidos'     THEN 'chat'
                     ELSE source
                 END

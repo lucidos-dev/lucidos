@@ -85,7 +85,6 @@ pub(crate) struct MainCheck {
     predates_fix: Option<PredatesFix>,
     dirty: bool,
     red: Option<RedCheck>,
-    red_opening_check_id: Option<Uuid>,
     passed: Option<CheckRange>,
     /// INVARIANT: Flaky findings share the red repair owner when one exists.
     flaky: Option<FlakyFix>,
@@ -99,10 +98,6 @@ impl MainCheck {
 
     pub(crate) fn red(&self) -> Option<&RedCheck> {
         self.red.as_ref()
-    }
-
-    pub(crate) fn red_notice_id(&self) -> Option<Uuid> {
-        self.red_opening_check_id
     }
 
     pub(crate) fn passed(&self) -> Option<&CheckRange> {
@@ -131,7 +126,6 @@ impl MainCheck {
         let mut effects = Vec::new();
         if from_fix {
             if let Some(red) = self.red.take() {
-                self.red_opening_check_id = None;
                 self.mark_running_before_fix(red.fix_thread_id);
                 effects.push(Effect::CloseRed {
                     check_id: red.range.check_id,
@@ -175,6 +169,26 @@ impl MainCheck {
         }
         if let Some(flaky) = &mut self.flaky {
             flaky.fix_thread_id = owner;
+        }
+    }
+
+    pub(super) fn replay_repair_started(&mut self, check_id: Uuid, fix_thread_id: Uuid) {
+        if let Some(red) = &mut self.red {
+            if red.range.check_id == check_id {
+                let previous_owner = red.fix_thread_id;
+                red.fix_thread_id = fix_thread_id;
+                if let Some(flaky) = &mut self.flaky {
+                    if flaky.fix_thread_id == previous_owner {
+                        flaky.fix_thread_id = fix_thread_id;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(flaky) = &mut self.flaky {
+            if flaky.range.check_id == check_id {
+                flaky.fix_thread_id = fix_thread_id;
+            }
         }
     }
 
@@ -265,9 +279,6 @@ impl MainCheck {
                     fix_thread_id
                 };
                 self.base = Some(range.to_sha.clone());
-                if self.red.is_none() {
-                    self.red_opening_check_id = Some(range.check_id);
-                }
                 self.red = Some(RedCheck {
                     range,
                     summary,
@@ -297,7 +308,6 @@ impl MainCheck {
         self.base = Some(range.to_sha.clone());
         self.passed = Some(range);
         self.red = None;
-        self.red_opening_check_id = None;
         std::mem::take(&mut self.dirty)
     }
 
@@ -331,7 +341,6 @@ impl MainCheck {
         next_id: Uuid,
     ) -> Result<Vec<Effect>, CloseRefusal> {
         let red = self.red.take().ok_or(CloseRefusal::NoRed)?;
-        self.red_opening_check_id = None;
         let mut effects = vec![Effect::CloseRed {
             check_id: red.range.check_id,
             cause: RedCloseCause::Closed,
@@ -398,7 +407,6 @@ impl MainCheck {
             .is_some_and(|r| r.range.check_id == check_id)
         {
             self.red = None;
-            self.red_opening_check_id = None;
         }
     }
 

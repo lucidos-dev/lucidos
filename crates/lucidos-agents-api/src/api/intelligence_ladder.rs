@@ -48,6 +48,21 @@ pub(super) struct LadderResponse {
     other_backend_ladders: Vec<IntelligenceLadder>,
 }
 
+fn validate_surface(
+    registry: &crate::runtime::AgentRegistry,
+    surface: LadderSurface,
+) -> Result<LadderSurface, ApiError> {
+    if let Some(id) = surface.coding_agent_id() {
+        if registry.get(id).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "Unknown intelligence ladder surface '{}'",
+                id.as_str()
+            )));
+        }
+    }
+    Ok(surface)
+}
+
 async fn intelligence_ladder_route(
     State(state): State<AppState>,
     Query(query): Query<LadderQuery>,
@@ -55,18 +70,20 @@ async fn intelligence_ladder_route(
     let thread_id = super::parse_optional_uuid(query.thread_id.as_deref())
         .map_err(|_| ApiError::bad_request("thread_id is not a uuid"))?;
     let surface = match thread_id {
-        Some(tid) => LadderSurface::try_from(
+        Some(tid) => LadderSurface::from(
             state
                 .engine
                 .thread_coding_agent(tid)
                 .await
-                .map_err(ApiError::db)?,
-        )
-        .map_err(ApiError::bad_request)?,
+                .map_err(ApiError::db)?
+                .agent_id(),
+        ),
         None => match (query.surface, query.coding_agent) {
-            (Some(surface), _) => surface,
-            (None, Some(agent)) => LadderSurface::try_from(agent).map_err(ApiError::bad_request)?,
-            (None, None) => LadderSurface::ClaudeCode,
+            (Some(surface), _) => validate_surface(state.engine.agent_registry(), surface)?,
+            (None, Some(agent)) => LadderSurface::from(agent.agent_id()),
+            (None, None) => {
+                LadderSurface::from(state.engine.agent_registry().legacy_default_id().clone())
+            }
         },
     };
     Ok(Json(read_ladder(&state, surface, thread_id).await))
@@ -79,8 +96,8 @@ pub(super) async fn read_ladder(
 ) -> LadderResponse {
     let ladder = intelligence_ladder::load_with_registry(
         &state.pool,
-        &state.engine.model_routes(),
         &state.engine.agent_registry,
+        &state.engine.model_routes(),
         surface,
     )
     .await;
@@ -248,12 +265,14 @@ async fn copy_from_chat_route(
     headers: HeaderMap,
     Json(request): Json<CopyFromChatRequest>,
 ) -> Result<Response, ApiError> {
+    let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
     gated_edit(&state, &headers, &request.reason, |actor| async {
         chat_ladder::copy_chat_ladder_to(
             &state.pool,
             &state.engine.event_bus,
+            state.engine.agent_registry(),
             &state.engine.model_routes(),
-            request.surface,
+            surface,
             Some(actor),
         )
         .await
@@ -274,12 +293,14 @@ async fn sort_route(
     headers: HeaderMap,
     Json(request): Json<SortRequest>,
 ) -> Result<Response, ApiError> {
+    let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
     gated_edit(&state, &headers, &request.reason, |actor| async {
         chat_ladder::sort_ladder(
             &state.pool,
             &state.engine.event_bus,
+            state.engine.agent_registry(),
             &state.engine.model_routes(),
-            request.surface,
+            surface,
             Some(actor),
         )
         .await
@@ -302,12 +323,14 @@ async fn set_default_route(
     headers: HeaderMap,
     Json(request): Json<SetDefaultRequest>,
 ) -> Result<Response, ApiError> {
+    let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
     gated_edit(&state, &headers, &request.reason, |actor| async {
         chat_ladder::set_default_intelligence_rung(
             &state.pool,
             &state.engine.event_bus,
+            state.engine.agent_registry(),
             &state.engine.model_routes(),
-            request.surface,
+            surface,
             &request.intelligence_rung,
             actor,
         )
@@ -331,12 +354,14 @@ async fn set_intelligence_rungs_route(
     headers: HeaderMap,
     Json(request): Json<SetIntelligenceRungsRequest>,
 ) -> Result<Response, ApiError> {
+    let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
     gated_edit(&state, &headers, &request.reason, |actor| async {
         chat_ladder::set_intelligence_rungs(
             &state.pool,
             &state.engine.event_bus,
+            state.engine.agent_registry(),
             &state.engine.model_routes(),
-            request.surface,
+            surface,
             &request.intelligence_rungs,
             Some(actor),
         )
@@ -359,12 +384,14 @@ async fn remove_model_route(
     headers: HeaderMap,
     Json(request): Json<RemoveModelRequest>,
 ) -> Result<Response, ApiError> {
+    let surface = validate_surface(state.engine.agent_registry(), request.surface)?;
     gated_edit(&state, &headers, &request.reason, |actor| async {
         chat_ladder::remove_model_from_ladder(
             &state.pool,
             &state.engine.event_bus,
+            state.engine.agent_registry(),
             &state.engine.model_routes(),
-            request.surface,
+            surface,
             &request.model,
             Some(actor),
         )

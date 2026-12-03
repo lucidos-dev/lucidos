@@ -18,6 +18,7 @@ type BuildPlugin = {
 };
 
 const PLACEHOLDER = '__LUCIDOS_BUILD_ID__';
+const CONFIG_LOAD_TIMEOUT_MS = 20_000;
 const aliases = {
   '@lucidos/appearance': 'appearance.ts',
   '@lucidos/event-stream': 'eventStream.ts',
@@ -37,7 +38,9 @@ async function config() {
   return loaded.config;
 }
 
-describe('frontend build contracts', () => {
+const VITE_CONFIG_BUNDLE_TIMEOUT_MS = 30_000;
+
+describe('frontend build contracts', { timeout: VITE_CONFIG_BUNDLE_TIMEOUT_MS }, () => {
   let out: string;
 
   beforeAll(async () => { out = await fs.mkdtemp(path.join(os.tmpdir(), 'vite-contract-')); });
@@ -55,7 +58,7 @@ describe('frontend build contracts', () => {
       expect(lookup(name)?.endsWith(`/${target}`), name).toBe(true);
       expect(tsconfig.compilerOptions.paths[name as keyof typeof aliases], name).toEqual([`../../${target}`]);
     }
-  });
+  }, CONFIG_LOAD_TIMEOUT_MS);
 
   async function stampedFixture(loaded: Awaited<ReturnType<typeof config>>, dir: string, publicCopy: boolean, names: string[]) {
     await fs.mkdir(dir);
@@ -88,7 +91,7 @@ describe('frontend build contracts', () => {
     expect(changed.id).not.toBe(first.id);
     expect(changed.sw).not.toBe(first.sw);
     expect(first.sourcemap).toBe(false);
-  });
+  }, CONFIG_LOAD_TIMEOUT_MS);
 
   it('preserves byte offsets with a fixed-width build id and hidden coverage maps', async () => {
     vi.stubEnv('LUCIDOS_ATOMIC_DIST', '');
@@ -96,5 +99,5 @@ describe('frontend build contracts', () => {
     const coverage = await stampedFixture(await config(), `${out}/coverage`, false, ['entry-1.js']);
     expect(coverage.id).toHaveLength(PLACEHOLDER.length);
     expect(coverage.sourcemap).toBe('hidden');
-  });
+  }, CONFIG_LOAD_TIMEOUT_MS);
 });

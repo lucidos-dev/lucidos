@@ -9,13 +9,14 @@ use axum::{
     response::Response,
 };
 
+use super::dispatch::send_upstream;
 use super::RouteState;
 use super::{authorize, record_orphan, refusal, streamed, Refusal, Report, UsageReader, UPSTREAM};
-use crate::llm::coding_agent_models::pi_model_options;
 use crate::llm::model_registry::{route_on, ModelRegistry};
 use crate::llm::vertex_auth::{self, TokenCache};
 use crate::llm::vertex_defaults as vertex;
 use crate::llm::ProviderKind;
+use crate::models::pi_model_options;
 
 /// The methods pi calls on a Vertex model: its stream, and one whole answer.
 const METHODS: [&str; 2] = ["streamGenerateContent", vertex::GENERATE_CONTENT];
@@ -81,27 +82,15 @@ pub(super) async fn forward(
     token: &str,
     body: Bytes,
 ) -> Result<reqwest::Response, Refusal> {
-    client
-        .post(url)
-        .bearer_auth(token)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| {
-            crate::log_legacy!("[Pi] the model route could not reach Vertex: {}", e);
-            if e.is_timeout() && !e.is_connect() {
-                refusal(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Vertex did not answer this call in time",
-                )
-            } else {
-                refusal(
-                    StatusCode::BAD_GATEWAY,
-                    "Lucidos could not reach Vertex for this call",
-                )
-            }
-        })
+    send_upstream(
+        ProviderKind::Vertex,
+        client
+            .post(url)
+            .bearer_auth(token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body),
+    )
+    .await
 }
 
 pub(super) async fn access_token(cache: &TokenCache) -> Result<String, Refusal> {

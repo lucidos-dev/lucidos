@@ -4,11 +4,17 @@ import { render } from 'preact';
 import { act } from 'preact/test-utils';
 
 let mockPiUsable = true;
+let mockPiKnown = true;
+const mockUsePiUsable = vi.fn((_enabled?: boolean) => ({
+  usable: mockPiUsable,
+  known: mockPiKnown,
+  recheck: mockRecheckPi,
+}));
 const mockRecheckPi = vi.fn();
 const mockSelectAgent = vi.fn();
 
 vi.mock('../usePiUsable', () => ({
-  usePiUsable: () => ({ usable: mockPiUsable, recheck: mockRecheckPi }),
+  usePiUsable: (enabled?: boolean) => mockUsePiUsable(enabled),
 }));
 
 vi.mock('../../../store/actions/compose', async () => {
@@ -28,6 +34,8 @@ let host: HTMLDivElement;
 
 beforeEach(() => {
   mockPiUsable = true;
+  mockPiKnown = true;
+  mockUsePiUsable.mockClear();
   mockRecheckPi.mockReset();
   mockSelectAgent.mockReset();
   repositories.value = { status: 'loaded', data: [] };
@@ -41,6 +49,7 @@ afterEach(() => {
   render(null, host);
   host.remove();
   clearComposeSelection(THREAD);
+  vi.useRealTimers();
 });
 
 describe('ComposeDestinationRow coding-agent pills', () => {
@@ -91,6 +100,77 @@ describe('ComposeDestinationRow coding-agent pills', () => {
     expect(pills[2].getAttribute('aria-pressed')).toBe('true');
   });
 
+  it('keeps the Pi pill at its normal label while install status is still loading', async () => {
+    mockPiUsable = false;
+    mockPiKnown = false;
+    patchComposeSelection(THREAD, { codingAgent: 'pi' });
+
+    await act(() => {
+      render(<ComposeDestinationRow threadId={THREAD} toggleMode="claude_code" fading={false} />, host);
+    });
+
+    const pills = [...host.querySelectorAll<HTMLButtonElement>('.compose-coding-agent-pills button.coding-agent-pill')];
+    expect(pills.map(p => p.textContent?.trim())).toEqual(['Claude Code', 'Codex', 'Pi']);
+    expect(pills[2].disabled).toBe(false);
+    expect(pills[2].getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('prefetches Pi usability while on Lucidos Agent so switching to coding does not blink', async () => {
+    await act(() => {
+      render(<ComposeDestinationRow threadId={THREAD} toggleMode="lucidos" fading={false} />, host);
+    });
+
+    expect(mockUsePiUsable).toHaveBeenCalledWith(true);
+  });
+
+  it('animates the coding-agent pills in on arrival and lingers with leaving on exit', async () => {
+    vi.useFakeTimers();
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    const origCaf = window.cancelAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    }) as typeof window.requestAnimationFrame;
+    window.cancelAnimationFrame = (() => {}) as typeof window.cancelAnimationFrame;
+
+    try {
+      await act(() => {
+        render(<ComposeDestinationRow threadId={THREAD} toggleMode="lucidos" fading={false} />, host);
+      });
+      expect(host.querySelector('.compose-coding-agent-pills')).toBeNull();
+
+      await act(() => {
+        render(<ComposeDestinationRow threadId={THREAD} toggleMode="claude_code" fading={false} />, host);
+      });
+      const arrived = host.querySelector('.compose-coding-agent-pills');
+      expect(arrived).not.toBeNull();
+      expect(arrived?.classList.contains('entering')).toBe(true);
+
+      await act(() => {
+        while (rafCallbacks.length) rafCallbacks.shift()!(0);
+      });
+      expect(host.querySelector('.compose-coding-agent-pills')?.classList.contains('entering')).toBe(false);
+
+      await act(() => {
+        render(<ComposeDestinationRow threadId={THREAD} toggleMode="lucidos" fading={false} />, host);
+      });
+      const leaving = host.querySelector('.compose-coding-agent-pills');
+      expect(leaving).not.toBeNull();
+      expect(leaving?.classList.contains('leaving')).toBe(true);
+      expect(leaving?.getAttribute('aria-hidden')).toBe('true');
+      expect(leaving?.hasAttribute('inert')).toBe(true);
+
+      await act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(host.querySelector('.compose-coding-agent-pills')).toBeNull();
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCaf;
+    }
+  });
+
   it('rechecks Pi usability when opening the destination picker on a coding target', async () => {
     await act(() => {
       render(<ComposeDestinationRow threadId={THREAD} toggleMode="claude_code" fading={false} />, host);
@@ -102,5 +182,19 @@ describe('ComposeDestinationRow coding-agent pills', () => {
       trigger!.click();
     });
     expect(mockRecheckPi).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels mousedown on coding-agent pills so the prompt focus ring does not blink on tap or click', async () => {
+    await act(() => {
+      render(<ComposeDestinationRow threadId={THREAD} toggleMode="claude_code" fading={false} />, host);
+    });
+
+    const pills = [...host.querySelectorAll<HTMLButtonElement>('.compose-coding-agent-pills button.coding-agent-pill')];
+    expect(pills.length).toBeGreaterThan(0);
+    for (const pill of pills) {
+      const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      pill.dispatchEvent(down);
+      expect(down.defaultPrevented).toBe(true);
+    }
   });
 });

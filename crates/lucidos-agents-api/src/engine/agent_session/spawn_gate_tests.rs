@@ -557,7 +557,7 @@ async fn seed_coding_turn(bus: &EventBus, origin: MessageOrigin) -> (Uuid, Uuid)
             thread_id,
             event,
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })

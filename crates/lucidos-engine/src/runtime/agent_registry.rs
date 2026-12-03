@@ -20,10 +20,8 @@ use crate::engine::types::{CcCommandsInfo, ChatImage};
 use crate::llm::coding_agent_models::CcMenuOption;
 use lucidos_core::runtime::{AgentCapabilities, AgentCatalogEntry, AgentId, NotesVisibility};
 
-use super::agent_backend::{AgentBackend, CodingAgentContext};
 use super::agent_driver::{
     first_canonical_tool, merge_protected_path_markers, CanonicalTool, CodingAgentDriver,
-    LegacyCodingAgentDriver,
 };
 use super::agent_runtime::{AccountPin, CodingAgent, SessionCopyAsk, SessionCopyReply, SpawnArgs};
 use super::agent_sandbox::SandboxedCommand;
@@ -36,13 +34,15 @@ pub struct AgentRegistry {
     drivers: Vec<Arc<dyn CodingAgentDriver>>,
     by_id: HashMap<AgentId, usize>,
     legacy_default: AgentId,
+    merged_pref_specs: Vec<&'static PrefSpec>,
 }
 
 impl AgentRegistry {
     /// Construct a validated registry.
     ///
-    /// Rejects empty driver lists, duplicate [`AgentId`] registrations, and a
-    /// `legacy_default` that is not present in `drivers`.
+    /// Rejects empty driver lists, duplicate [`AgentId`] entries, and an
+    /// unregistered `legacy_default`. Also rejects any driver preference key
+    /// that collides with the core catalog or another driver.
     pub fn new(
         drivers: Vec<Arc<dyn CodingAgentDriver>>,
         legacy_default: AgentId,
@@ -66,56 +66,17 @@ impl AgentRegistry {
                 legacy_default.as_str()
             ));
         }
+        let extra_specs: Vec<&'static PrefSpec> = drivers
+            .iter()
+            .flat_map(|driver| driver.pref_specs())
+            .collect();
+        let merged_pref_specs = crate::core::preference_catalog::merge_catalog(&extra_specs)?;
         Ok(Self {
             drivers,
             by_id,
             legacy_default,
+            merged_pref_specs,
         })
-    }
-
-    /// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-    /// ("CodingAgent enum-to-AgentRegistry migration bridge").
-    /// Populates the registry from an [`AgentBackend`] using the three legacy
-    /// [`CodingAgent`] variants in canonical order.
-    pub fn from_backend(backend: &Arc<dyn AgentBackend>, ctx: &CodingAgentContext) -> Self {
-        Self::with_drivers_and_legacy_backend(Vec::new(), backend, ctx)
-    }
-
-    /// Assemble a registry that prefers extracted [`CodingAgentDriver`]
-    /// implementations in `extracted` and fills any remaining built-in
-    /// [`CodingAgent::ALL`] slots from the legacy [`AgentBackend`] in
-    /// canonical order.
-    pub fn with_drivers_and_legacy_backend(
-        extracted: Vec<Arc<dyn CodingAgentDriver>>,
-        backend: &Arc<dyn AgentBackend>,
-        ctx: &CodingAgentContext,
-    ) -> Self {
-        let mut by_id: HashMap<AgentId, Arc<dyn CodingAgentDriver>> = extracted
-            .into_iter()
-            .map(|driver| (driver.id().clone(), driver))
-            .collect();
-        let mut drivers = Vec::with_capacity(CodingAgent::ALL.len().max(by_id.len()));
-        for agent in CodingAgent::ALL {
-            let id = agent.agent_id();
-            if let Some(driver) = by_id.remove(&id) {
-                driver.attach_workspace(ctx);
-                drivers.push(driver);
-            } else {
-                let runtime = backend.coding_agent(agent, ctx);
-                drivers.push(Arc::new(LegacyCodingAgentDriver::new(
-                    agent,
-                    Arc::clone(backend),
-                    runtime,
-                )) as Arc<dyn CodingAgentDriver>);
-            }
-        }
-        drivers.extend(
-            by_id
-                .into_values()
-                .inspect(|driver| driver.attach_workspace(ctx)),
-        );
-        Self::new(drivers, CodingAgent::LEGACY_DEFAULT.agent_id())
-            .expect("CodingAgent::ALL is non-empty, unique, and contains LEGACY_DEFAULT")
     }
 
     pub fn get(&self, id: &AgentId) -> Option<&Arc<dyn CodingAgentDriver>> {
@@ -126,9 +87,7 @@ impl AgentRegistry {
         self.by_id.get(id).map(|&idx| &self.drivers[idx])
     }
 
-    /// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-    /// ("CodingAgent enum-to-AgentRegistry migration bridge").
-    pub fn get_legacy(&self, agent: CodingAgent) -> Option<&Arc<dyn CodingAgentDriver>> {
+    pub fn get_agent(&self, agent: CodingAgent) -> Option<&Arc<dyn CodingAgentDriver>> {
         self.get_by_str(agent.as_str())
     }
 
@@ -148,6 +107,24 @@ impl AgentRegistry {
         self.drivers.iter()
     }
 
+    pub fn drivers(&self) -> &[Arc<dyn CodingAgentDriver>] {
+        &self.drivers
+    }
+
+    pub async fn installed_coding_agent_ids(
+        &self,
+        pool: &PgPool,
+        routes: &super::intelligence_ladder::ModelRoutes,
+    ) -> Vec<AgentId> {
+        let mut installed = Vec::new();
+        for driver in &self.drivers {
+            if driver.installed_and_usable(pool, routes).await {
+                installed.push(driver.id().clone());
+            }
+        }
+        installed
+    }
+
     pub async fn installed_coding_agents(
         &self,
         pool: &PgPool,
@@ -155,13 +132,24 @@ impl AgentRegistry {
     ) -> Vec<CodingAgent> {
         let mut installed = Vec::new();
         for agent in CodingAgent::ALL {
-            if let Some(driver) = self.get_legacy(agent) {
+            if let Some(driver) = self.get_agent(agent) {
                 if driver.installed_and_usable(pool, routes).await {
                     installed.push(agent);
                 }
             }
         }
         installed
+    }
+
+    pub fn registered_coding_agents(&self) -> Vec<CodingAgent> {
+        self.drivers
+            .iter()
+            .filter_map(|driver| CodingAgent::from_agent_id(driver.id()))
+            .collect()
+    }
+
+    pub fn default_coding_agent(&self) -> CodingAgent {
+        CodingAgent::from_agent_id(&self.legacy_default).unwrap_or(CodingAgent::ClaudeCode)
     }
 
     pub fn ids(&self) -> impl Iterator<Item = &AgentId> {
@@ -198,6 +186,17 @@ impl AgentRegistry {
         }
     }
 
+    pub fn parse_stored_agent(&self, value: Option<&str>) -> Result<CodingAgent, String> {
+        let id = self.parse_stored(value)?;
+        CodingAgent::from_agent_id(&id)
+            .ok_or_else(|| format!("Unknown coding agent: {:?}", id.as_str()))
+    }
+
+    pub fn parse_agent(&self, value: &str) -> Option<CodingAgent> {
+        let driver = self.get_by_str(value)?;
+        CodingAgent::from_agent_id(driver.id())
+    }
+
     /// True if `branch` starts with any registered driver's legacy branch
     /// prefix (for example `"claude-code/"`).
     pub fn is_legacy_branch(&self, branch: &str) -> bool {
@@ -217,10 +216,33 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// Merge all agent-contributed preference specs into the core preference
-    /// catalog.
-    pub fn merged_pref_specs(&self) -> Result<Vec<&'static PrefSpec>, String> {
-        crate::core::preference_catalog::merge_catalog(&self.pref_specs())
+    /// The core preference catalog merged with every registered driver's
+    /// preference specs. Validated once at registry construction.
+    pub fn merged_pref_specs(&self) -> &[&'static PrefSpec] {
+        &self.merged_pref_specs
+    }
+
+    /// Registered coding-agent wire ids in registration order.
+    pub fn registered_id_strs(&self) -> Vec<&str> {
+        self.drivers.iter().map(|d| d.id().as_str()).collect()
+    }
+
+    /// Agent-contributed preference keys that apps must never write (binary
+    /// path overrides and permission modes).
+    pub fn app_refused_pref_keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        for driver in &self.drivers {
+            let binary_key = driver.binary_path_pref_key();
+            if !binary_key.is_empty() {
+                keys.push(binary_key);
+            }
+            if let Some(perm_key) = driver.permission_mode_pref_key() {
+                if !perm_key.is_empty() {
+                    keys.push(perm_key);
+                }
+            }
+        }
+        keys
     }
 
     /// Collect static catalog descriptors for every registered agent in
@@ -322,6 +344,24 @@ impl AgentRegistry {
             .unwrap_or_else(|| Arc::from([]))
     }
 
+    pub fn surface_display_name(
+        &self,
+        surface: &crate::llm::intelligence_rungs::LadderSurface,
+    ) -> String {
+        match surface.coding_agent_id() {
+            None => "Lucidos Agent".to_string(),
+            Some(id) => self
+                .get(id)
+                .map(|d| d.display_name().to_string())
+                .unwrap_or_else(|| id.as_str().to_string()),
+        }
+    }
+
+    pub fn effort_vocabulary(&self, id: &AgentId) -> &'static [&'static str] {
+        self.get(id)
+            .map_or(&[], |driver| driver.effort_vocabulary())
+    }
+
     pub fn effort_options(&self, id: &AgentId) -> &'static [CcMenuOption] {
         self.get(id).map_or(&[], |driver| driver.effort_options())
     }
@@ -330,11 +370,38 @@ impl AgentRegistry {
         self.get(id).map(|driver| driver.command_definitions())
     }
 
+    pub fn validate_model(
+        &self,
+        id: &AgentId,
+        model: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let driver = self
+            .get(id)
+            .ok_or_else(|| format!("Unknown coding agent: {:?}", id.as_str()))?;
+        driver.validate_model(model)
+    }
+
     pub fn validate_model_id(&self, id: &AgentId, value: &str) -> Result<(), String> {
         let driver = self
             .get(id)
             .ok_or_else(|| format!("Unknown coding agent: {:?}", id.as_str()))?;
         driver.validate_model_id(value)
+    }
+
+    pub fn context_window(&self, id: &AgentId, model: &str) -> Option<usize> {
+        self.get(id).and_then(|driver| driver.context_window(model))
+    }
+
+    pub fn resolve_session_defaults(
+        &self,
+        id: &AgentId,
+        env: &[(String, String)],
+        config_dir: Option<&Path>,
+        project_dir: &Path,
+    ) -> (Option<String>, Option<String>) {
+        self.get(id)
+            .map(|driver| driver.resolve_session_defaults(env, config_dir, project_dir))
+            .unwrap_or((None, None))
     }
 
     pub fn validate_effort(
@@ -573,28 +640,129 @@ impl AgentRegistry {
         }
     }
 
-    /// Lightweight registry matching the built-in drivers' capabilities for
-    /// unit tests that do not construct a full `AgentBackend`.
+    /// Lightweight registry of stub drivers matching the built-in drivers'
+    /// capabilities for unit tests that do not wire the leaf driver crates.
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_builtin() -> Self {
-        use crate::runtime::agent_driver::{LegacyCodingAgentDriver, StubAgentDriver};
-        let drivers: Vec<Arc<dyn CodingAgentDriver>> = CodingAgent::ALL
-            .into_iter()
-            .map(|agent| {
-                Arc::new(
-                    StubAgentDriver::new(agent.as_str())
-                        .with_capabilities(LegacyCodingAgentDriver::legacy_capabilities(agent))
-                        .with_legacy_branch_prefixes(
-                            LegacyCodingAgentDriver::legacy_branch_prefixes_for(agent),
-                        )
-                        .with_spawn_effort_in_force(
-                            LegacyCodingAgentDriver::legacy_uses_spawn_effort_in_force(agent),
-                        ),
-                ) as Arc<dyn CodingAgentDriver>
-            })
-            .collect();
+        use crate::runtime::agent_driver::{
+            canonicalize_standard_file_tool, StubAgentDriver, FILE_TOOL_NO_BROAD,
+        };
+        use lucidos_core::runtime::{
+            McpSignInTrigger, PermissionModel, SignInKind, SkillInvocation,
+        };
+        let drivers: Vec<Arc<dyn CodingAgentDriver>> = vec![
+            Arc::new(
+                StubAgentDriver::new(CodingAgent::ClaudeCode.as_str())
+                    .with_capabilities(AgentCapabilities {
+                        sign_in_kind: SignInKind::CliLogin,
+                        mcp_sign_in_trigger: McpSignInTrigger::OnToolCall,
+                        supports_side_questions: true,
+                        supports_session_copy: true,
+                        supports_cache_keep_alive: true,
+                        supports_plan_gate: true,
+                        supports_account_pin: true,
+                        supports_model_discovery: true,
+                        supports_managed_install: false,
+                        supports_mid_turn_queueing: true,
+                        permission_model: PermissionModel::HookAndFlags,
+                        skill_invocation: SkillInvocation::Slash,
+                    })
+                    .with_legacy_branch_prefixes(&["claude-code/"])
+                    .with_protected_path_markers(&[".claude/", ".claude-state/"])
+                    .with_spawn_effort_in_force(true)
+                    .with_tool_canonicalizer(|raw| match raw {
+                        "Bash" => CanonicalTool::Command {
+                            persisted_name: "Bash",
+                            auto_allow_safe_without_opt_in: false,
+                        },
+                        _ => canonicalize_standard_file_tool(raw),
+                    })
+                    .with_broad_grant_policy(|tool| !FILE_TOOL_NO_BROAD.contains(&tool)),
+            ),
+            Arc::new(
+                StubAgentDriver::new(CodingAgent::Codex.as_str())
+                    .with_capabilities(AgentCapabilities {
+                        sign_in_kind: SignInKind::CliLogin,
+                        mcp_sign_in_trigger: McpSignInTrigger::OnStatusReport,
+                        supports_side_questions: true,
+                        supports_session_copy: false,
+                        supports_cache_keep_alive: false,
+                        supports_plan_gate: true,
+                        supports_account_pin: false,
+                        supports_model_discovery: false,
+                        supports_managed_install: false,
+                        supports_mid_turn_queueing: false,
+                        permission_model: PermissionModel::SandboxApproval,
+                        skill_invocation: SkillInvocation::Slash,
+                    })
+                    .with_tool_canonicalizer(|raw| match raw {
+                        "command_execution" => CanonicalTool::Command {
+                            persisted_name: "Bash",
+                            auto_allow_safe_without_opt_in: true,
+                        },
+                        "file_change" => CanonicalTool::MultiFilePatch,
+                        _ => CanonicalTool::Other,
+                    })
+                    .with_broad_grant_policy(|tool| {
+                        !FILE_TOOL_NO_BROAD.contains(&tool) && tool != "file_change"
+                    }),
+            ),
+            Arc::new(
+                StubAgentDriver::new(CodingAgent::Pi.as_str())
+                    .with_capabilities(AgentCapabilities {
+                        sign_in_kind: SignInKind::None,
+                        mcp_sign_in_trigger: McpSignInTrigger::None,
+                        supports_side_questions: true,
+                        supports_session_copy: false,
+                        supports_cache_keep_alive: false,
+                        supports_plan_gate: true,
+                        supports_account_pin: false,
+                        supports_model_discovery: false,
+                        supports_managed_install: true,
+                        supports_mid_turn_queueing: true,
+                        permission_model: PermissionModel::GateExtension,
+                        skill_invocation: SkillInvocation::SkillPrefix,
+                    })
+                    .with_protected_path_markers(&[".pi/"])
+                    .with_tool_canonicalizer(|raw| match raw {
+                        "command_execution" => CanonicalTool::Command {
+                            persisted_name: "Bash",
+                            auto_allow_safe_without_opt_in: true,
+                        },
+                        _ => canonicalize_standard_file_tool(raw),
+                    })
+                    .with_broad_grant_policy(|tool| !FILE_TOOL_NO_BROAD.contains(&tool)),
+            ),
+        ];
         Self::new(drivers, CodingAgent::LEGACY_DEFAULT.agent_id())
             .expect("built-in test registry must be valid")
+    }
+}
+
+impl crate::core::draft_submission::CodingSelectionValidator for AgentRegistry {
+    fn validate_model(
+        &self,
+        agent: &AgentId,
+        model: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        AgentRegistry::validate_model(self, agent, model)
+    }
+
+    fn validate_effort(
+        &self,
+        agent: &AgentId,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        AgentRegistry::validate_effort(self, agent, model, effort)
+    }
+
+    fn parse_stored_backend(&self, value: Option<&str>) -> Result<CodingAgent, String> {
+        self.parse_stored_agent(value)
+    }
+
+    fn parse_backend(&self, value: &str) -> Option<CodingAgent> {
+        self.parse_agent(value)
     }
 }
 
@@ -680,57 +848,6 @@ mod tests {
         assert!(registry.is_legacy_branch("alpha-legacy/fix-1"));
         assert!(!registry.is_legacy_branch("beta-legacy/fix-1"));
         assert_eq!(registry.mutating_gate_exempt_routes(), vec!["/alpha/call"]);
-    }
-
-    #[test]
-    fn legacy_capabilities_match_each_existing_agent_contract() {
-        let cc = LegacyCodingAgentDriver::legacy_capabilities(CodingAgent::ClaudeCode);
-        assert_eq!(cc.sign_in_kind, SignInKind::CliLogin);
-        assert_eq!(cc.mcp_sign_in_trigger, McpSignInTrigger::OnToolCall);
-        assert!(cc.supports_side_questions);
-        assert!(cc.supports_session_copy);
-        assert!(cc.supports_cache_keep_alive);
-        assert!(cc.supports_plan_gate);
-        assert!(cc.supports_account_pin);
-        assert!(cc.supports_model_discovery);
-        assert!(!cc.supports_managed_install);
-        assert_eq!(cc.permission_model, PermissionModel::HookAndFlags);
-        assert_eq!(
-            cc.skill_invocation,
-            lucidos_core::runtime::SkillInvocation::Slash
-        );
-
-        let codex = LegacyCodingAgentDriver::legacy_capabilities(CodingAgent::Codex);
-        assert_eq!(codex.sign_in_kind, SignInKind::CliLogin);
-        assert_eq!(codex.mcp_sign_in_trigger, McpSignInTrigger::OnStatusReport);
-        assert!(codex.supports_side_questions);
-        assert!(!codex.supports_session_copy);
-        assert!(!codex.supports_cache_keep_alive);
-        assert!(codex.supports_plan_gate);
-        assert!(!codex.supports_account_pin);
-        assert!(!codex.supports_model_discovery);
-        assert!(!codex.supports_managed_install);
-        assert_eq!(codex.permission_model, PermissionModel::SandboxApproval);
-        assert_eq!(
-            codex.skill_invocation,
-            lucidos_core::runtime::SkillInvocation::Slash
-        );
-
-        let pi = LegacyCodingAgentDriver::legacy_capabilities(CodingAgent::Pi);
-        assert_eq!(pi.sign_in_kind, SignInKind::None);
-        assert_eq!(pi.mcp_sign_in_trigger, McpSignInTrigger::None);
-        assert!(pi.supports_side_questions);
-        assert!(!pi.supports_session_copy);
-        assert!(!pi.supports_cache_keep_alive);
-        assert!(pi.supports_plan_gate);
-        assert!(!pi.supports_account_pin);
-        assert!(!pi.supports_model_discovery);
-        assert!(pi.supports_managed_install);
-        assert_eq!(pi.permission_model, PermissionModel::GateExtension);
-        assert_eq!(
-            pi.skill_invocation,
-            lucidos_core::runtime::SkillInvocation::SkillPrefix
-        );
     }
 
     #[test]
@@ -833,6 +950,90 @@ mod tests {
                 &TrustedHeads::NONE,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn new_rejects_driver_with_colliding_preference_key() {
+        use crate::core::preference_catalog::{
+            PrefAccess, PrefDefault, PrefScope, PrefSideEffect, PrefValue,
+        };
+
+        static COLLIDING: PrefSpec = PrefSpec {
+            key: crate::core::prefs::CODING_AGENT_DEFAULT.key(),
+            label: "Duplicate",
+            access: PrefAccess::Agent,
+            scope: PrefScope::Global,
+            value: PrefValue::Text,
+            default: PrefDefault::Unset("none"),
+            description: "Collides with core catalog.",
+            side_effect: PrefSideEffect::None,
+        };
+
+        let alpha = AgentId::new("alpha-agent").unwrap();
+        let err = AgentRegistry::new(
+            vec![Arc::new(
+                StubAgentDriver::new("alpha-agent").with_pref_specs(vec![&COLLIDING]),
+            )],
+            alpha,
+        )
+        .err()
+        .expect("colliding pref key must fail registry construction");
+        assert!(
+            err.contains(crate::core::prefs::CODING_AGENT_DEFAULT.key()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn builtin_capabilities_report_mid_turn_queueing() {
+        let registry = AgentRegistry::test_builtin();
+        assert!(
+            registry
+                .capabilities(&CodingAgent::ClaudeCode.agent_id())
+                .unwrap()
+                .supports_mid_turn_queueing
+        );
+        assert!(
+            registry
+                .capabilities(&CodingAgent::Pi.agent_id())
+                .unwrap()
+                .supports_mid_turn_queueing
+        );
+        assert!(
+            !registry
+                .capabilities(&CodingAgent::Codex.agent_id())
+                .unwrap()
+                .supports_mid_turn_queueing
+        );
+    }
+
+    #[test]
+    fn parse_agent_and_stored_helpers_round_trip_registered_agents() {
+        let registry = AgentRegistry::test_builtin();
+        assert_eq!(
+            registry.parse_agent("claude-code"),
+            Some(CodingAgent::ClaudeCode)
+        );
+        assert_eq!(registry.parse_agent("claude_code"), None);
+        assert_eq!(registry.parse_agent("codex"), Some(CodingAgent::Codex));
+        assert_eq!(registry.parse_agent("pi"), Some(CodingAgent::Pi));
+        assert_eq!(registry.parse_agent("unknown"), None);
+
+        assert_eq!(
+            registry.parse_stored_agent(None),
+            Ok(CodingAgent::ClaudeCode)
+        );
+        assert_eq!(
+            registry.parse_stored_agent(Some("codex")),
+            Ok(CodingAgent::Codex)
+        );
+        assert!(registry.parse_stored_agent(Some("unknown")).is_err());
+
+        assert_eq!(registry.default_coding_agent(), CodingAgent::ClaudeCode);
+        assert_eq!(
+            registry.registered_coding_agents(),
+            vec![CodingAgent::ClaudeCode, CodingAgent::Codex, CodingAgent::Pi]
         );
     }
 }

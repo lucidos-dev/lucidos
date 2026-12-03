@@ -104,7 +104,7 @@ Any descendant in the *thread* tree (transitive): a *child thread* or a grandchi
 <!--gloss-sub-thread-end-->
 
 ### Thread
-A single conversation: a stream of events sharing one `aggregate_id`. Every chat reply, trigger run, and *coding-agent thread* run is a thread. Its persisted `source` is `chat` / `trigger` / `claude_code` (*channel* identifiers; see dev glossary). User-facing and API source filters call the coding-agent bucket `coding-agent` and accept legacy `claude_code`.
+A single conversation: a stream of events sharing one `aggregate_id`. Every chat reply, trigger run, and *coding-agent thread* run is a thread. Its persisted `source` is `chat`, `trigger`, or `coding_agent`. The coding-agent wire channel is `claude_code`. User-facing and API source filters call the coding-agent bucket `coding-agent` and accept legacy `claude_code`.
 
 A thread has a compose state (`composing` / `active` / `discarded`; at runtime running / idled / failed). Its archive flag (`inbox` / `archived`) is orthogonal: an archived thread keeps `state='active'` and only flips `archive_state`. A thread may spawn other threads.
 

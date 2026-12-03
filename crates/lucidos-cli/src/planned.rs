@@ -149,10 +149,12 @@ pub(crate) fn card_shape(reading: crate::successor::ContextReading, flags: &str)
         return floor();
     };
     let paying = pays || past_ceiling;
-    let other = ladder
+    let others: Vec<&str> = ladder
         .other_backend_ladders
         .iter()
-        .find(|l| !l.intelligence_rungs.is_empty());
+        .filter(|l| !l.intelligence_rungs.is_empty())
+        .map(|l| l.surface.as_str())
+        .collect();
     let lead = if past_ceiling {
         "This session is past its context ceiling: recommend a fresh session whatever the estimate says."
     } else if pays {
@@ -173,7 +175,19 @@ pub(crate) fn card_shape(reading: crate::successor::ContextReading, flags: &str)
     let size = input_tokens
         .map(|n| format!("Context: {}k tokens. ", n / 1000))
         .unwrap_or_default();
-    let alternative = other.map(|l| format!(" X = `Implement in a fresh session: <rung> on {}`. {} Merge it into R when R names this backend. Choose its rung from the other ladder above.", l.surface, if plan { "Always offer X at plan approval." } else { "X is optional: offer it only when the user requests it or the flow's backend policy permits it, and it is relevant to the work." })).unwrap_or_default();
+    let alternative = if others.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " X = `Implement in a fresh session: <rung> on <backend>`, one per other readable backend: {}. {} Merge an X into R when R names its backend. Choose each X's rung from its backend's ladder above.",
+            others.join(", "),
+            if plan {
+                "Always offer X at plan approval. Only one X takes the X slot; any further X ranks after T. When not every X fits, keep the one the flow's backend policy prefers, else the first listed, and let a follow-up question choose among the rest."
+            } else {
+                "X is optional: offer it only when the user requests it or the flow's backend policy permits it, and it is relevant to the work."
+            }
+        )
+    };
     let question_flow = "Use your normal user question tool. Offer a short set of relevant choices, not every rung. You may ask multiple questions, such as backend first and rung next. Each question has at most four options. The following shapes are single-question examples, not an exhaustive questionnaire.";
     let choice_policy = if plan {
         PLAN_IMPLEMENTER_CHOICE
@@ -197,20 +211,20 @@ pub(crate) fn card_shape(reading: crate::successor::ContextReading, flags: &str)
             "R, X, T, A, P, F, with A first when R is absent",
         )
     };
-    let mut out = format!("{question_flow}\n\n{lead}{raise} {size}{runs}\n\n{}\n\n{choice_policy} {INTELLIGENCE_FIT}\n\nFor choices sharing a question: A = `{a_label}`.{} R = `{r_label}`; when R uses the other backend, name it in the label and merge X into R.{} F = a real fork, only if there is one.{} Fill slots in priority A, P, X, R, F, T, omitting ineligible options; display them in order {order}. When an option is recommended, it comes first and carries `(Recommended)`; never move the label to another option. A typed reply requests changes; do not spend a slot on it.",
+    let mut out = format!("{question_flow}\n\n{lead}{raise} {size}{runs}\n\n{}\n\n{choice_policy} {INTELLIGENCE_FIT}\n\nFor choices sharing a question: A = `{a_label}`.{} R = `{r_label}`; when R uses another backend, name it in the label and merge that backend's X into R.{} F = a real fork, only if there is one.{} Fill slots in priority A, P, X, R, F, T, omitting ineligible options; display them in order {order}. When an option is recommended, it comes first and carries `(Recommended)`; never move the label to another option. A typed reply requests changes; do not spend a slot on it.",
         ladder.render(), plan_only, alternative,
         if paying { " T = `Implement in a fresh session: <this thread's rung>`, only when it differs from R." } else { "" });
     if plan {
         out.push_str(" Always offer R at plan approval. Choose its rung by intelligence fit for the work left, whether lower, equal or higher. A higher pick takes only one or two rungs above this thread, never the top.");
         out.push_str("\nDefault option codes, with every readable backend:");
-        out.push_str(&card_examples(true, other.is_some(), true, paying));
+        out.push_str(&card_examples(true, !others.is_empty(), true, paying));
     } else {
         out.push_str("\nDefault option codes, keeping this thread's backend:");
         out.push_str(&card_examples(false, false, true, paying));
         if !paying {
             out.push_str(&card_examples(false, false, false, false));
         }
-        if other.is_some() {
+        if !others.is_empty() {
             out.push_str("\nOnly when the flow's backend policy or user request permits another backend, relevant alternatives may use these shapes:");
             out.push_str(&card_examples(false, true, true, paying));
             if !paying {
@@ -784,9 +798,29 @@ mod tests {
                     "A, R, X, P"
                 }));
                 assert!(!examples.contains("Only when the flow's backend policy"));
-                assert!(text.contains(&format!("on {alternative}")));
+                assert!(text.contains(&format!("one per other readable backend: {alternative}.")));
             }
         }
+    }
+
+    #[test]
+    fn plan_approval_offers_every_other_readable_backend() {
+        let mut own = ladder(Some(1));
+        for surface in ["codex", "pi"] {
+            let mut other = ladder(None);
+            other.surface = surface.into();
+            own.other_backend_ladders.push(other);
+        }
+        let mut unreadable = ladder(None);
+        unreadable.surface = "unrungged".into();
+        unreadable.intelligence_rungs.clear();
+        own.other_backend_ladders.push(unreadable);
+        let text = card_shape(reading(Some(false), Some(own)), FLAGS);
+        assert!(
+            text.contains("one per other readable backend: codex, pi."),
+            "{text}"
+        );
+        assert!(text.contains("let a follow-up question choose among the rest"));
     }
 
     #[test]

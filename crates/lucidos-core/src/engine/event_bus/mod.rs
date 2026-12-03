@@ -749,6 +749,13 @@ pub struct EventBus {
     /// The armed *event hooks* and the runner that asks them. See
     /// [`EventBus::ask_hooks`].
     hook_gate: std::sync::Arc<hook_gate::HookGate>,
+    /// Validator supplied by the engine's `AgentRegistry` to check saved-draft
+    /// coding selections against registered drivers.
+    coding_selection_validator: std::sync::Arc<
+        std::sync::RwLock<
+            Option<std::sync::Arc<dyn crate::core::draft_submission::CodingSelectionValidator>>,
+        >,
+    >,
 }
 
 /// A provisional runtime turn must exist before its queue row becomes visible.
@@ -815,9 +822,29 @@ impl EventBus {
                 append_tickets: AppendTickets::default(),
                 keep_alive_turns: Default::default(),
                 hook_gate: Default::default(),
+                coding_selection_validator: Default::default(),
             },
             parent_callback_rx,
         )
+    }
+
+    pub fn set_coding_selection_validator(
+        &self,
+        validator: std::sync::Arc<dyn crate::core::draft_submission::CodingSelectionValidator>,
+    ) {
+        *self
+            .coding_selection_validator
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(validator);
+    }
+
+    pub fn coding_selection_validator(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::core::draft_submission::CodingSelectionValidator>> {
+        self.coding_selection_validator
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Runtime ownership only: durable membership lives in the queue projection.

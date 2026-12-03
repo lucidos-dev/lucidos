@@ -1,58 +1,73 @@
+use std::sync::Arc;
+
 use serde::Serialize;
 
-use super::CodingAgent;
+use super::agent_registry::AgentRegistry;
+use crate::llm::coding_agent_models::{offered_row, CcMenuOption};
 use crate::llm::intelligence_rungs::{
     intelligence_rung_model_base, rung_estimates, EstimatedPair, IntelligenceRung, LadderSurface,
-    SurfacePair, CONTEXT_VARIANT,
+    SurfacePair, CHAT_EFFORTS, CONTEXT_VARIANT,
 };
 use crate::llm::model_preferences::parse_intelligence_ladder;
 use crate::llm::model_prices::{self, ModelPrice};
 use crate::llm::model_registry::{self, ModelRegistry};
+use lucidos_core::runtime::AgentId;
 
-pub(crate) fn drops_context_variant(agent: CodingAgent, pick: &str, current: &str) -> bool {
-    let Ok(surface) = LadderSurface::try_from(agent) else {
-        return false;
-    };
-    let runs_variant = |id: &str| model_run_by(agent, id).ends_with(CONTEXT_VARIANT);
+pub(crate) fn drops_context_variant(options: &[CcMenuOption], pick: &str, current: &str) -> bool {
+    let runs_variant = |id: &str| model_run_by_options(options, id).ends_with(CONTEXT_VARIANT);
     runs_variant(current)
         && !runs_variant(pick)
-        && canonical_model(surface, pick) == canonical_model(surface, current)
+        && canonical_model(options, pick) == canonical_model(options, current)
 }
 
-pub(crate) fn model_run_by(agent: CodingAgent, model: &str) -> String {
-    let options = super::coding_agent_model_options(agent);
-    crate::llm::coding_agent_models::offered_row(&options, model)
+pub(crate) fn model_run_by_options(options: &[CcMenuOption], model: &str) -> String {
+    offered_row(options, model)
         .map(|row| row.resolved_model.as_deref().unwrap_or(&row.value))
         .unwrap_or(model)
         .to_string()
 }
 
+pub(crate) fn model_run_by(registry: &AgentRegistry, agent_id: &AgentId, model: &str) -> String {
+    let options = registry.model_options(agent_id);
+    model_run_by_options(&options, model)
+}
+
 /// INVARIANT: Whether `a` and `b` run the same concrete model on `agent`, *context
 /// variant* included: the variant is part of the prompt cache's key.
-pub(crate) fn runs_same_model(agent: CodingAgent, a: &str, b: &str) -> bool {
-    let run =
-        |id: &str| crate::llm::intelligence_rungs::strip_version_pin(&model_run_by(agent, id));
+pub(crate) fn runs_same_model(
+    registry: &AgentRegistry,
+    agent_id: &AgentId,
+    a: &str,
+    b: &str,
+) -> bool {
+    let options = registry.model_options(agent_id);
+    let run = |id: &str| {
+        crate::llm::intelligence_rungs::strip_version_pin(&model_run_by_options(&options, id))
+    };
     run(a) == run(b)
 }
 
-fn canonical_model(surface: LadderSurface, model: &str) -> String {
-    match surface.coding_agent() {
-        Some(agent) => intelligence_rung_model_base(&model_run_by(agent, model)),
-        None => intelligence_rung_model_base(model),
+fn canonical_model(options: &[CcMenuOption], model: &str) -> String {
+    if options.is_empty() {
+        intelligence_rung_model_base(model)
+    } else {
+        intelligence_rung_model_base(&model_run_by_options(options, model))
     }
 }
 
 fn same_intelligence_rung(
-    surface: LadderSurface,
+    options: &[CcMenuOption],
     a: &IntelligenceRung,
     b: &IntelligenceRung,
 ) -> bool {
-    a.effort == b.effort && canonical_model(surface, &a.model) == canonical_model(surface, &b.model)
+    a.effort == b.effort && canonical_model(options, &a.model) == canonical_model(options, &b.model)
 }
 
-pub fn is_offered(agent: CodingAgent, model: &str, effort: &str) -> bool {
-    super::validate_coding_agent_model_id(agent, model).is_ok()
-        && super::validate_coding_agent_effort(agent, Some(model), Some(effort)).is_ok()
+pub fn is_offered(registry: &AgentRegistry, agent_id: &AgentId, model: &str, effort: &str) -> bool {
+    registry.validate_model_id(agent_id, model).is_ok()
+        && registry
+            .validate_effort(agent_id, Some(model), Some(effort))
+            .is_ok()
 }
 
 pub trait SurfaceOffer {
@@ -65,18 +80,30 @@ pub trait SurfaceOffer {
     fn joining_intelligence_rungs(&self) -> Vec<IntelligenceRung> {
         Vec::new()
     }
+    fn effort_vocabulary(&self) -> &'static [&'static str] {
+        CHAT_EFFORTS
+    }
+    fn model_options(&self) -> Arc<[CcMenuOption]> {
+        Arc::from([])
+    }
+    fn surface_display_name(&self) -> String {
+        "Lucidos Agent".to_string()
+    }
 }
 
-pub struct CodingAgentOffer(pub CodingAgent);
+pub struct CodingAgentOffer<'a> {
+    pub registry: &'a AgentRegistry,
+    pub agent_id: AgentId,
+}
 
-impl SurfaceOffer for CodingAgentOffer {
+impl SurfaceOffer for CodingAgentOffer<'_> {
     fn offers(&self, model: &str, effort: &str) -> bool {
-        is_offered(self.0, model, effort)
+        is_offered(self.registry, &self.agent_id, model, effort)
     }
 
     fn label(&self, model: &str) -> String {
-        let options = super::coding_agent_model_options(self.0);
-        crate::llm::coding_agent_models::offered_row(&options, model)
+        let options = self.registry.model_options(&self.agent_id);
+        offered_row(&options, model)
             .map(|row| row.label.clone())
             .unwrap_or_else(|| model.to_string())
     }
@@ -84,14 +111,30 @@ impl SurfaceOffer for CodingAgentOffer {
     fn is_free(&self, _model: &str) -> bool {
         false
     }
+
+    fn effort_vocabulary(&self) -> &'static [&'static str] {
+        self.registry.effort_vocabulary(&self.agent_id)
+    }
+
+    fn model_options(&self) -> Arc<[CcMenuOption]> {
+        self.registry.model_options(&self.agent_id)
+    }
+
+    fn surface_display_name(&self) -> String {
+        self.registry
+            .get(&self.agent_id)
+            .map(|d| d.display_name().to_string())
+            .unwrap_or_else(|| self.agent_id.as_str().to_string())
+    }
 }
 
 pub fn effective_ladder(
-    surface: LadderSurface,
+    surface: &LadderSurface,
+    efforts: &'static [&'static str],
     override_value: Option<&str>,
     offered: impl Fn(&str, &str) -> bool,
 ) -> Vec<IntelligenceRung> {
-    match parsed_override(surface, override_value) {
+    match parsed_override(efforts, override_value) {
         Some(pairs) => pairs
             .into_iter()
             .filter(|(model, effort)| offered(model, effort))
@@ -101,8 +144,12 @@ pub fn effective_ladder(
     }
 }
 
-fn parsed_override(surface: LadderSurface, value: Option<&str>) -> Option<Vec<(&str, &str)>> {
-    value.and_then(|v| parse_intelligence_ladder(v, surface.efforts()).ok())
+fn parsed_override<'a>(
+    efforts: &'static [&'static str],
+    value: Option<&'a str>,
+) -> Option<Vec<(&'a str, &'a str)>> {
+    let raw = value?;
+    parse_intelligence_ladder(raw, efforts).ok()
 }
 
 fn shipped_pair(pair: &SurfacePair) -> IntelligenceRung {
@@ -110,13 +157,17 @@ fn shipped_pair(pair: &SurfacePair) -> IntelligenceRung {
 }
 
 pub fn copied_from_chat(
-    target: LadderSurface,
+    target: &LadderSurface,
+    options: &[CcMenuOption],
     chat_on: &[IntelligenceRung],
     offered: impl Fn(&str, &str) -> bool,
 ) -> Vec<IntelligenceRung> {
     let mut kept: Vec<IntelligenceRung> = Vec::new();
     for pair in chat_on.iter().filter(|p| offered(&p.model, &p.effort)) {
-        if !kept.iter().any(|k| same_intelligence_rung(target, k, pair)) {
+        if !kept
+            .iter()
+            .any(|k| same_intelligence_rung(options, k, pair))
+        {
             kept.push(pair.clone());
         }
     }
@@ -124,11 +175,11 @@ pub fn copied_from_chat(
         target
             .shipped_pairs()
             .iter()
-            .position(|p| same_intelligence_rung(target, &shipped_pair(p), pair))
+            .position(|p| same_intelligence_rung(options, &shipped_pair(p), pair))
     };
     kept.sort_by_key(|pair| {
         (
-            intelligence_band(target, pair).unwrap_or(i32::MAX),
+            intelligence_band(target, options, pair).unwrap_or(i32::MAX),
             shipped_at(pair).unwrap_or(usize::MAX),
         )
     });
@@ -136,7 +187,7 @@ pub fn copied_from_chat(
 }
 
 pub(crate) fn shipped_on(
-    surface: LadderSurface,
+    surface: &LadderSurface,
     offered: impl Fn(&str, &str) -> bool,
 ) -> Vec<IntelligenceRung> {
     surface
@@ -151,7 +202,8 @@ pub(crate) fn shipped_on(
 }
 
 fn with_off_pairs(
-    surface: LadderSurface,
+    surface: &LadderSurface,
+    options: &[CcMenuOption],
     on: Vec<IntelligenceRung>,
     offered: impl Fn(&str, &str) -> bool,
 ) -> Vec<(IntelligenceRung, bool)> {
@@ -161,7 +213,7 @@ fn with_off_pairs(
         let pair = shipped_pair(shipped);
         match all
             .iter()
-            .position(|(p, _)| same_intelligence_rung(surface, p, &pair))
+            .position(|(p, _)| same_intelligence_rung(options, p, &pair))
         {
             Some(at) => cursor = at + 1,
             None if offered(&pair.model, &pair.effort) => {
@@ -175,35 +227,40 @@ fn with_off_pairs(
 }
 
 pub(super) fn estimate_for(
-    surface: LadderSurface,
+    options: &[CcMenuOption],
     pair: &IntelligenceRung,
 ) -> Option<&'static EstimatedPair> {
     rung_estimates().pairs.iter().find(|e| {
-        same_intelligence_rung(surface, &IntelligenceRung::new(&e.model, &e.effort), pair)
+        same_intelligence_rung(options, &IntelligenceRung::new(&e.model, &e.effort), pair)
     })
 }
 
-fn intelligence_band(surface: LadderSurface, pair: &IntelligenceRung) -> Option<i32> {
-    estimate_for(surface, pair).map(|e| surface.profile_band(e))
+fn intelligence_band(
+    surface: &LadderSurface,
+    options: &[CcMenuOption],
+    pair: &IntelligenceRung,
+) -> Option<i32> {
+    estimate_for(options, pair).map(|e| surface.profile_band(e))
 }
 
-pub fn climbs(surface: LadderSurface, on: &[IntelligenceRung]) -> bool {
+pub fn climbs(surface: &LadderSurface, options: &[CcMenuOption], on: &[IntelligenceRung]) -> bool {
     on.iter()
-        .filter_map(|pair| intelligence_band(surface, pair))
+        .filter_map(|pair| intelligence_band(surface, options, pair))
         .is_sorted()
 }
 
 pub fn sorted_by_intelligence(
-    surface: LadderSurface,
+    surface: &LadderSurface,
+    options: &[CcMenuOption],
     on: &[IntelligenceRung],
 ) -> Vec<IntelligenceRung> {
     let mut sorted = on.to_vec();
-    sorted.sort_by_key(|pair| intelligence_band(surface, pair).unwrap_or(i32::MAX));
+    sorted.sort_by_key(|pair| intelligence_band(surface, options, pair).unwrap_or(i32::MAX));
     sorted
 }
 
-pub(crate) fn is_estimated(surface: LadderSurface, pair: &IntelligenceRung) -> bool {
-    estimate_for(surface, pair).is_some()
+pub(crate) fn is_estimated(options: &[CcMenuOption], pair: &IntelligenceRung) -> bool {
+    estimate_for(options, pair).is_some()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -277,21 +334,21 @@ impl DefaultImplementer {
 }
 
 pub(crate) fn model_default_effort(
-    agent: CodingAgent,
-    registry: &ModelRegistry,
+    registry: &AgentRegistry,
+    agent_id: &AgentId,
+    model_registry: &ModelRegistry,
     model: &str,
-) -> Option<&'static str> {
-    match agent {
-        CodingAgent::ClaudeCode => model_registry::default_effort(
-            registry,
-            &crate::llm::intelligence_rungs::strip_version_pin(&model_run_by(agent, model)),
-        ),
-        CodingAgent::Pi => model_registry::default_effort(registry, model),
-        CodingAgent::Codex => super::codex::codex_model_options()
-            .iter()
-            .find(|row| row.value == model)
-            .and_then(|row| row.default_effort.as_deref()),
+) -> Option<String> {
+    let options = registry.model_options(agent_id);
+    if let Some(effort) = offered_row(&options, model).and_then(|row| row.default_effort.as_deref())
+    {
+        return Some(effort.to_string());
     }
+    model_registry::default_effort(
+        model_registry,
+        &crate::llm::intelligence_rungs::strip_version_pin(&model_run_by_options(&options, model)),
+    )
+    .map(str::to_string)
 }
 
 /// INVARIANT: Fill what a pick left out, after the thread's own memory had its say.
@@ -300,11 +357,12 @@ pub(crate) fn model_default_effort(
 /// picked effort. A model with no effort runs at its *default effort*
 /// (`model_default_effort`), unless the backend refuses that tier.
 pub fn fill_pick(
-    agent: CodingAgent,
+    registry: &AgentRegistry,
+    agent_id: &AgentId,
     model: Option<String>,
     effort: Option<String>,
     default: Option<&DefaultImplementer>,
-    default_effort: impl Fn(&str) -> Option<&'static str>,
+    default_effort: impl Fn(&str) -> Option<String>,
 ) -> (Option<String>, Option<String>) {
     match (model, effort) {
         (None, None) => (
@@ -313,11 +371,11 @@ pub fn fill_pick(
         ),
         (None, Some(effort)) => (default.map(|d| d.model.clone()), Some(effort)),
         (Some(model), None) => {
-            let effort = default_effort(&model)
-                .filter(|e| {
-                    super::validate_coding_agent_effort(agent, Some(&model), Some(e)).is_ok()
-                })
-                .map(str::to_string);
+            let effort = default_effort(&model).filter(|e| {
+                registry
+                    .validate_effort(agent_id, Some(&model), Some(e))
+                    .is_ok()
+            });
             (Some(model), effort)
         }
         picked => picked,
@@ -325,14 +383,25 @@ pub fn fill_pick(
 }
 
 pub fn fallback_effort(
-    agent: CodingAgent,
+    registry: &AgentRegistry,
+    agent_id: &AgentId,
     served: &str,
     default: Option<&DefaultImplementer>,
-    default_effort: impl Fn(&str) -> Option<&'static str>,
+    default_effort: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    match default.filter(|d| runs_same_model(agent, &d.model, served)) {
+    match default.filter(|d| runs_same_model(registry, agent_id, &d.model, served)) {
         Some(default) => default.effort.clone(),
-        None => fill_pick(agent, Some(served.to_string()), None, None, default_effort).1,
+        None => {
+            fill_pick(
+                registry,
+                agent_id,
+                Some(served.to_string()),
+                None,
+                None,
+                default_effort,
+            )
+            .1
+        }
     }
 }
 
@@ -364,7 +433,7 @@ pub struct OnIntelligenceRung {
 pub struct IntelligenceLadder {
     pub surface: LadderSurface,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub coding_agent: Option<CodingAgent>,
+    pub coding_agent: Option<AgentId>,
     pub source: String,
     pub estimated: String,
     pub customised: bool,
@@ -377,6 +446,10 @@ pub struct IntelligenceLadder {
     pub long_prompt_share: Option<LongPromptShare>,
     #[serde(rename = "rungs")]
     pub intelligence_rungs: Vec<ServedIntelligenceRung>,
+    #[serde(skip)]
+    pub(crate) model_options: Arc<[CcMenuOption]>,
+    #[serde(skip)]
+    pub(crate) display_name: String,
 }
 
 impl IntelligenceLadder {
@@ -407,7 +480,7 @@ impl IntelligenceLadder {
     pub fn position_of(&self, pick: &IntelligenceRung) -> Option<usize> {
         self.intelligence_rungs.iter().position(|r| {
             same_intelligence_rung(
-                self.surface,
+                &self.model_options,
                 &IntelligenceRung::new(&r.model, &r.effort),
                 pick,
             )
@@ -427,10 +500,10 @@ impl IntelligenceLadder {
     }
 
     pub fn lists_model(&self, model: &str) -> bool {
-        let model = canonical_model(self.surface, model);
+        let model = canonical_model(&self.model_options, model);
         self.intelligence_rungs
             .iter()
-            .any(|r| r.on && canonical_model(self.surface, &r.model) == model)
+            .any(|r| r.on && canonical_model(&self.model_options, &r.model) == model)
     }
 
     pub fn on_with(&self, pair: &IntelligenceRung) -> Option<Vec<IntelligenceRung>> {
@@ -446,10 +519,10 @@ impl IntelligenceLadder {
     }
 
     pub fn on_without_model(&self, model: &str) -> Vec<IntelligenceRung> {
-        let model = canonical_model(self.surface, model);
+        let model = canonical_model(&self.model_options, model);
         self.pairs()
             .into_iter()
-            .filter(|p| canonical_model(self.surface, &p.model) != model)
+            .filter(|p| canonical_model(&self.model_options, &p.model) != model)
             .collect()
     }
 
@@ -458,7 +531,7 @@ impl IntelligenceLadder {
         asked: &[IntelligenceRung],
         default_model: Option<&str>,
     ) -> Result<Vec<IntelligenceRung>, String> {
-        let ladder = format!("the {} intelligence ladder", self.surface.display_name());
+        let ladder = self.ladder_name();
         if asked.is_empty() {
             return Err(format!("Name at least one rung for {ladder}."));
         }
@@ -483,9 +556,9 @@ impl IntelligenceLadder {
                 ));
             }
         } else if let Some(model) = default_model {
-            let model = canonical_model(self.surface, model);
+            let model = canonical_model(&self.model_options, model);
             let runs_default = |&at: &usize| {
-                canonical_model(self.surface, &self.intelligence_rungs[at].model) == model
+                canonical_model(&self.model_options, &self.intelligence_rungs[at].model) == model
             };
             if !positions.iter().any(runs_default) {
                 return Err(format!(
@@ -528,7 +601,8 @@ impl IntelligenceLadder {
         default_model: Option<&str>,
     ) -> Result<(), String> {
         if default_model.is_some_and(|default| {
-            canonical_model(self.surface, default) == canonical_model(self.surface, model)
+            canonical_model(&self.model_options, default)
+                == canonical_model(&self.model_options, model)
         }) {
             return Err(format!(
                 "'{model}' runs the default rung of {}. Pick another default first.",
@@ -539,7 +613,7 @@ impl IntelligenceLadder {
     }
 
     fn ladder_name(&self) -> String {
-        format!("the {} intelligence ladder", self.surface.display_name())
+        format!("the {} intelligence ladder", self.display_name)
     }
 
     pub fn swap_suggestions(
@@ -548,9 +622,9 @@ impl IntelligenceLadder {
         also_refused: impl Fn(&str) -> bool,
     ) -> Vec<IntelligenceRung> {
         const PER_SIDE: usize = 2;
-        let refused_model = canonical_model(self.surface, &refused.model);
+        let refused_model = canonical_model(&self.model_options, &refused.model);
         let runs_refused = |intelligence_rung: &ServedIntelligenceRung| {
-            canonical_model(self.surface, &intelligence_rung.model) == refused_model
+            canonical_model(&self.model_options, &intelligence_rung.model) == refused_model
         };
         let at = self
             .position_of(refused)
@@ -596,7 +670,7 @@ impl IntelligenceLadder {
         }
         Err(format!(
             "{pick} is not a rung on the {} intelligence ladder. {}",
-            self.surface.display_name(),
+            self.display_name,
             self.intelligence_rung_list()
         ))
     }
@@ -604,14 +678,14 @@ impl IntelligenceLadder {
     pub fn check_runnable_pick(
         &self,
         pick: &IntelligenceRung,
-        refused: impl Fn(CodingAgent, &str) -> bool,
+        refused: impl Fn(&AgentId, &str) -> bool,
     ) -> Result<(), String> {
         self.check_pick(pick)?;
-        match self.coding_agent {
+        match &self.coding_agent {
             Some(agent) if refused(agent, &pick.model) => Err(format!(
                 "{} swapped {} for another model on this account, so no agent picks it \
                  until it serves again or the owner takes it off the ladder. {}",
-                self.surface.display_name(),
+                self.display_name,
                 pick.model,
                 self.intelligence_rung_list_where(|p| !refused(agent, &p.model))
             )),
@@ -689,10 +763,12 @@ pub fn assemble(
     reference: Option<IntelligenceRung>,
     long_prompt_share: Option<LongPromptShare>,
 ) -> IntelligenceLadder {
+    let options = offer.model_options();
+    let efforts = offer.effort_vocabulary();
     let share = long_prompt_share.map_or(0.0, |s| s.effective);
     let offered = |model: &str, effort: &str| offer.offers(model, effort);
     let reference = reference.and_then(|pair| {
-        estimate_for(surface, &pair).map(|e| ReferenceBands {
+        estimate_for(&options, &pair).map(|e| ReferenceBands {
             intelligence: surface.profile_band(e),
             cost_steps: list_cost_steps(e, share),
             time: e.time_band,
@@ -700,28 +776,28 @@ pub fn assemble(
         })
     });
     let available = |model: &str, effort: &str| offer.available(model, effort);
-    let mut defaults = shipped_on(surface, available);
+    let mut defaults = shipped_on(&surface, available);
     let available_default = default_intelligence_rung
         .as_ref()
         .filter(|p| available(&p.model, &p.effort));
     if let Some(pair) = available_default {
         if !defaults
             .iter()
-            .any(|p| same_intelligence_rung(surface, p, pair))
+            .any(|p| same_intelligence_rung(&options, p, pair))
         {
             defaults.push(pair.clone());
-            defaults = sorted_by_intelligence(surface, &defaults);
+            defaults = sorted_by_intelligence(&surface, &options, &defaults);
         }
     }
-    let on = if parsed_override(surface, override_value).is_some() {
-        let mut on = effective_ladder(surface, override_value, offered);
+    let on = if parsed_override(efforts, override_value).is_some() {
+        let mut on = effective_ladder(&surface, efforts, override_value, offered);
         if let Some(pair) = available_default
-            .filter(|pair| !on.iter().any(|p| same_intelligence_rung(surface, p, pair)))
+            .filter(|pair| !on.iter().any(|p| same_intelligence_rung(&options, p, pair)))
         {
-            let at = intelligence_band(surface, pair)
+            let at = intelligence_band(&surface, &options, pair)
                 .and_then(|rank| {
                     on.iter().position(|p| {
-                        intelligence_band(surface, p).is_some_and(|other| other > rank)
+                        intelligence_band(&surface, &options, p).is_some_and(|other| other > rank)
                     })
                 })
                 .unwrap_or(on.len());
@@ -731,13 +807,13 @@ pub fn assemble(
     } else {
         defaults.clone()
     };
-    let climbs = climbs(surface, &on);
-    let mut all = with_off_pairs(surface, on, offered);
+    let climbs = climbs(&surface, &options, &on);
+    let mut all = with_off_pairs(&surface, &options, on, offered);
     for pair in offer.joining_intelligence_rungs() {
-        let model = canonical_model(surface, &pair.model);
+        let model = canonical_model(&options, &pair.model);
         if !all
             .iter()
-            .any(|(p, _)| canonical_model(surface, &p.model) == model)
+            .any(|(p, _)| canonical_model(&options, &p.model) == model)
         {
             all.push((pair, false));
         }
@@ -745,7 +821,7 @@ pub fn assemble(
     let intelligence_rungs = all
         .into_iter()
         .map(|(pair, on)| {
-            let estimate = estimate_for(surface, &pair);
+            let estimate = estimate_for(&options, &pair);
             let bands = estimate.zip(reference.as_ref());
             let cost = if offer.is_free(&pair.model) {
                 Some(Band::included())
@@ -766,36 +842,42 @@ pub fn assemble(
                 time: bands.map(|(e, base)| Band::from_time_steps(e.time_band - base.time)),
                 is_default: default_intelligence_rung
                     .as_ref()
-                    .is_some_and(|d| same_intelligence_rung(surface, d, &pair)),
+                    .is_some_and(|d| same_intelligence_rung(&options, d, &pair)),
                 model: pair.model,
                 effort: pair.effort,
             }
         })
         .collect();
     let estimates = rung_estimates();
+    let coding_agent = surface.coding_agent_id().cloned();
     IntelligenceLadder {
         surface,
-        coding_agent: surface.coding_agent(),
+        coding_agent,
         source: estimates.source.clone(),
         estimated: estimates.estimated.clone(),
-        customised: parsed_override(surface, override_value).is_some(),
+        customised: parsed_override(efforts, override_value).is_some(),
         climbs,
         shipped_intelligence_rungs: defaults,
         default_intelligence_rung,
         reference: reference.map(|base| base.pair),
         long_prompt_share,
         intelligence_rungs,
+        model_options: options,
+        display_name: offer.surface_display_name(),
     }
 }
 
 pub(crate) const LONG_PROMPT_TOKENS: i64 = 100_000;
 
 pub(crate) fn other_coding_agents(
-    current: CodingAgent,
-    installed: impl Fn(CodingAgent) -> bool,
-) -> Vec<CodingAgent> {
-    CodingAgent::ALL
-        .into_iter()
-        .filter(|a| *a != current && installed(*a))
+    registry: &AgentRegistry,
+    current: &AgentId,
+    installed: impl Fn(&AgentId) -> bool,
+) -> Vec<AgentId> {
+    registry
+        .drivers()
+        .iter()
+        .map(|d| d.id().clone())
+        .filter(|id| id != current && installed(id))
         .collect()
 }

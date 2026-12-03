@@ -266,7 +266,7 @@ async fn usable_follows_live_routes_and_explicit_preference() {
     let binary = spec().layout.installed(tmp.path()).unwrap().unwrap().binary;
     crate::core::PreferenceStore::set_row_for_test(
         &pool,
-        crate::core::prefs::CODING_AGENT_PI_PATH.key(),
+        crate::prefs::CODING_AGENT_PI_PATH.key(),
         binary.to_str().unwrap(),
     )
     .await

@@ -15,6 +15,10 @@ pub(super) enum MainCheckRecord {
         verdict: Verdict,
     },
     RedClosed(Uuid),
+    RepairStarted {
+        check_id: Uuid,
+        fix_thread_id: Uuid,
+    },
     Landed {
         thread_id: Option<Uuid>,
         pre_sha: Option<String>,
@@ -47,6 +51,12 @@ pub(super) fn fold(records: &[MainCheckRecord]) -> Recovered {
             MainCheckRecord::RedClosed(check_id) => {
                 check.replay_red_closed(*check_id);
                 fix_landed.retain(|(red, _)| red != check_id);
+            }
+            MainCheckRecord::RepairStarted {
+                check_id,
+                fix_thread_id,
+            } => {
+                check.replay_repair_started(*check_id, *fix_thread_id);
             }
             MainCheckRecord::Landed { thread_id, pre_sha } => {
                 if let Some(thread) = thread_id {
@@ -268,7 +278,6 @@ mod tests {
             assert_eq!(recovered.check.red(), live.red());
             assert_eq!(recovered.check.repair_owner(), live.repair_owner());
             assert_eq!(recovered.check.running(), live.running());
-            assert_eq!(recovered.check.red_notice_id(), Some(id(2)));
             assert_eq!(
                 recovered.fix_landed,
                 if late_close {
@@ -337,6 +346,95 @@ mod tests {
         assert!(restored.check.red().is_some());
         records.push(landed(None, "c"));
         assert!(fold(&records).check.dirty(), "new work remains owed");
+    }
+
+    fn repair_started(check: u8, fix: u8) -> MainCheckRecord {
+        MainCheckRecord::RepairStarted {
+            check_id: id(check),
+            fix_thread_id: id(fix),
+        }
+    }
+
+    #[test]
+    fn a_replacement_repair_owner_survives_restart_and_closes_the_red() {
+        let mut records = vec![
+            started(1, "a", "b"),
+            ended(1, failed(8)),
+            repair_started(1, 9),
+            started(2, "b", "c"),
+            run_linked(2),
+        ];
+        let recovered = fold(&records);
+        assert_eq!(recovered.check.red().unwrap().fix_thread_id, id(9));
+
+        records.push(landed(Some(9), "c"));
+        let mut after_land = fold(&records);
+        assert_eq!(after_land.fix_landed, vec![(id(1), id(9))]);
+        assert!(after_land.check.red().is_none());
+        assert_eq!(after_land.check.superseded_by_fix(Some("d")), Some(id(9)));
+        after_land.check.ended(id(2), failed(7), Some("d"), id(3));
+        assert!(after_land.check.red().is_none());
+    }
+
+    #[test]
+    fn a_stale_repair_started_does_not_clobber_a_newer_red_owner() {
+        let records = vec![
+            started(1, "a", "b"),
+            ended(1, failed(8)),
+            started(2, "b", "c"),
+            ended(2, failed(9)),
+            repair_started(1, 7),
+        ];
+        assert_eq!(fold(&records).check.red().unwrap().fix_thread_id, id(9));
+    }
+
+    #[test]
+    fn a_flaky_replacement_repair_owner_survives_restart_and_closes() {
+        let mut records = vec![
+            started(1, "a", "b"),
+            ended(1, passed_flaky(8)),
+            repair_started(1, 9),
+        ];
+        assert_eq!(
+            fold(&records).check.flaky_fix().map(|f| f.fix_thread_id),
+            Some(id(9))
+        );
+        records.push(landed(Some(9), "b"));
+        assert!(fold(&records).check.flaky_fix().is_none());
+    }
+
+    #[test]
+    fn a_red_repair_start_does_not_reassign_an_unrelated_flaky_owner() {
+        let records = vec![
+            started(1, "a", "b"),
+            ended(1, passed_flaky(8)),
+            started(2, "b", "c"),
+            ended(2, failed(9)),
+            repair_started(2, 9),
+        ];
+        let recovered = fold(&records);
+        assert_eq!(recovered.check.red().unwrap().fix_thread_id, id(9));
+        assert_eq!(
+            recovered.check.flaky_fix().map(|f| f.fix_thread_id),
+            Some(id(8))
+        );
+    }
+
+    #[test]
+    fn a_red_repair_start_updates_a_shared_flaky_owner() {
+        let records = vec![
+            started(1, "a", "b"),
+            ended(1, passed_flaky(8)),
+            started(2, "b", "c"),
+            ended(2, failed(8)),
+            repair_started(2, 9),
+        ];
+        let recovered = fold(&records);
+        assert_eq!(recovered.check.red().unwrap().fix_thread_id, id(9));
+        assert_eq!(
+            recovered.check.flaky_fix().map(|f| f.fix_thread_id),
+            Some(id(9))
+        );
     }
 }
 

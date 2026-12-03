@@ -202,7 +202,7 @@ async fn put_compose_mode_toggle_updates_source() {
         .expect("PUT compose to claude_code failed");
     assert_eq!(
         fetch_source(&pool, id).await,
-        "claude_code",
+        "coding_agent",
         "toggling to CC must update source"
     );
 
@@ -232,7 +232,7 @@ async fn put_compose_text_only_preserves_source() {
         .send()
         .await
         .expect("POST failed");
-    assert_eq!(fetch_source(&pool, id).await, "claude_code");
+    assert_eq!(fetch_source(&pool, id).await, "coding_agent");
 
     client
         .put(compose_url(&id))
@@ -242,7 +242,7 @@ async fn put_compose_text_only_preserves_source() {
         .expect("PUT failed");
     assert_eq!(
         fetch_source(&pool, id).await,
-        "claude_code",
+        "coding_agent",
         "text-only PUT must not touch source"
     );
 }

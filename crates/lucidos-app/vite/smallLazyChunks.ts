@@ -44,7 +44,6 @@ const SHELL_MODULES = [
   '/src/components/chat/loadStrippedSections.ts',
   '/src/components/chat/missingBodyReason.ts',
   '/src/components/chat/rungControlParts.ts',
-  '/src/components/chat/rungLockedReason.ts',
   '/src/components/chat/rungRows.ts',
   '/src/components/chat/sectionTokens.ts',
   '/src/components/chat/toolCountBySource.ts',

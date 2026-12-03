@@ -1673,7 +1673,7 @@ test_the_fake_installs_only_on_a_runner_and_never_over_a_claude() {
     local shard="$SCRIPT_DIR/../e2e-github-shard.sh" home="$SANDBOX/runner-home" target rel fake rust want
     rel="$(bash -c 'source "$1"; printf %s "$FAKE_CLAUDE_CODE_HOME_PATH"' _ "$shard")"
     fake="$(bash -c 'source "$1"; printf %s "$FAKE_CLAUDE_CODE"' _ "$shard")"
-    rust="$SCRIPT_DIR/../../crates/lucidos-engine/src/runtime/mod.rs"
+    rust="$SCRIPT_DIR/../../crates/lucidos-agent-claude-code/src/models.rs"
     # The engine's first probe, the first home.join() in resolve_claude_binary.
     if [ "$(sed -n '/fn resolve_claude_binary(/,/^}/p' "$rust" | grep -o 'home\.join("[^"]*")' | head -1)" = "home.join(\"$rel\")" ]; then
         pass "the fake goes where resolve_claude_binary looks first"
@@ -1791,7 +1791,7 @@ test_the_build_job_stands_down_the_shared_host_guards() {
     done
     # shellcheck disable=SC2016 # the child bash expands its own arguments
     if env -u LUCIDOS_BUILD_MEMORY_GATE_PASSED_AT -u LUCIDOS_E2E_FREE_FLOOR_MIN_GB \
-        HOST_PRESSURE_LEVEL_OVERRIDE=1 HOST_AVAIL_GB_OVERRIDE=4.36 HOST_SWAP_USED_GB_OVERRIDE=0.01 \
+        HOST_PRESSURE_LEVEL_OVERRIDE=2 HOST_AVAIL_GB_OVERRIDE=4.36 HOST_SWAP_USED_GB_OVERRIDE=0.01 \
         HOST_COMPRESSOR_GB_OVERRIDE=1 HOST_PHYSMEM_GB_OVERRIDE=7 \
         bash -c 'source "$1"; stand_down_shared_host_guards; bash "$2" --once' _ "$shard" "$gate" >/dev/null 2>&1; then
         pass "the runner's reading passes the build gate"
@@ -2143,20 +2143,48 @@ test_the_apt_cache_key_names_the_runner_image_and_playwright() {
 }
 
 test_a_shard_installs_only_its_own_browser() {
-    echo "test: Chromium shards install the headless shell alone, and a WebKit shard WebKit alone"
-    local shard="$SCRIPT_DIR/../e2e-github-shard.sh" got
+    echo "test: Chromium shards install the headless shell alone, and a WebKit shard WebKit alone, both at the locked Playwright"
+    local shard="$SCRIPT_DIR/../e2e-github-shard.sh" got pw
+    pw="$(bash -c 'source "$1"; locked_playwright_version' _ "$shard")"
+    [ -n "$pw" ] || fail "no locked Playwright version"
     browsers_for() {
         bash -c 'source "$1"; e2e_warm_wait() { :; }; npx() { echo "$*"; }; warm_browsers "$2"' _ "$shard" "$1"
     }
     got="$(browsers_for chromium)"
-    if [ "$got" = "playwright install --only-shell chromium" ]; then pass "chromium: $got"; else fail "chromium installed '$got'"; fi
+    if [ "$got" = "--yes playwright@$pw install --only-shell chromium" ]; then pass "chromium: $got"; else fail "chromium installed '$got'"; fi
     got="$(browsers_for mobile)"
-    if [ "$got" = "playwright install --only-shell chromium" ]; then pass "mobile: $got"; else fail "mobile installed '$got'"; fi
+    if [ "$got" = "--yes playwright@$pw install --only-shell chromium" ]; then pass "mobile: $got"; else fail "mobile installed '$got'"; fi
     local project
     for project in $(e2e_webkit_projects); do
         got="$(browsers_for "$project")"
-        if [ "$got" = "playwright install webkit" ]; then pass "$project: $got"; else fail "$project installed '$got'"; fi
+        if [ "$got" = "--yes playwright@$pw install webkit" ]; then pass "$project: $got"; else fail "$project installed '$got'"; fi
     done
+}
+
+test_a_browser_install_refuses_an_unpinned_playwright() {
+    echo "test: a lockfile with no Playwright entry fails the install before npx runs"
+    local shard="$SCRIPT_DIR/../e2e-github-shard.sh" project got rc=0
+    project="$(mktemp -d)"
+    mkdir -p "$project/crates/lucidos-app"
+    printf '{"packages": {}}\n' >"$project/package-lock.json"
+    got="$(bash -c 'source "$1"; PROJECT_DIR="$2"; npx() { echo "npx ran: $*"; }; install_locked_browsers webkit' _ "$shard" "$project" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] && [[ "$got" != *"npx ran"* ]] && [[ "$got" == *"pins no Playwright version"* ]]; then
+        pass "refused: $got"
+    else
+        fail "exit $rc, output '$got'"
+    fi
+    rm -rf "$project"
+}
+
+test_the_macos_cache_seed_installs_the_locked_playwright() {
+    echo "test: the macOS cache seed installs WebKit at the locked Playwright"
+    local shard="$SCRIPT_DIR/../e2e-github-shard.sh" got
+    got="$(bash -c 'source "$1"; pinned_postgres_versions() { :; }; source() { :; }; stage_runtime_fetch_postgres() { :; }; warm_npm() { :; }; npx() { echo "$*"; }; cmd_seed_macos_cache /nowhere' _ "$shard")"
+    if [ "$got" = "--yes playwright@$(bash -c 'source "$1"; locked_playwright_version' _ "$shard") install webkit" ]; then
+        pass "seed: $got"
+    else
+        fail "seed installed '$got'"
+    fi
 }
 
 test_the_macos_cache_keys_name_the_pinned_builds() {
@@ -2264,6 +2292,8 @@ test_a_retried_apt_attempt_leaves_the_azure_mirror
 test_the_apt_cache_restores_and_stashes_debs
 test_the_apt_cache_key_names_the_runner_image_and_playwright
 test_a_shard_installs_only_its_own_browser
+test_a_browser_install_refuses_an_unpinned_playwright
+test_the_macos_cache_seed_installs_the_locked_playwright
 test_the_macos_cache_keys_name_the_pinned_builds
 
 echo ""

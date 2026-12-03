@@ -605,7 +605,7 @@ async fn propose_one_held_back_change(
         diff: String::new(),
     };
     let meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CODING_AGENT),
         ..EventMeta::NONE
     };
     let asked = match event_bus.ask_hooks(thread_id, &event, &meta).await {

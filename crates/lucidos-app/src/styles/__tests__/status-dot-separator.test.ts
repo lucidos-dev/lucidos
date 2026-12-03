@@ -17,7 +17,7 @@ const chatExchange: string = readFileSync(
 describe('a status glyph replaces the dot', () => {
   it('every glyph a status label can end in carries the marker class', () => {
     const glyphs = ['exchange-status-x', 'exchange-status-warning', 'exchange-status-continued',
-      'progress-dot-waiting', 'queued-message-edit', 'queued-message-remove'];
+      'progress-dot-waiting'];
     for (const glyph of glyphs) {
       const uses = chatExchange.match(new RegExp(`class(Name)?="[^"]*\\b${glyph}\\b[^"]*"`, 'g')) ?? [];
       expect(uses.length, `${glyph} is gone from ChatExchange`).toBeGreaterThan(0);

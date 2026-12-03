@@ -534,7 +534,7 @@ async fn read_settle_facts(
 /// A coding-agent thread also carries the Lucidos Agent's turns, for example
 /// in a voice call. Their replies carry no `claude_code` channel, and no idle
 /// follows them, so they must not read as an agent settle. Every agent session
-/// stamps that channel, Codex included.
+/// stamps that channel, regardless of backend.
 const AGENT_TURN_CLOSER_SQL: &str = "(event_type = 'CodingAgentIdled' \
      OR (event_type IN ('ResponseGenerated', 'ResponseCanceled', 'ResponseFailed', 'ResponseAborted') \
          AND payload->>'channel' = 'claude_code'))";
@@ -1200,7 +1200,7 @@ mod db_tests {
             thread_id,
             event,
             meta: crate::engine::thread_events::EventMeta {
-                channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
                 ..crate::engine::thread_events::EventMeta::NONE
             },
         })

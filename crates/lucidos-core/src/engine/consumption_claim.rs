@@ -342,13 +342,14 @@ pub async fn take_back_unconsumed(
             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_type = 'ThreadQueueDropped' \
                  AND e.payload->'data'->>'entry_id' = candidate.entry_id) \
             AND NOT EXISTS (SELECT 1 FROM thread_summaries t WHERE t.thread_id = candidate.thread_id \
-                 AND t.source = $2) \
+                 AND t.source IN ($2, $4)) \
             AND COALESCE(request->>'use_coding_agent', 'false') <> 'true' \
           ORDER BY sequence"
     ))
     .bind(thread_id)
     .bind(crate::engine::thread_lifecycle::CODING_AGENT_SOURCE)
     .bind(ThreadEvent::TERMINATOR_EVENT_TYPES)
+    .bind(crate::engine::thread_lifecycle::LEGACY_CODING_AGENT_SOURCE)
     .fetch_all(bus.pool()).await?;
 
     let mut report = TakeBackReport::default();

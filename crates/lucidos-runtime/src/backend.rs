@@ -1,17 +1,13 @@
 //! Concrete local subprocess implementation of `AgentBackend`, `PythonBackend`,
 //! and `BrowserBackend`.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use sqlx::PgPool;
 
-use crate::runtime::agent_backend::{
-    AgentBackend, BrowserBackend, CodingAgentContext, PythonBackend,
-};
-use crate::runtime::agent_runtime::{AgentBinaryStatus, AgentRuntime, CodingAgent, SpawnArgs};
+use crate::runtime::agent_backend::{AgentBackend, BrowserBackend, PythonBackend};
 use crate::runtime::agent_sandbox::Sandbox;
 use crate::runtime::browser::BrowserRuntime;
 use crate::runtime::python::PythonRuntime;
@@ -22,36 +18,6 @@ pub struct LocalAgentBackend;
 
 #[async_trait]
 impl AgentBackend for LocalAgentBackend {
-    fn coding_agent(&self, agent: CodingAgent, _ctx: &CodingAgentContext) -> Arc<dyn AgentRuntime> {
-        match agent {
-            CodingAgent::ClaudeCode => panic!(
-                "ClaudeCodeRuntime lives in lucidos-agent-claude-code; register ClaudeCodeDriver in AgentRegistry"
-            ),
-            CodingAgent::Codex => panic!(
-                "CodexRuntime lives in lucidos-agent-codex; register CodexDriver in AgentRegistry"
-            ),
-            CodingAgent::Pi => panic!(
-                "PiRuntime lives in lucidos-agent-pi; register PiDriver in AgentRegistry"
-            ),
-        }
-    }
-
-    async fn detect_agent_binary_with_version(
-        &self,
-        agent: CodingAgent,
-        override_path: Option<&str>,
-    ) -> AgentBinaryStatus {
-        lucidos_engine::runtime::detect_agent_binary_with_version(agent, override_path).await
-    }
-
-    fn profile_env(
-        &self,
-        agent: CodingAgent,
-        args: &SpawnArgs<'_>,
-    ) -> std::io::Result<Vec<(OsString, OsString)>> {
-        crate::runtime::agent_profile::profile_env(agent, args)
-    }
-
     fn new_python(&self, workspace_path: PathBuf) -> Result<Arc<dyn PythonBackend>, String> {
         PythonRuntime::new(workspace_path)
             .map(|runtime| Arc::new(runtime) as Arc<dyn PythonBackend>)

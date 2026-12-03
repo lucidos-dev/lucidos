@@ -40,7 +40,7 @@ async fn emit_abort(bus: &EventBus, thread_id: Uuid, cause: AbortCause, actor: M
 async fn a_wake_recovery_causes_waits_for_the_release_and_runs_once() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     bus.hold_parent_wakes();
@@ -75,7 +75,7 @@ async fn a_wake_recovery_causes_waits_for_the_release_and_runs_once() {
 async fn a_crash_cut_coding_agent_child_reports_interrupted() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_prior_response(&bus, child_id, "I'm waiting for chunks 48 to 52.").await;
 
@@ -200,7 +200,7 @@ async fn a_chat_child_continued_after_a_crash_reports_its_new_turn() {
 async fn a_coding_agent_child_cut_with_no_recovery_idle_still_reports() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     emit_abort(

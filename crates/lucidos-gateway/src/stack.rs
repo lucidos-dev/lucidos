@@ -1182,6 +1182,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_older_engine_keeps_its_picker_row_unsubscribed() {
+        let mut runtime = healthy_stack(Some(LastSuccessfulBackup {
+            at: None,
+            stale: true,
+            stale_at: None,
+            configured: false,
+        }));
+        runtime.last_unread = Some(3);
+        let dir = test_engine::scratch();
+        let (_listener, engine) = test_engine::bind(&dir);
+        let stack = std::sync::Arc::new(tokio::sync::Mutex::new(runtime));
+        let mut runtime = stack.lock().await;
+        runtime.keep_row_subscription(false, &stack, &engine, None);
+        assert!(!runtime.row_subscription.is_live());
+        assert_eq!(runtime.status().unread_count, None);
+        assert_eq!(runtime.status().last_successful_backup, None);
+    }
+
+    #[test]
+    fn listing_refreshes_backup_staleness_without_a_new_engine_event() {
+        let stale_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        let stack = healthy_stack(Some(LastSuccessfulBackup {
+            at: Some(stale_at - chrono::Duration::hours(1)),
+            stale: false,
+            stale_at: Some(stale_at),
+            configured: true,
+        }));
+        assert!(stack.status().last_successful_backup.unwrap().stale);
+        assert!(!stack.last_successful_backup.unwrap().stale);
+    }
+
     #[test]
     fn workspace_status_serializes_the_backup_line_when_known() {
         let at = chrono::DateTime::parse_from_rfc3339("2026-08-26T02:00:07Z")

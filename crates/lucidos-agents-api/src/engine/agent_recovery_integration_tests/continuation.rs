@@ -17,7 +17,7 @@ async fn continuation_requested_emission_produces_a_spawn_request() {
 
     let thread_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     crate::test_support::start_cc_session(&bus, thread_id, "claude-code/cont", None).await;
@@ -60,7 +60,7 @@ async fn synthetic_idled_with_engine_restart_interrupt_does_not_dispatch() {
 
     let thread_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     crate::test_support::start_cc_session(&bus, thread_id, "claude-code/int", None).await;
@@ -102,7 +102,7 @@ async fn continuation_retry_input_recaps_the_thread_before_the_continue_message(
     let (bus, _rx) = EventBus::new(pool.clone());
     let thread_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     crate::test_support::start_cc_session(&bus, thread_id, "claude-code/retry", None).await;
@@ -215,12 +215,13 @@ async fn seed_typed_answer(bus: &EventBus, thread_id: Uuid, question: &str, type
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -262,7 +263,7 @@ async fn seed_typed_answer(bus: &EventBus, thread_id: Uuid, question: &str, type
             hook_input: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -282,7 +283,7 @@ async fn seed_typed_answer(bus: &EventBus, thread_id: Uuid, question: &str, type
             },
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -466,7 +467,7 @@ async fn a_start_failure_leaves_its_message_owed_to_the_next_continue() {
     let (bus, _rx) = EventBus::new(pool.clone());
     let thread_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     crate::test_support::start_cc_session(&bus, thread_id, "claude-code/owed", None).await;
@@ -543,7 +544,7 @@ async fn seed_unread_engine_prompt_after_switch(
         thread_id,
         event: aborted(AbortCause::EngineShutdown),
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             actor: Some(MessageOrigin::Device {
                 device_id: "d1".into(),
             }),
@@ -731,7 +732,7 @@ async fn emit_cc(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) -> Uuid {
         thread_id,
         event,
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -773,7 +774,7 @@ async fn effort_pick_discards_the_first_prompt(bus: &EventBus, thread_id: Uuid) 
         None,
         None,
         EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
         "[test] ResponseCanceled",

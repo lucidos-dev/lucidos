@@ -32,6 +32,9 @@ from the newest `WakeExpected` whose event sequence is after the last turn
 start. See `system-knowhow/glossary/core-terms-10.md` § Thread liveness for the states and
 the evidence each reader sees.
 
+The coding-agent event channel remains `claude_code` on the wire. Thread
+summaries store `coding_agent` as their source and expose the existing channel.
+
 ## Parts
 
 This doc is split into parts so each one fits a coding agent's tool output. Load the part that covers what you need.

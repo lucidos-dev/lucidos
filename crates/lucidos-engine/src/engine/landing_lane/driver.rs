@@ -25,8 +25,8 @@ use super::landing::{
     find_landing_merge, publish_clean_pass, CleanPass, LandingInput, LandingMerge, LandingStep,
 };
 use super::lane_thread::{
-    lane_thread_closures, lane_thread_state, lane_thread_title, lane_turn_reason, LaneThreadEnd,
-    LANE_THREAD_CLOSED, LANE_THREAD_CLOSING_EVENT_TYPES,
+    lane_thread_closures, lane_thread_state, lane_thread_still_works, lane_thread_title,
+    lane_turn_reason, LaneThreadEnd, LANE_THREAD_CLOSED, LANE_THREAD_CLOSING_EVENT_TYPES,
 };
 use super::recovery::{batch_recovery, BatchFailure, BatchRecovery, LaneRecord, LaneRestore};
 use super::remote::{self, QueueNote};
@@ -81,6 +81,7 @@ pub(crate) enum LaneMsg {
         thread_id: Uuid,
         actor: Option<MessageOrigin>,
     },
+    ThreadSettleChanged(Option<Uuid>),
     Withdrawn(Uuid, UnqueueReason),
     ClaimReleased(Uuid),
     OriginAnswered,
@@ -135,6 +136,28 @@ struct LocalPassMember {
     claim: ApplyClaim,
 }
 
+/// INVARIANT: Only one batch resolves at a time. Remember all its announced heads,
+/// including heads it may return to after a reset.
+#[derive(Default)]
+struct AnnouncedUnhardened {
+    batch: Option<Uuid>,
+    heads: HashSet<String>,
+}
+
+impl AnnouncedUnhardened {
+    fn contains(&self, batch: Uuid, head: &str) -> bool {
+        self.batch == Some(batch) && self.heads.contains(head)
+    }
+
+    fn record(&mut self, batch: Uuid, head: String) {
+        if self.batch != Some(batch) {
+            self.batch = Some(batch);
+            self.heads.clear();
+        }
+        self.heads.insert(head);
+    }
+}
+
 struct Driver {
     setting: LandingSetting,
     engine: Arc<LucidosEngine>,
@@ -143,9 +166,14 @@ struct Driver {
     lane: Lane,
     actors: HashMap<Uuid, Option<MessageOrigin>>,
     held: HashMap<Uuid, PassMember>,
-    /// INVARIANT: The batch being landed: from its lane thread's clean finish until it
-    /// lands, fails, or goes back to its lane thread for a catch-up turn.
+    /// INVARIANT: The batch being landed: from its lane thread settling after a clean
+    /// finish until it lands, fails, or goes back to its lane thread.
     landing: Option<Uuid>,
+    /// INVARIANT: A resolving batch whose clean turn end deferred landing while the lane
+    /// thread awaited a child or event wait. Re-checked if a wait cancels or a child
+    /// settles without waking the lane thread.
+    deferred_landing: Option<(Uuid, Uuid)>,
+    announced_unhardened: AnnouncedUnhardened,
     waiting_for_origin: Option<String>,
     multiple_landers: bool,
     batch_waiting_for_origin: Option<(Uuid, Uuid)>,
@@ -269,6 +297,8 @@ impl LucidosEngine {
             actors: HashMap::new(),
             held: HashMap::new(),
             landing: None,
+            deferred_landing: None,
+            announced_unhardened: AnnouncedUnhardened::default(),
             waiting_for_origin: None,
             multiple_landers: false,
             batch_waiting_for_origin: None,
@@ -382,7 +412,12 @@ impl Driver {
                 if let Some(batch_id) = self.lane.batch_of_lane_thread(thread_id) {
                     self.end_from_outside(batch_id, LANE_THREAD_CLOSED, actor)
                         .await;
+                } else {
+                    self.recheck_deferred_landing(None).await;
                 }
+            }
+            LaneMsg::ThreadSettleChanged(thread_id) => {
+                self.recheck_deferred_landing(thread_id).await;
             }
             LaneMsg::Withdrawn(change_id, reason) => {
                 self.withdraw(change_id, reason, None).await;
@@ -838,7 +873,7 @@ impl Driver {
             return;
         }
         log_legacy!("[LandingLane] origin answered, trying the landing again");
-        self.land_batch_waiting_for_origin();
+        self.land_batch_waiting_for_origin().await;
         if self.lane.arrival_hold().is_some() {
             return;
         }
@@ -852,11 +887,10 @@ impl Driver {
         self.run_pass(members).await;
     }
 
-    fn land_batch_waiting_for_origin(&mut self) {
+    async fn land_batch_waiting_for_origin(&mut self) {
         if let Some((batch_id, thread_id)) = self.batch_waiting_for_origin.take() {
             if self.lane.resolving_batch(batch_id).is_some() {
-                self.landing = Some(batch_id);
-                self.land_when_free(batch_id, thread_id);
+                self.land_settled_thread(batch_id, thread_id).await;
             }
         }
     }
@@ -1066,7 +1100,7 @@ impl Driver {
             self.report_remote_landing(&publication.base, &publication.chain.tip)
                 .await;
         }
-        self.land_batch_waiting_for_origin();
+        self.land_batch_waiting_for_origin().await;
         let mut members: HashMap<Uuid, PassMember> = members
             .into_iter()
             .map(|m| (m.member.change_id, m))
@@ -1211,11 +1245,7 @@ impl Driver {
             return;
         }
         match end {
-            LaneThreadEnd::Completed => {
-                self.landing = Some(batch_id);
-                self.announce().await;
-                self.land_when_free(batch_id, thread_id);
-            }
+            LaneThreadEnd::Completed => self.land_settled_thread(batch_id, thread_id).await,
             LaneThreadEnd::Stopped => {
                 log_legacy!(
                     "[LandingLane] lane thread {} stopped; batch {} waits for its next turn",
@@ -1228,6 +1258,9 @@ impl Driver {
                 {
                     self.batch_waiting_for_origin = None;
                 }
+                if self.deferred_landing.is_some_and(|(id, _)| id == batch_id) {
+                    self.deferred_landing = None;
+                }
                 if self.landing == Some(batch_id) {
                     self.landing = None;
                 }
@@ -1235,6 +1268,45 @@ impl Driver {
             }
             LaneThreadEnd::Failed(reason) => self.fail_batch(batch_id, reason, None, None).await,
         }
+    }
+
+    async fn recheck_deferred_landing(&mut self, target_lane_thread: Option<Uuid>) {
+        let Some((batch_id, thread_id)) = self.deferred_landing else {
+            return;
+        };
+        if target_lane_thread.is_some_and(|t| t != thread_id) {
+            return;
+        }
+        if self.lane.resolving_batch(batch_id).is_none() {
+            self.deferred_landing = None;
+            return;
+        }
+        if self.landing.is_some() {
+            return;
+        }
+        self.land_settled_thread(batch_id, thread_id).await;
+    }
+
+    /// INVARIANT: A clean end only offers the batch for landing once the lane thread
+    /// settles. If a wake is owed, the next turn's end decides instead.
+    async fn land_settled_thread(&mut self, batch_id: Uuid, thread_id: Uuid) {
+        match lane_thread_still_works(self.engine.pool(), thread_id).await {
+            Ok(true) => {
+                self.deferred_landing = Some((batch_id, thread_id));
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => log_legacy!(
+                "[LandingLane] could not check whether lane thread {} settled: {}; trying to land batch {}",
+                thread_id,
+                e,
+                batch_id
+            ),
+        }
+        self.deferred_landing = None;
+        self.landing = Some(batch_id);
+        self.announce().await;
+        self.land_when_free(batch_id, thread_id);
     }
 
     /// INVARIANT: Wait out the lane thread's teardown, then land under its hold. A run
@@ -1334,7 +1406,7 @@ impl Driver {
         }
         drop(gate);
         match outcome {
-            Ok(IntegrationLanding::NeedsHardening { caught_up }) => {
+            Ok(IntegrationLanding::NeedsHardening { caught_up, head }) => {
                 drop(hold);
                 self.landing = None;
                 self.batch_waiting_for_origin = None;
@@ -1346,13 +1418,16 @@ impl Driver {
                         "Main advanced and merged cleanly into this integration branch. Run /harden on the updated head before finishing this landing.".into(),
                         None,
                     );
-                } else if let Err(e) = self.engine.create_notification(
-                    "Landing paused: hardening needed",
-                    "The landing thread finished without running full hardening on its latest commit, so Lucidos held off merging to main. Open the landing thread and run /harden to finish landing this batch.",
-                    None, Some(batch.lane_thread_id), None,
-                    crate::scheduler::notifications::Tap::Modal, None,
-                ).await {
-                    log_legacy!("[LandingLane] could not announce missing hardening: {}", e);
+                } else if !self.announced_unhardened.contains(batch_id, &head) {
+                    match self.engine.create_notification(
+                        "Landing paused: hardening needed",
+                        "The landing thread finished without running full hardening on its latest commit, so Lucidos held off merging to main. Open the landing thread and run /harden to finish landing this batch.",
+                        None, Some(batch.lane_thread_id), None,
+                        crate::scheduler::notifications::Tap::Modal, None,
+                    ).await {
+                        Ok(_) => self.announced_unhardened.record(batch_id, head),
+                        Err(e) => log_legacy!("[LandingLane] could not announce missing hardening: {}", e),
+                    }
                 }
             }
             Ok(IntegrationLanding::Landed { pre, post }) => {
@@ -1469,6 +1544,7 @@ impl Driver {
     ) {
         log_legacy!("[LandingLane] batch {} landed", batch.batch_id);
         self.landing = None;
+        self.deferred_landing = None;
         self.release_arrivals(batch.batch_id, LaneHoldRelease::BatchLanded)
             .await;
         self.engine
@@ -1595,6 +1671,7 @@ impl Driver {
             return;
         };
         self.landing = None;
+        self.deferred_landing = None;
         log_legacy!("[LandingLane] batch {} failed: {}", batch_id, reason);
         self.engine
             .event_bus
@@ -2114,8 +2191,8 @@ impl Driver {
             Ok(state) => match batch_recovery(state) {
                 BatchRecovery::OpenLaneThread => self.open_lane_thread(&batch),
                 BatchRecovery::Land => {
-                    self.landing = Some(batch_id);
-                    self.land_when_free(batch_id, batch.lane_thread_id);
+                    self.land_settled_thread(batch_id, batch.lane_thread_id)
+                        .await
                 }
                 BatchRecovery::AwaitLaneThread => log_legacy!(
                     "[LandingLane] batch {} waits for lane thread {}",
@@ -2431,7 +2508,13 @@ pub(super) fn lane_event_types() -> Vec<&'static str> {
     LANE_THREAD_CLOSING_EVENT_TYPES
         .iter()
         .copied()
-        .chain(["PreferencesChanged", "MainFollowed"])
+        .chain([
+            "PreferencesChanged",
+            "MainFollowed",
+            "EventWaitCanceled",
+            "ChildReportFiled",
+            "ThreadQueueDropped",
+        ])
         .collect()
 }
 
@@ -2451,6 +2534,20 @@ pub(super) async fn forward_lane_events(
         }
         if let BusEvent::System(SystemEvent::MainFollowed { repo, .. }) = &frame.typed {
             notify(LaneMsg::MainFollowed(repo.clone()));
+        }
+        if let BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::EventWaitCanceled { .. } | ThreadEvent::ChildReportFiled { .. },
+            ..
+        } = &frame.typed
+        {
+            notify(LaneMsg::ThreadSettleChanged(Some(*thread_id)));
+        }
+        if matches!(
+            &frame.typed,
+            BusEvent::System(SystemEvent::ThreadQueueDropped { .. })
+        ) {
+            notify(LaneMsg::ThreadSettleChanged(None));
         }
         for (thread_id, actor) in lane_thread_closures(&frame.typed) {
             notify(LaneMsg::ThreadClosed { thread_id, actor });
@@ -2673,4 +2770,19 @@ fn landing_input(m: &PassMember) -> LandingInput {
 
 fn queued(change_id: Uuid, thread_id: Option<Uuid>, message: &str) -> ApplyResult {
     ApplyResult::queued(change_id, thread_id, message)
+}
+
+#[cfg(test)]
+#[test]
+fn an_unhardened_landing_is_announced_once_per_batch_and_head() {
+    let mut announced = AnnouncedUnhardened::default();
+    let batch = Uuid::new_v4();
+    assert!(!announced.contains(batch, "a"));
+    announced.record(batch, "a".into());
+    assert!(announced.contains(batch, "a"));
+    assert!(!announced.contains(batch, "b"));
+    announced.record(batch, "b".into());
+    assert!(announced.contains(batch, "b"));
+    assert!(announced.contains(batch, "a"));
+    assert!(!announced.contains(Uuid::new_v4(), "b"));
 }

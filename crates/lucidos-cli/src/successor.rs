@@ -357,7 +357,11 @@ fn other_backend_text(body: &serde_json::Value, verdict: &AutomaticVerdict) -> S
         .into_iter()
         .flatten()
     {
-        let Some(backend @ ("codex" | "claude-code")) = entry["coding_agent"].as_str() else {
+        let Some(backend) = entry["coding_agent"]
+            .as_str()
+            .and_then(|id| <crate::CliCodingAgent as clap::ValueEnum>::from_str(id, false).ok())
+            .map(crate::CliCodingAgent::as_wire)
+        else {
             continue;
         };
         let Some(floor) = parse_offered_intelligence_rung(entry.get("floor_rung")) else {
@@ -1099,6 +1103,15 @@ mod tests {
             text.contains("only when the user, the plan or the approval pick named that backend")
         );
         assert!(other_backend_text(&body, &AutomaticVerdict::DoesNotPay).is_empty());
+        body["handoff"]["other_backends"] = serde_json::json!([
+            {"coding_agent":"pi", "floor_rung":{"model":"model-p","effort":"medium"}},
+            {"coding_agent":"unknown-agent", "floor_rung":{"model":"model-u","effort":"low"}}
+        ]);
+        let text = other_backend_text(&body, &verdict);
+        assert!(text.contains(
+            "Other backend pi: floor `--coding-agent pi --coding-agent-model model-p --reasoning-effort medium`."
+        ), "{text}");
+        assert!(!text.contains("unknown-agent"), "{text}");
         body["can_hand_off"] = false.into();
         assert!(other_backend_text(&body, &verdict).is_empty());
     }

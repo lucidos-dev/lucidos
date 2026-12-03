@@ -141,7 +141,9 @@ The background call that reads your spoken words against an open *permission req
 ### Coding-agent thread
 A *thread* driven by a *coding agent* (Claude Code, Codex or Pi) inside an isolated git worktree. Marked by `is_coding_agent = true` on `thread_summaries`. A `SessionStarted` opening an agent session sets it, as does another event on the `claude_code` channel. A *resume boundary* alone never does: `ContinuationStarted` fires on chat and trigger threads too.
 
-The persisted `source` is `"claude_code"` for every coding-agent thread (the historical, backend-agnostic channel name). Public source filters use `coding-agent`, accepting `claude_code` only as a legacy alias. The `coding_agent` column names the product (`'claude-code' | 'codex' | 'pi'`, NULL = legacy Claude Code row). The `coding_agent_kind` column names the worktree flavor (`'lucidos' | 'app' | 'external'`). It emits `CodingAgent*` events instead of chat `Response*` events. Three flavors:
+The persisted `source` for coding-agent threads is `coding_agent`. The wire channel remains `claude_code`. Public source filters use `coding-agent`, accepting `claude_code` only as a legacy alias.
+
+The `coding_agent` column names the product (`'claude-code' | 'codex' | 'pi'`, NULL = legacy Claude Code row). The `coding_agent_kind` column names the worktree flavor (`'lucidos' | 'app' | 'external'`). It emits `CodingAgent*` events instead of chat `Response*` events. Three flavors:
 
 - **Lucidos-internal coding-agent thread**: works on the Lucidos workspace repo itself. Produces *changes* surfaced via the Apply / Discard UI on completion.
 - **App coding-agent thread**: works on one app folder (`data/apps/<id>/`) via a sparse-checkout *worktree* of the workspace git. Produces *changes* with the same Apply / Discard UI; Apply does **not** restart the engine, and Lucidos's `/harden` does **not** run.

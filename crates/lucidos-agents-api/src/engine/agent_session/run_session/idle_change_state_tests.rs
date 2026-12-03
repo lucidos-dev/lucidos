@@ -54,7 +54,7 @@ async fn seed_thread(bus: &EventBus, thread_id: Uuid) {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

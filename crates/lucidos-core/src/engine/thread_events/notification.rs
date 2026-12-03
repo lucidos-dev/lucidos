@@ -96,7 +96,7 @@ pub struct NavigateUi {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     /// INVARIANT: The coding agent backend a `NewChat` draft preselects, as
-    /// `CodingAgent::as_str` spells it. A string, not the enum: the page
+    /// `AgentId::as_str` spells it. A string, not an enum: the page
     /// validates it, so an unknown value warns instead of failing the tap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coding_agent: Option<String>,

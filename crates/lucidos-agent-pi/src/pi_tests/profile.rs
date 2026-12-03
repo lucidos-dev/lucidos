@@ -6,14 +6,22 @@ struct Fixture {
     managed: tempfile::TempDir,
     workspace: tempfile::TempDir,
     thread_id: Uuid,
+    registry: ModelRegistry,
+    configured: Vec<ProviderKind>,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_registry(model_registry::empty(), ProviderKind::ALL.to_vec())
+    }
+
+    fn with_registry(registry: ModelRegistry, configured: Vec<ProviderKind>) -> Self {
         Self {
             managed: tempfile::tempdir().unwrap(),
             workspace: tempfile::tempdir().unwrap(),
             thread_id: Uuid::new_v4(),
+            registry,
+            configured,
         }
     }
 
@@ -28,9 +36,12 @@ impl Fixture {
             workspace: self.workspace.path(),
             thread_id: self.thread_id,
             copy,
+            state_dir_override: None,
             api_v1_origin: API_V1_ORIGIN,
             key,
             system_prompt,
+            model_registry: &self.registry,
+            configured_providers: &self.configured,
         })
         .unwrap()
     }
@@ -283,6 +294,7 @@ fn the_arguments_lock_pi_down_then_name_the_profile_and_the_model() {
             resume_session_id: None,
             skills_dir: None,
         },
+        read_only_review: false,
     });
     let text: Vec<String> = fresh
         .iter()
@@ -310,7 +322,7 @@ fn the_arguments_lock_pi_down_then_name_the_profile_and_the_model() {
         ]
     );
 
-    let effort = crate::llm::coding_agent_models::pi_effort_vocabulary()
+    let effort = crate::models::pi_effort_vocabulary()
         .first()
         .copied()
         .expect("Pi offers an effort");
@@ -323,6 +335,7 @@ fn the_arguments_lock_pi_down_then_name_the_profile_and_the_model() {
             resume_session_id: Some("session-a"),
             skills_dir: None,
         },
+        read_only_review: false,
     });
     let tail: Vec<String> = resumed[fresh.len() - 2..]
         .iter()
@@ -349,6 +362,7 @@ fn the_arguments_lock_pi_down_then_name_the_profile_and_the_model() {
             resume_session_id: None,
             skills_dir: Some(Path::new("/worktree/.claude/skills")),
         },
+        read_only_review: false,
     });
     let at = with_skills
         .iter()
@@ -377,6 +391,7 @@ fn a_copy_forks_the_session_file_with_every_tool_off_and_no_skills() {
         session: SessionArgs::Copy {
             source: Path::new("/sessions/1_session-a.jsonl"),
         },
+        read_only_review: false,
     });
     let tail: Vec<String> = copy[copy.len() - 3..]
         .iter()
@@ -462,7 +477,13 @@ fn no_provider_credential_variable_reaches_pi() {
         ("COPILOT_GITHUB_TOKEN", "ghu_inherited"),
         ("HOME", "/home/u"),
     ]);
-    let env = pi_env(session, &inherited, "[\"lucidos\",\"pi-gate\"]", "nonce-1");
+    let env = pi_env(
+        session,
+        &inherited,
+        "[\"lucidos\",\"pi-gate\"]",
+        "nonce-1",
+        false,
+    );
 
     for name in [
         "GOOGLE_API_KEY",
@@ -490,6 +511,9 @@ fn no_provider_credential_variable_reaches_pi() {
         Some("[\"lucidos\",\"pi-gate\"]")
     );
     assert_eq!(value_of(&env, GATE_NONCE_ENV), Some("nonce-1"));
+    assert!(env
+        .removed
+        .contains(&lucidos_pi_tools::READ_ONLY_REVIEW_ENV.into()));
 }
 
 #[test]
@@ -502,6 +526,7 @@ fn the_engine_route_is_never_sent_through_a_proxy() {
         &[],
         "gate",
         "nonce",
+        false,
     );
     assert_eq!(value_of(&bare, "NO_PROXY"), Some(LOOPBACK_HOST));
     assert_eq!(value_of(&bare, "no_proxy"), Some(LOOPBACK_HOST));
@@ -515,8 +540,223 @@ fn the_engine_route_is_never_sent_through_a_proxy() {
         &os(&[("NO_PROXY", "example.test")]),
         "gate",
         "nonce",
+        false,
     );
     let every_host = format!("example.test,internal.test,{LOOPBACK_HOST}");
     assert_eq!(value_of(&merged, "NO_PROXY"), Some(every_host.as_str()));
     assert_eq!(value_of(&merged, "no_proxy"), value_of(&merged, "NO_PROXY"));
+}
+
+#[test]
+fn read_only_review_restricts_pi_tools() {
+    let f = Fixture::new();
+    let profile = f.write("key", None);
+    let args = argv(&ArgvInputs {
+        profile: &profile,
+        wire_family: PiWireFamily::Vertex,
+        model: "gemini-4-neon",
+        reasoning_effort: Some("high"),
+        session: SessionArgs::Own {
+            resume_session_id: None,
+            skills_dir: None,
+        },
+        read_only_review: true,
+    });
+    let at = args
+        .iter()
+        .position(|a| a == "--tools")
+        .expect("read_only_review must pass --tools");
+    assert_eq!(
+        args[at + 1].to_string_lossy(),
+        format!("read,bash,{}", lucidos_pi_tools::SUBMIT_REVIEW_VERDICT_TOOL)
+    );
+
+    let review_env = pi_env(
+        PiEnv {
+            set: Vec::new(),
+            removed: Vec::new(),
+        },
+        &[],
+        "gate",
+        "nonce",
+        true,
+    );
+    assert_eq!(
+        value_of(&review_env, lucidos_pi_tools::READ_ONLY_REVIEW_ENV),
+        Some("1")
+    );
+
+    let copy_args = argv(&ArgvInputs {
+        profile: &profile,
+        wire_family: PiWireFamily::Vertex,
+        model: "gemini-4-neon",
+        reasoning_effort: Some("high"),
+        session: SessionArgs::Copy {
+            source: &f.workspace.path().join("session.jsonl"),
+        },
+        read_only_review: true,
+    });
+    assert!(
+        !copy_args.iter().any(|a| a == "--tools"),
+        "SessionArgs::Copy passes --no-tools and must not also pass --tools"
+    );
+}
+
+#[test]
+fn review_state_dir_override_keeps_sessions_and_scratch_in_private_dir() {
+    let f = Fixture::new();
+    let private = tempfile::tempdir().unwrap();
+    let profile = write_profile(&ProfileInputs {
+        managed_root: f.managed.path(),
+        workspace: f.workspace.path(),
+        thread_id: f.thread_id,
+        copy: None,
+        state_dir_override: Some(private.path()),
+        api_v1_origin: API_V1_ORIGIN,
+        key: "key",
+        system_prompt: None,
+        model_registry: &f.registry,
+        configured_providers: &f.configured,
+    })
+    .unwrap();
+    let canonical = private.path().canonicalize().unwrap();
+    assert_eq!(profile.state_dir, canonical);
+    assert_eq!(profile.session_dir, canonical.join("sessions"));
+    assert!(canonical.join("scratch/auth.json").exists());
+    assert!(!f.workspace.path().join(PI_SESSIONS_SUBPATH).exists());
+}
+
+#[test]
+fn custom_models_inherit_context_window_from_model_registry() {
+    use crate::llm::model_registry::{ModelRouting, RouteEntry};
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    let mut map = HashMap::new();
+    map.insert(
+        "gemini-4-neon".to_string(),
+        ModelRouting {
+            routes: vec![
+                RouteEntry {
+                    provider: ProviderKind::GitHubCopilot,
+                    wire_id: "gemini-4-neon".to_string(),
+                    context_window: Some(1_048_576),
+                },
+                RouteEntry {
+                    provider: ProviderKind::Vertex,
+                    wire_id: "gemini-4-neon".to_string(),
+                    context_window: Some(500_000),
+                },
+            ],
+            preferred: None,
+            vision: false,
+            default_effort: None,
+            successor: None,
+        },
+    );
+    let registry = Arc::new(RwLock::new(map));
+
+    let copilot_only = Fixture::with_registry(registry.clone(), vec![ProviderKind::GitHubCopilot]);
+    let profile = copilot_only.write("key-one", None);
+    let models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+    for provider in [
+        "lucidos-anthropic",
+        "lucidos-openai-responses",
+        "lucidos-openai-completions",
+    ] {
+        let list = models["providers"][provider]["models"].as_array().unwrap();
+        let entry = list
+            .iter()
+            .find(|m| m["id"] == "gemini-4-neon")
+            .expect("gemini-4-neon entry");
+        assert_eq!(
+            entry["contextWindow"], 1_048_576,
+            "{provider} must carry the configured route's real contextWindow"
+        );
+    }
+
+    let vertex_only = Fixture::with_registry(registry, vec![ProviderKind::Vertex]);
+    let profile = vertex_only.write("key-two", None);
+    let models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+    let list = models["providers"]["lucidos-openai-completions"]["models"]
+        .as_array()
+        .unwrap();
+    let entry = list
+        .iter()
+        .find(|m| m["id"] == "gemini-4-neon")
+        .expect("gemini-4-neon entry");
+    assert_eq!(entry["contextWindow"], 500_000);
+}
+
+#[tokio::test]
+async fn profile_models_json_carries_every_pi_models_real_context_window() {
+    let (pool, db_name) = lucidos_core::test_support::setup_test_db().await;
+    let registry = model_registry::empty();
+    model_registry::reload(&registry, &pool).await;
+
+    let f = Fixture::with_registry(registry.clone(), ProviderKind::ALL.to_vec());
+    let profile = f.write("key-db", None);
+    let models: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(profile.agent_dir.join("models.json")).unwrap(),
+    )
+    .unwrap();
+
+    for opt in pi_model_options().iter() {
+        let route = model_registry::resolve_route(&registry, &opt.value, None, |_| true)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "Pi menu model '{}' must exist in the seeded models table: {e:?}",
+                    opt.value
+                )
+            });
+        let expected = opt.context_window.unwrap_or_else(|| {
+            model_registry::context_window_for(&registry, &opt.value, None, |_| true)
+        });
+        assert!(
+            route.context_window.is_some() || expected > 200_000,
+            "Pi menu model '{}' has no declared context_window and falls back to {expected}",
+            opt.value
+        );
+        for provider in [
+            "lucidos-anthropic",
+            "lucidos-openai-responses",
+            "lucidos-openai-completions",
+        ] {
+            let list = models["providers"][provider]["models"].as_array().unwrap();
+            let entry = list
+                .iter()
+                .find(|m| m["id"] == opt.value)
+                .unwrap_or_else(|| panic!("missing {} in {provider}", opt.value));
+            assert_eq!(
+                entry["contextWindow"].as_u64(),
+                Some(expected as u64),
+                "{provider}/{} must match model_registry::context_window_for",
+                opt.value
+            );
+        }
+    }
+
+    let completions = models["providers"]["lucidos-openai-completions"]["models"]
+        .as_array()
+        .unwrap();
+    let window_of = |id: &str| {
+        completions.iter().find(|m| m["id"] == id).unwrap()["contextWindow"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(window_of("gemini-4-neon"), 1_048_576);
+    assert_eq!(window_of("claude-opus-5-5"), 1_000_000);
+    assert_eq!(window_of("gpt-6.2-sol"), 1_050_000);
+    assert_eq!(window_of("grok-4.6"), 500_000);
+    assert_eq!(window_of("laguna-s-2.1-free"), 256_000);
+    assert_eq!(window_of("z-ai/glm-5.2"), 1_048_576);
+
+    pool.close().await;
+    lucidos_core::test_support::teardown_test_db(&db_name).await;
 }

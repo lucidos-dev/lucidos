@@ -23,6 +23,17 @@ fn pick(model: Option<&str>, effort: Option<&str>) -> SwitchTarget {
     }
 }
 
+async fn switch_estimate(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+    subject: SwitchSubject,
+    current: (Option<String>, Option<String>),
+    target: &SwitchTarget,
+) -> Result<SwitchEstimate, sqlx::Error> {
+    let registry = crate::engine_test_support::test_coding_agent_registry();
+    super::switch_estimate(pool, &registry, thread_id, subject, current, target).await
+}
+
 async fn call(pool: &sqlx::PgPool, thread_id: Uuid, model: &str, tokens: u64, age_secs: i64) {
     call_at(pool, thread_id, model, None, tokens, age_secs).await;
 }

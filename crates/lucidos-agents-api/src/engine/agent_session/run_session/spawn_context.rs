@@ -29,6 +29,7 @@ pub(super) struct SpawnWorktreeContext {
     pub(super) branch_gone: bool,
     pub(super) worktree_created: bool,
     pub(super) branch_created: bool,
+    pub(super) review_range: Option<crate::engine::thread_events::ReviewRange>,
 }
 
 #[easy_ext::ext(SpawnContextExt)]
@@ -59,6 +60,8 @@ pub(crate) impl LucidosEngine {
         let mut branch_note: Option<String> = None;
         let mut branch_gone = false;
         let mut base_ref: Option<String> = None;
+        let review_range =
+            crate::core::store::review::thread_review_range(&self.pool, thread_id).await?;
         let (
             cwd,
             system_prompt,
@@ -118,6 +121,41 @@ pub(crate) impl LucidosEngine {
                 system_prompt,
                 merge.temp_branch.clone(),
                 Some(cwd),
+                false,
+                false,
+                false,
+            )
+        } else if let Some(ref range) = review_range {
+            let snapshot_path = crate::engine::review_snapshot::create_review_snapshot(
+                repo_root,
+                self.workspace_path(),
+                thread_id,
+                &range.head_sha,
+            )
+            .await?;
+            log_legacy!(
+                "[AgentSession] Created detached review snapshot at {} ({}..{})",
+                snapshot_path.display(),
+                &range.base_sha[..range.base_sha.len().min(12)],
+                &range.head_sha[..range.head_sha.len().min(12)],
+            );
+            let system_prompt = system_prompt_override.unwrap_or_else(|| {
+                format!(
+                    "You are running inside a read-only Lucidos review sub-thread.\n\
+                     Your working directory is a detached git snapshot at {head} (base {base}).\n\
+                     You MUST NOT edit files, run mutating commands, or ask the user questions.\n\
+                     Read the diff (`git -c core.quotePath=false diff --no-ext-diff --no-textconv --no-renames {base}...{head} --`) \
+                     and the relevant source files, then return ONLY the required JSON verdict object \
+                     listing every changed file in `changed_files`.",
+                    base = range.base_sha,
+                    head = range.head_sha,
+                )
+            });
+            (
+                snapshot_path.clone(),
+                system_prompt,
+                String::new(),
+                Some(snapshot_path),
                 false,
                 false,
                 false,
@@ -572,7 +610,7 @@ pub(crate) impl LucidosEngine {
                 branch_created,
             )
         };
-        if conflict_change.is_none() && lane_duty.is_none() {
+        if conflict_change.is_none() && lane_duty.is_none() && review_range.is_none() {
             if let Some(ref wt_path) = worktree_path {
                 if let Err(e) = install_coding_agent_diff_hook(repo_root, wt_path).await {
                     log_legacy!(
@@ -599,8 +637,13 @@ pub(crate) impl LucidosEngine {
         };
         let extra_rules = self
             .agent_registry()
-            .get_legacy(coding_agent)
+            .get_agent(coding_agent)
             .and_then(|driver| driver.extra_prompt_rules());
+        let sub_thread = if review_range.is_some() {
+            String::new()
+        } else {
+            sub_thread_section(&self.pool, thread_id).await
+        };
         let (system_prompt, session_context) = spawn_prompts(SpawnPromptInputs {
             flavor: system_prompt,
             capabilities,
@@ -610,9 +653,15 @@ pub(crate) impl LucidosEngine {
             base_ref: base_ref.as_deref(),
             repo_id: repo_id.as_deref(),
             app_id: app_spawn_id.as_deref(),
-            sub_thread_section: &sub_thread_section(&self.pool, thread_id).await,
+            sub_thread_section: &sub_thread,
             cache_ttl,
+            read_only_review: review_range.is_some(),
         });
+        // Review sub-threads run with ephemeral private state under StrictReview
+        // and never persist resumable transcripts across spawns.
+        if review_range.is_some() {
+            resume_session_id = None;
+        }
         Ok(SpawnWorktreeContext {
             cwd,
             system_prompt,
@@ -625,6 +674,7 @@ pub(crate) impl LucidosEngine {
             branch_gone,
             worktree_created,
             branch_created,
+            review_range,
         })
     }
 }

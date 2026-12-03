@@ -4,7 +4,7 @@ import { startThisWorkspace } from '../../store/actions/workspace-start';
 import { connectionNoticeStatus, visibleWorkspaceName } from '../../store/store';
 import { remoteConnectionFailure } from '../../utils/remoteConnection';
 import { REMOTE_GATEWAY, WORKSPACE_ID } from '../../utils/basePath';
-import { connectionNotice, hasConnectionNotice, type ConnectionNoticeStatus } from '../../utils/connectionNotice';
+import { connectionNotice, hasConnectionNotice, isConnectionWaiting, type ConnectionNoticeStatus } from '../../utils/connectionNotice';
 import { viewportIsMobile } from '../../utils/viewport';
 import { useDelayedFlag } from '../../hooks/useDelayedLoading';
 import { bannerBelongsToLayout, useBannerHeightVar, type BannerLayout } from './appBanner';
@@ -42,7 +42,9 @@ export function connectionBannerBody(props: {
       data-conn={props.status}
       role="status"
     >
-      <span class={`status-dot ${props.status}`} aria-hidden="true" />
+      {isConnectionWaiting(props.status)
+        ? <span class="mini-spinner" aria-hidden="true" />
+        : <span class={`status-dot ${props.status}`} aria-hidden="true" />}
       <span class="connection-banner-text">
         <b>{notice.title}</b>{' '}{notice.detail}
       </span>

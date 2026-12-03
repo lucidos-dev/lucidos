@@ -128,14 +128,18 @@ When approval carries forward, start implementation. When the marker is proposed
 
 Run the plan-approval checkpoint below first. It is Lucidos's copy of the default plan flow (`system-knowhow/coding-agent-flows/implementation-plan`), and `./scripts/check-default-flows.sh` keeps the two identical. Lucidos records an approval with `lucidos planned approve`.
 
-**This repository's plan-approval backend policy:** Prefer Codex for straightforward
-implementation with settled decisions, regardless of the current backend.
-Choose sufficient intelligence for the remaining work before applying that
-preference. For work needing more design judgement, keep the current backend
-unless the user requests comparison or another backend. This preference chooses
-the recommendation; every readable backend remains available at plan approval.
-Users configure this policy in these flow instructions,
-not in a new CLI flag or settings layer.
+**This repository's plan-approval backend policy:** For straightforward
+implementation with settled decisions, consider Pi with Gemini 4 Neon and Codex,
+regardless of the current backend. Choose sufficient intelligence for the
+remaining work first. Then recommend the backend whose cheapest sufficient rung
+costs least, by the ladder's estimates. Prefer Pi on a tie, or when the two
+ladders' multiples do not compare.
+
+For work needing more design judgement, keep the current backend unless the user
+requests comparison or another backend. This preference chooses the
+recommendation; every readable backend remains available at plan approval.
+Users configure this policy in these flow instructions, not in a new CLI flag or
+settings layer.
 
 <!-- default-flow: implementation-plan -->
 #### Handoff checkpoints
@@ -297,7 +301,7 @@ plan without both sections.
 ### Implement in a fresh session
 
 Apply the flow's backend policy above before choosing from the ladders.
-The checkpoint reads both installed backends' ladders against one reference.
+The checkpoint reads every installed backend's ladder against one reference.
 Compare intelligence, cost and time only when both references are present and
 equal. Recommend a rung by the remaining work, never by a hardcoded model name.
 Always offer a fresh session. Recommend it when the estimate pays or the

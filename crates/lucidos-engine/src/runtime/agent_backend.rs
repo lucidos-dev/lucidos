@@ -1,7 +1,6 @@
 //! Trait boundary between the engine / API layers and the concrete coding-agent,
 //! Python, and headless-browser process drivers.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +12,6 @@ use crate::engine::event_bus::EventBus;
 use crate::llm::model_registry::ModelRegistry;
 use crate::llm::LlmProvider;
 
-use super::agent_runtime::{AgentBinaryStatus, AgentRuntime, CodingAgent, SpawnArgs};
 use super::agent_sandbox::Sandbox;
 
 /// Shared engine handles a coding-agent driver needs when constructed.
@@ -102,28 +100,9 @@ pub trait BrowserBackend: Send + Sync {
     async fn clear_data(&self) -> Result<String, String>;
 }
 
-/// Factory and out-of-band driver entry points for coding-agent, Python, and
-/// browser runtimes.
+/// Factory for Python and headless-browser runtimes.
 #[async_trait]
 pub trait AgentBackend: Send + Sync {
-    fn coding_agent(&self, agent: CodingAgent, ctx: &CodingAgentContext) -> Arc<dyn AgentRuntime>;
-
-    async fn detect_agent_binary_with_version(
-        &self,
-        agent: CodingAgent,
-        override_path: Option<&str>,
-    ) -> AgentBinaryStatus;
-
-    fn profile_env(
-        &self,
-        agent: CodingAgent,
-        args: &SpawnArgs<'_>,
-    ) -> std::io::Result<Vec<(OsString, OsString)>>;
-
-    fn sweep_stale_session_files(&self, agent: CodingAgent, workspace_path: &Path) {
-        let _ = (agent, workspace_path);
-    }
-
     fn new_python(&self, workspace_path: PathBuf) -> Result<Arc<dyn PythonBackend>, String>;
 
     fn new_browser(&self, workspace_path: PathBuf, pool: PgPool) -> Arc<dyn BrowserBackend>;
@@ -136,51 +115,8 @@ pub trait AgentBackend: Send + Sync {
 pub struct StubAgentBackend;
 
 #[cfg(any(test, feature = "test-support"))]
-struct StubAgentRuntime(CodingAgent);
-
-#[cfg(any(test, feature = "test-support"))]
-#[async_trait]
-impl AgentRuntime for StubAgentRuntime {
-    fn kind(&self) -> CodingAgent {
-        self.0
-    }
-
-    async fn spawn(
-        &self,
-        _args: SpawnArgs<'_>,
-        _cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<super::agent_runtime::RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
-        Err(format!(
-            "StubAgentRuntime::spawn({}) called in a test without a runtime driver",
-            self.0.as_str()
-        )
-        .into())
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl AgentBackend for StubAgentBackend {
-    fn coding_agent(&self, agent: CodingAgent, _ctx: &CodingAgentContext) -> Arc<dyn AgentRuntime> {
-        Arc::new(StubAgentRuntime(agent))
-    }
-
-    async fn detect_agent_binary_with_version(
-        &self,
-        agent: CodingAgent,
-        override_path: Option<&str>,
-    ) -> AgentBinaryStatus {
-        super::detect_agent_binary(agent, override_path)
-    }
-
-    fn profile_env(
-        &self,
-        _agent: CodingAgent,
-        _args: &SpawnArgs<'_>,
-    ) -> std::io::Result<Vec<(OsString, OsString)>> {
-        Ok(Vec::new())
-    }
-
     fn new_python(&self, workspace_path: PathBuf) -> Result<Arc<dyn PythonBackend>, String> {
         Ok(Arc::new(StubPythonBackend {
             python_bin: workspace_path.join(".lucidos/venv/bin/python"),
@@ -302,47 +238,5 @@ impl BrowserBackend for StubBrowserBackend {
 
     async fn clear_data(&self) -> Result<String, String> {
         Ok("Cleared browser data.".into())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::AgentRegistry;
-
-    #[tokio::test]
-    async fn stub_agent_backend_builds_legacy_agent_registry_in_canonical_order() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://localhost/lucidos_unused")
-            .expect("lazy pool");
-        let (event_bus, _rx) = EventBus::new(pool);
-        let llm_provider: Arc<dyn LlmProvider> =
-            Arc::new(crate::llm::mock::MockProvider::new("mock".to_string()));
-        let ctx = CodingAgentContext {
-            event_bus,
-            model_registry: ModelRegistry::default(),
-            llm: Arc::new(std::sync::RwLock::new(llm_provider)),
-        };
-        let backend: Arc<dyn AgentBackend> = Arc::new(StubAgentBackend);
-        let registry = AgentRegistry::from_backend(&backend, &ctx);
-
-        assert_eq!(registry.len(), CodingAgent::ALL.len());
-        assert_eq!(
-            registry.ids().map(|id| id.as_str()).collect::<Vec<_>>(),
-            CodingAgent::WIRE_VALUES.to_vec()
-        );
-        assert_eq!(
-            registry.legacy_default_id().as_str(),
-            CodingAgent::LEGACY_DEFAULT.as_str()
-        );
-        assert!(registry.is_legacy_branch("claude-code/20260601-demo"));
-        assert!(!registry.is_legacy_branch("lucidos-pi-demo"));
-        for agent in CodingAgent::ALL {
-            let driver = registry
-                .get_legacy(agent)
-                .expect("every legacy agent is registered");
-            assert_eq!(driver.id().as_str(), agent.as_str());
-            assert_eq!(driver.display_name(), agent.display_name());
-        }
     }
 }

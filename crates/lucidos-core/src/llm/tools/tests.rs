@@ -1067,6 +1067,7 @@ fn two_callers_in_one_workspace_get_a_byte_identical_array() {
             judgment_provider: false,
             context_mode: false,
             memory_tree: false,
+            coding_agents: Vec::new(),
         },
     ] {
         assert_eq!(

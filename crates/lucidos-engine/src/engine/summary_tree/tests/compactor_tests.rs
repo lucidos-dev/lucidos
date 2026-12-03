@@ -60,7 +60,7 @@ pub(super) async fn seed_workspace(pool: &PgPool, bus: &EventBus) -> Fixture {
     seed(
         bus,
         coding,
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
         vec![
             json!({"type": "SessionStarted", "session_id": "s1"}),
             json!({"type": "MessageReceived", "text": "fix the parser", "mode": "human"}),
@@ -658,7 +658,7 @@ async fn a_restart_requeues_only_scopes_with_newer_events() {
     seed(
         &bus,
         fixture.coding,
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
         vec![json!({"type": "MessageReceived", "text": "and the tests", "mode": "human"})],
     )
     .await;

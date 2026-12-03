@@ -235,8 +235,14 @@ async fn the_repo_ttl_comes_from_its_latest_session_write() {
     let ttl = || repo_cache_ttl(&pool, Some(&repo_a));
     assert_eq!(ttl().await, CacheTtl::Unknown, "no capture yet");
 
-    let session =
-        |written, written_1h| capture(ContextProducer::ClaudeCode, written, written_1h, false);
+    let session = |written, written_1h| {
+        capture(
+            ContextProducer::from_coding_agent(crate::runtime::CodingAgent::ClaudeCode),
+            written,
+            written_1h,
+            false,
+        )
+    };
     seed_thread_event(&bus, one, session(40_000, Some(40_000))).await;
     let one_hour = CacheTtl::Reported(CacheLifetime::OneHour);
     assert_eq!(ttl().await, one_hour);
@@ -245,10 +251,25 @@ async fn the_repo_ttl_comes_from_its_latest_session_write() {
     seed_thread_event(
         &bus,
         two,
-        capture(ContextProducer::ClaudeCode, 300, Some(0), true),
+        capture(
+            ContextProducer::from_coding_agent(crate::runtime::CodingAgent::ClaudeCode),
+            300,
+            Some(0),
+            true,
+        ),
     )
     .await;
-    seed_thread_event(&bus, two, capture(ContextProducer::Codex, 300, None, false)).await;
+    seed_thread_event(
+        &bus,
+        two,
+        capture(
+            ContextProducer::from_coding_agent(crate::runtime::CodingAgent::Codex),
+            300,
+            None,
+            false,
+        ),
+    )
+    .await;
     seed_thread_event(&bus, elsewhere, session(300, Some(0))).await;
     assert_eq!(
         ttl().await,

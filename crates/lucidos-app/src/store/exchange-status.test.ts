@@ -92,9 +92,9 @@ describe('statusLabel', () => {
     expect(result.className).toBe('error');
   });
 
-  it('aborted → Aborted (distinct from canceled)', () => {
+  it('aborted → Interrupted (distinct from canceled)', () => {
     const result = statusLabel('aborted', false);
-    expect(result.label).toBe('Aborted');
+    expect(result.label).toBe('Interrupted');
     expect(result.className).toBe('aborted');
   });
 

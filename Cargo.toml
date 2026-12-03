@@ -36,6 +36,7 @@ members = [
     "crates/lucidos-loopback-listener",
     "crates/lucidos-owner-lock",
     "crates/lucidos-pg-url",
+    "crates/lucidos-pi-tools",
     "crates/lucidos-shell-env",
     "crates/lucidos-tailscale",
     "crates/lucidos-update-channel",
@@ -55,6 +56,7 @@ license = "MIT"
 # Our crates keep file and line in panics and backtraces (ADR 0311).
 [profile.dev]
 debug = "line-tables-only"
+codegen-units = 32
 
 [profile.dev.package."*"]
 debug = false
@@ -75,12 +77,12 @@ incremental = false
 
 # Optimised builds from a checkout: `web-dev.sh -r`, `run.sh`, local e2e, and
 # Apply and follow-main builds. Shipped builds keep `release` (ADR 0669).
-# Our crates change on every commit, so they compile incrementally across many
-# codegen units. Dependencies build exactly as release builds them.
+# Our crates keep codegen-units bounded to 32 to limit LLVM peak RAM (ADR 0847).
+# Dependencies build exactly as release builds them.
 [profile.local-release]
 inherits = "release"
 incremental = true
-codegen-units = 256
+codegen-units = 32
 
 [profile.local-release.package."*"]
 codegen-units = 16

@@ -883,6 +883,51 @@ test('an image rides the prompt and reaches each Gemini 4 model with its type', 
   }
 });
 
+test('the gate extension prunes older images once total image bytes exceed its budget', async (t) => {
+  const f = await fixture(t);
+  const pi = f.spawn({ model: 'google-vertex/gemini-4-argon' });
+  const pngHeader = Buffer.from(PNG, 'base64');
+  const img = (byte) => ({
+    type: 'image',
+    data: Buffer.concat([pngHeader, Buffer.alloc(520_000, byte)]).toString('base64'),
+    mimeType: 'image/png',
+  });
+
+  for (const [label, byte] of [
+    ['img1', 0x41],
+    ['img2', 0x42],
+    ['img3', 0x43],
+    ['img4', 0x44],
+    ['img5', 0x45],
+    ['img6', 0x46],
+  ]) {
+    f.server.script(text(`saw ${label}`));
+    const from = pi.mark();
+    await pi.send({ type: 'prompt', message: label, streamingBehavior: 'steer', images: [img(byte)] });
+    await pi.waitFor(isSettled, { from, label: `agent_settled:${label}` });
+  }
+
+  const userTurns = f.server.state.requests.at(-1).body.contents.filter((c) => c.role === 'user');
+  assert.equal(userTurns.length, 6);
+  assert.equal(
+    userTurns[0].parts.some((p) => p.inlineData),
+    false,
+    'oldest image should be pruned once total exceeds 3.5 MB',
+  );
+  assert.equal(
+    userTurns[0].parts.some((p) => typeof p.text === 'string' && p.text.includes('Earlier image omitted')),
+    true,
+    `pruned image should be replaced with our omission note: ${JSON.stringify(userTurns[0].parts)}`,
+  );
+  for (const idx of [1, 2, 3, 4, 5]) {
+    assert.equal(
+      userTurns[idx].parts.some((p) => p.inlineData?.mimeType === 'image/png'),
+      true,
+      `turn ${idx} should keep its image within the 3.5 MB budget`,
+    );
+  }
+});
+
 test('a model that takes no image is sent a note in its place', async (t) => {
   const f = await fixture(t);
   const pi = f.spawn();

@@ -18,7 +18,7 @@ async fn raise_card(bus: &EventBus, thread_id: Uuid) -> String {
             options: menu::options(action, thread_id, "Nothing was created."),
             batch: None,
         },
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap()

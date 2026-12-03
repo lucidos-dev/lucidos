@@ -60,7 +60,7 @@ trap 'rm -rf "$TMP"' EXIT
 slot_labels_in() {
     sed -n 's/.*--label "\([^"]*\)".*/\1/p' "$1"
 }
-engine_labels="$(slot_labels_in "$SCRIPT_DIR/../test-engine.sh")"
+engine_labels="$(sed -n 's/.*build_slot_leased "\([^"]*\)".*/\1/p' "$SCRIPT_DIR/../test-engine.sh")"
 expect_eq 'engine slot labels match their producer' "$engine_labels" "$(hs_slot_labels engine-touched)"
 expect_eq 'confinement slot labels match their producers' \
     "$(slot_labels_in "$SCRIPT_DIR/../confinement-tests.sh")"$'\n'"$engine_labels" "$(hs_slot_labels confinement)"
@@ -294,12 +294,6 @@ expect_eq "rung input refresh" "rung-estimates" "$(select_for docs/plans/rung-es
 expect_has "rung suite runs Python regressions" "unittest discover" "$(hs_suite_command rung-estimates normal "$TMP")"
 expect_eq "harden scope" "lint-static harden-scope" "$(select_for scripts/harden-scope.sh)"
 expect_eq "harden scope test" "lint-static harden-scope" "$(select_for scripts/lib/harden_scope_test.sh)"
-expect_eq "harden other-model review" "lint-static harden-other-model-review" \
-    "$(select_for scripts/harden-other-model-review.sh)"
-expect_eq "harden other-model review lib" "lint-static harden-other-model-review" \
-    "$(select_for scripts/lib/other_model_review.sh)"
-expect_eq "harden other-model review test" "lint-static harden-other-model-review" \
-    "$(select_for scripts/lib/harden_other_model_review_test.sh)"
 expect_eq "the sandbox crate runs the confinement tests" "lint-static lint-rust crates eval core engine agents confinement" \
     "$(select_for crates/lucidos-agent-sandbox/src/lib.rs)"
 for f in crates/lucidos-core/src/core/agent_sandbox.rs crates/lucidos-core/src/runtime/agent_sandbox_tests.rs \
@@ -311,6 +305,8 @@ for f in crates/lucidos-core/src/core/agent_sandbox.rs crates/lucidos-core/src/r
 done
 expect_eq "another engine runtime file skips the confinement tests" "lint-static lint-rust crates eval agents" \
     "$(select_for crates/lucidos-runtime/src/runtime/python_tests.rs)"
+expect_eq "the confined Claude profile runs the confinement tests" "lint-static lint-rust cli confinement" \
+    "$(select_for crates/lucidos-cli/src/claude_profile.rs)"
 for f in scripts/confinement-tests.sh scripts/lib/confinement_tests_test.sh; do
     expect_eq "the confinement runner: $f" "lint-static confinement" "$(select_for "$f")"
 done
@@ -351,14 +347,18 @@ expect_eq "covered: a gateway edit leaves the gateway suite to the main check" \
     "lint-static lint-rust engine-touched" "$(select_covered crates/lucidos-gateway/src/a.rs)"
 expect_eq "covered: a small crate the diff touches runs its own suite" \
     "lint-static lint-rust crates engine-touched" "$(select_covered crates/lucidos-capabilities/src/lib.rs)"
-expect_eq "covered: a docs edit still runs the guard tests" \
-    "engine-touched" "$(select_covered docs/a.md)"
-expect_eq "covered: the frontend runs no touched spec" \
-    "engine-touched ts first-paint" "$(select_covered crates/lucidos-app/src/a.ts)"
-expect_eq "covered: the release suite stays, since the mirror strips its subject" \
-    "lint-static engine-touched release" "$(select_covered scripts/release.sh)"
-expect_eq "covered: a changed script library runs its own test" \
-    "lint-static engine-touched script-libs" "$(select_covered scripts/lib/flock.sh)"
+expect_eq "covered: a docs edit skips Rust engine-touched" \
+    "" "$(select_covered docs/a.md)"
+expect_eq "covered: a CSS-only edit skips Rust engine-touched" \
+    "vite first-paint" "$(select_covered crates/lucidos-app/src/a.css)"
+expect_eq "covered: the frontend skips Rust engine-touched and touched specs" \
+    "ts first-paint" "$(select_covered crates/lucidos-app/src/a.ts)"
+expect_eq "covered: knowhow still runs engine-touched" \
+    "engine-touched" "$(select_covered system-knowhow/a.md)"
+expect_eq "covered: the release suite stays without Rust engine-touched" \
+    "lint-static release" "$(select_covered scripts/release.sh)"
+expect_eq "covered: a changed script library runs its own test without Rust" \
+    "lint-static script-libs" "$(select_covered scripts/lib/flock.sh)"
 expect_eq "covered: the confinement suite stays" \
     "lint-static lint-rust engine-touched confinement" "$(select_covered crates/lucidos-runtime/src/runtime/python.rs)"
 
@@ -455,6 +455,9 @@ expect_eq "knowhow filters" \
     "$(printf '%s\n' crates/a.ts system-knowhow/a.md | hs_engine_filters)"
 expect_eq "an engine-pinned script runs the pins alone" "value_pins_tests" \
     "$(printf '%s\n' scripts/status.sh | hs_engine_filters)"
+expect_eq "SDK appearance contract runs its engine guard tests" \
+    "reads_a_pre_grid_scale_name_as_the_sdk_does the_theme_seed_key_the_sdk_reads_is_the_one_this_route_writes" \
+    "$(printf '%s\n' packages/lucidos-sdk/src/appearance.ts | hs_engine_filters)"
 expect_eq "no knowhow, no filters" "" "$(printf '%s\n' crates/a.ts | hs_engine_filters)"
 
 echo "pinned paths, scanned from this checkout"
@@ -1241,6 +1244,7 @@ s=$1
 d=$(dirname "$0")
 echo "start $s" >> "$d/events"
 ps -o pgid= -p $$ | tr -d ' ' > "$d/$s.pgid"
+printf '%s\n' "${CARGO_INCREMENTAL:-unset}" > "$d/$s.incremental"
 echo ran >> "$d/$s.ran"
 if [ -f "$d/$s.child" ]; then
     sleep 300 &
@@ -1279,7 +1283,7 @@ export HS_MEMORY_GATE_CMD="$STUB_DIR/gate.sh"
 
 hs() { (cd "$REPO" && bash "$CLI" "$@"); }
 reset_stub() { rm -f "$STUB_DIR"/*.rc "$STUB_DIR"/*.sleep "$STUB_DIR"/*.child "$STUB_DIR"/*.ran \
-    "$STUB_DIR"/*.pgid "$STUB_DIR"/*.childpid "$STUB_DIR"/*.killlane "$STUB_DIR"/driver.notests "$STUB_DIR"/gate.calls "$STUB_DIR"/*.say \
+    "$STUB_DIR"/*.pgid "$STUB_DIR"/*.incremental "$STUB_DIR"/*.childpid "$STUB_DIR"/*.killlane "$STUB_DIR"/driver.notests "$STUB_DIR"/gate.calls "$STUB_DIR"/*.say \
     "$STUB_DIR"/select.fail "$STUB_DIR"/select.out "$STUB_DIR"/select.hold "$STUB_DIR"/events "$TMP"/repo*/.lucidos/harden-retry "$TMP"/repo*/.lucidos/harden-retry-base "$TMP"/repo*/.lucidos/harden-carried "$TMP"/repo*/.lucidos/harden-included-suites; }
 commit_file() { # <relpath> <content>
     mkdir -p "$REPO/$(dirname "$1")"
@@ -1495,14 +1499,81 @@ expect_has "the engine suite ran" "engine PASS" "$out"
 expect_has "the TypeScript suite ran" "ts PASS" "$out"
 reset_stub
 
-echo "early run, clean"
+echo "precheck: Rust diff runs cargo check with CARGO_INCREMENTAL=0"
+reset_stub
+cat > "$STUB_DIR/precheck.sh" << 'PRECHECK'
+#!/bin/bash
+d=$(dirname "$0")
+printf '%s\n' "$*" > "$d/precheck.args"
+printf '%s\n' "${CARGO_INCREMENTAL:-unset}" > "$d/precheck.incremental"
+exit "$(cat "$d/precheck.rc" 2>/dev/null || echo 0)"
+PRECHECK
+chmod +x "$STUB_DIR/precheck.sh"
+HS_PRECHECK_CMD="$STUB_DIR/precheck.sh" hs precheck > "$TMP/out" 2>&1
+expect_eq "precheck exits 0 on Rust diff" 0 "$?"
+expect_eq "precheck scopes to touched crate" "-p lucidos-engine" "$(cat "$STUB_DIR/precheck.args")"
+expect_eq "precheck exports CARGO_INCREMENTAL=0" "0" "$(cat "$STUB_DIR/precheck.incremental")"
+rm -f "$STUB_DIR/precheck.args" "$STUB_DIR/precheck.incremental"
+
+echo "early run defers Cargo suites and codegen-step, then normal start carries non-Cargo suites"
+reset_stub
 hs start --early > "$TMP/out" 2>&1
+expect_eq "early start exits 0 once non-Cargo suites ran" 0 "$?"
+expect_has "early selects lint, engine and ts" "Suites (early): lint-static lint-rust engine ts" "$(cat "$TMP/out")"
+out="$(hs wait --budget 20)"
+rc=$?
+expect_eq "early wait with deferred Cargo suites asks for RERUN" 2 "$rc"
+expect_has "early defers lint-rust" "lint-rust VOID deferred in early mode" "$out"
+expect_has "early defers engine" "engine VOID deferred in early mode" "$out"
+expect_has "early defers ts (codegen reader)" "ts VOID deferred in early mode" "$out"
+expect_has "early runs lint-static" "lint-static PASS" "$out"
+if [ -f "$STUB_DIR/lint-rust.ran" ]; then fail "early ran lint-rust"; else pass "early skipped lint-rust"; fi
+if [ -f "$STUB_DIR/engine.ran" ]; then fail "early ran engine"; else pass "early skipped engine"; fi
+if [ -f "$STUB_DIR/ts.ran" ]; then fail "early ran ts before codegen-step"; else pass "early skipped ts"; fi
+if [ -f "$STUB_DIR/codegen-step.ran" ]; then fail "early ran codegen-step"; else pass "early skipped codegen-step"; fi
+if [ -s "$STUB_DIR/gate.calls" ]; then fail "early called memory gate"; else pass "early skipped memory gate"; fi
+
+rm -f "$STUB_DIR/lint-static.ran" "$STUB_DIR/ts.ran" "$STUB_DIR/knowhow-generated.ran"
+hs start > "$TMP/out" 2>&1
+expect_eq "follow-up normal start exits 0" 0 "$?"
+out="$(hs wait --budget 20)"
+rc=$?
+expect_eq "follow-up normal wait passes" 0 "$rc"
+expect_has "follow-up carries lint-static" "lint-static PASS carried from" "$out"
+expect_has "follow-up runs lint-rust" "lint-rust PASS" "$out"
+expect_has "follow-up runs engine" "engine PASS" "$out"
+expect_has "follow-up runs ts after codegen-step" "ts PASS" "$out"
+if [ -f "$STUB_DIR/lint-static.ran" ]; then fail "follow-up re-ran carried lint-static"; else pass "follow-up skipped carried lint-static"; fi
+expect_eq "cargo lane exports CARGO_INCREMENTAL=0" "0" "$(cat "$STUB_DIR/engine.incremental")"
+expect_eq "lint-rust exports CARGO_INCREMENTAL=0" "0" "$(cat "$STUB_DIR/lint-rust.incremental")"
+
+echo "early run skips build prerequisites and preserves retry state"
+reset_stub
+printf 'engine\n' > "$REPO/.lucidos/harden-retry"
+git -C "$REPO" rev-parse HEAD > "$REPO/.lucidos/harden-retry-base"
+HS_BUILD_PREREQUISITES_CMD=/usr/bin/false hs start --early > "$TMP/out" 2>&1
+expect_eq "early start ignores failing build prerequisites" 0 "$?"
+out="$(hs wait --budget 20)"
+expect_eq "early retry wait asks for RERUN" 2 "$?"
+if [ -f "$REPO/.lucidos/harden-retry" ]; then pass "early wait preserved harden-retry"; else fail "early wait deleted harden-retry"; fi
+if [ -f "$REPO/.lucidos/harden-retry-base" ]; then pass "early wait preserved harden-retry-base"; else fail "early wait deleted harden-retry-base"; fi
+printf 'lint-static\n' > "$REPO/.lucidos/harden-retry"
+HS_BUILD_PREREQUISITES_CMD=/usr/bin/false hs start --early > "$TMP/out" 2>&1
+expect_eq "early non-cargo retry start ignores failing build prerequisites" 0 "$?"
+out="$(hs wait --budget 20)"
+expect_eq "early non-cargo retry wait still asks for RERUN" 2 "$?"
+if [ -f "$REPO/.lucidos/harden-retry" ]; then pass "early non-cargo retry preserved harden-retry"; else fail "early non-cargo retry deleted harden-retry"; fi
+if [ -f "$REPO/.lucidos/harden-retry-base" ]; then pass "early non-cargo retry preserved harden-retry-base"; else fail "early non-cargo retry deleted harden-retry-base"; fi
+rm -f "$REPO/.lucidos/harden-retry" "$REPO/.lucidos/harden-retry-base"
+
+echo "normal run, clean"
+reset_stub
+hs start > "$TMP/out" 2>&1
 expect_eq "start exits 0 once its suites ran" 0 "$?"
-expect_has "selects lint, engine and ts" "Suites (early): lint-static lint-rust engine ts" "$(cat "$TMP/out")"
+expect_has "selects lint, engine and ts" "Suites (normal): lint-static lint-rust engine ts" "$(cat "$TMP/out")"
 out="$(hs wait --budget 20)"
 rc=$?
 expect_eq "wait exit" 0 "$rc"
-expect_has "driver ran alone" "driver PASS" "$out"
 expect_has "engine passes" "engine PASS" "$out"
 expect_has "ts passes" "ts PASS" "$out"
 expect_eq "run shares the caller's process group" "$(ps -o pgid= -p $$ | tr -d ' ')" "$(cat "$STUB_DIR/engine.pgid")"
@@ -1510,8 +1581,7 @@ expect_eq "run shares the caller's process group" "$(ps -o pgid= -p $$ | tr -d '
 expect_eq "the gate was asked before the codegen step and each cargo suite only" \
     "the /harden codegen step
 the /harden lint-rust suite
-the /harden engine suite
-the /harden driver suite" "$(cat "$STUB_DIR/gate.calls")"
+the /harden engine suite" "$(cat "$STUB_DIR/gate.calls")"
 
 # Overlap check on the stub's event log: a cargo-lane entry starts only after
 # the previous one ended, and a codegen reader starts only after the step ended.
@@ -1537,7 +1607,7 @@ reset_stub
 echo here > "$STUB_DIR/lucidos.answer"
 printf '%s\n' 'running 1 test' 'test guard_tests::fixture ... ok' > "$STUB_DIR/engine-touched.say"
 echo 1 > "$STUB_DIR/gateway.rc"
-hs start --early --include-suite gateway --include-suite gateway > "$TMP/out" 2>&1
+hs start --include-suite gateway --include-suite gateway > "$TMP/out" 2>&1
 expect_eq "repeatable includes are accepted" 0 "$?"
 expect_eq "included cargo suite executes once" 1 "$(cat "$STUB_DIR/gateway.ran" 2>/dev/null | wc -l | tr -d ' ')"
 expect_eq "included cargo work shares the serial lane" "" "$(lane_overlaps "$STUB_DIR/events")"
@@ -1582,10 +1652,10 @@ out="$(hs wait --budget 20)"
 expect_eq "new requirements pass only after the full round" 0 "$?"
 expect_has "the newly included suite ran" 'cli PASS' "$out"
 rm -f "$STUB_DIR/ts.ran" "$STUB_DIR/driver.ran"
-hs start --early --include-suite ts --include-suite driver > /dev/null 2>&1
+hs start --include-suite ts --include-suite driver > /dev/null 2>&1
 hs wait --budget 20 > /dev/null
 expect_eq "automatic and explicit requests execute once" ran "$(cat "$STUB_DIR/ts.ran")"
-expect_eq "an explicit early driver executes once after the lane" ran "$(cat "$STUB_DIR/driver.ran")"
+expect_eq "an explicit driver executes once after the lane" ran "$(cat "$STUB_DIR/driver.ran")"
 git -C "$REPO" reset -q --hard HEAD~1
 rm -f "$REPO/.lucidos/harden-suites/included-suites"
 
@@ -1593,7 +1663,7 @@ echo "a slow codegen step holds its readers and the lane"
 reset_stub
 echo 2 > "$STUB_DIR/codegen-step.sleep"
 echo 1 > "$STUB_DIR/engine.sleep"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 hs wait --budget 20 > /dev/null
 expect_eq "a slow step still passes" 0 "$?"
 expect_eq "no lane entry overlaps another, and readers start after codegen" "" "$(lane_overlaps "$STUB_DIR/events")"
@@ -1601,7 +1671,7 @@ expect_eq "no lane entry overlaps another, and readers start after codegen" "" "
 echo "a failed codegen step fails its readers"
 reset_stub
 echo 1 > "$STUB_DIR/codegen-step.rc"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 out="$(hs wait --budget 20)"
 expect_eq "a failed step fails the run" 1 "$?"
 expect_has "ts fails" "ts FAIL" "$out"
@@ -1614,7 +1684,7 @@ rm -f "$REPO/.lucidos/harden-retry"
 echo "a lane killed mid-codegen releases its readers"
 reset_stub
 touch "$STUB_DIR/codegen-step.killlane"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 out="$(hs wait --budget 20)"
 expect_eq "a killed lane asks for a rerun" 2 "$?"
 expect_has "the reader is missing, not running" "ts MISSING" "$out"
@@ -1623,7 +1693,7 @@ if [ -f "$STUB_DIR/ts.ran" ]; then fail "ts ran without a codegen step"; else pa
 echo "a refused memory gate starts no cargo suite"
 reset_stub
 echo 72 > "$STUB_DIR/gate.rc"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 out="$(hs wait --budget 20)"
 rc=$?
 expect_eq "a refused suite asks for a rerun" 2 "$rc"
@@ -1634,7 +1704,7 @@ if [ -f "$STUB_DIR/codegen-step.ran" ]; then fail "codegen ran on a refused gate
 expect_has "a refused codegen step voids first-paint" "first-paint VOID refused by the build memory gate" "$out"
 if [ -f "$STUB_DIR/lint-static.ran" ]; then pass "a non-cargo suite still ran"; else fail "the lint-static suite did not run"; fi
 rm -f "$STUB_DIR/gate.rc"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 hs wait --budget 20 > /dev/null
 expect_eq "a fresh run after recovery passes" 0 "$?"
 
@@ -1642,12 +1712,12 @@ echo "a gate refused inside make reads VOID, not FAIL"
 reset_stub
 echo 2 > "$STUB_DIR/engine.rc"
 echo "ERROR: build refused on host memory: engine tests did not start" > "$STUB_DIR/engine.say"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 out="$(hs wait --budget 20)"
 expect_eq "a nested refusal asks for a rerun" 2 "$?"
 expect_has "names the gate" "engine VOID refused by the build memory gate" "$out"
 reset_stub
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 hs wait --budget 20 > /dev/null
 expect_eq "the clean run the next cases build on passes" 0 "$?"
 
@@ -1679,7 +1749,7 @@ rm -rf "$REPO/system-knowhow"
 echo "an untracked file deleted since the start voids it"
 reset_stub
 echo "draft" > "$REPO/crates/lucidos-engine/src/stray.rs"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 rm "$REPO/crates/lucidos-engine/src/stray.rs"
 out="$(hs wait --budget 20)"
 expect_eq "deleted untracked file: RERUN" 2 "$?"
@@ -1691,7 +1761,7 @@ expect_eq "committed fix: RERUN" 2 "$?"
 echo "an edit made mid-run and undone still voids"
 reset_stub
 echo 3 > "$STUB_DIR/engine.sleep"
-hs start --early > /dev/null 2>&1 &
+hs start > /dev/null 2>&1 &
 BG=$!
 # The edit waits for the engine suite to start: an earlier edit fails the start.
 for _ in $(seq 1 100); do [ -f "$STUB_DIR/engine.ran" ] && break; sleep 0.2; done
@@ -1708,7 +1778,7 @@ if [ -f "$STUB_DIR/driver.ran" ]; then fail "driver skipped after a void"; else 
 echo "a failing suite"
 reset_stub
 echo 1 > "$STUB_DIR/ts.rc"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 out="$(hs wait --budget 20)"
 expect_eq "failing ts: FAIL" 1 "$?"
 expect_has "names ts" "ts FAIL" "$out"
@@ -1786,8 +1856,8 @@ echo "a confinement run that did not happen reads FAIL"
 reset_stub
 echo 75 > "$STUB_DIR/confinement.rc"
 commit_file crates/lucidos-runtime/src/runtime/python.rs "fn python() {}"
-hs start --early > "$TMP/out" 2>&1
-expect_has "selects the confinement suite" "confinement" "$(grep 'Suites (early)' "$TMP/out")"
+hs start > "$TMP/out" 2>&1
+expect_has "selects the confinement suite" "confinement" "$(grep 'Suites (normal)' "$TMP/out")"
 out="$(hs wait --budget 20)"
 expect_eq "the not-run exit: FAIL" 1 "$?"
 expect_has "names confinement" "confinement FAIL" "$out"
@@ -1882,21 +1952,17 @@ out="$(hs wait --budget 20)"
 expect_eq "the early retry passes to a rerun" 2 "$?"
 if [ -f "$STUB_DIR/driver.ran" ]; then fail "a retry round ran the driver"; else pass "a retry round runs no driver"; fi
 
-echo "a retried driver run waits for the other-model review, then runs once"
+echo "a retried driver run runs alone after engine retry finishes"
 reset_stub
 printf '%s\n' "engine engine::a::tests::x" "driver codex::driver_tests::y" > "$REPO/.lucidos/harden-retry"
 echo "running 1 test" > "$STUB_DIR/engine.say"
-mkdir -p "$REPO/.lucidos" && echo "{}" > "$REPO/.lucidos/other-model-review.out"
 hs start > "$TMP/out" 2>&1
 expect_has "the retry names the driver" "a retry of what failed): engine driver" "$(cat "$TMP/out")"
 if [ -f "$STUB_DIR/driver.ran" ]; then fail "start held the driver back"; else pass "start held the driver back"; fi
-hs wait --budget 20 > /dev/null
-expect_eq "review still running: wait says running" 3 "$?"
-if [ -f "$STUB_DIR/driver.ran" ]; then fail "wait held the driver back"; else pass "wait held the driver back"; fi
-out="$(hs wait --budget 20 --review-abandoned)"
+out="$(hs wait --budget 20)"
 expect_eq "the retry passes to a rerun" 2 "$?"
 expect_eq "the retried driver ran once" "ran" "$(cat "$STUB_DIR/driver.ran")"
-rm -f "$REPO/.lucidos/other-model-review.out" "$STUB_DIR/engine.say"
+rm -f "$STUB_DIR/engine.say"
 
 echo "a retried driver run alone still starts"
 reset_stub
@@ -1917,30 +1983,16 @@ expect_has "says so" "engine FAIL ran no tests" "$out"
 echo "a driver run with no tests"
 reset_stub
 touch "$STUB_DIR/driver.notests"
-hs start --early > /dev/null 2>&1
+hs start --include-suite driver > /dev/null 2>&1
 out="$(hs wait --budget 20)"
 expect_eq "no driver tests: FAIL" 1 "$?"
 expect_has "says so" "driver FAIL ran no tests" "$out"
-
-echo "the other-model review join"
-reset_stub
-mkdir -p "$REPO/.lucidos" && echo "{}" > "$REPO/.lucidos/other-model-review.out"
-hs start --early > /dev/null 2>&1
-out="$(hs wait --budget 20)"
-expect_eq "review still running: wait says running" 3 "$?"
-if [ -f "$STUB_DIR/driver.ran" ]; then fail "driver held back"; else pass "driver held back"; fi
-out="$(hs verdict)"
-expect_eq "no driver run yet: RERUN, never PASS" 2 "$?"
-expect_has "says so" "driver MISSING" "$out"
-hs wait --budget 20 --review-abandoned > /dev/null
-expect_eq "abandoned review: driver runs" 0 "$?"
-touch "$REPO/.lucidos/other-model-review.done"
 
 echo "the driver runs in the background and wait joins it"
 reset_stub
 # Long enough that a loaded host's verdict call still sees it running.
 echo 10 > "$STUB_DIR/driver.sleep"
-hs start --early > /dev/null 2>&1
+hs start --include-suite driver > /dev/null 2>&1
 out="$(hs wait --budget 1)"
 expect_eq "a driver run past the budget: still running" 3 "$?"
 expect_has "says the driver is what it waits on" "Codex driver tests are still running" "$out"
@@ -1950,7 +2002,7 @@ if [ -f "$STUB_DIR/driver.ran" ]; then pass "the driver started"; else fail "the
 out="$(hs verdict)"
 expect_eq "a running driver is never a verdict" 3 "$?"
 expect_has "says so" "driver RUNNING" "$out"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 expect_eq "a running driver refuses a new start" 1 "$?"
 out="$(hs wait --budget 20)"
 expect_eq "the next wait joins the driver" 0 "$?"
@@ -1958,12 +2010,13 @@ expect_has "driver passes" "driver PASS" "$out"
 expect_eq "the driver ran once" "ran" "$(cat "$STUB_DIR/driver.ran")"
 reset_stub
 echo 30 > "$STUB_DIR/driver.sleep"
-hs start --early > /dev/null 2>&1
+hs start --include-suite driver > /dev/null 2>&1
 hs wait --budget 1 > /dev/null
 hs stop > /dev/null
 out="$(hs verdict)"
 expect_eq "a stopped driver: RERUN" 2 "$?"
 expect_has "says stopped" "driver VOID stopped" "$out"
+rm -f "$REPO/.lucidos/harden-included-suites"
 
 echo "the default wait budget"
 # A pin, since a shell value has no import: the budget must return inside the
@@ -1983,9 +2036,9 @@ esac
 
 echo "a fast-tier run (an integrated sub-thread)"
 reset_stub
-HARDEN_TIER=fast hs start --early > "$TMP/out" 2>&1
+HARDEN_TIER=fast hs start > "$TMP/out" 2>&1
 expect_has "says the tier and runs the lint in place of the engine suite" \
-    "Suites (early, fast tier): lint-static lint-rust ts" "$(cat "$TMP/out")"
+    "Suites (normal, fast tier): lint-static lint-rust ts" "$(cat "$TMP/out")"
 out="$(hs wait --budget 20)"
 expect_eq "fast run: PASS" 0 "$?"
 expect_has "the lint passes" "lint-rust PASS" "$out"
@@ -1999,9 +2052,9 @@ expect_eq "the verdict reads the recorded tier, not the caller's" 0 \
 echo "the engine's tier wins over HARDEN_TIER"
 reset_stub
 echo full > "$STUB_DIR/lucidos.answer"
-HARDEN_TIER=fast hs start --early > "$TMP/out" 2>&1
+HARDEN_TIER=fast hs start > "$TMP/out" 2>&1
 expect_has "a full branch keeps its suites whatever HARDEN_TIER says" \
-    "Suites (early): lint-static lint-rust engine ts" "$(cat "$TMP/out")"
+    "Suites (normal): lint-static lint-rust engine ts" "$(cat "$TMP/out")"
 hs wait --budget 20 > /dev/null
 rm -f "$STUB_DIR/lucidos.answer"
 expect_eq "engine fast" fast "$(hs_resolve_tier fast full)"
@@ -2013,15 +2066,15 @@ expect_eq "no answer and no HARDEN_TIER is full" full "$(hs_resolve_tier "" "")"
 echo "start refusals and stop"
 reset_stub
 echo "dirty" >> "$REPO/crates/lucidos-engine/src/a.rs"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 expect_eq "dirty tree refused" 1 "$?"
 git -C "$REPO" checkout -q -- crates/lucidos-engine/src/a.rs
 echo 30 > "$STUB_DIR/engine.sleep"
 touch "$STUB_DIR/engine.child"
-hs start --early > /dev/null 2>&1 &
+hs start > /dev/null 2>&1 &
 BG=$!
 for _ in $(seq 1 50); do [ -f "$STUB_DIR/engine.childpid" ] && break; sleep 0.1; done
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 expect_eq "second start refused" 1 "$?"
 child="$(cat "$STUB_DIR/engine.childpid")"
 hs stop > /dev/null
@@ -2031,7 +2084,7 @@ if kill -0 "$BG" 2> /dev/null; then fail "stop ended the runner"; else pass "sto
 out="$(hs verdict)"
 expect_eq "stopped run: RERUN" 2 "$?"
 expect_has "says stopped" "engine VOID stopped" "$out"
-hs start --early > /dev/null 2>&1 &
+hs start > /dev/null 2>&1 &
 BG=$!
 sleep 0.5
 hs stop > /dev/null
@@ -2043,7 +2096,7 @@ mkdir -p "$REPO/target/debug/deps"
 # rustc's own form for an include_str! input: workspace-relative, with `..`.
 echo "$ROOT/target/debug/x: crates/lucidos-engine/src/../../../docs/adr/0001-x.md" \
     > "$REPO/target/debug/deps/x.d"
-hs start --early > /dev/null 2>&1
+hs start > /dev/null 2>&1
 commit_file docs/adr/0001-x.md adr
 out="$(hs wait --budget 20)"
 expect_eq "allowlisted compile input: RERUN" 2 "$?"
@@ -2059,7 +2112,7 @@ echo "the read check"
 reset_stub
 READ_SRC='let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/plans/x.md");'
 commit_file crates/lucidos-engine/src/reads.rs "$READ_SRC"
-out="$(hs start --early 2>&1)"
+out="$(hs start 2>&1)"
 expect_has "start says the allowlist is off" "allowlist disabled" "$out"
 commit_file docs/plans/q.md plan
 out="$(hs wait --budget 20)"
@@ -2086,7 +2139,11 @@ echo "a docs-only diff selects freshness"
 reset_stub
 git -C "$REPO" checkout -q -b docs-only main
 commit_file docs/readme-extra.md words
-out="$(hs start --early 2>&1)"
+rm -f "$STUB_DIR/precheck.args"
+HS_PRECHECK_CMD="$STUB_DIR/precheck.sh" hs precheck > "$TMP/out" 2>&1
+expect_eq "precheck skips non-Rust diff" 0 "$?"
+if [ -f "$STUB_DIR/precheck.args" ]; then fail "precheck ran on docs-only diff"; else pass "precheck skipped docs-only diff"; fi
+out="$(hs start 2>&1)"
 expect_has "docs still select freshness" "knowhow-generated" "$out"
 hs verdict > /dev/null
 expect_eq "docs freshness: PASS" 0 "$?"

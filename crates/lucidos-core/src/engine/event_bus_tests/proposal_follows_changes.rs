@@ -175,7 +175,7 @@ async fn the_proposal_columns_equal_the_pending_changes_after_every_event() {
                     thread_id,
                     event,
                     meta: EventMeta {
-                        channel: Some(EventChannel::ClaudeCode),
+                        channel: Some(EventChannel::CodingAgent),
                         ..EventMeta::NONE
                     },
                 })
@@ -202,7 +202,7 @@ async fn each_event_moves_the_change_state_and_the_reason_follows_it() {
             thread_id,
             event,
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })

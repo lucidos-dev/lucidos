@@ -592,7 +592,7 @@ async fn renders_on_a_visible_window_when_the_preferred_device_has_none() {
 fn the_wait_gives_each_declared_size_a_budget_plus_the_round_trip() {
     let budget = WIDGET_FIT_BOX_BUDGET;
     assert_eq!(fit_wait(budget, 1), budget * 2);
-    assert_eq!(fit_wait(budget, WidgetSize::ALL.len()), budget * 5);
+    assert_eq!(fit_wait(budget, WidgetSize::ALL.len()), budget * 6);
 }
 
 #[tokio::test]

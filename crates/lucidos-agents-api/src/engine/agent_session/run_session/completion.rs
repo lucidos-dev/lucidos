@@ -930,7 +930,7 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                                     description: &description,
                                     files: &changed_files,
                                     requires_restart,
-                                    channel: EventChannel::ClaudeCode,
+                                    channel: EventChannel::CODING_AGENT,
                                     hardened: was_hardened,
                                     origin: None,
                                 },
@@ -1052,8 +1052,8 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
             }
         }
 
-        // INVARIANT: CC text was already streamed via ClaudeCodeText progress events.
-        // Return empty response — frontend uses streamingResponse (ccText) as final content.
+        // INVARIANT: Agent text was already streamed via text progress events.
+        // Return an empty response so the frontend uses the streamed text.
         Ok(ProcessResult {
             response: String::new(),
             steps: vec![],

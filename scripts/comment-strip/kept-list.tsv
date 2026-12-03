@@ -2384,7 +2384,6 @@ crates/lucidos-app/src/mobile.rs	b93addb813e93135	keep	A retained extra sender s
 crates/lucidos-app/src/mobile.rs	c21430cde50650f9	keep	Child output must be read while running; pipe-buffer deadlock otherwise, silently hangs.
 crates/lucidos-app/src/mobile.rs	cbed66fb06c21b14	keep	Must mirror tailscale_status's test or the page silently disagrees with it.
 crates/lucidos-app/src/mobile.rs	d7e79dc0bdf58c62	keep	App bundle executable must never run as CLI; nothing flags it.
-crates/lucidos-app/src/mobile.rs	dd387871ebc3ab63	keep	Line-wise reads would lose unterminated output before the kill.
 crates/lucidos-app/src/mobile.rs	df2d295abc805e0d	keep	Reading pipes only after exit silently loses the approval URL.
 crates/lucidos-app/src/mobile.rs	e18d69ababaf67c3	adr	Records the rejected fraction design; the enum shape is plain from code.
 crates/lucidos-app/src/mobile.rs	f10683ad4f079a31	adr	Design rationale for keeping the tailnet facts as separate fields.
@@ -8938,13 +8937,10 @@ crates/lucidos-gateway/src/auth.rs	26b7e2ad95caf328	keep	A plain cookie on an ht
 crates/lucidos-gateway/src/auth.rs	3207555b7ff54e8a	keep	Marker proves only loopback; the engine's origin-token verdict is the real proof.
 crates/lucidos-gateway/src/auth.rs	357768f5c526f533	keep	Secure on a plain-http LAN makes browsers drop the cookie; the obvious fix breaks pairing.
 crates/lucidos-gateway/src/auth.rs	3a9f01146e1a6152	keep	Hook token must authorize only one route; wider scope lets funnel restart workspace.
-crates/lucidos-gateway/src/auth.rs	71563ea5a0553454	keep	headers.get drops split cookie fields; silent re-pairing bug.
 crates/lucidos-gateway/src/auth.rs	999199262cdf86dc	keep	Clearing legacy name signs out other gateways; clearing needs partitioned attributes too.
 crates/lucidos-gateway/src/auth.rs	a32191f28d5cc5f6	keep	Log line must never carry a credential; nothing flags a leak.
 crates/lucidos-gateway/src/auth.rs	a511ee5660a53df1	keep	A header could be spoofed by clients; an extension cannot, and the proxy relies on it.
 crates/lucidos-gateway/src/auth.rs	ac7e69c6b988a3dd	keep	Shared HOME path lets two gateways overwrite each other's devices; keep per-data-dir.
-crates/lucidos-gateway/src/auth.rs	befee3cb4c2a8f9d	keep	Must try every cookie candidate; first-present silently unpairs migrated devices.
-crates/lucidos-gateway/src/auth.rs	bfa642a6fff18ac7	keep	Dropping legacy-name reading logs pre-split paired devices out.
 crates/lucidos-gateway/src/auth.rs	d232021e4897dd0a	keep	Bearer secret must stay out of Device variant or matches leak it.
 crates/lucidos-gateway/src/auth.rs	d5b121f34ae94637	keep	Legacy name would silently collide gateways' cookie slots; base must be this gateway's.
 crates/lucidos-gateway/src/auth.rs	d7e1888563a37587	keep	Own-name cookies must precede others; push would silently break order.
@@ -9036,8 +9032,6 @@ crates/lucidos-gateway/src/gateway_event_log.rs	6743094d69416411	keep	Users must
 crates/lucidos-gateway/src/gateway_event_log.rs	7b01e7e48aa10323	keep	Last-seen must never gate auth; nothing else flags that misuse.
 crates/lucidos-gateway/src/gateway_event_log.rs	87602d5e0562b8c3	keep	Forget logic matches the pairing-id prefix; changing namespacing leaks devices silently.
 crates/lucidos-gateway/src/gateway_event_log.rs	9ae7ebb1ae6043be	adr	Cites ADR 0655 for the rename; records a migration decision and idempotence.
-crates/lucidos-gateway/src/gateway_event_log.rs	af1fcc90b5d90c29	keep	Skipping a bad line could forget a revoke; nothing flags lenient parsing.
-crates/lucidos-gateway/src/gateway_event_log.rs	ba69d15166a08d64	keep	Unterminated line: next append joins it and corrupts replay.
 crates/lucidos-gateway/src/gateway_event_log.rs	e16f4285073ac09a	keep	Dropping user-id namespacing would silently merge relayed and local users.
 crates/lucidos-gateway/src/gateway_event_log.rs	e8d72b322307f8aa	adr	Cites ADR 0745 for the one-time revoke; records a subsystem decision.
 crates/lucidos-gateway/src/gateway_event_log.rs	fc5932a123e85f08	keep	Crash mid-write leaves partial log, which would override the store; keep write-then-rename.
@@ -9097,7 +9091,6 @@ crates/lucidos-gateway/src/net_config.rs	ece8f537e079a523	keep	Read, change and 
 crates/lucidos-gateway/src/next_boot.rs	4147a4f2a457c130	keep	Delete-before-parse makes restore one-shot; reordering causes repeat restores.
 crates/lucidos-gateway/src/next_boot.rs	71a7dd60ebdcbab6	adr	Subsystem rationale for restoring workspaces after teardown; not a line constraint.
 crates/lucidos-gateway/src/nudge.rs	977c6eea8df41560	adr	Subsystem flow; one-way trust direction is a design choice.
-crates/lucidos-gateway/src/oauth_callback.rs	07aa612d3f951b18	keep	Byte-for-byte pairs keep '+' literal; re-encoding silently breaks OAuth codes.
 crates/lucidos-gateway/src/oauth_callback.rs	1376540594943ed4	keep	Public endpoint must not hand state to peers; adding auth would break the provider redirect.
 crates/lucidos-gateway/src/oauth_callback.rs	24f934f8eb0174fc	keep	Older peers return 200 shell; editor must check header, not status.
 crates/lucidos-gateway/src/oauth_callback.rs	42faa9e77c3449f2	adr	Retry-until-free loop is the takeover design; failing fast breaks it.
@@ -9181,7 +9174,6 @@ crates/lucidos-gateway/src/proxy.rs	b4f2ce223b6e4a47	adr	Splash is one unit with
 crates/lucidos-gateway/src/proxy.rs	d06399e34ae0b741	keep	Engine gate sees no WebSocket metadata; removing this Origin check allows silent hijacking.
 crates/lucidos-gateway/src/proxy.rs	e6eff266734688dc	keep	Sandboxed frame fetch sends no cookie; must use meta-refresh.
 crates/lucidos-gateway/src/proxy.rs	ef8ad2928e4033a1	keep	Branch safe only while enforce admits restore callers from loopback.
-crates/lucidos-gateway/src/proxy.rs	f81fd7a4fd0e04c5	keep	Reordering puts & later, silently double-escaping every entity.
 crates/lucidos-gateway/src/registry.rs	1eae73891ab697c1	keep	Changing id breaks routing and directory naming, with no compiler warning.
 crates/lucidos-gateway/src/registry.rs	71c20191e5af41e7	keep	Forgetting to bump the version silently skips or repeats the migration.
 crates/lucidos-gateway/src/registry.rs	77d59a12da7c7393	adr	Records one shared definition of the machine-made split.
@@ -9405,14 +9397,11 @@ crates/lucidos-gateway/src/stack.rs	04bfd715191dd0c9	keep	Bare kill(pid, 0) misr
 crates/lucidos-gateway/src/stack.rs	07ce64b05328e39e	keep	Path must be resolved; sandboxed peers depend on it, silently.
 crates/lucidos-gateway/src/stack.rs	0ff085118574db72	keep	Never respawn an External engine; a replacement would run a different configuration.
 crates/lucidos-gateway/src/stack.rs	1438aa284f4a2262	adr	Explains why the probe stays separate from probe_health.
-crates/lucidos-gateway/src/stack.rs	1abacb490ad41685	keep	Dev scripts write keys into this file; overwriting breaks workspaces.
 crates/lucidos-gateway/src/stack.rs	26f68526c6f7990b	keep	One failed probe must not respawn a busy engine; lowering the threshold would.
-crates/lucidos-gateway/src/stack.rs	2edf48efe39cd50e	keep	Always clear inherited managed-db env; external DBs must not inherit.
 crates/lucidos-gateway/src/stack.rs	304fc803f33d26d6	keep	No caller may skip the restart on notify outcome; nothing enforces it.
 crates/lucidos-gateway/src/stack.rs	404b050250e9f1c8	keep	The reap side effect must run; nothing else collects these engines.
 crates/lucidos-gateway/src/stack.rs	4db5b5209afedf82	keep	Signalling leaves zombies; forked engines must be waited on.
 crates/lucidos-gateway/src/stack.rs	56b936f608865020	keep	Failure must boot keyless and record no key so supervisor respawns.
-crates/lucidos-gateway/src/stack.rs	5e935d92aef875b5	keep	No event announces staleness; must reapply as_of on each listing.
 crates/lucidos-gateway/src/stack.rs	7701afece7d6f571	keep	Culling must key on process liveness, never on probe outcome.
 crates/lucidos-gateway/src/stack.rs	7dae7f04cf2d5465	keep	Reap must precede successor's pidfile publish, which loses the pid.
 crates/lucidos-gateway/src/stack.rs	8159deac657910c3	keep	Fresh connection per call; pooling silently changes what the probe verifies.
@@ -9420,16 +9409,13 @@ crates/lucidos-gateway/src/stack.rs	865b8aca4db7d6e6	keep	Pid 0 would make waitp
 crates/lucidos-gateway/src/stack.rs	87571e84861369db	keep	Explicit BIND_ALL and network.toml deferral; obvious cleanup would break binding.
 crates/lucidos-gateway/src/stack.rs	8c855314c8d01d8a	keep	Pid 0 guard stops waitpid from reaping another engine's exit status.
 crates/lucidos-gateway/src/stack.rs	91997e0dfe8cc856	keep	Must run right before stop_engine_process; later call loses restart attribution.
-crates/lucidos-gateway/src/stack.rs	9fed1e3757e5e9f0	keep	Older engines would miscount subscribers as pages; gate must stay.
 crates/lucidos-gateway/src/stack.rs	a725b4264e01c2fe	keep	Warns that skipping the notify for Unhealthy drops attribution for busy engines.
 crates/lucidos-gateway/src/stack.rs	bf23874f41460ac4	keep	Must match the engine's label header; a mismatch fails silently.
 crates/lucidos-gateway/src/stack.rs	bf9aafe16ce7b8ad	keep	Must stay in lockstep with lucidos-engine; a rename breaks silently.
 crates/lucidos-gateway/src/stack.rs	c508df71279680c1	keep	Callers must treat a missing start time as unknown, never fresh.
 crates/lucidos-gateway/src/stack.rs	cce8581862a03c14	keep	Missing start time must not revive a stopped workspace; no type guards it.
-crates/lucidos-gateway/src/stack.rs	d51b40a021f0a970	keep	Linux appends ' (deleted)' after updates; stripping it keeps matching.
 crates/lucidos-gateway/src/stack.rs	d7e26f39b3464893	keep	Answers from another workspace must never be trusted, even on 2xx.
 crates/lucidos-gateway/src/stack.rs	dabb9e7abe30407c	keep	None read as idle would respawn and kill a turn that never resumes.
-crates/lucidos-gateway/src/stack.rs	e5b9752c68c369a2	keep	Old engine must default false or subscribers count as pages; nothing flags it.
 crates/lucidos-gateway/src/stack.rs	ead0aec0229a5ddc	keep	Key must not enter the environment; `ps eww` would expose it.
 crates/lucidos-gateway/src/stack.rs	fe9b31110bfc18f0	keep	Trim must match serves_tls, else Vite existsSync fails.
 crates/lucidos-gateway/src/stamp_handover.rs	9354c3b2450583ec	keep	Caller must clear close-on-exec on read end in pre_exec or keys vanish.

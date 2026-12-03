@@ -8,6 +8,8 @@ type CodingAgentPillProps = {
   class?: string;
   active?: boolean;
   disabled?: boolean;
+  ariaHidden?: boolean;
+  onMouseDown?: (e: MouseEvent) => void;
   onClick?: () => void;
 };
 
@@ -17,6 +19,8 @@ export function CodingAgentPill({
   class: extraClass,
   active,
   disabled,
+  ariaHidden,
+  onMouseDown,
   onClick,
 }: CodingAgentPillProps) {
   const interactive = onClick !== undefined || disabled === true;
@@ -35,6 +39,7 @@ export function CodingAgentPill({
         data-coding-agent={agent}
         aria-pressed={active === true}
         disabled={disabled}
+        onMouseDown={onMouseDown}
         onClick={onClick}
       >
         {body}
@@ -42,7 +47,7 @@ export function CodingAgentPill({
     );
   }
   return (
-    <span class={classes} data-coding-agent={agent}>
+    <span class={classes} data-coding-agent={agent} aria-hidden={ariaHidden || undefined}>
       {body}
     </span>
   );

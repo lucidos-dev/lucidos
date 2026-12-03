@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { Terminal } from '@xterm/xterm';
+import { Terminal, type ITerminalOptions } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import './terminal.css';
@@ -43,8 +43,13 @@ function visibleText(term: Terminal): string {
   return lines.join('\n').replace(/\s+$/, '');
 }
 
-function fontSizePx(host: HTMLElement): number {
-  return parseFloat(getComputedStyle(host).fontSize) || 13;
+function appearanceOptions(host: HTMLElement): Pick<ITerminalOptions, 'fontFamily' | 'fontSize' | 'theme'> {
+  const style = getComputedStyle(host);
+  return {
+    fontFamily: style.getPropertyValue('--font-mono').trim() || 'monospace',
+    fontSize: parseFloat(style.fontSize) || 13,
+    theme: terminalTheme(),
+  };
 }
 
 const LINK_SOURCE = 'the terminal';
@@ -194,13 +199,10 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
-    const style = getComputedStyle(host);
     const term = new Terminal({
       cursorBlink: true,
-      fontFamily: style.getPropertyValue('--font-mono').trim() || 'monospace',
-      fontSize: fontSizePx(host),
       scrollback: 5000,
-      theme: terminalTheme(),
+      ...appearanceOptions(host),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -264,7 +266,15 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
 
   useEffect(() => {
     const term = termRef.current;
-    if (term) term.options.theme = terminalTheme();
+    const host = hostRef.current;
+    if (!term || !host) return;
+    const { fontFamily, fontSize, theme } = appearanceOptions(host);
+    term.options.theme = theme;
+    if (fontFamily === term.options.fontFamily && fontSize === term.options.fontSize) return;
+    term.options.fontFamily = fontFamily;
+    term.options.fontSize = fontSize;
+    fitRef.current?.fit();
+    liveRef.current?.connection.resize({ cols: term.cols, rows: term.rows });
   }, [appearanceVersion.value]);
 
   const live = phase.kind === 'live' && (phase.state.kind === 'attached' || phase.state.kind === 'reconnecting');

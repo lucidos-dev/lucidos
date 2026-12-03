@@ -1160,7 +1160,7 @@ async fn a_thread_scoped_read_leads_with_the_threads_liveness() {
         thread_id: thread,
         event: error,
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

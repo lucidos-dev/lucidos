@@ -755,12 +755,13 @@ pub async fn start_cc_session(
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -943,7 +944,7 @@ async fn emit_cc(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) {
         thread_id,
         event,
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

@@ -212,6 +212,14 @@ fn the_shipped_sdk_surface_stays_reachable() {
 }
 
 fn gated_router() -> axum::Router {
+    let registry = crate::runtime::AgentRegistry::new(
+        vec![std::sync::Arc::new(
+            crate::runtime::agent_driver::StubAgentDriver::new("stub-agent")
+                .with_permission_mode_pref_key("coding_agent_stub_permission_mode"),
+        )],
+        crate::runtime::AgentId::new("stub-agent").unwrap(),
+    )
+    .unwrap();
     let inner = axum::Router::new()
         .route("/env-vars", axum::routing::get(|| async { "ok" }))
         .route(
@@ -224,7 +232,10 @@ fn gated_router() -> axum::Router {
             axum::routing::get(|| async { "ok" }),
         )
         .route("/preferences", axum::routing::put(|| async { "ok" }))
-        .layer(axum::middleware::from_fn(super::enforce_app_reach));
+        .layer(axum::middleware::from_fn_with_state(
+            registry,
+            super::enforce_app_reach,
+        ));
     axum::Router::new().nest(crate::net_config::API_V1_PREFIX, inner)
 }
 
@@ -306,14 +317,10 @@ async fn a_stamped_write_of_a_human_only_preference_is_refused() {
 async fn a_stamped_write_of_a_coding_agent_spawn_preference_is_refused() {
     use axum::http::StatusCode;
     for query in [
-        "key=coding_agent_codex_path",
-        "key=coding_agent_claude_path",
-        "key=coding_agent_pi_path",
-        "key=coding_agent_claude_permission_mode",
-        "key=coding%5Fagent%5Fcodex%5Fpath",
-        "key=coding%5Fagent%5Fpi%5Fpath",
-        "key=theme&key=coding_agent_codex_path",
-        "key=theme&key=coding_agent_pi_path",
+        "key=coding_agent_stub_path",
+        "key=coding_agent_stub_permission_mode",
+        "key=coding%5Fagent%5Fstub%5Fpath",
+        "key=theme&key=coding_agent_stub_path",
     ] {
         assert_eq!(
             status_of(
@@ -329,7 +336,7 @@ async fn a_stamped_write_of_a_coding_agent_spawn_preference_is_refused() {
     assert_eq!(
         status_of(
             "PUT",
-            "/api/v1/preferences?key=coding_agent_codex_path",
+            "/api/v1/preferences?key=coding_agent_stub_path",
             None
         )
         .await,
@@ -337,9 +344,14 @@ async fn a_stamped_write_of_a_coding_agent_spawn_preference_is_refused() {
         "Settings writes the coding-agent paths through this same route"
     );
     assert_eq!(
-        status_of("PUT", "/api/v1/preferences?key=coding_agent_pi_path", None).await,
+        status_of(
+            "PUT",
+            "/api/v1/preferences?key=coding_agent_stub_permission_mode",
+            None
+        )
+        .await,
         StatusCode::OK,
-        "Settings can still write the Pi path"
+        "Settings can still write the permission mode"
     );
 }
 

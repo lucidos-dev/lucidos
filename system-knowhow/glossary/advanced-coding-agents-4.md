@@ -13,6 +13,11 @@ A *coding-agent thread* whose isolated *worktree* sparse-checks out the workspac
 Branch name shape: `lucidos-<coding-agent>-app-<app_id>-<slug>-<id>`, e.g. `lucidos-claude-code-app-habit-tracker-add-streaks-401a2d19` (ADR 0041, ADR 0076).
 See also: `docs/plans/2026-05-27-app-coding-agent-threads-design.md`.
 
+### Review sub-thread
+An engine-enforced read-only *coding-agent thread* spawned as a *sub-thread* to review a git commit range on Lucidos or an external registered *repository*. It checks out a detached snapshot at frozen `HEAD` with no branch and removes it on finish.
+
+Writes, edits, mutating commands, and `ask_user_question` are hard-refused, so it never raises a card or enters *Blocked* or *Review*. It runs across installed coding-agent families (Claude Code, Codex, Pi) during *hardening* or on demand, stays nested under its parent, and cascade-archives with it.
+
 ### WIP app preview
 The in-progress rendering of an *app* served from an open *app coding-agent thread*'s *worktree* instead of the workspace's main copy. Add `?thread_id=<id>` to the app UI URL. The panel-overlay slot then swaps from the live app (`<workspace>/data/apps/<id>/`) to the WIP (`<worktree>/data/apps/<id>/`). The WIP iframe loads HTML/CSS/JS from the worktree, but its SDK calls (`lucidos.data.*`, `lucidos.events.*`) still hit the live workspace. So data-coupled UI edits show their full effect only after *Apply*. It reverts to live when the user leaves the thread or *Apply* removes the worktree.
 

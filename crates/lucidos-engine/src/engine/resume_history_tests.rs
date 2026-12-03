@@ -45,7 +45,7 @@ fn orchestrator_resume_history_preserves_tool_calls() {
         ),
         make_event(
             "ToolCalled",
-            json!({"name": "run_coding_agent", "args": {"prompt": "/harden-project"}}),
+            json!({"name": "run_coding_agent", "args": {"prompt": "/harden-project", "coding_agent": "claude-code"}}),
             5,
         ),
         make_event(

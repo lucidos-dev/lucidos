@@ -46,9 +46,13 @@ afterEach(() => {
 describe('the title band', () => {
   it("draws the drawer row's icon between the status mark and the title", () => {
     mount(true);
-    const icon = band.querySelector('.thread-title-text > .thread-icon');
+    const icon = band.querySelector('.thread-title-text .thread-icon');
     expect(icon?.outerHTML).toBe(row.querySelector('.thread-icon')?.outerHTML);
-    expect(icon?.previousElementSibling?.classList.contains('thread-status')).toBe(true);
+    const statusLine = band.querySelector('.thread-title-text > .thread-status-line');
+    const label = band.querySelector('.thread-title-text > .thread-title-label');
+    expect(statusLine?.querySelector('.thread-status')).not.toBeNull();
+    expect(statusLine?.nextElementSibling).toBe(label);
+    expect(label?.firstElementChild).toBe(icon);
   });
 
   it('draws no icon where the drawer row draws none', () => {

@@ -474,12 +474,13 @@ mod tests {
                 coding_agent_folder: "/home/u/ws/data/apps/habit-tracker".into(),
                 app_id: Some("habit-tracker".into()),
                 integrated: false,
+                review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })

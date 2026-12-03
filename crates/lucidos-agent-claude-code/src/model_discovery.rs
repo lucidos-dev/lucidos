@@ -3,10 +3,9 @@ use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 
-use crate::llm::coding_agent_models::{
-    cc_model_base, offered_cc_model_options, AccountPin, CcMenuOption,
-};
+use crate::llm::coding_agent_models::{AccountPin, CcMenuOption};
 use crate::log_legacy;
+use crate::models::{cc_model_base, offered_cc_model_options};
 
 pub const CACHE_TTL: chrono::Duration = chrono::Duration::hours(24);
 

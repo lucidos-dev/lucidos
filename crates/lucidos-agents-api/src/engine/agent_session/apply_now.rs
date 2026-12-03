@@ -148,7 +148,7 @@ pub(crate) impl LucidosEngine {
                     "[ApplyNow] Refused for thread {}: it is parked on a question",
                     thread_id
                 );
-                return Err(crate::engine::claude_code::QUESTION_OPEN_MESSAGE.into());
+                return Err(crate::engine::coding_agent::QUESTION_OPEN_MESSAGE.into());
             }
             Err(e) => {
                 log_legacy!(
@@ -156,7 +156,7 @@ pub(crate) impl LucidosEngine {
                     thread_id,
                     e
                 );
-                return Err(crate::engine::claude_code::QUESTION_UNKNOWN_MESSAGE.into());
+                return Err(crate::engine::coding_agent::QUESTION_UNKNOWN_MESSAGE.into());
             }
         }
 
@@ -172,7 +172,7 @@ pub(crate) impl LucidosEngine {
                     match decide_in_place_merge_claim(Some(session)) {
                         InPlaceMergeClaim::Claimed(holder) => {
                             return Err(
-                                crate::engine::claude_code::claim_refusal_message(holder).into()
+                                crate::engine::coding_agent::claim_refusal_message(holder).into()
                             );
                         }
                         InPlaceMergeClaim::SessionStopping => {
@@ -657,7 +657,7 @@ pub(crate) impl LucidosEngine {
                     description: &description,
                     files: &changed_files,
                     requires_restart,
-                    channel: EventChannel::ClaudeCode,
+                    channel: EventChannel::CODING_AGENT,
                     hardened,
                     origin: None,
                 },
@@ -1986,7 +1986,7 @@ mod tests {
 
     #[test]
     fn a_stop_is_refused_while_an_apply_holds_the_claim() {
-        use crate::engine::claude_code::{
+        use crate::engine::coding_agent::{
             stop_refusal, APPLY_IN_PROGRESS_MESSAGE, DISCARD_IN_PROGRESS_MESSAGE,
         };
         let (applying, _rx) = claim_test_session(false, Some("/wt"), Some(ChangeClaim::Apply));
@@ -1999,7 +1999,7 @@ mod tests {
         );
 
         let (free, _rx) = claim_test_session(false, Some("/wt"), None);
-        assert_eq!(crate::engine::claude_code::stop_refusal(&free), None);
+        assert_eq!(crate::engine::coding_agent::stop_refusal(&free), None);
     }
 
     const TEN_MIN_MS: i64 = 600_000;

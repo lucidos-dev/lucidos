@@ -139,7 +139,7 @@ async fn stuck_thread_with_held_back_work(
             reasoning_effort: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -361,7 +361,7 @@ async fn startup_propose_helper_holds_only_a_clean_turn_holding_an_event_wait() 
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     let cases = [
@@ -523,7 +523,7 @@ async fn startup_propose_helper_skips_ineligible_threads() {
             cause: crate::engine::thread_events::AbortCause::EngineShutdown,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -616,7 +616,7 @@ async fn startup_proposes_held_back_change_for_app_kind_thread() {
             reasoning_effort: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

@@ -377,6 +377,7 @@ async fn the_workspace_read_lists_what_is_still_held() {
     assert_eq!(held.len(), 1, "a released message is no longer held");
     let row = &held[0];
     assert_eq!(row.held_message_id, waiting);
+    assert_eq!(row.channel, "claude_code");
     assert_eq!(row.thread_id, thread_id.to_string());
     assert_eq!(row.link, format!("thread:myws/{thread_id}"));
     assert_eq!(row.preview.chars().count(), 200);

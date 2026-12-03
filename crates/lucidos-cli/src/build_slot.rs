@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use lucidos_build_slot::{
-    host_ncpu, inherited_slot, resolve_class_with_legacy, BuildLimits, BuildSlotGuard,
-    BuildSlotPool, SlotClass, SlotState, ENV_CARGO_JOBS, ENV_CLASS, ENV_HELD, ENV_LEASE_NICE,
-    ENV_LEGACY_PRIORITY, ENV_NICE,
+    host_ncpu, host_total_ram_bytes, inherited_slot, resolve_class_with_legacy, BuildLimits,
+    BuildSlotGuard, BuildSlotPool, SlotClass, SlotState, ENV_CARGO_JOBS, ENV_CLASS, ENV_HELD,
+    ENV_LEASE_NICE, ENV_LEGACY_PRIORITY, ENV_NICE,
 };
 
 use crate::workspace::{resolve_from_env, BoxError, Workspace};
@@ -29,12 +29,16 @@ pub(crate) struct BuildSlotArgs {
     pub status: bool,
     pub lease: bool,
     pub set_capacity: Option<usize>,
+    pub reset_capacity: bool,
     pub max_wait_secs: Option<u64>,
     pub label: Option<String>,
     pub command: Vec<String>,
 }
 
 pub(crate) fn run(args: BuildSlotArgs) -> Result<u8, BoxError> {
+    if args.reset_capacity {
+        return cmd_reset_capacity();
+    }
     if let Some(value) = args.set_capacity {
         return cmd_set_capacity(value);
     }
@@ -45,6 +49,36 @@ pub(crate) fn run(args: BuildSlotArgs) -> Result<u8, BoxError> {
         return cmd_lease(args);
     }
     cmd_wrap(args)
+}
+
+fn cmd_reset_capacity() -> Result<u8, BoxError> {
+    cmd_reset_capacity_at(None)
+}
+
+fn cmd_reset_capacity_at(dir: Option<std::path::PathBuf>) -> Result<u8, BoxError> {
+    let pool = match dir {
+        Some(path) => BuildSlotPool::open_at(path)?,
+        None => BuildSlotPool::open()?,
+    };
+    let removed = pool.clear_capacity()?;
+    let refreshed = BuildSlotPool::open_at(pool.dir().to_path_buf())?;
+    let capacity = refreshed.capacity();
+    if removed {
+        println!(
+            "build slots: removed pinned capacity override ({}); now {} from {}",
+            refreshed.dir().display(),
+            capacity.value,
+            capacity.source.as_str()
+        );
+    } else {
+        println!(
+            "build slots: no pinned capacity override was set ({}); capacity is {} from {}",
+            refreshed.dir().display(),
+            capacity.value,
+            capacity.source.as_str()
+        );
+    }
+    Ok(0)
 }
 
 fn cmd_set_capacity(value: usize) -> Result<u8, BoxError> {
@@ -277,6 +311,7 @@ fn acquire(
     let nice_raw = std::env::var(ENV_NICE).ok();
     let limits = pool.granted_limits(
         host_ncpu(),
+        host_total_ram_bytes(),
         caller_jobs.as_deref(),
         nice_raw.as_deref(),
         class,
@@ -652,12 +687,24 @@ mod tests {
             status: false,
             lease: false,
             set_capacity: None,
+            reset_capacity: false,
             max_wait_secs: None,
             label: None,
             command: vec![],
         })
         .expect_err("an empty command is a usage error");
         assert!(err.to_string().contains("nothing to run"), "{err}");
+    }
+
+    #[test]
+    fn reset_capacity_removes_the_pinned_capacity_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = BuildSlotPool::open_at(dir.path().to_path_buf()).unwrap();
+        pool.set_capacity(3).unwrap();
+        assert!(dir.path().join("capacity").exists());
+        let code = cmd_reset_capacity_at(Some(dir.path().to_path_buf()));
+        assert_eq!(code.expect("reset succeeds"), 0);
+        assert!(!dir.path().join("capacity").exists());
     }
 
     fn argv(words: &[&str]) -> Vec<String> {

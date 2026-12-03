@@ -139,8 +139,8 @@ test_pressure=1 test_swap=0 test_physical=16
 assert_macos_memory 0 # low availability alone is not distress on macOS
 test_pressure=2
 assert_macos_memory 72 # corroborated shortage
-test_pressure=1 test_swap=1
-assert_macos_memory 72
+test_pressure=1 test_swap=3
+assert_macos_memory 0 # stale swap does not corroborate low availability
 test_swap='' # missing instrumentation is a refusal, not GO
 assert_macos_memory 1
 test_swap=0 test_pressure=broken
@@ -151,8 +151,8 @@ echo 'build_prerequisites_test: PASS (6 synthetic macOS policy cases)'
 
 # Critical pressure without corroboration uses the shared confirmation policy.
 write_vm_snapshot 16384
-test_physical=48 test_pressure=4
-assert_macos_memory 0
+test_physical=48 test_pressure=4 test_swap=3
+assert_macos_memory 0 # stale swap does not bypass confirmation
 _host_mem_critical_persists() { printf '8 8 40 critical'; return 0; }
 assert_macos_memory 72
 # A runaway compressor is independently refused, even at normal pressure.

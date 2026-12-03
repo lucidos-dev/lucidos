@@ -157,7 +157,7 @@ pub async fn ask_side_question(
         crate::runtime::spawn_env::resolve_binary_override(
             path,
             "Codex (`codex`)",
-            crate::core::prefs::CODING_AGENT_CODEX_PATH.key(),
+            crate::prefs::CODING_AGENT_CODEX_PATH.key(),
         )?;
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -301,7 +301,7 @@ async fn ask_child(
                         3,
                         "turn/start",
                         super::codex_app_server::build_turn_start_params(
-                            &thread, &text, images, model, effort,
+                            &thread, &text, images, model, effort, false,
                         ),
                     )
                     .await?;
@@ -434,6 +434,7 @@ async fn ask_child(
                                 &[],
                                 model,
                                 effort,
+                                false,
                             ),
                         )
                         .await?;

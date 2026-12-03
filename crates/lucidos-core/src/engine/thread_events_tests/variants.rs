@@ -171,7 +171,9 @@ fn context_captured_event_type_and_persistence() {
         } => {
             assert_eq!(
                 producer,
-                crate::engine::thread_events::ContextProducer::ClaudeCode
+                crate::engine::thread_events::ContextProducer::from_coding_agent(
+                    crate::engine::thread_events::CodingAgent::ClaudeCode
+                )
             );
             assert!(usage.is_none(), "usage should be None pre-call");
             assert!(

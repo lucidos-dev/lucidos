@@ -843,14 +843,6 @@ fn supervise_serve(
     }
 }
 
-/// Copy a child pipe into the shared buffer as the bytes arrive.
-///
-/// Chunk-wise rather than line-wise on purpose: a line read only completes at a
-/// newline. The whole point is to see what a child about to be killed has
-/// already said. `from_utf8_lossy` cannot panic on a chunk boundary.
-///
-/// `done` is never sent on. It exists so that dropping it at EOF disconnects the
-/// channel, which is how [`supervise_serve`] waits for every reader at once.
 fn drain_into(
     mut pipe: impl Read + Send + 'static,
     sink: Arc<Mutex<String>>,
@@ -1388,6 +1380,54 @@ mod tests {
             without_version_skew_warning("access denied"),
             "access denied"
         );
+    }
+
+    #[test]
+    fn serve_output_is_visible_before_newline_or_eof() {
+        use std::sync::mpsc;
+
+        struct StagedPipe {
+            reached_second_read: Option<mpsc::Sender<()>>,
+            release_eof: mpsc::Receiver<()>,
+            first: bool,
+        }
+
+        impl Read for StagedPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.first) {
+                    let bytes = b"awaiting approval\xff";
+                    let n = buf.len().min(bytes.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    return Ok(n);
+                }
+                self.reached_second_read.take().unwrap().send(()).unwrap();
+                self.release_eof.recv().unwrap();
+                Ok(0)
+            }
+        }
+
+        let (entered, entered_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let (done, done_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let sink = Arc::new(Mutex::new(String::new()));
+        drain_into(
+            StagedPipe {
+                reached_second_read: Some(entered),
+                release_eof: release_rx,
+                first: true,
+            },
+            Arc::clone(&sink),
+            done,
+        );
+        entered_rx.recv_timeout(timeout).unwrap();
+        let before_eof = lock(&sink).clone();
+        release.send(()).unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(before_eof, "awaiting approval\u{fffd}");
     }
 
     #[test]

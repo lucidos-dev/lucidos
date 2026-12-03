@@ -44,6 +44,7 @@ async fn sign_in(
         super::settings::require_owner_for_human_only_preference(
             &headers,
             prefs::CLAUDE_GATEWAY_URL.key(),
+            state.engine.agent_registry(),
         )?;
         state
             .engine

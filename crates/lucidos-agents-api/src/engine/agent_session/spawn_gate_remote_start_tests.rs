@@ -344,14 +344,14 @@ async fn an_allowed_coding_agent_start_resumes_the_coding_agent() {
             thread_id,
             event: message,
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
         .await
         .unwrap()
         .expect("the start message is recorded");
-    let parked = gate_remote_start(&engine.event_bus, thread_id, EventChannel::ClaudeCode).await;
+    let parked = gate_remote_start(&engine.event_bus, thread_id, EventChannel::CodingAgent).await;
     assert!(parked.is_err_and(|e| awaits_owner(e.as_ref())));
 
     assert!(matches!(
@@ -496,7 +496,7 @@ async fn an_ask_start_parks_a_coding_agent_run_at_the_spawn_gate() {
             thread_id,
             event: message,
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })

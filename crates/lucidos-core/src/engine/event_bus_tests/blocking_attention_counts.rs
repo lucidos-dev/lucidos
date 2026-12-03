@@ -6,7 +6,7 @@ async fn fresh_running_cc_child_blocks_parent_before_first_idle() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     for i in 0..3 {
         bus.emit(BusEvent::Thread {
@@ -21,7 +21,7 @@ async fn fresh_running_cc_child_blocks_parent_before_first_idle() {
                 api_call_id: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -47,7 +47,7 @@ async fn rebuild_treats_legacy_archived_running_as_blocking() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     sqlx::query(
         "UPDATE thread_summaries SET archive_state='archived', status='running' \
@@ -98,7 +98,7 @@ async fn message_received_on_child_bumps_parent_blocking_count() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -140,7 +140,7 @@ async fn response_generated_decrements_parent_blocking_count() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -549,7 +549,7 @@ async fn mixed_siblings_attention_counts_only_wfua_not_running() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, running_child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, running_child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, running_child_id).await;
 
     let wfua_child_id = Uuid::new_v4();
@@ -571,7 +571,7 @@ async fn mixed_siblings_attention_counts_only_wfua_not_running() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -707,7 +707,7 @@ async fn three_level_tree_propagates_to_grandparent() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -744,7 +744,7 @@ async fn three_level_tree_propagates_to_grandparent() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -818,7 +818,7 @@ async fn rebuild_recomputes_blocking_descendant_count() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -844,7 +844,7 @@ async fn rebuild_recomputes_blocking_descendant_count() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -869,7 +869,7 @@ async fn rebuild_recomputes_blocking_descendant_count() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

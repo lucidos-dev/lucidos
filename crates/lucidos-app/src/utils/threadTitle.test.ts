@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { FALLBACK_TITLE_MAX_CHARS } from '@lucidos/engine-constants';
 import { composingTitle, threadDisplayTitle } from './threadTitle';
 import { makeOptimisticThreadState, PENDING_TITLE_PLACEHOLDER, type ThreadState } from '../store/thread-events';
 import { _resetComposeDraftsForTesting, setDraft } from '../store/composeDrafts';
@@ -50,19 +51,47 @@ describe('composingTitle', () => {
         expect(composingTitle('  hi  ')).toBe('hi');
     });
 
-    it('caps at 40 characters', () => {
-        const long = 'a'.repeat(60);
+    it('caps at FALLBACK_TITLE_MAX_CHARS characters', () => {
+        const long = 'a'.repeat(FALLBACK_TITLE_MAX_CHARS + 20);
         const out = composingTitle(long);
-        expect(out.length).toBe(40);
+        expect(out.length).toBe(FALLBACK_TITLE_MAX_CHARS);
     });
 
     it('appends an ellipsis when the compose text is truncated', () => {
-        const long = 'a'.repeat(60);
+        const long = 'a'.repeat(FALLBACK_TITLE_MAX_CHARS + 20);
         expect(composingTitle(long).endsWith('…')).toBe(true);
     });
 
     it('does not append an ellipsis when the compose text fits', () => {
-        expect(composingTitle('Selecting a thread').endsWith('…')).toBe(false);
+        const typical = 'Fix the three failing tests in demo-todo. Show me the plan first.';
+        expect(composingTitle(typical)).toBe(typical);
+        expect(composingTitle(typical).endsWith('…')).toBe(false);
+    });
+
+    it('breaks on a word boundary instead of slicing mid-word', () => {
+        const prefix = 'Fix the three failing tests in demo-todo and verify the full suite passes cleanly before every';
+        const full = `${prefix} release-candidate build`;
+        expect(composingTitle(full)).toBe(`${prefix}…`);
+    });
+
+    it('keeps a complete word that ends right before the cap', () => {
+        const word = 'a'.repeat(FALLBACK_TITLE_MAX_CHARS - 1);
+        expect(composingTitle(`${word} more words`)).toBe(`${word}…`);
+    });
+
+    it('collapses internal newlines and repeated spaces', () => {
+        expect(composingTitle('Fix the three\n\tfailing   tests')).toBe('Fix the three failing tests');
+    });
+
+    it('falls back to character slicing when the only space is too early (e.g. a short word before a long path)', () => {
+        const text = `Fix crates/${'a/'.repeat(60)}MobileAppHeader.tsx please`;
+        const expected = Array.from(text).slice(0, FALLBACK_TITLE_MAX_CHARS - 1).join('') + '…';
+        expect(composingTitle(text)).toBe(expected);
+    });
+
+    it('never splits a UTF-16 surrogate pair when character-slicing', () => {
+        const text = 'a'.repeat(FALLBACK_TITLE_MAX_CHARS - 2) + '😀' + 'bc';
+        expect(composingTitle(text)).toBe('a'.repeat(FALLBACK_TITLE_MAX_CHARS - 2) + '😀…');
     });
 });
 
@@ -92,14 +121,14 @@ describe('threadDisplayTitle', () => {
         expect(threadDisplayTitle(t)).toBe('Hello world');
     });
 
-    it('caps message-derived titles at 40 chars', () => {
-        const long = 'b'.repeat(60);
+    it('caps message-derived titles at FALLBACK_TITLE_MAX_CHARS chars', () => {
+        const long = 'b'.repeat(FALLBACK_TITLE_MAX_CHARS + 20);
         const t = makeThread({ state: 'active', title: '', firstMessageText: long });
-        expect(threadDisplayTitle(t).length).toBe(40);
+        expect(threadDisplayTitle(t).length).toBe(FALLBACK_TITLE_MAX_CHARS);
     });
 
     it('appends an ellipsis to message-derived titles when truncated', () => {
-        const long = 'b'.repeat(60);
+        const long = 'b'.repeat(FALLBACK_TITLE_MAX_CHARS + 20);
         const t = makeThread({ state: 'active', title: '', firstMessageText: long });
         expect(threadDisplayTitle(t).endsWith('…')).toBe(true);
     });

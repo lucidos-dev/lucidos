@@ -8,7 +8,7 @@ async fn parent_with_a_finished_child(
 ) -> (Uuid, Uuid) {
     let (parent_id, child_id) = (Uuid::new_v4(), Uuid::new_v4());
     start_cc_session(bus, parent_id, "parent", None).await;
-    spawn_child_of(bus, parent_id, child_id, EventChannel::ClaudeCode, None).await;
+    spawn_child_of(bus, parent_id, child_id, EventChannel::CodingAgent, None).await;
     emit_cc_session_started(bus, child_id).await;
     emit_cc_idle(bus, child_id, false, None).await;
     assert_eq!(drain_callbacks(callback_rx), 1, "baseline: one live wake");

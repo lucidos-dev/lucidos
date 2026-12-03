@@ -13,7 +13,7 @@ export const RESIZE_COVER_FUSE_MS = 1000;
 type BoxAttributes = Omit<JSX.HTMLAttributes<HTMLDivElement>, 'ref' | 'class' | 'size'>;
 
 export function WidgetBox({
-  appId, params, reveal, place, size, transparent = false, visible, probe, onFrameState, onMenu,
+  appId, params, reveal, place, size, transparent = false, visible, probe, onFrameState, onMenu, onPreferSize,
   class: className, boxRef, hideFade = false, children, ...attributes
 }: BoxAttributes & {
   appId: string;
@@ -25,6 +25,7 @@ export function WidgetBox({
   visible?: boolean;
   probe?: WidgetFitProbe;
   onFrameState?: (state: FrameState) => void;
+  onPreferSize?: (size: WidgetSize) => void;
   onMenu?: (at?: ViewportPoint) => void;
   class?: string;
   boxRef?: (el: HTMLDivElement | null) => void;
@@ -112,6 +113,7 @@ export function WidgetBox({
             onSize={onSize}
             onFrameState={onFrameState}
             onMenu={onMenu}
+            onPreferSize={onPreferSize}
           />
         </div>
       </div>

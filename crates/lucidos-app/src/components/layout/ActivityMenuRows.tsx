@@ -185,7 +185,8 @@ function mainCheckStatus(line: MainCheckLine, props: ActivityGroupProps): VNode 
           {line.repair && (
             <div class="brand-menu-activity-position">
               {line.repair.state === 'running' ? 'Repair running'
-                : line.repair.state === 'waiting' ? `Repair waits for ${line.repair.waiting_on.join(', ') || 'idle capacity'}`
+                : line.repair.state === 'waiting'
+                  ? (line.repair.waiting_on.length > 0 ? `Repair waits for ${line.repair.waiting_on.join(', ')}` : 'Repair waiting to start')
                 : 'No repair scheduled'}
             </div>
           )}

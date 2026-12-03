@@ -57,12 +57,13 @@ async fn test_session_started_updates_source_in_projection() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -77,8 +78,8 @@ async fn test_session_started_updates_source_in_projection() {
             .unwrap();
     assert_eq!(
         source.as_deref(),
-        Some("claude_code"),
-        "source should be updated to claude_code after SessionStarted"
+        Some("coding_agent"),
+        "source should be updated to coding_agent after SessionStarted"
     );
 
     pool.close().await;
@@ -282,7 +283,7 @@ async fn test_session_started_does_not_update_last_activity() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -310,12 +311,13 @@ async fn test_session_started_does_not_update_last_activity() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -363,7 +365,7 @@ async fn test_session_ended_transitions_to_terminal_status() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -384,7 +386,7 @@ async fn test_session_ended_transitions_to_terminal_status() {
             reason: SessionEndReason::Panic,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -431,7 +433,7 @@ async fn test_session_ended_stale_resume_keeps_status_running() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -449,12 +451,13 @@ async fn test_session_ended_stale_resume_keeps_status_running() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -475,7 +478,7 @@ async fn test_session_ended_stale_resume_keeps_status_running() {
             reason: SessionEndReason::StaleResume,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -492,7 +495,7 @@ async fn test_session_ended_stale_resume_keeps_status_running() {
         status, "running",
         "SessionEnded {{ StaleResume }} must NOT flip status to terminal — \
          the chat handler is mid-retry against a fresh session and the frontend \
-         would render the transient 'idle' as 'Aborted'"
+         would render the transient 'idle' as 'Interrupted'"
     );
     assert!(
         !has_response,
@@ -529,7 +532,7 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -548,12 +551,13 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -579,7 +583,7 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -607,7 +611,7 @@ async fn test_permission_request_transitions_status_to_waiting_for_user_answer()
             standing_deny: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -655,7 +659,7 @@ async fn test_session_started_stores_repo_id() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -674,12 +678,13 @@ async fn test_session_started_stores_repo_id() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -710,12 +715,13 @@ async fn test_session_started_stores_repo_id() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -839,12 +845,13 @@ async fn the_newest_session_started_names_the_coding_agent_backend() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         };
     let meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -1027,12 +1034,13 @@ async fn coding_agent_continuation_started_keeps_is_coding_agent_true() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -1040,18 +1048,18 @@ async fn coding_agent_continuation_started_keeps_is_coding_agent_true() {
     .unwrap();
 
     let (source, is_coding_agent) = read_thread_type(&pool, thread_id).await;
-    assert_eq!(source, "claude_code");
+    assert_eq!(source, "coding_agent");
     assert!(
         is_coding_agent,
         "SessionStarted is inherently a coding-agent event"
     );
 
-    bus.emit(continuation_started(thread_id, EventChannel::ClaudeCode))
+    bus.emit(continuation_started(thread_id, EventChannel::CodingAgent))
         .await
         .unwrap();
 
     let (source, is_coding_agent) = read_thread_type(&pool, thread_id).await;
-    assert_eq!(source, "claude_code", "resume keeps the channel");
+    assert_eq!(source, "coding_agent", "resume keeps the channel");
     assert!(
         is_coding_agent,
         "a coding-agent resume must keep the thread a coding-agent thread"
@@ -1079,12 +1087,13 @@ async fn chat_channel_continuation_started_never_clears_is_coding_agent() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -1101,7 +1110,7 @@ async fn chat_channel_continuation_started_never_clears_is_coding_agent() {
         "a non-coding-agent event must never clear the flag"
     );
     assert_eq!(
-        source, "claude_code",
+        source, "coding_agent",
         "a non-coding-agent event must never rewrite an established channel"
     );
 

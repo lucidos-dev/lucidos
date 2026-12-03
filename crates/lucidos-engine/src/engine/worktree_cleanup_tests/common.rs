@@ -423,13 +423,22 @@ pub(crate) fn scripted_probe(readings: &[u64]) -> FreeDiskProbe {
     })
 }
 
+pub(crate) fn settable_clock(initial: u64) -> (super::disk_monitor::UnixClock, Arc<Mutex<u64>>) {
+    let now = Arc::new(Mutex::new(initial));
+    let clock_now = now.clone();
+    let clock: super::disk_monitor::UnixClock = Arc::new(move || *clock_now.lock().unwrap());
+    (clock, now)
+}
+
 pub(crate) fn make_monitor(
     bus: Arc<EventBus>,
     workspace: PathBuf,
     probe: FreeDiskProbe,
 ) -> DiskMonitor {
+    let state_path = workspace.join(".lucidos/disk-alert-state.json");
     let mut monitor = DiskMonitor::new(bus, workspace, Arc::new(Notify::new()));
     monitor.free_disk = probe;
+    monitor.alert_state_path = state_path;
     monitor
 }
 

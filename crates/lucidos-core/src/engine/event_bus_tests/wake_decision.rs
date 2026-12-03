@@ -67,7 +67,7 @@ async fn the_spawning_message_stores_the_wake_mode_for_the_childs_life() {
     emit_thread_message(&bus, child_id, None, "one more thing").await;
     assert_eq!(wake_mode(&pool, child_id).await.as_deref(), Some("no-wake"));
 
-    let (_, undeclared) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (_, undeclared) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     assert_eq!(wake_mode(&pool, undeclared).await, None);
 
     pool.close().await;

@@ -88,7 +88,7 @@ pub struct AgentDraft {
 }
 
 fn default_coding_agent_claude_code() -> CodingAgent {
-    CodingAgent::ClaudeCode
+    Default::default()
 }
 
 fn is_empty_str(s: &str) -> bool {
@@ -455,6 +455,8 @@ pub enum ThreadEvent {
         coding_agent: CodingAgent,
         #[serde(default, skip_serializing_if = "is_false")]
         integrated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<super::ReviewRange>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auto_compact_window: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

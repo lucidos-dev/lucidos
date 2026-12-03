@@ -232,7 +232,7 @@ async fn raise(bus: &EventBus, thread: Uuid) -> String {
         ],
         batch: None,
     };
-    raise_request(bus, thread, card, EventChannel::ClaudeCode)
+    raise_request(bus, thread, card, EventChannel::CodingAgent)
         .await
         .unwrap()
 }

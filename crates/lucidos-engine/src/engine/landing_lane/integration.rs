@@ -286,7 +286,7 @@ async fn disjoint_catch_up(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IntegrationLanding {
     /// No current full certification; a catch-up may have changed the head.
-    NeedsHardening { caught_up: bool },
+    NeedsHardening { caught_up: bool, head: String },
     /// `main` moved from `pre` to `post`.
     Landed { pre: String, post: String },
     /// `main` gained commits that conflict with the resolution. The catch-up
@@ -324,7 +324,10 @@ pub(crate) async fn land_integration(
     for _ in 0..MAX_PUSH_ATTEMPTS {
         let before = git_stdout(&["rev-parse", "HEAD"], worktree).await?;
         if certified.as_deref() != Some(before.as_str()) {
-            return Ok(IntegrationLanding::NeedsHardening { caught_up: false });
+            return Ok(IntegrationLanding::NeedsHardening {
+                caught_up: false,
+                head: before,
+            });
         }
         let order = if remote.is_empty() {
             order
@@ -342,13 +345,19 @@ pub(crate) async fn land_integration(
         let head = git_stdout(&["rev-parse", "HEAD"], worktree).await?;
         if head != before {
             let Some(carry) = &carry else {
-                return Ok(IntegrationLanding::NeedsHardening { caught_up: true });
+                return Ok(IntegrationLanding::NeedsHardening {
+                    caught_up: true,
+                    head,
+                });
             };
             if !disjoint_catch_up(worktree, &before, &base.base, &head, carry.merges)
                 .await
                 .unwrap_or(false)
             {
-                return Ok(IntegrationLanding::NeedsHardening { caught_up: true });
+                return Ok(IntegrationLanding::NeedsHardening {
+                    caught_up: true,
+                    head,
+                });
             }
             if let Err(e) = crate::engine::git_ops::carry_harden_marker(
                 carry.bus,
@@ -361,7 +370,10 @@ pub(crate) async fn land_integration(
             .await
             {
                 log_legacy!("[LandingLane] could not carry hardening: {}", e);
-                return Ok(IntegrationLanding::NeedsHardening { caught_up: true });
+                return Ok(IntegrationLanding::NeedsHardening {
+                    caught_up: true,
+                    head,
+                });
             }
             certified = Some(head.clone());
         }

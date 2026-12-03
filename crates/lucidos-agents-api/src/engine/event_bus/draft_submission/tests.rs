@@ -682,6 +682,9 @@ async fn submission_service_resolves_chat_and_both_app_backends_and_replays_cons
     use crate::llm::model_registry::{empty, ModelRouting, ProviderKind};
     let (pool, db) = setup_test_db().await;
     let bus = EventBus::new(pool.clone()).0;
+    bus.set_coding_selection_validator(std::sync::Arc::new(
+        lucidos_engine::test_support::test_coding_agent_registry(),
+    ));
     let workspace = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(workspace.path().join("data/apps/example")).unwrap();
     let registry = empty();
@@ -818,6 +821,9 @@ async fn submission_service_resolves_registered_destinations_and_strict_backend_
     use crate::engine::draft_submission::DraftSubmissionService;
     let (pool, db) = setup_test_db().await;
     let bus = EventBus::new(pool.clone()).0;
+    bus.set_coding_selection_validator(std::sync::Arc::new(
+        lucidos_engine::test_support::test_coding_agent_registry(),
+    ));
     let workspace = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();
@@ -1101,6 +1107,9 @@ async fn active_thread_channel_and_backend_cannot_change_at_acceptance() {
 async fn active_coding_threads_keep_current_and_legacy_backend_bindings() {
     let (pool, db) = setup_test_db().await;
     let bus = EventBus::new(pool.clone()).0;
+    bus.set_coding_selection_validator(std::sync::Arc::new(
+        lucidos_engine::test_support::test_coding_agent_registry(),
+    ));
     for (bound, requested) in [
         (Some("codex"), "codex"),
         (Some("claude-code"), "claude-code"),
@@ -1235,6 +1244,9 @@ async fn acceptance_refuses_changed_saved_settings_without_consumption() {
 async fn acceptance_preserves_explicit_picks_and_allows_resolved_defaults() {
     let (pool, db) = setup_test_db().await;
     let bus = EventBus::new(pool.clone()).0;
+    bus.set_coding_selection_validator(std::sync::Arc::new(
+        lucidos_engine::test_support::test_coding_agent_registry(),
+    ));
     for (mode, selection, settings) in [
         (
             "lucidos",
@@ -1364,6 +1376,7 @@ async fn fixture(pool: &sqlx::PgPool) -> PreparedDraftSubmission {
         wake_mode: None,
         app_id: None,
         integrated: false,
+        review: None,
         spawning_trigger_id: None,
     };
     PreparedDraftSubmission {

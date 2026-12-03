@@ -240,9 +240,8 @@ pub(super) fn require_agent_input(
 /// this branch the empty Result classifies as `Generated` and the turn looks
 /// successful even though the user got nothing back.
 ///
-/// Worded for the coding agent generically rather than for Claude Code, because
-/// `classify_result` runs for both backends. Naming one would mislabel every
-/// Codex turn that lands here.
+/// Worded for the coding agent generically rather than for one backend, because
+/// `classify_result` runs for every registered coding agent.
 pub(super) const EMPTY_RESPONSE_ERROR: &str =
     "The coding agent produced no visible response: the session ended without a real \
      assistant message. This usually means a tool call was killed (OOM with exit 137, \
@@ -308,14 +307,28 @@ pub(super) fn result_auto_commits(terminal: &TerminalKind) -> bool {
 /// turn. An engine turn is a cache keep-alive or a *ceiling re-entry*. A
 /// shutdown aborts the turn, so it never reads as `Generated`.
 ///
-/// Only such a turn runs forced decisions and waits for background tasks.
-/// The context ceiling settles every terminal separately.
+/// Only such a turn runs forced decisions. The context ceiling settles every
+/// terminal separately.
 pub(super) fn turn_ended_cleanly(
     terminal: &Option<TerminalKind>,
     is_resolution_session: bool,
     engine_turn: bool,
 ) -> bool {
-    matches!(terminal, Some(TerminalKind::Generated)) && !is_resolution_session && !engine_turn
+    !is_resolution_session && agent_turn_generated(terminal, engine_turn)
+}
+
+/// INVARIANT: A lane turn can leave suites running. Arm their wake before the
+/// lane decides whether the thread settled. Merge-fix turns still arm no wait.
+pub(super) fn turn_end_arms_background_wait(
+    terminal: &Option<TerminalKind>,
+    is_merge_fix: bool,
+    engine_turn: bool,
+) -> bool {
+    !is_merge_fix && agent_turn_generated(terminal, engine_turn)
+}
+
+fn agent_turn_generated(terminal: &Option<TerminalKind>, engine_turn: bool) -> bool {
+    matches!(terminal, Some(TerminalKind::Generated)) && !engine_turn
 }
 
 /// What an idle knows when it decides whether to send the model-swap
@@ -783,9 +796,8 @@ pub(super) struct SafetyNetInput<'a> {
     pub watchdog_fired: bool,
     pub external_terminal_already_emitted: bool,
     pub engine_cancelled: bool,
-    /// The agent's startup line arrived (Claude Code's `system/init`, Codex's
-    /// thread start). An exit before it is a start failure. Judged by timing,
-    /// never by the CLI's wording.
+    /// The agent's startup line arrived (init handshake or thread start).
+    /// An exit before it is a start failure. Judged by timing, never by wording.
     pub init_seen: bool,
     pub exit: &'a AgentExitFacts,
     pub coding_agent: CodingAgent,

@@ -10,6 +10,8 @@ fn test_config(worktree: &Path) -> CodexConfig {
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        read_only_review: false,
+        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env: vec![
@@ -57,6 +59,69 @@ fn codex_runs_its_own_sandbox_only_while_lucidos_runs_none() {
         .position(|a| a == "--sandbox")
         .expect("--sandbox");
     assert_eq!(args[at + 1], "danger-full-access");
+}
+
+#[test]
+fn codex_review_never_treats_an_inherited_policy_as_a_write_boundary() {
+    let mut config = test_config(Path::new("/tmp/wt"));
+    config.read_only_review = true;
+    config.sandbox = crate::runtime::agent_sandbox::Sandbox::inherited();
+    assert_eq!(codex_sandbox_mode(&config), "read-only");
+    assert_eq!(codex_approval_policy(&config), "never");
+    let private = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    config.review_output_schema = Some(write_review_output_schema(&private).unwrap());
+    let args = collect_args(&build_codex_turn_command(&config, None, None, None, &[]).unwrap());
+    assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(args.iter().any(|arg| arg.contains("matcher = \"*\"")));
+    assert!(!args
+        .iter()
+        .any(|arg| arg.starts_with("mcp_servers.lucidos")));
+}
+
+#[test]
+fn codex_exec_requests_the_shared_verdict_schema_only_for_reviews() {
+    let private = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut config = test_config(Path::new("/tmp/wt"));
+    let normal = build_codex_turn_command(&config, None, None, None, &[]).unwrap();
+    assert!(!collect_args(&normal)
+        .iter()
+        .any(|arg| arg == "--output-schema"));
+
+    config.read_only_review = true;
+    assert!(build_codex_turn_command(&config, None, None, None, &[]).is_err());
+    let schema = write_review_output_schema(&private).unwrap();
+    config.review_output_schema = Some(schema.clone());
+    let cmd = build_codex_turn_command(&config, None, None, None, &[]).unwrap();
+    let argv: Vec<_> = cmd.as_std().get_args().collect();
+    assert!(argv
+        .windows(2)
+        .any(|pair| { pair[0] == "--output-schema" && pair[1] == schema.as_os_str() }));
+    assert_eq!(
+        std::fs::read_to_string(schema).unwrap(),
+        crate::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON
+    );
+}
+
+#[test]
+fn codex_review_replaces_a_profile_pointing_at_the_checkout() {
+    let root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut env = vec![("CODEX_HOME".into(), "/repo".into())];
+    let mut removed = Vec::new();
+    assert!(isolate_review_env(root.path(), None, &mut env, &mut removed).is_err());
+    isolate_review_env(root.path(), Some("example-key"), &mut env, &mut removed).unwrap();
+    let path = root.path().canonicalize().unwrap();
+    assert!(env.contains(&("CODEX_HOME".into(), path.join("profile").into_os_string())));
+    assert!(env.contains(&("TMPDIR".into(), path.join("scratch").into_os_string())));
+}
+
+#[test]
+fn codex_review_rejects_blank_key_and_trims_valid_key() {
+    let root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut env = Vec::new();
+    let mut removed = Vec::new();
+    assert!(isolate_review_env(root.path(), Some("   "), &mut env, &mut removed).is_err());
+    isolate_review_env(root.path(), Some("  example-key  "), &mut env, &mut removed).unwrap();
+    assert!(env.contains(&("OPENAI_API_KEY".into(), "example-key".into())));
 }
 
 #[test]
@@ -285,7 +350,7 @@ fn ask_user_question_tool_name_matches_server_config() {
         .any(|o| o.starts_with("mcp_servers.lucidos.")));
     assert!(overrides.iter().any(|o| o.contains("ask_user_question")));
     assert_eq!(
-        CODEX_ASK_USER_QUESTION_TOOL,
+        MCP_ASK_USER_QUESTION_TOOL,
         "mcp__lucidos__ask_user_question"
     );
 }
@@ -703,6 +768,8 @@ fn the_baked_env_compiles_without_the_shared_sccache_daemon() {
         keep_alive: false,
         agent_run: AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        read_only_review: false,
+        review_openai_api_key: None,
     };
     let (env, _) = baked_lucidos_env(&args, None, &args.sandbox);
     let value_of = |name: &str| {

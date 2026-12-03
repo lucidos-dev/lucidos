@@ -91,6 +91,11 @@ const MIRRORING_TIMERS: Array<{ file: string; expr: RegExp; what: string }> = [
     what: 'keeps the compose-destination row mounted through its fade-out',
   },
   {
+    file: '../../components/chat/ComposeDestinationRow.tsx',
+    expr: /scaledDurationMs\(PILLS_TRANSITION_MS\) \+ PILLS_TRANSITION_SLACK_MS/,
+    what: 'keeps the coding-agent pills mounted through their fade-out',
+  },
+  {
     file: '../../utils/bootSplash.ts',
     expr: /scaledDurationMs\(VEIL_FADE_MS\) \+ FADE_REMOVE_SLACK_MS/,
     what: 'removes the boot splash if its veil fade never reports its end',

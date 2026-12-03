@@ -219,3 +219,100 @@ async fn a_task_the_turn_end_armed_for_is_delivered_once() {
 
     s.teardown().await;
 }
+
+#[tokio::test]
+async fn a_polled_task_arms_no_competing_wait_while_waking_children_run() {
+    let s = Stores::new().await;
+    let parent = s.thread().await;
+    let early_suites = task(&s, parent, CompletionDelivery::Poll).await;
+
+    // A queued wake-when-all-done review sub-thread defers the polled task wait.
+    let queued_child = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO thread_queue (id, kind, thread_id, request) VALUES ($1, 'coding-agent', $2, $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(queued_child)
+    .bind(serde_json::json!({
+        "parent_thread_id": parent,
+        "wake_mode": WakeMode::WakeWhenAllDone.as_str(),
+    }))
+    .execute(&s.pool)
+    .await
+    .expect("queue waking child");
+
+    assert!(
+        arm(&s, parent, OwnerTurn::Ended).await.wait.is_none(),
+        "queued wake-when-all-done child suppresses competing wait for polled task"
+    );
+
+    // Moving the child from queue to active projected thread keeps it suppressed.
+    sqlx::query("DELETE FROM thread_queue WHERE thread_id = $1")
+        .bind(queued_child)
+        .execute(&s.pool)
+        .await
+        .expect("clear queue");
+    let projected_child = s.thread().await;
+    sqlx::query(
+        "UPDATE thread_summaries \
+            SET parent_thread_id = $2, wake_mode = $3, status = 'running' \
+          WHERE thread_id = $1",
+    )
+    .bind(projected_child)
+    .bind(parent)
+    .bind(WakeMode::WakeWhenAllDone.as_str())
+    .execute(&s.pool)
+    .await
+    .expect("project waking child");
+
+    assert!(
+        arm(&s, parent, OwnerTurn::Ended).await.wait.is_none(),
+        "active wake-when-all-done child suppresses competing wait for polled task"
+    );
+
+    // An idle child holding a live event wait is still working for the batch,
+    // so it must continue suppressing the competing polled-task wait.
+    sqlx::query(
+        "UPDATE thread_summaries \
+            SET status = 'idle', live_event_wait_count = 1 \
+          WHERE thread_id = $1",
+    )
+    .bind(projected_child)
+    .execute(&s.pool)
+    .await
+    .expect("mark child idle with live event wait");
+
+    assert!(
+        arm(&s, parent, OwnerTurn::Ended).await.wait.is_none(),
+        "idle wake-when-all-done child holding an active event wait still suppresses competing wait"
+    );
+
+    sqlx::query("UPDATE thread_summaries SET live_event_wait_count = 0 WHERE thread_id = $1")
+        .bind(projected_child)
+        .execute(&s.pool)
+        .await
+        .expect("clear child live event wait count");
+
+    assert!(
+        !has_active_waking_children(&s.pool, parent).await,
+        "idle child with no live event wait no longer suppresses waits"
+    );
+
+    // Switching a running child to no-wake also restores the safety-net wait
+    // so the parent is never stranded.
+    sqlx::query(
+        "UPDATE thread_summaries SET status = 'running', wake_mode = $2 WHERE thread_id = $1",
+    )
+    .bind(projected_child)
+    .bind(WakeMode::NoWake.as_str())
+    .execute(&s.pool)
+    .await
+    .expect("set no-wake");
+
+    let armed = arm(&s, parent, OwnerTurn::Ended).await;
+    assert_eq!(armed.covered, vec![early_suites]);
+    assert!(armed.wait.is_some());
+
+    s.registry.kill_for_thread(parent).await;
+    s.teardown().await;
+}

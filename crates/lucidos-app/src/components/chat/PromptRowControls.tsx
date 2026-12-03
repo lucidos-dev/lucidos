@@ -13,7 +13,7 @@ import { callIsOffered } from '../../voice/callOffer';
 import { resolveCodingAgent } from '../../store/composeSelections';
 import { effectiveCodingAgentBackend, hasCommandMenu } from './promptToggleMode';
 import { lazyComponent } from '../../utils/lazyComponent';
-import { codingAgentCommandsReady, codingAgentFoldOpenRequest, pressControlMenu } from './controlMenuRequests';
+import { codingAgentFoldOpenRequest, codingAgentMenuLit, pressControlMenu } from './controlMenuRequests';
 import {
   CODING_AGENT_MENU_FOLD_KEY, ControlMenuTrigger, codingAgentMenuLabel, menuCodingAgent,
   type CodingAgentMenuProps,
@@ -42,7 +42,7 @@ export function codingAgentMenuAction(agent: CodingAgent): HeaderActionSpec | nu
   return {
     key: CODING_AGENT_MENU_FOLD_KEY,
     dataRole: 'coding-agent-menu',
-    extraClass: codingAgentCommandsReady.value ? 'commands-btn commands-btn-active' : 'commands-btn',
+    extraClass: codingAgentMenuLit.value ? 'commands-btn commands-btn-active' : 'commands-btn',
     label: codingAgentMenuLabel(agent),
     icon: () => <SlashCommandIcon />,
     onMenuClick: (anchor) => { if (anchor) codingAgentFoldOpenRequest.value = anchor; },

@@ -18,6 +18,7 @@ import { installHostOps } from './hostOps';
 import { installCapabilityRenewal, installDocumentRelativeUrls } from './frameCapability';
 import { inSidewaysBox, installWidgetFrame } from './widgetFrame';
 import { installOneSound } from './oneSound';
+import { installSegmentedControls } from './segmentedControl';
 
 export * from './index';
 
@@ -29,6 +30,7 @@ if (typeof document !== 'undefined') {
   installDocumentRelativeUrls();
   installWidgetFrame();
   installOneSound();
+  installSegmentedControls();
   if (isBridged()) {
     primeBridgedStorage()
       .catch((err) => {

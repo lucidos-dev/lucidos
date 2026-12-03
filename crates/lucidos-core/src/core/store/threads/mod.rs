@@ -48,15 +48,30 @@ pub struct EventWaitSummary {
     pub background_timing: Option<crate::engine::thread_events::BackgroundWaitTiming>,
 }
 
-pub fn format_display_title(title: Option<String>, first_message: Option<String>) -> String {
-    title.unwrap_or_else(|| {
-        let msg = first_message.unwrap_or_default();
-        if msg.chars().count() > 40 {
-            format!("{}...", msg.chars().take(37).collect::<String>())
-        } else {
-            msg
+pub const FALLBACK_TITLE_MAX_CHARS: usize = 100;
+const FALLBACK_TITLE_MIN_WORD_BREAK: usize = FALLBACK_TITLE_MAX_CHARS / 2;
+
+fn truncate_fallback_title(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() <= FALLBACK_TITLE_MAX_CHARS {
+        return normalized;
+    }
+    let head = &chars[..FALLBACK_TITLE_MAX_CHARS];
+    if let Some(last_space) = head.iter().rposition(|&c| c == ' ') {
+        if last_space >= FALLBACK_TITLE_MIN_WORD_BREAK {
+            let mut out: String = head[..last_space].iter().collect();
+            out.push('…');
+            return out;
         }
-    })
+    }
+    let mut out: String = chars[..FALLBACK_TITLE_MAX_CHARS - 1].iter().collect();
+    out.push('…');
+    out
+}
+
+pub fn format_display_title(title: Option<String>, first_message: Option<String>) -> String {
+    title.unwrap_or_else(|| truncate_fallback_title(&first_message.unwrap_or_default()))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,10 +196,31 @@ fn app_id_sql_expr(alias: &str) -> String {
     format!("split_part(split_part({alias}.coding_agent_folder, '/data/apps/', 2), '/', 1)")
 }
 
+fn expand_source_filter(sources: Option<&[String]>) -> Option<Vec<String>> {
+    let sources = sources?;
+    let mut out = Vec::with_capacity(sources.len() + 1);
+    for s in sources {
+        if !out.contains(s) {
+            out.push(s.clone());
+        }
+        if crate::engine::thread_lifecycle::is_coding_agent_source(s) {
+            for alias in [
+                crate::engine::thread_lifecycle::CODING_AGENT_SOURCE,
+                crate::engine::thread_lifecycle::LEGACY_CODING_AGENT_SOURCE,
+            ] {
+                if !out.iter().any(|existing| existing == alias) {
+                    out.push(alias.to_string());
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// INVARIANT: SQL boolean mirroring the frontend `threadPassesChannelFilter` — the single
 /// source of truth for "does this thread match the active drawer filter". A
 /// channel gate (`sources`) ANDed with per-channel facet narrowing: `trigger`
-/// rows by `trigger_ids`, coding-agent rows (persisted as source `claude_code`)
+/// rows by `trigger_ids`, coding-agent rows (including the legacy source)
 /// by `repo_ids`/`app_ids` (the two unioned). A `chat` row — or any `trigger` /
 /// coding-agent row whose facet axis isn't sub-selected — passes on the
 /// channel gate alone.
@@ -209,7 +245,7 @@ fn channel_facet_filter_sql(alias: &str, s: usize, t: usize, r: usize, a: usize)
          AND ({alias}.source <> 'trigger' \
               OR array_length(${t}::text[], 1) IS NULL \
               OR {alias}.trigger_id = ANY(${t})) \
-         AND ({alias}.source <> 'claude_code' \
+         AND ({alias}.source NOT IN ('coding_agent', 'claude_code') \
               OR (array_length(${r}::text[], 1) IS NULL AND array_length(${a}::text[], 1) IS NULL) \
               OR {alias}.cc_repo_id = ANY(${r}) \
               OR ({alias}.coding_agent_kind = 'app' AND {app} = ANY(${a})))"
@@ -444,7 +480,7 @@ fn row_to_thread_aggregate(
     Ok(ThreadAggregate {
         thread_id: r.thread_id,
         title: format_display_title(r.title, r.first_message),
-        channel: r.source,
+        channel: crate::engine::thread_lifecycle::coding_agent_source_wire_channel(r.source),
         initiator,
         created_at: r.created_at,
         last_activity: r.last_activity,
@@ -592,7 +628,7 @@ fn row_to_thread_summary(
     Ok(ThreadSummary {
         thread_id: r.thread_id,
         title: format_display_title(r.title, r.first_message),
-        channel: r.source,
+        channel: crate::engine::thread_lifecycle::coding_agent_source_wire_channel(r.source),
         initiator: LegacyInitiator::from_db_str(r.initiator.as_str())?,
         created_at: r.created_at,
         last_activity: r.last_activity,
@@ -862,3 +898,73 @@ mod wire_fixture_tests;
 #[cfg(test)]
 #[path = "../threads_tests/summary_version.rs"]
 mod summary_version_tests;
+
+#[cfg(test)]
+mod format_display_title_tests {
+    use super::{format_display_title, FALLBACK_TITLE_MAX_CHARS};
+
+    #[test]
+    fn prefers_explicit_title_verbatim() {
+        let long_title = "x".repeat(FALLBACK_TITLE_MAX_CHARS + 20);
+        assert_eq!(
+            format_display_title(Some(long_title.clone()), Some("ignored".into())),
+            long_title
+        );
+    }
+
+    #[test]
+    fn keeps_typical_first_message_without_truncation() {
+        let msg = "Fix the three failing tests in demo-todo. Show me the plan first.";
+        assert_eq!(format_display_title(None, Some(msg.into())), msg);
+    }
+
+    #[test]
+    fn collapses_whitespace_and_handles_empty() {
+        assert_eq!(
+            format_display_title(None, Some("  Fix the three\n\tfailing   tests  ".into())),
+            "Fix the three failing tests"
+        );
+        assert_eq!(format_display_title(None, Some("   \n\t  ".into())), "");
+        assert_eq!(format_display_title(None, None), "");
+    }
+
+    #[test]
+    fn breaks_on_word_boundary_with_unicode_ellipsis() {
+        let prefix = "Fix the three failing tests in demo-todo and verify the full suite passes cleanly before every";
+        let full = format!("{prefix} release-candidate build");
+        assert!(full.chars().count() > FALLBACK_TITLE_MAX_CHARS);
+        let out = format_display_title(None, Some(full));
+        assert_eq!(out, format!("{prefix}…"));
+        assert!(out.chars().count() <= FALLBACK_TITLE_MAX_CHARS);
+        assert!(!out.ends_with("..."));
+    }
+
+    #[test]
+    fn keeps_word_ending_right_before_cap() {
+        let word = "a".repeat(FALLBACK_TITLE_MAX_CHARS - 1);
+        let full = format!("{word} more words");
+        assert_eq!(format_display_title(None, Some(full)), format!("{word}…"));
+    }
+
+    #[test]
+    fn slices_by_char_when_only_space_is_too_early() {
+        let long_path = "crates/".to_string() + &"a/".repeat(60) + "file.rs";
+        let full = format!("Fix {long_path} please");
+        let expected: String = full.chars().take(FALLBACK_TITLE_MAX_CHARS - 1).collect();
+        assert_eq!(
+            format_display_title(None, Some(full)),
+            format!("{expected}…")
+        );
+    }
+
+    #[test]
+    fn never_splits_multibyte_chars_when_slicing() {
+        let full = "a".repeat(FALLBACK_TITLE_MAX_CHARS - 2) + "😀bc";
+        let out = format_display_title(None, Some(full));
+        assert_eq!(
+            out,
+            format!("{}😀…", "a".repeat(FALLBACK_TITLE_MAX_CHARS - 2))
+        );
+        assert_eq!(out.chars().count(), FALLBACK_TITLE_MAX_CHARS);
+    }
+}

@@ -144,7 +144,7 @@ async fn response_generated_on_parent_with_children_broadcasts_children_count() 
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -323,7 +323,7 @@ async fn test_cc_activity_after_idled_bumps_status_back_to_running() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -342,12 +342,13 @@ async fn test_cc_activity_after_idled_bumps_status_back_to_running() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -369,7 +370,7 @@ async fn test_cc_activity_after_idled_bumps_status_back_to_running() {
             turn_end: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -396,7 +397,7 @@ async fn test_cc_activity_after_idled_bumps_status_back_to_running() {
             api_call_id: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -443,7 +444,7 @@ async fn test_cc_text_streamed_after_idled_bumps_status_back_to_running() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -464,7 +465,7 @@ async fn test_cc_text_streamed_after_idled_bumps_status_back_to_running() {
             turn_end: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -480,7 +481,7 @@ async fn test_cc_text_streamed_after_idled_bumps_status_back_to_running() {
             progress_note: false,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

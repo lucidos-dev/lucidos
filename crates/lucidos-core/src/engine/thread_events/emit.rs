@@ -172,7 +172,7 @@ pub async fn emit_continuation_requested_or_log(
             reason: reason.to_string(),
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CODING_AGENT),
             actor,
             ..EventMeta::NONE
         },

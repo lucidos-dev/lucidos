@@ -292,6 +292,7 @@ lucidos.ui.previewFile(params: FilePreviewParams): Promise<void>
 lucidos.ui.confirm(options: ConfirmOptions): Promise<boolean>
 lucidos.ui.toast(message: string, type?: ToastType, opts?: ToastOptions): void
 lucidos.ui.dismissToast(key: string): void
+lucidos.ui.preferSize(size: WidgetSize): void
 lucidos.ui.ready(): void
 lucidos.ui.prompt(options: PromptOptions): Promise<string | null>
 lucidos.ui.focusedThread(): Promise<string | null>

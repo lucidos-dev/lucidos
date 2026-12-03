@@ -1,3 +1,4 @@
+use crate::http::ConnectRetry;
 use crate::{
     http,
     workspace::{self, BoxError, Workspace},
@@ -130,7 +131,10 @@ fn request(
     if let Some(body) = body {
         req = req.json(body);
     }
-    let response = req.send().map_err(|_| "snapshot_request_failed")?;
+    let response = http::require_live_response(
+        req.send_with_connect_retry()
+            .map_err(|_| "snapshot_request_failed")?,
+    )?;
     let status = response.status();
     if status == reqwest::StatusCode::NO_CONTENT {
         return Ok((0, json!({"deleted":true})));

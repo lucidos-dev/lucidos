@@ -6,8 +6,9 @@ use crate::engine::handoff_sql::pending_handoff_sql;
 use crate::engine::pending_handoff::{pending_handoff, Implementer};
 use crate::engine::session_capture_sql::current_session_capture_sql;
 use crate::engine::thread_events::{HandoffCause, HandoffOpening, HandoffRequest, SessionStart};
+use crate::runtime::agent_registry::AgentRegistry;
 use crate::runtime::intelligence_ladder::drops_context_variant;
-use crate::runtime::{validate_coding_agent_effort, validate_coding_agent_model, CodingAgent};
+use crate::runtime::CodingAgent;
 
 pub const HANDOFF_OFFER_TOKENS: u64 = 150_000;
 
@@ -64,17 +65,20 @@ impl ImplementerRequest {
 /// over as is while backend and model stay. On a new model it carries only if
 /// that model accepts it, so it never pins a tier the model drops.
 pub fn resolve_implementer(
+    registry: &AgentRegistry,
     old: &Implementer,
     requested: &ImplementerRequest,
 ) -> Result<Implementer, String> {
     let coding_agent = requested.coding_agent.unwrap_or(old.coding_agent);
+    let agent_id = coding_agent.agent_id();
     let same_backend = coding_agent == old.coding_agent;
     let model = match requested.coding_agent_model.as_deref() {
         Some(model) => {
-            let picked = validate_coding_agent_model(coding_agent, Some(model))?;
+            let picked = registry.validate_model(&agent_id, Some(model))?;
+            let options = registry.model_options(&agent_id);
             match old.model.as_deref() {
                 Some(current)
-                    if same_backend && drops_context_variant(coding_agent, model, current) =>
+                    if same_backend && drops_context_variant(&options, model, current) =>
                 {
                     old.model.clone()
                 }
@@ -85,15 +89,12 @@ pub fn resolve_implementer(
         None => None,
     };
     let reasoning_effort = match requested.reasoning_effort.as_deref() {
-        Some(effort) => validate_coding_agent_effort(coding_agent, model.as_deref(), Some(effort))?,
+        Some(effort) => registry.validate_effort(&agent_id, model.as_deref(), Some(effort))?,
         None if same_backend && model == old.model => old.reasoning_effort.clone(),
-        None if same_backend => validate_coding_agent_effort(
-            coding_agent,
-            model.as_deref(),
-            old.reasoning_effort.as_deref(),
-        )
-        .ok()
-        .flatten(),
+        None if same_backend => registry
+            .validate_effort(&agent_id, model.as_deref(), old.reasoning_effort.as_deref())
+            .ok()
+            .flatten(),
         None => None,
     };
     Ok(Implementer {
@@ -209,9 +210,11 @@ fn decode_successor_request(p: serde_json::Value) -> Result<PendingRequest, sqlx
         });
     let coding_agent = match p.get("coding_agent") {
         None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(value)) => {
-            Some(CodingAgent::parse_stored(Some(value)).map_err(sqlx::Error::Protocol)?)
-        }
+        Some(serde_json::Value::String(value)) => Some(
+            value
+                .parse::<CodingAgent>()
+                .map_err(sqlx::Error::Protocol)?,
+        ),
         Some(_) => {
             return Err(sqlx::Error::Protocol(
                 "Invalid coding agent in successor request".into(),

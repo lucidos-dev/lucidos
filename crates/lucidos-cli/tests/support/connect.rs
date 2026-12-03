@@ -1,19 +1,36 @@
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub fn unused_address() -> std::net::SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+static HANDED_OUT: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+
+/// Binds a loopback listener on a port this process has never handed out.
+/// Tests run in parallel threads, and the OS may give a port freed by one test's
+/// `unused_address` to another test's `bind(0)`. Two tests then share a port.
+pub fn listen_anywhere() -> TcpListener {
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut handed_out = HANDED_OUT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if handed_out.get_or_insert_with(HashSet::new).insert(port) {
+            return listener;
+        }
+    }
+}
+
+pub fn unused_address() -> SocketAddr {
+    listen_anywhere().local_addr().unwrap()
 }
 
 pub fn serve_once(listener: TcpListener, response: &[u8]) -> String {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut stream = loop {
+    let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -23,6 +40,10 @@ pub fn serve_once(listener: TcpListener, response: &[u8]) -> String {
             Err(error) => panic!("accept: {error}"),
         }
     };
+    respond(stream, response)
+}
+
+pub fn respond(mut stream: TcpStream, response: &[u8]) -> String {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))

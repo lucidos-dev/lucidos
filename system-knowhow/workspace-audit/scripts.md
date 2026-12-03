@@ -27,6 +27,9 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 - **An arming report read only through its first page.** A `lucidos await-event`
   script can receive `pending_cards.next_after`. Check that it follows the
   continuation with `lucidos event-waits pending-cards` before acting on the set.
+- **An `await-event` timeout retried without checking live waits.** If
+  `lucidos await-event` times out, the engine can still finish registering the
+  wait. Check `lucidos event-waits list` first, and retry only if it is absent.
 - **A handed-off Apply retried as a failed push.** Treat a queued response as pending and follow its outcome through the source thread.
 - **Plan marker scripts expecting thread evidence from a terminal.** A CLI call outside a coding-agent thread writes the marker alone.
   See `system-knowhow/lucidos-cli/subcommands-11.md` § `lucidos planned mark`.
@@ -34,6 +37,10 @@ scan db-defaults "(^|[^[:alnum:]_])(psql|pg_dump)([^[:alnum:]_.-]|\$)|psycopg2?\
 - **Apply scripts mistaking a held build for failure.** Check result handling against `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <change-id>`.
   Flag automatic retries based solely on a waiting version build as **broken**.
 - **Data writers relying on Apply status.** Verify delivery from the data command result.
+
+- **Review sub-threads invoking repository scripts.** Review command hooks require statically proven read-only commands and never open approval cards.
+  Flag review recipes that execute repository scripts or write files as **broken**.
+  Flag recipes that expect `--tier` to downgrade the engine floor, or treat a `skipped: true` response from `--scope delta` as a spawn failure, as **stale**.
 
 
 - **Routed scripts moving source credentials.** Keep inherited source-engine configuration when using `--via` and `--to`.

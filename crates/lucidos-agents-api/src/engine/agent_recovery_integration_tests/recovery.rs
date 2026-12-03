@@ -97,7 +97,7 @@ async fn boot_withdraws_a_pending_incomplete_change_once() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     let propose = |branch: &str, incomplete: bool| ThreadEvent::ChangeProposed {
@@ -198,7 +198,7 @@ async fn apply_now_no_live_session_fast_path_preserves_clean_pending_change() {
     let branch = "claude-code/apply-now-fast-path-test";
     let change_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -214,6 +214,7 @@ async fn apply_now_no_live_session_fast_path_preserves_clean_pending_change() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -280,7 +281,7 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
     let (bus, _rx) = EventBus::new(pool.clone());
 
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -297,6 +298,7 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -324,6 +326,7 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -384,6 +387,7 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -426,6 +430,7 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -467,6 +472,7 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -507,6 +513,7 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -566,12 +573,13 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -588,7 +596,7 @@ async fn last_turn_ended_cleanly_distinguishes_terminal_kinds() {
             cause: crate::engine::thread_events::AbortCause::EngineShutdown,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -627,7 +635,7 @@ async fn last_turn_end_mirrors_the_idle_gate() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     let canceled = |cause| ThreadEvent::ResponseCanceled {
@@ -687,6 +695,7 @@ async fn last_turn_end_mirrors_the_idle_gate() {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,
@@ -725,7 +734,7 @@ async fn canceled_turn_classifies_idle_so_restart_does_not_reopen_it() {
     let (bus, _rx) = EventBus::new(pool.clone());
 
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -747,6 +756,7 @@ async fn canceled_turn_classifies_idle_so_restart_does_not_reopen_it() {
                     coding_agent_folder: String::new(),
                     app_id: None,
                     integrated: false,
+                    review: None,
                     auto_compact_window: None,
                     auto_compact_arm: None,
                     continuity: None,
@@ -956,7 +966,7 @@ async fn archived_question_park_classifies_idle_so_restart_does_not_revive_it() 
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     let emit = |thread_id: Uuid, event: ThreadEvent| {
@@ -984,6 +994,7 @@ async fn archived_question_park_classifies_idle_so_restart_does_not_revive_it() 
         coding_agent_folder: String::new(),
         app_id: None,
         integrated: false,
+        review: None,
         auto_compact_window: None,
         auto_compact_arm: None,
         continuity: None,
@@ -1092,7 +1103,7 @@ async fn boot_floor_withdraws_only_the_switch_promises_it_did_not_keep() {
 
         if thread_id == with_change {
             let cc_meta = EventMeta {
-                channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
                 ..EventMeta::NONE
             };
             bus.emit(BusEvent::Thread {
@@ -1107,6 +1118,7 @@ async fn boot_floor_withdraws_only_the_switch_promises_it_did_not_keep() {
                     coding_agent_folder: String::new(),
                     app_id: None,
                     integrated: false,
+                    review: None,
                     auto_compact_window: None,
                     auto_compact_arm: None,
                     continuity: None,
@@ -1311,7 +1323,7 @@ async fn a_stray_cancel_during_teardown_costs_the_switch_its_auto_resume() {
     let branch_of = |thread_id: Uuid| format!("claude-code/{thread_id}");
 
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -1369,6 +1381,7 @@ async fn a_stray_cancel_during_teardown_costs_the_switch_its_auto_resume() {
                 app_id: None,
                 coding_agent: crate::runtime::CodingAgent::ClaudeCode,
                 integrated: false,
+                review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,
@@ -1484,7 +1497,7 @@ async fn an_applied_change_on_the_branch_does_not_cost_a_later_turn_its_resume()
     let branch = format!("claude-code/{thread_id}");
     let change_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     let device = MessageOrigin::Device {
@@ -1503,6 +1516,7 @@ async fn an_applied_change_on_the_branch_does_not_cost_a_later_turn_its_resume()
             app_id: None,
             coding_agent: crate::runtime::CodingAgent::ClaudeCode,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1582,6 +1596,7 @@ async fn an_applied_change_on_the_branch_does_not_cost_a_later_turn_its_resume()
             app_id: None,
             coding_agent: crate::runtime::CodingAgent::ClaudeCode,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1677,7 +1692,7 @@ async fn a_user_switch_auto_resumes_an_app_coding_agent_thread() {
     let app_id = "habit-tracker";
     let branch = format!("lucidos-claude-code-app-{app_id}-add-streaks-{thread_id}");
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -1693,6 +1708,7 @@ async fn a_user_switch_auto_resumes_an_app_coding_agent_thread() {
             coding_agent_folder: format!("/home/u/workspaces/dev/data/apps/{app_id}"),
             app_id: Some(app_id.to_string()),
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1792,7 +1808,7 @@ async fn the_app_id_lookup_answers_none_for_a_non_app_thread() {
 
     let thread_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -1808,6 +1824,7 @@ async fn the_app_id_lookup_answers_none_for_a_non_app_thread() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1842,7 +1859,7 @@ async fn a_crash_still_offers_continue_on_an_app_coding_agent_thread() {
 
     let thread_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -1858,6 +1875,7 @@ async fn a_crash_still_offers_continue_on_an_app_coding_agent_thread() {
             coding_agent_folder: "/home/u/workspaces/dev/data/apps/habit-tracker".into(),
             app_id: Some("habit-tracker".into()),
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1900,7 +1918,7 @@ async fn a_parked_question_survives_a_restart_on_an_app_coding_agent_thread() {
 
     let thread_id = Uuid::new_v4();
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -1916,6 +1934,7 @@ async fn a_parked_question_survives_a_restart_on_an_app_coding_agent_thread() {
             coding_agent_folder: "/home/u/workspaces/dev/data/apps/habit-tracker".into(),
             app_id: Some("habit-tracker".into()),
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1968,7 +1987,7 @@ mod unengaged_switch_resume {
 
     fn cc_meta(actor: Option<MessageOrigin>) -> EventMeta {
         EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             actor,
             ..EventMeta::NONE
         }
@@ -2138,6 +2157,304 @@ mod unengaged_switch_resume {
         .await;
 
         assert!(unengaged_switch_resume_candidates(&pool).await.is_empty());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+}
+
+mod review_switch_resume {
+    use uuid::Uuid;
+
+    use crate::engine::agent_recovery::review_switch_resume_candidates;
+    use crate::engine::event_bus::{BusEvent, EventBus};
+    use crate::engine::thread_events::{
+        AbortCause, CodingAgent, EventChannel, EventMeta, MessageOrigin, ReviewRange, ThreadEvent,
+    };
+    use crate::test_support::{
+        message_received, setup_test_db, start_cc_session, teardown_test_db,
+    };
+
+    fn cc_meta(actor: Option<MessageOrigin>) -> EventMeta {
+        EventMeta {
+            channel: Some(EventChannel::CodingAgent),
+            actor,
+            ..EventMeta::NONE
+        }
+    }
+
+    fn device() -> Option<MessageOrigin> {
+        Some(MessageOrigin::Device {
+            device_id: "d1".into(),
+        })
+    }
+
+    async fn emit(bus: &EventBus, thread_id: Uuid, event: ThreadEvent, meta: EventMeta) {
+        bus.emit(BusEvent::Thread {
+            thread_id,
+            event,
+            meta,
+        })
+        .await
+        .expect("emit succeeds");
+    }
+
+    async fn start_engaged_review(bus: &EventBus, thread_id: Uuid) {
+        emit(
+            bus,
+            thread_id,
+            message_received("Review the git diff abc...def"),
+            cc_meta(None),
+        )
+        .await;
+        emit(
+            bus,
+            thread_id,
+            ThreadEvent::SessionStarted {
+                sandbox: None,
+                coding_agent: CodingAgent::ClaudeCode,
+                session_id: "review-session".into(),
+                branch: String::new(),
+                repo_id: None,
+                coding_agent_kind: Default::default(),
+                coding_agent_folder: String::new(),
+                app_id: None,
+                integrated: false,
+                review: Some(ReviewRange {
+                    base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                }),
+                auto_compact_window: None,
+                auto_compact_arm: None,
+                continuity: None,
+            },
+            cc_meta(None),
+        )
+        .await;
+        emit(
+            bus,
+            thread_id,
+            ThreadEvent::CodingAgentInputRead {
+                input_event_id: Uuid::new_v4(),
+                started_turn: true,
+                verbatim: false,
+            },
+            cc_meta(None),
+        )
+        .await;
+    }
+
+    async fn emit_teardown_abort(bus: &EventBus, thread_id: Uuid, actor: Option<MessageOrigin>) {
+        crate::engine::thread_events::emit_response_aborted(
+            bus,
+            thread_id,
+            AbortCause::EngineShutdown,
+            String::new(),
+            vec![],
+            None,
+            None,
+            cc_meta(actor),
+            "[test] teardown abort",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_engaged_review_thread_interrupted_by_user_switch_is_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        start_engaged_review(&bus, thread_id).await;
+        emit_teardown_abort(&bus, thread_id, device()).await;
+
+        assert_eq!(
+            review_switch_resume_candidates(&pool).await,
+            vec![thread_id],
+            "an engaged review thread paused by a user Switch must auto-resume"
+        );
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_review_thread_interrupted_by_crash_is_not_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let actorless = Uuid::new_v4();
+        start_engaged_review(&bus, actorless).await;
+        emit_teardown_abort(&bus, actorless, None).await;
+
+        let system = Uuid::new_v4();
+        start_engaged_review(&bus, system).await;
+        emit_teardown_abort(&bus, system, Some(MessageOrigin::system())).await;
+
+        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_non_review_engaged_coding_agent_thread_is_not_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        emit(&bus, thread_id, message_received("fix it"), cc_meta(None)).await;
+        start_cc_session(&bus, thread_id, "claude-code/ordinary", None).await;
+        emit(
+            &bus,
+            thread_id,
+            ThreadEvent::CodingAgentInputRead {
+                input_event_id: Uuid::new_v4(),
+                started_turn: true,
+                verbatim: false,
+            },
+            cc_meta(None),
+        )
+        .await;
+        emit_teardown_abort(&bus, thread_id, device()).await;
+
+        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_review_thread_whose_switch_abort_was_superseded_is_not_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let resumed = Uuid::new_v4();
+        start_engaged_review(&bus, resumed).await;
+        emit_teardown_abort(&bus, resumed, device()).await;
+        emit(
+            &bus,
+            resumed,
+            ThreadEvent::ContinuationStarted {
+                branch: String::new(),
+                origin: None,
+                reason: Some(crate::engine::agent_recovery::AUTO_RESUME_AFTER_SWITCH_REASON.into()),
+                resumed_abort_id: None,
+            },
+            cc_meta(None),
+        )
+        .await;
+
+        let withdrawn = Uuid::new_v4();
+        start_engaged_review(&bus, withdrawn).await;
+        emit_teardown_abort(&bus, withdrawn, device()).await;
+        crate::engine::thread_events::emit_response_aborted(
+            &bus,
+            withdrawn,
+            AbortCause::RecoveryAfterRestart,
+            "withdrawn".into(),
+            vec![],
+            None,
+            None,
+            cc_meta(device()),
+            "[test] floor withdrawal",
+        )
+        .await;
+
+        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn an_archived_review_thread_is_not_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        start_engaged_review(&bus, thread_id).await;
+        emit_teardown_abort(&bus, thread_id, device()).await;
+        sqlx::query("UPDATE thread_summaries SET archive_state = 'archived' WHERE thread_id = $1")
+            .bind(thread_id)
+            .execute(&pool)
+            .await
+            .expect("archive update");
+
+        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn a_review_thread_before_snapshot_restore_boundary_is_not_a_candidate() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        start_engaged_review(&bus, thread_id).await;
+        emit_teardown_abort(&bus, thread_id, device()).await;
+        sqlx::query(
+            "INSERT INTO snapshot_restore_boundary (restore_id, snapshot, restored_at, event_sequence) \
+             SELECT $1, 'snapshot', now(), MAX(sequence) FROM events",
+        )
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .expect("set restore boundary");
+
+        assert!(review_switch_resume_candidates(&pool).await.is_empty());
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
+
+    #[tokio::test]
+    async fn review_prompt_text_preserves_long_custom_prompts_followups_and_skips_removed() {
+        let (pool, db_name) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        let long_prompt = format!(
+            "{}\nEND_SCOPE_INSTRUCTIONS: verify all invariants",
+            "x".repeat(3_000)
+        );
+        emit(
+            &bus,
+            thread_id,
+            message_received(&long_prompt),
+            cc_meta(None),
+        )
+        .await;
+        let removed_id = bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event: message_received("stale removed follow-up"),
+                meta: cc_meta(None),
+            })
+            .await
+            .expect("emit succeeds")
+            .expect("event persisted");
+        emit(
+            &bus,
+            thread_id,
+            ThreadEvent::QueuedMessageRemoved {
+                removed_message_id: removed_id.event_id,
+                restore_to_compose: false,
+                compose: None,
+            },
+            cc_meta(None),
+        )
+        .await;
+        emit(
+            &bus,
+            thread_id,
+            message_received("Also check the fallback."),
+            cc_meta(None),
+        )
+        .await;
+
+        let loaded = crate::core::store::review::review_prompt_text(&pool, thread_id)
+            .await
+            .expect("query succeeds");
+        assert_eq!(
+            loaded.as_deref(),
+            Some(format!("{long_prompt}\n\nAlso check the fallback.").as_str())
+        );
 
         pool.close().await;
         teardown_test_db(&db_name).await;

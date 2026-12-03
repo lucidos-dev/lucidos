@@ -100,7 +100,7 @@ impl DraftRow {
             title: Some(format_display_title(self.title, self.first_message))
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| UNTITLED_THREAD.to_string()),
-            channel: self.source,
+            channel: crate::engine::thread_lifecycle::coding_agent_source_wire_channel(self.source),
             state: ThreadState::from_db_str(&self.state)?,
             section: self.archive_state,
             status: ThreadStatus::parse(&self.status),

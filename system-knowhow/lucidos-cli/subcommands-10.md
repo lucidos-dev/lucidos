@@ -155,7 +155,7 @@ The state is one of:
 | `idle` | No check runs and main is not red. The next landing starts one. |
 | `unavailable` | No check starts here: no release library, no `lucidos` remote, or a *main-check setting* other than `here`. |
 
-The status also prints the *main-check setting*, the main repair state, what it waits on, and current failed and flaky tests. A waiting repair has no thread yet. Fix now in the Lucidos menu starts it at once; there is no agent CLI form.
+The status also prints the *main-check setting*, the main repair state, what it waits on, and current failed and flaky tests. Under `here` a repair starts as soon as main turns red. A repair waits only under another setting, while workspace state cannot be read, or after its thread's latest turn failed. Fix now in the Lucidos menu starts a waiting one; there is no agent CLI form.
 
 `--json` prints the whole snapshot, including `repair`, `failures` and `flaky`. Exit non-zero on a transport or HTTP error.
 

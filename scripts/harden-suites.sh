@@ -3,10 +3,10 @@
 # harden-suites.sh: run the `/harden` Phase 4.5 test suites, early or late,
 # and say whether their result still describes the branch (ADR 0292).
 #
-#   ./scripts/harden-suites.sh start --early   # at the Phase 1 kickoff
+#   ./scripts/harden-suites.sh precheck        # before Round 1: fmt + touched-crate clippy
+#   ./scripts/harden-suites.sh start --early   # at the Phase 1 kickoff (non-Cargo only)
 #   ./scripts/harden-suites.sh stop            # before a fix the result cannot survive
 #   ./scripts/harden-suites.sh wait            # at Phase 4.5: join, then the verdict
-#                   [--review-abandoned]       #   Phase 3 gave up on the other-model review
 #                   [--budget <seconds>]       #   how long to wait (default 230)
 #   ./scripts/harden-suites.sh verdict         # the verdict alone
 #   ./scripts/harden-suites.sh start           # a normal run, when the verdict says RERUN
@@ -16,9 +16,10 @@
 # `start` selects suites from `git diff main...HEAD`, runs them, and records
 # the start commit. The Rust suites follow the crates the diff reaches in the
 # workspace's dependency graph, which `start` reads once from `cargo metadata`
-# (hs_reached_crates). An early run skips the two Codex driver modules. Once the
-# other-model review is joined, `wait` starts them alone in the background
-# and joins them like any suite, so no `wait` blocks past its budget.
+# (hs_reached_crates). An early run (`start --early`) defers Cargo suites and
+# codegen-dependent suites to Phase 4.5 so review fixes never discard heavy
+# builds (ADR 0847). In a normal run, `wait` starts the two Codex driver
+# modules alone in the background once the other suites finish.
 #
 # The touched-spec selection is slow on a loaded host, and only the
 # `e2e-touched` suite reads it. So `start` launches every other suite first,
@@ -113,8 +114,6 @@ RETRY_FILE="$ROOT/.lucidos/harden-retry"
 RETRY_BASE="$ROOT/.lucidos/harden-retry-base"
 CARRY_FILE="$ROOT/.lucidos/harden-carried"
 INCLUDE_FILE="$ROOT/.lucidos/harden-included-suites"
-REVIEW_OUT="$ROOT/.lucidos/other-model-review.out"
-REVIEW_DONE="$ROOT/.lucidos/other-model-review.done"
 
 usage() {
     awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
@@ -192,12 +191,6 @@ retry_round() { [ -f "$STATE/retry" ]; }
 
 selected_suites() {
     cat "$STATE/suites" 2>/dev/null
-    if [ "$(cat "$STATE/mode" 2>/dev/null)" = early ] && ! retry_round \
-        && { grep -q -x engine "$STATE/suites" 2>/dev/null \
-            || { grep -q -x agents "$STATE/suites" 2>/dev/null \
-                && hs_reach_has "$(hs_state_reach "$STATE" 2>/dev/null)" lucidos-agent-codex; }; }; then
-        grep -q -x driver "$STATE/suites" || echo driver
-    fi
 }
 
 # Keep automatic order and add each required suite once. Browser suites need
@@ -243,8 +236,11 @@ run_step() { # <name> <command> [<gate label>]
                 export LUCIDOS_SLOT_RECHECK_MEMORY=1 LUCIDOS_HARDEN_BUILD_CHECKED=1
                 case "$cmd" in
                     "cargo "* | "make test-crates")
-                        exec "$SCRIPT_DIR/with-build-slot.sh" --label "$3" -- bash -c "$cmd" ;;
+                        CARGO_INCREMENTAL=0 exec "$SCRIPT_DIR/with-build-slot.sh" --label "$3" -- bash -c "$cmd" ;;
                 esac
+            fi
+            if [ -n "${3:-}" ]; then
+                CARGO_INCREMENTAL=0 LUCIDOS_BUILD_MEMORY_GATE_PASSED_AT="$passed_at" exec bash -c "$cmd"
             fi
             LUCIDOS_BUILD_MEMORY_GATE_PASSED_AT="$passed_at" exec bash -c "$cmd"
         ) >> "$STATE/$name.log" 2>&1
@@ -276,7 +272,7 @@ run_suite() { # <suite> [checked-knowhow]
         return
     fi
     cat "$STATE/$suite.note" > "$STATE/$suite.log" 2>/dev/null || : > "$STATE/$suite.log"
-    if hs_waits_for_codegen "$suite"; then
+    if hs_waits_for_codegen "$suite" && [ -f "$STATE/codegen-step.queued" ]; then
         while [ ! -f "$STATE/codegen-step.exit" ]; do
             # A lane gone with no exit file leaves this suite MISSING, so the verdict reruns.
             if ! kill -0 "$(cat "$STATE/codegen-step.pid" 2>/dev/null)" 2>/dev/null; then
@@ -328,6 +324,11 @@ run_independent_suites() { # <newline-separated suites> <checked-knowhow>
     local s failed=0
     for s in $1; do
         hs_is_independent_suite "$s" || continue
+        if [ ! -f "$STATE/retry" ] && hs_is_suite_carried "$STATE/carried" "$s"; then
+            : > "$STATE/$s.all-carried"
+            echo 0 > "$STATE/$s.exit"
+            continue
+        fi
         date +%s > "$STATE/$s.queued"
         run_suite "$s" "$2"
         [ "$(cat "$STATE/$s.exit" 2>/dev/null)" = 0 ] || failed=1
@@ -337,23 +338,41 @@ run_independent_suites() { # <newline-separated suites> <checked-knowhow>
 
 # Start each suite in the background: the cargo suites one after another in
 # one lane (two cargo runs in one worktree can OOM the host), the rest at once.
-# The lane runs the codegen step first, once per run, when a suite waits for it.
+# In early mode, Cargo suites and codegen-step are deferred to Phase 4.5 so
+# review rounds never discard heavy builds (ADR 0847).
 launch_suites() { # <newline-separated suites>
-    local s cargo_lane="" other="" codegen=""
+    local s cargo_lane="" other="" codegen="" mode remaining="" codegen_needed=0
+    mode="$(cat "$STATE/mode" 2>/dev/null)"
     for s in $1; do
         [ ! -f "$STATE/$s.exit" ] || continue
+        if [ ! -f "$STATE/retry" ] && ! hs_is_cargo_suite "$s" && ! hs_is_e2e_suite "$s" \
+            && hs_is_suite_carried "$STATE/carried" "$s"; then
+            : > "$STATE/$s.all-carried"
+            echo 0 > "$STATE/$s.exit"
+            continue
+        fi
+        if [ "$mode" = early ] && {
+            hs_is_cargo_suite "$s" \
+                || hs_waits_for_codegen "$s" \
+                || { [ "$s" = e2e-touched ] && [ -f "$STATE/has-cargo" ]; }
+        }; then
+            : > "$STATE/$s.deferred"
+            continue
+        fi
         date +%s > "$STATE/$s.queued"
+        remaining="$remaining $s"
         if hs_is_cargo_suite "$s"; then
             cargo_lane="$cargo_lane $s"
         else
             other="$other $s"
         fi
     done
-    if hs_needs_codegen "$1" && [ ! -f "$STATE/codegen-step.queued" ]; then
+    if [ "$mode" != early ] && hs_needs_codegen "$remaining" && [ ! -f "$STATE/codegen-step.queued" ]; then
         date +%s > "$STATE/codegen-step.queued"
         codegen=1
+        codegen_needed=1
     fi
-    if [ -n "$cargo_lane$codegen" ]; then
+    if [ -n "$cargo_lane" ] || [ "$codegen_needed" = 1 ]; then
         (
             [ -z "$codegen" ] || run_codegen_step
             for s in $cargo_lane; do run_suite "$s"; done
@@ -361,6 +380,40 @@ launch_suites() { # <newline-separated suites>
         [ -z "$codegen" ] || echo $! > "$STATE/codegen-step.pid"
     fi
     for s in $other; do run_suite "$s" & done
+}
+
+# Fast pre-review fmt and Clippy check for Rust diffs (ADR 0847, ADR 0854).
+# Uses Makefile's lint-rust target so --all-targets (--tests) and warnings stay
+# single-sourced and warm the Phase 4.5 lint cache. Exits 0 immediately when no
+# Rust crates are reached.
+cmd_precheck() {
+    local tmp reach scope rc=0
+    mkdir -p "$ROOT/.lucidos"
+    tmp="$(mktemp -d "$ROOT/.lucidos/harden-precheck.XXXXXX")" || return 1
+    trap 'rm -rf -- "$tmp"' RETURN
+    branch_paths | sort -u > "$tmp/paths"
+    { hs_compile_inputs "$ROOT"; hs_source_includes "$ROOT"; } | sort -u > "$tmp/compile-inputs"
+    hs_test_inputs "$ROOT" > "$tmp/test-inputs"
+    hs_crate_graph "$ROOT" > "$tmp/crate-graph"
+    hs_compile_owners "$ROOT" "$tmp/crate-graph" > "$tmp/compile-owners"
+    reach="$(hs_state_reach "$tmp")"
+    if [ -z "$reach" ]; then
+        echo "harden-suites precheck: no Rust crates reached, skipping."
+        return 0
+    fi
+    scope="$(hs_lint_scope "$tmp")"
+    if [ -n "${HS_PRECHECK_CMD:-}" ]; then
+        # shellcheck disable=SC2086 # package flags emitted by hs_lint_scope
+        CARGO_INCREMENTAL=0 "$HS_PRECHECK_CMD" $scope
+        return $?
+    fi
+    memory_gate "the /harden precheck" || return $?
+    (
+        cd "$ROOT" || exit 1
+        CARGO_INCREMENTAL=0 LUCIDOS_SLOT_RECHECK_MEMORY=1 LUCIDOS_HARDEN_BUILD_CHECKED=1 \
+            exec make --no-print-directory lint-rust CLIPPY_SCOPE="$scope"
+    ) || rc=$?
+    return "$rc"
 }
 
 cmd_start() {
@@ -464,9 +517,26 @@ cmd_start() {
         planned="$(HS_INCLUDED_SUITES_INPUT="$startup_state/included-suites" select_with_includes "$startup_state/compile-inputs" "$startup_state/cli-inputs" "$startup_state/vitest-inputs" "$startup_state/generated-drift" "$tier" /dev/null "$startup_state/test-inputs" "$startup_state/crate-graph" "$startup_state/compile-owners" < "$startup_state/paths")"
         : > "$startup_state/generated-drift"
     fi
+    local has_cargo=0
+    for s in $planned; do
+        if hs_is_cargo_suite "$s"; then
+            has_cargo=1
+            break
+        fi
+    done
+    [ "$has_cargo" = 1 ] && : > "$startup_state/has-cargo"
     # Filtered runs need Python only when their test filters can reach it.
     local prerequisite_suites="$planned"
-    if ! {
+    if [ "$mode" = early ]; then
+        local active_early=""
+        for s in $planned; do
+            hs_is_cargo_suite "$s" && continue
+            hs_waits_for_codegen "$s" && continue
+            [ "$s" = e2e-touched ] && [ "$has_cargo" = 1 ] && continue
+            active_early="${active_early}${active_early:+$'\n'}$s"
+        done
+        prerequisite_suites="$active_early"
+    elif ! {
         hs_engine_module_filters < "$startup_state/paths"
         hs_engine_filters "$startup_state/test-inputs" < "$startup_state/paths"
         for s in engine-touched engine-filtered; do
@@ -479,12 +549,20 @@ cmd_start() {
         startup_failed=1
         echo "Development prerequisites failed." >&2
     fi
-    if ! (cd "$ROOT" && check_build_prerequisites "$planned" "$startup_state"); then
+    if [ "$mode" != early ] && ! (cd "$ROOT" && check_build_prerequisites "$planned" "$startup_state"); then
         startup_failed=1
         echo "Build prerequisites failed." >&2
     fi
 
     printf '%s\n' "$mode" > "$startup_state/mode"
+    if ! disabled="$(hs_read_check "$ROOT")"; then
+        printf '%s\n' "$disabled" > "$startup_state/allowlist-disabled"
+    fi
+    hs_carried_valid "$ROOT" "$CARRY_FILE" "$startup_state/compile-inputs" \
+        "$([ -f "$startup_state/allowlist-disabled" ] && echo 1 || echo 0)" > "$startup_state/carried"
+    if [ -s "$RETRY_FILE" ] && [ -z "$new_includes" ] && [ -n "$retry_plan" ]; then
+        cp "$RETRY_FILE" "$startup_state/retry"
+    fi
     local checked_knowhow=""
     [ -n "${HS_GATES_CMD:-}" ] || checked_knowhow=1
     if ! STATE="$startup_state" run_independent_suites "$planned" "$checked_knowhow"; then
@@ -523,12 +601,10 @@ cmd_start() {
     echo running > "$START_RECORD.status"
     echo "$mode" > "$STATE/mode"
     echo "$tier" > "$STATE/tier"
-    if ! disabled="$(hs_read_check "$ROOT")"; then
-        printf '%s\n' "$disabled" > "$STATE/allowlist-disabled"
+    if [ -f "$STATE/allowlist-disabled" ]; then
         echo "Safe-path allowlist disabled for this run, so any change voids it. These files may read a safe path:"
-        printf '  %s\n' "$disabled"
+        printf '  %s\n' "$(cat "$STATE/allowlist-disabled")"
     fi
-    hs_carried_valid "$ROOT" "$CARRY_FILE" "$STATE/compile-inputs" "$([ -f "$STATE/allowlist-disabled" ] && echo 1 || echo 0)" > "$STATE/carried"
     label="$mode"
     if [ "$tier" = fast ]; then label="$mode, fast tier"; fi
 
@@ -543,11 +619,18 @@ cmd_start() {
                 printf '%s\n' "$suites" > "$STATE/suites"
                 return 1
             fi
-            LUCIDOS_SLOT_RECHECK_MEMORY=1 hs_generated_drift "$ROOT" > "$STATE/generated-drift"
+            if [ "$mode" = early ]; then
+                : > "$STATE/codegen-deferred"
+            else
+                LUCIDOS_SLOT_RECHECK_MEMORY=1 hs_generated_drift "$ROOT" > "$STATE/generated-drift"
+            fi
             printf '%s\n' "$suites" > "$STATE/suites"
             echo "Suites ($label, a retry of what failed): $(tr '\n' ' ' < "$STATE/suites")"
-            # A failed driver run reruns alone, once `wait` has joined the other-model review.
-            launch_suites "$(printf '%s\n' "$suites" | grep -v -x driver)"
+            if [ "$mode" = early ]; then
+                launch_suites "$suites"
+            else
+                launch_suites "$(printf '%s\n' "$suites" | grep -v -x driver)"
+            fi
             wait
             return 0
         fi
@@ -564,12 +647,20 @@ cmd_start() {
         printf '%s\n' "$early" > "$STATE/suites"
         return 1
     fi
-    LUCIDOS_SLOT_RECHECK_MEMORY=1 hs_generated_drift "$ROOT" > "$STATE/generated-drift"
+    if [ "$mode" = early ]; then
+        : > "$STATE/codegen-deferred"
+    else
+        LUCIDOS_SLOT_RECHECK_MEMORY=1 hs_generated_drift "$ROOT" > "$STATE/generated-drift"
+    fi
 
     # Only e2e-touched reads the specs, and it is no cargo suite, so the cargo
     # lane starts once, before the slow selection.
     early="$(select_with_includes "$STATE/compile-inputs" "$STATE/cli-inputs" "$STATE/vitest-inputs" "$STATE/generated-drift" "$tier" /dev/null "$STATE/test-inputs" "$STATE/crate-graph" "$STATE/compile-owners" < "$STATE/paths")"
-    launch_suites "$(printf '%s\n' "$early" | grep -v -x driver)"
+    if [ "$mode" = early ]; then
+        launch_suites "$early"
+    else
+        launch_suites "$(printf '%s\n' "$early" | grep -v -x driver)"
+    fi
     if [ ! -f "$STATE/touched-specs" ]; then
         if ! select_touched_specs "$STATE/paths" "$STATE/touched-specs.tmp" "$STATE/e2e-touched.note"; then
             local child children
@@ -678,7 +769,7 @@ all_done() {
     runner_alive || return 0
     [ -f "$STATE/suites" ] || return 1
     for s in $(running_suites); do
-        [ -f "$STATE/$s.exit" ] || return 1
+        [ -f "$STATE/$s.exit" ] || [ -f "$STATE/$s.deferred" ] || return 1
     done
     return 0
 }
@@ -724,15 +815,15 @@ start_driver() {
 }
 
 driver_due() {
-    selected_suites | grep -q -x driver && [ ! -f "$STATE/driver.started" ] && [ ! -f "$STATE/stopped" ] \
+    selected_suites | grep -q -x driver && [ ! -f "$STATE/driver.started" ] \
+        && [ ! -f "$STATE/driver.deferred" ] && [ ! -f "$STATE/stopped" ] \
         && { ! grep -q -x engine "$STATE/suites" || [ "$(suite_state engine)" = PASS ]; }
 }
 
 cmd_wait() {
-    local budget=$HS_WAIT_BUDGET review_abandoned="" deadline
+    local budget=$HS_WAIT_BUDGET deadline
     while [ $# -gt 0 ]; do
         case "$1" in
-            --review-abandoned) review_abandoned=1 ;;
             --budget) shift; budget=$1 ;;
             *) usage >&2; return 1 ;;
         esac
@@ -748,11 +839,6 @@ cmd_wait() {
         return 3
     fi
     if ! any_failed && driver_due; then
-        if [ -f "$REVIEW_OUT" ] && [ ! -f "$REVIEW_DONE" ] && [ -z "$review_abandoned" ]; then
-            echo "The other-model review is still running. Join it (harden.md Phase 3), then re-issue wait."
-            echo "If Phase 3 abandoned it, re-issue: ./scripts/harden-suites.sh wait --review-abandoned"
-            return 3
-        fi
         echo "Starting the Codex driver tests alone."
         start_driver
         if ! join_until "$deadline"; then
@@ -788,6 +874,10 @@ engine_dead_filters() { # <suite>
 # RUNNING or MISSING.
 suite_state() { # <suite>
     local suite=$1 disabled=0 unsafe
+    if [ -f "$STATE/$suite.deferred" ]; then
+        echo "VOID deferred in early mode"
+        return
+    fi
     if [ ! -f "$STATE/$suite.exit" ]; then
         if [ -f "$STATE/stopped" ]; then
             echo "VOID stopped before it finished"
@@ -887,25 +977,39 @@ cmd_verdict() {
             selection_valid=0
         fi
     fi
+    local non_deferred_rerun=0
     : > "$STATE/failed"
     for s in $(selected_suites); do
         state="$(suite_state "$s")"
         echo "$s $state"
         case "$state" in
-            PASS) ! hs_is_e2e_suite "$s" || record_carry "$s" ;;
+            PASS)
+                if hs_is_e2e_suite "$s"; then
+                    record_carry "$s"
+                elif ! hs_is_cargo_suite "$s" && [ "$(cat "$STATE/mode" 2>/dev/null)" = early ]; then
+                    hs_record_suite_carry "$CARRY_FILE" "$s" "$(cat "$STATE/start-sha")" "$STATE/untracked-at-start"
+                fi
+                ;;
             PASS* | SKIP*) ;;
             FAIL*) fail=1; failure_record "$s" >> "$STATE/failed" ;;
             RUNNING) running="$running $s"; echo "$s" >> "$STATE/failed" ;;
-            *) rerun=1; echo "$s" >> "$STATE/failed" ;;
+            "VOID deferred in early mode") rerun=1; echo "$s" >> "$STATE/failed" ;;
+            *) rerun=1; non_deferred_rerun=1; echo "$s" >> "$STATE/failed" ;;
         esac
     done
     # Every nonterminal or invalid suite stays owed whole. Only selection
     # drift can leave requirements outside this record and invalidate the base.
-    if [ "$fail" = 1 ] || [ "$rerun" = 1 ]; then
-        mv "$STATE/failed" "$RETRY_FILE"
-        rm -f "$RETRY_BASE"
-        if [ "$selection_valid" = 1 ]; then
-            cp "$STATE/full-start-sha" "$RETRY_BASE" 2>/dev/null || :
+    # An early run never creates, updates, or clears retry state because it
+    # defers Cargo suites and generated-drift discovery to the normal run.
+    if [ "$(cat "$STATE/mode" 2>/dev/null)" != early ]; then
+        if [ "$fail" = 1 ] || [ "$non_deferred_rerun" = 1 ] || [ "$selection_valid" = 0 ]; then
+            mv "$STATE/failed" "$RETRY_FILE"
+            rm -f "$RETRY_BASE"
+            if [ "$selection_valid" = 1 ]; then
+                cp "$STATE/full-start-sha" "$RETRY_BASE" 2>/dev/null || :
+            fi
+        elif [ "$rerun" = 1 ]; then
+            rm -f "$RETRY_FILE" "$RETRY_BASE"
         fi
     fi
     if [ "$fail" = 1 ]; then
@@ -917,6 +1021,10 @@ cmd_verdict() {
     elif [ -n "$running" ]; then
         return 3
     elif [ "$rerun" = 1 ]; then
+        echo "verdict: RERUN. Start a normal run: ./scripts/harden-suites.sh start"
+        return 2
+    fi
+    if [ "$(cat "$STATE/mode" 2>/dev/null)" = early ] && retry_round; then
         echo "verdict: RERUN. Start a normal run: ./scripts/harden-suites.sh start"
         return 2
     fi
@@ -994,6 +1102,7 @@ cmd_timings() {
 }
 
 case "${1:-}" in
+    precheck) shift; cmd_precheck "$@" ;;
     start) shift; cmd_start "$@" ;;
     stop) cmd_stop ;;
     wait) shift; cmd_wait "$@" ;;

@@ -43,7 +43,7 @@ async fn emit(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) {
         thread_id,
         event,
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -62,6 +62,7 @@ fn session_started(continuity: SessionContinuity) -> ThreadEvent {
         coding_agent_folder: String::new(),
         app_id: None,
         integrated: false,
+        review: None,
         auto_compact_window: None,
         auto_compact_arm: None,
         continuity: Some(continuity),

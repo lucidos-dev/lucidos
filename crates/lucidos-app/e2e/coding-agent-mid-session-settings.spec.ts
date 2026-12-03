@@ -117,7 +117,7 @@ test.describe('CC mid-session model/effort persistence', () => {
     await dismissCCSession(page);
   });
 
-  test('a pick mid-turn is refused, and the rung records again at idle', async ({ page }) => {
+  test('a pick mid-turn saves for the next turn without interrupting the running turn', async ({ page }) => {
     await navigateToApp(page);
     await newThread(page);
     await pickComposeDestination(page);
@@ -130,16 +130,16 @@ test.describe('CC mid-session model/effort persistence', () => {
 
     const trigger = page.locator('.rung-control:visible .rung-trigger');
     await expect(trigger).toHaveAttribute('aria-disabled', 'false');
-    await expect(trigger).toHaveAttribute('data-tooltip', /stay fixed while a turn runs/);
-    await trigger.click();
-    await expect(page.locator('.control-dropdown:visible')).toBeVisible();
-    await page.keyboard.press('Escape');
 
     const res = await apiRequest(page).post('/api/v1/claude-code/control', {
       data: { thread_id: threadId, request: { subtype: 'set_reasoning_effort', effort: picked } },
     });
-    expect(res.status(), await res.text()).toBe(409);
-    expect((await res.json()).reason).toBe('turn-running');
+    expect(res.status(), await res.text()).toBe(200);
+    await expect(page.locator('.rung-control:visible .rung-next-turn')).toHaveText('*');
+
+    await trigger.click();
+    await expect(page.locator('.control-dropdown:visible .rung-turn-summary')).toContainText('* Next turn:');
+    await page.keyboard.press('Escape');
 
     await waitForActionPanel(page, 'Archive', 120_000);
     const eventsOf = (type: string, field: string) => psql(
@@ -149,6 +149,11 @@ test.describe('CC mid-session model/effort persistence', () => {
     expect(replies).toHaveLength(1);
     expect(replies[0]).not.toBe(`effort: ${picked}`);
     expect(eventsOf('ResponseCanceled', 'cause')).toEqual([]);
+    await expect(page.locator('.rung-control:visible .rung-next-turn')).toHaveCount(0);
+
+    const after = await (await apiRequest(page).get(`/api/v1/claude-code/commands?thread_id=${threadId}`)).json();
+    expect(after.current_reasoning_effort).toBe(picked);
+    expect(after.pending_reasoning_effort).toBeNull();
 
     await openRungList(page);
     await page.keyboard.press('Escape');

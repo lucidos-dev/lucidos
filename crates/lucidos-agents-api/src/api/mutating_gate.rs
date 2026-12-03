@@ -1,5 +1,5 @@
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -57,6 +57,13 @@ fn is_exempt(route: &str) -> bool {
     EXEMPT_ROUTES.contains(&route)
 }
 
+/// Internal harness routes a review sub-thread must still call: permission
+/// prompts (Claude Code and Pi) and standing-deny checks (Codex and Claude Code).
+const REVIEW_HARNESS_ROUTES: &[&str] = &[
+    "/internal/permission-prompt",
+    "/internal/command-deny-check",
+];
+
 pub(super) const MUTATING_SOCKET_ROUTES: &[&str] =
     &["/voice", "/threads/:thread_id/terminal/:terminal_id/socket"];
 
@@ -77,7 +84,34 @@ async fn refuse_unidentified(
         return Ok(());
     };
     let route = mounted_route(matched);
-    if !request_mutates(method, route) || is_exempt(route) || driver_exemptions.contains(&route) {
+    if !request_mutates(method, route) {
+        return Ok(());
+    }
+    if !driver_exemptions.contains(&route) && !REVIEW_HARNESS_ROUTES.contains(&route) {
+        if let crate::core::subprocess_origin::SubprocessOrigin::Subprocess {
+            source_thread_id: Some(thread_id),
+            ..
+        } = crate::core::subprocess_origin::subprocess_origin(headers)
+        {
+            match crate::core::store::review::is_review_thread(pool, thread_id).await {
+                Ok(true) => {
+                    crate::log_legacy!(
+                        "[API] Refusing {} {} from review thread {}",
+                        method,
+                        matched,
+                        thread_id
+                    );
+                    return Err(super::error::ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "Review sub-threads cannot call mutating engine routes.",
+                    ));
+                }
+                Ok(false) => {}
+                Err(e) => return Err(super::error::ApiError::db(e)),
+            }
+        }
+    }
+    if is_exempt(route) || driver_exemptions.contains(&route) {
         return Ok(());
     }
     let generation = if MUTATING_SOCKET_ROUTES.contains(&route) {

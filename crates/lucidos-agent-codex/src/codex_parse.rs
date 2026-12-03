@@ -140,11 +140,13 @@ pub(super) fn parse_codex_line(line: &str) -> CodexLine {
                 .map(|e| str_field(e, "message"))
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "turn failed".to_string()),
-            provider_error: val.get("error").and_then(ProviderError::from_codex_error),
+            provider_error: val
+                .get("error")
+                .and_then(crate::codex_error::from_codex_error),
         },
         "error" => CodexLine::StreamError {
             message: str_field(&val, "message"),
-            provider_error: ProviderError::from_codex_error(&val),
+            provider_error: crate::codex_error::from_codex_error(&val),
         },
         "item.started" | "item.updated" | "item.completed" => {
             let phase = match event_type {

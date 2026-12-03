@@ -20,6 +20,7 @@ interface Placement {
 
 interface Hyperlink {
   uri: string;
+  id: string;
   buffer: BufferType;
   start: Anchor;
   end: Anchor;
@@ -27,7 +28,29 @@ interface Hyperlink {
   text: string;
 }
 
+interface VisibleLink {
+  link: Hyperlink;
+  range: IBufferRange;
+}
+
+interface LinkGroup {
+  uri: string;
+  id: string;
+  range: IBufferRange;
+  parts: string[];
+  joinedTrimmed: string;
+}
+
 export type OpenHyperlink = (uri: string, label: string) => void;
+
+export function hyperlinkId(oscData: string): string {
+  const separator = oscData.indexOf(';');
+  if (separator <= 0) return '';
+  for (const param of oscData.slice(0, separator).split(':')) {
+    if (param.startsWith('id=')) return param.slice(3);
+  }
+  return '';
+}
 
 export function hyperlinkTarget(oscData: string): string {
   const separator = oscData.indexOf(';');
@@ -58,9 +81,58 @@ function alive(link: Hyperlink): boolean {
   return !link.start.head.isDisposed && !link.end.head.isDisposed;
 }
 
+function gapIsBlank(buffer: IBuffer, end: IBufferCellPosition, start: IBufferCellPosition): boolean {
+  const tail = buffer.getLine(end.y - 1)?.translateToString(false, end.x) ?? '';
+  if (tail.trim() !== '') return false;
+  const lead = buffer.getLine(start.y - 1)?.translateToString(false, 0, start.x - 1) ?? '';
+  return lead.trim() === '';
+}
+
+function groupVisibleLinks(visible: VisibleLink[], buffer: IBuffer): LinkGroup[] {
+  visible.sort((a, b) => a.range.start.y - b.range.start.y || a.range.start.x - b.range.start.x);
+  const groups: LinkGroup[] = [];
+  for (const { link, range } of visible) {
+    const trimmed = link.text.trim();
+    const prev = groups[groups.length - 1];
+    const consecutive =
+      prev &&
+      prev.uri === link.uri &&
+      range.start.y === prev.range.end.y + 1 &&
+      gapIsBlank(buffer, prev.range.end, range.start);
+    const sameId = consecutive && prev.id !== '' && link.id === prev.id;
+    const wrappedUrl =
+      consecutive &&
+      prev.id === '' &&
+      link.id === '' &&
+      prev.joinedTrimmed.length > 0 &&
+      trimmed.length > 0 &&
+      prev.uri.startsWith(prev.joinedTrimmed + trimmed);
+    if (sameId || wrappedUrl) {
+      prev.range = { start: prev.range.start, end: range.end };
+      prev.parts.push(link.text);
+      prev.joinedTrimmed += trimmed;
+    } else {
+      groups.push({
+        uri: link.uri,
+        id: link.id,
+        range,
+        parts: [link.text],
+        joinedTrimmed: trimmed,
+      });
+    }
+  }
+  return groups;
+}
+
+function groupLabel(group: LinkGroup): string {
+  if (group.parts.length === 1) return group.parts[0];
+  if (group.uri.startsWith(group.joinedTrimmed)) return group.joinedTrimmed;
+  return group.parts.map((part) => part.trim()).filter(Boolean).join(' ');
+}
+
 export function installHyperlinks(term: Terminal, open: OpenHyperlink): IDisposable {
   let links: Hyperlink[] = [];
-  let pending: { uri: string; buffer: BufferType; start: Anchor } | null = null;
+  let pending: { uri: string; id: string; buffer: BufferType; start: Anchor } | null = null;
   const activeBuffer = (): BufferType => term.buffer.active.type;
 
   const wrapsIntoNext = (y: number): boolean => term.buffer.active.getLine(y + 1)?.isWrapped ?? false;
@@ -139,9 +211,9 @@ export function installHyperlinks(term: Terminal, open: OpenHyperlink): IDisposa
 
   const close = () => {
     if (!pending) return;
-    const { uri, buffer, start } = pending;
+    const { uri, id, buffer, start } = pending;
     pending = null;
-    const link: Hyperlink = { uri, buffer, start, end: anchorAtCursor(), drawnCols: term.cols, text: '' };
+    const link: Hyperlink = { uri, id, buffer, start, end: anchorAtCursor(), drawnCols: term.cols, text: '' };
     const placement = alive(link) && buffer === activeBuffer() ? placements(link)[0] : null;
     link.text = placement && !before(placement.range.end, placement.range.start) ? textIn(placement) : '';
     if (!placement || !link.text) {
@@ -163,7 +235,7 @@ export function installHyperlinks(term: Terminal, open: OpenHyperlink): IDisposa
     close();
     dropPending();
     const uri = hyperlinkTarget(data);
-    if (uri && openable(uri)) pending = { uri, buffer: activeBuffer(), start: anchorAtCursor() };
+    if (uri && openable(uri)) pending = { uri, id: hyperlinkId(data), buffer: activeBuffer(), start: anchorAtCursor() };
     return true;
   });
 
@@ -174,13 +246,18 @@ export function installHyperlinks(term: Terminal, open: OpenHyperlink): IDisposa
         disposeLink(link);
         return false;
       });
-      const found: ILink[] = [];
       const buffer = activeBuffer();
+      const visible: VisibleLink[] = [];
       for (const link of links) {
         if (link.buffer !== buffer) continue;
         const range = shownRange(link);
-        if (!range || y < range.start.y || y > range.end.y) continue;
-        found.push({ range, text: link.uri, activate: () => open(link.uri, link.text) });
+        if (range) visible.push({ link, range });
+      }
+      const found: ILink[] = [];
+      for (const group of groupVisibleLinks(visible, term.buffer.active)) {
+        if (y < group.range.start.y || y > group.range.end.y) continue;
+        const label = groupLabel(group);
+        found.push({ range: group.range, text: group.uri, activate: () => open(group.uri, label) });
       }
       callback(found.length ? found : undefined);
     },

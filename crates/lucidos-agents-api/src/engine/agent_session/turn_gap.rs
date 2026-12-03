@@ -357,7 +357,7 @@ fn last_turn_cut_off_by_restart(terminals: &[(String, serde_json::Value)]) -> bo
         .rev()
         .find(|(_, payload)| {
             payload.get("channel").and_then(|v| v.as_str())
-                == Some(EventChannel::ClaudeCode.as_str())
+                == Some(EventChannel::CODING_AGENT.as_str())
         })
         .is_some_and(|(event_type, payload)| {
             event_type == "ResponseAborted"

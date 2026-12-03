@@ -572,6 +572,7 @@ export const threadHasMore = signal(true);
 export const threadLoadingMore = signal(false);
 export const archiveThreadCount = signal(0);
 export function effectiveThreadStatus(thread: ThreadState): ThreadStatus {
+  void threadMap.value;
   if (archivePending(thread.meta.id)) return 'idle';
   if (thread.pendingUserMessages.some(p => !p.unconfirmed)) return 'running';
   return thread.meta.status;
@@ -591,6 +592,7 @@ export function isThreadQuiescent(status: ThreadStatus | undefined): boolean {
 
 export function isRenderedThreadIdle(thread: ThreadState | undefined): boolean {
   if (!thread) return false;
+  void threadMap.value;
   if (answeringThreadIds.value.has(thread.meta.id)) return false;
   if (thread.pendingUserMessages.length > 0) return false;
   return isThreadQuiescent(thread.meta.status);

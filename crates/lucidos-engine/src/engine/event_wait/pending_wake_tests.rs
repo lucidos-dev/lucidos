@@ -102,7 +102,7 @@ async fn only_a_kept_thread_with_something_pending_reads_its_work() {
     emit(
         &bus,
         cc,
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
         message("build it", None),
     )
     .await;

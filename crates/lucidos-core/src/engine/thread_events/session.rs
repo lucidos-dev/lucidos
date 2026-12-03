@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 /// `StaleResume` is the one transient exception: emitted when CC returns an
 /// empty Result against a stale `--resume` token. The chat handler retries
 /// internally with a fresh session; `event_bus` skips the status flip and the
-/// frontend skips the AbortPanel so the user doesn't see a phantom "Aborted"
+/// frontend skips the AbortPanel so the user doesn't see a phantom "Interrupted"
 /// during the retry window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionEndReason {
-    /// Engine graceful stop. Frontend renders as "Aborted".
+    /// Engine graceful stop. Frontend renders as "Interrupted".
     Shutdown,
     /// Claude Code subprocess crashed irrecoverably.
     Panic,
@@ -30,7 +30,7 @@ pub enum SessionEndReason {
     /// (`resolve_resume_context`) sees SessionEnded as the latest lifecycle
     /// event and does NOT try to resume the stale sid; the chat handler then
     /// retries the user's message against a fresh session. Frontend treats
-    /// this as a transient lifecycle marker — no "Aborted" display, status
+    /// this as a transient lifecycle marker — no "Interrupted" display, status
     /// stays `running` until the retry's SessionStarted lands.
     StaleResume,
     /// Catch-all for legacy DB rows persisted before this enum was reduced to
@@ -317,6 +317,15 @@ pub struct SubThreadPendingChange {
 pub struct IntegratedBranch {
     pub branch_name: String,
     /// The head the child's `/harden` certified.
+    pub head_sha: String,
+}
+
+/// The frozen commit range a *review sub-thread* reviews. Persisted with the
+/// queued spawn request and `SessionStarted`, and projected monotonically onto
+/// `thread_summaries`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewRange {
+    pub base_sha: String,
     pub head_sha: String,
 }
 

@@ -107,7 +107,7 @@ async fn decide(
                 bus,
                 thread_id,
                 confinement_card(thread_id),
-                EventChannel::ClaudeCode,
+                EventChannel::CODING_AGENT,
             )
             .await?,
         },

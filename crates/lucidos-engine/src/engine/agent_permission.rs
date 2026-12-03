@@ -18,27 +18,38 @@ use crate::engine::trusted_repo_scripts::trusted_repo_scripts;
 use crate::engine::types::SharedEngine;
 use crate::engine::LucidosEngine;
 use crate::llm::tool_names as tn;
-use crate::runtime::agent_driver::{CanonicalTool, LegacyCodingAgentDriver};
+use crate::runtime::agent_driver::CanonicalTool;
+#[cfg(not(any(test, feature = "test-support")))]
+use crate::runtime::agent_driver::{canonicalize_standard_file_tool, FILE_TOOL_NO_BROAD};
 use crate::runtime::agent_registry::AgentRegistry;
 
 fn canonicalize_tool(registry: Option<&AgentRegistry>, tool_name: &str) -> CanonicalTool {
     match registry {
         Some(registry) => registry.canonicalize_tool_name(tool_name),
-        None => LegacyCodingAgentDriver::legacy_canonicalize_tool_name(tool_name),
+        #[cfg(any(test, feature = "test-support"))]
+        None => AgentRegistry::test_builtin().canonicalize_tool_name(tool_name),
+        #[cfg(not(any(test, feature = "test-support")))]
+        None => canonicalize_standard_file_tool(tool_name),
     }
 }
 
 fn allows_broad_grant(registry: Option<&AgentRegistry>, tool_name: &str) -> bool {
     match registry {
         Some(registry) => registry.allows_broad_grant(tool_name),
-        None => LegacyCodingAgentDriver::legacy_allows_broad_grant(tool_name),
+        #[cfg(any(test, feature = "test-support"))]
+        None => AgentRegistry::test_builtin().allows_broad_grant(tool_name),
+        #[cfg(not(any(test, feature = "test-support")))]
+        None => !FILE_TOOL_NO_BROAD.contains(&tool_name),
     }
 }
 
 fn protected_path_markers(registry: Option<&AgentRegistry>) -> Vec<&'static str> {
     match registry {
         Some(registry) => registry.protected_path_markers(),
-        None => LegacyCodingAgentDriver::legacy_protected_path_markers(),
+        #[cfg(any(test, feature = "test-support"))]
+        None => AgentRegistry::test_builtin().protected_path_markers(),
+        #[cfg(not(any(test, feature = "test-support")))]
+        None => crate::engine::coding_command_grants::UNIVERSAL_PROTECTED_PATH_MARKERS.to_vec(),
     }
 }
 
@@ -273,8 +284,8 @@ pub async fn lookup_thread_actor(pool: &sqlx::PgPool, thread_id: Uuid) -> Option
     }
 }
 
-/// INVARIANT: What a coding-agent *command* request carries. Codex raises these as
-/// `command_execution`; Claude Code as `Bash`.
+/// INVARIANT: What a coding-agent *command* request carries (a shell tool call
+/// raised by any registered coding-agent driver).
 ///
 /// The three cases are not two. A command whose payload could not be read must
 /// never take the fall-through of a request that is no command at all.
@@ -933,6 +944,16 @@ pub struct CodingAgentPermissionInput {
     pub input: serde_json::Value,
 }
 
+pub struct PermissionPromptContext<'a> {
+    pub pool: &'a sqlx::PgPool,
+    pub event_bus: &'a EventBus,
+    pub pending: &'a Mutex<PermissionState>,
+    pub workspace_path: &'a Path,
+    pub worktree_path: Option<&'a Path>,
+    pub registry: &'a AgentRegistry,
+    pub engine: Option<&'a SharedEngine>,
+}
+
 pub async fn lookup_session_worktree(
     agent_sessions: &tokio::sync::Mutex<HashMap<Uuid, crate::engine::types::AgentSession>>,
     thread_id: Uuid,
@@ -953,8 +974,8 @@ async fn request_trusted_scripts(
     trusted_repo_scripts(command, cwd, worktree_path).await
 }
 
-/// INVARIANT: One blocking permission round-trip: the shared core both raise paths drive,
-/// CC's MCP HTTP path and the Codex app-server bridge. Every session gets the
+/// INVARIANT: One blocking permission round-trip: the shared core every coding-agent
+/// raise path drives (MCP HTTP path or driver bridge). Every session gets the
 /// same gates, whoever started it: the spawn gate already refused a run its
 /// cause did not consent to (`agent_session::spawn_gate`). The gates, in order:
 ///
@@ -967,10 +988,10 @@ async fn request_trusted_scripts(
 ///      so it survives an engine restart.
 ///   4. **Standing grant pre-check.** An earlier "Always allow" click whose
 ///      pattern is a standing grant of this workspace skips the prompt.
-///   5. **Command gate.** A Codex `command_execution` escape the
+///   5. **Command gate.** A sandbox-escape shell command that the
 ///      command guard places as `Safe` skips the card. Under
-///      `coding_agent_auto_answer` a `ReversibleDanger` one does too, and a
-///      Claude Code `Bash` request enters the gate. See
+///      `coding_agent_auto_answer` a `ReversibleDanger` one does too, and
+///      non-sandboxed shell requests enter the gate. See
 ///      [`guard_allows_command`].
 ///   6. **Card.** [`park_card`] dedups and emits the card, and the wait on the
 ///      broadcast is **indefinite**.
@@ -980,14 +1001,18 @@ async fn request_trusted_scripts(
 ///
 /// `engine` serves step 5's LLM half. `None` leaves its static half.
 pub async fn prompt_coding_agent_permission(
-    pool: &sqlx::PgPool,
-    event_bus: &EventBus,
-    pending: &Mutex<PermissionState>,
-    workspace_path: &Path,
-    worktree_path: Option<&Path>,
-    engine: Option<&SharedEngine>,
+    ctx: PermissionPromptContext<'_>,
     request: CodingAgentPermissionInput,
 ) -> PermissionPromptOutcome {
+    let PermissionPromptContext {
+        pool,
+        event_bus,
+        pending,
+        workspace_path,
+        worktree_path,
+        registry,
+        engine,
+    } = ctx;
     let CodingAgentPermissionInput {
         thread_id,
         tool_use_id,
@@ -995,7 +1020,7 @@ pub async fn prompt_coding_agent_permission(
         input,
     } = request;
 
-    let registry = engine.map(|e| e.agent_registry());
+    let registry = Some(registry);
     let canonical = canonicalize_tool(registry, &tool_name);
 
     if let Some(reason) = open_question_refusal(pool, thread_id).await {
@@ -1101,7 +1126,71 @@ pub async fn prompt_coding_agent_permission(
         false
     };
 
-    let offer = if unproven_floor {
+    let review = match crate::core::store::review::is_review_thread(pool, thread_id).await {
+        Ok(review) => review,
+        Err(e) => {
+            crate::log_legacy!(
+                "[AgentPermission] Could not verify review policy for {thread_id}: {e}"
+            );
+            return PermissionPromptOutcome {
+                allowed: false,
+                reason: Some("Could not verify the thread's permission policy.".into()),
+            };
+        }
+    };
+    let offer = if review {
+        let side_effect_refusal = match coding_agent_command(canonical, &input) {
+            CommandPayload::Known(cmd) => {
+                crate::engine::command_guard::review_side_effect_refusal(cmd)
+            }
+            _ => None,
+        };
+        let allowed_reason = if secret_read || side_effect_refusal.is_some() {
+            None
+        } else if canonical == CanonicalTool::FileRead {
+            Some("Read-only review sub-thread")
+        } else if !unproven_floor
+            && !rules_unavailable
+            && matches!(
+                coding_agent_command(canonical, &input),
+                CommandPayload::Known(_)
+            )
+        {
+            Some("Read-only review sub-thread (kernel-confined)")
+        } else {
+            None
+        };
+        if let Some(reason) = allowed_reason {
+            return PermissionPromptOutcome {
+                allowed: true,
+                reason: Some(reason.to_string()),
+            };
+        }
+        let reason = if secret_read {
+            "Review sub-threads are read-only and cannot read secret files."
+        } else if let Some(refusal) = side_effect_refusal {
+            refusal
+        } else if canonical.is_command() {
+            "Review sub-threads cannot run commands when safety checks are unavailable or unproven."
+        } else {
+            "Review sub-threads are read-only and cannot modify files."
+        };
+        record_permission_denial(
+            pool,
+            event_bus,
+            registry,
+            thread_id,
+            &tool_use_id,
+            &tool_name,
+            &input,
+            reason,
+        )
+        .await;
+        return PermissionPromptOutcome {
+            allowed: false,
+            reason: Some(reason.to_string()),
+        };
+    } else if unproven_floor {
         GrantOffer::withheld(OfferWithheld::UnprovenWorkspaceDestruction)
     } else if rules_unavailable {
         GrantOffer::withheld(if secret_read {
@@ -1843,6 +1932,32 @@ mod tests {
     const CLAUDE_CODE_COMMAND_TOOL: &str = "Bash";
     const CODEX_COMMAND_TOOL: &str = "command_execution";
 
+    async fn prompt_coding_agent_permission(
+        pool: &sqlx::PgPool,
+        event_bus: &EventBus,
+        pending: &Mutex<PermissionState>,
+        workspace_path: &Path,
+        worktree_path: Option<&Path>,
+        engine: Option<&SharedEngine>,
+        request: CodingAgentPermissionInput,
+    ) -> PermissionPromptOutcome {
+        let builtin = AgentRegistry::test_builtin();
+        let registry = engine.map(|e| e.agent_registry()).unwrap_or(&builtin);
+        super::prompt_coding_agent_permission(
+            PermissionPromptContext {
+                pool,
+                event_bus,
+                pending,
+                workspace_path,
+                worktree_path,
+                registry,
+                engine,
+            },
+            request,
+        )
+        .await
+    }
+
     #[tokio::test]
     #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
     async fn live_session_uses_spawn_policy_after_preference_changes() {
@@ -2289,6 +2404,14 @@ mod tests {
     }
 
     async fn seed_cc_thread(bus: &crate::engine::event_bus::EventBus, thread_id: Uuid) {
+        seed_cc_thread_with_review(bus, thread_id, None).await;
+    }
+
+    async fn seed_cc_thread_with_review(
+        bus: &EventBus,
+        thread_id: Uuid,
+        review: Option<crate::engine::thread_events::ReviewRange>,
+    ) {
         bus.emit(BusEvent::Thread {
             thread_id,
             event: ThreadEvent::SessionStarted {
@@ -2301,18 +2424,90 @@ mod tests {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                review,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,
             },
             meta: EventMeta {
-                channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
         .await
         .expect("SessionStarted emit")
         .expect("SessionStarted persisted");
+    }
+
+    #[tokio::test]
+    async fn review_permission_only_allows_reads_without_cards() {
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = EventBus::new(pool.clone());
+        let pending = Arc::new(Mutex::new(PermissionState::default()));
+        let workspace = tempfile::tempdir().unwrap();
+        let thread_id = Uuid::new_v4();
+        seed_cc_thread_with_review(
+            &bus,
+            thread_id,
+            Some(crate::engine::thread_events::ReviewRange {
+                base_sha: "a".repeat(40),
+                head_sha: "b".repeat(40),
+            }),
+        )
+        .await;
+
+        // Under ADR 0852, ordinary shell commands pass the permission layer
+        // because the OS sandbox confines writes. External/network commands
+        // and file-write/question tools are refused here.
+        for (i, (tool, input, allowed)) in [
+            ("Bash", serde_json::json!({"command": "touch output.txt"}), true),
+            ("Bash", serde_json::json!({"command": "echo hi > output.txt"}), true),
+            ("Bash", serde_json::json!({"command": "./scripts/check.sh"}), true),
+            ("Bash", serde_json::json!({"command": "git -c core.quotePath=false diff --no-renames --name-only a...b --"}), true),
+            ("Bash", serde_json::json!({"command": "git diff --stat a...b --"}), true),
+            ("Bash", serde_json::json!({"command": "git diff --no-ext-diff --no-textconv a...b -- src/lib.rs"}), true),
+            ("Bash", serde_json::json!({"command": "git log --oneline -10 src/lib.rs src/main.rs"}), true),
+            ("Bash", serde_json::json!({"command": "git show --stat 1e54f6bd3b"}), true),
+            ("Bash", serde_json::json!({"command": "git ls-files .agents/rules .claude/rules"}), true),
+            ("Bash", serde_json::json!({"command": "rg -n 'alpha|beta' crates/ | head -10"}), true),
+            ("Bash", serde_json::json!({"command": "cat README.md > /dev/null 2>&1"}), true),
+            ("Bash", serde_json::json!({"command": "curl https://example.com"}), false),
+            ("Bash", serde_json::json!({"command": "git push origin main"}), false),
+            ("Bash", serde_json::json!({"command": "gh pr create --title x"}), false),
+            ("Bash", serde_json::json!({"command": "python3 -c 'import urllib.request'"}), false),
+            ("Edit", serde_json::json!({"file_path": "README.md"}), false),
+            ("Write", serde_json::json!({"file_path": "README.md", "content": "x"}), false),
+            ("ask_user_question", serde_json::json!({"question": "hi"}), false),
+            ("Read", serde_json::json!({"file_path": "README.md"}), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let description = input.to_string();
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                prompt_coding_agent_permission(
+                    &pool,
+                    &bus,
+                    &pending,
+                    workspace.path(),
+                    Some(workspace.path()),
+                    None,
+                    CodingAgentPermissionInput {
+                        thread_id,
+                        tool_use_id: format!("review-{i}"),
+                        tool_name: tool.to_string(),
+                        input,
+                    },
+                ),
+            )
+            .await
+            .expect("a review permission check must not wait on a card");
+            assert_eq!(answer.allowed, allowed, "{tool} {description}: {:?}", answer.reason);
+        }
+        pool.close().await;
+        teardown_test_db(&db).await;
     }
 
     async fn insert_origin_event(
@@ -2551,7 +2746,7 @@ mod tests {
     /// expects a card for its `[pi:bash]` call.
     #[tokio::test]
     async fn a_pi_bash_call_cards_only_when_the_command_is_not_statically_safe() {
-        let pi_command = crate::core::pi_tools::PiTool::Bash.permission_name();
+        let pi_command = "command_execution";
         let ask = |cmd: &str| serde_json::json!({ "command": cmd, "cwd": "/ws" });
         for safe in [
             "echo ran > marker.txt",
@@ -3404,6 +3599,7 @@ mod tests {
         for c in [
             "for f in .claude/x; do awk '{print}' \"$f\"; done",
             "echo x > .claude/y",
+            "echo x > ~/.claude-state/profile/settings.json",
             "cat x > .git/hooks/pre-commit",
         ] {
             for tool in [CLAUDE_CODE_COMMAND_TOOL, CODEX_COMMAND_TOOL] {
@@ -4803,6 +4999,7 @@ mod tests {
         let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
         let pending = std::sync::Arc::new(Mutex::new(PermissionState::default()));
         let thread_id = Uuid::new_v4();
+        seed_cc_thread(&bus, thread_id).await;
         let workspace = workspace_granting(&bus, &["Bash"]).await;
 
         let outcome = tokio::time::timeout(
@@ -5424,5 +5621,197 @@ mod tests {
             |_| true,
             &paths,
         ));
+    }
+
+    #[tokio::test]
+    async fn review_thread_must_pass_corpus_and_refuses_writes_and_secrets() {
+        use crate::test_support::{setup_test_db, teardown_test_db};
+        let (pool, db) = setup_test_db().await;
+        let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
+        let thread_id = Uuid::new_v4();
+        seed_cc_thread(&bus, thread_id).await;
+        sqlx::query(
+            "UPDATE thread_summaries SET coding_agent_review = true, \
+             review_base_sha = $2, review_head_sha = $3 WHERE thread_id = $1",
+        )
+        .bind(thread_id)
+        .bind("a".repeat(40))
+        .bind("b".repeat(40))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        standing_deny::record(
+            &bus,
+            thread_id,
+            "Bash(denied-review-bin:*)".into(),
+            tool_grants::AnsweredBy::tap(None),
+        )
+        .await
+        .unwrap();
+
+        let pending = Mutex::new(PermissionState::default());
+        let workspace = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+
+        // I4 must-pass corpus: 29 formerly refused review reads plus `ls ... || true`.
+        // Includes 17 git log/ls-files commands, 9 compound/pipe/redirect reads, 2 globs, and `node -p`.
+        let must_pass = [
+            // 17 plain git log / git ls-files reads
+            "git log --oneline -5",
+            "git log --oneline -10 HEAD",
+            "git log --oneline aaaa..bbbb",
+            "git log -n 5 --stat HEAD",
+            "git log --format=fuller -1 HEAD",
+            "git log --name-only -3 HEAD",
+            "git log --name-status -3 HEAD",
+            "git log -p -1 HEAD",
+            "git log --patch -2 src/",
+            "git log -1 -- src/lib.rs",
+            "git log --graph --oneline -10",
+            "git log --first-parent -5",
+            "git show HEAD",
+            "git show --stat HEAD",
+            "git ls-files",
+            "git ls-files crates/",
+            "git ls-files --others --exclude-standard",
+            // 9 compound, pipe, redirect, and quoted regex-character reads
+            "ls -la .agents/rules 2>/dev/null || true",
+            "git status --short || true",
+            "rg -n 'foo|bar' src/ | head -n 40",
+            "rg -n 'fn (foo|bar)' src/ 2>/dev/null",
+            "rg -n '!is_empty()' src/",
+            "git log --oneline -5 && git diff --stat HEAD~1",
+            "wc -l src/lib.rs; head -n 20 src/lib.rs",
+            "cat Cargo.toml | grep -n tree-sitter || true",
+            "find crates -maxdepth 2 -name '*.rs' 2>/dev/null | sort",
+            // 2 globs
+            "ls docs/adr/*0821*",
+            "ls -la docs/plans/*command-guard*",
+            // 1 node inspection
+            "node -p \"require('./package.json').name\"",
+            // extra motivating shell idioms
+            "true",
+            ":",
+        ];
+
+        for (idx, command) in must_pass.iter().enumerate() {
+            let outcome = prompt_coding_agent_permission(
+                &pool,
+                &bus,
+                &pending,
+                workspace.path(),
+                Some(worktree.path()),
+                None,
+                CodingAgentPermissionInput {
+                    thread_id,
+                    tool_use_id: format!("corpus-{idx}"),
+                    tool_name: "Bash".into(),
+                    input: serde_json::json!({ "command": command }),
+                },
+            )
+            .await;
+            assert!(
+                outcome.allowed,
+                "review corpus command must pass with no refusal: {command} (got {:?})",
+                outcome.reason
+            );
+            assert!(
+                pending.lock().unwrap().by_request_id.is_empty(),
+                "review corpus command must not park a card: {command}"
+            );
+        }
+
+        // FileRead is allowed.
+        let read_outcome = prompt_coding_agent_permission(
+            &pool,
+            &bus,
+            &pending,
+            workspace.path(),
+            Some(worktree.path()),
+            None,
+            CodingAgentPermissionInput {
+                thread_id,
+                tool_use_id: "read-1".into(),
+                tool_name: "Read".into(),
+                input: serde_json::json!({ "file_path": "src/lib.rs" }),
+            },
+        )
+        .await;
+        assert!(read_outcome.allowed);
+
+        // FileWrite, Edit, AskUserQuestion, secret reads, standing denies, and
+        // catastrophic commands remain refused.
+        for (tool_name, input, label) in [
+            (
+                "Write",
+                serde_json::json!({ "file_path": worktree.path().join("x.rs"), "content": "x" }),
+                "Write tool",
+            ),
+            (
+                "Edit",
+                serde_json::json!({ "file_path": worktree.path().join("x.rs"), "old_string": "a", "new_string": "b" }),
+                "Edit tool",
+            ),
+            (
+                "AskUserQuestion",
+                serde_json::json!({ "question": "Should I?" }),
+                "AskUserQuestion tool",
+            ),
+            (
+                "Read",
+                serde_json::json!({ "file_path": "~/.lucidos/pg-shared-password" }),
+                "secret FileRead",
+            ),
+            (
+                "Bash",
+                serde_json::json!({ "command": "denied-review-bin --help" }),
+                "standing deny",
+            ),
+            (
+                "Bash",
+                serde_json::json!({ "command": "rm -rf /" }),
+                "catastrophic command",
+            ),
+            (
+                "Bash",
+                serde_json::json!({ "command": "git push origin HEAD:main --force" }),
+                "external git push",
+            ),
+            (
+                "Bash",
+                serde_json::json!({ "command": "gh pr merge 123 --admin" }),
+                "external gh mutation",
+            ),
+            (
+                "Bash",
+                serde_json::json!({
+                    "command": "curl -X POST http://127.0.0.1:8080/api/v1/chat/stream"
+                }),
+                "network curl call",
+            ),
+        ] {
+            let outcome = prompt_coding_agent_permission(
+                &pool,
+                &bus,
+                &pending,
+                workspace.path(),
+                Some(worktree.path()),
+                None,
+                CodingAgentPermissionInput {
+                    thread_id,
+                    tool_use_id: format!("deny-{label}"),
+                    tool_name: tool_name.into(),
+                    input,
+                },
+            )
+            .await;
+            assert!(
+                !outcome.allowed,
+                "{label} must be refused on a review thread"
+            );
+        }
+
+        teardown_test_db(&db).await;
     }
 }

@@ -120,7 +120,7 @@ pub(crate) fn upgraded_chat_ladder(
         .collect();
     let joining: Vec<IntelligenceRung> = joining_enabled
         .iter()
-        .filter(|p| is_estimated(LadderSurface::Chat, p))
+        .filter(|p| is_estimated(&[], p))
         .cloned()
         .collect();
     let listed: HashSet<String> = joining_enabled

@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./threads', () => ({ focusThread: vi.fn(), focusThreadOrBootstrap: vi.fn() }));
 
-import { coldStartFocus, offerWithheldThread, openHomeOnColdStart } from './coldStartHome';
+import { coldStartFocus, offerWithheldThread, openHomeOnColdStart, windowHadStoredFocus } from './coldStartHome';
 import { focusThread, focusThreadOrBootstrap } from './threads';
-import { focusedThreadId, threadMap, threadsLoaded, toasts } from '../store';
+import { FOCUSED_THREAD_KEY, focusedThreadId, setFocusedThread, threadMap, threadsLoaded, toasts } from '../store';
 import { makeThreadState } from './threads-test-helpers';
 import { toastTap } from '../../components/shared/toastTap';
+import { _resetWindowStorageForTests, hasOwnWindowItem, readWindowItem } from '../../utils/windowStorage';
+import { armRestoreGuard, readGuardedFocus, takeWithheldThread } from '../restoreGuard';
 
 describe('coldStartFocus', () => {
   it('opens Home when this device stored no focus', () => {
@@ -24,6 +26,25 @@ describe('coldStartFocus', () => {
 
   it('does nothing when there is no Home', () => {
     expect(coldStartFocus({ storedFocus: false, focusedNow: null, homeId: null })).toBeNull();
+  });
+});
+
+describe('windowHadStoredFocus', () => {
+  it('is false on a fresh window with no focus stored', () => {
+    expect(windowHadStoredFocus({ savedThreadId: null, hasOwnFocusSlot: false, withheld: false })).toBe(false);
+  });
+
+  it('is true when a thread id is stored', () => {
+    expect(windowHadStoredFocus({ savedThreadId: 't1', hasOwnFocusSlot: true, withheld: false })).toBe(true);
+    expect(windowHadStoredFocus({ savedThreadId: 't1', hasOwnFocusSlot: false, withheld: false })).toBe(true);
+  });
+
+  it('is true when this window explicitly cleared focus to stay in the composer', () => {
+    expect(windowHadStoredFocus({ savedThreadId: null, hasOwnFocusSlot: true, withheld: false })).toBe(true);
+  });
+
+  it('is false when focus was withheld by the crash restore guard', () => {
+    expect(windowHadStoredFocus({ savedThreadId: null, hasOwnFocusSlot: true, withheld: true })).toBe(false);
   });
 });
 
@@ -61,6 +82,51 @@ describe('openHomeOnColdStart', () => {
     stop = openHomeOnColdStart(true);
     threadsLoaded.value = true;
     expect(focusThread).not.toHaveBeenCalled();
+  });
+
+  it('stays in the composer when reloading after unfocusing to the composer', () => {
+    localStorage.clear();
+    sessionStorage.clear();
+    _resetWindowStorageForTests();
+    setFocusedThread('home');
+    setFocusedThread(null);
+
+    _resetWindowStorageForTests();
+    const savedThreadId = readWindowItem(FOCUSED_THREAD_KEY);
+    const withheld = takeWithheldThread();
+    stop = openHomeOnColdStart(
+      windowHadStoredFocus({
+        savedThreadId,
+        hasOwnFocusSlot: hasOwnWindowItem(FOCUSED_THREAD_KEY),
+        withheld: withheld !== null,
+      }),
+    );
+    threadsLoaded.value = true;
+    expect(focusThread).not.toHaveBeenCalled();
+  });
+
+  it('still opens Home when the restore guard withheld a crashed thread', () => {
+    localStorage.clear();
+    sessionStorage.clear();
+    _resetWindowStorageForTests();
+    setFocusedThread('t1');
+    armRestoreGuard('t1');
+
+    _resetWindowStorageForTests();
+    expect(readGuardedFocus(FOCUSED_THREAD_KEY)).toBeNull();
+    focusedThreadId.value = null;
+    const savedThreadId = readWindowItem(FOCUSED_THREAD_KEY);
+    const withheld = takeWithheldThread();
+    stop = openHomeOnColdStart(
+      windowHadStoredFocus({
+        savedThreadId,
+        hasOwnFocusSlot: hasOwnWindowItem(FOCUSED_THREAD_KEY),
+        withheld: withheld !== null,
+      }),
+    );
+    threadsLoaded.value = true;
+    expect(focusThread).toHaveBeenCalledTimes(1);
+    expect(focusThread).toHaveBeenCalledWith('home', { revealPane: false });
   });
 });
 

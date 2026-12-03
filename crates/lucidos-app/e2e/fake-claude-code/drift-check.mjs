@@ -18,9 +18,10 @@ export const SESSION_FLAGS = [
   '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
   '--replay-user-messages', '--include-partial-messages',
 ];
-export const SCENARIO_FLAGS = ['--print', '--resume', '--model'];
+export const SCENARIO_FLAGS = ['--print', '--resume', '--model', '--no-session-persistence'];
 export const UNREPLAYED_FLAGS = [
   '--permission-mode', '--permission-prompt-tool', '--mcp-config', '--settings', '--add-dir', '--append-system-prompt-file',
+  '--tools', '--strict-mcp-config', '--setting-sources', '--json-schema',
 ];
 
 const PARSED_MODEL_FIELDS = ['value', 'resolvedModel', 'displayName', 'description', 'supportsEffort', 'supportedEffortLevels'];

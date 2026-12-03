@@ -71,10 +71,31 @@ pub fn holds_thread(session: &AgentSession) -> bool {
     !session.msg_tx.is_closed()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn claim_thread_for(
     sessions: &mut HashMap<Uuid, AgentSession>,
     thread_id: Uuid,
     coding_agent: CodingAgent,
+    purpose: ClaimFor,
+) -> Result<ClaimedEntry, ClaimRefused> {
+    let initial_can_steer = crate::runtime::AgentRegistry::test_builtin()
+        .capabilities(&coding_agent.agent_id())
+        .map(|caps| caps.supports_mid_turn_queueing)
+        .unwrap_or(false);
+    claim_thread_for_with_steer(
+        sessions,
+        thread_id,
+        coding_agent,
+        initial_can_steer,
+        purpose,
+    )
+}
+
+pub fn claim_thread_for_with_steer(
+    sessions: &mut HashMap<Uuid, AgentSession>,
+    thread_id: Uuid,
+    coding_agent: CodingAgent,
+    initial_can_steer: bool,
     purpose: ClaimFor,
 ) -> Result<ClaimedEntry, ClaimRefused> {
     let applying = |s: &AgentSession| matches!(s.phase, SessionPhase::Applying);
@@ -134,6 +155,7 @@ pub fn claim_thread_for(
             redirect_cause: None,
             redirect_followup_pending: false,
             respawn_after_sign_in: false,
+            respawn_for_rung_change: false,
             stop: entry.stop.clone(),
             interrupt: entry.interrupt.clone(),
             idle_notify: entry.idle_notify.clone(),
@@ -168,10 +190,7 @@ pub fn claim_thread_for(
             tools_in_flight: entry.tools_in_flight.clone(),
             question_flushes: entry.question_flushes.clone(),
             coding_agent,
-            can_steer: match coding_agent {
-                CodingAgent::ClaudeCode | CodingAgent::Pi => true,
-                CodingAgent::Codex => false,
-            },
+            can_steer: initial_can_steer,
             agent_cancel: entry.agent_cancel.clone(),
             keep_alive: purpose == ClaimFor::KeepAlive,
         },
@@ -303,9 +322,19 @@ impl crate::engine::LucidosEngine {
                     coding_agent = Some(resolved);
                     continue;
                 }
-                None => CodingAgent::ClaudeCode,
+                None => self.agent_registry().default_coding_agent(),
             };
-            let claimed = claim_thread_for(&mut sessions, thread_id, agent, purpose);
+            let initial_can_steer = self
+                .agent_registry()
+                .capabilities(&agent.agent_id())
+                .is_some_and(|caps| caps.supports_mid_turn_queueing);
+            let claimed = claim_thread_for_with_steer(
+                &mut sessions,
+                thread_id,
+                agent,
+                initial_can_steer,
+                purpose,
+            );
             match claimed {
                 Ok(entry) => {
                     let entry_guard = super::session_entry_guard::SessionEntryGuard::new(
@@ -408,7 +437,7 @@ pub async fn resolve_thread_coding_agent(
             .flatten();
     Ok(match stored {
         Some(s) => {
-            let stored_agent = CodingAgent::parse_stored(Some(&s))?;
+            let stored_agent = s.parse::<CodingAgent>()?;
             if requested.is_some_and(|req| req != stored_agent) {
                 log_legacy!(
                     "[AgentSession] thread {} is locked to {:?} — ignoring requested backend {:?}",
@@ -419,7 +448,7 @@ pub async fn resolve_thread_coding_agent(
             }
             stored_agent
         }
-        None => requested.unwrap_or(CodingAgent::LEGACY_DEFAULT),
+        None => requested.unwrap_or_default(),
     })
 }
 

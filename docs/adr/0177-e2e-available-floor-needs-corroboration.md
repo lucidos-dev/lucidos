@@ -5,6 +5,7 @@
 - **Date**: 2026-09-09
 
 The standalone swap stop is superseded by [ADR 0839](0839-e2e-swap-growth.md).
+The swap corroboration rule is superseded by [ADR 0849](0849-memory-corroboration-needs-swap-growth.md).
 
 ## Context
 

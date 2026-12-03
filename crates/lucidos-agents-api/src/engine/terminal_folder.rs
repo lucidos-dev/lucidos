@@ -49,7 +49,10 @@ pub(crate) async fn resolve(
             profile: Vec::new(),
         });
     }
-    let agent = CodingAgent::parse_stored(agent.as_deref()).map_err(FolderError::Failed)?;
+    let agent = engine
+        .agent_registry()
+        .parse_stored_agent(agent.as_deref())
+        .map_err(FolderError::Failed)?;
     let archived = archive_state == "archived";
     coding_agent_folder(engine, thread_id, agent, archived, user_env).await
 }

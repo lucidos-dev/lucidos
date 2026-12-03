@@ -44,7 +44,6 @@ pub mod models;
 pub mod oauth;
 pub mod oauth_callback;
 pub mod oauth_registry;
-pub mod pi_tools;
 pub mod pinned_apps;
 pub mod plan_status;
 pub mod plugin_catalog_cache;
@@ -1266,10 +1265,9 @@ pub const WRAPPER_SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "ash"
 /// INVARIANT: The script inside a login-shell wrapper, or `cmd` unchanged when there is no
 /// wrapper to see through.
 ///
-/// Codex reports a shell step as the whole invocation its harness built, where
-/// Claude Code's `Bash` reports the script alone. Only Codex's
-/// `command_execution` goes through here: a Claude Code session that literally
-/// invokes `bash -lc "..."` chose to, and its row must show it.
+/// Some agent harnesses report a shell step as the whole login-shell invocation,
+/// while `Bash` reports the script alone. Only `command_execution` goes through
+/// here: an explicit `bash -lc "..."` in `Bash` must show verbatim.
 ///
 /// Conservative by construction. Anything not recognizably
 /// `<shell> -<letters including c> <one quoted-or-bare script>` comes back
@@ -1364,10 +1362,8 @@ fn unquote_shell_word(s: &str) -> Option<Cow<'_, str>> {
 
 /// INVARIANT: The bare tool name inside an `mcp__<server>__<tool>` identifier, or `None`
 /// when `name` is not shaped like one. Every surface uses that naming: the
-/// engine's own MCP client, Claude Code natively, and Codex, whose
-/// `mcp_tool_call` item is deliberately rebuilt into the same shape
-/// (`crates/lucidos-agent-codex/src/codex_parse.rs`). Both description paths split it here so the two
-/// can't drift.
+/// engine's own MCP client and every coding-agent harness. Both description
+/// paths split it here so they cannot drift.
 fn mcp_tool_suffix(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("mcp__")?;
     rest.find("__").map(|sep| &rest[sep + 2..])
@@ -1632,9 +1628,24 @@ pub(crate) fn tool_label(name: &str, args: &serde_json::Value) -> Option<String>
                 .unwrap_or("app")
         ),
         "run_coding_agent" | "run_claude" => {
-            match args.get("coding_agent").and_then(|v| v.as_str()) {
-                Some("codex") => "Executing Codex...".to_string(),
-                _ => "Executing Claude Code...".to_string(),
+            if let Some(label) = args
+                .get("coding_agent_name")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+            {
+                format!("Executing {label}...")
+            } else {
+                match args.get("coding_agent").and_then(|v| v.as_str()) {
+                    Some(agent) if !agent.trim().is_empty() => {
+                        let normalized = agent.replace('_', "-");
+                        let label = normalized
+                            .parse::<crate::core::coding_agent::CodingAgent>()
+                            .map(|a| a.display_name())
+                            .unwrap_or(agent);
+                        format!("Executing {label}...")
+                    }
+                    _ => "Executing coding agent...".to_string(),
+                }
             }
         }
         "configure_email" => format!(
@@ -2192,7 +2203,7 @@ pub fn describe_cc_tool(name: &str, args: &serde_json::Value) -> String {
                 format!("Edit {}", basename(p))
             }
         }
-        // INVARIANT: Same label as Codex's `todo_list` below. The two backends' plan steps
+        // INVARIANT: Same label as `todo_list` below. Plan steps across backends
         // are one thing to the user and must read alike. The frontend already
         // assumes that, rendering both with one marker list.
         "TodoWrite" => "Update plan".into(),

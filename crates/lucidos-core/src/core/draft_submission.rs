@@ -11,7 +11,7 @@ use crate::core::store::{ComposeReport, ComposeReportRow};
 
 mod chat_settings;
 mod coding_settings;
-pub use coding_settings::ResolvedCodingSelection;
+pub use coding_settings::{CodingSelectionValidator, ResolvedCodingSelection};
 
 /// The complete caller-controlled input. Unknown fields fail closed, so this
 /// cannot grow into an arbitrary-message or device-impersonation API.

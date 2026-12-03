@@ -7,7 +7,7 @@ import {
 } from '../ConnectionBanner';
 import { BANNER_HEIGHT_VAR } from '../BackupReminderBanner';
 import { CONNECTION_POLL_INTERVAL_MS } from '../../../store/store';
-import { connectionNotice } from '../../../utils/connectionNotice';
+import { connectionNotice, type ConnectionNoticeStatus } from '../../../utils/connectionNotice';
 import { findByClass, findByType, textOf } from './vnodeWalk';
 import type { BannerLayout } from '../appBanner';
 import type { ConnectionStatus } from '../../../store/types';
@@ -84,6 +84,17 @@ describe('connectionBannerBody renders the bar', () => {
     expect(dots).toHaveLength(1);
     expect((dots[0].props.class as string).split(' ')).toContain('disconnected');
     expect(dots[0].props['aria-hidden']).toBe('true');
+    expect(findByClass(body('disconnected'), 'mini-spinner')).toHaveLength(0);
+  });
+
+  it('replaces the dot with the shared spinner while waiting for the engine', () => {
+    for (const status of ['connecting', 'starting', 'restarting', 'switching-version'] as ConnectionNoticeStatus[]) {
+      const rendered = connectionBannerBody({ layout: 'desktop', status, workspace: 'dev' });
+      const spinners = findByClass(rendered, 'mini-spinner');
+      expect(spinners, status).toHaveLength(1);
+      expect(spinners[0].props['aria-hidden']).toBe('true');
+      expect(findByClass(rendered, 'status-dot'), status).toHaveLength(0);
+    }
   });
 
   it('keys its wash on the state, so the two degraded states are told apart', () => {

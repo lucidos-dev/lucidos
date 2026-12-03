@@ -1,12 +1,25 @@
 import { openImagePopup } from '../../store/store';
+import { ImageFrame } from '../shared/ImageFrame';
 
-export function PreviewImage({ src, alt, onError }: { src: string; alt: string; onError?: () => void }) {
+export function PreviewImage({
+  src,
+  alt,
+  onError,
+  retry = true,
+}: {
+  src: string;
+  alt: string;
+  onError?: () => void;
+  retry?: boolean;
+}) {
   return (
-    <img
+    <ImageFrame
+      frameClass="preview-image-frame"
       class="preview-image"
       src={src}
       alt={alt}
-      onError={onError}
+      retry={retry}
+      onTerminalError={onError}
       role="button"
       tabIndex={0}
       onClick={() => openImagePopup(src)}

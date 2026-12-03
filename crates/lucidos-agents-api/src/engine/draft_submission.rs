@@ -8,7 +8,6 @@ use crate::engine::event_bus::{EventBus, PreparedDraftSubmission};
 use crate::engine::thread_events::{ActorMode, MessageOrigin};
 use crate::engine::thread_queue::ThreadQueueRequest;
 use crate::llm::model_registry::ProviderKind;
-use crate::runtime::CodingAgent;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -105,7 +104,7 @@ impl DraftSubmissionService<'_> {
         let active = binding.state == "active";
         let coding = if active {
             match binding.source.as_str() {
-                "claude_code" => true,
+                s if crate::engine::thread_lifecycle::is_coding_agent_source(s) => true,
                 "chat" => false,
                 _ => return Err("draft_channel_unsupported".into()),
             }
@@ -124,9 +123,14 @@ impl DraftSubmissionService<'_> {
         };
         snapshot.resolve_images(self.workspace)?;
         let (model, provider, effort, cc_model, backend) = if coding {
+            let validator = self
+                .bus
+                .coding_selection_validator()
+                .ok_or("no coding agent registry installed")?;
             let bound = if active {
                 Some(
-                    CodingAgent::parse_stored(binding.coding_agent.as_deref())
+                    validator
+                        .parse_stored_backend(binding.coding_agent.as_deref())
                         .map_err(|_| "draft_coding_backend_unsupported")?,
                 )
             } else {
@@ -139,10 +143,12 @@ impl DraftSubmissionService<'_> {
                         .await?
                         .remove(prefs::CODING_AGENT_DEFAULT.key())
                         .unwrap_or_else(|| prefs::CODING_AGENT_DEFAULT.resolve(None));
-                    strict_backend(&stored)?
+                    validator
+                        .parse_backend(&stored)
+                        .ok_or("draft_coding_backend_unsupported")?
                 }
             };
-            let selected = snapshot.resolve_coding_selection(bound, default)?;
+            let selected = snapshot.resolve_coding_selection(bound, default, validator.as_ref())?;
             (
                 None,
                 None,
@@ -199,6 +205,7 @@ impl DraftSubmissionService<'_> {
             wake_mode: None,
             app_id,
             integrated: false,
+            review: None,
             spawning_trigger_id: None,
         };
         self.bus
@@ -360,10 +367,6 @@ struct Binding {
     cc_repo_id: Option<String>,
     coding_agent_kind: Option<String>,
     coding_agent_folder: Option<String>,
-}
-
-fn strict_backend(value: &str) -> Result<CodingAgent, Box<dyn std::error::Error + Send + Sync>> {
-    CodingAgent::parse(value).ok_or_else(|| "draft_coding_backend_unsupported".into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

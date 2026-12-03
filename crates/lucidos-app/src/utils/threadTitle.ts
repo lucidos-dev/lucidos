@@ -1,7 +1,8 @@
+import { FALLBACK_TITLE_MAX_CHARS } from '@lucidos/engine-constants';
 import { PENDING_TITLE_PLACEHOLDER, type ThreadState } from '../store/thread-events';
 import { getDraft } from '../store/composeDrafts';
 
-const MAX_LEN = 40;
+const MIN_WORD_BREAK = Math.floor(FALLBACK_TITLE_MAX_CHARS / 2);
 
 export const UNTITLED_THREAD = 'Untitled thread';
 
@@ -10,8 +11,15 @@ export function storedThreadTitle(title: string | null | undefined): string {
 }
 
 function previewText(text: string): string {
-    const trimmed = text.trim();
-    return trimmed.length > MAX_LEN ? trimmed.slice(0, MAX_LEN - 1) + '…' : trimmed;
+    const normalized = text.trim().replace(/\s+/g, ' ');
+    const chars = Array.from(normalized);
+    if (chars.length <= FALLBACK_TITLE_MAX_CHARS) return normalized;
+    const head = chars.slice(0, FALLBACK_TITLE_MAX_CHARS);
+    const lastSpace = head.lastIndexOf(' ');
+    if (lastSpace >= MIN_WORD_BREAK) {
+        return head.slice(0, lastSpace).join('') + '…';
+    }
+    return chars.slice(0, FALLBACK_TITLE_MAX_CHARS - 1).join('') + '…';
 }
 
 export function composingTitle(composeText: string): string {

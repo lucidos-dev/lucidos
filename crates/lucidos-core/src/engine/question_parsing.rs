@@ -71,11 +71,11 @@ fn parse_one_question(q: &serde_json::Value) -> ParsedQuestion {
     }
 }
 
-/// INVARIANT: The label prefix that marks a *quiet option* on Claude Code. Its native
-/// `AskUserQuestion` refuses any option field beyond label, description and
-/// preview, so the mark rides in the label: `[quiet]`, or `[quiet: <reply>]`
-/// to add a *quiet reply*. The Lucidos Agent and Codex tools take `quiet` and
-/// `quiet_reply` fields instead.
+/// INVARIANT: The label prefix that marks a *quiet option* when a native
+/// question tool refuses extra fields beyond label, description and preview.
+/// The mark rides in the label: `[quiet]`, or `[quiet: <reply>]` to add a
+/// *quiet reply*. Chat and MCP question tools take `quiet` and `quiet_reply`
+/// fields instead.
 pub const QUIET_LABEL_PREFIX: &str = "[quiet]";
 
 const QUIET_REPLY_PREFIX: &str = "[quiet:";

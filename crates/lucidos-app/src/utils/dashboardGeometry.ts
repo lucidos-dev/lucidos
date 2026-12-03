@@ -1,3 +1,4 @@
+import { WIDGET_SIZES } from '@lucidos/engine-constants';
 import type { WidgetSize } from '../generated/thread-event-wire';
 
 
@@ -10,6 +11,7 @@ export const DASHBOARD_PAD_X_REM = 1;
 export const WIDGET_SIZE_CELLS: Record<WidgetSize, { columns: number; rows: number }> = {
   small: { columns: 1, rows: 1 },
   medium: { columns: 2, rows: 1 },
+  tall: { columns: 1, rows: 2 },
   large: { columns: 2, rows: 2 },
   xl: { columns: 4, rows: 2 },
 };
@@ -40,4 +42,17 @@ export function widgetBoxCss(size: WidgetSize): { width: string; height: string 
   const { columns, rows } = WIDGET_SIZE_CELLS[size];
   const extent = (cells: number) => `calc(${cells} * var(--widget-cell) + ${cells - 1} * var(--widget-gap))`;
   return { width: extent(columns), height: extent(rows) };
+}
+
+export function fitWidgetSize(size: WidgetSize, declared: readonly WidgetSize[]): WidgetSize {
+  if (declared.includes(size)) return size;
+  const target = WIDGET_SIZES.indexOf(size);
+  let smaller: WidgetSize | undefined;
+  let larger: WidgetSize | undefined;
+  for (const candidate of declared) {
+    const rank = WIDGET_SIZES.indexOf(candidate);
+    if (rank < target && (smaller === undefined || rank > WIDGET_SIZES.indexOf(smaller))) smaller = candidate;
+    if (rank > target && (larger === undefined || rank < WIDGET_SIZES.indexOf(larger))) larger = candidate;
+  }
+  return smaller ?? larger ?? size;
 }

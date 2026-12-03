@@ -69,7 +69,7 @@ impl LucidosEngine {
             match serde_json::to_string(&*cache) {
                 Ok(json) => Some(json),
                 Err(e) => {
-                    log_legacy!("[ClaudeCode] Failed to serialize CC commands cache: {}", e);
+                    log_legacy!("[CodingAgent] Failed to serialize CC commands cache: {}", e);
                     None
                 }
             }
@@ -77,7 +77,7 @@ impl LucidosEngine {
         if let Some(json) = json {
             let path = self.workspace_path.join(".lucidos/cc-commands.json");
             if let Err(e) = std::fs::write(&path, &json) {
-                log_legacy!("[ClaudeCode] Failed to write CC commands cache: {}", e);
+                log_legacy!("[CodingAgent] Failed to write CC commands cache: {}", e);
             }
         }
     }
@@ -966,7 +966,9 @@ impl LucidosEngine {
     }
 
     pub async fn cc_thread_settings(&self, thread_id: Uuid) -> (Option<String>, Option<String>) {
-        self.cc_thread_settings_where(thread_id, None).await
+        self.cc_settings_snapshot_where(thread_id, None)
+            .await
+            .desired
     }
 
     pub async fn cc_thread_settings_on(
@@ -974,25 +976,56 @@ impl LucidosEngine {
         thread_id: Uuid,
         coding_agent: crate::runtime::CodingAgent,
     ) -> (Option<String>, Option<String>) {
-        self.cc_thread_settings_where(thread_id, Some(coding_agent))
+        self.cc_settings_snapshot_where(thread_id, Some(coding_agent.as_str()))
             .await
+            .desired
     }
 
-    async fn cc_thread_settings_where(
+    pub async fn cc_thread_settings_on_id(
         &self,
         thread_id: Uuid,
-        coding_agent: Option<crate::runtime::CodingAgent>,
+        agent_id: &crate::core::coding_agent::AgentId,
     ) -> (Option<String>, Option<String>) {
+        self.cc_settings_snapshot_where(thread_id, Some(agent_id.as_str()))
+            .await
+            .desired
+    }
+
+    pub async fn cc_applied_settings(&self, thread_id: Uuid) -> (Option<String>, Option<String>) {
+        self.cc_settings_snapshot_where(thread_id, None)
+            .await
+            .applied
+    }
+
+    pub async fn cc_applied_settings_on_id(
+        &self,
+        thread_id: Uuid,
+        agent_id: &crate::core::coding_agent::AgentId,
+    ) -> (Option<String>, Option<String>) {
+        self.cc_settings_snapshot_where(thread_id, Some(agent_id.as_str()))
+            .await
+            .applied
+    }
+
+    pub async fn cc_settings_snapshot(&self, thread_id: Uuid) -> CcSettingsSnapshot {
+        self.cc_settings_snapshot_where(thread_id, None).await
+    }
+
+    async fn cc_settings_snapshot_where(
+        &self,
+        thread_id: Uuid,
+        coding_agent: Option<&str>,
+    ) -> CcSettingsSnapshot {
         let tid = thread_id.to_string();
-        let rows: Vec<(serde_json::Value,)> = match sqlx::query_as(
-            "SELECT payload FROM events \
+        let rows: Vec<(i64, serde_json::Value)> = match sqlx::query_as(
+            "SELECT sequence, payload FROM events \
              WHERE aggregate_id = $1 AND event_type = 'CodingAgentSettingsChanged' \
                AND ($2::text IS NULL \
                     OR COALESCE(payload->>'coding_agent', payload->>'agent', 'claude-code') = $2) \
-             ORDER BY created DESC LIMIT 10",
+             ORDER BY sequence DESC",
         )
         .bind(&tid)
-        .bind(coding_agent.map(crate::runtime::CodingAgent::as_str))
+        .bind(coding_agent)
         .fetch_all(self.pool())
         .await
         {
@@ -1006,24 +1039,7 @@ impl LucidosEngine {
                 Vec::new()
             }
         };
-        let mut model: Option<String> = None;
-        let mut effort: Option<String> = None;
-        for (payload,) in &rows {
-            if model.is_none() {
-                if let Some(m) = payload.get("model").and_then(|v| v.as_str()) {
-                    model = Some(m.to_string());
-                }
-            }
-            if effort.is_none() {
-                if let Some(e) = payload.get("reasoning_effort").and_then(|v| v.as_str()) {
-                    effort = Some(e.to_string());
-                }
-            }
-            if model.is_some() && effort.is_some() {
-                break;
-            }
-        }
-        (model, effort)
+        resolve_cc_settings(&rows)
     }
 
     pub async fn coding_agent_rung(
@@ -1045,17 +1061,24 @@ impl LucidosEngine {
         } else {
             (None, None)
         };
+        let agent_id = coding_agent.agent_id();
         let default_implementer =
-            crate::runtime::intelligence_ladder::default_implementer(self.pool(), coding_agent)
-                .await;
+            crate::runtime::intelligence_ladder::default_implementer_with_registry(
+                self.pool(),
+                self.agent_registry(),
+                &agent_id,
+            )
+            .await;
         crate::runtime::intelligence_ladder::fill_pick(
-            coding_agent,
+            self.agent_registry(),
+            &agent_id,
             requested_model.or(event_model),
             requested_effort.or(event_effort),
             default_implementer.as_ref(),
             |model| {
                 crate::runtime::intelligence_ladder::model_default_effort(
-                    coding_agent,
+                    self.agent_registry(),
+                    &agent_id,
                     self.model_registry(),
                     model,
                 )
@@ -1068,16 +1091,23 @@ impl LucidosEngine {
         coding_agent: crate::runtime::CodingAgent,
         served: &str,
     ) -> Option<String> {
+        let agent_id = coding_agent.agent_id();
         let default_implementer =
-            crate::runtime::intelligence_ladder::default_implementer(self.pool(), coding_agent)
-                .await;
+            crate::runtime::intelligence_ladder::default_implementer_with_registry(
+                self.pool(),
+                self.agent_registry(),
+                &agent_id,
+            )
+            .await;
         crate::runtime::intelligence_ladder::fallback_effort(
-            coding_agent,
+            self.agent_registry(),
+            &agent_id,
             served,
             default_implementer.as_ref(),
             |model| {
                 crate::runtime::intelligence_ladder::model_default_effort(
-                    coding_agent,
+                    self.agent_registry(),
+                    &agent_id,
                     self.model_registry(),
                     model,
                 )
@@ -1106,16 +1136,197 @@ impl LucidosEngine {
     }
 
     /// INVARIANT: The model and effort a coding-agent thread runs on. The model is its
-    /// latest setting. The effort is its *effort in force*, never a pick no
-    /// call ran at.
+    /// latest applied setting, never a pending pick no turn has run at. The effort is its
+    /// *effort in force*, never a pick no call ran at.
     pub async fn cc_thread_runs_on(
         &self,
         thread_id: Uuid,
     ) -> Result<(Option<String>, Option<String>), sqlx::Error> {
-        let (model, _) = self.cc_thread_settings(thread_id).await;
+        let (model, _) = self.cc_applied_settings(thread_id).await;
         let effort =
             crate::engine::handoff_estimate::thread_effort_in_force(self.pool(), thread_id).await?;
         Ok((model, effort))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CcSettingsSnapshot {
+    pub applied: (Option<String>, Option<String>),
+    pub desired: (Option<String>, Option<String>),
+    pub has_pending_pick: bool,
+    pub latest_request_event_id: Option<String>,
+}
+
+fn canonical_model<'a>(
+    model: Option<&'a str>,
+    options: &'a [crate::llm::coding_agent_models::CcMenuOption],
+) -> Option<&'a str> {
+    let m = model?;
+    crate::llm::coding_agent_models::offered_row(options, m)
+        .map(|row| row.resolved_model.as_deref().unwrap_or(&row.value))
+        .or(Some(m))
+}
+
+impl CcSettingsSnapshot {
+    pub fn pending_against(
+        &self,
+        running: &(Option<String>, Option<String>),
+    ) -> Option<(Option<String>, Option<String>)> {
+        self.pending_against_options(running, &[])
+    }
+
+    pub fn pending_against_options(
+        &self,
+        running: &(Option<String>, Option<String>),
+        options: &[crate::llm::coding_agent_models::CcMenuOption],
+    ) -> Option<(Option<String>, Option<String>)> {
+        if !self.has_pending_pick {
+            return None;
+        }
+        let same_model = canonical_model(self.desired.0.as_deref(), options)
+            == canonical_model(running.0.as_deref(), options);
+        let same_effort = self.desired.1 == running.1;
+        (!(same_model && same_effort)).then(|| self.desired.clone())
+    }
+}
+
+fn non_empty_str(payload: &serde_json::Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn is_keep_alive_init_only(payload: &serde_json::Value) -> bool {
+    non_empty_str(payload, "model").is_none()
+        && non_empty_str(payload, "reasoning_effort").is_none()
+        && non_empty_str(payload, "cc_session_id").is_some()
+}
+
+pub(crate) fn resolve_cc_settings(rows: &[(i64, serde_json::Value)]) -> CcSettingsSnapshot {
+    let latest_req = rows.iter().find_map(|(_, p)| {
+        if is_keep_alive_init_only(p) {
+            return None;
+        }
+        non_empty_str(p, "request_event_id")
+    });
+    let latest_turn_start_seq = latest_req.as_ref().and_then(|req| {
+        rows.iter()
+            .filter(|(_, p)| {
+                !is_keep_alive_init_only(p)
+                    && non_empty_str(p, "request_event_id").as_deref() == Some(req.as_str())
+            })
+            .map(|(seq, _)| *seq)
+            .min()
+    });
+
+    let mut applied_model: Option<String> = None;
+    let mut applied_effort: Option<String> = None;
+    if let Some(req) = latest_req.as_deref() {
+        for (_, payload) in rows {
+            if is_keep_alive_init_only(payload)
+                || non_empty_str(payload, "request_event_id").as_deref() != Some(req)
+            {
+                continue;
+            }
+            if applied_model.is_none() {
+                applied_model = non_empty_str(payload, "model");
+            }
+            if applied_effort.is_none() {
+                applied_effort = non_empty_str(payload, "reasoning_effort");
+            }
+            if applied_model.is_some() && applied_effort.is_some() {
+                break;
+            }
+        }
+        if applied_model.is_none() {
+            for (_, payload) in rows {
+                if is_keep_alive_init_only(payload) {
+                    continue;
+                }
+                let Some(row_req) = non_empty_str(payload, "request_event_id") else {
+                    continue;
+                };
+                if row_req == req {
+                    continue;
+                }
+                let m = non_empty_str(payload, "model");
+                let e = non_empty_str(payload, "reasoning_effort");
+                if let Some(m) = m {
+                    applied_model = Some(m);
+                    if applied_effort.is_none() {
+                        applied_effort = e;
+                    }
+                    break;
+                }
+                if applied_effort.is_none() {
+                    applied_effort = e;
+                }
+            }
+        }
+    } else {
+        for (_, payload) in rows {
+            if is_keep_alive_init_only(payload) {
+                continue;
+            }
+            let m = non_empty_str(payload, "model");
+            let e = non_empty_str(payload, "reasoning_effort");
+            if let Some(m) = m {
+                applied_model = Some(m);
+                if applied_effort.is_none() {
+                    applied_effort = e;
+                }
+                break;
+            }
+            if applied_effort.is_none() {
+                applied_effort = e;
+            }
+        }
+    }
+    let applied = (applied_model, applied_effort);
+
+    let turn_start = latest_turn_start_seq.unwrap_or(i64::MIN);
+    let mut pick_model: Option<String> = None;
+    let mut pick_effort: Option<String> = None;
+    let mut has_pending_pick = false;
+    for (seq, payload) in rows {
+        if *seq <= turn_start || non_empty_str(payload, "request_event_id").is_some() {
+            continue;
+        }
+        let m = non_empty_str(payload, "model");
+        let e = non_empty_str(payload, "reasoning_effort");
+        if m.is_none() && e.is_none() {
+            continue;
+        }
+        has_pending_pick = true;
+        if let Some(m) = m {
+            pick_model = Some(m);
+            if pick_effort.is_none() {
+                pick_effort = e;
+            }
+            break;
+        }
+        if pick_effort.is_none() {
+            pick_effort = e;
+        }
+    }
+
+    let desired = if has_pending_pick {
+        if let Some(m) = pick_model {
+            (Some(m), pick_effort)
+        } else {
+            (applied.0.clone(), pick_effort.or_else(|| applied.1.clone()))
+        }
+    } else {
+        applied.clone()
+    };
+
+    CcSettingsSnapshot {
+        applied,
+        desired,
+        has_pending_pick,
+        latest_request_event_id: latest_req,
     }
 }
 
@@ -1177,5 +1388,191 @@ impl LucidosEngine {
         );
 
         Ok(notification_id)
+    }
+}
+
+#[cfg(test)]
+mod cc_settings_tests {
+    use super::resolve_cc_settings;
+    use serde_json::json;
+
+    #[test]
+    fn pending_pick_survives_init_emit_for_same_turn() {
+        let rows = vec![
+            (
+                12,
+                json!({"model": "opus", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+            (11, json!({"model": "sonnet", "reasoning_effort": "high"})),
+            (
+                10,
+                json!({"model": "opus", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(snap.applied, (Some("opus".into()), Some("medium".into())));
+        assert_eq!(snap.desired, (Some("sonnet".into()), Some("high".into())));
+        assert_eq!(
+            snap.pending_against(&snap.applied),
+            Some((Some("sonnet".into()), Some("high".into())))
+        );
+    }
+
+    #[test]
+    fn picking_back_running_pair_clears_pending() {
+        let rows = vec![
+            (16, json!({"model": "opus", "reasoning_effort": "medium"})),
+            (15, json!({"model": "sonnet", "reasoning_effort": "high"})),
+            (
+                10,
+                json!({"model": "opus", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(snap.pending_against(&snap.applied), None);
+    }
+
+    #[test]
+    fn model_pick_without_effort_does_not_inherit_older_effort() {
+        let rows = vec![
+            (16, json!({"model": "haiku"})),
+            (15, json!({"model": "sonnet", "reasoning_effort": "high"})),
+            (
+                10,
+                json!({"model": "opus", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(snap.desired, (Some("haiku".into()), None));
+        assert_eq!(
+            snap.pending_against(&snap.applied),
+            Some((Some("haiku".into()), None))
+        );
+    }
+
+    #[test]
+    fn effort_only_pick_keeps_running_model() {
+        let rows = vec![
+            (15, json!({"reasoning_effort": "xhigh"})),
+            (
+                10,
+                json!({"model": "opus", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(snap.desired, (Some("opus".into()), Some("xhigh".into())));
+        assert_eq!(
+            snap.pending_against(&snap.applied),
+            Some((Some("opus".into()), Some("xhigh".into())))
+        );
+    }
+
+    #[test]
+    fn next_turn_start_clears_earlier_pending_pick() {
+        let rows = vec![
+            (
+                20,
+                json!({"model": "sonnet", "reasoning_effort": "high", "request_event_id": "t2"}),
+            ),
+            (15, json!({"model": "sonnet", "reasoning_effort": "high"})),
+            (
+                10,
+                json!({"model": "opus", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(snap.applied, (Some("sonnet".into()), Some("high".into())));
+        assert_eq!(snap.desired, snap.applied);
+        assert_eq!(snap.pending_against(&snap.applied), None);
+    }
+
+    #[test]
+    fn keep_alive_init_does_not_wipe_pending_pick() {
+        let rows = vec![
+            (
+                20,
+                json!({"cc_session_id": "sid-1", "request_event_id": "ka1"}),
+            ),
+            (15, json!({"model": "sonnet", "reasoning_effort": "high"})),
+            (
+                10,
+                json!({"model": "opus", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(snap.applied, (Some("opus".into()), Some("medium".into())));
+        assert_eq!(snap.desired, (Some("sonnet".into()), Some("high".into())));
+        assert_eq!(snap.latest_request_event_id.as_deref(), Some("t1"));
+        assert_eq!(
+            snap.pending_against(&snap.applied),
+            Some((Some("sonnet".into()), Some("high".into())))
+        );
+    }
+
+    #[test]
+    fn latest_turn_effortless_model_does_not_inherit_previous_turn_effort() {
+        let rows = vec![
+            (
+                20,
+                json!({"model": "claude-haiku-4-5", "request_event_id": "t2"}),
+            ),
+            (
+                10,
+                json!({"model": "opus", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(snap.applied, (Some("claude-haiku-4-5".into()), None));
+        assert_eq!(snap.desired, (Some("claude-haiku-4-5".into()), None));
+    }
+
+    #[test]
+    fn empty_startup_anchor_preserves_mid_startup_pending_pick() {
+        let rows = vec![
+            (
+                15,
+                json!({"model": "opus", "cc_session_id": "sid-1", "request_event_id": "t1"}),
+            ),
+            (11, json!({"model": "sonnet", "reasoning_effort": "high"})),
+            (10, json!({"request_event_id": "t1"})),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(snap.applied, (Some("opus".into()), None));
+        assert_eq!(snap.desired, (Some("sonnet".into()), Some("high".into())));
+        assert_eq!(
+            snap.pending_against(&snap.applied),
+            Some((Some("sonnet".into()), Some("high".into())))
+        );
+    }
+
+    #[test]
+    fn pending_against_options_treats_alias_and_resolved_model_as_equal() {
+        let options = vec![crate::llm::coding_agent_models::CcMenuOption {
+            value: "opus".into(),
+            label: "Opus 5.5".into(),
+            description: String::new(),
+            resolved_model: Some("claude-opus-5-5[1m]".into()),
+            supported_models: None,
+            reasoning_efforts: None,
+            default_effort: Some("medium".into()),
+            context_window: None,
+            offered: true,
+        }];
+        let rows = vec![
+            (16, json!({"model": "opus", "reasoning_effort": "medium"})),
+            (15, json!({"model": "sonnet", "reasoning_effort": "high"})),
+            (
+                10,
+                json!({"model": "claude-opus-5-5[1m]", "reasoning_effort": "medium", "request_event_id": "t1"}),
+            ),
+        ];
+        let snap = resolve_cc_settings(&rows);
+        assert_eq!(
+            snap.pending_against_options(
+                &(Some("claude-opus-5-5[1m]".into()), Some("medium".into())),
+                &options
+            ),
+            None
+        );
     }
 }

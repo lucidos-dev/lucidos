@@ -19,13 +19,13 @@ import { Disclosure } from '../shared/Disclosure';
 import { LoadingFade } from '../shared/LoadingFade';
 import { SkText, SkeletonProvider } from '../shared/Skeleton';
 
-const CAPTURE_PRODUCER_NAME: Record<ContextProducer, string | null> = {
-  claude_code: CODING_AGENT_NAME['claude-code'],
-  codex: CODING_AGENT_NAME.codex,
-  pi: CODING_AGENT_NAME.pi,
-  main_llm: null,
-  auxiliary: null,
-};
+function captureProducerName(producer: ContextProducer): string | null {
+  if (producer === 'main_llm' || producer === 'auxiliary') {
+    return null;
+  }
+  const agentId = producer.replace(/_/g, '-');
+  return (CODING_AGENT_NAME as Record<string, string | undefined>)[agentId] ?? null;
+}
 
 
 type CaptureFacts = { tokens: TokenScale; missingBody: MissingBodyReason };
@@ -197,7 +197,7 @@ function ContextSectionsArea({ snap }: { snap: ContextCapture }) {
       tokens: sectionTokenScale(hydrated),
       missingBody: missingBodyReason(hydrated, currentCaptureContext()),
     };
-    const agent = hydrated.producer ? CAPTURE_PRODUCER_NAME[hydrated.producer] : null;
+    const agent = hydrated.producer ? captureProducerName(hydrated.producer) : null;
     return (
       <>
         <div class="step-detail-context-meta">

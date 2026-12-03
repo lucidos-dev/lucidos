@@ -166,10 +166,11 @@ async fn a_refused_edit_gives_the_once_permission_back() {
         Resolution::Granted(_)
     ));
 
-    let ladder = intelligence_ladder::load(
+    let ladder = intelligence_ladder::load_with_registry(
         &state.pool,
+        state.engine.agent_registry(),
         &state.engine.model_routes(),
-        LadderSurface::ClaudeCode,
+        LadderSurface::CodingAgent(crate::runtime::AgentId::new("claude-code").unwrap()),
     )
     .await;
     let default = ladder.default_intelligence_rung.clone().unwrap().model;
@@ -579,4 +580,23 @@ async fn a_refused_model_tool_edit_gives_the_once_permission_back() {
     let err = manage_models(&state, thread, on).await.unwrap_err();
     tool_asked(&err);
     teardown_test_db(&db).await;
+}
+
+#[test]
+fn unknown_or_misspelt_ladder_surface_is_refused() {
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
+    assert!(validate_surface(&registry, LadderSurface::Chat).is_ok());
+    assert!(validate_surface(
+        &registry,
+        LadderSurface::from(CodingAgent::ClaudeCode.agent_id())
+    )
+    .is_ok());
+    assert!(crate::runtime::AgentId::new("claude_code").is_err());
+    for bad in ["claude-code-typo", "nonexistent"] {
+        let surface = LadderSurface::CodingAgent(
+            crate::runtime::AgentId::new(bad).expect("valid AgentId syntax"),
+        );
+        let err = validate_surface(&registry, surface).expect_err("unregistered surface must fail");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
 }

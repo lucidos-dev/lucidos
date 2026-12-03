@@ -1,3 +1,4 @@
+use crate::http::ConnectRetry;
 use crate::workspace::{BoxError, Workspace};
 use crate::{EventsCmd, ThreadsCmd};
 use clap::Args;
@@ -92,10 +93,9 @@ pub(crate) fn operation(
             to: route.to.clone(),
             operation,
         })
-        .send()
-        .map_err(|_| {
-            "The routed operation did not finish. Its outcome may be uncertain; it was not retried."
-        })?;
+        .send_with_connect_retry()
+        .map_err(|_| "The routed operation did not finish. Its outcome may be uncertain.")?;
+    let response = crate::http::require_live_response(response)?;
     let supported = response
         .headers()
         .get(PROTOCOL_HEADER)
@@ -106,7 +106,7 @@ pub(crate) fn operation(
     let status = response.status();
     let text = response
         .text()
-        .map_err(|_| "The operation reply could not be read. The operation was not retried.")?;
+        .map_err(|_| "The operation reply could not be read. Its outcome may be uncertain.")?;
     if !supported && (status.is_success() || matches!(status.as_u16(), 404 | 405)) {
         return Err(
             "Upgrade the caller's source workspace engine to use routed operations.".into(),
@@ -116,7 +116,7 @@ pub(crate) fn operation(
         let outcome = if status.is_client_error() {
             "was refused"
         } else {
-            "failed; its outcome may be uncertain and it was not retried"
+            "failed and its outcome may be uncertain"
         };
         return Err(format!("Routed operation {outcome}: HTTP {status}: {text}").into());
     }

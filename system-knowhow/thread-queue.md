@@ -34,9 +34,9 @@ Provider spend-cap holds gate model sends, separately from Thread Queue admissio
 A refused turn still ends with `ResponseFailed` and releases its running occupancy.
 Optional spend-cap details on that event do not keep a queue slot occupied.
 
-Main repairs use the same thread-status drain hints to sample chosen work.
-Their separate idle gate also checks Apply, queued rows and machine build slots.
-It changes neither this queue's capacity nor its priority policy (ADR 0682).
+A red main starts its repair at once under the `here` main-check setting (ADR 0682).
+The repair reads none of this queue's occupancy and changes neither its capacity nor its priority policy.
+Its builds use the background build class, which yields to chosen work (ADR 0683).
 
 ## What shares the pool
 

@@ -8,7 +8,7 @@ const html = readFileSync(new URL('../../../../../../system-widgets/lucidos-vide
 let dom: { window: Window & typeof globalThis };
 afterEach(() => { dom?.window.close(); vi.useRealTimers(); });
 
-function setup(readyState = 2, clip = 'artifacts/sample.mp4', startOnScreen = true, intent = true, posterFails = false) {
+function setup(readyState = 2, clip = 'artifacts/sample.mp4', startOnScreen = true, intent = true, posterFails = false, dimensions = { width: 1080, height: 1920 }) {
   dom = new JSDOM(html, { runScripts: 'outside-only' });
   const { window } = dom;
   const video = window.document.querySelector('video')!;
@@ -25,7 +25,8 @@ function setup(readyState = 2, clip = 'artifacts/sample.mp4', startOnScreen = tr
   const play = vi.spyOn(video, 'play').mockResolvedValue();
   const poster = vi.fn().mockImplementation(() => posterFails
     ? Promise.reject(new Error('CORS refused'))
-    : Promise.resolve({ poster: 'data:image/jpeg;base64,cG9zdGVy', width: 1080, height: 1920, duration: 120 }));
+    : Promise.resolve({ poster: 'data:image/jpeg;base64,cG9zdGVy', ...dimensions, duration: 120 }));
+  const preferSize = vi.fn();
   const toast = vi.fn();
   const pause = vi.spyOn(video, 'pause').mockImplementation(() => {});
   const displays: string[] = [];
@@ -41,7 +42,7 @@ function setup(readyState = 2, clip = 'artifacts/sample.mp4', startOnScreen = tr
       params: () => ({ clip }),
       data: { url: (path: string) => '/data/' + path },
       media: { poster },
-      ui: { applyPreferences() {}, watchPreferences() {}, toast },
+      ui: { applyPreferences() {}, watchPreferences() {}, toast, preferSize },
       widget: { onVisibility(callback: typeof visibility) { visibility = callback; } },
     },
   });
@@ -50,8 +51,26 @@ function setup(readyState = 2, clip = 'artifacts/sample.mp4', startOnScreen = tr
   if (startOnScreen) intersect([{ isIntersecting: true }]);
   if (intent) window.document.querySelector<HTMLButtonElement>('#play')!.click();
   if (intent) video.dispatchEvent(new window.Event('loadedmetadata'));
-  return { window, video, pause, play, poster, toast, displays, intersect: (visible: boolean) => intersect([{ isIntersecting: visible }]), visibility: (visible: boolean) => visibility(visible) };
+  return { window, video, pause, play, poster, toast, preferSize, displays, intersect: (visible: boolean) => intersect([{ isIntersecting: visible }]), visibility: (visible: boolean) => visibility(visible) };
 }
+
+describe('built-in video player sizing', () => {
+  it.each([
+    [1080, 1920, 'tall', true],
+    [1920, 1080, 'medium', false],
+    [1080, 1080, 'medium', false],
+  ])('uses %d×%d poster dimensions to suggest %s', async (width, height, size, portrait) => {
+    const s = setup(0, undefined, true, true, false, { width, height });
+    await vi.waitFor(() => expect(s.preferSize).toHaveBeenCalledExactlyOnceWith(size));
+    expect(s.window.document.querySelector('.player')!.classList.contains('is-portrait')).toBe(portrait);
+  });
+
+  it('does not suggest a size without a poster', async () => {
+    const s = setup(0, undefined, true, false, true);
+    await vi.waitFor(() => expect(s.window.document.querySelector<HTMLElement>('.stage')!.title).toMatch(/Preview unavailable/));
+    expect(s.preferSize).not.toHaveBeenCalled();
+  });
+});
 
 describe('built-in video player visibility', () => {
   it('lets go of its media offscreen and reloads it at the same position on return', () => {

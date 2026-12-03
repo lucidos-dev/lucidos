@@ -47,11 +47,11 @@ const GATED_HANDLERS: &[(&str, &str, &str)] = &[
     ("chat.rs", CHAT_RS, "cancel_chat"),
     ("chat.rs", CHAT_RS, "chat_settings"),
     ("chat.rs", CHAT_RS, "remove_queued_message"),
-    ("claude_code.rs", CLAUDE_CODE_RS, "claude_code_stop"),
-    ("claude_code.rs", CLAUDE_CODE_RS, "claude_code_apply_now"),
-    ("claude_code.rs", CLAUDE_CODE_RS, "claude_code_discard"),
-    ("claude_code.rs", CLAUDE_CODE_RS, "claude_code_interrupt"),
-    ("claude_code.rs", CLAUDE_CODE_RS, "claude_code_control"),
+    ("coding_agent.rs", CODING_AGENT_RS, "coding_agent_stop"),
+    ("coding_agent.rs", CODING_AGENT_RS, "coding_agent_apply_now"),
+    ("coding_agent.rs", CODING_AGENT_RS, "coding_agent_discard"),
+    ("coding_agent.rs", CODING_AGENT_RS, "coding_agent_interrupt"),
+    ("coding_agent.rs", CODING_AGENT_RS, "coding_agent_control"),
     ("disk_usage.rs", DISK_USAGE_RS, "cleanup_worktree"),
     ("threads/actions.rs", ACTIONS_RS, "answer_thread_question"),
     ("threads/actions.rs", ACTIONS_RS, "continue_thread"),
@@ -101,7 +101,7 @@ const GATED_HANDLERS: &[(&str, &str, &str)] = &[
 
 const CHANGES_RS: &str = include_str!("changes.rs");
 const CHAT_RS: &str = include_str!("chat.rs");
-const CLAUDE_CODE_RS: &str = include_str!("claude_code.rs");
+const CODING_AGENT_RS: &str = include_str!("coding_agent.rs");
 const DISK_USAGE_RS: &str = include_str!("disk_usage.rs");
 const ACTIONS_RS: &str = include_str!("threads/actions.rs");
 const ARCHIVE_RS: &str = include_str!("threads/archive.rs");
@@ -977,15 +977,42 @@ fn an_agent_never_writes_a_permission_grant_through_settings() {
 #[test]
 fn an_agent_never_writes_a_human_only_preference() {
     use crate::api::settings::require_owner_for_human_only_preference;
+    use crate::core::preference_catalog::{
+        PrefAccess, PrefDefault, PrefScope, PrefSideEffect, PrefSpec, PrefValue,
+    };
     use crate::core::prefs;
-    let refuse = |h: &HeaderMap, key: &str| require_owner_for_human_only_preference(h, key);
+
+    static AGENT_HUMAN_PREF: PrefSpec = PrefSpec {
+        key: "model_stub_agent",
+        label: "Stub default model",
+        access: PrefAccess::Human { hint: "owner only" },
+        scope: PrefScope::Global,
+        value: PrefValue::Text,
+        default: PrefDefault::Value("stub-1"),
+        description: "Human-only preference contributed by a driver.",
+        side_effect: PrefSideEffect::None,
+    };
+
+    let registry = crate::runtime::AgentRegistry::new(
+        vec![std::sync::Arc::new(
+            crate::runtime::agent_driver::StubAgentDriver::new("stub-agent")
+                .with_pref_specs(vec![&AGENT_HUMAN_PREF]),
+        )],
+        crate::runtime::AgentId::new("stub-agent").unwrap(),
+    )
+    .unwrap();
+    let refuse =
+        |h: &HeaderMap, key: &str| require_owner_for_human_only_preference(h, key, &registry);
     let agent = agent_headers(Some(Uuid::new_v4()));
-    let internal: Vec<&str> = prefs::internal_specs().map(|s| s.key).collect();
+    let internal: Vec<&str> = prefs::internal_specs_in(registry.merged_pref_specs())
+        .map(|s| s.key)
+        .collect();
     let named = [
         prefs::COMMAND_GUARD.key(),
         prefs::MAX_TOOL_CALLS.key(),
         prefs::LOCAL_BASE_URL.key(),
         prefs::CLAUDE_GATEWAY_URL.key(),
+        AGENT_HUMAN_PREF.key,
     ];
     let switches = crate::llm::provider_preferences::PROVIDER_ENABLED_SWITCHES.map(|s| s.key());
     for key in named.iter().chain(switches.iter()) {

@@ -269,6 +269,10 @@ Refusals arrive as a `400` with the reason. Read it rather than retrying:
   answer from the user. A subscription another thread's event ended does not
   count.
 
+If `await-event` times out, the command exits non-zero and tells you to check
+`lucidos event-waits list`. The engine finishes the registration even after the
+client disconnects, so check the list and retry only if the wait is absent.
+
 ```bash
 # Wait for a domain event the workspace's own scripts emit, then stop. The
 # engine re-opens this thread with the payload when it lands.

@@ -73,6 +73,14 @@ export function readWindowItem(key: string): string | null {
   }
 }
 
+export function hasOwnWindowItem(key: string): boolean {
+  try {
+    return localStorage.getItem(ownKey(key)) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export function writeWindowItem(key: string, value: string): void {
   try {
     noteKey(key);

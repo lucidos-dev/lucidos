@@ -348,6 +348,17 @@ pub(crate) impl LucidosEngine {
                 }
             }
         }
+        if matches!(name, "run_coding_agent" | "run_claude") {
+            if let Some(agent_id) = args.get("coding_agent").and_then(|v| v.as_str()) {
+                let normalized = agent_id.replace('_', "-");
+                if let Some(driver) = self.agent_registry().get_by_str(&normalized) {
+                    let mut enriched = args.clone();
+                    enriched["coding_agent_name"] =
+                        serde_json::Value::String(driver.display_name().to_string());
+                    return crate::core::describe_tool(name, &enriched);
+                }
+            }
+        }
         crate::core::describe_tool(name, args)
     }
 }

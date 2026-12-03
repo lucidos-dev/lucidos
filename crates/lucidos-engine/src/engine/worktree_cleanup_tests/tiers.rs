@@ -159,15 +159,15 @@ async fn dirty_threads_are_exempt_from_tier_2_auto() {
 
 #[tokio::test]
 async fn hard_pressure_strips_the_target_of_a_thread_idle_minutes() {
-    assert_pressure_strips_idle_target(10 * GB, 1).await;
+    assert_pressure_strips_idle_target(10 * GB).await;
 }
 
 #[tokio::test]
 async fn soft_pressure_strips_the_target_of_a_thread_idle_minutes_without_an_auto_cleanup_alert() {
-    assert_pressure_strips_idle_target(30 * GB, 0).await;
+    assert_pressure_strips_idle_target(30 * GB).await;
 }
 
-async fn assert_pressure_strips_idle_target(free: u64, expected_alerts: usize) {
+async fn assert_pressure_strips_idle_target(free: u64) {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let bus = Arc::new(bus);
@@ -206,8 +206,8 @@ async fn assert_pressure_strips_idle_target(free: u64, expected_alerts: usize) {
             .iter()
             .filter(|n| n.title == "Lucidos reclaimed disk space")
             .count(),
-        expected_alerts,
-        "{notifications:?}"
+        0,
+        "auto-cleanup reclaims silently without sending notifications: {notifications:?}"
     );
 
     pool.close().await;
@@ -357,7 +357,7 @@ async fn tier_2_preserves_branch_if_unmerged_commits_exist() {
 }
 
 #[tokio::test]
-async fn a_tier_2_only_reclaim_under_hard_pressure_is_announced() {
+async fn a_tier_2_only_reclaim_under_hard_pressure_runs_silently() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let bus = Arc::new(bus);
@@ -384,12 +384,9 @@ async fn a_tier_2_only_reclaim_under_hard_pressure_is_announced() {
         .into_iter()
         .filter(|n| n.title == "Lucidos reclaimed disk space")
         .collect();
-    assert_eq!(
-        alerts.len(),
-        1,
-        "the engine deleted a worktree under hard pressure and must say so. \
-         Tier 2's bytes were dropped from the freed total, which is what the \
-         notification is gated on. Got: {:?}",
+    assert!(
+        alerts.is_empty(),
+        "auto-cleanup must reclaim silently without sending notifications: {:?}",
         alerts
     );
 

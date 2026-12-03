@@ -177,7 +177,7 @@ async fn thread_summaries_state_column_defaults_to_active() {
 }
 
 #[tokio::test]
-async fn thread_started_with_claude_code_mode_sets_source_to_claude_code() {
+async fn thread_started_with_legacy_mode_sets_coding_agent_source() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
     let thread_id = Uuid::new_v4();
@@ -202,7 +202,7 @@ async fn thread_started_with_claude_code_mode_sets_source_to_claude_code() {
             .await
             .unwrap();
     assert_eq!(compose_mode.as_deref(), Some("claude_code"));
-    assert_eq!(source, "claude_code");
+    assert_eq!(source, "coding_agent");
 
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -265,8 +265,8 @@ async fn message_received_overrides_stale_compose_source_on_composing_to_active(
             .await
             .unwrap();
     assert_eq!(
-        pre_source, "claude_code",
-        "draft source seeded as claude_code"
+        pre_source, "coding_agent",
+        "draft source seeded as coding_agent"
     );
 
     bus.emit(BusEvent::Thread {
@@ -804,7 +804,7 @@ async fn interrupted_coding_agent_thread_keeps_paused_status() {
         let agent = coding_agent.as_str();
         let thread_id = Uuid::new_v4();
         let cc_meta = || EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         };
 
@@ -841,6 +841,7 @@ async fn interrupted_coding_agent_thread_keeps_paused_status() {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,
@@ -860,7 +861,7 @@ async fn interrupted_coding_agent_thread_keeps_paused_status() {
                 cause: crate::engine::thread_events::AbortCause::EngineShutdown,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 actor: Some(MessageOrigin::Device {
                     device_id: "dev-1".into(),
                 }),
@@ -990,7 +991,7 @@ async fn interrupted_thread_with_a_pending_change_keeps_its_verdict() {
 
     let coding_agent = crate::runtime::CodingAgent::ClaudeCode;
     let cc_meta = || EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     let propose = |thread_id: Uuid| ThreadEvent::ChangeProposed {
@@ -1038,6 +1039,7 @@ async fn interrupted_thread_with_a_pending_change_keeps_its_verdict() {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,
@@ -1070,7 +1072,7 @@ async fn interrupted_thread_with_a_pending_change_keeps_its_verdict() {
                 cause: crate::engine::thread_events::AbortCause::EngineShutdown,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 actor: Some(actor),
                 ..EventMeta::NONE
             },
@@ -1215,7 +1217,7 @@ async fn a_proposal_keeps_the_thread_on_its_open_question() {
     };
     let coding_agent = crate::runtime::CodingAgent::ClaudeCode;
     let cc_meta = || EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     let emit = |thread_id: Uuid, event: ThreadEvent| {
@@ -1252,6 +1254,7 @@ async fn a_proposal_keeps_the_thread_on_its_open_question() {
         coding_agent_folder: String::new(),
         app_id: None,
         integrated: false,
+        review: None,
         auto_compact_window: None,
         auto_compact_arm: None,
         continuity: None,
@@ -1769,12 +1772,13 @@ async fn a_draft_written_after_the_accept_survives_the_sends_later_events() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

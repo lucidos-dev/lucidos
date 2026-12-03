@@ -155,6 +155,7 @@ const GATED_ROUTES: &[&str] = &[
     "/repositories",
     "/repositories/:id",
     "/restart",
+    "/review/spawn",
     "/side-questions",
     "/side-questions/dismiss",
     "/standing-applies",
@@ -463,6 +464,117 @@ async fn a_driver_exemption_applies_only_to_its_registered_route() {
         .await;
         assert_eq!(result.is_ok(), exempt, "{mounted}");
     }
+    pool.close().await;
+    crate::test_support::teardown_test_db(&db).await;
+}
+
+#[tokio::test]
+async fn review_origin_cannot_call_mutating_routes_except_harness_and_driver_routes() {
+    use crate::api::permission_requests::tests::{agent_headers, agent_thread};
+    let (pool, db) = crate::test_support::setup_test_db().await;
+    let (bus, _rx) = crate::engine::event_bus::EventBus::new(pool.clone());
+    let tickets = crate::api::socket_ticket::SocketTickets::new();
+    let normal = agent_thread(&bus).await;
+    let review = agent_thread(&bus).await;
+    sqlx::query(
+        "UPDATE thread_summaries SET coding_agent_review = true, \
+         review_base_sha = $2, review_head_sha = $3 WHERE thread_id = $1",
+    )
+    .bind(review)
+    .bind("a".repeat(40))
+    .bind("b".repeat(40))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let review_headers = agent_headers(Some(review));
+    let normal_headers = agent_headers(Some(normal));
+    let no_headers = axum::http::HeaderMap::new();
+    let driver_routes = ["/coding-agents/pi/anthropic/v1/messages"];
+
+    for route in [
+        "/threads/:thread_id/read-request",
+        "/events/emit",
+        "/chat/stream",
+        "/internal/ask-user-question",
+        "/data/edit",
+    ] {
+        let mounted = format!("{}{route}", crate::net_config::API_V1_PREFIX);
+        let uri: axum::http::Uri = mounted.parse().unwrap();
+        let refusal = refuse_unidentified(
+            &pool,
+            &tickets,
+            &Method::POST,
+            Some(&mounted),
+            &review_headers,
+            &uri,
+            &driver_routes,
+        )
+        .await
+        .expect_err(&format!("review thread must be refused on {route}"));
+        assert_eq!(refusal.status, axum::http::StatusCode::FORBIDDEN, "{route}");
+    }
+
+    for route in [
+        "/internal/permission-prompt",
+        "/internal/command-deny-check",
+        "/coding-agents/pi/anthropic/v1/messages",
+    ] {
+        let mounted = format!("{}{route}", crate::net_config::API_V1_PREFIX);
+        let uri: axum::http::Uri = mounted.parse().unwrap();
+        refuse_unidentified(
+            &pool,
+            &tickets,
+            &Method::POST,
+            Some(&mounted),
+            &review_headers,
+            &uri,
+            &driver_routes,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("review harness route {route} must pass: {e:?}"));
+    }
+
+    let read_route = format!("{}/threads/list", crate::net_config::API_V1_PREFIX);
+    refuse_unidentified(
+        &pool,
+        &tickets,
+        &Method::GET,
+        Some(&read_route),
+        &review_headers,
+        &read_route.parse().unwrap(),
+        &driver_routes,
+    )
+    .await
+    .expect("review thread may call GET routes");
+
+    let emit_route = format!("{}/events/emit", crate::net_config::API_V1_PREFIX);
+    let emit_uri: axum::http::Uri = emit_route.parse().unwrap();
+    refuse_unidentified(
+        &pool,
+        &tickets,
+        &Method::POST,
+        Some(&emit_route),
+        &normal_headers,
+        &emit_uri,
+        &driver_routes,
+    )
+    .await
+    .expect("normal thread token may call mutating routes");
+
+    let unauth = refuse_unidentified(
+        &pool,
+        &tickets,
+        &Method::POST,
+        Some(&emit_route),
+        &no_headers,
+        &emit_uri,
+        &driver_routes,
+    )
+    .await
+    .expect_err("no token must be refused on gated mutating route");
+    assert_eq!(unauth.status, axum::http::StatusCode::UNAUTHORIZED);
+
     pool.close().await;
     crate::test_support::teardown_test_db(&db).await;
 }

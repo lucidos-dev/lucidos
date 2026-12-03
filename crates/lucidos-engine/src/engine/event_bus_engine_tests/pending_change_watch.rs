@@ -15,7 +15,7 @@ async fn a_follow_up_on_a_thread_with_a_pending_change_rebuilds_the_changes_fram
         },
     ));
 
-    let (_parent, thread_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (_parent, thread_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, thread_id).await;
     emit_cc_idle(&bus, thread_id, true, None).await;
     let wait = std::time::Duration::from_secs(5);
@@ -44,7 +44,7 @@ async fn a_follow_up_on_a_thread_with_a_pending_change_rebuilds_the_changes_fram
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

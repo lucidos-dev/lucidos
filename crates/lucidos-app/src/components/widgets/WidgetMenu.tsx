@@ -17,6 +17,7 @@ import { offeredSizes, WidgetSizePill } from './WidgetSizePill';
 export interface WidgetMenuTarget extends WidgetInstance {
   threadId: string;
   sizes: readonly WidgetSize[];
+  dashboardSize?: WidgetSize;
   reusable: boolean;
   originPluginId?: string;
   builtIn: boolean;
@@ -77,7 +78,7 @@ export function widgetMenuItems({ run }: OverflowMenuContext, w: WidgetMenuTarge
       )}
       <MakeAppItem widget={w} threadId={w.threadId} run={run} />
       <div class="thread-overflow-divider" role="separator" />
-      <DashboardItem tile={w} noun="widget" run={run} />
+      <DashboardItem tile={{ ...w, size: w.dashboardSize ?? w.size }} noun="widget" run={run} />
     </>
   );
 }

@@ -1,6 +1,6 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
-use lucidos_agents_api::api::create_router;
+use lucidos_agents_api::api::create_router_with_extra_api_routes;
 use lucidos_engine::engine::thread_lifecycle::ThreadStatus;
 use lucidos_engine::engine::SharedEngine;
 use lucidos_engine::engine_runtime::build_runtime;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal;
 
+mod legacy_routes;
 mod tcp_boot;
 
 const TEARDOWN_DEADLINE: Duration = Duration::from_secs(20);
@@ -713,7 +714,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     if let Err(e) = sqlx::query(&format!(
         "UPDATE thread_summaries SET status = {}, coding_agent_is_external_repo = FALSE \
-         WHERE status = {} AND coding_agent_change_state <> '{}' AND source = 'claude_code'",
+         WHERE status = {} AND coding_agent_change_state <> '{}' AND source IN ('coding_agent', 'claude_code')",
         ThreadStatus::Idle.sql_literal(),
         ThreadStatus::Waiting.sql_literal(),
         lucidos_engine::engine::thread_lifecycle::ChangeStateKind::Proposed.as_str(),
@@ -962,7 +963,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let scheduler_engine = shared_engine.clone();
     let mut scheduler = SchedulerManager::new(scheduler_engine, pool.clone()).await?;
-    scheduler.start().await?;
+    scheduler.prepare().await?;
+    let subscriber = scheduler.trigger_event_subscriber();
     let scheduler = Arc::new(tokio::sync::Mutex::new(scheduler));
 
     lucidos_engine_boot::release_notice_boot::seed_cursor_at_startup(
@@ -971,13 +973,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )
     .await;
 
-    shared_engine.thread_queue.start_draining();
-    boot_stages.lap("scheduler");
+    boot_stages.lap("scheduler preparation");
 
     log_ignored_network_bind(&shared_engine).await;
 
     let started_at = chrono::Utc::now();
-    let app = create_router(
+    let app = create_router_with_extra_api_routes(
         shared_engine.clone(),
         pool,
         event_store,
@@ -987,6 +988,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         scheduler.clone(),
         started_at,
         event_hooks,
+        legacy_routes::legacy_coding_agent_alias_routes(),
     );
     shared_engine.record_engine_version_activated().await;
     let _served_frontend_sync =
@@ -1034,18 +1036,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
     }
 
+    // INVARIANT: Keep scheduler routes behind the mutex until cron registration
+    // and backup setup are complete.
+    let mut scheduler_start = scheduler.lock().await;
+    scheduler_start.prepare_backup_schedule().await;
     let socket_listener = lucidos_engine_socket::bind(&socket_path).inspect_err(|e| {
         log_legacy!("[Startup] cannot bind the engine socket: {e}");
     })?;
     log_legacy!("[Startup] Engine socket at {}", socket_path.display());
     let (socket_drain, socket_draining) = tokio::sync::watch::channel(false);
-    let socket_server = lucidos_agents_api::api::engine_socket::serve(
+    let socket_server = tokio::spawn(lucidos_agents_api::api::engine_socket::serve(
         socket_listener,
         socket_path.clone(),
         app.clone(),
         socket_draining,
         HTTP_DRAIN,
-    );
+    ));
 
     if held_back_sweep_waits {
         let engine = shared_engine.clone();
@@ -1065,7 +1071,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tcp.handles().to_vec(),
         socket_drain,
         shared_engine.clone(),
-        scheduler,
+        scheduler.clone(),
     ));
 
     boot_stages.lap("router");
@@ -1077,8 +1083,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         scheme,
         tcp.address()
     );
+    scheduler_start.start(subscriber).await?;
+    drop(scheduler_start);
+    shared_engine.thread_queue.start_draining();
     shared_engine.session_spawn_gate.open();
-    serve_until_shutdown(tcp.join(), socket_server).await?;
+    serve_until_shutdown(tcp.join(), async {
+        if let Err(e) = socket_server.await {
+            log_legacy!("[API] Engine socket task failed: {e}");
+        }
+    })
+    .await?;
 
     if let Err(e) = shutdown.await {
         log_legacy!("[Shutdown] teardown task failed: {e}");
@@ -1207,6 +1221,30 @@ mod ownership_tests {
 
 #[cfg(test)]
 mod tcp_bind_tests {
+    #[test]
+    fn the_scheduler_activates_after_api_publication() {
+        let source = include_str!("main.rs");
+        let body = source.split_once("mod tcp_bind_tests").unwrap().0;
+        let prepare = body.find("scheduler.prepare().await?").unwrap();
+        let seed = body
+            .find("release_notice_boot::seed_cursor_at_startup(")
+            .unwrap();
+        let subscribe = body.find("scheduler.trigger_event_subscriber()").unwrap();
+        let backup = body
+            .find("scheduler_start.prepare_backup_schedule().await")
+            .unwrap();
+        let socket = body
+            .find("tokio::spawn(lucidos_agents_api::api::engine_socket::serve(")
+            .unwrap();
+        let publish = body.find("tcp.publish(app)").unwrap();
+        let start = body
+            .find("scheduler_start.start(subscriber).await?")
+            .unwrap();
+        let drain = body.find("thread_queue.start_draining()").unwrap();
+        assert!(prepare < subscribe && subscribe < seed && seed < backup && backup < socket);
+        assert!(socket < publish && publish < start && start < drain);
+    }
+
     #[test]
     fn the_api_port_binds_through_the_loopback_pair() {
         let source = include_str!("main.rs");

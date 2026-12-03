@@ -115,7 +115,7 @@ impl SystemOneEndpoint {
                 .ok_or_else(|| {
                     format!(
                         "no OpenAI key is set. Store one as the 'openai' credential, set {}, \
-                         or log the Codex CLI in with an API key",
+                         or sign in with an OpenAI API key",
                         crate::llm::OPENAI_API_KEY_ENV
                     )
                 })?;

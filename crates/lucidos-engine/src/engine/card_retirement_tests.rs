@@ -76,7 +76,7 @@ async fn archiving_retires_every_card() {
         &engine.event_bus,
         thread_id,
         card(thread_id),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap();
@@ -84,7 +84,7 @@ async fn archiving_retires_every_card() {
         &engine.event_bus,
         thread_id,
         card(thread_id),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap();
@@ -104,7 +104,7 @@ async fn a_turn_end_retires_only_the_card_it_held() {
         &engine.event_bus,
         thread_id,
         card(thread_id),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap();
@@ -112,7 +112,7 @@ async fn a_turn_end_retires_only_the_card_it_held() {
         &engine.event_bus,
         thread_id,
         card(thread_id),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap();
@@ -142,7 +142,7 @@ async fn the_boot_sweep_retires_only_step_cards() {
         &engine.event_bus,
         thread_id,
         step_card(),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap();
@@ -150,7 +150,7 @@ async fn the_boot_sweep_retires_only_step_cards() {
         &engine.event_bus,
         thread_id,
         step_card(),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap();
@@ -158,7 +158,7 @@ async fn the_boot_sweep_retires_only_step_cards() {
         &engine.event_bus,
         thread_id,
         card(thread_id),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap();

@@ -1382,6 +1382,49 @@ fn parse_result() {
 }
 
 #[test]
+fn review_structured_result_reaches_the_shared_verdict_verifier() {
+    use crate::engine::review_verdict::{verify_review_verdict, VerdictOutcome};
+
+    let line = r#"{"type":"result","subtype":"success","result":"","structured_output":{"status":"reviewed","summary":"Clean","changed_files":["src/lib.rs"],"findings":[]}}"#;
+    let mut state = CcStreamState::for_session(true);
+    let events = parse_line(&mut state, line);
+    let [AgentEvent::Result {
+        text, error: None, ..
+    }] = events.as_slice()
+    else {
+        panic!("expected a successful review result, got {events:?}");
+    };
+    assert!(matches!(
+        verify_review_verdict(text, &["src/lib.rs".into()]),
+        VerdictOutcome::Reviewed(_)
+    ));
+    assert!(matches!(
+        verify_review_verdict(text, &["src/lib.rs".into(), "src/main.rs".into()]),
+        VerdictOutcome::NoVerdict { .. }
+    ));
+    assert!(matches!(
+        parse_one_line(line).as_slice(),
+        [AgentEvent::Result { text, .. }] if text.is_empty()
+    ));
+}
+
+#[test]
+fn review_structured_result_keeps_plain_text_when_null_or_failed() {
+    let mut state = CcStreamState::for_session(true);
+    let null = r#"{"type":"result","subtype":"success","result":"Plain verdict","structured_output":null}"#;
+    assert!(matches!(
+        parse_line(&mut state, null).as_slice(),
+        [AgentEvent::Result { text, error: None, .. }] if text == "Plain verdict"
+    ));
+    let failed = r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: Stream interrupted","structured_output":{"summary":"Not a verdict"}}"#;
+    assert!(matches!(
+        parse_line(&mut state, failed).as_slice(),
+        [AgentEvent::Result { text, error: Some(error), .. }]
+            if text == "API Error: Stream interrupted" && error == text
+    ));
+}
+
+#[test]
 fn parse_result_error_during_execution_carries_error() {
     let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","duration_ms":2300,"errors":["Stream interrupted: connection reset"]}"#;
     let events = parse_one_line(line);

@@ -10,21 +10,24 @@ use tokio_util::sync::CancellationToken;
 use crate::core::preference_catalog::PrefSpec;
 use crate::engine::managed_binary::InstallSpec;
 use crate::engine::types::{CcCommandsInfo, ChatImage};
-use crate::llm::coding_agent_models::{self, CcMenuOption};
+use crate::llm::coding_agent_models::CcMenuOption;
 use crate::llm::intelligence_rungs::{LadderSurface, SurfacePair};
 use crate::llm::model_registry::ProviderKind;
-use crate::managed;
 use crate::pi::PiRuntime;
-use crate::pi_session_keys::{self, PiSessionKeys, PiWireFamily};
-use crate::runtime::agent_driver::{AgentRouteContext, CanonicalTool};
+use crate::pi_session_keys::{self, PiSessionKeys};
+use crate::runtime::agent_driver::{
+    canonicalize_standard_file_tool, AgentRouteContext, CanonicalTool, FILE_TOOL_NO_BROAD,
+};
 use crate::runtime::intelligence_ladder::ModelRoutes;
 use crate::runtime::{
-    AgentBinaryStatus, AgentCapabilities, AgentId, AgentRuntime, CodingAgent, CodingAgentContext,
-    CodingAgentDriver, LegacyCodingAgentDriver as Legacy, RunningAgent, SessionCopyReply,
-    SpawnArgs,
+    AgentBinaryStatus, AgentCapabilities, AgentId, AgentRuntime, CodingAgentContext,
+    CodingAgentDriver, McpSignInTrigger, PermissionModel, RunningAgent, SessionCopyReply,
+    SignInKind, SpawnArgs,
 };
+use crate::{managed, models};
+use lucidos_core::runtime::SkillInvocation;
 
-const AGENT: CodingAgent = CodingAgent::Pi;
+const AGENT_ID: &str = "pi";
 
 pub struct PiDriver {
     id: AgentId,
@@ -35,7 +38,7 @@ pub struct PiDriver {
 impl Default for PiDriver {
     fn default() -> Self {
         Self {
-            id: AGENT.agent_id(),
+            id: lucidos_core::runtime::CodingAgent::Pi.agent_id(),
             keys: PiSessionKeys::default(),
             context: OnceLock::new(),
         }
@@ -68,7 +71,7 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn display_name(&self) -> &str {
-        AGENT.display_name()
+        "Pi"
     }
 
     fn binary_name(&self) -> &str {
@@ -76,31 +79,44 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn capabilities(&self) -> AgentCapabilities {
-        Legacy::legacy_capabilities(AGENT)
+        AgentCapabilities {
+            sign_in_kind: SignInKind::None,
+            mcp_sign_in_trigger: McpSignInTrigger::None,
+            supports_side_questions: true,
+            supports_session_copy: false,
+            supports_cache_keep_alive: false,
+            supports_plan_gate: true,
+            supports_account_pin: false,
+            supports_model_discovery: false,
+            supports_managed_install: true,
+            supports_mid_turn_queueing: true,
+            permission_model: PermissionModel::GateExtension,
+            skill_invocation: SkillInvocation::SkillPrefix,
+        }
     }
 
     fn protected_path_markers(&self) -> &'static [&'static str] {
-        Legacy::legacy_protected_path_markers_for(AGENT)
+        &[".pi/"]
     }
 
     fn pref_specs(&self) -> Vec<&'static PrefSpec> {
-        Legacy::legacy_pref_specs_for(AGENT)
+        crate::prefs::ALL_SPECS.to_vec()
     }
 
     fn binary_path_pref_key(&self) -> &'static str {
-        Legacy::legacy_binary_path_pref_key(AGENT)
+        crate::prefs::CODING_AGENT_PI_PATH.key()
     }
 
     fn default_model_pref_key(&self) -> &'static str {
-        Legacy::legacy_default_model_pref_key(AGENT)
+        crate::prefs::MODEL_PI.key()
     }
 
     fn default_effort_pref_key(&self) -> &'static str {
-        Legacy::legacy_default_effort_pref_key(AGENT)
+        crate::prefs::REASONING_PI.key()
     }
 
     fn ladder_pref_key(&self) -> &'static str {
-        Legacy::legacy_ladder_pref_key(AGENT)
+        crate::prefs::INTELLIGENCE_LADDER_PI.key()
     }
 
     fn managed_install_spec(&self) -> Option<&'static InstallSpec> {
@@ -141,19 +157,19 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
-        Arc::clone(coding_agent_models::pi_model_options())
+        Arc::clone(models::pi_model_options())
     }
 
     fn effort_options(&self) -> &'static [CcMenuOption] {
-        coding_agent_models::coding_agent_reasoning_effort_options(AGENT)
+        models::pi_reasoning_effort_options()
     }
 
     fn command_definitions(&self) -> serde_json::Value {
-        crate::runtime::agent_commands::pi_command_definitions()
+        models::pi_command_definitions()
     }
 
     fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        coding_agent_models::validate_coding_agent_model_id(AGENT, value)
+        models::validate_pi_model_id(value)
     }
 
     fn validate_effort(
@@ -161,7 +177,11 @@ impl CodingAgentDriver for PiDriver {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Option<String>, String> {
-        coding_agent_models::validate_coding_agent_effort(AGENT, model, effort)
+        models::validate_pi_effort(model, effort)
+    }
+
+    fn context_window(&self, model: &str) -> Option<usize> {
+        models::context_window_for_pi_model(model)
     }
 
     fn discover_repo_commands(&self, root: &Path) -> Option<CcCommandsInfo> {
@@ -172,13 +192,11 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn effort_vocabulary(&self) -> &'static [&'static str] {
-        coding_agent_models::pi_effort_vocabulary()
+        models::pi_effort_vocabulary()
     }
 
     fn shipped_ladder_pairs(&self) -> &'static [SurfacePair] {
-        LadderSurface::try_from(AGENT)
-            .expect("Pi has a ladder")
-            .shipped_pairs()
+        LadderSurface::from(self.id.clone()).shipped_pairs()
     }
 
     fn uses_workspace_provider_routes(&self) -> bool {
@@ -186,11 +204,17 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn canonicalize_tool_name(&self, raw_tool: &str) -> CanonicalTool {
-        Legacy::legacy_canonicalize_tool_name_for(AGENT, raw_tool)
+        match raw_tool {
+            "command_execution" => CanonicalTool::Command {
+                persisted_name: "Bash",
+                auto_allow_safe_without_opt_in: true,
+            },
+            _ => canonicalize_standard_file_tool(raw_tool),
+        }
     }
 
     fn allows_broad_grant(&self, tool: &str) -> bool {
-        Legacy::legacy_allows_broad_grant_for(AGENT, tool)
+        !FILE_TOOL_NO_BROAD.contains(&tool)
     }
 
     async fn billing_attribution(
@@ -203,7 +227,7 @@ impl CodingAgentDriver for PiDriver {
     }
 
     fn extra_prompt_rules(&self) -> Option<crate::runtime::agent_driver::AgentPromptRules> {
-        Some(crate::prompt::RULES)
+        Some(crate::prompt::rules())
     }
 
     async fn ask_side_question(
@@ -220,16 +244,11 @@ impl CodingAgentDriver for PiDriver {
             .ok()
             .and_then(|provider| provider.configured_providers())
             .unwrap_or_else(|| ProviderKind::ALL.to_vec());
-        let wire_family = args
-            .model
-            .map(|model| {
-                pi_session_keys::resolve_pi_wire_family(&context.model_registry, &configured, model)
-            })
-            .unwrap_or(PiWireFamily::Vertex);
         crate::pi_side_question::ask_side_question(
             args,
             &self.keys,
-            wire_family,
+            &context.model_registry,
+            &configured,
             question,
             images,
             deadline,
@@ -251,7 +270,7 @@ pub async fn detect_binary(override_path: Option<&str>) -> AgentBinaryStatus {
     {
         Ok(Some(binary)) => {
             let version =
-                crate::runtime::probe_agent_version(AGENT, &binary.path, Duration::from_secs(5))
+                crate::runtime::probe_agent_version(AGENT_ID, &binary.path, Duration::from_secs(5))
                     .await;
             AgentBinaryStatus {
                 valid: true,

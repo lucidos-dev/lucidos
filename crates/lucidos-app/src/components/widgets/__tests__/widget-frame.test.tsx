@@ -15,7 +15,8 @@ vi.mock('../../../hooks/useOnScreenInTranscript', () => ({
 
 import { WidgetFrame, OPTION_WIDGET_HEIGHT_PX, OFF_SCREEN_HOLD_MS, _resetWidgetHeightsForTesting } from '../WidgetFrame';
 import { APP_FRAME_SANDBOX, APP_FRAME_ALLOW } from '../../apps/appFrameSandbox';
-import { APP_FRAME_SIZE_EVENT } from '../../../store/actions/widget-frame-bridge';
+import { APP_FRAME_SIZE_EVENT, handleWidgetFrameMessage } from '../../../store/actions/widget-frame-bridge';
+import { WIDGET_PREFER_SIZE_MESSAGE_TYPE } from '@lucidos/widget-frame';
 import { appFrameFor, appIdForFrame, isCanvasAppFrame } from '../../../utils/appFrame';
 import { reloadWidgetFrames, widgetRefreshKeys } from '../../../store/widgets';
 
@@ -39,6 +40,16 @@ const frames = () => host.querySelectorAll<HTMLIFrameElement>('iframe');
 const frameBox = () => host.querySelector<HTMLElement>('.widget-frame')!;
 
 describe('WidgetFrame', () => {
+  it('ignores a size suggestion from a dashboard frame', () => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const onPreferSize = vi.fn();
+    act(() => { render(<WidgetFrame appId="fare-grid" reveal="on-load" place="dashboard" size="medium" onPreferSize={onPreferSize} />, host); });
+    act(() => handleWidgetFrameMessage(new MessageEvent('message', {
+      source: frames()[0].contentWindow,
+      data: { type: WIDGET_PREFER_SIZE_MESSAGE_TYPE, size: 'tall' },
+    })));
+    expect(onPreferSize).not.toHaveBeenCalled();
+  });
   it('holds no inline iframe before it first comes on screen', () => {
     act(() => { render(<WidgetFrame appId="fare-grid" reveal="on-load" place="inline" size="medium" />, host); });
     expect(frames()).toHaveLength(0);

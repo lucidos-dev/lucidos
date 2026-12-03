@@ -17,107 +17,62 @@ fn make_test_session(
 }
 
 use super::should_redirect_followup;
-use crate::runtime::CodingAgent;
+use crate::runtime::{AgentRegistry, CodingAgent};
+
+fn test_arm_redirect(
+    sessions: &mut HashMap<Uuid, AgentSession>,
+    thread_id: Uuid,
+    is_user_message: bool,
+    urgent: bool,
+    origin: &Option<crate::engine::thread_events::MessageOrigin>,
+) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+    super::arm_followup_redirect(
+        &AgentRegistry::test_builtin(),
+        sessions,
+        thread_id,
+        is_user_message,
+        urgent,
+        origin,
+    )
+}
 
 #[test]
 fn redirect_fires_for_codex_user_followup_mid_turn() {
-    assert!(should_redirect_followup(
-        CodingAgent::Codex,
-        true,
-        true,
-        false,
-        false
-    ));
-    assert!(should_redirect_followup(
-        CodingAgent::Codex,
-        true,
-        true,
-        true,
-        false
-    ));
+    assert!(should_redirect_followup(false, true, true, false, false));
+    assert!(should_redirect_followup(false, true, true, true, false));
 }
 
 #[test]
 fn redirect_skips_codex_when_idle() {
-    assert!(!should_redirect_followup(
-        CodingAgent::Codex,
-        false,
-        true,
-        false,
-        false
-    ));
-    assert!(!should_redirect_followup(
-        CodingAgent::Codex,
-        false,
-        true,
-        true,
-        false
-    ));
+    assert!(!should_redirect_followup(false, false, true, false, false));
+    assert!(!should_redirect_followup(false, false, true, true, false));
 }
 
 #[test]
 fn redirect_skips_codex_child_wake() {
-    assert!(!should_redirect_followup(
-        CodingAgent::Codex,
-        true,
-        false,
-        false,
-        false
-    ));
-    assert!(!should_redirect_followup(
-        CodingAgent::Codex,
-        true,
-        false,
-        true,
-        false
-    ));
+    assert!(!should_redirect_followup(false, true, false, false, false));
+    assert!(!should_redirect_followup(false, true, false, true, false));
 }
 
 #[test]
 fn redirect_skips_claude_code_unless_urgent() {
-    assert!(!should_redirect_followup(
-        CodingAgent::ClaudeCode,
-        true,
-        true,
-        false,
-        false
-    ));
+    assert!(!should_redirect_followup(true, true, true, false, false));
 }
 
 #[test]
 fn redirect_fires_for_urgent_claude_code_followup_mid_turn() {
-    assert!(should_redirect_followup(
-        CodingAgent::ClaudeCode,
-        true,
-        true,
-        true,
-        false
-    ));
+    assert!(should_redirect_followup(true, true, true, true, false));
 }
 
 #[test]
 fn redirect_skips_idle_claude_code_even_when_urgent() {
-    assert!(!should_redirect_followup(
-        CodingAgent::ClaudeCode,
-        false,
-        true,
-        true,
-        false
-    ));
+    assert!(!should_redirect_followup(true, false, true, true, false));
 }
 
 #[test]
 fn redirect_skips_urgent_claude_code_child_wake() {
-    assert!(!should_redirect_followup(
-        CodingAgent::ClaudeCode,
-        true,
-        false,
-        true,
-        false
-    ));
+    assert!(!should_redirect_followup(true, true, false, true, false));
 }
-
-use super::arm_followup_redirect;
 
 fn codex_in_flight_session() -> (AgentSession, mpsc::UnboundedReceiver<AgentUserInput>) {
     let (mut s, msg_rx) = make_test_session(false);
@@ -135,7 +90,7 @@ async fn arm_redirect_fires_for_codex_mid_turn_user_followup() {
     let interrupt = session.interrupt.clone();
     sessions.insert(thread_id, session);
 
-    let idle = arm_followup_redirect(&mut sessions, thread_id, true, false, &None);
+    let idle = test_arm_redirect(&mut sessions, thread_id, true, false, &None);
 
     assert!(
         idle.is_some(),
@@ -177,7 +132,7 @@ async fn arm_redirect_skips_plain_claude_code_mid_turn() {
     let interrupt = session.interrupt.clone();
     sessions.insert(thread_id, session);
 
-    let idle = arm_followup_redirect(&mut sessions, thread_id, true, false, &None);
+    let idle = test_arm_redirect(&mut sessions, thread_id, true, false, &None);
 
     assert!(
         idle.is_none(),
@@ -206,7 +161,7 @@ async fn arm_redirect_never_interrupts_the_ceiling_reentry() {
         let thread_id = Uuid::new_v4();
         session.in_ceiling_reentry = true;
         let mut sessions = HashMap::from([(thread_id, session)]);
-        let idle = arm_followup_redirect(&mut sessions, thread_id, true, true, &None);
+        let idle = test_arm_redirect(&mut sessions, thread_id, true, true, &None);
         assert!(idle.is_none());
         assert!(!sessions[&thread_id].redirect_followup_pending);
     }
@@ -220,7 +175,7 @@ async fn arm_redirect_fires_for_urgent_claude_code_mid_turn() {
     let interrupt = session.interrupt.clone();
     sessions.insert(thread_id, session);
 
-    let idle = arm_followup_redirect(&mut sessions, thread_id, true, true, &None);
+    let idle = test_arm_redirect(&mut sessions, thread_id, true, true, &None);
 
     assert!(
         idle.is_some(),
@@ -251,7 +206,7 @@ fn arm_redirect_skips_idle_claude_code_even_when_urgent() {
     sessions.insert(thread_id, session);
 
     assert!(
-        arm_followup_redirect(&mut sessions, thread_id, true, true, &None).is_none(),
+        test_arm_redirect(&mut sessions, thread_id, true, true, &None).is_none(),
         "an idle CC session reads stdin at once: there is no turn to interrupt"
     );
     assert!(!sessions.get(&thread_id).unwrap().redirect_followup_pending);
@@ -265,7 +220,7 @@ fn arm_redirect_skips_idle_codex() {
     session.coding_agent = CodingAgent::Codex;
     sessions.insert(thread_id, session);
 
-    assert!(arm_followup_redirect(&mut sessions, thread_id, true, false, &None).is_none());
+    assert!(test_arm_redirect(&mut sessions, thread_id, true, false, &None).is_none());
     assert!(!sessions.get(&thread_id).unwrap().redirect_followup_pending);
 }
 
@@ -276,13 +231,13 @@ fn arm_redirect_skips_child_wake() {
     let (session, _msg_rx) = codex_in_flight_session();
     sessions.insert(thread_id, session);
 
-    assert!(arm_followup_redirect(&mut sessions, thread_id, false, false, &None).is_none());
+    assert!(test_arm_redirect(&mut sessions, thread_id, false, false, &None).is_none());
 }
 
 #[test]
 fn arm_redirect_none_when_no_session() {
     let mut sessions = HashMap::new();
-    assert!(arm_followup_redirect(&mut sessions, Uuid::new_v4(), true, false, &None).is_none());
+    assert!(test_arm_redirect(&mut sessions, Uuid::new_v4(), true, false, &None).is_none());
 }
 
 #[test]
@@ -294,7 +249,7 @@ fn a_redirect_armed_inside_the_result_arm_does_not_outlive_its_turn() {
         device_id: "d-1".into(),
     });
 
-    assert!(arm_followup_redirect(&mut sessions, thread_id, true, false, &origin).is_some());
+    assert!(test_arm_redirect(&mut sessions, thread_id, true, false, &origin).is_some());
 
     let s = sessions.get_mut(&thread_id).unwrap();
     crate::engine::agent_session::lifecycle::mark_turn_boundary(s);
@@ -471,20 +426,8 @@ fn only_a_person_denies_a_card_a_live_chat_turn_waits_on() {
 
 #[test]
 fn capable_codex_steers_plain_messages_but_interrupts_urgent_messages() {
-    assert!(!should_redirect_followup(
-        CodingAgent::Codex,
-        true,
-        true,
-        false,
-        true
-    ));
-    assert!(should_redirect_followup(
-        CodingAgent::Codex,
-        true,
-        true,
-        true,
-        true
-    ));
+    assert!(!should_redirect_followup(false, true, true, false, true));
+    assert!(should_redirect_followup(false, true, true, true, true));
 }
 
 #[tokio::test]
@@ -493,7 +436,7 @@ async fn a_plain_followup_preserves_a_capable_codex_turn() {
     let (mut session, _rx) = codex_in_flight_session();
     session.can_steer = true;
     let mut sessions = HashMap::from([(thread, session)]);
-    assert!(arm_followup_redirect(&mut sessions, thread, true, false, &None).is_none());
+    assert!(test_arm_redirect(&mut sessions, thread, true, false, &None).is_none());
     let session = &sessions[&thread];
     assert!(session.redirect_cause.is_none());
     assert!(!session.redirect_followup_pending);
@@ -586,7 +529,7 @@ fn a_run_still_starting_is_never_interrupted_by_a_followup() {
     };
     let mut sessions = HashMap::from([(thread_id, session)]);
 
-    let idle = arm_followup_redirect(&mut sessions, thread_id, true, true, &None);
+    let idle = test_arm_redirect(&mut sessions, thread_id, true, true, &None);
 
     assert!(idle.is_none());
     assert!(!sessions[&thread_id].redirect_followup_pending);

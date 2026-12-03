@@ -540,6 +540,7 @@ Advanced (coding agents) (continued).
 Sections include Advanced (coding agents) (continued) and Core terms (continued).
 
 - App coding-agent thread
+- Review sub-thread
 - WIP app preview
 - Hardening
 - Hold

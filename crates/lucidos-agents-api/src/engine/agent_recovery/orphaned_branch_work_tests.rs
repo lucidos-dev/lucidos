@@ -111,6 +111,7 @@ async fn an_archived_integrated_childs_unmerged_work_is_set_aside() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: true,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -190,6 +191,7 @@ async fn child_with_work(
             coding_agent_folder: String::new(),
             app_id: None,
             integrated,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -479,7 +481,7 @@ fn the_documented_changes_to_apply_filter_skips_only_set_aside_work() {
 
 fn cc_meta() -> EventMeta {
     EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     }
 }

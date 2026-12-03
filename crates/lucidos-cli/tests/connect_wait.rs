@@ -1,9 +1,11 @@
 #[path = "support/connect.rs"]
 mod connect;
 
-use connect::{serve_once, unused_address};
+use connect::{listen_anywhere, respond, serve_once, unused_address};
+use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::process::{Command, Output};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -145,15 +147,133 @@ fn git_refresh_does_not_wait_for_engine_recovery() {
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
+fn boot_response(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 503 Service Unavailable\r\nX-Lucidos-Engine-Booting: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+#[test]
+fn data_write_retries_a_boot_rejection_with_the_same_body() {
+    let listener = listen_anywhere();
+    let address = listener.local_addr().unwrap();
+    let source = tempfile::NamedTempFile::new_in(".").unwrap();
+    std::fs::write(source.path(), "snapshot contents").unwrap();
+    let server = thread::spawn(move || {
+        let refused = serve_once(
+            listener.try_clone().unwrap(),
+            &boot_response("The engine is starting."),
+        );
+        let accepted = serve_once(
+            listener,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(refused.starts_with("PUT /api/v1/data/artifacts/snapshot.json "));
+        assert!(refused.ends_with("snapshot contents"));
+        assert_eq!(refused, accepted);
+    });
+    let output = command(address)
+        .args(["data", "write", "artifacts/snapshot.json", "--from"])
+        .arg(source.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    server.join().unwrap();
+}
+
+#[test]
+fn snapshot_list_waits_for_the_engine_router() {
+    let listener = listen_anywhere();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let refused = serve_once(
+            listener.try_clone().unwrap(),
+            &boot_response("The engine is starting."),
+        );
+        let accepted = serve_once(
+            listener,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+        );
+        assert!(accepted.starts_with("GET /api/v1/snapshots "));
+        assert_eq!(refused, accepted);
+    });
+    let output = command(address)
+        .args(["snapshot", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    server.join().unwrap();
+}
+
+#[test]
+fn exhausted_boot_wait_surfaces_the_first_rejection() {
+    let listener = listen_anywhere();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (finished, stop) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut attempts = 0;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let body = if attempts == 0 {
+                        "The engine is starting."
+                    } else {
+                        "Still starting."
+                    };
+                    respond(stream, &boot_response(body));
+                    attempts += 1;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if !matches!(
+                        stop.recv_timeout(Duration::from_millis(10)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return attempts;
+                    }
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+    });
+    let start = Instant::now();
+    let output = command(address)
+        .env("LUCIDOS_CLI_CONNECT_WAIT_SECS", "1")
+        .arg("model-prices")
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    finished.send(()).unwrap();
+    let attempts = server.join().unwrap();
+    assert!(
+        attempts >= 2,
+        "expected a boot retry, got {attempts} request(s)"
+    );
+    assert!(!output.status.success());
+    assert!(
+        (Duration::from_secs(1)..Duration::from_secs(5)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    assert!(
+        stderr(&output).contains("503 Service Unavailable: The engine is starting."),
+        "{}",
+        stderr(&output)
+    );
+}
+
 #[test]
 fn established_connections_and_http_errors_are_never_replayed() {
     for response in [
         &b"HTTP/1.1 503 Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"[..],
+        &b"HTTP/1.1 409 Conflict\r\nX-Lucidos-Engine-Booting: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+        &b"HTTP/1.1 500 Server Error\r\nX-Lucidos-Engine-Booting: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
         &b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
         &b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}"[..],
         &b""[..],
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = listen_anywhere();
         let address = listener.local_addr().unwrap();
         let check = listener.try_clone().unwrap();
         let server = thread::spawn(move || serve_once(listener, response));

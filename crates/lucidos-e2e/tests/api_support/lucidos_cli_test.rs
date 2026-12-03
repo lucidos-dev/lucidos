@@ -426,7 +426,7 @@ fn query_system_event_mentions(event_type: &str, field: &str, value: &str) -> bo
         .any(|ev| ev["payload"]["data"][field].as_str() == Some(value))
 }
 
-fn spawn_capturing_server() -> (u16, std::sync::mpsc::Receiver<String>) {
+fn spawn_capturing_server(body: &'static [u8]) -> (u16, std::sync::mpsc::Receiver<String>) {
     use std::io::{Read, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
@@ -446,7 +446,6 @@ fn spawn_capturing_server() -> (u16, std::sync::mpsc::Receiver<String>) {
             }
         }
         let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
-        let body = b"{\"success\":true}";
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             body.len()
@@ -503,7 +502,7 @@ fn the_cli_carries_the_origin_token_the_engine_minted() {
     let token = mint_agent_origin_token(Some(source_thread), 0, None)
         .expect("a secret is installed, so a token mints");
 
-    let (port, captured) = spawn_capturing_server();
+    let (port, captured) = spawn_capturing_server(br#"{"success":true}"#);
     let summary = unique_marker("cli-origin");
     let out = Command::new(lucidos_bin())
         .env("LUCIDOS_WORKSPACE", workspace_path())
@@ -564,6 +563,59 @@ fn the_cli_carries_the_origin_token_the_engine_minted() {
         }
         other => panic!("expected Api {{ mode: Agent }}, got {other:?}; request was:\n{request}"),
     }
+}
+
+#[test]
+fn codex_command_hook_sends_the_signed_origin_and_honors_the_engine_refusal() {
+    use lucidos_engine::core::subprocess_origin::{
+        init_agent_origin_secret, mint_agent_origin_token, subprocess_origin, SubprocessOrigin,
+        ENV_AGENT_ORIGIN_TOKEN,
+    };
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let source_thread = uuid::Uuid::new_v4();
+    init_agent_origin_secret("lucidos-cli-origin-hook-test".to_string());
+    let token = mint_agent_origin_token(Some(source_thread), 0, None).unwrap();
+    let (port, captured) = spawn_capturing_server(br#""Review command refused by engine""#);
+    let mut child = lucidos_cmd()
+        .env("LUCIDOS_API_BASE_URL", format!("http://127.0.0.1:{port}"))
+        .env(ENV_AGENT_ORIGIN_TOKEN, token)
+        .arg("command-deny-hook")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let command = "touch unexpected.txt";
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({"tool_name": "Bash", "tool_input": {"command": command}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "Review command refused by engine"
+    );
+    let request = captured
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap();
+    assert!(request.starts_with("POST /api/v1/internal/command-deny-check HTTP/1.1\r\n"));
+    assert!(matches!(
+        subprocess_origin(&captured_headers(&request)),
+        SubprocessOrigin::Subprocess { source_thread_id: Some(id), .. } if id == source_thread
+    ));
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"command": command, "require_origin": true, "tool_name": "Bash"})
+    );
 }
 
 fn forged_device_actor() -> serde_json::Value {

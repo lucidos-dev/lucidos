@@ -50,8 +50,9 @@ changes it, in Settings. `lucidos main-check setting` prints it for
 `harden-suites.sh`.
 
 - Under `here`, a check starts on any new `main`: a lane landing, or a
-  fast-forward by follow main, which now records `MainFollowed`. A waiting
-  repair admits itself only under `here`. Fix now works under any setting.
+  fast-forward by follow main, which now records `MainFollowed`. A red starts
+  its repair at once only under `here` (ADR 0682). Fix now works under any
+  setting.
 - Under `another-host` or `off`, nothing starts here. A landing is owed, and
   switching to `here` checks it.
 - Two workspaces set to `here` both check and both repair. Nothing locks

@@ -192,6 +192,30 @@ scale.
 The *workspace audit* reads this in its prompt-footprint section. There is no
 LLM tool for it, so measuring the prompt adds nothing to it (ADR 0413).
 
+### `lucidos review spawn --base <ref> --head <ref> [--repo <name>] [--prompt <text> | --prompt-file <path>] [--families <list>] [--scope full|delta] [--tier light|standard|deep] [--max-rounds <n>]`
+
+Spawn parallel read-only *review sub-threads* across installed coding-agent
+families (Claude Code, Codex, Pi) for a git commit range. Works on both Lucidos
+and external registered *repositories*, and refuses app folders.
+
+```bash
+lucidos review spawn --base main --head HEAD
+lucidos review spawn --base main --head HEAD --tier deep
+lucidos review spawn --base HEAD~1 --head HEAD --scope delta
+```
+
+The command resolves `--base` and `--head` to 40-character commit SHAs in the
+current worktree and posts `POST /api/v1/review/spawn`. `--scope full` (the
+default) computes a deterministic *review tier* (`light`, `standard`, or
+`deep`) and targets a shared `coding_band` per family (ADR 0854). `--tier`
+escalates upward only. `--scope delta` reassesses prior Round 1 verdicts and
+delta diff facts, staying light, escalating, or returning `skipped: true` on
+small mechanical edits after a clean review. The engine caps review spawns at 2
+rounds per hardening cycle (HTTP `409` beyond that) unless `--max-rounds <n>`
+explicitly raises the ceiling. The response lists `tier`, `tier_reason`,
+`skipped`, `spawned` sub-threads, and any `unavailable` families, and arms
+`wake-when-all-done` when sub-threads spawn.
+
 ### `lucidos terminal suggest --command <line> [--label <text>]`
 
 Post a *terminal suggestion* on your own thread: a command the user runs in the

@@ -9,6 +9,7 @@ use crate::engine::session_capture_sql::{
     current_session_capture_sql, last_cache_refresh_started_sql,
 };
 use crate::llm::model_prices::{price_of, ModelPrice};
+use crate::runtime::agent_registry::AgentRegistry;
 use crate::runtime::intelligence_ladder::{model_run_by, runs_same_model};
 use crate::runtime::CodingAgent;
 
@@ -19,16 +20,16 @@ pub enum SwitchSubject {
 }
 
 impl SwitchSubject {
-    fn run_model(self, model: &str) -> String {
+    fn run_model(self, registry: &AgentRegistry, model: &str) -> String {
         match self {
-            Self::CodingAgent(agent) => model_run_by(agent, model),
+            Self::CodingAgent(agent) => model_run_by(registry, &agent.agent_id(), model),
             Self::LucidosAgent => model.to_string(),
         }
     }
 
-    fn same_model(self, a: &str, b: &str) -> bool {
+    fn same_model(self, registry: &AgentRegistry, a: &str, b: &str) -> bool {
         match self {
-            Self::CodingAgent(agent) => runs_same_model(agent, a, b),
+            Self::CodingAgent(agent) => runs_same_model(registry, &agent.agent_id(), a, b),
             Self::LucidosAgent => a == b,
         }
     }
@@ -114,6 +115,7 @@ pub async fn last_turn_settings(
 
 pub async fn switch_estimate(
     pool: &PgPool,
+    registry: &AgentRegistry,
     thread_id: Uuid,
     subject: SwitchSubject,
     current: (Option<String>, Option<String>),
@@ -125,7 +127,7 @@ pub async fn switch_estimate(
         None => thread_model(pool, thread_id).await?,
     };
     let model_changes = match (&current_model, &target.model) {
-        (Some(current), Some(target)) => !subject.same_model(current, target),
+        (Some(current), Some(target)) => !subject.same_model(registry, current, target),
         _ => false,
     };
     let effort_changes = match (&current_effort, &target.effort) {
@@ -138,7 +140,7 @@ pub async fn switch_estimate(
     let price = |model: &Option<String>| {
         model
             .as_deref()
-            .and_then(|model| price_of(&subject.run_model(model)))
+            .and_then(|model| price_of(&subject.run_model(registry, model)))
     };
     let from = price(&current_model);
     let to = match &target.model {

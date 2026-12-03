@@ -1675,8 +1675,7 @@ fn parent_filter_arg(args: &serde_json::Value, caller_thread_id: uuid::Uuid) -> 
 /// The LLM may emit a comma-separated string (`"chat,trigger"`) or a JSON
 /// array of strings (`["chat", "trigger"]`). Empty results collapse to
 /// `None` so the store helper's "no filter" branch fires. `coding-agent` is
-/// the public filter name; rows are still persisted with the legacy
-/// `claude_code` source.
+/// the public filter name. The store matches both coding-agent source values.
 fn parse_source_arg(raw: Option<&serde_json::Value>) -> Option<Vec<String>> {
     let v = raw?;
     let out: Vec<String> = if let Some(s) = v.as_str() {

@@ -105,7 +105,7 @@ mod tests {
     fn a_stored_payload_gives_back_the_meta_it_was_written_with() {
         let meta = EventMeta {
             request_event_id: Some(uuid::Uuid::new_v4()),
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             event_id: None,
             actor: Some(MessageOrigin::Device {
                 device_id: "test-device".into(),

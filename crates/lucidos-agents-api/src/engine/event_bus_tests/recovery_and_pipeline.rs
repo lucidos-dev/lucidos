@@ -62,7 +62,7 @@ async fn engine_restart_continue_cycle_leaves_parent_blocking_count_at_zero() {
                     .to_string(),
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -77,7 +77,7 @@ async fn engine_restart_continue_cycle_leaves_parent_blocking_count_at_zero() {
                 resumed_abort_id: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })

@@ -564,6 +564,20 @@ fn test_describe_tool_threads_and_changes() {
     );
     assert_eq!(
         describe_tool("run_coding_agent", &serde_json::json!({})),
+        "Executing coding agent..."
+    );
+    assert_eq!(
+        describe_tool(
+            "run_coding_agent",
+            &serde_json::json!({ "coding_agent": "claude-code" })
+        ),
+        "Executing Claude Code..."
+    );
+    assert_eq!(
+        describe_tool(
+            "run_coding_agent",
+            &serde_json::json!({ "coding_agent": "claude_code" })
+        ),
         "Executing Claude Code..."
     );
     assert_eq!(
@@ -579,6 +593,13 @@ fn test_describe_tool_threads_and_changes() {
             &serde_json::json!({ "coding_agent": "codex" })
         ),
         "Executing Codex..."
+    );
+    assert_eq!(
+        describe_tool(
+            "run_coding_agent",
+            &serde_json::json!({ "coding_agent": "custom-agent", "coding_agent_name": "Custom Agent" })
+        ),
+        "Executing Custom Agent..."
     );
 }
 

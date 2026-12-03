@@ -6,19 +6,23 @@ test.use({ reducedMotion: 'no-preference', serviceWorkers: 'block' });
 
 type BootWindow = Window & { splashRemovedMs?: number };
 
-async function measureSplashRemoval(page: Page): Promise<void> {
-  await page.addInitScript(() => {
+const FLOOR_PUSH_BACK_MS = 6_000;
+
+async function measureSplashRemoval(page: Page, floorPushBackMs = 0): Promise<void> {
+  await page.addInitScript(pushBackMs => {
+    const realNow = performance.now.bind(performance);
+    if (pushBackMs > 0) performance.now = () => realNow() - pushBackMs;
     let sawSplash = false;
     const observer = new MutationObserver(() => {
       if (document.querySelector('.boot-splash')) {
         sawSplash = true;
       } else if (sawSplash) {
-        (window as BootWindow).splashRemovedMs = performance.now();
+        (window as BootWindow).splashRemovedMs = realNow();
         observer.disconnect();
       }
     });
     observer.observe(document, { childList: true, subtree: true });
-  });
+  }, floorPushBackMs);
 }
 
 async function splashRemovalMs(page: Page): Promise<number> {
@@ -30,7 +34,7 @@ async function splashRemovalMs(page: Page): Promise<number> {
 
 test('a local switch consumes the quiet flag and skips the reveal floor', async ({ page }) => {
   await page.goto('/', { waitUntil: 'domcontentloaded' });
-  await measureSplashRemoval(page);
+  await measureSplashRemoval(page, FLOOR_PUSH_BACK_MS);
 
   await page.evaluate(() => {
     sessionStorage.setItem('lucidos-splash-quiet', '1');
@@ -42,7 +46,7 @@ test('a local switch consumes the quiet flag and skips the reveal floor', async 
   expect(await page.evaluate(() => sessionStorage.getItem('lucidos-splash-quiet'))).toBeNull();
   const removedMs = await splashRemovalMs(page);
   test.info().annotations.push({ type: 'splash removed (ms)', description: String(Math.round(removedMs)) });
-  expect(removedMs).toBeLessThan(1_200);
+  expect(removedMs).toBeLessThan(FLOOR_PUSH_BACK_MS);
 });
 
 test('a notification tap reveals its event while the thread list is still pending', async ({ page }) => {

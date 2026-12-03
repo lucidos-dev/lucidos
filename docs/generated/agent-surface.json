@@ -280,6 +280,7 @@
           "label",
           "lease",
           "max-wait",
+          "reset-capacity",
           "set-capacity",
           "status"
         ],
@@ -2516,6 +2517,13 @@
             "commands": [],
             "flags": [],
             "hidden": false,
+            "name": "migrate-claude-profile"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [],
+            "hidden": false,
             "name": "model-prices"
           },
           {
@@ -2798,6 +2806,21 @@
             "flags": [],
             "hidden": false,
             "name": "request-read"
+          },
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "spawn"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "review"
           },
           {
             "aliases": [],
@@ -4106,6 +4129,15 @@
           "help"
         ],
         "hidden": false,
+        "name": "migrate-claude-profile"
+      },
+      {
+        "aliases": [],
+        "commands": [],
+        "flags": [
+          "help"
+        ],
+        "hidden": false,
         "name": "model-prices"
       },
       {
@@ -4832,6 +4864,56 @@
         ],
         "hidden": false,
         "name": "request-read"
+      },
+      {
+        "aliases": [],
+        "commands": [
+          {
+            "aliases": [],
+            "commands": [
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "help"
+              },
+              {
+                "aliases": [],
+                "commands": [],
+                "flags": [],
+                "hidden": false,
+                "name": "spawn"
+              }
+            ],
+            "flags": [],
+            "hidden": false,
+            "name": "help"
+          },
+          {
+            "aliases": [],
+            "commands": [],
+            "flags": [
+              "base",
+              "families",
+              "head",
+              "help",
+              "max-rounds",
+              "prompt",
+              "prompt-file",
+              "repo",
+              "scope",
+              "tier"
+            ],
+            "hidden": false,
+            "name": "spawn"
+          }
+        ],
+        "flags": [
+          "help"
+        ],
+        "hidden": false,
+        "name": "review"
       },
       {
         "aliases": [],

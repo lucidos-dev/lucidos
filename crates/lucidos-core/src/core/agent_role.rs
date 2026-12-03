@@ -28,6 +28,15 @@ pub async fn provision(
     database_url: &str,
     origin: Option<&str>,
 ) -> Result<String, BoxError> {
+    provision_with_pref_specs(pool, database_url, origin, &[]).await
+}
+
+pub async fn provision_with_pref_specs(
+    pool: &PgPool,
+    database_url: &str,
+    origin: Option<&str>,
+    extra_pref_specs: &[&'static crate::core::preference_catalog::PrefSpec],
+) -> Result<String, BoxError> {
     let mut url = lucidos_pg_url::PgUrl::parse(database_url)?;
     let role = lucidos_pg_url::agent_role(&url.database);
     let password = lucidos_local_token::mint_hex(32)?;
@@ -88,7 +97,7 @@ pub async fn provision(
         .into());
     }
     grant_tables(pool, &role_ident, machine_made).await?;
-    guard_human_only_preferences(pool, &role).await?;
+    guard_human_only_preferences(pool, &role, extra_pref_specs).await?;
     if !machine_made {
         let held = write_privileges(pool, &role).await?;
         if !held.is_empty() {
@@ -239,7 +248,11 @@ async fn grant_tables(pool: &PgPool, role: &str, machine_made: bool) -> Result<(
 /// The trigger is rebuilt on every boot, so the key list follows the catalog.
 /// It names the agent role exactly: a superuser counts as a member of every
 /// group, so a membership test would refuse the engine itself.
-async fn guard_human_only_preferences(pool: &PgPool, role: &str) -> Result<(), BoxError> {
+async fn guard_human_only_preferences(
+    pool: &PgPool,
+    role: &str,
+    extra_pref_specs: &[&'static crate::core::preference_catalog::PrefSpec],
+) -> Result<(), BoxError> {
     let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
     let migrated: bool = sqlx::query_scalar("SELECT to_regclass('public.preferences') IS NOT NULL")
         .fetch_one(pool)
@@ -247,7 +260,8 @@ async fn guard_human_only_preferences(pool: &PgPool, role: &str) -> Result<(), B
     if !migrated {
         return Ok(());
     }
-    let keys = crate::core::prefs::internal_specs()
+    let merged = crate::core::prefs::merge_catalog(extra_pref_specs)?;
+    let keys = crate::core::prefs::internal_specs_in(&merged)
         .map(|spec| literal(spec.key))
         .collect::<Vec<_>>()
         .join(", ");

@@ -98,7 +98,7 @@ pub use question::with_image_note;
 pub use question::{AnswerKind, OwnerApproval, QuestionOption, WidgetEmbed};
 pub use session::{
     ChildCompletionStatus, FreshSessionReason, HandoffCause, HandoffConsent, HandoffOpening,
-    IntegratedBranch, SandboxMode, SessionContinuity, SessionEndReason, SessionStart,
+    IntegratedBranch, ReviewRange, SandboxMode, SessionContinuity, SessionEndReason, SessionStart,
     SubThreadPendingChange, VoiceSessionEndReason, WakeMode,
 };
 pub use todo::{TodoItem, TodoStatus};

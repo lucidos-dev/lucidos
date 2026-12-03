@@ -1,7 +1,7 @@
 import { WIDGET_SIZES } from '@lucidos/engine-constants';
 import type { WidgetSize } from '../../store/types';
 
-const SIZE_LETTERS: Record<WidgetSize, string> = { small: 'S', medium: 'M', large: 'L', xl: 'XL' };
+const SIZE_LETTERS: Record<WidgetSize, string> = { small: 'S', medium: 'M', tall: 'Tall', large: 'L', xl: 'XL' };
 
 export function offeredSizes(sizes: readonly WidgetSize[]): WidgetSize[] {
   const offered = WIDGET_SIZES.filter((s) => sizes.includes(s));

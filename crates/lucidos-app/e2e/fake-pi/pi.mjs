@@ -54,7 +54,7 @@ const result = (text, isError = false) => ({ content: content(text), details: {}
 function parseArgs(argv) {
   const lockdown = new Set(LOCKDOWN_ARGS.slice(2));
   const valued = new Set(['--mode', '--agent-dir', '--session-dir', '--extension', '--model', '--skill', '--thinking',
-    '--append-system-prompt', '--session-id', '--fork']);
+    '--append-system-prompt', '--session-id', '--fork', '--tools']);
   const options = new Map();
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];

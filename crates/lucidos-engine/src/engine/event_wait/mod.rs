@@ -30,10 +30,11 @@ pub use {pending_wake::MissedEstimate, pending_wake::PendingChild, pending_wake:
 
 use crate::engine::thread_events::not_an_engine_turn_idle_sql;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
 use uuid::Uuid;
 
 use crate::core::event_subscription::{is_subscribable, matchable_payload, EventSubscription};
@@ -93,13 +94,81 @@ impl LiveWait {
 }
 
 #[derive(Debug, Default)]
+struct ArmingLocks {
+    map: StdMutex<HashMap<Uuid, Weak<AsyncMutex<()>>>>,
+}
+
+struct ArmingLockCleanup<'a> {
+    map: &'a StdMutex<HashMap<Uuid, Weak<AsyncMutex<()>>>>,
+    thread_id: Uuid,
+}
+
+impl Drop for ArmingLockCleanup<'_> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.thread_id)
+            .is_some_and(|w| w.strong_count() == 0)
+        {
+            map.remove(&self.thread_id);
+        }
+    }
+}
+
+pub(super) struct ArmingGuard<'a> {
+    // INVARIANT: Field drop order releases the mutex and drops its Arc before
+    // cleanup checks strong_count on the map entry.
+    _guard: OwnedMutexGuard<()>,
+    _cleanup: ArmingLockCleanup<'a>,
+}
+
+impl ArmingLocks {
+    async fn lock(&self, thread_id: Uuid) -> ArmingGuard<'_> {
+        let cleanup = ArmingLockCleanup {
+            map: &self.map,
+            thread_id,
+        };
+        let mutex = {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&thread_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(AsyncMutex::new(()));
+                map.insert(thread_id, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        let guard = mutex.lock_owned().await;
+        ArmingGuard {
+            _guard: guard,
+            _cleanup: cleanup,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct LiveWaits {
     inner: RwLock<HashMap<Uuid, LiveWait>>,
+    arm_locks: ArmingLocks,
 }
 
 impl LiveWaits {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) async fn lock_for_arming(&self, thread_id: Uuid) -> ArmingGuard<'_> {
+        self.arm_locks.lock(thread_id).await
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_lock_count(&self) -> usize {
+        self.arm_locks.len()
     }
 
     pub async fn insert(&self, wait: LiveWait) {

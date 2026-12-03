@@ -3,9 +3,10 @@
 - **Status**: Accepted
 - **Date**: 2026-10-23
 
-**Amended by [ADR 0681](0681-other-model-review-proves-it-read-the-patch.md).**
-A verdict counts only with proof the reviewer read the patch. Codex runs on
-`codex exec` against a snapshot, no longer through the companion.
+**Amended by [ADR 0681](0681-other-model-review-proves-it-read-the-patch.md) and [ADR 0844](0844-review-sub-threads.md).**
+ADR 0681 added proof of read. ADR 0844 retired `scripts/harden-other-model-review.sh`
+and replaced it with engine-enforced read-only review sub-threads across Claude
+Code, Codex, and Pi.
 
 ## Context
 

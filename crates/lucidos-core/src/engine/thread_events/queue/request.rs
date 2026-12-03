@@ -13,7 +13,7 @@ use crate::engine::thread_events::CodingAgent;
 use crate::engine::thread_events::{ActorMode, MessageOrigin, RetryOf, WakeMode};
 
 fn default_coding_agent() -> CodingAgent {
-    CodingAgent::ClaudeCode
+    Default::default()
 }
 
 const SUMMARY_MAX_CHARS: usize = 120;
@@ -185,6 +185,10 @@ pub enum ThreadQueueRequest {
         /// spawn that queues across a restart still folds into its parent.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         integrated: bool,
+        /// INVARIANT: A *review sub-thread* spawn. Persisted with the request so a
+        /// first run that fails before `SessionStarted` still projects as read-only review.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<Box<crate::engine::thread_events::ReviewRange>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spawning_trigger_id: Option<String>,
     },
@@ -403,6 +407,7 @@ mod tests {
             wake_mode: None,
             app_id: None,
             integrated: false,
+            review: None,
             spawning_trigger_id: None,
         };
         assert_eq!(mk(false).kind(), ThreadQueueKind::SubThread);
@@ -422,6 +427,7 @@ mod tests {
             req,
             ThreadQueueRequest::AgentChat {
                 integrated: false,
+                review: None,
                 ..
             }
         ));

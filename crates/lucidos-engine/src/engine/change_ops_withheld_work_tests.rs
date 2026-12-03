@@ -32,7 +32,7 @@ fn input<'a>(
         description,
         files,
         requires_restart: false,
-        channel: EventChannel::ClaudeCode,
+        channel: EventChannel::CodingAgent,
         hardened: false,
         origin: None,
     }
@@ -43,7 +43,7 @@ async fn emit(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) {
         thread_id,
         event,
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -340,6 +340,7 @@ async fn an_integrated_child_hands_up_hardened_work_and_never_proposes() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: true,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,

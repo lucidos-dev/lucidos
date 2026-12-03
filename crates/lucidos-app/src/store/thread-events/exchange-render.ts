@@ -1,7 +1,7 @@
 import { SESSION_END_REASONS } from '../../generated/thread-lifecycle';
 import { hasVisibleText, isMeaningfulText, mergeAdjacentTextEvents } from '../event-rendering';
 import { formatTokens } from '../../utils/formatTokens';
-import { AWAIT_EVENT_TOOL } from './event-waits';
+import { AWAIT_EVENT_TOOL, waitReentryReason } from './event-waits';
 import { displayModelName, exchangeHasCCContent, exchangeQuietReply, isAgentReplyText, isChangeLifecycleEvent, exchangeResponseText, apiCallIdOf, parentToolUseIdOf } from './exchange';
 import { describeCCTool, describeEngineTool, fullCommandForCCTool, fullCommandForEngineTool } from './tool-descriptions';
 import { TERMINAL_EVENT_TYPES, VOICE_ONLY_STEP_TYPES, exchangeHoldsNoTurn, isCallBoundary, isLiveCallRow, isLiveReplyRow, isLiveUtteranceRow, isSettledLiveUtterance, isUningestedMessage, opensAwaitingAnswer, toolUseIdOf } from './exchange-grouping';
@@ -1217,11 +1217,11 @@ function aborted(evidence: AbortEvidence): ExchangeVerdict {
   return { status: 'aborted', evidence };
 }
 
-export function exchangeStatus(exchange: Exchange, streamingBuffer: string, isLast: boolean, hasPriorActive?: boolean, threadIsCC?: boolean, threadIdle = false, threadAwaitingAnswer = false, behindOpenQuestion = false): ExchangeStatus {
-  return exchangeVerdict(exchange, streamingBuffer, isLast, hasPriorActive, threadIsCC, threadIdle, threadAwaitingAnswer, behindOpenQuestion).status;
+export function exchangeStatus(exchange: Exchange, streamingBuffer: string, isLast: boolean, hasPriorActive?: boolean, threadIsCC?: boolean, threadIdle = false, threadAwaitingAnswer = false, behindOpenQuestion = false, threadRunning = !threadIdle): ExchangeStatus {
+  return exchangeVerdict(exchange, streamingBuffer, isLast, hasPriorActive, threadIsCC, threadIdle, threadAwaitingAnswer, behindOpenQuestion, threadRunning).status;
 }
 
-export function exchangeVerdict(exchange: Exchange, streamingBuffer: string, isLast: boolean, hasPriorActive?: boolean, threadIsCC?: boolean, threadIdle = false, threadAwaitingAnswer = false, behindOpenQuestion = false): ExchangeVerdict {
+export function exchangeVerdict(exchange: Exchange, streamingBuffer: string, isLast: boolean, hasPriorActive?: boolean, threadIsCC?: boolean, threadIdle = false, threadAwaitingAnswer = false, behindOpenQuestion = false, threadRunning = !threadIdle): ExchangeVerdict {
   if (isLiveUtteranceRow(exchange.userEvent)) {
     return verdict(isSettledLiveUtterance(exchange.userEvent) ? 'done' : 'pending');
   }
@@ -1362,6 +1362,7 @@ export function exchangeVerdict(exchange: Exchange, streamingBuffer: string, isL
   if (!isLast && (isCC || threadIdle)) return verdict('done');
   if (!hasSteps && !isCC && (!isLast || threadIdle)) return verdict('done');
   if (exchange.userEvent.type === 'ChildThreadCompleted' && !hasSteps && (threadIdle || !isLast)) return verdict('done');
+  if (waitReentryReason(exchange.userEvent) && !hasSteps && (!threadRunning || !isLast)) return verdict('done');
 
   if (isCC && !isStale) return verdict(hasSteps ? 'coding-agent-working' : 'pending');
   if (streamingBuffer) return verdict('streaming');

@@ -291,12 +291,13 @@ async fn a_coding_agent_thread(bus: &EventBus) -> Uuid {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: crate::engine::thread_events::EventMeta {
-            channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+            channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
             ..crate::engine::thread_events::EventMeta::NONE
         },
     })

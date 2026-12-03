@@ -759,3 +759,61 @@ async fn get_filter_facets_labels_apps_and_widgets_including_removed_ones() {
 
     teardown_test_db(&db).await;
 }
+
+#[test]
+fn expand_source_filter_matches_both_migrated_and_legacy_coding_agent_sources() {
+    let from_legacy = expand_source_filter(Some(&["claude_code".to_string()])).unwrap();
+    assert!(from_legacy.contains(&"coding_agent".to_string()));
+    assert!(from_legacy.contains(&"claude_code".to_string()));
+
+    let from_canonical = expand_source_filter(Some(&["coding_agent".to_string()])).unwrap();
+    assert!(from_canonical.contains(&"coding_agent".to_string()));
+    assert!(from_canonical.contains(&"claude_code".to_string()));
+
+    let chat_only = expand_source_filter(Some(&["chat".to_string()])).unwrap();
+    assert_eq!(chat_only, vec!["chat".to_string()]);
+    assert!(expand_source_filter(None).is_none());
+}
+
+#[tokio::test]
+async fn coding_agent_source_migration_preserves_thread_history() {
+    let (pool, db) = setup_test_db().await;
+    let store = EventStore::new(pool.clone());
+    let repo = Uuid::new_v4().to_string();
+    let id = insert_cc_repo_thread(&pool, &repo, 30).await;
+    let sources = ["claude_code".to_string()];
+
+    for expected_source in ["claude_code", "coding_agent"] {
+        if expected_source == "coding_agent" {
+            sqlx::raw_sql(include_str!(
+                "../../../../migrations/20261130214540_rename_thread_source_coding_agent.sql"
+            ))
+            .execute(&pool)
+            .await
+            .expect("migrate existing thread");
+        }
+        let source: String =
+            sqlx::query_scalar("SELECT source FROM thread_summaries WHERE thread_id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read persisted source");
+        assert_eq!(source, expected_source);
+        let rows = store
+            .get_older_threads(
+                chrono::Utc::now(),
+                10,
+                Some(&sources),
+                None,
+                Some(std::slice::from_ref(&repo)),
+                None,
+            )
+            .await
+            .expect("read coding agent history");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].thread_id, id.to_string());
+        assert_eq!(rows[0].channel, "claude_code");
+    }
+
+    teardown_test_db(&db).await;
+}

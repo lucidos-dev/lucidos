@@ -408,7 +408,7 @@ async fn repo_with_agent_branch(tracked: &str) -> (tempfile::TempDir, std::path:
 
 fn cc_meta() -> crate::engine::thread_events::EventMeta {
     crate::engine::thread_events::EventMeta {
-        channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+        channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
         ..crate::engine::thread_events::EventMeta::NONE
     }
 }
@@ -447,6 +447,7 @@ async fn seed_cc_thread(bus: &crate::engine::event_bus::EventBus, thread_id: Uui
             app_id: None,
             coding_agent: crate::runtime::CodingAgent::ClaudeCode,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,

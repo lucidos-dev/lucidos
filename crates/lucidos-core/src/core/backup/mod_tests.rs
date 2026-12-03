@@ -2004,3 +2004,240 @@ fn only_the_snapshot_estimate_refuses_an_unreadable_file() {
     );
     assert!(sum_file_bytes(ws, walked, &ignore, Unreadable::Refuse).is_err());
 }
+
+#[test]
+fn backup_scratch_uses_protected_private_storage() {
+    const CHILD: &str = "BACKUP_PRIVATE_SCRATCH_TEST";
+    if let Some(workspace) = std::env::var_os(CHILD) {
+        let workspace = PathBuf::from(workspace);
+        let scratch = backup_scratch().unwrap();
+        let parent = lucidos_home::private_entry(BACKUP_SCRATCH_ENTRY).unwrap();
+        assert_eq!(scratch.path().parent().unwrap(), parent);
+        assert!(crate::core::agent_sandbox::policy_for(&workspace).hides(scratch.path()));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    for relocated in [false, true] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "core::backup::tests::backup_scratch_uses_protected_private_storage",
+            "--nocapture",
+        ]);
+        child.env(CHILD, root.path().join("workspace"));
+        child.env("HOME", root.path().join("home"));
+        child.env_remove(lucidos_home::private::DIR_ENV);
+        if relocated {
+            child.env(
+                lucidos_home::private::DIR_ENV,
+                root.path().join("relocated-private"),
+            );
+        }
+        let result = child.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
+fn backup_scratch_without_private_storage_fails_instead_of_using_os_temp() {
+    const CHILD: &str = "BACKUP_MISSING_PRIVATE_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        let error = backup_scratch().unwrap_err().to_string();
+        assert!(error.contains("private backup scratch"), "{error}");
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "core::backup::tests::backup_scratch_without_private_storage_fails_instead_of_using_os_temp",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env_remove("HOME")
+        .env_remove(lucidos_home::private::DIR_ENV)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn backup_scratch_is_private_unique_and_cleaned() {
+    let workspace = tempfile::tempdir().unwrap();
+    let first = backup_scratch_in(workspace.path()).unwrap();
+    let second = backup_scratch_in(workspace.path()).unwrap();
+    assert_eq!(first.path().parent().unwrap(), workspace.path());
+    assert_ne!(first.path(), second.path());
+    let relative = first.path().strip_prefix(workspace.path()).unwrap();
+    assert!(!crate::core::is_tmp_path(relative.to_str().unwrap()));
+    assert!(crate::core::agent_sandbox::AGENT_WRITABLE_SUBPATHS
+        .iter()
+        .all(|path| !relative.starts_with(path)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(first.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    let path = first.path().to_owned();
+    std::fs::write(path.join("plaintext.dump"), "private").unwrap();
+    drop(first);
+    assert!(!path.exists());
+    assert!(second.path().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_excludes_nested_private_storage() {
+    const CHILD: &str = "BACKUP_NESTED_PRIVATE_TEST";
+    let Some(workspace) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        for relocated_data in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            let data = workspace.join(crate::core::DATA_DIR);
+            if relocated_data {
+                let target = root.path().join("relocated-data");
+                std::fs::create_dir(&target).unwrap();
+                std::os::unix::fs::symlink(&target, &data).unwrap();
+            } else {
+                std::fs::create_dir(&data).unwrap();
+            }
+            let private = data.join("private");
+            std::fs::create_dir(&private).unwrap();
+            let alias = root.path().join("private-alias");
+            std::os::unix::fs::symlink(&private, &alias).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "core::backup::tests::backup_excludes_nested_private_storage",
+                    "--nocapture",
+                ])
+                .env(CHILD, &workspace)
+                .env(lucidos_home::private::DIR_ENV, &alias)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "relocated data: {relocated_data}\n{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return;
+    };
+    let scratch = backup_scratch().unwrap();
+    let data = workspace.join(crate::core::DATA_DIR);
+    std::fs::write(data.join("private/settings"), "private settings").unwrap();
+    let dump = scratch.path().join("lucidos_backup.dump");
+    let secret = scratch.path().join(SECRET_STORE_KEY_ENTRY);
+    let output = scratch.path().join("backup.tar.zst");
+    std::fs::write(&dump, "database").unwrap();
+    std::fs::write(&secret, "key").unwrap();
+    std::fs::write(scratch.path().join("previous.enc"), "legacy sealed archive").unwrap();
+    std::fs::write(scratch.path().join("previous.age"), "sealed archive").unwrap();
+    std::fs::write(data.join("kept.txt"), "user data").unwrap();
+    let ignore = BackupIgnore::default();
+    tar_and_compress(&workspace, &dump, &secret, None, &output, &ignore).unwrap();
+    let mut archive =
+        tar::Archive::new(zstd::Decoder::new(std::fs::File::open(output).unwrap()).unwrap());
+    let mut paths: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().into_owned())
+        .collect();
+    paths.sort();
+    let mut expected = vec![
+        Path::new(crate::core::DATA_DIR).join("kept.txt"),
+        PathBuf::from("lucidos_backup.dump"),
+        PathBuf::from(SECRET_STORE_KEY_ENTRY),
+    ];
+    expected.sort();
+    assert_eq!(paths, expected);
+    assert_eq!(workspace_backup_size(&workspace, &ignore), 9);
+    let error = walk_cloud_backup(&data.join("private")).unwrap_err();
+    assert!(error.to_string().contains("inside private storage"));
+    assert!(snapshot_file_estimate(&workspace).unwrap() > 9);
+
+    let other_workspace = tempfile::tempdir().unwrap();
+    let data_link = other_workspace.path().join(crate::core::DATA_DIR);
+    std::os::unix::fs::symlink(data.join("private"), &data_link).unwrap();
+    let error = walk_cloud_backup(other_workspace.path()).unwrap_err();
+    assert!(error.to_string().contains("inside private storage"));
+    assert!(error.to_string().contains(&data_link.display().to_string()));
+}
+
+#[test]
+fn backup_scratch_ignores_os_temp() {
+    const CHILD_WORKSPACE: &str = "BACKUP_SCRATCH_TEST_WORKSPACE";
+    if std::env::var_os(CHILD_WORKSPACE).is_some() {
+        let scratch = backup_scratch().unwrap();
+        assert_eq!(
+            scratch.path().parent().unwrap(),
+            lucidos_home::private_entry(BACKUP_SCRATCH_ENTRY).unwrap()
+        );
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let missing = workspace.path().join("missing-os-temp");
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "core::backup::tests::backup_scratch_ignores_os_temp",
+            "--nocapture",
+        ])
+        .env(CHILD_WORKSPACE, workspace.path())
+        .env(
+            lucidos_home::private::DIR_ENV,
+            workspace.path().join("private"),
+        )
+        .env("TMPDIR", &missing)
+        .env("TMP", &missing)
+        .env("TEMP", &missing)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+}
+
+#[test]
+fn backup_scratch_creation_error_names_the_private_path() {
+    let workspace = tempfile::tempdir().unwrap();
+    let parent = workspace.path().join("blocked");
+    std::fs::write(&parent, "blocked").unwrap();
+    let error = backup_scratch_in(&parent).unwrap_err().to_string();
+    assert!(error.contains(&parent.display().to_string()), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_scratch_stays_outside_relocated_data() {
+    let workspace = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(data.path(), workspace.path().join(crate::core::DATA_DIR)).unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let scratch = backup_scratch_in(private.path()).unwrap();
+    std::fs::write(scratch.path().join("plaintext"), "private").unwrap();
+    std::fs::write(data.path().join("kept.txt"), "user data").unwrap();
+    assert!(scratch.path().starts_with(private.path()));
+    let ignore = BackupIgnore::default();
+    assert_eq!(workspace_backup_size(workspace.path(), &ignore), 9);
+}

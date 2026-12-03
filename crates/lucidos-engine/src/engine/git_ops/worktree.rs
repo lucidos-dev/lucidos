@@ -516,6 +516,33 @@ async fn worktree_add_pruning_stale(
 pub(super) static WORKTREE_ADMIN_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+pub(crate) async fn worktree_add_detached(
+    repo_root: &Path,
+    snapshot_path: &Path,
+    head_sha: &str,
+) -> Result<std::process::Output, String> {
+    let path_str = snapshot_path.to_string_lossy();
+    worktree_add_pruning_stale(
+        repo_root,
+        &["worktree", "add", "--detach", path_str.as_ref(), head_sha],
+    )
+    .await
+}
+
+pub(crate) async fn worktree_remove_force_and_prune(repo_root: &Path, snapshot_path: &Path) {
+    let _guard = WORKTREE_ADMIN_MUTEX.lock().await;
+    let path_str = snapshot_path.to_string_lossy();
+    let _ = git_cmd_kill_on_timeout(
+        &["worktree", "remove", "--force", path_str.as_ref()],
+        repo_root,
+    )
+    .await;
+    if snapshot_path.exists() {
+        let _ = tokio::fs::remove_dir_all(snapshot_path).await;
+    }
+    prune_worktrees_locked(repo_root).await;
+}
+
 pub(crate) async fn prune_worktrees(repo_root: &Path) {
     let _guard = WORKTREE_ADMIN_MUTEX.lock().await;
     prune_worktrees_locked(repo_root).await;

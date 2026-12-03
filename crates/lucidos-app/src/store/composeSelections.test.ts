@@ -226,4 +226,19 @@ describe('clearComposeSelection', () => {
     expect(resolveModel('t-1')).toBe('opus');
     expect(resolveReasoningEffort('t-1')).toBe('high');
   });
+
+  it('switching codingAgent clears previous ccModel and ccReasoningEffort overrides', () => {
+    patchComposeSelection('t-1', { codingAgent: 'pi', ccModel: 'gemini-4-neon', ccReasoningEffort: 'medium' });
+    patchComposeSelection('t-1', { codingAgent: 'codex' });
+    expect(resolveCodingAgent('t-1')).toBe('codex');
+    expect(resolveCcModel('t-1')).toBeNull();
+    expect(resolveCcReasoningEffort('t-1')).toBeNull();
+  });
+
+  it('re-patching the same codingAgent keeps ccModel and ccReasoningEffort', () => {
+    patchComposeSelection('t-1', { codingAgent: 'claude-code', ccModel: 'sonnet', ccReasoningEffort: 'high' });
+    patchComposeSelection('t-1', { codingAgent: 'claude-code' });
+    expect(resolveCcModel('t-1')).toBe('sonnet');
+    expect(resolveCcReasoningEffort('t-1')).toBe('high');
+  });
 });

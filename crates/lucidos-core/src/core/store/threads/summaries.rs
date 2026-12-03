@@ -69,9 +69,10 @@ impl EventStore {
             cols = THREAD_COLS.as_str(),
             filter = channel_facet_filter_sql("t", 2, 3, 4, 5),
         );
+        let expanded_sources = expand_source_filter(sources);
         let rows = sqlx::query_as::<_, ThreadRow>(&sql)
             .bind(before)
-            .bind(sources)
+            .bind(expanded_sources.as_deref())
             .bind(trigger_ids)
             .bind(repo_ids)
             .bind(app_ids)
@@ -321,10 +322,11 @@ impl EventStore {
             status = STATUS_FILTER_SQL.as_str(),
             filters = SUMMARY_FILTER_SQL.as_str(),
         );
+        let expanded_sources = expand_source_filter(filters.sources);
         let rows = sqlx::query_as::<_, ThreadRow>(&sql)
             .bind(statuses)
             .bind(negate)
-            .bind(filters.sources)
+            .bind(expanded_sources.as_deref())
             .bind(filters.parents)
             .bind(filters.has_draft)
             .bind(filters.change_state.map(ChangeStateKind::as_str))
@@ -370,10 +372,11 @@ impl EventStore {
             status = STATUS_FILTER_SQL.as_str(),
             filters = SUMMARY_FILTER_SQL.as_str(),
         );
+        let expanded_sources = expand_source_filter(filters.sources);
         let (count,): (i64,) = sqlx::query_as(&sql)
             .bind(statuses)
             .bind(negate)
-            .bind(filters.sources)
+            .bind(expanded_sources.as_deref())
             .bind(filters.parents)
             .bind(filters.has_draft)
             .bind(filters.change_state.map(ChangeStateKind::as_str))
@@ -397,9 +400,10 @@ impl EventStore {
              WHERE t.archive_state = $1 AND {filter}",
             filter = channel_facet_filter_sql("t", 2, 3, 4, 5),
         );
+        let expanded_sources = expand_source_filter(sources);
         let (count,): (i64,) = sqlx::query_as(&sql)
             .bind(archived)
-            .bind(sources)
+            .bind(expanded_sources.as_deref())
             .bind(trigger_ids)
             .bind(repo_ids)
             .bind(app_ids)

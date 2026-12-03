@@ -728,7 +728,7 @@ describe('continuationMoved — stale Thinking marker after a mid-flight handoff
 });
 
 describe('groupIntoExchanges — CodingAgentToolResult routing across permission boundaries', () => {
-  it('routes tool result back to its originating exchange when a permission request split them', () => {
+  it('moves an allowed tool call and its result into the post-card permission exchange', () => {
     const events = thread(
       ev(1, { type: 'MessageReceived', text: 'create a PR' }),
       ev(2, { type: 'CodingAgentTextStreamed', text: 'Push succeeded. Now opening the PR…' }),
@@ -747,18 +747,33 @@ describe('groupIntoExchanges — CodingAgentToolResult routing across permission
 
     const exA = exchanges[0];
     expect(exA.userEvent.type).toBe('MessageReceived');
-    const aTypes = exA.steps.map(s => s.event.type);
-    expect(aTypes).toContain('CodingAgentToolCalled');
-    expect(aTypes).toContain('CodingAgentToolResult');
-    const aSteps = exchangeResponseEvents(exA, false, false).filter(e => e.type === 'step');
-    const ghStep = aSteps.find(s => s.tool_name === 'Bash');
-    expect(ghStep?.outcome).toBe('success');
+    expect(exA.steps.map(s => s.event.type)).toEqual(['CodingAgentTextStreamed']);
 
     const exB = exchanges[1];
     expect(exB.userEvent.type).toBe('CodingAgentPermissionRequest');
+    const bSteps = exchangeResponseEvents(exB, true, false).filter(e => e.type === 'step');
+    const ghStep = bSteps.find(s => s.tool_name === 'Bash');
+    expect(ghStep?.outcome).toBe('success');
     const bResults = exB.steps.filter(s => s.event.type === 'CodingAgentToolResult');
-    expect(bResults).toHaveLength(1);
-    expect((bResults[0].event as { tool_use_id?: string }).tool_use_id).toBe('toolu_todo');
+    expect(bResults.map(r => (r.event as { tool_use_id?: string }).tool_use_id))
+      .toEqual(['toolu_pr', 'toolu_todo']);
+  });
+
+  it('routes a denied call result back to its originating exchange', () => {
+    const events = thread(
+      ev(1, { type: 'MessageReceived', text: 'create a PR' }),
+      ev(2, { type: 'CodingAgentTextStreamed', text: 'Opening the PR…' }),
+      ev(3, { type: 'CodingAgentToolCalled', name: 'Bash', args: { command: 'gh pr create' }, tool_use_id: 'toolu_pr' }),
+      ev(4, { type: 'CodingAgentPermissionRequest', request_id: 'r1', tool_use_id: 'toolu_pr', tool_name: 'Bash', input: { command: 'gh pr create' }, summary: 'gh pr create' }),
+      ev(5, { type: 'CodingAgentPermissionResolved', request_id: 'r1', allowed: false }),
+      ev(6, { type: 'CodingAgentToolResult', name: '', result: 'Denied', tool_use_id: 'toolu_pr' }),
+      ev(7, { type: 'CodingAgentIdled' }),
+    );
+    const [exA, exB] = groupIntoExchanges(events);
+    const aTypes = exA.steps.map(s => s.event.type);
+    expect(aTypes).toContain('CodingAgentToolCalled');
+    expect(aTypes).toContain('CodingAgentToolResult');
+    expect(exB.steps.filter(s => s.event.type === 'CodingAgentToolResult')).toHaveLength(0);
   });
 
   it('legacy events without tool_use_id fall back to current-exchange routing', () => {

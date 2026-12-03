@@ -64,6 +64,7 @@ pub struct AgentDraftService<'a> {
     pub workspace_name: &'a str,
     pub defaults: ModelDefaults<'a>,
     pub configured: &'a [ProviderKind],
+    pub agent_registry: &'a crate::runtime::AgentRegistry,
 }
 
 pub fn draft_thread_id(caller_thread_id: Uuid, retry_key: &str) -> Uuid {
@@ -227,8 +228,12 @@ impl AgentDraftService<'_> {
             let backend = selection
                 .coding_agent
                 .ok_or_else(|| DraftRefusal::internal("the coding agent was not pinned"))?;
+            let validator = self
+                .bus
+                .coding_selection_validator()
+                .ok_or_else(|| DraftRefusal::internal("no coding agent registry installed"))?;
             snapshot
-                .resolve_coding_selection(None, backend)
+                .resolve_coding_selection(None, backend, validator.as_ref())
                 .map_err(|e| DraftRefusal::invalid(e.to_string()))?;
         } else {
             snapshot
@@ -286,8 +291,16 @@ impl AgentDraftService<'_> {
         let coding_agent = match request.coding_agent {
             Some(backend) => backend,
             None => {
-                let stored = prefs::CODING_AGENT_DEFAULT.read(self.pool).await;
-                CodingAgent::parse(&stored)
+                let raw = prefs::CODING_AGENT_DEFAULT.stored(self.pool).await;
+                let agent_ids: Vec<&str> =
+                    self.agent_registry.ids().map(|id| id.as_str()).collect();
+                let stored = prefs::CODING_AGENT_DEFAULT.resolve_with_agents(
+                    raw.as_deref(),
+                    &agent_ids,
+                    prefs::CODING_AGENT_DEFAULT.default_text(),
+                );
+                self.agent_registry
+                    .parse_agent(&stored)
                     .ok_or_else(|| DraftRefusal::invalid("draft_coding_backend_unsupported"))?
             }
         };
@@ -423,6 +436,7 @@ impl super::LucidosEngine {
                 fallback_model: &default.model,
             },
             configured: &configured,
+            agent_registry: self.agent_registry(),
         }
         .create(request, caller_thread_id, actor)
         .await

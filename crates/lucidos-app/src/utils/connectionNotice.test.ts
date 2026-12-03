@@ -11,6 +11,7 @@ import {
   connectionNoticeSentence,
   connectionPhrase,
   hasConnectionNotice,
+  isConnectionWaiting,
   isEngineUnreachable,
 } from './connectionNotice';
 import type { ConnectionNoticeStatus } from './connectionNotice';
@@ -132,7 +133,20 @@ describe('isEngineUnreachable', () => {
     expect(isEngineUnreachable('stopped')).toBe(true);
     expect(isEngineUnreachable('connecting')).toBe(false);
     expect(isEngineUnreachable('starting')).toBe(false);
+    expect(isEngineUnreachable('restarting')).toBe(false);
+    expect(isEngineUnreachable('switching-version')).toBe(false);
     expect(isEngineUnreachable('connected')).toBe(false);
+  });
+});
+
+describe('isConnectionWaiting', () => {
+  it('is true for active wait states and false for settled states', () => {
+    for (const s of ['connecting', 'starting', 'restarting', 'switching-version'] as const) {
+      expect(isConnectionWaiting(s), s).toBe(true);
+    }
+    for (const s of ['connected', 'disconnected', 'stopped'] as const) {
+      expect(isConnectionWaiting(s), s).toBe(false);
+    }
   });
 });
 

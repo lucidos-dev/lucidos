@@ -117,6 +117,7 @@ export async function initiateEngineRestart(): Promise<void> {
     await restartEngine();
   } catch (e) {
     if (e instanceof ApiError) {
+      if (e.bootSplash || e.restartTransient) return;
       engineRestarting.value = false;
       clearRestartInFlight();
       showToast(`Restart failed: ${e.reason}`, 'error', { key: RESTART_FAILURE_TOAST_KEY });

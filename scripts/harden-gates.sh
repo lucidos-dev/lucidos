@@ -4,6 +4,10 @@
 #
 #   ./scripts/harden-gates.sh
 #   ./scripts/harden-gates.sh round-start <iteration> <full|fast>
+#   ./scripts/harden-gates.sh suite-retry <attempt> <full|fast>
+#   ./scripts/harden-gates.sh reset-rounds
+#   ./scripts/harden-gates.sh extend-budget <n>
+#   ./scripts/harden-gates.sh extend-suite-retries <n>
 #
 # Each gate takes seconds, so `/harden` runs them before it starts the test
 # suites and again at Phase 4.5. A failure caught first costs no suite run
@@ -20,6 +24,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 LOGS="$ROOT/.lucidos/harden-gates"
+ROUNDS_DIR="$ROOT/.lucidos/harden-rounds"
+DEFAULT_ROUND_BUDGET=2
+DEFAULT_SUITE_RETRY_BUDGET=3
 
 # One "<name> <command>" line per gate, in harden.md's order.
 GATES='em-dash ./scripts/check-em-dashes.sh
@@ -51,6 +58,8 @@ audit-fixtures ./scripts/lib/check_audit_scans_test.sh
 knowhow-refs-fixtures ./scripts/lib/check_knowhow_refs_test.sh
 knowhow-generated-fixtures ./scripts/lib/check_knowhow_generated_test.sh
 default-flows ./scripts/check-default-flows.sh
+non-rust-guards ./scripts/check-non-rust-guards.sh
+non-rust-guards-fixtures ./scripts/lib/check_non_rust_guards_test.sh
 workspace-client-contract ./scripts/check-workspace-client-contract.sh
 workspace-client-contract-fixtures ./scripts/lib/check_workspace_client_contract_test.sh
 retired-terms-fixtures ./scripts/lib/check_retired_terms_test.sh
@@ -59,15 +68,117 @@ stage-rules node --test scripts/scoreboard/*.test.mjs
 comment-strip ./scripts/comment-strip/run-tests.sh
 eval-comments-harness ./scripts/eval-comments/run-tests.sh'
 
+reset_rounds() {
+    rm -rf "$ROUNDS_DIR"
+}
+
+extend_budget() {
+    local n="${1:-}" head=""
+    if [[ ! "$n" =~ ^[1-9][0-9]*$ ]]; then
+        echo "harden-gates: extend-budget needs a positive integer." >&2
+        return 1
+    fi
+    mkdir -p "$ROUNDS_DIR"
+    printf '%s\n' "$n" > "$ROUNDS_DIR/budget"
+    if head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
+        printf '%s\n' "$head" > "$ROUNDS_DIR/churn-baseline"
+    fi
+}
+
+extend_suite_retries() {
+    local n="${1:-}"
+    if [[ ! "$n" =~ ^[1-9][0-9]*$ ]]; then
+        echo "harden-gates: extend-suite-retries needs a positive integer." >&2
+        return 1
+    fi
+    mkdir -p "$ROUNDS_DIR"
+    printf '%s\n' "$n" > "$ROUNDS_DIR/suite-retry-budget"
+}
+
+record_suite_retry() {
+    local attempt="${1:-}" tier="${2:-}" head budget last_line
+    if [[ ! "$attempt" =~ ^[1-9][0-9]*$ ]] || [[ "$tier" != full && "$tier" != fast ]]; then
+        echo "harden-gates: suite-retry needs an attempt and tier (full or fast)." >&2
+        return 1
+    fi
+    head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" || head=""
+    mkdir -p "$ROUNDS_DIR"
+    if [ -f "$ROUNDS_DIR/suite-retries" ] && [ -n "$head" ]; then
+        last_line="$(tail -n 1 "$ROUNDS_DIR/suite-retries" 2>/dev/null || true)"
+        if [ "$last_line" = "$attempt $head $tier" ]; then
+            return 0
+        fi
+    fi
+    budget="$DEFAULT_SUITE_RETRY_BUDGET"
+    if [ -f "$ROUNDS_DIR/suite-retry-budget" ]; then
+        budget="$(tr -d '[:space:]' < "$ROUNDS_DIR/suite-retry-budget")"
+        [[ "$budget" =~ ^[1-9][0-9]*$ ]] || budget="$DEFAULT_SUITE_RETRY_BUDGET"
+    fi
+    if [ "$attempt" -gt "$budget" ]; then
+        echo "ESCALATE reason=suite-retry-budget attempt=$attempt budget=$budget"
+        return 2
+    fi
+    [ -n "$head" ] && printf '%s %s %s\n' "$attempt" "$head" "$tier" >> "$ROUNDS_DIR/suite-retries"
+    return 0
+}
+
+harden_non_test_files() {
+    local from_sha=$1 to_sha=$2
+    git -C "$ROOT" diff --no-renames --name-only "$from_sha" "$to_sha" -- 2>/dev/null \
+        | grep -Ev '(^docs/|(_test|_tests)\.rs$|/tests\.rs$|/tests/|/test_|\.(test|spec)\.(ts|tsx|js|jsx|mjs)$|/__tests__/|_test\.(sh|py)$|/fixtures/)' \
+        | sort -u || true
+}
+
 record_round_start() {
-    local iteration="${1:-}" tier="${2:-}" branch head payload
+    local iteration="${1:-}" tier="${2:-}" branch head payload budget last_line
+    local prev_sha prev_prev_sha baseline_sha delta1 delta2 overlap first_churn
     if [[ ! "$iteration" =~ ^[1-9][0-9]*$ ]] || [[ "$tier" != full && "$tier" != fast ]]; then
         echo "harden-gates: round-start needs an iteration and tier (full or fast)." >&2
         return 1
     fi
+    head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" || head=""
+    mkdir -p "$ROUNDS_DIR"
+    if [ -f "$ROUNDS_DIR/history" ] && [ -n "$head" ]; then
+        last_line="$(tail -n 1 "$ROUNDS_DIR/history" 2>/dev/null || true)"
+        if [ "$last_line" = "$iteration $head $tier" ]; then
+            return 0
+        fi
+    fi
+    budget="$DEFAULT_ROUND_BUDGET"
+    if [ -f "$ROUNDS_DIR/budget" ]; then
+        budget="$(tr -d '[:space:]' < "$ROUNDS_DIR/budget")"
+        [[ "$budget" =~ ^[1-9][0-9]*$ ]] || budget="$DEFAULT_ROUND_BUDGET"
+    fi
+    if [ "$iteration" -gt "$budget" ]; then
+        echo "ESCALATE reason=round-budget iteration=$iteration budget=$budget"
+        return 2
+    fi
+    if [ -n "$head" ] && [ -f "$ROUNDS_DIR/history" ]; then
+        baseline_sha=""
+        [ -f "$ROUNDS_DIR/churn-baseline" ] && baseline_sha="$(tr -d '[:space:]' < "$ROUNDS_DIR/churn-baseline")"
+        prev_sha="$(tail -n 1 "$ROUNDS_DIR/history" | awk '{print $2}')"
+        prev_prev_sha="$(tail -n 2 "$ROUNDS_DIR/history" | head -n 1 | awk '{print $2}')"
+        if [ "$(wc -l < "$ROUNDS_DIR/history" | tr -d ' ')" -ge 2 ] \
+            && [ -n "$prev_sha" ] && [ -n "$prev_prev_sha" ] \
+            && [ "$prev_sha" != "$baseline_sha" ] && [ "$head" != "$baseline_sha" ] \
+            && [ "$prev_prev_sha" != "$prev_sha" ] \
+            && [ "$prev_sha" != "$head" ]; then
+            delta1="$(harden_non_test_files "$prev_prev_sha" "$prev_sha")"
+            delta2="$(harden_non_test_files "$prev_sha" "$head")"
+            if [ -n "$delta1" ] && [ -n "$delta2" ]; then
+                overlap="$(comm -12 <(printf '%s\n' "$delta1") <(printf '%s\n' "$delta2") || true)"
+                if [ -n "$overlap" ]; then
+                    first_churn="$(printf '%s\n' "$overlap" | head -n 1)"
+                    echo "ESCALATE reason=file-churn file=$first_churn iteration=$iteration"
+                    return 2
+                fi
+            fi
+        fi
+    fi
+    [ -n "$head" ] && printf '%s %s %s\n' "$iteration" "$head" "$tier" >> "$ROUNDS_DIR/history"
     [ -n "${LUCIDOS_THREAD_ID:-}" ] || return 0
     branch="$(git -C "$ROOT" branch --show-current)" || return 0
-    head="$(git -C "$ROOT" rev-parse HEAD)" || return 0
+    [ -n "$head" ] || return 0
     payload="$(python3 - "$LUCIDOS_THREAD_ID" "$branch" "$head" "$iteration" "$tier" <<'PYTHON'
 import json
 import sys
@@ -88,13 +199,32 @@ case "${1:-}" in
         record_round_start "$@"
         exit $?
         ;;
+    suite-retry)
+        shift
+        record_suite_retry "$@"
+        exit $?
+        ;;
+    reset-rounds)
+        reset_rounds
+        exit $?
+        ;;
+    extend-budget)
+        shift
+        extend_budget "$@"
+        exit $?
+        ;;
+    extend-suite-retries)
+        shift
+        extend_suite_retries "$@"
+        exit $?
+        ;;
     "") ;;
     -h | --help)
         awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
         exit 0
         ;;
     *)
-        echo "harden-gates: use round-start <iteration> <full|fast> or run with no arguments." >&2
+        echo "harden-gates: use round-start, suite-retry, reset-rounds, extend-budget, extend-suite-retries, or run with no arguments." >&2
         exit 1
         ;;
 esac

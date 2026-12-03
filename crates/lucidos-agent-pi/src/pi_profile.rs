@@ -13,9 +13,10 @@ use super::pi_session_keys::{
     PiWireFamily, ANTHROPIC_ROUTE, OPENAI_COMPLETIONS_ROUTE, OPENAI_RESPONSES_ROUTE, VERTEX_ROUTE,
 };
 use crate::llm::claude_model::{self, ThinkingMode};
-use crate::llm::coding_agent_models::pi_model_options;
-use crate::llm::model_registry;
+use crate::llm::model_registry::{self, ModelRegistry};
+use crate::llm::ProviderKind;
 use crate::managed::PROFILES_DIR;
+use crate::models::pi_model_options;
 use crate::paths::PI_SESSIONS_SUBPATH;
 use lucidos_local_token::client::LOOPBACK_HOST;
 
@@ -71,10 +72,17 @@ pub(super) struct ProfileInputs<'a> {
     pub thread_id: Uuid,
     /// A side question's copy, which gets folders of its own beside its session's.
     pub copy: Option<Uuid>,
+    /// Review sub-threads place writable session and scratch state inside their
+    /// private review tempdir so `StrictReview` needs no workspace write grant.
+    pub state_dir_override: Option<&'a Path>,
     /// The API v1 origin of the engine (e.g. `http://127.0.0.1:4100/api/v1`).
     pub api_v1_origin: &'a str,
     pub key: &'a str,
     pub system_prompt: Option<&'a str>,
+    /// Live model registry, required so every custom provider model entry carries
+    /// its real `contextWindow` instead of falling back to a hardcoded default.
+    pub model_registry: &'a ModelRegistry,
+    pub configured_providers: &'a [ProviderKind],
 }
 
 pub(super) struct PiProfile {
@@ -113,19 +121,31 @@ pub(super) fn write_profile(inputs: &ProfileInputs<'_>) -> io::Result<PiProfile>
                 "baseUrl": format!("{base}{ANTHROPIC_ROUTE}"),
                 "api": "anthropic-messages",
                 "apiKey": inputs.key,
-                "models": custom_models_for(PiWireFamily::Anthropic),
+                "models": custom_models_for(
+                    PiWireFamily::Anthropic,
+                    inputs.model_registry,
+                    inputs.configured_providers,
+                ),
             },
             PiWireFamily::OpenAiResponses.pi_provider_id(): {
                 "baseUrl": format!("{base}{OPENAI_RESPONSES_ROUTE}"),
                 "api": "openai-responses",
                 "apiKey": inputs.key,
-                "models": custom_models_for(PiWireFamily::OpenAiResponses),
+                "models": custom_models_for(
+                    PiWireFamily::OpenAiResponses,
+                    inputs.model_registry,
+                    inputs.configured_providers,
+                ),
             },
             PiWireFamily::OpenAiCompletions.pi_provider_id(): {
                 "baseUrl": format!("{base}{OPENAI_COMPLETIONS_ROUTE}"),
                 "api": "openai-completions",
                 "apiKey": inputs.key,
-                "models": custom_models_for(PiWireFamily::OpenAiCompletions),
+                "models": custom_models_for(
+                    PiWireFamily::OpenAiCompletions,
+                    inputs.model_registry,
+                    inputs.configured_providers,
+                ),
             },
         }
     });
@@ -134,12 +154,18 @@ pub(super) fn write_profile(inputs: &ProfileInputs<'_>) -> io::Result<PiProfile>
         models.to_string().as_bytes(),
     )?;
 
-    let state = real_dir(&inputs.workspace.join(PI_SESSIONS_SUBPATH))?;
-    let mut state = real_dir(&state.join(&thread))?;
-    if let Some(copy) = inputs.copy {
-        state = real_dir(&state.join(COPIES_DIR))?;
-        state = real_dir(&state.join(copy.to_string()))?;
-    }
+    let state = match inputs.state_dir_override {
+        Some(override_dir) => real_dir(&override_dir.canonicalize()?)?,
+        None => {
+            let state = real_dir(&inputs.workspace.join(PI_SESSIONS_SUBPATH))?;
+            let mut state = real_dir(&state.join(&thread))?;
+            if let Some(copy) = inputs.copy {
+                state = real_dir(&state.join(COPIES_DIR))?;
+                state = real_dir(&state.join(copy.to_string()))?;
+            }
+            state
+        }
+    };
     let session_dir = real_dir(&state.join(SESSIONS_DIR))?;
     let scratch = real_dir(&state.join("scratch"))?;
     // INVARIANT: pi locks its credential file, so the file must sit in a folder pi can
@@ -180,7 +206,15 @@ pub(super) fn write_profile(inputs: &ProfileInputs<'_>) -> io::Result<PiProfile>
 /// `compat.forceAdaptiveThinking` is set. `xhigh` is opt-in in pi and is clamped
 /// to `high` unless declared in `thinkingLevelMap`; only wire families whose
 /// upstream routes accept `xhigh` opt it in.
-fn custom_models_for(family: PiWireFamily) -> Vec<Value> {
+/// INVARIANT: `contextWindow` must come from [`model_registry::context_window_for`]
+/// (or an explicit per-option override), never a hardcoded fallback. Pi auto-compacts
+/// at `contextWindow - reserveTokens` (default 16,384), so a hardcoded 200k default
+/// compacts 1M-window models at ~184k (~18% of their real window).
+fn custom_models_for(
+    family: PiWireFamily,
+    model_registry: &ModelRegistry,
+    configured_providers: &[ProviderKind],
+) -> Vec<Value> {
     let family_supports_xhigh = matches!(
         family,
         PiWireFamily::Anthropic | PiWireFamily::OpenAiResponses
@@ -200,16 +234,18 @@ fn custom_models_for(family: PiWireFamily) -> Vec<Value> {
                     .and_then(|limit| u32::try_from(limit).ok())
                     .unwrap_or(16_384)
             };
+            let context_window = opt.context_window.unwrap_or_else(|| {
+                model_registry::context_window_for(model_registry, &opt.value, None, |provider| {
+                    configured_providers.contains(&provider)
+                })
+            });
 
             let mut entry = Map::new();
             entry.insert("id".into(), Value::String(opt.value.clone()));
             entry.insert("name".into(), Value::String(opt.label.clone()));
             entry.insert("reasoning".into(), Value::Bool(true));
             entry.insert("input".into(), json!(["text", "image"]));
-            entry.insert(
-                "contextWindow".into(),
-                json!(opt.context_window.unwrap_or(200_000)),
-            );
+            entry.insert("contextWindow".into(), json!(context_window));
             entry.insert("maxTokens".into(), json!(max_tokens));
 
             let mut thinking_map = Map::new();
@@ -343,6 +379,7 @@ pub(super) struct ArgvInputs<'a> {
     pub model: &'a str,
     pub reasoning_effort: Option<&'a str>,
     pub session: SessionArgs<'a>,
+    pub read_only_review: bool,
 }
 
 pub(super) fn argv(inputs: &ArgvInputs<'_>) -> Vec<OsString> {
@@ -372,6 +409,13 @@ pub(super) fn argv(inputs: &ArgvInputs<'_>) -> Vec<OsString> {
     );
     if let Some(effort) = inputs.reasoning_effort {
         flag("--thinking", OsStr::new(effort));
+    }
+    if inputs.read_only_review && matches!(inputs.session, SessionArgs::Own { .. }) {
+        // INVARIANT: Only list tools known to `lucidos-pi-tools::PiTool` (`lucidos pi-gate`
+        // denies unknown tools). Dropping `edit` and `write` keeps the Pi session read-only
+        // while keeping `submit_review_verdict` active for schema-validated verdicts.
+        let tools = format!("read,bash,{}", lucidos_pi_tools::SUBMIT_REVIEW_VERDICT_TOOL);
+        flag("--tools", OsStr::new(&tools));
     }
     if let Some(path) = &profile.system_prompt {
         flag("--append-system-prompt", path.as_os_str());
@@ -413,6 +457,7 @@ pub(super) fn pi_env(
     inherited: &[(OsString, OsString)],
     gate_command: &str,
     nonce: &str,
+    read_only_review: bool,
 ) -> PiEnv {
     let named = env
         .set
@@ -457,6 +502,16 @@ pub(super) fn pi_env(
     put("PI_OFFLINE", "1");
     put(GATE_COMMAND_ENV, gate_command);
     put(GATE_NONCE_ENV, nonce);
+    if read_only_review {
+        put(lucidos_pi_tools::READ_ONLY_REVIEW_ENV, "1");
+    } else {
+        env.set
+            .retain(|(key, _)| key != lucidos_pi_tools::READ_ONLY_REVIEW_ENV);
+        let review_env = OsString::from(lucidos_pi_tools::READ_ONLY_REVIEW_ENV);
+        if !env.removed.contains(&review_env) {
+            env.removed.push(review_env);
+        }
+    }
     env
 }
 

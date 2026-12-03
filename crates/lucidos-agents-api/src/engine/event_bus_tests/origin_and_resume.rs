@@ -27,7 +27,7 @@ async fn test_valid_request_event_id_accepted() {
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -46,7 +46,7 @@ async fn test_valid_request_event_id_accepted() {
             },
             meta: EventMeta {
                 request_event_id: Some(origin.event_id),
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -102,7 +102,7 @@ async fn test_automated_prompt_creates_valid_origin() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -119,7 +119,7 @@ async fn test_automated_prompt_creates_valid_origin() {
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -138,7 +138,7 @@ async fn test_automated_prompt_creates_valid_origin() {
             },
             meta: EventMeta {
                 request_event_id: Some(prompt_result.event_id),
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -194,7 +194,7 @@ async fn empty_coding_agent_prompt_sent_does_not_flip_status_to_running() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -209,7 +209,7 @@ async fn empty_coding_agent_prompt_sent_does_not_flip_status_to_running() {
             reasoning_effort: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -230,7 +230,7 @@ async fn empty_coding_agent_prompt_sent_does_not_flip_status_to_running() {
             turn_end: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -257,7 +257,7 @@ async fn empty_coding_agent_prompt_sent_does_not_flip_status_to_running() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -299,12 +299,13 @@ async fn cc_follow_up_after_exit_resumes_via_db() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -371,7 +372,7 @@ async fn cc_follow_up_after_exit_resumes_via_db() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -423,12 +424,13 @@ async fn cc_session_id_survives_engine_restart() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

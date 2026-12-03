@@ -79,12 +79,27 @@ The shared policy is defined in `crates/lucidos-core/src/core/agent_sandbox.rs`.
 | `~/.lucidos/pi/profiles/` | hidden, except a Pi session's own profile, which it can read but not write |
 | A workspace's `.lucidos/` | read-only |
 | A workspace's `.lucidos/worktrees`, `pi-sessions`, `runtime`, `tmp`, `exhaust` and `staging` | writable |
+| A workspace's `.lucidos/frontend-preview` | read-only for agents; writable only for the frontend preview process |
 
 An event hook's choices script can write only under `/dev` for facilities such
 as `/dev/null`. It uses the read-only agent database role. Lucidos refuses to run
 it if the sandbox cannot protect file contents and metadata. On Linux, this
 requires Landlock ABI 3 or newer and support for the read-only mount namespace.
 See `system-knowhow/event-hooks.md` § Declared arguments.
+
+A review sub-thread on any backend (Claude Code, Codex, or Pi) uses a strict
+review write boundary (ADR 0852). It permits writes only under its private state
+directory and `/dev/null`, never ambient temp roots, the workspace, or the
+checkout. It refuses to start under inherited sandboxes, when the owner opted
+out of the sandbox, or on platforms that cannot protect file contents and
+metadata. Review sub-threads also cannot call mutating engine HTTP routes and
+block external or network side-effect commands.
+
+On Linux, review sub-threads need Landlock truncation protection and a working
+mount namespace. Use Linux 6.2 or later with Landlock enabled. If AppArmor
+blocks unprivileged user namespaces, allow them for Lucidos in its AppArmor
+profile. When either check fails, the review reports the host refusal to the
+parent and contributes no verified verdict.
 
 ### Private paths
 

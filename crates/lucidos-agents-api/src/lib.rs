@@ -23,7 +23,9 @@ pub mod test_support {
     #[cfg(feature = "test-support")]
     pub use crate::engine::agent_session::lifecycle::WATCHDOG_INACTIVITY_LIMIT_MS;
     #[cfg(feature = "test-support")]
-    pub use crate::engine::agent_session::side_question::answer_codex_side_question_for_test;
+    pub use crate::engine::agent_session::prompts::coding_agent_prompt_fixtures;
+    #[cfg(feature = "test-support")]
+    pub use crate::engine::agent_session::side_question::answer_driver_side_question_for_test;
     #[cfg(feature = "test-support")]
     pub use crate::engine::chat::recovery::recover_orphaned_threads;
     #[cfg(feature = "test-support")]

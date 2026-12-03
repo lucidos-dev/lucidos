@@ -1,4 +1,5 @@
 import type { ComponentChildren, ComponentType } from 'preact';
+import { useEffect, useRef } from 'preact/hooks';
 import { scrolledFromTop } from '../chat/scrollState';
 import { SearchIcon } from '../shared/icons';
 import { SearchField } from '../shared/SearchField';
@@ -18,7 +19,7 @@ import { ThreadHarnessBadge, ThreadTitleMenu } from '../chat/ThreadTitle';
 import { lazyComponent } from '../../utils/lazyComponent';
 
 const ThreadUsersButton = lazyComponent(() => import('../chat/ThreadUsers').then((m) => m.ThreadUsersButton));
-import { threadVisualStatus } from '../shared/threadVisualStatus';
+import { threadVisualStatus, type VisualStatus } from '../shared/threadVisualStatus';
 import { threadDisplayTitle } from '../../utils/threadTitle';
 import { MobileThreadsPane } from './MobileThreadsPane';
 import { ThreadPane } from './ThreadPane';
@@ -146,6 +147,75 @@ export function MobileDotIndicator() {
   );
 }
 
+function MobileThreadTitleBarContent({ threadId, thread, threadTitle, status }: {
+  threadId: string;
+  thread: NonNullable<ReturnType<typeof threadMap.value.get>>;
+  threadTitle: string;
+  status: VisualStatus;
+}) {
+  const barRef = useRef<HTMLDivElement>(null);
+  const trailingRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const bar = barRef.current;
+    const trailing = trailingRef.current;
+    if (!bar || !trailing) return;
+    const label = bar.querySelector<HTMLElement>('.thread-title-label');
+    const spacer = bar.querySelector<HTMLElement>('.thread-title-trailing-spacer');
+    if (!label || !spacer) return;
+
+    const update = () => {
+      if (trailing.childElementCount === 0) {
+        bar.style.removeProperty('--trailing-width');
+        bar.style.removeProperty('--trailing-height');
+        bar.removeAttribute('data-pill-below');
+        return;
+      }
+      const tRect = trailing.getBoundingClientRect();
+      bar.style.setProperty('--trailing-width', `${tRect.width}px`);
+      bar.style.setProperty('--trailing-height', `${tRect.height}px`);
+
+      const lh = parseFloat(getComputedStyle(label).lineHeight);
+      if (!Number.isFinite(lh) || lh <= 0) return;
+      const extraTop = parseFloat(getComputedStyle(spacer).paddingTop) || 0;
+      const spacerContentH = Math.max(0, spacer.getBoundingClientRect().height - extraTop);
+      const extraSpacerH = Math.max(0, spacerContentH - lh);
+      const wrapped = label.getBoundingClientRect().height - extraTop - extraSpacerH > lh * 1.45;
+      if (wrapped) {
+        bar.setAttribute('data-pill-below', 'true');
+      } else {
+        bar.removeAttribute('data-pill-below');
+      }
+    };
+
+    update();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    ro?.observe(label);
+    ro?.observe(trailing);
+    const mo = typeof MutationObserver !== 'undefined' ? new MutationObserver(update) : null;
+    mo?.observe(trailing, { childList: true, subtree: true });
+    return () => {
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [threadId, threadTitle]);
+
+  return (
+    <div class="mobile-thread-title-bar" ref={barRef}>
+      <ThreadTitleMenu
+        thread={thread}
+        title={threadTitle}
+        status={status}
+        trailingSpacer
+      />
+      <div class="mobile-thread-title-trailing" ref={trailingRef}>
+        <ThreadHarnessBadge threadId={threadId} />
+        <ThreadUsersButton threadId={threadId} />
+      </div>
+    </div>
+  );
+}
+
 export function MobileThreadTitleBar({ usersPanel }: { usersPanel?: ComponentChildren } = {}) {
   const threadId = focusedThreadId.value;
   const eventThread = threadId ? threadMap.value.get(threadId) : undefined;
@@ -158,11 +228,12 @@ export function MobileThreadTitleBar({ usersPanel }: { usersPanel?: ComponentChi
       class={`mobile-thread-title-row${scrolledFromTop.value ? ' scrolled' : ''}`}
       data-scroller-pinned
     >
-      <div class="mobile-thread-title-bar">
-        <ThreadTitleMenu thread={eventThread} title={threadTitle} status={threadVisualStatus(eventThread)} />
-        <ThreadHarnessBadge threadId={threadId} />
-        <ThreadUsersButton threadId={threadId} />
-      </div>
+      <MobileThreadTitleBarContent
+        threadId={threadId}
+        thread={eventThread}
+        threadTitle={threadTitle}
+        status={threadVisualStatus(eventThread)}
+      />
       {usersPanel && <div class="mobile-thread-users-panel">{usersPanel}</div>}
     </div>
   );

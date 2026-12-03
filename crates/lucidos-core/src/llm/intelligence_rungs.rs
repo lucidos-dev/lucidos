@@ -1,89 +1,75 @@
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::core::coding_agent::CodingAgent;
+use crate::core::coding_agent::AgentId;
 use crate::core::preference_catalog as prefs;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Efforts accepted on the Lucidos Agent (chat) intelligence ladder.
+pub const CHAT_EFFORTS: &[&str] = prefs::REASONING_EFFORTS;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LadderSurface {
     Chat,
-    ClaudeCode,
-    Codex,
-    Pi,
+    CodingAgent(AgentId),
+}
+
+impl Serialize for LadderSurface {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_wire())
+    }
+}
+
+impl<'de> Deserialize<'de> for LadderSurface {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        if raw == "chat" {
+            return Ok(Self::Chat);
+        }
+        AgentId::new(raw)
+            .map(Self::CodingAgent)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl LadderSurface {
-    pub const ALL: [Self; 4] = [Self::Chat, Self::ClaudeCode, Self::Codex, Self::Pi];
-
-    pub fn coding_agent(self) -> Option<CodingAgent> {
+    pub fn coding_agent_id(&self) -> Option<&AgentId> {
         match self {
             Self::Chat => None,
-            Self::ClaudeCode => Some(CodingAgent::ClaudeCode),
-            Self::Codex => Some(CodingAgent::Codex),
-            Self::Pi => Some(CodingAgent::Pi),
+            Self::CodingAgent(id) => Some(id),
         }
     }
 
-    pub fn as_wire(self) -> &'static str {
+    pub fn as_wire(&self) -> &str {
         match self {
             Self::Chat => "chat",
-            Self::ClaudeCode => CodingAgent::ClaudeCode.as_str(),
-            Self::Codex => CodingAgent::Codex.as_str(),
-            Self::Pi => CodingAgent::Pi.as_str(),
+            Self::CodingAgent(id) => id.as_str(),
         }
     }
 
-    pub fn display_name(self) -> &'static str {
-        self.coding_agent()
-            .map_or("Lucidos Agent", CodingAgent::display_name)
-    }
-
-    pub fn efforts(self) -> &'static [&'static str] {
+    pub fn chat_override_pref(&self) -> Option<&'static prefs::Pref<prefs::Optional>> {
         match self {
-            Self::Chat => prefs::REASONING_EFFORTS,
-            Self::ClaudeCode | Self::Codex => prefs::CODING_AGENT_EFFORTS,
-            Self::Pi => super::coding_agent_models::pi_effort_vocabulary(),
+            Self::Chat => Some(&prefs::INTELLIGENCE_LADDER_CHAT),
+            Self::CodingAgent(_) => None,
         }
     }
 
-    pub fn override_pref(self) -> &'static prefs::Pref<prefs::Optional> {
-        match self {
-            Self::Chat => &prefs::INTELLIGENCE_LADDER_CHAT,
-            Self::ClaudeCode => &prefs::INTELLIGENCE_LADDER_CLAUDE_CODE,
-            Self::Codex => &prefs::INTELLIGENCE_LADDER_CODEX,
-            Self::Pi => &prefs::INTELLIGENCE_LADDER_PI,
-        }
+    pub fn shipped_pairs(&self) -> &'static [SurfacePair] {
+        rung_estimates().surfaces.pairs_for(self.as_wire())
     }
 
-    pub fn shipped_pairs(self) -> &'static [SurfacePair] {
-        let surfaces = &rung_estimates().surfaces;
-        match self {
-            Self::Chat => &surfaces.chat,
-            Self::ClaudeCode => &surfaces.claude_code,
-            Self::Codex => &surfaces.codex,
-            Self::Pi => &surfaces.pi,
-        }
-    }
-
-    pub fn profile_band(self, pair: &EstimatedPair) -> i32 {
+    pub fn profile_band(&self, pair: &EstimatedPair) -> i32 {
         match self {
             Self::Chat => pair.general_band,
-            Self::ClaudeCode | Self::Codex | Self::Pi => pair.coding_band,
+            Self::CodingAgent(_) => pair.coding_band,
         }
     }
 }
 
-impl TryFrom<CodingAgent> for LadderSurface {
-    type Error = &'static str;
-
-    fn try_from(agent: CodingAgent) -> Result<Self, Self::Error> {
-        match agent {
-            CodingAgent::ClaudeCode => Ok(Self::ClaudeCode),
-            CodingAgent::Codex => Ok(Self::Codex),
-            CodingAgent::Pi => Ok(Self::Pi),
-        }
+impl From<AgentId> for LadderSurface {
+    fn from(id: AgentId) -> Self {
+        Self::CodingAgent(id)
     }
 }
 
@@ -110,14 +96,19 @@ pub struct SurfacePair {
 }
 
 /// INVARIANT: Each *ladder surface*'s shipped pairs, least to most intelligent on its
-/// profile.
+/// profile. Keyed by surface wire name (kebab-case or snake_case in JSON).
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SurfacePairs {
-    pub chat: Vec<SurfacePair>,
-    pub claude_code: Vec<SurfacePair>,
-    pub codex: Vec<SurfacePair>,
-    pub pi: Vec<SurfacePair>,
+#[serde(transparent)]
+pub struct SurfacePairs(pub BTreeMap<String, Vec<SurfacePair>>);
+
+impl SurfacePairs {
+    pub fn pairs_for(&self, surface_wire: &str) -> &[SurfacePair] {
+        self.0
+            .get(surface_wire)
+            .or_else(|| self.0.get(&surface_wire.replace('-', "_")))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +117,18 @@ pub struct RungEstimates {
     pub estimated: String,
     pub pairs: Vec<EstimatedPair>,
     pub surfaces: SurfacePairs,
+}
+
+impl RungEstimates {
+    /// Returns the estimated `coding_band` for `(model, effort)`, normalizing
+    /// context suffixes and `@default` pins.
+    pub fn coding_band(&self, model: &str, effort: &str) -> Option<i32> {
+        let base = intelligence_rung_model_base(model);
+        self.pairs
+            .iter()
+            .find(|p| p.model == base && p.effort == effort)
+            .map(|p| p.coding_band)
+    }
 }
 
 pub const RUNG_ESTIMATES_JSON: &str = include_str!("rung_estimates.json");

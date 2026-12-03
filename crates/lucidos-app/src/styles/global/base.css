@@ -80,6 +80,7 @@ html {
     --banner-line-height: 1.4;
     --banner-button-height: 1.75rem;
     --connection-banner-dot: 0.5rem;
+    --connection-banner-spinner: 0.75rem;
     --connection-banner-button-height: var(--banner-button-height);
     --connection-banner-button-inset: 0.75rem;
     --thread-top-fade: 1.5rem;

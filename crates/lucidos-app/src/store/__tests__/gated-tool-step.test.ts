@@ -6,6 +6,8 @@ import {
   exchangeResponseEvents,
   exchangeStatus,
   exchangeSteps,
+  isUningestedMessage,
+  readMarkers,
   type Exchange,
   type StoredEvent,
   type ThreadEvent,
@@ -61,11 +63,15 @@ const PROMPT = 'read the PR report';
 const CMD = 'cd /tmp/report && python3 -c "import json"';
 const DENIAL = "The user doesn't want to proceed with this tool use.";
 
-function callExchange(...entries: Array<readonly [number, StoredEvent]>): Exchange {
+function callExchanges(...entries: Array<readonly [number, StoredEvent]>): Exchange[] {
   return groupIntoExchanges(thread(
     ev(1, { type: 'MessageReceived', text: PROMPT }),
     ...entries,
-  ))[0];
+  ));
+}
+
+function callExchange(...entries: Array<readonly [number, StoredEvent]>): Exchange {
+  return callExchanges(...entries)[0];
 }
 
 describe('a coding-agent call held by a permission card', () => {
@@ -88,17 +94,32 @@ describe('a coding-agent call held by a permission card', () => {
       .toEqual(['MessageReceived', 'CodingAgentPermissionRequest']);
   });
 
-  it('allowing it hands the row back to the ordinary shimmer', () => {
-    expectOutcomes(callExchange(...upToRequest, ccResolved(4, 'r1', true)), ['pending']);
+  it('allowing it moves the row after the card as pending, with no false Thinking row', () => {
+    const [before, after] = callExchanges(...upToRequest, ccResolved(4, 'r1', true));
+    expectOutcomes(before, []);
+    expect(exchangeSteps(after, true, false).map(s => [s.description, s.outcome]))
+      .toEqual([[`Run ${CMD}`, 'pending']]);
+    expect(
+      exchangeResponseEvents(after, true, false)
+        .filter((e): e is Extract<ResponseEvent, { type: 'step' }> => e.type === 'step')
+        .map(s => [s.description, s.outcome]),
+    ).toEqual([[`Run ${CMD}`, 'pending']]);
   });
 
-  it('and the result then ticks it off as usual', () => {
-    const exchange = callExchange(
+  it('and the result ticks it off after the card, then Thinking takes over while the agent continues', () => {
+    const [before, after] = callExchanges(
       ...upToRequest,
       ccResolved(4, 'r1', true),
       ccResult(5, 'tu-a', 'KEYS: [...]'),
     );
-    expectOutcomes(exchange, ['success']);
+    expectOutcomes(before, []);
+    expect(exchangeSteps(after, true, false).map(s => [s.description, s.outcome]))
+      .toEqual([[`Run ${CMD}`, 'success'], ['Thinking', 'pending']]);
+    expect(
+      exchangeResponseEvents(after, true, false)
+        .filter((e): e is Extract<ResponseEvent, { type: 'step' }> => e.type === 'step')
+        .map(s => [s.description, s.outcome]),
+    ).toEqual([[`Run ${CMD}`, 'success'], ['Thinking', 'pending']]);
   });
 
   it('denying it ends the row at denied', () => {
@@ -139,6 +160,16 @@ describe('a gated call beside a running one', () => {
     expectOutcomes(callExchange(...parallel, ccResult(5, 'tu-b', 'ok')), ['blocked', 'success']);
   });
 
+  it('allowing the held one moves only it after the card, leaving the sibling in place', () => {
+    const [before, after] = callExchanges(
+      ...parallel,
+      ccResult(5, 'tu-b', 'ok'),
+      ccResolved(6, 'r1', true),
+    );
+    expectOutcomes(before, ['success']);
+    expectOutcomes(after, ['pending']);
+  });
+
   it('and denying the held one leaves the sibling alone', () => {
     const exchange = callExchange(
       ...parallel,
@@ -160,11 +191,15 @@ const chatCall = (seq: number, name: string) =>
     request_event_id: 'msg-1',
   } as ThreadEvent);
 
-function chatCallExchange(...entries: Array<readonly [number, StoredEvent]>): Exchange {
+function chatCallExchanges(...entries: Array<readonly [number, StoredEvent]>): Exchange[] {
   return groupIntoExchanges(thread(
     ev(1, { type: 'MessageReceived', text: 'search slack', _eventId: 'msg-1' } as ThreadEvent),
     ...entries,
-  ))[0];
+  ));
+}
+
+function chatCallExchange(...entries: Array<readonly [number, StoredEvent]>): Exchange {
+  return chatCallExchanges(...entries)[0];
 }
 
 describe('the chat MCP gate holds its call the same way', () => {
@@ -184,12 +219,28 @@ describe('the chat MCP gate holds its call the same way', () => {
     expectOutcomes(chatCallExchange(...upToRequest), ['blocked']);
   });
 
-  it('allowing it returns the row to pending', () => {
-    const exchange = chatCallExchange(
+  it('allowing it moves the row after the card and routes its result there', () => {
+    const [before, after] = chatCallExchanges(
       ...upToRequest,
       ev(4, { type: 'McpPermissionResolved', request_id: 'm1', allowed: true }),
     );
-    expectOutcomes(exchange, ['pending']);
+    expectOutcomes(before, []);
+    expectOutcomes(after, ['pending']);
+
+    const [beforeDone, afterDone] = chatCallExchanges(
+      ...upToRequest,
+      ev(4, { type: 'McpPermissionResolved', request_id: 'm1', allowed: true }),
+      ev(5, {
+        type: 'ToolResult',
+        name: 'mcp__slack__search',
+        result: '3 messages',
+        success: true,
+        tool_called_event_id: 'tc-2',
+        request_event_id: 'msg-1',
+      } as ThreadEvent),
+    );
+    expectOutcomes(beforeDone, []);
+    expectOutcomes(afterDone, ['success']);
   });
 
   it('denying it ends the row at denied', () => {
@@ -266,6 +317,57 @@ describe('the chat command guard holds its call the same way', () => {
   it('and takes the decision', () => {
     const denied = ev(4, { type: 'CommandPermissionResolved', request_id: 'c1', allowed: false });
     expectOutcomes(chatCallExchange(...held, denied), ['denied']);
+
+    const allowed = ev(4, { type: 'CommandPermissionResolved', request_id: 'c1', allowed: true });
+    const [before, after] = chatCallExchanges(...held, allowed);
+    expectOutcomes(before, []);
+    expectOutcomes(after, ['pending']);
+    expect(isUningestedMessage(before)).toBe(false);
+    expect(readMarkers([before, after], false).get(0)).toBe('read');
+  });
+});
+
+describe('a gated call inside a sub-agent stays nested with its parent', () => {
+  it('allowing a sub-agent child call leaves it in the parent exchange so it stays nested', () => {
+    const [before, after] = callExchanges(
+      ev(2, { type: 'CodingAgentToolCalled', name: 'Agent', args: { description: 'inspect' }, tool_use_id: 'tu-agent' }),
+      ev(3, { type: 'CodingAgentToolCalled', name: 'Bash', args: { command: CMD }, tool_use_id: 'tu-child', parent_tool_use_id: 'tu-agent' }),
+      ccRequest(4, 'r1', 'tu-child', CMD),
+      ccResolved(5, 'r1', true),
+      ccResult(6, 'tu-child', 'ok'),
+    );
+    const beforeSteps = exchangeResponseEvents(before, false, false)
+      .filter((e): e is Extract<ResponseEvent, { type: 'step' }> => e.type === 'step');
+    expect(beforeSteps).toHaveLength(1);
+    expect(beforeSteps[0].tool_use_id).toBe('tu-agent');
+    expect(beforeSteps[0].children?.map(c => [c.tool_use_id, c.outcome])).toEqual([['tu-child', 'success']]);
+    expect(
+      exchangeResponseEvents(after, true, false)
+        .filter((e): e is Extract<ResponseEvent, { type: 'step' }> => e.type === 'step')
+        .some(s => s.tool_use_id === 'tu-child'),
+    ).toBe(false);
+  });
+});
+
+describe('moving an allowed call does not poison reanchorResolvedDivider', () => {
+  it('reanchors the second allowed card after the first card was denied', () => {
+    const exchanges = callExchanges(
+      ccBash(2, 'tu-1', 'cmd-1'),
+      ccBash(3, 'tu-2', 'cmd-2'),
+      ccRequest(4, 'r1', 'tu-1', 'cmd-1'),
+      ccRequest(5, 'r2', 'tu-2', 'cmd-2'),
+      ccResolved(6, 'r1', false),
+      ccResolved(7, 'r2', true),
+      ccResult(8, 'tu-2', 'ok'),
+      ev(9, { type: 'CodingAgentTextStreamed', text: 'Done with cmd-2.' }),
+      ev(10, { type: 'CodingAgentIdled' }),
+    );
+    expect(exchanges).toHaveLength(3);
+    const last = exchanges[2];
+    expect(last.userEvent.type).toBe('CodingAgentPermissionRequest');
+    expect((last.userEvent as { request_id: string }).request_id).toBe('r2');
+    expect(last.steps.some(s => s.event.type === 'CodingAgentTextStreamed')).toBe(true);
+    expect(last.steps.some(s => s.event.type === 'CodingAgentIdled')).toBe(true);
   });
 });
 
@@ -328,5 +430,30 @@ describe('the incremental fold wakes the exchange it reached back into', () => {
 
     expect(after.revision ?? 0).toBeGreaterThan(before);
     expectOutcomes(after, ['blocked']);
+  });
+
+  it('bumps both exchanges when allowing moves the call after the card', () => {
+    const state = makeThreadState();
+    for (const [seq, event] of [
+      ev(1, { type: 'MessageReceived', text: PROMPT }),
+      ev(2, { type: 'SessionStarted', session_id: 's1', channel: 'claude_code' } as ThreadEvent),
+      ccBash(3, 'tu-a', CMD),
+      ccRequest(4, 'r1', 'tu-a', CMD),
+    ]) {
+      state.events.set(seq, event);
+      computeExchanges(state);
+    }
+    const [beforeA, beforeB] = computeExchanges(state);
+    const revA = beforeA.revision ?? 0;
+    const revB = beforeB.revision ?? 0;
+
+    const [seq, event] = ccResolved(5, 'r1', true);
+    state.events.set(seq, event);
+    const [afterA, afterB] = computeExchanges(state);
+
+    expect(afterA.revision ?? 0).toBeGreaterThan(revA);
+    expect(afterB.revision ?? 0).toBeGreaterThan(revB);
+    expectOutcomes(afterA, []);
+    expectOutcomes(afterB, ['pending']);
   });
 });

@@ -8,6 +8,10 @@ const WORKTREE: &str = "/home/user/worktree";
 const CONTEXT: &str = "SESSION CONTEXT: branch `stub`";
 
 fn tracker(resume: Option<&str>) -> PiTracker {
+    tracker_with_review(resume, false)
+}
+
+fn tracker_with_review(resume: Option<&str>, read_only_review: bool) -> PiTracker {
     PiTracker::new(TrackerSpawn {
         nonce: NONCE.to_string(),
         gate_path: PathBuf::from(GATE),
@@ -15,6 +19,7 @@ fn tracker(resume: Option<&str>) -> PiTracker {
         resume_session_id: resume.map(str::to_string),
         session_context: Some(SessionContextBlock::from(CONTEXT)),
         agent_version: Some("1.7.0".to_string()),
+        read_only_review,
     })
 }
 
@@ -283,6 +288,7 @@ fn init_merges_repo_commands_with_get_commands_skills() {
         resume_session_id: None,
         session_context: None,
         agent_version: None,
+        read_only_review: false,
     };
     let mut t = PiTracker::new(spawn);
     let commands = sent(&t.start());
@@ -442,7 +448,7 @@ fn a_run_streams_its_text_its_tools_and_its_usage_then_ends_in_a_result() {
 
 #[test]
 fn every_pi_tool_shows_under_the_name_its_card_asks_under() {
-    use crate::core::pi_tools::QUESTION_TOOL;
+    use lucidos_pi_tools::{QUESTION_TOOL, SUBMIT_REVIEW_VERDICT_TOOL};
     let mut t = tracker(None);
     running(&mut t, &input("go"));
     let cases = [
@@ -454,6 +460,10 @@ fn every_pi_tool_shows_under_the_name_its_card_asks_under() {
         ("read", json!({ "path": "a.rs" })),
         ("bash", json!({ "command": "ls" })),
         (QUESTION_TOOL, json!({ "question": "Which?" })),
+        (
+            SUBMIT_REVIEW_VERDICT_TOOL,
+            json!({ "status": "reviewed", "summary": "ok", "changed_files": [], "findings": [] }),
+        ),
     ];
     assert_eq!(cases.len(), PiTool::ALL.len());
     for (pi_name, args) in cases {
@@ -469,6 +479,92 @@ fn every_pi_tool_shows_under_the_name_its_card_asks_under() {
             assert_eq!(input["file_path"], format!("{WORKTREE}/a.rs"));
         }
     }
+}
+
+#[test]
+fn read_only_review_prefers_submitted_verdict_tool_over_assistant_prose() {
+    use lucidos_pi_tools::SUBMIT_REVIEW_VERDICT_TOOL;
+
+    let verdict = json!({
+        "status": "reviewed",
+        "summary": "Clean diff.",
+        "changed_files": ["src/lib.rs"],
+        "findings": [],
+    });
+    let mut t = tracker_with_review(None, true);
+    running(&mut t, &input("review"));
+    record(
+        &mut t,
+        json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call-verdict",
+            "toolName": SUBMIT_REVIEW_VERDICT_TOOL,
+            "args": verdict,
+        }),
+    );
+    record(
+        &mut t,
+        json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call-verdict",
+            "isError": false,
+            "result": {
+                "content": [{ "type": "text", "text": "Review verdict recorded." }],
+                "details": { "verdict": verdict },
+            },
+        }),
+    );
+    record(
+        &mut t,
+        json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "Verdict submitted above." }],
+            },
+        }),
+    );
+    let events = emitted(record(&mut t, json!({ "type": "agent_settled" })));
+    let result_text = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::Result { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("result emitted");
+    let parsed: Value = serde_json::from_str(result_text).expect("valid verdict JSON");
+    assert_eq!(parsed, verdict);
+
+    // A failed verdict tool call does not override assistant text.
+    let mut failed = tracker_with_review(None, true);
+    running(&mut failed, &input("review"));
+    record(
+        &mut failed,
+        json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call-bad",
+            "toolName": SUBMIT_REVIEW_VERDICT_TOOL,
+            "args": verdict,
+        }),
+    );
+    record(
+        &mut failed,
+        json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call-bad",
+            "isError": true,
+            "result": { "content": [{ "type": "text", "text": "denied" }] },
+        }),
+    );
+    let failed_events = emitted(record(&mut failed, json!({ "type": "agent_settled" })));
+    let failed_text = failed_events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::Result { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("result emitted");
+    assert_eq!(failed_text, "");
 }
 
 #[test]
@@ -788,7 +884,7 @@ fn a_prompt_pi_handled_as_a_command_still_ends_its_turn() {
 
 #[test]
 fn a_prompt_answer_lucidos_cannot_read_fails_the_session() {
-    let preference = crate::core::prefs::CODING_AGENT_PI_PATH.key();
+    let preference = crate::prefs::CODING_AGENT_PI_PATH.key();
     for (data, disposition) in [
         (json!({ "disposition": "deferred" }), "deferred"),
         (json!({}), ""),

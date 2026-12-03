@@ -6,7 +6,7 @@ use super::{LiveWait, LiveWaits};
 use crate::core::event_subscription::EventSubscription;
 use crate::engine::bash_background::{BackgroundBashRegistry, RunningTaskHandle, UnreadResult};
 use crate::engine::event_bus::EventBus;
-use crate::engine::thread_events::{BackgroundWaitTiming, EventWaitCancelCause};
+use crate::engine::thread_events::{BackgroundWaitTiming, EventWaitCancelCause, WakeMode};
 use crate::engine::LucidosEngine;
 
 const BACKGROUND_BASH_COMPLETED: &str = "BackgroundBashCompleted";
@@ -95,6 +95,8 @@ pub(super) async fn arm_wait_for_running_tasks(
         return Armed::default();
     }
 
+    let _arm_guard = live_waits.lock_for_arming(thread_id).await;
+
     // INVARIANT: Now the watermark, and BEFORE the authoritative registry read below.
     // The catch-up scan is `sequence > watermark`, so a completion landing
     // at or below it can never match this wait. Read afterwards, the wait
@@ -153,7 +155,20 @@ pub(super) async fn arm_wait_for_running_tasks(
         })
         .ok();
 
-    let plan = plan_wait(&running, &unread, &live, recent, thread_id, turn);
+    let has_waking_children = if turn == OwnerTurn::Ended {
+        has_active_waking_children(pool, thread_id).await
+    } else {
+        false
+    };
+    let plan = plan_wait(
+        &running,
+        &unread,
+        &live,
+        recent,
+        thread_id,
+        turn,
+        has_waking_children,
+    );
     let uncovered = match &plan {
         ArmingPlan::Arm(uncovered) => uncovered,
         ArmingPlan::NothingUncovered => return unarmed,
@@ -295,6 +310,47 @@ impl Uncovered<'_> {
     }
 }
 
+/// INVARIANT: True when `thread_id` has an active or queued child whose wake
+/// mode will re-open it (`wake` or `wake-when-all-done`). Reuses
+/// `still_working_sql` and `pending_handoff_sql` from
+/// `parent_callback::batch_still_working_sql`. Children parked on live event
+/// waits or pending handoffs still suppress competing waits (ADR 0854). Fails
+/// safe (`false`) on read error so no thread is stranded.
+async fn has_active_waking_children(pool: &sqlx::PgPool, thread_id: Uuid) -> bool {
+    let waking_modes = [WakeMode::Wake.as_str(), WakeMode::WakeWhenAllDone.as_str()];
+    let sql = format!(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM thread_summaries c \
+              WHERE c.parent_thread_id = $1 \
+                AND c.wake_mode = ANY($2) \
+                AND CASE WHEN c.successor_thread_id IS NULL THEN ({} OR {}) \
+                    ELSE NOT EXISTS (SELECT 1 FROM thread_summaries n \
+                                      WHERE n.thread_id = c.successor_thread_id) END \
+         ) OR EXISTS ( \
+             SELECT 1 FROM thread_queue q \
+              WHERE q.request->>'parent_thread_id' = $1::text \
+                AND q.request->>'wake_mode' = ANY($2) \
+                AND (q.thread_id IS NULL \
+                     OR NOT EXISTS (SELECT 1 FROM thread_summaries c2 \
+                                     WHERE c2.thread_id = q.thread_id)) \
+         )",
+        crate::core::store::still_working_sql("c", "$3"),
+        crate::engine::handoff_sql::pending_handoff_sql("c.thread_id"),
+    );
+    sqlx::query_scalar::<_, bool>(&sql)
+        .bind(thread_id)
+        .bind(&waking_modes[..])
+        .bind(crate::core::store::active_thread_statuses())
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| {
+            crate::log_legacy!(
+                "[EventWait] Failed to check waking children for thread {thread_id}: {e}."
+            );
+            false
+        })
+}
+
 /// INVARIANT: Decide whether to arm, and over which tasks.
 ///
 /// `recent` is `None` when the count could not be read. That is a refusal,
@@ -311,12 +367,14 @@ pub(super) fn plan_wait<'a>(
     recent: Option<i64>,
     thread_id: Uuid,
     turn: OwnerTurn,
+    has_waking_children: bool,
 ) -> ArmingPlan<'a> {
+    let arm_polled = turn == OwnerTurn::Ended && !has_waking_children;
     let uncovered = Uncovered {
         running: running
             .iter()
             .filter(|h| !h.stop_requested)
-            .filter(|h| turn == OwnerTurn::Ended || !h.polled)
+            .filter(|h| arm_polled || !h.polled)
             .filter(|h| {
                 !live
                     .iter()
@@ -325,7 +383,7 @@ pub(super) fn plan_wait<'a>(
             .collect(),
         unread: unread
             .iter()
-            .filter(|_| turn == OwnerTurn::Ended)
+            .filter(|_| arm_polled)
             .filter(|r| {
                 !live.iter().any(|w| {
                     is_engine_armed(w) && wait_covers_task(&w.on, &r.task_id, Some(thread_id))

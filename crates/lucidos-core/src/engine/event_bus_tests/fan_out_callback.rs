@@ -54,7 +54,7 @@ async fn test_fan_out_parent_callback() {
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -491,7 +491,7 @@ async fn test_cc_child_session_ended_without_idle_sends_callback() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -510,12 +510,13 @@ async fn test_cc_child_session_ended_without_idle_sends_callback() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -530,7 +531,7 @@ async fn test_cc_child_session_ended_without_idle_sends_callback() {
             reason: SessionEndReason::Panic,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -613,7 +614,7 @@ async fn test_cc_child_no_duplicate_callback_after_idle_then_session_ended() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -632,12 +633,13 @@ async fn test_cc_child_no_duplicate_callback_after_idle_then_session_ended() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -683,7 +685,7 @@ async fn test_cc_child_no_duplicate_callback_after_idle_then_session_ended() {
             reason: SessionEndReason::Shutdown,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -740,7 +742,7 @@ async fn refire_reinjects_unprocessed_child_completion_after_restart() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -839,7 +841,7 @@ async fn refire_skips_parent_that_already_resumed() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -907,7 +909,7 @@ async fn test_child_thread_completed_projection_clears_pending_in_tx() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
 
     let pending: bool = sqlx::query_scalar(
         "SELECT parent_callback_pending FROM thread_summaries WHERE thread_id = $1",
@@ -960,7 +962,7 @@ async fn fresh_coding_agent_child_reports_its_first_completion() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "baseline: one child in flight").await;
 
@@ -993,7 +995,7 @@ async fn fresh_coding_agent_child_reports_its_first_completion() {
 async fn a_childs_cache_keep_alive_turn_reports_nothing_to_the_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;
     while callback_rx.try_recv().is_ok() {}
@@ -1061,7 +1063,7 @@ async fn a_child_completion_wakes_its_parent_into_running() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     bus.emit(BusEvent::Thread {
@@ -1104,7 +1106,7 @@ async fn a_wake_never_overwrites_a_parent_parked_on_a_question() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     bus.emit(BusEvent::Thread {
@@ -1153,7 +1155,7 @@ async fn undo_parent_wake_restores_the_previous_status_and_fences_on_a_revive() 
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     bus.emit(BusEvent::Thread {
         thread_id: parent_id,
@@ -1406,7 +1408,7 @@ async fn terminal_abort_clears_the_pending_callback() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert!(
         read_callback_pending(&pool, child_id).await,
@@ -1449,7 +1451,7 @@ async fn missing_parent_row_leaves_the_callback_pending() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     sqlx::query("DELETE FROM thread_summaries WHERE thread_id = $1")
@@ -1494,7 +1496,7 @@ async fn a_coding_agent_redirect_does_not_report_a_cancellation_to_the_parent() 
         CancelCause::SupersededByFollowup,
         CancelCause::EffortRestart,
     ] {
-        let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+        let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
         emit_cc_session_started(&bus, child_id).await;
 
         emit_response_canceled_with_cause(&bus, child_id, cause).await;
@@ -1565,7 +1567,7 @@ async fn a_redirect_keeps_the_parent_count_while_the_child_is_between_turns() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "the child is working").await;
 
@@ -1656,7 +1658,7 @@ async fn emit_api_error_continuation(bus: &EventBus, thread_id: Uuid) {
                 .to_string(),
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -1669,7 +1671,7 @@ async fn a_held_terminal_is_not_announced_and_the_resumed_turn_reports_once() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     bus.auto_resume_holds()
@@ -1725,7 +1727,7 @@ async fn an_unheld_api_drop_reports_the_failure_to_the_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     emit_api_drop_failure(&bus, child_id).await;
@@ -1751,7 +1753,7 @@ async fn a_non_transient_failure_still_reports_immediately() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     emit_response_failed(&bus, child_id, "error_max_turns").await;
@@ -1776,7 +1778,7 @@ async fn a_resume_that_never_happened_announces_the_terminal_it_withheld() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     bus.auto_resume_holds()
@@ -1827,7 +1829,7 @@ async fn a_hold_on_one_child_does_not_silence_its_sibling() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, held_child) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, held_child) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, held_child).await;
     let sibling = Uuid::new_v4();
     emit_cc_message_received(&bus, sibling, Some(parent_id), "the other half").await;
@@ -1868,7 +1870,7 @@ async fn spawn_cc_grandchild_with_change(bus: &EventBus, parent_id: Uuid) -> (Uu
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -1923,7 +1925,7 @@ async fn a_completion_card_lists_the_change_proposed_before_the_idle() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (late_parent, late_child) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (late_parent, late_child) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, late_child).await;
     emit_cc_idle(&bus, late_child, false, None).await;
     emit_pending_change(&bus, late_child, Uuid::new_v4()).await;
@@ -1933,7 +1935,7 @@ async fn a_completion_card_lists_the_change_proposed_before_the_idle() {
         "a change proposed after the idle misses the card"
     );
 
-    let (parent, child) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent, child) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child).await;
     let change_id = Uuid::new_v4();
     emit_pending_change(&bus, child, change_id).await;
@@ -1953,7 +1955,7 @@ async fn a_completion_card_carries_the_pending_changes_of_its_sub_threads() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (master, orchestrator) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (master, orchestrator) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, orchestrator).await;
     let (settled_thread, settled_change) =
         spawn_cc_grandchild_with_change(&bus, orchestrator).await;
@@ -2003,7 +2005,7 @@ async fn a_completion_card_reaches_a_change_two_levels_down() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (master, orchestrator) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (master, orchestrator) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, orchestrator).await;
     let (middle, _) = spawn_cc_grandchild_with_change(&bus, orchestrator).await;
     let (deep_thread, deep_change) = spawn_cc_grandchild_with_change(&bus, middle).await;

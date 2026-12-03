@@ -1,4 +1,20 @@
 window.lucidosRemoteClientReady = (async function () {
+  var originRetirementKey = 'lucidos-remote-client-retired-v1';
+  var retired = false;
+  try {
+    var ordinaryPicker = location.pathname === '/~/' && !new URLSearchParams(location.search).has('pick');
+    retired = ordinaryPicker && localStorage.getItem(originRetirementKey) === '1';
+    if (!retired) localStorage.removeItem(originRetirementKey);
+  } catch (e) {}
+
+  function writeSessionCookie() {
+    document.cookie = 'lucidos-remote-client=1; Path=/; SameSite=Strict' + (location.protocol === 'https:' ? '; Secure' : '');
+  }
+  if (retired) {
+    if (!/(?:^|;\s*)lucidos-remote-client=1(?:;|$)/.test(document.cookie)) writeSessionCookie();
+    window.lucidosRemoteClientMigrated = true;
+    return;
+  }
   function remotePath(url) {
     var parsed = new URL(url, location.origin);
     return parsed.origin === location.origin && /^\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\//.test(parsed.pathname);
@@ -33,6 +49,7 @@ window.lucidosRemoteClientReady = (async function () {
       }
     }
   }
-  document.cookie = 'lucidos-remote-client=1; Path=/; SameSite=Strict' + (location.protocol === 'https:' ? '; Secure' : '');
+  writeSessionCookie();
+  try { localStorage.setItem(originRetirementKey, '1'); } catch (e) {}
 })();
 window.lucidosRemoteClientReady.catch(function (error) { console.error('[Remote client upgrade]', error); });

@@ -48,8 +48,12 @@ const CONNECTION_DETAIL: Partial<Record<ConnectionNoticeStatus, { consequence: s
   'switching-version': RESTART_DETAIL,
 };
 
-export function isEngineUnreachable(status: ConnectionStatus): boolean {
+export function isEngineUnreachable(status: ConnectionNoticeStatus): boolean {
   return status === 'disconnected' || status === 'stopped';
+}
+
+export function isConnectionWaiting(status: ConnectionNoticeStatus): boolean {
+  return status === 'connecting' || status === 'starting' || status === 'restarting' || status === 'switching-version';
 }
 
 export function hasConnectionNotice(status: ConnectionNoticeStatus): boolean {

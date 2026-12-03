@@ -50,22 +50,52 @@ fn default_context_role() -> ContextRole {
     ContextRole::User
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextProducer {
     MainLlm,
-    ClaudeCode,
-    Codex,
-    Pi,
+    CodingAgent(crate::core::coding_agent::AgentId),
     Auxiliary,
 }
 
 impl ContextProducer {
     pub fn from_coding_agent(agent: crate::engine::thread_events::CodingAgent) -> Self {
-        match agent {
-            crate::engine::thread_events::CodingAgent::ClaudeCode => Self::ClaudeCode,
-            crate::engine::thread_events::CodingAgent::Codex => Self::Codex,
-            crate::engine::thread_events::CodingAgent::Pi => Self::Pi,
+        Self::CodingAgent(agent.agent_id())
+    }
+
+    pub fn from_agent_id(agent: crate::core::coding_agent::AgentId) -> Self {
+        Self::CodingAgent(agent)
+    }
+
+    pub fn wire_value(&self) -> String {
+        match self {
+            Self::MainLlm => "main_llm".to_string(),
+            Self::Auxiliary => "auxiliary".to_string(),
+            Self::CodingAgent(agent) => agent.as_str().replace('-', "_"),
+        }
+    }
+}
+
+impl Serialize for ContextProducer {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.wire_value())
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextProducer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "main_llm" => Ok(Self::MainLlm),
+            "auxiliary" => Ok(Self::Auxiliary),
+            other => crate::core::coding_agent::AgentId::new(other.replace('_', "-"))
+                .map(Self::CodingAgent)
+                .map_err(serde::de::Error::custom),
         }
     }
 }

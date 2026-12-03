@@ -651,8 +651,9 @@ pub(super) async fn read_models(
             format!("Failed to list models: {}", e),
         )
     })?;
-    let chat_ladder = crate::runtime::intelligence_ladder::load(
+    let chat_ladder = crate::runtime::intelligence_ladder::load_with_registry(
         &state.pool,
+        state.engine.agent_registry(),
         &state.engine.model_routes(),
         crate::runtime::intelligence_ladder::LadderSurface::Chat,
     )
@@ -905,8 +906,9 @@ pub(super) async fn delete_model(
 }
 
 async fn on_chat_ladder(state: &AppState, model: &str) -> bool {
-    crate::runtime::intelligence_ladder::load(
+    crate::runtime::intelligence_ladder::load_with_registry(
         &state.pool,
+        state.engine.agent_registry(),
         &state.engine.model_routes(),
         crate::runtime::intelligence_ladder::LadderSurface::Chat,
     )
@@ -1133,7 +1135,7 @@ pub(super) async fn set_preference(
     headers: HeaderMap,
     Json(request): Json<SetPreferenceRequest>,
 ) -> Result<Json<ApiResult>, ApiError> {
-    require_owner_for_human_only_preference(&headers, &query.key)?;
+    require_owner_for_human_only_preference(&headers, &query.key, state.engine.agent_registry())?;
     require_app_document_to_enable_terminal(&headers, &query.key, &request.value)?;
     let actor = preference_write_actor(
         &headers,
@@ -1166,7 +1168,7 @@ pub(super) async fn delete_preference(
     headers: HeaderMap,
 ) -> Result<Json<ApiResult>, ApiError> {
     let key = query.key;
-    require_owner_for_human_only_preference(&headers, &key)?;
+    require_owner_for_human_only_preference(&headers, &key, state.engine.agent_registry())?;
     let actor =
         preference_write_actor(&headers, &state.pool, &state.engine.event_bus, &key, None).await?;
     Ok(
@@ -1225,8 +1227,10 @@ fn require_app_document_to_enable_terminal(
 pub(in crate::api) fn require_owner_for_human_only_preference(
     headers: &HeaderMap,
     key: &str,
+    registry: &crate::runtime::AgentRegistry,
 ) -> Result<(), ApiError> {
-    match crate::core::prefs::internal_hint(key) {
+    let catalog = registry.merged_pref_specs();
+    match crate::core::prefs::internal_hint_in(catalog, key) {
         Some(hint) => super::actor::require_attested_owner(
             headers,
             format!("An agent cannot write the preference '{key}': {hint}."),

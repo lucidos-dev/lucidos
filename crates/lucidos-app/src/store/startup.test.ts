@@ -215,3 +215,17 @@ describe('startClient device lists', () => {
     expect(load).toBeLessThan(settingsBranch);
   });
 });
+
+describe('startClient cold-start Home gate', () => {
+  const body = handlerBody(stripComments(readFileSync(SOURCE, 'utf8')), 'export function startClient()');
+
+  it('preserves an explicit composer reload while still opening Home on crash recovery', () => {
+    const withheldAt = body.indexOf('const withheld = takeWithheldThread();');
+    const coldStartAt = body.indexOf('openHomeOnColdStart(');
+    expect(withheldAt).toBeGreaterThan(-1);
+    expect(coldStartAt).toBeGreaterThan(-1);
+    expect(withheldAt).toBeLessThan(coldStartAt);
+    expect(body).toContain('windowHadStoredFocus(');
+    expect(body).toContain('hasOwnWindowItem(FOCUSED_THREAD_KEY)');
+  });
+});

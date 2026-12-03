@@ -18,10 +18,11 @@ pub async fn attribution(
             .ok()
         })
         .map(|route| route.provider);
+    let source = || BillingEvidenceSource::new("pi-model-route");
     match resolved_provider {
         Some(crate::llm::ProviderKind::GitHubCopilot) => BillingAttribution::Known {
             provider: BillingProvider::GithubCopilot,
-            source: BillingEvidenceSource::PiModelRoute,
+            source: source(),
         },
         Some(crate::llm::ProviderKind::Anthropic) => {
             let is_subscription = crate::core::CredentialStore::get(pool, "anthropic")
@@ -35,24 +36,24 @@ pub async fn attribution(
                 } else {
                     BillingProvider::Anthropic
                 },
-                source: BillingEvidenceSource::PiModelRoute,
+                source: source(),
             }
         }
         Some(crate::llm::ProviderKind::ClaudeGateway) => BillingAttribution::Known {
             provider: BillingProvider::ClaudeGateway,
-            source: BillingEvidenceSource::PiModelRoute,
+            source: source(),
         },
         Some(crate::llm::ProviderKind::OpenAi) => BillingAttribution::Known {
             provider: BillingProvider::Openai,
-            source: BillingEvidenceSource::PiModelRoute,
+            source: source(),
         },
         Some(crate::llm::ProviderKind::ChatGptPlan) => BillingAttribution::Known {
             provider: BillingProvider::ChatgptPlan,
-            source: BillingEvidenceSource::PiModelRoute,
+            source: source(),
         },
         Some(crate::llm::ProviderKind::Vertex) | None => BillingAttribution::Known {
             provider: BillingProvider::Vertex,
-            source: BillingEvidenceSource::PiModelRoute,
+            source: source(),
         },
         Some(_) => BillingAttribution::default(),
     }

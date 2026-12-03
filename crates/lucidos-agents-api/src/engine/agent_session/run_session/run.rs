@@ -18,8 +18,8 @@ use crate::engine::agent_sign_in::{McpSignInWatch, SignInOffer};
 use crate::engine::agentic_loop::should_flush;
 use crate::engine::change_ops::{now_epoch_millis, ProposeOutcome};
 use crate::engine::chat::process::StartHookContextExt;
-use crate::engine::claude_code::control::ControlExt;
-use crate::engine::claude_code::STALE_RESUME_ERROR;
+use crate::engine::coding_agent::control::ControlExt;
+use crate::engine::coding_agent::STALE_RESUME_ERROR;
 use crate::engine::event_wait::OwnerTurn;
 use crate::engine::git_ops::{
     auto_commit_preserving_marker, branch_head_sha, default_local_branch, describe_branch_changes,
@@ -49,10 +49,11 @@ use crate::engine::agent_session::lifecycle::{
     is_definitive_session_not_found, is_resume_settle_result, is_stale_resume_signal,
     model_swap_reentry_due, require_agent_input, reset_per_turn_flags, result_auto_commits,
     should_auto_commit_on_cleanup, starts_turn_after_terminal, terminal_clears_user_hit_stop,
-    terminate_decision, turn_ended_cleanly, turn_has_terminal, watchdog_gate, CeilingTurnEnd,
-    IdleAction, IdleChangeWrite, IdleSession, ModelSwapIdle, StaleResumeInputs, TerminalKind,
-    TerminateDecision, TurnTerminal, WatchdogGate, WATCHDOG_DIAG_LOG_THRESHOLD_MS,
-    WATCHDOG_HUNG_TOOL_CEILING_MS, WATCHDOG_INACTIVITY_LIMIT_MS, WATCHDOG_TICK_INTERVAL_SECS,
+    terminate_decision, turn_end_arms_background_wait, turn_ended_cleanly, turn_has_terminal,
+    watchdog_gate, CeilingTurnEnd, IdleAction, IdleChangeWrite, IdleSession, ModelSwapIdle,
+    StaleResumeInputs, TerminalKind, TerminateDecision, TurnTerminal, WatchdogGate,
+    WATCHDOG_DIAG_LOG_THRESHOLD_MS, WATCHDOG_HUNG_TOOL_CEILING_MS, WATCHDOG_INACTIVITY_LIMIT_MS,
+    WATCHDOG_TICK_INTERVAL_SECS,
 };
 use crate::engine::agent_session::prompts::standing_instruction_section;
 use crate::engine::agent_session::resume::{resolve_run_resume, RunKind, RunResume};
@@ -126,7 +127,8 @@ async fn offer_mcp_sign_in(
     .await;
 }
 
-fn probe_claude_sign_in(
+fn probe_agent_sign_in(
+    agent: CodingAgent,
     args: Option<crate::runtime::SpawnArgs<'_>>,
     bus: crate::engine::event_bus::EventBus,
     posted: crate::engine::sign_in_contexts::PostedSignIns,
@@ -135,9 +137,7 @@ fn probe_claude_sign_in(
     meta: crate::engine::thread_events::EventMeta,
 ) {
     let Some(args) = args else { return };
-    let Some(Ok(command)) =
-        registry.auth_status_command(&crate::runtime::CodingAgent::ClaudeCode.agent_id(), &args)
-    else {
+    let Some(Ok(command)) = registry.auth_status_command(&agent.agent_id(), &args) else {
         return;
     };
     let binary_override = args.binary_override.map(str::to_owned);
@@ -163,7 +163,7 @@ fn probe_claude_sign_in(
                 },
                 thread_id,
                 SignInOffer {
-                    agent: CodingAgent::ClaudeCode,
+                    agent,
                     target: &AgentSignInTarget::ModelLogin,
                     reason: SignInReason::Requested,
                     gateway,
@@ -225,11 +225,12 @@ pub(crate) struct InputGate {
     provider_blocked: bool,
     ceiling_owed: bool,
     sign_in_refresh: bool,
+    rung_change: bool,
 }
 
 impl InputGate {
     fn receives(&self) -> bool {
-        !self.handed_off && !self.provider_blocked && !self.sign_in_refresh
+        !self.handed_off && !self.provider_blocked && !self.sign_in_refresh && !self.rung_change
     }
 
     fn forwards(&self) -> bool {
@@ -368,7 +369,7 @@ fn unregistered_lucidos_root(
 #[derive(Debug)]
 pub(crate) struct ReportedUsage {
     billing: BillingAttribution,
-    restored: Option<crate::runtime::agent_runtime::CodexUsageSnapshot>,
+    restored: Option<crate::runtime::agent_runtime::AgentUsageSnapshot>,
     input_tokens: u32,
     output_tokens: u32,
     cache_read_tokens: u32,
@@ -381,14 +382,14 @@ pub(crate) struct ReportedUsage {
 }
 
 impl ReportedUsage {
-    fn unscoped(snapshot: crate::runtime::agent_runtime::CodexUsageSnapshot) -> Self {
+    fn unscoped(snapshot: crate::runtime::agent_runtime::AgentUsageSnapshot) -> Self {
         Self {
             restored: None,
             ..Self::restored(snapshot)
         }
     }
 
-    fn restored(snapshot: crate::runtime::agent_runtime::CodexUsageSnapshot) -> Self {
+    fn restored(snapshot: crate::runtime::agent_runtime::AgentUsageSnapshot) -> Self {
         Self {
             billing: BillingAttribution::default(),
             input_tokens: snapshot.input_tokens,
@@ -405,8 +406,8 @@ impl ReportedUsage {
     }
 }
 
-/// INVARIANT: Bound the stop-time usage drain. Claude Code flushes ahead of group teardown;
-/// Codex can still send a usage notification already being mapped at the stop.
+/// INVARIANT: Bound the stop-time usage drain. An agent can still emit a usage
+/// notification already being mapped as the stop arrives.
 const USAGE_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn usage_flushed_at_stop(
@@ -476,10 +477,14 @@ pub(crate) struct CallModels {
 }
 
 impl CallModels {
-    fn of(session_model: Option<&str>, reported_model: Option<&str>) -> Self {
+    fn of_with_reconcile(
+        session_model: Option<&str>,
+        reported_model: Option<&str>,
+        reconcile: impl FnOnce(Option<&str>, &str) -> String,
+    ) -> Self {
         let reported_model = reported_model.filter(|m| !m.is_empty());
         let with_session_window = |reported: &str| {
-            let reconciled = crate::runtime::reconcile_cc_model(session_model, reported);
+            let reconciled = reconcile(session_model, reported);
             match reconciled.ends_with("[1m]") {
                 true => format!("{reported}[1m]"),
                 false => reported.to_string(),
@@ -492,6 +497,17 @@ impl CallModels {
                 .unwrap_or_default(),
             served_model: reported_model.map(String::from),
         }
+    }
+
+    fn for_agent(
+        registry: &crate::runtime::AgentRegistry,
+        agent_id: &crate::runtime::AgentId,
+        session_model: Option<&str>,
+        reported_model: Option<&str>,
+    ) -> Self {
+        Self::of_with_reconcile(session_model, reported_model, |orig, rep| {
+            registry.reconcile_model_id(agent_id, orig, rep)
+        })
     }
 }
 
@@ -547,6 +563,64 @@ fn coding_agent_capture(
 
 #[easy_ext::ext(RunAgentSessionExt)]
 pub(crate) impl LucidosEngine {
+    async fn settle_unavailable_review_start(
+        &self,
+        thread_id: Uuid,
+        meta: &crate::engine::thread_events::EventMeta,
+        is_external_repo: bool,
+        coding_agent: CodingAgent,
+        outcome: crate::engine::review_verdict::VerdictOutcome,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        use crate::engine::thread_events::ThreadEvent;
+        let response = crate::engine::review_verdict::format_verdict_report(
+            coding_agent.display_name(),
+            &outcome,
+        );
+        let emitted = self
+            .event_bus
+            .emit_atomically(
+                thread_id,
+                vec![
+                    (
+                        ThreadEvent::CodingAgentTextStreamed {
+                            text: response.clone(),
+                            coding_agent,
+                            parent_tool_use_id: None,
+                            progress_note: false,
+                        },
+                        meta.clone(),
+                    ),
+                    (
+                        Self::make_terminal_event(
+                            TerminalKind::Generated,
+                            response.clone(),
+                            None,
+                            None,
+                        ),
+                        meta.clone(),
+                    ),
+                    (
+                        ThreadEvent::CodingAgentIdled {
+                            has_changes: false,
+                            is_external_repo,
+                            requires_restart: false,
+                            cc_session_id: None,
+                            coding_agent,
+                            reason: None,
+                            worktree_path: None,
+                            worktree_head_sha: None,
+                            bg_bash_pending: false,
+                            turn_end: None,
+                        },
+                        meta.clone(),
+                    ),
+                ],
+            )
+            .await?;
+        emitted.ok_or("Review refusal events were suppressed")?;
+        Ok(response)
+    }
+
     async fn observe_coding_agent_billing(
         &self,
         thread_id: Uuid,
@@ -610,9 +684,10 @@ pub(crate) impl LucidosEngine {
                 reasoning_effort.as_deref(),
             );
         }
-        let context_window =
-            crate::runtime::coding_agent_context_window(coding_agent, &models.model)
-                .unwrap_or_else(|| self.context_window_for(&models.model, None));
+        let context_window = self
+            .agent_registry()
+            .context_window(&coding_agent.agent_id(), &models.model)
+            .unwrap_or_else(|| self.context_window_for(&models.model, None));
         let mut capture = coding_agent_capture(
             coding_agent,
             models,
@@ -683,6 +758,9 @@ pub(crate) impl LucidosEngine {
         input_gate.sign_in_refresh |= sessions
             .get(&thread_id)
             .is_some_and(|s| s.respawn_after_sign_in);
+        input_gate.rung_change = sessions
+            .get(&thread_id)
+            .is_some_and(|s| s.respawn_for_rung_change);
         let leaves_queue_to_next_session = !input_gate.forwards();
         let redirect_pending = sessions
             .get_mut(&thread_id)
@@ -746,7 +824,12 @@ pub(crate) impl LucidosEngine {
                 token,
                 meta,
                 coding_agent,
-                CallModels::of(session_model, model.as_deref()),
+                CallModels::for_agent(
+                    self.agent_registry(),
+                    &coding_agent.agent_id(),
+                    session_model,
+                    model.as_deref(),
+                ),
                 reported,
                 spawn_effort,
                 launch_id,
@@ -890,24 +973,80 @@ pub(crate) impl LucidosEngine {
         if claim.entry.agent_cancel.is_cancelled() {
             claim.entry.agent_cancel = tokio_util::sync::CancellationToken::new();
         }
-        let (model, effort) = self
-            .coding_agent_rung(
-                thread_id,
-                claim.entry.coding_agent,
-                cc_model,
-                cc_reasoning_effort,
-            )
-            .await;
         let records_rung = !self.event_bus.in_keep_alive_turn(thread_id);
         let (cc_model, pinned_effort) = {
-            let mut sessions = self.agent_sessions.lock().await;
-            let session = sessions
-                .get_mut(&thread_id)
-                .filter(|s| s.msg_tx.same_channel(&claim.entry.msg_tx));
-            if let Some(session) = session {
-                session.agent_cancel = claim.entry.agent_cancel.clone();
-                session.current_model = model.clone();
-                session.current_reasoning_effort = effort.clone();
+            let _turn_start = self.turn_start_gate.hold(thread_id).await;
+            let origin_id_str = origin_id.to_string();
+            let existing_snapshot = if records_rung {
+                Some(self.cc_settings_snapshot(thread_id).await)
+            } else {
+                None
+            };
+            let already_anchored = existing_snapshot
+                .as_ref()
+                .is_some_and(|s| s.latest_request_event_id.as_deref() == Some(&origin_id_str));
+            let ((model, effort), respawn_for_rung_change) = if already_anchored {
+                let snapshot = existing_snapshot.expect("checked above");
+                let applied = snapshot.applied.clone();
+                let options = self
+                    .agent_registry()
+                    .model_options(&claim.entry.coding_agent.agent_id());
+                let respawn = snapshot
+                    .pending_against_options(&applied, &options)
+                    .is_some();
+                (applied, respawn)
+            } else {
+                let pair = self
+                    .coding_agent_rung(
+                        thread_id,
+                        claim.entry.coding_agent,
+                        cc_model,
+                        cc_reasoning_effort,
+                    )
+                    .await;
+                (pair, false)
+            };
+            {
+                let mut sessions = self.agent_sessions.lock().await;
+                let session = sessions
+                    .get_mut(&thread_id)
+                    .filter(|s| s.msg_tx.same_channel(&claim.entry.msg_tx));
+                if let Some(session) = session {
+                    session.agent_cancel = claim.entry.agent_cancel.clone();
+                    session.current_model = model.clone();
+                    session.current_reasoning_effort = effort.clone();
+                    session.respawn_for_rung_change = respawn_for_rung_change;
+                }
+            }
+            if records_rung && !already_anchored {
+                let start_meta = crate::engine::thread_events::EventMeta {
+                    request_event_id: Some(origin_id),
+                    channel: Some(EventChannel::CODING_AGENT),
+                    ..crate::engine::thread_events::EventMeta::NONE
+                };
+                if let Err(e) = self
+                    .event_bus
+                    .emit(crate::engine::event_bus::BusEvent::Thread {
+                        thread_id,
+                        event:
+                            crate::engine::thread_events::ThreadEvent::CodingAgentSettingsChanged {
+                                model: model.clone(),
+                                reasoning_effort: effort.clone(),
+                                coding_agent: claim.entry.coding_agent,
+                                cc_session_id: None,
+                                claude_config_dir: None,
+                                claude_config_dir_explicit: None,
+                            },
+                        meta: start_meta,
+                    })
+                    .await
+                {
+                    log_legacy!(
+                        "[AgentSession] Failed to persist startup CodingAgentSettingsChanged for {}: {}",
+                        thread_id,
+                        e
+                    );
+                }
             }
             (model, effort)
         };
@@ -966,7 +1105,7 @@ pub(crate) impl LucidosEngine {
 
         let mut meta = crate::engine::thread_events::EventMeta {
             request_event_id: Some(origin_id),
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CODING_AGENT),
             ..crate::engine::thread_events::EventMeta::NONE
         };
 
@@ -1102,6 +1241,7 @@ pub(crate) impl LucidosEngine {
             branch_gone,
             worktree_created,
             branch_created,
+            review_range,
         } = self
             .resolve_run_worktree_context(
                 recovery_worktree,
@@ -1255,20 +1395,15 @@ pub(crate) impl LucidosEngine {
             default_claude_config_dir(),
         );
         let effective_pin = injected_pin.clone().or_else(|| live_account.clone());
-        let cc_defaults =
-            agent_caps
-                .supports_account_pin
-                .then(|| crate::runtime::CcSettingsScope {
-                    env: &user_env_vars,
-                    inherited: crate::core::inherited_env_var,
-                    config_dir: effective_pin
-                        .as_ref()
-                        .map(|pin| std::path::Path::new(pin.dir())),
-                    project_dir: &cwd,
-                });
-        let cc_reasoning_effort =
-            pinned_effort.or_else(|| cc_defaults.as_ref().and_then(|s| s.default_effort()));
-        let cc_default_model = cc_defaults.as_ref().and_then(|s| s.default_model());
+        let (cc_default_model, default_effort) = self.agent_registry().resolve_session_defaults(
+            &agent_id,
+            &user_env_vars,
+            effective_pin
+                .as_ref()
+                .map(|pin| std::path::Path::new(pin.dir())),
+            &cwd,
+        );
+        let cc_reasoning_effort = pinned_effort.clone().or(default_effort);
         let binary_override =
             crate::engine::agent_sign_in::configured_binary_override(self, coding_agent).await;
         let notes = self
@@ -1317,8 +1452,49 @@ pub(crate) impl LucidosEngine {
         let sandbox =
             crate::runtime::agent_sandbox::Sandbox::resolve(self.pool(), self.workspace_path())
                 .await;
+        let is_review = review_range.is_some();
+        struct ReviewSnapshotGuard {
+            repo_root: std::path::PathBuf,
+            snapshot_path: std::path::PathBuf,
+        }
+        impl Drop for ReviewSnapshotGuard {
+            fn drop(&mut self) {
+                let repo_root = self.repo_root.clone();
+                let snapshot_path = self.snapshot_path.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        crate::engine::review_snapshot::remove_review_snapshot(
+                            &repo_root,
+                            &snapshot_path,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+        let _review_snapshot_guard = if is_review {
+            worktree_path.as_ref().map(|snap| ReviewSnapshotGuard {
+                repo_root: repo_root.clone(),
+                snapshot_path: snap.clone(),
+            })
+        } else {
+            None
+        };
         let sandbox_mode = sandbox.as_ref().ok().map(|sandbox| sandbox.mode());
         let execution_sandbox = sandbox.as_ref().ok().cloned();
+        let review_driver = if is_review {
+            self.agent_registry().get(&agent_id)
+        } else {
+            None
+        };
+        let review_openai_api_key =
+            if review_driver.is_some_and(|driver| driver.needs_review_openai_api_key()) {
+                crate::llm::provider_credentials::openai_api_key(&self.pool)
+                    .await
+                    .map(|(key, _)| key)
+            } else {
+                None
+            };
         let mut auth_status = None;
         let mut sign_in_context = None;
         let spawned = match sandbox {
@@ -1336,7 +1512,7 @@ pub(crate) impl LucidosEngine {
                     thread_id,
                     spawning_event_id,
                     repo_name: repo_name.as_deref(),
-                    interactive: interactive_session && !integrated,
+                    interactive: interactive_session && !integrated && !is_review,
                     build_slot_class,
                     user_env_vars: &user_env_vars,
                     binary_override: binary_override.as_deref(),
@@ -1351,6 +1527,8 @@ pub(crate) impl LucidosEngine {
                         self.teardown_handover.clone(),
                     ),
                     sandbox,
+                    read_only_review: is_review,
+                    review_openai_api_key: review_openai_api_key.as_deref(),
                 };
                 if agent_caps.supports_account_pin {
                     auth_status = Some(args.clone());
@@ -1379,6 +1557,35 @@ pub(crate) impl LucidosEngine {
                     branch_created,
                 )
                 .await;
+                if let Some(outcome) = is_review
+                    .then(|| {
+                        crate::engine::agent_session::start_failure::unavailable_review(e.as_ref())
+                    })
+                    .flatten()
+                {
+                    if startup_cancel.is_cancelled() {
+                        return Ok(self.settle_canceled_startup(claim, request_id, &meta).await);
+                    }
+                    let response = self
+                        .settle_unavailable_review_start(
+                            thread_id,
+                            &meta,
+                            is_external_repo,
+                            coding_agent,
+                            outcome,
+                        )
+                        .await?;
+                    return Ok(ProcessResult {
+                        response,
+                        steps: vec![],
+                        images: vec![],
+                        request_id,
+                        thread_id,
+                        proposed_change: false,
+                        auto_apply: false,
+                        orphaned_injections: vec![],
+                    });
+                }
                 return Err(crate::engine::agent_session::start_failure::spawn_failed(e));
             }
         };
@@ -1444,7 +1651,8 @@ pub(crate) impl LucidosEngine {
             )
             .await;
             let death = drain_startup_death(&mut events_rx);
-            probe_claude_sign_in(
+            probe_agent_sign_in(
+                coding_agent,
                 auth_status.take(),
                 self.event_bus.clone(),
                 self.sign_in_contexts.posted(),
@@ -1610,6 +1818,7 @@ pub(crate) impl LucidosEngine {
                     app_id: app_spawn_id.clone(),
                     coding_agent,
                     integrated,
+                    review: review_range.clone(),
                     auto_compact_window: auto_compact.and_then(|s| s.window),
                     auto_compact_arm: auto_compact.map(|s| s.arm),
                     continuity,
@@ -1637,7 +1846,10 @@ pub(crate) impl LucidosEngine {
         )
         .await;
 
-        if records_rung && (normalized_model.is_some() || cc_reasoning_effort.is_some()) {
+        if records_rung
+            && (normalized_model != cc_model || cc_reasoning_effort != pinned_effort)
+            && (normalized_model.is_some() || cc_reasoning_effort.is_some())
+        {
             if let Err(e) = self
                 .event_bus
                 .emit(crate::engine::event_bus::BusEvent::Thread {
@@ -1720,7 +1932,7 @@ pub(crate) impl LucidosEngine {
 
         'event_loop: loop {
             if is_waiting
-                && input_gate.sign_in_refresh
+                && (input_gate.sign_in_refresh || input_gate.rung_change)
                 && inputs.owed() == 0
                 && !agent_cancel.is_cancelled()
             {
@@ -1756,7 +1968,7 @@ pub(crate) impl LucidosEngine {
                     if let AgentEvent::UsageRestored { snapshot } = ev {
                         self.record_coding_agent_usage(
                             thread_id, &external_terminal_emitted, &meta, coding_agent,
-                            CallModels::of(normalized_model.as_deref(), None),
+                            CallModels::for_agent(self.agent_registry(), &agent_id, normalized_model.as_deref(), None),
                             ReportedUsage::restored(snapshot), None, billing_launch_id,
                         ).await;
                         continue;
@@ -1765,7 +1977,7 @@ pub(crate) impl LucidosEngine {
                         api_calls_seen = api_calls_seen.saturating_add(1);
                         self.record_coding_agent_usage(
                             thread_id, &external_terminal_emitted, &meta, coding_agent,
-                            CallModels::of(normalized_model.as_deref(), None),
+                            CallModels::for_agent(self.agent_registry(), &agent_id, normalized_model.as_deref(), None),
                             ReportedUsage::unscoped(snapshot), None, billing_launch_id,
                         ).await;
                         continue;
@@ -1794,7 +2006,8 @@ pub(crate) impl LucidosEngine {
                     if let AgentEvent::Exited { exit } = ev {
                         exit_facts = exit;
                         if init_session_id.is_none() && !agent_cancel.is_cancelled() {
-                            probe_claude_sign_in(
+                            probe_agent_sign_in(
+                                coding_agent,
                                 auth_status.take(),
                                 self.event_bus.clone(),
                                 self.sign_in_contexts.posted(),
@@ -2265,7 +2478,12 @@ pub(crate) impl LucidosEngine {
                                 &external_terminal_emitted,
                                 &meta,
                                 coding_agent,
-                                CallModels::of(normalized_model.as_deref(), cc_msg_model.as_deref()),
+                                CallModels::for_agent(
+                                    self.agent_registry(),
+                                    &agent_id,
+                                    normalized_model.as_deref(),
+                                    cc_msg_model.as_deref(),
+                                ),
                                 ReportedUsage {
                                     billing: billing_attribution.clone(),
                                     restored: None,
@@ -2461,7 +2679,8 @@ pub(crate) impl LucidosEngine {
                                             buffered_text_empty && result_text_empty && !ended_on_quiet_answer,
                                         );
                                         if matches!(terminal_kind, TerminalKind::Failed { .. }) {
-                                            probe_claude_sign_in(
+                                            probe_agent_sign_in(
+                                                coding_agent,
                                                 auth_status.take(),
                                                 self.event_bus.clone(),
                                                 self.sign_in_contexts.posted(),
@@ -2470,11 +2689,47 @@ pub(crate) impl LucidosEngine {
                                                 meta.clone(),
                                             );
                                         }
-                                        let terminal_text = QuietPick::terminal_text(
+                                        let mut terminal_text = QuietPick::terminal_text(
                                             quiet_pick,
                                             &text,
                                             matches!(terminal_kind, TerminalKind::Generated),
                                         );
+                                        if let (Some(ref range), true) = (
+                                            &review_range,
+                                            matches!(terminal_kind, TerminalKind::Generated),
+                                        ) {
+                                            let raw_output = if terminal_text.trim().is_empty() {
+                                                claude_text_buf.as_str().to_string()
+                                            } else {
+                                                terminal_text.clone()
+                                            };
+                                            let expected =
+                                                crate::engine::review_verdict::expected_changed_files(
+                                                    &repo_root,
+                                                    &range.base_sha,
+                                                    &range.head_sha,
+                                                )
+                                                .await;
+                                            let outcome = match expected {
+                                                Ok(files) => {
+                                                    crate::engine::review_verdict::verify_review_verdict(
+                                                        &raw_output,
+                                                        &files,
+                                                    )
+                                                }
+                                                Err(e) => {
+                                                    crate::engine::review_verdict::VerdictOutcome::NoVerdict {
+                                                        cause: format!("could not list diff files: {e}"),
+                                                        reviewer_said: None,
+                                                    }
+                                                }
+                                            };
+                                            terminal_text =
+                                                crate::engine::review_verdict::format_verdict_report(
+                                                    coding_agent.display_name(),
+                                                    &outcome,
+                                                );
+                                        }
                                         last_terminal_kind = Some(terminal_kind.clone());
                                         self.hold_completion_if_api_error_resume(
                                             thread_id,
@@ -2519,11 +2774,13 @@ pub(crate) impl LucidosEngine {
                                         claude_thought_buf.clear();
                                         last_thought_persisted_len = 0;
                                         let keep_alive_turn = self.event_bus.in_keep_alive_turn(thread_id);
-                                        let commits = !keep_alive_turn && last_terminal_kind.as_ref().is_some_and(result_auto_commits);
+                                        let commits = !is_review && !keep_alive_turn && last_terminal_kind.as_ref().is_some_and(result_auto_commits);
                                         if let Some(wt) = worktree_path.as_ref().filter(|_| commits) {
                                             auto_commit_preserving_marker(&self.pool, wt, &repo_root, &branch_name, "Coding agent changes (auto-committed)").await;
                                         }
-                                        let (wt_has_changes, wt_requires_restart, changed_files) = if is_resolution_session {
+                                        let (wt_has_changes, wt_requires_restart, changed_files) = if is_review {
+                                            (false, false, None)
+                                        } else if is_resolution_session {
                                             (true, false, None)
                                         } else {
                                             let state = resolve_idle_change_state(IdleChangeStateInput {
@@ -2558,7 +2815,8 @@ pub(crate) impl LucidosEngine {
                                         if !is_shutdown && (ceiling_read.is_some() || ceiling_end == CeilingTurnEnd::Brief) {
                                             self.settle_owed_ceiling_handoff(thread_id).await;
                                         }
-                                        if ended_cleanly {
+                                        let arms_background_wait = turn_end_arms_background_wait(&last_terminal_kind, conflict_change_id.is_some(), keep_alive_turn || ceiling_turn);
+                                        if !is_resolution_session && arms_background_wait {
                                             self.arm_wait_for_running_background_tasks(thread_id, OwnerTurn::Ended).await;
                                         }
                                         let holds_live_wait = !self.live_waits.for_thread(thread_id).await.is_empty();
@@ -2572,7 +2830,7 @@ pub(crate) impl LucidosEngine {
                                             },
                                             &last_terminal_kind,
                                         )
-                                        .filter(|_| !keep_alive_turn);
+                                        .filter(|_| !keep_alive_turn && !is_review);
                                         let reentry_head = if idle_write == Some(IdleChangeWrite::Complete) {
                                             branch_head_sha(&repo_root, &branch_name).await
                                         } else {
@@ -2625,7 +2883,7 @@ pub(crate) impl LucidosEngine {
                                                         description: &description,
                                                         files: changed_files,
                                                         requires_restart,
-                                                        channel: EventChannel::ClaudeCode,
+                                                        channel: EventChannel::CODING_AGENT,
                                                         hardened,
                                                         origin: None,
                                                     }, write.finished(), proposal_reentry).await {
@@ -2667,7 +2925,7 @@ pub(crate) impl LucidosEngine {
                                             && crate::engine::approved_plan::approved_this_turn_and_idle(self.pool(), thread_id).await;
 
                                         if emit_idle {
-                                            if ended_cleanly {
+                                            if ended_cleanly && !is_review {
                                                 self.gate_coding_agent_turn_end(thread_id, wt_has_changes, session_start).await;
                                             }
                                             self.emit_coding_agent_idled(
@@ -2688,6 +2946,9 @@ pub(crate) impl LucidosEngine {
                                             if keep_alive_turn {
                                                 self.event_bus.mark_keep_alive_turn(thread_id, false).await;
                                             }
+                                        }
+                                        if is_resolution_session && arms_background_wait {
+                                            self.arm_wait_for_running_background_tasks(thread_id, OwnerTurn::Ended).await;
                                         }
                                         withheld_api_error =
                                             self.event_bus.auto_resume_holds().release(thread_id);
@@ -2821,6 +3082,7 @@ pub(crate) impl LucidosEngine {
                             let pending = self.pending_agent_permission.clone();
                             let workspace_path = self.workspace_path.clone();
                             let session_worktree = worktree_path.clone();
+                            let agent_registry = self.agent_registry().clone();
                             let engine = self.try_clone_arc();
                             let tools = tools_in_flight.clone();
                             tokio::spawn(async move {
@@ -2828,12 +3090,15 @@ pub(crate) impl LucidosEngine {
                                 let mut respond = req.respond;
                                 tokio::select! {
                                     outcome = crate::engine::agent_permission::prompt_coding_agent_permission(
-                                        &pool,
-                                        &bus,
-                                        &pending,
-                                        &workspace_path,
-                                        session_worktree.as_deref(),
-                                        engine.as_ref(),
+                                        crate::engine::agent_permission::PermissionPromptContext {
+                                            pool: &pool,
+                                            event_bus: &bus,
+                                            pending: &pending,
+                                            workspace_path: &workspace_path,
+                                            worktree_path: session_worktree.as_deref(),
+                                            registry: &agent_registry,
+                                            engine: engine.as_ref(),
+                                        },
                                         crate::engine::agent_permission::CodingAgentPermissionInput {
                                             thread_id,
                                             tool_use_id: req.id,
@@ -2867,11 +3132,18 @@ pub(crate) impl LucidosEngine {
                         continue 'event_loop;
                     }
                     {
-                        // Serialize prompt admission with the successful login's session mark.
+                        // Serialize prompt admission with the successful login's session mark
+                        // and any in-flight rung pick holding `turn_start_gate`.
                         // Anything already admitted remains with the input ledger until settled.
+                        let _turn_start = self.turn_start_gate.hold(thread_id).await;
                         let sessions = self.agent_sessions.lock().await;
                         if sessions.get(&thread_id).is_some_and(|s| s.respawn_after_sign_in) {
                             input_gate.sign_in_refresh = true;
+                            requeue_at_head(&msg_tx, msg_rx, user_input);
+                            continue 'event_loop;
+                        }
+                        if sessions.get(&thread_id).is_some_and(|s| s.respawn_for_rung_change) {
+                            input_gate.rung_change = true;
                             requeue_at_head(&msg_tx, msg_rx, user_input);
                             continue 'event_loop;
                         }
@@ -3977,6 +4249,77 @@ mod unregistered_lucidos_root_tests {
 mod startup_failure_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn unavailable_codex_review_settles_and_reports_its_reason_to_the_parent() {
+        use crate::engine::event_bus_test_support::spawn_parent_child_with_mode;
+        use crate::engine::thread_events::{EventMeta, WakeMode};
+        use crate::runtime::agent_sandbox::ExactWriteScopeUnavailable;
+        use crate::test_support::{
+            boot_mock_engine, in_engine_child, setup_test_db, teardown_test_db,
+        };
+
+        let name = concat!(
+            module_path!(),
+            "::unavailable_codex_review_settles_and_reports_its_reason_to_the_parent"
+        );
+        if !in_engine_child(name.split_once("::").unwrap().1).await {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let (parent, child) = spawn_parent_child_with_mode(
+            &engine.event_bus,
+            EventChannel::CODING_AGENT,
+            Some(WakeMode::WakeWhenAllDone),
+        )
+        .await;
+        let reason = ExactWriteScopeUnavailable::MountNamespaceUnavailable;
+        let refusal = std::io::Error::other(reason);
+        let outcome = crate::engine::agent_session::start_failure::unavailable_review(&refusal)
+            .expect("typed review refusal");
+        let text = engine
+            .settle_unavailable_review_start(
+                child,
+                &EventMeta::NONE,
+                false,
+                CodingAgent::Codex,
+                outcome,
+            )
+            .await
+            .unwrap();
+
+        let terminal_events: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT event_type, payload FROM events WHERE thread_id = $1 \
+             AND event_type IN ('ResponseFailed', 'ResponseGenerated', 'CodingAgentIdled', 'CodingAgentTextStreamed') \
+             ORDER BY sequence",
+        )
+        .bind(child)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(terminal_events.len(), 3, "{terminal_events:?}");
+        assert_eq!(terminal_events[0].0, "CodingAgentTextStreamed");
+        assert_eq!(terminal_events[0].1["text"], text);
+        assert_eq!(terminal_events[1].0, "ResponseGenerated");
+        assert_eq!(terminal_events[1].1["text"], text);
+        assert_eq!(terminal_events[2].0, "CodingAgentIdled");
+
+        let summary: String = sqlx::query_scalar(
+            "SELECT payload->>'summary' FROM events WHERE thread_id = $1 \
+             AND event_type = 'ChildThreadCompleted'",
+        )
+        .bind(parent)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            summary.contains("Codex review unavailable on this host"),
+            "{summary}"
+        );
+        assert!(summary.contains(&reason.to_string()), "{summary}");
+        teardown_test_db(&db).await;
+    }
+
     const GATEWAY_MESSAGE: &str = "Couldn't load settings from Cloud gateway \
 https://claude-gateway.example.com. Check your network connection, or sign in again with /login.";
 
@@ -4169,9 +4512,9 @@ mod usage_flushed_at_stop_tests {
 
     #[tokio::test]
     async fn codex_snapshots_at_stop_keep_order_counts_and_current_billing() {
-        use crate::runtime::agent_runtime::CodexUsageSnapshot;
+        use crate::runtime::agent_runtime::AgentUsageSnapshot;
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let snapshot = CodexUsageSnapshot {
+        let snapshot = AgentUsageSnapshot {
             session_id: "resumed".into(),
             turn_id: Some("old".into()),
             input_tokens: 2,
@@ -4185,13 +4528,10 @@ mod usage_flushed_at_stop_tests {
         .unwrap();
         tx.send(usage(100)).unwrap();
         tx.send(AgentEvent::UsageUnscoped { snapshot }).unwrap();
-        let mut billing = super::BillingAttribution::codex_account(
-            Some("openai"),
-            &serde_json::json!({
-                "requiresOpenaiAuth": true, "account": {"type": "apiKey"}
-            }),
-        )
-        .codex_endpoint_checked(true);
+        let mut billing = super::BillingAttribution::known(
+            crate::runtime::billing_provider::BillingProvider::Openai,
+            crate::runtime::billing_provider::BillingEvidenceSource::new("codex-account"),
+        );
         let original = billing.clone();
         drop(tx);
         let flushed =
@@ -4231,9 +4571,10 @@ mod usage_flushed_at_stop_tests {
     #[tokio::test]
     async fn queued_billing_evidence_is_kept_for_a_cut_off_call() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let gateway = super::BillingAttribution::claude_initialize(&serde_json::json!({
-            "account": {"apiProvider": "gateway"}
-        }));
+        let gateway = super::BillingAttribution::known(
+            crate::runtime::billing_provider::BillingProvider::ClaudeGateway,
+            crate::runtime::billing_provider::BillingEvidenceSource::new("claude-initialize"),
+        );
         tx.send(AgentEvent::BillingObserved {
             attribution: gateway.clone(),
         })
@@ -4372,6 +4713,15 @@ mod usage_flushed_at_stop_tests {
         .await;
 
         assert!(flushed.is_empty());
+    }
+}
+
+#[cfg(test)]
+impl CallModels {
+    fn of(session_model: Option<&str>, reported_model: Option<&str>) -> Self {
+        let registry = lucidos_engine::test_support::test_coding_agent_registry();
+        let cc = crate::runtime::CodingAgent::ClaudeCode.agent_id();
+        Self::for_agent(&registry, &cc, session_model, reported_model)
     }
 }
 
@@ -4524,7 +4874,7 @@ mod coding_agent_capture_tests {
     async fn context_ceiling_capture_recording_ignores_restored_and_child_usage() {
         use crate::engine::context_ceiling::past_ceiling;
         use crate::engine::thread_events::EventMeta;
-        use crate::runtime::agent_runtime::CodexUsageSnapshot;
+        use crate::runtime::agent_runtime::AgentUsageSnapshot;
         use crate::test_support::{
             boot_mock_engine, in_engine_child, setup_test_db, start_cc_session, teardown_test_db,
         };
@@ -4550,7 +4900,7 @@ mod coding_agent_capture_tests {
             (301_000, false, false),
             (654_000, false, false),
         ] {
-            let mut usage = ReportedUsage::unscoped(CodexUsageSnapshot {
+            let mut usage = ReportedUsage::unscoped(AgentUsageSnapshot {
                 session_id: "test-session".into(),
                 turn_id: Some("turn".into()),
                 input_tokens: tokens,
@@ -4559,7 +4909,7 @@ mod coding_agent_capture_tests {
                 cache_creation_tokens: 0,
             });
             if restored {
-                usage.restored = Some(CodexUsageSnapshot {
+                usage.restored = Some(AgentUsageSnapshot {
                     session_id: "test-session".into(),
                     turn_id: Some("old-turn".into()),
                     input_tokens: tokens,
@@ -4599,7 +4949,7 @@ mod coding_agent_capture_tests {
     async fn codex_resume_recording_preserves_snapshots_without_pinning_new_billing() {
         use crate::engine::event_bus::BusEvent;
         use crate::engine::thread_events::{EventMeta, ThreadEvent};
-        use crate::runtime::agent_runtime::CodexUsageSnapshot;
+        use crate::runtime::agent_runtime::AgentUsageSnapshot;
         use crate::runtime::billing_provider::{
             BillingAttribution, BillingEvidenceSource, BillingProvider,
         };
@@ -4622,7 +4972,7 @@ mod coding_agent_capture_tests {
         let launch = Uuid::new_v4();
         let live_billing = BillingAttribution::Known {
             provider: BillingProvider::ChatgptPlan,
-            source: BillingEvidenceSource::CodexAccount,
+            source: BillingEvidenceSource::new("codex-account"),
         };
         let settings = || ThreadEvent::CodingAgentSettingsChanged {
             model: None,
@@ -4645,7 +4995,7 @@ mod coding_agent_capture_tests {
         let mut original = reported();
         original.billing = BillingAttribution::Known {
             provider: BillingProvider::Openai,
-            source: BillingEvidenceSource::CodexAccount,
+            source: BillingEvidenceSource::new("codex-account"),
         };
         let original = coding_agent_capture(
             CodingAgent::Codex,
@@ -4682,7 +5032,7 @@ mod coding_agent_capture_tests {
                 &EventMeta::NONE,
             )
             .await;
-        let snapshot = CodexUsageSnapshot {
+        let snapshot = AgentUsageSnapshot {
             session_id: "codex-session".into(),
             turn_id: Some("old-turn".into()),
             input_tokens: 2,
@@ -4872,9 +5222,10 @@ mod coding_agent_capture_tests {
         start_cc_session(&bus, thread, "test/keep-alive-billing", None).await;
         let _held = bus.begin_keep_alive_turn(thread).await;
         for billing in [
-            BillingAttribution::claude_initialize(&serde_json::json!({
-                "account": {"apiProvider": "gateway"}
-            })),
+            BillingAttribution::known(
+                crate::runtime::billing_provider::BillingProvider::ClaudeGateway,
+                crate::runtime::billing_provider::BillingEvidenceSource::new("claude-initialize"),
+            ),
             BillingAttribution::default(),
         ] {
             let expected = billing.provider_id();
@@ -4922,9 +5273,10 @@ mod coding_agent_capture_tests {
     fn provider_is_independent_of_producer_and_model() {
         for agent in CodingAgent::ALL {
             let mut usage = reported();
-            usage.billing = super::BillingAttribution::claude_initialize(&serde_json::json!({
-                "account": {"apiProvider": "gateway"}
-            }));
+            usage.billing = super::BillingAttribution::known(
+                crate::runtime::billing_provider::BillingProvider::ClaudeGateway,
+                crate::runtime::billing_provider::BillingEvidenceSource::new("claude-initialize"),
+            );
             let event = coding_agent_capture(
                 agent,
                 CallModels::of(Some("test-model"), None),
@@ -5136,6 +5488,23 @@ mod loop_rule_tests {
     fn sign_in_refresh_leaves_queued_input_for_resume_but_waits_for_admitted_input() {
         let gate = InputGate {
             sign_in_refresh: true,
+            ..InputGate::default()
+        };
+        assert!(!gate.receives());
+        assert_eq!(
+            terminate_decision(2, 0, true, !gate.forwards()),
+            TerminateDecision::Terminate,
+        );
+        assert!(matches!(
+            terminate_decision(2, 1, true, !gate.forwards()),
+            TerminateDecision::KeepAliveForFollowup { unread: 1, .. },
+        ));
+    }
+
+    #[test]
+    fn rung_change_leaves_queued_input_for_resume_but_waits_for_admitted_input() {
+        let gate = InputGate {
+            rung_change: true,
             ..InputGate::default()
         };
         assert!(!gate.receives());

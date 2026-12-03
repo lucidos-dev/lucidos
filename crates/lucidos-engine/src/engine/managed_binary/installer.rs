@@ -214,10 +214,10 @@ pub struct Binary {
 }
 
 impl From<InstalledBinary> for Binary {
-    fn from(pi: InstalledBinary) -> Self {
+    fn from(installed: InstalledBinary) -> Self {
         Self {
-            path: pi.binary,
-            version: Some(pi.version),
+            path: installed.binary,
+            version: Some(installed.version),
         }
     }
 }

@@ -13,12 +13,15 @@ import { resolveCodingAgent } from '../../store/composeSelections';
 import { effectiveCodingAgentBackend } from './promptToggleMode';
 import type { ThreadState } from '../../store/thread-events';
 
-export function ThreadHarnessBadge({ threadId }: { threadId: string }) {
+export function ThreadHarnessBadge({ threadId, ariaHidden }: {
+  threadId: string;
+  ariaHidden?: boolean;
+}) {
   const thread = threadMap.value.get(threadId);
   if (!thread) return null;
   const agent = effectiveCodingAgentBackend(thread, resolveCodingAgent(threadId));
   if (!agent) return null;
-  return <CodingAgentPill agent={agent} class="thread-harness-badge" />;
+  return <CodingAgentPill agent={agent} class="thread-harness-badge" ariaHidden={ariaHidden} />;
 }
 
 export function ThreadTitlePin({ thread }: { thread: ThreadState }) {
@@ -31,20 +34,36 @@ export function ThreadTitlePin({ thread }: { thread: ThreadState }) {
   );
 }
 
-export function ThreadTitleMenu({ thread, title, status }: {
+export function ThreadTitleMenu({ thread, title, status, trailingSpacer }: {
   thread: ThreadState;
   title: string;
   status: VisualStatus | null;
+  trailingSpacer?: boolean;
 }) {
   const { id, state, home } = thread.meta;
   const listed = state !== 'composing' && !home;
+
   return (
     <ThreadOverflowMenu threadId={id} title={title}
       onShowInFolders={listed ? () => revealThreadInFolders(id) : undefined}
       onFindInThread={state !== 'composing' ? () => openFind('thread') : undefined}
       face={{
         class: 'thread-title thread-title-menu',
-        children: <span class="thread-title-text"><ThreadStatusIcon status={status} /><ThreadIcon home={home === true} />{title}</span>,
+        children: (
+          <span class="thread-title-text">
+            <span class="thread-status-line"><ThreadStatusIcon status={status} /></span>
+            <span class="thread-title-label">
+              <ThreadIcon home={home === true} />
+              {title}
+              {trailingSpacer && (
+                <>
+                  {' '}
+                  <span class="thread-title-trailing-spacer" aria-hidden="true" />
+                </>
+              )}
+            </span>
+          </span>
+        ),
       }} />
   );
 }

@@ -10,7 +10,7 @@ use crate::api::AppState;
 use crate::engine::switch_estimate::{
     last_turn_settings, switch_estimate, SwitchEstimate, SwitchSubject, SwitchTarget,
 };
-use crate::runtime::CodingAgent;
+use crate::runtime::AgentRegistry;
 
 #[derive(Debug, Deserialize)]
 pub(in crate::api) struct SwitchEstimateQuery {
@@ -35,7 +35,11 @@ pub(in crate::api) async fn get_switch_estimate(
     .await
     .map_err(ApiError::db)?
     .ok_or_else(|| ApiError::not_found(format!("Thread {thread_id} does not exist")))?;
-    let subject = switch_subject(is_coding_agent, coding_agent.as_deref())?;
+    let subject = switch_subject(
+        state.engine.agent_registry(),
+        is_coding_agent,
+        coding_agent.as_deref(),
+    )?;
     let target = SwitchTarget {
         model: query.model.filter(|m| !m.is_empty()),
         effort: query.effort.filter(|e| !e.is_empty()),
@@ -50,18 +54,27 @@ pub(in crate::api) async fn get_switch_estimate(
             .await
             .map_err(ApiError::db)?,
     };
-    switch_estimate(&state.pool, thread_id, subject, current, &target)
-        .await
-        .map(Json)
-        .map_err(ApiError::db)
+    switch_estimate(
+        &state.pool,
+        state.engine.agent_registry(),
+        thread_id,
+        subject,
+        current,
+        &target,
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::db)
 }
 
 fn switch_subject(
+    registry: &AgentRegistry,
     is_coding_agent: bool,
     recorded: Option<&str>,
 ) -> Result<SwitchSubject, ApiError> {
     if is_coding_agent {
-        CodingAgent::parse_stored(recorded)
+        registry
+            .parse_stored_agent(recorded)
             .map(SwitchSubject::CodingAgent)
             .map_err(ApiError::bad_request)
     } else {
@@ -75,10 +88,12 @@ mod tests {
 
     #[test]
     fn pi_next_has_no_switch_estimate() {
+        let registry = AgentRegistry::test_builtin();
         assert!(matches!(
-            switch_subject(true, None).unwrap(),
-            SwitchSubject::CodingAgent(CodingAgent::ClaudeCode)
+            switch_subject(&registry, true, None).unwrap(),
+            SwitchSubject::CodingAgent(agent)
+                if agent.as_str() == registry.legacy_default_id().as_str()
         ));
-        assert!(switch_subject(true, Some("pi-next")).is_err());
+        assert!(switch_subject(&registry, true, Some("pi-next")).is_err());
     }
 }

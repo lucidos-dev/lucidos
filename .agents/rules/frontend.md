@@ -108,7 +108,7 @@ A repeating scheduled path uses `utils/failureCounter.ts`.
 
 ## UI State Labels
 
-Requesting (sent, waiting) → Working (steps arriving) → Waiting (CC idle) → Canceled (user stop) / Aborted (system)
+Requesting (sent, waiting) → Working (steps arriving) → Waiting (CC idle) → Canceled (user stop) / Interrupted (system)
 
 ## Notifications
 

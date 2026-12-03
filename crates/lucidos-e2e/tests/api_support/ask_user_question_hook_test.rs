@@ -667,6 +667,7 @@ async fn returns_immediately_when_answer_already_persisted() {
     let thread_id = Uuid::new_v4();
     let tool_use_id = format!("toolu_recovery_{}", thread_id.simple());
     let q0_id = format!("{tool_use_id}#q0");
+    seed_cc_thread_summary(&pool, thread_id, "running").await;
 
     sqlx::query(
         "INSERT INTO events (id, thread_id, event_type, payload, created, aggregate, aggregate_id)
@@ -714,6 +715,11 @@ async fn returns_immediately_when_answer_already_persisted() {
     assert_eq!(body["answers"], json!({"Fav color?": "Blue"}));
 
     sqlx::query("DELETE FROM events WHERE thread_id = $1")
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM thread_summaries WHERE thread_id = $1")
         .bind(thread_id)
         .execute(&pool)
         .await

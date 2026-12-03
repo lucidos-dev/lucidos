@@ -146,7 +146,7 @@ with `timeout: 240000`: any other step you take meanwhile closes the card.
 $ lucidos confinement-tests run     # in the foreground, timeout: 240000
 ```
 
-### `lucidos build-slot [--label <T>] [--max-wait <SECS>] -- <command>` / `--status` / `--set-capacity <N>`
+### `lucidos build-slot [--label <T>] [--max-wait <SECS>] -- <command>` / `--status` / `--set-capacity <N>` / `--reset-capacity`
 
 Run a heavy build under a *build slot*, so parallel *worktrees* cannot pile N
 full compiles onto one host, OOM it, or bury its cores.
@@ -165,10 +165,10 @@ On Linux, the default slot count uses the smaller of host RAM and the visible
 cgroup v2 memory limits. A capacity override takes precedence.
 
 **A granted slot also shapes the build.** It runs at `nice +10`, which the
-whole compile tree inherits, and gets a share of the cores as
-`CARGO_BUILD_JOBS`. The share is the host's cores divided by the slots held
-right now. It never falls below the fixed `cores / capacity` share, and never
-below 1. So a solo build keeps the machine, and contention divides it.
+whole compile tree inherits. It also grants `CARGO_BUILD_JOBS`, capped by both
+`cores / holders` and host RAM (5 GiB per job after a 16 GiB reserve). It never
+falls below 1. So a solo build uses what the host can hold in RAM, and
+contention divides it.
 
 ```bash
 # The normal shape. Blocks until a slot frees, then runs the build.
@@ -188,6 +188,9 @@ pool: /Users/me/.lucidos/build-slots
 
 # Set the count for this machine. Not per workspace: the pool spans them.
 $ lucidos build-slot --set-capacity 2
+
+# Remove a pinned capacity override so the host derives capacity from RAM.
+$ lucidos build-slot --reset-capacity
 ```
 
 **The default label is the program name only**, such as `cargo` or

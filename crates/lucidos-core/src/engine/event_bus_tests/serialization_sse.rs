@@ -211,7 +211,7 @@ fn thread_event_sse_json_includes_meta_channel() {
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..Default::default()
             },
         },

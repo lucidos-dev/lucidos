@@ -9,6 +9,7 @@ import { refreshPluginCatalog } from '../../store/actions/plugin-marketplaces';
 import { loadInstalledPlugins } from '../../store/actions/plugins';
 import { installMarketplacePlugin } from '../../store/actions/plugin-install';
 import { openImageGallery } from '../../store/imagePopup';
+import { ImageLoadFailed, ImageLoadingSkeleton, useImageLoadState } from '../shared/ImageFrame';
 import { LoadableError } from '../shared/LoadableError';
 import { LoadingFade } from '../shared/LoadingFade';
 import { SkeletonProvider, useSkeleton } from '../shared/Skeleton';
@@ -110,6 +111,48 @@ function PluginDetailHead({ plugin }: { plugin?: MarketplacePlugin }) {
   );
 }
 
+function PluginScreenshot({
+  src,
+  index,
+  total,
+  onOpen,
+}: {
+  src: string;
+  index: number;
+  total: number;
+  onOpen: () => void;
+}) {
+  const loader = useImageLoadState(src);
+
+  if (loader.state === 'failed') {
+    return (
+      <div class="plugin-detail-shot plugin-detail-shot-failed" data-image-state="failed">
+        <ImageLoadFailed onRetry={loader.retry} />
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      class="plugin-detail-shot"
+      data-image-state={loader.frameState}
+      aria-label={`Screenshot ${index + 1} of ${total}, full size`}
+      onClick={onOpen}
+    >
+      <img
+        ref={loader.imgRef}
+        src={loader.effectiveSrc}
+        alt=""
+        draggable={false}
+        onLoad={loader.onLoad}
+        onError={loader.onError}
+      />
+      {loader.showSkeleton && <ImageLoadingSkeleton />}
+    </button>
+  );
+}
+
 function MediaStrip({ plugin }: { plugin: MarketplacePlugin }) {
   const shots = plugin.media.screenshots.map(pluginMediaUrl);
   const videos = plugin.media.videos.map(pluginMediaUrl);
@@ -118,14 +161,12 @@ function MediaStrip({ plugin }: { plugin: MarketplacePlugin }) {
     <ul class="plugin-detail-strip" aria-label={`${plugin.name} screenshots and videos`}>
       {shots.map((src, i) => (
         <li key={src}>
-          <button
-            type="button"
-            class="plugin-detail-shot"
-            aria-label={`Screenshot ${i + 1} of ${shots.length}, full size`}
-            onClick={() => openImageGallery(shots, i)}
-          >
-            <img src={src} alt="" loading="lazy" draggable={false} />
-          </button>
+          <PluginScreenshot
+            src={src}
+            index={i}
+            total={shots.length}
+            onOpen={() => openImageGallery(shots, i)}
+          />
         </li>
       ))}
       {videos.map((src) => (

@@ -1,5 +1,5 @@
 use crate::engine::agent_session::runtime_helpers::RuntimeHelpersExt;
-use crate::engine::claude_code::control::ControlExt;
+use crate::engine::coding_agent::control::ControlExt;
 use uuid::Uuid;
 
 use crate::engine::session_claim::SpawnClaim;
@@ -13,21 +13,21 @@ pub(crate) impl crate::engine::LucidosEngine {
         &self,
         thread_id: Uuid,
         actor: Option<crate::engine::thread_events::MessageOrigin>,
-        terminal: crate::engine::claude_code::SettleTerminal,
+        terminal: crate::engine::coding_agent::SettleTerminal,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let Some(_claim) = self.claim_thread_for_spawn(thread_id, None).await? else {
             return Ok(false);
         };
         // INVARIANT: A user's Stop between successor sessions ends real pending work.
         // Hold the claim across this read and its terminal, excluding a spawn.
-        let terminal = if terminal == crate::engine::claude_code::SettleTerminal::UserStop
+        let terminal = if terminal == crate::engine::coding_agent::SettleTerminal::UserStop
             && !crate::engine::successor::between_successor_sessions(&self.pool, thread_id).await?
         {
-            crate::engine::claude_code::SettleTerminal::StuckProjection
+            crate::engine::coding_agent::SettleTerminal::StuckProjection
         } else {
             terminal
         };
-        crate::engine::claude_code::settle_stuck_running_thread(
+        crate::engine::coding_agent::settle_stuck_running_thread(
             &self.pool,
             &self.event_bus,
             thread_id,

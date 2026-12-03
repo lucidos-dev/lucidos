@@ -1027,9 +1027,17 @@
         translate: 0 max(0rem, calc(var(--mobile-prompt-offset, 0rem) - var(--safe-area-bottom)));
     }
 
-    :root[data-mobile-dynamic-bars] .mobile-swipe-pane .thread-pane:not(.compose-empty) .follow-toggle,
-    :root[data-mobile-dynamic-bars] .mobile-swipe-pane .thread-pane:not(.compose-empty) .side-question-mode-slot {
+    :root[data-mobile-dynamic-bars] .mobile-swipe-pane .thread-pane:not(.compose-empty) .follow-toggle {
         translate: 0 calc(-1 * min(var(--mobile-prompt-offset, 0rem), var(--safe-area-bottom)));
+    }
+
+    :root[data-mobile-dynamic-bars] .mobile-swipe-pane .thread-pane:not(.compose-empty) .prompt-area[data-prompt-away] .side-question-mode-slot {
+        translate: 0 calc(100% + var(--scroll-chevron-inset));
+        opacity: 0;
+    }
+
+    :root[data-mobile-dynamic-bars] .mobile-swipe-pane .thread-pane:not(.compose-empty) .prompt-area[data-prompt-away] .side-question-mode-pill {
+        pointer-events: none;
     }
 
     .mobile-swipe-pane .compose-empty .thread-content-wrap:has(> .thread-content.visible) {

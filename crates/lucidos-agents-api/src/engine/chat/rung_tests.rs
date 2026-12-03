@@ -63,11 +63,11 @@ async fn an_idle_thread_records_the_resolved_pick() {
 }
 
 #[test]
-fn the_chat_and_coding_agent_rungs_lock_on_the_same_statuses() {
+fn the_chat_and_coding_agent_rungs_agree_on_open_turn_statuses() {
     for status in ThreadStatus::ALL {
         assert_eq!(
             turn_open(status),
-            crate::engine::claude_code::control::rung_locked(status, None),
+            crate::engine::coding_agent::control::turn_open(status),
             "{status:?}"
         );
     }

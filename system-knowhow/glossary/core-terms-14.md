@@ -60,7 +60,7 @@ A *widget* whose manifest says `"reusable": true`, so any thread may embed it. T
 ### Inline widget
 A *widget* drawn in a turn, also called its card: its bare *widget box*, centred in the turn, drawn as its dashboard tile is. A right-click, a long press on a phone, or the menu key on the focused card opens its menu. The menu starts with a Size row, then Open in Canvas, Add to dashboard and the rest, the same on every device.
 
-A reply draws one from each *widget embed* it holds, and an old `WidgetShown` still draws one at its turn. It starts at the widget's default size. The user's size pick sticks to that *widget instance* in the thread, on every device and after a reload (`InlineWidgetSized`). The agent sets one with `widgets(action="size")` only when you name a size (ADRs 0466, 0621).
+A reply draws one from each *widget embed* it holds, and an old `WidgetShown` still draws one at its turn. It starts at the widget's default size unless the device remembers the widget's suggested size. The user's size pick sticks to that *widget instance* in the thread, on every device and after a reload (`InlineWidgetSized`). The agent sets one with `widgets(action="size")` only when you name a size (ADRs 0466, 0621).
 
 ### Widget box
 The fixed box a *widget* draws into wherever it has a *widget size*: its *inline widget* in a thread and its tile on a *dashboard*. Both draw the same box at the same size, so what the thread shows is what the dashboard shows. The host sets the box, content never sizes it, and a host narrower than an XL box scrolls the box sideways. The widget fits by showing less, never by shrinking its text, and never scrolls inside. Content past the box is clipped under a fade, and Open in Canvas shows the widget full size. A question option and the Canvas draw a widget with no box (ADR 0621).
@@ -85,9 +85,11 @@ The JSON object a *widget* receives for one place it is shown, read with `lucido
 One *widget* with one set of *widget params*. A card size and a *dashboard* tile key on it, so two instances of one widget can each have their own. Its label is not part of the key. The same names and values in a different order are one instance (ADR 0415).
 
 ### Widget size
-One of four sizes a *widget*'s *widget box* takes, in a thread card and a *dashboard* tile alike. An *app shortcut* has its own, `quarter`, which no widget takes. The four are `small` (one cell, square), `medium` (two cells wide, one high), `large` (two by two) and `xl` (four wide, two high).
+One of five grid sizes a *widget box* takes, in a thread card or on a *dashboard*. The sizes are `small` (1×1), `medium` (2×1), `tall` (1×2), `large` (2×2) and `xl` (4×2), in cells. An *app shortcut* takes `quarter`, a size no widget takes.
 
-Cells are square and scale with the UI scale. A cell keeps its size at every dashboard width: the dashboard has as many columns as fit, centred, and only one too narrow for two draws them smaller. An `xl` tile or card can be wider than its host. The host then clamps it to the room and scrolls the box sideways at its true size. A widget that declares no sizes takes small, medium and large and starts medium, because `xl` is opt-in. One that declares `"sizes": ["medium", "small"]` in its *app manifest* takes only those, the first as its default.
+Cells are square and scale with the UI scale. A cell keeps its size at every dashboard width: the dashboard has as many columns as fit, centred, and only one too narrow for two draws them smaller. An `xl` tile or card can be wider than its host. The host then clamps it to the room and scrolls the box sideways at its true size.
+
+A widget that declares no sizes takes small, medium and large, and starts medium. Tall and XL are opt-in. One that declares `"sizes": ["medium", "small"]` in its *app manifest* takes only those, the first as its default.
 
 The box sets the size and the widget draws for it, with no scroll inside. It reads its size from `data-widget-size` on `<html>` or `lucidos.widget.size()`. Content past the box is clipped under a fade, and the menu opens the widget full size in Canvas. A size the widget no longer declares falls back to the nearest smaller one it does (ADRs 0432, 0621).
 

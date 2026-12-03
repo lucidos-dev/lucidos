@@ -209,8 +209,10 @@ mod tests {
             Some(&local),
             lucidos_home::private_entry(LOCAL_TOKEN_FILE).as_ref()
         );
-        let home = lucidos_home::path().expect("HOME was readable a line ago");
-        assert!(local.starts_with(&home), "{local:?}");
+        let root = lucidos_home::private::relocated()
+            .or_else(lucidos_home::path)
+            .expect("private root or HOME was readable a line ago");
+        assert!(local.starts_with(&root), "{local:?}");
         assert!(hook.ends_with(HOOK_SOCKET_TOKEN_FILE), "{hook:?}");
     }
 

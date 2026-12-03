@@ -519,3 +519,33 @@ fn a_side_question_moves_nothing() {
         }
     }
 }
+
+#[test]
+fn coding_agent_source_accepts_migrated_and_legacy_values() {
+    assert_eq!(CODING_AGENT_SOURCE, "coding_agent");
+    assert_eq!(
+        ThreadType::from_source("coding_agent"),
+        ThreadType::CodingAgent
+    );
+    assert_eq!(
+        ThreadType::from_source("claude_code"),
+        ThreadType::CodingAgent
+    );
+    assert_eq!(ThreadType::from_source("chat"), ThreadType::Chat);
+    assert!(is_coding_agent_source("coding_agent"));
+    assert!(is_coding_agent_source("claude_code"));
+    assert!(!is_coding_agent_source("chat"));
+    assert_eq!(
+        coding_agent_source_wire_channel("coding_agent".to_string()),
+        "claude_code"
+    );
+    assert_eq!(
+        coding_agent_source_wire_channel("claude_code".to_string()),
+        "claude_code"
+    );
+    assert_eq!(coding_agent_source_wire_channel("chat".to_string()), "chat");
+    assert_eq!(
+        crate::engine::thread_events::EventChannel::CODING_AGENT.thread_source(),
+        "coding_agent"
+    );
+}

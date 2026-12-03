@@ -81,3 +81,23 @@ every pressure decision, after the queries that decision depends on.
 - **Keep the monitor on the 15-minute cleanup cadence.** Offered at plan
   approval and declined: it keeps a detection delay of up to 15 minutes for a
   disk that can fill in less.
+
+## Amendment: critical-only alerts, one-tick grace, and per-volume deduplication
+
+Plan: [`docs/plans/2026-12-03-critical-only-disk-alerts.md`](../plans/2026-12-03-critical-only-disk-alerts.md).
+
+Raising the soft threshold to 50 GiB made `WorktreeCleanup` reclaim idle trees proactively.
+Alerting at the soft threshold then caused repeated notifications while tens of GiB stayed free.
+Re-arming at soft + 2 GiB with in-memory state also re-alerted on small fluctuations and across workspaces.
+
+`DiskMonitor` now alerts only below the hard threshold (`FREE_DISK_HARD_BYTES`, capped at 20 GiB or 10%).
+Soft pressure wakes `WorktreeCleanup` silently with no notification.
+On entering hard pressure, `DiskMonitor` wakes `WorktreeCleanup` and waits one 60 s confirmation tick.
+It still never waits on Postgres.
+If free space recovers to or above the hard threshold on the next tick, no alert fires.
+
+After a successful emit, the alert re-arms only when free space reaches the soft threshold.
+Alerts also obey a 12-hour cooldown per volume.
+State lives in a lock-protected JSON file under the shared gateway data directory, keyed by volume device ID.
+Workspaces on the same volume share that state, and restarts do not reset it.
+If the state file cannot be read or written, `DiskMonitor` falls back to in-memory gating.

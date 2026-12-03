@@ -219,7 +219,7 @@ pub(crate) impl LucidosEngine {
                     origin: Some(MessageOrigin::engine(reason)),
                 },
                 meta: crate::engine::thread_events::EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CODING_AGENT),
                     ..crate::engine::thread_events::EventMeta::NONE
                 },
             })
@@ -326,14 +326,16 @@ pub(crate) impl LucidosEngine {
                 Ok(_) => {}
                 Err(e) => {
                     crate::log_legacy!("[AgentSession] engine turn on {} failed: {}", thread_id, e);
-                    on_failure(&e.to_string());
-                    crate::engine::claude_code::emit_background_task_failure(
+                    // INVARIANT: The callback runs after the failure is on record, so a
+                    // reader it wakes sees the failed turn (the main check's repair).
+                    crate::engine::coding_agent::emit_background_task_failure(
                         &engine,
                         thread_id,
                         &e,
                         "[AgentSession] engine turn failure",
                     )
                     .await;
+                    on_failure(&e.to_string());
                 }
             }
         });
@@ -457,7 +459,7 @@ mod tests {
 
         fn cc_meta() -> EventMeta {
             EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             }
         }

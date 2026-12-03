@@ -54,12 +54,18 @@ const edit = () => host.querySelector('.queued-message-edit');
 const bin = () => host.querySelector('.queued-message-remove');
 
 describe('a queued message', () => {
-  it('offers Edit and a bin on a Claude Code thread, and reads Queued', () => {
+  it('offers Edit and a bin below the bubble on a Claude Code thread, leaving Queued clean in the header', () => {
     draw(true);
     expect(host.textContent).toContain('Queued');
     expect(host.textContent).not.toContain('Sent');
     expect(edit()).not.toBeNull();
     expect(bin()).not.toBeNull();
+    const header = host.querySelector('.initiator-header');
+    const actions = host.querySelector('.initiator-body .queued-message-actions');
+    expect(header?.querySelector('.queued-message-edit')).toBeNull();
+    expect(header?.querySelector('.queued-message-remove')).toBeNull();
+    expect(actions?.contains(edit())).toBe(true);
+    expect(actions?.contains(bin())).toBe(true);
   });
 
   it('offers Edit and a bin on a Lucidos Agent thread', () => {

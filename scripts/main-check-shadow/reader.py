@@ -118,13 +118,17 @@ def read_report(run, state_dir):
         output = subprocess.check_output(
             ["bash", str(HELPER), run["run_url"], run["branch"], scratch], text=True,
         )
-    if output.strip() == "main-check pending":
+    status = output.strip()
+    if status == "main-check pending":
+        return None
+    if status == "main-check artifact download retry":
+        print(f"run {run['run_id']}: artifact download failed, will retry next pass")
         return None
     prefix = "main-check verdict "
     line = next(line for line in output.splitlines() if line.startswith(prefix))
     report = json.loads(line[len(prefix):])
-    if not isinstance(report, dict):
-        raise ValueError("Expected a main check verdict object")
+    if object_field(report, "verdict") not in ("pass", "fail", "no-verdict", "unavailable"):
+        raise ValueError("Expected a main check verdict object with a valid verdict")
     return report
 
 
@@ -133,12 +137,13 @@ def scan(since, state_dir, target=None):
     snapshot = {kind: list(event_payloads(kind, since)) for kind in kinds}
     source = "webhook" if target else "schedule"
     clean = True
-    recorded = set()
+    attempted = set()
     for run in linked_runs(snapshot):
         if target and (run["run_url"], run["branch"]) != target:
             continue
-        if run["run_id"] in recorded:
+        if run["run_id"] in attempted:
             continue
+        attempted.add(run["run_id"])
         try:
             report = read_report(run, state_dir)
             if report is None:
@@ -152,7 +157,9 @@ def scan(since, state_dir, target=None):
             }[record["matches"]]
             subprocess.run(["lucidos", "events", "emit", EVENT, "--summary", summary,
                             "--payload", json.dumps(record)], check=True)
-            recorded.add(run["run_id"])
+            if record["verdict"] == "unavailable":
+                print(f"run {run['run_id']}: artifacts unavailable", file=sys.stderr)
+                clean = False
         except (subprocess.CalledProcessError, ValueError, StopIteration):
             print(f"Main check shadow could not record run {run['run_id']}.", file=sys.stderr)
             clean = False

@@ -326,7 +326,7 @@ fn resolved_modes_have_stable_wire_values() {
         (
             Mode::Enforced {
                 policy: Arc::new(Policy::default()),
-                writes_confined: false,
+                writes: WriteBoundary::Standard,
             },
             "enforced",
         ),
@@ -722,6 +722,164 @@ async fn trigger_write_scope_blocks_outside_writes_in_descendants() {
     assert_eq!(std::fs::read_to_string(original).unwrap(), "keep");
 }
 
+#[tokio::test]
+async fn review_requires_an_enforced_exact_write_boundary() {
+    let private = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let inherited = Sandbox::inherited().for_review(&private).await.unwrap_err();
+    assert!(inherited.to_string().contains("inherited"), "{inherited}");
+
+    let opted_out = Sandbox::unsandboxed()
+        .for_review(&private)
+        .await
+        .unwrap_err();
+    assert!(opted_out.to_string().contains("sandbox"), "{opted_out}");
+
+    let outside = Sandbox(Mode::PermittedOutside)
+        .for_review(&private)
+        .await
+        .unwrap_err();
+    assert!(outside.to_string().contains("sandbox"), "{outside}");
+
+    let unsupported = Sandbox(Mode::Enforced {
+        policy: Arc::new(Policy::default()),
+        writes: WriteBoundary::Standard,
+    })
+    .for_review_with_probe(&private, Err(std::io::Error::other("probe failed")))
+    .unwrap_err();
+    assert!(
+        unsupported.to_string().contains("probe failed"),
+        "{unsupported}"
+    );
+
+    let enforced = Sandbox(Mode::Enforced {
+        policy: Arc::new(Policy::default()),
+        writes: WriteBoundary::Standard,
+    })
+    .for_review_with_probe(&private, Ok(()))
+    .unwrap();
+    assert!(enforced.is_strict_review());
+    let expected_roots = vec![
+        private.path().canonicalize().unwrap(),
+        PathBuf::from("/dev/null"),
+    ];
+    assert_eq!(
+        enforced.policy_for_execution(private.path()).write_scope,
+        Some(expected_roots)
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn review_confines_a_real_descendant_to_its_private_state() {
+    let fixture = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let private = tempfile::tempdir_in(fixture.path()).unwrap();
+    let repo = fixture.path().join("checkout");
+    let fake_home = fixture.path().join("home");
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    std::fs::write(fake_home.join(".claude/settings.json"), "{}").unwrap();
+    std::fs::write(fake_home.join(".claude.json"), "{}").unwrap();
+    let original = repo.join("tracked");
+    std::fs::write(&original, "keep").unwrap();
+    let init = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let cfg_name = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "user.name", "Test"])
+        .status()
+        .unwrap();
+    assert!(cfg_name.success());
+    let cfg_email = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "user.email", "test@example.com"])
+        .status()
+        .unwrap();
+    assert!(cfg_email.success());
+    let add = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "tracked"])
+        .status()
+        .unwrap();
+    assert!(add.success());
+    let commit = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["commit", "-q", "-m", "init"])
+        .status()
+        .unwrap();
+    assert!(commit.success());
+
+    let result = Sandbox::enforced_for_test(Policy::default())
+        .for_review(&private)
+        .await;
+    assert!(
+        matches!(lucidos_agent_sandbox::probe(), Availability::Available),
+        "the real sandbox is unavailable"
+    );
+    if !lucidos_agent_sandbox::guards_truncation() || !lucidos_agent_sandbox::guards_metadata() {
+        assert!(result.is_err());
+        return;
+    }
+    let sandbox = result.unwrap();
+    assert!(sandbox.is_strict_review());
+    let output = sandbox
+        .command("/bin/sh")
+        .unwrap()
+        .current_dir(&repo)
+        .env("HOME", &fake_home)
+        .args([
+            "-ec",
+            r#"
+            printf ok > "$1/state"
+            printf ok >/dev/null
+            test "$(cat tracked)" = keep
+            for operation in \
+                ': > tracked' \
+                'touch new' \
+                'rm tracked' \
+                'chmod 600 tracked' \
+                'mv tracked renamed' \
+                'touch ../shared' \
+                'sed -i.bak s/keep/changed/ tracked' \
+                'git config user.name Hacker' \
+                'git commit --allow-empty -m nope' \
+                'printf x > "$HOME/.claude/settings.json"' \
+                'printf x > "$HOME/.claude.json"' \
+                'printf x > .git/config' \
+                'printf x > .claude/settings.local.json'
+            do
+                if /bin/sh -c "$operation" 2>/dev/null; then
+                    printf '%s ran\n' "$operation" >&2
+                    return 1
+                fi
+            done
+        "#,
+            "sh",
+        ])
+        .arg(private.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "keep");
+    assert_eq!(
+        std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap(),
+        "{}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake_home.join(".claude.json")).unwrap(),
+        "{}"
+    );
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
@@ -938,5 +1096,39 @@ async fn managed_pi_is_readable_executable_and_not_agent_writable() {
     assert_eq!(
         std::fs::read_to_string(binary).unwrap(),
         "#!/bin/sh\necho pi\n"
+    );
+}
+
+#[test]
+fn frontend_preview_socket_dir_is_not_agent_writable_until_explicitly_opened() {
+    let ws = PathBuf::from("/tmp/lucidos-test-ws");
+    let preview_dir = ws.join(".lucidos/frontend-preview");
+    let base_policy = policy_from(&PolicyInputs {
+        lucidos_home: None,
+        data_dirs: vec![],
+        workspaces: vec![ws.clone()],
+    });
+    assert!(
+        !base_policy.writable_within_read_only.contains(&preview_dir),
+        "ordinary agents must not be able to write to the preview socket directory"
+    );
+    let base_sandbox = Sandbox(Mode::Enforced {
+        policy: Arc::new(base_policy),
+        writes: WriteBoundary::Standard,
+    });
+    let preview_sandbox = base_sandbox.opening_writable(&preview_dir);
+    assert!(
+        !base_sandbox
+            .policy_for_execution(&ws)
+            .writable_within_read_only
+            .contains(&preview_dir),
+        "opening_writable must not mutate the base sandbox"
+    );
+    assert!(
+        preview_sandbox
+            .policy_for_execution(&ws)
+            .writable_within_read_only
+            .contains(&preview_dir),
+        "opening_writable must allow writes inside the preview socket directory"
     );
 }

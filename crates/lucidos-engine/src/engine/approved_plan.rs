@@ -69,7 +69,7 @@ impl crate::engine::LucidosEngine {
                     delivered_event_id: None,
                 },
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CODING_AGENT),
                     actor: Some(origin),
                     ..EventMeta::NONE
                 },

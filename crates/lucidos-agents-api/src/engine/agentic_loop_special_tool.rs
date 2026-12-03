@@ -61,22 +61,34 @@ fn parse_hook_args(args: &serde_json::Value) -> Result<crate::core::event_hooks:
     }
 }
 
+fn valid_coding_agent_ids(registry: &crate::runtime::AgentRegistry) -> String {
+    registry
+        .registered_id_strs()
+        .into_iter()
+        .map(|id| format!("{id:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(crate) fn parse_coding_agent(
+    registry: &crate::runtime::AgentRegistry,
     args: &serde_json::Value,
 ) -> Result<Option<crate::runtime::CodingAgent>, String> {
     match args.get("coding_agent") {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => match s.as_str() {
-            "claude-code" | "claude_code" => Ok(Some(crate::runtime::CodingAgent::ClaudeCode)),
-            "codex" => Ok(Some(crate::runtime::CodingAgent::Codex)),
-            "pi" => Ok(Some(crate::runtime::CodingAgent::Pi)),
-            other => Err(format!(
-                "coding_agent must be \"claude-code\", \"codex\" or \"pi\", got {:?}",
-                other
-            )),
-        },
+        Some(serde_json::Value::String(s)) => {
+            let normalized = s.replace('_', "-");
+            registry.parse_agent(&normalized).map(Some).ok_or_else(|| {
+                format!(
+                    "coding_agent must be one of {}, got {:?}",
+                    valid_coding_agent_ids(registry),
+                    s
+                )
+            })
+        }
         Some(other) => Err(format!(
-            "coding_agent must be \"claude-code\", \"codex\" or \"pi\", got {}",
+            "coding_agent must be one of {}, got {}",
+            valid_coding_agent_ids(registry),
             other
         )),
     }
@@ -84,14 +96,15 @@ pub(crate) fn parse_coding_agent(
 
 pub(crate) fn pick_installed_coding_agent(
     requested: Option<crate::runtime::CodingAgent>,
+    registered: &[crate::runtime::CodingAgent],
     is_installed: impl Fn(crate::runtime::CodingAgent) -> bool,
 ) -> Result<crate::runtime::CodingAgent, String> {
-    use crate::runtime::CodingAgent;
     if let Some(agent) = requested.filter(|a| is_installed(*a)) {
         return Ok(agent);
     }
-    let installed: Vec<CodingAgent> = CodingAgent::ALL
-        .into_iter()
+    let installed: Vec<crate::runtime::CodingAgent> = registered
+        .iter()
+        .copied()
         .filter(|a| is_installed(*a))
         .collect();
     match (requested, installed.first()) {
@@ -105,8 +118,8 @@ pub(crate) fn pick_installed_coding_agent(
         )),
         (_, None) => Err(
             "No coding agent is installed on this machine, so no session can start. \
-             Tell the user to install Claude Code or Codex, or to install Pi in \
-             Settings › Coding Agents. A binary path can also be set there."
+             Tell the user to install a coding agent or set a binary path in \
+             Settings › Coding Agents."
                 .to_string(),
         ),
     }
@@ -199,11 +212,12 @@ pub(crate) impl LucidosEngine {
         &self,
         requested: Option<crate::runtime::CodingAgent>,
     ) -> Result<crate::runtime::CodingAgent, String> {
+        let registered = self.agent_registry().registered_coding_agents();
         let installed = self
             .agent_registry()
             .installed_coding_agents(self.pool(), &self.model_routes())
             .await;
-        pick_installed_coding_agent(requested, |agent| installed.contains(&agent))
+        pick_installed_coding_agent(requested, &registered, |agent| installed.contains(&agent))
     }
 }
 
@@ -437,7 +451,7 @@ pub(super) impl LucidosEngine {
                     Ok(r) => r,
                     Err(e) => return Some(format!("Error: {}", e)),
                 };
-                let requested_agent = match parse_coding_agent(tool_args) {
+                let requested_agent = match parse_coding_agent(self.agent_registry(), tool_args) {
                     Ok(agent) => agent,
                     Err(e) => return Some(format!("Error: {}", e)),
                 };
@@ -469,7 +483,8 @@ pub(super) impl LucidosEngine {
                             prompt,
                             target_ws,
                             relation,
-                            requested_agent.unwrap_or(crate::runtime::CodingAgent::ClaudeCode),
+                            requested_agent
+                                .unwrap_or_else(|| self.agent_registry().default_coding_agent()),
                             tool_args,
                             &hook_args,
                             user_images.is_some_and(|images| !images.is_empty()),
@@ -485,30 +500,27 @@ pub(super) impl LucidosEngine {
                     Ok(agent) => agent,
                     Err(e) => return Some(format!("Error: {e}")),
                 };
-                let spawn_model = match crate::runtime::validate_coding_agent_model(
-                    coding_agent,
-                    tool_args.get("model").and_then(|v| v.as_str()),
-                ) {
+                let agent_id = coding_agent.agent_id();
+                let spawn_model = match self
+                    .agent_registry()
+                    .validate_model(&agent_id, tool_args.get("model").and_then(|v| v.as_str()))
+                {
                     Ok(m) => m,
                     Err(e) => return Some(format!("Error: {}", e)),
                 };
-                let spawn_effort = match crate::runtime::validate_coding_agent_effort(
-                    coding_agent,
+                let spawn_effort = match self.agent_registry().validate_effort(
+                    &agent_id,
                     spawn_model.as_deref(),
                     tool_args.get("reasoning_effort").and_then(|v| v.as_str()),
                 ) {
                     Ok(e) => e,
                     Err(e) => return Some(format!("Error: {}", e)),
                 };
-                let surface = match crate::runtime::intelligence_ladder::LadderSurface::try_from(
-                    coding_agent,
-                ) {
-                    Ok(surface) => surface,
-                    Err(error) => return Some(format!("Error: {error}")),
-                };
-                if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick(
+                let surface = crate::runtime::intelligence_ladder::LadderSurface::from(agent_id);
+                if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
                     self.pool(),
                     &self.model_routes(),
+                    self.agent_registry(),
                     surface,
                     spawn_model.as_deref(),
                     spawn_effort.as_deref(),
@@ -698,9 +710,10 @@ pub(super) impl LucidosEngine {
                     Ok(r) => r,
                     Err(e) => return Some(format!("Error: {}", e)),
                 };
-                if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick(
+                if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
                     self.pool(),
                     &self.model_routes(),
+                    self.agent_registry(),
                     crate::runtime::intelligence_ladder::LadderSurface::Chat,
                     normalize_route_setting(tool_args["model"].as_str()).as_deref(),
                     normalize_route_setting(tool_args["reasoning_effort"].as_str()).as_deref(),
@@ -965,27 +978,30 @@ pub(super) impl LucidosEngine {
                 Err(error) => format!("Error: {}", error.message),
             };
         };
-        let model = match coding_agent {
-            crate::runtime::CodingAgent::ClaudeCode => spawn
+        let agent_id = coding_agent.agent_id();
+        let discovers_models = self
+            .agent_registry()
+            .capabilities(&agent_id)
+            .is_some_and(|caps| caps.supports_model_discovery);
+        let model = if discovers_models {
+            spawn
                 .model
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
-                .map(str::to_string),
-            crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => {
-                match crate::runtime::validate_coding_agent_model(coding_agent, spawn.model) {
-                    Ok(m) => m,
-                    Err(e) => return format!("Error: {}", e),
-                }
+                .map(str::to_string)
+        } else {
+            match self.agent_registry().validate_model(&agent_id, spawn.model) {
+                Ok(m) => m,
+                Err(e) => return format!("Error: {}", e),
             }
         };
-        let effort_model = match coding_agent {
-            crate::runtime::CodingAgent::ClaudeCode => None,
-            crate::runtime::CodingAgent::Codex | crate::runtime::CodingAgent::Pi => {
-                model.as_deref()
-            }
+        let effort_model = if discovers_models {
+            None
+        } else {
+            model.as_deref()
         };
-        let reasoning_effort = match crate::runtime::validate_coding_agent_effort(
-            coding_agent,
+        let reasoning_effort = match self.agent_registry().validate_effort(
+            &agent_id,
             effort_model,
             spawn.reasoning_effort,
         ) {
@@ -1141,17 +1157,19 @@ mod tests {
 
     #[test]
     fn parse_coding_agent_leaves_an_omitted_agent_unnamed() {
-        assert_eq!(parse_coding_agent(&json!({})).unwrap(), None);
+        let registry = crate::runtime::AgentRegistry::test_builtin();
+        assert_eq!(parse_coding_agent(&registry, &json!({})).unwrap(), None);
         assert_eq!(
-            parse_coding_agent(&json!({"coding_agent": null})).unwrap(),
+            parse_coding_agent(&registry, &json!({"coding_agent": null})).unwrap(),
             None
         );
     }
 
     #[test]
     fn parse_coding_agent_accepts_codex() {
+        let registry = crate::runtime::AgentRegistry::test_builtin();
         assert_eq!(
-            parse_coding_agent(&json!({"coding_agent": "codex"})).unwrap(),
+            parse_coding_agent(&registry, &json!({"coding_agent": "codex"})).unwrap(),
             Some(crate::runtime::CodingAgent::Codex)
         );
     }
@@ -1160,7 +1178,7 @@ mod tests {
     fn an_omitted_agent_prefers_claude_code_when_both_are_installed() {
         use crate::runtime::CodingAgent;
         assert_eq!(
-            pick_installed_coding_agent(None, |_| true),
+            pick_installed_coding_agent(None, &CodingAgent::ALL, |_| true),
             Ok(CodingAgent::ClaudeCode)
         );
     }
@@ -1169,7 +1187,7 @@ mod tests {
     fn an_omitted_agent_falls_back_to_the_installed_one() {
         use crate::runtime::CodingAgent;
         assert_eq!(
-            pick_installed_coding_agent(None, |a| a == CodingAgent::Codex),
+            pick_installed_coding_agent(None, &CodingAgent::ALL, |a| a == CodingAgent::Codex),
             Ok(CodingAgent::Codex)
         );
     }
@@ -1178,7 +1196,7 @@ mod tests {
     fn an_explicit_installed_agent_is_kept() {
         use crate::runtime::CodingAgent;
         assert_eq!(
-            pick_installed_coding_agent(Some(CodingAgent::Codex), |_| true),
+            pick_installed_coding_agent(Some(CodingAgent::Codex), &CodingAgent::ALL, |_| true),
             Ok(CodingAgent::Codex)
         );
     }
@@ -1187,8 +1205,10 @@ mod tests {
     fn an_explicit_missing_agent_is_refused_and_names_the_installed_one() {
         use crate::runtime::CodingAgent;
         let err =
-            pick_installed_coding_agent(Some(CodingAgent::ClaudeCode), |a| a == CodingAgent::Codex)
-                .unwrap_err();
+            pick_installed_coding_agent(Some(CodingAgent::ClaudeCode), &CodingAgent::ALL, |a| {
+                a == CodingAgent::Codex
+            })
+            .unwrap_err();
         assert!(err.contains("Claude Code is not installed"), "{err}");
         assert!(err.contains("\"codex\""), "{err}");
     }
@@ -1197,17 +1217,21 @@ mod tests {
     fn no_installed_agent_refuses_an_omitted_or_explicit_request() {
         use crate::runtime::CodingAgent;
         for requested in [None, Some(CodingAgent::Codex)] {
-            let err = pick_installed_coding_agent(requested, |_| false).unwrap_err();
+            let err =
+                pick_installed_coding_agent(requested, &CodingAgent::ALL, |_| false).unwrap_err();
             assert!(err.contains("No coding agent is installed"), "{err}");
         }
     }
 
     #[test]
     fn parse_coding_agent_rejects_unknown_backend() {
-        let err = parse_coding_agent(&json!({"coding_agent": "cc"})).unwrap_err();
+        let registry = crate::runtime::AgentRegistry::test_builtin();
+        let err = parse_coding_agent(&registry, &json!({"coding_agent": "cc"})).unwrap_err();
         assert!(
-            err.contains("coding_agent"),
-            "error should name the invalid field: {err}"
+            err.contains("coding_agent")
+                && err.contains("\"claude-code\"")
+                && err.contains("\"codex\""),
+            "error should name the invalid field and valid ids: {err}"
         );
     }
 
@@ -1725,11 +1749,15 @@ mod tests {
     }
 
     async fn point_agents_at(engine: &std::sync::Arc<LucidosEngine>, claude: &str, codex: &str) {
-        use crate::core::{prefs, PreferenceStore};
-        for (key, value) in [
-            (prefs::CODING_AGENT_CLAUDE_PATH.key(), claude),
-            (prefs::CODING_AGENT_CODEX_PATH.key(), codex),
-        ] {
+        use crate::core::PreferenceStore;
+        let registry = engine.agent_registry();
+        let claude_key = registry
+            .binary_path_pref_key(&crate::runtime::CodingAgent::ClaudeCode.agent_id())
+            .expect("claude path pref key");
+        let codex_key = registry
+            .binary_path_pref_key(&crate::runtime::CodingAgent::Codex.agent_id())
+            .expect("codex path pref key");
+        for (key, value) in [(claude_key, claude), (codex_key, codex)] {
             PreferenceStore::set(engine.pool(), &engine.event_bus, key, value, None)
                 .await
                 .unwrap();
@@ -1856,11 +1884,13 @@ mod tests {
         )
         .await;
         let bad_model = "no-such-model-id";
-        let local_error = crate::runtime::validate_coding_agent_model(
-            crate::runtime::CodingAgent::ClaudeCode,
-            Some(bad_model),
-        )
-        .expect_err("this engine's Claude Code list does not offer the id");
+        let local_error = engine
+            .agent_registry()
+            .validate_model(
+                &crate::runtime::CodingAgent::ClaudeCode.agent_id(),
+                Some(bad_model),
+            )
+            .expect_err("this engine's Claude Code list does not offer the id");
 
         let local =
             run_coding_agent_result(&engine, json!({ "prompt": "do it", "model": bad_model }))

@@ -31,7 +31,7 @@ struct Flushed {
 /// The question tools whose card request carries the id of its own tool use.
 const ASKS_UNDER_ITS_TOOL_USE: [&str; 2] = [
     crate::runtime::CC_NATIVE_ASK_USER_QUESTION_TOOL,
-    crate::core::pi_tools::QUESTION_TOOL,
+    crate::runtime::AGENT_ASK_USER_QUESTION_TOOL,
 ];
 
 impl QuestionFlushes {

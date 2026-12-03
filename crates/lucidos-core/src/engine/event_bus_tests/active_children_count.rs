@@ -136,7 +136,7 @@ async fn test_cc_child_session_ended_without_idle_decrements_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     assert_active_children(&pool, parent_id, 1, "parent should have 1 active child").await;
 
     emit_cc_session_started(&bus, child_id).await;
@@ -182,7 +182,7 @@ async fn test_cc_child_response_failed_then_idled_decrements_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "parent should have 1 active child").await;
 
@@ -218,7 +218,7 @@ async fn test_cc_child_canceled_without_session_ended_decrements_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "parent should have 1 active child").await;
 
@@ -254,7 +254,7 @@ async fn test_cc_child_switch_abort_does_not_decrement_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "parent should have 1 active child").await;
 
@@ -290,7 +290,7 @@ async fn test_continuation_requested_re_increments_parent_after_restart_park() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "baseline: 1 active CC child").await;
 
@@ -342,7 +342,7 @@ async fn test_continuation_requested_re_increments_parent_after_restart_park() {
             reason: crate::engine::continuation_reason::USER_CLICKED_CONTINUE_REASON.to_string(),
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -362,7 +362,7 @@ async fn test_continuation_requested_re_increments_parent_after_restart_park() {
             reason: crate::engine::continuation_reason::USER_CLICKED_CONTINUE_REASON.to_string(),
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -385,7 +385,7 @@ async fn test_cc_user_message_re_increments_parent_after_idle() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "baseline: 1 active CC child").await;
 
@@ -405,7 +405,7 @@ async fn test_cc_user_message_re_increments_parent_after_idle() {
             coding_agent: crate::engine::thread_events::CodingAgent::ClaudeCode,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -428,7 +428,7 @@ async fn test_cc_user_message_re_increments_parent_after_idle() {
             coding_agent: crate::engine::thread_events::CodingAgent::ClaudeCode,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -452,7 +452,7 @@ async fn test_cc_second_idle_after_revive_decrements_parent_again() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "baseline: 1 active CC child").await;
 
@@ -472,7 +472,7 @@ async fn test_cc_second_idle_after_revive_decrements_parent_again() {
             coding_agent: crate::engine::thread_events::CodingAgent::ClaudeCode,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -504,7 +504,7 @@ async fn test_cc_child_proposed_change_does_not_block_parent_active() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "parent should have 1 active child").await;
     emit_cc_idle(&bus, child_id, true, None).await;
@@ -585,7 +585,7 @@ async fn followed_up_live_coding_agent_child_reports_its_own_completion() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "baseline: the child is running").await;
 
@@ -615,7 +615,7 @@ async fn followed_up_live_coding_agent_child_reports_its_own_completion() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -644,7 +644,7 @@ async fn continue_on_a_coding_agent_child_reports_its_completion() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;
     assert_eq!(
@@ -660,7 +660,7 @@ async fn continue_on_a_coding_agent_child_reports_its_completion() {
             reason: "user clicked Continue".into(),
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -689,7 +689,7 @@ async fn extra_idle_without_a_start_event_is_still_deduped() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     emit_cc_idle(&bus, child_id, false, None).await;
@@ -712,7 +712,7 @@ async fn an_empty_resume_marker_is_not_a_start_event() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;
     assert_eq!(
@@ -730,7 +730,7 @@ async fn an_empty_resume_marker_is_not_a_start_event() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -758,7 +758,7 @@ async fn question_parked_child_follow_up_does_not_double_count() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_question_asked(&bus, child_id).await;
 
@@ -801,7 +801,7 @@ async fn question_parked_child_survives_the_startup_reconcile() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_question_asked(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "the parked child is in flight").await;
@@ -826,7 +826,7 @@ async fn startup_reconcile_repairs_a_drifted_active_children_count() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     sqlx::query("UPDATE thread_summaries SET active_children_count = 2 WHERE thread_id = $1")
@@ -863,7 +863,7 @@ async fn follow_up_to_a_coding_agent_child_holding_a_pending_change() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, true, None).await;
     assert_active_children(&pool, parent_id, 0, "the child's work is done").await;

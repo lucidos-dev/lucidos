@@ -12,9 +12,9 @@ use super::agent_runtime::{
     SessionContextDue, WithdrawRequest,
 };
 use super::pi_gate::PROOF_KEY;
-use crate::core::pi_tools::{permission_ask, PiTool};
-use crate::core::prefs::CODING_AGENT_PI_PATH;
 use crate::engine::thread_events::{TurnEndFacts, TurnEndStatus};
+use crate::prefs::CODING_AGENT_PI_PATH;
+use lucidos_pi_tools::{permission_ask, PiTool, SUBMIT_REVIEW_VERDICT_TOOL};
 
 pub(super) const UNREQUESTED_ABORT_ERROR: &str =
     "Pi interrupted this turn. Lucidos did not ask for it. The work is incomplete.";
@@ -69,6 +69,7 @@ pub(super) struct TrackerSpawn {
     pub resume_session_id: Option<String>,
     pub session_context: Option<SessionContextBlock>,
     pub agent_version: Option<String>,
+    pub read_only_review: bool,
 }
 
 enum Pending {
@@ -101,6 +102,7 @@ struct SessionState {
 struct Turn {
     started: Instant,
     text: String,
+    submitted_verdict: Option<String>,
     error: Option<String>,
     agent_messages: u32,
     steered_inputs: u32,
@@ -111,6 +113,7 @@ impl Turn {
         Self {
             started: Instant::now(),
             text: String::new(),
+            submitted_verdict: None,
             error: None,
             agent_messages: 0,
             steered_inputs: 0,
@@ -153,6 +156,7 @@ pub(super) struct PiTracker {
     turn: Option<Turn>,
     call: Option<Call>,
     open_tools: Vec<String>,
+    pending_verdict: Option<(String, Value)>,
 }
 
 impl PiTracker {
@@ -181,6 +185,7 @@ impl PiTracker {
             turn: None,
             call: None,
             open_tools: Vec::new(),
+            pending_verdict: None,
         }
     }
 
@@ -619,9 +624,12 @@ impl PiTracker {
             "message_end" => self.on_message_end(out, record),
             "tool_execution_start" => {
                 let id = str_of(record, "toolCallId").to_string();
+                let raw_tool_name = str_of(record, "toolName");
                 let args = record.get("args").cloned().unwrap_or(Value::Null);
-                let (name, input) =
-                    canonical_tool(str_of(record, "toolName"), &args, &self.spawn.worktree);
+                if self.spawn.read_only_review && raw_tool_name == SUBMIT_REVIEW_VERDICT_TOOL {
+                    self.pending_verdict = Some((id.clone(), args.clone()));
+                }
+                let (name, input) = canonical_tool(raw_tool_name, &args, &self.spawn.worktree);
                 self.open_tools.push(id.clone());
                 out.push(Step::Emit(AgentEvent::ToolUse {
                     name,
@@ -635,6 +643,22 @@ impl PiTracker {
                 let id = str_of(record, "toolCallId").to_string();
                 self.open_tools.retain(|open| *open != id);
                 let failed = record.get("isError").and_then(Value::as_bool) == Some(true);
+                if self
+                    .pending_verdict
+                    .as_ref()
+                    .is_some_and(|(pending_id, _)| pending_id == &id)
+                {
+                    let (_, args) = self.pending_verdict.take().expect("checked is_some_and");
+                    if !failed {
+                        let verdict = record
+                            .pointer("/result/details/verdict")
+                            .filter(|v| !v.is_null())
+                            .unwrap_or(&args);
+                        if let Some(turn) = &mut self.turn {
+                            turn.submitted_verdict = Some(verdict.to_string());
+                        }
+                    }
+                }
                 out.push(Step::Emit(AgentEvent::ToolResult {
                     output: content_text(record.get("result").and_then(|r| r.get("content"))),
                     status: if failed { "error" } else { "completed" }.to_string(),
@@ -779,6 +803,7 @@ impl PiTracker {
     }
 
     fn close_open_tools(&mut self, out: &mut Vec<Step>) {
+        self.pending_verdict = None;
         for id in std::mem::take(&mut self.open_tools) {
             out.push(Step::Emit(AgentEvent::ToolResult {
                 output: ABANDONED_TOOL_OUTPUT.to_string(),
@@ -791,8 +816,15 @@ impl PiTracker {
 }
 
 fn result(turn: &Turn, status: TurnEndStatus, error: Option<String>) -> AgentEvent {
+    let text = if status == TurnEndStatus::Completed && error.is_none() {
+        turn.submitted_verdict
+            .clone()
+            .unwrap_or_else(|| turn.text.clone())
+    } else {
+        turn.text.clone()
+    };
     AgentEvent::Result {
-        text: turn.text.clone(),
+        text,
         duration_ms: elapsed_ms(turn.started),
         error,
         provider_error: None,

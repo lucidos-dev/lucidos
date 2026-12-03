@@ -1,8 +1,14 @@
 pub(crate) fn key(handle: &str) -> &'static str {
-    let catalog = include_str!("../../lucidos-core/src/core/preference_catalog.rs");
+    let sources = [
+        include_str!("../../lucidos-core/src/core/preference_catalog.rs"),
+        include_str!("../../lucidos-agent-claude-code/src/prefs.rs"),
+        include_str!("../../lucidos-agent-codex/src/prefs.rs"),
+        include_str!("../../lucidos-agent-pi/src/prefs.rs"),
+    ];
     let declaration = format!("pub const {handle}: Pref<");
-    let (_, rest) = catalog
-        .split_once(&declaration)
+    let rest = sources
+        .iter()
+        .find_map(|catalog| catalog.split_once(&declaration).map(|(_, rest)| rest))
         .expect("catalog handle exists");
     let (_, fields) = rest.split_once("PrefSpec {").expect("handle has a spec");
     let spec = fields.split_once("});").expect("spec ends").0;

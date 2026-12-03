@@ -5,7 +5,6 @@ use uuid::Uuid;
 use super::state::{CheckRange, FailedTest, FlakyFix, RedCheck};
 use crate::engine::thread_events::EngineReason;
 use crate::engine::Implementer;
-use crate::runtime::CodingAgent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LandedChange {
@@ -18,7 +17,7 @@ const FIX_THREAD_EFFORT: &str = "high";
 
 pub(crate) fn fix_thread_implementer() -> Implementer {
     Implementer {
-        coding_agent: CodingAgent::ClaudeCode,
+        coding_agent: Default::default(),
         model: Some(FIX_THREAD_MODEL.into()),
         reasoning_effort: Some(FIX_THREAD_EFFORT.into()),
     }
@@ -322,15 +321,17 @@ mod tests {
 
     #[test]
     fn the_fix_thread_implementer_is_one_the_backend_offers() {
+        let registry = crate::engine_test_support::test_coding_agent_registry();
         let implementer = fix_thread_implementer();
+        let agent_id = implementer.coding_agent.agent_id();
         let model = implementer.model.as_deref();
         assert_eq!(
-            crate::runtime::validate_coding_agent_model(implementer.coding_agent, model),
+            registry.validate_model(&agent_id, model),
             Ok(model.map(str::to_string))
         );
         let effort = implementer.reasoning_effort.as_deref();
         assert_eq!(
-            crate::runtime::validate_coding_agent_effort(implementer.coding_agent, model, effort),
+            registry.validate_effort(&agent_id, model, effort),
             Ok(effort.map(str::to_string))
         );
     }

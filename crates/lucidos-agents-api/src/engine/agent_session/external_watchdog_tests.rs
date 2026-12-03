@@ -27,12 +27,13 @@ async fn seed_cc_thread(bus: &EventBus, thread_id: Uuid) {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -255,12 +256,12 @@ async fn tick_skips_hung_tool_past_ceiling_when_not_running() {
     let limit_ms = 50;
     let thread_id = Uuid::new_v4();
     seed_cc_thread(&bus, thread_id).await;
-    crate::engine::claude_code::settle_stuck_running_thread(
+    crate::engine::coding_agent::settle_stuck_running_thread(
         &pool,
         &bus,
         thread_id,
         None,
-        crate::engine::claude_code::SettleTerminal::StuckProjection,
+        crate::engine::coding_agent::SettleTerminal::StuckProjection,
     )
     .await
     .expect("settle");
@@ -520,7 +521,7 @@ async fn emit_agent_output(bus: &EventBus, thread_id: Uuid) {
             parent_tool_use_id: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -576,7 +577,7 @@ async fn orphan_pass_spares_a_stalled_successor_even_after_trailing_output() {
             thread_id,
             event: serde_json::from_value(event).unwrap(),
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -813,7 +814,7 @@ async fn orphan_pass_leaves_a_question_parked_thread_alone() {
             worktree_path: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

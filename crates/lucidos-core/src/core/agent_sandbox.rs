@@ -10,6 +10,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+pub use lucidos_agent_sandbox::ExactWriteScopeUnavailable;
 use lucidos_agent_sandbox::{ps_shim, push_unique, temp_dirs, Availability, Policy};
 use sqlx::PgPool;
 
@@ -18,6 +19,21 @@ use crate::engine::event_bus::{BusEvent, EventBus, SystemEvent};
 use crate::engine::thread_events::permission::{Action, PermissionRow};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug)]
+pub struct LinuxSandboxUnavailable(pub String);
+
+impl std::fmt::Display for LinuxSandboxUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} What the sandbox allows: the knowhow system-knowhow/agent-sandbox.",
+            refusal(&self.0)
+        )
+    }
+}
+
+impl std::error::Error for LinuxSandboxUnavailable {}
 
 /// Set on every sandboxed child. An engine that finds it already runs inside
 /// a Lucidos sandbox, as when an agent starts a test engine.
@@ -130,14 +146,20 @@ pub use crate::engine::thread_events::SandboxMode;
 enum Mode {
     Enforced {
         policy: Arc<Policy>,
-        /// Writes go only to roots the policy names (Codex on the exec protocol).
-        writes_confined: bool,
+        writes: WriteBoundary,
     },
     /// Children run bare, inside the outer sandbox this engine inherited.
     Inherited,
     OwnerOptedOut,
     /// Children run bare under a live `run-confinement-tests` permission.
     PermittedOutside,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteBoundary {
+    Standard,
+    Confined,
+    StrictReview,
 }
 
 impl Sandbox {
@@ -185,7 +207,7 @@ impl Sandbox {
     pub fn enforced_for_test(policy: Policy) -> Sandbox {
         Sandbox(Mode::Enforced {
             policy: Arc::new(policy),
-            writes_confined: false,
+            writes: WriteBoundary::Standard,
         })
     }
 
@@ -225,22 +247,110 @@ impl Sandbox {
         match &self.0 {
             Mode::Enforced { policy, .. } => Sandbox(Mode::Enforced {
                 policy: Arc::new(policy.confine_writes(roots)),
-                writes_confined: true,
+                writes: WriteBoundary::Confined,
             }),
             other => Sandbox(other.clone()),
         }
+    }
+
+    /// Every review sub-thread runs under this exact write scope, or refuses to
+    /// start. Unlike `writes_only_under`, it grants no ambient temp roots.
+    pub async fn for_review(&self, private: &tempfile::TempDir) -> std::io::Result<Sandbox> {
+        self.for_review_with_probe(private, require_exact_write_scope().await)
+    }
+
+    /// Create a private scratch directory for a review sub-thread, verified to
+    /// sit outside the workspace, snapshot, main checkout, and git common dir.
+    pub async fn prepare_review_tempdir(
+        prefix: &str,
+        workspace: &Path,
+        worktree: &Path,
+    ) -> std::io::Result<tempfile::TempDir> {
+        let private = tempfile::Builder::new().prefix(prefix).tempdir()?;
+        let root = private.path().canonicalize()?;
+        let workspace = workspace.canonicalize()?;
+        let snapshot = worktree.canonicalize()?;
+        let git_dir = crate::core::git::git_common_dir(&snapshot)
+            .await
+            .map_err(std::io::Error::other)?
+            .canonicalize()?;
+        let checkout = crate::core::git::git_main_worktree(&snapshot)
+            .await
+            .map_err(std::io::Error::other)?
+            .canonicalize()?;
+        if [workspace, snapshot, checkout, git_dir]
+            .iter()
+            .any(|tree| root.starts_with(tree) || tree.starts_with(&root))
+        {
+            return Err(std::io::Error::other(
+                "Review could not create private state outside the workspace and repository.",
+            ));
+        }
+        Ok(private)
+    }
+
+    pub(crate) fn for_review_with_probe(
+        &self,
+        private: &tempfile::TempDir,
+        exact_write_scope: std::io::Result<()>,
+    ) -> std::io::Result<Sandbox> {
+        let Mode::Enforced { policy, .. } = &self.0 else {
+            let reason = match self.0 {
+                Mode::OwnerOptedOut => {
+                    "Review sub-threads require the OS sandbox; re-enable the agent sandbox to run reviews."
+                }
+                Mode::Inherited => {
+                    "Review sub-threads cannot enforce an exact write policy inside an inherited sandbox."
+                }
+                Mode::PermittedOutside => {
+                    "Review sub-threads cannot run outside the OS sandbox."
+                }
+                Mode::Enforced { .. } => unreachable!(),
+            };
+            return Err(std::io::Error::other(reason));
+        };
+        exact_write_scope?;
+        let mut policy = (**policy).clone();
+        policy.write_scope = Some(vec![
+            private.path().canonicalize()?,
+            PathBuf::from("/dev/null"),
+        ]);
+        Ok(Sandbox(Mode::Enforced {
+            policy: Arc::new(policy),
+            writes: WriteBoundary::StrictReview,
+        }))
+    }
+
+    pub fn is_strict_review(&self) -> bool {
+        matches!(
+            self.0,
+            Mode::Enforced {
+                writes: WriteBoundary::StrictReview,
+                ..
+            }
+        )
     }
 
     /// This sandbox with `dir` readable inside a hidden root, and never writable.
     /// A pi process sees its own profile through it.
     pub fn opening_read_only(&self, dir: &Path) -> Sandbox {
         match &self.0 {
-            Mode::Enforced {
-                policy,
-                writes_confined,
-            } => Sandbox(Mode::Enforced {
+            Mode::Enforced { policy, writes } => Sandbox(Mode::Enforced {
                 policy: Arc::new(policy.open_read_only(dir)),
-                writes_confined: *writes_confined,
+                writes: *writes,
+            }),
+            other => Sandbox(other.clone()),
+        }
+    }
+
+    /// This sandbox with `dir` writable inside a read-only root, without
+    /// widening `AGENT_WRITABLE_SUBPATHS` for other agent spawns.
+    /// Used by the frontend preview for its dedicated Unix socket directory.
+    pub fn opening_writable(&self, dir: &Path) -> Sandbox {
+        match &self.0 {
+            Mode::Enforced { policy, writes } => Sandbox(Mode::Enforced {
+                policy: Arc::new(policy.open_writable(dir)),
+                writes: *writes,
             }),
             other => Sandbox(other.clone()),
         }
@@ -250,18 +360,14 @@ impl Sandbox {
         let Mode::Enforced { policy, .. } = &self.0 else {
             return None;
         };
-        if !lucidos_agent_sandbox::guards_truncation()
-            || !tokio::task::spawn_blocking(lucidos_agent_sandbox::guards_metadata)
-                .await
-                .ok()?
-        {
+        if require_exact_write_scope().await.is_err() {
             return None;
         }
         let mut policy = (**policy).clone();
         policy.write_scope = Some(vec![PathBuf::from("/dev")]);
         Some(Sandbox(Mode::Enforced {
             policy: Arc::new(policy),
-            writes_confined: true,
+            writes: WriteBoundary::Confined,
         }))
     }
 
@@ -279,11 +385,7 @@ impl Sandbox {
         folders: &[PathBuf],
         supported: bool,
     ) -> Sandbox {
-        let Mode::Enforced {
-            policy,
-            writes_confined,
-        } = &self.0
-        else {
+        let Mode::Enforced { policy, writes } = &self.0 else {
             return self.clone();
         };
         if !supported {
@@ -305,7 +407,11 @@ impl Sandbox {
         );
         Sandbox(Mode::Enforced {
             policy: Arc::new(policy),
-            writes_confined: *writes_confined,
+            writes: if *writes == WriteBoundary::StrictReview {
+                WriteBoundary::Confined
+            } else {
+                *writes
+            },
         })
     }
 
@@ -380,13 +486,20 @@ impl Sandbox {
     pub fn compile_cache(&self) -> AgentSandbox {
         match self.0 {
             Mode::Enforced {
-                writes_confined: true,
+                writes: WriteBoundary::Confined | WriteBoundary::StrictReview,
                 ..
             } => AgentSandbox::WritesConfined,
             Mode::Enforced { .. } | Mode::Inherited => AgentSandbox::Shared,
             Mode::OwnerOptedOut | Mode::PermittedOutside => AgentSandbox::Unsandboxed,
         }
     }
+}
+
+async fn require_exact_write_scope() -> std::io::Result<()> {
+    tokio::task::spawn_blocking(lucidos_agent_sandbox::require_exact_write_scope)
+        .await
+        .map_err(std::io::Error::other)?
+        .map_err(std::io::Error::other)
 }
 
 /// [`Sandbox::resolve`] with the machine fact and the notice bus given.
@@ -403,11 +516,12 @@ async fn resolve_under(
             if let Some(bus) = bus {
                 notify_refusal(pool, bus, &reason).await;
             }
-            Err(format!(
-                "{} What the sandbox allows: the knowhow system-knowhow/agent-sandbox.",
-                refusal(&reason)
-            )
-            .into())
+            let error = LinuxSandboxUnavailable(reason);
+            if cfg!(target_os = "linux") {
+                Err(Box::new(error))
+            } else {
+                Err(error.to_string().into())
+            }
         }
         status @ (SandboxStatus::Enforced | SandboxStatus::Inherited) => {
             let socket = crate::core::lucidos_database_url_env()
@@ -438,7 +552,7 @@ async fn resolve_under(
             .await?;
             Ok(Sandbox(Mode::Enforced {
                 policy: Arc::new(policy),
-                writes_confined: false,
+                writes: WriteBoundary::Standard,
             }))
         }
     }
@@ -844,7 +958,7 @@ pub enum AgentSandbox {
     Unsandboxed,
     /// The policy every sandboxed agent shares.
     Shared,
-    /// Writes confined to the agent's own roots (Codex on the exec protocol).
+    /// Writes confined to the agent's own roots (exec-protocol sandbox).
     WritesConfined,
 }
 

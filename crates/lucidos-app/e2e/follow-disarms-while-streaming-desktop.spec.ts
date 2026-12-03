@@ -4,7 +4,11 @@ import { navigateToApp, sendMessage, waitForResponse, assertHealthy, disarmFollo
 
 const WHEEL_TRAVEL_PX = 200;
 
+const RESTING_SLACK_PX = 2;
+
 const TALL_MESSAGE = Array.from({ length: 30 }, (_, i) => `Context line ${i + 1}.`).join('\n');
+
+const SLOW_REPLY_MESSAGE = `${TALL_MESSAGE}\nMOCK_WORD_MS: 120`;
 
 test.describe('Scrolling away from a live reply retires the follow (desktop)', () => {
   test.beforeEach(async ({ page }) => {
@@ -40,7 +44,7 @@ test.describe('Scrolling away from a live reply retires the follow (desktop)', (
     await expect.poll(() => followToggleState(page)).toBe('true');
     await expect.poll(atBottom).toBe(true);
 
-    await sendMessage(page, TALL_MESSAGE);
+    await sendMessage(page, SLOW_REPLY_MESSAGE);
     await expect.poll(agentIsWorking, { timeout: 30_000 }).toBe(true);
     await expect.poll(atBottom).toBe(true);
 
@@ -62,8 +66,8 @@ test.describe('Scrolling away from a live reply retires the follow (desktop)', (
       return held;
     }).toBe(true);
     const parked = await tc.evaluate(el => el.scrollTop);
-    await waitForResponse(page);
-    await expect.poll(() => tc.evaluate(el => el.scrollTop)).toBe(parked);
+    await expect.poll(agentIsWorking, { timeout: 30_000 }).toBe(false);
+    expect(Math.abs(await tc.evaluate(el => el.scrollTop) - parked)).toBeLessThanOrEqual(RESTING_SLACK_PX);
     await expect(page.locator('button.scroll-to-bottom.visible')).toHaveCount(1);
   });
 

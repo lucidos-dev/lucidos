@@ -3,8 +3,8 @@ use crate::engine::session_queries::{
     AFTER_LAST_STALE_RESUME_SQL,
 };
 pub(crate) use crate::engine::session_queries::{
-    deterministic_worktree_path, lookup_latest_cc_session_id, lookup_latest_session_id_for_agent,
-    lookup_latest_worktree_path, resolve_worktree_path,
+    deterministic_worktree_path, lookup_latest_cc_session_id,
+    lookup_latest_session_id_for_agent_id, lookup_latest_worktree_path, resolve_worktree_path,
 };
 
 pub(crate) const CC_TURN_CLOSER_EVENTS: &str =

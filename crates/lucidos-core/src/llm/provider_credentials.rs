@@ -1,6 +1,6 @@
 use crate::core::AuthType;
-#[path = "codex_detect.rs"]
-pub mod codex_detect;
+#[path = "openai_cli_auth.rs"]
+pub mod openai_cli_auth;
 
 #[derive(Clone)]
 pub enum AnthropicAuth {
@@ -69,7 +69,7 @@ pub fn resolve_anthropic_auth(
 pub enum OpenAiKeySource {
     Credential,
     Env,
-    CodexCli,
+    CliAuthFile,
 }
 
 impl std::fmt::Display for OpenAiKeySource {
@@ -77,7 +77,7 @@ impl std::fmt::Display for OpenAiKeySource {
         f.write_str(match self {
             Self::Credential => "stored credential (Settings → Providers)",
             Self::Env => OPENAI_API_KEY_ENV,
-            Self::CodexCli => "Codex CLI (~/.codex/auth.json)",
+            Self::CliAuthFile => "local OpenAI CLI auth (~/.codex/auth.json)",
         })
     }
 }
@@ -85,7 +85,7 @@ impl std::fmt::Display for OpenAiKeySource {
 pub fn resolve_openai_api_key(
     credential: Option<(AuthType, String)>,
     env_key: Option<String>,
-    codex_key: Option<String>,
+    cli_auth_key: Option<String>,
 ) -> Option<(String, OpenAiKeySource)> {
     if let Some((auth_type, value)) = credential {
         match auth_type {
@@ -97,7 +97,7 @@ pub fn resolve_openai_api_key(
             }
             other => {
                 log_legacy!(
-                    "[Startup] OpenAI credential auth_type {} unsupported (expected api_key or bearer) — ignoring it and falling back to OPENAI_API_KEY / Codex CLI",
+                    "[Startup] OpenAI credential auth_type {} unsupported (expected api_key or bearer), ignoring it and falling back to OPENAI_API_KEY / local CLI auth",
                     other
                 );
             }
@@ -109,10 +109,10 @@ pub fn resolve_openai_api_key(
             return Some((trimmed.to_string(), OpenAiKeySource::Env));
         }
     }
-    if let Some(value) = codex_key {
+    if let Some(value) = cli_auth_key {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            return Some((trimmed.to_string(), OpenAiKeySource::CodexCli));
+            return Some((trimmed.to_string(), OpenAiKeySource::CliAuthFile));
         }
     }
     None
@@ -121,7 +121,7 @@ pub fn resolve_openai_api_key(
 pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 
 /// INVARIANT: The OpenAI key an in-process caller uses: [`resolve_openai_api_key`] over
-/// the stored `openai` credential, [`OPENAI_API_KEY_ENV`] and the Codex login.
+/// the stored `openai` credential, [`OPENAI_API_KEY_ENV`] and the local OpenAI CLI auth file.
 ///
 /// A credential that cannot be read logs and falls through to the other two,
 /// as the chat provider's build does. `None` means no source holds a key.
@@ -145,7 +145,7 @@ pub async fn openai_api_key(pool: &sqlx::PgPool) -> Option<(String, OpenAiKeySou
     resolve_openai_api_key(
         credential,
         std::env::var(OPENAI_API_KEY_ENV).ok(),
-        codex_detect::load(),
+        openai_cli_auth::load(),
     )
 }
 
@@ -295,21 +295,21 @@ mod openai_tests {
     }
 
     #[test]
-    fn falls_back_to_codex_when_no_credential_or_env() {
-        let resolved = resolve_openai_api_key(None, None, Some("sk-codex".to_string()));
+    fn falls_back_to_cli_auth_when_no_credential_or_env() {
+        let resolved = resolve_openai_api_key(None, None, Some("sk-cli".to_string()));
         assert_eq!(
             resolved,
-            Some(("sk-codex".to_string(), OpenAiKeySource::CodexCli))
+            Some(("sk-cli".to_string(), OpenAiKeySource::CliAuthFile))
         );
     }
 
     #[test]
-    fn blank_env_falls_back_to_codex() {
+    fn blank_env_falls_back_to_cli_auth() {
         let resolved =
-            resolve_openai_api_key(None, Some("   ".to_string()), Some("sk-codex".to_string()));
+            resolve_openai_api_key(None, Some("   ".to_string()), Some("sk-cli".to_string()));
         assert_eq!(
             resolved,
-            Some(("sk-codex".to_string(), OpenAiKeySource::CodexCli))
+            Some(("sk-cli".to_string(), OpenAiKeySource::CliAuthFile))
         );
     }
 

@@ -40,7 +40,7 @@ pub const ENV_AGENT_ORIGIN_TOKEN: &str = "LUCIDOS_AGENT_ORIGIN_TOKEN";
 /// This is **not** how the engine learns the source thread: that comes from
 /// the token itself (see the module docs). The variable stays because plenty
 /// of subprocess-side code reads it for its own purposes: the Python runtime
-/// shim, the Codex MCP child config, and `lucidos spawn-thread`'s
+/// shim, agent MCP child configs, and `lucidos spawn-thread`'s
 /// `caller_thread_id` default.
 pub const ENV_SOURCE_THREAD_ID: &str = "LUCIDOS_THREAD_ID";
 

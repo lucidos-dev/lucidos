@@ -499,7 +499,7 @@ pub async fn build_active_provider(
         // INVARIANT: Lowest-precedence OpenAI key: auto-detected from the Codex CLI's auth
         // file, the parallel of Vertex reading the gcloud ADC file. Read fresh
         // each build (boot + credential-subscriber hot-swap); never persisted.
-        openai_codex: crate::llm::openai::codex_detect::load(),
+        openai_codex: crate::llm::openai::openai_cli_auth::load(),
         anthropic: std::env::var("ANTHROPIC_API_KEY").ok(),
     };
     let DirectProviders {
@@ -1122,7 +1122,7 @@ mod tests {
             || std::env::var("LUCIDOS_LOCAL_BASE_URL").is_ok()
             || std::env::var("LUCIDOS_LOCAL_API_KEY").is_ok()
             || std::env::var("LUCIDOS_OPENCODE_FREE").is_ok()
-            || crate::llm::openai::codex_detect::load().is_some()
+            || crate::llm::openai::openai_cli_auth::load().is_some()
     }
 
     #[tokio::test]

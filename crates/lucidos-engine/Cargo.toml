@@ -140,6 +140,8 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 wasmtime = { version = "36", default-features = false, features = ["cranelift", "async", "cache"] }
 unicode-normalization = "0.1"
 pulldown-cmark = { version = "0.13", default-features = false }
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
 
 [dev-dependencies]
 lucidos-core = { path = "../lucidos-core", features = ["test-support"] }

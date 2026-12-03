@@ -212,6 +212,7 @@ fn thread_event_type_name_extraction() {
                 coding_agent_folder: String::new(),
                 app_id: None,
                 integrated: false,
+                review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,

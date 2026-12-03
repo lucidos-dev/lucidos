@@ -28,6 +28,14 @@ fn implementer(agent: CodingAgent, model: Option<&str>, effort: Option<&str>) ->
     }
 }
 
+fn resolve_implementer(
+    old: &Implementer,
+    requested: &ImplementerRequest,
+) -> Result<Implementer, String> {
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
+    super::resolve_implementer(&registry, old, requested)
+}
+
 fn asking(
     agent: Option<CodingAgent>,
     model: Option<&str>,
@@ -302,7 +310,7 @@ mod db {
 
     fn cc_meta() -> EventMeta {
         EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         }
     }
@@ -561,6 +569,7 @@ mod db {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity,

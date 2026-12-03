@@ -21,6 +21,7 @@ struct Bench {
     store: EventStore,
     workspace: tempfile::TempDir,
     registry: ModelRegistry,
+    agent_registry: std::sync::Arc<crate::runtime::AgentRegistry>,
     caller: Uuid,
 }
 
@@ -28,6 +29,8 @@ impl Bench {
     async fn new() -> Self {
         let (pool, db) = setup_test_db().await;
         let (bus, _rx) = EventBus::new(pool.clone());
+        let agent_registry = std::sync::Arc::new(crate::test_support::test_coding_agent_registry());
+        bus.set_coding_selection_validator(agent_registry.clone());
         let caller = seed_coding_thread(&bus, None).await;
         let workspace = tempfile::tempdir().unwrap();
         let artifacts = workspace.path().join("data/artifacts");
@@ -48,6 +51,7 @@ impl Bench {
             bus,
             workspace,
             registry,
+            agent_registry,
             caller,
         }
     }
@@ -64,6 +68,7 @@ impl Bench {
                 fallback_model: "test-model",
             },
             configured: &[ProviderKind::OpenAi],
+            agent_registry: &self.agent_registry,
         }
         .create(request, self.caller, self.actor())
         .await
@@ -387,5 +392,31 @@ async fn a_spent_key_refuses_and_creates_nothing() {
         .unwrap();
     let refusal = bench.create(chat("words", "key")).await.unwrap_err();
     assert_eq!(refusal.to_string(), "draft_discarded");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn an_unrecognized_stored_coding_agent_default_falls_back_for_drafts() {
+    let bench = Bench::new().await;
+    crate::core::PreferenceStore::set(
+        &bench.pool,
+        &bench.bus,
+        prefs::CODING_AGENT_DEFAULT.key(),
+        "removed-agent",
+        None,
+    )
+    .await
+    .unwrap();
+    let created = bench
+        .create(CreateDraftRequest {
+            mode: "claude-code".into(),
+            ..chat("Fix the bug.", "fallback-default")
+        })
+        .await
+        .expect("stale default agent falls back to the built-in default");
+    assert_eq!(
+        created.draft.snapshot.unwrap().report.selection,
+        Some(serde_json::json!({"codingAgent": "claude-code"}))
+    );
     bench.close().await;
 }

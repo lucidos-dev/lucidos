@@ -531,14 +531,14 @@ fn cleanup_grace_windows_drop_to_zero_under_soft_and_hard_pressure() {
 }
 
 #[tokio::test]
-async fn hard_threshold_emits_auto_cleanup_when_bytes_freed() {
+async fn hard_threshold_reclaims_without_emitting_auto_cleanup_notification() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let bus = Arc::new(bus);
 
     let (_tmp, root) = fresh_workspace().await;
     let thread_id = Uuid::new_v4();
-    let _wt = add_worktree_for_thread(&root, thread_id, true).await;
+    let wt = add_worktree_for_thread(&root, thread_id, true).await;
     insert_thread_summary(&pool, thread_id, false).await;
     insert_old_event(&pool, thread_id, 90 * 60).await;
 
@@ -549,46 +549,19 @@ async fn hard_threshold_emits_auto_cleanup_when_bytes_freed() {
     let rx = bus.subscribe();
     worker.run_once().await;
 
+    assert!(
+        !wt.join("target").exists(),
+        "forced Tier 1 still strips target/"
+    );
     let notifications = drain_notifications(rx, Duration::from_millis(200)).await;
     let cleanups: Vec<_> = notifications
         .into_iter()
         .filter(|n| n.title == "Lucidos reclaimed disk space")
         .collect();
-    assert_eq!(
-        cleanups.len(),
-        1,
-        "expected an auto-cleanup notification when forced Tier 1 freed bytes, got: {:?}",
+    assert!(
+        cleanups.is_empty(),
+        "auto-cleanup must not emit a notification when reclaiming space, got: {:?}",
         cleanups
-    );
-    assert_eq!(cleanups[0].settings_view(), Some("disk-usage"));
-
-    pool.close().await;
-    teardown_test_db(&db_name).await;
-}
-
-#[tokio::test]
-async fn hard_threshold_no_auto_cleanup_when_nothing_freed() {
-    let (pool, db_name) = setup_test_db().await;
-    let (bus, _rx) = EventBus::new(pool.clone());
-    let bus = Arc::new(bus);
-
-    let (_tmp, root) = fresh_workspace().await;
-    let mut worker = make_worker(pool.clone(), bus.clone(), root.clone());
-    worker.hard_cap_bytes = u64::MAX;
-    worker.soft_cap_bytes = u64::MAX;
-
-    let rx = bus.subscribe();
-    worker.run_once().await;
-
-    let notifications = drain_notifications(rx, Duration::from_millis(200)).await;
-    let cleanups: usize = notifications
-        .iter()
-        .filter(|n| n.title == "Lucidos reclaimed disk space")
-        .count();
-    assert_eq!(
-        cleanups, 0,
-        "auto-cleanup notification must not fire when nothing was reclaimed; saw: {:?}",
-        notifications
     );
 
     pool.close().await;
@@ -596,12 +569,10 @@ async fn hard_threshold_no_auto_cleanup_when_nothing_freed() {
 }
 
 fn every_disk_body() -> Vec<String> {
-    use super::auto_cleanup_body;
     use super::disk_monitor::disk_low_body;
     vec![
         disk_low_body(3 * GB, 40 * GB, 5 * GB),
         disk_low_body(3 * GB, GB, 5 * GB),
-        auto_cleanup_body(2 * GB, 7 * GB),
     ]
 }
 
@@ -620,10 +591,14 @@ fn the_two_low_disk_branches_keep_their_own_remedy() {
     let small = disk_low_body(3 * GB, GB, 5 * GB);
     assert!(large.contains("clean idle ones"), "{large}");
     assert!(
-        !large.contains("other apps"),
+        !large.contains("other workspaces or apps"),
         "a large footprint is not somebody else's problem: {large}"
     );
-    assert!(small.contains("other apps"), "{small}");
+    assert!(small.contains("other workspaces or apps"), "{small}");
+    assert!(
+        !small.contains("Lucidos itself uses"),
+        "small-footprint copy must not claim zero total Lucidos usage across all workspaces: {small}"
+    );
     assert!(
         !small.contains("clean idle ones"),
         "cleaning 1 GB does not answer a 3 GB shortfall: {small}"

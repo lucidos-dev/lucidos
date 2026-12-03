@@ -433,4 +433,42 @@ describe('exchangeStatus — full branch coverage', () => {
     ]);
     expect(exchangeStatus(exchange, '', true)).toBe('aborted');
   });
+
+  const makeEventWaitDelivery = (overrides: Partial<StoredEvent> = {}) => makeExchange({
+    type: 'PromptInjected',
+    text: 'An event you subscribed to has arrived',
+    mode: 'agent',
+    origin: {
+      kind: 'engine',
+      reason: {
+        kind: 'event_wait',
+        outcome: 'delivered',
+        wait_reason: 'tests to finish',
+        watched: ['BackgroundBashCompleted'],
+      },
+    },
+    created: '2026-12-02T11:31:01Z',
+    ...overrides,
+  } as StoredEvent);
+
+  it('held event-wait PromptInjected on an idle CC thread is done, never Requesting', () => {
+    expect(exchangeStatus(makeEventWaitDelivery(), '', true, false, true, true)).toBe('done');
+  });
+
+  it('legacy event-wait PromptInjected without origin on an idle CC thread is done', () => {
+    const legacy = makeEventWaitDelivery({ origin: undefined });
+    expect(exchangeStatus(legacy, '', true, false, true, true)).toBe('done');
+  });
+
+  it('event-wait PromptInjected on a running CC thread stays pending while the agent boots', () => {
+    expect(exchangeStatus(makeEventWaitDelivery(), '', true, false, true, false)).toBe('pending');
+  });
+
+  it('event-wait PromptInjected on a failed or paused CC thread (threadIdle=false, threadRunning=false) is done', () => {
+    expect(exchangeStatus(makeEventWaitDelivery(), '', true, false, true, false, false, false, false)).toBe('done');
+  });
+
+  it('event-wait PromptInjected under an open question stays held', () => {
+    expect(exchangeStatus(makeEventWaitDelivery(), '', true, false, true, true, true)).toBe('held');
+  });
 });

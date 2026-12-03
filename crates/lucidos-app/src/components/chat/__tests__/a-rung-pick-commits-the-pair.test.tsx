@@ -155,9 +155,9 @@ describe('the rung list', () => {
     render(<RungControl composeThreadId="d1" codingAgent="claude-code" />, host);
     await settle();
     const face = () => host.querySelector('.rung-label')!.textContent;
-    expect(face()).toBe('1.0×Opus 5.6 · medium');
+    expect(face()).toBe('1.0×Opus 5.6medium');
     stepButtons()[1].click();
     await settle();
-    expect(face()).toBe('1.08×Opus 5.6 · high');
+    expect(face()).toBe('1.08×Opus 5.6high');
   });
 });

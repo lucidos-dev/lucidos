@@ -18,9 +18,30 @@ describe('shared controls in the shell and app frames', () => {
     expect(focus?.get('box-shadow')).toBe('var(--focus-ring)');
   });
 
-  it('lets segmented options wrap and leaves an unpicked segment clear on hover', () => {
+  it('lets segmented options wrap, keeps them pill-shaped, and leaves an unpicked segment clear on hover', () => {
     expect(props('.segmented-control')?.get('flex-wrap')).toBe('wrap');
+    expect(props('.segmented-control')?.get('border-radius')).toBe('var(--radius-round)');
+    expect(props('.segmented-btn')?.get('border-radius')).toBe('var(--radius-round)');
     expect(props('.segmented-btn:hover:not(.active)', '@media (hover: hover)')?.get('background')).toBe('none');
+    const updateSegment = sheet('settings/system.css').find(rule => rule.selector === '.update-channel-segment')?.props;
+    expect(updateSegment?.get('border-radius')).toBe('var(--radius-round)');
+  });
+
+  it('slides the active segmented pill on a scaled transition and falls back in forced colors', () => {
+    expect(props('.segmented-control')?.get('position')).toBe('relative');
+    expect(props('.segmented-control')?.get('isolation')).toBe('isolate');
+    const pill = props('.segmented-control[data-segmented-ready]::before');
+    expect(pill?.get('background')).toBe('var(--bg-secondary)');
+    expect(pill?.get('border-radius')).toBe('var(--radius-round)');
+    expect(pill?.get('pointer-events')).toBe('none');
+    const animated = props('.segmented-control[data-segmented-animated]::before')?.get('transition') ?? '';
+    expect(animated).toContain('transform var(--duration-normal)');
+    expect(animated).toContain('width var(--duration-normal)');
+    expect(animated).toContain('height var(--duration-normal)');
+    expect(props('.segmented-control[data-segmented-ready] .segmented-btn.active')?.get('background')).toBe('transparent');
+    const forced = '@media (forced-colors: active)';
+    expect(props('.segmented-control[data-segmented-ready]::before', forced)?.get('display')).toBe('none');
+    expect(props('.segmented-btn.active', forced)?.get('background')).toBe('SelectedItem');
   });
 
   it('reserves the pill bar’s touch reach without pushing its sides past the container', () => {

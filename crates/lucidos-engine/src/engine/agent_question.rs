@@ -433,12 +433,11 @@ impl LucidosEngine {
     /// for every trailing sub_id and doesn't re-ask.
     ///
     /// `asker.channel` is stamped onto every emitted `UserQuestionAsked` and on
-    /// the trailing Canceled padding answers so `answer_pending_question`
-    /// can branch on the originating channel — coding-agent threads (CC and
-    /// Codex both ride `EventChannel::ClaudeCode`, the coding-agent channel)
-    /// get the resume marker + `ContinuationRequested` spawn; chat threads
-    /// skip both because the chat tool returns the answer directly as a
-    /// tool result.
+    /// the trailing Canceled padding answers so `answer_pending_question` can
+    /// branch on the originating channel. Coding-agent threads ride
+    /// `EventChannel::CODING_AGENT` and emit the resume marker plus
+    /// `ContinuationRequested`. Chat threads skip both because the chat tool
+    /// returns the answer directly as a tool result.
     ///
     /// The walk shows `message` once, just before it first asks the first card.
     pub async fn walk_question_batch(
@@ -449,6 +448,13 @@ impl LucidosEngine {
         message: Option<CardMessage<'_>>,
         asker: QuestionAsker,
     ) -> Result<QuestionWalkOutcome, QuestionWalkError> {
+        if crate::core::store::review::is_review_thread(self.pool(), thread_id).await? {
+            return Err(
+                "Review sub-threads are read-only and cannot ask the user questions. \
+                 Produce your JSON verdict directly."
+                    .into(),
+            );
+        }
         let QuestionAsker {
             cc_session_id,
             channel,
@@ -716,7 +722,7 @@ pub(crate) fn should_emit_cc_resume_side_effects(
 ) -> bool {
     use crate::engine::thread_events::EventChannel;
     match channel {
-        Some(EventChannel::ClaudeCode) | None => true,
+        Some(EventChannel::CODING_AGENT) | None => true,
         Some(EventChannel::Chat) | Some(EventChannel::Trigger) => false,
     }
 }
@@ -1066,13 +1072,13 @@ fn answer_kind_note(answer_kind: &serde_json::Value) -> &'static str {
 ///
 /// This exists because the answer cannot always reach the agent the normal way.
 /// A coding agent blocked on a question is answered *in band*: the engine wakes
-/// the blocked hook (Claude Code) or MCP call (Codex) and the answer returns as
-/// that tool's result. But when the subprocess was torn down while the card was
-/// on screen, there is no blocked call left to wake, and the agent's own
-/// transcript has already closed the tool call, so the hook does not re-fire on
-/// `--resume` and its crash-recovery lookup never runs. The answer then reaches
-/// the model only if the engine puts it in the resume message, which is what
-/// `agent_recovery::continue_input_for_reason` does with this.
+/// the blocked hook or MCP call and the answer returns as that tool's result.
+/// When the subprocess dies while the card is on screen, no blocked call
+/// remains to wake. The agent's transcript has already closed the tool call, so
+/// the hook does not re-fire on resume and its crash-recovery lookup never
+/// runs. The answer then reaches the model only if the engine puts it in the
+/// resume message, which is what `agent_recovery::continue_input_for_reason`
+/// does with this.
 ///
 /// Read back out of the `events` table rather than carried in memory, so an
 /// engine restart between the answer and the respawn changes nothing
@@ -1419,7 +1425,7 @@ pub async fn answer_pending_question_placed(
                 return AnswerResult::Conflict("Database lookup failed".into());
             }
         };
-    let answer_channel = original_channel.unwrap_or(EventChannel::ClaudeCode);
+    let answer_channel = original_channel.unwrap_or(EventChannel::CODING_AGENT);
     let pool = engine.pool();
     let hook_input =
         sqlx::query_scalar::<_, sqlx::types::Json<crate::core::event_hooks::HookInputCard>>(
@@ -2136,13 +2142,10 @@ pub(crate) async fn emit_resume_marker_for_cc_answer(
     thread_id: Uuid,
     answer: &AnswerKind,
     actor: Option<MessageOrigin>,
-    // INVARIANT: Which backend is processing the answer: CC via its PreToolUse hook or
-    // via the MCP tool its permission server also exposes, Codex via that same
-    // tool under its own mount name. The marker must stamp the real backend or
-    // a Codex thread's Thinking placeholder would attribute the next turn to
-    // Claude Code. The route does not decide the backend, which is why this is
-    // a parameter: all three names in `runtime::is_user_question_tool` reach
-    // the same endpoint.
+    // INVARIANT: Which backend is processing the answer (via a hook or the MCP
+    // question tool). The marker must stamp the real backend so the Thinking
+    // placeholder attributes the next turn accurately. The route does not
+    // decide the backend, which is why this is a parameter.
     coding_agent: crate::runtime::CodingAgent,
 ) -> bool {
     if answer_resolves_without_resume(answer) {
@@ -2158,7 +2161,7 @@ pub(crate) async fn emit_resume_marker_for_cc_answer(
                 origin: actor.clone(),
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CODING_AGENT),
                 actor,
                 ..EventMeta::NONE
             },

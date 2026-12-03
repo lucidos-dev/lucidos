@@ -5,6 +5,7 @@ import {
   WINDOW_LAST_SEEN_KEY,
   WINDOW_STATE_TTL_MS,
   _resetWindowStorageForTests,
+  hasOwnWindowItem,
   pruneClosedWindows,
   readWindowItem,
   reassignWindowId,
@@ -268,6 +269,22 @@ describe('window-scoped storage', () => {
     };
     expect(reassignWindowId()).toBe(false);
     expect(windowId()).toBe('main');
+  });
+
+  it('distinguishes an explicitly cleared window item from an unset one', () => {
+    expect(hasOwnWindowItem(KEY)).toBe(false);
+    writeWindowItem(KEY, 'thread-a');
+    expect(hasOwnWindowItem(KEY)).toBe(true);
+    removeWindowItem(KEY);
+    expect(readWindowItem(KEY)).toBeNull();
+    expect(hasOwnWindowItem(KEY)).toBe(true);
+
+    becomeAnotherWindow();
+    expect(hasOwnWindowItem(KEY)).toBe(false);
+    writeWindowItem(KEY, 'thread-b');
+    becomeAnotherWindow();
+    expect(readWindowItem(KEY)).toBe('thread-b');
+    expect(hasOwnWindowItem(KEY)).toBe(false);
   });
 
   it('never throws when storage refuses a write', () => {

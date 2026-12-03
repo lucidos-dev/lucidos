@@ -361,6 +361,8 @@ fn stub_driver_with_env(
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        read_only_review: false,
+        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env,
@@ -1135,6 +1137,8 @@ done
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        read_only_review: false,
+        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env: vec![(
@@ -1324,6 +1328,8 @@ async fn the_stderr_tail_masks_the_spawns_injected_secrets() {
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        read_only_review: false,
+        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env: vec![(

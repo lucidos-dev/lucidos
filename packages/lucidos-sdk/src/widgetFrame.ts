@@ -14,6 +14,8 @@ export const WIDGET_CHANNEL = 'widget';
 
 export const WIDGET_CONTENT_SIZE_MESSAGE_TYPE = 'lucidos:ui:size';
 
+export const WIDGET_PREFER_SIZE_MESSAGE_TYPE = 'lucidos:ui:prefer-size';
+
 export const WIDGET_MENU_MESSAGE_TYPE = 'lucidos:ui:widget-menu';
 
 export const WIDGET_FIT_MESSAGE_TYPE = 'lucidos:ui:widget-fit';

@@ -508,7 +508,7 @@ pub(crate) async fn enforce_spawn_gate(
             },
             meta: EventMeta {
                 request_event_id: Some(origin_id),
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CODING_AGENT),
                 ..EventMeta::NONE
             },
         },
@@ -555,7 +555,7 @@ pub(crate) impl crate::engine::LucidosEngine {
         thread_id: Uuid,
         origin_id: Uuid,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        remote_start::gate_remote_start(&self.event_bus, thread_id, EventChannel::ClaudeCode)
+        remote_start::gate_remote_start(&self.event_bus, thread_id, EventChannel::CODING_AGENT)
             .await?;
         let refused =
             match enforce_spawn_gate(&self.event_bus, &self.trigger_configs, thread_id, origin_id)

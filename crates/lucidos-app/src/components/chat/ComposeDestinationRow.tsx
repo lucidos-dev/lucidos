@@ -1,6 +1,6 @@
 import { usePiUsable } from './usePiUsable';
 import { CODING_AGENT_NAME } from '../../utils/formatChannel';
-import { useRef } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { CodingAgent } from '../../api/types';
 import { repositories, appsList, enginePackaged, settingsScrollTarget } from '../../store/store';
 import { resolveUser, resolveScope, resolveCodingAgent } from '../../store/composeSelections';
@@ -18,10 +18,16 @@ import {
   REGISTER_REPO_OPTION_VALUE,
   type ComposeDestination,
 } from '../../store/composeDestination';
+import { useLingeringFlag } from '../../hooks/useDelayedLoading';
+import { isReducedMotion, scaledDurationMs } from '../../utils/motion';
 import { buildDestinationOptions } from './composeDestinationOptions';
 import { Dropdown } from '../shared/Dropdown';
 import { CodingAgentPill } from '../shared/CodingAgentPill';
+import { keepFocusOnPress } from '../../utils/dom';
 import { focusPromptNow } from './promptFocus';
+
+const PILLS_TRANSITION_MS = 200;
+const PILLS_TRANSITION_SLACK_MS = 50;
 
 type DestinationSelectionDeps = {
   apply: typeof applyDestination;
@@ -122,10 +128,38 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
   const userName = dest.kind === 'user' ? users.find(p => p.id === dest.userId)?.name : undefined;
 
   const value = destinationToOptionValue(dest);
-  const { usable: piUsable, recheck: recheckPi } = usePiUsable(dest.kind === 'coding');
+  const coding = dest.kind === 'coding';
+  const { usable: piUsable, known: piKnown = true, recheck: recheckPi } = usePiUsable(true);
   const agent = resolveCodingAgent(threadId);
-  const agentOptions = composeCodingAgentOptions(piUsable);
-  const piUnavailable = agent === 'pi' && !piUsable;
+  const showPiOption = piUsable || (agent === 'pi' && !piKnown);
+  const agentOptions = composeCodingAgentOptions(showPiOption);
+  const piUnavailable = agent === 'pi' && piKnown && !piUsable;
+
+  const pillsMounted = useLingeringFlag(
+    coding,
+    isReducedMotion() ? 0 : scaledDurationMs(PILLS_TRANSITION_MS) + PILLS_TRANSITION_SLACK_MS,
+  );
+  const pillsLeaving = !coding && pillsMounted;
+  const pillsRef = useRef<HTMLDivElement>(null);
+  const prevPillsMountedRef = useRef(pillsMounted);
+  const [pillsEntering, setPillsEntering] = useState(false);
+  const justArrived = pillsMounted && !prevPillsMountedRef.current && !isReducedMotion();
+
+  useLayoutEffect(() => {
+    const wasMounted = prevPillsMountedRef.current;
+    prevPillsMountedRef.current = pillsMounted;
+    if (pillsMounted && !wasMounted && !isReducedMotion()) {
+      setPillsEntering(true);
+      void pillsRef.current?.offsetWidth;
+      const frame = requestAnimationFrame(() => {
+        setPillsEntering(false);
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+    setPillsEntering(false);
+  }, [pillsMounted]);
+
+  const pillsClass = `compose-coding-agent-pills${pillsLeaving ? ' leaving' : (pillsEntering || justArrived) ? ' entering' : ''}`;
 
   return (
     <>
@@ -141,30 +175,40 @@ export function ComposeDestinationRow({ threadId, toggleMode, fading }: {
           class="compose-destination-picker"
           onOpen={() => {
             retryFailedDestinationLists();
-            if (dest.kind === 'coding') recheckPi();
+            if (coding) recheckPi();
           }}
           restoreFocusOnSelect={false}
           markCurrent={false}
         />
-        {dest.kind === 'coding' && (
-          <div class="compose-coding-agent-pills" role="group" aria-label="Coding agent">
-            {agentOptions.map((option) => (
-              <CodingAgentPill
-                key={option.value}
-                agent={option.value}
-                label={option.label}
-                active={agent === option.value}
-                onClick={() => { handleComposeCodingAgentSelection(threadId, option.value); }}
-              />
-            ))}
-            {piUnavailable && (
-              <CodingAgentPill
-                agent="pi"
-                label="Pi unavailable"
-                active
-                disabled
-              />
-            )}
+        {pillsMounted && (
+          <div
+            ref={pillsRef}
+            class={pillsClass}
+            role="group"
+            aria-label="Coding agent"
+            aria-hidden={pillsLeaving ? 'true' : undefined}
+            inert={pillsLeaving}
+          >
+            <div class="segmented-control">
+              {agentOptions.map((option) => (
+                <CodingAgentPill
+                  key={option.value}
+                  agent={option.value}
+                  label={option.label}
+                  active={agent === option.value}
+                  onMouseDown={keepFocusOnPress}
+                  onClick={() => { handleComposeCodingAgentSelection(threadId, option.value); }}
+                />
+              ))}
+              {piUnavailable && (
+                <CodingAgentPill
+                  agent="pi"
+                  label="Pi unavailable"
+                  active
+                  disabled
+                />
+              )}
+            </div>
           </div>
         )}
       </div>

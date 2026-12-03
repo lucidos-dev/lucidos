@@ -12,7 +12,6 @@ use std::sync::Arc;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use uuid::Uuid;
 
-use super::admission::{sample_work, Admission, WorkSample};
 use super::fix_thread::{flaky_opening, landed_changes_in_range, red_opening, FixThreadOpening};
 use super::recovery::{fold, MainCheckRecord};
 use super::runner::{
@@ -32,11 +31,14 @@ use crate::engine::thread_events::MessageOrigin;
 use crate::engine::until_restored::UntilRestored;
 
 pub(crate) enum MainCheckMsg {
-    SampleWork,
-    #[cfg(test)]
-    AdmissionSampled {
-        sample: WorkSample,
-        now: std::time::Instant,
+    /// INVARIANT: Re-reads the repair: sent by the retry timer after a failed
+    /// start, and when a thread is archived, unarchived or deleted.
+    RefreshRepair,
+    /// INVARIANT: The fix thread's turn failed to begin. The repair waits for
+    /// Fix now instead of retrying, so a spawn that always fails cannot loop.
+    RepairOpenFailed {
+        thread_id: Uuid,
+        reason: String,
     },
     FixNow {
         actor: Option<MessageOrigin>,
@@ -84,6 +86,8 @@ pub(crate) struct DriverSetup {
 }
 
 pub(crate) const ENGINE_RESTARTED: &str = "The engine restarted while the check ran.";
+pub(crate) const REPAIR_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+const STATE_UNAVAILABLE: &str = "workspace state unavailable";
 /// INVARIANT: The mirror's remote, as `E2E_GITHUB_REMOTE` in `scripts/lib/e2e_github.sh`
 /// names it.
 const MIRROR_REMOTE: &str = "lucidos";
@@ -103,10 +107,9 @@ pub(crate) struct Driver {
     main: Option<String>,
     until_restored: UntilRestored<MainCheckMsg>,
     restore_failed: bool,
-    admission: Admission,
-    notified_red: Option<Uuid>,
     repair_owner: Option<Uuid>,
     repair_running: bool,
+    open_failed: Option<Uuid>,
     pub(crate) repair_started_by: Option<MainRepairStartedBy>,
     pub(crate) waiting_on: Vec<String>,
 }
@@ -125,10 +128,9 @@ impl Driver {
             main: None,
             until_restored: UntilRestored::default(),
             restore_failed: false,
-            admission: Admission::default(),
-            notified_red: None,
             repair_owner: None,
             repair_running: false,
+            open_failed: None,
             repair_started_by: None,
             waiting_on: Vec::new(),
         }
@@ -173,25 +175,14 @@ impl Driver {
     }
 
     pub(crate) async fn handle(&mut self, msg: MainCheckMsg) {
+        let owner_chose = matches!(
+            msg,
+            MainCheckMsg::FixNow { .. } | MainCheckMsg::RepairOpenFailed { .. }
+        );
         match msg {
-            MainCheckMsg::SampleWork => {
-                if self.repair_admits() {
-                    match sample_work(&self.setup.pool).await {
-                        Ok(sample) => {
-                            self.admission_sampled(sample, std::time::Instant::now())
-                                .await
-                        }
-                        Err(error) => {
-                            self.admission.reset();
-                            self.waiting_on = vec!["workspace state unavailable".into()];
-                            log_legacy!("[MainCheck] admission sample failed: {}", error);
-                        }
-                    }
-                }
-            }
-            #[cfg(test)]
-            MainCheckMsg::AdmissionSampled { sample, now } => {
-                self.admission_sampled(sample, now).await
+            MainCheckMsg::RefreshRepair => {}
+            MainCheckMsg::RepairOpenFailed { thread_id, reason } => {
+                self.repair_open_failed(thread_id, &reason)
             }
             MainCheckMsg::FixNow { actor, reply } => {
                 let answer = self.fix_now(actor).await;
@@ -212,9 +203,69 @@ impl Driver {
             MainCheckMsg::SettingChanged => self.setting_changed().await,
             MainCheckMsg::Restore => self.restore().await,
         }
-        self.refresh_repair().await;
-        self.ensure_red_notice().await;
+        if self.refresh_repair().await && !owner_chose {
+            self.start_waiting_repair().await;
+        }
         self.publish();
+    }
+
+    /// INVARIANT: An automatic start re-reads the setting, so a change the driver has
+    /// not yet handled still wins. It also needs the verdict on record: a red that
+    /// lives only in memory cannot authorize paid work.
+    async fn start_waiting_repair(&mut self) {
+        if !self.repair_admits() {
+            return;
+        }
+        if !self.read_setting().await {
+            self.waiting_on = vec![STATE_UNAVAILABLE.into()];
+            return;
+        }
+        if !self.repair_admits() {
+            return;
+        }
+        let Some(check_id) = self.repair_check_id() else {
+            return;
+        };
+        match verdict_recorded(&self.setup.pool, check_id).await {
+            Ok(true) => {
+                self.start_repair(MainRepairStartedBy::Auto, None).await;
+            }
+            Ok(false) => {
+                self.waiting_on = vec![STATE_UNAVAILABLE.into()];
+                log_legacy!(
+                    "[MainCheck] check {} has no recorded verdict; repair held",
+                    check_id
+                );
+            }
+            Err(error) => {
+                self.waiting_on = vec![STATE_UNAVAILABLE.into()];
+                log_legacy!("[MainCheck] verdict record unreadable: {}", error);
+            }
+        }
+    }
+
+    fn repair_check_id(&self) -> Option<Uuid> {
+        self.check
+            .red()
+            .map(|r| r.range.check_id)
+            .or_else(|| self.check.flaky_fix().map(|f| f.range.check_id))
+    }
+
+    fn repair_open_failed(&mut self, thread_id: Uuid, reason: &str) {
+        if self.repair_owner != Some(thread_id) {
+            return;
+        }
+        if self.open_failed != Some(thread_id) {
+            log_legacy!(
+                "[MainCheck] fix thread {} could not start: {}",
+                thread_id,
+                reason
+            );
+        }
+        self.repair_running = false;
+        self.repair_started_by = None;
+        self.open_failed = Some(thread_id);
+        self.waiting_on = vec![format!("the repair thread failed: {reason}")];
     }
 
     fn publish(&mut self) {
@@ -229,8 +280,10 @@ impl Driver {
         );
         snapshot.setting = Some(self.setting);
         let waiting_on = match self.setting.idle_reason() {
-            Some(reason) if self.repair_waits() => vec![reason.to_string()],
-            _ => self.waiting_on.clone(),
+            _ if !self.repair_waits() => Vec::new(),
+            _ if self.open_failed == self.repair_owner => self.waiting_on.clone(),
+            Some(reason) => vec![reason.to_string()],
+            None => self.waiting_on.clone(),
         };
         snapshot.repair = Some(super::snapshot::MainRepairSnapshot {
             state: if self.repair_owner.is_none() {
@@ -300,19 +353,25 @@ impl Driver {
         self.carry_out(effects, None).await;
     }
 
-    async fn read_setting(&mut self) {
+    /// INVARIANT: Returns whether the stored setting was read. An unread setting keeps
+    /// the cached one, which must never authorize an automatic start.
+    async fn read_setting(&mut self) -> bool {
         self.unavailable =
             unavailable_reason(&self.setup.repo_root, &self.setup.command.program).await;
         match prefs::MAIN_CHECK.try_read(&self.setup.pool).await {
             Ok(stored) => {
                 self.setting =
                     MainCheckSetting::resolve(stored.as_deref(), self.unavailable.is_none());
+                true
             }
-            Err(error) => log_legacy!(
-                "[MainCheck] the main-check setting is unreadable, keeping {:?}: {}",
-                self.setting,
-                error
-            ),
+            Err(error) => {
+                log_legacy!(
+                    "[MainCheck] the main-check setting is unreadable, keeping {:?}: {}",
+                    self.setting,
+                    error
+                );
+                false
+            }
         }
     }
 
@@ -399,11 +458,16 @@ impl Driver {
         let run_url = report.run_url.clone();
         if matches!(report.verdict, ReportedVerdict::Fail) {
             if let Some(owner) = self.check.repair_owner() {
-                if matches!(
-                    fix_thread_trace(&self.setup.pool, owner).await,
-                    Ok(FixThreadTrace::Deleted | FixThreadTrace::Archived)
-                ) {
-                    self.check.replace_repair_owner(Uuid::new_v4());
+                match fix_thread_trace(&self.setup.pool, owner).await {
+                    Ok(FixThreadTrace::Deleted | FixThreadTrace::Archived) => {
+                        self.check.replace_repair_owner(Uuid::new_v4());
+                    }
+                    // INVARIANT: A repair that never ran holds back no new red verdict,
+                    // as an archived one would not.
+                    Ok(FixThreadTrace::Unprompted) if self.open_failed == Some(owner) => {
+                        self.open_failed = None;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -472,63 +536,6 @@ impl Driver {
         self.carry_out(effects, None).await;
     }
 
-    async fn ensure_red_notice(&mut self) {
-        let Some(id) = self.check.red_notice_id() else {
-            self.notified_red = None;
-            return;
-        };
-        if self.notified_red == Some(id) {
-            return;
-        }
-        let Some(red) = self.check.red() else { return };
-        match permits_fix_recovery(&self.setup.pool, red.range.check_id).await {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                log_legacy!("[MainCheck] notification authority unavailable: {}", error);
-                return;
-            }
-        }
-        let exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE event_type = 'NotificationCreated'
-             AND payload->'data'->>'id' = $1)",
-        )
-        .bind(id.to_string())
-        .fetch_one(&self.setup.pool)
-        .await;
-        match exists {
-            Ok(true) => {
-                self.notified_red = Some(id);
-                return;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                log_legacy!("[MainCheck] notification history unavailable: {}", error);
-                return;
-            }
-        }
-        let event = SystemEvent::NotificationCreated {
-            id: id.to_string(),
-            title: "Main is red".into(),
-            message: format!(
-                "{} Open the Lucidos menu to follow the repair or choose Fix now.",
-                red.summary
-            ),
-            task_id: None,
-            app_id: None,
-            thread_id: None,
-            event_id: None,
-            tap: Default::default(),
-            actor: None,
-            audience: None,
-            push_group: None,
-        };
-        match self.setup.bus.emit(BusEvent::System(event)).await {
-            Ok(_) => self.notified_red = Some(id),
-            Err(error) => log_legacy!("[MainCheck] notification emit failed: {}", error),
-        }
-    }
-
     async fn flaky_fix_to_open(&mut self, flaky: &[FailedTest]) -> Option<Uuid> {
         if flaky.is_empty() {
             return None;
@@ -538,7 +545,13 @@ impl Driver {
                 Ok(FixThreadTrace::Deleted | FixThreadTrace::Archived) => {
                     self.check.forget_flaky();
                 }
-                Ok(FixThreadTrace::Prompted | FixThreadTrace::Unprompted) | Err(_) => {
+                Ok(
+                    FixThreadTrace::Prompted
+                    | FixThreadTrace::Failed(_)
+                    | FixThreadTrace::FailedBeforeStart(_)
+                    | FixThreadTrace::Unprompted,
+                )
+                | Err(_) => {
                     return Some(open.fix_thread_id);
                 }
             }
@@ -641,28 +654,27 @@ impl Driver {
         self.repair_owner.is_some() && !self.repair_running
     }
 
-    /// INVARIANT: A waiting repair may start by itself: only under `here`. Fix now
-    /// still starts one under any setting.
+    /// INVARIANT: A waiting repair starts by itself at once, but only under `here`
+    /// (ADR 0682). It never starts after its thread's latest turn failed. A refused
+    /// Fix now's replacement waits until a new red verdict. Fix now still starts one
+    /// under any setting.
     pub(crate) fn repair_admits(&self) -> bool {
-        self.repair_waits() && self.setting == MainCheckSetting::Here
+        self.repair_waits()
+            && self.setting == MainCheckSetting::Here
+            && self.open_failed != self.repair_owner
     }
 
     async fn refresh_repair(&mut self) -> bool {
         let owner = self.check.repair_owner();
         if owner != self.repair_owner {
-            self.admission.reset();
             self.repair_running = false;
+            self.open_failed = None;
             self.repair_started_by = None;
             self.waiting_on.clear();
         }
         self.repair_owner = owner;
         let Some(owner) = owner else { return true };
-        let check_id = self
-            .check
-            .red()
-            .map(|r| r.range.check_id)
-            .or_else(|| self.check.flaky_fix().map(|f| f.range.check_id))
-            .unwrap();
+        let check_id = self.repair_check_id().unwrap();
         if !self.repair_running {
             match permits_fix_recovery(&self.setup.pool, check_id).await {
                 Ok(true) => {}
@@ -671,8 +683,7 @@ impl Driver {
                     return true;
                 }
                 Err(error) => {
-                    self.admission.reset();
-                    self.waiting_on = vec!["workspace state unavailable".into()];
+                    self.waiting_on = vec![STATE_UNAVAILABLE.into()];
                     log_legacy!(
                         "[MainCheck] restore boundary unavailable; repair held: {}",
                         error
@@ -701,6 +712,12 @@ impl Driver {
                     });
                 }
                 self.repair_running = true;
+                self.open_failed = None;
+                self.waiting_on.clear();
+            }
+            Ok(FixThreadTrace::FailedBeforeStart(_)) if self.repair_running => {}
+            Ok(FixThreadTrace::Failed(reason) | FixThreadTrace::FailedBeforeStart(reason)) => {
+                self.repair_open_failed(owner, &reason);
             }
             Ok(FixThreadTrace::Deleted | FixThreadTrace::Archived) => {
                 self.repair_owner = None;
@@ -711,25 +728,12 @@ impl Driver {
             }
             Ok(FixThreadTrace::Unprompted) => {}
             Err(error) => {
-                self.admission.reset();
-                self.waiting_on = vec!["workspace state unavailable".into()];
+                self.waiting_on = vec![STATE_UNAVAILABLE.into()];
                 log_legacy!("[MainCheck] repair trace unavailable: {}", error);
                 return false;
             }
         }
         true
-    }
-
-    async fn admission_sampled(&mut self, sample: WorkSample, now: std::time::Instant) {
-        if !self.repair_admits() {
-            return;
-        }
-        self.waiting_on = sample.waiting_on();
-        if self.admission.sample(&sample, now) {
-            self.start_repair(MainRepairStartedBy::Auto, None).await;
-        } else if self.waiting_on.is_empty() {
-            self.waiting_on.push("two minutes of idle capacity".into());
-        }
     }
 
     async fn fix_now(&mut self, actor: Option<MessageOrigin>) -> Result<(), CloseRefusal> {
@@ -743,7 +747,7 @@ impl Driver {
                 self.repair_running = true;
                 return Ok(());
             }
-            FixThreadTrace::Unprompted
+            FixThreadTrace::Unprompted | FixThreadTrace::FailedBeforeStart(_)
                 if self.repair_owner == Some(owner) && self.repair_running =>
             {
                 return Ok(())
@@ -751,16 +755,23 @@ impl Driver {
             FixThreadTrace::Deleted | FixThreadTrace::Archived => {
                 self.check.replace_repair_owner(Uuid::new_v4());
             }
-            FixThreadTrace::Unprompted => {}
+            FixThreadTrace::Unprompted
+            | FixThreadTrace::Failed(_)
+            | FixThreadTrace::FailedBeforeStart(_) => {}
         }
+        let replaced = self.check.repair_owner() != Some(owner);
         self.repair_owner = self.check.repair_owner();
         self.repair_running = false;
-        self.admission.reset();
+        self.open_failed = None;
         if self.start_repair(MainRepairStartedBy::FixNow, actor).await {
-            Ok(())
-        } else {
-            Err(CloseRefusal::StateUnread)
+            return Ok(());
         }
+        // INVARIANT: Only Fix now replaces an archived or deleted repair, so a
+        // refused one must not start its replacement as automatic later.
+        if replaced {
+            self.open_failed = self.repair_owner;
+        }
+        Err(CloseRefusal::StateUnread)
     }
 
     async fn start_repair(
@@ -768,9 +779,6 @@ impl Driver {
         started_by: MainRepairStartedBy,
         actor: Option<MessageOrigin>,
     ) -> bool {
-        if started_by == MainRepairStartedBy::Auto && !self.refresh_repair().await {
-            return false;
-        }
         if !self.repair_waits() {
             return self.repair_running;
         }
@@ -790,10 +798,8 @@ impl Driver {
         };
         // INVARIANT: A failed durable write cannot authorize paid work.
         if let Err(error) = self.setup.bus.emit(BusEvent::System(event)).await {
-            log_legacy!(
-                "[MainCheck] repair admission could not be recorded: {}",
-                error
-            );
+            log_legacy!("[MainCheck] repair start could not be recorded: {}", error);
+            self.waiting_on = vec![STATE_UNAVAILABLE.into()];
             return false;
         }
         let landed = self.landed_in(range).await;
@@ -972,9 +978,17 @@ fn missing_remote_reason(has_remote: GitAnswer) -> Option<String> {
     ))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FixThreadTrace {
     Prompted,
+    /// INVARIANT: The thread's latest turn failed after its latest repair start. It
+    /// waits for Fix now, so a spawn that always fails cannot loop. A manual
+    /// Continue makes it `Prompted`.
+    Failed(String),
+    /// INVARIANT: A repair start is newer than the thread's failed turn. Only a start
+    /// this process made counts as running. A start a restart cut before its prompt
+    /// landed waits for Fix now, like `Failed`.
+    FailedBeforeStart(String),
     Archived,
     /// INVARIANT: The maintainer deleted it. `ThreadsDeleted` is the only trace a delete
     /// leaves, so the thread must not come back.
@@ -1006,8 +1020,12 @@ async fn fix_thread_trace(
         let Some(next) = successor_thread_of(pool, current).await? else {
             break;
         };
+        // INVARIANT: Fix now re-prompts the owner, never its successor, so a successor's
+        // failure reads as a running repair the maintainer continues there.
         trace = match own_fix_thread_trace(pool, next).await? {
-            FixThreadTrace::Unprompted => FixThreadTrace::Prompted,
+            FixThreadTrace::Unprompted
+            | FixThreadTrace::Failed(_)
+            | FixThreadTrace::FailedBeforeStart(_) => FixThreadTrace::Prompted,
             other => other,
         };
         current = next;
@@ -1019,24 +1037,54 @@ async fn own_fix_thread_trace(
     pool: &sqlx::PgPool,
     thread_id: Uuid,
 ) -> Result<FixThreadTrace, sqlx::Error> {
-    let (prompted, deleted, archived): (bool, bool, bool) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM events WHERE thread_id = $1), \
+    type TraceRow = (bool, bool, bool, bool, bool, Option<String>);
+    let (prompted, deleted, archived, failed, start_newer, error): TraceRow =
+        sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE thread_id = $1), \
                 EXISTS (SELECT 1 FROM events WHERE event_type = 'ThreadsDeleted' \
                         AND payload->'data'->'thread_ids' @> jsonb_build_array($1::text)), \
                 COALESCE((SELECT event_type = 'ThreadArchived' FROM events \
                           WHERE thread_id = $1 \
                             AND event_type IN ('ThreadArchived', 'ThreadUnarchived') \
-                          ORDER BY sequence DESC LIMIT 1), false)",
-    )
-    .bind(thread_id)
-    .fetch_one(pool)
-    .await?;
+                          ORDER BY sequence DESC LIMIT 1), false), \
+                EXISTS (SELECT 1 FROM thread_summaries \
+                        WHERE thread_id = $1 AND status = 'failed'), \
+                EXISTS (SELECT 1 FROM events \
+                        WHERE event_type = 'MainCheckRepairStarted' \
+                          AND payload->'data'->>'fix_thread_id' = $1::text \
+                          AND sequence > (SELECT MAX(sequence) FROM events \
+                                          WHERE thread_id = $1 \
+                                            AND event_type IN ('ResponseFailed', 'ResponseAborted'))), \
+                (SELECT payload->>'error' FROM events \
+                 WHERE thread_id = $1 AND event_type = 'ResponseFailed' \
+                 ORDER BY sequence DESC LIMIT 1)",
+        )
+        .bind(thread_id)
+        .fetch_one(pool)
+        .await?;
+    let reason = || {
+        error
+            .clone()
+            .unwrap_or_else(|| "its last turn failed".into())
+    };
     Ok(match (prompted, deleted, archived) {
         (true, _, true) => FixThreadTrace::Archived,
+        (true, _, false) if failed && start_newer => FixThreadTrace::FailedBeforeStart(reason()),
+        (true, _, false) if failed => FixThreadTrace::Failed(reason()),
         (true, _, false) => FixThreadTrace::Prompted,
         (false, true, _) => FixThreadTrace::Deleted,
         (false, false, _) => FixThreadTrace::Unprompted,
     })
+}
+
+async fn verdict_recorded(pool: &sqlx::PgPool, check_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE event_type IN ('MainCheckFailed', 'MainCheckPassed') \
+         AND payload->'data'->>'check_id' = $1)",
+    )
+    .bind(check_id.to_string())
+    .fetch_one(pool)
+    .await
 }
 
 async fn permits_fix_recovery(pool: &sqlx::PgPool, check_id: Uuid) -> Result<bool, sqlx::Error> {
@@ -1086,7 +1134,7 @@ pub(super) async fn load_records(pool: &sqlx::PgPool) -> Result<Vec<MainCheckRec
         "SELECT event_type, payload, thread_id, sequence FROM events \
          WHERE event_type IN ('MainCheckStarted', 'MainCheckRunLinked', 'MainCheckPassed', \
                               'MainCheckFailed', 'MainCheckAbandoned', 'MainCheckSuperseded', \
-                              'MainCheckRedClosed') \
+                              'MainCheckRedClosed', 'MainCheckRepairStarted') \
             OR event_type IN ('MainFollowed', 'RemoteChangesLanded') \
             OR (event_type = 'ChangeApplied' AND payload->>'landing_merge_sha' IS NOT NULL) \
          ORDER BY sequence",
@@ -1182,6 +1230,10 @@ fn record(
             verdict: Verdict::Superseded,
         },
         "MainCheckRedClosed" => MainCheckRecord::RedClosed(check_id()?),
+        "MainCheckRepairStarted" => MainCheckRecord::RepairStarted {
+            check_id: check_id()?,
+            fix_thread_id: uuid("fix_thread_id")?,
+        },
         "MainFollowed" | "RemoteChangesLanded" => MainCheckRecord::Landed {
             thread_id: None,
             pre_sha: text("from_sha").map(str::to_string),

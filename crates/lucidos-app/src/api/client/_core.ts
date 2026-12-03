@@ -22,21 +22,25 @@ export class ApiError extends Error {
     public readonly body?: unknown,
     public readonly bootSplash: boolean = false,
     public readonly workspaceStopped: boolean = false,
+    public readonly restartTransient: boolean = false,
   ) {
     super(`${httpCode} ${reason}`);
     this.name = 'ApiError';
   }
 }
 
-function awaitEngineReady(): Promise<void> {
-  if (!engineRestarting.value) return Promise.resolve();
+function awaitEngineReady(signal?: AbortSignal | null): Promise<void> {
+  if (!engineRestarting.value || signal?.aborted) return Promise.resolve();
   return new Promise<void>((resolve) => {
+    const finish = () => {
+      dispose();
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
     const dispose = effect(() => {
-      if (!engineRestarting.value) {
-        dispose();
-        resolve();
-      }
+      if (!engineRestarting.value) finish();
     });
+    signal?.addEventListener('abort', finish, { once: true });
   });
 }
 
@@ -151,9 +155,24 @@ function looksLikeMarkup(res: Response, text: string): boolean {
 const WORKSPACE_STATE_HEADER = 'x-lucidos-workspace-state';
 const WORKSPACE_STOPPED = 'stopped';
 
-function isBootSplashResponse(res: Response, text: string): boolean {
+function isWorkspaceStoppedHeader(res: Response): boolean {
+  return res.headers.get(WORKSPACE_STATE_HEADER) === WORKSPACE_STOPPED;
+}
+
+function isBootSplashHeaders(res: Response): boolean {
   if (res.headers.get('x-lucidos-boot-splash') === '1') return true;
-  return res.status === 503 && looksLikeMarkup(res, text);
+  return res.status === 503 && /html|xml/i.test(res.headers.get('content-type') ?? '');
+}
+
+function isBootSplashResponse(res: Response, text: string): boolean {
+  return isBootSplashHeaders(res) || (res.status === 503 && text.trimStart().startsWith('<'));
+}
+
+function isRestartingTransientResponse(res: Response): boolean {
+  if (isBootSplashHeaders(res)) return true;
+  return res.status === 503
+    && !isWorkspaceStoppedHeader(res)
+    && /^text\/plain\b/i.test(res.headers.get('content-type') ?? '');
 }
 
 function statusPhrase(res: Response): string {
@@ -190,12 +209,14 @@ export async function throwIfNotOk(res: Response, { routeMismatch = true } = {})
       replaceDocument(mismatchPickerHref(mismatch));
     }
   }
+  const bootSplash = isBootSplashResponse(res, text);
   throw new ApiError(
     res.status,
     errorReason(res, text, json),
     json,
-    isBootSplashResponse(res, text),
-    res.headers.get(WORKSPACE_STATE_HEADER) === WORKSPACE_STOPPED,
+    bootSplash,
+    isWorkspaceStoppedHeader(res),
+    bootSplash || isRestartingTransientResponse(res),
   );
 }
 
@@ -207,10 +228,18 @@ export function throwIfRefused<T extends { success: boolean; error?: string }>(
   return result;
 }
 
+function canWaitForRestartRead(url: string, init: RequestInit | undefined): boolean {
+  return requestMethod(init) === 'GET' && !isHealthProbe(url);
+}
+
 async function fetchWithDefaults(url: string, init: RequestInit | undefined, timeoutMs: number, checkGeneration: RequestGenerationGuard): Promise<Response> {
   if (admissionPending(checkGeneration)) await waitForRestoreAdmission();
   const method = requestMethod(init);
-  if (method === 'GET' && !isHealthProbe(url)) await awaitEngineReady();
+  const canWaitForRestart = canWaitForRestartRead(url, init);
+  if (canWaitForRestart) {
+    await awaitEngineReady(init?.signal);
+    init?.signal?.throwIfAborted();
+  }
   const registration = registrationToAwait(url, method);
   if (registration) await registration;
   if (admissionPending(checkGeneration)) await waitForRestoreAdmission();
@@ -221,14 +250,45 @@ async function fetchWithDefaults(url: string, init: RequestInit | undefined, tim
       const headers = { ...deviceIdHeader(), ...Object.fromEntries(new Headers(init?.headers).entries()), ...checkGeneration.headers };
       return fetchWithDeadline(url, { ...init, headers }, timeoutMs);
     };
-    const response = isHealthProbe(url)
+    let response = isHealthProbe(url)
       ? await request()
       : await retryTransportRead(request, init, checkGeneration);
+    if (canWaitForRestart && engineRestarting.value && !init?.signal?.aborted && isRestartingTransientResponse(response)) {
+      void response.body?.cancel();
+      await awaitEngineReady(init?.signal);
+      init?.signal?.throwIfAborted();
+      checkGeneration();
+      response = await retryTransportRead(request, init, checkGeneration);
+    }
     if (admissionPending(checkGeneration)) await waitForRestoreAdmission();
     checkGeneration();
     return response;
   } finally {
     done();
+  }
+}
+
+async function runReadWithRestartRetry<T>(
+  url: string,
+  init: RequestInit | undefined,
+  checkGeneration: RequestGenerationGuard,
+  run: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (
+      canWaitForRestartRead(url, init)
+      && engineRestarting.value
+      && !init?.signal?.aborted
+      && isTransientFetchError(err)
+    ) {
+      await awaitEngineReady(init?.signal);
+      init?.signal?.throwIfAborted();
+      checkGeneration();
+      return run();
+    }
+    throw err;
   }
 }
 
@@ -249,9 +309,11 @@ export async function fetchWithDeadline(url: string, init: RequestInit, timeoutM
 
 export async function json<T>(url: string, init?: RequestInit, timeoutMs = 10000): Promise<T> {
   const checkGeneration = readGenerationGuard(url, init);
-  const res = await fetchWithDefaults(url, init, timeoutMs, checkGeneration);
-  await throwIfNotOk(res);
-  return readJsonBody<T>(res, checkGeneration);
+  return runReadWithRestartRetry(url, init, checkGeneration, async () => {
+    const res = await fetchWithDefaults(url, init, timeoutMs, checkGeneration);
+    await throwIfNotOk(res);
+    return readJsonBody<T>(res, checkGeneration);
+  });
 }
 
 export type ConditionalRead<T> =
@@ -261,10 +323,12 @@ export type ConditionalRead<T> =
 export async function conditionalJson<T>(url: string, etag: string | null, timeoutMs = 10000): Promise<ConditionalRead<T>> {
   const init = etag === null ? undefined : { headers: { 'If-None-Match': etag } };
   const checkGeneration = readGenerationGuard(url, init);
-  const res = await fetchWithDefaults(url, init, timeoutMs, checkGeneration);
-  if (res.status === 304) return { modified: false };
-  await throwIfNotOk(res);
-  return { modified: true, body: await readJsonBody<T>(res, checkGeneration), etag: res.headers.get('etag') };
+  return runReadWithRestartRetry(url, init, checkGeneration, async () => {
+    const res = await fetchWithDefaults(url, init, timeoutMs, checkGeneration);
+    if (res.status === 304) return { modified: false };
+    await throwIfNotOk(res);
+    return { modified: true, body: await readJsonBody<T>(res, checkGeneration), etag: res.headers.get('etag') };
+  });
 }
 
 async function readJsonBody<T>(res: Response, checkGeneration: RequestGenerationGuard): Promise<T> {
@@ -281,10 +345,12 @@ async function readJsonBody<T>(res: Response, checkGeneration: RequestGeneration
 
 export async function text(url: string, init?: RequestInit, timeoutMs = 10000): Promise<string> {
   const checkGeneration = readGenerationGuard(url, init);
-  const res = await fetchWithDefaults(url, init, timeoutMs, checkGeneration);
-  await throwIfNotOk(res);
-  const body = await res.text();
-  if (admissionPending(checkGeneration)) await waitForRestoreAdmission();
-  checkGeneration();
-  return body;
+  return runReadWithRestartRetry(url, init, checkGeneration, async () => {
+    const res = await fetchWithDefaults(url, init, timeoutMs, checkGeneration);
+    await throwIfNotOk(res);
+    const body = await res.text();
+    if (admissionPending(checkGeneration)) await waitForRestoreAdmission();
+    checkGeneration();
+    return body;
+  });
 }

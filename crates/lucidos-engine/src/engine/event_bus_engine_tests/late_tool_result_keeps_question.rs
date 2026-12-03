@@ -5,7 +5,7 @@ const QUESTION_ID: &str = "codex-q-1#q0";
 
 fn codex_meta() -> EventMeta {
     EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     }
 }

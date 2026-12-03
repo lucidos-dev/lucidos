@@ -278,7 +278,7 @@ impl BranchWorkScope<'_> {
                     diff: String::new(),
                 },
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CODING_AGENT),
                     ..EventMeta::NONE
                 },
             })

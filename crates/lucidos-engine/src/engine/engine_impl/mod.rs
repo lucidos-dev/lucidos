@@ -1,5 +1,6 @@
 mod accessors;
 pub use accessors::release_change_claim;
+pub(crate) use accessors::resolve_cc_settings;
 mod construction;
 mod domain_events;
 mod ordinary_submission;

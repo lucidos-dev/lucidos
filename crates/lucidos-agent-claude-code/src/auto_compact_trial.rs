@@ -83,7 +83,7 @@ pub async fn resolve(
     user_env_vars: &[(String, String)],
 ) -> Option<AutoCompactSetting> {
     let mode = TrialMode::parse(
-        &crate::core::prefs::CODING_AGENT_AUTO_COMPACT_TRIAL
+        &crate::prefs::CODING_AGENT_AUTO_COMPACT_TRIAL
             .read(pool)
             .await,
     );
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn the_preference_names_the_window_the_trial_sets() {
         let window = format!("{}k-token", TRIAL_WINDOW_TOKENS / 1000);
-        assert!(crate::core::prefs::CODING_AGENT_AUTO_COMPACT_TRIAL
+        assert!(crate::prefs::CODING_AGENT_AUTO_COMPACT_TRIAL
             .spec
             .description
             .contains(&window));

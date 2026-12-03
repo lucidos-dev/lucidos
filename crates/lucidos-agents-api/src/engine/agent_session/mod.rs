@@ -11,7 +11,7 @@ mod io_helpers;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 mod node_modules_setup;
-mod prompts;
+pub(crate) mod prompts;
 mod reconstruct;
 pub(crate) mod resume;
 pub(crate) mod run_session;

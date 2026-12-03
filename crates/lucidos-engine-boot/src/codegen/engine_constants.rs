@@ -11,6 +11,7 @@ use lucidos_engine::core::event_subscription::frames::{
 use lucidos_engine::core::event_subscription::ROOT_THREAD_ROLE_ALIASES;
 use lucidos_engine::core::preference_catalog::MEMORY_MODULE_WHILE_UNSET;
 use lucidos_engine::core::proxy_timeout_bounds::CLIENT_WAIT_SECS;
+use lucidos_engine::core::store::FALLBACK_TITLE_MAX_CHARS;
 use lucidos_engine::core::subprocess_origin::{HEADER_DEVICE_ID, QUERY_SOCKET_TICKET};
 use lucidos_engine::diagnostic_log::CLIENT_LOG_MAX_BATCH;
 use lucidos_engine::engine::archive_policy::MAX_IDS;
@@ -207,6 +208,9 @@ pub(super) fn render() -> String {
         "ENGINE_STEP_ACTIONS",
         format!("{steps} as const"),
     );
+
+    ts.from("../../lucidos-core/src/core/store/threads/mod.rs");
+    ts.export("FALLBACK_TITLE_MAX_CHARS", FALLBACK_TITLE_MAX_CHARS);
 
     ts.from("../../lucidos-core/src/core/event_subscription/mod.rs");
     let aliases =

@@ -27,10 +27,13 @@ afterEach(() => {
   host.remove();
 });
 
-function mount(opts: { agentExit?: CodingAgentExit; agent?: CodingAgent; isLast?: boolean }): HTMLElement | null {
+function mount(opts: { agentExit?: CodingAgentExit; agent?: CodingAgent; isLast?: boolean; response?: StoredEvent[] }): HTMLElement | null {
+  const response: StoredEvent[] = opts.response ?? [
+    { type: 'ResponseFailed', error: GATEWAY_WORDS, agent_exit: opts.agentExit, created: TS, _eventId: 'e-2' },
+  ];
   const exchange = makeExchange(
     { type: 'MessageReceived', text: 'hello', mode: 'human', created: TS, _eventId: 'e-1' } as StoredEvent,
-    [{ seq: 2, event: { type: 'ResponseFailed', error: GATEWAY_WORDS, agent_exit: opts.agentExit, created: TS, _eventId: 'e-2' } as StoredEvent }],
+    response.map((event, index) => ({ event, seq: index + 2 })),
   );
   act(() => {
     render(
@@ -90,4 +93,18 @@ describe('the coding-agent exit card', () => {
     expect(card?.textContent).toContain('Send a message to try again.');
     expect(card?.querySelector('button')).toBeNull();
   });
+});
+
+it('shows an unavailable Codex review with its host fix and no retry prompt', () => {
+  const text = 'Codex review unavailable on this host. Landlock truncation protection is missing. Use Linux 6.2 or later with Landlock enabled.';
+  const card = mount({
+    agent: 'codex',
+    response: [
+      { type: 'CodingAgentTextStreamed', text, coding_agent: 'codex', created: TS, _eventId: 'e-2' },
+      { type: 'ResponseGenerated', text, created: TS, _eventId: 'e-3' },
+    ],
+  });
+  expect(card).toBeNull();
+  expect(host.textContent).toContain(text);
+  expect(host.textContent).not.toContain('Send a message to try again.');
 });

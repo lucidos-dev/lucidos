@@ -207,7 +207,7 @@ mod db {
     use super::*;
     use super::{GRACE, QUIET};
     use crate::engine::agent_session::spawn_claim::SpawnClaimExt;
-    use crate::engine::claude_code::control::ControlExt;
+    use crate::engine::coding_agent::control::ControlExt;
     use crate::engine::event_bus::{BusEvent, EventBus};
     use crate::engine::thread_events::{EventChannel, EventMeta, ThreadEvent};
     use crate::test_support::{
@@ -221,7 +221,7 @@ mod db {
             thread_id,
             event,
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 actor,
                 ..EventMeta::NONE
             },

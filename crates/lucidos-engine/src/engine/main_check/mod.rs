@@ -1,4 +1,3 @@
-mod admission;
 mod driver;
 mod fix_thread;
 mod recovery;
@@ -6,6 +5,7 @@ mod runner;
 mod snapshot;
 mod state;
 
+use driver::REPAIR_RETRY;
 pub(crate) use driver::{settle_restored_checks, MainCheckMsg};
 pub(crate) use runner::RunnerSlot;
 pub(crate) use snapshot::MainCheckSnapshot;
@@ -60,6 +60,38 @@ pub(crate) fn landing_of(event: &BusEvent) -> Option<MainCheckMsg> {
     }
 }
 
+/// INVARIANT: The bus events that change what the driver reads besides landings:
+/// the setting, and the archive or delete trace of a repair thread. A turn of the
+/// repair thread that failed or was aborted, or that the maintainer continued,
+/// also counts.
+fn driver_wake_of(
+    event: &BusEvent,
+    repair_owner: &dyn Fn() -> Option<uuid::Uuid>,
+) -> Option<MainCheckMsg> {
+    match event {
+        BusEvent::System(SystemEvent::PreferencesChanged { key, .. })
+            if key == crate::core::prefs::MAIN_CHECK.key() =>
+        {
+            Some(MainCheckMsg::SettingChanged)
+        }
+        BusEvent::System(SystemEvent::ThreadsDeleted { .. })
+        | BusEvent::Thread {
+            event: ThreadEvent::ThreadArchived | ThreadEvent::ThreadUnarchived,
+            ..
+        } => Some(MainCheckMsg::RefreshRepair),
+        BusEvent::Thread {
+            thread_id,
+            event:
+                ThreadEvent::ResponseFailed { .. }
+                | ThreadEvent::ResponseAborted { .. }
+                | ThreadEvent::MessageReceived { .. }
+                | ThreadEvent::ContinuationStarted { .. },
+            ..
+        } if repair_owner() == Some(*thread_id) => Some(MainCheckMsg::RefreshRepair),
+        _ => None,
+    }
+}
+
 async fn forward_landings(
     received: Result<EmittedEvent, RecvError>,
     replay: &mut LagReplay,
@@ -104,6 +136,19 @@ impl LucidosEngine {
         match self.main_check_snapshot.read() {
             Ok(snapshot) => snapshot.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn main_check_repair_owner(&self) -> Option<uuid::Uuid> {
+        let owner_of = |snapshot: &MainCheckSnapshot| {
+            snapshot
+                .repair
+                .as_ref()
+                .and_then(|repair| repair.fix_thread_id)
+        };
+        match self.main_check_snapshot.read() {
+            Ok(snapshot) => owner_of(&snapshot),
+            Err(poisoned) => owner_of(&poisoned.into_inner()),
         }
     }
 
@@ -152,14 +197,21 @@ impl LucidosEngine {
         let publisher = self.clone();
         let hooks = DriverHooks {
             open_fix_thread: Box::new(move |opening| {
+                let notifier = opener.clone();
+                let thread_id = opening.thread_id;
                 opener.agent_host().spawn_engine_coding_turn_as(
                     &opener,
-                    opening.thread_id,
+                    thread_id,
                     opening.prompt,
                     Some(opening.title),
                     crate::engine::thread_events::MessageOrigin::engine(opening.reason),
                     opening.implementer,
-                    Box::new(|_| {}),
+                    Box::new(move |reason| {
+                        notifier.notify_main_check(MainCheckMsg::RepairOpenFailed {
+                            thread_id,
+                            reason: reason.to_string(),
+                        })
+                    }),
                 );
             }),
             publish: Box::new(move |snapshot| {
@@ -179,8 +231,8 @@ impl LucidosEngine {
                         Some(msg) => driver.deliver(msg).await,
                         None => break,
                     },
-                    _ = tokio::time::sleep(admission::SAMPLE_INTERVAL), if driver.repair_admits() => {
-                        driver.deliver(MainCheckMsg::SampleWork).await;
+                    _ = tokio::time::sleep(REPAIR_RETRY), if driver.repair_admits() => {
+                        driver.deliver(MainCheckMsg::RefreshRepair).await;
                     }
                 }
             }
@@ -193,38 +245,16 @@ impl LucidosEngine {
             loop {
                 match events.recv().await {
                     Ok(frame) => {
-                        let sample = match &frame.typed {
-                            BusEvent::Thread { event, .. } => {
-                                crate::engine::thread_queue::moves_user_occupancy(event)
-                                    || matches!(
-                                        event.event_type(),
-                                        "ApplyNowStarted" | "ApplyNowEnded"
-                                    )
-                            }
-                            BusEvent::System(SystemEvent::PreferencesChanged { key, .. })
-                                if key == crate::core::prefs::MAIN_CHECK.key() =>
-                            {
-                                engine.notify_main_check(MainCheckMsg::SettingChanged);
-                                false
-                            }
-                            BusEvent::System(event) => matches!(
-                                event.event_type(),
-                                "ThreadQueued"
-                                    | "ThreadQueueAdmitted"
-                                    | "ThreadQueueDropped"
-                                    | "ThreadQueueCompleted"
-                                    | "BuildSlotReleased"
-                            ),
-                        };
-                        if sample {
-                            engine.notify_main_check(MainCheckMsg::SampleWork);
+                        let repair_owner = || engine.main_check_repair_owner();
+                        if let Some(msg) = driver_wake_of(&frame.typed, &repair_owner) {
+                            engine.notify_main_check(msg);
                         }
                     }
-                    // INVARIANT: A dropped frame may have been a setting change, and a
-                    // re-read of an unchanged setting does nothing.
+                    // INVARIANT: A dropped frame may have been a setting change or a repair
+                    // archive, and re-reading either when nothing changed does nothing.
                     Err(RecvError::Lagged(_)) => {
                         engine.notify_main_check(MainCheckMsg::SettingChanged);
-                        engine.notify_main_check(MainCheckMsg::SampleWork);
+                        engine.notify_main_check(MainCheckMsg::RefreshRepair);
                     }
                     Err(RecvError::Closed) => break,
                 }

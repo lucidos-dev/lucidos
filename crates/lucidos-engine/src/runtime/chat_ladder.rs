@@ -1,5 +1,6 @@
 use sqlx::PgPool;
 
+use super::agent_registry::AgentRegistry;
 use super::chat_ladder_policy::upgraded_chat_ladder;
 #[cfg(test)]
 use super::intelligence_ladder::SurfaceOffer;
@@ -102,19 +103,45 @@ pub async fn delete_user_model(
         .map_err(|e| format!("Failed to delete model '{model}': {e}"))
 }
 
+fn ladder_pref_key(
+    registry: &AgentRegistry,
+    surface: &LadderSurface,
+) -> Result<&'static str, String> {
+    match surface.coding_agent_id() {
+        None => Ok(prefs::INTELLIGENCE_LADDER_CHAT.key()),
+        Some(agent_id) => registry
+            .ladder_pref_key(agent_id)
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "No coding agent driver registered for {}.",
+                    registry.surface_display_name(surface)
+                )
+            }),
+    }
+}
+
+fn surface_efforts(registry: &AgentRegistry, surface: &LadderSurface) -> &'static [&'static str] {
+    match surface.coding_agent_id() {
+        None => crate::llm::intelligence_rungs::CHAT_EFFORTS,
+        Some(agent_id) => registry.effort_vocabulary(agent_id),
+    }
+}
+
 pub async fn set_default_intelligence_rung(
     pool: &PgPool,
     event_bus: &EventBus,
+    registry: &AgentRegistry,
     routes: &ModelRoutes,
     surface: LadderSurface,
     pick: &IntelligenceRung,
     actor: MessageOrigin,
 ) -> Result<(), String> {
-    let served = ladder::load(pool, routes, surface).await;
+    let served = ladder::load_with_registry(pool, registry, routes, surface.clone()).await;
     let at = served.position_of(pick).ok_or_else(|| {
         format!(
             "{pick} is not offered on the {} intelligence ladder.",
-            surface.display_name()
+            registry.surface_display_name(&surface)
         )
     })?;
     let rung = &served.intelligence_rungs[at];
@@ -123,8 +150,8 @@ pub async fn set_default_intelligence_rung(
         async move { PreferenceStore::set(pool, event_bus, key, &value, Some(actor)).await }
     };
 
-    let (model_key, effort_key, effort_value) = match surface {
-        LadderSurface::Chat => {
+    let (model_key, effort_key, effort_value) = match surface.coding_agent_id() {
+        None => {
             let stored = prefs::CHAT_REASONING_EFFORTS
                 .read(pool)
                 .await
@@ -142,27 +169,26 @@ pub async fn set_default_intelligence_rung(
                 efforts.join(", "),
             )
         }
-        LadderSurface::ClaudeCode => (
-            prefs::MODEL_CLAUDE_CODE.key(),
-            prefs::REASONING_CLAUDE_CODE.key(),
-            rung.effort.clone(),
-        ),
-        LadderSurface::Pi => (
-            prefs::MODEL_PI.key(),
-            prefs::REASONING_PI.key(),
-            rung.effort.clone(),
-        ),
-        LadderSurface::Codex => (
-            prefs::MODEL_CODEX.key(),
-            prefs::REASONING_CODEX.key(),
-            rung.effort.clone(),
-        ),
+        Some(agent_id) => {
+            let driver = registry.get(agent_id).ok_or_else(|| {
+                format!(
+                    "No coding agent driver registered for {}.",
+                    registry.surface_display_name(&surface)
+                )
+            })?;
+            (
+                driver.default_model_pref_key(),
+                driver.default_effort_pref_key(),
+                rung.effort.clone(),
+            )
+        }
     };
 
     if !rung.on {
-        let key = surface.override_pref();
-        if let Some(stored) = key.read(pool).await {
-            if let Ok(override_pairs) = prefs::parse_intelligence_ladder(&stored, surface.efforts())
+        let key = ladder_pref_key(registry, &surface)?;
+        if let Some(stored) = crate::core::preferences::read_pref_optional(pool, key).await {
+            if let Ok(override_pairs) =
+                prefs::parse_intelligence_ladder(&stored, surface_efforts(registry, &surface))
             {
                 let mut pairs: Vec<_> = override_pairs
                     .into_iter()
@@ -179,7 +205,7 @@ pub async fn set_default_intelligence_rung(
                     })
                     .unwrap_or(pairs.len());
                 pairs.insert(insert_at, IntelligenceRung::new(&rung.model, &rung.effort));
-                save(key.key(), override_value(&pairs))
+                save(key, override_value(&pairs))
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -196,36 +222,44 @@ pub async fn set_default_intelligence_rung(
 pub async fn copy_chat_ladder_to(
     pool: &PgPool,
     event_bus: &EventBus,
+    registry: &AgentRegistry,
     routes: &ModelRoutes,
     target: LadderSurface,
     actor: Option<MessageOrigin>,
 ) -> Result<Vec<IntelligenceRung>, String> {
-    let agent = target
-        .coding_agent()
-        .ok_or("The Lucidos Agent's ladder cannot be copied onto itself.")?;
-    let offered = |model: &str, effort: &str| ladder::is_offered(agent, model, effort);
-    let chat = ladder::load(pool, routes, LadderSurface::Chat).await;
-    let pairs = ladder::copied_from_chat(target, &chat.pairs(), offered);
+    let agent_id = target
+        .coding_agent_id()
+        .ok_or("The Lucidos Agent's ladder cannot be copied onto itself.")?
+        .clone();
+    let offered =
+        |model: &str, effort: &str| ladder::is_offered(registry, &agent_id, model, effort);
+    let options = registry.model_options(&agent_id);
+    let chat = ladder::load_with_registry(pool, registry, routes, LadderSurface::Chat).await;
+    let pairs = ladder::copied_from_chat(&target, &options, &chat.pairs(), offered);
     if pairs.is_empty() {
+        let display_name = registry
+            .get(&agent_id)
+            .map(|d| d.display_name())
+            .unwrap_or_else(|| agent_id.as_str());
         return Err(format!(
-            "{} runs none of the rungs on the Lucidos Agent's ladder, so nothing was copied.",
-            agent.display_name()
+            "{display_name} runs none of the rungs on the Lucidos Agent's ladder, so nothing was copied.",
         ));
     }
-    let shipped = ladder::shipped_on(target, offered);
-    save_override(pool, event_bus, target, &shipped, &pairs, actor).await?;
+    let shipped = ladder::shipped_on(&target, offered);
+    save_override(pool, event_bus, registry, &target, &shipped, &pairs, actor).await?;
     Ok(pairs)
 }
 
 async fn save_override(
     pool: &PgPool,
     event_bus: &EventBus,
-    surface: LadderSurface,
+    registry: &AgentRegistry,
+    surface: &LadderSurface,
     shipped: &[IntelligenceRung],
     pairs: &[IntelligenceRung],
     actor: Option<MessageOrigin>,
 ) -> Result<(), String> {
-    let key = surface.override_pref().key();
+    let key = ladder_pref_key(registry, surface)?;
     let saved = if pairs == shipped {
         PreferenceStore::delete(pool, event_bus, key, actor)
             .await
@@ -236,7 +270,7 @@ async fn save_override(
     saved.map_err(|e| {
         format!(
             "Could not save the {} intelligence ladder: {e}",
-            surface.display_name()
+            registry.surface_display_name(surface)
         )
     })
 }
@@ -246,7 +280,7 @@ async fn default_model(
     routes: &ModelRoutes,
     served: &ladder::IntelligenceLadder,
 ) -> Option<String> {
-    match (&served.default_intelligence_rung, served.surface) {
+    match (&served.default_intelligence_rung, &served.surface) {
         (Some(default), _) => Some(default.model.clone()),
         (None, LadderSurface::Chat) => {
             let offer = ChatOffer::load(pool, routes.clone()).await;
@@ -259,18 +293,20 @@ async fn default_model(
 pub async fn set_intelligence_rungs(
     pool: &PgPool,
     event_bus: &EventBus,
+    registry: &AgentRegistry,
     routes: &ModelRoutes,
     surface: LadderSurface,
     asked: &[IntelligenceRung],
     actor: Option<MessageOrigin>,
 ) -> Result<Vec<IntelligenceRung>, String> {
-    let served = ladder::load(pool, routes, surface).await;
+    let served = ladder::load_with_registry(pool, registry, routes, surface.clone()).await;
     let pairs = served
         .intelligence_rungs_set_to(asked, default_model(pool, routes, &served).await.as_deref())?;
     save_override(
         pool,
         event_bus,
-        surface,
+        registry,
+        &surface,
         &served.shipped_intelligence_rungs,
         &pairs,
         actor,
@@ -282,18 +318,20 @@ pub async fn set_intelligence_rungs(
 pub async fn remove_model_from_ladder(
     pool: &PgPool,
     event_bus: &EventBus,
+    registry: &AgentRegistry,
     routes: &ModelRoutes,
     surface: LadderSurface,
     model: &str,
     actor: Option<MessageOrigin>,
 ) -> Result<Vec<IntelligenceRung>, String> {
-    let served = ladder::load(pool, routes, surface).await;
+    let served = ladder::load_with_registry(pool, registry, routes, surface.clone()).await;
     let pairs = served
         .intelligence_rungs_without(model, default_model(pool, routes, &served).await.as_deref())?;
     save_override(
         pool,
         event_bus,
-        surface,
+        registry,
+        &surface,
         &served.shipped_intelligence_rungs,
         &pairs,
         actor,
@@ -305,22 +343,24 @@ pub async fn remove_model_from_ladder(
 pub async fn sort_ladder(
     pool: &PgPool,
     event_bus: &EventBus,
+    registry: &AgentRegistry,
     routes: &ModelRoutes,
     surface: LadderSurface,
     actor: Option<MessageOrigin>,
 ) -> Result<Vec<IntelligenceRung>, String> {
-    let served = ladder::load(pool, routes, surface).await;
-    let pairs = ladder::sorted_by_intelligence(surface, &served.pairs());
+    let served = ladder::load_with_registry(pool, registry, routes, surface.clone()).await;
+    let pairs = ladder::sorted_by_intelligence(&surface, &served.model_options, &served.pairs());
     if pairs.is_empty() {
         return Err(format!(
             "No rung is on the {} intelligence ladder, so nothing was sorted.",
-            surface.display_name()
+            registry.surface_display_name(&surface)
         ));
     }
     save_override(
         pool,
         event_bus,
-        surface,
+        registry,
+        &surface,
         &served.shipped_intelligence_rungs,
         &pairs,
         actor,

@@ -8,6 +8,7 @@ lucidos-core = { path = "../lucidos-core" }
 lucidos-engine = { path = "../lucidos-engine" }
 lucidos-home = { path = "../lucidos-home" }
 lucidos-local-token = { path = "../lucidos-local-token" }
+lucidos-pi-tools = { path = "../lucidos-pi-tools" }
 async-trait = "0.1"
 axum = "0.7"
 futures = "0.3"

@@ -1,7 +1,11 @@
 use serde_json::{json, Value};
 
-use crate::http::{client as http_client, send_and_print};
+use crate::http::{client as http_client, send_and_print_with_timeout_note};
 use crate::workspace::{BoxError, Workspace};
+
+const AWAIT_EVENT_TIMEOUT_NOTE: &str =
+    "The wait may not be armed yet, though the engine may still finish registering it. \
+     Run `lucidos event-waits list` to check, and retry if it is not listed.";
 
 pub(crate) struct AwaitEventArgs<'a> {
     pub on: &'a [String],
@@ -43,5 +47,94 @@ pub(crate) fn cmd_await_event(ws: &Workspace, args: AwaitEventArgs<'_>) -> Resul
         "timeout_secs": args.timeout_secs,
         "reason": args.reason,
     });
-    send_and_print("POST", &url, http_client()?.post(&url).json(&body))
+    send_await_event(&url, &body, &http_client()?)
+}
+
+fn send_await_event(
+    url: &str,
+    body: &Value,
+    client: &reqwest::blocking::Client,
+) -> Result<(), BoxError> {
+    send_and_print_with_timeout_note(
+        "POST",
+        url,
+        client.post(url).json(body),
+        AWAIT_EVENT_TIMEOUT_NOTE,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    fn spawn_silent_server() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(5));
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn timeout_tells_caller_the_wait_may_not_be_armed_and_names_event_waits_list() {
+        let port = spawn_silent_server();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(150))
+            .build()
+            .expect("build");
+        let url = format!("http://127.0.0.1:{port}/api/v1/threads/t/event-waits");
+        let body = json!({
+            "on": [{"event_type": "ChangeProposed"}],
+            "timeout_secs": 60,
+            "reason": "the build to finish",
+        });
+
+        let err = send_await_event(&url, &body, &client).expect_err("must time out");
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "expected timeout wording: {msg}");
+        assert!(
+            msg.contains("may not be armed"),
+            "expected wait status warning: {msg}"
+        );
+        assert!(
+            msg.contains("lucidos event-waits list"),
+            "expected recovery command: {msg}"
+        );
+        assert!(
+            !msg.contains("outcome is unknown"),
+            "expected actionable wait guidance instead of generic message: {msg}"
+        );
+    }
+
+    #[test]
+    fn non_timeout_errors_do_not_show_the_timeout_recovery_note() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build");
+        let url = format!("http://127.0.0.1:{port}/api/v1/threads/t/event-waits");
+        let body = json!({
+            "on": [{"event_type": "ChangeProposed"}],
+            "timeout_secs": 60,
+            "reason": "the build to finish",
+        });
+
+        let err = send_await_event(&url, &body, &client).expect_err("must fail on closed socket");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("lucidos event-waits list"),
+            "non-timeout errors should not show the timeout recovery note: {msg}"
+        );
+    }
 }

@@ -26,6 +26,38 @@ impl Operation<'_> {
             Self::Disk => guard::disk_operation_text(text),
         }
     }
+
+    fn ambiguous_conservative(self, text: &str) -> bool {
+        match self {
+            Self::NamedCommand(name) => conservative_named_command(text, name),
+            _ => self.conservative(text),
+        }
+    }
+}
+
+fn conservative_named_command(text: &str, name: &str) -> bool {
+    contains_command_word(text, name)
+        || contains_command_word(&guard::strip_shell_quotes(text), name)
+}
+
+fn contains_command_word(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(name) {
+        let start = offset + pos;
+        let end = start + name.len();
+        let before_ok = start == 0 || !is_word(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 fn finding(walk: impl Fn(Operation) -> bool) -> Option<Catastrophe> {
@@ -43,6 +75,10 @@ pub(in crate::engine::command_guard) fn names_command(command: &str, name: &str)
 }
 
 fn conservative(text: &str) -> bool {
+    raw_conservative(text) || raw_conservative(&guard::strip_shell_quotes(text))
+}
+
+fn raw_conservative(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let url = lower.replace("%2f", "/");
     (lower.contains("lucidos_")
@@ -84,7 +120,8 @@ fn bound_database_operation(command: &str) -> bool {
             return false;
         }
         let previous_pipe = std::mem::replace(&mut follows_pipe, segment.piped);
-        let depends_on_previous = std::mem::replace(&mut conditional, segment.conditional);
+        let depends_on_previous =
+            std::mem::replace(&mut conditional, segment.and_chained || segment.or_chained);
         let mut local_pgdata = None;
         let mut executable = text;
         if let Some(assign) = ASSIGN.captures(text) {
@@ -211,7 +248,7 @@ pub(super) fn disk(command: &str, is_python: bool) -> bool {
 
 fn inspect(command: &str, depth: usize, context: &str, operation: Operation) -> bool {
     if depth >= MAX_DEPTH {
-        return operation.conservative(context);
+        return operation.ambiguous_conservative(context);
     }
     if matches!(operation, Operation::NamedCommand(_)) {
         return shell(command, depth + 1, context, operation);
@@ -241,8 +278,23 @@ struct PendingHeredoc {
     pipeline: InputPipeline,
 }
 
+fn ambiguous_fallback(
+    piped: Option<String>,
+    prefix: &str,
+    posix_prefix: Option<&str>,
+    rest: &str,
+    depth: usize,
+    context: &str,
+    operation: Operation,
+) -> bool {
+    operation.ambiguous_conservative(context)
+        || piped_sql_drop(piped, prefix, operation)
+        || segment_readings(prefix, posix_prefix, depth, context, operation)
+        || segment_inner(rest, depth, context, operation, false)
+}
+
 fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bool {
-    let mut quotes = guard::QuoteState::default();
+    let mut quotes = guard::ShellQuoteStack::default();
     let mut pending: Vec<PendingHeredoc> = Vec::new();
     let mut piped: Option<String> = None;
     let mut open_inputs = 0;
@@ -250,18 +302,50 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
     let mut posix_start: Option<usize> = None;
     let mut i = 0;
     let mut word_start = true;
+    let mut after_paren = false;
     while i < command.len() {
-        if let Some(next) = quotes.step_all_quotes(command, i) {
-            if !command[i..].starts_with("\\\n") {
-                word_start = false;
+        match quotes.step_all_quotes(command, i) {
+            Err(()) => {
+                return ambiguous_fallback(
+                    piped,
+                    &command[start..i],
+                    posix_start.map(|at| &command[at..i]),
+                    &command[start..],
+                    depth,
+                    context,
+                    operation,
+                );
             }
-            i = next;
-            continue;
+            Ok(Some(next)) => {
+                if !command[i..].starts_with("\\\n") {
+                    word_start = false;
+                    after_paren = false;
+                }
+                i = next;
+                continue;
+            }
+            Ok(None) => {}
         }
-        if let Some(end) = guard::expansion_end(command, i) {
-            word_start = false;
-            i = end;
-            continue;
+        match guard::expansion_end(command, i) {
+            Some(guard::ExpansionEnd::Ambiguous) => {
+                return ambiguous_fallback(
+                    piped,
+                    &command[start..i],
+                    posix_start.map(|at| &command[at..i]),
+                    &command[start..],
+                    depth,
+                    context,
+                    operation,
+                );
+            }
+            Some(guard::ExpansionEnd::Closed(end)) => {
+                quotes.reset_dollar();
+                word_start = false;
+                after_paren = false;
+                i = end;
+                continue;
+            }
+            None => {}
         }
         if ["$(", "<(", ">("]
             .iter()
@@ -269,6 +353,17 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             || command.as_bytes()[i] == b'`'
         {
             if let Some(span) = guard::substitution_spans(&command[i..]).first() {
+                if span.ambiguous {
+                    return ambiguous_fallback(
+                        piped,
+                        &command[start..i],
+                        posix_start.map(|at| &command[at..i]),
+                        &command[start..],
+                        depth,
+                        context,
+                        operation,
+                    );
+                }
                 if inspect(
                     &command[i..][span.body.clone()],
                     depth + 1,
@@ -277,8 +372,10 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
                 ) {
                     return true;
                 }
+                quotes.reset_dollar();
                 i += span.whole.end;
                 word_start = false;
+                after_paren = false;
                 continue;
             }
         }
@@ -303,31 +400,43 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             ) {
                 return true;
             }
+            quotes.reset_dollar();
+            after_paren = false;
             posix_start = Some(i + 1);
             i += 1;
             continue;
         }
         if command[i..].starts_with("<&") {
+            quotes.reset_dollar();
             i += 2;
             word_start = false;
+            after_paren = false;
             continue;
         }
         if byte == b'>' {
-            let mut target = i + 1;
-            if command[target..].starts_with('>') {
-                target += 1;
-            }
-            if command[target..].starts_with(['|', '!', '&']) {
-                target += 1;
-            }
+            quotes.reset_dollar();
+            let target = i + guard::output_redirect_len(&command[i..]);
             if operation == Operation::Disk && disk_redirect_target(command, target) {
                 return true;
             }
             i = target;
             word_start = false;
+            after_paren = false;
             continue;
         }
+        if byte == b'#' && after_paren {
+            return ambiguous_fallback(
+                piped,
+                &command[start..i],
+                posix_start.map(|at| &command[at..i]),
+                &command[start..],
+                depth,
+                context,
+                operation,
+            );
+        }
         if byte == b'#' && word_start {
+            quotes.reset_dollar();
             if piped_sql_drop(piped.take(), &command[start..i], operation)
                 || segment_readings(
                     &command[start..i],
@@ -342,6 +451,7 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             i = command[i..].find('\n').map_or(command.len(), |n| i + n);
             start = i;
             posix_start = None;
+            after_paren = false;
             continue;
         }
         // INVARIANT: A compound can pipe a heredoc after its terminator or after a
@@ -359,16 +469,27 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             return true;
         }
         if command[i..].starts_with("<<<") {
+            quotes.reset_dollar();
             if operation.conservative(context) {
                 return true;
             }
             i += 3;
             word_start = true;
+            after_paren = false;
             continue;
         }
         if command[i..].starts_with("<<") {
+            quotes.reset_dollar();
             let Some((doc, end)) = guard::heredoc_opener(command, i + 2) else {
-                return operation.conservative(context);
+                return ambiguous_fallback(
+                    piped,
+                    &command[start..i],
+                    posix_start.map(|at| &command[at..i]),
+                    &command[start..],
+                    depth,
+                    context,
+                    operation,
+                );
             };
             pending.push(PendingHeredoc {
                 doc,
@@ -378,9 +499,11 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
             });
             i = end;
             word_start = false;
+            after_paren = false;
             continue;
         }
         if b";|&\n".contains(&byte) {
+            quotes.reset_dollar();
             let conditional = command[i..].starts_with("||") || command[i..].starts_with("&&");
             let separator_len = if conditional || command[i..].starts_with("|&") {
                 2
@@ -422,7 +545,7 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
                 } in pending.drain(..)
                 {
                     let Some((body_end, end)) = guard::heredoc_body_end(command, at, &doc) else {
-                        return operation.conservative(context);
+                        return operation.ambiguous_conservative(context);
                     };
                     let body = &command[at..body_end];
                     if (!doc.literal
@@ -458,15 +581,30 @@ fn shell(command: &str, depth: usize, context: &str, operation: Operation) -> bo
                 start = at;
                 open_inputs = 0;
                 word_start = true;
+                after_paren = false;
                 continue;
             }
             start = i + separator_len;
             i += separator_len - 1;
         }
-        word_start = b" \t\r\n;|&()".contains(&byte);
-        i += guard::char_len_at(command, i);
+        let c = command[i..].chars().next().unwrap();
+        if !quotes.step(c) {
+            return ambiguous_fallback(
+                piped,
+                &command[start..i],
+                posix_start.map(|at| &command[at..i]),
+                &command[start..],
+                depth,
+                context,
+                operation,
+            );
+        }
+        word_start = b" \t\n;|&".contains(&byte);
+        after_paren = matches!(byte, b'(' | b')');
+        i += c.len_utf8();
     }
-    piped_sql_drop(piped, &command[start..], operation)
+    (quotes.is_unbalanced() && operation.ambiguous_conservative(context))
+        || piped_sql_drop(piped, &command[start..], operation)
         || segment_readings(
             &command[start..],
             posix_start.map(|at| &command[at..]),
@@ -531,12 +669,18 @@ fn segment_readings(
 }
 
 fn disk_redirect_target(command: &str, mut at: usize) -> bool {
-    while command
-        .as_bytes()
-        .get(at)
-        .is_some_and(u8::is_ascii_whitespace)
-    {
-        at += 1;
+    loop {
+        if command[at..].starts_with("\\\n") {
+            at += 2;
+        } else if command
+            .as_bytes()
+            .get(at)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            at += 1;
+        } else {
+            break;
+        }
     }
     let start = at;
     let mut quotes = guard::QuoteState::default();
@@ -592,12 +736,23 @@ fn stdin(
 }
 
 fn segment(command: &str, depth: usize, context: &str, operation: Operation) -> bool {
+    segment_inner(command, depth, context, operation, true)
+}
+
+fn segment_inner(
+    command: &str,
+    depth: usize,
+    context: &str,
+    operation: Operation,
+    scan_substitutions: bool,
+) -> bool {
     if depth >= MAX_DEPTH {
-        return operation.conservative(context);
+        return operation.ambiguous_conservative(context);
     }
-    if guard::substitution_bodies(command)
-        .iter()
-        .any(|s| inspect(s, depth + 1, context, operation))
+    if scan_substitutions
+        && guard::substitution_bodies(command)
+            .iter()
+            .any(|s| inspect(s, depth + 1, context, operation))
     {
         return true;
     }
@@ -605,13 +760,25 @@ fn segment(command: &str, depth: usize, context: &str, operation: Operation) -> 
     if inner != command && !matches!(operation, Operation::NamedCommand(_)) {
         return inspect(&inner, depth + 1, context, operation);
     }
+    let bash_inner = guard::has_bang_redirect(command)
+        .then(|| guard::unwrap_shell_command_mode(command, false))
+        .filter(|bash| bash != command && bash != &inner);
+    if let Some(bash) = bash_inner.as_deref() {
+        if inspect(bash, depth + 1, context, operation) {
+            return true;
+        }
+    }
     let words = guard::shell_argv(command);
     let refs: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
     if let Operation::NamedCommand(name) = operation {
-        return guard::danger_head_candidates(&refs)
-            .iter()
-            .any(|(head, _)| head == name)
-            || (inner != command && inspect(&inner, depth + 1, context, operation));
+        let heads = guard::danger_head_candidates(&refs);
+        return heads.iter().any(|(head, _)| head == name)
+            || (inner != command && inspect(&inner, depth + 1, context, operation))
+            || (command.contains("<<<")
+                && heads
+                    .iter()
+                    .any(|(head, _)| guard::GUARD_SHELLS.contains(&head.as_str()))
+                && operation.ambiguous_conservative(context));
     }
     if refs
         .get(guard::command_head_index(&refs))
@@ -1206,7 +1373,7 @@ fn sql_drop(sql: &str, operation: Operation) -> bool {
     while i < sql.len() {
         let rest = &sql[i..];
         if rest.starts_with("--") {
-            i += rest.find('\n').unwrap_or(rest.len());
+            i += rest.find(['\n', '\r']).unwrap_or(rest.len());
         } else if rest.starts_with("/*") {
             let mut nesting = 1usize;
             i += 2;

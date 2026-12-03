@@ -11,9 +11,10 @@ use crate::mcp_permission_server::{
 use crate::planned::PlannedState;
 use crate::workspace::{BoxError, Workspace};
 
-#[path = "../../lucidos-core/src/core/pi_tools.rs"]
-mod pi_tools;
-use pi_tools::{permission_ask, PermissionAsk, PiTool, QUESTION_TOOL};
+use lucidos_pi_tools::{
+    permission_ask, PermissionAsk, PiTool, QUESTION_TOOL, READ_ONLY_REVIEW_ENV,
+    SUBMIT_REVIEW_VERDICT_TOOL,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -123,12 +124,18 @@ fn decide_tool_call(
     input: &Value,
     cwd: &Path,
     engine: &dyn Engine,
+    read_only_review: bool,
 ) -> GateVerdict {
     let Some(tool) = PiTool::parse(tool) else {
         return GateVerdict::deny(format!(
             "Lucidos allows no pi tool named `{tool}` in a Pi session."
         ));
     };
+    if matches!(tool, PiTool::SubmitReviewVerdict) && !read_only_review {
+        return GateVerdict::deny(format!(
+            "`{SUBMIT_REVIEW_VERDICT_TOOL}` is only available in read-only review sessions."
+        ));
+    }
     let ask = match permission_ask(tool, input, cwd) {
         Ok(Some(ask)) => ask,
         Ok(None) => return GateVerdict::Allow { path: None },
@@ -168,7 +175,7 @@ fn decide_tool_call(
                 return GateVerdict::Allow { path };
             }
         }
-        PiTool::AskUserQuestion => {}
+        PiTool::AskUserQuestion | PiTool::SubmitReviewVerdict => {}
     }
 
     match engine.permission(tool_call_id, &ask) {
@@ -246,10 +253,16 @@ fn answer(raw: &str) -> String {
             tool_call_id,
             input,
         } => {
+            let read_only_review = std::env::var(READ_ONLY_REVIEW_ENV).as_deref() == Ok("1");
             let verdict = match (std::env::current_dir(), LiveEngine::from_env()) {
-                (Ok(cwd), Ok(engine)) => {
-                    decide_tool_call(&tool, &tool_call_id, &input, &cwd, &engine)
-                }
+                (Ok(cwd), Ok(engine)) => decide_tool_call(
+                    &tool,
+                    &tool_call_id,
+                    &input,
+                    &cwd,
+                    &engine,
+                    read_only_review,
+                ),
                 (Err(e), _) => GateVerdict::deny(format!("gate: no working folder: {e}")),
                 (_, Err(e)) => GateVerdict::deny(format!("gate: no engine to ask: {e}")),
             };
@@ -352,7 +365,11 @@ mod tests {
         }
 
         fn decide(&self, tool: &str, input: Value, engine: &FakeEngine) -> GateVerdict {
-            decide_tool_call(tool, "call-1", &input, self.dir.path(), engine)
+            decide_tool_call(tool, "call-1", &input, self.dir.path(), engine, false)
+        }
+
+        fn decide_review(&self, tool: &str, input: Value, engine: &FakeEngine) -> GateVerdict {
+            decide_tool_call(tool, "call-1", &input, self.dir.path(), engine, true)
         }
     }
 
@@ -380,6 +397,32 @@ mod tests {
         let engine = FakeEngine::allowing();
         let verdict = repo.decide(QUESTION_TOOL, json!({ "question": "Which?" }), &engine);
         assert_eq!(verdict, GateVerdict::Allow { path: None });
+        assert!(engine.asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_review_verdict_tool_is_allowed_only_in_read_only_review_sessions() {
+        let repo = Repo::plain();
+        let engine = FakeEngine::allowing();
+        let valid = json!({
+            "status": "reviewed",
+            "summary": "Clean.",
+            "changed_files": ["src/lib.rs"],
+            "findings": [],
+        });
+
+        let denied_normal = denied(repo.decide(SUBMIT_REVIEW_VERDICT_TOOL, valid.clone(), &engine));
+        assert!(
+            denied_normal.contains("read-only review"),
+            "{denied_normal}"
+        );
+
+        let allowed = repo.decide_review(SUBMIT_REVIEW_VERDICT_TOOL, valid, &engine);
+        assert_eq!(allowed, GateVerdict::Allow { path: None });
+
+        let denied_bad =
+            denied(repo.decide_review(SUBMIT_REVIEW_VERDICT_TOOL, json!("not-an-object"), &engine));
+        assert!(denied_bad.contains("JSON object"), "{denied_bad}");
         assert!(engine.asked.borrow().is_empty());
     }
 

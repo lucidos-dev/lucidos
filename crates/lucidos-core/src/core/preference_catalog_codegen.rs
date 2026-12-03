@@ -33,10 +33,6 @@ fn type_name(value: PrefValue) -> &'static str {
     }
 }
 
-pub fn render() -> String {
-    render_with_agents(&[], &crate::core::coding_agent::CodingAgent::WIRE_VALUES)
-}
-
 pub fn render_with_agents(agent_specs: &[&'static PrefSpec], registered_agents: &[&str]) -> String {
     let merged = merge_catalog(agent_specs).expect("agent preference specs have unique keys");
     let mut out = String::new();

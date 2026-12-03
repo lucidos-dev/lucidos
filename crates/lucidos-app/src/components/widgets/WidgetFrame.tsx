@@ -4,7 +4,7 @@ import { AppFrame } from '../apps/AppFrame';
 import { appUrl } from '../../api/client';
 import { postToAppFrame } from '../../store/actions/app-bridge';
 import {
-  APP_FRAME_FIT_EVENT, APP_FRAME_MENU_EVENT, APP_FRAME_SIZE_EVENT, type WidgetFit,
+  APP_FRAME_FIT_EVENT, APP_FRAME_MENU_EVENT, APP_FRAME_PREFER_SIZE_EVENT, APP_FRAME_SIZE_EVENT, type WidgetFit,
 } from '../../store/actions/widget-frame-bridge';
 import type { ViewportPoint } from '../../hooks/useAnchoredPopover';
 import { watchOnScreen } from '../../hooks/useOnScreenInTranscript';
@@ -78,7 +78,7 @@ function watchInViewport(el: HTMLElement, onChange: (inView: boolean) => void): 
 }
 
 export function WidgetFrame({
-  appId, params, reveal, place, size, visible = true, pans = false, probe, onHeight, onSize, onFrameState, onMenu,
+  appId, params, reveal, place, size, visible = true, pans = false, probe, onHeight, onSize, onFrameState, onMenu, onPreferSize,
 }: WidgetFramePlacement & {
   appId: string;
   params?: WidgetParams;
@@ -88,6 +88,7 @@ export function WidgetFrame({
   probe?: WidgetFitProbe;
   onHeight?: (px: number) => void;
   onSize?: (size: ContentSize, fromReport: boolean) => void;
+  onPreferSize?: (size: WidgetSize) => void;
   onFrameState?: (state: FrameState) => void;
   onMenu?: (at?: ViewportPoint) => void;
 }) {
@@ -121,6 +122,8 @@ export function WidgetFrame({
   const guard = useRef(initialHeightGuard(height));
   const onSizeRef = useRef(onSize);
   onSizeRef.current = onSize;
+  const onPreferSizeRef = useRef(onPreferSize);
+  onPreferSizeRef.current = onPreferSize;
   const onMenuRef = useRef(onMenu);
   onMenuRef.current = onMenu;
   const hasMenu = onMenu !== undefined;
@@ -139,6 +142,13 @@ export function WidgetFrame({
     host.addEventListener(APP_FRAME_MENU_EVENT, open);
     return () => host.removeEventListener(APP_FRAME_MENU_EVENT, open);
   }, [host]);
+
+  useLayoutEffect(() => {
+    if (!host || place !== 'inline' || probing) return;
+    const prefer = (event: Event) => onPreferSizeRef.current?.((event as CustomEvent<WidgetSize>).detail);
+    host.addEventListener(APP_FRAME_PREFER_SIZE_EVENT, prefer);
+    return () => host.removeEventListener(APP_FRAME_PREFER_SIZE_EVENT, prefer);
+  }, [host, place, probing]);
 
   useEffect(() => {
     if (!host) return undefined;

@@ -587,3 +587,70 @@ async fn origin_controls_writes_and_reclassification_removes_them() {
     }
     drop_role(&pool, &db_name).await;
 }
+
+#[tokio::test]
+async fn provision_with_pref_specs_guards_agent_human_only_keys_and_rejects_collisions() {
+    use crate::core::preference_catalog::{
+        PrefAccess, PrefDefault, PrefScope, PrefSideEffect, PrefSpec, PrefValue,
+    };
+
+    static AGENT_HUMAN_KEY: PrefSpec = PrefSpec {
+        key: "model_stub_agent",
+        label: "Stub default model",
+        access: PrefAccess::Human { hint: "owner only" },
+        scope: PrefScope::Global,
+        value: PrefValue::Text,
+        default: PrefDefault::Value("stub-1"),
+        description: "Test human-only pref contributed by an agent driver.",
+        side_effect: PrefSideEffect::None,
+    };
+    static COLLIDING_KEY: PrefSpec = PrefSpec {
+        key: crate::core::prefs::CODING_AGENT_DEFAULT.key(),
+        label: "Duplicate key",
+        access: PrefAccess::Human { hint: "owner only" },
+        scope: PrefScope::Global,
+        value: PrefValue::Text,
+        default: PrefDefault::Value("x"),
+        description: "Collides with core catalog.",
+        side_effect: PrefSideEffect::None,
+    };
+
+    let (pool, db_name) = setup_test_db().await;
+    let err = provision_with_pref_specs(
+        &pool,
+        &test_db_url(&db_name),
+        Some("agent"),
+        &[&COLLIDING_KEY],
+    )
+    .await
+    .expect_err("colliding pref key must fail closed instead of dropping human-only guards");
+    assert!(
+        err.to_string()
+            .contains(crate::core::prefs::CODING_AGENT_DEFAULT.key()),
+        "{err}"
+    );
+
+    let url = provision_with_pref_specs(
+        &pool,
+        &test_db_url(&db_name),
+        Some("agent"),
+        &[&AGENT_HUMAN_KEY],
+    )
+    .await
+    .unwrap();
+    let mut conn = sqlx::PgConnection::connect(&url).await.unwrap();
+    let write = sqlx::raw_sql(
+        "BEGIN READ WRITE; \
+         INSERT INTO preferences (key, value) VALUES ('model_stub_agent', 'hijacked'); \
+         COMMIT;",
+    )
+    .execute(&mut conn)
+    .await;
+    assert!(
+        denied(write),
+        "agent role wrote an agent-contributed human-only preference"
+    );
+    sqlx::raw_sql("ROLLBACK").execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    drop_role(&pool, &db_name).await;
+}

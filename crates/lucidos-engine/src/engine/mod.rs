@@ -45,6 +45,8 @@ pub mod coding_turn_end;
 pub mod continuation_queries;
 pub mod replay_inputs;
 pub mod resume_anchor;
+pub mod review_snapshot;
+pub mod review_verdict;
 pub mod session_spawn_gate;
 pub mod sse_connections;
 pub mod thread_stop;
@@ -1967,7 +1969,7 @@ pub async fn emit_stuck_thread_eviction_abort(
         if let Some(s) = guard.get(&thread_id) {
             s.external_terminal_emitted
                 .store(true, std::sync::atomic::Ordering::Release);
-            Some(EventChannel::ClaudeCode)
+            Some(EventChannel::CodingAgent)
         } else {
             None
         }
@@ -1982,7 +1984,7 @@ pub async fn emit_stuck_thread_eviction_abort(
     // child via `notify_parent_of_child_completion`). Chat threads use the
     // same list minus CCUMS. The shared constants live in
     // `agent_session::resume`.
-    let originating_types: &[&str] = if channel == Some(EventChannel::ClaudeCode) {
+    let originating_types: &[&str] = if channel == Some(EventChannel::CodingAgent) {
         crate::engine::thread_events::CC_ORIGINATING_EVENT_TYPES
     } else {
         crate::engine::thread_events::CHAT_ORIGINATING_EVENT_TYPES

@@ -33,7 +33,7 @@ async fn status(State(state): State<AgentRouteContext>) -> Result<Json<Status>, 
 }
 
 async fn status_at(state: &AgentRouteContext, root: &std::path::Path) -> Result<Status, Response> {
-    let path = crate::core::prefs::CODING_AGENT_PI_PATH
+    let path = crate::prefs::CODING_AGENT_PI_PATH
         .try_read(&state.pool)
         .await
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

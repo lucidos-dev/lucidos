@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { installMarkdownImageFallback, IMAGE_UNAVAILABLE_CLASS } from './markdownImageFallback';
+import { installMarkdownImageRetry } from './markdownImageRetry';
+import { MAX_ATTEMPTS, retryDelayMs } from './imageRetry';
 
 const SRC = '/tmp/plugin-mock.png';
 
@@ -87,6 +89,26 @@ describe('installMarkdownImageFallback', () => {
     fail(img);
     expect(img.hasAttribute('data-load-failed')).toBe(false);
     expect(notices()).toHaveLength(0);
+  });
+
+  it('waits for markdown image retries to exhaust before showing the unavailable notice', () => {
+    vi.useFakeTimers();
+    stop();
+    const stopRetry = installMarkdownImageRetry();
+    stop = installMarkdownImageFallback();
+    try {
+      const img = mountImage({ alt: 'chart', src: '/dev/data/artifacts/chart.png' });
+      for (let i = 0; i < MAX_ATTEMPTS; i++) {
+        fail(img);
+        expect(notices()).toHaveLength(0);
+        vi.advanceTimersByTime(retryDelayMs(i));
+      }
+      fail(img);
+      expect(notices()).toHaveLength(1);
+    } finally {
+      stopRetry();
+      vi.useRealTimers();
+    }
   });
 
   it('stops answering once uninstalled', () => {

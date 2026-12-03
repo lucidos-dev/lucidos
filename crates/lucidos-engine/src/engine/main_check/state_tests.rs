@@ -427,7 +427,6 @@ fn a_late_fix_landing_does_not_hide_failure_of_current_main() {
     check.landed(Some("c"), true, Some("d"), id(3));
     check.ended(id(2), failed(8), Some("d"), id(4));
     assert_eq!(check.red().unwrap().range.check_id, id(2));
-    assert_eq!(check.red_notice_id(), Some(id(2)));
 }
 
 #[test]

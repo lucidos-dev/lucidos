@@ -36,8 +36,9 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   See the *standing deny* entry in `system-knowhow/glossary.md`.
 
 - **A guard verification failure mistaken for a standing deny.** The hook
-  reports when it cannot verify standing denies. Check listener readiness
-  before treating that refusal as a stored permission rule.
+  reports unverified policy (denies, review rules, or `pi-gate` blocking
+  `submit_review_verdict` outside reviews).
+  Check listener readiness and attested thread identity first.
 
 - **Apply mistaken for a live version.** Check version claims against `system-knowhow/glossary/core-terms-15.md` § Build deferral.
   Flag recipes claiming a held version is running as **stale**.
@@ -65,6 +66,10 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 - **Browser media helpers used in unattended scripts.** `lucidos.media.poster` needs a mounted app frame and its host bridge.
   Flag scripts or recipes expecting it to work without a browser as **broken**.
   Reference: `system-knowhow/js-sdk/lucidos-media.md` § `lucidos.media`.
+
+- **Widget size hints assumed to resize tiles or emit events.** `lucidos.ui.preferSize` only hints a mounted inline card without a user pick.
+  Flag recipes expecting it to resize dashboard tiles, options or Canvas, or emit events, as **stale**.
+  Reference: `system-knowhow/js-sdk/lucidos-ui-ui-control.md` § Sizing a widget.
 
 - **Cache warmth.** Request `generic_keep_alive_reason=true` for `unsupported_agent`.
   Across releases, accept legacy `codex` and `pi` too.
@@ -101,7 +106,7 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
   Flag a routine re-approval request as **broken** when restoring that text would clear the hold.
 
 - **Successor backend choices contradict the flow.** Check questions against `system-knowhow/coding-agent-flows` § Backend policy belongs to the flow.
-  When a new plan approval is required, flag missing fresh-session choices for readable backends as **broken** when handoff is available.
+  When a new plan approval is required, flag a missing fresh-session choice for any readable backend as **broken** when handoff is available.
   At other checkpoints, flag mandatory alternatives based only on installed backends as **broken**.
   Check intelligence fit before backend preference and keep backend, model and effort flags together.
   Compare estimates only against equal, present references.
@@ -175,10 +180,9 @@ scan retired-work-items "lucidos\.workItems|/api/v1/work-items" $all
 
 - **Pairing links in recipes.** Generate fresh device links with `lucidos pair`; never copy credentials into query URLs or workspace files.
 
-- **An ambiguous mutation result treated as a refusal.** Check the response for the
-  `workspace_repo_busy` reason or the boot rejection marker.
-  Use `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write` for repository refusals.
-  Use `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Waiting through an engine restart for transport and boot outcomes.
+- **Mutation retried after an ambiguous result.** Flag retries after an ordinary 503 or ambiguous transport failure as **broken**.
+  Check boot rejections against `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md`.
+  Check `workspace_repo_busy` against `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write`.
 
 - **Cleanup authority.** Workspace review is read-only. Refuse recipes that use local tokens for manual deletion or infer ownership from workspace names.
   Keep the gate’s reason when reporting a delete or bulk archive refusal. A device lookup failure calls for a retry.
@@ -234,11 +238,12 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
 - **Relay openings counted as a thread's own card history.** `SubThreadCardOpened`
   carries routing metadata in the `sub_thread_card` aggregate. Read the source
   thread's events to audit the original card and its resolution.
-- **Removed thread-summary fields still read by workspace code.** A thread
-  summary comes from `lucidos.threads.list`, `lucidos threads list` or the
-  `threads(action="list")` tool. A removed field reads as `undefined` in JS, so the code
-  quietly takes its falsy branch. Grep the same four surfaces as the flags above. Severity: **stale**, or **broken** for a Python `row["field"]`,
-  which raises on the missing key. Currently removed:
+- **Coding-agent sources.** SQL accepts `coding_agent` and legacy
+  `claude_code`. The API channel stays `claude_code`.
+- **Removed thread-summary fields.** Check callers of `lucidos.threads.list`,
+  `lucidos threads list` and `threads(action="list")` across the same four surfaces.
+  Flag reads as **stale** in JS, where missing fields are falsy. Flag Python
+  `row["field"]` reads as **broken**, since they raise. Removed fields:
   - `coding_agent_applying`. There is no replacement: it never tracked a live
     merge reliably. Delete the read and whatever branches on it.
   - `coding_agent_has_diff`, `coding_agent_proposed`, `coding_agent_incomplete`
@@ -271,38 +276,10 @@ For each finding, capture: **location**, **what's wrong**, **which reference own
   app means the team copied it before the rename: copy its three files again
   (`system-knowhow/team-workspace.md` § 5).
 
-## Remediation
+## Parts
 
-Fixes run only on request, as the root's § Remediation says. A fix gets the
-table for its finding, and the root's § Inline or a coding agent picks its
-route.
+Load the remediation part below alongside this file to run the full section.
 
-### Rewriting a retired tool call
-
-**Route: inline.** Each row rewrites prose or one call, and changes no control
-flow.
-
-| Old | New |
+| Part | Covers |
 |---|---|
-| An instruction to call the retired `execute_intent(intent_id: "<id>")` | `load_knowhow(id: "<id>")`, then do its steps in this turn |
-| An instruction to run the work in a separate thread through the retired `execute_intent` | `run_thread`, only where the work truly needs its own thread |
-| A passing mention of the retired `execute_intent` | the same sentence about `load_knowhow`, or delete it when it only described the old tool |
-
-**A hit in `data/triggers/<slug>/trigger.toml` is not a file edit.** That file
-is a copy of the trigger's `run`, written from its events. Rewrite the
-`run.intent` with one `triggers(action="update")` call per trigger, per
-`system-knowhow/triggers.md`. The engine then rewrites the file.
-
-Verify by re-running the `retired-tools` scan. It should fall to zero.
-
-User-only message delivery intents and transport receipts are internal bookkeeping. Thread deletion removes intents and cascades receipts with notifications, serialized with recovery.
-
-## Diagnostic evidence
-
-Run `lucidos diagnostic-log query` for runtime evidence and check the reported status of each requested source.
-See [Agent Sandbox](../agent-sandbox.md) for the access rules.
-A maintainer bundle omits legacy log text; its absence does not establish an audit finding.
-
-- **Frontend previews through remote gateways.** Check instructions against `system-knowhow/lucidos-cli/subcommands-12.md` § `lucidos frontend-preview`.
-  Flag instructions bypassing trusted pairing or copying device credentials as **broken**.
-  The preview uses the opening gateway origin and requires no extra exposed port.
+| `system-knowhow/workspace-audit/cross-cutting/remediation` | Remediation (Rewriting a retired tool call); Diagnostic evidence |

@@ -28,7 +28,17 @@ fi
 : "${GH_ACCOUNT_GITHUB_COM:?Set GH_ACCOUNT_GITHUB_COM for the shadow reader}"
 
 endpoint="repos/$E2E_GITHUB_REPO/actions/runs/$run_id"
-run="$(e2e_github_gh api "$endpoint")"
+# GitHub CLI diagnostics can contain signed artifact URLs.
+shadow_github_api() {
+    local failure="$1"
+    shift
+    e2e_github_gh api "$@" 2>/dev/null || {
+        printf 'Main check shadow could not %s.\n' "$failure" >&2
+        return 1
+    }
+}
+
+run="$(shadow_github_api 'read workflow run metadata' "$endpoint")"
 if ! jq -e --arg branch "$branch" --arg repo "$E2E_GITHUB_REPO" --arg path "$workflow_path" '
     .head_branch == $branch and .repository.full_name == $repo and
     .head_repository.full_name == $repo and .event == "push" and
@@ -55,27 +65,38 @@ esac
 
 report="$output/report.log"
 rc=0
-artifacts_unavailable=false
-if e2e_github_download "$run_id" "$output"; then
-    e2e_github_report "$output" >"$report" 2>&1 || rc=$?
+artifact_status=downloaded
+if e2e_github_download "$run_id" "$output" >/dev/null 2>&1; then
+    if [[ -s "$output/e2e-plan/entries" ]]; then
+        e2e_github_report "$output" >"$report" 2>&1 || rc=$?
+    else
+        artifact_status=unavailable
+        unavailable_summary='The shard plan is missing or empty.'
+    fi
 else
-    available="$(e2e_github_gh api "$endpoint/artifacts" --paginate --jq '
+    available="$(shadow_github_api 'check artifact availability' "$endpoint/artifacts" --paginate --jq '
         .artifacts[] | select(.expired == false) |
         select(.name == "e2e-plan" or (.name | startswith("e2e-out-"))) | .id
     ')"
-    [[ -z "$available" ]] || exit 1
-    artifacts_unavailable=true
+    if [[ -n "$available" ]]; then
+        artifact_status=retry
+    else
+        artifact_status=unavailable
+        unavailable_summary='No shard artifacts remain for the run.'
+    fi
 fi
 
-latest="$(e2e_github_gh api "$endpoint" --jq '[.status, .run_attempt] | @tsv')"
+latest="$(shadow_github_api 'recheck the workflow attempt' "$endpoint" --jq '[.status, .run_attempt] | @tsv')"
 if [[ "$latest" != "$(jq -r '[.status, .run_attempt] | @tsv' <<<"$run")" ]]; then
     echo "Main check shadow saw a new attempt while reading the report." >&2
     exit 1
 fi
 
-if "$artifacts_unavailable"; then
-    printf '%s%s\n' "$MAIN_CHECK_VERDICT_PREFIX" \
-        '{"verdict": "unavailable", "summary": "No shard artifacts remain for the run."}'
-else
-    main_check_verdict_line "$(main_check_verdict "$rc")" "$rc" "$report"
-fi
+case "$artifact_status" in
+    retry) printf '%s\n' 'main-check artifact download retry' ;;
+    unavailable)
+        printf '%s{"verdict": "unavailable", "summary": "%s"}\n' \
+            "$MAIN_CHECK_VERDICT_PREFIX" "$unavailable_summary"
+        ;;
+    downloaded) main_check_verdict_line "$(main_check_verdict "$rc")" "$rc" "$report" ;;
+esac

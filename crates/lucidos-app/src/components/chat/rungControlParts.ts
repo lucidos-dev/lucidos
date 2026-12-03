@@ -47,6 +47,18 @@ export function rungIntelligence(rung: Pick<CodingAgentLadderRung, 'intelligence
   return rung.intelligence?.label ?? null;
 }
 
+export function rungSizerNames(
+  rungs: readonly Pick<CodingAgentLadderRung, 'label'>[],
+  shownName?: string | null,
+): string[] {
+  const names = new Set<string>();
+  for (const r of rungs) {
+    if (r.label) names.add(r.label);
+  }
+  if (shownName) names.add(shownName);
+  return [...names];
+}
+
 export function stepTargets(
   rows: readonly ControlOption[],
   current: string,

@@ -50,9 +50,9 @@ pub enum SkillInvocation {
     /// No command or skill menu.
     #[default]
     None,
-    /// Insert as `/<name>` (for example Claude Code and Codex).
+    /// Insert as `/<name>`.
     Slash,
-    /// Insert as `/skill:<name>` (for example Pi).
+    /// Insert as `/skill:<name>`.
     SkillPrefix,
 }
 
@@ -68,6 +68,8 @@ pub struct AgentCapabilities {
     pub supports_account_pin: bool,
     pub supports_model_discovery: bool,
     pub supports_managed_install: bool,
+    #[serde(default)]
+    pub supports_mid_turn_queueing: bool,
     pub permission_model: PermissionModel,
     pub skill_invocation: SkillInvocation,
 }
@@ -134,6 +136,7 @@ mod tests {
             supports_account_pin: true,
             supports_model_discovery: true,
             supports_managed_install: false,
+            supports_mid_turn_queueing: true,
             permission_model: PermissionModel::SandboxApproval,
             skill_invocation: SkillInvocation::SkillPrefix,
         };
@@ -144,6 +147,7 @@ mod tests {
         assert_eq!(value["skill_invocation"], "skill-prefix");
         assert_eq!(value["supports_side_questions"], true);
         assert_eq!(value["supports_managed_install"], false);
+        assert_eq!(value["supports_mid_turn_queueing"], true);
 
         let back: AgentCapabilities = serde_json::from_value(value).expect("deserializes");
         assert_eq!(back, caps);
@@ -163,5 +167,6 @@ mod tests {
         assert!(!caps.supports_account_pin);
         assert!(!caps.supports_model_discovery);
         assert!(!caps.supports_managed_install);
+        assert!(!caps.supports_mid_turn_queueing);
     }
 }

@@ -161,8 +161,8 @@ describe('the named exceptions', () => {
         request_id: 'r-1', tool_use_id: 'tu-1', tool_name: 'run_bash', command: 'ls', summary: 'ls',
         created: at(3),
       },
-      { type: 'CommandPermissionResolved', request_id: 'r-1', allowed: true, created: at(4) },
-      { type: 'ToolResult', name: 'run_bash', result: 'ok', tool_called_event_id: 'call-1', request_event_id: 'mr-1', created: at(5) },
+      { type: 'CommandPermissionResolved', request_id: 'r-1', allowed: false, created: at(4) },
+      { type: 'ToolResult', name: 'run_bash', result: 'denied', tool_called_event_id: 'call-1', request_event_id: 'mr-1', created: at(5) },
       { type: 'ResponseGenerated', request_event_id: 'mr-1', created: at(6) },
     ] as Array<ThreadEvent & { created?: string; event_id?: string }>);
 

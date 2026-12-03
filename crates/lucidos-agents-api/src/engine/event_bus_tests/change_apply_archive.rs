@@ -360,7 +360,7 @@ async fn startup_resolves_orphan_permission_request() {
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -438,7 +438,7 @@ async fn startup_skips_already_resolved_permission_requests() {
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -454,7 +454,7 @@ async fn startup_skips_already_resolved_permission_requests() {
             standing_deny: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -505,7 +505,7 @@ async fn typed_message_supersedes_pending_permission() {
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -609,7 +609,7 @@ async fn supersede_is_noop_when_no_pending_permission() {
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -625,7 +625,7 @@ async fn supersede_is_noop_when_no_pending_permission() {
             standing_deny: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -671,7 +671,7 @@ async fn permission_resolution_resumes_waiting_thread() {
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -699,7 +699,7 @@ async fn permission_resolution_resumes_waiting_thread() {
             standing_deny: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -740,7 +740,7 @@ async fn permission_resolution_does_not_resurrect_idle_thread() {
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -769,7 +769,7 @@ async fn permission_resolution_does_not_resurrect_idle_thread() {
             standing_deny: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -816,7 +816,7 @@ async fn idle_sweep_clears_pending_permission_without_resurrecting() {
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -933,7 +933,7 @@ async fn startup_resets_orphaned_waiting_threads_without_changes() {
     sqlx::query(
         "UPDATE thread_summaries SET status = 'idle', coding_agent_is_external_repo = FALSE \
          WHERE status = 'waiting' AND coding_agent_change_state <> 'proposed' \
-           AND source = 'claude_code'",
+           AND source IN ('coding_agent', 'claude_code')",
     )
     .execute(&pool)
     .await
@@ -1121,7 +1121,7 @@ async fn thread_archived_preserves_children_counters() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, _child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, _child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     assert_children_counters(
         &pool,
         parent_id,

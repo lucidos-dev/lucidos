@@ -231,12 +231,13 @@ async fn continuation_requested_turn_keeps_its_own_anchor() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+            channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

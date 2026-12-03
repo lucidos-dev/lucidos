@@ -180,7 +180,7 @@ fn five_rungs() -> Vec<IntelligenceRung> {
 const CLAUDE_RUNGS: &str =
     "claude-sonnet-5-5=high,claude-opus-5-5=medium,claude-opus-5-5=high,claude-opus-5-5=max";
 
-fn none_refused(_: crate::runtime::CodingAgent, _: &str) -> bool {
+fn none_refused(_: &crate::runtime::AgentId, _: &str) -> bool {
     false
 }
 
@@ -252,7 +252,8 @@ fn the_risk_rung_is_never_the_top() {
 fn a_claude_code_ladder_offers_the_default_and_the_rung_above_it() {
     use crate::runtime::intelligence_ladder::tests::served;
     use crate::runtime::intelligence_ladder::LadderSurface;
-    let ladder = served(LadderSurface::ClaudeCode, Some(CLAUDE_RUNGS), "medium", 0.0);
+    let cc = LadderSurface::CodingAgent(crate::runtime::AgentId::new("claude-code").unwrap());
+    let ladder = served(cc, Some(CLAUDE_RUNGS), "medium", 0.0);
     let sonnet = IntelligenceRung::new("claude-sonnet-5-5", "high");
     assert_eq!(
         FloorRungs::on_ladder(&ladder, Some(&sonnet), none_refused),
@@ -280,24 +281,28 @@ fn a_claude_code_ladder_offers_the_default_and_the_rung_above_it() {
 fn a_refused_model_is_never_a_floor_or_risk_rung() {
     use crate::runtime::intelligence_ladder::tests::served;
     use crate::runtime::intelligence_ladder::LadderSurface;
-    use crate::runtime::CodingAgent;
-    let ladder = served(LadderSurface::ClaudeCode, Some(CLAUDE_RUNGS), "medium", 0.0);
+    use crate::runtime::AgentId;
+    let cc_id = AgentId::new("claude-code").unwrap();
+    let codex_id = AgentId::new("codex").unwrap();
+    let ladder = served(
+        LadderSurface::CodingAgent(cc_id.clone()),
+        Some(CLAUDE_RUNGS),
+        "medium",
+        0.0,
+    );
     let sonnet = IntelligenceRung::new("claude-sonnet-5-5", "high");
-    let opus_refused = |agent: CodingAgent, model: &str| {
-        agent == CodingAgent::ClaudeCode && model == "claude-opus-5-5"
-    };
+    let opus_refused = |agent: &AgentId, model: &str| agent == &cc_id && model == "claude-opus-5-5";
     let rungs = FloorRungs::on_ladder(&ladder, Some(&sonnet), opus_refused);
     assert_eq!(rungs.floor_rung, None);
     assert_eq!(rungs.risk_rung, None);
     assert!(super::OtherBackendRungs::on_ladder(&ladder, opus_refused).is_none());
     let codex = served(
-        LadderSurface::Codex,
+        LadderSurface::CodingAgent(codex_id),
         Some("gpt-6.1-sol=medium,gpt-6.1-sol=high,gpt-6.1-sol=max"),
         "medium",
         0.0,
     );
-    let every_model_refused_on_claude =
-        |agent: CodingAgent, _: &str| agent == CodingAgent::ClaudeCode;
+    let every_model_refused_on_claude = |agent: &AgentId, _: &str| agent == &cc_id;
     assert!(super::OtherBackendRungs::on_ladder(&codex, every_model_refused_on_claude).is_some());
 }
 
@@ -373,7 +378,7 @@ mod db {
     fn offer() -> FloorRungs {
         FloorRungs {
             other_backends: vec![super::OtherBackendRungs {
-                coding_agent: crate::runtime::CodingAgent::Codex,
+                coding_agent: crate::runtime::AgentId::new("codex").unwrap(),
                 floor_rung: IntelligenceRung::new("gpt-6.1-sol", "medium"),
                 risk_rung: Some(IntelligenceRung::new("gpt-6.1-sol", "high")),
             }],
@@ -502,21 +507,24 @@ fn an_unknown_warmth_claims_neither_warm_nor_cold_costs() {
 #[test]
 fn other_backend_offers_default_and_next_rung_without_a_thread_position() {
     use crate::runtime::intelligence_ladder::{tests::served, LadderSurface};
+    use crate::runtime::AgentId;
+    let codex_id = AgentId::new("codex").unwrap();
+    let cc_id = AgentId::new("claude-code").unwrap();
     let mut ladder = served(
-        LadderSurface::Codex,
+        LadderSurface::CodingAgent(codex_id.clone()),
         Some("gpt-6.1-sol=medium,gpt-6.1-sol=high,gpt-6.1-sol=max"),
         "medium",
         0.0,
     );
     let offer = super::OtherBackendRungs::on_ladder(&ladder, none_refused).unwrap();
-    assert_eq!(offer.coding_agent, crate::runtime::CodingAgent::Codex);
+    assert_eq!(offer.coding_agent, codex_id);
     assert_eq!(Some(offer.floor_rung), ladder.default_intelligence_rung);
     assert_eq!(
         offer.risk_rung,
         Some(IntelligenceRung::new("gpt-6.1-sol", "high"))
     );
     let top_next = served(
-        LadderSurface::Codex,
+        LadderSurface::CodingAgent(codex_id),
         Some("gpt-6.1-sol=medium,gpt-6.1-sol=max"),
         "medium",
         0.0,
@@ -525,7 +533,12 @@ fn other_backend_offers_default_and_next_rung_without_a_thread_position() {
         .unwrap()
         .risk_rung
         .is_none());
-    let claude = served(LadderSurface::ClaudeCode, Some(CLAUDE_RUNGS), "medium", 0.0);
+    let claude = served(
+        LadderSurface::CodingAgent(cc_id),
+        Some(CLAUDE_RUNGS),
+        "medium",
+        0.0,
+    );
     let risk = super::OtherBackendRungs::on_ladder(&claude, none_refused)
         .unwrap()
         .risk_rung;

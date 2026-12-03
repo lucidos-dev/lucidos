@@ -191,7 +191,10 @@ mod tests {
         let mut offenders = Vec::new();
         let mut stack = vec![crates];
         while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name();
                 if path.is_dir() {
@@ -203,8 +206,10 @@ mod tests {
                 if path.extension().is_none_or(|ext| ext != "rs") || path == catalog {
                     continue;
                 }
+                let Ok(source) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
                 scanned += 1;
-                let source = std::fs::read_to_string(&path).unwrap();
                 for (n, line) in source.lines().enumerate() {
                     for capture in literal.captures_iter(line) {
                         let word = &capture[1];

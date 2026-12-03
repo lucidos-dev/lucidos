@@ -296,7 +296,7 @@ async fn coding_agent_routing_is_derived_from_the_child_row() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -348,7 +348,7 @@ async fn the_home_thread_follows_up_a_coding_agent_thread_it_never_spawned() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -1121,7 +1121,7 @@ async fn parent_redirects_a_coding_agent_child_and_the_card_count_matches() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -1139,6 +1139,7 @@ async fn parent_redirects_a_coding_agent_child_and_the_card_count_matches() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1199,7 +1200,7 @@ async fn follow_up_marks_the_callback_pending() {
             let child = Uuid::new_v4();
             emit_message(&bus, parent, None, "orchestrate").await;
             let channel = if coding_agent {
-                EventChannel::ClaudeCode
+                EventChannel::CodingAgent
             } else {
                 EventChannel::Chat
             };
@@ -1287,7 +1288,7 @@ async fn a_coding_agent_child_ending_with_response_generated_reports_nothing() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -1305,6 +1306,7 @@ async fn a_coding_agent_child_ending_with_response_generated_reports_nothing() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1362,7 +1364,7 @@ async fn a_question_parked_coding_agent_child_acks_held() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

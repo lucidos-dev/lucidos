@@ -592,11 +592,9 @@ fn the_served_picker_names_the_model_each_row_runs() {
 
 #[test]
 fn fable_52_declares_its_one_million_window() {
+    use lucidos_engine::runtime::CodingAgentDriver;
     assert_eq!(
-        crate::runtime::coding_agent_context_window(
-            crate::runtime::CodingAgent::ClaudeCode,
-            "claude-fable-5-2"
-        ),
+        crate::driver::ClaudeCodeDriver::new().context_window("claude-fable-5-2"),
         Some(1_000_000)
     );
 }

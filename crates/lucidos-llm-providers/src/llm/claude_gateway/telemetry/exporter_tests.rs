@@ -235,10 +235,17 @@ async fn coding_agent_gateway_attribution_does_not_duplicate_cli_telemetry() {
 
     for (producer, cli_owned) in [
         (
-            crate::engine::thread_events::ContextProducer::ClaudeCode,
+            crate::engine::thread_events::ContextProducer::from_coding_agent(
+                crate::engine::thread_events::CodingAgent::ClaudeCode,
+            ),
             false,
         ),
-        (crate::engine::thread_events::ContextProducer::Codex, false),
+        (
+            crate::engine::thread_events::ContextProducer::from_coding_agent(
+                crate::engine::thread_events::CodingAgent::Codex,
+            ),
+            false,
+        ),
         (
             crate::engine::thread_events::ContextProducer::Auxiliary,
             true,

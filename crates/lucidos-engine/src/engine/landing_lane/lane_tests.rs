@@ -39,7 +39,7 @@ async fn emit(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) {
         thread_id,
         event,
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -369,6 +369,240 @@ fn started(batch_id: Uuid, lane_thread_id: Uuid, members: Vec<LaneMember>) -> Sy
 }
 
 #[tokio::test]
+async fn a_lane_thread_that_still_works_has_not_settled() {
+    use super::lane_thread::lane_thread_still_works;
+    use crate::engine::thread_events::{EventWaitCancelCause, WakeMode};
+    use crate::test_support::{
+        end_coding_turn, event_wait_started, message_received, seed_coding_thread,
+    };
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let lane = seed_coding_thread(&bus, None).await;
+    emit_system(&bus, started(Uuid::new_v4(), lane, vec![])).await;
+    assert!(
+        lane_thread_still_works(&pool, lane).await.unwrap(),
+        "running"
+    );
+    end_coding_turn(&bus, lane).await;
+    assert!(!lane_thread_still_works(&pool, lane).await.unwrap(), "idle");
+
+    let mut child_message = message_received("review this batch");
+    let ThreadEvent::MessageReceived {
+        parent_thread_id,
+        wake_mode,
+        ..
+    } = &mut child_message
+    else {
+        unreachable!();
+    };
+    *parent_thread_id = Some(lane);
+    *wake_mode = Some(WakeMode::WakeWhenAllDone);
+    let child = Uuid::new_v4();
+    emit(&bus, child, child_message).await;
+    start_cc_session(&bus, child, "review", None).await;
+    assert!(
+        lane_thread_still_works(&pool, lane).await.unwrap(),
+        "awaited child"
+    );
+    end_coding_turn(&bus, child).await;
+    assert!(
+        lane_thread_still_works(&pool, lane).await.unwrap(),
+        "the last child's completion wakes the lane"
+    );
+    end_coding_turn(&bus, lane).await;
+    assert!(
+        !lane_thread_still_works(&pool, lane).await.unwrap(),
+        "the wake turn settled"
+    );
+
+    let wait_id = Uuid::new_v4();
+    emit(&bus, lane, event_wait_started(wait_id)).await;
+    assert!(
+        lane_thread_still_works(&pool, lane).await.unwrap(),
+        "live event wait"
+    );
+    emit(
+        &bus,
+        lane,
+        ThreadEvent::EventWaitCanceled {
+            wait_id,
+            cause: EventWaitCancelCause::UserStop,
+            on: vec![],
+            reason: String::new(),
+        },
+    )
+    .await;
+    assert!(
+        !lane_thread_still_works(&pool, lane).await.unwrap(),
+        "wait ended"
+    );
+
+    let queued_child = Uuid::new_v4();
+    let queued_entry = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO thread_queue (id, kind, thread_id, summary, request, status) \
+         VALUES ($1, 'coding-agent', $2, 'Review (Codex)', \
+                 jsonb_build_object('parent_thread_id', $3::text, 'wake_mode', 'wake-when-all-done'), \
+                 'queued')",
+    )
+    .bind(queued_entry)
+    .bind(queued_child)
+    .bind(lane)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        lane_thread_still_works(&pool, lane).await.unwrap(),
+        "queued awaited child with no thread_summaries row yet"
+    );
+    sqlx::query("DELETE FROM thread_queue WHERE id = $1")
+        .bind(queued_entry)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let quiet_entry = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO thread_queue (id, kind, thread_id, summary, request, status) \
+         VALUES ($1, 'sub-thread', $2, 'Quiet child', \
+                 jsonb_build_object('parent_thread_id', $3::text, 'wake_mode', 'no-wake'), \
+                 'queued')",
+    )
+    .bind(quiet_entry)
+    .bind(Uuid::new_v4())
+    .bind(lane)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !lane_thread_still_works(&pool, lane).await.unwrap(),
+        "queued no-wake child does not hold the lane open"
+    );
+    sqlx::query("DELETE FROM thread_queue WHERE id = $1")
+        .bind(quiet_entry)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    emit(
+        &bus,
+        lane,
+        ThreadEvent::UserQuestionAsked {
+            tool_use_id: "toolu_review".into(),
+            cc_session_id: "lane".into(),
+            question: "Continue landing?".into(),
+            options: vec![],
+            worktree_path: None,
+            multi_select: false,
+            owner_approval: None,
+            permission_request: None,
+            hook_input: None,
+        },
+    )
+    .await;
+    assert!(
+        lane_thread_still_works(&pool, lane).await.unwrap(),
+        "open card"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
+#[test]
+fn a_completed_lane_turn_checks_whether_it_settled_before_landing() {
+    let driver = include_str!("driver.rs");
+    for entry in [
+        "thread_ended",
+        "restore_batch",
+        "land_batch_waiting_for_origin",
+    ] {
+        let body = fn_body(driver, entry);
+        assert!(body.contains("self.land_settled_thread("), "{entry}");
+        assert!(!body.contains("self.land_when_free("), "{entry}");
+    }
+    let body = fn_body(driver, "land_settled_thread");
+    let settle = body
+        .find("lane_thread_still_works(")
+        .expect("check for outstanding work");
+    assert!(settle < body.find("self.landing = Some(batch_id)").unwrap());
+    assert!(settle < body.find("self.land_when_free(").unwrap());
+    assert!(
+        body.contains("self.deferred_landing = Some((batch_id, thread_id))"),
+        "deferring must remember the batch so silent settle events re-check it"
+    );
+    let handle = fn_body(driver, "handle");
+    assert!(handle.contains("LaneMsg::ThreadSettleChanged"));
+    assert!(handle.contains("self.recheck_deferred_landing("));
+}
+
+#[tokio::test]
+async fn settle_changing_events_reach_the_landing_lane_feed() {
+    use super::driver::{forward_lane_events, lane_event_types, LaneMsg};
+    use crate::engine::event_bus::{LagReplay, ReplayScope};
+    use crate::engine::thread_events::{ChildCompletionStatus, EventWaitCancelCause};
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let (mut rx, mut replay) =
+        LagReplay::subscribe(&bus, ReplayScope::Workspace, Some(lane_event_types()));
+    let lane = Uuid::new_v4();
+    emit(
+        &bus,
+        lane,
+        ThreadEvent::EventWaitCanceled {
+            wait_id: Uuid::new_v4(),
+            cause: EventWaitCancelCause::UserStop,
+            on: vec![],
+            reason: String::new(),
+        },
+    )
+    .await;
+    emit(
+        &bus,
+        lane,
+        ThreadEvent::ChildReportFiled {
+            child_thread_id: Uuid::new_v4(),
+            child_thread_title: Some("Child".into()),
+            status: ChildCompletionStatus::Success,
+            summary: "done".into(),
+            pending_change_ids: vec![],
+            sub_thread_pending_changes: vec![],
+            integrated_branch: None,
+        },
+    )
+    .await;
+
+    emit_system(
+        &bus,
+        SystemEvent::ThreadQueueDropped {
+            entry_id: Uuid::new_v4(),
+            reason: "canceled".into(),
+            actor: None,
+        },
+    )
+    .await;
+
+    let seen = std::sync::Mutex::new(Vec::new());
+    for _ in 0..3 {
+        assert!(
+            forward_lane_events(rx.recv().await, &mut replay, &pool, |msg| {
+                if let LaneMsg::ThreadSettleChanged(t) = msg {
+                    seen.lock().unwrap().push(t);
+                }
+            })
+            .await
+        );
+    }
+    assert_eq!(
+        seen.into_inner().unwrap(),
+        vec![Some(lane), Some(lane), None]
+    );
+    teardown_test_db(&db).await;
+}
+
+#[tokio::test]
 async fn a_failed_batch_leaves_every_member_pending_apply_ready_and_unqueued() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
@@ -684,7 +918,7 @@ async fn recovery_reads_where_the_lane_thread_stood() {
         }
     };
     let cc = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     let terminal = |event: ThreadEvent, thread: Uuid| BusEvent::Thread {
@@ -1061,7 +1295,7 @@ async fn a_turn_the_lane_sent_never_outlives_its_batch() {
             thread_id: lane_thread,
             event: sent,
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })

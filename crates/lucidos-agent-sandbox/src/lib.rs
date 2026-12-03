@@ -33,15 +33,51 @@ impl Policy {
             }
             out
         };
-        Policy {
+        let mut resolved = Policy {
             hidden: both(&self.hidden),
             private: both(&self.private),
             connectable_sockets: both(&self.connectable_sockets),
             open_within_hidden: both(&self.open_within_hidden),
             read_only: both(&self.read_only),
-            writable_within_read_only: both(&self.writable_within_read_only),
+            writable_within_read_only: Vec::new(),
             write_scope: self.write_scope.clone(),
+        };
+        for path in &self.writable_within_read_only {
+            if resolved.hides_resolved(path) {
+                continue;
+            }
+            if !resolved.path_is_hidden(path) {
+                push_unique(&mut resolved.writable_within_read_only, path.clone());
+            }
+            if let Ok(real) = std::fs::canonicalize(path) {
+                if !resolved.path_is_hidden(&real) {
+                    push_unique(&mut resolved.writable_within_read_only, real);
+                }
+            }
         }
+        resolved
+    }
+
+    pub(crate) fn path_is_hidden(&self, path: &Path) -> bool {
+        if self.private.iter().any(|root| beneath(path, root)) {
+            return true;
+        }
+        let hidden_depth = self
+            .hidden
+            .iter()
+            .filter(|root| beneath(path, root))
+            .map(|root| root.components().count())
+            .max();
+        let Some(hidden_depth) = hidden_depth else {
+            return false;
+        };
+        let open_depth = self
+            .open_within_hidden
+            .iter()
+            .filter(|root| beneath(path, root))
+            .map(|root| root.components().count())
+            .max();
+        open_depth.is_none_or(|d| d < hidden_depth)
     }
 
     pub fn hides(&self, path: &Path) -> bool {
@@ -49,18 +85,11 @@ impl Policy {
     }
 
     pub fn hides_resolved(&self, path: &Path) -> bool {
-        let target = path
-            .ancestors()
-            .find_map(|ancestor| {
-                let suffix = path.strip_prefix(ancestor).ok()?;
-                Some(ancestor.canonicalize().ok()?.join(suffix))
-            })
-            .unwrap_or_else(|| path.to_path_buf());
-        let within = |roots: &[PathBuf]| roots.iter().any(|root| target.starts_with(root));
+        let target = resolve_deepest(path);
         self.private
             .iter()
             .any(|root| target.starts_with(root) || path.starts_with(root))
-            || (within(&self.hidden) && !within(&self.open_within_hidden))
+            || self.path_is_hidden(&target)
     }
 
     pub fn for_topology(
@@ -97,6 +126,16 @@ impl Policy {
         let mut opened = self.clone();
         push_unique(&mut opened.open_within_hidden, dir.to_path_buf());
         push_unique(&mut opened.read_only, dir.to_path_buf());
+        opened
+    }
+
+    /// This policy with `dir` writable inside a read-only root.
+    ///
+    /// INVARIANT: Only widens `writable_within_read_only`. Hidden roots, private
+    /// paths, and any active `write_scope` still govern.
+    pub fn open_writable(&self, dir: &Path) -> Policy {
+        let mut opened = self.clone();
+        push_unique(&mut opened.writable_within_read_only, dir.to_path_buf());
         opened
     }
 
@@ -172,6 +211,44 @@ fn probe_platform() -> Availability {
     Availability::Unavailable("this operating system has no supported sandbox".to_string())
 }
 
+/// The protection missing from a sandbox that must confine every write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactWriteScopeUnavailable {
+    MissingLandlockTruncate,
+    MountNamespaceUnavailable,
+}
+
+impl std::fmt::Display for ExactWriteScopeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingLandlockTruncate =>
+                "Landlock truncation protection is missing. Use Linux 6.2 or later with Landlock enabled.",
+            Self::MountNamespaceUnavailable =>
+                "The sandbox could not enter a mount namespace. If AppArmor blocks unprivileged user namespaces, allow them for the Lucidos binary in its AppArmor profile or set kernel.apparmor_restrict_unprivileged_userns=0.",
+        })
+    }
+}
+
+impl std::error::Error for ExactWriteScopeUnavailable {}
+
+/// Probe the protections required to confine writes to an exact set of paths.
+pub fn require_exact_write_scope() -> Result<(), ExactWriteScopeUnavailable> {
+    check_exact_write_scope(guards_truncation(), guards_metadata)
+}
+
+fn check_exact_write_scope(
+    truncation_protected: bool,
+    metadata_protected: impl FnOnce() -> bool,
+) -> Result<(), ExactWriteScopeUnavailable> {
+    if !truncation_protected {
+        return Err(ExactWriteScopeUnavailable::MissingLandlockTruncate);
+    }
+    if !metadata_protected() {
+        return Err(ExactWriteScopeUnavailable::MountNamespaceUnavailable);
+    }
+    Ok(())
+}
+
 pub fn command(program: impl AsRef<OsStr>, policy: &Policy) -> io::Result<std::process::Command> {
     command_platform(program.as_ref(), &policy.resolved())
 }
@@ -216,6 +293,15 @@ fn command_platform(_program: &OsStr, _policy: &Policy) -> io::Result<std::proce
 
 fn beneath(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
+}
+
+fn resolve_deepest(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let suffix = path.strip_prefix(ancestor).ok()?;
+            Some(ancestor.canonicalize().ok()?.join(suffix))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 #[cfg(test)]
@@ -308,5 +394,111 @@ mod tests {
             );
         }
         assert!(temp_dirs::roots().contains(&PathBuf::from("/tmp")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_drops_writable_exceptions_targeting_a_hidden_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(scratch.path()).unwrap();
+        std::fs::create_dir(top.join("hidden")).unwrap();
+        std::fs::create_dir(top.join("real")).unwrap();
+        std::os::unix::fs::symlink(top.join("hidden"), top.join("link")).unwrap();
+        std::os::unix::fs::symlink(top.join("real"), top.join("alias")).unwrap();
+        let policy = Policy {
+            hidden: vec![top.join("hidden"), top.join("alias/missing-gw")],
+            ..Policy::default()
+        }
+        .open_writable(&top.join("link"))
+        .open_writable(&top.join("link/missing-sub"))
+        .open_writable(&top.join("alias/missing-gw/sub"));
+        let resolved = policy.resolved();
+        assert!(resolved.writable_within_read_only.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_keeps_canonical_writable_path_when_open_within_hidden_uses_real_spelling() {
+        let scratch = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(scratch.path()).unwrap();
+        std::fs::create_dir_all(top.join("real/gw/workspaces/ws/.lucidos/frontend-preview"))
+            .unwrap();
+        std::os::unix::fs::symlink(top.join("real"), top.join("alias")).unwrap();
+        let policy = Policy {
+            hidden: vec![top.join("alias/gw")],
+            open_within_hidden: vec![top.join("real/gw/workspaces")],
+            read_only: vec![top.join("real/gw/workspaces/ws/.lucidos")],
+            ..Policy::default()
+        }
+        .open_writable(&top.join("alias/gw/workspaces/ws/.lucidos/frontend-preview"));
+        let resolved = policy.resolved();
+        let expected = top.join("real/gw/workspaces/ws/.lucidos/frontend-preview");
+        assert!(
+            resolved.writable_within_read_only.contains(&expected),
+            "{:?}",
+            resolved.writable_within_read_only
+        );
+        assert!(
+            !resolved
+                .writable_within_read_only
+                .contains(&top.join("alias/gw/workspaces/ws/.lucidos/frontend-preview")),
+            "{:?}",
+            resolved.writable_within_read_only
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_does_not_synthesize_missing_writable_path_beneath_a_symlinked_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(scratch.path()).unwrap();
+        let gw = top.join("gw");
+        let workspaces = gw.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let target_file = top.join("plain-file");
+        std::fs::write(&target_file, "x").unwrap();
+        std::os::unix::fs::symlink(&target_file, workspaces.join("file-entry")).unwrap();
+        let policy = Policy::for_topology(&[gw], &[], &[".lucidos/runtime"]).resolved();
+        assert!(
+            !policy
+                .writable_within_read_only
+                .iter()
+                .any(|p| p.starts_with(&target_file)),
+            "{:?}",
+            policy.writable_within_read_only
+        );
+        crate::landlock::grants_from(&top, &policy).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod exact_write_scope_tests {
+    use super::*;
+
+    #[test]
+    fn exact_write_scope_requires_both_protections() {
+        use ExactWriteScopeUnavailable::*;
+        assert_eq!(
+            check_exact_write_scope(false, || false),
+            Err(MissingLandlockTruncate)
+        );
+        assert_eq!(
+            check_exact_write_scope(false, || true),
+            Err(MissingLandlockTruncate)
+        );
+        assert_eq!(
+            check_exact_write_scope(true, || false),
+            Err(MountNamespaceUnavailable)
+        );
+        assert_eq!(check_exact_write_scope(true, || true), Ok(()));
+    }
+
+    #[test]
+    fn exact_write_scope_errors_name_the_check_and_host_fix() {
+        use ExactWriteScopeUnavailable::*;
+        assert_eq!(MissingLandlockTruncate.to_string(),
+            "Landlock truncation protection is missing. Use Linux 6.2 or later with Landlock enabled.");
+        assert_eq!(MountNamespaceUnavailable.to_string(),
+            "The sandbox could not enter a mount namespace. If AppArmor blocks unprivileged user namespaces, allow them for the Lucidos binary in its AppArmor profile or set kernel.apparmor_restrict_unprivileged_userns=0.");
     }
 }

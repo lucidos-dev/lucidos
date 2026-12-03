@@ -31,6 +31,9 @@ See `system-knowhow/lucidos-cli/subcommands-10.md` § `lucidos changes apply <ch
 - **CLI metadata mistaken for workspace artifacts.** The hidden `lucidos cli-surface` command writes codegen metadata to the caller's output directory.
   Check for a separate workspace write before reporting that this file was delivered as an artifact.
 
+- **Review sub-threads writing workspace artifacts.** Review sub-threads are read-only and refuse file writes and approval cards.
+  Flag review recipes that write reports under `data/artifacts/` instead of returning a JSON verdict (or calling `submit_review_verdict` on Pi) as **broken**.
+
 - **An artifact write timeout reported as delivered or refused.** Read the artifact and verify its contents before reporting delivery.
   Check `system-knowhow/lucidos-cli/subcommands.md` § `lucidos data write`.
   For a boot response, use `system-knowhow/lucidos-cli/waiting-through-an-engine-restart.md` § Waiting through an engine restart.

@@ -676,7 +676,7 @@ fn a_live_session_harden_re_enters_the_apply() {
         "the live-session harden must hand its receiver to the follow-up apply. Arm was:\n{arm}"
     );
 
-    let spawn = include_str!("../../../lucidos-agents-api/src/engine/claude_code/spawn.rs");
+    let spawn = include_str!("../../../lucidos-agents-api/src/engine/coding_agent/spawn.rs");
     let production = &spawn[..spawn.find("\n#[cfg(test)]").unwrap()];
     let follow_up = &production[production
         .find("fn spawn_apply_after_session_harden(")
@@ -716,8 +716,8 @@ fn api_handlers_never_drive_a_coding_agent_session_directly() {
             include_str!("../../../lucidos-agents-api/src/api/chat.rs"),
         ),
         (
-            "api/claude_code.rs",
-            include_str!("../../../lucidos-agents-api/src/api/claude_code.rs"),
+            "api/coding_agent.rs",
+            include_str!("../../../lucidos-agents-api/src/api/coding_agent.rs"),
         ),
         (
             "api/changes.rs",
@@ -770,7 +770,7 @@ const APPLY_CHANGE_CALLERS: &[(&str, &str)] = &[
         "internal: the batch driver, which drops unsettled members up front",
     ),
     (
-        "engine/claude_code/spawn.rs",
+        "engine/coding_agent/spawn.rs",
         "internal: auto-apply once hardening finishes",
     ),
     (

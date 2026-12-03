@@ -41,24 +41,25 @@ pub struct AppManifest {
 pub enum WidgetSize {
     Small,
     Medium,
+    Tall,
     Large,
     Xl,
 }
 
 impl WidgetSize {
     /// INVARIANT: Smallest first, the order the fallback walks.
-    pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Large, Self::Xl];
+    pub const ALL: [Self; 5] = [Self::Small, Self::Medium, Self::Tall, Self::Large, Self::Xl];
 
     /// INVARIANT: What a widget that declares no sizes supports: small, medium and
     /// large, medium first because `default_of` starts a tile at the first.
-    /// XL is opt-in: a box four cells wide stretches a widget written
-    /// without it in mind.
+    /// Tall and XL are opt-in.
     pub const UNDECLARED: [Self; 3] = [Self::Medium, Self::Small, Self::Large];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Small => "small",
             Self::Medium => "medium",
+            Self::Tall => "tall",
             Self::Large => "large",
             Self::Xl => "xl",
         }
@@ -94,15 +95,17 @@ pub enum TileSize {
     Quarter,
     Small,
     Medium,
+    Tall,
     Large,
     Xl,
 }
 
 impl TileSize {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Quarter,
         Self::Small,
         Self::Medium,
+        Self::Tall,
         Self::Large,
         Self::Xl,
     ];
@@ -112,6 +115,7 @@ impl TileSize {
             Self::Quarter => "quarter",
             Self::Small => "small",
             Self::Medium => "medium",
+            Self::Tall => "tall",
             Self::Large => "large",
             Self::Xl => "xl",
         }
@@ -122,6 +126,7 @@ impl TileSize {
             Self::Quarter => None,
             Self::Small => Some(WidgetSize::Small),
             Self::Medium => Some(WidgetSize::Medium),
+            Self::Tall => Some(WidgetSize::Tall),
             Self::Large => Some(WidgetSize::Large),
             Self::Xl => Some(WidgetSize::Xl),
         }
@@ -133,6 +138,7 @@ impl From<WidgetSize> for TileSize {
         match size {
             WidgetSize::Small => Self::Small,
             WidgetSize::Medium => Self::Medium,
+            WidgetSize::Tall => Self::Tall,
             WidgetSize::Large => Self::Large,
             WidgetSize::Xl => Self::Xl,
         }
@@ -1412,28 +1418,38 @@ pub mod tests {
     }
 
     #[test]
-    fn an_undeclared_widget_takes_three_sizes_without_xl_and_starts_medium() {
+    fn an_undeclared_widget_takes_three_sizes_without_tall_or_xl_and_starts_medium() {
         use WidgetSize::*;
         let mut undeclared = WidgetSize::UNDECLARED.to_vec();
         assert_eq!(WidgetSize::default_of(&undeclared), Medium);
         assert_eq!(WidgetSize::default_of(&[]), Medium);
         undeclared.sort();
         assert_eq!(undeclared, vec![Small, Medium, Large]);
+        assert!(!WidgetSize::UNDECLARED.contains(&Tall));
         assert!(!WidgetSize::UNDECLARED.contains(&Xl));
         assert_eq!(WidgetSize::default_of(&[Large, Small]), Large);
     }
 
     #[test]
     fn a_size_error_names_every_size() {
-        assert_eq!(WidgetSize::choices(), "small, medium, large or xl");
+        assert_eq!(WidgetSize::choices(), "small, medium, tall, large or xl");
     }
 
     #[test]
-    fn a_manifest_may_declare_xl() {
+    fn tall_fits_after_medium_and_before_large() {
+        use WidgetSize::*;
+        assert_eq!(Tall.fit(&[Large, Medium, Small]), Medium);
+        assert_eq!(Tall.fit(&[Xl, Large]), Large);
+        assert_eq!(Tall.fit(&[Xl, Tall, Small]), Tall);
+        assert_eq!(Large.fit(&[Medium, Tall, Xl]), Tall);
+    }
+
+    #[test]
+    fn a_manifest_may_declare_tall_and_xl() {
         let names = |sizes: &[&str]| sizes.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            parse_widget_sizes(&names(&["medium", "xl"])).unwrap(),
-            vec![WidgetSize::Medium, WidgetSize::Xl]
+            parse_widget_sizes(&names(&["medium", "tall", "xl"])).unwrap(),
+            vec![WidgetSize::Medium, WidgetSize::Tall, WidgetSize::Xl]
         );
         let err = parse_widget_sizes(&names(&["huge"])).unwrap_err();
         assert!(err.contains("xl"), "{err}");

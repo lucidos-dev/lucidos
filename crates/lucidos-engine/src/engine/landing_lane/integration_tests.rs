@@ -226,7 +226,10 @@ async fn a_pass_through_lands_mid_resolution_and_the_batch_catches_up() {
     .unwrap();
     assert_eq!(
         landed,
-        IntegrationLanding::NeedsHardening { caught_up: true }
+        IntegrationLanding::NeedsHardening {
+            caught_up: true,
+            head: git(&lane.path, &["rev-parse", "HEAD"]).await,
+        }
     );
     assert_eq!(
         git(&fx.repo, &["rev-parse", "main"]).await,
@@ -658,7 +661,10 @@ async fn a_batch_catches_up_with_origin_and_pushes_before_main_moves() {
     .unwrap();
     assert_eq!(
         landed,
-        IntegrationLanding::NeedsHardening { caught_up: true }
+        IntegrationLanding::NeedsHardening {
+            caught_up: true,
+            head: git(&lane.path, &["rev-parse", "HEAD"]).await,
+        }
     );
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
     assert_eq!(git(&origin, &["rev-parse", "main"]).await, theirs);
@@ -792,7 +798,10 @@ async fn an_unhardened_integration_never_moves_main() {
         .unwrap();
         assert_eq!(
             outcome,
-            IntegrationLanding::NeedsHardening { caught_up: false }
+            IntegrationLanding::NeedsHardening {
+                caught_up: false,
+                head: head.clone(),
+            }
         );
         assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, base);
     }
@@ -881,7 +890,10 @@ async fn assert_catch_up_certificate(covered: bool, overlapping: bool) {
     if !covered || overlapping {
         assert_eq!(
             outcome,
-            IntegrationLanding::NeedsHardening { caught_up: true }
+            IntegrationLanding::NeedsHardening {
+                caught_up: true,
+                head: git(&lane.path, &["rev-parse", "HEAD"]).await,
+            }
         );
         assert_eq!(git(&fx.repo, &["rev-parse", "main"]).await, main);
         assert_eq!(

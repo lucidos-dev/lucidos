@@ -1623,7 +1623,7 @@ const WIDGET_PARAMS_ARG: Arg = Arg {
 pub const WIDGET_SIZE_ARG: Arg = Arg {
     name: "size",
     ty: ArgType::Str,
-    enum_values: &["small", "medium", "large", "xl"],
+    enum_values: &["small", "medium", "tall", "large", "xl"],
     required: true,
     loc: ArgIn::Body,
     description: "One the widget declares. Only a size the user named this turn.",
@@ -1679,7 +1679,7 @@ const DASHBOARD_TILES_ARG: Arg = Arg {
     loc: ArgIn::Body,
     description: "Tiles in order: [{app_id, params?, size}].",
 };
-pub const DASHBOARD_ARRANGE_LLM_SCHEMA: &str = r#"{"dashboard":{"type":"string","enum":["phone","desktop"]},"tiles":{"type":"array","description":"Tiles in order.","items":{"type":"object","properties":{"app_id":{"type":"string"},"params":{"type":"object"},"size":{"enum":["quarter","small","medium","large","xl"]}},"required":["app_id","size"]}}}"#;
+pub const DASHBOARD_ARRANGE_LLM_SCHEMA: &str = r#"{"dashboard":{"type":"string","enum":["phone","desktop"]},"tiles":{"type":"array","description":"Tiles in order.","items":{"type":"object","properties":{"app_id":{"type":"string"},"params":{"type":"object"},"size":{"enum":["quarter","small","medium","tall","large","xl"]}},"required":["app_id","size"]}}}"#;
 
 const fn widget_op(
     action: &'static str,

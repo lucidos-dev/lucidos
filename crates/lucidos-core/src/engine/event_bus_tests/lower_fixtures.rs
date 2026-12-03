@@ -86,7 +86,7 @@ async fn emit_change_proposed_per_commit(
             diff: String::new(),
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -116,7 +116,7 @@ async fn read_attention_descendant_count(pool: &PgPool, thread_id: Uuid) -> i32 
 }
 
 async fn spawn_parent_with_idle_cc_child(bus: &EventBus, pool: &PgPool) -> (Uuid, Uuid) {
-    let (parent_id, child_id) = spawn_parent_child(bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(bus, child_id).await;
     emit_cc_idle(bus, child_id, false, None).await;
     assert_eq!(

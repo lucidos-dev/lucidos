@@ -11,7 +11,6 @@ use crate::engine::handoff_state::ThreadContext;
 use crate::engine::session_capture_sql::current_session_capture_sql;
 use crate::llm::model_prices::{price_of, ModelPrice};
 use crate::runtime::intelligence_ladder::{IntelligenceLadder, IntelligenceRung};
-use crate::runtime::CodingAgent;
 
 pub use crate::engine::thread_events::HANDOFF_FLOOR_TOKENS;
 
@@ -148,7 +147,7 @@ pub(crate) fn estimate(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OtherBackendRungs {
-    pub coding_agent: CodingAgent,
+    pub coding_agent: lucidos_core::runtime::AgentId,
     pub floor_rung: IntelligenceRung,
     pub risk_rung: Option<IntelligenceRung>,
 }
@@ -156,24 +155,25 @@ pub struct OtherBackendRungs {
 impl OtherBackendRungs {
     pub fn on_ladder(
         ladder: &IntelligenceLadder,
-        refused: impl Fn(CodingAgent, &str) -> bool,
+        refused: impl Fn(&lucidos_core::runtime::AgentId, &str) -> bool,
     ) -> Option<Self> {
         if !ladder.climbs {
             return None;
         }
-        let coding_agent = ladder.coding_agent?;
-        let runs = |rung: &&IntelligenceRung| !refused(coding_agent, &rung.model);
+        let coding_agent = ladder.coding_agent.clone()?;
+        let runs = |rung: &&IntelligenceRung| !refused(&coding_agent, &rung.model);
         let floor = ladder.default_intelligence_rung.as_ref().filter(runs)?;
         let at = ladder.on_position_of(floor)?;
         let on = ladder.pairs();
+        let risk_rung = on
+            .get(at + 1)
+            .filter(|_| at + 2 < on.len())
+            .filter(runs)
+            .cloned();
         Some(Self {
             coding_agent,
             floor_rung: floor.clone(),
-            risk_rung: on
-                .get(at + 1)
-                .filter(|_| at + 2 < on.len())
-                .filter(runs)
-                .cloned(),
+            risk_rung,
         })
     }
 }
@@ -209,7 +209,7 @@ impl FloorRungs {
     pub fn on_ladder(
         ladder: &IntelligenceLadder,
         thread: Option<&IntelligenceRung>,
-        refused: impl Fn(CodingAgent, &str) -> bool,
+        refused: impl Fn(&lucidos_core::runtime::AgentId, &str) -> bool,
     ) -> Self {
         if !ladder.climbs {
             return Self::default();
@@ -223,6 +223,7 @@ impl FloorRungs {
         let runs = |rung: &IntelligenceRung| {
             ladder
                 .coding_agent
+                .as_ref()
                 .is_none_or(|agent| !refused(agent, &rung.model))
         };
         Self {
@@ -491,20 +492,31 @@ pub(crate) async fn thread_effort_in_force(
     thread_id: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
     let sql = format!(
-        "SELECT COALESCE( \
-           (SELECT payload->>'reasoning_effort' FROM events \
-             WHERE thread_id = $1 AND {} \
-             ORDER BY sequence DESC LIMIT 1), \
-           (SELECT payload->>'reasoning_effort' FROM events \
-             WHERE thread_id = $1 AND event_type = 'CodingAgentSettingsChanged' \
-               AND payload->>'reasoning_effort' IS NOT NULL \
-             ORDER BY sequence DESC LIMIT 1))",
+        "SELECT payload->>'reasoning_effort' FROM events \
+         WHERE thread_id = $1 AND {} \
+         ORDER BY sequence DESC LIMIT 1",
         current_session_capture_sql("$1")
     );
-    sqlx::query_scalar::<_, Option<String>>(&sql)
+    let captured = sqlx::query_scalar::<_, Option<String>>(&sql)
         .bind(thread_id)
-        .fetch_one(pool)
-        .await
+        .fetch_optional(pool)
+        .await?
+        .flatten()
+        .filter(|s| !s.is_empty());
+    if captured.is_some() {
+        return Ok(captured);
+    }
+    let rows: Vec<(i64, serde_json::Value)> = sqlx::query_as(
+        "SELECT sequence, payload FROM events \
+         WHERE thread_id = $1 AND event_type = 'CodingAgentSettingsChanged' \
+         ORDER BY sequence DESC",
+    )
+    .bind(thread_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(crate::engine::engine_impl::resolve_cc_settings(&rows)
+        .applied
+        .1)
 }
 
 #[cfg(test)]

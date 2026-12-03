@@ -47,6 +47,11 @@ pub(crate) impl LucidosEngine {
                 judgment_provider: crate::llm::judgment::judgment_available(&self.pool).await,
                 context_mode,
                 memory_tree: crate::engine::summary_tree::module::tree_ready(&self.pool).await,
+                coding_agents: self
+                    .agent_registry()
+                    .ids()
+                    .map(|id| id.as_str().to_string())
+                    .collect(),
             },
             intents,
             schedule,

@@ -19,7 +19,7 @@ import {
   TOUCH_COAST_IDLE_MS,
   TOUCH_COAST_MAX_MS,
 } from '../scrollState';
-import { READER_SCROLL_EVENT_WAIT_MS } from '../readerInput';
+import { READER_SCROLL_EVENT_WAIT_MS, READER_CERTAIN_SCROLL_WAIT_MS } from '../readerInput';
 
 describe('what the reader-gesture listeners count as a scroll', () => {
   function makeContainer() {
@@ -139,12 +139,48 @@ describe('what the reader-gesture listeners count as a scroll', () => {
     expect(followingLiveEdge.value).toBe(false);
   });
 
+  it('never writes the edge while a wheel notch has moved the view by less than the resting slack', () => {
+    const { el, onScroll, onResize } = riding();
+    const edge = el.scrollTop;
+    el.fire('wheel');
+    el.scrollTop = edge - 1;
+    el.fire('scroll');
+    onScroll();
+    el.scrollHeight += 60;
+    onResize();
+    expect(el.scrollTop).toBe(edge - 1);
+    platformScrollsTo(el, edge - 200, onScroll);
+    expect(followingLiveEdge.value).toBe(false);
+  });
+
   it('keeps the edge once a wheel notch that moved nothing has waited', () => {
     const { el, onResize } = riding();
     el.fire('wheel');
     el.scrollHeight += 60;
     onResize();
     vi.advanceTimersByTime(READER_SCROLL_EVENT_WAIT_MS + 1);
+    expect(el.scrollTop).toBe(el.scrollHeight - el.clientHeight);
+    expect(followingLiveEdge.value).toBe(true);
+  });
+
+  it('keeps waiting for an upward wheel notch whose first scroll event is late', () => {
+    const { el, onScroll, onResize } = riding();
+    const edge = el.scrollTop;
+    el.fire('wheel', { deltaY: -200 });
+    vi.advanceTimersByTime(READER_SCROLL_EVENT_WAIT_MS + 50);
+    el.scrollHeight += 60;
+    onResize();
+    expect(el.scrollTop).toBe(edge);
+    platformScrollsTo(el, edge - 200, onScroll);
+    expect(followingLiveEdge.value).toBe(false);
+  });
+
+  it('gives up waiting for an upward wheel notch that never scrolled', () => {
+    const { el, onResize } = riding();
+    el.fire('wheel', { deltaY: -200 });
+    el.scrollHeight += 60;
+    onResize();
+    vi.advanceTimersByTime(READER_CERTAIN_SCROLL_WAIT_MS + 1);
     expect(el.scrollTop).toBe(el.scrollHeight - el.clientHeight);
     expect(followingLiveEdge.value).toBe(true);
   });

@@ -1,12 +1,8 @@
-//! Generic coding-agent driver trait and temporary Step 1 bridge.
+//! Generic coding-agent driver trait.
 //!
 //! Engine layers interact with coding agents exclusively through
 //! [`CodingAgentDriver`] and [`super::agent_registry::AgentRegistry`],
 //! dispatching on [`AgentCapabilities`] instead of concrete agent names.
-//!
-//! During the incremental migration (Steps 1 to 8), [`LegacyCodingAgentDriver`]
-//! adapts the existing [`AgentBackend`] and [`AgentRuntime`] implementations
-//! into [`CodingAgentDriver`] instances.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -25,17 +21,14 @@ use crate::engine::types::{CcCommandsInfo, ChatImage};
 use crate::llm::coding_agent_models::CcMenuOption;
 use crate::llm::intelligence_rungs::SurfacePair;
 
-use super::agent_backend::{AgentBackend, CodingAgentContext};
+use super::agent_backend::CodingAgentContext;
 use super::agent_runtime::{
     AccountPin, AgentBinaryStatus, AgentRuntime, CodingAgent, RunningAgent, SessionCopyAsk,
     SessionCopyReply, SpawnArgs,
 };
 use super::agent_sandbox::SandboxedCommand;
 use super::agent_sign_in::{SignInReason, SignInSuggestion};
-use lucidos_core::runtime::{
-    AgentCapabilities, AgentCatalogEntry, AgentId, McpSignInTrigger, NotesVisibility,
-    PermissionModel, SignInKind, SkillInvocation,
-};
+use lucidos_core::runtime::{AgentCapabilities, AgentCatalogEntry, AgentId, NotesVisibility};
 
 /// Canonical classification of a coding-agent tool name for generic permission
 /// checks, command-guard routing, and grant derivation.
@@ -91,10 +84,16 @@ pub struct AgentRouteContext {
     pub vertex_fallback_cache: crate::llm::vertex_auth::TokenCache,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentPromptRules {
-    pub question_tool: &'static str,
-    pub extra: &'static str,
+    /// When set, replaces the default question-tool rule with the generic template
+    /// naming this tool (e.g. `` "`ask_user_question` tool" ``).
+    pub question_tool: Option<&'static str>,
+    /// Agent-specific rules appended to the system prompt.
+    pub extra: std::borrow::Cow<'static, str>,
+    /// Whether the agent lacks a native slash-command runtime and needs the
+    /// repo-owned playbook rule.
+    pub needs_slash_commands_rule: bool,
 }
 
 /// Contract implemented by every registered coding-agent driver crate.
@@ -162,6 +161,16 @@ pub trait CodingAgentDriver: Send + Sync {
     fn id(&self) -> &AgentId;
 
     fn display_name(&self) -> &str;
+
+    /// Title used for review sub-threads spawned for this agent family.
+    fn review_thread_title(&self) -> String {
+        format!("Review ({})", self.display_name())
+    }
+
+    /// True when isolated review sub-threads for this driver need an OpenAI API key.
+    fn needs_review_openai_api_key(&self) -> bool {
+        false
+    }
 
     fn binary_name(&self) -> &str;
 
@@ -270,6 +279,14 @@ pub trait CodingAgentDriver: Send + Sync {
         )
     }
 
+    fn validate_model(&self, model: Option<&str>) -> Result<Option<String>, String> {
+        crate::llm::coding_agent_models::validate_model_against(
+            self.id().as_str(),
+            model,
+            &self.model_options(),
+        )
+    }
+
     fn validate_model_id(&self, value: &str) -> Result<(), String> {
         let options = self.model_options();
         if options.iter().any(|m| m.value == value) {
@@ -277,6 +294,23 @@ pub trait CodingAgentDriver: Send + Sync {
         } else {
             Err(format!("Unknown {} model: {value:?}", self.display_name()))
         }
+    }
+
+    /// Context window override for `model` when this agent runs a different
+    /// window than the model registry infers.
+    fn context_window(&self, _model: &str) -> Option<usize> {
+        None
+    }
+
+    /// Resolve `(default_model, default_effort)` from the agent's local
+    /// settings/env scope when no caller pinned them.
+    fn resolve_session_defaults(
+        &self,
+        _env: &[(String, String)],
+        _config_dir: Option<&Path>,
+        _project_dir: &Path,
+    ) -> (Option<String>, Option<String>) {
+        (None, None)
     }
 
     fn validate_effort(
@@ -526,9 +560,9 @@ impl AgentRuntime for DriverRuntimeAdapter {
     }
 }
 
-const FILE_TOOL_NO_BROAD: &[&str] = &["Edit", "ExitPlanMode", "NotebookEdit", "Write"];
+pub const FILE_TOOL_NO_BROAD: &[&str] = &["Edit", "ExitPlanMode", "NotebookEdit", "Write"];
 
-fn canonicalize_standard_file_tool(raw_tool: &str) -> CanonicalTool {
+pub fn canonicalize_standard_file_tool(raw_tool: &str) -> CanonicalTool {
     match raw_tool {
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => CanonicalTool::FileWrite,
         "Read" | "Grep" | "Glob" => CanonicalTool::FileRead,
@@ -561,476 +595,6 @@ pub(crate) fn first_canonical_tool(
         .unwrap_or(CanonicalTool::Other)
 }
 
-/// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-/// ("CodingAgent enum-to-AgentRegistry migration bridge").
-/// Adapts an existing [`CodingAgent`] + [`AgentBackend`] pair into a
-/// [`CodingAgentDriver`].
-pub struct LegacyCodingAgentDriver {
-    agent: CodingAgent,
-    id: AgentId,
-    backend: Arc<dyn AgentBackend>,
-    runtime: Arc<dyn AgentRuntime>,
-}
-
-impl LegacyCodingAgentDriver {
-    pub fn new(
-        agent: CodingAgent,
-        backend: Arc<dyn AgentBackend>,
-        runtime: Arc<dyn AgentRuntime>,
-    ) -> Self {
-        Self {
-            id: agent.agent_id(),
-            agent,
-            backend,
-            runtime,
-        }
-    }
-
-    pub fn legacy_agent(&self) -> CodingAgent {
-        self.agent
-    }
-
-    pub fn legacy_capabilities(agent: CodingAgent) -> AgentCapabilities {
-        match agent {
-            CodingAgent::ClaudeCode => AgentCapabilities {
-                sign_in_kind: SignInKind::CliLogin,
-                mcp_sign_in_trigger: McpSignInTrigger::OnToolCall,
-                supports_side_questions: true,
-                supports_session_copy: true,
-                supports_cache_keep_alive: true,
-                supports_plan_gate: true,
-                supports_account_pin: true,
-                supports_model_discovery: true,
-                supports_managed_install: false,
-                permission_model: PermissionModel::HookAndFlags,
-                skill_invocation: SkillInvocation::Slash,
-            },
-            CodingAgent::Codex => AgentCapabilities {
-                sign_in_kind: SignInKind::CliLogin,
-                mcp_sign_in_trigger: McpSignInTrigger::OnStatusReport,
-                supports_side_questions: true,
-                supports_session_copy: false,
-                supports_cache_keep_alive: false,
-                supports_plan_gate: true,
-                supports_account_pin: false,
-                supports_model_discovery: false,
-                supports_managed_install: false,
-                permission_model: PermissionModel::SandboxApproval,
-                skill_invocation: SkillInvocation::Slash,
-            },
-            CodingAgent::Pi => AgentCapabilities {
-                sign_in_kind: SignInKind::None,
-                mcp_sign_in_trigger: McpSignInTrigger::None,
-                supports_side_questions: true,
-                supports_session_copy: false,
-                supports_cache_keep_alive: false,
-                supports_plan_gate: true,
-                supports_account_pin: false,
-                supports_model_discovery: false,
-                supports_managed_install: true,
-                permission_model: PermissionModel::GateExtension,
-                skill_invocation: SkillInvocation::SkillPrefix,
-            },
-        }
-    }
-
-    pub fn legacy_branch_prefixes_for(agent: CodingAgent) -> &'static [&'static str] {
-        match agent {
-            CodingAgent::ClaudeCode => &["claude-code/"],
-            CodingAgent::Codex | CodingAgent::Pi => &[],
-        }
-    }
-
-    pub fn legacy_uses_spawn_effort_in_force(agent: CodingAgent) -> bool {
-        agent == CodingAgent::ClaudeCode
-    }
-
-    pub fn legacy_binary_name(agent: CodingAgent) -> &'static str {
-        match agent {
-            CodingAgent::ClaudeCode => "claude",
-            CodingAgent::Codex => "codex",
-            CodingAgent::Pi => "pi",
-        }
-    }
-
-    pub fn legacy_binary_path_pref_key(agent: CodingAgent) -> &'static str {
-        match agent {
-            CodingAgent::ClaudeCode => crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key(),
-            CodingAgent::Codex => crate::core::prefs::CODING_AGENT_CODEX_PATH.key(),
-            CodingAgent::Pi => crate::core::prefs::CODING_AGENT_PI_PATH.key(),
-        }
-    }
-
-    pub fn legacy_default_model_pref_key(agent: CodingAgent) -> &'static str {
-        match agent {
-            CodingAgent::ClaudeCode => crate::core::prefs::MODEL_CLAUDE_CODE.key(),
-            CodingAgent::Codex => crate::core::prefs::MODEL_CODEX.key(),
-            CodingAgent::Pi => crate::core::prefs::MODEL_PI.key(),
-        }
-    }
-
-    pub fn legacy_default_effort_pref_key(agent: CodingAgent) -> &'static str {
-        match agent {
-            CodingAgent::ClaudeCode => crate::core::prefs::REASONING_CLAUDE_CODE.key(),
-            CodingAgent::Codex => crate::core::prefs::REASONING_CODEX.key(),
-            CodingAgent::Pi => crate::core::prefs::REASONING_PI.key(),
-        }
-    }
-
-    pub fn legacy_ladder_pref_key(agent: CodingAgent) -> &'static str {
-        match agent {
-            CodingAgent::ClaudeCode => crate::core::prefs::INTELLIGENCE_LADDER_CLAUDE_CODE.key(),
-            CodingAgent::Codex => crate::core::prefs::INTELLIGENCE_LADDER_CODEX.key(),
-            CodingAgent::Pi => crate::core::prefs::INTELLIGENCE_LADDER_PI.key(),
-        }
-    }
-
-    pub fn legacy_permission_mode_pref_key(agent: CodingAgent) -> Option<&'static str> {
-        match agent {
-            CodingAgent::ClaudeCode => {
-                Some(crate::core::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE.key())
-            }
-            CodingAgent::Codex | CodingAgent::Pi => None,
-        }
-    }
-
-    pub fn legacy_pref_specs_for(agent: CodingAgent) -> Vec<&'static PrefSpec> {
-        use crate::core::prefs;
-        match agent {
-            CodingAgent::ClaudeCode => vec![
-                &prefs::CODING_AGENT_CLAUDE_PATH.spec,
-                &prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE.spec,
-                &prefs::CODING_AGENT_AUTO_COMPACT_TRIAL.spec,
-                &prefs::MODEL_CLAUDE_CODE.spec,
-                &prefs::REASONING_CLAUDE_CODE.spec,
-                &prefs::INTELLIGENCE_LADDER_CLAUDE_CODE.spec,
-            ],
-            CodingAgent::Codex => vec![
-                &prefs::CODING_AGENT_CODEX_PATH.spec,
-                &prefs::MODEL_CODEX.spec,
-                &prefs::REASONING_CODEX.spec,
-                &prefs::INTELLIGENCE_LADDER_CODEX.spec,
-            ],
-            CodingAgent::Pi => vec![
-                &prefs::CODING_AGENT_PI_PATH.spec,
-                &prefs::MODEL_PI.spec,
-                &prefs::REASONING_PI.spec,
-                &prefs::INTELLIGENCE_LADDER_PI.spec,
-            ],
-        }
-    }
-
-    /// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-    /// ("CodingAgent enum-to-AgentRegistry migration bridge").
-    /// Builds catalog entries for all legacy agents without needing a runtime context.
-    pub fn legacy_catalog_entries() -> Vec<AgentCatalogEntry> {
-        CodingAgent::ALL
-            .into_iter()
-            .map(|agent| {
-                AgentCatalogEntry::from_driver_parts(
-                    agent.as_str(),
-                    agent.display_name(),
-                    Self::legacy_binary_name(agent),
-                    Self::legacy_capabilities(agent),
-                    Self::legacy_binary_path_pref_key(agent),
-                    Self::legacy_default_model_pref_key(agent),
-                    Self::legacy_default_effort_pref_key(agent),
-                    Self::legacy_ladder_pref_key(agent),
-                    Self::legacy_permission_mode_pref_key(agent),
-                )
-            })
-            .collect()
-    }
-
-    /// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-    /// ("CodingAgent enum-to-AgentRegistry migration bridge").
-    pub fn legacy_pref_specs() -> Vec<&'static PrefSpec> {
-        CodingAgent::ALL
-            .into_iter()
-            .flat_map(Self::legacy_pref_specs_for)
-            .collect()
-    }
-
-    pub fn legacy_protected_path_markers_for(agent: CodingAgent) -> &'static [&'static str] {
-        match agent {
-            CodingAgent::ClaudeCode => &[".claude/"],
-            CodingAgent::Codex => &[],
-            CodingAgent::Pi => &[".pi/"],
-        }
-    }
-
-    /// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-    /// ("CodingAgent enum-to-AgentRegistry migration bridge").
-    pub fn legacy_protected_path_markers() -> Vec<&'static str> {
-        merge_protected_path_markers(
-            CodingAgent::ALL
-                .into_iter()
-                .map(Self::legacy_protected_path_markers_for),
-        )
-    }
-
-    pub fn legacy_canonicalize_tool_name_for(agent: CodingAgent, raw_tool: &str) -> CanonicalTool {
-        match agent {
-            CodingAgent::ClaudeCode => match raw_tool {
-                "Bash" => CanonicalTool::Command {
-                    persisted_name: "Bash",
-                    auto_allow_safe_without_opt_in: false,
-                },
-                _ => canonicalize_standard_file_tool(raw_tool),
-            },
-            CodingAgent::Codex => match raw_tool {
-                "command_execution" => CanonicalTool::Command {
-                    persisted_name: "Bash",
-                    auto_allow_safe_without_opt_in: true,
-                },
-                "file_change" => CanonicalTool::MultiFilePatch,
-                _ => CanonicalTool::Other,
-            },
-            CodingAgent::Pi => match raw_tool {
-                "command_execution" => CanonicalTool::Command {
-                    persisted_name: "Bash",
-                    auto_allow_safe_without_opt_in: true,
-                },
-                _ => canonicalize_standard_file_tool(raw_tool),
-            },
-        }
-    }
-
-    /// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-    /// ("CodingAgent enum-to-AgentRegistry migration bridge").
-    pub fn legacy_canonicalize_tool_name(raw_tool: &str) -> CanonicalTool {
-        first_canonical_tool(
-            CodingAgent::ALL
-                .into_iter()
-                .map(|agent| Self::legacy_canonicalize_tool_name_for(agent, raw_tool)),
-        )
-    }
-
-    pub fn legacy_allows_broad_grant_for(agent: CodingAgent, tool: &str) -> bool {
-        if FILE_TOOL_NO_BROAD.contains(&tool) {
-            return false;
-        }
-        !matches!((agent, tool), (CodingAgent::Codex, "file_change"))
-    }
-
-    /// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-    /// ("CodingAgent enum-to-AgentRegistry migration bridge").
-    pub fn legacy_allows_broad_grant(tool: &str) -> bool {
-        CodingAgent::ALL
-            .into_iter()
-            .all(|agent| Self::legacy_allows_broad_grant_for(agent, tool))
-    }
-}
-
-#[async_trait]
-impl CodingAgentDriver for LegacyCodingAgentDriver {
-    fn id(&self) -> &AgentId {
-        &self.id
-    }
-
-    fn display_name(&self) -> &str {
-        self.agent.display_name()
-    }
-
-    fn binary_name(&self) -> &str {
-        Self::legacy_binary_name(self.agent)
-    }
-
-    fn capabilities(&self) -> AgentCapabilities {
-        Self::legacy_capabilities(self.agent)
-    }
-
-    fn legacy_branch_prefixes(&self) -> &'static [&'static str] {
-        Self::legacy_branch_prefixes_for(self.agent)
-    }
-
-    fn protected_path_markers(&self) -> &'static [&'static str] {
-        Self::legacy_protected_path_markers_for(self.agent)
-    }
-
-    fn canonicalize_tool_name(&self, raw_tool: &str) -> CanonicalTool {
-        Self::legacy_canonicalize_tool_name_for(self.agent, raw_tool)
-    }
-
-    fn allows_broad_grant(&self, tool: &str) -> bool {
-        Self::legacy_allows_broad_grant_for(self.agent, tool)
-    }
-
-    fn render_allowed_tools(&self, _standing_grants: Vec<String>) -> Option<String> {
-        None
-    }
-
-    fn pref_specs(&self) -> Vec<&'static PrefSpec> {
-        Self::legacy_pref_specs_for(self.agent)
-    }
-
-    fn binary_path_pref_key(&self) -> &'static str {
-        Self::legacy_binary_path_pref_key(self.agent)
-    }
-
-    fn default_model_pref_key(&self) -> &'static str {
-        Self::legacy_default_model_pref_key(self.agent)
-    }
-
-    fn default_effort_pref_key(&self) -> &'static str {
-        Self::legacy_default_effort_pref_key(self.agent)
-    }
-
-    fn ladder_pref_key(&self) -> &'static str {
-        Self::legacy_ladder_pref_key(self.agent)
-    }
-
-    fn permission_mode_pref_key(&self) -> Option<&'static str> {
-        Self::legacy_permission_mode_pref_key(self.agent)
-    }
-
-    async fn spawn(
-        &self,
-        args: SpawnArgs<'_>,
-        cancel: CancellationToken,
-    ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
-        self.runtime.spawn(args, cancel).await
-    }
-
-    async fn is_binary_installed(&self, override_path: Option<&str>) -> bool {
-        super::detect_agent_binary(self.agent, override_path).valid
-    }
-
-    async fn detect_binary(&self, override_path: Option<&str>) -> AgentBinaryStatus {
-        self.backend
-            .detect_agent_binary_with_version(self.agent, override_path)
-            .await
-    }
-
-    fn profile_env(&self, args: &SpawnArgs<'_>) -> std::io::Result<Vec<(OsString, OsString)>> {
-        self.backend.profile_env(self.agent, args)
-    }
-
-    fn sign_in_suggestion(
-        &self,
-        target: &AgentSignInTarget,
-        reason: SignInReason,
-        gateway: bool,
-        binary_override: Option<&str>,
-    ) -> Option<SignInSuggestion> {
-        super::agent_sign_in::suggestion(self.agent, target, reason, gateway, binary_override)
-    }
-
-    fn model_options(&self) -> Arc<[CcMenuOption]> {
-        crate::llm::coding_agent_models::coding_agent_model_options(self.agent)
-    }
-
-    fn effort_options(&self) -> &'static [CcMenuOption] {
-        crate::llm::coding_agent_models::coding_agent_reasoning_effort_options(self.agent)
-    }
-
-    fn command_definitions(&self) -> serde_json::Value {
-        match self.agent {
-            CodingAgent::ClaudeCode => super::agent_commands::cc_command_definitions(),
-            CodingAgent::Codex => super::agent_commands::codex_command_definitions(),
-            CodingAgent::Pi => super::agent_commands::pi_command_definitions(),
-        }
-    }
-
-    fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        crate::llm::coding_agent_models::validate_coding_agent_model_id(self.agent, value)
-    }
-
-    fn validate_effort(
-        &self,
-        model: Option<&str>,
-        effort: Option<&str>,
-    ) -> Result<Option<String>, String> {
-        crate::llm::coding_agent_models::validate_coding_agent_effort(self.agent, model, effort)
-    }
-
-    fn reconcile_model_id(&self, requested: Option<&str>, reported: &str) -> String {
-        match self.agent {
-            CodingAgent::ClaudeCode => {
-                super::agent_commands::reconcile_cc_model(requested, reported)
-            }
-            CodingAgent::Codex | CodingAgent::Pi => reported.to_string(),
-        }
-    }
-
-    fn substituted_model_id(&self, requested: Option<&str>, reported: &str) -> Option<String> {
-        match self.agent {
-            CodingAgent::ClaudeCode => {
-                super::agent_commands::substituted_cc_model(requested, reported)
-            }
-            CodingAgent::Codex | CodingAgent::Pi => None,
-        }
-    }
-
-    fn is_model_refused(&self, _model: &str) -> bool {
-        false
-    }
-
-    fn models_provenance(&self) -> Option<serde_json::Value> {
-        None
-    }
-
-    fn discover_repo_commands(&self, repo_root: &Path) -> Option<CcCommandsInfo> {
-        match self.agent {
-            CodingAgent::ClaudeCode => None,
-            CodingAgent::Codex => Some(super::agent_commands::scan_repo_commands_and_skills(
-                repo_root,
-            )),
-            CodingAgent::Pi => Some(CcCommandsInfo {
-                builtin_commands: super::agent_commands::scan_repo_commands(repo_root),
-                skill_commands: Vec::new(),
-            }),
-        }
-    }
-
-    fn effort_vocabulary(&self) -> &'static [&'static str] {
-        use crate::llm::intelligence_rungs::LadderSurface;
-        LadderSurface::try_from(self.agent)
-            .map(LadderSurface::efforts)
-            .unwrap_or(&[])
-    }
-
-    fn shipped_ladder_pairs(&self) -> &'static [SurfacePair] {
-        use crate::llm::intelligence_rungs::LadderSurface;
-        LadderSurface::try_from(self.agent)
-            .map(LadderSurface::shipped_pairs)
-            .unwrap_or(&[])
-    }
-
-    fn uses_workspace_provider_routes(&self) -> bool {
-        self.agent == CodingAgent::Pi
-    }
-
-    fn effort_in_force(
-        &self,
-        spawn_effort: Option<&str>,
-        reported_effort: Option<String>,
-    ) -> Option<String> {
-        if Self::legacy_uses_spawn_effort_in_force(self.agent) {
-            spawn_effort.map(String::from)
-        } else {
-            reported_effort
-        }
-    }
-
-    fn supports_held_blocks(&self) -> bool {
-        self.agent == CodingAgent::ClaudeCode
-    }
-
-    fn supports_auto_compact(&self) -> bool {
-        self.agent == CodingAgent::ClaudeCode
-    }
-
-    fn supports_notes_visibility(&self) -> bool {
-        self.agent == CodingAgent::ClaudeCode
-    }
-
-    fn sweep_stale_session_files(&self, workspace_path: &std::path::Path) {
-        self.backend
-            .sweep_stale_session_files(self.agent, workspace_path);
-    }
-}
-
 /// Generic test-only driver with no reference to any concrete coding agent.
 #[cfg(any(test, feature = "test-support"))]
 pub struct StubAgentDriver {
@@ -1042,6 +606,10 @@ pub struct StubAgentDriver {
     protected_path_markers: &'static [&'static str],
     mutating_gate_exempt_routes: &'static [&'static str],
     pref_specs: Vec<&'static PrefSpec>,
+    binary_path_pref_key: &'static str,
+    default_model_pref_key: &'static str,
+    default_effort_pref_key: &'static str,
+    ladder_pref_key: &'static str,
     permission_mode_pref_key: Option<&'static str>,
     tool_canonicalizer: Option<fn(&str) -> CanonicalTool>,
     broad_grant_policy: Option<fn(&str) -> bool>,
@@ -1062,6 +630,10 @@ impl StubAgentDriver {
             protected_path_markers: &[],
             mutating_gate_exempt_routes: &[],
             pref_specs: Vec::new(),
+            binary_path_pref_key: "coding_agent_stub_path",
+            default_model_pref_key: "model_stub_agent",
+            default_effort_pref_key: "reasoning_stub_agent",
+            ladder_pref_key: "intelligence_ladder_stub_agent",
             permission_mode_pref_key: None,
             tool_canonicalizer: None,
             broad_grant_policy: None,
@@ -1097,6 +669,20 @@ impl StubAgentDriver {
 
     pub fn with_pref_specs(mut self, specs: Vec<&'static PrefSpec>) -> Self {
         self.pref_specs = specs;
+        self
+    }
+
+    pub fn with_pref_keys(
+        mut self,
+        binary: &'static str,
+        model: &'static str,
+        effort: &'static str,
+        ladder: &'static str,
+    ) -> Self {
+        self.binary_path_pref_key = binary;
+        self.default_model_pref_key = model;
+        self.default_effort_pref_key = effort;
+        self.ladder_pref_key = ladder;
         self
     }
 
@@ -1176,19 +762,19 @@ impl CodingAgentDriver for StubAgentDriver {
     }
 
     fn binary_path_pref_key(&self) -> &'static str {
-        "coding_agent_stub_path"
+        self.binary_path_pref_key
     }
 
     fn default_model_pref_key(&self) -> &'static str {
-        "model_stub_agent"
+        self.default_model_pref_key
     }
 
     fn default_effort_pref_key(&self) -> &'static str {
-        "reasoning_stub_agent"
+        self.default_effort_pref_key
     }
 
     fn ladder_pref_key(&self) -> &'static str {
-        "intelligence_ladder_stub_agent"
+        self.ladder_pref_key
     }
 
     fn permission_mode_pref_key(&self) -> Option<&'static str> {

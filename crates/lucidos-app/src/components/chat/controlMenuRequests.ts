@@ -1,5 +1,6 @@
 import { signal, useSignalEffect, type Signal } from '@preact/signals';
 import { useRef } from 'preact/hooks';
+import type { Loadable } from '../../store/types';
 
 export const codingAgentMenuOpenRequest = signal<string | null>(null);
 
@@ -24,6 +25,13 @@ export function useControlMenuCloseRequests(open: Signal<boolean>, close: () => 
 }
 
 export const codingAgentCommandsReady = signal(false);
+
+export const codingAgentMenuLit = signal(false);
+
+export function commandsTriggerLit(ready: boolean, status: Loadable<unknown>['status'], wasLit: boolean): boolean {
+  if (ready) return true;
+  return wasLit && (status === 'not-loaded' || status === 'loading');
+}
 
 export type ControlMenuKind = 'coding-agent' | 'rung';
 

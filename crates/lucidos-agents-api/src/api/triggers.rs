@@ -391,9 +391,10 @@ async fn refuse_agent_chat_pick(
     if !super::intelligence_ladder::is_agent_caller(headers, origin.as_ref()) {
         return Ok(());
     }
-    crate::runtime::intelligence_ladder::check_agent_pick(
+    crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
         &state.pool,
         &state.engine.model_routes(),
+        state.engine.agent_registry(),
         crate::runtime::intelligence_ladder::LadderSurface::Chat,
         model,
         effort,

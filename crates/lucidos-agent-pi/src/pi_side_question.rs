@@ -11,7 +11,7 @@ use super::pi::{launch, Launch, Launched};
 use super::pi_gate::PROOF_KEY;
 use super::pi_parse::{content_text, side_question_message_error, str_of, NO_GATE_ERROR};
 use super::pi_profile::{session_file, PiProfile, SessionArgs};
-use super::pi_session_keys::{PiSessionKeys, PiWireFamily, RouteCall};
+use super::pi_session_keys::{resolve_pi_wire_family, PiSessionKeys, PiWireFamily, RouteCall};
 use super::spawn_env::StderrTail;
 use super::spawn_env::{tear_down_cold_child, ColdProcessGroup};
 use crate::engine::side_question_policy::{
@@ -20,6 +20,8 @@ use crate::engine::side_question_policy::{
 };
 use crate::engine::types::ChatImage;
 use crate::llm::api_usage::ApiUsage;
+use crate::llm::model_registry::ModelRegistry;
+use crate::llm::ProviderKind;
 use crate::managed;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -48,7 +50,8 @@ impl Drop for CopyFolders {
 pub async fn ask_side_question(
     args: SpawnArgs<'_>,
     keys: &PiSessionKeys,
-    wire_family: PiWireFamily,
+    model_registry: &ModelRegistry,
+    configured_providers: &[ProviderKind],
     question: &str,
     images: &[ChatImage],
     deadline: tokio::time::Instant,
@@ -56,6 +59,10 @@ pub async fn ask_side_question(
     let session = args
         .resume_session_id
         .ok_or("This thread has no Pi session to ask yet")?;
+    let wire_family = args
+        .model
+        .map(|model| resolve_pi_wire_family(model_registry, configured_providers, model))
+        .unwrap_or(PiWireFamily::Vertex);
     let spec = managed::spec();
     let root = spec.root().map_err(|error| spec.error_message(&error))?;
     let binary = spec
@@ -75,10 +82,14 @@ pub async fn ask_side_question(
         keys,
         Launch {
             args: &args,
+            sandbox: &args.sandbox,
+            review_temp_dir: None,
             managed_root: &root,
             binary: &binary.path,
             copy: Some(uuid::Uuid::new_v4()),
             wire_family,
+            model_registry,
+            configured_providers,
             session: SessionArgs::Copy { source: &source },
             gate_command: NO_GATE_COMMAND,
         },

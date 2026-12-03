@@ -152,7 +152,9 @@ pub(crate) struct ChildRow {
 
 impl ChildRow {
     pub(crate) fn uses_coding_agent(&self) -> bool {
-        self.source.as_deref() == Some("claude_code")
+        self.source
+            .as_deref()
+            .is_some_and(crate::engine::thread_lifecycle::is_coding_agent_source)
     }
 
     pub(crate) fn label(&self) -> String {
@@ -328,14 +330,13 @@ pub(crate) impl crate::engine::LucidosEngine {
     ///
     /// ## Why it must not await the child's turn
     ///
-    /// Three of the delivery modes do not return promptly: a chat child's whole
-    /// agentic loop, a coding-agent `--resume` session, and a Codex live turn
-    /// (which blocks up to `REDIRECT_INTERRUPT_MAX_WAIT` before it even reaches
-    /// the send). This runs inside the **parent's own agentic loop**, so
-    /// awaiting would park the parent for the child's entire run, and while it
-    /// is parked the child can complete, firing a `ChildThreadCompleted` on the
-    /// parent and injecting a re-entry into the parent's still-running turn, ahead
-    /// of the tool result the parent is waiting for.
+    /// Three delivery modes do not return promptly: a chat child's agentic
+    /// loop, a coding-agent `--resume` session, and a live turn that blocks up
+    /// to `REDIRECT_INTERRUPT_MAX_WAIT` before sending. This runs inside the
+    /// **parent's own agentic loop**, so awaiting would park the parent for the
+    /// child's entire run. While parked, the child can complete and fire
+    /// `ChildThreadCompleted` on the parent. That injects a re-entry into the
+    /// parent's still-running turn ahead of the awaited tool result.
     ///
     /// That is exactly the asymmetry with the mirror image,
     /// `notify_parent_of_child_completion`: it awaits because it runs on the

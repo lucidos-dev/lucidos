@@ -306,7 +306,7 @@ async fn a_coding_agent_user_message_or_human_prompt_clears_it_and_an_engine_pro
     let (pool, db_name) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
 
-    let (_parent, child) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (_parent, child) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child).await;
 
     emit(
@@ -386,7 +386,7 @@ async fn a_child_request_never_counts_as_attention() {
 }
 
 async fn requested_coding_agent_thread(bus: &EventBus, pool: &PgPool) -> Uuid {
-    let (_parent, child) = spawn_parent_child(bus, EventChannel::ClaudeCode).await;
+    let (_parent, child) = spawn_parent_child(bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(bus, child).await;
     emit(
         bus,

@@ -2521,4 +2521,42 @@ describe('remembered composer coding agent', () => {
     expect(resolveCodingAgent('legacy')).toBe('codex');
     expect(selectedCodingAgent.value).toBe('codex');
   });
+
+  it('clears a draft coding-agent model override when switching to a different harness', async () => {
+    patchComposeSelection('legacy', {
+      codingAgent: 'pi',
+      ccModel: 'gemini-4-neon',
+      ccReasoningEffort: 'medium',
+    });
+
+    await selectComposeCodingAgent('legacy', 'claude-code');
+    expect(resolveCodingAgent('legacy')).toBe('claude-code');
+    expect(getComposeSelectionOverride('legacy').ccModel).toBeNull();
+    expect(getComposeSelectionOverride('legacy').ccReasoningEffort).toBeNull();
+  });
+
+  it('keeps the draft coding-agent model override when re-selecting the active harness', async () => {
+    patchComposeSelection('legacy', {
+      codingAgent: 'claude-code',
+      ccModel: 'claude-opus-5-6',
+      ccReasoningEffort: 'high',
+    });
+
+    await selectComposeCodingAgent('legacy', 'claude-code');
+    expect(getComposeSelectionOverride('legacy').ccModel).toBe('claude-opus-5-6');
+    expect(getComposeSelectionOverride('legacy').ccReasoningEffort).toBe('high');
+  });
+
+  it('clears a pending coding-agent model override when switching harness before a draft exists', async () => {
+    patchComposeSelection(null, {
+      codingAgent: 'pi',
+      ccModel: 'gemini-4-neon',
+      ccReasoningEffort: 'medium',
+    });
+
+    await selectComposeCodingAgent(null, 'codex');
+    expect(resolveCodingAgent(null)).toBe('codex');
+    expect(getComposeSelectionOverride(null).ccModel).toBeNull();
+    expect(getComposeSelectionOverride(null).ccReasoningEffort).toBeNull();
+  });
 });

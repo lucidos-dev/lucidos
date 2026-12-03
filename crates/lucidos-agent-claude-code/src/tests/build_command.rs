@@ -48,6 +48,8 @@ fn test_spawn_args_with_event<'a>(
         keep_alive: false,
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        read_only_review: false,
+        review_openai_api_key: None,
     }
 }
 
@@ -81,6 +83,8 @@ fn test_spawn_args_with_repo<'a>(
         keep_alive: false,
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        read_only_review: false,
+        review_openai_api_key: None,
     }
 }
 
@@ -116,6 +120,8 @@ fn build_command_injects_user_env_vars_and_engine_wins() {
         keep_alive: false,
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+        read_only_review: false,
+        review_openai_api_key: None,
     };
     let cmd = session_command(&args, None);
     let env = collect_envs(&cmd);
@@ -130,6 +136,83 @@ fn build_command_injects_user_env_vars_and_engine_wins() {
             .map(|v| v.as_os_str()),
         Some(std::ffi::OsStr::new("engine-repo")),
         "engine-owned LUCIDOS_REPO must override a user var of the same name"
+    );
+}
+
+#[test]
+fn review_command_requests_the_shared_verdict_schema() {
+    let p = Path::new("/tmp");
+    let mut args = test_spawn_args(p, p, uuid::Uuid::new_v4());
+    for review in [false, true] {
+        args.read_only_review = review;
+        let cmd = session_command(&args, None);
+        let argv: Vec<_> = cmd.as_std().get_args().collect();
+        let schema = argv
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--json-schema").then_some(pair[1]));
+        assert_eq!(
+            schema,
+            review.then_some(std::ffi::OsStr::new(
+                crate::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON,
+            ))
+        );
+    }
+}
+
+#[test]
+fn review_command_uses_only_read_tools_and_the_managed_mcp_server() {
+    let p = Path::new("/tmp");
+    let mut args = test_spawn_args(p, p, uuid::Uuid::new_v4());
+    args.read_only_review = true;
+    let cmd = session_command(&args, None);
+    let argv: Vec<_> = cmd.as_std().get_args().collect();
+    assert!(argv.contains(&std::ffi::OsStr::new("--strict-mcp-config")));
+    assert!(argv.contains(&std::ffi::OsStr::new("--no-session-persistence")));
+    assert!(argv.windows(2).any(|w| w == ["--setting-sources", ""]));
+    assert!(argv
+        .windows(2)
+        .any(|w| w == ["--tools", "Bash,Read,Glob,Grep"]));
+}
+
+#[test]
+fn review_command_isolates_temp_and_preserves_config_dir() {
+    let p = Path::new("/tmp");
+    let review_dir = tempfile::tempdir().unwrap();
+    let canonical = review_dir.path().canonicalize().unwrap();
+    let mut args = test_spawn_args(p, p, uuid::Uuid::new_v4());
+    args.read_only_review = true;
+    let pin = AccountPin::ExplicitConfigDir {
+        dir: "/home/u/.claude-pinned".to_string(),
+    };
+    args.account_pin = Some(&pin);
+    let settings = crate::cc_settings::cc_settings_path_for_workspace(p);
+    let cc_cmd = build_command_with_settings(
+        &args,
+        None,
+        &settings,
+        &args.sandbox,
+        Some(review_dir.path()),
+    )
+    .unwrap();
+    let env: std::collections::HashMap<_, _> = cc_cmd
+        .cmd
+        .as_std()
+        .get_envs()
+        .filter_map(|(k, v)| v.map(|val| (k.to_os_string(), val.to_os_string())))
+        .collect();
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("TMPDIR")).map(PathBuf::from),
+        Some(canonical.clone())
+    );
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("XDG_CACHE_HOME"))
+            .map(PathBuf::from),
+        Some(canonical.join("cache"))
+    );
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR"))
+            .and_then(|v| v.to_str()),
+        Some("/home/u/.claude-pinned")
     );
 }
 
@@ -534,9 +617,7 @@ fn build_command_passes_settings_flag_with_workspace_path() {
 #[test]
 fn every_catalogued_permission_mode_maps() {
     let crate::core::preference_catalog::PrefValue::Enum(modes) =
-        crate::core::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE
-            .spec
-            .value
+        crate::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE.spec.value
     else {
         panic!("the permission mode is an enum");
     };
@@ -683,12 +764,12 @@ fn resolve_binary_override_rejects_missing_path() {
     let err = crate::runtime::spawn_env::resolve_binary_override(
         missing.to_str().unwrap(),
         "Claude Code (`claude`)",
-        crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key(),
+        crate::prefs::CODING_AGENT_CLAUDE_PATH.key(),
     )
     .expect_err("nonexistent override must be rejected");
     let msg = err.to_string();
     assert!(
-        msg.contains(crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key()),
+        msg.contains(crate::prefs::CODING_AGENT_CLAUDE_PATH.key()),
         "error must name the preference so the user can fix it: {msg}"
     );
 }
@@ -702,7 +783,7 @@ fn resolve_binary_override_rejects_non_executable_file() {
     let err = crate::runtime::spawn_env::resolve_binary_override(
         file.to_str().unwrap(),
         "Claude Code (`claude`)",
-        crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key(),
+        crate::prefs::CODING_AGENT_CLAUDE_PATH.key(),
     )
     .expect_err("non-executable override must be rejected");
     assert!(err.to_string().contains("not executable"), "{err}");
@@ -1797,7 +1878,7 @@ fn an_older_worktree_gets_the_missing_plan_gate_matchers() {
     let mut args = test_spawn_args(&worktree, workspace.path(), uuid::Uuid::new_v4());
     args.coding_agent_kind = crate::engine::thread_events::CodingAgentKind::Lucidos;
     args.system_prompt = None;
-    let command = build_command_with_settings(&args, None, &settings).unwrap();
+    let command = build_command_with_settings(&args, None, &settings, &args.sandbox, None).unwrap();
     let path = command
         .session_settings_file
         .as_ref()
@@ -1806,4 +1887,98 @@ fn an_older_worktree_gets_the_missing_plan_gate_matchers() {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert!(!crate::cc_settings::has_plan_gate(&settings, "Edit"));
     assert!(crate::cc_settings::has_plan_gate(&settings, "Write"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+async fn migrated_profile_survives_confined_auth_and_turn_launches() {
+    use crate::runtime::agent_sandbox::{policy_for, Sandbox};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    const CHILD: &str = "LUCIDOS_TEST_PROFILE_RENEWAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = home.path().join("lucidos");
+        crate::runtime::stub_executable::write_stub_executable(&cli, "#!/bin/sh\ntrue\n");
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "claude_code::build_command_tests::migrated_profile_survives_confined_auth_and_turn_launches", "--nocapture"])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("LUCIDOS_CLI_BIN", cli)
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .kill_on_drop(true)
+                .output(),
+        ).await.unwrap().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    if let lucidos_agent_sandbox::Availability::Unavailable(reason) = lucidos_agent_sandbox::probe()
+    {
+        panic!("the real sandbox is unavailable: {reason}");
+    }
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let profile = home.join(".claude");
+    let state = home.join(".claude-state");
+    fs::create_dir_all(home.join(".lucidos/private")).unwrap();
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join(".credentials.json"), "synthetic credentials").unwrap();
+    let fixture = StartupWorkspace::new();
+    let bin = fixture.bin();
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+set -eu
+[ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude" ]
+[ "$(cat "$CLAUDE_CONFIG_DIR/.credentials.json")" = 'synthetic credentials' ]
+profile=$(realpath "$CLAUDE_CONFIG_DIR")
+mkdir "$profile/.oauth_refresh.lock"
+trap 'rmdir "$profile/.oauth_refresh.lock"' EXIT
+mkdir "$profile.lock" || exit 73
+rmdir "$profile.lock"
+if mkdir "$HOME/unrelated" 2>/dev/null; then exit 74; fi
+if [ "$1" = auth ]; then
+    printf '%s\n' '{"loggedIn":true}'
+else
+    printf '%s\n' renewed
+fi
+"#,
+    )
+    .unwrap();
+    let mut args = fixture.args(&bin);
+    let default = AccountPin::DefaultConfigDir {
+        dir: profile.to_string_lossy().into_owned(),
+    };
+    args.account_pin = Some(&default);
+    args.sandbox = Sandbox::enforced_for_test(policy_for(args.workspace_path));
+
+    let mut auth = super::auth_status_command(&args).unwrap();
+    let before = auth.output().await.unwrap();
+    assert_eq!(before.status.code(), Some(73), "{before:?}");
+
+    fs::create_dir(&state).unwrap();
+    fs::rename(&profile, state.join("profile")).unwrap();
+    symlink(".claude-state/profile", &profile).unwrap();
+    let mut auth = super::auth_status_command(&args).unwrap();
+    let after = auth.output().await.unwrap();
+    assert!(after.status.success(), "{after:?}");
+    assert_eq!(after.stdout, b"{\"loggedIn\":true}\n");
+
+    fs::remove_dir_all(fixture.worktree.path()).unwrap();
+    let replacement = tempfile::tempdir().unwrap();
+    let explicit = AccountPin::ExplicitConfigDir {
+        dir: profile.to_string_lossy().into_owned(),
+    };
+    args.worktree_path = replacement.path();
+    args.account_pin = Some(&explicit);
+    let turn = session_command(&args, None).output().await.unwrap();
+    assert!(turn.status.success(), "{turn:?}");
+    assert_eq!(turn.stdout, b"renewed\n");
 }

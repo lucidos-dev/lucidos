@@ -786,7 +786,7 @@ describe('Flow: an engine-restart resume reads in clock order', () => {
     const exchanges = resumedAfterRestart();
     const last = exchanges.length - 1;
     expect(exchanges.map((ex, i) => getLabel(ex, '', i === last))).toEqual([
-      'Aborted', 'Done', 'Done', 'Working',
+      'Interrupted', 'Done', 'Done', 'Working',
     ]);
   });
 

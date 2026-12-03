@@ -6,7 +6,7 @@ import { startAppUpdateProgress, stopAppUpdateProgress } from './actions/appUpda
 import { startDeferredBackgroundChecks } from './deferredBackgroundChecks';
 import { installDeferredInteractiveDelivery } from './interactiveDeliveryStartup';
 import { loadSpendCapHolds } from './actions/spendCapHolds';
-import { pruneClosedWindows, readWindowItem } from '../utils/windowStorage';
+import { hasOwnWindowItem, pruneClosedWindows, readWindowItem } from '../utils/windowStorage';
 import { pruneSavedScrolls } from './savedScroll';
 import { installRestoreRuntime } from './restoreRuntime';
 import { checkConnection, handleResume, bounceToPickerIfStranded } from './actions/connection';
@@ -58,7 +58,7 @@ import {
 import { isTauri } from '../utils/platform';
 import { startPageHeartbeat } from '../utils/heartbeat';
 import { refreshChangesState, restoreRestartState } from './actions/chat-changes';
-import { offerWithheldThread, openHomeOnColdStart, releaseWithheldToLiveWindow } from './actions/coldStartHome';
+import { offerWithheldThread, openHomeOnColdStart, releaseWithheldToLiveWindow, windowHadStoredFocus } from './actions/coldStartHome';
 import { announceWindow, installWindowPeers } from './windowPeers';
 import { oauthAuthFlow } from './actions/oauth';
 import { installRestoreGuard, takeWithheldThread } from './restoreGuard';
@@ -66,6 +66,7 @@ import { installDevWindowFollow } from './actions/dev-window';
 import { restoreRepoSelectionFromStorage } from './actions/repoSelectionRestore';
 import { installMarkdownImageRetry } from '../utils/markdownImageRetry';
 import { installMarkdownImageFallback } from '../utils/markdownImageFallback';
+import { installMarkdownImageLoading } from '../utils/markdownImageLoading';
 import { effect, untracked } from '@preact/signals';
 import { markBoot } from '../utils/bootTiming';
 import { activeMenuItem, backupStatusVersion, connectionStatus, intelligenceLadderVersion, notificationsFilter, settingsSubview, serviceWorkerBuildId, threadsLoaded, showToast, CONNECTION_POLL_INTERVAL_MS, FOCUSED_THREAD_KEY, focusedThreadId, setFocusedThread, currentApp } from './store';
@@ -132,7 +133,14 @@ export function startClient(): () => void {
     setFocusedThread(savedThreadId);
   }
   reopenDashboardPanelFromHistory();
-  const stopColdStartHome = openHomeOnColdStart(savedThreadId !== null);
+  const withheld = takeWithheldThread();
+  const stopColdStartHome = openHomeOnColdStart(
+    windowHadStoredFocus({
+      savedThreadId,
+      hasOwnFocusSlot: hasOwnWindowItem(FOCUSED_THREAD_KEY),
+      withheld: withheld !== null,
+    }),
+  );
   const authorizingNow = () => {
     const flow = oauthAuthFlow.peek();
     return flow === null ? null : { provider: flow.provider };
@@ -149,7 +157,6 @@ export function startClient(): () => void {
     void oauthAuthFlow.value;
     announceWindow();
   });
-  const withheld = takeWithheldThread();
   const stopReleasingWithheld = releaseWithheldToLiveWindow(withheld);
   const stopRestoreOffer = offerWithheldThread(withheld?.threadId ?? null);
   const stopRestoreGuard = installRestoreGuard(() => focusedThreadId.peek());
@@ -211,6 +218,7 @@ export function startClient(): () => void {
 
   const stopMarkdownImageRetry = installMarkdownImageRetry();
   const stopMarkdownImageFallback = installMarkdownImageFallback();
+  const stopMarkdownImageLoading = installMarkdownImageLoading();
 
   const stopHashRouting = setupHashDeeplinkRouting();
 
@@ -448,6 +456,7 @@ export function startClient(): () => void {
     stopNativeTap?.();
     stopMarkdownImageRetry();
     stopMarkdownImageFallback();
+    stopMarkdownImageLoading();
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     window.removeEventListener('focus', onResumeCoalesced);
     window.removeEventListener('pageshow', onResumeCoalesced);

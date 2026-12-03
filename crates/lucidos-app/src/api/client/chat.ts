@@ -229,6 +229,8 @@ export interface CodingAgentCommandsResponse {
   skill_commands: string[];
   current_model: string | null;
   current_reasoning_effort: string | null;
+  pending_model?: string | null;
+  pending_reasoning_effort?: string | null;
   has_active_session: boolean;
   default_implementer?: { model: string; effort: string | null } | null;
   ladder_rungs?: CodingAgentLadderRung[];

@@ -10,9 +10,10 @@ use crate::{CliMode, CliRelation, SpawnThreadArgs};
 
 pub(crate) const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-pub(crate) const CC_MENU: &str = include_str!("../../lucidos-core/src/llm/cc_menu_options.json");
+pub(crate) const CC_MENU: &str =
+    include_str!("../../lucidos-agent-claude-code/src/cc_menu_options.json");
 pub(crate) const CODEX_MENU: &str =
-    include_str!("../../lucidos-core/src/llm/codex_menu_options.json");
+    include_str!("../../lucidos-agent-codex/src/codex_menu_options.json");
 
 fn effort_rows(menu: &str) -> Vec<serde_json::Value> {
     serde_json::from_str::<serde_json::Value>(menu)

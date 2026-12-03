@@ -336,7 +336,7 @@ async fn resolve_openai(pool: &sqlx::PgPool) -> Result<BuiltinTarget, (StatusCod
     let key = resolve_openai_api_key(
         cred,
         std::env::var(crate::llm::OPENAI_API_KEY_ENV).ok(),
-        crate::llm::provider_credentials::codex_detect::load(),
+        crate::llm::provider_credentials::openai_cli_auth::load(),
     )
     .map(|(k, _)| k);
     let Some(key) = key else {

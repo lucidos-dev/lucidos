@@ -31,13 +31,14 @@ pub const MAX_TIMEOUT_SECS: u64 = 300;
 pub const BG_DEFAULT_TIMEOUT_SECS: u64 = 600;
 pub const BG_MAX_TIMEOUT_SECS: u64 = 3600;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolCapabilities {
     pub email_account: bool,
     pub image_provider: bool,
     pub judgment_provider: bool,
     pub context_mode: bool,
     pub memory_tree: bool,
+    pub coding_agents: Vec<String>,
 }
 
 impl ToolCapabilities {
@@ -48,6 +49,7 @@ impl ToolCapabilities {
             judgment_provider: true,
             context_mode: false,
             memory_tree: true,
+            coding_agents: Vec::new(),
         }
     }
 }
@@ -105,7 +107,7 @@ const FAMILIES: &[FamilyRow] = &[
     (Gate::EmailAccount, Build::Fixed(email::mailbox_tools)),
     (Gate::Ungated, Build::Fixed(apps::app_tools)),
     (Gate::Ungated, Build::Fixed(misc::connect_oauth_tools)),
-    (Gate::Ungated, Build::Fixed(threads::spawn_tools)),
+    (Gate::Ungated, Build::Shaped(threads::spawn_tools)),
     (Gate::Ungated, Build::Fixed(misc::ask_user_question_tools)),
     (Gate::Ungated, Build::Fixed(misc::await_event_tools)),
     (Gate::Ungated, Build::Fixed(misc::event_wait_agent_tools)),
@@ -120,7 +122,7 @@ const FAMILIES: &[FamilyRow] = &[
 ];
 
 const CHAT_TAIL: &[FamilyRow] = &[
-    (Gate::Ungated, Build::Fixed(misc::navigate_ui_tools)),
+    (Gate::Ungated, Build::Shaped(misc::navigate_ui_tools)),
     (Gate::Ungated, Build::Fixed(images::thread_image_tools)),
     (Gate::ImageProvider, Build::Fixed(images::generation_tools)),
     // INVARIANT: Last, so adding it moved no tool already on the wire. A chat turn and a

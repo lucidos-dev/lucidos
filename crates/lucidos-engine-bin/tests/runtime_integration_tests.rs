@@ -6,7 +6,7 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 use lucidos_agents_api::test_support::{
-    answer_codex_side_question_for_test, build_python_background_command,
+    answer_driver_side_question_for_test, build_python_background_command,
     execute_staged_and_clean_up_on_failure, EXTERNAL_WATCHDOG_LIMIT_MS,
     WATCHDOG_INACTIVITY_LIMIT_MS,
 };
@@ -298,7 +298,7 @@ done
             "true".to_string(),
         ),
         (
-            lucidos_engine::core::prefs::CODING_AGENT_CODEX_PATH.key(),
+            lucidos_agent_codex::prefs::CODING_AGENT_CODEX_PATH.key(),
             script.to_string_lossy().into_owned(),
         ),
     ] {
@@ -362,9 +362,10 @@ done
     })
     .await
     .unwrap();
-    let answer = answer_codex_side_question_for_test(
+    let answer = answer_driver_side_question_for_test(
         &engine,
         thread,
+        &CodingAgent::Codex.agent_id(),
         "question",
         &[],
         tokio::time::Instant::now() + Duration::from_secs(5),

@@ -3,6 +3,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::billing::{
+    codex_account, codex_endpoint_checked, CodexEndpointConfig, CodexProviderEndpoints,
+};
 use crate::codex::{
     answer_withdraw, lucidos_mcp_server_config_json, write_image_files, CodexConfig,
 };
@@ -15,7 +18,6 @@ use crate::runtime::agent_runtime::{
     AgentEvent, AgentExitFacts, AgentInput, AgentPermissionRequest, ControlRequest,
     InputWithdrawal, McpServerStatus, SessionContextDue, WithdrawRequest,
 };
-use crate::runtime::billing_provider::{CodexEndpointConfig, CodexProviderEndpoints};
 use crate::runtime::spawn_env::{format_exit_status, StderrTail, EXIT_AFTER_STDOUT_EOF_GRACE};
 
 fn parse_mcp_server_statuses(
@@ -146,13 +148,21 @@ fn build_thread_request(
     }
     let mut config_obj = serde_json::json!({
         "sandbox_workspace_write": sandbox_ww,
-        "mcp_servers": { "lucidos": lucidos_mcp_server_config_json(&config.env) },
         "model_reasoning_summary": super::codex::CODEX_REASONING_SUMMARY,
         "project_doc_fallback_filenames": super::codex::CODEX_PROJECT_DOC_FALLBACKS,
         "project_doc_max_bytes": super::codex::CODEX_PROJECT_DOC_MAX_BYTES,
     });
+    if config.read_only_review {
+        config_obj["mcp_servers"] = serde_json::json!({});
+        for feature in super::codex::DISABLED_REVIEW_FEATURES {
+            config_obj["features"][*feature] = false.into();
+        }
+    } else {
+        config_obj["mcp_servers"] =
+            serde_json::json!({"lucidos": lucidos_mcp_server_config_json(&config.env)});
+    }
     config_obj["features"]["hooks"] = true.into();
-    config_obj["hooks"] = super::codex::command_deny_hooks();
+    config_obj["hooks"] = super::codex::command_deny_hooks(config.read_only_review);
     if !config.login_shell {
         config_obj["allow_login_shell"] = false.into();
     }
@@ -192,12 +202,18 @@ fn build_thread_request(
     }
 }
 
-fn command_deny_hook_is_active(result: &serde_json::Value) -> bool {
+fn command_deny_hook_is_active(result: &serde_json::Value, review: bool) -> bool {
     use crate::codex_side_question::{is_trusted_pre_tool_hook, listed_hooks};
+    let matcher = super::codex::command_hook_matcher(review);
     listed_hooks(result).is_ok_and(|hooks| {
-        hooks
-            .into_iter()
-            .any(|hook| is_trusted_pre_tool_hook(hook, "Bash", super::codex::COMMAND_DENY_HOOK))
+        let is_guard = |hook: &&serde_json::Value| {
+            is_trusted_pre_tool_hook(hook, matcher, super::codex::COMMAND_DENY_HOOK)
+        };
+        hooks.iter().any(is_guard)
+            && (!review
+                || hooks
+                    .iter()
+                    .all(|hook| is_guard(hook) || hook["enabled"] == false))
     })
 }
 
@@ -207,6 +223,7 @@ pub(super) fn build_turn_start_params(
     image_paths: &[std::path::PathBuf],
     model: Option<&str>,
     effort: Option<&str>,
+    read_only_review: bool,
 ) -> serde_json::Value {
     let mut input: Vec<serde_json::Value> = Vec::new();
     if !text.is_empty() {
@@ -227,6 +244,13 @@ pub(super) fn build_turn_start_params(
     if let Some(e) = super::codex::validate_codex_effort(model, effort) {
         params.insert("effort".to_string(), e.into());
     }
+    if read_only_review {
+        params.insert(
+            "outputSchema".into(),
+            serde_json::from_str(crate::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON)
+                .expect("the shared review verdict schema is valid JSON"),
+        );
+    }
     serde_json::Value::Object(params)
 }
 
@@ -239,6 +263,9 @@ fn spawn_app_server_child(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if config.read_only_review {
+        super::codex::configure_review_process(&mut cmd, config);
+    }
     for k in &config.env_removed {
         cmd.env_remove(k);
     }
@@ -414,9 +441,8 @@ pub(super) async fn app_server_driver_task(
             if let (Some(account), Some(endpoints), Some(providers)) =
                 (&billing.account, billing.endpoints, billing.providers)
             {
-                let attribution = account
-                    .clone()
-                    .codex_endpoint_checked(endpoints.is_default(providers));
+                let attribution =
+                    codex_endpoint_checked(account.clone(), endpoints.is_default(providers));
                 let _ = events_tx.send(AgentEvent::BillingObserved { attribution });
                 billing.deadline = None;
                 billing.ready = true;
@@ -514,6 +540,7 @@ pub(super) async fn app_server_driver_task(
                     &paths,
                     None,
                     None,
+                    false,
                 );
                 params
                     .as_object_mut()
@@ -551,6 +578,7 @@ pub(super) async fn app_server_driver_task(
                     &image_paths,
                     config.model.as_deref(),
                     turn_effort.as_deref(),
+                    config.read_only_review,
                 );
                 let id = next_id;
                 next_id += 1;
@@ -610,8 +638,9 @@ pub(super) async fn app_server_driver_task(
                                     (PendingRequest::BillingAccount(generation), error) => {
                                         if generation == billing.generation && billing.deadline.is_some() {
                                             billing.account = Some(if error.is_none() {
-                                                crate::runtime::billing_provider::BillingAttribution::codex_account(
-                                                    billing_model_provider.as_deref(), &result,
+                                                codex_account(
+                                                    billing_model_provider.as_deref(),
+                                                    &result,
                                                 )
                                             } else {
                                                 crate::runtime::billing_provider::BillingAttribution::default()
@@ -683,7 +712,8 @@ pub(super) async fn app_server_driver_task(
                                             .and_then(|v| v.as_str())
                                             .map(str::to_string);
                                         tracker.note_resume_response(&result);
-                                        let check_hook = config.env.iter().any(|(key, _)| key == "LUCIDOS_THREAD_ID");
+                                        let check_hook = config.read_only_review
+                                            || config.env.iter().any(|(key, _)| key == "LUCIDOS_THREAD_ID");
                                         if check_hook {
                                             let id = next_id;
                                             next_id += 1;
@@ -705,9 +735,14 @@ pub(super) async fn app_server_driver_task(
                                         thread_ready = !check_hook;
                                     }
                                     (PendingRequest::CommandDenyHook, error) => {
-                                        if error.is_some() || !command_deny_hook_is_active(&result) {
+                                        if error.is_some() || !command_deny_hook_is_active(&result, config.read_only_review) {
+                                            let reason = if config.read_only_review {
+                                                "Codex could not verify the read-only review hook configuration."
+                                            } else {
+                                                "Codex could not verify the standing deny hook. Update Codex and try again."
+                                            };
                                             fail_session(&events_tx, &mut tracker, &mut input_rx, &mut queue, turn_in_flight,
-                                                "Codex could not verify the standing deny hook. Update Codex and try again.".into(),
+                                                reason.into(),
                                                 turn_start.elapsed().as_millis() as u64);
                                             break 'session;
                                         }

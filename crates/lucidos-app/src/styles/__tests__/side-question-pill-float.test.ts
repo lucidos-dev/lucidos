@@ -26,6 +26,9 @@ describe('the Side question mode pill floats without shifting the bottom control
     expect(promptSource).toMatch(
       /<div key="side-question-mode-slot" class="side-question-mode-slot">\s*<Disclosure key="side-question-mode" open=\{sideQuestionMode\}>/,
     );
+    expect(promptSource).toContain(
+      '<span class="side-question-mode-icon" aria-hidden="true"><SideQuestionIcon /></span>',
+    );
   });
 
   it('aligns the slot and pill with the follow toggle above the prompt box', () => {
@@ -37,6 +40,7 @@ describe('the Side question mode pill floats without shifting the bottom control
     expect(slot.get('z-index')).toBe('calc(var(--z-float) + 1)');
     expect(slot.get('pointer-events')).toBe('none');
     expect(slot.get('transition')).toContain('translate var(--bars-glide-duration, 0s) ease');
+    expect(slot.get('transition')).toContain('opacity var(--bars-glide-duration, 0s) ease');
 
     const pill = rule('.side-question-mode-pill');
     const floating = rule('.scroll-to-top, .scroll-to-bottom, .follow-toggle');
@@ -48,18 +52,33 @@ describe('the Side question mode pill floats without shifting the bottom control
     expect(pill.get('opacity')).toBe(
       rule('.scroll-to-top.visible, .scroll-to-bottom.visible, .follow-toggle').get('opacity'),
     );
-    expect(pill.get('color')).toBe('var(--accent)');
+    expect(pill.get('font-weight')).toBe('500');
+    expect(pill.get('color')).toBe('var(--text-primary)');
+    const icon = rule('.side-question-mode-icon');
+    expect(icon.get('width')).toBe('var(--icon-size-md)');
+    expect(icon.get('height')).toBe('var(--icon-size-md)');
+    expect(icon.get('color')).toBe('var(--accent)');
     expect(rule('.side-question-mode-leave').get('color')).toBe('var(--text-secondary)');
   });
 
-  it('tracks the mobile dynamic-bars prompt offset alongside the follow toggle', () => {
-    const dynamicRule = cssRules(mobileCss).find(
+  it('hides with the prompt box when mobile dynamic bars slide the prompt away', () => {
+    const followLiftRule = cssRules(mobileCss).find(
       r => r.selector.includes('.follow-toggle') && r.selector.includes('.side-question-mode-slot'),
     );
-    expect(dynamicRule, 'expected mobile dynamic-bars translate rule shared with .follow-toggle').toBeDefined();
-    expect(dynamicRule!.props.get('translate')).toBe(
-      '0 calc(-1 * min(var(--mobile-prompt-offset, 0rem), var(--safe-area-bottom)))',
+    expect(followLiftRule, '.side-question-mode-slot must not stay lifted with .follow-toggle').toBeUndefined();
+
+    const awaySlotRule = cssRules(mobileCss).find(
+      r => r.selector.includes('.prompt-area[data-prompt-away] .side-question-mode-slot'),
     );
+    expect(awaySlotRule, 'expected mobile dynamic-bars hide rule for .side-question-mode-slot').toBeDefined();
+    expect(awaySlotRule!.props.get('translate')).toBe('0 calc(100% + var(--scroll-chevron-inset))');
+    expect(awaySlotRule!.props.get('opacity')).toBe('0');
+
+    const awayPillRule = cssRules(mobileCss).find(
+      r => r.selector.includes('.prompt-area[data-prompt-away] .side-question-mode-pill'),
+    );
+    expect(awayPillRule, 'expected pointer-events: none on hidden .side-question-mode-pill').toBeDefined();
+    expect(awayPillRule!.props.get('pointer-events')).toBe('none');
   });
 
   it('keeps the pill clickable while letting clicks pass through its slot and staying inert behind overlays', () => {

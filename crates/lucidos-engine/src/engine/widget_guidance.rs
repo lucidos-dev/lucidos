@@ -47,8 +47,8 @@ fn making_guidance(automatic: bool) -> String {
          text. Animate what \
          a tap changes, on the --duration-* tokens, and stay calm under data-motion=\"reduce\". \
          Read data through lucidos.* and listen on lucidos.sse instead of baking it into the \
-         HTML. It takes small, medium and large unless create_app sizes changes them or adds \
-         xl. Arrange a dashboard or resize a card only when the user asks in this turn, and \
+         HTML. It takes small, medium and large by default. Declare sizes to opt into tall \
+         or xl. Arrange a dashboard or resize a card only when the user asks in this turn, and \
          never choose a size yourself.\n\n",
     );
     text

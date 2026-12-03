@@ -385,6 +385,30 @@ describe('activityMenuGroup', () => {
     expect([...closing.querySelectorAll('[data-role="main-check"] button')].some((b) => b.textContent === 'Close')).toBe(false);
   });
 
+  it('shows a running repair with no Fix now, and names why a waiting one waits', () => {
+    const red: MainCheckLine = {
+      kind: 'red',
+      checkId: 'k-1',
+      summary: 'Failed: engine.',
+      fixThread: { threadId: 'fix-t', title: 'Fix main: Failed: engine.' },
+      closing: false,
+      repair: { state: 'running', fix_thread_id: 'fix-t', started_by: 'auto', waiting_on: [] },
+    };
+    const buttons = (el: HTMLDivElement) =>
+      [...el.querySelectorAll('[data-role="main-check"] button')].map((b) => b.textContent);
+    const running = drawMainCheck(red);
+    expect(running.querySelector('[data-role="main-check"]')?.textContent).toContain('Repair running');
+    expect(buttons(running)).not.toContain('Fix now');
+
+    const off = drawMainCheck({ ...red, repair: { state: 'waiting', fix_thread_id: 'fix-t', waiting_on: ['the main-check setting is off'] } });
+    expect(off.querySelector('[data-role="main-check"]')?.textContent).toContain('Repair waits for the main-check setting is off');
+    expect(buttons(off)).toContain('Fix now');
+
+    const unnamed = drawMainCheck({ ...red, repair: { state: 'waiting', fix_thread_id: 'fix-t', waiting_on: [] } });
+    expect(unnamed.querySelector('[data-role="main-check"]')?.textContent).toContain('Repair waiting to start');
+    expect(unnamed.textContent).not.toContain('idle capacity');
+  });
+
   it('draws a waiting job still, and a running one spinning', () => {
     const queued: ActivityRow = { ...buildRow, label: 'New version queued', queued: true };
     const running: ActivityRow = { ...buildRow, key: 'frontend-refresh', label: 'Building frontend' };

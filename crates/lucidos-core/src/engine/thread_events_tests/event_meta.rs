@@ -21,7 +21,7 @@ fn event_meta_merges_into_payload() {
         request_event_id: Some(
             uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap(),
         ),
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         event_id: Some(uuid::Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap()),
         ..EventMeta::NONE
     };
@@ -221,6 +221,7 @@ fn indexable_text_returns_none_for_non_chat_events() {
         coding_agent_folder: String::new(),
         app_id: None,
         integrated: false,
+        review: None,
         auto_compact_window: None,
         auto_compact_arm: None,
         continuity: None,

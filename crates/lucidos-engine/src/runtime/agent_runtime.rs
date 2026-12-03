@@ -1,6 +1,6 @@
 //! Pluggable coding-agent runtime layer.
 //!
-//! `AgentRuntime` wraps a CLI coding agent (Claude Code, Codex, …) behind a
+//! `AgentRuntime` wraps a CLI coding agent behind a
 //! channel-based interface. Each implementor parses its CLI's stdout into the
 //! canonical `AgentEvent` enum, accepts user inputs on `AgentInput` and
 //! control requests on `ControlRequest`, and watches a `CancellationToken`
@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 pub use lucidos_core::runtime::{
     forwards_verbatim, AgentEvent, AgentExitFacts, AgentInput, AgentPermissionRequest,
-    CodexUsageSnapshot, CodingAgent, ControlRequest, InputWithdrawal, McpServerStatus,
+    AgentUsageSnapshot, CodingAgent, ControlRequest, InputWithdrawal, McpServerStatus,
     SessionContextBlock, WithdrawRequest,
 };
 
@@ -27,9 +27,9 @@ pub use crate::llm::coding_agent_models::AccountPin;
 pub const CC_PERMISSION_PROMPT_TOOL: &str = "mcp__lucidos_perm__approve";
 pub const CC_MCP_ASK_USER_QUESTION_TOOL: &str = "mcp__lucidos_perm__ask_user_question";
 pub const CC_NATIVE_ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
-pub const CODEX_ASK_USER_QUESTION_TOOL: &str = "mcp__lucidos__ask_user_question";
+pub const MCP_ASK_USER_QUESTION_TOOL: &str = "mcp__lucidos__ask_user_question";
 pub const UNREQUESTED_INTERRUPT_ERROR: &str =
-    "Codex interrupted this turn. Lucidos did not ask for it. The work is incomplete.";
+    "The coding agent interrupted this turn. Lucidos did not ask for it. The work is incomplete.";
 
 /// Seconds to wait for the user to answer an interactive question card or
 /// permission prompt before timing out.
@@ -40,7 +40,8 @@ pub const USER_ANSWER_WAIT_SECS: u64 = 86_400;
 pub struct SpawnArgs<'a> {
     pub worktree_path: &'a Path,
     /// Which repo the session edits. Decides who owns the lucidos-cli skill
-    /// file (see `lucidos_cli::place_lucidos_cli_skill`). Codex ignores it.
+    /// file (see `lucidos_cli::place_lucidos_cli_skill`). Drivers that do not
+    /// use repo-local skill files ignore it.
     pub coding_agent_kind: crate::engine::thread_events::CodingAgentKind,
     /// Forwarded as `LUCIDOS_WORKSPACE` so subprocess tooling (e.g. the
     /// `lucidos` CLI) can resolve back to the right engine.
@@ -93,12 +94,12 @@ pub struct SpawnArgs<'a> {
     /// `build_command` applies it AFTER `apply_lucidos_env`. So neither a live
     /// user toggle nor the engine's own env can move the thread to another
     /// profile or strand its transcript. `None` on a thread's first turn, which
-    /// leaves the env untouched and so establishes the pin. Codex ignores it.
+    /// leaves the env untouched and so establishes the pin. Drivers without
+    /// account pinning ignore it.
     /// See `lookup_pinned_cc_config_dir`.
     pub account_pin: Option<&'a AccountPin>,
-    /// User-configured absolute path to this agent's CLI binary — the
-    /// `coding_agent_claude_path` / `coding_agent_codex_path` preference for
-    /// the backend being spawned, resolved by the spawn orchestration.
+    /// User-configured absolute path to this agent's CLI binary, resolved by
+    /// the spawn orchestration from the driver's binary-path preference.
     ///
     /// `Some` wins over every probe/PATH lookup, and a path that doesn't
     /// resolve to an executable file FAILS the spawn with an error naming the
@@ -106,24 +107,18 @@ pub struct SpawnArgs<'a> {
     /// `spawn_env::resolve_binary_override`). `None` (unset — every install
     /// before the preference existed) keeps the probe → PATH auto-detection.
     pub binary_override: Option<&'a str>,
-    /// The `coding_agent_claude_permission_mode` preference, verbatim, resolved
-    /// by `claude_code::resolve_permission_mode` at the point of use.
-    ///
-    /// Claude Code only. Its CLI `--permission-mode` outranks every settings
-    /// file, so a user cannot pick a mode any other way. `None`, and anything
-    /// the resolver does not recognise, means `acceptEdits`: the mode every
-    /// session ran before the preference existed. Codex has no equivalent and
-    /// ignores this field, as it ignores `account_pin`.
+    /// Optional driver-specific permission mode preference, resolved by the
+    /// driver at the point of use. `None` lets the driver pick its default
+    /// mode. Drivers without a permission-mode flag ignore this field.
     pub permission_mode: Option<&'a str>,
     /// Directories the repo's own settings grant outside the repo,
     /// resolved against the main checkout by the coding-agent driver.
-    /// Each becomes one `--add-dir` for Claude Code.
     pub additional_directories: &'a [PathBuf],
     /// The auto-compact trial's setting for this spawn, resolved by the
     /// coding-agent driver. `None` when the trial is off or unsupported.
     pub auto_compact: Option<crate::engine::thread_events::auto_compact::AutoCompactSetting>,
     /// True when the first input is a cache keep-alive nudge, which the
-    /// runtime sends verbatim. Codex ignores it.
+    /// runtime sends verbatim. Drivers without cache keep-alive ignore it.
     pub keep_alive: bool,
     /// The agent run marker the spawn stamps, and what the driver's end does
     /// with the processes carrying it (ADR 0391, 0478).
@@ -131,6 +126,12 @@ pub struct SpawnArgs<'a> {
     /// The OS sandbox the agent process runs in, resolved by the spawn
     /// orchestration, which holds the pool (ADR 0645).
     pub sandbox: super::agent_sandbox::Sandbox,
+    /// True for *review sub-threads*: enforces read-only tools/sandbox and
+    /// suppresses interactive approvals across every harness.
+    pub read_only_review: bool,
+    /// OpenAI API key resolved by the engine for isolated Codex review spawns
+    /// (stored credential, `OPENAI_API_KEY`, or Codex CLI `apikey` login).
+    pub review_openai_api_key: Option<&'a str>,
 }
 
 impl SpawnArgs<'_> {
@@ -231,8 +232,8 @@ pub struct RunningAgent {
     pub input_tx: mpsc::UnboundedSender<AgentInput>,
     pub control_tx: mpsc::UnboundedSender<ControlRequest>,
     /// In-band permission requests (see [`AgentPermissionRequest`]). `None`
-    /// for backends whose permissions flow out-of-band (Claude Code's MCP
-    /// HTTP path, the Codex exec driver's sandbox-only model).
+    /// for backends whose permissions flow out-of-band (hook/MCP HTTP path or
+    /// sandbox-only mode).
     pub permission_rx: Option<mpsc::UnboundedReceiver<AgentPermissionRequest>>,
     /// Withdraws (see [`WithdrawRequest`]).
     pub withdraw_tx: mpsc::UnboundedSender<WithdrawRequest>,

@@ -79,6 +79,46 @@
     }
     .player:fullscreen .bar { background: var(--bg-primary); }
     .player:fullscreen .poster, .player:fullscreen .big-play { display: none; }
+    html[data-widget-size="tall"] .player:not(:fullscreen) {
+      position: relative;
+      container-type: inline-size;
+    }
+    html[data-widget-size="tall"] .player.is-portrait:not(:fullscreen) :is(video, .poster) {
+      object-fit: cover;
+    }
+    html[data-widget-size="tall"] .player:not(:fullscreen) .bar {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      gap: 0.125rem 0.375rem;
+    }
+    html[data-widget-size="tall"] .player:not(:fullscreen) .scrub {
+      grid-area: 1 / 1 / 2 / -1;
+      width: 100%;
+    }
+    html[data-widget-size="tall"] .player:not(:fullscreen) .time {
+      min-width: 0;
+      text-align: center;
+      white-space: normal;
+      overflow-wrap: break-word;
+    }
+    html[data-widget-size="tall"] .player.is-portrait:not(:fullscreen) .bar {
+      --player-control-ink: light-dark(var(--bg-primary), var(--text-primary));
+      position: absolute;
+      inset: auto 0 0;
+      padding: 0.75rem 0.5rem 0.375rem;
+      background: linear-gradient(transparent, color-mix(in srgb, light-dark(var(--text-primary), var(--bg-primary)) 92%, transparent));
+    }
+    html[data-widget-size="tall"] .player.is-portrait:not(:fullscreen) :is(.time, .full) {
+      color: var(--player-control-ink);
+    }
+    @container (max-width: 8rem) {
+      html[data-widget-size="tall"] .player:not(:fullscreen) .time {
+        grid-area: 3 / 1 / 4 / -1;
+      }
+      html[data-widget-size="tall"] .player:not(:fullscreen) .full {
+        grid-column: 3;
+      }
+    }
     /* The SDK's own `button` and `input` rules pad and fill every control.
        Override them all here: their padding squeezes the icon to zero width,
        and their hover fill sticks grey after a tap. */
@@ -163,7 +203,7 @@
       margin-top: calc((var(--track) - var(--thumb)) / 2);
       border: none;
       border-radius: var(--radius-round);
-      background: var(--text-primary);
+      background: var(--player-control-ink, var(--text-primary));
     }
     .scrub::-moz-range-track {
       height: var(--track);
@@ -180,7 +220,7 @@
       height: var(--thumb);
       border: none;
       border-radius: var(--radius-round);
-      background: var(--text-primary);
+      background: var(--player-control-ink, var(--text-primary));
     }
     .scrub:focus-visible::-webkit-slider-thumb { box-shadow: var(--focus-ring); }
     .scrub:focus-visible::-moz-range-thumb { box-shadow: var(--focus-ring); }
@@ -393,6 +433,11 @@
       attach();
     }
 
+    function setClipShape(width, height) {
+      player.style.setProperty('--ratio', `${width} / ${height}`);
+      player.classList.toggle('is-portrait', height > width);
+    }
+
     function requestPoster() {
       if (posterRequested) return;
       posterRequested = true;
@@ -400,8 +445,9 @@
       lucidos.media.poster(clip.trim(), { maxSize }).then(result => {
         poster.src = result.poster;
         poster.hidden = false;
+        setClipShape(result.width, result.height);
+        lucidos.ui.preferSize(result.height > result.width ? 'tall' : 'medium');
         if (released) {
-          player.style.setProperty('--ratio', `${result.width} / ${result.height}`);
           duration = result.duration;
           scrub.max = String(duration);
           showPosition();
@@ -599,7 +645,7 @@
       video.addEventListener('ended', () => player.classList.remove('started'));
       video.addEventListener('loadedmetadata', () => {
         if (video.videoWidth && video.videoHeight) {
-          player.style.setProperty('--ratio', `${video.videoWidth} / ${video.videoHeight}`);
+          setClipShape(video.videoWidth, video.videoHeight);
         }
         scrub.max = String(video.duration || 0);
         resume(false);

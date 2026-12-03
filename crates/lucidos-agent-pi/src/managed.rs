@@ -32,7 +32,7 @@ pub fn spec() -> &'static InstallSpec {
         root_path: lucidos_home::managed_pi_dir_in,
         fixture_subpath: ".lucidos/e2e-pi-install",
         remove_subdirectory: Some(PROFILES_DIR),
-        path_pref_key: crate::core::prefs::CODING_AGENT_PI_PATH.key(),
+        path_pref_key: crate::prefs::CODING_AGENT_PI_PATH.key(),
         install_first: "Install Pi in Settings → Coding agents before starting a Pi thread",
     });
     &SPEC
@@ -97,7 +97,7 @@ pub async fn provider_available(routes: &ModelRoutes) -> bool {
     if routes.configured.is_empty() {
         return false;
     }
-    let menu = crate::llm::coding_agent_models::pi_model_options();
+    let menu = crate::models::pi_model_options();
     let candidates: Vec<_> = match routes.registry.read() {
         Ok(registry) => registry
             .iter()

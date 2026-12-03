@@ -405,7 +405,7 @@ fn resolve_resume_channel(
 ) -> EventChannel {
     abort_channel
         .and_then(EventChannel::from_wire)
-        .or_else(|| thread_source.and_then(EventChannel::from_wire))
+        .or_else(|| thread_source.and_then(EventChannel::from_thread_source))
         .unwrap_or(EventChannel::Chat)
 }
 
@@ -529,7 +529,7 @@ mod tests {
     fn resume_channel_prefers_the_abort_then_the_thread_source() {
         assert_eq!(
             resolve_resume_channel(Some("claude_code"), Some("chat")),
-            EventChannel::ClaudeCode
+            EventChannel::CodingAgent
         );
 
         assert_eq!(
@@ -544,6 +544,13 @@ mod tests {
             resolve_resume_channel(None, Some("scheduled_trigger")),
             EventChannel::Trigger
         );
+
+        for source in ["coding_agent", "claude_code"] {
+            assert_eq!(
+                resolve_resume_channel(None, Some(source)),
+                EventChannel::CODING_AGENT
+            );
+        }
 
         assert_eq!(resolve_resume_channel(None, None), EventChannel::Chat);
         assert_eq!(

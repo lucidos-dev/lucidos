@@ -1,18 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use lucidos_core::core::prefs;
 use lucidos_core::runtime::{
     CodingAgent, McpSignInTrigger, PermissionModel, SignInKind, SkillInvocation,
 };
-use lucidos_engine::runtime::agent_driver::{
-    CanonicalTool, CodingAgentDriver, LegacyCodingAgentDriver,
-};
+use lucidos_engine::runtime::agent_driver::{CanonicalTool, CodingAgentDriver};
 use lucidos_engine::runtime::agent_registry::AgentRegistry;
 use lucidos_engine::runtime::agent_sandbox::Sandbox;
 
 use crate::driver::codex_home;
-use crate::CodexDriver;
+use crate::{prefs, CodexDriver};
 
 #[test]
 fn codex_driver_identity_and_capabilities() {
@@ -20,13 +17,10 @@ fn codex_driver_identity_and_capabilities() {
     let codex_id = CodingAgent::Codex.agent_id();
     assert_eq!(driver.id(), &codex_id);
     assert_eq!(driver.display_name(), "Codex");
+    assert_eq!(driver.review_thread_title(), "Review (Codex)");
     assert_eq!(driver.binary_name(), "codex");
 
     let caps = driver.capabilities();
-    assert_eq!(
-        caps,
-        LegacyCodingAgentDriver::legacy_capabilities(CodingAgent::Codex)
-    );
     assert_eq!(caps.sign_in_kind, SignInKind::CliLogin);
     assert_eq!(caps.mcp_sign_in_trigger, McpSignInTrigger::OnStatusReport);
     assert!(caps.supports_side_questions);
@@ -41,6 +35,30 @@ fn codex_driver_identity_and_capabilities() {
     assert!(driver.legacy_branch_prefixes().is_empty());
     assert!(driver.protected_path_markers().is_empty());
     assert!(driver.mutating_gate_exempt_routes().is_empty());
+
+    let builtin = AgentRegistry::test_builtin();
+    let stub = builtin
+        .get_agent(CodingAgent::Codex)
+        .expect("Codex in test_builtin");
+    assert_eq!(driver.capabilities(), stub.capabilities());
+    assert_eq!(
+        driver.legacy_branch_prefixes(),
+        stub.legacy_branch_prefixes()
+    );
+    assert_eq!(
+        driver.protected_path_markers(),
+        stub.protected_path_markers()
+    );
+    for tool in ["command_execution", "file_change", "Edit", "Read", "Other"] {
+        assert_eq!(
+            driver.canonicalize_tool_name(tool),
+            stub.canonicalize_tool_name(tool)
+        );
+        assert_eq!(
+            driver.allows_broad_grant(tool),
+            stub.allows_broad_grant(tool)
+        );
+    }
 }
 
 #[test]
@@ -61,11 +79,8 @@ fn codex_driver_pref_keys_and_specs() {
     );
     assert_eq!(driver.permission_mode_pref_key(), None);
     let keys: Vec<&str> = driver.pref_specs().iter().map(|s| s.key).collect();
-    let legacy_keys: Vec<&str> = LegacyCodingAgentDriver::legacy_pref_specs_for(CodingAgent::Codex)
-        .iter()
-        .map(|s| s.key)
-        .collect();
-    assert_eq!(keys, legacy_keys);
+    let expected_keys: Vec<&str> = prefs::ALL_SPECS.iter().map(|s| s.key).collect();
+    assert_eq!(keys, expected_keys);
 }
 
 #[test]

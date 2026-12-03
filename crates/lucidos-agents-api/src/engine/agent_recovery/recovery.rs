@@ -119,7 +119,7 @@ pub(crate) impl LucidosEngine {
                 description: &details.description,
                 files: changed_files,
                 requires_restart: details.requires_restart,
-                channel: EventChannel::ClaudeCode,
+                channel: EventChannel::CODING_AGENT,
                 hardened: details.hardened,
                 origin,
             },
@@ -473,6 +473,22 @@ pub(crate) impl LucidosEngine {
             });
         let repos_to_scan =
             recovery_repo_roots(&lucidos_repo_root, self.workspace_path(), &external_repos);
+
+        {
+            let repo_paths: Vec<PathBuf> =
+                repos_to_scan.iter().map(|(root, _)| root.clone()).collect();
+            let swept = crate::engine::review_snapshot::sweep_orphaned_review_snapshots(
+                self.workspace_path(),
+                &repo_paths,
+            )
+            .await;
+            if swept > 0 {
+                log_legacy!(
+                    "[Recovery] Swept {} orphaned review snapshot(s) under .lucidos/review-snapshots",
+                    swept
+                );
+            }
+        }
 
         let mut to_recover: Vec<(PathBuf, String, Option<String>, PathBuf)> = Vec::new();
 
@@ -975,7 +991,7 @@ pub(crate) impl LucidosEngine {
             let has_changes = pending_by_branch.contains_key(&branch_name);
 
             let meta = crate::engine::thread_events::EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CODING_AGENT),
                 ..crate::engine::thread_events::EventMeta::NONE
             };
             if !boundary_abort_already_emitted(self.pool(), thread_id).await {
@@ -987,7 +1003,7 @@ pub(crate) impl LucidosEngine {
                     )
                     .await;
                 let abort_meta = crate::engine::thread_events::EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CODING_AGENT),
                     request_event_id: originating_event_id,
                     actor: Some(MessageOrigin::system()),
                     ..crate::engine::thread_events::EventMeta::NONE
@@ -1054,9 +1070,36 @@ pub(crate) impl LucidosEngine {
             if !crate::core::store::thread_hold::may_start_turn(self.pool(), thread_id).await {
                 continue;
             }
+            recovering_threads.insert(thread_id);
             self.enqueue_switch_resume(thread_id);
             log_legacy!(
                 "[Recovery] Queued auto-resume after user switch for thread {} (agent read nothing)",
+                thread_id
+            );
+        }
+
+        // Review sub-threads use detached snapshots with no git branch, so the
+        // worktree loop skips them. Engaged ones are also excluded from
+        // `unengaged_switch_resume_candidates`. Re-enqueue them here for
+        // `resume_pending_switches`.
+        for thread_id in review_switch_resume_candidates(self.pool()).await {
+            if recovering_threads.contains(&thread_id) {
+                continue;
+            }
+            if thread_has_unanswered_question(self.pool(), thread_id).await {
+                log_legacy!(
+                    "[Recovery] Preserving review thread {} — parked on an unanswered question",
+                    thread_id
+                );
+                continue;
+            }
+            if !crate::core::store::thread_hold::may_start_turn(self.pool(), thread_id).await {
+                continue;
+            }
+            recovering_threads.insert(thread_id);
+            self.enqueue_switch_resume(thread_id);
+            log_legacy!(
+                "[Recovery] Queued auto-resume after user switch for review thread {}",
                 thread_id
             );
         }
@@ -1219,7 +1262,7 @@ fn unengaged_switch_resume_candidates_sql() -> String {
          FROM events e \
          JOIN thread_summaries t ON t.thread_id = e.aggregate_id::uuid \
          WHERE e.aggregate = 'thread' \
-           AND t.source = 'claude_code' \
+           AND t.source IN ('coding_agent', 'claude_code') \
            AND t.state = 'active' \
            AND t.archive_state != 'archived' \
            AND {abort} \
@@ -1242,6 +1285,45 @@ pub(crate) async fn unengaged_switch_resume_candidates(pool: &sqlx::PgPool) -> V
             log_legacy!(
                 "[Recovery] unengaged switch-resume scan failed: {}. \
                  Affected threads keep their manual Continue",
+                e
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn review_switch_resume_candidates_sql() -> String {
+    format!(
+        "SELECT e.aggregate_id::uuid AS thread_id \
+         FROM events e \
+         JOIN thread_summaries t ON t.thread_id = e.aggregate_id::uuid \
+         WHERE e.aggregate = 'thread' \
+           AND t.source IN ('coding_agent', 'claude_code') \
+           AND t.coding_agent_review = TRUE \
+           AND t.review_base_sha IS NOT NULL \
+           AND t.review_head_sha IS NOT NULL \
+           AND t.state = 'active' \
+           AND t.status = {paused} \
+           AND t.archive_state != 'archived' \
+           AND {abort} \
+           AND {unsuperseded} \
+         ORDER BY e.sequence ASC",
+        paused = ThreadStatus::Paused.sql_literal(),
+        abort = SWITCH_TEARDOWN_ABORT_SQL,
+        unsuperseded = switch_abort_unsuperseded_sql("e.aggregate_id", "e.sequence"),
+    )
+}
+
+pub(crate) async fn review_switch_resume_candidates(pool: &sqlx::PgPool) -> Vec<Uuid> {
+    match sqlx::query_scalar::<_, Uuid>(&review_switch_resume_candidates_sql())
+        .fetch_all(pool)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            log_legacy!(
+                "[Recovery] review switch-resume scan failed: {}. \
+                 Affected review threads keep their manual Continue",
                 e
             );
             Vec::new()

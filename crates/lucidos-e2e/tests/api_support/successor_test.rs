@@ -1163,29 +1163,101 @@ async fn control_refuses_an_effort_the_backend_does_not_offer() {
 }
 
 #[tokio::test]
-async fn control_refuses_a_pick_while_a_turn_runs() {
+async fn control_records_a_pending_pick_while_a_turn_runs() {
     let client = user_client().await;
     let pool = connect().await;
     for status in ["running", "waiting_for_user_answer"] {
         let thread_id = Uuid::new_v4();
         seed_cc_thread_summary(&pool, thread_id, status).await;
+        sqlx::query(
+            "INSERT INTO events (id, event_type, payload, thread_id, aggregate_type, aggregate_id) \
+             VALUES ($1, 'CodingAgentSettingsChanged', $2, $3, 'thread', $3::text)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(json!({
+            "model": "claude-opus-5-5",
+            "reasoning_effort": "medium",
+            "coding_agent": "claude-code",
+            "request_event_id": Uuid::new_v4().to_string(),
+        }))
+        .bind(thread_id)
+        .execute(&pool)
+        .await
+        .expect("insert applied CodingAgentSettingsChanged failed");
         let resp = client
             .post(format!("{}/api/v1/claude-code/control", base_url()))
             .json(&json!({
                 "thread_id": thread_id,
-                "request": {"subtype": "set_model", "model": "claude-sonnet-5-5"},
+                "request": {"subtype": "set_model", "model": "claude-sonnet-5-5", "effort": "high"},
             }))
             .send()
             .await
             .expect("control request failed");
         let code = resp.status().as_u16();
         let body: serde_json::Value = resp.json().await.expect("control body was not JSON");
+        let commands_running: serde_json::Value = client
+            .get(format!(
+                "{}/api/v1/claude-code/commands?thread_id={}",
+                base_url(),
+                thread_id
+            ))
+            .send()
+            .await
+            .expect("commands request failed")
+            .json()
+            .await
+            .expect("commands body was not JSON");
+        sqlx::query("UPDATE thread_summaries SET status = 'idle' WHERE thread_id = $1")
+            .bind(thread_id)
+            .execute(&pool)
+            .await
+            .expect("set idle failed");
+        let commands_idle: serde_json::Value = client
+            .get(format!(
+                "{}/api/v1/claude-code/commands?thread_id={}",
+                base_url(),
+                thread_id
+            ))
+            .send()
+            .await
+            .expect("commands request failed")
+            .json()
+            .await
+            .expect("commands body was not JSON");
         let recorded = count_events_of_type(&pool, thread_id, "CodingAgentSettingsChanged").await;
         delete_thread_rows(&pool, thread_id).await;
 
-        assert_eq!(code, 409, "{status}: a pick mid-turn is refused: {body}");
-        assert_eq!(body["reason"], "turn-running", "{status}: {body}");
-        assert_eq!(recorded, 0, "{status}: a refused pick records nothing");
+        assert_eq!(code, 200, "{status}: mid-turn pick must succeed: {body}");
+        assert_eq!(recorded, 2, "{status}: applied + pending pick");
+        assert_eq!(
+            commands_running["current_model"], "claude-opus-5-5",
+            "{commands_running}"
+        );
+        assert_eq!(
+            commands_running["current_reasoning_effort"], "medium",
+            "{commands_running}"
+        );
+        assert_eq!(
+            commands_running["pending_model"], "claude-sonnet-5-5",
+            "{commands_running}"
+        );
+        assert_eq!(
+            commands_running["pending_reasoning_effort"], "high",
+            "{commands_running}"
+        );
+        assert_eq!(
+            commands_idle["current_model"], "claude-sonnet-5-5",
+            "{commands_idle}"
+        );
+        assert_eq!(
+            commands_idle["current_reasoning_effort"], "high",
+            "{commands_idle}"
+        );
+        assert!(commands_idle["pending_model"].is_null(), "{commands_idle}");
+        assert!(
+            commands_idle["pending_reasoning_effort"].is_null(),
+            "{commands_idle}"
+        );
     }
 }
 

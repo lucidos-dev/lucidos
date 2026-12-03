@@ -222,13 +222,14 @@ pub(crate) async fn answer_command(
                     format!("{display_name} model sign-in is available from the {display_name} CLI.")
                 }
                 SignInKind::CliLogin if caps.supports_account_pin => {
-                    match claude_login(engine, thread_id).await? {
-                        ClaudeLogin::Provider => {
-                            "This Claude profile requires sign-in through its configured provider."
-                                .to_string()
+                    match probe_account_login(engine, thread_id, agent).await? {
+                        AccountLogin::Provider => {
+                            format!(
+                                "This {display_name} profile requires sign-in through its configured provider."
+                            )
                         }
                         login => {
-                            gateway = login == ClaudeLogin::Gateway;
+                            gateway = login == AccountLogin::Gateway;
                             sign_ins.push(AgentSignInTarget::ModelLogin);
                             IN_TERMINAL.to_string()
                         }
@@ -301,39 +302,43 @@ pub(crate) async fn answer_command(
 }
 
 #[derive(PartialEq, Eq)]
-enum ClaudeLogin {
+enum AccountLogin {
     Direct,
     Gateway,
     Provider,
 }
 
-/// How the thread's Claude profile signs in, from the CLI's own status. An
+/// How the thread's pinned profile signs in, from the CLI's own status. An
 /// unknown status offers the direct login: the user sees what the CLI says.
-async fn claude_login(engine: &LucidosEngine, thread_id: Uuid) -> Result<ClaudeLogin, sqlx::Error> {
-    let context = match sign_in_context(engine, thread_id, CodingAgent::ClaudeCode).await {
+async fn probe_account_login(
+    engine: &LucidosEngine,
+    thread_id: Uuid,
+    agent: CodingAgent,
+) -> Result<AccountLogin, sqlx::Error> {
+    let context = match sign_in_context(engine, thread_id, agent).await {
         Ok(context) => context,
         Err(ContextError::Database(error)) => return Err(error),
-        Err(_) => return Ok(ClaudeLogin::Direct),
+        Err(_) => return Ok(AccountLogin::Direct),
     };
     let args = context.spawn_args(engine.workspace_path(), thread_id);
     let Some(Ok(command)) = engine
         .agent_registry()
-        .auth_status_command(&crate::runtime::CodingAgent::ClaudeCode.agent_id(), &args)
+        .auth_status_command(&agent.agent_id(), &args)
     else {
-        return Ok(ClaudeLogin::Direct);
+        return Ok(AccountLogin::Direct);
     };
     let Some(status) = claude_status(command).await else {
-        return Ok(ClaudeLogin::Direct);
+        return Ok(AccountLogin::Direct);
     };
     Ok(if status["forcedLoginMethod"] == "gateway" {
-        ClaudeLogin::Gateway
+        AccountLogin::Gateway
     } else if status
         .get("apiProvider")
         .is_some_and(|provider| provider != "firstParty")
     {
-        ClaudeLogin::Provider
+        AccountLogin::Provider
     } else {
-        ClaudeLogin::Direct
+        AccountLogin::Direct
     })
 }
 
@@ -353,9 +358,14 @@ pub(crate) async fn configured_binary_override(
     engine: &LucidosEngine,
     agent: CodingAgent,
 ) -> Option<String> {
-    let key = engine
-        .agent_registry
-        .binary_path_pref_key(&agent.agent_id())?;
+    configured_binary_override_for_id(engine, &agent.agent_id()).await
+}
+
+pub(crate) async fn configured_binary_override_for_id(
+    engine: &LucidosEngine,
+    agent_id: &crate::core::coding_agent::AgentId,
+) -> Option<String> {
+    let key = engine.agent_registry.binary_path_pref_key(agent_id)?;
     crate::core::preferences::read_pref_optional(engine.pool(), key).await
 }
 
@@ -654,13 +664,13 @@ mod tests {
         }
         let (pool, db) = setup_test_db().await;
         let (engine, _workspace) = boot_mock_engine(&db).await;
-        seed_preference(
-            &pool,
-            crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key(),
-            "/opt/agents/claude",
-        )
-        .await
-        .unwrap();
+        let claude_path_key = engine
+            .agent_registry()
+            .binary_path_pref_key(&CodingAgent::ClaudeCode.agent_id())
+            .expect("claude path pref key");
+        seed_preference(&pool, claude_path_key, "/opt/agents/claude")
+            .await
+            .unwrap();
         let thread_id = seed_chat_thread(&engine.event_bus, "hello").await;
         engine
             .event_bus

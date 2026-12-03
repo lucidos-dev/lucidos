@@ -271,6 +271,37 @@ class GraphTests(Fixture):
         ]
         self.run_check("graph", failure="workspace dependency cycle")
 
+    def test_coding_agent_variant_branch_guard(self):
+        engine = "lucidos-engine"
+        leaf = "lucidos-agent-sample"
+        self.package(engine)
+        self.package(leaf)
+        self.write("crates/crate-tiers.tsv", f"{engine}\t2\tengine\n{leaf}\t7\tleaf\n")
+        # Holding a CodingAgent value or matching in #[cfg(test)] or in a leaf crate is allowed.
+        self.write(
+            f"crates/{engine}/src/lib.rs",
+            "pub fn default_agent() -> CodingAgent { CodingAgent::ClaudeCode }\n"
+            "#[cfg(test)]\nmod tests {\n    fn t(a: CodingAgent) -> bool { a == CodingAgent::Pi }\n}\n",
+        )
+        self.write(
+            f"crates/{leaf}/src/lib.rs",
+            "pub fn is_codex(a: CodingAgent) -> bool { a == CodingAgent::Codex }\n",
+        )
+        self.run_check("tiers")
+
+        # Branching on a CodingAgent variant in engine production code fails the tiers check.
+        self.write(
+            f"crates/{engine}/src/lib.rs",
+            "pub fn bad(a: CodingAgent) -> bool {\n    match a { CodingAgent::Codex => true, _ => false }\n}\n",
+        )
+        self.run_check("tiers", failure="engine crate branches on CodingAgent variant")
+
+        self.write(
+            f"crates/{engine}/src/lib.rs",
+            "pub fn bad_eq(a: CodingAgent) -> bool { a == CodingAgent::Pi }\n",
+        )
+        self.run_check("tiers", failure="engine crate branches on CodingAgent variant")
+
 
 if __name__ == "__main__":
     unittest.main()

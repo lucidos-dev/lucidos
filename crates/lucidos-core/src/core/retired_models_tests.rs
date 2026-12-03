@@ -387,16 +387,16 @@ mod guard_tests {
         };
         let (chat_thread, agent_thread) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let coding_agent_settings = [
-            (prefs::MODEL_CLAUDE_CODE.key(), "claude-opus-5"),
-            (prefs::REASONING_CLAUDE_CODE.key(), "max"),
-            (prefs::MODEL_CODEX.key(), "gpt-5.6-sol"),
-            (prefs::REASONING_CODEX.key(), "max"),
+            ("model_claude_code", "claude-opus-5"),
+            ("reasoning_claude_code", "max"),
+            ("model_codex", "gpt-5.6-sol"),
+            ("reasoning_codex", "max"),
             (
-                prefs::INTELLIGENCE_LADDER_CLAUDE_CODE.key(),
+                "intelligence_ladder_claude_code",
                 "claude-sonnet-5=high, claude-opus-5=max",
             ),
             (
-                prefs::INTELLIGENCE_LADDER_CODEX.key(),
+                "intelligence_ladder_codex",
                 "gpt-5.6-luna=medium, gpt-5.6-sol=max",
             ),
         ];

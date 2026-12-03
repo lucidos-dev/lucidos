@@ -152,6 +152,7 @@ describe('dashboard geometry', () => {
       quarter: { columns: 1, rows: 1 },
       small: { columns: s, rows: s },
       medium: { columns: 2 * s, rows: s },
+      tall: { columns: s, rows: 2 * s },
       large: { columns: 2 * s, rows: 2 * s },
       xl: { columns: 4 * s, rows: 2 * s },
     });
@@ -166,6 +167,9 @@ describe('dashboard geometry', () => {
     expect(extent(SIZE_SPANS.small.columns)).toBeCloseTo(cells(1));
     expect(extent(SIZE_SPANS.medium.columns)).toBeCloseTo(cells(2));
     expect(extent(SIZE_SPANS.medium.rows)).toBeCloseTo(cells(1));
+    expect(extent(SIZE_SPANS.tall.columns)).toBeCloseTo(cells(1));
+    expect(extent(SIZE_SPANS.tall.rows)).toBeCloseTo(cells(2));
+    expect(widgetBoxCss('tall')).toEqual({ width: widgetBoxCss('small').width, height: widgetBoxCss('large').height });
     expect(extent(SIZE_SPANS.large.rows)).toBeCloseTo(cells(2));
     expect(extent(SIZE_SPANS.xl.columns)).toBeCloseTo(cells(4));
     expect(extent(SIZE_SPANS.xl.rows)).toBeCloseTo(cells(2));

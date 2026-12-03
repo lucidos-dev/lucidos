@@ -307,7 +307,7 @@ fn answered(tool_use_id: &str) -> ThreadEvent {
 
 fn request(purpose: ContextPurpose) -> ThreadEvent {
     ThreadEvent::ContextCaptured {
-        producer: ContextProducer::ClaudeCode,
+        producer: ContextProducer::from_coding_agent(crate::runtime::CodingAgent::ClaudeCode),
         model: "claude-opus-5-5".to_string(),
         context_window: 0,
         sections: Vec::new(),

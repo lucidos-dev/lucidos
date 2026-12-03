@@ -93,7 +93,7 @@ async fn descendant_flip_broadcasts_ancestor_aggregate() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -133,7 +133,7 @@ async fn descendant_flip_broadcasts_ancestor_aggregate() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -213,7 +213,7 @@ async fn no_blocking_flip_does_not_rebroadcast_ancestors() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -232,7 +232,7 @@ async fn no_blocking_flip_does_not_rebroadcast_ancestors() {
             progress_note: false,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -287,7 +287,7 @@ async fn per_token_streaming_does_not_sample_blocking() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -311,7 +311,7 @@ async fn per_token_streaming_does_not_sample_blocking() {
                 progress_note: false,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })

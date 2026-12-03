@@ -1,3 +1,4 @@
+use crate::http::{require_live_response, ConnectRetry};
 use crate::{
     gateway, http,
     workspace::{self, BoxError},
@@ -79,9 +80,17 @@ impl ControlClient {
             let path = path
                 .strip_prefix("/~/api/v1/control")
                 .ok_or("Invalid gateway control path")?;
-            self.client.post(format!("{}/api/v1/engine/gateway-control",self.base))
-                .json(&json!({"method":method.as_str(),"path":path,"body":body,"reason":"Manage the machine-wide update channel settings."}))
-                .send()?
+            require_live_response(
+                self.client
+                    .post(format!("{}/api/v1/engine/gateway-control", self.base))
+                    .json(&json!({
+                        "method": method.as_str(),
+                        "path": path,
+                        "body": body,
+                        "reason": "Manage the machine-wide update channel settings."
+                    }))
+                    .send_with_connect_retry()?,
+            )?
         };
         let status = response.status();
         let text = response.text()?;

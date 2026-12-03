@@ -39,6 +39,7 @@ const STORAGE_API_G = new RegExp(STORAGE_API, 'g');
 const BOOT_TAB_KEYS: ReadonlySet<string> = new Set([
   'lucidos-splash-mark-formed',
   'lucidos-pwa-workspace-session',
+  'lucidos-picker-resume-from',
 ]);
 const PWA_RESUME_KEY = 'lucidos-pwa-workspace';
 
@@ -73,6 +74,10 @@ describe('no raw browser storage outside the sanctioned wrappers', () => {
 
   it('index.html boot scripts namespace every per-workspace storage call', () => {
     const html = stripComments(readFileSync(INDEX_HTML, 'utf8'));
+    const tabKeyVariables = new Map(Array.from(
+      html.matchAll(/\bvar (\w+) = previewStoragePrefix \+ '([^']+)';/g),
+      ([, variable, key]) => [variable, key] as const,
+    ));
     const bad: string[] = [];
     for (const m of html.matchAll(STORAGE_API_G)) {
       const after = html.slice(m.index! + m[0].length);
@@ -82,7 +87,9 @@ describe('no raw browser storage outside the sanctioned wrappers', () => {
           arg.startsWith(`.bind(localStorage, previewStoragePrefix + '${PWA_RESUME_KEY}')`)) continue;
       const lit = arg.replace(/^peerKey\(\s*/, '').match(/^['"]([^'"]+)['"]/);
       if (lit && GLOBAL_KEYS.has(lit[1])) continue;
-      if (lit && m[1] === 'sessionStorage' && BOOT_TAB_KEYS.has(lit[1])) continue;
+      const variable = arg.match(/^(\w+)\s*[,)]/)?.[1];
+      const tabKey = lit?.[1] ?? (variable && tabKeyVariables.get(variable));
+      if (tabKey && m[1] === 'sessionStorage' && BOOT_TAB_KEYS.has(tabKey)) continue;
       if (lit?.[1] === PWA_RESUME_KEY && m[0] === 'localStorage.getItem') continue;
       bad.push(lit ? lit[1] : m[0]);
     }

@@ -83,7 +83,7 @@ async fn a_child_that_idles_holding_a_wait_sends_no_card() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_wait_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, true, None).await;
@@ -104,7 +104,7 @@ async fn the_turn_the_wait_wakes_reports_once() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     let wait_id = emit_wait_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;
@@ -128,7 +128,7 @@ async fn stopping_the_last_wait_on_an_idle_child_sends_the_held_card() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     let first = emit_wait_started(&bus, child_id).await;
     let second = emit_wait_started(&bus, child_id).await;
@@ -159,7 +159,7 @@ async fn a_held_card_waits_for_the_proposal_and_lists_the_change() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     let wait_id = emit_wait_started(&bus, child_id).await;
     emit_cc_idled(&bus, child_id, true, None).await;
@@ -206,7 +206,7 @@ async fn a_stand_down_on_a_running_child_sends_nothing() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     let wait_id = emit_wait_started(&bus, child_id).await;
     emit_wait_canceled(
@@ -236,7 +236,7 @@ async fn archiving_a_waiting_child_sends_one_canceled_card() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     let wait_id = emit_wait_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;
@@ -264,7 +264,7 @@ async fn discarding_a_waiting_childs_change_sends_nothing() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_wait_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, true, None).await;
@@ -282,7 +282,7 @@ async fn a_failed_turn_holding_a_wait_still_reports() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_wait_started(&bus, child_id).await;
     bus.emit(BusEvent::Thread {
@@ -351,7 +351,7 @@ async fn a_no_wake_childs_held_card_is_filed() {
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
     let (parent_id, child_id) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::NoWake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::NoWake)).await;
     emit_cc_session_started(&bus, child_id).await;
     let wait_id = emit_wait_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;
@@ -373,7 +373,7 @@ async fn archiving_a_waiting_no_wake_child_files_its_card() {
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
     let (parent_id, child_id) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::NoWake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::NoWake)).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_wait_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;

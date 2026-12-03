@@ -558,9 +558,7 @@ pub(super) impl LucidosEngine {
         // or lands afterward for the next turn (`chat::rung`).
         let keep_alive = pre_emitted_origin.is_some_and(PreEmittedOrigin::is_keep_alive);
         let mut turn_start = match thread_id {
-            Some(tid) if use_coding_agent != Some(true) && !keep_alive => {
-                Some(self.turn_start_gate.hold(tid).await)
-            }
+            Some(tid) if !keep_alive => Some(self.turn_start_gate.hold(tid).await),
             _ => None,
         };
         let routes = self.model_routes();
@@ -771,7 +769,7 @@ pub(super) impl LucidosEngine {
                         origin.clone(),
                     ),
                     meta: crate::engine::thread_events::EventMeta {
-                        channel: Some(EventChannel::ClaudeCode),
+                        channel: Some(EventChannel::CODING_AGENT),
                         ..crate::engine::thread_events::EventMeta::NONE
                     },
                 })
@@ -953,6 +951,7 @@ pub(super) impl LucidosEngine {
                 let redirect_idle_notify = {
                     let mut sessions = self.agent_sessions.lock().await;
                     super::super::process_helpers::arm_followup_redirect(
+                        self.agent_registry(),
                         &mut sessions,
                         thread_id,
                         // INVARIANT: Genuine user follow-up, not an engine-internal
@@ -1001,14 +1000,14 @@ pub(super) impl LucidosEngine {
                         };
                         if at_boundary {
                             log_legacy!(
-                                "[Chat] Codex redirect: interrupted turn reached a boundary for thread {} — follow-up runs as the next turn",
+                                "[Chat] Coding-agent redirect: interrupted turn reached a boundary for thread {} — follow-up runs as the next turn",
                                 thread_id
                             );
                             break;
                         }
                         if std::time::Instant::now() >= redirect_deadline {
                             log_legacy!(
-                                "[Chat] Codex redirect: timed out waiting for the interrupt on thread {} — routing the follow-up anyway",
+                                "[Chat] Coding-agent redirect: timed out waiting for the interrupt on thread {} — routing the follow-up anyway",
                                 thread_id
                             );
                             break;
@@ -1059,7 +1058,7 @@ pub(super) impl LucidosEngine {
                     );
                     let meta = EventMeta {
                         event_id: event_id.and_then(|s| uuid::Uuid::parse_str(s).ok()),
-                        channel: Some(EventChannel::ClaudeCode),
+                        channel: Some(EventChannel::CODING_AGENT),
                         ..EventMeta::NONE
                     };
                     let asked = match self
@@ -1392,6 +1391,14 @@ pub(super) impl LucidosEngine {
         let chosen_provider = resolved.as_selection().provider;
 
         use crate::engine::thread_events::EventMeta;
+        if turn_start.is_none() && use_coding_agent == Some(true) && !keep_alive {
+            turn_start = Some(self.turn_start_gate.hold(thread_id).await);
+        }
+        let mut resolved_cc_rung: Option<(
+            crate::runtime::CodingAgent,
+            Option<String>,
+            Option<String>,
+        )> = None;
         let origin_id = if let Some(pre) = pre_emitted_origin {
             pre.event_id()
         } else {
@@ -1406,13 +1413,16 @@ pub(super) impl LucidosEngine {
                     spawn_claim.as_ref().map(|claim| claim.entry.coding_agent);
                 let (req_model, req_effort) = match initial_coding_agent {
                     Some(agent) => {
-                        self.coding_agent_rung(
-                            thread_id,
-                            agent,
-                            cc_model.map(String::from),
-                            reasoning_effort.map(String::from),
-                        )
-                        .await
+                        let pair = self
+                            .coding_agent_rung(
+                                thread_id,
+                                agent,
+                                cc_model.map(String::from),
+                                reasoning_effort.map(String::from),
+                            )
+                            .await;
+                        resolved_cc_rung = Some((agent, pair.0.clone(), pair.1.clone()));
+                        pair
                     }
                     None => (
                         model_override.map(String::from),
@@ -1438,7 +1448,7 @@ pub(super) impl LucidosEngine {
                     EventMeta {
                         event_id: event_id.and_then(|s| uuid::Uuid::parse_str(s).ok()),
                         channel: Some(if is_cc {
-                            EventChannel::ClaudeCode
+                            EventChannel::CODING_AGENT
                         } else {
                             EventChannel::Chat
                         }),
@@ -1505,6 +1515,7 @@ pub(super) impl LucidosEngine {
                             wake_mode,
                             app_id,
                             integrated: false,
+                            review: None,
                             spawning_trigger_id: crate::scheduler::user_tasks::current_trigger_id(),
                         },
                         trigger,
@@ -1622,6 +1633,47 @@ pub(super) impl LucidosEngine {
                         &mut injection_rx,
                     )
                     .await);
+            }
+        } else if use_coding_agent == Some(true) && !keep_alive {
+            if let Some((coding_agent, model, effort)) = resolved_cc_rung.as_ref() {
+                if let Some(claim) = spawn_claim.as_ref() {
+                    let mut sessions = self.agent_sessions.lock().await;
+                    if let Some(session) = sessions
+                        .get_mut(&thread_id)
+                        .filter(|s| s.msg_tx.same_channel(&claim.entry.msg_tx))
+                    {
+                        session.current_model = model.clone();
+                        session.current_reasoning_effort = effort.clone();
+                        session.respawn_for_rung_change = false;
+                    }
+                }
+                if let Err(e) = self
+                    .event_bus
+                    .emit(crate::engine::event_bus::BusEvent::Thread {
+                        thread_id,
+                        event:
+                            crate::engine::thread_events::ThreadEvent::CodingAgentSettingsChanged {
+                                model: model.clone(),
+                                reasoning_effort: effort.clone(),
+                                coding_agent: *coding_agent,
+                                cc_session_id: None,
+                                claude_config_dir: None,
+                                claude_config_dir_explicit: None,
+                            },
+                        meta: EventMeta {
+                            channel: Some(EventChannel::CODING_AGENT),
+                            request_event_id: Some(origin_id),
+                            ..EventMeta::NONE
+                        },
+                    })
+                    .await
+                {
+                    log_legacy!(
+                        "[AgentSession] Failed to persist admission CodingAgentSettingsChanged for {}: {}",
+                        thread_id,
+                        e
+                    );
+                }
             }
         }
         // INVARIANT: Recorded, and the thread is registered, so a later input now queues

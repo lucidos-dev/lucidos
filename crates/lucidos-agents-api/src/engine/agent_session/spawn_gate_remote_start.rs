@@ -313,7 +313,7 @@ pub(crate) impl LucidosEngine {
         start: ThreadStart,
         actor: Option<MessageOrigin>,
     ) -> Result<(), BoxError> {
-        if start_lane(self.pool(), thread_id).await? == EventChannel::ClaudeCode {
+        if start_lane(self.pool(), thread_id).await? == EventChannel::CODING_AGENT {
             crate::engine::thread_events::emit_continuation_requested_or_log(
                 &self.event_bus,
                 thread_id,

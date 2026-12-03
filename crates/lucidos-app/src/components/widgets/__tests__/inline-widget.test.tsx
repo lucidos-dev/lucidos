@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { WIDGET_PARAMS_QUERY } from '@lucidos/sdk';
+import { WIDGET_PREFER_SIZE_MESSAGE_TYPE } from '@lucidos/widget-frame';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import type { App } from '../../../store/types';
@@ -44,7 +45,7 @@ const { threadMap } = await import('../../../store/store');
 const { _resetWidgetHeightsForTesting, OFF_SCREEN_HOLD_MS } = await import('../WidgetFrame');
 const { appsById } = await import('../../../store/appsById');
 const { dashboards } = await import('../../../store/dashboards');
-const { APP_FRAME_MENU_EVENT, APP_FRAME_SIZE_EVENT } = await import('../../../store/actions/widget-frame-bridge');
+const { APP_FRAME_MENU_EVENT, APP_FRAME_SIZE_EVENT, handleWidgetFrameMessage } = await import('../../../store/actions/widget-frame-bridge');
 const { WidgetMenuItems } = await import('../widgetMenuChunks');
 const { LONG_PRESS_DELAY_MS } = await import('../../../hooks/useLongPress');
 
@@ -79,6 +80,7 @@ let host: HTMLElement;
 beforeEach(async () => {
   await WidgetMenuItems.preload();
   _resetWidgetHeightsForTesting();
+  localStorage.clear();
   vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => { run(performance.now()); return 0; });
   appRead({ id: 'flight-picker', name: 'Flight picker' });
   appRead({ id: 'player', name: 'Sound player', reusable: true });
@@ -123,7 +125,92 @@ function report(px: number): void {
   });
 }
 
+function suggest(size: string): void {
+  act(() => handleWidgetFrameMessage(new MessageEvent('message', {
+    source: frames()[0].contentWindow,
+    data: { type: WIDGET_PREFER_SIZE_MESSAGE_TYPE, size },
+  })));
+}
+
 describe('InlineWidget', () => {
+  it('takes a declared suggestion and remembers it across a remount without saving a user pick', () => {
+    appRead({ id: 'flight-picker', sizes: ['medium', 'tall', 'large'] });
+    renderCard();
+    act(() => { reportOnScreen?.(true); });
+    const frame = frames()[0];
+    suggest('tall');
+    expect(box().dataset.size).toBe('tall');
+    expect(frames()[0]).toBe(frame);
+    expect(sizeWidgetCards).not.toHaveBeenCalled();
+    act(() => { render(null, host); });
+    renderCard();
+    expect(box().dataset.size).toBe('tall');
+    act(() => { render(<InlineWidget threadId={THREAD} appId="flight-picker" params={{ clip: 'another' }} />, host); });
+    expect(box().dataset.size).toBe('medium');
+  });
+
+  it('does not use a suggestion as the size of a newly pinned tile', () => {
+    appRead({ id: 'flight-picker', sizes: ['medium', 'tall', 'large'] });
+    readEmptyDashboard();
+    renderCard();
+    act(() => { reportOnScreen?.(true); });
+    suggest('tall');
+    openMenu();
+    expect(sizeOption('tall').getAttribute('aria-checked')).toBe('true');
+    act(() => { menuItem('Add to dashboard')!.click(); });
+    expect(addToDashboard).toHaveBeenCalledWith('desktop', expect.objectContaining({ appId: 'flight-picker', size: 'medium' }), 'flight-picker', 'widget');
+  });
+
+  it('does not let a suggestion override a saved user pick', () => {
+    appRead({ id: 'flight-picker', sizes: ['medium', 'tall', 'large'] });
+    sizeEventArrives('flight-picker', 'large');
+    renderCard();
+    act(() => { reportOnScreen?.(true); });
+    suggest('tall');
+    expect(box().dataset.size).toBe('large');
+  });
+
+  it('ignores a suggestion of an undeclared size', () => {
+    renderCard();
+    act(() => { reportOnScreen?.(true); });
+    suggest('tall');
+    expect(box().dataset.size).toBe('medium');
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('updates already-mounted cards of the same widget instance when one reports a suggestion', () => {
+    appRead({ id: 'flight-picker', sizes: ['medium', 'tall', 'large'] });
+    act(() => {
+      render(
+        <div>
+          <InlineWidget threadId={THREAD} appId="flight-picker" params={{ clip: 'portrait.mp4' }} />
+          <InlineWidget threadId={THREAD} appId="flight-picker" params={{ clip: 'portrait.mp4' }} />
+        </div>,
+        host,
+      );
+    });
+    const boxes = () => [...host.querySelectorAll<HTMLElement>('.widget-box')];
+    expect(boxes().map((el) => el.dataset.size)).toEqual(['medium', 'medium']);
+    act(() => { reportOnScreen?.(true); });
+    suggest('tall');
+    expect(boxes().map((el) => el.dataset.size)).toEqual(['tall', 'tall']);
+  });
+
+  it('falls back a removed Tall pick to the nearest smaller declared size', () => {
+    appRead({ id: 'flight-picker', name: 'Flight picker', sizes: ['large', 'medium'] });
+    readEmptyDashboard();
+    sizeEventArrives('flight-picker', 'tall');
+    renderCard();
+    expect(box().dataset.size).toBe('medium');
+    openMenu();
+    act(() => { menuItem('Add to dashboard')!.click(); });
+    expect(addToDashboard).toHaveBeenCalledWith(
+      'desktop',
+      expect.objectContaining({ appId: 'flight-picker', size: 'medium' }),
+      'Flight picker',
+      'widget',
+    );
+  });
   it('draws its bare box at the default size, with no bar and no iframe off screen', () => {
     renderCard();
     expect(card().getAttribute('data-event-id')).toBe('shown-1');

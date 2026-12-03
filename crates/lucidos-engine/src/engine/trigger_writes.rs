@@ -504,7 +504,8 @@ impl TriggerRegistryWriter<'_> {
                 .bind(thread_id)
                 .fetch_optional(self.event_bus.pool())
                 .await?;
-        Ok(source.map(|source| EventChannel::from_wire(&source).unwrap_or(EventChannel::Chat)))
+        Ok(source
+            .map(|source| EventChannel::from_thread_source(&source).unwrap_or(EventChannel::Chat)))
     }
 
     pub(crate) async fn record_grant_answer(

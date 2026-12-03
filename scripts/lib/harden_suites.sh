@@ -72,7 +72,7 @@ hs_slot_labels() {
             ;;
         *)
             if hs_names_engine_tests "$1"; then
-                printf '%s\n' 'engine test build' 'engine tests'
+                printf '%s\n' 'engine tests'
             elif hs_is_cargo_suite "$1"; then
                 printf 'the /harden %s suite\n' "$1"
             fi
@@ -83,7 +83,7 @@ hs_slot_labels() {
 # Selected suites whose commands never compile or consume generated output.
 hs_is_independent_suite() {
     case "$1" in
-        lint-static | ort-download | install | release | rung-estimates | script-libs | harden-suites | harden-scope | harden-other-model-review | codegen) return 0 ;;
+        lint-static | ort-download | install | release | rung-estimates | script-libs | harden-suites | harden-scope | codegen) return 0 ;;
     esac
     return 1
 }
@@ -176,7 +176,7 @@ hs_resolve_tier() { # <engine-answer> <HARDEN_TIER>
 # parent runs them all once.
 hs_fast_tier_suite() { # <suite>
     case "$1" in
-        codegen | knowhow-generated | lint-static | lint-rust | ts | vite | vitest | rung-estimates | script-libs | harden-suites | harden-scope | harden-other-model-review) echo "$1" ;;
+        codegen | knowhow-generated | lint-static | lint-rust | ts | vite | vitest | rung-estimates | script-libs | harden-suites | harden-scope) echo "$1" ;;
     esac
     return 0
 }
@@ -653,7 +653,27 @@ hs_is_listed() { # <path> <space-separated list>
 hs_engine_filters() { # [test-inputs-file], changed paths on stdin
     local test_inputs=${1:-/dev/null} p knowhow="" pinned="" filters="" fns=""
     while IFS= read -r p; do
-        case "$p" in system-knowhow/*) knowhow=1 ;; esac
+        case "$p" in
+            system-knowhow/*) knowhow=1 ;;
+            # Non-Rust contract files read at runtime by engine/core/agents
+            # tests via fs::read_to_string (not include_str!). Keep in step
+            # with those guard_tests so pure TS/asset edits still verify them.
+            packages/lucidos-sdk/src/appearance.ts)
+                fns="$fns the_theme_seed_key_the_sdk_reads_is_the_one_this_route_writes reads_a_pre_grid_scale_name_as_the_sdk_does"
+                ;;
+            packages/lucidos-sdk/src/boot/appearanceBoot.ts)
+                fns="$fns the_seed_the_script_reads_is_the_one_this_route_writes"
+                ;;
+            crates/lucidos-app/src/store/actions/compose.ts)
+                fns="$fns setup_interview_route_matches_the_frontend_seeded_prompt"
+                ;;
+            crates/lucidos-app/src/components/settings/promptFootprint.ts)
+                fns="$fns the_footprint_page_prompt_routes_to_the_audit_root"
+                ;;
+            crates/lucidos-app/src/assets/fonts/*)
+                fns="$fns every_vendored_font_ships_its_license_text"
+                ;;
+        esac
         if hs_is_listed "$p" "$HS_ENGINE_PINNED"; then pinned=1; fi
         fns="$fns$(awk -F '\t' -v p="$p" '$1 == p && $2 == "engine-filtered" { printf " %s", $3 }' "$test_inputs" 2>/dev/null)"
     done
@@ -823,7 +843,7 @@ hs_script_lib_tests() { # changed paths on stdin
 # non-empty touched-specs file (ts_touched_specs) selects the e2e-touched suite,
 # and a spec mobile-webkit runs among them selects e2e-touched-webkit too. A
 # diff that reaches lucidos-agent-sandbox, or touches the engine's sandbox
-# wiring, selects the confinement suite. The
+# wiring or the confined Claude profile, selects the confinement suite. The
 # `fast` tier narrows the selection through hs_fast_tier_suite.
 hs_select_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest-inputs-file] [drift-file] [tier] [touched-specs-file] [test-inputs-file] [crate-graph-file] [compile-owners-file]
     local suite
@@ -841,7 +861,7 @@ hs_select_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest-inputs-fi
 # The full tier's selection, which hs_select_suites narrows for the fast tier.
 # The cargo suites come first, in the order their lane runs them.
 hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest-inputs-file] [drift-file] [touched-specs-file] [test-inputs-file] [crate-graph-file] [compile-owners-file]
-    local inputs=${1:-/dev/null} cli_inputs=${2:-/dev/null} vitest_inputs=${3:-/dev/null} drift=${4:-/dev/null} touched=${5:-/dev/null} test_inputs=${6:-/dev/null} graph=${7:-/dev/null} owners=${8:-/dev/null} p s reach shell="" app="" cli="" gateway="" ts="" css="" vitest="" install="" release="" firstpaint="" self="" scope="" other_model="" codegen="" ort_download="" rung_estimates="" confinement="" paths=""
+    local inputs=${1:-/dev/null} cli_inputs=${2:-/dev/null} vitest_inputs=${3:-/dev/null} drift=${4:-/dev/null} touched=${5:-/dev/null} test_inputs=${6:-/dev/null} graph=${7:-/dev/null} owners=${8:-/dev/null} p s reach shell="" app="" cli="" gateway="" ts="" css="" vitest="" install="" release="" firstpaint="" self="" scope="" codegen="" ort_download="" rung_estimates="" confinement="" paths=""
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         paths="$paths$p
@@ -884,11 +904,11 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
             scripts/harden-suites.sh | scripts/lib/harden_suites*.sh | scripts/lib/proc_tree.sh | scripts/lib/touched_specs*.sh | \
                 scripts/lib/e2e_projects.sh | scripts/lib/e2e_flaky.sh) self=1 ;;
             scripts/harden-scope.sh | scripts/lib/harden_scope_test.sh) scope=1 ;;
-            scripts/harden-other-model-review.sh | scripts/lib/other_model_review.sh | scripts/lib/harden_other_model_review_test.sh) other_model=1 ;;
-            # The engine's own sandbox wiring, and the script that runs the tests.
+            # The engine's own sandbox wiring, the confined Claude profile, and
+            # the script that runs the tests.
             crates/lucidos-core/src/core/agent_sandbox* | crates/lucidos-core/src/runtime/agent_sandbox* | \
                 crates/lucidos-engine/src/runtime/agent_sandbox* | crates/lucidos-runtime/src/runtime/python.rs | \
-                crates/lucidos-runtime/src/runtime/browser/* | \
+                crates/lucidos-runtime/src/runtime/browser/* | crates/lucidos-cli/src/claude_profile.rs | \
                 scripts/confinement-tests.sh | scripts/lib/confinement_tests_test.sh) confinement=1 ;;
         esac
         case "$p" in
@@ -918,7 +938,9 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
         # The main check runs the rest after landing (hs_main_check_covers).
         [ -n "$(hs_small_crates "$(printf '%s' "$paths" | hs_reached_crates "$inputs" "$test_inputs" "$graph" "$owners" direct)")" ] \
             && echo crates
-        echo engine-touched
+        if [ -n "$reach" ] || [ -n "$(printf '%s' "$paths" | hs_engine_filters "$test_inputs")" ]; then
+            echo engine-touched
+        fi
     else
         [ -n "$(hs_small_crates "$reach")" ] && echo crates
         [ -n "$gateway" ] && echo gateway
@@ -952,7 +974,6 @@ hs_select_full_tier_suites() { # [compile-inputs-file] [cli-inputs-file] [vitest
     [ -n "$release" ] && echo release
     [ -n "$self" ] && echo harden-suites
     [ -n "$scope" ] && echo harden-scope
-    [ -n "$other_model" ] && echo harden-other-model-review
     [ -n "$ort_download" ] && echo ort-download
     [ -n "$codegen" ] && echo codegen
     [ -n "$rung_estimates" ] && echo rung-estimates
@@ -989,6 +1010,27 @@ hs_carried_valid() { # <root> <record-file> <compile-inputs-file> <allowlist-dis
         esac
         echo "$suite $spec $sha"
     done < "$record"
+}
+
+# Record a non-e2e suite that passed, using the sentinel token `__suite__`,
+# with the run's untracked fingerprint so a follow-up full run can carry it.
+hs_record_suite_carry() { # <record-file> <suite> <commit> <untracked-at-start-file>
+    local record=$1 suite=$2 sha=$3 untracked=$4 tmp snap
+    tmp="$record.tmp"
+    mkdir -p "$(dirname "$record")" "$record.untracked"
+    { [ ! -f "$record" ] || awk -v s="$suite" '!($1 == s && $2 == "__suite__")' "$record"; } > "$tmp"
+    echo "$suite __suite__ $sha" >> "$tmp"
+    mv "$tmp" "$record"
+    cp "$untracked" "$record.untracked/$sha"
+    for snap in "$record.untracked"/*; do
+        awk -v c="${snap##*/}" '$3 == c { found = 1 } END { exit !found }' "$record" || rm -f "$snap"
+    done
+}
+
+# True when <carried-file> holds a valid whole-suite carry for <suite>.
+hs_is_suite_carried() { # <carried-file> <suite>
+    [ -s "$1" ] || return 1
+    awk -v s="$2" '$1 == s && $2 == "__suite__" { found = 1 } END { exit !found }' "$1"
 }
 
 # Record the specs a suite passed, replacing any older line for the same spec,
@@ -1266,7 +1308,6 @@ hs_suite_command() { # <suite> <early|normal> <state-dir> [checked-knowhow]
         release) hs_fixture_command scripts/lib/release_draft_test.sh scripts/lib/release_rc_gate_test.sh scripts/lib/local_channel_test.sh scripts/lib/release_channel_test.sh scripts/lib/update_channel_feed_test.sh scripts/lib/release_tree_push_test.sh scripts/lib/release_abandon_test.sh ;;
         harden-suites) hs_fixture_command scripts/lib/harden_suites_test.sh scripts/lib/touched_specs_test.sh scripts/lib/harden_suites_commands_test.sh ;;
         harden-scope) echo "bash scripts/lib/harden_scope_test.sh" ;;
-        harden-other-model-review) echo "bash scripts/lib/harden_other_model_review_test.sh" ;;
         # A suite runs while the agent polls, and any later step on the thread
         # overtakes an owner card. So it raises none: with no grant and no
         # passing run at this commit it exits 75, and the agent then runs

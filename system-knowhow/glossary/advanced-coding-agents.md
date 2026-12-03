@@ -47,11 +47,11 @@ Unset, it is `here` in a checkout that can run the main check, else `off`. Under
 ### Main repair
 The single repair that owns open main-check failures and flaky tests (ADR 0682). Its fix-thread identity stays stable across continued failures.
 
-An automatic repair starts only under the *main-check setting* `here`. It waits for two minutes without running coding-agent work, an Apply, queued work, or machine builds. Keep-alive turns and parked threads do not count. **Fix now** starts the repair immediately as owner work, under any setting. Automatic repairs use background build slots that yield to chosen work. Running repairs are never stopped.
+Under the *main-check setting* `here`, a red starts its repair at once, with no idle wait. Under `another-host` or `off` it waits, and **Fix now** starts it as owner work, under any setting. Automatic repairs use background build slots that yield to chosen work. Running repairs are never stopped.
 
 A working repair arms an *event wait* on its red. Each later failing check, each flaky finding and the closing pass then reach it while it works.
 
-The Lucidos menu shows whether the repair waits, what blocks it, or its running thread. Each new red creates one in-app notification, without push. A restart recovers a missing notice under the same identity. A later pass drops a waiting red repair. Archived or deleted repair threads stay gone; a newer failure or **Fix now** can replace them.
+The Lucidos menu shows the running repair's thread, or whether the repair waits and why. A red sends no notification: the repair thread is the signal. If the engine cannot record the start, it retries every 30 seconds. If the fix thread's latest turn failed, the repair waits for **Fix now** or a manual Continue, and the menu names why. A later pass closes the red. Archived or deleted repair threads stay gone; a newer failure or **Fix now** can replace them.
 
 ### Fix thread
 The one *coding-agent thread* a *main repair* runs in, titled "Fix main: <what failed>". Its first prompt carries the failure and its tail, the run, the range, and the changes that landed in it. It is an ordinary thread: its change goes through the *landing lane* when you press Apply.
@@ -103,7 +103,7 @@ The user-clicked **Stop** action on a working *coding-agent thread*. Like **Esc*
 
 It emits `ResponseCanceled` (the visible "Canceled" chip) and `CodingAgentIdled` (the resume anchor). *Apply*, Discard and Archive are distinct: each ends the turn with its own lifecycle event. A stopped turn proposes nothing. Its work stays on the branch as *unproposed work* with reason `turn_incomplete`, and the *Not ready* strip offers **Continue** (ADR 0400). Stopped work does not block Archive: archiving sets it aside.
 
-It routes through `interrupt_agent` (`POST /api/v1/claude-code/stop`, default `StopReason::UserStop`). A bounded fallback hard-stops only if the agent fails to honor the interrupt. Source: `crates/lucidos-agents-api/src/engine/claude_code/control.rs`, `agent_session/lifecycle.rs` (`idle_change_write`, `SessionEndAction`).
+It routes through `interrupt_agent` (`POST /api/v1/coding-agents/stop`, default `StopReason::UserStop`). A bounded fallback hard-stops only if the agent fails to honor the interrupt. Source: `crates/lucidos-agents-api/src/engine/coding_agent/control.rs`, `agent_session/lifecycle.rs` (`idle_change_write`, `SessionEndAction`).
 
 ### Change
 A *coding-agent*-proposed set of file edits shown as a pending branch in the UI. It is resolved by *Apply* or Discard, or kept for later by putting its thread on *hold*. Apply is a non-disruptive merge into main; an engine-affecting change then surfaces *New version available / Switch to new version*. Lifecycle events: `ChangeProposed`, `ChangeApplied`, `ChangeDiscarded`, `ChangeSetAside`, `ChangeBroughtBack`, `ChangeWithdrawn`. Stored as a row in the `changes` table. Internal (Lucidos-repo) coding-agent threads produce changes; *external-repo coding-agent threads* skip this flow.

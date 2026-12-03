@@ -8,6 +8,8 @@ const APPEND_IN_FLIGHT_CLASS: i32 = 0x696e_666c;
 
 const HORIZON_WAIT_TIMEOUT_MS: u64 = 10_000;
 
+pub(super) const HORIZON_MAX_SEQUENCE_SQL: &str = "SELECT COALESCE(MAX(sequence), 0) FROM events";
+
 impl EventBus {
     /// INVARIANT: Begin a transaction that appends an events row, holding its in-flight
     /// append lock until the transaction ends.
@@ -65,7 +67,7 @@ pub(super) async fn committed_event_horizon_within(
     pool: &PgPool,
     timeout_ms: u64,
 ) -> Result<i64, sqlx::Error> {
-    let horizon: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM events")
+    let horizon: i64 = sqlx::query_scalar(HORIZON_MAX_SEQUENCE_SQL)
         .fetch_one(pool)
         .await?;
     // INVARIANT: After the maximum, never before: an append holding its lock at that

@@ -153,11 +153,12 @@ pub(crate) async fn branch_moved_since_last_idle(
 ) -> bool {
     let recorded: Option<String> = sqlx::query_scalar(
         "SELECT payload->>'worktree_head_sha' FROM events \
-         WHERE thread_id = $1 AND event_type IN ('CodingAgentIdled', 'ClaudeCodeIdled') \
+         WHERE thread_id = $1 AND event_type = ANY($2) \
            AND COALESCE(payload->>'worktree_head_sha', '') <> '' \
          ORDER BY sequence DESC LIMIT 1",
     )
     .bind(thread_id)
+    .bind(ThreadEvent::CODING_AGENT_IDLED_EVENT_TYPES)
     .fetch_optional(pool)
     .await
     .unwrap_or_else(|e| {
@@ -280,7 +281,7 @@ pub async fn emit_proposal_withheld(
                 reason,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CODING_AGENT),
                 ..EventMeta::NONE
             },
         },
@@ -622,7 +623,7 @@ impl LucidosEngine {
                 description: &description,
                 files: &[],
                 requires_restart: false,
-                channel: crate::engine::thread_events::EventChannel::ClaudeCode,
+                channel: crate::engine::thread_events::EventChannel::CODING_AGENT,
                 hardened,
                 origin: None,
             })
@@ -712,7 +713,7 @@ impl LucidosEngine {
                     delivered_event_id: None,
                 },
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CODING_AGENT),
                     actor: Some(origin),
                     ..EventMeta::NONE
                 },
@@ -787,7 +788,7 @@ mod tests {
             description: "",
             files: &[],
             requires_restart: false,
-            channel: crate::engine::thread_events::EventChannel::ClaudeCode,
+            channel: crate::engine::thread_events::EventChannel::CodingAgent,
             hardened: true,
             origin: None,
         };

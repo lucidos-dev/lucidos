@@ -121,6 +121,7 @@ async fn fixture(pool: &sqlx::PgPool) -> PreparedDraftSubmission {
         wake_mode: None,
         app_id: None,
         integrated: false,
+        review: None,
         spawning_trigger_id: None,
     };
     PreparedDraftSubmission {
@@ -309,7 +310,7 @@ mod guard_tests {
                     .unwrap();
                     assert_eq!(
                         binding,
-                        ("active".into(), "claude_code".into(), Some(backend.into()))
+                        ("active".into(), "coding_agent".into(), Some(backend.into()))
                     );
                 }
                 let reply = format!("saved-{backend}-{turn}");

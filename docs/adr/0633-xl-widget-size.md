@@ -17,6 +17,8 @@ Plan: `docs/plans/2026-11-09-xl-widget-size.md`.
 
 ## Decision
 
+[ADR 0855](0855-tall-widget-size.md) adds `tall` to the size table.
+
 **`xl` is a fourth *widget size*: four cells wide and two high, 42.75 by
 20.75rem at full cell size.** It is opt-in. A widget that declares no sizes
 still takes small, medium and large, and a declared `xl` validates.
@@ -45,7 +47,7 @@ leaves a sideways drag to the browser's native pan, which reaches the scroller.
   list to `WidgetSize::ALL`.
 - A narrow host shows part of an XL box until the user scrolls it. That is the
   price of keeping the size the user chose.
-- The built-in video player declares `medium`, `large` and `xl`.
+- The built-in video player opts into `xl`.
 
 ## Alternatives considered
 

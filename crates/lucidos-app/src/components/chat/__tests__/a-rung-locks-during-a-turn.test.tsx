@@ -80,42 +80,54 @@ afterEach(() => {
   toasts.value = [];
 });
 
-const LOCKED: [string, () => void][] = [
+const OPEN_STATES: [string, () => void][] = [
   ['requesting', () => seedThread('idle', [{ text: 'Fix it', eventId: 'e1', created: '2026-01-01T00:00:00Z' }])],
   ['working', () => seedThread('running')],
   ['awaiting an answer', () => seedThread('waiting_for_user_answer')],
   ['paused', () => seedThread('paused')],
 ];
 
-async function pickHigh(): Promise<void> {
+async function pickOption(label: string): Promise<void> {
   trigger().click();
   await settle();
   Array.from(document.querySelectorAll<HTMLElement>('.control-option'))
-    .find(e => e.textContent?.includes('Opus 5.6 · high'))!.click();
+    .find(e => e.textContent?.includes(label))!.click();
   await settle();
 }
 
-const lockToasts = () => toasts.value.filter(t => t.type === 'info' && /while a turn runs/.test(t.message));
-
 describe('the rung pill on a started coding-agent thread', () => {
-  it.each(LOCKED)('opens but refuses a pick while the thread is %s', async (_state, seed) => {
+  it.each(OPEN_STATES)('saves a pending next-turn pick while the thread is %s', async (_state, seed) => {
     seed();
     render(<RungControl threadId="t1" codingAgent="claude-code" />, host);
     await settle();
     expect(trigger().getAttribute('aria-disabled')).toBe('false');
-    expect(trigger().getAttribute('data-tooltip')).toMatch(/while a turn runs/);
     expect(host.querySelector('.rung-name')!.textContent).toBe('Opus 5.6');
-    await pickHigh();
-    expect(lockToasts()).toHaveLength(1);
-    toasts.value = [];
-    document.querySelector<HTMLElement>('.rung-step:last-child')!.click();
+    expect(host.querySelector('.rung-next-turn')).toBeNull();
+
+    await pickOption('Opus 5.6 · high');
+    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', {
+      subtype: 'set_model',
+      model: 'claude-opus-5-6',
+      effort: 'high',
+    });
+    expect(host.querySelector('.rung-name')!.textContent).toBe('Opus 5.6');
+    expect(host.querySelector('.rung-effort')!.textContent).toBe('medium');
+    expect(host.querySelector('.rung-next-turn')!.textContent).toBe('*');
+    expect(toasts.value.some(t => t.type === 'success' && t.message === 'Next turn: Opus 5.6 · high')).toBe(true);
+
+    trigger().click();
     await settle();
-    expect(lockToasts()).toHaveLength(1);
-    expect(sendCodingAgentControl).not.toHaveBeenCalled();
-    expect(fetchSwitchEstimate).not.toHaveBeenCalled();
+    const summary = document.querySelector('.rung-turn-summary')!.textContent;
+    expect(summary).toContain('Running: Opus 5.6 · medium');
+    expect(summary).toContain('* Next turn: Opus 5.6 · high');
+
+    Array.from(document.querySelectorAll<HTMLElement>('.control-option'))
+      .find(e => e.textContent?.includes('Opus 5.6 · medium'))!.click();
+    await settle();
+    expect(host.querySelector('.rung-next-turn')).toBeNull();
   });
 
-  it('keeps an open list open when a turn starts, and refuses its pick', async () => {
+  it('keeps an open list open when a turn starts, and saves its pick for the next turn', async () => {
     seedThread('idle');
     render(<RungControl threadId="t1" codingAgent="claude-code" />, host);
     await settle();
@@ -127,8 +139,12 @@ describe('the rung pill on a started coding-agent thread', () => {
     Array.from(document.querySelectorAll<HTMLElement>('.control-option'))
       .find(e => e.textContent?.includes('Opus 5.6 · high'))!.click();
     await settle();
-    expect(lockToasts()).toHaveLength(1);
-    expect(sendCodingAgentControl).not.toHaveBeenCalled();
+    expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', {
+      subtype: 'set_model',
+      model: 'claude-opus-5-6',
+      effort: 'high',
+    });
+    expect(host.querySelector('.rung-next-turn')!.textContent).toBe('*');
   });
 
   it('keeps keyboard focus through a model change', async () => {
@@ -156,8 +172,9 @@ describe('the rung pill on a started coding-agent thread', () => {
 
     seedThread('idle');
     await settle();
-    await pickHigh();
+    await pickOption('Opus 5.6 · high');
     expect(sendCodingAgentControl).toHaveBeenCalledTimes(1);
     expect(sendCodingAgentControl).toHaveBeenCalledWith('t1', { subtype: 'set_model', model: 'claude-opus-5-6', effort: 'high' });
+    expect(host.querySelector('.rung-next-turn')).toBeNull();
   });
 });

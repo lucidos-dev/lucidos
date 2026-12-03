@@ -59,8 +59,8 @@
 #      at or under max(HOST_MEMORY_COLLAPSE_ABS_GB, a share of RAM), 2.40 GB
 #      here. That is the freeze, which read 0.04 GB free. An idle host cannot
 #      reach it: the lowest idle reading on record is 8.79 GB.
-#   2. SWAP, immediately. Critical with any swap in use. The existing swap is
-#      enough to corroborate critical pressure without a sustain window.
+#   2. SWAP GROWTH, immediately. Growth over the run-start baseline corroborates
+#      critical pressure without a sustain window.
 #   3. SUSTAIN, otherwise. Critical still standing at the boundary, re-sampled
 #      HOST_MEMORY_CRITICAL_CONFIRM_SAMPLES times at
 #      HOST_MEMORY_CRITICAL_CONFIRM_SECS intervals, with EVERY sample critical.
@@ -113,13 +113,10 @@
 # scarcity. The run is not holding it either: over one nightly the summed
 # phys_footprint of every process the run owns went 7.41 GB to 7.99 GB.
 #
-# WHAT CORROBORATES: the kernel at warn or worse, or ANY swap in use. Both
-# measure the host rather than the pool. Any swap can corroborate sustained
-# low headroom. Pressure counts at the boundary instant or in two samples,
-# which is the sustain shape the floor already has. WARN ALONE IS STILL NEVER A STOP. What is new is the
-# conjunction, and sustained sub-floor headroom under warn is far rarer than
-# either half. When neither signal can be READ, the floor fails open and the
-# boundary line says the corroboration was unavailable.
+# WHAT CORROBORATES: the kernel at warn or worse, or swap growth over the
+# run-start baseline. Without a readable baseline, swap corroborates nothing.
+# Pressure counts at the boundary or in two samples. Warn alone is not a stop.
+# Without corroboration the floor records the reading and lets the run continue.
 #
 # STAYS BELOW, NOT DIPS BELOW (ADR 0176). The floor folds available with MIN,
 # and the minimum of a noisy series falls as the window grows. So the boundary
@@ -128,7 +125,7 @@
 # critical-pressure stop needs: under it at the boundary instant, or under it in
 # at least two samples of the window. A stop needs sustain AND corroboration.
 #
-# SWAP FOLDS WITH MAX for growth and for the existing corroboration rules.
+# SWAP FOLDS WITH MAX to compare peak usage against the run-start baseline.
 # The high-swap pressure arm uses the peak swap among samples that also read
 # warn or worse, so pressure and high swap must be observed together.
 #
@@ -158,10 +155,9 @@
 # the PCT share of RAM): 9.6 GB on a 48 GB host, 8 GB on a 16 GB one. The
 # collapse level is the same shape one order down: 2.40 GB on a 48 GB host,
 # 2 GB on a 16 GB one. The 8 GB minimum matches the pre-flight gate's
-# AVAILABLE_MIN_GB, and the gate carries the same corroboration rule, the same
-# collapse level and the same confirm window, so the two never disagree. An
-# explicit LUCIDOS_E2E_COMPRESSOR_MAX_GB replaces its share, because an operator
-# naming a number means that number.
+# AVAILABLE_MIN_GB. The build and pre-flight gates share the collapse level
+# and confirm window but have no swap baseline. An explicit
+# LUCIDOS_E2E_COMPRESSOR_MAX_GB replaces the compressor's RAM share.
 #
 # Test seams, honored before any real host read:
 #   HOST_COMPRESSOR_GB_OVERRIDE
@@ -625,6 +621,14 @@ _host_mem_critical_persists() {
 # bash arithmetic, which is integer only.
 _host_mem_over() {
     awk -v a="$1" -v b="$2" 'BEGIN { exit (a + 0 > b + 0) ? 0 : 1 }'
+}
+
+# Print corroboration only when swap grew over a readable run-start baseline.
+_host_mem_swap_corroboration() {
+    local swap="$1" baseline="$HOST_MEMORY_SWAP_BASELINE_GB"
+    if _host_mem_is_number "$baseline" && _host_mem_is_number "$swap" && _host_mem_over "$swap" "$baseline"; then
+        printf 'swap growth from %s GB to %s GB' "$baseline" "$swap"
+    fi
 }
 
 # Print the reason for a standalone swap stop. $2 is the highest swap read
@@ -1375,11 +1379,13 @@ EOF
     # memory third, because it is the headroom a freeze exhausts. The runaway backstop last,
     # and it is not a danger reading.
 
+    swap_distress="$(_host_mem_swap_distress "$swap" "$pressured_swap" "$swap_max")"
+
     # CRITICAL NEEDS A SECOND FACT BEFORE IT IS BELIEVED, and the header carries
     # the evidence: an idle host read critical in six of ten samples while
     # available memory was flat at 11 GB and swap was zero. Three arms, cheapest
     # first, so a host in real trouble never waits out a window it does not need.
-    local crit_now="" collapse confirm=""
+    local crit_now="" collapse confirm="" swap_growth
     if [ -n "$level_now" ] && [ "$level_now" = "$HOST_MEMORY_PRESSURE_CRITICAL" ]; then
         crit_now=1
     fi
@@ -1403,53 +1409,52 @@ EOF
             echo "[e2e-mem] not wait. The run must stop at this boundary."
             return 1
         fi
-        # 2. Any swap corroborates critical pressure without a sustain rule.
-        if [ -n "$swap" ] && _host_mem_over "$swap" 0; then
+        # 2. Swap growth corroborates critical pressure without a sustain rule.
+        swap_growth="$(_host_mem_swap_corroboration "$swap")"
+        if [ -n "$swap_growth" ]; then
             HOST_MEMORY_STOP_COMPRESSOR_GB="$gb"
-            MEMORY_STOP_DETAIL="At $where the kernel reported CRITICAL memory pressure with $swap GB of swap in use. Two instruments agreed the host was in trouble."
+            MEMORY_STOP_DETAIL="At $where the kernel reported CRITICAL memory pressure with $swap_growth."
             echo ""
-            echo "[e2e-mem] STOP: the kernel reports CRITICAL memory pressure and $swap GB of"
-            echo "[e2e-mem] swap is in use."
-            echo "[e2e-mem] This is CORROBORATED CRITICAL PRESSURE. Swap in use corroborates"
-            echo "[e2e-mem] critical pressure without a sustain window. The run must stop at this boundary."
+            echo "[e2e-mem] STOP: the kernel reports CRITICAL memory pressure with $swap_growth."
+            echo "[e2e-mem] This is CORROBORATED CRITICAL PRESSURE. The run stops without a sustain window."
             return 1
         fi
-        # 3. Nothing corroborates, so the level itself has to hold. Only a
-        # critical STANDING at the boundary is worth confirming: one that cleared
-        # during the chunk leaves nothing live to re-sample.
-        if [ -n "$crit_now" ]; then
-            # The confirm's answer is its EXIT STATUS, and its line is the
-            # evidence both branches print. So the status is captured first and
-            # the line parsed once, rather than in each branch.
-            local c_taken c_of c_span c_word held=""
-            if confirm="$(_host_mem_critical_persists)"; then
-                held=1
-            fi
-            read -r c_taken c_of c_span c_word <<EOF
+        # 3. Nothing corroborates, so the level itself has to hold. Skip the
+        # sustain wait when standalone swap distress already stops the run.
+        if [ -z "$swap_distress" ]; then
+            if [ -n "$crit_now" ]; then
+                # The confirm's answer is its EXIT STATUS, and its line is the
+                # evidence both branches print. So the status is captured first and
+                # the line parsed once, rather than in each branch.
+                local c_taken c_of c_span c_word held=""
+                if confirm="$(_host_mem_critical_persists)"; then
+                    held=1
+                fi
+                read -r c_taken c_of c_span c_word <<EOF
 $confirm
 EOF
-            if [ -n "$held" ]; then
-                HOST_MEMORY_STOP_COMPRESSOR_GB="$gb"
-                MEMORY_STOP_DETAIL="At $where the kernel reported CRITICAL memory pressure and held it through all $c_of confirm samples over ${c_span}s, with available ${avail:-?} GB and swap ${swap:-?} GB."
-                echo ""
-                echo "[e2e-mem] STOP: the kernel reports CRITICAL memory pressure, and it HELD."
-                echo "[e2e-mem] This is the KERNEL'S OWN VERDICT, not a proxy, and it was"
-                echo "[e2e-mem] re-sampled before it was believed: $c_taken of $c_of samples over"
-                echo "[e2e-mem] ${c_span}s all read critical. A single reading oscillates on this"
-                echo "[e2e-mem] host while memory is flat, so only a sustained one is evidence."
-                echo "[e2e-mem] The run must stop at this boundary."
-                return 1
+                if [ -n "$held" ]; then
+                    HOST_MEMORY_STOP_COMPRESSOR_GB="$gb"
+                    MEMORY_STOP_DETAIL="At $where the kernel reported CRITICAL memory pressure and held it through all $c_of confirm samples over ${c_span}s, with available ${avail:-?} GB and swap ${swap:-?} GB."
+                    echo ""
+                    echo "[e2e-mem] STOP: the kernel reports CRITICAL memory pressure, and it HELD."
+                    echo "[e2e-mem] This is the KERNEL'S OWN VERDICT, not a proxy, and it was"
+                    echo "[e2e-mem] re-sampled before it was believed: $c_taken of $c_of samples over"
+                    echo "[e2e-mem] ${c_span}s all read critical. A single reading oscillates on this"
+                    echo "[e2e-mem] host while memory is flat, so only a sustained one is evidence."
+                    echo "[e2e-mem] The run must stop at this boundary."
+                    return 1
+                fi
+                echo "[e2e-mem] note: the kernel read CRITICAL at this boundary and did not hold it. Sample $c_taken of $c_of, ${c_span}s in, read $c_word."
+                echo "[e2e-mem] Recorded, not a stop: an instantaneous critical reading is a transient edge notification on this host, seen in 6 of 10 samples of an idle machine. Available ${avail:-?} GB, swap ${swap:-?} GB."
+                echo "[e2e-mem] A stop needs critical to persist through the whole window, or available at or under ${collapse:-no} GB, or swap growth over the run-start baseline."
+            else
+                echo "[e2e-mem] note: the kernel read CRITICAL in ${crit_seen:-0} of ${samples:-1} samples during the chunk, and read $(_host_mem_pressure_word "$level_now") at the boundary itself."
+                echo "[e2e-mem] Recorded, not a stop: the excursion had cleared by the boundary, so there was nothing left to confirm. Available ${avail:-?} GB, swap ${swap:-?} GB."
             fi
-            echo "[e2e-mem] note: the kernel read CRITICAL at this boundary and did not hold it. Sample $c_taken of $c_of, ${c_span}s in, read $c_word."
-            echo "[e2e-mem] Recorded, not a stop: an instantaneous critical reading is a transient edge notification on this host, seen in 6 of 10 samples of an idle machine. Available ${avail:-?} GB, swap ${swap:-?} GB."
-            echo "[e2e-mem] A stop needs critical to persist through the whole window, or available at or under ${collapse:-no} GB, or swap in use."
-        else
-            echo "[e2e-mem] note: the kernel read CRITICAL in ${crit_seen:-0} of ${samples:-1} samples during the chunk, and read $(_host_mem_pressure_word "$level_now") at the boundary itself."
-            echo "[e2e-mem] Recorded, not a stop: the excursion had cleared by the boundary, so there was nothing left to confirm. Available ${avail:-?} GB, swap ${swap:-?} GB."
         fi
     fi
 
-    swap_distress="$(_host_mem_swap_distress "$swap" "$pressured_swap" "$swap_max")"
     if [ -n "$swap_distress" ]; then
         HOST_MEMORY_STOP_COMPRESSOR_GB="$gb"
         MEMORY_STOP_DETAIL="At $where, $swap_distress. That is measured distress."
@@ -1489,10 +1494,7 @@ EOF
             [ "${under_seen:-0}" -ge 2 ]; then
             sustained=1
         fi
-        # Any swap can corroborate sustained low headroom.
-        if [ -n "$swap" ] && _host_mem_over "$swap" 0; then
-            corroborated_by="$swap GB of swap in use"
-        fi
+        corroborated_by="$(_host_mem_swap_corroboration "$swap")"
         if _host_mem_pressure_is_warn_or_worse "$level_now"; then
             corroborated_by="${corroborated_by:+$corroborated_by and }the kernel at $(_host_mem_pressure_word "$level_now") pressure"
         elif [ "${warn_seen:-0}" -ge 2 ]; then
@@ -1516,7 +1518,7 @@ EOF
         fi
         if [ -z "$corroborated_by" ]; then
             echo "[e2e-mem] Recorded, not a stop: it is uncorroborated. Pressure $(_host_mem_pressure_word "$level_now") at the boundary, warn or worse in ${warn_seen:-0} of ${samples:-1} samples, swap $swap_word."
-            echo "[e2e-mem] A low available reading on its own measures the idle compressed-page pool, which an idle host also produces. The floor needs the kernel at warn or worse, or swap in use."
+            echo "[e2e-mem] A low available reading on its own measures the idle compressed-page pool, which an idle host also produces. The floor needs the kernel at warn or worse, or swap growth over the run-start baseline."
         fi
     fi
 
@@ -1551,8 +1553,8 @@ report_host_memory_start() {
 
     echo "[e2e-mem] browser phase start: pressure $(_host_mem_pressure_word "$level"), compressor ${gb:-?} GB, available ${avail:-?} GB, swap ${swap:-?} GB"
     echo "[e2e-mem] stops at: kernel pressure critical (the freeze signature), swap growth over $swap_max GB or swap over $swap_max GB under warn or worse pressure (distress), available under ${floor:-no} GB WITH a corroborating signal (corroborated scarcity), or compressor over ${ceiling:-no} GB (runaway backstop)."
-    echo "[e2e-mem] Critical pressure stops the run when it PERSISTS through $c_of re-samples ${c_secs}s apart, or with available at or under ${collapse:-no} GB, or with any swap in use. One critical reading on its own is recorded and never stops the run: it oscillates here while memory is flat."
-    echo "[e2e-mem] The corroborating signals are the kernel at warn or worse, or any swap in use. Available under the floor on its own is recorded and never stops the run."
+    echo "[e2e-mem] Critical pressure stops the run when it PERSISTS through $c_of re-samples ${c_secs}s apart, or with available at or under ${collapse:-no} GB, or with swap growth over the run-start baseline. One critical reading on its own is recorded and never stops the run: it oscillates here while memory is flat."
+    echo "[e2e-mem] The corroborating signals are the kernel at warn or worse, or swap growth over the run-start baseline. Available under the floor on its own is recorded and never stops the run."
     echo "[e2e-mem] The compressor has no survivability cap: it measures squeezed idle pages host-wide, not what this run holds."
 }
 
@@ -1622,25 +1624,24 @@ _host_mem_wait_cap() {
 # for GO. On NO-GO it returns 1 and prints one reason per line.
 #
 # The rule is the pre-flight gate's, arm for arm, and host_memory_guard_test.sh
-# replays the same readings through both. Critical refuses on collapse, swap, or
-# a level that holds through the confirm window. Available under the line
-# refuses only when warn or worse, or any swap, agrees. The compressor refuses
+# replays the same readings through both. Critical refuses on collapse or when
+# it holds through the confirm window. Warn or worse corroborates low available
+# memory. There is no swap baseline for this verdict. The compressor refuses
 # only past the runaway backstop. Warn alone never refuses.
 #
 # A host that cannot be read is GO, the posture of every reader in this file.
 host_memory_gate_verdict() {
-    local line="$1" level avail swap gb collapse ceiling reasons="" corroboration=""
+    local line="$1" level avail gb collapse ceiling reasons=""
     # Strict callers can supply a validated boundary reading. Confirmation
     # still samples the live reader; existing callers retain their policy.
     if [ "$#" -ge 2 ]; then level=$2; else level="$(_host_mem_read_pressure_level)"; fi
     avail="$(_host_mem_read_available_gb)"
-    swap="$(_host_mem_read_swap_used_gb)"
     gb="$(_host_mem_read_compressor_gb)"
     if [ "$avail" = "0.00" ] && [ "$(_host_mem_os)" = Linux ]; then
         printf '%s\n' "available Linux memory is $avail GB"
         return 1
     fi
-    if [ -z "$level$avail$swap$gb" ]; then
+    if [ -z "$level$avail$gb" ]; then
         return 0
     fi
     collapse="$(_host_mem_collapse_level_gb)"
@@ -1649,8 +1650,6 @@ host_memory_gate_verdict() {
     if [ "$level" = "$HOST_MEMORY_PRESSURE_CRITICAL" ]; then
         if [ -n "$avail" ] && [ -n "$collapse" ] && ! _host_mem_over "$avail" "$collapse"; then
             reasons="critical memory pressure with available $avail GB, at or under the $collapse GB collapse level: the freeze signature"
-        elif [ -n "$swap" ] && _host_mem_over "$swap" 0; then
-            reasons="critical memory pressure with $swap GB of swap in use"
         else
             local confirm c_taken c_of c_span c_word
             if confirm="$(_host_mem_critical_persists)"; then
@@ -1662,17 +1661,10 @@ EOF2
         fi
     fi
 
-    if [ -n "$avail" ] && [ -n "$line" ] && _host_mem_over "$line" "$avail"; then
-        if _host_mem_pressure_is_warn_or_worse "$level"; then
-            corroboration="the kernel at $(_host_mem_pressure_word "$level") pressure"
-        fi
-        if [ -n "$swap" ] && _host_mem_over "$swap" 0; then
-            corroboration="${corroboration:+$corroboration and }$swap GB of swap in use"
-        fi
-        if [ -n "$corroboration" ]; then
-            reasons="${reasons:+$reasons
-}available $avail GB under $line GB, corroborated by $corroboration"
-        fi
+    if [ -n "$avail" ] && [ -n "$line" ] && _host_mem_pressure_is_warn_or_worse "$level" &&
+        _host_mem_over "$line" "$avail"; then
+        reasons="${reasons:+$reasons
+}available $avail GB under $line GB, corroborated by the kernel at $(_host_mem_pressure_word "$level") pressure"
     fi
 
     if [ -n "$gb" ] && [ -n "$ceiling" ] && _host_mem_over "$gb" "$ceiling"; then
@@ -1860,15 +1852,30 @@ _host_mem_recovery_deadline() {
 # One recovery reading. Returns 0 when it passes all three tests, else prints
 # why not, one reason per line.
 _host_mem_recovery_reading() {
-    local reasons="" jetsam load ncpu cap level swap pressured_swap="" swap_distress
+    local reasons="" jetsam load ncpu cap level avail floor swap pressured_swap="" swap_growth swap_distress
     level="$(_host_mem_read_pressure_level)"
-    reasons="$(host_memory_gate_verdict "$(_host_mem_available_floor_gb)" "$level")"
+    avail="$(_host_mem_read_available_gb)"
+    floor="$(_host_mem_available_floor_gb)"
     swap="$(_host_mem_read_swap_used_gb)"
+    swap_growth="$(_host_mem_swap_corroboration "$swap")"
     if _host_mem_pressure_is_warn_or_worse "$level"; then
         pressured_swap="$swap"
     fi
     swap_distress="$(_host_mem_swap_distress "$swap" "$pressured_swap" "$(_host_mem_swap_ceiling_gb)")"
-    if [ -n "$swap_distress" ]; then
+    if [ "$level" = "$HOST_MEMORY_PRESSURE_CRITICAL" ] && [ -n "$swap_growth" ]; then
+        reasons="critical memory pressure with $swap_growth"
+    elif [ "$level" = "$HOST_MEMORY_PRESSURE_CRITICAL" ] && [ -n "$swap_distress" ]; then
+        reasons="$swap_distress"
+    else
+        reasons="$(host_memory_gate_verdict "$floor" "$level")"
+    fi
+    if [ -n "$avail" ] && [ -n "$floor" ] && [ -n "$swap_growth" ] &&
+        ! _host_mem_pressure_is_warn_or_worse "$level" &&
+        _host_mem_over "$floor" "$avail"; then
+        reasons="${reasons:+$reasons
+}available $avail GB under $floor GB, corroborated by $swap_growth"
+    fi
+    if [ -n "$swap_distress" ] && [ "$reasons" != "$swap_distress" ]; then
         reasons="${reasons:+$reasons
 }$swap_distress"
     fi

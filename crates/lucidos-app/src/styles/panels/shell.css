@@ -126,6 +126,13 @@
     margin-top: calc((1em * var(--banner-line-height) - var(--connection-banner-dot)) / 2);
 }
 
+.connection-banner .mini-spinner {
+    --spinner-size: var(--connection-banner-spinner);
+    --spinner-color: var(--accent-yellow);
+    align-self: flex-start;
+    margin-top: calc((1em * var(--banner-line-height) - var(--connection-banner-spinner)) / 2);
+}
+
 .connection-banner .action-btn {
     display: inline-flex;
     align-items: center;

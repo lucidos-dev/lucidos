@@ -26,7 +26,7 @@ import { askSideQuestion, routeSideQuestion, sideQuestionModeOn } from '../../st
 import { ComposeDestinationRow } from './ComposeDestinationRow';
 import { pickAnswer } from './QuestionCard';
 import { followAnsweredQuestion, followCanceledTurn, followSentMessage, followSideQuestion } from './scrollState';
-import { CaptureIcon, CheckIcon, ImageIcon, CameraIcon, FileIcon, CloseIcon, ClearIcon, GlobeIcon, SendArrowIcon, StopIcon, WarningIcon } from '../shared/icons';
+import { CaptureIcon, CheckIcon, ImageIcon, CameraIcon, FileIcon, CloseIcon, ClearIcon, GlobeIcon, SendArrowIcon, SideQuestionIcon, StopIcon, WarningIcon } from '../shared/icons';
 import { BlobImage } from '../shared/BlobImage';
 import { closeControlMenus, codingAgentCommandsReady, codingAgentMenuOpenRequest, rungFoldOpenRequest } from './controlMenuRequests';
 import {
@@ -1178,6 +1178,7 @@ export function PromptInput() {
       <div key="side-question-mode-slot" class="side-question-mode-slot">
         <Disclosure key="side-question-mode" open={sideQuestionMode}>
           <div class="side-question-mode-pill" data-role="side-question-mode">
+            <span class="side-question-mode-icon" aria-hidden="true"><SideQuestionIcon /></span>
             <span>Side question</span>
             <button
               type="button"

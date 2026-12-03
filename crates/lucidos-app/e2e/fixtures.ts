@@ -80,6 +80,8 @@ async function preflightWebKitContext(context: BrowserContext, baseURL: string |
 
 const coverageRecorders = new WeakMap<BrowserContext, CoverageRecorder>();
 
+export const KEEP_WINDOW_ONCE_KEY = 'lucidos-e2e-keep-window-once';
+
 export const test = base.extend({
   request: async ({ baseURL }, use) => {
     const ctx = await newIdentifiedContext({ baseURL });
@@ -138,15 +140,19 @@ export const test = base.extend({
     }
   },
   page: async ({ page, context }, use) => {
-    await page.addInitScript((idKey: string) => {
+    await page.addInitScript(([idKey, keepKey]: string[]) => {
       if (window.parent !== window) return;
       try {
+        if (sessionStorage.getItem(keepKey) !== null) {
+          sessionStorage.removeItem(keepKey);
+          return;
+        }
         for (let i = sessionStorage.length - 1; i >= 0; i--) {
           const key = sessionStorage.key(i);
           if (key?.endsWith(idKey)) sessionStorage.removeItem(key);
         }
       } catch {  }
-    }, TAB_WINDOW_ID_KEY);
+    }, [TAB_WINDOW_ID_KEY, KEEP_WINDOW_ONCE_KEY]);
     await coverageRecorders.get(context)?.started(page);
     await use(page);
   },

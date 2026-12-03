@@ -17,6 +17,8 @@ mod cc_stop_reminder;
 mod changes;
 mod chatgpt_plan;
 mod claude_gateway;
+#[cfg(target_os = "linux")]
+mod claude_profile;
 mod coding_agent_diff_hook;
 mod confinement_tests;
 mod credentials;
@@ -33,6 +35,7 @@ mod gateway;
 mod gateway_request;
 mod github_copilot;
 mod intelligence_ladder;
+mod review;
 mod routing;
 mod workspaces;
 mod generated {
@@ -158,6 +161,13 @@ enum Command {
     BackgroundTask {
         #[command(subcommand)]
         action: BackgroundTaskCmd,
+    },
+    /// Spawn read-only review sub-threads across installed coding-agent families
+    /// on a detached git snapshot at frozen `HEAD`, waking this thread once all
+    /// spawned reviewers settle.
+    Review {
+        #[command(subcommand)]
+        action: ReviewCmd,
     },
     /// Run the confinement tests, the tests that apply the real agent
     /// sandbox, outside this session's sandbox. A seatbelt never nests on
@@ -625,6 +635,12 @@ enum Command {
     /// code to enter on the gateway's page.
     #[command(name = "claude-gateway")]
     ClaudeGateway(ClaudeGatewayCliArgs),
+    /// Move the Linux default Claude Code profile so OAuth renewal can create its locks.
+    ///
+    /// Run on the engine host as its user, with Claude Code stopped. The
+    /// command preserves ~/.claude as the profile path and moves its contents
+    /// together into ~/.claude-state/profile.
+    MigrateClaudeProfile,
     /// Sign Lucidos in with ChatGPT, sign it out, or show where it stands.
     ///
     /// The ChatGPT plan provider runs GPT models on the user's ChatGPT
@@ -1402,6 +1418,45 @@ enum ConfinementTestsCmd {
 }
 
 #[derive(Subcommand)]
+enum ReviewCmd {
+    /// Fan out parallel read-only review sub-threads across installed and
+    /// servable coding-agent families (`claude-code`, `codex`, `pi`) with
+    /// `wake-when-all-done`.
+    Spawn {
+        /// Base git ref or commit SHA for the review diff (`<base>...<head>`).
+        #[arg(long)]
+        base: String,
+        /// Head git ref or commit SHA for the review diff (default: `HEAD`).
+        #[arg(long, default_value = "HEAD")]
+        head: String,
+        /// Optional registered repository id or name. Defaults to the parent
+        /// thread's repository.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Custom review prompt text. Conflicts with `--prompt-file`.
+        #[arg(long, conflicts_with = "prompt_file")]
+        prompt: Option<String>,
+        /// Path to a file containing the custom review prompt.
+        #[arg(long = "prompt-file", conflicts_with = "prompt")]
+        prompt_file: Option<std::path::PathBuf>,
+        /// Optional subset of coding-agent families (`claude-code`, `codex`, `pi`).
+        #[arg(long)]
+        families: Vec<String>,
+        /// Review scope: `full` (Round 1 tiered review) or `delta` (Round 2+
+        /// reassessment pass over a fix delta).
+        #[arg(long, default_value = "full")]
+        scope: String,
+        /// Optional upward-only review tier override (`light`, `standard`, `deep`).
+        /// The engine computes a deterministic diff floor and only escalates upward.
+        #[arg(long)]
+        tier: Option<String>,
+        /// Explicit review round ceiling for this hardening cycle (default: 2).
+        #[arg(long = "max-rounds")]
+        max_rounds: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
 enum BackgroundTaskCmd {
     /// Start a background task. Without `--poll`, end your turn: the thread
     /// re-opens when it finishes, with its exit status and the tail of its
@@ -1536,6 +1591,10 @@ pub(crate) struct BuildSlotArgs {
     /// spans them.
     #[arg(long = "set-capacity", value_name = "N")]
     pub(crate) set_capacity: Option<usize>,
+    /// Remove the persisted capacity override file so the host reverts to
+    /// RAM-derived capacity.
+    #[arg(long = "reset-capacity", conflicts_with = "set_capacity")]
+    pub(crate) reset_capacity: bool,
     /// Give up after this many seconds instead of waiting indefinitely, exiting
     /// 75. Omit it to wait: a second build is wanted, just not concurrently.
     #[arg(long = "max-wait", value_name = "SECONDS")]
@@ -1545,7 +1604,7 @@ pub(crate) struct BuildSlotArgs {
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) label: Option<String>,
     /// Hold a slot for the calling shell.
-    #[arg(long, hide = true, conflicts_with_all = ["command", "status", "set_capacity"])]
+    #[arg(long, hide = true, conflicts_with_all = ["command", "status", "set_capacity", "reset_capacity"])]
     pub(crate) lease: bool,
     /// The command to run, after `--`.
     #[arg(
@@ -2693,6 +2752,15 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             }
             Ok(0)
         }
+        Command::MigrateClaudeProfile => {
+            #[cfg(target_os = "linux")]
+            {
+                claude_profile::migrate()?;
+                Ok(0)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Err("Claude Code profile migration is only available on Linux".into())
+        }
         Command::ClaudeGateway(args) => {
             let ws = resolve_from_env()?;
             match args.action {
@@ -2835,6 +2903,7 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
             status: args.status,
             lease: args.lease,
             set_capacity: args.set_capacity,
+            reset_capacity: args.reset_capacity,
             max_wait_secs: args.max_wait,
             label: args.label,
             command: args.command,
@@ -2865,6 +2934,36 @@ fn run(cli: Cli) -> Result<u8, workspace::BoxError> {
                 trigger.as_deref().map(|id| (id, folder, program)),
                 &reason,
             )?;
+            Ok(0)
+        }
+        Command::Review { action } => {
+            let ws = resolve_from_env()?;
+            match action {
+                ReviewCmd::Spawn {
+                    base,
+                    head,
+                    repo,
+                    prompt,
+                    prompt_file,
+                    families,
+                    scope,
+                    tier,
+                    max_rounds,
+                } => review::cmd_spawn(
+                    &ws,
+                    review::SpawnOptions {
+                        base: &base,
+                        head: &head,
+                        repo: repo.as_deref(),
+                        prompt: prompt.as_deref(),
+                        prompt_file: prompt_file.as_deref(),
+                        families: &families,
+                        scope: &scope,
+                        tier: tier.as_deref(),
+                        max_rounds,
+                    },
+                )?,
+            }
             Ok(0)
         }
         Command::BackgroundTask { action } => {

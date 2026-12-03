@@ -1,7 +1,8 @@
-# 0542: A coding-agent thread's model and effort lock while a turn runs; a pick between turns is recorded at once
+# 0542: Coding-agent threads save rung picks for the next turn and keep the running rung visible
 
 - **Status**: Accepted
 - **Date**: 2026-10-21
+- **Amended**: 2026-12-03
 
 ## Context
 
@@ -22,15 +23,30 @@ model.
 
 ## Decision
 
-A turn runs while it starts, works, or waits on a question. While it runs, the
-engine refuses a model or effort pick with 409 and `reason: "turn-running"`,
-and the picker refuses it too. The picker stays live with the current model
-and a tooltip explaining the lock. Its list still opens, so the user can see
-the rungs, and a pick or step there answers with the lock's reason. Between turns,
-a pick is recorded at once as
-`CodingAgentSettingsChanged` with the user's actor, and the next spawn reads
-it. A coding-agent `MessageReceived` carries the model and effort its turn
-runs on.
+A coding-agent rung pick is saved immediately through
+`POST /api/v1/coding-agent/control`, including while a turn runs. It applies to
+the next turn. The running turn keeps its model, effort, and subprocess.
+
+This amends the original mid-turn refusal policy to match ADR 0544. Users can
+pick during work without waiting for the turn to end.
+
+- **Picks are durable.** `CodingAgentSettingsChanged` with `request_event_id: None`
+  and the user's actor records the pick. A later pick replaces earlier picks.
+- **Applied settings stay distinct.** Turn startup and `Init` stamps carry
+  `request_event_id: Some(origin_id)`. Cache keep-alive, side questions, switch
+  estimates, and "Answered by" read the applied pair, never a pending pick.
+- **The start gate orders startup and picks.** `TurnStartGate` serializes turn
+  startup resolution and initial applied stamping against `record_rung_pick`.
+- **Queued follow-ups respect pending picks.** When a pending pick differs from
+  the live session, `InputGate` leaves unforwarded queued follow-ups for the
+  next session and exits the subprocess at idle.
+- **The pill stays truthful.** `GET /api/v1/coding-agent/commands` returns the
+  running pair plus `pending_model` and `pending_reasoning_effort` while a turn
+  is open. The pill keeps the running rung with `*`, and the popover shows
+  `Running` and `* Next turn`. Once idle, the saved pair becomes the face.
+- **Live mid-turn switching stays gone.** `ControlRequest` carries no live
+  `set_model` or effort restart. A coding-agent `MessageReceived` carries the
+  model and effort its turn runs on.
 
 ## Rationale
 
@@ -50,9 +66,10 @@ Statelessness).
   gone. `ControlRequest` carries only `Interrupt`.
 - Persisted events from before still name `CancelCause::EffortRestart` and the
   `effort_restart` continuation reason. Both still deserialise and render.
-- The warm-cache dialog (hand off, keep, or switch) still runs before a pick
-  between turns.
-- A user who wants a new rung mid-turn stops the turn, or waits for it.
+- The warm-cache dialog (hand off, keep, or switch) still runs before a pick.
+  While a turn runs, the handoff option is hidden.
+- A user who wants a new rung mid-turn picks it for the next turn, or stops the
+  turn to start on it immediately.
 
 ## Alternatives considered
 

@@ -11,6 +11,7 @@ use std::collections::HashSet;
 /// shape as the Codex side's `TurnTracker` / `AppServerTracker`.
 #[derive(Debug, Default)]
 pub struct CcStreamState {
+    read_only_review: bool,
     billing_account: Option<crate::runtime::billing_provider::BillingAttribution>,
     billing_default_endpoint: bool,
     usage_reported_message_ids: HashSet<String>,
@@ -72,6 +73,13 @@ impl OpenCall {
 }
 
 impl CcStreamState {
+    pub(crate) fn for_session(read_only_review: bool) -> Self {
+        Self {
+            read_only_review,
+            ..Self::default()
+        }
+    }
+
     fn thinking_is_a_note(&self, model: Option<&str>) -> bool {
         self.notes_proven && is_always_thinking(model)
     }
@@ -548,11 +556,7 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
             events
         }
         "result" => {
-            let text = val
-                .get("result")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let plain_text = val.get("result").and_then(|v| v.as_str()).unwrap_or("");
             let duration = val.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
             let is_error = val
                 .get("is_error")
@@ -605,9 +609,10 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
                 joined.or_else(|| {
                     let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
                     if subtype.is_empty() || subtype == "success" {
-                        text.trim_start()
+                        plain_text
+                            .trim_start()
                             .starts_with("API Error")
-                            .then(|| text.trim().to_string())
+                            .then(|| plain_text.trim().to_string())
                     } else {
                         Some(subtype.to_string())
                     }
@@ -616,6 +621,13 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
                 None
             }
             .or_else(|| state.turn_ending_api_error.take());
+            let structured_output = if state.read_only_review && !is_error && error.is_none() {
+                val.get("structured_output")
+                    .filter(|value| !value.is_null())
+            } else {
+                None
+            };
+            let text = structured_output.map_or_else(|| plain_text.to_owned(), ToString::to_string);
             let mut events: Vec<AgentEvent> = state.close_open_call().into_iter().collect();
             events.extend(state.release_held_usage());
             state.end_turn();
@@ -731,15 +743,13 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
             let request_id = response["request_id"].as_str();
             if request_id == Some(BILLING_INITIALIZE_REQUEST_ID) {
                 state.billing_account = Some(if response["subtype"].as_str() == Some("success") {
-                    crate::runtime::billing_provider::BillingAttribution::claude_initialize(
-                        &response["response"],
-                    )
+                    crate::billing::claude_initialize(&response["response"])
                 } else {
                     crate::runtime::billing_provider::BillingAttribution::default()
                 });
             } else if request_id == Some(BILLING_STATUS_REQUEST_ID) {
                 state.billing_default_endpoint = response["subtype"].as_str() == Some("success")
-                    && crate::runtime::billing_provider::BillingAttribution::claude_default_endpoint(&response["response"]);
+                    && crate::billing::claude_default_endpoint(&response["response"]);
             } else {
                 return Vec::new();
             }
@@ -747,7 +757,10 @@ pub fn parse_line(state: &mut CcStreamState, line: &str) -> Vec<AgentEvent> {
                 .billing_account
                 .clone()
                 .map(|account| AgentEvent::BillingObserved {
-                    attribution: account.claude_endpoint_checked(state.billing_default_endpoint),
+                    attribution: crate::billing::claude_endpoint_checked(
+                        account,
+                        state.billing_default_endpoint,
+                    ),
                 })
                 .into_iter()
                 .collect()

@@ -354,3 +354,31 @@ async fn a_horizon_read_gives_up_on_stuck_appends_within_one_deadline() {
     pool.close().await;
     teardown_test_db(&db_name).await;
 }
+
+#[tokio::test]
+async fn the_horizon_read_uses_an_index_instead_of_scanning_events() {
+    let (pool, db_name) = setup_test_db().await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let explain = format!(
+        "EXPLAIN {}",
+        super::super::append_horizon::HORIZON_MAX_SEQUENCE_SQL
+    );
+    let plan: Vec<String> = sqlx::query_scalar(&explain)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    let joined = plan.join("\n");
+    assert!(
+        joined.contains("Limit") && !joined.contains("Seq Scan on events"),
+        "expected a single-row index lookup (Limit) for the horizon read, got:\n{joined}"
+    );
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}

@@ -18,6 +18,7 @@ import { installSeenTargetWatch } from './store/actions/seen-target';
 import { installViewMenu } from './store/actions/view-menu';
 import { startPageHealthLog } from './utils/pageHealthLog.report';
 import { installResumeClock } from './utils/resumeClock';
+import { installMarkdownImageRepaint } from './utils/markdownImageRepaint';
 import { installShellScrollGuard } from './utils/shellScrollGuard';
 import { reportShellSnapBack } from './utils/shellScrollProbe';
 import { pushTrafficLightOffset } from './store/actions/trafficLights';
@@ -57,6 +58,7 @@ export function startShell(): () => void {
     installUnsentMessageRestore(),
     installScaleWheel(),
     installViewMenu(),
+    installMarkdownImageRepaint(),
     // A diagnostic, not a feature: docs/temporary-measures.md § Page health log.
     startPageHealthLog(),
     // A diagnostic, not a feature: docs/temporary-measures.md § App frame load probe.

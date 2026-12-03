@@ -66,8 +66,7 @@ pub fn grants_from(top: &Path, policy: &Policy) -> io::Result<Vec<(PathBuf, Gran
 }
 
 struct Walk<'a> {
-    private: &'a [PathBuf],
-    write_scope: Option<&'a [PathBuf]>,
+    policy: &'a Policy,
     rooted: Vec<(&'a Path, Class)>,
 }
 
@@ -78,25 +77,27 @@ impl<'a> Walk<'a> {
             (&policy.hidden, Class::Hidden),
             (&policy.open_within_hidden, Class::Open),
             (&policy.read_only, Class::ReadOnly),
-            (&policy.writable_within_read_only, Class::Open),
         ] {
             rooted.extend(paths.iter().map(|p| (p.as_path(), class)));
         }
+        rooted.extend(
+            policy
+                .writable_within_read_only
+                .iter()
+                .filter(|p| !policy.path_is_hidden(p))
+                .map(|p| (p.as_path(), Class::Open)),
+        );
         rooted.extend(
             policy
                 .private
                 .iter()
                 .map(|path| (path.as_path(), Class::Hidden)),
         );
-        Walk {
-            rooted,
-            private: &policy.private,
-            write_scope: policy.write_scope.as_deref(),
-        }
+        Walk { policy, rooted }
     }
 
     fn class(&self, path: &Path) -> Class {
-        if self.private.iter().any(|root| beneath(path, root)) {
+        if self.policy.path_is_hidden(path) {
             return Class::Hidden;
         }
         let base = self
@@ -107,7 +108,9 @@ impl<'a> Walk<'a> {
             .map_or(Class::Open, |(_, class)| *class);
         if base == Class::Open
             && self
+                .policy
                 .write_scope
+                .as_deref()
                 .is_some_and(|roots| !roots.iter().any(|root| beneath(path, root)))
         {
             Class::ReadOnly
@@ -121,7 +124,9 @@ impl<'a> Walk<'a> {
             .iter()
             .any(|(root, _)| *root != path && beneath(root, path))
             || self
+                .policy
                 .write_scope
+                .as_deref()
                 .is_some_and(|roots| roots.iter().any(|root| root != path && beneath(root, path)))
     }
 

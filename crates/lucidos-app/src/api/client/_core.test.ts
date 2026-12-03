@@ -61,6 +61,163 @@ describe('read gate during engine restart', () => {
     await json(`${API}/changes`);
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
+
+  it('waits and retries an in-flight GET that hits a 503 boot splash after restart begins', async () => {
+    let resolveInFlight!: (res: Response) => void;
+    mockFetch
+      .mockImplementationOnce(() => new Promise<Response>((r) => { resolveInFlight = r; }))
+      .mockImplementationOnce(() => Promise.resolve(okJson()));
+
+    const p = json<{ ok: boolean }>(`${API}/changes`);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    engineRestarting.value = true;
+    resolveInFlight(new Response('<html>Starting</html>', {
+      status: 503,
+      headers: { 'Content-Type': 'text/html', 'x-lucidos-boot-splash': '1' },
+    }));
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    engineRestarting.value = false;
+    await expect(p).resolves.toEqual({ ok: true });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits and retries an in-flight GET that hits a transport drop after restart begins', async () => {
+    let rejectInFlight!: (err: unknown) => void;
+    mockFetch
+      .mockImplementationOnce(() => new Promise<Response>((_r, reject) => { rejectInFlight = reject; }))
+      .mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')))
+      .mockImplementationOnce(() => Promise.resolve(okJson()));
+
+    const p = json<{ ok: boolean }>(`${API}/changes`);
+    await new Promise((r) => setTimeout(r, 0));
+
+    engineRestarting.value = true;
+    rejectInFlight(new TypeError('Failed to fetch'));
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    engineRestarting.value = false;
+    await expect(p).resolves.toEqual({ ok: true });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('waits and retries an in-flight GET that hits a remote plain-text 503 after restart begins', async () => {
+    let resolveInFlight!: (res: Response) => void;
+    mockFetch
+      .mockImplementationOnce(() => new Promise<Response>((r) => { resolveInFlight = r; }))
+      .mockImplementationOnce(() => Promise.resolve(okJson()));
+
+    const p = json<{ ok: boolean }>(`${API}/changes`);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    engineRestarting.value = true;
+    resolveInFlight(new Response('remote workspace client negotiation was refused or unavailable', {
+      status: 503,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    }));
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    engineRestarting.value = false;
+    await expect(p).resolves.toEqual({ ok: true });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a stopped-workspace 503 even while engineRestarting is set', async () => {
+    let resolveInFlight!: (res: Response) => void;
+    mockFetch.mockImplementationOnce(() => new Promise<Response>((r) => { resolveInFlight = r; }));
+
+    const p = json<{ ok: boolean }>(`${API}/changes`);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    engineRestarting.value = true;
+    resolveInFlight(new Response('remote workspace engine is stopped', {
+      status: 503,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'x-lucidos-workspace-state': 'stopped',
+      },
+    }));
+
+    await expect(p).rejects.toMatchObject({ httpCode: 503, workspaceStopped: true });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits and retries an in-flight GET whose body stream drops during restart', async () => {
+    let rejectBody!: (err: unknown) => void;
+    const droppingResponse = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'Content-Type': 'application/json' }),
+      json: () => new Promise<unknown>((_r, reject) => { rejectBody = reject; }),
+    } as unknown as Response;
+    mockFetch
+      .mockImplementationOnce(() => Promise.resolve(droppingResponse))
+      .mockImplementationOnce(() => Promise.resolve(okJson()));
+
+    const p = json<{ ok: boolean }>(`${API}/changes`);
+    await new Promise((r) => setTimeout(r, 0));
+
+    engineRestarting.value = true;
+    rejectBody(new TypeError('NetworkError when attempting to fetch resource.'));
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    engineRestarting.value = false;
+    await expect(p).resolves.toEqual({ ok: true });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects with AbortError when cancelled while waiting out a 503 boot splash', async () => {
+    let resolveInFlight!: (res: Response) => void;
+    mockFetch.mockImplementationOnce(() => new Promise<Response>((r) => { resolveInFlight = r; }));
+
+    const ac = new AbortController();
+    const p = json<{ ok: boolean }>(`${API}/changes`, { signal: ac.signal });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    engineRestarting.value = true;
+    resolveInFlight(new Response('<html>Starting</html>', {
+      status: 503,
+      headers: { 'Content-Type': 'text/html', 'x-lucidos-boot-splash': '1' },
+    }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    ac.abort();
+    await expect(p).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects with AbortError when cancelled while waiting out a transport drop', async () => {
+    let rejectInFlight!: (err: unknown) => void;
+    mockFetch
+      .mockImplementationOnce(() => new Promise<Response>((_r, reject) => { rejectInFlight = reject; }))
+      .mockImplementationOnce(() => Promise.reject(new TypeError('Failed to fetch')));
+
+    const ac = new AbortController();
+    const p = json<{ ok: boolean }>(`${API}/changes`, { signal: ac.signal });
+    await new Promise((r) => setTimeout(r, 0));
+
+    engineRestarting.value = true;
+    rejectInFlight(new TypeError('Failed to fetch'));
+    await new Promise((r) => setTimeout(r, 0));
+
+    ac.abort();
+    await expect(p).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('client-side deadline normalization', () => {
@@ -346,5 +503,49 @@ describe('API read transport retry', () => {
     globalThis.fetch = request;
     await expect(json(API + '/threads/list')).rejects.toThrow();
     expect(request).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('throwIfNotOk restartTransient classification', () => {
+  it('marks non-stopped plain-text 503 and boot-splash 503 as restartTransient', async () => {
+    const remoteTeardown = new Response('remote workspace client negotiation was refused or unavailable', {
+      status: 503,
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+    });
+    const remoteErr = await throwIfNotOk(remoteTeardown).catch((e: unknown) => e);
+    expect(remoteErr).toBeInstanceOf(ApiError);
+    expect((remoteErr as ApiError).bootSplash).toBe(false);
+    expect((remoteErr as ApiError).restartTransient).toBe(true);
+
+    const splash = new Response('<html>starting</html>', {
+      status: 503,
+      headers: { 'content-type': 'text/html', 'x-lucidos-boot-splash': '1' },
+    });
+    const splashErr = await throwIfNotOk(splash).catch((e: unknown) => e);
+    expect(splashErr).toBeInstanceOf(ApiError);
+    expect((splashErr as ApiError).bootSplash).toBe(true);
+    expect((splashErr as ApiError).restartTransient).toBe(true);
+  });
+
+  it('does not mark stopped-workspace 503, JSON 503, or 502 as restartTransient', async () => {
+    const responses = [
+      new Response('workspace stopped', {
+        status: 503,
+        headers: { 'content-type': 'text/plain', 'x-lucidos-workspace-state': 'stopped' },
+      }),
+      new Response(JSON.stringify({ error: 'workspace_restoring' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      }),
+      new Response('relay unreachable', {
+        status: 502,
+        headers: { 'content-type': 'text/plain' },
+      }),
+    ];
+    for (const res of responses) {
+      const err = await throwIfNotOk(res).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).restartTransient).toBe(false);
+    }
   });
 });

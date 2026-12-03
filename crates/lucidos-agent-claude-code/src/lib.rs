@@ -11,12 +11,16 @@ pub(crate) use lucidos_engine::runtime;
 pub(crate) use lucidos_engine::test_support;
 
 pub mod auto_compact_trial;
+pub mod billing;
 pub mod cc_settings;
 pub mod claude_code;
 pub mod driver;
 pub mod model_discovery;
+pub mod models;
 pub mod notes;
 pub(crate) mod parse;
+pub mod prefs;
+pub mod prompt;
 pub(crate) mod renewal_diagnostics;
 pub mod repo_directory_grants;
 pub(crate) mod startup_instructions;

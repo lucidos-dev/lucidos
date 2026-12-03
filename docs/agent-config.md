@@ -256,7 +256,7 @@ Pi does not run a repository’s Claude Code hooks.
 The driver waits for the extension’s handshake before sending the first prompt.
 
 The driver disables Pi's own skill discovery and passes the `.claude/skills/` adapter with `--skill`.
-Pi’s prompt rules sit beside the other backends’ in `append_backend_rules`.
+The Pi driver supplies its prompt rules through `extra_prompt_rules`.
 See [ADR 0831](adr/0831-pi-as-third-coding-agent.md).
 
 ### Claude Code hooks

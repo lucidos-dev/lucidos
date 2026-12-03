@@ -14,12 +14,12 @@ import type { ShownRung } from './rungControlParts';
 import { useChatRungState } from './useChatRungState';
 import { useRungState } from './useRungState';
 
-function RungShell({ folded, rowAttrs, shown, step, disabledReason, lockedReason, children }: {
+function RungShell({ folded, rowAttrs, shown, sizerNames, step, disabledReason, children }: {
   disabledReason?: string | null;
-  lockedReason: string | null;
   folded: RungControlProps['folded'];
   rowAttrs: RungControlProps['rowAttrs'];
   shown: ShownRung | null;
+  sizerNames?: readonly string[];
   step?: { prev: (() => void) | null; next: (() => void) | null };
   children: (list: { close: () => void; keyboardHolder: HTMLElement | null }) => ComponentChildren;
 }) {
@@ -89,8 +89,8 @@ function RungShell({ folded, rowAttrs, shown, step, disabledReason, lockedReason
       {!folded && (
         <RungButtons
           shown={shown}
+          sizerNames={sizerNames}
           disabledReason={disabledReason}
-          lockedReason={lockedReason}
           rowAttrs={rowAttrs}
           expanded={open.value}
           triggerRef={(el) => { triggerRef.current = el; }}
@@ -112,6 +112,10 @@ function RungShell({ folded, rowAttrs, shown, step, disabledReason, lockedReason
         panelRef={panelRef}
         panelStyle={anchoredPanelStyle(pos)}
       >
+        {shown?.nextTurn && <div class="rung-turn-summary" role="status">
+          <div>Running: {shown.name}{shown.effort ? ` · ${shown.effort}` : ''}</div>
+          <div>* Next turn: {shown.nextTurn}</div>
+        </div>}
         {children({ close, keyboardHolder: keyboardHolderRef.current })}
       </Overlay>
     </>
@@ -127,8 +131,8 @@ function CodingAgentRungControl({
       folded={folded}
       rowAttrs={rowAttrs}
       shown={rung.shown}
+      sizerNames={rung.sizerNames}
       disabledReason={disabledReason ?? (rung.sending.value ? 'Changing the model and effort' : null)}
-      lockedReason={rung.lockedReason}
       step={{
         prev: rung.steps.prev === null ? null : () => rung.step(-1),
         next: rung.steps.next === null ? null : () => rung.step(1),
@@ -158,31 +162,25 @@ function ChatRungControl({ folded, rowAttrs, threadId, composeContext, disabledR
       folded={folded}
       rowAttrs={rowAttrs}
       shown={chat.shown}
+      sizerNames={chat.sizerNames}
       disabledReason={disabledReason}
-      lockedReason={chat.lockedReason}
       step={{
         prev: chat.steps.prev === null ? null : () => chat.step(-1),
         next: chat.steps.next === null ? null : () => chat.step(1),
       }}
     >
       {({ close, keyboardHolder: holder }) => (
-        <>
-          {chat.shown?.nextTurn && <div class="rung-turn-summary" role="status">
-            <div>Running: {chat.shown.name}{chat.shown.effort ? ` · ${chat.shown.effort}` : ''}</div>
-            <div>* Next turn: {chat.shown.nextTurn}</div>
-          </div>}
-          <RungPicker
-            label={LUCIDOS_AGENT_LABEL}
-            rows={chat.rungList.rows}
-            current={chat.rungList.current}
-            keyboardHolder={holder}
-            providerStep={chat.providerStep}
-            onPick={(value, provider) => {
-              close();
-              chat.pickRung(value, provider);
-            }}
-          />
-        </>
+        <RungPicker
+          label={LUCIDOS_AGENT_LABEL}
+          rows={chat.rungList.rows}
+          current={chat.rungList.current}
+          keyboardHolder={holder}
+          providerStep={chat.providerStep}
+          onPick={(value, provider) => {
+            close();
+            chat.pickRung(value, provider);
+          }}
+        />
       )}
     </RungShell>
   );

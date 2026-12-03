@@ -125,6 +125,13 @@ The latest wake, stream and admission marks survive resource-event churn.
 The record's own `build` names the writer bundle, which can differ from the
 reporting build. Older records may lack it. Only hex stamps and `dev` are accepted.
 
+`referrer` reports `picker`, `same-origin`, `external`, or an empty string.
+It never includes the source URL. `from_picker_resume` records a picker
+redirect attempt in the same tab, not proof that the redirect won.
+An attempt records `/~/`, with a trailing `?` if the picker URL had a query.
+An empty value means no attempt was recorded. Compare it with `landing_search`
+when a cold push tap misses its target.
+
 After each thread-open, visible samples persist every two seconds for twenty
 seconds, then every ten seconds. A hidden-to-visible resume or persisted
 pageshow records `wake` and immediately flushes a visible sample. It starts

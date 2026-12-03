@@ -15,7 +15,7 @@ const WAIT: Duration = Duration::from_secs(20);
 
 /// An effort from Pi's menu. The driver passes it through, so any one serves.
 fn effort() -> &'static str {
-    crate::llm::coding_agent_models::pi_effort_vocabulary()
+    crate::models::pi_effort_vocabulary()
         .first()
         .copied()
         .expect("Pi offers an effort")
@@ -52,6 +52,7 @@ fn stub(script: &str) -> Stub {
         resume_session_id: None,
         session_context: None,
         agent_version: None,
+        read_only_review: false,
     };
     let keys = PiSessionKeys::default();
     let (key, calls) = keys.mint(uuid::Uuid::new_v4());

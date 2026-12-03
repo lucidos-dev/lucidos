@@ -81,12 +81,17 @@ pub enum TurnHold {
 
 pub async fn turn_hold(pool: &PgPool, thread_id: Uuid) -> Result<Option<TurnHold>, sqlx::Error> {
     let mut connection = pool.acquire().await?;
-    if super::thread_stop::stopped_before(&mut connection, thread_id, i64::MAX).await? {
+    turn_hold_on(&mut connection, thread_id).await
+}
+
+pub async fn turn_hold_on(
+    connection: &mut sqlx::PgConnection,
+    thread_id: Uuid,
+) -> Result<Option<TurnHold>, sqlx::Error> {
+    if super::thread_stop::stopped_before(connection, thread_id, i64::MAX).await? {
         return Ok(Some(TurnHold::Stop));
     }
-    if let Some(card) =
-        crate::engine::question_park_sql::open_card(&mut connection, thread_id).await?
-    {
+    if let Some(card) = crate::engine::question_park_sql::open_card(connection, thread_id).await? {
         return Ok(Some(TurnHold::OpenCard { card_id: card.id }));
     }
     Ok(thread_hold(&mut *connection, thread_id)

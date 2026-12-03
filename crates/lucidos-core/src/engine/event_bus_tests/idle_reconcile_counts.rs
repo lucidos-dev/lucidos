@@ -6,7 +6,7 @@ async fn test_change_applied_reconciles_parent_active_children_count() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, true, None).await;
 
@@ -70,7 +70,7 @@ async fn test_change_discarded_reconciles_parent_active_children_count() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, true, None).await;
 
@@ -126,7 +126,7 @@ async fn test_cc_idle_in_tx_broadcast_carries_decremented_parent_active() {
     let (bus, _callback_rx) = EventBus::new(pool.clone());
     let mut rx = bus.subscribe();
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "child running, parent count = 1").await;
 
@@ -218,7 +218,7 @@ async fn test_cc_idle_multi_sibling_parent_count_remains_at_running_count() {
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -328,7 +328,7 @@ async fn test_cc_idle_with_waiting_for_user_answer_sibling_keeps_count() {
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -355,7 +355,7 @@ async fn test_cc_idle_with_waiting_for_user_answer_sibling_keeps_count() {
             grant_offer: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -399,7 +399,7 @@ async fn test_cc_child_terminal_abort_decrements_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "parent should have 1 active child").await;
 
@@ -435,7 +435,7 @@ async fn test_cc_child_idle_after_cancel_does_not_double_decrement() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     assert_active_children(&pool, parent_id, 1, "parent should have 1 active child").await;
 
@@ -490,7 +490,7 @@ async fn test_cc_child_stale_resume_does_not_decrement_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     bus.emit(BusEvent::Thread {
         thread_id: child_id,
         event: ThreadEvent::SessionStarted {
@@ -503,6 +503,7 @@ async fn test_cc_child_stale_resume_does_not_decrement_parent() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,

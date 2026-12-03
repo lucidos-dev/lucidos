@@ -1184,9 +1184,11 @@ export function ComposingThreadRow({ thread, depth = 0 }: { thread: ThreadState;
                 <div class="thread-row-left">
                     <span class="thread-row-title-row">
                         <span class="thread-row-title-text">
-                            <ThreadStatusIcon status="idle" />
-                            <span class="thread-row-title">{threadDisplayTitle(thread)}</span>
-                            <span class="draft-indicator">Draft</span>
+                            <span class="thread-status-line"><ThreadStatusIcon status="idle" /></span>
+                            <span class="thread-row-title-body">
+                                <span class="thread-row-title">{threadDisplayTitle(thread)}</span>
+                                <span class="draft-indicator">Draft</span>
+                            </span>
                         </span>
                         {gesture.hostOpener.trigger ? <RowActions>{draftMenu}</RowActions> : draftMenu}
                     </span>
@@ -1389,10 +1391,12 @@ function ThreadRowContentImpl(props: Partial<ThreadRowContentProps>) {
                 <div class="thread-row-left" ref={leftRef}>
                     <span class="thread-row-title-row">
                         <span class="thread-row-title-text">
-                            <ThreadStatusIcon status={sk ? null : (props.visualStatus ?? null)} />
-                            <ThreadIcon home={props.isHome === true} />
-                            <SkText class="thread-row-title" w="11rem">{props.title}</SkText>
-                            {props.hasDraft && <span class="draft-indicator" data-tooltip="Has unsent draft">Draft</span>}
+                            <span class="thread-status-line"><ThreadStatusIcon status={sk ? null : (props.visualStatus ?? null)} /></span>
+                            <span class="thread-row-title-body">
+                                <ThreadIcon home={props.isHome === true} />
+                                <SkText class="thread-row-title" w="11rem">{props.title}</SkText>
+                                {props.hasDraft && <span class="draft-indicator" data-tooltip="Has unsent draft">Draft</span>}
+                            </span>
                         </span>
                         {!sk && props.id && (
                             <RowActions>

@@ -87,7 +87,7 @@ EngineReason wire values:
 
 `merge_conflict` marks the prompt of a merge-conflict resolution: an app change's Tier-2 or Tier-3 merge, or a turn the engine sends a *lane thread*.
 
-`main_check_red` marks the first prompt of a red main repair. `main_check_flaky` marks a repair of flaky findings without red. Both start only after idle admission or the owner's Fix now. `MainCheckRepairStarted` records the owner and admission before the prompt.
+`main_check_red` marks the first prompt of a red main repair. `main_check_flaky` marks a repair of flaky findings without red. Both start at once under the `here` main-check setting, or from the owner's Fix now. `MainCheckRepairStarted` records the owner and who started it before the prompt.
 
 Every thread the engine spawns carries an origin or a parent link, so its first message says who started it. Older rows may show no origin.
 

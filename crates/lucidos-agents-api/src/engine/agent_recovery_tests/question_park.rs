@@ -26,7 +26,7 @@ async fn parked_after(after: Option<ThreadEvent>) -> bool {
             thread_id,
             event,
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -276,7 +276,7 @@ mod preserve_at_shutdown {
                 progress_note: false,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -380,7 +380,7 @@ async fn an_answered_question_reads_back_as_nothing() {
             answer: AnswerKind::Canceled,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

@@ -9,7 +9,6 @@ use crate::engine::side_question_policy::SIDE_QUESTION_TIMEOUT;
 use crate::engine::thread_events::{EventMeta, MessageOrigin, ThreadEvent};
 use crate::engine::types::ChatImage;
 use crate::engine::LucidosEngine;
-use crate::runtime::CodingAgent;
 
 pub(crate) const INTERRUPTED_BY_RESTART: &str = "Interrupted by a restart. Ask again.";
 
@@ -40,7 +39,7 @@ fn agent_for(
         None => Err(NO_SUCH_THREAD),
         Some((_, _, state)) if state == "composing" => Err(NO_SUCH_THREAD),
         Some((source, coding_agent, _))
-            if source == crate::engine::thread_lifecycle::CODING_AGENT_SOURCE =>
+            if crate::engine::thread_lifecycle::is_coding_agent_source(&source) =>
         {
             let id = registry
                 .parse_stored(coding_agent.as_deref())
@@ -246,6 +245,14 @@ pub(crate) impl LucidosEngine {
             return Err(SideQuestionFailure::Refused(EMPTY_QUESTION));
         }
         let agent = check_thread(self.pool(), thread_id, self.agent_registry()).await?;
+        if crate::core::store::review::is_review_thread(self.pool(), thread_id)
+            .await
+            .map_err(|e| SideQuestionFailure::Failed(format!("Could not read the thread: {e}")))?
+        {
+            return Err(SideQuestionFailure::Refused(
+                "Review sub-threads do not keep resumable transcripts for side questions.",
+            ));
+        }
         check_images(self.workspace_path(), image_hashes)?;
         if let SideQuestionAgent::CodingAgent(ref agent_id) = agent {
             if !self.has_session(thread_id, agent_id).await? {
@@ -273,18 +280,18 @@ pub(crate) impl LucidosEngine {
         let deadline = tokio::time::Instant::now() + SIDE_QUESTION_TIMEOUT;
         let outcome = match agent {
             SideQuestionAgent::CodingAgent(ref agent_id) => {
-                match (
-                    CodingAgent::from_agent_id(agent_id),
-                    load_images(self.workspace_path(), image_hashes),
-                ) {
-                    (Some(agent), Ok(images)) => {
-                        self.answer_driver_side_question(
-                            thread_id, agent, question, &images, deadline,
-                        )
-                        .await
+                if !self.agent_registry().contains(agent_id) {
+                    Err(SideQuestionFailure::Refused(NO_SUCH_THREAD))
+                } else {
+                    match load_images(self.workspace_path(), image_hashes) {
+                        Ok(images) => {
+                            self.answer_driver_side_question(
+                                thread_id, agent_id, question, &images, deadline,
+                            )
+                            .await
+                        }
+                        Err(failure) => Err(failure),
                     }
-                    (Some(_), Err(failure)) => Err(failure),
-                    (None, _) => Err(SideQuestionFailure::Refused(NO_SUCH_THREAD)),
                 }
             }
             SideQuestionAgent::Lucidos => match load_images(self.workspace_path(), image_hashes) {
@@ -310,13 +317,13 @@ pub(crate) impl LucidosEngine {
             .capabilities(agent_id)
             .is_some_and(|caps| caps.supports_account_pin);
         if !supports_account_pin {
-            let Some(coding_agent) = CodingAgent::from_agent_id(agent_id) else {
+            if !self.agent_registry().contains(agent_id) {
                 return Ok(false);
-            };
-            return Ok(super::resume::lookup_latest_session_id_for_agent(
+            }
+            return Ok(super::resume::lookup_latest_session_id_for_agent_id(
                 self.pool(),
                 thread_id,
-                coding_agent,
+                agent_id,
             )
             .await
             .is_some());
@@ -382,16 +389,16 @@ pub(crate) impl LucidosEngine {
     async fn answer_driver_side_question(
         &self,
         thread_id: Uuid,
-        coding_agent: CodingAgent,
+        agent_id: &crate::core::coding_agent::AgentId,
         question: &str,
         images: &[ChatImage],
         deadline: tokio::time::Instant,
     ) -> Result<String, SideQuestionFailure> {
-        let copy = self.session_copy_for(thread_id, coding_agent).await?;
+        let copy = self.session_copy_for(thread_id, agent_id).await?;
         let args = copy.spawn_args(self.workspace_path(), thread_id);
         let reply = self
             .agent_registry()
-            .ask_side_question(&coding_agent.agent_id(), args, question, images, deadline)
+            .ask_side_question(agent_id, args, question, images, deadline)
             .await
             .map_err(|e| SideQuestionFailure::Failed(e.to_string()))?;
         crate::engine::AuxCapture::new(
@@ -409,20 +416,31 @@ pub(crate) impl LucidosEngine {
     }
 
     async fn session_copy(&self, thread_id: Uuid) -> Result<SessionCopy, SideQuestionFailure> {
-        self.session_copy_for(thread_id, CodingAgent::ClaudeCode)
-            .await
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT coding_agent FROM thread_summaries WHERE thread_id = $1")
+                .bind(thread_id)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(|e| {
+                    SideQuestionFailure::Failed(format!("Could not read the thread: {e}"))
+                })?
+                .flatten();
+        let agent_id = self
+            .agent_registry()
+            .parse_stored(stored.as_deref())
+            .map_err(SideQuestionFailure::Failed)?;
+        self.session_copy_for(thread_id, &agent_id).await
     }
 
     async fn session_copy_for(
         &self,
         thread_id: Uuid,
-        coding_agent: CodingAgent,
+        agent_id: &crate::core::coding_agent::AgentId,
     ) -> Result<SessionCopy, SideQuestionFailure> {
         let pool = self.pool();
-        let agent_id = coding_agent.agent_id();
         let caps = self
             .agent_registry()
-            .capabilities(&agent_id)
+            .capabilities(agent_id)
             .unwrap_or_default();
         let recorded_pin = if caps.supports_account_pin {
             super::lookup_pinned_cc_config_dir(pool, thread_id)
@@ -437,7 +455,7 @@ pub(crate) impl LucidosEngine {
         let session_id = if caps.supports_account_pin {
             super::resume::resume_sid_for_account(pool, thread_id, pinned_dir).await
         } else {
-            super::resume::lookup_latest_session_id_for_agent(pool, thread_id, coding_agent).await
+            super::resume::lookup_latest_session_id_for_agent_id(pool, thread_id, agent_id).await
         }
         .ok_or(SideQuestionFailure::Refused(NO_SESSION_YET))?;
         let worktree = super::resume::lookup_latest_worktree_path(pool, thread_id).await;
@@ -445,7 +463,7 @@ pub(crate) impl LucidosEngine {
             Some(path) if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_dir()) => path,
             _ => self.workspace_path().to_path_buf(),
         };
-        let (model, effort) = self.cc_thread_settings_on(thread_id, coding_agent).await;
+        let (model, effort) = self.cc_applied_settings_on_id(thread_id, agent_id).await;
         let system_prompt = self
             .cc_system_prompts
             .lock()
@@ -458,7 +476,7 @@ pub(crate) impl LucidosEngine {
         // the same directories and share one prompt prefix.
         let additional_directories = self
             .agent_registry()
-            .resolve_additional_directories(&agent_id, &cwd, self.workspace_path())
+            .resolve_additional_directories(agent_id, &cwd, self.workspace_path())
             .await;
         let sandbox = crate::runtime::agent_sandbox::Sandbox::resolve(pool, self.workspace_path())
             .await
@@ -477,7 +495,7 @@ pub(crate) impl LucidosEngine {
             model,
             effort,
             allowed_tools: self.agent_registry().render_allowed_tools(
-                &coding_agent.agent_id(),
+                agent_id,
                 crate::engine::permission::tool_grants::granted_lines(
                     &self.event_bus,
                     crate::core::grants::GrantFile::CodingAgentTools,
@@ -487,14 +505,13 @@ pub(crate) impl LucidosEngine {
                 .standing,
             ),
             user_env,
-            binary_override: crate::engine::agent_sign_in::configured_binary_override(
-                self,
-                coding_agent,
+            binary_override: crate::engine::agent_sign_in::configured_binary_override_for_id(
+                self, agent_id,
             )
             .await,
             permission_mode: self
                 .agent_registry()
-                .stored_permission_mode(&agent_id, pool)
+                .stored_permission_mode(agent_id, pool)
                 .await,
             additional_directories,
             sandbox,
@@ -504,16 +521,17 @@ pub(crate) impl LucidosEngine {
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
-pub async fn answer_codex_side_question_for_test(
+pub async fn answer_driver_side_question_for_test(
     engine: &LucidosEngine,
     thread_id: Uuid,
+    agent_id: &crate::core::coding_agent::AgentId,
     question: &str,
     hashes: &[String],
     deadline: tokio::time::Instant,
 ) -> Result<String, SideQuestionFailure> {
     let images = load_images(engine.workspace_path(), hashes)?;
     engine
-        .answer_driver_side_question(thread_id, CodingAgent::Codex, question, &images, deadline)
+        .answer_driver_side_question(thread_id, agent_id, question, &images, deadline)
         .await
 }
 

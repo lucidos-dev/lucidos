@@ -4,6 +4,7 @@ use crate::core::{DeviceStore, PreferenceStore};
 use crate::engine::event_bus::{BusEvent, SystemEvent};
 use crate::engine::thread_events::MessageOrigin;
 
+#[derive(Debug)]
 pub struct PreferenceWriteOutcome {
     pub push_enabled: Option<bool>,
 }
@@ -17,11 +18,20 @@ impl LucidosEngine {
         actor: Option<MessageOrigin>,
     ) -> Result<PreferenceWriteOutcome, String> {
         let side_effect_actor = actor.clone();
-        let side_effect = prefs::lookup(key)
+        let catalog = self.agent_registry().merged_pref_specs();
+        let side_effect = prefs::lookup_in(catalog, key)
             .map(|s| s.side_effect)
             .unwrap_or(PrefSideEffect::None);
 
         refuse_bad_value(key, value, side_effect)?;
+        if key == prefs::CODING_AGENT_DEFAULT.key() {
+            let registered_agents = self.agent_registry().registered_id_strs();
+            prefs::validate_with_registered_agents(
+                &prefs::CODING_AGENT_DEFAULT.spec,
+                value,
+                Some(&registered_agents),
+            )?;
+        }
         if key == prefs::WEBHOOK_PUBLIC_URL.key() && device_id.is_some() {
             return Err("The public webhook URL applies to the whole workspace.".into());
         }
@@ -105,7 +115,8 @@ impl LucidosEngine {
         if !removed {
             return Ok(false);
         }
-        match prefs::lookup(key).map(|spec| spec.side_effect) {
+        let catalog = self.agent_registry().merged_pref_specs();
+        match prefs::lookup_in(catalog, key).map(|spec| spec.side_effect) {
             Some(PrefSideEffect::Language) => {
                 self.user_language.write().await.clear();
                 self.event_bus
@@ -345,5 +356,24 @@ mod tests {
             refuse_bad_value(prefs::LOCAL_BASE_URL.key(), url, PrefSideEffect::None)
                 .unwrap_or_else(|e| panic!("{url}: {e}"));
         }
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_coding_agent_default_is_refused_on_write() {
+        let (pool, db_name) = setup_test_db().await;
+        let (engine, _dir) = boot_mock_engine(&db_name).await;
+        let err = engine
+            .apply_preference_write(
+                prefs::CODING_AGENT_DEFAULT.key(),
+                "unregistered-agent",
+                None,
+                None,
+            )
+            .await
+            .expect_err("an unregistered coding agent default must be refused");
+        assert!(err.contains("unregistered-agent"), "{err}");
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db_name).await;
     }
 }

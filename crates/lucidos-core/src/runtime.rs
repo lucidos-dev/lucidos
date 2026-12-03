@@ -20,16 +20,16 @@ pub use notes_visibility::NotesVisibility;
 /// orphaned. Runs in the detached `driver_task`, off the cancel UX path, so the
 /// wait costs no interactive latency.
 ///
-/// Shared across Claude Code, Codex, Pi, the background-task registry, terminal
+/// Shared across every coding agent, the background-task registry, terminal
 /// shutdown, and MCP server shutdown. An MCP Stop waits this grace out in the
 /// foreground. Tuning this upward is the documented answer to a fresh pile-up,
 /// and a caller holding its own literal would sit out that fix.
 pub const GROUP_TEARDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A Codex usage notification that is not proven to describe this turn's work.
+/// A usage notification not proven to describe this turn's work.
 /// Counts use the same uncached-input convention as `AgentEvent::Usage`.
 #[derive(Debug, Clone)]
-pub struct CodexUsageSnapshot {
+pub struct AgentUsageSnapshot {
     pub session_id: String,
     pub turn_id: Option<String>,
     pub input_tokens: u32,
@@ -44,11 +44,11 @@ pub struct CodexUsageSnapshot {
 pub enum AgentEvent {
     /// Still recorded as usage, but never billed from this process's account.
     UsageRestored {
-        snapshot: CodexUsageSnapshot,
+        snapshot: AgentUsageSnapshot,
     },
     /// Neither restored identity nor a current turn is proven. Keep the counts.
     UsageUnscoped {
-        snapshot: CodexUsageSnapshot,
+        snapshot: AgentUsageSnapshot,
     },
     /// Allowlisted evidence from this process, never the engine's own router.
     BillingObserved {
@@ -88,64 +88,47 @@ pub enum AgentEvent {
     ProgressNote {
         text: String,
     },
-    /// Streamed reasoning/thinking fragment — human-readable extended-thinking
-    /// text emitted before or between visible output. CC sends it as
-    /// `stream_event` → `content_block_delta` with `delta.type:
-    /// "thinking_delta"`. Codex sends `item/reasoning/{textDelta,
-    /// summaryTextDelta}` (app-server) or a `reasoning` item (exec). Surfaced
-    /// apart from `Message` so the consumer emits `CodingAgentThoughtStreamed`
-    /// and renders a live "Thinking" step. The persisted CC JSONL stores only
-    /// the encrypted signature, so capture this plaintext live or lose it.
+    /// Streamed reasoning/thinking fragment emitted before or between visible
+    /// output. Surfaced apart from `Message` so the consumer emits
+    /// `CodingAgentThoughtStreamed` and renders a live "Thinking" step.
     Thought {
         text: String,
     },
-    /// Liveness ping — an intermediate streaming delta (CC's `stream_event`
-    /// wrapper) carrying no content to persist; full text and tool calls arrive
-    /// as `Message` / `ToolUse`. It proves the subprocess is alive so the
-    /// watchdog clock (`AgentSession::last_event_at`) separates active
-    /// generation from a hung process. Without it the clock only ticks at step
-    /// boundaries (a completed message or tool
-    /// result), and a single step longer than `WATCHDOG_INACTIVITY_LIMIT_MS` is
-    /// killed mid-work. Consumers persist nothing for this variant. Backends
-    /// whose deltas already arrive as `Message` events (Codex) never emit it.
+    /// Liveness ping carrying no content to persist; full text and tool calls
+    /// arrive as `Message` / `ToolUse`. It proves the subprocess is alive so
+    /// the watchdog clock separates active generation from a hung process.
+    /// Consumers persist nothing for this variant. Backends whose deltas
+    /// already arrive as `Message` events never emit it.
     StreamActivity,
-    /// Tool invocation. `id` is the agent's tool-use identifier — persisted on
+    /// Tool invocation. `id` is the agent's tool-use identifier, persisted on
     /// `UserQuestionAsked` so a reply can be matched back to its question.
     ToolUse {
         name: String,
         input: serde_json::Value,
         id: String,
-        /// The `Agent` call whose sub-agent this came from. `None` for the
-        /// session's own work, and always `None` from Codex.
+        /// The sub-agent call this came from. `None` for the session's own work.
         parent_tool_use_id: Option<String>,
         /// The API call that produced this tool call, matching its `Usage`.
-        /// Always `None` from Codex, which reports usage per turn.
+        /// `None` for backends that report usage per turn.
         api_call_id: Option<String>,
     },
     /// Tool result returned to the agent. `id` matches the originating
     /// `ToolUse.id` so the engine can pair calls and results across event
-    /// boundaries (e.g. a permission prompt that lands between them).
-    /// Empty when the underlying CLI omits the id (legacy tool_result frames).
+    /// boundaries. Empty when the underlying CLI omits the id.
     ToolResult {
         output: String,
         status: String,
         id: String,
-        /// The `Agent` call whose sub-agent this came from. `None` for the
-        /// session's own work, and always `None` from Codex.
+        /// The sub-agent call this came from. `None` for the session's own work.
         parent_tool_use_id: Option<String>,
     },
     /// The agent took the forwarded input whose [`AgentInput::uuid`] is `input`.
-    ///
-    /// Claude Code reports it by replaying the input under that uuid
-    /// (`--replay-user-messages`): mid-turn when it folds the input in at a tool
-    /// result, and at the next turn's start otherwise. A local command such as
-    /// `/cost` replays too. Codex reports it when the driver starts the turn
-    /// that carries the input or accepts its mid-turn steer.
+    /// Drivers emit this when the backend accepts or replays the input.
     InputRead {
         input: uuid::Uuid,
     },
-    /// The agent will never take the forwarded input `input`: Codex rejected or
-    /// failed the turn that carried it. The turn's `Result` carries the error.
+    /// The agent will never take the forwarded input `input`.
+    /// The turn's `Result` carries the error.
     InputRejected {
         input: uuid::Uuid,
     },
@@ -156,15 +139,10 @@ pub enum AgentEvent {
         interrupting: bool,
     },
     /// Turn-complete marker. The agent is now idle.
-    /// `error` is `Some` when the agent reported turn failure (e.g. CC's
-    /// `is_error: true`). The consumer then emits `ResponseFailed` instead of
-    /// `ResponseGenerated` so partial output renders as failed.
-    ///
+    /// `error` is `Some` when the agent reported turn failure.
     /// `provider_error` is the structured code the provider attached to the
-    /// failure, when it sent one (Codex's `codexErrorInfo`).
-    ///
+    /// failure, when it sent one.
     /// `turn_end` is how the turn ended, stored on the idle that follows.
-    /// Claude Code sends `None`.
     Result {
         text: String,
         duration_ms: u64,
@@ -174,9 +152,8 @@ pub enum AgentEvent {
     },
     /// Token usage of one API call the agent made, exactly once per call. The
     /// consumer records it as a `ContextCaptured`, the same event the main-LLM
-    /// agentic loop emits, with the coding agent as producer. Claude Code's
-    /// counts come from the call's `message_delta`, which holds the final
-    /// output count. Cache fields are Anthropic-only and stay zero elsewhere.
+    /// agentic loop emits, with the coding agent as producer. Cache fields
+    /// stay zero on providers that do not report prompt caching.
     Usage {
         model: Option<String>,
         input_tokens: u32,
@@ -184,36 +161,29 @@ pub enum AgentEvent {
         cache_read_tokens: u32,
         cache_creation_tokens: u32,
         /// The 1-hour part of `cache_creation_tokens`. `None` when the usage
-        /// block did not split the write by lifetime, and always from Codex.
+        /// block did not split the write by lifetime.
         cache_creation_1h_tokens: Option<u32>,
-        /// The `Agent` call whose sub-agent this came from. `None` for the
-        /// session's own work, and always `None` from Codex.
+        /// The sub-agent call this came from. `None` for the session's own work.
         parent_tool_use_id: Option<String>,
-        /// Which API call this was: Claude Code's `message.id`. `None` from
-        /// Codex, and for a Claude Code frame that carries no id.
+        /// Provider API call identifier. `None` when the backend omits an id.
         api_call_id: Option<String>,
-        /// How long the call streamed, from its `message_start`. The capture
-        /// lands when the call ends, so this dates when it began. `None` from
-        /// Codex and for a sub-agent's call.
+        /// How long the call streamed. `None` when the backend does not report
+        /// per-call durations or for a sub-agent's call.
         duration_ms: Option<u64>,
-        /// The effort Codex's driver sent with this call's turn. `None` when
-        /// it sent none, and always from Claude Code, which takes effort only
-        /// at spawn.
+        /// The effort the driver sent with this call's turn. `None` when none
+        /// was sent per turn.
         reasoning_effort: Option<String>,
     },
-    /// Claude Code compacted the session's context (its `compact_boundary`
-    /// message). `trigger` is Claude Code's own word, `auto` or `manual`.
-    /// Codex never sends it.
+    /// The backend compacted the session's context.
+    /// `trigger` is the backend's word, `auto` or `manual`.
     Compacted {
         trigger: String,
         pre_tokens: Option<u64>,
         post_tokens: Option<u64>,
     },
-    /// Claude Code's driver read the last output line and flushed any call
-    /// left open. Only `Exited` can follow, once the process group is torn
-    /// down. A consumer that stopped the agent reads up to here to record a
-    /// cut-off call's usage without waiting out the teardown. Codex reports
-    /// usage per finished turn and holds no open call, so it never sends this.
+    /// The driver read the last output line and flushed any open call.
+    /// Only `Exited` can follow, once the process group is torn down.
+    /// Backends that hold no open call never send this.
     OutputEnded,
     /// Process exited. Always the last event before `events_rx` closes. The
     /// facts say how it ended; see [`AgentExitFacts`].
@@ -228,14 +198,10 @@ pub enum AgentEvent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentExitFacts {
     /// True when the agent process died from a signal the engine did NOT
-    /// initiate: a stray `SIGTERM`/`SIGKILL` (the `exit=143` Node-caught-SIGTERM
-    /// case), observed as the process's *natural* exit status, before any
-    /// engine-side teardown kill. A clean exit, an EOF close, or an
-    /// engine-initiated cancel all report `false`.
+    /// initiate, observed before any engine-side teardown kill.
     pub killed_by_signal: bool,
     /// The exit code of the process's natural exit. `None` when a signal ended
-    /// it or the engine tore it down. Also `None` for a driver with no single
-    /// process (Codex exec runs one child per turn).
+    /// it, the engine tore it down, or the driver has no single process.
     pub code: Option<i32>,
     /// The last 4 KB of the process's stderr, masked and trimmed. Empty when it
     /// wrote nothing.
@@ -314,21 +280,17 @@ impl From<&str> for SessionContextBlock {
     }
 }
 
-/// An in-band permission request raised by the agent's own protocol (Codex
-/// app-server's `requestApproval` JSON-RPC calls). The engine's run loop reads
-/// these from `RunningAgent::permission_rx` and drives the same
-/// `CodingAgentPermissionRequest` → PermissionCard flow as CC's MCP HTTP path.
-/// It answers via `respond` (`true` = accept, `false` = decline), and the
-/// driver replies to the JSON-RPC request.
+/// An in-band permission request raised by the agent's own protocol. The
+/// engine's run loop reads these from `RunningAgent::permission_rx` and drives
+/// the same `CodingAgentPermissionRequest` flow as out-of-band MCP HTTP prompts.
+/// It answers via `respond` (`true` = accept, `false` = decline).
 ///
-/// Claude Code does NOT use this channel — its permission prompts arrive
-/// out-of-band over HTTP (`lucidos mcp-permission-server` →
-/// `/api/v1/internal/permission-prompt`), so its `RunningAgent` carries
+/// Backends whose permission prompts arrive out-of-band over HTTP carry
 /// `permission_rx: None`.
 #[derive(Debug)]
 pub struct AgentPermissionRequest {
-    /// The agent's identifier for the tool call being approved (the Codex
-    /// item id). Becomes `CodingAgentPermissionRequest.tool_use_id`.
+    /// The agent's identifier for the tool call being approved.
+    /// Becomes `CodingAgentPermissionRequest.tool_use_id`.
     pub id: String,
     /// Backend-shaped tool name (`command_execution` / `file_change`) —
     /// same vocabulary the backend's `CodingAgentToolCalled` events use.

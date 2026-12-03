@@ -25,8 +25,8 @@ automatic retries. Streaming request bodies that cannot be cloned are sent only 
 Connection and response deadlines remain specific to each command.
 An in-flight attempt can outlast the retry window; no new attempt starts after it.
 Best-effort build-slot announcements and Git diff refreshes do not retry.
-When the window expires, the CLI reports the last boot rejection or connection error.
-A connection error reports the actual elapsed time.
+When the window expires, the CLI reports the first boot rejection it received.
+If it received only connection failures, the last error reports the actual elapsed time.
 
 ## Never post to the engine API as the user, and never route around a tool
 

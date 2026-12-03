@@ -28,6 +28,12 @@ pub(crate) struct BackgroundBuild {
     slot: Mutex<BuildSlot>,
 }
 
+impl BackgroundBuild {
+    pub(crate) fn generation(&self) -> u64 {
+        self.slot.lock().unwrap().generation
+    }
+}
+
 #[derive(Default)]
 struct BuildSlot {
     task: Option<JoinHandle<()>>,

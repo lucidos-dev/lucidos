@@ -487,6 +487,11 @@ impl ThreadEvent {
         "HomeBoardArranged",
     ];
 
+    /// Persisted `event_type` names that represent an idle coding-agent turn
+    /// (current + legacy spelling).
+    pub const CODING_AGENT_IDLED_EVENT_TYPES: &'static [&'static str] =
+        &["CodingAgentIdled", "ClaudeCodeIdled"];
+
     /// INVARIANT: The `#[serde(alias = ...)]` spellings, kept for rows written before a
     /// rename.
     ///

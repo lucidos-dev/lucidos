@@ -59,7 +59,7 @@ says what a pick does before the handoff, such as approving the plan.
 Configure backend policy in the repository's flow instructions beside each
 checkpoint. No new CLI flag or workspace setting is needed. Without a policy,
 keep the current backend. A user request or a flow policy can permit comparison
-or prefer another backend, for example Codex for straightforward implementation.
+or prefer another backend, for example Pi or Codex for straightforward implementation.
 Choose sufficient intelligence for the remaining work before applying a backend
 preference.
 

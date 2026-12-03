@@ -45,7 +45,7 @@ const COMMIT_CADENCE_RULE: &str = "COMMIT CADENCE: Commit completed, coherent sl
 const NO_MEMORY_FILES_RULE: &str = "NEVER WRITE A CODING-AGENT MEMORY FILE: Do not write to \
     your agent's per-user memory directory (for Claude Code that is \
     `$CLAUDE_CONFIG_DIR/projects/<cwd>/memory/`, a `MEMORY.md` plus one file per fact). \
-    Nothing else reads it: not Codex, not the user, not the next session on another machine. \
+    Nothing else reads it: not other coding agents, not the user, not the next session on another machine. \
     Knowledge lives in git instead, committed in the same change so it merges. A convention \
     for agents goes in `CLAUDE.md` or `.claude/rules/`; a workspace fact goes in the \
     workspace's own knowhow, written with `lucidos data write knowhow/<topic>/<name>.md`.";
@@ -253,19 +253,6 @@ const RAISE_USER_REACHING_FINDINGS_RULE: &str = "RAISE A USER-REACHING FINDING Y
     silent failure, a security hole, data exposure, or data loss. A finding you DO fix in this \
     change needs no question; one that is out of scope but loud and harmless can stay a note.";
 
-const PERMISSION_CONFIG_RULE: &str = "\n\n\
-    PERMISSION CONFIG: Lucidos passes `--allowedTools` to your Claude Code subprocess. This flag \
-    OVERRIDES `~/.claude/settings.json` permission rules, so a tool added to `permissions.allow` \
-    there has NO effect and the user keeps seeing the prompt. The prompt card remembers a grant \
-    three ways: (1) `Always allow Tool(scope)` (narrow) and (2) `Always allow` (broad) record a \
-    standing grant. It is PER WORKSPACE: a grant binds here and is asked again in another \
-    workspace (ADR 0095). The owner edits standing grants in Settings → Permissions → Coding \
-    agent permissions (ADR 0677). A session gets them at spawn and keeps that frozen flag. Bare \
-    `Edit`/`Write`/`NotebookEdit` cannot be persisted through the broad button: CC settles them \
-    itself, so a bare `Edit` line does nothing, and the UI hides that button. (3) `Allow <scope> \
-    for this thread` records a grant this thread holds, for every tool and path, including \
-    CC-protected ones. It survives a restart.";
-
 const APP_KNOWHOW_RULE: &str = "APP-BUILDING KNOWHOW: This workspace's engine ships \
     authoritative guides for building Lucidos apps — file layout, the `lucidos.*` SDK \
     surface, data-path rules, the external-API proxy pattern, and common mistakes. They \
@@ -281,37 +268,6 @@ const APP_KNOWHOW_RULE: &str = "APP-BUILDING KNOWHOW: This workspace's engine sh
     doc lists its parts in a `## Parts` table: read the ones your task needs \
     (`system-knowhow/js-sdk/<part>`). Load the relevant knowhow before writing app \
     code rather than guessing.";
-
-const CODEX_CLI_RULE: &str = "\n\n\
-    LUCIDOS CLI: The `lucidos` CLI is on your PATH. Your sandbox blocks writes outside this \
-    worktree, but the CLI talks HTTP to the parent Lucidos engine, so it still works. Use it \
-    when output belongs in the parent workspace, not this worktree's source tree:\n\
-    - `lucidos data write <relative> [--from <file>|-]` — write a file under the workspace's \
-    `data/` tree (artifacts/, knowhow/, apps/, triggers/). Writing such files with your editor \
-    tools or scripts puts them inside the worktree, where the engine cannot serve them and \
-    links 404. `lucidos data path <relative> --mkdir` prints the resolved absolute path.\n\
-    - `lucidos events emit <EventType> --summary \"...\" --payload '{...}'` — emit a domain \
-    event (PascalCase past tense, e.g. `AnalysisCompleted`); \
-    `lucidos events query [--type T] [--limit N]` reads prior events.\n\
-    - `lucidos changes list` / `lucidos changes apply <id>` — list / apply a pending change. \
-    Never hand-roll the HTTP call with curl — the CLI forwards the subprocess-origin headers \
-    so the action is attributed to the agent, not the user.\n\
-    - `lucidos spawn-thread --to <workspace> [--coding-agent claude-code|codex|pi] --message ... \
-    --title ...`: spawn a thread (always ask the user first). Another gateway: `--to \
-    <ws>@<pairing>` (see `lucidos workspaces targets`); `--via` only picks a return route. \
-    `--reasoning-effort low|medium|high|xhigh|max` pins its effort. Add `--relation child` \
-    only to act on its result.\n\
-    - `lucidos await-event --on <EventType> --timeout-secs <n> --reason \"...\"`: subscribe \
-    this thread to a Lucidos event, then FINISH your session. It returns immediately and \
-    blocks nothing. The engine re-opens this thread with a follow-up message when the event \
-    lands, or tells you the deadline passed. Use it instead of a sleep-and-recheck loop \
-    whenever you wait on something the engine persists (a change appearing, a trigger \
-    firing). NOT for a child you spawned: under `--wake-mode wake`, the default, a failure or a \
-    clean report re-opens this thread. `no-wake` files every report. \
-    Do NOT poll for it afterwards, and do NOT keep the session alive waiting.\n\
-    - `lucidos event-waits list` / `... cancel [--wait-id <id>|--all]`: read or stop this \
-    thread's subscriptions. Nothing tells you when one ends, so `list` before claiming you \
-    are still watching; `cancel` when they say stop, since saying it does not stop it.";
 
 const SLASH_COMMANDS_RULE: &str = "\n\n\
     SLASH COMMANDS: Prompts here may tell you to run a slash command such as `/harden`. That \
@@ -388,20 +344,7 @@ macro_rules! tool_question_rule {
     };
 }
 
-const CODEX_ASK_USER_QUESTION_RULE: &str =
-    tool_question_rule!("`ask_user_question` tool (on the `lucidos` MCP server)");
-
 const BACKEND_QUESTION_RULE_TEMPLATE: &str = tool_question_rule!("{question_tool}");
-
-#[cfg(test)]
-#[path = "../../../../lucidos-agent-pi/src/prompt.rs"]
-mod test_prompt_rules;
-
-#[cfg(test)]
-fn pi_ask_user_question_rule() -> String {
-    BACKEND_QUESTION_RULE_TEMPLATE
-        .replace("{question_tool}", test_prompt_rules::RULES.question_tool)
-}
 
 const NOTES_REACH_USER_SENTENCE: &str = notes_reach_user_sentence!();
 
@@ -442,7 +385,7 @@ const HTML_ARTIFACT_TYPE_SCALE_RULE: &str = "\n\n\
     system-knowhow/best-practices/workspace-layout`, § Standalone HTML.";
 
 /// INVARIANT: Sibling of [`REASONING_NOT_VISIBLE_RULE`], riding the same
-/// [`append_backend_rules`] chokepoint, and the same shape of mistake: the
+/// [`append_driver_prompt_rules_with_options`] chokepoint, and the same shape of mistake: the
 /// agent believes the user can see what only it can see.
 ///
 /// A session rendered a docs page to a PNG, called `Read` on it, and told the
@@ -523,7 +466,7 @@ const NO_IMPERSONATION_RULE: &str = "\n\n\
 
 const PERMISSION_ASK_RULE: &str = "\n\n\
     SAY WHAT A COMMAND DOES AND WHY: A permission card shows a command's description as its \
-    question (Codex: your escalation justification). Write it for the user: what it does and \
+    question (or your escalation justification). Write it for the user: what it does and \
     why, like \"Read the triggers doc, to see how triggers install\", not \"Run sed\".";
 
 /// The chat agent's `THREAD TERMINAL` line in `system_prompt.rs` says the
@@ -736,13 +679,14 @@ pub(super) struct SpawnPromptInputs<'a> {
     pub(super) app_id: Option<&'a str>,
     pub(super) sub_thread_section: &'a str,
     pub(super) cache_ttl: CacheTtl,
+    pub(super) read_only_review: bool,
 }
 
 pub(super) fn spawn_prompts(inputs: SpawnPromptInputs<'_>) -> (String, SessionContext) {
-    let mut system_prompt = append_backend_rules_for_capabilities(
+    let mut system_prompt = append_driver_prompt_rules_with_options(
         inputs.flavor,
-        inputs.capabilities,
         inputs.extra_rules,
+        !inputs.read_only_review,
     );
     for section in inputs.workspace_sections {
         system_prompt.push_str(section);
@@ -754,7 +698,9 @@ pub(super) fn spawn_prompts(inputs: SpawnPromptInputs<'_>) -> (String, SessionCo
         inputs.app_id,
         inputs.branch,
     ));
-    context.push(inputs.sub_thread_section);
+    if !inputs.read_only_review {
+        context.push(inputs.sub_thread_section);
+    }
     context.push(&prompt_cache_section(
         inputs.cache_ttl,
         inputs.capabilities.supports_cache_keep_alive,
@@ -762,61 +708,44 @@ pub(super) fn spawn_prompts(inputs: SpawnPromptInputs<'_>) -> (String, SessionCo
     (system_prompt, context)
 }
 
-/// Append shared permission guidance and any rules supplied by the driver.
-pub(super) fn append_backend_rules_for_capabilities(
+/// Append shared guidance and any rules supplied by the driver.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn append_driver_prompt_rules(
     prompt: String,
-    capabilities: crate::runtime::AgentCapabilities,
     extra_rules: Option<crate::runtime::agent_driver::AgentPromptRules>,
 ) -> String {
-    let prompt = format!(
+    append_driver_prompt_rules_with_options(prompt, extra_rules, true)
+}
+
+fn append_driver_prompt_rules_with_options(
+    prompt: String,
+    extra_rules: Option<crate::runtime::agent_driver::AgentPromptRules>,
+    include_read_decision_rule: bool,
+) -> String {
+    let read_decision_rule = if include_read_decision_rule {
+        READ_DECISION_RULE
+    } else {
+        ""
+    };
+    let mut prompt = format!(
         "{prompt}{REASONING_NOT_VISIBLE_RULE}{SHOWING_AN_IMAGE_RULE}\
          {HTML_ARTIFACT_TYPE_SCALE_RULE}\n\n{user_facing_links}{NO_IMPERSONATION_RULE}\
-         {PERMISSION_ASK_RULE}{THREAD_TERMINAL_RULE}{READ_DECISION_RULE}{READ_NARROWLY_RULE}\
+         {PERMISSION_ASK_RULE}{THREAD_TERMINAL_RULE}{read_decision_rule}{READ_NARROWLY_RULE}\
          {THREAD_VERDICT_RULE}\
          {SUCCESSOR_SESSION_RULE}{CHECKPOINT_AND_PAUSE_RULE}",
         user_facing_links = crate::engine::user_facing_links::USER_FACING_LINKS
     );
     if let Some(rules) = extra_rules {
-        let question =
-            BACKEND_QUESTION_RULE_TEMPLATE.replace("{question_tool}", rules.question_tool);
-        let prompt = prompt.replace(ASK_USER_QUESTION_RULE, &question);
-        return format!("{prompt}{}{SLASH_COMMANDS_RULE}", rules.extra);
-    }
-    match capabilities.permission_model {
-        crate::runtime::PermissionModel::HookAndFlags => {
-            format!("{prompt}{PERMISSION_CONFIG_RULE}")
+        if let Some(question_tool) = rules.question_tool {
+            let question = BACKEND_QUESTION_RULE_TEMPLATE.replace("{question_tool}", question_tool);
+            prompt = prompt.replace(ASK_USER_QUESTION_RULE, &question);
         }
-        crate::runtime::PermissionModel::GateExtension => prompt,
-        crate::runtime::PermissionModel::SandboxApproval => {
-            let prompt = prompt.replace(ASK_USER_QUESTION_RULE, CODEX_ASK_USER_QUESTION_RULE);
-            let exec_question_rule = codex_exec_question_rule();
-            format!("{prompt}{exec_question_rule}{CODEX_CLI_RULE}{SLASH_COMMANDS_RULE}")
+        prompt.push_str(&rules.extra);
+        if rules.needs_slash_commands_rule {
+            prompt.push_str(SLASH_COMMANDS_RULE);
         }
     }
-}
-
-#[cfg(test)]
-pub(super) fn append_backend_rules(
-    prompt: String,
-    coding_agent: crate::runtime::CodingAgent,
-) -> String {
-    let capabilities = crate::runtime::AgentRegistry::test_builtin()
-        .capabilities(&coding_agent.agent_id())
-        .unwrap_or_default();
-    append_backend_rules_for_capabilities(
-        prompt,
-        capabilities,
-        (coding_agent == crate::runtime::CodingAgent::Pi).then_some(test_prompt_rules::RULES),
-    )
-}
-
-fn codex_exec_question_rule() -> String {
-    let wait_ms = crate::runtime::USER_ANSWER_WAIT_SECS * 1000;
-    format!(
-        "\n\nASKING FROM EXEC: when an `exec` cell calls `ask_user_question`, make its first line \
-         `// @exec: {{\"yield_time_ms\": {wait_ms}}}`, so it blocks until the user answers. \
-         Never poll a question cell with short `wait` calls: each one is a billed model turn."
-    )
+    prompt
 }
 
 pub(super) fn worktree_system_prompt(workspace_name: &str) -> String {
@@ -1145,6 +1074,41 @@ pub(crate) fn lane_thread_system_prompt() -> &'static str {
      CRITICAL: Never run `exit` as a bash command."
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn all_prompt_flavors() -> Vec<(&'static str, String)> {
+    vec![
+        ("worktree", worktree_system_prompt("dev")),
+        ("external_repo", external_repo_system_prompt("Acme")),
+        ("recovery", recovery_system_prompt("dev")),
+        (
+            "external_repo_recovery",
+            external_repo_recovery_system_prompt("Acme"),
+        ),
+        (
+            "app_worktree",
+            app_worktree_system_prompt("dev", "habit-tracker", "{}"),
+        ),
+        (
+            "app_worktree_recovery",
+            app_worktree_recovery_system_prompt("dev", "habit-tracker"),
+        ),
+        (
+            "conflict_resolution",
+            conflict_resolution_system_prompt().to_string(),
+        ),
+    ]
+}
+
+#[cfg(feature = "test-support")]
+pub fn coding_agent_prompt_fixtures(
+    rules: Option<crate::runtime::agent_driver::AgentPromptRules>,
+) -> Vec<(&'static str, String)> {
+    all_prompt_flavors()
+        .into_iter()
+        .map(|(flavor, prompt)| (flavor, append_driver_prompt_rules(prompt, rules.clone())))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,54 +1116,62 @@ mod tests {
         build_lane_catch_up_prompt, build_lane_thread_prompt, build_merge_prompt, LaneMemberBrief,
     };
 
+    fn stub_default_rules() -> crate::runtime::agent_driver::AgentPromptRules {
+        crate::runtime::agent_driver::AgentPromptRules {
+            question_tool: None,
+            extra: std::borrow::Cow::Borrowed("\n\nSTUB EXTRA: default-tool backend extra."),
+            needs_slash_commands_rule: false,
+        }
+    }
+
+    fn stub_swapped_rules() -> crate::runtime::agent_driver::AgentPromptRules {
+        crate::runtime::agent_driver::AgentPromptRules {
+            question_tool: Some("`ask_user_question` tool"),
+            extra: std::borrow::Cow::Borrowed("\n\nSTUB EXTRA: swapped-tool backend extra."),
+            needs_slash_commands_rule: true,
+        }
+    }
+
+    fn swapped_question_rule() -> String {
+        BACKEND_QUESTION_RULE_TEMPLATE.replace("{question_tool}", "`ask_user_question` tool")
+    }
+
     #[test]
-    fn the_claude_code_rule_names_the_quiet_label_prefix() {
+    fn question_rules_name_the_quiet_label_options() {
         let prefix = crate::engine::question_parsing::QUIET_LABEL_PREFIX;
         assert!(ASK_USER_QUESTION_RULE.contains(&format!("`{prefix}`")));
         assert!(ASK_USER_QUESTION_RULE.contains("[quiet: <your reply>]"));
-        assert!(CODEX_ASK_USER_QUESTION_RULE.contains("quiet: true"));
-        assert!(CODEX_ASK_USER_QUESTION_RULE.contains("quiet_reply"));
+        let swapped = swapped_question_rule();
+        assert!(swapped.contains("quiet: true"));
+        assert!(swapped.contains("quiet_reply"));
     }
 
     #[test]
-    fn only_codex_learns_to_hold_a_question_cell_open() {
-        let wait_ms = crate::runtime::USER_ANSWER_WAIT_SECS * 1000;
-        let pragma = format!("// @exec: {{\"yield_time_ms\": {wait_ms}}}");
-        let codex = append_backend_rules(String::new(), crate::runtime::CodingAgent::Codex);
-        let claude = append_backend_rules(String::new(), crate::runtime::CodingAgent::ClaudeCode);
-        assert!(codex.contains(&pragma), "{codex}");
-        assert!(!claude.contains("@exec"), "{claude}");
-    }
-
-    #[test]
-    fn pi_asks_through_its_own_tool_and_gets_no_other_backends_rules() {
-        use crate::runtime::CodingAgent::{ClaudeCode, Codex, Pi};
+    fn driver_prompt_rules_swap_question_tool_and_append_extra_and_slash_rule() {
         let base = worktree_system_prompt("dev");
-        let pi = append_backend_rules(base.clone(), Pi);
-        assert!(pi.contains(&pi_ask_user_question_rule()));
-        assert!(pi.contains(test_prompt_rules::PI_TOOLS_RULE));
-        assert!(pi.contains(SLASH_COMMANDS_RULE));
+        let swapped = append_driver_prompt_rules(base.clone(), Some(stub_swapped_rules()));
+        assert!(swapped.contains(&swapped_question_rule()));
+        assert!(swapped.contains("STUB EXTRA: swapped-tool backend extra."));
+        assert!(swapped.contains(SLASH_COMMANDS_RULE));
         assert!(
-            !pi.contains(ASK_USER_QUESTION_RULE),
-            "Pi has no AskUserQuestion"
+            !swapped.contains(ASK_USER_QUESTION_RULE),
+            "swapped question_tool must replace the default question rule"
         );
-        assert!(!pi.contains("MCP server"), "Pi's question tool is its own");
-        assert!(!pi.contains(PERMISSION_CONFIG_RULE));
-        assert!(!pi.contains(CODEX_CLI_RULE));
-        assert!(!pi.contains("@exec"));
-        for other in [ClaudeCode, Codex] {
-            assert!(!append_backend_rules(base.clone(), other)
-                .contains(test_prompt_rules::PI_TOOLS_RULE));
-        }
-        assert_eq!(
-            pi_ask_user_question_rule().replacen(
-                "`ask_user_question` tool",
-                "`ask_user_question` tool (on the `lucidos` MCP server)",
-                1
-            ),
-            CODEX_ASK_USER_QUESTION_RULE,
-            "the two rules differ only in where the tool lives"
+        assert!(
+            !swapped.contains("`AskUserQuestion`"),
+            "swapped question_tool must leave no default tool name behind"
         );
+
+        let default = append_driver_prompt_rules(base.clone(), Some(stub_default_rules()));
+        assert!(default.starts_with(&base));
+        assert!(default.contains(ASK_USER_QUESTION_RULE));
+        assert!(default.contains("STUB EXTRA: default-tool backend extra."));
+        assert!(!default.contains(SLASH_COMMANDS_RULE));
+
+        let none = append_driver_prompt_rules(base.clone(), None);
+        assert!(none.starts_with(&base));
+        assert!(!none.contains(SLASH_COMMANDS_RULE));
+        assert!(!none.contains("STUB EXTRA:"));
     }
 
     #[test]
@@ -1360,16 +1332,14 @@ mod tests {
     #[test]
     fn two_sessions_in_one_workspace_share_the_appended_prompt() {
         let workspace_sections = ["\n\nLITERACY", "\n\nMEMORY", "\n\nWIDGETS"];
-        let registry = crate::runtime::AgentRegistry::test_builtin();
         for (flavor, base) in all_prompt_flavors() {
-            for (agent, label) in all_backends() {
-                let capabilities = registry.capabilities(&agent.agent_id()).unwrap_or_default();
+            for (extra_rules, label) in all_backends() {
+                let capabilities = crate::runtime::AgentCapabilities::default();
                 let session = |branch, base_ref, sub_thread_section, cache_ttl| {
                     spawn_prompts(SpawnPromptInputs {
                         flavor: base.clone(),
                         capabilities,
-                        extra_rules: (agent == crate::runtime::CodingAgent::Pi)
-                            .then_some(test_prompt_rules::RULES),
+                        extra_rules: extra_rules.clone(),
                         workspace_sections: &workspace_sections,
                         branch,
                         base_ref,
@@ -1377,6 +1347,7 @@ mod tests {
                         app_id: None,
                         sub_thread_section,
                         cache_ttl,
+                        read_only_review: false,
                     })
                 };
                 let (one, one_context) = session("lucidos-one", None, "", CacheTtl::Unknown);
@@ -1404,6 +1375,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn read_only_review_spawn_prompts_omit_request_read_rules() {
+        let capabilities = crate::runtime::AgentCapabilities::default();
+        let (review_prompt, review_context) = spawn_prompts(SpawnPromptInputs {
+            flavor: "You are running inside a read-only Lucidos review sub-thread.".to_string(),
+            capabilities,
+            extra_rules: None,
+            workspace_sections: &[],
+            branch: "",
+            base_ref: None,
+            repo_id: Some("3f9c1b2e"),
+            app_id: None,
+            sub_thread_section: "SUB-THREAD READ DECISION: say no",
+            cache_ttl: CacheTtl::Unknown,
+            read_only_review: true,
+        });
+        assert!(
+            !review_prompt.contains("lucidos request-read"),
+            "{review_prompt}"
+        );
+        let review_context = review_context.render().text;
+        assert!(
+            !review_context.contains("SUB-THREAD READ DECISION"),
+            "{review_context}"
+        );
+
+        let (normal_prompt, normal_context) = spawn_prompts(SpawnPromptInputs {
+            flavor: "Normal session.".to_string(),
+            capabilities,
+            extra_rules: None,
+            workspace_sections: &[],
+            branch: "lucidos-one",
+            base_ref: None,
+            repo_id: Some("3f9c1b2e"),
+            app_id: None,
+            sub_thread_section: "SUB-THREAD READ DECISION: say no",
+            cache_ttl: CacheTtl::Unknown,
+            read_only_review: false,
+        });
+        assert!(
+            normal_prompt.contains("lucidos request-read"),
+            "{normal_prompt}"
+        );
+        let normal_context = normal_context.render().text;
+        assert!(
+            normal_context.contains("SUB-THREAD READ DECISION"),
+            "{normal_context}"
+        );
     }
 
     #[test]
@@ -1492,7 +1513,8 @@ mod tests {
 
     #[test]
     fn coding_agent_card_rules_never_name_the_chat_message_field() {
-        for rule in [ASK_USER_QUESTION_RULE, CODEX_ASK_USER_QUESTION_RULE] {
+        let swapped = swapped_question_rule();
+        for rule in [ASK_USER_QUESTION_RULE, swapped.as_str()] {
             assert!(!rule.contains("`message`"), "{rule}");
         }
     }
@@ -1868,20 +1890,15 @@ mod tests {
             );
         }
 
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
-            let full = append_backend_rules(worktree_system_prompt("dev"), agent);
+        for (rules, label) in all_backends() {
+            let full = append_driver_prompt_rules(worktree_system_prompt("dev"), rules);
             assert!(
                 full.contains("BACKGROUND PROCESSES DON'T SURVIVE A TURN"),
-                "worktree_system_prompt must keep the background-process rule for {:?}",
-                agent,
+                "worktree_system_prompt must keep the background-process rule for {label}",
             );
             assert!(
                 full.contains("SUBAGENTS ARE BACKGROUND WORK TOO"),
-                "worktree_system_prompt must keep the subagent arm for {:?}",
-                agent,
+                "worktree_system_prompt must keep the subagent arm for {label}",
             );
         }
 
@@ -1901,121 +1918,23 @@ mod tests {
         ] {
             assert!(WAKE_DECISION_RULE.contains(needle), "missing {needle:?}");
         }
-        for needle in [
-            "`no-wake` files every report",
-            "`--wake-mode wake`, the default",
-            "Add `--relation child` only to act on its result",
-        ] {
-            assert!(CODEX_CLI_RULE.contains(needle), "missing {needle:?}");
-        }
     }
 
-    const PROMPT_FLAVOR_CEILINGS: &[(&str, &str, usize)] = &[
-        ("worktree", "claude-code", 26485),
-        ("worktree", "codex", 26907),
-        ("external_repo", "claude-code", 19299),
-        ("external_repo", "codex", 19721),
-        ("recovery", "claude-code", 25202),
-        ("recovery", "codex", 25624),
-        ("external_repo_recovery", "claude-code", 19201),
-        ("external_repo_recovery", "codex", 19623),
-        ("app_worktree", "claude-code", 21906),
-        ("app_worktree", "codex", 22328),
-        ("app_worktree_recovery", "claude-code", 20466),
-        ("app_worktree_recovery", "codex", 20888),
-        ("conflict_resolution", "claude-code", 8107),
-        ("conflict_resolution", "codex", 10490),
-    ];
-
-    fn all_backends() -> [(crate::runtime::CodingAgent, &'static str); 2] {
+    fn all_backends() -> [(
+        Option<crate::runtime::agent_driver::AgentPromptRules>,
+        &'static str,
+    ); 2] {
         [
-            (crate::runtime::CodingAgent::ClaudeCode, "claude-code"),
-            (crate::runtime::CodingAgent::Codex, "codex"),
-        ]
-    }
-
-    #[test]
-    fn every_prompt_flavor_stays_under_its_size_ceiling() {
-        let mut table = Vec::new();
-        let mut over = Vec::new();
-        let mut seen = Vec::new();
-
-        for (flavor, base) in all_prompt_flavors() {
-            for (agent, label) in all_backends() {
-                let size = append_backend_rules(base.clone(), agent).len();
-                seen.push((flavor, label));
-                let ceiling = PROMPT_FLAVOR_CEILINGS
-                    .iter()
-                    .find(|(f, b, _)| *f == flavor && *b == label)
-                    .map(|(_, _, c)| *c);
-                match ceiling {
-                    Some(ceiling) => {
-                        table.push(format!("{size:>7} / {ceiling:<7} {flavor}/{label}"));
-                        if size > ceiling {
-                            over.push(format!(
-                                "{flavor}/{label}: {size} bytes, over its {ceiling} ceiling by {}",
-                                size - ceiling
-                            ));
-                        }
-                    }
-                    None => over.push(format!(
-                        "{flavor}/{label}: {size} bytes, no ceiling declared in PROMPT_FLAVOR_CEILINGS"
-                    )),
-                }
-            }
-        }
-
-        for (flavor, label, _) in PROMPT_FLAVOR_CEILINGS {
-            assert!(
-                seen.iter().any(|(f, b)| f == flavor && b == label),
-                "PROMPT_FLAVOR_CEILINGS declares {flavor}/{label}, which no longer exists. \
-                 A dead row gates nothing, so drop it or fix the name."
-            );
-        }
-
-        assert!(
-            over.is_empty(),
-            "the engine system prompt grew past its ceiling:\n  {}\n\nall flavors (bytes / ceiling):\n  {}\n\n\
-             Every byte is paid on every request of every session of that flavor, with \
-             system-prompt authority, before the agent has read a line of code. Prefer moving \
-             the content: repo conventions belong in CLAUDE.md (see docs/agent-config.md \
-             section \"Which surface owns a rule\"), and maintainer explanation belongs in \
-             docs/agent-config.md, which never loads. Raising a ceiling is allowed and is a \
-             deliberate act: say in the commit message what became worth paying for.",
-            over.join("\n  "),
-            table.join("\n  "),
-        );
-    }
-
-    fn all_prompt_flavors() -> Vec<(&'static str, String)> {
-        vec![
-            ("worktree", worktree_system_prompt("dev")),
-            ("external_repo", external_repo_system_prompt("Acme")),
-            ("recovery", recovery_system_prompt("dev")),
-            (
-                "external_repo_recovery",
-                external_repo_recovery_system_prompt("Acme"),
-            ),
-            (
-                "app_worktree",
-                app_worktree_system_prompt("dev", "habit-tracker", "{}"),
-            ),
-            (
-                "app_worktree_recovery",
-                app_worktree_recovery_system_prompt("dev", "habit-tracker"),
-            ),
-            (
-                "conflict_resolution",
-                conflict_resolution_system_prompt().to_string(),
-            ),
+            (Some(stub_default_rules()), "default"),
+            (Some(stub_swapped_rules()), "swapped"),
         ]
     }
 
     #[test]
     fn every_session_is_taught_to_read_narrowly() {
         for (flavor, prompt) in all_prompt_flavors() {
-            for (agent, label) in all_backends() {
-                let prompt = append_backend_rules(prompt.clone(), agent);
+            for (rules, label) in all_backends() {
+                let prompt = append_driver_prompt_rules(prompt.clone(), rules);
                 assert!(
                     prompt.contains(READ_NARROWLY_RULE),
                     "{flavor}/{label} lacks the read-narrowly rule"
@@ -2029,8 +1948,8 @@ mod tests {
     #[test]
     fn every_session_reads_liveness_before_a_thread_verdict() {
         for (flavor, prompt) in all_prompt_flavors() {
-            for (agent, label) in all_backends() {
-                let prompt = append_backend_rules(prompt.clone(), agent);
+            for (rules, label) in all_backends() {
+                let prompt = append_driver_prompt_rules(prompt.clone(), rules);
                 assert!(
                     prompt.contains(THREAD_VERDICT_RULE),
                     "{flavor}/{label} lacks the thread verdict rule"
@@ -2045,8 +1964,8 @@ mod tests {
     #[test]
     fn every_session_is_taught_the_successor_session() {
         for (flavor, prompt) in all_prompt_flavors() {
-            for (agent, label) in all_backends() {
-                let prompt = append_backend_rules(prompt.clone(), agent);
+            for (rules, label) in all_backends() {
+                let prompt = append_driver_prompt_rules(prompt.clone(), rules);
                 assert!(
                     prompt.contains(SUCCESSOR_SESSION_RULE),
                     "{flavor}/{label} lacks the successor rule"
@@ -2066,18 +1985,14 @@ mod tests {
     #[test]
     fn only_external_repo_sessions_are_taught_the_build_slot_wrapper() {
         let taught = ["external_repo", "external_repo_recovery"];
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in &all_prompt_flavors() {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 let has = full.contains("HEAVY BUILDS TAKE A BUILD SLOT");
                 assert_eq!(
                     has,
                     taught.contains(label),
-                    "{label}/{} carries the build-slot rule: {has}, expected the opposite",
-                    agent.as_str()
+                    "{label}/{backend_label} carries the build-slot rule: {has}, expected the opposite"
                 );
                 if has {
                     assert!(
@@ -2092,18 +2007,14 @@ mod tests {
     #[test]
     fn only_lucidos_source_sessions_are_told_not_to_write_memory_files() {
         let taught = ["worktree", "recovery"];
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in &all_prompt_flavors() {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 let has = full.contains("NEVER WRITE A CODING-AGENT MEMORY FILE");
                 assert_eq!(
                     has,
                     taught.contains(label),
-                    "{label}/{} carries the no-memory-file rule: {has}, expected the opposite",
-                    agent.as_str()
+                    "{label}/{backend_label} carries the no-memory-file rule: {has}, expected the opposite"
                 );
                 if has {
                     for needle in ["memory/", "lucidos data write knowhow/", "`.claude/rules/`"] {
@@ -2128,18 +2039,14 @@ mod tests {
             "app_worktree",
             "app_worktree_recovery",
         ];
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in &all_prompt_flavors() {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 let has = full.contains("RAISE A USER-REACHING FINDING YOU WON'T FIX");
                 assert_eq!(
                     has,
                     taught.contains(label),
-                    "{label}/{} carries the raise-findings rule: {has}, expected the opposite",
-                    agent.as_str()
+                    "{label}/{backend_label} carries the raise-findings rule: {has}, expected the opposite"
                 );
                 if has {
                     for needle in [
@@ -2150,14 +2057,12 @@ mod tests {
                     ] {
                         assert!(
                             full.contains(needle),
-                            "{label}/{} must keep the raise-findings bar (missing: {needle:?})",
-                            agent.as_str()
+                            "{label}/{backend_label} must keep the raise-findings bar (missing: {needle:?})"
                         );
                     }
                     assert!(
                         full.contains("ASKING USERS:"),
-                        "{label}/{} names the ASKING USERS section, so it must be present",
-                        agent.as_str()
+                        "{label}/{backend_label} names the ASKING USERS section, so it must be present"
                     );
                 }
             }
@@ -2167,16 +2072,13 @@ mod tests {
     #[test]
     fn coding_agent_prompts_ask_for_what_and_why_on_a_command() {
         let flavors = all_prompt_flavors();
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in &flavors {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 assert!(
                     full.contains("SAY WHAT A COMMAND DOES AND WHY")
                         && full.contains("Write it for the user: what it does and"),
-                    "{label} ({agent:?}) must ask for what and why on a command",
+                    "{label} ({backend_label}) must ask for what and why on a command",
                 );
             }
         }
@@ -2185,12 +2087,9 @@ mod tests {
     #[test]
     fn coding_agent_prompts_tell_agent_its_reasoning_is_not_visible() {
         let flavors = all_prompt_flavors();
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in &flavors {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 for needle in [
                     "YOUR REASONING IS NOT SHOWN TO THE USER",
                     "MUST go in a visible assistant message",
@@ -2199,30 +2098,28 @@ mod tests {
                 ] {
                     assert!(
                         full.contains(needle),
-                        "{label} ({agent:?}) must tell the agent its reasoning is not shown (`{needle}`)",
+                        "{label} ({backend_label}) must tell the agent its reasoning is not shown (`{needle}`)",
                     );
                 }
                 assert!(
                     !full.contains("just before a tool call"),
-                    "{label} ({agent:?}) still carries the hidden-notes stopgap",
+                    "{label} ({backend_label}) still carries the hidden-notes stopgap",
                 );
             }
         }
-        let codex = append_backend_rules(
-            worktree_system_prompt("dev"),
-            crate::runtime::CodingAgent::Codex,
-        );
+        let swapped =
+            append_driver_prompt_rules(worktree_system_prompt("dev"), Some(stub_swapped_rules()));
         assert!(
-            codex.contains("ask_user_question` tool (on the `lucidos` MCP"),
-            "Codex prompt must still swap in the MCP ask_user_question rule",
+            swapped.contains("`ask_user_question` tool"),
+            "swapped prompt must still swap in the custom question tool rule",
         );
     }
 
     #[test]
     fn the_read_decision_comes_before_the_answer_in_every_flavor() {
         for (label, base) in all_prompt_flavors() {
-            for (backend, backend_label) in all_backends() {
-                let built = append_backend_rules(base.clone(), backend);
+            for (rules, backend_label) in all_backends() {
+                let built = append_driver_prompt_rules(base.clone(), rules);
                 assert!(
                     built.contains("as a prose-free tool call, then answer once"),
                     "{label}/{backend_label}"
@@ -2235,7 +2132,7 @@ mod tests {
     fn a_hidden_notes_session_reads_the_hard_rule_in_place_of_the_note_sentence() {
         use crate::runtime::NotesVisibility::{Hidden, Shown};
         for (label, base) in all_prompt_flavors() {
-            let built = append_backend_rules(base, crate::runtime::CodingAgent::ClaudeCode);
+            let built = append_driver_prompt_rules(base, Some(stub_default_rules()));
             let hidden = with_notes_visibility(built.clone(), Hidden);
             assert!(hidden.contains(NOTES_HIDDEN_SENTENCE), "{label}");
             assert!(hidden.contains("NEVER reach the user"), "{label}");
@@ -2262,12 +2159,9 @@ mod tests {
     #[test]
     fn coding_agent_prompts_carry_the_html_artifact_type_scale() {
         let flavors = all_prompt_flavors();
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in &flavors {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 for needle in [
                     "HTML ARTIFACT TYPE SCALE",
                     "body `0.75rem`",
@@ -2278,7 +2172,7 @@ mod tests {
                 ] {
                     assert!(
                         full.contains(needle),
-                        "{label} ({agent:?}) must carry the HTML artifact type scale (`{needle}`)",
+                        "{label} ({backend_label}) must carry the HTML artifact type scale (`{needle}`)",
                     );
                 }
             }
@@ -2288,12 +2182,9 @@ mod tests {
     #[test]
     fn coding_agent_prompts_say_reading_an_image_does_not_show_it() {
         let flavors = all_prompt_flavors();
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in &flavors {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 for needle in [
                     "READING OR SAVING AN IMAGE DOES NOT SHOW IT TO THE USER",
                     "lucidos data write artifacts/",
@@ -2310,20 +2201,20 @@ mod tests {
                 ] {
                     assert!(
                         full.contains(needle),
-                        "{label} ({agent:?}) must say reading an image shows the user nothing, \
+                        "{label} ({backend_label}) must say reading an image shows the user nothing, \
                          and how to show one (`{needle}`)",
                     );
                 }
                 assert!(
                     !full.contains("without that line in the same message"),
-                    "{label} ({agent:?}) must not send a picture into the words before a card",
+                    "{label} ({backend_label}) must not send a picture into the words before a card",
                 );
             }
         }
     }
 
     #[test]
-    fn codex_prompts_map_slash_commands_to_playbook_files() {
+    fn slash_command_mapping_is_controlled_by_driver_rules() {
         let flavors: &[(&str, String)] = &[
             ("worktree", worktree_system_prompt("dev")),
             ("recovery", recovery_system_prompt("dev")),
@@ -2334,25 +2225,23 @@ mod tests {
             ("override", "HARDENING SESSION: run /harden".to_string()),
         ];
         for (label, base) in flavors {
-            let codex = append_backend_rules(base.clone(), crate::runtime::CodingAgent::Codex);
+            let swapped = append_driver_prompt_rules(base.clone(), Some(stub_swapped_rules()));
             for needle in [
                 "SLASH COMMANDS:",
                 ".claude/commands/harden.md",
                 "lucidos hardened query",
             ] {
                 assert!(
-                    codex.contains(needle),
-                    "{label} (Codex) must map slash commands to playbook files (`{needle}`)",
+                    swapped.contains(needle),
+                    "{label} must map slash commands to playbook files when requested (`{needle}`)",
                 );
             }
         }
-        let cc = append_backend_rules(
-            worktree_system_prompt("dev"),
-            crate::runtime::CodingAgent::ClaudeCode,
-        );
+        let default =
+            append_driver_prompt_rules(worktree_system_prompt("dev"), Some(stub_default_rules()));
         assert!(
-            !cc.contains("SLASH COMMANDS:"),
-            "CC prompt must not carry the Codex slash-command mapping",
+            !default.contains("SLASH COMMANDS:"),
+            "prompt must not carry slash-command mapping when needs_slash_commands_rule is false",
         );
     }
 
@@ -2462,15 +2351,11 @@ mod tests {
             }
         }
 
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
-            let full = append_backend_rules(worktree_system_prompt("dev"), agent);
+        for (rules, backend_label) in all_backends() {
+            let full = append_driver_prompt_rules(worktree_system_prompt("dev"), rules);
             assert!(
                 full.contains("NEVER FABRICATE A QUESTION TO STALL"),
-                "the stall ban must survive the {:?} rule swap",
-                agent,
+                "the stall ban must survive the {backend_label} rule swap",
             );
         }
     }
@@ -2489,24 +2374,21 @@ mod tests {
                 app_worktree_recovery_system_prompt("dev", "habit-tracker"),
             ),
         ];
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in apply_based {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 assert!(
                     full.contains("BLOCKS the Apply button"),
-                    "{label} ({agent:?}) must carry the Apply-specific confirmation note \
-                     — the Codex ask-rule swap must not strip the separate note",
+                    "{label} ({backend_label}) must carry the Apply-specific confirmation note \
+                     — the question-rule swap must not strip the separate note",
                 );
                 assert!(
                     full.contains("Never tell the user where to apply it"),
-                    "{label} ({agent:?}) must forbid naming where to apply the change",
+                    "{label} ({backend_label}) must forbid naming where to apply the change",
                 );
                 assert!(
                     !full.contains("Apply panel"),
-                    "{label} ({agent:?}) must not name a panel the user applies from",
+                    "{label} ({backend_label}) must not name a panel the user applies from",
                 );
             }
         }
@@ -2518,12 +2400,9 @@ mod tests {
                 external_repo_recovery_system_prompt("Acme"),
             ),
         ];
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for (label, base) in external {
-                let full = append_backend_rules(base.clone(), agent);
+                let full = append_driver_prompt_rules(base.clone(), rules.clone());
                 for banned in [
                     "BLOCKS the Apply button",
                     "click Apply",
@@ -2531,7 +2410,7 @@ mod tests {
                 ] {
                     assert!(
                         !full.contains(banned),
-                        "{label} ({agent:?}) must NOT carry Apply-specific wording \
+                        "{label} ({backend_label}) must NOT carry Apply-specific wording \
                          (found: {banned:?}) — external repos use push/PR, not Apply",
                     );
                 }
@@ -2570,15 +2449,11 @@ mod tests {
                 "{label} names \"the ASKING USERS section\" for the approval tool, so \
                  that section must be in the same prompt",
             );
-            for agent in [
-                crate::runtime::CodingAgent::ClaudeCode,
-                crate::runtime::CodingAgent::Codex,
-            ] {
-                let full = append_backend_rules(base.clone(), agent);
+            for (rules, backend_label) in all_backends() {
+                let full = append_driver_prompt_rules(base.clone(), rules);
                 assert!(
                     full.contains("IMPLEMENTATION PLAN:"),
-                    "{label} must keep the implementation-plan rule for {:?}",
-                    agent,
+                    "{label} must keep the implementation-plan rule for {backend_label}",
                 );
             }
         }
@@ -2604,10 +2479,10 @@ mod tests {
     #[test]
     fn plan_approval_is_carved_out_of_the_no_confirmations_rule_on_both_backends() {
         let base = worktree_system_prompt("dev");
-        let cc = append_backend_rules(base.clone(), crate::runtime::CodingAgent::ClaudeCode);
-        let codex = append_backend_rules(base, crate::runtime::CodingAgent::Codex);
+        let default = append_driver_prompt_rules(base.clone(), Some(stub_default_rules()));
+        let swapped = append_driver_prompt_rules(base, Some(stub_swapped_rules()));
 
-        for (label, prompt) in [("claude-code", &cc), ("codex", &codex)] {
+        for (label, prompt) in [("default", &default), ("swapped", &swapped)] {
             assert!(
                 prompt.contains("`Approve` and `Request changes`"),
                 "{label} must name the same approval option pair as the skill and the \
@@ -2631,25 +2506,24 @@ mod tests {
         }
 
         assert!(
-            cc.contains("APPROVE A PLAN OR AN"),
-            "Claude Code prompt must exempt plan approval from the no-confirmations rule",
+            default.contains("APPROVE A PLAN OR AN"),
+            "default prompt must exempt plan approval from the no-confirmations rule",
         );
         assert!(
-            cc.contains("`AskUserQuestion` tool"),
-            "Claude Code prompt must name its own question tool",
+            default.contains("`AskUserQuestion` tool"),
+            "default prompt must name its own question tool",
         );
         assert!(
-            codex.contains("Approving a plan BEFORE you implement it"),
-            "Codex prompt must exempt plan approval from the no-confirmations rule \
-             (the swap to CODEX_ASK_USER_QUESTION_RULE must carry the carve-out too)",
+            swapped.contains("Approving a plan BEFORE you implement it"),
+            "swapped prompt must exempt plan approval from the no-confirmations rule",
         );
         assert!(
-            codex.contains("`ask_user_question` tool"),
-            "Codex prompt must name the MCP tool it can actually call",
+            swapped.contains("`ask_user_question` tool"),
+            "swapped prompt must name the custom tool it can actually call",
         );
         assert!(
-            !codex.contains("`AskUserQuestion` tool"),
-            "Codex has no `AskUserQuestion` tool; the swap must leave no CC tool name behind",
+            !swapped.contains("`AskUserQuestion` tool"),
+            "swapped question rule must leave no default tool name behind",
         );
     }
 
@@ -2729,12 +2603,12 @@ mod tests {
     #[test]
     fn no_prompt_names_a_task_tool_claude_code_removed() {
         for (label, prompt) in all_prompt_flavors() {
-            for (agent, backend) in all_backends() {
-                let full = append_backend_rules(prompt.clone(), agent);
+            for (rules, backend) in all_backends() {
+                let full = append_driver_prompt_rules(prompt.clone(), rules);
                 for gone in ["TaskOutput", "TaskUpdate", "TaskList"] {
                     assert!(
                         !full.contains(gone),
-                        "{label} for {backend} must not name `{gone}`, which Claude Code removed"
+                        "{label} for {backend} must not name `{gone}`, which was removed"
                     );
                 }
             }
@@ -2742,37 +2616,20 @@ mod tests {
     }
 
     #[test]
-    fn codex_prompts_carry_cli_and_question_teaching() {
+    fn swapped_question_rule_keeps_safety_and_preserves_base_prompt() {
         let base = worktree_system_prompt("dev");
-        let codex = append_backend_rules(base.clone(), crate::runtime::CodingAgent::Codex);
-        for needle in [
-            "LUCIDOS CLI: The `lucidos` CLI is on your PATH",
-            "lucidos data write",
-            "lucidos events emit",
-            "lucidos changes apply",
-            "lucidos spawn-thread",
-            "ask_user_question",
-            "(canceled)",
-        ] {
-            assert!(
-                codex.contains(needle),
-                "Codex prompt must teach `{needle}` — the sandboxed session has no other \
-                path to workspace writes / user questions",
-            );
-        }
+        let swapped = append_driver_prompt_rules(base.clone(), Some(stub_swapped_rules()));
         assert!(
-            !codex.contains("AskUserQuestion"),
-            "Codex prompt must not carry Claude Code's native AskUserQuestion rule; \
-             Codex uses the lucidos MCP ask_user_question tool"
+            !swapped.contains("AskUserQuestion"),
+            "swapped question_tool must replace native AskUserQuestion rule"
         );
         assert!(
-            !codex.contains("request_user_input"),
-            "Codex prompt must not point at Codex's plan-only request_user_input helper"
+            !swapped.contains("request_user_input"),
+            "swapped prompt must not point at plan-only request_user_input helper"
         );
         assert!(
-            codex.contains("NEVER parallel-call `ask_user_question` alongside other tools"),
-            "Codex prompt must keep the no-parallel-call question safety rule with the \
-             available MCP tool name"
+            swapped.contains("NEVER parallel-call `ask_user_question` alongside other tools"),
+            "swapped prompt must keep the no-parallel-call question safety rule"
         );
         for needle in [
             "NEVER AUTHOR AN \"OTHER\" OPTION",
@@ -2781,69 +2638,23 @@ mod tests {
             "None of these",
         ] {
             assert!(
-                codex.contains(needle),
-                "the Codex question rule must carry the no-escape-hatch-option ban too \
+                swapped.contains(needle),
+                "the swapped question rule must carry the no-escape-hatch-option ban too \
                  (missing: {needle:?})",
             );
         }
-        let codex_base = base.replace(ASK_USER_QUESTION_RULE, CODEX_ASK_USER_QUESTION_RULE);
+        let expected_base = base.replace(ASK_USER_QUESTION_RULE, &swapped_question_rule());
         assert!(
-            codex.starts_with(&codex_base),
-            "Codex backend rules must preserve the base prompt while replacing only the \
+            swapped.starts_with(&expected_base),
+            "swapped backend rules must preserve the base prompt while replacing only the \
              backend-specific user-question rule",
         );
 
-        let cc = append_backend_rules(base.clone(), crate::runtime::CodingAgent::ClaudeCode);
+        let default = append_driver_prompt_rules(base.clone(), Some(stub_default_rules()));
         assert!(
-            cc.starts_with(&base),
-            "backend rules must append, not replace, the worktree prompt",
+            default.starts_with(&base),
+            "default backend rules must append, not replace, the worktree prompt",
         );
-        for needle in [
-            "LUCIDOS CLI: The `lucidos` CLI is on your PATH",
-            "lucidos events emit",
-            "lucidos await-event",
-        ] {
-            assert!(
-                !cc.contains(needle),
-                "the CC prompt must not duplicate the Codex CLI teaching ({needle:?})",
-            );
-        }
-    }
-
-    #[test]
-    fn permission_config_rule_is_claude_code_only() {
-        let base = worktree_system_prompt("dev");
-        for needle in ["PERMISSION CONFIG:", "--allowedTools", "cc-allowed-tools"] {
-            assert!(
-                !base.contains(needle),
-                "shared base prompt must not embed `{needle}` — the permission-config rule \
-                 is appended only by append_backend_rules (Claude Code arm)",
-            );
-        }
-
-        let cc = append_backend_rules(base.clone(), crate::runtime::CodingAgent::ClaudeCode);
-        for needle in [
-            "PERMISSION CONFIG:",
-            "--allowedTools",
-            "Settings → Permissions → Coding agent permissions",
-            "PER WORKSPACE",
-        ] {
-            assert!(
-                cc.contains(needle),
-                "Claude Code prompt must carry the full permission-config rule (`{needle}`)",
-            );
-        }
-
-        assert!(!cc.contains("cc-allowed-tools"));
-
-        let codex = append_backend_rules(base, crate::runtime::CodingAgent::Codex);
-        for needle in ["PERMISSION CONFIG:", "--allowedTools", "cc-allowed-tools"] {
-            assert!(
-                !codex.contains(needle),
-                "Codex prompt must NOT carry the CC-only permission-config rule (`{needle}`) — \
-                 Codex permissions surface via its sandbox + approval-policy model",
-            );
-        }
     }
 
     #[test]
@@ -2941,12 +2752,9 @@ mod tests {
 
     #[test]
     fn the_harden_rule_keeps_its_last_three_sentences_for_both_backends() {
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-        ] {
+        for (rules, backend_label) in all_backends() {
             for base in [worktree_system_prompt("dev"), recovery_system_prompt("dev")] {
-                let full = append_backend_rules(base, agent);
+                let full = append_driver_prompt_rules(base, rules.clone());
                 for needle in [
                     "If Phase 0 reports ALREADY_HARDENED, say so and stop.",
                     "Never tell the user you are postponing, deferring, or skipping it.",
@@ -2956,7 +2764,7 @@ mod tests {
                 ] {
                     assert!(
                         full.contains(needle),
-                        "{agent:?} prompt lost a harden sentence: {needle}"
+                        "{backend_label} prompt lost a harden sentence: {needle}"
                     );
                 }
             }
@@ -2964,16 +2772,13 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_rule_reaches_codex_whole_and_leaves_out_the_security_fix_lane() {
+    fn the_plan_rule_reaches_every_backend_whole_and_leaves_out_the_security_fix_lane() {
         for base in [worktree_system_prompt("dev"), recovery_system_prompt("dev")] {
-            for agent in [
-                crate::runtime::CodingAgent::ClaudeCode,
-                crate::runtime::CodingAgent::Codex,
-            ] {
-                let full = append_backend_rules(base.clone(), agent);
+            for (rules, backend_label) in all_backends() {
+                let full = append_driver_prompt_rules(base.clone(), rules);
                 assert!(
                     full.contains(IMPLEMENTATION_PLAN_RULE),
-                    "{agent:?} prompt must carry the whole plan rule"
+                    "{backend_label} prompt must carry the whole plan rule"
                 );
             }
         }
@@ -2987,11 +2792,8 @@ mod tests {
 
     #[test]
     fn the_ask_rules_name_no_fresh_session_option_and_keep_the_dangling_item_paragraph() {
-        for rule in [
-            ASK_USER_QUESTION_RULE,
-            CODEX_ASK_USER_QUESTION_RULE,
-            pi_ask_user_question_rule().as_str(),
-        ] {
+        let swapped = swapped_question_rule();
+        for rule in [ASK_USER_QUESTION_RULE, swapped.as_str()] {
             assert!(
                 !rule.contains("fresh session"),
                 "external-repo sessions share this rule and have no plan marker"
@@ -3011,12 +2813,8 @@ mod tests {
                 && READ_DECISION_RULE.contains("proposed fixes/offers ask"),
             "READ_DECISION_RULE must steer proposed fixes/options to the question tool"
         );
-        for agent in [
-            crate::runtime::CodingAgent::ClaudeCode,
-            crate::runtime::CodingAgent::Codex,
-            crate::runtime::CodingAgent::Pi,
-        ] {
-            let full = append_backend_rules(external_repo_system_prompt("Acme"), agent);
+        for (rules, _) in all_backends() {
+            let full = append_driver_prompt_rules(external_repo_system_prompt("Acme"), rules);
             assert!(full.contains("A DANGLING ITEM IS A DECISION IN"));
             assert!(!full.contains("Implement in a fresh session"));
         }
@@ -3045,8 +2843,8 @@ mod tests {
             ("CHECKPOINT_AND_PAUSE_RULE", CHECKPOINT_AND_PAUSE_RULE),
         ];
         for (label, base) in all_prompt_flavors() {
-            for (agent, agent_label) in all_backends() {
-                let full = append_backend_rules(base.clone(), agent);
+            for (rules, agent_label) in all_backends() {
+                let full = append_driver_prompt_rules(base.clone(), rules);
                 for (name, rule) in shared {
                     assert_eq!(
                         full.matches(rule).count(),
@@ -3061,8 +2859,8 @@ mod tests {
     #[test]
     fn coding_agent_prompts_teach_the_terminal_switch() {
         for (label, base) in all_prompt_flavors() {
-            for (agent, agent_label) in all_backends() {
-                let full = append_backend_rules(base.clone(), agent);
+            for (rules, agent_label) in all_backends() {
+                let full = append_driver_prompt_rules(base.clone(), rules);
                 for needle in [
                     "Only the user can enable Settings > System > Developer > Terminal.",
                     "For commands the user must run, always use `lucidos terminal suggest --command",

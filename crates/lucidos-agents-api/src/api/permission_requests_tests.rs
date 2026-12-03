@@ -672,7 +672,7 @@ async fn a_plan_card_pick_grants_nothing() {
     let parsed = crate::engine::question_parsing::parse_ask_user_question_inputs(&input).remove(0);
     let tool_use_id = format!("toolu-{}#q0", Uuid::new_v4());
     let meta = |actor| EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         actor,
         ..EventMeta::NONE
     };

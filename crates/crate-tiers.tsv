@@ -34,6 +34,7 @@ lucidos-loopback-ca	-1
 lucidos-loopback-listener	-3
 lucidos-owner-lock	-3
 lucidos-pg-url	-3
+lucidos-pi-tools	-3
 lucidos-secret-store	-2
 lucidos-shell-env	-3
 lucidos-tailscale	-3

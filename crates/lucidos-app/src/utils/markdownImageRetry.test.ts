@@ -106,6 +106,36 @@ describe('installMarkdownImageRetry', () => {
     expect(img.getAttribute('src')).toBe(SRC);
   });
 
+  it('retries option preview images inside .question-body', () => {
+    const img = mountImage(SRC, 'question-body');
+    fail(img);
+    expect(img.hasAttribute('data-image-retrying')).toBe(true);
+    vi.advanceTimersByTime(retryDelayMs(0));
+    expect(img.getAttribute('src')).toBe(`${SRC}?retry=1`);
+    succeed(img);
+    expect(img.hasAttribute('data-image-retrying')).toBe(false);
+  });
+
+  it('does not retry non-markdown ImageFrame images inside .question-body', () => {
+    document.body.innerHTML = '<div class="question-body"><span class="image-loading-frame"><img src="/dev/blobs/abc" /></span></div>';
+    const img = document.querySelector<HTMLImageElement>('img')!;
+    fail(img);
+    expect(img.hasAttribute('data-image-retrying')).toBe(false);
+    vi.advanceTimersByTime(retryDelayMs(0));
+    expect(img.getAttribute('src')).toBe('/dev/blobs/abc');
+  });
+
+  it('clears data-image-retrying once retries are exhausted', () => {
+    const img = mountImage(SRC);
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      fail(img);
+      expect(img.hasAttribute('data-image-retrying')).toBe(true);
+      vi.advanceTimersByTime(retryDelayMs(i));
+    }
+    fail(img);
+    expect(img.hasAttribute('data-image-retrying')).toBe(false);
+  });
+
   it('stops listening once uninstalled', () => {
     const img = mountImage(SRC);
     stop();

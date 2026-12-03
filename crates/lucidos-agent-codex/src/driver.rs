@@ -9,26 +9,22 @@ use tokio_util::sync::CancellationToken;
 
 use lucidos_core::core::preference_catalog::PrefSpec;
 use lucidos_core::engine::thread_events::AgentSignInTarget;
-use lucidos_core::llm::coding_agent_models::{
-    codex_model_options, codex_reasoning_effort_options, validate_coding_agent_effort,
-    validate_coding_agent_model_id, CcMenuOption,
-};
+use lucidos_core::llm::coding_agent_models::CcMenuOption;
 use lucidos_core::llm::intelligence_rungs::{LadderSurface, SurfacePair};
-use lucidos_core::runtime::{AgentCapabilities, AgentId};
+use lucidos_core::runtime::{
+    AgentCapabilities, AgentId, McpSignInTrigger, PermissionModel, SignInKind, SkillInvocation,
+};
 use lucidos_engine::engine::types::ChatImage;
 use lucidos_engine::engine::CcCommandsInfo;
-use lucidos_engine::runtime::agent_commands::{
-    codex_command_definitions, scan_repo_commands_and_skills,
-};
-use lucidos_engine::runtime::agent_driver::{
-    CanonicalTool, CodingAgentDriver, LegacyCodingAgentDriver,
-};
+use lucidos_engine::runtime::agent_commands::scan_repo_commands_and_skills;
+use lucidos_engine::runtime::agent_driver::{CanonicalTool, CodingAgentDriver, FILE_TOOL_NO_BROAD};
 use lucidos_engine::runtime::agent_runtime::{
-    AgentBinaryStatus, AgentRuntime, CodingAgent, RunningAgent, SessionCopyReply, SpawnArgs,
+    AgentBinaryStatus, AgentRuntime, RunningAgent, SessionCopyReply, SpawnArgs,
 };
 use lucidos_engine::runtime::agent_sandbox::SandboxedCommand;
-use lucidos_engine::runtime::agent_sign_in::{self, SignInReason, SignInSuggestion};
-use lucidos_engine::runtime::detect_agent_binary_with_version;
+use lucidos_engine::runtime::agent_sign_in::{SignInReason, SignInSuggestion};
+
+use crate::models;
 
 /// Concrete [`CodingAgentDriver`] for Codex.
 #[derive(Debug, Clone)]
@@ -46,7 +42,7 @@ impl Default for CodexDriver {
 impl CodexDriver {
     pub fn new() -> Self {
         Self {
-            id: CodingAgent::Codex.agent_id(),
+            id: lucidos_core::runtime::CodingAgent::Codex.agent_id(),
             runtime: crate::codex::CodexRuntime,
         }
     }
@@ -59,47 +55,60 @@ impl CodingAgentDriver for CodexDriver {
     }
 
     fn display_name(&self) -> &str {
-        CodingAgent::Codex.display_name()
+        "Codex"
     }
 
     fn binary_name(&self) -> &str {
-        LegacyCodingAgentDriver::legacy_binary_name(CodingAgent::Codex)
+        "codex"
     }
 
     fn capabilities(&self) -> AgentCapabilities {
-        LegacyCodingAgentDriver::legacy_capabilities(CodingAgent::Codex)
+        AgentCapabilities {
+            sign_in_kind: SignInKind::CliLogin,
+            mcp_sign_in_trigger: McpSignInTrigger::OnStatusReport,
+            supports_side_questions: true,
+            supports_session_copy: false,
+            supports_cache_keep_alive: false,
+            supports_plan_gate: true,
+            supports_account_pin: false,
+            supports_model_discovery: false,
+            supports_managed_install: false,
+            supports_mid_turn_queueing: false,
+            permission_model: PermissionModel::SandboxApproval,
+            skill_invocation: SkillInvocation::Slash,
+        }
     }
 
     fn legacy_branch_prefixes(&self) -> &'static [&'static str] {
-        LegacyCodingAgentDriver::legacy_branch_prefixes_for(CodingAgent::Codex)
+        &[]
     }
 
     fn protected_path_markers(&self) -> &'static [&'static str] {
-        LegacyCodingAgentDriver::legacy_protected_path_markers_for(CodingAgent::Codex)
+        &[]
     }
 
     fn pref_specs(&self) -> Vec<&'static PrefSpec> {
-        LegacyCodingAgentDriver::legacy_pref_specs_for(CodingAgent::Codex)
+        crate::prefs::ALL_SPECS.to_vec()
     }
 
     fn binary_path_pref_key(&self) -> &'static str {
-        LegacyCodingAgentDriver::legacy_binary_path_pref_key(CodingAgent::Codex)
+        crate::prefs::CODING_AGENT_CODEX_PATH.key()
     }
 
     fn default_model_pref_key(&self) -> &'static str {
-        LegacyCodingAgentDriver::legacy_default_model_pref_key(CodingAgent::Codex)
+        crate::prefs::MODEL_CODEX.key()
     }
 
     fn default_effort_pref_key(&self) -> &'static str {
-        LegacyCodingAgentDriver::legacy_default_effort_pref_key(CodingAgent::Codex)
+        crate::prefs::REASONING_CODEX.key()
     }
 
     fn ladder_pref_key(&self) -> &'static str {
-        LegacyCodingAgentDriver::legacy_ladder_pref_key(CodingAgent::Codex)
+        crate::prefs::INTELLIGENCE_LADDER_CODEX.key()
     }
 
     fn permission_mode_pref_key(&self) -> Option<&'static str> {
-        LegacyCodingAgentDriver::legacy_permission_mode_pref_key(CodingAgent::Codex)
+        None
     }
 
     async fn spawn(
@@ -111,11 +120,16 @@ impl CodingAgentDriver for CodexDriver {
     }
 
     async fn is_binary_installed(&self, override_path: Option<&str>) -> bool {
-        lucidos_engine::runtime::detect_agent_binary(CodingAgent::Codex, override_path).valid
+        models::detect_codex_binary(override_path, crate::prefs::CODING_AGENT_CODEX_PATH.key())
+            .valid
     }
 
     async fn detect_binary(&self, override_path: Option<&str>) -> AgentBinaryStatus {
-        detect_agent_binary_with_version(CodingAgent::Codex, override_path).await
+        models::detect_codex_binary_with_version(
+            override_path,
+            crate::prefs::CODING_AGENT_CODEX_PATH.key(),
+        )
+        .await
     }
 
     fn profile_env(&self, args: &SpawnArgs<'_>) -> std::io::Result<Vec<(OsString, OsString)>> {
@@ -130,26 +144,34 @@ impl CodingAgentDriver for CodexDriver {
         &self,
         target: &AgentSignInTarget,
         reason: SignInReason,
-        gateway: bool,
+        _gateway: bool,
         binary_override: Option<&str>,
     ) -> Option<SignInSuggestion> {
-        agent_sign_in::suggestion(CodingAgent::Codex, target, reason, gateway, binary_override)
+        models::codex_sign_in_suggestion(target, reason, binary_override)
+    }
+
+    fn extra_prompt_rules(&self) -> Option<crate::runtime::agent_driver::AgentPromptRules> {
+        Some(crate::prompt::rules())
+    }
+
+    fn needs_review_openai_api_key(&self) -> bool {
+        true
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
-        codex_model_options().into()
+        models::codex_model_options().into()
     }
 
     fn effort_options(&self) -> &'static [CcMenuOption] {
-        codex_reasoning_effort_options()
+        models::codex_reasoning_effort_options()
     }
 
     fn command_definitions(&self) -> serde_json::Value {
-        codex_command_definitions()
+        models::codex_command_definitions()
     }
 
     fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        validate_coding_agent_model_id(CodingAgent::Codex, value)
+        models::validate_codex_model_id(value)
     }
 
     fn validate_effort(
@@ -157,7 +179,11 @@ impl CodingAgentDriver for CodexDriver {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Option<String>, String> {
-        validate_coding_agent_effort(CodingAgent::Codex, model, effort)
+        models::validate_codex_effort(model, effort)
+    }
+
+    fn context_window(&self, model: &str) -> Option<usize> {
+        models::context_window_for_codex_model(model)
     }
 
     fn reconcile_model_id(&self, _requested: Option<&str>, reported: &str) -> String {
@@ -173,11 +199,11 @@ impl CodingAgentDriver for CodexDriver {
     }
 
     fn effort_vocabulary(&self) -> &'static [&'static str] {
-        LadderSurface::Codex.efforts()
+        models::CODEX_EFFORTS
     }
 
     fn shipped_ladder_pairs(&self) -> &'static [SurfacePair] {
-        LadderSurface::Codex.shipped_pairs()
+        LadderSurface::from(self.id.clone()).shipped_pairs()
     }
 
     fn effort_in_force(
@@ -201,11 +227,18 @@ impl CodingAgentDriver for CodexDriver {
     }
 
     fn canonicalize_tool_name(&self, raw_tool: &str) -> CanonicalTool {
-        LegacyCodingAgentDriver::legacy_canonicalize_tool_name_for(CodingAgent::Codex, raw_tool)
+        match raw_tool {
+            "command_execution" => CanonicalTool::Command {
+                persisted_name: "Bash",
+                auto_allow_safe_without_opt_in: true,
+            },
+            "file_change" => CanonicalTool::MultiFilePatch,
+            _ => CanonicalTool::Other,
+        }
     }
 
     fn allows_broad_grant(&self, tool: &str) -> bool {
-        LegacyCodingAgentDriver::legacy_allows_broad_grant_for(CodingAgent::Codex, tool)
+        !FILE_TOOL_NO_BROAD.contains(&tool) && tool != "file_change"
     }
 
     fn render_allowed_tools(&self, _standing_grants: Vec<String>) -> Option<String> {

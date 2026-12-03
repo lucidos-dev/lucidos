@@ -186,7 +186,7 @@ async fn a_restart_cut_chain_member_does_not_start_its_handed_off_planner() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
     let (planner, member) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::NoWake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::NoWake)).await;
     emit_cc_session_started(&bus, planner).await;
     emit_cc_idled(&bus, planner, true, None).await;
     sqlx::query("UPDATE thread_summaries SET successor_thread_id = $2 WHERE thread_id = $1")
@@ -229,7 +229,7 @@ async fn a_restart_cut_wake_child_still_wakes_its_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
     let (parent_id, child_id) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::Wake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::Wake)).await;
     emit_cc_session_started(&bus, child_id).await;
 
     emit_cc_recovery_pair(&bus, child_id).await;
@@ -448,6 +448,76 @@ async fn a_card_less_abort_ending_a_batch_still_wakes() {
     assert_eq!(status, "failure");
     assert!(summary.contains("wake-when-all-done"), "{summary}");
     assert_eq!(drain_callbacks(&mut callback_rx), 1);
+
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn queued_batch_sibling_in_thread_queue_holds_batch_open() {
+    let (pool, db_name) = setup_test_db().await;
+    let (bus, mut callback_rx) = EventBus::new(pool.clone());
+    let (parent_id, first) =
+        spawn_parent_child_with_mode(&bus, EventChannel::Chat, Some(WakeMode::WakeWhenAllDone))
+            .await;
+
+    // Sibling 2 is still queued in thread_queue (no thread_summaries row yet).
+    let queued_sibling = Uuid::new_v4();
+    let queue_entry = Uuid::new_v4();
+    let request = serde_json::json!({
+        "kind": "agent_chat",
+        "thread_id": queued_sibling,
+        "parent_thread_id": parent_id,
+        "wake_mode": "wake-when-all-done",
+    });
+    sqlx::query(
+        "INSERT INTO thread_queue (id, kind, thread_id, summary, request, status) \
+         VALUES ($1, 'coding-agent', $2, 'Review (Codex)', $3, 'queued')",
+    )
+    .bind(queue_entry)
+    .bind(queued_sibling)
+    .bind(&request)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // First child finishes while sibling 2 is still queued: must file, not wake.
+    emit(&bus, first, reply("First review done.")).await;
+    assert_eq!(count_on(&pool, parent_id, "ChildReportFiled").await, 1);
+    assert_eq!(
+        drain_callbacks(&mut callback_rx),
+        0,
+        "queued sibling in thread_queue must keep the batch open"
+    );
+
+    // Once sibling 2 starts (gets a thread_summaries row) and finishes, it wakes the parent.
+    bus.emit(BusEvent::Thread {
+        thread_id: queued_sibling,
+        event: ThreadEvent::MessageReceived {
+            provider: None,
+            voice_session_id: None,
+            wake_mode: Some(WakeMode::WakeWhenAllDone),
+            text: "Review diff".into(),
+            user_image_hashes: vec![],
+            device_id: None,
+            image_description: None,
+            parent_thread_id: Some(parent_id),
+            spawning_event_id: None,
+            mode: ActorMode::Agent,
+            model: None,
+            reasoning_effort: None,
+            origin: None,
+        },
+        meta: EventMeta {
+            channel: Some(EventChannel::Chat),
+            ..EventMeta::NONE
+        },
+    })
+    .await
+    .unwrap();
+    emit(&bus, queued_sibling, reply("Second review done.")).await;
+    assert_eq!(count_on(&pool, parent_id, "ChildThreadCompleted").await, 1);
+    assert_eq!(drain_callbacks(&mut callback_rx), 1, "last sibling wakes");
 
     pool.close().await;
     teardown_test_db(&db_name).await;

@@ -172,13 +172,21 @@ pub async fn lookup_latest_session_id_for_agent(
     thread_id: uuid::Uuid,
     agent: crate::runtime::CodingAgent,
 ) -> Option<String> {
-    lookup_latest_session_id_where(pool, thread_id, Some(agent)).await
+    lookup_latest_session_id_where(pool, thread_id, Some(agent.as_str())).await
+}
+
+pub async fn lookup_latest_session_id_for_agent_id(
+    pool: &sqlx::PgPool,
+    thread_id: uuid::Uuid,
+    agent_id: &crate::core::coding_agent::AgentId,
+) -> Option<String> {
+    lookup_latest_session_id_where(pool, thread_id, Some(agent_id.as_str())).await
 }
 
 async fn lookup_latest_session_id_where(
     pool: &sqlx::PgPool,
     thread_id: uuid::Uuid,
-    agent: Option<crate::runtime::CodingAgent>,
+    agent: Option<&str>,
 ) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>(&format!(
         "SELECT payload->>'cc_session_id' FROM events \
@@ -191,7 +199,7 @@ async fn lookup_latest_session_id_where(
          ORDER BY sequence DESC LIMIT 1"
     ))
     .bind(thread_id)
-    .bind(agent.map(crate::runtime::CodingAgent::as_str))
+    .bind(agent)
     .fetch_optional(pool)
     .await
     .map_err(|e| {

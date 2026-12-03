@@ -1,6 +1,6 @@
 # 0463: A landing lane is the only mover of main for Lucidos-source changes
 
-- **Status**: Accepted, amended by [0480](0480-apply-all-press-lands-as-one-lane-batch.md), [0694](0694-harden-round-in-minutes.md) and [0759](0759-one-lander-per-repository.md)
+- **Status**: Accepted, amended by [0480](0480-apply-all-press-lands-as-one-lane-batch.md), [0694](0694-harden-round-in-minutes.md), [0759](0759-one-lander-per-repository.md) and [0851](0851-landing-waits-for-lane-thread-to-settle.md)
 - **Date**: 2026-10-12
 - **Amends**: [0060](0060-apply-merge-ownership.md),
   [0241](0241-session-spawn-does-not-merge-main.md),
@@ -81,6 +81,9 @@ auto-apply.
   with `main` before and after.
   *Amended by ADR 0662: current full hardening must certify the published head;
   a catch-up that changes it requires hardening again.*
+  *Amended by [ADR 0851](0851-landing-waits-for-lane-thread-to-settle.md):
+  landing waits for the lane thread to settle. The driver reports an
+  unhardened head once per batch per engine run.*
 - **A catch-up conflict is a turn, never a failure.** Say `main` gained work
   that conflicts with the resolution. The catch-up merge is aborted, and the
   same lane thread gets a follow-up turn naming what `main` gained. Its next

@@ -91,12 +91,40 @@ input[type="checkbox"]:disabled {
 }
 
 .segmented-control {
+    position: relative;
+    isolation: isolate;
     display: inline-flex;
     flex-wrap: wrap;
     gap: 0.125rem;
     background: var(--bg-tertiary);
-    border-radius: calc(var(--radius-control) * 0.5);
+    border-radius: var(--radius-round);
     padding: 0.1875rem;
+}
+
+.segmented-control[data-segmented-ready]::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: var(--segmented-pill-w, 0px);
+    height: var(--segmented-pill-h, 0px);
+    transform: translate3d(var(--segmented-pill-x, 0px), var(--segmented-pill-y, 0px), 0);
+    background: var(--bg-secondary);
+    border-radius: var(--radius-round);
+    pointer-events: none;
+    z-index: 0;
+}
+
+.segmented-control[data-segmented-animated]::before {
+    transition:
+        transform var(--duration-normal) cubic-bezier(0.25, 0.8, 0.25, 1),
+        width var(--duration-normal) cubic-bezier(0.25, 0.8, 0.25, 1),
+        height var(--duration-normal) cubic-bezier(0.25, 0.8, 0.25, 1);
+}
+
+.segmented-control > * {
+    position: relative;
+    z-index: 1;
 }
 
 .segmented-btn {
@@ -108,8 +136,12 @@ input[type="checkbox"]:disabled {
     font-family: var(--font-ui);
     font-weight: 400;
     padding: 0.3125rem 0.75rem;
-    border-radius: calc(var(--radius-control) * 0.375);
+    border-radius: var(--radius-round);
     transition: background-color var(--duration-fast), color var(--duration-fast);
+}
+
+.segmented-control[data-segmented-ready] .segmented-btn {
+    transition: color var(--duration-fast);
 }
 
 @media (hover: hover) {
@@ -128,10 +160,28 @@ input[type="checkbox"]:disabled {
     font-weight: 600;
 }
 
+.segmented-control[data-segmented-ready] .segmented-btn.active {
+    background: transparent;
+}
+
 .segmented-btn:focus-visible {
     outline: 0.125rem solid transparent;
     box-shadow: var(--focus-ring);
     position: relative;
+    z-index: 2;
+}
+
+@media (forced-colors: active) {
+    .segmented-control[data-segmented-ready]::before {
+        display: none;
+    }
+
+    .segmented-control[data-segmented-ready] .segmented-btn.active,
+    .segmented-btn.active {
+        forced-color-adjust: none;
+        background: SelectedItem;
+        color: SelectedItemText;
+    }
 }
 
 .pill-bar {
@@ -768,6 +818,11 @@ html[data-font-bold="none"] .markdown-content :is(strong, b) {
     overscroll-behavior-x: contain;
 }
 
+.markdown-content .table-scroll-wrapper .image-scroll-wrapper {
+    overflow-x: visible;
+    overscroll-behavior-x: auto;
+}
+
 .markdown-content .image-scroll-wrapper > img {
     display: block;
     max-width: none;
@@ -865,6 +920,11 @@ html[data-font-bold="none"] .markdown-content :is(strong, b) {
 
     .markdown-content table[data-stack] td:empty {
         display: none;
+    }
+
+    .markdown-content table[data-stack] .image-scroll-wrapper {
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
     }
 }
 

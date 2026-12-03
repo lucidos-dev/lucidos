@@ -1,5 +1,6 @@
 use super::operations::bare_head;
 use crate::engine::command_guard as guard;
+use crate::engine::command_guard::shell_syntax;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Input {
@@ -14,140 +15,50 @@ pub(super) struct LiveSegment {
     pub(super) text: String,
     pub(super) piped: bool,
     pub(super) backgrounded: bool,
-    pub(super) conditional: bool,
+    pub(super) and_chained: bool,
+    pub(super) or_chained: bool,
     pub(super) inputs: Vec<Input>,
 }
 
 pub(super) fn live_segments(command: &str) -> Option<Vec<LiveSegment>> {
-    let mut quotes = guard::QuoteState::default();
-    let mut segments: Vec<LiveSegment> = Vec::new();
-    let mut pending: Vec<(guard::Heredoc, usize)> = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    let mut word_start = true;
-    let mut comment_at = None;
-    let mut first_shadow = None;
-    while i < command.len() {
-        if let Some(next) = quotes.step_all_quotes(command, i) {
-            if !command[i..].starts_with("\\\n") {
-                word_start = false;
+    live_segments_mode(command, true)
+}
+
+pub(super) fn live_segments_mode(
+    command: &str,
+    amp_gt_is_redirect: bool,
+) -> Option<Vec<LiveSegment>> {
+    let parsed = shell_syntax::parse_shell(command);
+    let raw_segments = shell_syntax::extract_live_segments(&parsed, amp_gt_is_redirect)?;
+    let mut first_shadow: Option<usize> = None;
+    let mut segments = Vec::with_capacity(raw_segments.len());
+    for (idx, raw) in raw_segments.into_iter().enumerate() {
+        if first_shadow.is_none() && can_shadow_command(&raw.text) {
+            first_shadow = Some(idx);
+        }
+        let mut seg = LiveSegment {
+            text: raw.text,
+            piped: raw.piped,
+            backgrounded: raw.backgrounded,
+            and_chained: raw.and_chained,
+            or_chained: raw.or_chained,
+            inputs: Vec::new(),
+        };
+        for doc in raw.heredocs {
+            let mut input = heredoc_input(&seg, &raw.consumer_text, &doc.body);
+            if matches!(input, Input::Data { .. })
+                && first_shadow.is_some_and(|shadow| shadow < idx)
+            {
+                input = Input::Uncertain(doc.body.clone());
             }
-            i = next;
-            continue;
-        }
-        if let Some(end) = guard::expansion_end(command, i) {
-            let region = command.get(i..end)?;
-            if region.contains("<<") || region.contains('\n') {
-                return None;
+            seg.inputs.push(input);
+            if !doc.literal {
+                seg.inputs
+                    .extend(doc.sub_bodies.into_iter().map(Input::Shell));
             }
-            word_start = false;
-            i = end;
-            continue;
         }
-        if ["$(", "<(", ">("]
-            .iter()
-            .any(|s| command[i..].starts_with(s))
-            || command.as_bytes()[i] == b'`'
-        {
-            let span = guard::substitution_spans(&command[i..])
-                .into_iter()
-                .next()?;
-            word_start = false;
-            i += span.whole.end;
-            continue;
-        }
-        let byte = command.as_bytes()[i];
-        if command[i..].starts_with("&>") || command[i..].starts_with("<&") {
-            word_start = false;
-            i += 2;
-            continue;
-        }
-        if byte == b'>' {
-            i += 1;
-            if command[i..].starts_with('>') {
-                i += 1;
-            }
-            if command[i..].starts_with(['|', '!', '&']) {
-                i += 1;
-            }
-            word_start = false;
-            continue;
-        }
-        if byte == b'#' && word_start {
-            comment_at = Some(i);
-            i = command[i..].find('\n').map_or(command.len(), |n| i + n);
-            continue;
-        }
-        if command[i..].starts_with("<<<") {
-            word_start = true;
-            i += 3;
-            continue;
-        }
-        if command[i..].starts_with("<<") {
-            let (doc, end) = guard::heredoc_opener(command, i + 2)?;
-            pending.push((doc, segments.len()));
-            word_start = false;
-            i = end;
-            continue;
-        }
-        if b";|&\n".contains(&byte) {
-            let conditional = command[i..].starts_with("||") || command[i..].starts_with("&&");
-            let len = if conditional || command[i..].starts_with("|&") {
-                2
-            } else {
-                1
-            };
-            let text = &command[start..comment_at.take().unwrap_or(i)];
-            if first_shadow.is_none() && can_shadow_command(text) {
-                first_shadow = Some(segments.len());
-            }
-            segments.push(LiveSegment {
-                text: text.to_string(),
-                piped: byte == b'|' && !conditional,
-                backgrounded: byte == b'&' && !conditional,
-                conditional,
-                inputs: Vec::new(),
-            });
-            i += len;
-            start = i;
-            word_start = true;
-            if byte == b'\n' && !pending.is_empty() {
-                for (doc, consumer) in pending.drain(..) {
-                    let (body_end, end) = guard::heredoc_body_end(command, i, &doc)?;
-                    let body = &command[i..body_end];
-                    let mut input = heredoc_input(&segments[consumer], body);
-                    if matches!(input, Input::Data { .. })
-                        && first_shadow.is_some_and(|shadow| shadow < consumer)
-                    {
-                        input = Input::Uncertain(body.to_string());
-                    }
-                    segments[consumer].inputs.push(input);
-                    if !doc.literal {
-                        segments[consumer].inputs.extend(
-                            guard::substitution_bodies(body)
-                                .into_iter()
-                                .map(|s| Input::Shell(s.to_string())),
-                        );
-                    }
-                    i = end;
-                }
-                start = i;
-            }
-            continue;
-        }
-        word_start = b" \t\r\n()".contains(&byte);
-        i += guard::char_len_at(command, i);
+        segments.push(seg);
     }
-    if quotes.quoted() || !pending.is_empty() {
-        return None;
-    }
-    segments.push(LiveSegment {
-        text: command[start..comment_at.unwrap_or(command.len())].to_string(),
-        piped: false,
-        backgrounded: false,
-        conditional: false,
-        inputs: Vec::new(),
-    });
     Some(segments)
 }
 
@@ -163,13 +74,18 @@ pub(super) fn can_shadow_command(command: &str) -> bool {
         })
 }
 
-fn heredoc_input(consumer: &LiveSegment, body: &str) -> Input {
+fn heredoc_input(consumer: &LiveSegment, consumer_text: &str, body: &str) -> Input {
     let shell = || Input::Shell(body.to_string());
     if consumer.piped {
         return shell();
     }
-    let words = guard::shell_argv(&consumer.text);
-    let refs: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
+    let parsed = shell_syntax::parse_shell(consumer_text);
+    let lit = shell_syntax::read_literal(&parsed);
+    if !lit.is_complete() || lit.commands.len() != 1 {
+        return shell();
+    }
+    let cmd = &lit.commands[0];
+    let refs: Vec<&str> = cmd.words.iter().map(|w| w.text.as_str()).collect();
     let candidates = guard::danger_head_candidates(&refs);
     if candidates.is_empty()
         || candidates
@@ -195,8 +111,10 @@ fn heredoc_input(consumer: &LiveSegment, body: &str) -> Input {
     let tees_to_file = candidates
         .iter()
         .any(|(head, args)| head == "tee" && args.iter().any(|a| !a.starts_with('-')));
-    let redirects_to_file = guard::redirect_targets(&consumer.text)
-        .any(|target| target != "/dev/null" && !target.starts_with('&'));
+    let redirects_to_file = lit
+        .redirects
+        .iter()
+        .any(|r| r.is_output && !r.is_dev_null_or_fd_dup);
     Input::Data {
         body: body.to_string(),
         written: tees_to_file || redirects_to_file,

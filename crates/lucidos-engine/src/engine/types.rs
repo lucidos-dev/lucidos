@@ -219,6 +219,8 @@ pub struct CcCommandsResult {
     pub has_active_session: bool,
     pub current_model: Option<String>,
     pub current_reasoning_effort: Option<String>,
+    pub pending_model: Option<String>,
+    pub pending_reasoning_effort: Option<String>,
 }
 
 /// INVARIANT: Why a stop signal fired. `Apply` / `Discard` / `Archive` flow through
@@ -359,6 +361,9 @@ pub struct AgentSession {
     /// terminal. A sign-in run there reaches only a fresh subprocess, so new
     /// input goes to one.
     pub respawn_after_sign_in: bool,
+    /// Set when a mid-turn rung pick differs from the live session's pair so
+    /// unforwarded queued follow-ups wait for a fresh subprocess on the new rung.
+    pub respawn_for_rung_change: bool,
     pub stop: std::sync::Arc<tokio::sync::Notify>,
     pub interrupt: std::sync::Arc<tokio::sync::Notify>,
     pub idle_notify: std::sync::Arc<tokio::sync::Notify>,
@@ -377,7 +382,7 @@ pub struct AgentSession {
     pub backend_session_id: Option<String>,
     pub last_event_at: std::sync::Arc<std::sync::atomic::AtomicI64>,
     /// INVARIANT: Set during engine shutdown so CC cleanup emits SessionEnded with
-    /// reason SessionEndReason::Shutdown — the frontend uses this to show "Aborted"
+    /// reason SessionEndReason::Shutdown — the frontend uses this to show "Interrupted"
     /// instead of "Done" for engine-interrupted exchanges.
     ///
     /// **Do not read this alone to classify a turn's terminal.** It is a
@@ -561,6 +566,7 @@ impl AgentSession {
             redirect_cause: None,
             redirect_followup_pending: false,
             respawn_after_sign_in: false,
+            respawn_for_rung_change: false,
             stop: Arc::new(tokio::sync::Notify::new()),
             interrupt: Arc::new(tokio::sync::Notify::new()),
             idle_notify: Arc::new(tokio::sync::Notify::new()),

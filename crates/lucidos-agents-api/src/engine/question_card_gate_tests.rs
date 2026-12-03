@@ -1803,7 +1803,7 @@ async fn the_gate_waits_for_the_loop_to_persist_text_before_checking() {
 #[tokio::test]
 async fn a_card_waits_for_its_own_question_tool_use() {
     use crate::runtime::{
-        CC_NATIVE_ASK_USER_QUESTION_TOOL as NATIVE, CODEX_ASK_USER_QUESTION_TOOL as MCP,
+        CC_NATIVE_ASK_USER_QUESTION_TOOL as NATIVE, MCP_ASK_USER_QUESTION_TOOL as MCP,
     };
     let flushes = std::sync::Arc::new(QuestionFlushes::default());
     let wait = |ask: CardAsk| {

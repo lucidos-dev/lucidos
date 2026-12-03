@@ -6,6 +6,7 @@ import {
   WIDGET_CONTENT_SIZE_MESSAGE_TYPE,
   WIDGET_FIT_MESSAGE_TYPE,
   WIDGET_MENU_MESSAGE_TYPE,
+  WIDGET_PREFER_SIZE_MESSAGE_TYPE,
   type ContentSize,
   type FitFinding,
   type WidgetSize,
@@ -18,6 +19,8 @@ import { notePressOwesClick } from '../../utils/pointerPress';
 import type { ViewportPoint } from '../../hooks/useAnchoredPopover';
 
 export const APP_FRAME_SIZE_EVENT = 'lucidos-app-frame-size';
+
+export const APP_FRAME_PREFER_SIZE_EVENT = 'lucidos-app-frame-prefer-size';
 
 export const APP_FRAME_MENU_EVENT = 'lucidos-app-frame-menu';
 
@@ -76,6 +79,9 @@ export function handleWidgetFrameMessage(event: MessageEvent): void {
     if (isLength(data.width)) size.width = Math.min(data.width, MAX_REPORTED_PX);
     if (isWidgetSize(data.size)) size.size = data.size;
     appFrameFor(event.source)?.dispatchEvent(new CustomEvent(APP_FRAME_SIZE_EVENT, { detail: size, bubbles: true }));
+  } else if (data.type === WIDGET_PREFER_SIZE_MESSAGE_TYPE) {
+    if (!isWidgetSize(data.size)) return;
+    appFrameFor(event.source)?.dispatchEvent(new CustomEvent(APP_FRAME_PREFER_SIZE_EVENT, { detail: data.size, bubbles: true }));
   } else if (data.type === WIDGET_MENU_MESSAGE_TYPE) {
     const frame = appFrameFor(event.source);
     if (!frame || !inTopPanel(frame)) return;

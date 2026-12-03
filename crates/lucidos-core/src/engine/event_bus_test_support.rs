@@ -91,6 +91,7 @@ pub async fn emit_cc_session_started(bus: &EventBus, child_id: Uuid) {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -239,7 +240,7 @@ pub async fn emit_cc_message_received(
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

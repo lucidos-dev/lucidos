@@ -42,10 +42,10 @@
 #
 # The engine system prompt is the OTHER unconditional surface, and it is gated
 # separately rather than not at all: `PROMPT_FLAVOR_CEILINGS` in
-# crates/lucidos-agents-api/src/engine/agent_session/prompts.rs ratchets each
+# crates/lucidos-engine-bin/tests/agent_prompt_rules.rs ratchets each
 # assembled prompt per flavor and per backend. It is a Rust test because only
 # Rust can measure the assembled string, which includes per-flavor inline text
-# and the backend tail that `append_backend_rules` adds; a scan of this file's
+# and the rules that `append_driver_prompt_rules` adds; a scan of this file's
 # kind would see the consts and miss both. Which content belongs on which
 # surface is `docs/agent-config.md` § Which surface owns a rule.
 

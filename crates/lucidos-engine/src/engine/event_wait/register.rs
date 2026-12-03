@@ -102,6 +102,8 @@ impl LucidosEngine {
             );
         }
 
+        let arm_guard = self.live_waits.lock_for_arming(thread_id).await;
+
         if let Some(msg) = self.event_wait_caps_refusal(thread_id, &on).await {
             return AwaitEventOutcome::Refused(msg);
         }
@@ -142,6 +144,7 @@ impl LucidosEngine {
                  checking the state yourself."
             ));
         }
+        drop(arm_guard);
 
         let text = registered_tool_result_text(&wait, lookback.as_ref(), &warnings);
         AwaitEventOutcome::Registered(RegisteredEventWait {

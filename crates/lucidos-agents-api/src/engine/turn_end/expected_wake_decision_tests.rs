@@ -306,7 +306,7 @@ async fn only_a_statement_in_this_turn_spares_the_decision() {
     );
 
     let cc = Uuid::new_v4();
-    let channel = EventChannel::ClaudeCode;
+    let channel = EventChannel::CodingAgent;
     emit_on(&bus, cc, channel, message("build the release")).await;
     assert!(!stated_this_turn(&pool, cc, TurnStart::SinceLastIdle).await);
     state_wake(&bus, cc).await;

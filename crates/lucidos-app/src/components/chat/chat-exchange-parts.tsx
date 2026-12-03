@@ -622,6 +622,7 @@ interface InitiatorPanelProps {
   teammate?: string | null;
   chromeless?: boolean;
   held?: { note?: string };
+  footer?: ComponentChildren;
 }
 
 function ActorChipBody({ initiator }: { initiator: InitiatorDescriptor }) {
@@ -635,7 +636,7 @@ function ActorChipBody({ initiator }: { initiator: InitiatorDescriptor }) {
   );
 }
 
-export function InitiatorPanel({ initiator, timestamp, onActorClick, collapsible, collapsed, onToggle, onBodyClick, bubble = false, teammate = null, chromeless = false, held }: InitiatorPanelProps) {
+export function InitiatorPanel({ initiator, timestamp, onActorClick, collapsible, collapsed, onToggle, onBodyClick, bubble = false, teammate = null, chromeless = false, held, footer }: InitiatorPanelProps) {
   const accentClass = initiator.accent ? ` initiator-panel-${initiator.accent}` : '';
   const hasBody = !!initiator.summary || !!initiator.details;
 
@@ -684,6 +685,7 @@ export function InitiatorPanel({ initiator, timestamp, onActorClick, collapsible
           <div class="initiator-body" onClick={onBodyClick}>
             {initiator.summary && <div class="initiator-summary">{initiator.summary}</div>}
             {bubble ? <div class="user-bubble">{initiator.details}</div> : initiator.details}
+            {footer}
             {held?.note && <div class="initiator-held-note">{held.note}</div>}
           </div>
         </Disclosure>
@@ -816,7 +818,6 @@ export function GeneratedImage({ event }: { event: Extract<ResponseEvent, { type
         class="image-thumbnail"
         alt={summary ?? 'Generated image'}
         data-tooltip={summary}
-        loading="lazy"
       />
     </div>
   );

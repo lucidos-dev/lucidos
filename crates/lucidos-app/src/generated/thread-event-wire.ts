@@ -309,11 +309,9 @@ export type BillingAttribution =
       source: BillingEvidenceSource;
     };
 
-export type BillingEvidenceSource =
-  | 'claude-initialize'
-  | 'codex-account'
-  | 'pi-model-route'
-  | 'unavailable';
+/** Opaque kebab-case tag naming the driver mechanism that produced a
+ *  [`BillingAttribution`], or `"unavailable"` when none was observed. */
+export type BillingEvidenceSource = string;
 
 export type BillingMode =
   | 'token-metered'
@@ -624,12 +622,7 @@ export interface ComposeRestoration {
   image_hashes: string[];
 }
 
-export type ContextProducer =
-  | 'main_llm'
-  | 'claude_code'
-  | 'codex'
-  | 'pi'
-  | 'auxiliary';
+export type ContextProducer = string;
 
 export type ContextPurpose =
   | 'turn'
@@ -1334,6 +1327,14 @@ export type RetrySkipReason =
   | 'request_unavailable'
   | 'already_queued';
 
+/** The frozen commit range a *review sub-thread* reviews. Persisted with the
+ *  queued spawn request and `SessionStarted`, and projected monotonically onto
+ *  `thread_summaries`. */
+export interface ReviewRange {
+  base_sha: string;
+  head_sha: string;
+}
+
 /** The resolved sandbox mode recorded for a spawned session. */
 export type SandboxMode =
   | 'enforced'
@@ -1442,6 +1443,7 @@ export type TileSize =
   | 'quarter'
   | 'small'
   | 'medium'
+  | 'tall'
   | 'large'
   | 'xl';
 
@@ -1561,6 +1563,7 @@ export interface WidgetEmbed {
 export type WidgetSize =
   | 'small'
   | 'medium'
+  | 'tall'
   | 'large'
   | 'xl';
 
@@ -1942,6 +1945,7 @@ export type ThreadEvent =
       app_id?: string;
       coding_agent?: CodingAgent;
       integrated?: boolean;
+      review?: ReviewRange;
       auto_compact_window?: number;
       auto_compact_arm?: AutoCompactArm;
       continuity?: SessionContinuity;

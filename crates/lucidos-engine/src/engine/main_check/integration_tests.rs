@@ -639,38 +639,6 @@ async fn the_unset_setting_follows_whether_this_checkout_can_run_the_check() {
 }
 
 #[tokio::test]
-async fn a_waiting_repair_admits_itself_only_under_here() {
-    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
-    let (mut driver, mut rx) = fx.driver();
-    let (pre, _) = fx.land_commit("a.txt").await;
-    driver.handle(landed(Uuid::new_v4(), &pre)).await;
-    loop {
-        let msg = tokio::time::timeout(Duration::from_secs(20), rx.recv())
-            .await
-            .expect("the check ended in time")
-            .expect("the runner reports");
-        let ended = matches!(msg, MainCheckMsg::Ended { .. });
-        driver.handle(msg).await;
-        if ended {
-            break;
-        }
-    }
-    assert!(driver.repair_admits());
-    set_main_check(&fx, "off").await;
-    driver.handle(MainCheckMsg::SettingChanged).await;
-    assert!(driver.repair_waits() && !driver.repair_admits());
-    let repair = fx.snapshot().repair.unwrap();
-    assert_eq!(repair.waiting_on, vec!["the main-check setting is off"]);
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    driver
-        .handle(MainCheckMsg::FixNow { actor: None, reply })
-        .await;
-    assert_eq!(answer.await.unwrap(), Ok(()));
-    assert_eq!(fx.opened.lock().unwrap().len(), 1);
-    teardown_test_db(&fx.db).await;
-}
-
-#[tokio::test]
 async fn a_followed_main_starts_a_check_and_a_restart_owes_it() {
     let fx = fixture(&reporting_script("pass", "ok")).await;
     let (pre, main) = fx.land_commit("a.txt").await;
@@ -1096,23 +1064,21 @@ fn process_alive(pid: i32) -> bool {
 }
 
 #[tokio::test]
-async fn a_red_survives_a_restart_and_its_fix_thread_waits() {
+async fn a_red_survives_a_restart_and_its_prompted_repair_is_not_reopened() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
     let (mut driver, mut rx) = fx.driver();
     let (pre, _) = fx.land_commit("a.txt").await;
     driver.handle(landed(Uuid::new_v4(), &pre)).await;
     finish_waiting(&mut driver, &mut rx).await;
     let owner = fx.snapshot().fix_thread_id.unwrap();
+    assert_eq!(fx.opened.lock().unwrap().len(), 1);
+    start_cc_session(&fx.bus, owner, "lucidos-fix", None).await;
     let (mut restarted, _rx) = fx.driver();
     restarted.handle(MainCheckMsg::Restore).await;
-    assert!(restarted.repair_waits());
+    assert!(!restarted.repair_waits());
     assert_eq!(fx.snapshot().fix_thread_id, Some(owner));
-    assert!(fx.opened.lock().unwrap().is_empty());
-    start_cc_session(&fx.bus, owner, "lucidos-fix", None).await;
-    let (mut prompted, _rx) = fx.driver();
-    prompted.handle(MainCheckMsg::Restore).await;
-    assert!(!prompted.repair_waits());
-    assert!(fx.opened.lock().unwrap().is_empty());
+    assert_eq!(fx.opened.lock().unwrap().len(), 1);
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 1);
     teardown_test_db(&fx.db).await;
 }
 
@@ -1415,7 +1381,7 @@ fn applied_event(change_id: Uuid, landing: Option<&str>, title: Option<&str>) ->
 async fn emit_applied(bus: &EventBus, thread: Uuid, landing: &str, title: &str) {
     let change_id = Uuid::new_v4();
     let meta = || EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
     bus.emit(BusEvent::Thread {
@@ -1545,21 +1511,25 @@ async fn a_landing_from_the_flaky_thread_closes_it() {
 }
 
 #[tokio::test]
-async fn a_restart_keeps_an_unprompted_flaky_repair_waiting() {
+async fn a_restart_restarts_an_unprompted_flaky_repair_under_its_owner() {
     let fx = flaky_fixture().await;
     let (mut driver, mut rx) = fx.driver();
     land_and_check(&fx, &mut driver, &mut rx, Uuid::new_v4(), "a.txt").await;
     let owner = fx.opened.lock().unwrap()[0].thread_id;
     let (mut restarted, _rx) = fx.driver();
     restarted.handle(MainCheckMsg::Restore).await;
-    assert_eq!(fx.opened.lock().unwrap().len(), 1);
-    assert!(restarted.repair_waits());
+    assert!(!restarted.repair_waits());
+    {
+        let opened = fx.opened.lock().unwrap();
+        assert_eq!(opened.len(), 2, "the prompt never reached the thread");
+        assert_eq!(opened[1].thread_id, owner);
+    }
     assert_eq!(fx.snapshot().flaky_fix_thread_id, Some(owner));
     start_cc_session(&fx.bus, owner, "lucidos-flaky", None).await;
     let (mut prompted, _rx) = fx.driver();
     prompted.handle(MainCheckMsg::Restore).await;
     assert!(!prompted.repair_waits());
-    assert_eq!(fx.opened.lock().unwrap().len(), 1);
+    assert_eq!(fx.opened.lock().unwrap().len(), 2);
     teardown_test_db(&fx.db).await;
 }
 
@@ -1813,10 +1783,12 @@ async fn restored_flaky_fix_is_not_prompted_but_fresh_flaky_fix_is() {
     let old_fix = fx.opened.lock().unwrap()[0].thread_id;
     land_and_check(&fx, &mut driver, &mut rx, old_fix, "b.txt").await;
     assert_eq!(fx.opened.lock().unwrap().len(), 2);
+    let fresh_fix = fx.opened.lock().unwrap()[1].thread_id;
+    start_cc_session(&fx.bus, fresh_fix, "lucidos-flaky", None).await;
     let (mut restored, _rx) = fx.driver();
     restored.handle(MainCheckMsg::Restore).await;
     assert_eq!(fx.opened.lock().unwrap().len(), 2);
-    assert!(restored.repair_waits());
+    assert!(!restored.repair_waits());
     teardown_test_db(&fx.db).await;
 }
 
@@ -1835,97 +1807,13 @@ async fn finish_waiting(driver: &mut Driver, rx: &mut UnboundedReceiver<MainChec
 }
 
 #[tokio::test]
-async fn automatic_repair_waits_for_idle_and_never_preempts() {
-    use super::admission::{WorkSample, REPAIR_SETTLE};
+async fn a_later_pass_closes_the_red_and_starts_no_second_repair() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
     let (mut driver, mut rx) = fx.driver();
     let (pre, _) = fx.land_commit("a.txt").await;
     driver.handle(landed(Uuid::new_v4(), &pre)).await;
     finish_waiting(&mut driver, &mut rx).await;
-    assert!(driver.repair_waits());
-    assert!(fx.opened.lock().unwrap().is_empty());
-    let now = std::time::Instant::now();
-    driver
-        .handle(MainCheckMsg::AdmissionSampled {
-            sample: WorkSample {
-                working_threads: true,
-                ..Default::default()
-            },
-            now,
-        })
-        .await;
-    assert!(fx.opened.lock().unwrap().is_empty());
-    driver
-        .handle(MainCheckMsg::AdmissionSampled {
-            sample: WorkSample::default(),
-            now,
-        })
-        .await;
-    assert!(fx.opened.lock().unwrap().is_empty());
-    driver
-        .handle(MainCheckMsg::AdmissionSampled {
-            sample: WorkSample::default(),
-            now: now + REPAIR_SETTLE,
-        })
-        .await;
     assert_eq!(fx.opened.lock().unwrap().len(), 1);
-    assert_eq!(
-        fx.latest("MainCheckRepairStarted").await["started_by"],
-        "auto"
-    );
-    driver
-        .handle(MainCheckMsg::AdmissionSampled {
-            sample: WorkSample {
-                applying: true,
-                ..Default::default()
-            },
-            now: now + REPAIR_SETTLE,
-        })
-        .await;
-    assert_eq!(fx.count("MainCheckRepairStarted").await, 1);
-    assert_eq!(fx.opened.lock().unwrap().len(), 1);
-    teardown_test_db(&fx.db).await;
-}
-
-#[tokio::test]
-async fn fix_now_bypasses_busy_work() {
-    use super::admission::WorkSample;
-    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
-    let (mut driver, mut rx) = fx.driver();
-    let (pre, _) = fx.land_commit("a.txt").await;
-    driver.handle(landed(Uuid::new_v4(), &pre)).await;
-    finish_waiting(&mut driver, &mut rx).await;
-    driver
-        .handle(MainCheckMsg::AdmissionSampled {
-            sample: WorkSample {
-                host_builds: true,
-                ..Default::default()
-            },
-            now: std::time::Instant::now(),
-        })
-        .await;
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    driver
-        .handle(MainCheckMsg::FixNow { actor: None, reply })
-        .await;
-    assert_eq!(answer.await.unwrap(), Ok(()));
-    assert_eq!(
-        fx.latest("MainCheckRepairStarted").await["started_by"],
-        "fix-now"
-    );
-    assert_eq!(fx.opened.lock().unwrap().len(), 1);
-    teardown_test_db(&fx.db).await;
-}
-
-#[tokio::test]
-async fn a_later_pass_discards_the_waiting_red_repair() {
-    use super::admission::{WorkSample, REPAIR_SETTLE};
-    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
-    let (mut driver, mut rx) = fx.driver();
-    let (pre, _) = fx.land_commit("a.txt").await;
-    driver.handle(landed(Uuid::new_v4(), &pre)).await;
-    finish_waiting(&mut driver, &mut rx).await;
-    assert!(driver.repair_waits());
     write_script(&fx.script_dir, &reporting_script("pass", "All passed."));
     let (pre, _) = fx.land_commit("b.txt").await;
     driver.handle(landed(Uuid::new_v4(), &pre)).await;
@@ -1935,69 +1823,10 @@ async fn a_later_pass_discards_the_waiting_red_repair() {
         fx.latest("MainCheckRedClosed").await["reason"],
         "passed_on_newer_main"
     );
-    let now = std::time::Instant::now();
-    driver
-        .handle(MainCheckMsg::AdmissionSampled {
-            sample: WorkSample::default(),
-            now,
-        })
-        .await;
-    driver
-        .handle(MainCheckMsg::AdmissionSampled {
-            sample: WorkSample::default(),
-            now: now + REPAIR_SETTLE,
-        })
-        .await;
-    assert!(fx.opened.lock().unwrap().is_empty());
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    assert_eq!(fx.opened.lock().unwrap().len(), 1);
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 1);
     assert_eq!(fx.count("MainCheckFailed").await, 1);
-    teardown_test_db(&fx.db).await;
-}
-
-#[tokio::test]
-async fn admission_samples_all_initiators_and_excludes_parked_and_keep_alive_work() {
-    use super::admission::sample_work;
-    let fx = fixture(&reporting_script("pass", "All passed.")).await;
-    let worker = Uuid::new_v4();
-    start_cc_session(&fx.bus, worker, "lucidos-worker", None).await;
-    for (status, keep_alive, busy) in [
-        ("running", false, true),
-        ("running", true, false),
-        ("waiting_for_user_answer", false, false),
-        ("idle", false, false),
-        ("failed", false, false),
-    ] {
-        sqlx::query("UPDATE thread_summaries SET status=$2, keep_alive_turn=$3, initiator='system' WHERE thread_id=$1")
-            .bind(worker).bind(status).bind(keep_alive).execute(&fx.pool).await.unwrap();
-        assert_eq!(
-            sample_work(&fx.pool).await.unwrap().working_threads,
-            busy,
-            "{status}, keep_alive={keep_alive}"
-        );
-    }
-    sqlx::query("UPDATE thread_summaries SET apply_in_flight=TRUE WHERE thread_id=$1")
-        .bind(worker)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
-    assert!(sample_work(&fx.pool).await.unwrap().applying);
-    teardown_test_db(&fx.db).await;
-}
-
-#[tokio::test]
-async fn a_continued_red_notifies_once_and_retains_its_waiting_owner() {
-    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
-    let (mut driver, mut rx) = fx.driver();
-    let (pre, _) = fx.land_commit("a.txt").await;
-    driver.handle(landed(Uuid::new_v4(), &pre)).await;
-    finish_waiting(&mut driver, &mut rx).await;
-    let owner = fx.snapshot().fix_thread_id;
-    assert_eq!(fx.count("NotificationCreated").await, 1);
-    let (pre, _) = fx.land_commit("b.txt").await;
-    driver.handle(landed(Uuid::new_v4(), &pre)).await;
-    finish_waiting(&mut driver, &mut rx).await;
-    assert_eq!(fx.count("NotificationCreated").await, 1);
-    assert_eq!(fx.snapshot().fix_thread_id, owner);
-    assert!(fx.opened.lock().unwrap().is_empty());
     teardown_test_db(&fx.db).await;
 }
 
@@ -2069,10 +1898,10 @@ async fn durable_repair_provenance_controls_successor_and_child_build_classes() 
 #[tokio::test]
 async fn fix_now_fails_closed_when_repair_ownership_cannot_be_read() {
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
-    let (mut driver, mut rx) = fx.driver();
-    let (pre, _) = fx.land_commit("a.txt").await;
-    driver.handle(landed(Uuid::new_v4(), &pre)).await;
-    finish_waiting(&mut driver, &mut rx).await;
+    set_main_check(&fx, "another-host").await;
+    record_red(&fx, Uuid::new_v4()).await;
+    let (mut driver, _rx) = fx.driver();
+    driver.handle(MainCheckMsg::Restore).await;
     let owner = fx.snapshot().fix_thread_id;
     fx.hide_events().await;
     let (reply, answer) = tokio::sync::oneshot::channel();
@@ -2083,7 +1912,7 @@ async fn fix_now_fails_closed_when_repair_ownership_cannot_be_read() {
     assert!(fx.opened.lock().unwrap().is_empty());
     assert!(
         driver.repair_waits(),
-        "a transient read failure must retain the sampler"
+        "a transient read failure keeps the repair waiting"
     );
     assert_eq!(fx.snapshot().fix_thread_id, owner);
     fx.unhide_events().await;
@@ -2091,38 +1920,51 @@ async fn fix_now_fails_closed_when_repair_ownership_cannot_be_read() {
 }
 
 #[tokio::test]
-async fn restart_recovers_a_missing_red_notice_once_across_continued_failures() {
-    use crate::engine::event_bus::SystemEvent;
+async fn a_fix_now_replacement_owner_survives_restart_and_closes_the_red() {
+    use super::snapshot::RepairState;
     let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
-    let owner = Uuid::new_v4();
-    for round in 0..2 {
-        let check_id = Uuid::new_v4();
-        fx.bus
-            .emit(BusEvent::System(SystemEvent::MainCheckStarted {
-                check_id,
-                from_sha: ["a", "b"][round].into(),
-                to_sha: ["b", "c"][round].into(),
-            }))
-            .await
-            .unwrap();
-        fx.bus
-            .emit(BusEvent::System(SystemEvent::MainCheckFailed {
-                check_id,
-                summary: "Failed: engine.".into(),
-                tail: String::new(),
-                failures: Vec::new(),
-                run_url: None,
-                fix_thread_id: owner,
-                superseded_by_fix: None,
-            }))
-            .await
-            .unwrap();
-        let (mut restored, _rx) = fx.driver();
-        restored.handle(MainCheckMsg::Restore).await;
-        assert!(restored.repair_waits());
-        assert!(fx.opened.lock().unwrap().is_empty());
-        assert_eq!(fx.count("NotificationCreated").await, 1, "round {round}");
-    }
+    let (mut driver, mut rx) = fx.driver();
+    land_and_check(&fx, &mut driver, &mut rx, Uuid::new_v4(), "a.txt").await;
+    let first_fix = fx.opened.lock().unwrap()[0].thread_id;
+    start_cc_session(&fx.bus, first_fix, "lucidos-fix", None).await;
+    fx.bus
+        .emit(BusEvent::Thread {
+            thread_id: first_fix,
+            event: ThreadEvent::ThreadArchived,
+            meta: EventMeta::NONE,
+        })
+        .await
+        .expect("archive");
+
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    driver
+        .handle(MainCheckMsg::FixNow { actor: None, reply })
+        .await;
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    let second_fix = fx.opened.lock().unwrap()[1].thread_id;
+    assert_ne!(second_fix, first_fix);
+    start_cc_session(&fx.bus, second_fix, "lucidos-fix", None).await;
+
+    let (mut restarted, _rx2) = fx.driver();
+    restarted.handle(MainCheckMsg::Restore).await;
+    let snap = fx.snapshot();
+    assert_eq!(snap.state, MainCheckState::Red);
+    assert_eq!(snap.fix_thread_id, Some(second_fix));
+    let repair = snap.repair.expect("repair snapshot");
+    assert_eq!(repair.state, RepairState::Running);
+    assert_eq!(repair.fix_thread_id, Some(second_fix));
+
+    let (pre, _) = fx.land_commit("fix.txt").await;
+    restarted.handle(landed(second_fix, &pre)).await;
+    assert_eq!(
+        fx.latest("MainCheckRedClosed").await["reason"],
+        "fix_landed"
+    );
+    assert_eq!(
+        fx.latest("MainCheckRedClosed").await["fix_thread_id"],
+        second_fix.to_string()
+    );
+    assert_ne!(fx.snapshot().state, MainCheckState::Red);
     teardown_test_db(&fx.db).await;
 }
 
@@ -2146,4 +1988,679 @@ mod guard_tests {
             "the lane reaches the main check: {coupled:?}"
         );
     }
+}
+
+async fn record_red(fx: &Fixture, owner: Uuid) {
+    use crate::engine::event_bus::SystemEvent;
+    let check_id = Uuid::new_v4();
+    for event in [
+        SystemEvent::MainCheckStarted {
+            check_id,
+            from_sha: "a".into(),
+            to_sha: "b".into(),
+        },
+        SystemEvent::MainCheckFailed {
+            check_id,
+            summary: "Failed: engine.".into(),
+            tail: String::new(),
+            failures: Vec::new(),
+            run_url: None,
+            fix_thread_id: owner,
+            superseded_by_fix: None,
+        },
+    ] {
+        fx.bus.emit(BusEvent::System(event)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_red_under_here_starts_its_repair_at_once() {
+    use super::snapshot::RepairState;
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    let owner = fx.snapshot().fix_thread_id.unwrap();
+    {
+        let opened = fx.opened.lock().unwrap();
+        assert_eq!(opened.len(), 1, "the red opened its repair without Fix now");
+        assert_eq!(opened[0].thread_id, owner);
+    }
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 1);
+    assert_eq!(
+        fx.latest("MainCheckRepairStarted").await["started_by"],
+        "auto",
+        "an automatic start keeps the background build class"
+    );
+    assert_eq!(fx.count("NotificationCreated").await, 0);
+    assert_eq!(fx.snapshot().repair.unwrap().state, RepairState::Running);
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_restored_red_under_here_starts_its_repair_without_a_notice() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let owner = Uuid::new_v4();
+    record_red(&fx, owner).await;
+    let (mut restored, _rx) = fx.driver();
+    restored.handle(MainCheckMsg::Restore).await;
+    assert_eq!(fx.opened.lock().unwrap().len(), 1);
+    assert_eq!(fx.opened.lock().unwrap()[0].thread_id, owner);
+    assert_eq!(
+        fx.latest("MainCheckRepairStarted").await["started_by"],
+        "auto"
+    );
+    assert_eq!(fx.count("NotificationCreated").await, 0);
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn other_settings_start_nothing_until_fix_now() {
+    for (setting, value) in [
+        ("off", MainCheckSetting::Off),
+        ("another-host", MainCheckSetting::AnotherHost),
+    ] {
+        let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+        set_main_check(&fx, setting).await;
+        record_red(&fx, Uuid::new_v4()).await;
+        let (mut driver, _rx) = fx.driver();
+        driver.handle(MainCheckMsg::Restore).await;
+        driver.handle(MainCheckMsg::SettingChanged).await;
+        assert!(fx.opened.lock().unwrap().is_empty(), "{setting}");
+        assert_eq!(fx.count("MainCheckRepairStarted").await, 0, "{setting}");
+        assert_eq!(fx.count("NotificationCreated").await, 0, "{setting}");
+        assert_eq!(
+            fx.snapshot().repair.unwrap().waiting_on,
+            vec![value.idle_reason().unwrap()]
+        );
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        driver
+            .handle(MainCheckMsg::FixNow { actor: None, reply })
+            .await;
+        assert_eq!(answer.await.unwrap(), Ok(()), "{setting}");
+        assert_eq!(fx.opened.lock().unwrap().len(), 1, "{setting}");
+        assert_eq!(
+            fx.latest("MainCheckRepairStarted").await["started_by"],
+            "fix-now"
+        );
+        teardown_test_db(&fx.db).await;
+    }
+}
+
+#[tokio::test]
+async fn switching_to_here_starts_a_waiting_repair_at_once() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    set_main_check(&fx, "another-host").await;
+    record_red(&fx, Uuid::new_v4()).await;
+    let (mut driver, _rx) = fx.driver();
+    driver.handle(MainCheckMsg::Restore).await;
+    assert!(fx.opened.lock().unwrap().is_empty());
+    set_main_check(&fx, "here").await;
+    driver.handle(MainCheckMsg::SettingChanged).await;
+    assert_eq!(fx.opened.lock().unwrap().len(), 1);
+    assert_eq!(
+        fx.latest("MainCheckRepairStarted").await["started_by"],
+        "auto"
+    );
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_continued_red_reuses_its_running_repair() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    for file in ["a.txt", "b.txt"] {
+        let (pre, _) = fx.land_commit(file).await;
+        driver.handle(landed(Uuid::new_v4(), &pre)).await;
+        finish_waiting(&mut driver, &mut rx).await;
+    }
+    assert_eq!(fx.opened.lock().unwrap().len(), 1, "never a second repair");
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 1);
+    let owners: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload->'data'->'fix_thread_id' FROM events \
+         WHERE event_type = 'MainCheckFailed' ORDER BY sequence",
+    )
+    .fetch_all(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(owners.len(), 2);
+    assert_eq!(owners[0], owners[1]);
+    assert_eq!(
+        owners[0],
+        serde_json::json!(fx.opened.lock().unwrap()[0].thread_id)
+    );
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn an_unrecorded_automatic_start_opens_nothing_and_says_why() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    crate::test_support::refuse_event_type(&fx.pool, "MainCheckRepairStarted").await;
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    assert!(fx.opened.lock().unwrap().is_empty());
+    assert!(driver.repair_admits(), "the retry stays armed");
+    assert_eq!(
+        fx.snapshot().repair.unwrap().waiting_on,
+        vec!["workspace state unavailable"]
+    );
+    sqlx::query("DROP TRIGGER refuse_event ON events")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    driver.handle(MainCheckMsg::SettingChanged).await;
+    assert_eq!(fx.opened.lock().unwrap().len(), 1);
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 1);
+    teardown_test_db(&fx.db).await;
+}
+
+async fn archive(fx: &Fixture, thread_id: Uuid) {
+    fx.bus
+        .emit(BusEvent::Thread {
+            thread_id,
+            event: ThreadEvent::ThreadArchived,
+            meta: EventMeta::NONE,
+        })
+        .await
+        .expect("archive");
+}
+
+#[tokio::test]
+async fn a_setting_saved_before_the_driver_reads_it_stops_an_automatic_start() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    crate::test_support::refuse_event_type(&fx.pool, "MainCheckRepairStarted").await;
+    record_red(&fx, Uuid::new_v4()).await;
+    let (mut driver, _rx) = fx.driver();
+    driver.handle(MainCheckMsg::Restore).await;
+    assert!(
+        driver.repair_admits(),
+        "the failed start keeps the retry armed"
+    );
+    set_main_check(&fx, "off").await;
+    sqlx::query("DROP TRIGGER refuse_event ON events")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    assert!(fx.opened.lock().unwrap().is_empty());
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 0);
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_verdict_missing_from_the_log_starts_no_repair() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    crate::test_support::refuse_event_type(&fx.pool, "MainCheckFailed").await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    assert_eq!(fx.snapshot().state, MainCheckState::Red);
+    assert!(fx.opened.lock().unwrap().is_empty());
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 0);
+    assert_eq!(
+        fx.snapshot().repair.unwrap().waiting_on,
+        vec!["workspace state unavailable"]
+    );
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_fix_thread_that_failed_to_open_waits_for_fix_now() {
+    use super::snapshot::RepairState;
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    let owner = fx.opened.lock().unwrap()[0].thread_id;
+    driver
+        .handle(MainCheckMsg::RepairOpenFailed {
+            thread_id: owner,
+            reason: "spawn refused".into(),
+        })
+        .await;
+    let repair = fx.snapshot().repair.unwrap();
+    assert_eq!(repair.state, RepairState::Waiting);
+    assert_eq!(
+        repair.waiting_on,
+        vec!["the repair thread failed: spawn refused"]
+    );
+    assert!(!driver.repair_admits(), "no automatic retry loop");
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    assert_eq!(fx.opened.lock().unwrap().len(), 1);
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    driver
+        .handle(MainCheckMsg::FixNow { actor: None, reply })
+        .await;
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    assert_eq!(fx.opened.lock().unwrap().len(), 2);
+    assert_eq!(
+        fx.latest("MainCheckRepairStarted").await["started_by"],
+        "fix-now"
+    );
+    teardown_test_db(&fx.db).await;
+}
+
+#[test]
+fn an_archive_or_delete_wakes_the_driver_to_reread_its_repair() {
+    use super::driver_wake_of;
+    use crate::engine::event_bus::SystemEvent;
+    for event in [ThreadEvent::ThreadArchived, ThreadEvent::ThreadUnarchived] {
+        let frame = BusEvent::Thread {
+            thread_id: Uuid::new_v4(),
+            event,
+            meta: EventMeta::NONE,
+        };
+        assert!(matches!(
+            driver_wake_of(&frame, &|| None),
+            Some(MainCheckMsg::RefreshRepair)
+        ));
+    }
+    let deleted = BusEvent::System(SystemEvent::ThreadsDeleted {
+        thread_ids: vec![Uuid::new_v4()],
+        event_count: 0,
+        memory_count: 0,
+        worktrees_removed: 0,
+        widgets_removed: 0,
+        actor: None,
+    });
+    assert!(matches!(
+        driver_wake_of(&deleted, &|| None),
+        Some(MainCheckMsg::RefreshRepair)
+    ));
+    let saved = BusEvent::Thread {
+        thread_id: Uuid::new_v4(),
+        event: ThreadEvent::ThreadSaved,
+        meta: EventMeta::NONE,
+    };
+    assert!(driver_wake_of(&saved, &|| None).is_none());
+}
+
+#[test]
+fn a_repair_turn_that_failed_aborted_or_continued_wakes_the_driver() {
+    use super::driver_wake_of;
+    let owner = Uuid::new_v4();
+    let watchdog_eviction = ThreadEvent::ResponseAborted {
+        text: String::new(),
+        images: Vec::new(),
+        model: None,
+        reasoning_effort: None,
+        cause: crate::engine::thread_events::AbortCause::SafetyNet,
+    };
+    let turns = [
+        ThreadEvent::ResponseFailed {
+            error: "agent exited".into(),
+            spend_cap: None,
+            agent_exit: None,
+            provider_error: None,
+        },
+        watchdog_eviction,
+        crate::test_support::message_received("Try again."),
+        ThreadEvent::ContinuationStarted {
+            branch: String::new(),
+            origin: None,
+            reason: None,
+            resumed_abort_id: None,
+        },
+    ];
+    for event in turns {
+        let frame = |thread_id| BusEvent::Thread {
+            thread_id,
+            event: event.clone(),
+            meta: EventMeta::NONE,
+        };
+        assert!(matches!(
+            driver_wake_of(&frame(owner), &|| Some(owner)),
+            Some(MainCheckMsg::RefreshRepair)
+        ));
+        assert!(
+            driver_wake_of(&frame(Uuid::new_v4()), &|| Some(owner)).is_none(),
+            "another thread's turn must not wake the driver"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_archived_running_repair_reads_as_no_repair_on_refresh() {
+    use super::snapshot::RepairState;
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    let owner = fx.opened.lock().unwrap()[0].thread_id;
+    start_cc_session(&fx.bus, owner, "lucidos-fix", None).await;
+    archive(&fx, owner).await;
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    assert_eq!(fx.snapshot().repair.unwrap().state, RepairState::None);
+    assert_eq!(fx.opened.lock().unwrap().len(), 1, "archived stays gone");
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_failed_fix_now_does_not_fall_through_to_an_automatic_start() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let first = Uuid::new_v4();
+    record_red(&fx, first).await;
+    start_cc_session(&fx.bus, first, "lucidos-fix", None).await;
+    archive(&fx, first).await;
+    let (mut driver, _rx) = fx.driver();
+    driver.handle(MainCheckMsg::Restore).await;
+    assert!(fx.opened.lock().unwrap().is_empty());
+    sqlx::query(
+        "CREATE FUNCTION refuse_fix_now() RETURNS trigger AS $$ BEGIN \
+         IF NEW.event_type = 'MainCheckRepairStarted' \
+            AND NEW.payload->'data'->>'started_by' = 'fix-now' \
+         THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql",
+    )
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_fix_now BEFORE INSERT ON events \
+         FOR EACH ROW EXECUTE FUNCTION refuse_fix_now()",
+    )
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    driver
+        .handle(MainCheckMsg::FixNow { actor: None, reply })
+        .await;
+    assert_eq!(answer.await.unwrap(), Err(CloseRefusal::StateUnread));
+    assert!(
+        fx.opened.lock().unwrap().is_empty(),
+        "the owner's refused Fix now must not open the repair as automatic"
+    );
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 0);
+    sqlx::query("DROP TRIGGER refuse_fix_now ON events")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert!(
+        !driver.repair_admits(),
+        "no retry timer for the replacement"
+    );
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    assert!(
+        fx.opened.lock().unwrap().is_empty(),
+        "a later message must not start the replacement either"
+    );
+    teardown_test_db(&fx.db).await;
+}
+
+async fn fail_turn(fx: &Fixture, thread_id: Uuid, error: &str) {
+    for event in [
+        crate::test_support::message_received("Fix main."),
+        ThreadEvent::ResponseFailed {
+            error: error.into(),
+            spend_cap: None,
+            agent_exit: None,
+            provider_error: None,
+        },
+    ] {
+        fx.bus
+            .emit(BusEvent::Thread {
+                thread_id,
+                event,
+                meta: EventMeta::NONE,
+            })
+            .await
+            .expect("failed turn");
+    }
+}
+
+#[tokio::test]
+async fn a_repair_whose_turn_failed_waits_for_fix_now_across_a_restart() {
+    use super::snapshot::RepairState;
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    let owner = fx.opened.lock().unwrap()[0].thread_id;
+    start_cc_session(&fx.bus, owner, "lucidos-fix", None).await;
+    fail_turn(&fx, owner, "worktree refused").await;
+    driver
+        .handle(MainCheckMsg::RepairOpenFailed {
+            thread_id: owner,
+            reason: "worktree refused".into(),
+        })
+        .await;
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    let repair = fx.snapshot().repair.unwrap();
+    assert_eq!(
+        repair.state,
+        RepairState::Waiting,
+        "the turn's failure stays"
+    );
+    assert_eq!(
+        repair.waiting_on,
+        vec!["the repair thread failed: worktree refused"]
+    );
+    assert!(!driver.repair_admits());
+    let (mut restarted, _rx) = fx.driver();
+    restarted.handle(MainCheckMsg::Restore).await;
+    assert_eq!(
+        fx.opened.lock().unwrap().len(),
+        1,
+        "a restart starts nothing"
+    );
+    assert!(!restarted.repair_admits());
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    restarted
+        .handle(MainCheckMsg::FixNow { actor: None, reply })
+        .await;
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    {
+        let opened = fx.opened.lock().unwrap();
+        assert_eq!(opened.len(), 2, "Fix now prompts the failed thread again");
+        assert_eq!(opened[1].thread_id, owner);
+    }
+    assert_eq!(
+        fx.snapshot().repair.unwrap().state,
+        RepairState::Running,
+        "the old failure must not stop the new prompt"
+    );
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn continuing_a_failed_repair_by_hand_makes_it_run_again() {
+    use super::snapshot::RepairState;
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    set_main_check(&fx, "off").await;
+    let owner = Uuid::new_v4();
+    record_red(&fx, owner).await;
+    start_cc_session(&fx.bus, owner, "lucidos-fix", None).await;
+    fail_turn(&fx, owner, "model refused").await;
+    let (mut driver, _rx) = fx.driver();
+    driver.handle(MainCheckMsg::Restore).await;
+    assert_eq!(
+        fx.snapshot().repair.unwrap().waiting_on,
+        vec!["the repair thread failed: model refused"],
+        "the failure outranks the setting's reason"
+    );
+    fx.bus
+        .emit(BusEvent::Thread {
+            thread_id: owner,
+            event: crate::test_support::message_received("Try again."),
+            meta: EventMeta::NONE,
+        })
+        .await
+        .unwrap();
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    let repair = fx.snapshot().repair.unwrap();
+    assert_eq!(repair.state, RepairState::Running);
+    assert!(repair.waiting_on.is_empty(), "{:?}", repair.waiting_on);
+    assert!(fx.opened.lock().unwrap().is_empty());
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_running_repair_whose_later_turn_fails_waits_for_fix_now() {
+    use super::snapshot::RepairState;
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    let owner = fx.opened.lock().unwrap()[0].thread_id;
+    start_cc_session(&fx.bus, owner, "lucidos-fix", None).await;
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    assert_eq!(fx.snapshot().repair.unwrap().state, RepairState::Running);
+    fail_turn(&fx, owner, "agent exited").await;
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    let repair = fx.snapshot().repair.unwrap();
+    assert_eq!(
+        repair.state,
+        RepairState::Waiting,
+        "no spawn-error callback"
+    );
+    assert_eq!(
+        repair.waiting_on,
+        vec!["the repair thread failed: agent exited"]
+    );
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    driver
+        .handle(MainCheckMsg::FixNow { actor: None, reply })
+        .await;
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    {
+        let opened = fx.opened.lock().unwrap();
+        assert_eq!(opened.len(), 2, "Fix now prompts the failed repair again");
+        assert_eq!(opened[1].thread_id, owner);
+    }
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_fix_now_a_restart_cut_before_its_prompt_landed_waits_for_fix_now() {
+    use super::snapshot::RepairState;
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    let owner = fx.opened.lock().unwrap()[0].thread_id;
+    start_cc_session(&fx.bus, owner, "lucidos-fix", None).await;
+    fail_turn(&fx, owner, "agent exited").await;
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    driver
+        .handle(MainCheckMsg::FixNow { actor: None, reply })
+        .await;
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    assert_eq!(
+        fx.snapshot().repair.unwrap().state,
+        RepairState::Running,
+        "this process's start masks the older failure until its prompt lands"
+    );
+    let (mut restarted, _rx) = fx.driver();
+    restarted.handle(MainCheckMsg::Restore).await;
+    let repair = fx.snapshot().repair.unwrap();
+    assert_eq!(
+        repair.state,
+        RepairState::Waiting,
+        "the prompt never landed"
+    );
+    assert_eq!(
+        repair.waiting_on,
+        vec!["the repair thread failed: agent exited"]
+    );
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    restarted
+        .handle(MainCheckMsg::FixNow { actor: None, reply })
+        .await;
+    assert_eq!(answer.await.unwrap(), Ok(()));
+    assert_eq!(fx.opened.lock().unwrap().len(), 3, "Fix now prompts again");
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_refused_fix_now_holds_back_no_later_red_verdict() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    let archived = fx.opened.lock().unwrap()[0].thread_id;
+    start_cc_session(&fx.bus, archived, "lucidos-fix", None).await;
+    archive(&fx, archived).await;
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    crate::test_support::refuse_event_type(&fx.pool, "MainCheckRepairStarted").await;
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    driver
+        .handle(MainCheckMsg::FixNow { actor: None, reply })
+        .await;
+    assert_eq!(answer.await.unwrap(), Err(CloseRefusal::StateUnread));
+    sqlx::query("DROP TRIGGER refuse_event ON events")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert!(!driver.repair_admits());
+    let (pre, _) = fx.land_commit("b.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    {
+        let opened = fx.opened.lock().unwrap();
+        assert_eq!(opened.len(), 2, "the new red verdict starts its repair");
+        assert_ne!(opened[1].thread_id, archived);
+    }
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn an_unreadable_setting_starts_no_automatic_repair() {
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    crate::test_support::refuse_event_type(&fx.pool, "MainCheckRepairStarted").await;
+    record_red(&fx, Uuid::new_v4()).await;
+    let (mut driver, _rx) = fx.driver();
+    driver.handle(MainCheckMsg::Restore).await;
+    assert!(driver.repair_admits(), "the cached setting is here");
+    for statement in [
+        "DROP TRIGGER refuse_event ON events",
+        "ALTER TABLE preferences RENAME TO preferences_hidden",
+    ] {
+        sqlx::query(statement).execute(&fx.pool).await.unwrap();
+    }
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    assert!(fx.opened.lock().unwrap().is_empty());
+    assert_eq!(fx.count("MainCheckRepairStarted").await, 0);
+    assert_eq!(
+        fx.snapshot().repair.unwrap().waiting_on,
+        vec!["workspace state unavailable"]
+    );
+    sqlx::query("ALTER TABLE preferences_hidden RENAME TO preferences")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    teardown_test_db(&fx.db).await;
+}
+
+#[tokio::test]
+async fn a_recovered_repair_drops_its_stale_waiting_reason() {
+    use super::snapshot::RepairState;
+    let fx = fixture(&reporting_script("fail", "Failed: engine.")).await;
+    crate::test_support::refuse_event_type(&fx.pool, "MainCheckRepairStarted").await;
+    let (mut driver, mut rx) = fx.driver();
+    let (pre, _) = fx.land_commit("a.txt").await;
+    driver.handle(landed(Uuid::new_v4(), &pre)).await;
+    finish_waiting(&mut driver, &mut rx).await;
+    assert_eq!(
+        fx.snapshot().repair.unwrap().waiting_on,
+        vec!["workspace state unavailable"]
+    );
+    let owner = fx.snapshot().fix_thread_id.unwrap();
+    start_cc_session(&fx.bus, owner, "lucidos-fix", None).await;
+    driver.handle(MainCheckMsg::RefreshRepair).await;
+    let repair = fx.snapshot().repair.unwrap();
+    assert_eq!(repair.state, RepairState::Running);
+    assert!(repair.waiting_on.is_empty(), "{:?}", repair.waiting_on);
+    teardown_test_db(&fx.db).await;
 }

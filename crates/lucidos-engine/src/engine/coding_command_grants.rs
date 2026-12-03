@@ -1,6 +1,6 @@
 use crate::engine::command_guard::TrustedHeads;
 use crate::engine::thread_events::AllowScope;
-use crate::runtime::agent_driver::{CanonicalTool, LegacyCodingAgentDriver};
+use crate::runtime::agent_driver::CanonicalTool;
 use crate::runtime::agent_registry::AgentRegistry;
 
 /// INVARIANT: Universal directories no head grant may write under, only a bare
@@ -94,29 +94,6 @@ pub fn derive_allow_pattern_with_registry(
     )
 }
 
-/// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-/// ("CodingAgent enum-to-AgentRegistry migration bridge").
-/// Prefer [`derive_allow_pattern_with_registry`] when an [`AgentRegistry`] is in scope.
-pub fn derive_allow_pattern(
-    tool_name: &str,
-    input: &serde_json::Value,
-    scope: AllowScope,
-    trusted: &TrustedHeads,
-) -> Option<String> {
-    let canonical = LegacyCodingAgentDriver::legacy_canonicalize_tool_name(tool_name);
-    let allows_broad = LegacyCodingAgentDriver::legacy_allows_broad_grant(tool_name);
-    let markers = LegacyCodingAgentDriver::legacy_protected_path_markers();
-    derive_allow_pattern_for_tool(
-        tool_name,
-        canonical,
-        allows_broad,
-        &markers,
-        input,
-        scope,
-        trusted,
-    )
-}
-
 pub fn input_touches_protected_path_for_tool(
     canonical: CanonicalTool,
     input: &serde_json::Value,
@@ -140,15 +117,6 @@ pub fn input_touches_protected_path_with_registry(
 ) -> bool {
     let canonical = registry.canonicalize_tool_name(tool_name);
     let markers = registry.protected_path_markers();
-    input_touches_protected_path_for_tool(canonical, input, &markers)
-}
-
-/// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
-/// ("CodingAgent enum-to-AgentRegistry migration bridge").
-/// Prefer [`input_touches_protected_path_with_registry`] when an [`AgentRegistry`] is in scope.
-pub fn input_touches_protected_path(tool_name: &str, input: &serde_json::Value) -> bool {
-    let canonical = LegacyCodingAgentDriver::legacy_canonicalize_tool_name(tool_name);
-    let markers = LegacyCodingAgentDriver::legacy_protected_path_markers();
     input_touches_protected_path_for_tool(canonical, input, &markers)
 }
 

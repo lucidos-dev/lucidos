@@ -19,7 +19,7 @@ pub fn opt(id: &str, label: &str) -> QuestionOption {
 
 pub fn cc_meta() -> EventMeta {
     EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     }
 }
@@ -60,6 +60,7 @@ pub async fn seed_cc_thread(bus: &EventBus, thread_id: Uuid) {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,

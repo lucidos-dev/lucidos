@@ -7,18 +7,33 @@ fn pool(dir: &tempfile::TempDir, capacity: usize) -> BuildSlotPool {
 }
 
 #[test]
-fn the_env_var_beats_the_file_and_the_file_beats_host_ram() {
-    let from_env = resolve_capacity(Some("7"), Some("3"), Some(48 * GB));
+fn the_env_var_beats_the_file_and_explicit_file_beats_host_ram() {
+    let from_env = resolve_capacity(Some("7"), Some("override=3"), Some(48 * GB));
     assert_eq!(from_env.value, 7);
     assert_eq!(from_env.source, CapacitySource::EnvVar);
 
-    let from_file = resolve_capacity(None, Some("3"), Some(48 * GB));
-    assert_eq!(from_file.value, 3);
-    assert_eq!(from_file.source, CapacitySource::File);
+    let from_explicit_file = resolve_capacity(None, Some("override=3"), Some(48 * GB));
+    assert_eq!(from_explicit_file.value, 3);
+    assert_eq!(from_explicit_file.source, CapacitySource::File);
 
     let from_ram = resolve_capacity(None, None, Some(48 * GB));
-    assert_eq!(from_ram.value, 3);
+    assert_eq!(from_ram.value, 2);
     assert_eq!(from_ram.source, CapacitySource::HostRam);
+}
+
+#[test]
+fn legacy_plain_capacity_file_cannot_exceed_host_ram_cap() {
+    let clamped = resolve_capacity(None, Some("3\n"), Some(48 * GB));
+    assert_eq!(clamped.value, 2);
+    assert_eq!(clamped.source, CapacitySource::HostRam);
+
+    let lower_pin = resolve_capacity(None, Some("1\n"), Some(48 * GB));
+    assert_eq!(lower_pin.value, 1);
+    assert_eq!(lower_pin.source, CapacitySource::File);
+
+    let unknown_ram = resolve_capacity(None, Some("3\n"), None);
+    assert_eq!(unknown_ram.value, 3);
+    assert_eq!(unknown_ram.source, CapacitySource::File);
 }
 
 #[test]
@@ -30,15 +45,19 @@ fn zero_and_junk_are_ignored_rather_than_honoured() {
             CapacitySource::HostRam,
             "{bad:?} must not be honoured as a capacity"
         );
-        assert_eq!(resolved.value, 3);
+        assert_eq!(resolved.value, 2);
     }
 }
 
 #[test]
 fn a_capacity_file_with_surrounding_whitespace_still_parses() {
-    let resolved = resolve_capacity(None, Some(" 4\n"), Some(48 * GB));
+    let resolved = resolve_capacity(None, Some(" override=4\n"), Some(48 * GB));
     assert_eq!(resolved.value, 4);
     assert_eq!(resolved.source, CapacitySource::File);
+
+    let lower = resolve_capacity(None, Some(" 1\n"), Some(48 * GB));
+    assert_eq!(lower.value, 1);
+    assert_eq!(lower.source, CapacitySource::File);
 }
 
 #[test]
@@ -58,18 +77,19 @@ fn host_ram_derivation_matches_common_mac_and_linux_sizes() {
     let cases = [
         (16, 1),
         (24, 1),
-        (32, 2),
-        (36, 2),
-        (48, 3),
-        (64, 4),
-        (128, 8),
+        (32, 1),
+        (36, 1),
+        (48, 2),
+        (64, 3),
+        (96, 5),
+        (128, 7),
+        (144, 8),
         (15, 1),
         (23, 1),
         (31, 1),
-        (35, 2),
-        (47, 3),
-        (62, 4),
-        (125, 8),
+        (47, 1),
+        (62, 2),
+        (125, 6),
     ];
 
     for (gib, expected) in cases {
@@ -133,18 +153,34 @@ fn linux_capacity_uses_the_smallest_visible_cgroup_limit() {
 }
 
 #[test]
-fn set_capacity_writes_a_number_the_pool_reads_back() {
+fn set_capacity_writes_an_explicit_override_the_pool_reads_back() {
     let dir = tempfile::tempdir().unwrap();
     let p = pool(&dir, 1);
     p.set_capacity(5).expect("write capacity");
     let contents = std::fs::read_to_string(dir.path().join(CAPACITY_FILE)).unwrap();
     assert_eq!(resolve_capacity(None, Some(&contents), None).value, 5);
+    assert_eq!(
+        resolve_capacity(None, Some(&contents), Some(48 * GB)).value,
+        5
+    );
 }
 
 #[test]
 fn set_capacity_refuses_zero() {
     let dir = tempfile::tempdir().unwrap();
     assert!(pool(&dir, 1).set_capacity(0).is_err());
+}
+
+#[test]
+fn clear_capacity_removes_the_pinned_file_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pool(&dir, 1);
+    assert!(!p.clear_capacity().expect("clear missing"));
+    p.set_capacity(3).expect("write capacity");
+    assert!(dir.path().join(CAPACITY_FILE).exists());
+    assert!(p.clear_capacity().expect("clear existing"));
+    assert!(!dir.path().join(CAPACITY_FILE).exists());
+    assert!(!p.clear_capacity().expect("clear again"));
 }
 
 #[test]
@@ -512,36 +548,83 @@ fn the_share_never_drops_below_one_core() {
 }
 
 #[test]
+fn job_budget_bounds_parallel_jobs_by_host_ram() {
+    // 16 GB host: 1 slot, 1 job
+    assert_eq!(job_budget(10, 1, 1, Some(16 * GB)), 1);
+    // 24 GB host: 1 slot, (24 - 16) / 3 = 2 jobs
+    assert_eq!(job_budget(10, 1, 1, Some(24 * GB)), 2);
+    // 32 GB host: 1 slot, (32 - 16) / 3 = 5 jobs
+    assert_eq!(job_budget(12, 1, 1, Some(32 * GB)), 5);
+    // 48 GB host: 2 slots, 10 host jobs -> 10 solo, 5 per slot at 2 holders (ADR 0854)
+    assert_eq!(job_budget(TEST_NCPU, 1, 2, Some(48 * GB)), 10);
+    assert_eq!(job_budget(TEST_NCPU, 2, 2, Some(48 * GB)), 5);
+    // 64 GB host: 3 slots, (64 - 16) / 3 = 16 host jobs -> 16 solo, 8 at 2 holders, 5 at 3 holders
+    assert_eq!(job_budget(TEST_NCPU, 1, 3, Some(64 * GB)), 16);
+    assert_eq!(job_budget(TEST_NCPU, 2, 3, Some(64 * GB)), 8);
+    assert_eq!(job_budget(TEST_NCPU, 3, 3, Some(64 * GB)), 5);
+    // 128 GB host with default derived capacity 7: (128 - 16) / 3 = 37 host jobs -> 18 solo, 9 at 2 holders
+    assert_eq!(job_budget(TEST_NCPU, 1, 7, Some(128 * GB)), 18);
+    assert_eq!(job_budget(TEST_NCPU, 2, 7, Some(128 * GB)), 9);
+    // Unreadable RAM falls back to pure CPU share
+    assert_eq!(job_budget(TEST_NCPU, 1, 3, None), 18);
+    assert_eq!(job_budget(TEST_NCPU, 2, 3, None), 9);
+}
+
+#[test]
 fn a_solo_build_keeps_every_core_and_the_share_falls_as_the_pool_fills() {
     let dir = tempfile::tempdir().unwrap();
     let p = pool(&dir, 3);
 
     let first = p.try_acquire("first").expect("first slot");
     assert_eq!(
-        p.granted_limits(Some(TEST_NCPU), None, None, SlotClass::Ordinary)
-            .jobs,
+        p.granted_limits(
+            Some(TEST_NCPU),
+            Some(128 * GB),
+            None,
+            None,
+            SlotClass::Ordinary
+        )
+        .jobs,
         Some(18),
-        "a lone build must not pay for contention that is not happening"
+        "a lone build on a roomy host must not pay for contention that is not happening"
     );
 
     let second = p.try_acquire("second").expect("second slot");
     assert_eq!(
-        p.granted_limits(Some(TEST_NCPU), None, None, SlotClass::Ordinary)
-            .jobs,
+        p.granted_limits(
+            Some(TEST_NCPU),
+            Some(128 * GB),
+            None,
+            None,
+            SlotClass::Ordinary
+        )
+        .jobs,
         Some(9)
     );
 
     let third = p.try_acquire("third").expect("third slot");
     assert_eq!(
-        p.granted_limits(Some(TEST_NCPU), None, None, SlotClass::Ordinary)
-            .jobs,
+        p.granted_limits(
+            Some(TEST_NCPU),
+            Some(128 * GB),
+            None,
+            None,
+            SlotClass::Ordinary
+        )
+        .jobs,
         Some(6)
     );
 
     drop(third);
     assert_eq!(
-        p.granted_limits(Some(TEST_NCPU), None, None, SlotClass::Ordinary)
-            .jobs,
+        p.granted_limits(
+            Some(TEST_NCPU),
+            Some(128 * GB),
+            None,
+            None,
+            SlotClass::Ordinary
+        )
+        .jobs,
         Some(9),
         "a freed slot widens the share the next build is granted"
     );
@@ -550,20 +633,66 @@ fn a_solo_build_keeps_every_core_and_the_share_falls_as_the_pool_fills() {
 }
 
 #[test]
+fn granted_limits_caps_jobs_by_ram_on_a_48_gb_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = pool(&dir, 2);
+
+    let first = p.try_acquire("first").expect("first slot");
+    assert_eq!(
+        p.granted_limits(
+            Some(TEST_NCPU),
+            Some(48 * GB),
+            None,
+            None,
+            SlotClass::Ordinary
+        )
+        .jobs,
+        Some(10)
+    );
+
+    let second = p.try_acquire("second").expect("second slot");
+    assert_eq!(
+        p.granted_limits(
+            Some(TEST_NCPU),
+            Some(48 * GB),
+            None,
+            None,
+            SlotClass::Ordinary
+        )
+        .jobs,
+        Some(5)
+    );
+    drop(second);
+    drop(first);
+}
+
+#[test]
 fn an_explicit_caller_value_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
-    let p = pool(&dir, 3);
+    let p = pool(&dir, 2);
     let _held = p.try_acquire("e2e release build").expect("slot");
 
-    let limits = p.granted_limits(Some(TEST_NCPU), Some("9"), None, SlotClass::Ordinary);
+    let limits = p.granted_limits(
+        Some(TEST_NCPU),
+        Some(48 * GB),
+        Some("9"),
+        None,
+        SlotClass::Ordinary,
+    );
     assert_eq!(limits.jobs, None, "the caller's value stands untouched");
     assert!(
         limits.nice > 0,
         "opting out of the share is not opting out of the priority"
     );
 
-    let blank = p.granted_limits(Some(TEST_NCPU), Some("  "), None, SlotClass::Ordinary);
-    assert_eq!(blank.jobs, Some(18));
+    let blank = p.granted_limits(
+        Some(TEST_NCPU),
+        Some(48 * GB),
+        Some("  "),
+        None,
+        SlotClass::Ordinary,
+    );
+    assert_eq!(blank.jobs, Some(10));
 }
 
 #[test]
@@ -572,7 +701,8 @@ fn an_unreadable_core_count_exports_nothing() {
     let p = pool(&dir, 3);
     let _held = p.try_acquire("holder").expect("slot");
     assert_eq!(
-        p.granted_limits(None, None, None, SlotClass::Ordinary).jobs,
+        p.granted_limits(None, Some(48 * GB), None, None, SlotClass::Ordinary)
+            .jobs,
         None
     );
 }
@@ -583,8 +713,14 @@ fn a_nested_acquisition_is_left_alone() {
     let p = pool(&dir, 3);
     let _held = p.try_acquire("make test").expect("slot");
     assert_eq!(
-        p.granted_limits(Some(TEST_NCPU), None, None, SlotClass::Ordinary)
-            .jobs,
+        p.granted_limits(
+            Some(TEST_NCPU),
+            Some(128 * GB),
+            None,
+            None,
+            SlotClass::Ordinary
+        )
+        .jobs,
         Some(18),
         "the outer build is the one that shapes the tree"
     );

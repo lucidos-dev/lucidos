@@ -239,7 +239,7 @@ mod startup_sweep_branch_work {
                 turn_end: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -408,12 +408,13 @@ mod startup_sweep_branch_work {
                     .into(),
                 app_id: Some("habit-tracker".into()),
                 integrated: false,
+                review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -435,7 +436,7 @@ mod startup_sweep_branch_work {
                 turn_end: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -553,7 +554,7 @@ mod settle_orphaned_running_sweep {
                 parent_tool_use_id: None,
                 api_call_id: None,
             },
-            meta: meta(EventChannel::ClaudeCode),
+            meta: meta(EventChannel::CodingAgent),
         })
         .await
         .unwrap();
@@ -574,7 +575,7 @@ mod settle_orphaned_running_sweep {
                 bg_bash_pending: false,
                 turn_end: None,
             },
-            meta: meta(EventChannel::ClaudeCode),
+            meta: meta(EventChannel::CodingAgent),
         })
         .await
         .unwrap();
@@ -590,7 +591,7 @@ mod settle_orphaned_running_sweep {
 
     async fn died_cc_turn(bus: &EventBus, thread_id: Uuid) {
         start_cc_session(bus, thread_id, "claude-code/orphan", None).await;
-        message(bus, thread_id, EventChannel::ClaudeCode).await;
+        message(bus, thread_id, EventChannel::CodingAgent).await;
         tool_call(bus, thread_id).await;
     }
 
@@ -717,7 +718,7 @@ mod settle_orphaned_running_sweep {
                 event: ThreadEvent::ContinuationRequested {
                     reason: USER_CLICKED_CONTINUE_REASON.to_string(),
                 },
-                meta: meta(EventChannel::ClaudeCode),
+                meta: meta(EventChannel::CodingAgent),
             })
             .await
             .unwrap();
@@ -750,7 +751,7 @@ mod settle_orphaned_running_sweep {
                 event: ThreadEvent::ContinuationRequested {
                     reason: USER_CLICKED_CONTINUE_REASON.to_string(),
                 },
-                meta: meta(EventChannel::ClaudeCode),
+                meta: meta(EventChannel::CodingAgent),
             })
             .await
             .unwrap()
@@ -1360,7 +1361,7 @@ mod restart_boundary_reads {
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -1378,7 +1379,7 @@ mod restart_boundary_reads {
                 resumed_abort_id: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -1405,7 +1406,7 @@ mod restart_boundary_reads {
             None,
             None,
             EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 actor,
                 ..EventMeta::NONE
             },

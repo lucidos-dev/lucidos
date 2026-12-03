@@ -118,23 +118,6 @@ const TEMP_WORKTREE_PREFIXES: &[&str] = &["harden-", "apply-", "merge-"];
 
 const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// INVARIANT: Body for the hard-threshold auto-cleanup report.
-///
-/// The title attributes the action to Lucidos. The body names the volume as
-/// the trigger, so the reader does not read it as Lucidos eating disk. It does
-/// not claim the volume is still critical: `free_bytes` is read after the
-/// reclamation, which may have lifted it above the hard threshold.
-fn auto_cleanup_body(free_bytes: u64, freed_bytes: u64) -> String {
-    let free_gb = free_bytes as f64 / BYTES_PER_GB;
-    let freed_gb = freed_bytes as f64 / BYTES_PER_GB;
-    let page = SettingsPage::DISK_USAGE.link();
-    format!(
-        "Your machine ran critically low on disk, so Lucidos reclaimed {freed_gb:.1} GB \
-         from idle coding-agent worktrees. {free_gb:.1} GB is free now. Close saved threads \
-         or remove unused worktrees from {page} to reclaim more."
-    )
-}
-
 const TIER_1_PRUNE_DIRS: &[&str] = &["target", "node_modules", ".lucidos/cache"];
 
 struct ReclaimGate {
@@ -373,8 +356,11 @@ impl WorktreeCleanup {
 
         if total_freed_under_hard > 0 {
             if let Some(free) = self.disk_pressure().free_bytes {
-                self.emit_auto_cleanup_alert(free, total_freed_under_hard)
-                    .await;
+                log_legacy!(
+                    "[WorktreeCleanup] auto-cleanup under hard pressure reclaimed {:.1} GB (free now {:.1} GB)",
+                    total_freed_under_hard as f64 / BYTES_PER_GB,
+                    free as f64 / BYTES_PER_GB,
+                );
             }
         }
     }
@@ -895,23 +881,6 @@ impl WorktreeCleanup {
                     meta: EventMeta::NONE,
                 },
                 "[WorktreeCleanup] WorktreeCleaned",
-            )
-            .await;
-    }
-
-    async fn emit_auto_cleanup_alert(&self, free_bytes: u64, freed_bytes: u64) {
-        log_legacy!(
-            "[WorktreeCleanup] auto-cleanup reclaimed {:.1} GB (free now {:.1} GB), emitting NotificationCreated",
-            freed_bytes as f64 / BYTES_PER_GB,
-            free_bytes as f64 / BYTES_PER_GB,
-        );
-        self.bus
-            .emit_or_log(
-                disk_notification(
-                    "Lucidos reclaimed disk space",
-                    auto_cleanup_body(free_bytes, freed_bytes),
-                ),
-                "[WorktreeCleanup] auto-cleanup NotificationCreated",
             )
             .await;
     }

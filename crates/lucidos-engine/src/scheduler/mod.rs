@@ -168,12 +168,9 @@ pub struct SchedulerManager {
     engine: SharedEngine,
     pool: PgPool,
     tracked_tasks: Arc<RwLock<HashMap<uuid::Uuid, TrackedTask>>>,
-    /// INVARIANT: Cancel token of the running backup loop (so we can stop or replace it).
-    /// Shared (`Arc<Mutex>`) so the EventBus subscriber task can re-arm the loop
-    /// without owning `&mut self`, on a `timezone` change or an agent/HTTP
-    /// backup-pref write. Only ever held briefly (take/store a token), never
-    /// across an `.await`.
+    // Shared with the event subscriber so preference changes can re-arm the backup.
     backup_runner: BackupRunner,
+    startup_backup: Option<BackupSchedule>,
     trigger_configs: Arc<std::sync::RwLock<HashMap<String, TriggerConfig>>>,
     trigger_groups: Arc<std::sync::RwLock<TriggerGroupProjection>>,
 }
@@ -197,12 +194,13 @@ impl SchedulerManager {
             pool,
             tracked_tasks: Arc::new(RwLock::new(HashMap::new())),
             backup_runner: Arc::new(std::sync::Mutex::new(None)),
+            startup_backup: None,
             trigger_configs,
             trigger_groups,
         })
     }
 
-    pub async fn start(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn prepare(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.register_system_tasks().await?;
 
         self.migrate_db_triggers_to_events().await?;
@@ -239,13 +237,17 @@ impl SchedulerManager {
 
         self.migrate_stale_trigger_prompts().await;
 
-        self.register_triggers_from_configs().await?;
+        Ok(())
+    }
 
-        self.start_trigger_event_subscriber();
-
-        self.load_backup_schedule().await;
-
+    pub async fn start(
+        &mut self,
+        subscriber: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.scheduler.start().await?;
+        self.register_triggers_from_configs().await?;
+        self.start_prepared_backup();
+        tokio::spawn(subscriber);
         log_legacy!("[Scheduler] Started");
 
         Ok(())
@@ -724,7 +726,10 @@ impl SchedulerManager {
         Ok(())
     }
 
-    fn start_trigger_event_subscriber(&self) {
+    /// Subscribe before publishing the router so events can buffer until start.
+    pub fn trigger_event_subscriber(
+        &self,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let (mut rx, lag_replay) =
             LagReplay::subscribe(&self.engine.event_bus, ReplayScope::Workspace, None);
         let effects = bus_subscriber::EngineEffects {
@@ -741,7 +746,7 @@ impl SchedulerManager {
             self.trigger_groups.clone(),
             lag_replay,
         );
-        tokio::spawn(async move { while subscriber.step(rx.recv().await).await.is_continue() {} });
+        async move { while subscriber.step(rx.recv().await).await.is_continue() {} }
     }
 
     pub fn list_trigger_configs(&self) -> Vec<TriggerConfig> {
@@ -754,14 +759,25 @@ impl SchedulerManager {
         configs.get(id).cloned()
     }
 
-    async fn load_backup_schedule(&mut self) {
-        reload_backup_schedule(
-            &self.backup_runner,
-            &self.engine,
-            &self.pool,
-            BackupArm::EngineStart,
-        )
-        .await;
+    pub async fn prepare_backup_schedule(&mut self) {
+        self.startup_backup = match read_backup_schedule(&self.engine, &self.pool).await {
+            Ok(settings) => settings,
+            Err(e) => {
+                log_legacy!("[Scheduler] Failed to load backup schedule: {}", e);
+                None
+            }
+        };
+    }
+
+    fn start_prepared_backup(&mut self) {
+        if let Some(settings) = self.startup_backup.take() {
+            arm_backup_runner(
+                &self.backup_runner,
+                &self.engine,
+                settings,
+                BackupArm::EngineStart,
+            );
+        }
     }
 
     /// INVARIANT: Set or clear the automatic backup schedule.
@@ -786,7 +802,7 @@ impl SchedulerManager {
 
         match cron {
             Some(expr) => {
-                crate::scheduler::cron_rules::parse_standard_cron(expr)
+                let cron = crate::scheduler::cron_rules::parse_standard_cron(expr)
                     .map_err(|e| format!("Invalid cron expression '{}': {}", expr, e))?;
 
                 let bus = &self.engine.event_bus;
@@ -796,11 +812,13 @@ impl SchedulerManager {
                 arm_backup_runner(
                     &self.backup_runner,
                     &self.engine,
-                    expr,
-                    provider,
+                    BackupSchedule {
+                        cron,
+                        tz: backup_timezone(&self.engine).await,
+                        provider: provider.to_owned(),
+                    },
                     BackupArm::Reload,
-                )
-                .await?;
+                );
             }
             None => {
                 // INVARIANT: Disable schedule. The PROVIDER is still written: it is the
@@ -873,7 +891,20 @@ impl SchedulerManager {
     }
 }
 
-type BackupRunner = Arc<std::sync::Mutex<Option<CancellationToken>>>;
+#[derive(Clone, PartialEq)]
+struct BackupSchedule {
+    cron: cron::Schedule,
+    tz: chrono_tz::Tz,
+    provider: String,
+}
+
+struct RunningBackup {
+    settings: BackupSchedule,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+type BackupRunner = Arc<std::sync::Mutex<Option<RunningBackup>>>;
 
 async fn backup_timezone(engine: &SharedEngine) -> chrono_tz::Tz {
     let tz = engine.user_timezone().await;
@@ -1018,61 +1049,59 @@ async fn run_backup_loop(
     }
 }
 
-async fn arm_backup_runner(
+fn arm_backup_runner(
     backup_runner: &BackupRunner,
     engine: &SharedEngine,
-    cron_expr: &str,
-    provider_id: &str,
+    settings: BackupSchedule,
     arm: BackupArm,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let schedule = crate::scheduler::cron_rules::parse_standard_cron(cron_expr)?;
-    let tz = backup_timezone(engine).await;
-
-    // INVARIANT: Swap under ONE guard. Two arms race here in practice: the preference
-    // write emits `PreferencesChanged`, whose subscriber re-arms, while the
-    // handler that wrote it arms too. Taking the lock twice lets the second
-    // store overwrite the first token before anyone cancels it. That leaves a
-    // backup loop nothing can stop, and two uploads per tick.
-    let cancel = CancellationToken::new();
+) {
+    let mut slot = backup_runner.lock().unwrap();
+    // INVARIANT: A buffered preference event can describe the schedule we
+    // already armed. Keep its runner so it can finish the startup catch-up.
+    if slot
+        .as_ref()
+        .is_some_and(|running| running.settings == settings && !running.task.is_finished())
     {
-        let mut slot = backup_runner.lock().unwrap();
-        if let Some(prev) = slot.replace(cancel.clone()) {
-            prev.cancel();
-            log_legacy!("[Scheduler] Stopped backup runner");
-        }
+        return;
     }
-
-    tokio::spawn(run_backup_loop(
+    if let Some(prev) = slot.take() {
+        prev.cancel.cancel();
+        log_legacy!("[Scheduler] Stopped backup runner");
+    }
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(run_backup_loop(
         engine.clone(),
-        schedule,
-        tz,
-        provider_id.to_string(),
-        cancel,
+        settings.cron.clone(),
+        settings.tz,
+        settings.provider.clone(),
+        cancel.clone(),
         arm,
     ));
     log_legacy!(
         "[Scheduler] Armed backup runner: {} (provider: {}, tz: {})",
-        cron_expr,
-        provider_id,
-        tz
+        settings.cron,
+        settings.provider,
+        settings.tz
     );
-    Ok(())
+    *slot = Some(RunningBackup {
+        settings,
+        cancel,
+        task,
+    });
 }
 
 fn stop_backup_runner(backup_runner: &BackupRunner) {
     let prev = backup_runner.lock().unwrap().take();
-    if let Some(cancel) = prev {
-        cancel.cancel();
+    if let Some(prev) = prev {
+        prev.cancel.cancel();
         log_legacy!("[Scheduler] Stopped backup runner");
     }
 }
 
-pub(crate) async fn reload_backup_schedule(
-    backup_runner: &BackupRunner,
+async fn read_backup_schedule(
     engine: &SharedEngine,
     pool: &PgPool,
-    arm: BackupArm,
-) {
+) -> Result<Option<BackupSchedule>, String> {
     use crate::core::backup::is_schedule_active;
 
     let read_schedule = prefs::BACKUP_SCHEDULE.try_stored(pool).await;
@@ -1086,10 +1115,7 @@ pub(crate) async fn reload_backup_schedule(
     }
     let cron = match read_schedule {
         Ok(Some(c)) if is_schedule_active(&c) => c,
-        _ => {
-            stop_backup_runner(backup_runner);
-            return;
-        }
+        _ => return Ok(None),
     };
     let read_provider = prefs::BACKUP_PROVIDER.try_stored(pool).await;
     if let Err(e) = &read_provider {
@@ -1102,13 +1128,26 @@ pub(crate) async fn reload_backup_schedule(
     }
     let provider = match read_provider {
         Ok(Some(p)) if !p.is_empty() => p,
-        _ => {
-            stop_backup_runner(backup_runner);
-            return;
-        }
+        _ => return Ok(None),
     };
-    if let Err(e) = arm_backup_runner(backup_runner, engine, &cron, &provider, arm).await {
-        log_legacy!("[Scheduler] Failed to reload backup schedule: {}", e);
+    let cron = crate::scheduler::cron_rules::parse_standard_cron(&cron)?;
+    Ok(Some(BackupSchedule {
+        cron,
+        tz: backup_timezone(engine).await,
+        provider,
+    }))
+}
+
+async fn reload_backup_schedule(
+    backup_runner: &BackupRunner,
+    engine: &SharedEngine,
+    pool: &PgPool,
+    arm: BackupArm,
+) {
+    match read_backup_schedule(engine, pool).await {
+        Ok(Some(settings)) => arm_backup_runner(backup_runner, engine, settings, arm),
+        Ok(None) => stop_backup_runner(backup_runner),
+        Err(e) => log_legacy!("[Scheduler] Failed to reload backup schedule: {}", e),
     }
 }
 
@@ -1340,7 +1379,7 @@ mod tests {
 
         let thread_id = uuid::Uuid::new_v4();
         let meta = EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         };
         let event = response_generated();
@@ -1621,6 +1660,35 @@ mod tests {
         assert!(!catch_up_due(None, None), "nothing to measure from");
     }
 
+    #[tokio::test]
+    async fn an_unchanged_backup_reload_keeps_the_startup_runner() {
+        let (pool, db) = crate::test_support::setup_test_db().await;
+        let (engine, _workspace) = crate::test_support::boot_mock_engine(&db).await;
+        let runner = BackupRunner::default();
+        let settings = BackupSchedule {
+            cron: crate::scheduler::cron_rules::parse_standard_cron("0 0 3 * * *").unwrap(),
+            tz: chrono_tz::UTC,
+            provider: "google_drive".to_owned(),
+        };
+        arm_backup_runner(&runner, &engine, settings.clone(), BackupArm::EngineStart);
+        let startup_cancel = runner.lock().unwrap().as_ref().unwrap().cancel.clone();
+
+        arm_backup_runner(&runner, &engine, settings.clone(), BackupArm::Reload);
+        assert!(!startup_cancel.is_cancelled());
+
+        let updated = BackupSchedule {
+            tz: chrono_tz::Europe::Oslo,
+            ..settings
+        };
+        arm_backup_runner(&runner, &engine, updated, BackupArm::Reload);
+        assert!(startup_cancel.is_cancelled());
+
+        stop_backup_runner(&runner);
+        drop(engine);
+        pool.close().await;
+        crate::test_support::teardown_test_db(&db).await;
+    }
+
     #[test]
     fn only_engine_start_arms_a_catch_up() {
         let source = include_str!("mod.rs");
@@ -1632,8 +1700,8 @@ mod tests {
         assert_eq!(callers.len(), 1, "exactly one caller arms at engine start");
         let opener = callers[0].rfind("fn ").expect("the caller is a function");
         assert!(
-            callers[0][opener..].starts_with("fn load_backup_schedule("),
-            "only `load_backup_schedule` arms with a catch-up"
+            callers[0][opener..].starts_with("fn start_prepared_backup("),
+            "only `start_prepared_backup` arms with a catch-up"
         );
     }
 

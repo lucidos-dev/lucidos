@@ -108,7 +108,7 @@ async fn a_side_question_does_not_hide_an_unprocessed_card_from_the_boot_sweep()
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;
     assert_eq!(

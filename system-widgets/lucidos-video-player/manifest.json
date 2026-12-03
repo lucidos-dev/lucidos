@@ -6,6 +6,7 @@
   "reusable": true,
   "sizes": [
     "medium",
+    "tall",
     "large",
     "xl"
   ],

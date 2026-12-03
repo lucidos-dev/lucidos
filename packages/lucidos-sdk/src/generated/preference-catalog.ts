@@ -554,43 +554,6 @@ export const PREF_CODING_AGENT_DEFAULT = {
   fallback: "claude-code",
 } as const;
 
-export const PREF_CODING_AGENT_CLAUDE_PATH = {
-  key: "coding_agent_claude_path",
-  scope: "global",
-  type: "text",
-  fallback: null,
-} as const;
-
-export const PREF_CODING_AGENT_CODEX_PATH = {
-  key: "coding_agent_codex_path",
-  scope: "global",
-  type: "text",
-  fallback: null,
-} as const;
-
-export const PREF_CODING_AGENT_PI_PATH = {
-  key: "coding_agent_pi_path",
-  scope: "global",
-  type: "text",
-  fallback: null,
-} as const;
-
-export const PREF_CODING_AGENT_CLAUDE_PERMISSION_MODE = {
-  key: "coding_agent_claude_permission_mode",
-  scope: "global",
-  type: "enum",
-  values: ["accept-edits", "auto"],
-  fallback: "accept-edits",
-} as const;
-
-export const PREF_CODING_AGENT_AUTO_COMPACT_TRIAL = {
-  key: "coding_agent_auto_compact_trial",
-  scope: "global",
-  type: "enum",
-  values: ["off", "ab", "on"],
-  fallback: "off",
-} as const;
-
 export const PREF_CACHE_KEEP_ALIVE_MODE = {
   key: "cache_keep_alive_mode",
   scope: "global",
@@ -622,74 +585,8 @@ export const PREF_MAIN_CHECK_SETTING = {
   fallback: null,
 } as const;
 
-export const PREF_MODEL_CLAUDE_CODE = {
-  key: "model_claude_code",
-  scope: "global",
-  type: "coding-agent-model",
-  fallback: "claude-opus-5-5",
-} as const;
-
-export const PREF_REASONING_CLAUDE_CODE = {
-  key: "reasoning_claude_code",
-  scope: "global",
-  type: "enum",
-  values: ["low", "medium", "high", "xhigh", "max"],
-  fallback: "medium",
-} as const;
-
-export const PREF_MODEL_CODEX = {
-  key: "model_codex",
-  scope: "global",
-  type: "coding-agent-model",
-  fallback: "gpt-6.2-sol",
-} as const;
-
-export const PREF_MODEL_PI = {
-  key: "model_pi",
-  scope: "global",
-  type: "coding-agent-model",
-  fallback: "gemini-4-neon",
-} as const;
-
-export const PREF_REASONING_CODEX = {
-  key: "reasoning_codex",
-  scope: "global",
-  type: "enum",
-  values: ["low", "medium", "high", "xhigh", "max"],
-  fallback: "medium",
-} as const;
-
-export const PREF_REASONING_PI = {
-  key: "reasoning_pi",
-  scope: "global",
-  type: "enum",
-  values: ["low", "medium", "high", "xhigh"],
-  fallback: "medium",
-} as const;
-
 export const PREF_INTELLIGENCE_LADDER_CHAT = {
   key: "intelligence_ladder_chat",
-  scope: "global",
-  type: "text",
-  fallback: null,
-} as const;
-
-export const PREF_INTELLIGENCE_LADDER_CLAUDE_CODE = {
-  key: "intelligence_ladder_claude_code",
-  scope: "global",
-  type: "text",
-  fallback: null,
-} as const;
-
-export const PREF_INTELLIGENCE_LADDER_CODEX = {
-  key: "intelligence_ladder_codex",
-  scope: "global",
-  type: "text",
-  fallback: null,
-} as const;
-
-export const PREF_INTELLIGENCE_LADDER_PI = {
-  key: "intelligence_ladder_pi",
   scope: "global",
   type: "text",
   fallback: null,
@@ -1114,6 +1011,109 @@ export const PREF_SYSTEM_ONE_OPENROUTER_MODEL = {
   fallback: null,
 } as const;
 
+export const PREF_CODING_AGENT_CLAUDE_PATH = {
+  key: "coding_agent_claude_path",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_CODING_AGENT_CLAUDE_PERMISSION_MODE = {
+  key: "coding_agent_claude_permission_mode",
+  scope: "global",
+  type: "enum",
+  values: ["accept-edits", "auto"],
+  fallback: "accept-edits",
+} as const;
+
+export const PREF_CODING_AGENT_AUTO_COMPACT_TRIAL = {
+  key: "coding_agent_auto_compact_trial",
+  scope: "global",
+  type: "enum",
+  values: ["off", "ab", "on"],
+  fallback: "off",
+} as const;
+
+export const PREF_MODEL_CLAUDE_CODE = {
+  key: "model_claude_code",
+  scope: "global",
+  type: "coding-agent-model",
+  fallback: "claude-opus-5-5",
+} as const;
+
+export const PREF_REASONING_CLAUDE_CODE = {
+  key: "reasoning_claude_code",
+  scope: "global",
+  type: "enum",
+  values: ["low", "medium", "high", "xhigh", "max"],
+  fallback: "medium",
+} as const;
+
+export const PREF_INTELLIGENCE_LADDER_CLAUDE_CODE = {
+  key: "intelligence_ladder_claude_code",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_CODING_AGENT_CODEX_PATH = {
+  key: "coding_agent_codex_path",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_MODEL_CODEX = {
+  key: "model_codex",
+  scope: "global",
+  type: "coding-agent-model",
+  fallback: "gpt-6.2-sol",
+} as const;
+
+export const PREF_REASONING_CODEX = {
+  key: "reasoning_codex",
+  scope: "global",
+  type: "enum",
+  values: ["low", "medium", "high", "xhigh", "max"],
+  fallback: "medium",
+} as const;
+
+export const PREF_INTELLIGENCE_LADDER_CODEX = {
+  key: "intelligence_ladder_codex",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_CODING_AGENT_PI_PATH = {
+  key: "coding_agent_pi_path",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
+export const PREF_MODEL_PI = {
+  key: "model_pi",
+  scope: "global",
+  type: "coding-agent-model",
+  fallback: "gemini-4-neon",
+} as const;
+
+export const PREF_REASONING_PI = {
+  key: "reasoning_pi",
+  scope: "global",
+  type: "enum",
+  values: ["low", "medium", "high", "xhigh"],
+  fallback: "medium",
+} as const;
+
+export const PREF_INTELLIGENCE_LADDER_PI = {
+  key: "intelligence_ladder_pi",
+  scope: "global",
+  type: "text",
+  fallback: null,
+} as const;
+
 export const PREFERENCE_CATALOG = {
   "webhook_public_url": PREF_WEBHOOK_PUBLIC_URL,
   "language": PREF_LANGUAGE,
@@ -1184,25 +1184,11 @@ export const PREFERENCE_CATALOG = {
   "thread_view_bytes": PREF_THREAD_VIEW_BYTES,
   "memory_view_model_caps": PREF_MEMORY_VIEW_MODEL_CAPS,
   "coding_agent_default": PREF_CODING_AGENT_DEFAULT,
-  "coding_agent_claude_path": PREF_CODING_AGENT_CLAUDE_PATH,
-  "coding_agent_codex_path": PREF_CODING_AGENT_CODEX_PATH,
-  "coding_agent_pi_path": PREF_CODING_AGENT_PI_PATH,
-  "coding_agent_claude_permission_mode": PREF_CODING_AGENT_CLAUDE_PERMISSION_MODE,
-  "coding_agent_auto_compact_trial": PREF_CODING_AGENT_AUTO_COMPACT_TRIAL,
   "cache_keep_alive_mode": PREF_CACHE_KEEP_ALIVE_MODE,
   "coding_agent_context_ceiling": PREF_CODING_AGENT_CONTEXT_CEILING,
   "landing_setting": PREF_LANDING_SETTING,
   "main_check_setting": PREF_MAIN_CHECK_SETTING,
-  "model_claude_code": PREF_MODEL_CLAUDE_CODE,
-  "reasoning_claude_code": PREF_REASONING_CLAUDE_CODE,
-  "model_codex": PREF_MODEL_CODEX,
-  "model_pi": PREF_MODEL_PI,
-  "reasoning_codex": PREF_REASONING_CODEX,
-  "reasoning_pi": PREF_REASONING_PI,
   "intelligence_ladder_chat": PREF_INTELLIGENCE_LADDER_CHAT,
-  "intelligence_ladder_claude_code": PREF_INTELLIGENCE_LADDER_CLAUDE_CODE,
-  "intelligence_ladder_codex": PREF_INTELLIGENCE_LADDER_CODEX,
-  "intelligence_ladder_pi": PREF_INTELLIGENCE_LADDER_PI,
   "long_prompt_share": PREF_LONG_PROMPT_SHARE,
   "agent-icon-colors": PREF_AGENT_ICON_COLORS,
   "theme-mode": PREF_THEME_MODE,
@@ -1260,6 +1246,20 @@ export const PREFERENCE_CATALOG = {
   "system_one_custom_url": PREF_SYSTEM_ONE_CUSTOM_URL,
   "system_one_custom_model": PREF_SYSTEM_ONE_CUSTOM_MODEL,
   "system_one_openrouter_model": PREF_SYSTEM_ONE_OPENROUTER_MODEL,
+  "coding_agent_claude_path": PREF_CODING_AGENT_CLAUDE_PATH,
+  "coding_agent_claude_permission_mode": PREF_CODING_AGENT_CLAUDE_PERMISSION_MODE,
+  "coding_agent_auto_compact_trial": PREF_CODING_AGENT_AUTO_COMPACT_TRIAL,
+  "model_claude_code": PREF_MODEL_CLAUDE_CODE,
+  "reasoning_claude_code": PREF_REASONING_CLAUDE_CODE,
+  "intelligence_ladder_claude_code": PREF_INTELLIGENCE_LADDER_CLAUDE_CODE,
+  "coding_agent_codex_path": PREF_CODING_AGENT_CODEX_PATH,
+  "model_codex": PREF_MODEL_CODEX,
+  "reasoning_codex": PREF_REASONING_CODEX,
+  "intelligence_ladder_codex": PREF_INTELLIGENCE_LADDER_CODEX,
+  "coding_agent_pi_path": PREF_CODING_AGENT_PI_PATH,
+  "model_pi": PREF_MODEL_PI,
+  "reasoning_pi": PREF_REASONING_PI,
+  "intelligence_ladder_pi": PREF_INTELLIGENCE_LADDER_PI,
 } as const;
 
 export type PreferenceKey = keyof typeof PREFERENCE_CATALOG;

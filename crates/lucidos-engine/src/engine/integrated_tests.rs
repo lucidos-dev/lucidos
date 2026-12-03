@@ -24,12 +24,13 @@ async fn start_session(bus: &EventBus, thread_id: Uuid, branch: &str, integrated
             coding_agent_folder: String::new(),
             app_id: None,
             integrated,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -59,6 +60,7 @@ fn an_old_session_started_reads_as_independent() {
         event,
         ThreadEvent::SessionStarted {
             integrated: false,
+            review: None,
             ..
         }
     ));
@@ -128,7 +130,7 @@ async fn an_integrated_branch_with_its_own_change_needs_the_full_tier() {
             diff: String::new(),
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -174,6 +176,7 @@ fn agent_chat_spawn(child: Uuid, parent: Uuid, integrated: bool) -> ThreadQueueR
         wake_mode: None,
         app_id: None,
         integrated,
+        review: None,
         spawning_trigger_id: None,
     }
 }

@@ -32,12 +32,17 @@ function draw(props: Partial<Parameters<typeof RungButtons>[0]> = {}) {
 const steps = () => Array.from(host.querySelectorAll<HTMLButtonElement>('.rung-step'));
 
 describe('the pill', () => {
-  it('carries name and effort, and no bars', () => {
-    draw();
+  it('carries name and effort inside a centered pair and hidden sizers outside the label', () => {
+    draw({ sizerNames: ['Opus 5.5', 'Gemini 4 Neon'] });
     const trigger = host.querySelector('.rung-pill .rung-trigger')!;
+    const label = trigger.querySelector('.rung-label')!;
+    const pair = label.querySelector('.rung-pair')!;
+    const sizers = Array.from(trigger.querySelectorAll('.rung-sizer')).map((el) => el.textContent);
     expect(trigger.querySelector('svg.rung-menu-icon')).toBeNull();
-    expect(trigger.querySelector('.rung-name')!.textContent).toBe('Opus 5.5');
-    expect(trigger.querySelector('.rung-effort')!.textContent).toBe(' · medium');
+    expect(sizers).toEqual(['Opus 5.5', 'Gemini 4 Neon']);
+    expect(pair.querySelector('.rung-name')!.textContent).toBe('Opus 5.5');
+    expect(pair.querySelector('.rung-effort')!.textContent).toBe('medium');
+    expect(label.textContent).toBe('Opus 5.5medium');
   });
 
   it('marks the loading face until the current selection arrives', () => {

@@ -79,3 +79,28 @@ async fn health_has_expected_fields() {
         "agent_sandbox_metadata_unguarded must be a bool, got {metadata}"
     );
 }
+
+#[tokio::test]
+async fn legacy_claude_code_commands_alias_matches_coding_agents() {
+    let client = http_client();
+    let canonical = client
+        .get(format!("{}/api/v1/coding-agents/commands", base_url()))
+        .send()
+        .await
+        .expect("canonical /coding-agents/commands request failed");
+    assert_eq!(canonical.status(), 200);
+    let canonical_json: serde_json::Value = canonical.json().await.expect("canonical JSON");
+
+    let legacy = client
+        .get(format!("{}/api/v1/claude-code/commands", base_url()))
+        .send()
+        .await
+        .expect("legacy /claude-code/commands request failed");
+    assert_eq!(legacy.status(), 200);
+    let legacy_json: serde_json::Value = legacy.json().await.expect("legacy JSON");
+
+    assert_eq!(
+        legacy_json, canonical_json,
+        "legacy /api/v1/claude-code/commands alias must match /api/v1/coding-agents/commands"
+    );
+}

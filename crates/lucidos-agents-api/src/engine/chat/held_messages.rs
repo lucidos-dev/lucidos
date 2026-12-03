@@ -15,7 +15,6 @@ use crate::engine::thread_events::{
 };
 use crate::engine::types::ChatImage;
 use crate::engine::LucidosEngine;
-use crate::runtime::CodingAgent;
 
 macro_rules! unreleased_held_message_sql {
     () => {
@@ -103,7 +102,9 @@ pub(crate) async fn list_held_messages(
                 link: thread_link(workspace, &row.aggregate_id),
                 thread_id: row.aggregate_id,
                 title: format_display_title(row.title, row.first_message),
-                channel: row.source,
+                channel: crate::engine::thread_lifecycle::coding_agent_source_wire_channel(
+                    row.source,
+                ),
                 section: row.archive_state,
                 status: crate::engine::thread_lifecycle::ThreadStatus::parse(&row.status),
                 preview: text_preview(text),
@@ -243,8 +244,8 @@ pub(crate) async fn claim_next_held_message(
             );
             return None;
         }
-        let claude_code = || EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+        let coding_agent_meta = || EventMeta {
+            channel: Some(EventChannel::CODING_AGENT),
             ..EventMeta::NONE
         };
         let received = super::make_message_received(
@@ -270,9 +271,9 @@ pub(crate) async fn claim_next_held_message(
                         ThreadEvent::HeldMessageReleased {
                             held_message_id: oldest.id,
                         },
-                        claude_code(),
+                        coding_agent_meta(),
                     ),
-                    (received, claude_code()),
+                    (received, coding_agent_meta()),
                 ],
             )
             .await;
@@ -454,8 +455,8 @@ pub(crate) impl LucidosEngine {
     /// INVARIANT: Wait until the thread's coding agent can take a message.
     ///
     /// A resumed session needs time to start, so a missing one gets a grace
-    /// period. Claude Code queues a message mid-turn on its own. Codex would
-    /// cut the turn short instead, so for Codex this waits for the turn to end.
+    /// period. Agents that queue messages mid-turn accept immediately; others
+    /// wait for an active turn to end.
     async fn wait_until_agent_takes_messages(&self, thread_id: Uuid) {
         let started = Instant::now();
         loop {
@@ -465,11 +466,16 @@ pub(crate) impl LucidosEngine {
                 .await
                 .get(&thread_id)
                 .filter(|s| s.is_live())
-                .map(|s| (s.coding_agent, s.is_in_flight()));
+                .map(|s| {
+                    let queues_mid_turn = self
+                        .agent_registry()
+                        .capabilities(&s.coding_agent.agent_id())
+                        .is_some_and(|caps| caps.supports_mid_turn_queueing);
+                    (queues_mid_turn, s.is_in_flight())
+                });
             match state {
-                Some((CodingAgent::ClaudeCode | CodingAgent::Pi, _))
-                | Some((CodingAgent::Codex, false)) => return,
-                Some((CodingAgent::Codex, true)) => {}
+                Some((true, _)) | Some((false, false)) => return,
+                Some((false, true)) => {}
                 None if started.elapsed() >= AGENT_START_GRACE => return,
                 None => {}
             }

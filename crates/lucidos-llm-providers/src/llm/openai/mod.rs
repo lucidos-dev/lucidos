@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod chat;
-pub use super::provider_credentials::codex_detect;
+pub use super::provider_credentials::openai_cli_auth;
 mod responses;
 mod search;
 pub use super::openai_wire::{

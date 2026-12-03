@@ -24,6 +24,7 @@ export const SIZE_SPANS: Record<TileSize, { columns: number; rows: number }> = {
   quarter: { columns: 1, rows: 1 },
   small: widgetSpan('small'),
   medium: widgetSpan('medium'),
+  tall: widgetSpan('tall'),
   large: widgetSpan('large'),
   xl: widgetSpan('xl'),
 };

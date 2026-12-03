@@ -33,6 +33,7 @@ lucidos-loopback-ca	lucidos-app,lucidos-cli,lucidos-gateway
 lucidos-loopback-listener	lucidos-engine-bin,lucidos-gateway
 lucidos-owner-lock	lucidos-agent-claude-code,lucidos-agent-codex,lucidos-agent-pi,lucidos-agents-api,lucidos-app,lucidos-core,lucidos-e2e,lucidos-engine,lucidos-engine-bin,lucidos-engine-boot,lucidos-event-hooks,lucidos-gateway,lucidos-llm-providers,lucidos-runtime
 lucidos-pg-url	lucidos-agent-claude-code,lucidos-agent-codex,lucidos-agent-pi,lucidos-agents-api,lucidos-core,lucidos-e2e,lucidos-engine,lucidos-engine-bin,lucidos-engine-boot,lucidos-event-hooks,lucidos-gateway,lucidos-llm-providers,lucidos-runtime
+lucidos-pi-tools	lucidos-agent-pi,lucidos-cli,lucidos-engine-bin
 lucidos-runtime	lucidos-engine-bin
 lucidos-secret-store	lucidos-agent-claude-code,lucidos-agent-codex,lucidos-agent-pi,lucidos-agents-api,lucidos-core,lucidos-e2e,lucidos-engine,lucidos-engine-bin,lucidos-engine-boot,lucidos-event-hooks,lucidos-gateway,lucidos-llm-providers,lucidos-runtime
 lucidos-shell-env	lucidos-gateway

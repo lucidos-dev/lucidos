@@ -2,6 +2,7 @@ import { SdkError, apiUrl, dataMountUrl, request, requestVoid } from './_fetch';
 import { assertPlainObject, assertString } from './_validate';
 import { wsLocalGet } from './_storage';
 import { fromHost, onHostPush, postToHost } from './_bridge';
+import { WIDGET_PREFER_SIZE_MESSAGE_TYPE, type WidgetSize } from './widgetFrame';
 import {
   PREF_EXTERNAL_LINK_TARGET, PREF_FONT_FAMILY, PREF_MOTION, PREF_THEME, PREF_UI_SCALE,
   type PreferenceValues,
@@ -547,6 +548,11 @@ export const ui = {
       return;
     }
     postToHost({ type: 'lucidos:ui:dismissToast', payload: { key } });
+  },
+
+  preferSize(size: WidgetSize): void {
+    if (window.parent === window) return;
+    postToHost({ type: WIDGET_PREFER_SIZE_MESSAGE_TYPE, size });
   },
 
   ready(): void {

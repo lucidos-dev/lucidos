@@ -17,6 +17,16 @@ describe('shared surface details', () => {
     expect(props(shared, '.markdown-content .image-scroll-wrapper > img')?.get('max-width')).toBe('none');
   });
 
+  it('avoids nested horizontal scroll containers for images inside markdown tables while keeping stacked mobile cards scrollable', () => {
+    const inTable = props(shared, '.markdown-content .table-scroll-wrapper .image-scroll-wrapper');
+    expect(inTable?.get('overflow-x')).toBe('visible');
+    expect(inTable?.get('overscroll-behavior-x')).toBe('auto');
+
+    const stackedMobile = props(shared, '.markdown-content table[data-stack] .image-scroll-wrapper', '@media (max-width: 768px)');
+    expect(stackedMobile?.get('overflow-x')).toBe('auto');
+    expect(stackedMobile?.get('overscroll-behavior-x')).toBe('contain');
+  });
+
   it('uses the secondary button class pair to keep the iframe element rule from painting its fill', () => {
     const selector = '.action-btn.action-btn-secondary';
     expect(props(shared, selector)?.get('background-color')).toBe('transparent');

@@ -111,7 +111,7 @@ Colours that carry meaning: success, caution, error, and neutral notable state.
 | `--accent-yellow` | Caution only. Never a neutral marker. |  |
 | `--accent-red` | Errors and destructive actions. |  |
 | `--accent-orange` | A warm step between caution and error. |  |
-| `--accent-notable` | A neutral state worth marking that is not a caution: waiting, trimmed, changed. |  |
+| `--accent-notable` | A neutral state worth marking that is not a caution: waiting, trimmed, changed. | `--accent`, `--bg-primary`, `--text-primary` |
 
 ### Header
 

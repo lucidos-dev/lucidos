@@ -865,7 +865,7 @@ fn continue_resume_exchange_gate_opens_for_user_continue_and_auto_recovery() {
 fn stale_resume_on_a_continuation_retries_fresh() {
     use super::{continue_recovery, ContinueRecovery};
     assert_eq!(
-        continue_recovery(Some(crate::engine::claude_code::STALE_RESUME_ERROR), false),
+        continue_recovery(Some(crate::engine::coding_agent::STALE_RESUME_ERROR), false),
         ContinueRecovery::RetryFresh
     );
 }
@@ -874,7 +874,7 @@ fn stale_resume_on_a_continuation_retries_fresh() {
 fn a_second_stale_resume_settles_instead_of_looping() {
     use super::{continue_recovery, ContinueRecovery};
     assert_eq!(
-        continue_recovery(Some(crate::engine::claude_code::STALE_RESUME_ERROR), true),
+        continue_recovery(Some(crate::engine::coding_agent::STALE_RESUME_ERROR), true),
         ContinueRecovery::Settle
     );
 }

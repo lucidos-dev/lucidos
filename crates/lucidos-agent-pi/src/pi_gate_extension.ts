@@ -3,10 +3,40 @@ import { Type } from "typebox";
 
 const PROOF_KEY = "lucidos-gate";
 const QUESTION_TOOL = "ask_user_question";
+const REVIEW_VERDICT_TOOL = "submit_review_verdict";
 const SIBLING_REFUSAL =
   "Blocked: ask_user_question must be the only tool call in its message. " +
   "Wait for the answer, then make this call again if it is still needed.";
 const USER_BASH_REFUSAL = "Blocked: Lucidos runs no shell command outside a gated tool call.";
+const MAX_IMAGE_BASE64_BYTES = 3_500_000;
+const MAX_SINGLE_IMAGE_BASE64_BYTES = 4_500_000;
+const OMITTED_IMAGE_NOTE =
+  "[Earlier image omitted to stay within request size limit; re-read the file if you need to inspect it again.]";
+const OMITTED_OVERSIZED_IMAGE_NOTE =
+  "[Image omitted: exceeds the request size limit; resize or crop it before reading.]";
+
+function pruneOldImages(messages: any[]): any[] | undefined {
+  let usedBytes = 0;
+  let changed = false;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const content = messages[i]?.content;
+    if (!Array.isArray(content)) continue;
+    for (let j = content.length - 1; j >= 0; j -= 1) {
+      const block = content[j];
+      if (block?.type !== "image" || typeof block.data !== "string") continue;
+      if (block.data.length > MAX_SINGLE_IMAGE_BASE64_BYTES) {
+        content[j] = { type: "text", text: OMITTED_OVERSIZED_IMAGE_NOTE };
+        changed = true;
+      } else if (usedBytes === 0 || usedBytes + block.data.length <= MAX_IMAGE_BASE64_BYTES) {
+        usedBytes += block.data.length;
+      } else {
+        content[j] = { type: "text", text: OMITTED_IMAGE_NOTE };
+        changed = true;
+      }
+    }
+  }
+  return changed ? messages : undefined;
+}
 
 type GateAnswer = { ok: true; value: any } | { ok: false; reason: string };
 
@@ -148,9 +178,57 @@ export default function (pi: any) {
     },
   });
 
+  if (process.env.LUCIDOS_PI_READ_ONLY_REVIEW === "1") {
+    pi.registerTool({
+      name: REVIEW_VERDICT_TOOL,
+      label: "Submit review verdict",
+      description:
+        "Submit the final structured review verdict JSON. " +
+        "Call this once when your read-only review is complete.",
+      promptSnippet: "Submit the final structured review verdict",
+      parameters: Type.Object(
+        {
+          status: Type.Union([Type.Literal("reviewed"), Type.Literal("unable")]),
+          summary: Type.String(),
+          changed_files: Type.Array(Type.String()),
+          findings: Type.Array(
+            Type.Object(
+              {
+                file: Type.String(),
+                line: Type.Integer(),
+                summary: Type.String(),
+                failure_scenario: Type.String(),
+                category: Type.Union([
+                  Type.Literal("correctness"),
+                  Type.Literal("compliance"),
+                  Type.Literal("cleanup"),
+                ]),
+              },
+              { additionalProperties: false },
+            ),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+      async execute(_toolCallId: string, params: unknown) {
+        return {
+          content: [{ type: "text", text: "Review verdict recorded." }],
+          details: { verdict: params },
+          isError: false,
+        };
+      },
+    });
+  }
+
   pi.registerCommand(PROOF_KEY, {
     description: `proof ${nonce}`,
     handler: async () => {},
+  });
+
+  pi.on("context", (event: any) => {
+    if (!Array.isArray(event?.messages)) return undefined;
+    const pruned = pruneOldImages(event.messages);
+    return pruned ? { messages: pruned } : undefined;
   });
 
   pi.on("cache_warming_decision", () => ({ action: "stop" }));

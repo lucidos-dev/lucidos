@@ -1,21 +1,141 @@
 use super::*;
-use crate::llm::intelligence_rungs::RUNG_ESTIMATES_JSON;
+use crate::llm::intelligence_rungs::{CHAT_EFFORTS, RUNG_ESTIMATES_JSON};
+
+pub(crate) fn test_coding_agent_registry() -> AgentRegistry {
+    crate::engine_test_support::test_coding_agent_registry()
+}
+
+fn cc_id() -> AgentId {
+    AgentId::new("claude-code").unwrap()
+}
+
+fn codex_id() -> AgentId {
+    AgentId::new("codex").unwrap()
+}
+
+fn pi_id() -> AgentId {
+    AgentId::new("pi").unwrap()
+}
+
+fn cc_surface() -> LadderSurface {
+    LadderSurface::CodingAgent(cc_id())
+}
+
+fn codex_surface() -> LadderSurface {
+    LadderSurface::CodingAgent(codex_id())
+}
+
+fn pi_surface() -> LadderSurface {
+    LadderSurface::CodingAgent(pi_id())
+}
+
+fn all_surfaces() -> [LadderSurface; 4] {
+    [
+        LadderSurface::Chat,
+        cc_surface(),
+        codex_surface(),
+        pi_surface(),
+    ]
+}
+
+fn coding_surfaces() -> [LadderSurface; 2] {
+    [cc_surface(), codex_surface()]
+}
+
+fn surface_options(
+    surface: &LadderSurface,
+) -> std::sync::Arc<[crate::llm::coding_agent_models::CcMenuOption]> {
+    match surface {
+        LadderSurface::Chat => std::sync::Arc::from([]),
+        LadderSurface::CodingAgent(id) => test_coding_agent_registry().model_options(id),
+    }
+}
+
+fn surface_efforts(surface: &LadderSurface) -> &'static [&'static str] {
+    match surface {
+        LadderSurface::Chat => CHAT_EFFORTS,
+        LadderSurface::CodingAgent(id) => test_coding_agent_registry().effort_vocabulary(id),
+    }
+}
 
 fn everything_offered(_: &str, _: &str) -> bool {
     true
+}
+
+fn effective_ladder(
+    surface: LadderSurface,
+    override_value: Option<&str>,
+    offered: impl Fn(&str, &str) -> bool,
+) -> Vec<IntelligenceRung> {
+    super::effective_ladder(&surface, surface_efforts(&surface), override_value, offered)
+}
+
+fn copied_from_chat(
+    target: LadderSurface,
+    chat_on: &[IntelligenceRung],
+    offered: impl Fn(&str, &str) -> bool,
+) -> Vec<IntelligenceRung> {
+    super::copied_from_chat(&target, &surface_options(&target), chat_on, offered)
+}
+
+fn climbs(surface: LadderSurface, on: &[IntelligenceRung]) -> bool {
+    super::climbs(&surface, &surface_options(&surface), on)
+}
+
+fn sorted_by_intelligence(
+    surface: LadderSurface,
+    on: &[IntelligenceRung],
+) -> Vec<IntelligenceRung> {
+    super::sorted_by_intelligence(&surface, &surface_options(&surface), on)
+}
+
+fn estimate_for(
+    surface: &LadderSurface,
+    pair: &IntelligenceRung,
+) -> Option<&'static EstimatedPair> {
+    super::estimate_for(&surface_options(surface), pair)
+}
+
+fn fill_pick(
+    agent_id: AgentId,
+    model: Option<String>,
+    effort: Option<String>,
+    default: Option<&DefaultImplementer>,
+    default_effort: impl Fn(&str) -> Option<String>,
+) -> (Option<String>, Option<String>) {
+    let registry = test_coding_agent_registry();
+    super::fill_pick(&registry, &agent_id, model, effort, default, default_effort)
+}
+
+fn fallback_effort(
+    agent_id: AgentId,
+    served: &str,
+    default: Option<&DefaultImplementer>,
+    default_effort: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let registry = test_coding_agent_registry();
+    super::fallback_effort(&registry, &agent_id, served, default, default_effort)
 }
 
 fn pairs_of(ladder: &[IntelligenceRung]) -> Vec<String> {
     ladder.iter().map(IntelligenceRung::to_string).collect()
 }
 
-const CODING: [LadderSurface; 2] = [LadderSurface::ClaudeCode, LadderSurface::Codex];
-
 fn opus_at(effort: &str) -> IntelligenceRung {
     IntelligenceRung::new("claude-opus-5-5", effort)
 }
 
-struct OfferAll;
+struct OfferAll {
+    surface: LadderSurface,
+}
+
+impl OfferAll {
+    fn for_surface(surface: &LadderSurface) -> Self {
+        Self {
+            surface: surface.clone(),
+        }
+    }
+}
 
 impl SurfaceOffer for OfferAll {
     fn offers(&self, _: &str, _: &str) -> bool {
@@ -28,6 +148,14 @@ impl SurfaceOffer for OfferAll {
 
     fn is_free(&self, _: &str) -> bool {
         false
+    }
+
+    fn model_options(&self) -> std::sync::Arc<[crate::llm::coding_agent_models::CcMenuOption]> {
+        surface_options(&self.surface)
+    }
+
+    fn effort_vocabulary(&self) -> &'static [&'static str] {
+        surface_efforts(&self.surface)
     }
 }
 
@@ -46,13 +174,16 @@ pub(crate) fn served(
     reference: &str,
     share: f64,
 ) -> IntelligenceLadder {
-    let default = match surface {
-        LadderSurface::Codex => IntelligenceRung::new("gpt-6.1-sol", reference),
+    let default = match &surface {
+        LadderSurface::CodingAgent(id) if id.as_str() == "codex" => {
+            IntelligenceRung::new("gpt-6.1-sol", reference)
+        }
         _ => opus_at(reference),
     };
+    let offer = OfferAll::for_surface(&surface);
     assemble(
         surface,
-        &OfferAll,
+        &offer,
         override_value,
         Some(default.clone()),
         Some(default),
@@ -104,6 +235,7 @@ fn the_refresh_script_counts_bands_on_the_engine_grid() {
 
 #[test]
 fn every_shipped_coding_pair_is_an_offered_menu_pair_under_a_dated_source() {
+    let registry = test_coding_agent_registry();
     let estimates = rung_estimates();
     assert!(!estimates.source.is_empty());
     assert!(
@@ -111,8 +243,8 @@ fn every_shipped_coding_pair_is_an_offered_menu_pair_under_a_dated_source() {
         "estimate date {}",
         estimates.estimated
     );
-    for surface in CODING {
-        let agent = surface.coding_agent().expect("a coding surface");
+    for surface in coding_surfaces() {
+        let agent = surface.coding_agent_id().expect("a coding surface");
         assert!(!surface.shipped_pairs().is_empty());
         for p in surface.shipped_pairs() {
             assert!(
@@ -122,7 +254,7 @@ fn every_shipped_coding_pair_is_an_offered_menu_pair_under_a_dated_source() {
                 p.effort
             );
             assert!(
-                is_offered(agent, &p.model, &p.effort),
+                is_offered(&registry, agent, &p.model, &p.effort),
                 "{}={} is shipped but not offered by the {agent:?} menu",
                 p.model,
                 p.effort
@@ -131,12 +263,12 @@ fn every_shipped_coding_pair_is_an_offered_menu_pair_under_a_dated_source() {
     }
 }
 
-fn surfaces() -> [(&'static str, &'static [SurfacePair]); LadderSurface::ALL.len()] {
-    LadderSurface::ALL.map(|surface| (surface.as_wire(), surface.shipped_pairs()))
+fn surfaces() -> [(String, &'static [SurfacePair]); 4] {
+    all_surfaces().map(|surface| (surface.as_wire().to_string(), surface.shipped_pairs()))
 }
 
 fn surface_named(name: &str) -> LadderSurface {
-    LadderSurface::ALL
+    all_surfaces()
         .into_iter()
         .find(|s| s.as_wire() == name)
         .expect("a surface")
@@ -288,7 +420,7 @@ async fn the_chat_surface_lists_current_builtin_models_at_their_tiers() {
     let models = crate::core::models::ModelStore::list(&pool)
         .await
         .expect("list models");
-    for p in &rung_estimates().surfaces.chat {
+    for p in rung_estimates().surfaces.pairs_for("chat") {
         let model = models
             .iter()
             .find(|m| m.id == p.model)
@@ -319,7 +451,7 @@ fn each_surface_runs_least_to_most_intelligent_on_its_profile() {
             .iter()
             .filter_map(|p| {
                 estimate_of(&p.model, &p.effort)
-                    .map(|e| (p, surface_named(surface).profile_band(e)))
+                    .map(|e| (p, surface_named(&surface).profile_band(e)))
             })
             .collect();
         assert!(
@@ -339,8 +471,10 @@ fn each_surface_runs_least_to_most_intelligent_on_its_profile() {
 
 #[test]
 fn the_effort_vocabulary_is_both_menus_effort_rows() {
-    for agent in [CodingAgent::ClaudeCode, CodingAgent::Codex] {
-        let menu: Vec<&str> = super::super::coding_agent_reasoning_effort_options(agent)
+    let registry = test_coding_agent_registry();
+    for agent in [cc_id(), codex_id()] {
+        let menu: Vec<&str> = registry
+            .effort_options(&agent)
             .iter()
             .map(|o| o.value.as_str())
             .collect();
@@ -352,8 +486,9 @@ fn the_effort_vocabulary_is_both_menus_effort_rows() {
 async fn each_surface_s_pairs_that_are_on_form_a_frontier_apart_from_its_shipped_default() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let routes = seeded_routes(&pool).await;
+    let registry = test_coding_agent_registry();
     for (surface, pairs) in surfaces() {
-        let default = load(&pool, &routes, surface_named(surface))
+        let default = load_with_registry(&pool, &registry, &routes, surface_named(&surface))
             .await
             .default_intelligence_rung
             .expect("every surface ships a default rung");
@@ -403,7 +538,7 @@ fn neon_coding_bands_distinguish_measured_and_estimated_efforts() {
 
 #[test]
 fn the_claude_code_ladder_climbs_haiku_then_sonnet_to_fable_high() {
-    let ladder = effective_ladder(LadderSurface::ClaudeCode, None, everything_offered);
+    let ladder = effective_ladder(cc_surface(), None, everything_offered);
     assert_eq!(
         pairs_of(&ladder),
         [
@@ -424,7 +559,7 @@ fn the_claude_code_ladder_climbs_haiku_then_sonnet_to_fable_high() {
 
 #[test]
 fn the_codex_ladder_climbs_luna_then_sol_to_astra_xhigh() {
-    let ladder = effective_ladder(LadderSurface::Codex, None, everything_offered);
+    let ladder = effective_ladder(codex_surface(), None, everything_offered);
     assert_eq!(
         pairs_of(&ladder),
         [
@@ -447,7 +582,7 @@ fn the_codex_ladder_climbs_luna_then_sol_to_astra_xhigh() {
 #[test]
 fn removing_an_offer_restores_previously_dominated_pairs() {
     let no_haiku = |model: &str, _: &str| model != "claude-haiku-5-5";
-    let ladder = effective_ladder(LadderSurface::ClaudeCode, None, no_haiku);
+    let ladder = effective_ladder(cc_surface(), None, no_haiku);
     assert_eq!(
         pairs_of(&ladder)[..2],
         ["claude-sonnet-5-5=low", "claude-sonnet-5-5=medium"],
@@ -458,8 +593,10 @@ fn removing_an_offer_restores_previously_dominated_pairs() {
 #[test]
 fn an_override_keeps_its_order_and_drops_what_is_not_offered() {
     let stored = "gpt-5.5=max, gpt-6.1-sol=high, gpt-9=low, gpt-6-luna=high, gpt-5.4=low";
-    let ladder = effective_ladder(LadderSurface::Codex, Some(stored), |model, effort| {
-        is_offered(CodingAgent::Codex, model, effort)
+    let registry = test_coding_agent_registry();
+    let codex = codex_id();
+    let ladder = effective_ladder(codex_surface(), Some(stored), |model, effort| {
+        is_offered(&registry, &codex, model, effort)
     });
     assert_eq!(
         pairs_of(&ladder),
@@ -478,7 +615,7 @@ fn a_copy_from_chat_keeps_offered_pairs_in_coding_order() {
         opus_at("max"),
     ];
     let no_gemini = |model: &str, _: &str| !model.starts_with("gemini");
-    let copied = copied_from_chat(LadderSurface::ClaudeCode, &chat_on, no_gemini);
+    let copied = copied_from_chat(cc_surface(), &chat_on, no_gemini);
     assert_eq!(
         pairs_of(&copied),
         [
@@ -491,17 +628,20 @@ fn a_copy_from_chat_keeps_offered_pairs_in_coding_order() {
 
 #[test]
 fn the_shipped_chat_ladder_copies_onto_each_coding_agent() {
+    let registry = test_coding_agent_registry();
     let chat_on = effective_ladder(LadderSurface::Chat, None, everything_offered);
-    for surface in CODING {
-        let agent = surface.coding_agent().expect("a coding surface");
-        let copied = copied_from_chat(surface, &chat_on, |m, e| is_offered(agent, m, e));
+    for surface in coding_surfaces() {
+        let agent = surface.coding_agent_id().expect("a coding surface");
+        let copied = copied_from_chat(surface.clone(), &chat_on, |m, e| {
+            is_offered(&registry, agent, m, e)
+        });
         assert!(!copied.is_empty(), "{surface:?}");
         assert!(copied
             .iter()
-            .all(|p| is_offered(agent, &p.model, &p.effort)));
+            .all(|p| is_offered(&registry, agent, &p.model, &p.effort)));
         let bands: Vec<i32> = copied
             .iter()
-            .map(|p| surface.profile_band(estimate_for(surface, p).expect("an estimate")))
+            .map(|p| surface.profile_band(estimate_for(&surface, p).expect("an estimate")))
             .collect();
         assert!(bands.is_sorted(), "{surface:?}: {bands:?}");
     }
@@ -513,7 +653,7 @@ fn haiku_at(effort: &str) -> IntelligenceRung {
 
 #[test]
 fn a_ladder_climbs_when_no_estimated_intelligence_rung_sits_below_the_one_before() {
-    let climbs_on = |on: &[IntelligenceRung]| climbs(LadderSurface::ClaudeCode, on);
+    let climbs_on = |on: &[IntelligenceRung]| climbs(cc_surface(), on);
     assert!(climbs_on(&[]));
     assert!(climbs_on(&[
         haiku_at("low"),
@@ -538,21 +678,21 @@ fn equal_bands_and_unestimated_intelligence_rungs_never_break_the_climb() {
         [haiku_at("max"), sonnet_medium.clone()],
         [sonnet_medium.clone(), haiku_at("max")],
     ] {
-        assert!(climbs(LadderSurface::ClaudeCode, &tied), "{tied:?}");
+        assert!(climbs(cc_surface(), &tied), "{tied:?}");
     }
     for on in [
         [haiku_at("medium"), unestimated.clone(), haiku_at("high")],
         [unestimated.clone(), haiku_at("medium"), haiku_at("high")],
     ] {
-        assert!(climbs(LadderSurface::ClaudeCode, &on), "{on:?}");
+        assert!(climbs(cc_surface(), &on), "{on:?}");
     }
 }
 
 #[test]
 fn the_shipped_ladders_climb_on_their_own_profile() {
-    for surface in LadderSurface::ALL {
-        let on = effective_ladder(surface, None, everything_offered);
-        assert!(climbs(surface, &on), "{surface:?}");
+    for surface in all_surfaces() {
+        let on = effective_ladder(surface.clone(), None, everything_offered);
+        assert!(climbs(surface.clone(), &on), "{surface:?}");
     }
 }
 
@@ -567,7 +707,7 @@ fn sorting_by_intelligence_is_stable_and_keeps_the_same_intelligence_rungs() {
         haiku_at("xhigh"),
         haiku_at("low"),
     ];
-    let sorted = sorted_by_intelligence(LadderSurface::ClaudeCode, &on);
+    let sorted = sorted_by_intelligence(cc_surface(), &on);
     assert_eq!(
         pairs_of(&sorted),
         [
@@ -579,7 +719,7 @@ fn sorting_by_intelligence_is_stable_and_keeps_the_same_intelligence_rungs() {
         ],
         "tied rungs keep the owner's order and an unestimated rung comes last"
     );
-    assert!(climbs(LadderSurface::ClaudeCode, &sorted));
+    assert!(climbs(cc_surface(), &sorted));
     let mut before = pairs_of(&on);
     let mut after = pairs_of(&sorted);
     before.sort();
@@ -589,14 +729,9 @@ fn sorting_by_intelligence_is_stable_and_keeps_the_same_intelligence_rungs() {
 
 #[test]
 fn the_served_ladder_says_whether_its_intelligence_rungs_climb() {
-    assert!(served(LadderSurface::ClaudeCode, None, "medium", 0.0).climbs);
+    assert!(served(cc_surface(), None, "medium", 0.0).climbs);
     let descending_order = "claude-sonnet-5-5=medium, claude-haiku-5-5=high";
-    let ladder = served(
-        LadderSurface::ClaudeCode,
-        Some(descending_order),
-        "medium",
-        0.0,
-    );
+    let ladder = served(cc_surface(), Some(descending_order), "medium", 0.0);
     assert!(ladder.customised);
     assert!(
         !ladder.climbs,
@@ -606,10 +741,10 @@ fn the_served_ladder_says_whether_its_intelligence_rungs_climb() {
 
 #[test]
 fn the_served_intelligence_rungs_show_every_shipped_pair_with_the_off_ones_marked() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     assert_eq!(
         ladder.intelligence_rungs.len(),
-        LadderSurface::ClaudeCode.shipped_pairs().len()
+        cc_surface().shipped_pairs().len()
     );
     assert_eq!(ladder.pairs(), ladder.shipped_intelligence_rungs);
     assert!(!served_intelligence_rung(&ladder, "claude-sonnet-5-5", "low").on);
@@ -619,8 +754,8 @@ fn the_served_intelligence_rungs_show_every_shipped_pair_with_the_off_ones_marke
 
 #[test]
 fn the_prompt_bar_lists_only_the_on_intelligence_rungs_without_a_context_twin() {
-    for surface in CODING {
-        let ladder = served(surface, None, "medium", 0.0);
+    for surface in coding_surfaces() {
+        let ladder = served(surface.clone(), None, "medium", 0.0);
         let listed = ladder.on_intelligence_rungs();
         assert_eq!(
             listed
@@ -640,8 +775,8 @@ fn the_prompt_bar_lists_only_the_on_intelligence_rungs_without_a_context_twin() 
 
 #[test]
 fn the_prompt_bar_intelligence_rungs_carry_the_bands_the_ladder_route_serves() {
-    for surface in CODING {
-        let ladder = served(surface, None, "medium", 0.0);
+    for surface in coding_surfaces() {
+        let ladder = served(surface.clone(), None, "medium", 0.0);
         let on: Vec<_> = ladder.intelligence_rungs.iter().filter(|r| r.on).collect();
         for (listed, served) in ladder.on_intelligence_rungs().iter().zip(on) {
             assert_eq!(listed.intelligence, served.intelligence, "{surface:?}");
@@ -654,7 +789,7 @@ fn the_prompt_bar_intelligence_rungs_carry_the_bands_the_ladder_route_serves() {
 #[test]
 fn the_prompt_bar_lists_the_override_and_the_default_intelligence_rung() {
     let ladder = served(
-        LadderSurface::ClaudeCode,
+        cc_surface(),
         Some("claude-sonnet-5-5=low,claude-opus-5-5=high"),
         "medium",
         0.0,
@@ -676,7 +811,7 @@ fn the_prompt_bar_lists_the_override_and_the_default_intelligence_rung() {
 #[test]
 fn under_an_override_an_off_pair_follows_the_shipped_pair_before_it() {
     let ladder = served(
-        LadderSurface::ClaudeCode,
+        cc_surface(),
         Some("claude-fable-5-2=max, claude-haiku-5-5=low, claude-opus-5-5=medium"),
         "medium",
         0.0,
@@ -695,17 +830,13 @@ fn under_an_override_an_off_pair_follows_the_shipped_pair_before_it() {
             "claude-haiku-5-5=high off",
         ]
     );
-    assert_eq!(
-        order.len(),
-        LadderSurface::ClaudeCode.shipped_pairs().len(),
-        "{order:?}"
-    );
+    assert_eq!(order.len(), cc_surface().shipped_pairs().len(), "{order:?}");
     assert!(ladder.customised);
 }
 
 #[test]
 fn a_one_million_twin_is_the_same_intelligence_rung_as_its_base_model() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     let base = ladder.position_of(&opus_at("medium"));
     assert!(base.is_some());
     assert_eq!(
@@ -719,7 +850,7 @@ fn a_one_million_twin_is_the_same_intelligence_rung_as_its_base_model() {
 
 #[test]
 fn an_off_intelligence_rung_is_served_but_refused_naming_every_one_that_is_on() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     let off = IntelligenceRung::new("claude-sonnet-5-5", "max");
     assert!(ladder.position_of(&off).is_some());
     let err = ladder.check_pick(&off).unwrap_err();
@@ -732,11 +863,11 @@ fn an_off_intelligence_rung_is_served_but_refused_naming_every_one_that_is_on() 
 
 #[test]
 fn an_agent_pick_of_a_refused_model_names_the_swap() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     let fable = IntelligenceRung::new("claude-fable-5-2", "high");
-    let fable_refused = |agent: CodingAgent, model: &str| {
-        agent == CodingAgent::ClaudeCode && model.starts_with("claude-fable-5-2")
-    };
+    let cc = cc_id();
+    let fable_refused =
+        |agent: &AgentId, model: &str| agent == &cc && model.starts_with("claude-fable-5-2");
     assert_eq!(ladder.check_pick(&fable), Ok(()), "still on the ladder");
     let err = ladder
         .check_runnable_pick(&fable, fable_refused)
@@ -757,7 +888,9 @@ fn an_agent_pick_of_a_refused_model_names_the_swap() {
 
 #[test]
 fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let registry = test_coding_agent_registry();
+    let cc = cc_id();
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     let on = ladder.pairs();
     let on_index = |pair: &IntelligenceRung| on.iter().position(|p| p == pair).unwrap();
     let check = |refused: &IntelligenceRung| {
@@ -771,7 +904,8 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
         for pair in &suggestions {
             assert!(on.contains(pair), "{pair} is not on the ladder");
             assert!(!runs_same_model(
-                CodingAgent::ClaudeCode,
+                &registry,
+                &cc,
                 &pair.model,
                 &refused.model
             ));
@@ -786,7 +920,7 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
     let top_others: Vec<_> = on
         .iter()
         .rev()
-        .filter(|p| !runs_same_model(CodingAgent::ClaudeCode, &p.model, &top.model))
+        .filter(|p| !runs_same_model(&registry, &cc, &p.model, &top.model))
         .take(4)
         .cloned()
         .collect();
@@ -806,7 +940,7 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
     let lowest_opus = ladder
         .intelligence_rungs
         .iter()
-        .find(|r| runs_same_model(CodingAgent::ClaudeCode, &r.model, "claude-opus-5-5"))
+        .find(|r| runs_same_model(&registry, &cc, &r.model, "claude-opus-5-5"))
         .map(|r| IntelligenceRung::new(&r.model, &r.effort))
         .unwrap();
     assert_eq!(
@@ -820,7 +954,7 @@ fn swap_suggestions_are_the_nearest_intelligence_rungs_on_another_model() {
 
 #[test]
 fn setting_the_intelligence_rungs_keeps_the_asked_order_and_refuses_a_bad_list() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     let haiku = IntelligenceRung::new("claude-haiku-5-5", "low");
     let fable = IntelligenceRung::new("claude-fable-5-2", "high");
     let asked = [fable.clone(), opus_at("medium"), haiku.clone()];
@@ -840,7 +974,7 @@ fn setting_the_intelligence_rungs_keeps_the_asked_order_and_refuses_a_bad_list()
 
 #[test]
 fn removing_a_model_turns_off_its_intelligence_rungs_but_never_the_default_or_the_last() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     let default = "claude-opus-5-5";
     let left = ladder
         .intelligence_rungs_without("claude-fable-5-2", Some(default))
@@ -858,12 +992,7 @@ fn removing_a_model_turns_off_its_intelligence_rungs_but_never_the_default_or_th
     };
     assert!(refusal(default).contains("default rung"));
     assert!(refusal("no-such-model").contains("No rung that is on"));
-    let only_opus = served(
-        LadderSurface::ClaudeCode,
-        Some("claude-opus-5-5=medium"),
-        "medium",
-        0.0,
-    );
+    let only_opus = served(cc_surface(), Some("claude-opus-5-5=medium"), "medium", 0.0);
     let last = only_opus
         .intelligence_rungs_without(default, Some("claude-haiku-5-5"))
         .unwrap_err();
@@ -872,7 +1001,7 @@ fn removing_a_model_turns_off_its_intelligence_rungs_but_never_the_default_or_th
 
 #[test]
 fn with_no_default_intelligence_rung_the_default_model_still_stays_on() {
-    let mut ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let mut ladder = served(cc_surface(), None, "medium", 0.0);
     ladder.default_intelligence_rung = None;
     let default = "claude-opus-5-5";
     let fable = IntelligenceRung::new("claude-fable-5-2", "high");
@@ -897,7 +1026,7 @@ fn with_no_default_intelligence_rung_the_default_model_still_stays_on() {
 
 #[test]
 fn an_on_position_counts_only_the_intelligence_rungs_that_are_on() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     let pairs = ladder.pairs();
     for (at, pair) in pairs.iter().enumerate() {
         assert_eq!(ladder.on_position_of(pair), Some(at), "{pair}");
@@ -953,7 +1082,7 @@ fn an_intelligence_band_reads_in_hundredths() {
 
 #[test]
 fn the_bands_follow_the_reference_intelligence_rung() {
-    let at_medium = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let at_medium = served(cc_surface(), None, "medium", 0.0);
     assert_eq!(cost_label(&at_medium, "claude-opus-5-5", "medium"), "1.0×");
     assert_eq!(cost_label(&at_medium, "claude-opus-5-5", "max"), "4.0×");
     assert_eq!(cost_label(&at_medium, "claude-haiku-5-5", "low"), "0.02×");
@@ -969,7 +1098,7 @@ fn the_bands_follow_the_reference_intelligence_rung() {
         intelligence_label(&at_medium, "claude-haiku-5-5", "low"),
         "0.33×"
     );
-    let at_high = served(LadderSurface::ClaudeCode, None, "high", 0.0);
+    let at_high = served(cc_surface(), None, "high", 0.0);
     assert_eq!(cost_label(&at_high, "claude-opus-5-5", "high"), "1.0×");
     assert_eq!(cost_label(&at_high, "claude-opus-5-5", "medium"), "0.7×");
     assert_eq!(
@@ -1007,7 +1136,7 @@ fn covered_coding_scores_keep_their_profile_after_smoothing() {
 
 #[test]
 fn the_coding_ladder_keeps_a_models_unmeasured_efforts_rising() {
-    let ladder = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let ladder = served(cc_surface(), None, "medium", 0.0);
     assert_efforts_rise(
         &ladder,
         "claude-opus-5-5",
@@ -1023,7 +1152,7 @@ fn the_coding_ladder_keeps_a_models_unmeasured_efforts_rising() {
         opus_band("xhigh"),
         "Opus max reads as xhigh"
     );
-    let codex = served(LadderSurface::Codex, None, "medium", 0.0);
+    let codex = served(codex_surface(), None, "medium", 0.0);
     assert_efforts_rise(
         &codex,
         "gpt-6-luna",
@@ -1056,7 +1185,7 @@ fn assert_efforts_rise(ladder: &IntelligenceLadder, model: &str, efforts: &[&str
 
 #[test]
 fn codex_compares_against_its_own_default() {
-    let ladder = served(LadderSurface::Codex, None, "medium", 0.0);
+    let ladder = served(codex_surface(), None, "medium", 0.0);
     assert_eq!(
         ladder.reference,
         Some(IntelligenceRung::new("gpt-6.1-sol", "medium"))
@@ -1067,7 +1196,7 @@ fn codex_compares_against_its_own_default() {
 
 #[test]
 fn a_pair_with_no_estimate_has_no_band() {
-    let ladder = served(LadderSurface::Codex, Some("gpt-5.4=low"), "medium", 0.0);
+    let ladder = served(codex_surface(), Some("gpt-5.4=low"), "medium", 0.0);
     let only = served_intelligence_rung(&ladder, "gpt-5.4", "low");
     assert!(only.on);
     assert_eq!(only.intelligence, None);
@@ -1077,8 +1206,8 @@ fn a_pair_with_no_estimate_has_no_band() {
 
 #[test]
 fn the_long_prompt_share_prices_in_only_a_model_with_a_long_tier() {
-    let base = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
-    let long = served(LadderSurface::ClaudeCode, None, "medium", 0.8);
+    let base = served(cc_surface(), None, "medium", 0.0);
+    let long = served(cc_surface(), None, "medium", 0.8);
     assert_eq!(cost_label(&long, "claude-haiku-5-5", "low"), "0.07×");
     assert_eq!(cost_label(&long, "claude-haiku-5-5", "max"), "0.6×");
     assert_eq!(cost_label(&long, "claude-sonnet-5-5", "high"), "0.6×");
@@ -1125,13 +1254,7 @@ fn opus_medium() -> DefaultImplementer {
 #[test]
 fn no_pick_takes_the_default_implementer() {
     assert_eq!(
-        fill_pick(
-            CodingAgent::ClaudeCode,
-            None,
-            None,
-            Some(&opus_medium()),
-            |_| None
-        ),
+        fill_pick(cc_id(), None, None, Some(&opus_medium()), |_| None),
         (Some("claude-opus-5-5".into()), Some("medium".into()))
     );
 }
@@ -1140,7 +1263,7 @@ fn no_pick_takes_the_default_implementer() {
 fn an_effort_only_pick_keeps_the_default_model() {
     assert_eq!(
         fill_pick(
-            CodingAgent::ClaudeCode,
+            cc_id(),
             None,
             Some("high".into()),
             Some(&opus_medium()),
@@ -1152,10 +1275,10 @@ fn an_effort_only_pick_keeps_the_default_model() {
 
 #[test]
 fn a_model_only_pick_runs_at_the_models_default_effort() {
-    let registry = |model: &str| (model == "claude-sonnet-5-5").then_some("high");
+    let registry = |model: &str| (model == "claude-sonnet-5-5").then(|| "high".to_string());
     assert_eq!(
         fill_pick(
-            CodingAgent::ClaudeCode,
+            cc_id(),
             Some("claude-sonnet-5-5".into()),
             None,
             Some(&opus_medium()),
@@ -1169,11 +1292,11 @@ fn a_model_only_pick_runs_at_the_models_default_effort() {
 fn a_registry_tier_claude_code_does_not_take_is_not_pinned() {
     assert_eq!(
         fill_pick(
-            CodingAgent::ClaudeCode,
+            cc_id(),
             Some("claude-opus-4-8@default".into()),
             None,
             None,
-            |_| Some("none")
+            |_| Some("none".to_string())
         ),
         (Some("claude-opus-4-8@default".into()), None)
     );
@@ -1182,26 +1305,18 @@ fn a_registry_tier_claude_code_does_not_take_is_not_pinned() {
 #[test]
 fn a_swap_to_the_default_model_runs_at_the_default_effort() {
     assert_eq!(
-        fallback_effort(
-            CodingAgent::ClaudeCode,
-            "claude-opus-5-5",
-            Some(&opus_medium()),
-            |_| Some("high")
-        ),
+        fallback_effort(cc_id(), "claude-opus-5-5", Some(&opus_medium()), |_| {
+            Some("high".to_string())
+        }),
         Some("medium".into())
     );
 }
 
 #[test]
 fn a_swap_to_another_model_runs_at_that_models_default_effort() {
-    let registry = |model: &str| (model == "claude-sonnet-5-5").then_some("high");
+    let registry = |model: &str| (model == "claude-sonnet-5-5").then(|| "high".to_string());
     assert_eq!(
-        fallback_effort(
-            CodingAgent::ClaudeCode,
-            "claude-sonnet-5-5",
-            Some(&opus_medium()),
-            registry
-        ),
+        fallback_effort(cc_id(), "claude-sonnet-5-5", Some(&opus_medium()), registry),
         Some("high".into())
     );
 }
@@ -1209,8 +1324,8 @@ fn a_swap_to_another_model_runs_at_that_models_default_effort() {
 #[test]
 fn a_swap_with_no_default_implementer_runs_at_the_models_default_effort() {
     assert_eq!(
-        fallback_effort(CodingAgent::ClaudeCode, "claude-opus-5-5", None, |_| {
-            Some("medium")
+        fallback_effort(cc_id(), "claude-opus-5-5", None, |_| {
+            Some("medium".to_string())
         }),
         Some("medium".into())
     );
@@ -1226,23 +1341,23 @@ fn sol_medium() -> DefaultImplementer {
 #[test]
 fn a_codex_spawn_with_no_pick_takes_the_codex_default_implementer() {
     assert_eq!(
-        fill_pick(CodingAgent::Codex, None, None, Some(&sol_medium()), |_| {
-            None
-        }),
+        fill_pick(codex_id(), None, None, Some(&sol_medium()), |_| None),
         (Some("gpt-6.1-sol".into()), Some("medium".into()))
     );
 }
 
 #[test]
 fn a_codex_model_only_pick_runs_at_the_models_codex_default_effort() {
+    let agent_registry = test_coding_agent_registry();
     let registry = model_registry::empty();
+    let codex = codex_id();
     let filled = |model: &str| {
         fill_pick(
-            CodingAgent::Codex,
+            codex.clone(),
             Some(model.into()),
             None,
             Some(&sol_medium()),
-            |m| model_default_effort(CodingAgent::Codex, &registry, m),
+            |m| model_default_effort(&agent_registry, &codex, &registry, m),
         )
     };
     assert_eq!(
@@ -1262,7 +1377,10 @@ fn a_codex_model_only_pick_runs_at_the_models_codex_default_effort() {
 
 #[test]
 fn every_codex_model_names_an_effort_it_accepts() {
-    for row in crate::llm::coding_agent_models::codex_model_options()
+    let registry = test_coding_agent_registry();
+    let codex = codex_id();
+    for row in registry
+        .model_options(&codex)
         .iter()
         .filter(|row| row.value != "default")
     {
@@ -1271,12 +1389,9 @@ fn every_codex_model_names_an_effort_it_accepts() {
             .as_deref()
             .unwrap_or_else(|| panic!("{} has no default_effort", row.value));
         assert!(
-            super::super::validate_coding_agent_effort(
-                CodingAgent::Codex,
-                Some(&row.value),
-                Some(effort)
-            )
-            .is_ok(),
+            registry
+                .validate_effort(&codex, Some(&row.value), Some(effort))
+                .is_ok(),
             "{}: {effort} is not an effort it accepts",
             row.value
         );
@@ -1286,7 +1401,7 @@ fn every_codex_model_names_an_effort_it_accepts() {
 #[test]
 fn codex_with_no_offered_default_picks_nothing() {
     assert_eq!(
-        fill_pick(CodingAgent::Codex, None, None, None, |_| None),
+        fill_pick(codex_id(), None, None, None, |_| None),
         (None, None)
     );
 }
@@ -1296,11 +1411,12 @@ async fn the_shipped_claude_code_default_is_an_intelligence_rung_on_the_shipped_
 {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let routes = seeded_routes(&pool).await;
+    let registry = test_coding_agent_registry();
     assert_eq!(
-        default_implementer(&pool, CodingAgent::ClaudeCode).await,
+        default_implementer_with_registry(&pool, &registry, &cc_id()).await,
         Some(opus_medium())
     );
-    let ladder = load(&pool, &routes, LadderSurface::ClaudeCode).await;
+    let ladder = load_with_registry(&pool, &registry, &routes, cc_surface()).await;
     assert!(
         ladder.intelligence_rungs.iter().any(|r| r.on
             && r.is_default
@@ -1316,14 +1432,15 @@ async fn the_shipped_claude_code_default_is_an_intelligence_rung_on_the_shipped_
 async fn the_shipped_codex_default_is_an_intelligence_rung_on_the_shipped_codex_ladder() {
     let (pool, db_name) = crate::test_support::setup_test_db().await;
     let routes = seeded_routes(&pool).await;
+    let registry = test_coding_agent_registry();
     assert_eq!(
-        default_implementer(&pool, CodingAgent::Codex).await,
+        default_implementer_with_registry(&pool, &registry, &codex_id()).await,
         Some(DefaultImplementer {
             model: "gpt-6.2-sol".into(),
             effort: Some("medium".into())
         })
     );
-    let ladder = load(&pool, &routes, LadderSurface::Codex).await;
+    let ladder = load_with_registry(&pool, &registry, &routes, codex_surface()).await;
     let default = ladder
         .default_intelligence_rung
         .clone()
@@ -1345,17 +1462,18 @@ async fn the_shipped_codex_default_is_an_intelligence_rung_on_the_shipped_codex_
 
 #[test]
 fn a_default_the_backend_no_longer_offers_reads_as_none() {
+    let registry = test_coding_agent_registry();
     let stored = |model: &str, effort: &str| DefaultImplementer {
         model: model.into(),
         effort: Some(effort.into()),
     };
     assert_eq!(
-        offered_default(CodingAgent::ClaudeCode, stored("claude-opus-55", "medium")),
+        offered_default_with_registry(&registry, &cc_id(), stored("claude-opus-55", "medium"),),
         None,
         "a typo must not pin every spawn to a model Claude Code refuses"
     );
     assert_eq!(
-        offered_default(CodingAgent::Codex, stored("gpt-5.5", "max")),
+        offered_default_with_registry(&registry, &codex_id(), stored("gpt-5.5", "max"),),
         Some(DefaultImplementer {
             model: "gpt-5.5".into(),
             effort: None
@@ -1363,7 +1481,7 @@ fn a_default_the_backend_no_longer_offers_reads_as_none() {
         "an effort the model does not take is dropped, the model kept"
     );
     assert_eq!(
-        offered_default(CodingAgent::ClaudeCode, stored("claude-opus-5-5", "medium")),
+        offered_default_with_registry(&registry, &cc_id(), stored("claude-opus-5-5", "medium"),),
         Some(stored("claude-opus-5-5", "medium"))
     );
 }
@@ -1477,14 +1595,14 @@ fn a_route_never_splits_an_intelligence_rung_and_only_a_free_one_reads_included(
 #[test]
 fn chat_ranks_on_the_general_profile_and_coding_on_the_coding_one() {
     let pick = IntelligenceRung::new(HAIKU, "low");
-    let estimate = estimate_for(LadderSurface::Chat, &pick).expect("Haiku low is estimated");
+    let estimate = estimate_for(&LadderSurface::Chat, &pick).expect("Haiku low is estimated");
     let chat = served(LadderSurface::Chat, None, "medium", 0.0);
     let reference = estimate_of("claude-opus-5-5", "medium").expect("the reference");
     assert_eq!(
         served_intelligence_rung(&chat, HAIKU, "low").intelligence,
         Band::from_intelligence(estimate.general_band, reference.general_band)
     );
-    let coding = served(LadderSurface::ClaudeCode, None, "medium", 0.0);
+    let coding = served(cc_surface(), None, "medium", 0.0);
     assert_eq!(
         served_intelligence_rung(&coding, HAIKU, "low").intelligence,
         Band::from_intelligence(estimate.coding_band, reference.coding_band)
@@ -1497,7 +1615,7 @@ fn a_served_intelligence_rung_is_estimated_when_its_pair_has_an_estimate() {
     for reference in [Some(opus_at("medium")), None] {
         let ladder = assemble(
             LadderSurface::Chat,
-            &OfferAll,
+            &OfferAll::for_surface(&LadderSurface::Chat),
             override_value,
             None,
             reference,
@@ -1530,7 +1648,7 @@ fn a_chat_override_takes_none_and_drops_an_unoffered_pair() {
         ["gpt-6-luna=none", "claude-opus-5-5[1m]=high"]
     );
     assert!(
-        effective_ladder(LadderSurface::ClaudeCode, Some("gpt-6-luna=none"), offered)
+        effective_ladder(cc_surface(), Some("gpt-6-luna=none"), offered)
             .iter()
             .all(|p| p.effort != "none"),
         "a coding override cannot name none, so it reads as no override"
@@ -1657,13 +1775,15 @@ async fn a_chat_default_without_an_estimate_counts_from_the_claude_code_default(
     )
     .await
     .unwrap();
-    let ladder = load(&pool, &routes, LadderSurface::Chat).await;
+    let registry = test_coding_agent_registry();
+    let ladder = load_with_registry(&pool, &registry, &routes, LadderSurface::Chat).await;
     assert_eq!(
         ladder.default_intelligence_rung,
         Some(IntelligenceRung::new(model, "high"))
     );
-    let claude_code = default_coding_intelligence_rung(&pool, CodingAgent::ClaudeCode)
+    let claude_code = default_implementer_with_registry(&pool, &registry, &cc_id())
         .await
+        .and_then(|d| d.intelligence_rung())
         .expect("Claude Code ships a default rung");
     assert_eq!(ladder.reference, Some(claude_code));
     assert!(ladder
@@ -1701,21 +1821,26 @@ fn every_models_effort_bands_are_nondecreasing() {
 
 #[test]
 fn other_backends_exclude_the_current_and_uninstalled_agents() {
-    let other = |current, installed| other_coding_agents(current, |a| a == installed);
-    assert_eq!(
-        other(CodingAgent::ClaudeCode, CodingAgent::Codex),
-        vec![CodingAgent::Codex]
-    );
-    assert!(other(CodingAgent::ClaudeCode, CodingAgent::ClaudeCode).is_empty());
-    assert!(other_coding_agents(CodingAgent::Codex, |_| false).is_empty());
+    let registry = test_coding_agent_registry();
+    let other = |current: AgentId, installed: AgentId| {
+        other_coding_agents(&registry, &current, |a| a == &installed)
+    };
+    assert_eq!(other(cc_id(), codex_id()), vec![codex_id()]);
+    assert!(other(cc_id(), cc_id()).is_empty());
+    assert!(other_coding_agents(&registry, &codex_id(), |_| false).is_empty());
 }
 
 #[test]
 fn codex_can_count_from_the_claude_code_reference() {
+    let registry = test_coding_agent_registry();
+    let codex = codex_id();
     let reference = opus_at("medium");
     let ladder = assemble(
-        LadderSurface::Codex,
-        &CodingAgentOffer(CodingAgent::Codex),
+        codex_surface(),
+        &CodingAgentOffer {
+            registry: &registry,
+            agent_id: codex,
+        },
         None,
         Some(IntelligenceRung::new("gpt-6.1-sol", "medium")),
         Some(reference.clone()),
@@ -2033,13 +2158,17 @@ fn current_openai_default_keeps_the_standard_price_tier() {
             "Astra remains a premium choice: {field}"
         );
     }
-    assert_eq!(prefs::MODEL_CODEX.default_text(), "gpt-6.2-sol");
 }
 
 #[test]
 fn customised_ladders_keep_the_offered_default_on() {
-    let offer = CodingAgentOffer(CodingAgent::Codex);
-    let surface = LadderSurface::Codex;
+    let registry = test_coding_agent_registry();
+    let codex = codex_id();
+    let offer = CodingAgentOffer {
+        registry: &registry,
+        agent_id: codex,
+    };
+    let surface = codex_surface();
     let default = IntelligenceRung::new("gpt-6.2-sol", "medium");
     let low = IntelligenceRung::new("gpt-6.2-sol", "low");
     let high = IntelligenceRung::new("gpt-6.2-sol", "high");
@@ -2062,7 +2191,7 @@ fn customised_ladders_keep_the_offered_default_on() {
     for (stored, expected) in cases {
         let value = pairs_of(&stored).join(", ");
         let ladder = assemble(
-            surface,
+            surface.clone(),
             &offer,
             Some(&value),
             Some(default.clone()),
@@ -2076,8 +2205,8 @@ fn customised_ladders_keep_the_offered_default_on() {
     let unknown = IntelligenceRung::new("unestimated-model", "low");
     let value = low.to_string();
     let appended = assemble(
-        surface,
-        &OfferAll,
+        surface.clone(),
+        &OfferAll::for_surface(&surface),
         Some(&value),
         Some(unknown.clone()),
         None,
@@ -2163,15 +2292,14 @@ async fn chat_route_checks_overlap_and_each_route_is_checked_once() {
 
 #[tokio::test]
 async fn pi_menu_and_intelligence_rungs_follow_the_registry_and_catalog_defaults() {
-    use crate::llm::{
-        coding_agent_models::{pi_effort_vocabulary, pi_model_effort_provider, pi_model_options},
-        reasoning::supported_efforts,
-    };
+    use crate::llm::reasoning::supported_efforts;
 
     let (pool, db) = crate::test_support::setup_test_db().await;
     let models = crate::core::ModelStore::list(&pool).await.unwrap();
-    let menu = pi_model_options();
-    let vocab = pi_effort_vocabulary();
+    let registry = test_coding_agent_registry();
+    let pi = pi_id();
+    let menu = registry.model_options(&pi);
+    let vocab = registry.effort_vocabulary(&pi);
     assert!(!menu.is_empty());
     for row in menu.iter() {
         let model = models
@@ -2180,7 +2308,20 @@ async fn pi_menu_and_intelligence_rungs_follow_the_registry_and_catalog_defaults
             .unwrap_or_else(|| panic!("Pi menu model '{}' missing from registry", row.value));
         assert!(model.is_builtin() && model.successor.is_none());
         assert!(!model.routes.is_empty());
-        let expected: Vec<_> = supported_efforts(pi_model_effort_provider(&model.id), &model.id)
+        let provider = if model.id.starts_with("gpt-") {
+            ProviderKind::OpenAi
+        } else if model.id.starts_with("claude-") {
+            ProviderKind::Anthropic
+        } else if model.id.starts_with("grok-") {
+            ProviderKind::XAi
+        } else if model.id.starts_with("gemini-") {
+            ProviderKind::Vertex
+        } else if model.id.ends_with("-free") {
+            ProviderKind::OpenCodeFree
+        } else {
+            ProviderKind::OpenRouter
+        };
+        let expected: Vec<_> = supported_efforts(provider, &model.id)
             .iter()
             .filter(|tier| vocab.contains(tier))
             .map(|tier| tier.to_string())
@@ -2188,7 +2329,7 @@ async fn pi_menu_and_intelligence_rungs_follow_the_registry_and_catalog_defaults
         assert_eq!(row.reasoning_efforts.as_ref(), Some(&expected));
     }
 
-    let surface = LadderSurface::Pi;
+    let surface = pi_surface();
     let pairs = surface.shipped_pairs();
     for pair in pairs {
         assert!(menu.iter().any(|row| row.value == pair.model));
@@ -2197,20 +2338,26 @@ async fn pi_menu_and_intelligence_rungs_follow_the_registry_and_catalog_defaults
         );
     }
 
-    let default = default_implementer(&pool, CodingAgent::Pi).await.unwrap();
-    assert_eq!(default.model, prefs::MODEL_PI.default_text());
-    assert_eq!(
-        default.effort.as_deref(),
-        Some(prefs::REASONING_PI.default_text())
+    let default = default_implementer_with_registry(&pool, &registry, &pi)
+        .await
+        .unwrap();
+    assert_eq!(default.model, "gemini-4-neon");
+    assert_eq!(default.effort.as_deref(), Some("medium"));
+    let pi_ladder_key = registry.ladder_pref_key(&pi).expect("pi ladder pref key");
+    assert!(
+        crate::core::preferences::read_pref_optional(&pool, pi_ladder_key)
+            .await
+            .is_none()
     );
-    assert_eq!(
-        surface.override_pref().key(),
-        prefs::INTELLIGENCE_LADDER_PI.key()
-    );
-    assert!(surface.override_pref().read(&pool).await.is_none());
 
     let default = default.intelligence_rung().unwrap();
-    let ladder = load(&pool, &seeded_routes(&pool).await, surface).await;
+    let ladder = load_with_registry(
+        &pool,
+        &registry,
+        &seeded_routes(&pool).await,
+        surface.clone(),
+    )
+    .await;
     assert_eq!(
         ladder.pairs(),
         pairs
@@ -2223,14 +2370,22 @@ async fn pi_menu_and_intelligence_rungs_follow_the_registry_and_catalog_defaults
 
     let mut routes = seeded_routes(&pool).await;
     routes.configured = vec![ProviderKind::Vertex];
-    assert_eq!(load(&pool, &routes, surface).await.pairs(), ladder.pairs());
+    assert_eq!(
+        load_with_registry(&pool, &registry, &routes, surface.clone())
+            .await
+            .pairs(),
+        ladder.pairs()
+    );
     routes.configured = vec![ProviderKind::GitHubCopilot];
     assert!(
-        !load(&pool, &routes, surface).await.pairs().is_empty(),
+        !load_with_registry(&pool, &registry, &routes, surface.clone())
+            .await
+            .pairs()
+            .is_empty(),
         "GitHub Copilot serves Gemini 4 rungs on Pi"
     );
     routes.configured = vec![ProviderKind::OpenAi];
-    let without_gemini = load(&pool, &routes, surface).await;
+    let without_gemini = load_with_registry(&pool, &registry, &routes, surface).await;
     assert!(without_gemini.pairs().is_empty());
     assert_eq!(
         without_gemini.default_intelligence_rung.as_ref(),
@@ -2242,25 +2397,27 @@ async fn pi_menu_and_intelligence_rungs_follow_the_registry_and_catalog_defaults
 
 #[test]
 fn pi_ladder_cost_uses_the_shipped_price_table() {
-    let offer = CodingAgentOffer(CodingAgent::Pi);
-    let surface = LadderSurface::Pi;
-    let reference = IntelligenceRung::new(
-        prefs::MODEL_PI.default_text(),
-        prefs::REASONING_PI.default_text(),
-    );
+    let registry = test_coding_agent_registry();
+    let pi = pi_id();
+    let offer = CodingAgentOffer {
+        registry: &registry,
+        agent_id: pi,
+    };
+    let surface = pi_surface();
+    let reference = IntelligenceRung::new("gemini-4-neon", "medium");
     let ladder = assemble(
-        surface,
+        surface.clone(),
         &offer,
         None,
         Some(reference.clone()),
         Some(reference.clone()),
         None,
     );
-    let reference_tokens = estimate_for(surface, &reference).unwrap().token_band;
+    let reference_tokens = estimate_for(&surface, &reference).unwrap().token_band;
     let reference_price = model_prices::price_of(&reference.model).unwrap().output;
     for pair in surface.shipped_pairs() {
         let estimate =
-            estimate_for(surface, &IntelligenceRung::new(&pair.model, &pair.effort)).unwrap();
+            estimate_for(&surface, &IntelligenceRung::new(&pair.model, &pair.effort)).unwrap();
         let price = model_prices::price_of(&pair.model).unwrap().output;
         let expected = Band::from_cost_steps(
             (f64::from(estimate.token_band - reference_tokens) + steps_of(price / reference_price))

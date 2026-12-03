@@ -318,6 +318,7 @@ pub const ROUTE_REACH: &[(&str, Reach, &[&str])] = &[
     ("/repositories/:id/files", Host, &[]),
     ("/response-styles", Host, &[]),
     ("/restart", Host, &[]),
+    ("/review/spawn", Agent, &[]),
     ("/sdk-iframe-audio.js", Asset, &[]),
     ("/sdk-iframe.css", Asset, &[]),
     ("/sdk-prefs.js", Asset, &[]),

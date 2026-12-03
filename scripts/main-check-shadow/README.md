@@ -29,15 +29,22 @@ or `webhook` according to which fire recorded it.
 
 Schedule it often enough to read artifacts before they expire after one day.
 Use the same state directory for all fires so only one reader emits at a
-time. A recorded observation serves as the receipt after a restart. If
-GitHub confirms no artifacts remain, the reader records an unavailable
-verdict with `matches: null`. A failed download with artifacts still available
-leaves the run eligible for the next poll. A validation failure does the same.
+time. A recorded observation serves as the receipt after a restart. The
+reader records an unavailable verdict with `matches: null` if GitHub
+confirms no artifacts remain or the download lacks a usable shard plan.
+The scan then exits non-zero. The receipt prevents later scans from
+alerting again for the same run.
+
+If a download fails while GitHub still lists relevant artifacts, the reader
+logs one retry line and leaves the run unrecorded. The scan continues
+without an error for that run. The next scheduled scan tries again. The
+reader suppresses GitHub CLI diagnostics because they can contain signed
+download URLs.
 
 The reader skips a verified run if GitHub reports it is still pending. The
 scan continues, and the reader checks the run again on a later fire. An
-identity mismatch or a change in the workflow attempt during report
-collection still fails the scan.
+identity mismatch, malformed verdict, failed GitHub metadata request, or
+change in the workflow attempt during report collection still fails the scan.
 
 Review `FactoryMainCheckObserved` over the shadow window. Investigate
 disagreements, unavailable verdicts and failed fires before cutover. An engine

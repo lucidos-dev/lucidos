@@ -57,6 +57,7 @@ CODEGEN_INPUT_ROOTS=(
     crates/lucidos-loopback-listener
     crates/lucidos-owner-lock
     crates/lucidos-pg-url
+    crates/lucidos-pi-tools
     crates/lucidos-secret-store
     crates/lucidos-tailscale
     crates/vendor
@@ -213,7 +214,7 @@ codegen_render_to() { # <root> <out> [bin] [reused]
             codegen_check_inputs "$root" "$bin.d" "$bin" || { rm -rf "$tmp"; return 1; }
         fi
     else
-        codegen_writer "$root" "$tmp" lucidos-engine-boot --lib codegen::tests::write_generated_outputs ||
+        codegen_writer "$root" "$tmp" lucidos-engine-bin --bin=lucidos-codegen tests::write_generated_outputs ||
             { rm -rf "$tmp"; return 1; }
     fi
     codegen_cli_surface "$root" "$tmp" "$cli" || { rm -rf "$tmp"; return 1; }

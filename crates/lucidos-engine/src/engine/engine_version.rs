@@ -1044,6 +1044,65 @@ impl LucidosEngine {
         *self.build_state.write().unwrap() = state;
     }
 
+    /// Clear `BuildState::Failed` back to `Idle` only if `generation` is still
+    /// the current build generation, and announce the transition to connected
+    /// clients. Guards against wiping a newer build's failure that landed while
+    /// the async supersession probes ran.
+    async fn clear_failed_build_state(
+        &self,
+        generation: u64,
+        reason: FailedBuildSupersession,
+    ) -> bool {
+        let cleared = super::background_build::with_current_build(self, generation, || {
+            clear_failed_build_state_in(&self.build_state)
+        })
+        .unwrap_or(false);
+        if !cleared {
+            return false;
+        }
+        crate::log_legacy!(
+            "[Rebuild] clearing stale build failure: {}",
+            reason.detail()
+        );
+        self.emit_build_state_changed(&BuildState::Idle).await;
+        true
+    }
+
+    /// Positive git proof that the running engine already covers HEAD. Returns
+    /// `false` when git cannot answer or version tracking is disabled, so an
+    /// unknown probe never wipes a real build failure.
+    async fn running_covers_head(&self) -> bool {
+        if !self.newer_version_visible() {
+            return false;
+        }
+        self.engine_source_matches_head().await == Some(true)
+            || self.running_is_ahead_of_head().await
+    }
+
+    /// Whether a recorded `BuildState::Failed` is superseded by current repo
+    /// and on-disk state.
+    async fn failed_build_superseded(
+        &self,
+        update_available: bool,
+        disk_build_id: Option<&str>,
+    ) -> Option<FailedBuildSupersession> {
+        let running_covers = self.running_covers_head().await;
+        if running_covers {
+            return failed_build_supersession(true, update_available, None);
+        }
+        let (Some(head), Ok(root)) = (self.head_sha().await, crate::paths::repo_root()) else {
+            return None;
+        };
+        failed_build_supersession_in_repo(
+            false,
+            update_available,
+            disk_build_id,
+            Some(&head),
+            &root,
+        )
+        .await
+    }
+
     /// The on-disk engine binary's build id (dev), or `None` when packaged or the
     /// id can't be read (binary mid-rewrite / spawn failure). Cheap on the steady
     /// path: only forks `current_exe --build-id` when the binary's mtime has moved
@@ -1260,7 +1319,17 @@ impl LucidosEngine {
         // build is running", which would hide the Rebuild escape hatch.
         let shared_build_in_progress = !crate::runtime::is_packaged()
             && self.engine_build_runner.shared_engine_build_lock_held();
-        let build_state = self.build_state();
+        let generation = self.background_build.generation();
+        let mut build_state = self.build_state();
+        if matches!(build_state, BuildState::Failed { .. }) {
+            if let Some(reason) = self
+                .failed_build_superseded(update_available, disk_build_id.as_deref())
+                .await
+            {
+                self.clear_failed_build_state(generation, reason).await;
+                build_state = self.build_state();
+            }
+        }
         let pending_commits = if wants_pending_commits(
             build_state.elapsed().is_some(),
             shared_build_in_progress,
@@ -1412,6 +1481,16 @@ impl LucidosEngine {
         }
         if !self.source_behind_head().await {
             *self.self_heal_state.lock().unwrap() = SelfHealState::default();
+            let generation = self.background_build.generation();
+            if matches!(self.build_state(), BuildState::Failed { .. })
+                && self.running_covers_head().await
+            {
+                self.clear_failed_build_state(
+                    generation,
+                    FailedBuildSupersession::RunningCoversHead,
+                )
+                .await;
+            }
             return;
         }
         // `matches!` rather than `==`: `Building` carries its start instant, so
@@ -1426,6 +1505,13 @@ impl LucidosEngine {
         // rebuild, which is the safe direction: at worst we rebuild a binary
         // that was already fine, and the attempt cap bounds it.
         if self.disk_binary_is_upgrade().await {
+            let generation = self.background_build.generation();
+            if matches!(self.build_state(), BuildState::Failed { .. }) {
+                let disk_id = self.engine_disk_build_id().await;
+                if let Some(reason) = self.failed_build_superseded(true, disk_id.as_deref()).await {
+                    self.clear_failed_build_state(generation, reason).await;
+                }
+            }
             return;
         }
         // Share one admission result with the request: a hold spends no attempt.
@@ -1839,6 +1925,72 @@ impl BuildHost for LucidosEngine {
 /// "not covered", since one more build costs less than a binary behind HEAD.
 async fn build_covers_head(built: &str, head: &str, root: &std::path::Path) -> bool {
     build_covers_commit(built, head, root).await == Some(true)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailedBuildSupersession {
+    RunningCoversHead,
+    DiskCoversHead,
+}
+
+impl FailedBuildSupersession {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::RunningCoversHead => "running engine already covers HEAD",
+            Self::DiskCoversHead => "on-disk binary already covers HEAD",
+        }
+    }
+}
+
+/// Clear `BuildState::Failed` back to `Idle` atomically under the lock without
+/// clobbering any newer state (e.g. a concurrent `Building` transition).
+fn clear_failed_build_state_in(slot: &std::sync::RwLock<BuildState>) -> bool {
+    let mut guard = slot.write().unwrap();
+    if matches!(*guard, BuildState::Failed { .. }) {
+        *guard = BuildState::Idle;
+        true
+    } else {
+        false
+    }
+}
+
+/// Pure decision behind clearing a stale `BuildState::Failed`: either we have
+/// positive git proof that the running engine already covers HEAD, or an
+/// upgrade binary on disk already covers HEAD.
+///
+/// An unknown git probe (`None`) never clears a failure. An older upgrade on
+/// disk (`disk_covers_head` is `Some(false)` or `None`) never clears a failure
+/// for a newer HEAD.
+fn failed_build_supersession(
+    running_covers_head: bool,
+    update_available: bool,
+    disk_covers_head: Option<bool>,
+) -> Option<FailedBuildSupersession> {
+    if running_covers_head {
+        return Some(FailedBuildSupersession::RunningCoversHead);
+    }
+    if update_available && disk_covers_head == Some(true) {
+        return Some(FailedBuildSupersession::DiskCoversHead);
+    }
+    None
+}
+
+async fn failed_build_supersession_in_repo(
+    running_covers_head: bool,
+    update_available: bool,
+    disk_build_id: Option<&str>,
+    head: Option<&str>,
+    root: &std::path::Path,
+) -> Option<FailedBuildSupersession> {
+    let disk_covers = if !running_covers_head && update_available {
+        match (disk_build_id.and_then(build_id_commit), head) {
+            (Some(disk_commit), Some(head)) => build_covers_commit(disk_commit, head, root).await,
+            _ => None,
+        }
+    } else {
+        None
+    };
+    failed_build_supersession(running_covers_head, update_available, disk_covers)
 }
 
 /// Outcome of a background engine build. `SkippedLocked` is distinct from
@@ -3737,6 +3889,170 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
             pending_commits_since("0000000000000000000000000000000000000000", None, &dir).await,
             None,
             "a range git cannot resolve says nothing about what is pending"
+        );
+    }
+
+    #[test]
+    fn failed_build_supersession_requires_positive_proof() {
+        use super::{failed_build_supersession, FailedBuildSupersession};
+
+        // Positive proof that the running engine already covers HEAD.
+        assert_eq!(
+            failed_build_supersession(true, false, None),
+            Some(FailedBuildSupersession::RunningCoversHead)
+        );
+        assert_eq!(
+            failed_build_supersession(true, false, Some(false)),
+            Some(FailedBuildSupersession::RunningCoversHead)
+        );
+
+        // Peer or manual build published an upgrade that covers HEAD.
+        assert_eq!(
+            failed_build_supersession(false, true, Some(true)),
+            Some(FailedBuildSupersession::DiskCoversHead)
+        );
+
+        // Older upgrade already sat on disk, then a newer HEAD failed to build.
+        assert_eq!(failed_build_supersession(false, true, Some(false)), None);
+        assert_eq!(failed_build_supersession(false, true, None), None);
+
+        // No upgrade binary on disk yet, or unknown git probe.
+        assert_eq!(failed_build_supersession(false, false, Some(true)), None);
+        assert_eq!(failed_build_supersession(false, false, None), None);
+    }
+
+    #[test]
+    fn clear_failed_build_state_only_replaces_failed() {
+        use super::clear_failed_build_state_in;
+        use std::sync::RwLock;
+
+        let failed = RwLock::new(BuildState::failed_with(BuildFailure::plain(
+            "error[E0425]".into(),
+        )));
+        assert!(clear_failed_build_state_in(&failed));
+        assert_eq!(*failed.read().unwrap(), BuildState::Idle);
+        assert!(!clear_failed_build_state_in(&failed));
+
+        for active in [
+            BuildState::building_now(),
+            BuildState::Verifying,
+            BuildState::ready_from(Some("abc".into())),
+            BuildState::Idle.with_deferral(),
+        ] {
+            let wire = active.as_wire();
+            let slot = RwLock::new(active);
+            assert!(
+                !clear_failed_build_state_in(&slot),
+                "must not clobber {wire}"
+            );
+            assert_eq!(slot.read().unwrap().as_wire(), wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_build_covering_head_supersedes_stale_failed_build() {
+        use super::{failed_build_supersession_in_repo, FailedBuildSupersession};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        let commit_file = |rel: &str, body: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            git(&["add", rel]);
+            git(&["commit", "-m", "step"]);
+            git(&["rev-parse", "HEAD"])
+        };
+
+        let older_disk = commit_file("crates/lucidos-engine/src/a.rs", "fn a() {}\n");
+        let fixed_head = commit_file("crates/lucidos-engine/src/a.rs", "fn a() { 1; }\n");
+        let frontend_head = commit_file("crates/lucidos-app/src/a.ts", "export const x = 1;\n");
+
+        let fixed_short = &fixed_head[..10];
+        let older_short = &older_disk[..10];
+
+        // Peer built exact HEAD: stale failure is superseded.
+        assert_eq!(
+            failed_build_supersession_in_repo(
+                false,
+                true,
+                Some(fixed_short),
+                Some(&fixed_head),
+                &dir,
+            )
+            .await,
+            Some(FailedBuildSupersession::DiskCoversHead)
+        );
+
+        // Peer built `fixed_head`, then a frontend-only commit landed: still covered.
+        assert_eq!(
+            failed_build_supersession_in_repo(
+                false,
+                true,
+                Some(fixed_short),
+                Some(&frontend_head),
+                &dir,
+            )
+            .await,
+            Some(FailedBuildSupersession::DiskCoversHead)
+        );
+
+        // Older upgrade on disk while HEAD has a newer Rust change: failure stands.
+        assert_eq!(
+            failed_build_supersession_in_repo(
+                false,
+                true,
+                Some(older_short),
+                Some(&fixed_head),
+                &dir,
+            )
+            .await,
+            None
+        );
+
+        // No upgrade on disk yet: failure stands.
+        assert_eq!(
+            failed_build_supersession_in_repo(
+                false,
+                false,
+                Some(fixed_short),
+                Some(&fixed_head),
+                &dir,
+            )
+            .await,
+            None
+        );
+
+        // Unknown / unresolvable disk id: failure stands.
+        assert_eq!(
+            failed_build_supersession_in_repo(
+                false,
+                true,
+                Some("0000000000"),
+                Some(&fixed_head),
+                &dir,
+            )
+            .await,
+            None
+        );
+
+        // Positive proof that running engine already covers HEAD: superseded.
+        assert_eq!(
+            failed_build_supersession_in_repo(true, false, None, None, &dir).await,
+            Some(FailedBuildSupersession::RunningCoversHead)
         );
     }
 }

@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.64.0 — 2026-12-03
+
+### Added
+
+- **Next-turn model picks on coding-agent threads.** Change the model or effort while a Claude Code, Codex or Pi turn runs. The pick waits on the rung pill and applies to the next turn.
+- **Tall widget size.** A widget can offer a Tall size: one column wide and two rows high, for portrait content such as a phone video. The video player puts its play bar over the video in this size.
+- **Image previews load with a shimmer.** Images in chat, markdown and file previews show a loading skeleton, retry on a failed load, and show a fallback when the image cannot load.
+
+### Changed
+
+- The rung pill stacks the model name over the effort and sizes itself to the longest model name.
+- Segmented controls are pill-shaped, and the active pill slides to the new choice. The coding-agent switcher uses them.
+- The selected tile in the In flight drawer gets an accent ring and tint, and every tile sits on a lifted surface. An unseen Blocked tile pulses twice.
+- Disk alerts fire only for persistent critical pressure, once per volume, with a cooldown.
+- The command guard reads shell commands with a full Bash parser and refuses a command it cannot read.
+- Review sub-threads run read-only in an OS sandbox for Claude Code, Codex and Pi.
+- A turn the system stopped shows as Interrupted.
+- Fallback thread titles cut at 100 characters, on a word boundary.
+- Queued message edit and remove buttons sit below the bubble.
+- The Side question pill has its own icon.
+- On the phone, the thread title uses the full width and the coding-agent pill sits flush right on its last line.
+- Handoff and plan-approval checkpoints offer every other coding agent you can run.
+- Queued messages sit closer together, and their actions show on hover.
+
+### Fixed
+
+- Pi drops older images from the context to stay under the request size limit, and keeps a single image up to 4.5 MB.
+- Pi uses each model's real context window, retries a dropped model connection, and shows the gateway's own error.
+- Opening an iOS home-screen app from a push lands on the right thread on a cold start.
+- The / button stays lit while a coding-agent switch reloads its commands, and the prompt keeps focus after the switch.
+- Switching to a new version no longer shows false restart errors, and the banner shows a spinner.
+- Links in the thread terminal work when a TUI wraps them across lines. The terminal follows UI scale and font changes.
+- Reloading keeps the composer open instead of jumping to Home.
+- Event waits no longer show a held delivery as running.
+- Cloud backups keep their scratch files out of agent reach and never include private storage.
+- Triggers start only after the engine API is up, and CLI calls during startup retry.
+- Scrolling up with a mouse wheel no longer snaps back.
+- Inline markdown images no longer paint blank in WebKit.
+- Themes without a notable accent derive one from their palette.
+- Ongoing tiles keep their borders in forced-colors mode.
+- Claude Code shows its full context window again, Codex offers max effort, and Pi keeps its effort limits.
+- Claude Code on Linux stays signed in when its OAuth token renews.
+- Threads keep their channels across the source-install migration.
+- After you allow a permission card, the tool call shows below the card, and sub-agent calls stay nested.
+- The memory guard refuses work only when swap is actually growing.
+- A lane's change lands only after its thread settles, and the landing notice no longer shows early.
+- Review threads resume after you switch to a new version.
+- The frontend preview starts inside the agent sandbox.
 ## v0.63.0 — 2026-11-30
 
 ### Added

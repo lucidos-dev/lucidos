@@ -55,6 +55,7 @@ pub fn render(entries: &[AgentCatalogEntry]) -> String {
     out.push_str("  readonly supports_account_pin: boolean;\n");
     out.push_str("  readonly supports_model_discovery: boolean;\n");
     out.push_str("  readonly supports_managed_install: boolean;\n");
+    out.push_str("  readonly supports_mid_turn_queueing: boolean;\n");
     out.push_str(
         "  readonly permission_model: \"hook-and-flags\" | \"sandbox-approval\" | \"gate-extension\";\n",
     );
@@ -111,6 +112,10 @@ pub fn render(entries: &[AgentCatalogEntry]) -> String {
         out.push_str(&format!(
             "      supports_managed_install: {},\n",
             caps.supports_managed_install
+        ));
+        out.push_str(&format!(
+            "      supports_mid_turn_queueing: {},\n",
+            caps.supports_mid_turn_queueing
         ));
         out.push_str(&format!(
             "      permission_model: {},\n",

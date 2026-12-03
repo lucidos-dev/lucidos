@@ -248,7 +248,7 @@ async fn take_back_permission_held_input(
                     &thread_id,
                     format!("take-back:{message_id}").as_bytes(),
                 )),
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CODING_AGENT),
                 actor,
                 ..EventMeta::NONE
             },

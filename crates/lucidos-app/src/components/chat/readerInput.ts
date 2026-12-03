@@ -1,4 +1,5 @@
 import { USER_SCROLL_WINDOW_MS, isScrollKeyPress, nowMs } from '../../utils/scrollActivity';
+import { RESTING_SLACK_PX } from './scrollSurface';
 
 type Timer = ReturnType<typeof setTimeout>;
 
@@ -13,6 +14,8 @@ type ReaderInput =
 interface ReaderInputEntry {
   input: ReaderInput;
   scrollOwedSince: number;
+  scrollOwedForMs: number;
+  scrollTopWhenOwed: number;
   movedAt: number;
 }
 
@@ -21,7 +24,7 @@ const _entries = new Map<HTMLElement, ReaderInputEntry>();
 function entryOf(el: HTMLElement): ReaderInputEntry {
   let entry = _entries.get(el);
   if (!entry) {
-    entry = { input: { kind: 'idle' }, scrollOwedSince: -Infinity, movedAt: -Infinity };
+    entry = { input: { kind: 'idle' }, scrollOwedSince: -Infinity, scrollOwedForMs: 0, scrollTopWhenOwed: 0, movedAt: -Infinity };
     _entries.set(el, entry);
   }
   return entry;
@@ -68,16 +71,20 @@ function moved(el: HTMLElement) {
 
 export const READER_SCROLL_EVENT_WAIT_MS = 100;
 
-function movedAwaitingScroll(el: HTMLElement) {
+export const READER_CERTAIN_SCROLL_WAIT_MS = 1000;
+
+function movedAwaitingScroll(el: HTMLElement, waitMs = READER_SCROLL_EVENT_WAIT_MS) {
   const entry = entryOf(el);
   entry.movedAt = nowMs();
   entry.scrollOwedSince = entry.movedAt;
+  entry.scrollOwedForMs = waitMs;
+  entry.scrollTopWhenOwed = el.scrollTop;
 }
 
 export function readerScrollOwed(el: HTMLElement): number {
   const entry = _entries.get(el);
   if (!entry) return 0;
-  return Math.max(0, READER_SCROLL_EVENT_WAIT_MS - (nowMs() - entry.scrollOwedSince));
+  return Math.max(0, entry.scrollOwedForMs - (nowMs() - entry.scrollOwedSince));
 }
 
 function fingersStillDown(
@@ -166,7 +173,10 @@ export function attachReaderInput(el: HTMLElement): () => void {
     const entry = _entries.get(el);
     if (entry?.input.kind === 'scrollbar' && entry.input.gutter) entry.movedAt = nowMs();
   };
-  const onWheel = () => movedAwaitingScroll(el);
+  const onWheel = (e: WheelEvent) => {
+    const certainToScroll = e.deltaY < 0 && el.scrollTop > RESTING_SLACK_PX;
+    movedAwaitingScroll(el, certainToScroll ? READER_CERTAIN_SCROLL_WAIT_MS : READER_SCROLL_EVENT_WAIT_MS);
+  };
   const capTimer = () => setTimeout(() => releaseTouch(el), TOUCH_COAST_MAX_MS);
   const stillTimer = () => setTimeout(() => releaseTouch(el), TOUCH_COAST_IDLE_MS);
   const onTouchMove = (e: TouchEvent) => {
@@ -185,7 +195,9 @@ export function attachReaderInput(el: HTMLElement): () => void {
   };
   const onScroll = () => {
     const entry = _entries.get(el);
-    if (entry) entry.scrollOwedSince = -Infinity;
+    if (entry && Math.abs(el.scrollTop - entry.scrollTopWhenOwed) > RESTING_SLACK_PX) {
+      entry.scrollOwedSince = -Infinity;
+    }
     const input = entry?.input;
     if (input?.kind !== 'coasting') return;
     clearTimeout(input.still);
@@ -214,7 +226,7 @@ export function attachReaderInput(el: HTMLElement): () => void {
   el.addEventListener('pointermove', onDrag as EventListener, { passive: true });
   el.addEventListener('touchstart', onTouchStart as EventListener, { passive: true });
   el.addEventListener('touchmove', onTouchMove as EventListener, { passive: true });
-  el.addEventListener('wheel', onWheel, { passive: true });
+  el.addEventListener('wheel', onWheel as EventListener, { passive: true });
   el.addEventListener('scroll', onScroll, { passive: true });
   el.addEventListener('keydown', onKey);
   root.addEventListener('pointerup', onUp, { passive: true });

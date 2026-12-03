@@ -57,7 +57,7 @@ async fn a_proposal_naming_a_lane_branch_is_refused_and_writes_nothing() {
                 diff: String::new(),
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -202,7 +202,7 @@ async fn emit_thread_event(bus: &EventBus, thread_id: Uuid, event: ThreadEvent) 
         thread_id,
         event,
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -228,6 +228,7 @@ async fn start_session_on(
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -269,7 +270,7 @@ async fn coding_agent_identity_is_projected_before_the_session_starts() {
                 voice_session_id: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 initial_coding_agent: Some(agent),
                 ..EventMeta::NONE
             },
@@ -450,4 +451,74 @@ fn old_withheld_events_default_to_waiting_on_the_owner() {
         .unwrap()
         .get("agent_returns")
         .is_none());
+}
+
+#[tokio::test]
+async fn a_thread_with_no_summary_row_is_not_a_review_thread() {
+    let (pool, _db) = setup_test_db().await;
+    assert!(
+        !crate::core::store::review::is_review_thread(&pool, Uuid::new_v4())
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn review_sub_thread_projects_monotonically_and_never_enters_review() {
+    use crate::core::store::review::{is_review_thread, thread_review_range};
+    use crate::engine::thread_events::{CodingAgent, ReviewRange};
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread_id = Uuid::new_v4();
+    let range = ReviewRange {
+        base_sha: "aaaa1111".to_string(),
+        head_sha: "bbbb2222".to_string(),
+    };
+
+    emit_thread_event(
+        &bus,
+        thread_id,
+        ThreadEvent::SessionStarted {
+            sandbox: None,
+            coding_agent: CodingAgent::Pi,
+            session_id: String::new(),
+            branch: String::new(),
+            repo_id: None,
+            coding_agent_kind: Default::default(),
+            coding_agent_folder: String::new(),
+            app_id: None,
+            integrated: false,
+            review: Some(range.clone()),
+            auto_compact_window: None,
+            auto_compact_arm: None,
+            continuity: None,
+        },
+    )
+    .await;
+
+    assert!(is_review_thread(&pool, thread_id).await.unwrap());
+    assert_eq!(
+        thread_review_range(&pool, thread_id).await.unwrap(),
+        Some(range.clone())
+    );
+
+    // Even if a ThreadReadRequested fires, a review sub-thread never enters Review.
+    emit_thread_event(
+        &bus,
+        thread_id,
+        ThreadEvent::ThreadReadRequested {
+            parent_report: false,
+        },
+    )
+    .await;
+    let read_requested: bool =
+        sqlx::query_scalar("SELECT read_requested FROM thread_summaries WHERE thread_id = $1")
+            .bind(thread_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!read_requested);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
 }

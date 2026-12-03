@@ -184,10 +184,13 @@
     display: inline-flex;
     align-items: center;
     padding-right: 0.5rem;
-    border-radius: calc(var(--radius-control) * 0.375);
+    border-radius: var(--radius-round);
 }
 .update-channel-segment.active {
     background: var(--bg-secondary);
+}
+.segmented-control[data-segmented-ready] > .update-channel-segment.active {
+    background: transparent;
 }
 .update-channel-segment .segmented-btn {
     padding-right: 0;

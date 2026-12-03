@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use sqlx::PgPool;
 
 use super::agent_registry::AgentRegistry;
-use super::CodingAgent;
 use crate::core::preference_catalog as prefs;
+use crate::llm::coding_agent_models::CcMenuOption;
 use crate::llm::model_registry::{self, ModelRegistry};
 use lucidos_core::runtime::AgentId;
 
@@ -94,24 +96,6 @@ impl ChatOffer {
     }
 }
 
-pub async fn default_implementer(pool: &PgPool, agent: CodingAgent) -> Option<DefaultImplementer> {
-    let stored = match agent {
-        CodingAgent::Pi => DefaultImplementer {
-            model: prefs::MODEL_PI.read(pool).await,
-            effort: Some(prefs::REASONING_PI.read(pool).await),
-        },
-        CodingAgent::ClaudeCode => DefaultImplementer {
-            model: prefs::MODEL_CLAUDE_CODE.read(pool).await,
-            effort: Some(prefs::REASONING_CLAUDE_CODE.read(pool).await),
-        },
-        CodingAgent::Codex => DefaultImplementer {
-            model: prefs::MODEL_CODEX.read(pool).await,
-            effort: Some(prefs::REASONING_CODEX.read(pool).await),
-        },
-    };
-    offered_default(agent, stored)
-}
-
 /// Read and validate the default implementer (model + effort) for `agent_id`
 /// using the preference keys and validators declared by its registered driver.
 pub async fn default_implementer_with_registry(
@@ -120,30 +104,34 @@ pub async fn default_implementer_with_registry(
     agent_id: &AgentId,
 ) -> Option<DefaultImplementer> {
     let driver = registry.get(agent_id)?;
-    let model_spec = prefs::spec(driver.default_model_pref_key())?;
-    let effort_spec = prefs::spec(driver.default_effort_pref_key())?;
+    let merged = registry.merged_pref_specs();
+    let model_spec = prefs::spec_in(merged, driver.default_model_pref_key())?;
+    let effort_spec = prefs::spec_in(merged, driver.default_effort_pref_key())?;
     let model = crate::core::preferences::read_pref_text(pool, model_spec).await;
     let effort = crate::core::preferences::read_pref_text(pool, effort_spec).await;
-    if let Err(e) = driver.validate_model_id(&model) {
-        log_legacy!("[IntelligenceLadder] ignoring the default implementer: {e}");
-        return None;
-    }
-    let effort = Some(effort).filter(|effort| {
-        driver
-            .validate_effort(Some(&model), Some(effort))
-            .inspect_err(|e| log_legacy!("[IntelligenceLadder] ignoring the default effort: {e}"))
-            .is_ok()
-    });
-    Some(DefaultImplementer { model, effort })
+    offered_default_with_registry(
+        registry,
+        agent_id,
+        DefaultImplementer {
+            model,
+            effort: Some(effort),
+        },
+    )
 }
 
-fn offered_default(agent: CodingAgent, stored: DefaultImplementer) -> Option<DefaultImplementer> {
-    if let Err(e) = super::validate_coding_agent_model_id(agent, &stored.model) {
+fn offered_default_with_registry(
+    registry: &AgentRegistry,
+    agent_id: &AgentId,
+    stored: DefaultImplementer,
+) -> Option<DefaultImplementer> {
+    let driver = registry.get(agent_id)?;
+    if let Err(e) = driver.validate_model_id(&stored.model) {
         log_legacy!("[IntelligenceLadder] ignoring the default implementer: {e}");
         return None;
     }
     let effort = stored.effort.filter(|effort| {
-        super::validate_coding_agent_effort(agent, Some(&stored.model), Some(effort))
+        driver
+            .validate_effort(Some(&stored.model), Some(effort))
             .inspect_err(|e| log_legacy!("[IntelligenceLadder] ignoring the default effort: {e}"))
             .is_ok()
     });
@@ -254,15 +242,6 @@ pub async fn long_prompt_share(pool: &PgPool) -> LongPromptShare {
     }
 }
 
-async fn default_coding_intelligence_rung(
-    pool: &PgPool,
-    agent: CodingAgent,
-) -> Option<IntelligenceRung> {
-    default_implementer(pool, agent)
-        .await
-        .and_then(|d| d.intelligence_rung())
-}
-
 pub async fn load(
     pool: &PgPool,
     routes: &ModelRoutes,
@@ -273,8 +252,8 @@ pub async fn load(
 
 pub async fn load_with_registry(
     pool: &PgPool,
-    routes: &ModelRoutes,
     registry: &AgentRegistry,
+    routes: &ModelRoutes,
     surface: LadderSurface,
 ) -> IntelligenceLadder {
     load_resolved_with_registry(pool, routes, registry, surface, None).await
@@ -306,20 +285,23 @@ async fn load_resolved_with_registry(
     surface: LadderSurface,
     reference: Option<Option<IntelligenceRung>>,
 ) -> IntelligenceLadder {
-    let agent_id = surface.coding_agent().map(CodingAgent::agent_id);
+    let agent_id = surface.coding_agent_id().cloned();
     let uses_workspace_routes = agent_id
         .as_ref()
         .is_some_and(|id| registry.uses_workspace_provider_routes(id));
     let workspace_routed_offer = if uses_workspace_routes {
-        let agent = surface.coding_agent().expect("coding surface");
+        let id = agent_id.clone().expect("coding surface");
         Some(WorkspaceRoutedAgentOffer {
-            agent,
+            agent: CodingAgentOffer {
+                registry,
+                agent_id: id,
+            },
             chat: ChatOffer::load(pool, routes.clone()).await,
         })
     } else {
         None
     };
-    let chat_offer = if surface.coding_agent().is_none() {
+    let chat_offer = if agent_id.is_none() {
         Some(ChatOffer::load(pool, routes.clone()).await)
     } else {
         None
@@ -333,9 +315,13 @@ async fn load_resolved_with_registry(
             .and_then(|d| d.intelligence_rung()),
         (None, None) => None,
     };
+    let options = agent_id
+        .as_ref()
+        .map(|id| registry.model_options(id))
+        .unwrap_or_else(|| Arc::from([]));
     let reference = match reference {
         Some(reference) => reference,
-        None => match default.as_ref().filter(|pair| is_estimated(surface, pair)) {
+        None => match default.as_ref().filter(|pair| is_estimated(&options, pair)) {
             Some(pair) => Some(pair.clone()),
             None => default_implementer_with_registry(pool, registry, registry.legacy_default_id())
                 .await
@@ -343,11 +329,14 @@ async fn load_resolved_with_registry(
         },
     };
     let override_value = match &agent_id {
-        Some(id) => match registry.ladder_pref_key(id) {
+        Some(id) => match registry.ladder_pref_key(id).filter(|k| !k.is_empty()) {
             Some(key) => crate::core::preferences::read_pref_optional(pool, key).await,
-            None => surface.override_pref().read(pool).await,
+            None => None,
         },
-        None => surface.override_pref().read(pool).await,
+        None => match surface.chat_override_pref() {
+            Some(pref) => pref.read(pool).await,
+            None => None,
+        },
     };
     if let Some(offer) = workspace_routed_offer {
         return assemble(
@@ -368,37 +357,55 @@ async fn load_resolved_with_registry(
             reference,
             None,
         ),
-        None => assemble(
-            surface,
-            &CodingAgentOffer(surface.coding_agent().expect("coding surface")),
-            override_value.as_deref(),
-            default,
-            reference,
-            Some(long_prompt_share(pool).await),
-        ),
+        None => {
+            let offer = CodingAgentOffer {
+                registry,
+                agent_id: agent_id.expect("coding surface"),
+            };
+            assemble(
+                surface,
+                &offer,
+                override_value.as_deref(),
+                default,
+                reference,
+                Some(long_prompt_share(pool).await),
+            )
+        }
     }
 }
 
-struct WorkspaceRoutedAgentOffer {
-    agent: CodingAgent,
+struct WorkspaceRoutedAgentOffer<'a> {
+    agent: CodingAgentOffer<'a>,
     chat: ChatOffer,
 }
 
-impl SurfaceOffer for WorkspaceRoutedAgentOffer {
+impl SurfaceOffer for WorkspaceRoutedAgentOffer<'_> {
     fn offers(&self, model: &str, effort: &str) -> bool {
-        is_offered(self.agent, model, effort)
+        self.agent.offers(model, effort)
     }
 
     fn available(&self, model: &str, effort: &str) -> bool {
-        self.offers(model, effort) && self.chat.available(model, effort)
+        self.agent.offers(model, effort) && self.chat.available(model, effort)
     }
 
     fn label(&self, model: &str) -> String {
-        CodingAgentOffer(self.agent).label(model)
+        self.agent.label(model)
     }
 
     fn is_free(&self, _model: &str) -> bool {
         false
+    }
+
+    fn effort_vocabulary(&self) -> &'static [&'static str] {
+        self.agent.effort_vocabulary()
+    }
+
+    fn model_options(&self) -> Arc<[CcMenuOption]> {
+        self.agent.model_options()
+    }
+
+    fn surface_display_name(&self) -> String {
+        self.agent.surface_display_name()
     }
 }
 
@@ -408,81 +415,34 @@ async fn load_resolved(
     surface: LadderSurface,
     reference: Option<Option<IntelligenceRung>>,
 ) -> IntelligenceLadder {
-    let pi_offer = if surface == LadderSurface::Pi {
-        Some(PiOffer(ChatOffer::load(pool, routes.clone()).await))
-    } else {
-        None
-    };
-    let chat_offer = if surface.coding_agent().is_none() {
-        Some(ChatOffer::load(pool, routes.clone()).await)
-    } else {
-        None
-    };
-    let default = match &chat_offer {
-        Some(offer) => default_chat_selection(pool, offer)
-            .await
-            .intelligence_rung(),
-        None => {
-            default_coding_intelligence_rung(pool, surface.coding_agent().expect("coding surface"))
-                .await
-        }
-    };
+    assert_eq!(
+        surface,
+        LadderSurface::Chat,
+        "coding-agent ladders require load_with_registry"
+    );
+    let offer = ChatOffer::load(pool, routes.clone()).await;
+    let default = default_chat_selection(pool, &offer)
+        .await
+        .intelligence_rung();
     let reference = match reference {
         Some(reference) => reference,
-        None => match default.as_ref().filter(|pair| is_estimated(surface, pair)) {
-            Some(pair) => Some(pair.clone()),
-            None => default_coding_intelligence_rung(pool, CodingAgent::ClaudeCode).await,
-        },
+        None => default
+            .as_ref()
+            .filter(|pair| is_estimated(&[], pair))
+            .cloned(),
     };
-    let override_value = surface.override_pref().read(pool).await;
-    if let Some(offer) = pi_offer {
-        return assemble(
-            surface,
-            &offer,
-            override_value.as_deref(),
-            default,
-            reference,
-            Some(long_prompt_share(pool).await),
-        );
-    }
-    match chat_offer {
-        Some(offer) => assemble(
-            surface,
-            &offer,
-            override_value.as_deref(),
-            default,
-            reference,
-            None,
-        ),
-        None => assemble(
-            surface,
-            &CodingAgentOffer(surface.coding_agent().expect("coding surface")),
-            override_value.as_deref(),
-            default,
-            reference,
-            Some(long_prompt_share(pool).await),
-        ),
-    }
-}
-
-struct PiOffer(ChatOffer);
-
-impl SurfaceOffer for PiOffer {
-    fn offers(&self, model: &str, effort: &str) -> bool {
-        is_offered(CodingAgent::Pi, model, effort)
-    }
-
-    fn available(&self, model: &str, effort: &str) -> bool {
-        self.offers(model, effort) && self.0.available(model, effort)
-    }
-
-    fn label(&self, model: &str) -> String {
-        CodingAgentOffer(CodingAgent::Pi).label(model)
-    }
-
-    fn is_free(&self, _model: &str) -> bool {
-        false
-    }
+    let override_value = match surface.chat_override_pref() {
+        Some(pref) => pref.read(pool).await,
+        None => None,
+    };
+    assemble(
+        surface,
+        &offer,
+        override_value.as_deref(),
+        default,
+        reference,
+        None,
+    )
 }
 
 pub async fn other_backend_ladders_with_registry(
@@ -491,30 +451,28 @@ pub async fn other_backend_ladders_with_registry(
     registry: &AgentRegistry,
     current: &IntelligenceLadder,
 ) -> Vec<IntelligenceLadder> {
-    let Some(agent) = current.coding_agent else {
+    let Some(agent_id) = &current.coding_agent else {
         return Vec::new();
     };
-    let installed = registry.installed_coding_agents(pool, routes).await;
+    let installed = registry.installed_coding_agent_ids(pool, routes).await;
     let mut ladders = Vec::new();
-    for other in other_coding_agents(agent, |a| installed.contains(&a)) {
-        if let Ok(surface) = LadderSurface::try_from(other) {
-            ladders.push(
-                load_with_reference_and_registry(
-                    pool,
-                    routes,
-                    registry,
-                    surface,
-                    current.reference.clone(),
-                )
-                .await,
-            );
-        }
+    for other in other_coding_agents(registry, agent_id, |id| installed.contains(id)) {
+        ladders.push(
+            load_with_reference_and_registry(
+                pool,
+                routes,
+                registry,
+                LadderSurface::from(other),
+                current.reference.clone(),
+            )
+            .await,
+        );
     }
     ladders
 }
 
-pub fn is_refused_with_registry(registry: &AgentRegistry, agent: CodingAgent, model: &str) -> bool {
-    registry.is_model_refused(&agent.agent_id(), model)
+pub fn is_refused_with_registry(registry: &AgentRegistry, agent_id: &AgentId, model: &str) -> bool {
+    registry.is_model_refused(agent_id, model)
 }
 
 pub const OFF_LADDER_REASON: &str = "off-intelligence-ladder";
@@ -530,16 +488,16 @@ pub async fn check_agent_pick_with_registry(
     if model.is_none() && effort.is_none() {
         return Ok(());
     }
-    let filled = match surface.coding_agent() {
-        Some(agent) => {
-            let default =
-                default_implementer_with_registry(pool, registry, &agent.agent_id()).await;
+    let filled = match surface.coding_agent_id() {
+        Some(agent_id) => {
+            let default = default_implementer_with_registry(pool, registry, agent_id).await;
             fill_pick(
-                agent,
+                registry,
+                agent_id,
                 model.map(str::to_string),
                 effort.map(str::to_string),
                 default.as_ref(),
-                |m| model_default_effort(agent, &routes.registry, m),
+                |m| model_default_effort(registry, agent_id, &routes.registry, m),
             )
         }
         None => {
@@ -552,15 +510,15 @@ pub async fn check_agent_pick_with_registry(
             .await
         }
     };
-    let ladder = load_with_registry(pool, routes, registry, surface).await;
+    let ladder = load_with_registry(pool, registry, routes, surface.clone()).await;
     match filled {
         (Some(model), Some(effort)) => ladder
-            .check_runnable_pick(&IntelligenceRung::new(&model, &effort), |agent, m| {
-                is_refused_with_registry(registry, agent, m)
+            .check_runnable_pick(&IntelligenceRung::new(&model, &effort), |agent_id, m| {
+                is_refused_with_registry(registry, agent_id, m)
             }),
         _ => Err(format!(
             "A pick on the {} intelligence ladder names both a model and an effort. {}",
-            surface.display_name(),
+            ladder.display_name,
             ladder.intelligence_rung_list()
         )),
     }
@@ -573,42 +531,29 @@ pub async fn check_agent_pick(
     model: Option<&str>,
     effort: Option<&str>,
 ) -> Result<(), String> {
+    assert_eq!(
+        surface,
+        LadderSurface::Chat,
+        "coding-agent ladders require check_agent_pick_with_registry"
+    );
     if model.is_none() && effort.is_none() {
         return Ok(());
     }
-    let filled = match surface.coding_agent() {
-        Some(agent) => {
-            let default = default_implementer(pool, agent).await;
-            fill_pick(
-                agent,
-                model.map(str::to_string),
-                effort.map(str::to_string),
-                default.as_ref(),
-                |m| model_default_effort(agent, &routes.registry, m),
-            )
-        }
-        None => {
-            fill_chat_pick(
-                pool,
-                &ChatOffer::load(pool, routes.clone()).await,
-                model,
-                effort,
-            )
-            .await
-        }
-    };
-    let ladder = load(pool, routes, surface).await;
-    let is_refused = |agent: CodingAgent, model: &str| {
-        matches!(agent, CodingAgent::ClaudeCode)
-            && crate::llm::coding_agent_models::is_cc_model_refused(model)
-    };
+    let filled = fill_chat_pick(
+        pool,
+        &ChatOffer::load(pool, routes.clone()).await,
+        model,
+        effort,
+    )
+    .await;
+    let ladder = load(pool, routes, surface.clone()).await;
     match filled {
         (Some(model), Some(effort)) => {
-            ladder.check_runnable_pick(&IntelligenceRung::new(&model, &effort), is_refused)
+            ladder.check_runnable_pick(&IntelligenceRung::new(&model, &effort), |_, _| false)
         }
         _ => Err(format!(
             "A pick on the {} intelligence ladder names both a model and an effort. {}",
-            surface.display_name(),
+            ladder.display_name,
             ladder.intelligence_rung_list()
         )),
     }

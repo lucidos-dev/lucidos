@@ -236,10 +236,11 @@ pub(crate) impl LucidosEngine {
         // INVARIANT: Catalog gate: only agent-settable keys, with validated values. Internal
         // keys (command_guard, backup config, keybindings, …) are rejected here —
         // the agent must not disable its own command guard.
-        let spec = match prefs::lookup(key) {
+        let catalog = self.agent_registry().merged_pref_specs();
+        let spec = match prefs::lookup_in(catalog, key) {
             Some(s) => s,
             None => {
-                return Ok(match prefs::internal_hint(key) {
+                return Ok(match prefs::internal_hint_in(catalog, key) {
                     Some(hint) => format!("Error: '{}' can't be changed with set_preference — {}.", key, hint),
                     None => format!(
                         "Error: unknown preference '{}'. Call get_preferences to see the settable keys.",
@@ -248,7 +249,10 @@ pub(crate) impl LucidosEngine {
                 });
             }
         };
-        if let Err(e) = prefs::validate(spec, value) {
+        let registered_agents = self.agent_registry().registered_id_strs();
+        if let Err(e) =
+            prefs::validate_with_registered_agents(spec, value, Some(&registered_agents))
+        {
             return Ok(format!("Error: {}", e));
         }
 
@@ -314,8 +318,11 @@ pub(crate) impl LucidosEngine {
         let mut out = String::from(
             "Settable preferences — set with set_preference(key, value). Device-scoped keys apply to the calling device only.\n",
         );
-        let agent_specs = prefs::CATALOG
+        let catalog = self.agent_registry().merged_pref_specs();
+        let registered_agents = self.agent_registry().registered_id_strs();
+        let agent_specs = catalog
             .iter()
+            .copied()
             .filter(|spec| spec.access == PrefAccess::Agent);
         for spec in agent_specs {
             let current = match effective.get(spec.key).map(String::as_str) {
@@ -332,7 +339,7 @@ pub(crate) impl LucidosEngine {
                 spec.key,
                 scope,
                 current,
-                prefs::allowed_values_hint(spec),
+                prefs::allowed_values_hint_with_agents(spec, Some(&registered_agents)),
                 spec.default_label(),
             ));
             if spec.scope == PrefScope::Device {
@@ -352,7 +359,7 @@ pub(crate) impl LucidosEngine {
         // INVARIANT: Human-only settings that exist in the store, shown read-only so the
         // agent can explain them but knows not to set them. Engine bookkeeping
         // is never printed: it holds a transport secret and migration markers.
-        let internal: Vec<String> = prefs::internal_specs()
+        let internal: Vec<String> = prefs::internal_specs_in(catalog)
             .filter_map(|spec| {
                 let prefs::PrefAccess::Human { hint } = spec.access else {
                     return None;

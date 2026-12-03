@@ -840,20 +840,24 @@ fn the_idle_arm_covers_polled_tasks_before_it_idles() {
     let gate = arm
         .find("let ended_cleanly = turn_ended_cleanly(&last_terminal_kind, is_resolution_session, keep_alive_turn || ceiling_turn);")
         .expect("the Result arm must still decide whether the turn ended cleanly");
-    let arming = arm
+    let arm_gate = arm
+        .find("let arms_background_wait = turn_end_arms_background_wait(&last_terminal_kind, conflict_change_id.is_some(), keep_alive_turn || ceiling_turn);")
+        .expect("the wait gate must exclude merge-fix turns, not lane turns");
+    assert!(gate < arm_gate, "keep the independent clean-end decision");
+    const ORDINARY_ARM: &str = "if !is_resolution_session && arms_background_wait {";
+    let ordinary_opens = arm[arm_gate..]
+        .find(ORDINARY_ARM)
+        .map(|i| arm_gate + i)
+        .expect("ordinary sessions must arm before idle bookkeeping");
+    let arming = arm[ordinary_opens..]
         .find("self.arm_wait_for_running_background_tasks(thread_id, OwnerTurn::Ended)")
+        .map(|i| ordinary_opens + i)
         .expect("the Result arm must arm with the turn ended");
-    const CLEAN_END: &str = "if ended_cleanly {";
-    let opens = arm[..arming]
-        .rfind(CLEAN_END)
-        .expect("the arming must sit inside the clean-end gate");
     assert!(
-        gate < opens,
-        "the gate must open after the clean-end decision"
-    );
-    assert!(
-        arm[opens + CLEAN_END.len()..arming].trim().is_empty(),
-        "the arming must be the clean-end gate's first statement"
+        arm[ordinary_opens + ORDINARY_ARM.len()..arming]
+            .trim()
+            .is_empty(),
+        "the arming must be the ordinary wait gate's first statement"
     );
     for later in [
         "let holds_live_wait =",
@@ -868,6 +872,31 @@ fn the_idle_arm_covers_polled_tasks_before_it_idles() {
             "the turn-end arming must run BEFORE {later}, which reads the thread's waits"
         );
     }
+    let idle_emit = arm
+        .find("self.emit_coding_agent_idled(")
+        .expect("the Result arm must emit CodingAgentIdled");
+    const RESOLUTION_ARM: &str = "if is_resolution_session && arms_background_wait {";
+    let res_opens = arm[idle_emit..]
+        .find(RESOLUTION_ARM)
+        .map(|i| idle_emit + i)
+        .expect("lane sessions must arm AFTER CodingAgentIdled so catch-up running status is not clobbered");
+    let res_arming = arm[res_opens..]
+        .find("self.arm_wait_for_running_background_tasks(thread_id, OwnerTurn::Ended)")
+        .map(|i| res_opens + i)
+        .expect("lane sessions must arm with OwnerTurn::Ended");
+    assert!(
+        arm[res_opens + RESOLUTION_ARM.len()..res_arming]
+            .trim()
+            .is_empty(),
+        "the arming must be the lane wait gate's first statement"
+    );
+    let end_session = arm
+        .find("IdleAction::EndSession")
+        .expect("lane sessions must still exit after arming");
+    assert!(
+        res_arming < end_session,
+        "lane sessions must arm before ending the session"
+    );
 }
 
 #[test]

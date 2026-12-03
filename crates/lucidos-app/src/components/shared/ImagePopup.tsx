@@ -1,6 +1,7 @@
 import { useRef, useEffect, useLayoutEffect, useState } from 'preact/hooks';
 import { popupImage, scaledDurationMs } from '../../store/store';
 import { CloseIcon, ChevronLeftIcon, ChevronRightIcon, CopyIcon } from './icons';
+import { ImageLoadFailed, ImageLoadingSkeleton, useImageLoadState } from './ImageFrame';
 import { Overlay } from './Overlay';
 import {
   fingerDistance,
@@ -73,6 +74,53 @@ function step(delta: -1 | 1) {
   if (!s || s.images.length <= 1) return;
   const next = (s.index + delta + s.images.length) % s.images.length;
   popupImage.value = { images: s.images, index: next };
+}
+
+function PopupSlide({
+  src,
+  alt,
+  style,
+  active,
+  onLoad,
+}: {
+  src: string;
+  alt: string;
+  style: string;
+  active: boolean;
+  onLoad?: () => void;
+}) {
+  const loader = useImageLoadState(src);
+  return (
+    <div
+      class="image-popup-slide"
+      data-image-state={loader.frameState}
+      aria-hidden={active ? undefined : 'true'}
+      inert={active ? undefined : true}
+      style={style}
+    >
+      <img
+        ref={loader.imgRef}
+        src={loader.effectiveSrc}
+        alt={alt}
+        draggable={false}
+        onLoad={() => {
+          loader.onLoad();
+          onLoad?.();
+        }}
+        onError={loader.onError}
+      />
+      {loader.showSkeleton && (
+        <div class="image-popup-placeholder">
+          <ImageLoadingSkeleton />
+        </div>
+      )}
+      {loader.state === 'failed' && (
+        <div class="image-popup-placeholder">
+          <ImageLoadFailed onRetry={loader.retry} interactive={active} />
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function ImagePopup() {
@@ -698,23 +746,23 @@ export function ImagePopup() {
         </div>
         <div class="image-popup-strip" ref={stripRef}>
           {state.images.map((imgSrc, i) => (
-            <div
-              class="image-popup-slide"
+            <PopupSlide
               key={imgSrc}
+              src={imgSrc}
+              alt={i === state.index ? 'Full size' : ''}
               style={`left: ${shortestDelta(i, state.index, total) * 100}%;`}
-            >
-              <img
-                src={imgSrc}
-                alt={i === state.index ? 'Full size' : ''}
-                draggable={false}
-                onLoad={() => zoomApiRef.current?.refit()}
-              />
-            </div>
+              active={i === state.index}
+              onLoad={() => zoomApiRef.current?.refit()}
+            />
           ))}
           {total === 2 && (
-            <div class="image-popup-slide" key="mirror" style="left: -100%;">
-              <img src={state.images[1 - state.index]} alt="" draggable={false} />
-            </div>
+            <PopupSlide
+              key="mirror"
+              src={state.images[1 - state.index]}
+              alt=""
+              style="left: -100%;"
+              active={false}
+            />
           )}
         </div>
     </Overlay>

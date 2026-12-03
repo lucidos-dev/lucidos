@@ -23,7 +23,7 @@ pub async fn settle_restored_authority(bus: &EventBus) -> Result<(), BoxError> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(super) struct NormalRestoreSettlement;
+pub(crate) struct NormalRestoreSettlement;
 
 #[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
@@ -86,8 +86,9 @@ pub async fn settle_restored_threads(
                     },
                     meta: EventMeta {
                         channel: Some(
-                            channel
-                                .unwrap_or(crate::engine::thread_events::EventChannel::ClaudeCode),
+                            channel.unwrap_or(
+                                crate::engine::thread_events::EventChannel::CODING_AGENT,
+                            ),
                         ),
                         ..EventMeta::NONE
                     },
@@ -110,7 +111,9 @@ pub async fn settle_restored_threads(
                     reasoning_effort: None,
                 },
                 meta: EventMeta {
-                    channel: crate::engine::thread_events::EventChannel::from_wire(&source),
+                    channel: crate::engine::thread_events::EventChannel::from_thread_source(
+                        &source,
+                    ),
                     ..EventMeta::NONE
                 },
             })

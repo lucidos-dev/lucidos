@@ -242,6 +242,7 @@ route /repositories/:id/file get
 route /repositories/:id/files get
 route /response-styles get
 route /restart post
+route /review/spawn post
 route /sdk-iframe-audio.js get
 route /sdk-iframe.css get
 route /sdk-prefs.js get
@@ -788,5 +789,5 @@ event thread WidgetUnpinned
 event thread WorkDelegated
 event thread WorkingUnderstandingWritten
 event thread WorktreeCleaned
-wire crates/lucidos-app/src/generated/thread-event-wire.ts c7d24d91c4724d88b0dfcce2e8d0478ab574dbc9b4f486ff58cf34b8bc129e30
+wire crates/lucidos-app/src/generated/thread-event-wire.ts 3a4581072fe9d27534c53ad0ffe96a6c889114da6be22867e1489bf8a76e1845
 wire crates/lucidos-app/src/generated/thread-lifecycle.ts ef637d7faf95b4bc084df19c2cd5066de49bf33a870522fba97fd3ba41548bba

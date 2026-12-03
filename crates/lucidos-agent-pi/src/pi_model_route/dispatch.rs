@@ -17,16 +17,17 @@ use super::{
 };
 use crate::core::{prefs, AuthType, CredentialStore};
 use crate::llm::anthropic_wire::ANTHROPIC_OAUTH_BETA;
-use crate::llm::coding_agent_models::pi_model_options;
 use crate::llm::github_copilot::{copilot_headers, copilot_request_headers};
 use crate::llm::model_registry::{self, ModelRegistry, ProviderKind, RouteEntry};
 use crate::llm::provider_factory::{CopilotSessionAccess, GatewayOrigin};
 use crate::llm::vertex_defaults as llm_vertex;
 use crate::llm::{
-    lucidos_user_agent, resolve_anthropic_auth, resolve_bearer_key, resolve_openai_api_key,
-    AnthropicAuth, ANTHROPIC_API_BASE_URL, OPENAI_API_KEY_ENV, OPENAI_DEFAULT_BASE_URL,
-    OPENCODE_FREE_BASE_URL, OPENROUTER_API_KEY_ENV, OPENROUTER_BASE_URL, XAI_BASE_URL,
+    log_retry, lucidos_user_agent, resolve_anthropic_auth, resolve_bearer_key,
+    resolve_openai_api_key, retry_delay, AnthropicAuth, ANTHROPIC_API_BASE_URL, MAX_RETRIES,
+    OPENAI_API_KEY_ENV, OPENAI_DEFAULT_BASE_URL, OPENCODE_FREE_BASE_URL, OPENROUTER_API_KEY_ENV,
+    OPENROUTER_BASE_URL, XAI_BASE_URL,
 };
+use crate::models::pi_model_options;
 use crate::pi_session_keys::PiWireFamily;
 
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -212,6 +213,36 @@ fn with_query(url: String, query: Option<&str>) -> String {
     }
 }
 
+/// Retry connection failures before any request bytes reach the provider.
+pub(super) async fn send_upstream(
+    provider: ProviderKind,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, Refusal> {
+    for attempt in 1..=MAX_RETRIES {
+        let Some(attempt_request) = request.try_clone() else {
+            break;
+        };
+        match attempt_request.send().await {
+            Err(error) if error.is_connect() => {}
+            Err(error) => return Err(send_error(provider, error)),
+            Ok(response) => return Ok(response),
+        }
+        let delay = retry_delay(attempt, 1);
+        log_retry(
+            provider.label(),
+            "upstream connection failed",
+            attempt,
+            delay,
+        );
+        tokio::time::sleep(delay).await;
+    }
+
+    request
+        .send()
+        .await
+        .map_err(|error| send_error(provider, error))
+}
+
 fn send_error(provider: ProviderKind, e: reqwest::Error) -> Refusal {
     let label = provider.label();
     crate::log_legacy!("[Pi] the model route could not reach {}: {}", label, e);
@@ -307,11 +338,11 @@ pub(super) async fn forward_copilot(
         for (name, value) in &dynamic_headers {
             builder = builder.header(*name, *value);
         }
-        let upstream = builder
-            .body(prepared.body.clone())
-            .send()
-            .await
-            .map_err(|e| send_error(ProviderKind::GitHubCopilot, e))?;
+        let upstream = send_upstream(
+            ProviderKind::GitHubCopilot,
+            builder.body(prepared.body.clone()),
+        )
+        .await?;
         if upstream.status() == StatusCode::UNAUTHORIZED && !refreshed {
             refreshed = true;
             cache.invalidate().await;
@@ -385,11 +416,8 @@ async fn forward_claude_gateway(
             .header(header::USER_AGENT, lucidos_user_agent())
             .header(header::CONTENT_TYPE, "application/json");
         let builder = apply_anthropic_passthrough_headers(builder, incoming_headers, None);
-        let upstream = builder
-            .body(body.clone())
-            .send()
-            .await
-            .map_err(|e| send_error(ProviderKind::ClaudeGateway, e))?;
+        let upstream =
+            send_upstream(ProviderKind::ClaudeGateway, builder.body(body.clone())).await?;
         if upstream.status() == StatusCode::UNAUTHORIZED && !refreshed {
             refreshed = true;
             if access.renew_rejected(&token).await.is_ok() {
@@ -437,14 +465,15 @@ async fn forward_chatgpt_plan(
                 format!("ChatGPT sign-in is unavailable: {e}"),
             )
         })?;
-        let upstream = UPSTREAM
-            .post(&url)
-            .bearer_auth(&token)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body.clone())
-            .send()
-            .await
-            .map_err(|e| send_error(ProviderKind::ChatGptPlan, e))?;
+        let upstream = send_upstream(
+            ProviderKind::ChatGptPlan,
+            UPSTREAM
+                .post(&url)
+                .bearer_auth(&token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.clone()),
+        )
+        .await?;
         if upstream.status() == StatusCode::UNAUTHORIZED && !refreshed {
             refreshed = true;
             if access.tokens.after_rejection(&token).await.is_ok() {
@@ -515,11 +544,7 @@ async fn dispatch_call(
                 &headers,
                 extra_beta,
             );
-            builder
-                .body(prepared.body)
-                .send()
-                .await
-                .map_err(|e| send_error(ProviderKind::Anthropic, e))?
+            send_upstream(ProviderKind::Anthropic, builder.body(prepared.body)).await?
         }
         ProviderKind::ClaudeGateway => {
             forward_claude_gateway(&state, &headers, prepared.body, query.as_deref()).await?
@@ -529,7 +554,7 @@ async fn dispatch_call(
             let (key, _) = resolve_openai_api_key(
                 cred,
                 std::env::var(OPENAI_API_KEY_ENV).ok(),
-                crate::llm::provider_credentials::codex_detect::load(),
+                crate::llm::provider_credentials::openai_cli_auth::load(),
             )
             .ok_or_else(|| {
                 refusal(
@@ -545,14 +570,15 @@ async fn dispatch_call(
                 format!("{}/{suffix}", OPENAI_DEFAULT_BASE_URL.trim_end_matches('/')),
                 query.as_deref(),
             );
-            UPSTREAM
-                .post(&url)
-                .bearer_auth(key)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(prepared.body)
-                .send()
-                .await
-                .map_err(|e| send_error(ProviderKind::OpenAi, e))?
+            send_upstream(
+                ProviderKind::OpenAi,
+                UPSTREAM
+                    .post(&url)
+                    .bearer_auth(key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(prepared.body),
+            )
+            .await?
         }
         ProviderKind::ChatGptPlan => {
             forward_chatgpt_plan(&state, prepared.body, query.as_deref()).await?
@@ -573,14 +599,15 @@ async fn dispatch_call(
                 ),
                 query.as_deref(),
             );
-            UPSTREAM
-                .post(&url)
-                .bearer_auth(key)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(prepared.body)
-                .send()
-                .await
-                .map_err(|e| send_error(ProviderKind::OpenRouter, e))?
+            send_upstream(
+                ProviderKind::OpenRouter,
+                UPSTREAM
+                    .post(&url)
+                    .bearer_auth(key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(prepared.body),
+            )
+            .await?
         }
         ProviderKind::XAi => {
             let cred = credential_pair(&state.pool, "xai").await?;
@@ -595,14 +622,15 @@ async fn dispatch_call(
                 format!("{}/chat/completions", XAI_BASE_URL.trim_end_matches('/')),
                 query.as_deref(),
             );
-            UPSTREAM
-                .post(&url)
-                .bearer_auth(key)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(prepared.body)
-                .send()
-                .await
-                .map_err(|e| send_error(ProviderKind::XAi, e))?
+            send_upstream(
+                ProviderKind::XAi,
+                UPSTREAM
+                    .post(&url)
+                    .bearer_auth(key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(prepared.body),
+            )
+            .await?
         }
         ProviderKind::Local => {
             let base = prefs::LOCAL_BASE_URL.read(&state.pool).await;
@@ -618,11 +646,7 @@ async fn dispatch_call(
                     builder = builder.bearer_auth(secret);
                 }
             }
-            builder
-                .body(prepared.body)
-                .send()
-                .await
-                .map_err(|e| send_error(ProviderKind::Local, e))?
+            send_upstream(ProviderKind::Local, builder.body(prepared.body)).await?
         }
         ProviderKind::OpenCodeFree => {
             let url = with_query(
@@ -632,13 +656,14 @@ async fn dispatch_call(
                 ),
                 query.as_deref(),
             );
-            UPSTREAM
-                .post(&url)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(prepared.body)
-                .send()
-                .await
-                .map_err(|e| send_error(ProviderKind::OpenCodeFree, e))?
+            send_upstream(
+                ProviderKind::OpenCodeFree,
+                UPSTREAM
+                    .post(&url)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(prepared.body),
+            )
+            .await?
         }
         ProviderKind::Vertex => {
             if family != PiWireFamily::Anthropic {

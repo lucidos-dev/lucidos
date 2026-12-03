@@ -1,18 +1,15 @@
-//! Coding-agent sign-in as a terminal suggestion (ADR 0820): the CLI's own
-//! login command, for the user to run in the thread terminal.
+//! Coding-agent sign-in as a terminal suggestion (ADR 0820): shared helpers for
+//! building CLI login commands for the user to run in the thread terminal.
 
-use super::CodingAgent;
-use crate::engine::thread_events::AgentSignInTarget;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
 
 /// Why a sign-in suggestion is posted. The label tells the user (ADR 0823).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignInReason {
     /// The agent called a tool on the server.
     ToolCall,
-    /// The status report marks the server signed out. Codex only: it hides
-    /// such a server's tools, so no tool call can happen.
+    /// The status report marks the server signed out. Used by backends that
+    /// hide a signed-out server's tools, so no tool call can happen.
     Reported,
     /// The user asked, with `/mcp` or `/login`, or a turn failed on login.
     Requested,
@@ -24,45 +21,26 @@ pub struct SignInSuggestion {
     pub label: String,
 }
 
-/// The suggestion for `target`, or `None` when the agent has no such sign-in
-/// or the server name could not be typed as one argument. A `gateway` model
-/// login opens Claude Code itself, where `/login` reviews the gateway.
-pub fn suggestion(
-    agent: CodingAgent,
-    target: &AgentSignInTarget,
+/// Build an MCP OAuth login suggestion for a CLI that supports
+/// `<binary> mcp login <name> --no-browser`.
+pub fn mcp_login_suggestion(
+    binary: &OsStr,
+    name: &str,
     reason: SignInReason,
-    gateway: bool,
-    binary_override: Option<&str>,
 ) -> Option<SignInSuggestion> {
-    let binary = agent_binary(agent, binary_override)?.into_string().ok()?;
-    let binary = shell_quote(&binary);
-    match (agent, target) {
-        (CodingAgent::ClaudeCode | CodingAgent::Codex, AgentSignInTarget::McpServer { name })
-            if valid_server_name(name) =>
-        {
-            Some(SignInSuggestion {
-                command: format!("{binary} mcp login {} --no-browser", shell_quote(name)),
-                label: mcp_label(name, reason),
-            })
-        }
-        (CodingAgent::ClaudeCode, AgentSignInTarget::ModelLogin) if gateway => {
-            Some(SignInSuggestion {
-                command: binary,
-                label: "Open Claude Code, then run /login to review and trust the gateway"
-                    .to_string(),
-            })
-        }
-        (CodingAgent::ClaudeCode, AgentSignInTarget::ModelLogin) => Some(SignInSuggestion {
-            command: format!("env BROWSER=false {binary} auth login"),
-            label: "Sign in to Claude Code".to_string(),
-        }),
-        _ => None,
+    if !valid_server_name(name) {
+        return None;
     }
+    let binary = shell_quote(binary.to_str()?);
+    Some(SignInSuggestion {
+        command: format!("{binary} mcp login {} --no-browser", shell_quote(name)),
+        label: mcp_label(name, reason),
+    })
 }
 
 /// A name too long for a suggestion label leaves it out: the command still
 /// names the server.
-fn mcp_label(name: &str, reason: SignInReason) -> String {
+pub fn mcp_label(name: &str, reason: SignInReason) -> String {
     let (named, unnamed) = match reason {
         SignInReason::ToolCall => (
             format!("A tool call needs the {name} MCP server. Sign in to it"),
@@ -80,9 +58,9 @@ fn mcp_label(name: &str, reason: SignInReason) -> String {
     }
 }
 
-/// Whether `tool` is a call on the MCP server `server`. Both CLIs name an MCP
-/// tool `mcp__<server>__<tool>`; Claude Code first turns every character
-/// outside `[A-Za-z0-9_-]` into `_`, so both names go through that.
+/// Whether `tool` is a call on the MCP server `server`. MCP-capable CLIs name
+/// an MCP tool `mcp__<server>__<tool>` and may fold every character outside
+/// `[A-Za-z0-9_-]` into `_`, so both names go through that normalisation.
 pub fn calls_mcp_server(tool: &str, server: &str) -> bool {
     let normalise = |name: &str| -> String {
         name.chars()
@@ -103,23 +81,12 @@ pub fn calls_mcp_server(tool: &str, server: &str) -> bool {
     rest.len() > prefix.len() && rest.starts_with(&prefix)
 }
 
-/// The CLI the agent spawn runs, by absolute path when one is installed.
-fn agent_binary(agent: CodingAgent, binary_override: Option<&str>) -> Option<OsString> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let override_path = binary_override.map(Path::new);
-    Some(match agent {
-        CodingAgent::ClaudeCode => super::resolve_claude_binary(home.as_deref(), override_path),
-        CodingAgent::Codex => super::resolve_codex_binary(home.as_deref(), override_path),
-        CodingAgent::Pi => return None,
-    })
-}
-
-fn valid_server_name(name: &str) -> bool {
+pub fn valid_server_name(name: &str) -> bool {
     !name.trim().is_empty() && !name.starts_with('-') && !name.chars().any(char::is_control)
 }
 
 /// One POSIX shell word. Single quotes also read literally in fish.
-fn shell_quote(word: &str) -> String {
+pub fn shell_quote(word: &str) -> String {
     let bare = !word.is_empty()
         && word
             .bytes()
@@ -135,173 +102,82 @@ fn shell_quote(word: &str) -> String {
 mod tests {
     use super::*;
 
-    fn mcp(name: &str) -> AgentSignInTarget {
-        AgentSignInTarget::McpServer { name: name.into() }
+    #[test]
+    fn mcp_login_suggestion_builds_the_no_browser_command() {
+        let suggestion = mcp_login_suggestion(
+            OsStr::new("/opt/bin/agent"),
+            "atlassian",
+            SignInReason::Requested,
+        )
+        .expect("mcp login");
+        assert_eq!(
+            suggestion.command,
+            "/opt/bin/agent mcp login atlassian --no-browser"
+        );
+        assert_eq!(suggestion.label, "Sign in to the atlassian MCP server");
     }
 
     #[test]
-    fn an_mcp_sign_in_runs_the_resolved_cli_with_no_browser() {
-        for agent in [CodingAgent::ClaudeCode, CodingAgent::Codex] {
-            let suggestion = suggestion(
-                agent,
-                &mcp("example server"),
-                SignInReason::Requested,
-                false,
-                Some("/opt/agent cli/bin"),
-            )
-            .unwrap();
+    fn tool_call_reason_explains_why_the_suggestion_appeared() {
+        let suggestion = mcp_login_suggestion(
+            OsStr::new("/opt/bin/agent"),
+            "atlassian",
+            SignInReason::ToolCall,
+        )
+        .expect("mcp login");
+        assert_eq!(
+            suggestion.label,
+            "A tool call needs the atlassian MCP server. Sign in to it"
+        );
+    }
+
+    #[test]
+    fn a_long_server_name_keeps_the_label_within_the_suggestion_limit() {
+        let long = "a".repeat(200);
+        let suggestion =
+            mcp_login_suggestion(OsStr::new("/opt/bin/agent"), &long, SignInReason::ToolCall)
+                .expect("mcp login");
+        assert!(
+            suggestion.label.chars().count()
+                <= crate::engine::terminal::suggestion::MAX_LABEL_CHARS
+        );
+        assert!(suggestion.command.contains(&long));
+    }
+
+    #[test]
+    fn a_flag_like_or_control_server_name_is_refused() {
+        for bad in ["", "   ", "-x", "--help", "a\nb", "a\0b"] {
             assert_eq!(
-                suggestion.command,
-                "'/opt/agent cli/bin' mcp login 'example server' --no-browser"
-            );
-            assert_eq!(suggestion.label, "Sign in to the example server MCP server");
-        }
-    }
-
-    #[test]
-    fn a_long_server_name_still_yields_a_valid_label() {
-        let name = "s".repeat(200);
-        let built = suggestion(
-            CodingAgent::ClaudeCode,
-            &mcp(&name),
-            SignInReason::Requested,
-            false,
-            None,
-        )
-        .unwrap();
-        assert!(crate::engine::terminal::suggestion::validate_label(&built.label).is_ok());
-        assert!(built.command.contains(&name));
-    }
-
-    #[test]
-    fn a_model_login_keeps_the_browser_closed() {
-        let login = suggestion(
-            CodingAgent::ClaudeCode,
-            &AgentSignInTarget::ModelLogin,
-            SignInReason::Requested,
-            false,
-            Some("/home/user/.local/bin/claude"),
-        )
-        .unwrap();
-        assert_eq!(
-            login.command,
-            "env BROWSER=false /home/user/.local/bin/claude auth login"
-        );
-        let gateway = suggestion(
-            CodingAgent::ClaudeCode,
-            &AgentSignInTarget::ModelLogin,
-            SignInReason::Requested,
-            true,
-            Some("/home/user/.local/bin/claude"),
-        )
-        .unwrap();
-        assert_eq!(gateway.command, "/home/user/.local/bin/claude");
-        assert!(suggestion(
-            CodingAgent::Codex,
-            &AgentSignInTarget::ModelLogin,
-            SignInReason::Requested,
-            false,
-            None
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn a_server_name_stays_one_inert_argument() {
-        let quoted = suggestion(
-            CodingAgent::ClaudeCode,
-            &mcp("it's $(x)"),
-            SignInReason::Requested,
-            false,
-            Some("/bin/claude"),
-        )
-        .unwrap();
-        assert_eq!(
-            quoted.command,
-            r"/bin/claude mcp login 'it'\''s $(x)' --no-browser"
-        );
-        for refused in ["", "  ", "--help", "a\nb"] {
-            assert!(
-                suggestion(
-                    CodingAgent::ClaudeCode,
-                    &mcp(refused),
-                    SignInReason::Requested,
-                    false,
-                    None
-                )
-                .is_none(),
-                "{refused:?}"
+                mcp_login_suggestion(OsStr::new("/opt/bin/agent"), bad, SignInReason::Requested),
+                None,
+                "{bad:?}"
             );
         }
     }
 
     #[test]
-    fn a_tool_call_label_says_why() {
-        let built = suggestion(
-            CodingAgent::ClaudeCode,
-            &mcp("example"),
-            SignInReason::ToolCall,
-            false,
-            Some("/bin/claude"),
+    fn shell_quoting_handles_spaces_and_single_quotes() {
+        let suggestion = mcp_login_suggestion(
+            OsStr::new("/opt/my tools/agent"),
+            "team's jira",
+            SignInReason::Requested,
         )
-        .unwrap();
-        assert_eq!(built.command, "/bin/claude mcp login example --no-browser");
+        .expect("mcp login");
         assert_eq!(
-            built.label,
-            "A tool call needs the example MCP server. Sign in to it"
+            suggestion.command,
+            r"'/opt/my tools/agent' mcp login 'team'\''s jira' --no-browser"
         );
-        let long = suggestion(
-            CodingAgent::Codex,
-            &mcp(&"s".repeat(200)),
-            SignInReason::ToolCall,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            long.label,
-            "A tool call needs this MCP server. Sign in to it"
-        );
-        assert!(crate::engine::terminal::suggestion::validate_label(&long.label).is_ok());
     }
 
     #[test]
-    fn a_tool_matches_its_server_by_the_cli_prefix() {
-        assert!(calls_mcp_server("mcp__calendar__list_events", "calendar"));
-        assert!(calls_mcp_server(
-            "mcp__vend-mcp-gateway__authenticate",
-            "vend-mcp-gateway"
+    fn calls_mcp_server_matches_normalised_prefixes_only() {
+        assert!(calls_mcp_server("mcp__atlassian__search", "atlassian"));
+        assert!(calls_mcp_server("mcp__my_jira__search", "my.jira"));
+        assert!(!calls_mcp_server("mcp__atlassian__", "atlassian"));
+        assert!(!calls_mcp_server(
+            "mcp__atlassian_extra__search",
+            "atlassian"
         ));
-        assert!(calls_mcp_server("mcp__my_server__search", "my server"));
-        assert!(calls_mcp_server("mcp__caf___search", "café"));
-        for (tool, server) in [
-            ("mcp__calendar__list", "cal"),
-            ("mcp__calendar_two__list", "calendar"),
-            ("mcp__calendar__", "calendar"),
-            ("Bash", "calendar"),
-            ("calendar__list", "calendar"),
-        ] {
-            assert!(!calls_mcp_server(tool, server), "{tool} on {server}");
-        }
-    }
-
-    #[test]
-    fn a_suggestion_passes_terminal_validation() {
-        let suggestion = suggestion(
-            CodingAgent::ClaudeCode,
-            &mcp("example"),
-            SignInReason::Requested,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            crate::engine::terminal::suggestion::validate(&suggestion.command),
-            Ok(())
-        );
-        assert_eq!(
-            crate::engine::terminal::suggestion::validate_label(&suggestion.label),
-            Ok(())
-        );
+        assert!(!calls_mcp_server("Bash", "atlassian"));
     }
 }

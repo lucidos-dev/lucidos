@@ -41,12 +41,21 @@ export function patchComposeSelection(
   threadId: string | null | undefined,
   patch: ComposeSelectionOverride,
 ): void {
+  const prev = getComposeSelectionOverride(threadId);
+  const switchingAgent = patch.codingAgent !== undefined
+    && patch.codingAgent !== resolveCodingAgent(threadId);
+  const effectivePatch: ComposeSelectionOverride = switchingAgent
+    ? {
+        ...(patch.ccModel === undefined && prev.ccModel != null ? { ccModel: null } : {}),
+        ...(patch.ccReasoningEffort === undefined && prev.ccReasoningEffort != null ? { ccReasoningEffort: null } : {}),
+        ...patch,
+      }
+    : patch;
   if (!threadId) {
-    pendingComposeSelection.value = { ...pendingComposeSelection.value, ...patch };
+    pendingComposeSelection.value = { ...pendingComposeSelection.value, ...effectivePatch };
     return;
   }
-  const prev = composeSelections.value.get(threadId) ?? EMPTY_OVERRIDE;
-  const next: ComposeSelectionOverride = { ...prev, ...patch };
+  const next: ComposeSelectionOverride = { ...prev, ...effectivePatch };
   const map = new Map(composeSelections.value);
   map.set(threadId, next);
   composeSelections.value = map;

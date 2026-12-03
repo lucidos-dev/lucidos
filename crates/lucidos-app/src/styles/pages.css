@@ -993,8 +993,23 @@
 }
 
 .plugin-detail-shot {
+    position: relative;
     padding: 0;
     cursor: zoom-in;
+}
+
+.plugin-detail-shot[data-image-state="loading"],
+.plugin-detail-shot[data-image-state="failed"] {
+    aspect-ratio: 16 / 10;
+    min-width: 14rem;
+}
+
+.plugin-detail-shot[data-image-state="loading"] img {
+    opacity: 0;
+}
+
+.plugin-detail-shot-failed {
+    cursor: default;
 }
 
 .plugin-detail-shot img {

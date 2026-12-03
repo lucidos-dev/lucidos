@@ -45,7 +45,9 @@ pub mod scheduler;
 pub mod test_support {
     #[cfg(test)]
     pub use crate::engine_test_support::boot_mock_engine;
-    pub use crate::engine_test_support::{boot_mock_engine_with_host, Fixed384Embedder};
+    pub use crate::engine_test_support::{
+        boot_mock_engine_with_host, test_coding_agent_registry, Fixed384Embedder,
+    };
     pub use lucidos_core::test_support::*;
 
     #[cfg(test)]

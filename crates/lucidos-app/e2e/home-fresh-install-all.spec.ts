@@ -1,5 +1,5 @@
 import { test, expect, Locator, Page } from './fixtures';
-import { assertHealthy, assertUserMessagesVisible, gotoWithRetry, isMobileViewport, waitForWorkspaceReady } from './helpers';
+import { assertHealthy, assertUserMessagesVisible, gotoWithRetry, isMobileViewport, newThread, reloadInSameWindow, waitForWorkspaceReady } from './helpers';
 import { clearAllThreads, ensureHomeThread, psql, resetWelcomePreference } from './db-helpers';
 
 test.describe('A fresh install starts in Home', () => {
@@ -49,5 +49,23 @@ test.describe('A fresh install starts in Home', () => {
       ), { timeout: 10_000 })
       .toBe('1');
     expect(psql('SELECT count(*) FROM thread_summaries WHERE NOT is_home')).toBe('0');
+  });
+
+  test('reloading in the composer stays in the composer', async ({ page }) => {
+    await gotoWithRetry(page, '/');
+    await waitForWorkspaceReady(page);
+    await expect
+      .poll(() => page.evaluate(() => localStorage.getItem('lucidos-focused-thread')), { timeout: 10_000 })
+      .toBe(home);
+
+    await newThread(page);
+    await expect(page.locator('.home-welcome-title .thread-title-menu:visible')).toHaveCount(0);
+
+    await reloadInSameWindow(page);
+    await waitForWorkspaceReady(page);
+
+    expect(await page.evaluate(() => localStorage.getItem('lucidos-focused-thread'))).toBeNull();
+    await expect(page.locator('.home-welcome-title .thread-title-menu:visible')).toHaveCount(0);
+    await expect(page.locator('.thread-pane.compose-empty:visible')).toHaveCount(1);
   });
 });

@@ -221,7 +221,15 @@ fn task(id: &str) -> RunningTaskHandle {
 #[test]
 fn an_unwatched_task_is_armed() {
     let running = [task("build")];
-    match plan_wait(&running, &[], &[], Some(0), owner(), OwnerTurn::Ended) {
+    match plan_wait(
+        &running,
+        &[],
+        &[],
+        Some(0),
+        owner(),
+        OwnerTurn::Ended,
+        false,
+    ) {
         ArmingPlan::Arm(Uncovered { running: tasks, .. }) => assert_eq!(tasks.len(), 1),
         other => panic!("expected Arm, got {other:?}"),
     }
@@ -235,7 +243,15 @@ fn a_task_the_model_is_already_watching_is_not_armed_again() {
         Some(json!({"task_id": "build"})),
     )])];
     assert_eq!(
-        plan_wait(&running, &[], &live, Some(0), owner(), OwnerTurn::Ended),
+        plan_wait(
+            &running,
+            &[],
+            &live,
+            Some(0),
+            owner(),
+            OwnerTurn::Ended,
+            false
+        ),
         ArmingPlan::NothingUncovered
     );
 }
@@ -247,7 +263,15 @@ fn only_the_uncovered_tasks_are_armed() {
         "BackgroundBashCompleted",
         Some(json!({"task_id": "watched"})),
     )])];
-    match plan_wait(&running, &[], &live, Some(0), owner(), OwnerTurn::Ended) {
+    match plan_wait(
+        &running,
+        &[],
+        &live,
+        Some(0),
+        owner(),
+        OwnerTurn::Ended,
+        false,
+    ) {
         ArmingPlan::Arm(Uncovered { running: tasks, .. }) => {
             assert_eq!(tasks.len(), 1);
             assert_eq!(tasks[0].task_id, "unwatched");
@@ -259,7 +283,15 @@ fn only_the_uncovered_tasks_are_armed() {
 #[test]
 fn several_uncovered_tasks_go_into_one_wait() {
     let running = [task("a"), task("b"), task("c")];
-    match plan_wait(&running, &[], &[], Some(0), owner(), OwnerTurn::Ended) {
+    match plan_wait(
+        &running,
+        &[],
+        &[],
+        Some(0),
+        owner(),
+        OwnerTurn::Ended,
+        false,
+    ) {
         ArmingPlan::Arm(Uncovered { running: tasks, .. }) => assert_eq!(tasks.len(), 3),
         other => panic!("expected Arm, got {other:?}"),
     }
@@ -271,7 +303,15 @@ fn the_live_wait_cap_refuses_and_says_why() {
     let live: Vec<super::super::LiveWait> = (0..MAX_LIVE_WAITS_PER_THREAD)
         .map(|_| wait_over(vec![sub("ChangeProposed", None)]))
         .collect();
-    match plan_wait(&running, &[], &live, Some(0), owner(), OwnerTurn::Ended) {
+    match plan_wait(
+        &running,
+        &[],
+        &live,
+        Some(0),
+        owner(),
+        OwnerTurn::Ended,
+        false,
+    ) {
         ArmingPlan::Refused(why) => assert!(why.contains("live subscriptions"), "{why}"),
         other => panic!("expected Refused, got {other:?}"),
     }
@@ -288,6 +328,7 @@ fn the_recent_subscription_cap_refuses_at_the_same_limit_the_model_gets() {
             Some(super::super::MAX_RECENT_SUBSCRIPTIONS),
             owner(),
             OwnerTurn::Ended,
+            false,
         ),
         ArmingPlan::Refused(_)
     ));
@@ -299,6 +340,7 @@ fn the_recent_subscription_cap_refuses_at_the_same_limit_the_model_gets() {
             Some(super::super::MAX_RECENT_SUBSCRIPTIONS - 1),
             owner(),
             OwnerTurn::Ended,
+            false,
         ),
         ArmingPlan::Arm(_)
     ));
@@ -307,7 +349,7 @@ fn the_recent_subscription_cap_refuses_at_the_same_limit_the_model_gets() {
 #[test]
 fn an_unreadable_subscription_count_refuses_rather_than_assuming_zero() {
     let running = [task("build")];
-    match plan_wait(&running, &[], &[], None, owner(), OwnerTurn::Ended) {
+    match plan_wait(&running, &[], &[], None, owner(), OwnerTurn::Ended, false) {
         ArmingPlan::Refused(why) => assert!(why.contains("could not be read"), "{why}"),
         other => panic!("an unknown count must refuse, got {other:?}"),
     }
@@ -318,27 +360,15 @@ fn a_task_being_stopped_is_never_armed_for() {
     let mut stopping = task("lint");
     stopping.stop_requested = true;
     let running = [stopping, task("e2e")];
-    match plan_wait(&running, &[], &[], Some(0), owner(), OwnerTurn::Ended) {
-        ArmingPlan::Arm(Uncovered { running: tasks, .. }) => {
-            assert_eq!(
-                tasks.iter().map(|h| h.task_id.as_str()).collect::<Vec<_>>(),
-                ["e2e"]
-            )
-        }
-        other => panic!("expected Arm, got {other:?}"),
-    }
-    assert_eq!(
-        plan_wait(&running[..1], &[], &[], Some(0), owner(), OwnerTurn::Ended),
-        ArmingPlan::NothingUncovered
-    );
-}
-
-#[test]
-fn a_polled_task_is_not_armed_for_while_its_owners_turn_runs() {
-    let mut polled = task("suite");
-    polled.polled = true;
-    let running = [polled, task("e2e")];
-    match plan_wait(&running, &[], &[], Some(0), owner(), OwnerTurn::Running) {
+    match plan_wait(
+        &running,
+        &[],
+        &[],
+        Some(0),
+        owner(),
+        OwnerTurn::Ended,
+        false,
+    ) {
         ArmingPlan::Arm(Uncovered { running: tasks, .. }) => {
             assert_eq!(
                 tasks.iter().map(|h| h.task_id.as_str()).collect::<Vec<_>>(),
@@ -354,7 +384,44 @@ fn a_polled_task_is_not_armed_for_while_its_owners_turn_runs() {
             &[],
             Some(0),
             owner(),
-            OwnerTurn::Running
+            OwnerTurn::Ended,
+            false
+        ),
+        ArmingPlan::NothingUncovered
+    );
+}
+
+#[test]
+fn a_polled_task_is_not_armed_for_while_its_owners_turn_runs() {
+    let mut polled = task("suite");
+    polled.polled = true;
+    let running = [polled, task("e2e")];
+    match plan_wait(
+        &running,
+        &[],
+        &[],
+        Some(0),
+        owner(),
+        OwnerTurn::Running,
+        false,
+    ) {
+        ArmingPlan::Arm(Uncovered { running: tasks, .. }) => {
+            assert_eq!(
+                tasks.iter().map(|h| h.task_id.as_str()).collect::<Vec<_>>(),
+                ["e2e"]
+            )
+        }
+        other => panic!("expected Arm, got {other:?}"),
+    }
+    assert_eq!(
+        plan_wait(
+            &running[..1],
+            &[],
+            &[],
+            Some(0),
+            owner(),
+            OwnerTurn::Running,
+            false,
         ),
         ArmingPlan::NothingUncovered
     );
@@ -365,7 +432,15 @@ fn a_polled_task_is_armed_for_once_its_owners_turn_ends() {
     let mut polled = task("harden gates");
     polled.polled = true;
     let running = [polled, task("e2e")];
-    match plan_wait(&running, &[], &[], Some(0), owner(), OwnerTurn::Ended) {
+    match plan_wait(
+        &running,
+        &[],
+        &[],
+        Some(0),
+        owner(),
+        OwnerTurn::Ended,
+        false,
+    ) {
         ArmingPlan::Arm(Uncovered { running: tasks, .. }) => {
             assert_eq!(
                 tasks.iter().map(|h| h.task_id.as_str()).collect::<Vec<_>>(),
@@ -377,12 +452,64 @@ fn a_polled_task_is_armed_for_once_its_owners_turn_ends() {
 }
 
 #[test]
+fn a_polled_task_is_deferred_while_waking_children_run() {
+    let mut polled = task("early suites");
+    polled.polled = true;
+    let unread = [unread_result("finished early suites")];
+    // Polled running tasks and unread polled results do not arm while waking
+    // sub-threads (such as review batches) will already re-open the parent.
+    assert_eq!(
+        plan_wait(
+            std::slice::from_ref(&polled),
+            &unread,
+            &[],
+            Some(0),
+            owner(),
+            OwnerTurn::Ended,
+            true,
+        ),
+        ArmingPlan::NothingUncovered
+    );
+    // Explicitly watched (non-polled) tasks still arm as usual.
+    let running = [polled, task("watched")];
+    match plan_wait(
+        &running,
+        &unread,
+        &[],
+        Some(0),
+        owner(),
+        OwnerTurn::Ended,
+        true,
+    ) {
+        ArmingPlan::Arm(Uncovered {
+            running: tasks,
+            unread: unread_armed,
+        }) => {
+            assert_eq!(
+                tasks.iter().map(|h| h.task_id.as_str()).collect::<Vec<_>>(),
+                ["watched"]
+            );
+            assert!(unread_armed.is_empty());
+        }
+        other => panic!("expected Arm for watched task, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_polled_task_being_stopped_is_not_armed_for_at_turn_end() {
     let mut stopping = task("suite");
     stopping.polled = true;
     stopping.stop_requested = true;
     assert_eq!(
-        plan_wait(&[stopping], &[], &[], Some(0), owner(), OwnerTurn::Ended),
+        plan_wait(
+            &[stopping],
+            &[],
+            &[],
+            Some(0),
+            owner(),
+            OwnerTurn::Ended,
+            false
+        ),
         ArmingPlan::NothingUncovered
     );
 }
@@ -398,12 +525,23 @@ fn unread_result(id: &str) -> UnreadResult {
 #[test]
 fn an_unread_result_is_armed_for_once_its_owners_turn_ends() {
     let unread = [unread_result("gates")];
-    match plan_wait(&[], &unread, &[], Some(0), owner(), OwnerTurn::Ended) {
-        ArmingPlan::Arm(uncovered) => {
-            assert!(uncovered.running.is_empty());
-            assert_eq!(uncovered.task_ids(), ["gates"]);
+    match plan_wait(&[], &unread, &[], Some(0), owner(), OwnerTurn::Ended, false) {
+        ArmingPlan::Arm(Uncovered {
+            running,
+            unread: tasks,
+        }) => {
+            assert!(running.is_empty());
             assert_eq!(
-                armed_reason(&uncovered.labels()),
+                tasks.iter().map(|r| r.task_id.as_str()).collect::<Vec<_>>(),
+                ["gates"]
+            );
+            assert_eq!(
+                armed_reason(
+                    &tasks
+                        .iter()
+                        .map(|r| task_label(r.description.as_deref(), &r.command))
+                        .collect::<Vec<_>>()
+                ),
                 "the harden gates to finish"
             );
         }
@@ -415,7 +553,15 @@ fn an_unread_result_is_armed_for_once_its_owners_turn_ends() {
 fn an_unread_result_is_not_armed_for_while_its_owners_turn_runs() {
     let unread = [unread_result("gates")];
     assert_eq!(
-        plan_wait(&[], &unread, &[], Some(0), owner(), OwnerTurn::Running),
+        plan_wait(
+            &[],
+            &unread,
+            &[],
+            Some(0),
+            owner(),
+            OwnerTurn::Running,
+            false
+        ),
         ArmingPlan::NothingUncovered
     );
 }
@@ -428,12 +574,28 @@ fn only_a_live_engine_wait_covers_an_unread_result() {
         vec![completed("gates")],
     )];
     assert_eq!(
-        plan_wait(&[], &unread, &engine, Some(0), owner(), OwnerTurn::Ended),
+        plan_wait(
+            &[],
+            &unread,
+            &engine,
+            Some(0),
+            owner(),
+            OwnerTurn::Ended,
+            false
+        ),
         ArmingPlan::NothingUncovered
     );
     let model = [wait_armed_by("toolu_x", vec![completed("gates")])];
     assert!(matches!(
-        plan_wait(&[], &unread, &model, Some(0), owner(), OwnerTurn::Ended),
+        plan_wait(
+            &[],
+            &unread,
+            &model,
+            Some(0),
+            owner(),
+            OwnerTurn::Ended,
+            false
+        ),
         ArmingPlan::Arm(_)
     ));
 }
@@ -449,6 +611,7 @@ fn an_unread_result_is_refused_at_the_recent_subscription_cap() {
             Some(super::super::MAX_RECENT_SUBSCRIPTIONS),
             owner(),
             OwnerTurn::Ended,
+            false,
         ),
         ArmingPlan::Refused(_)
     ));

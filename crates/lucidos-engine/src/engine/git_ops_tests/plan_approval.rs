@@ -187,6 +187,7 @@ async fn session_of_kind(
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -239,7 +240,7 @@ impl Owned {
                     hook_input: None,
                 },
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CodingAgent),
                     ..EventMeta::NONE
                 },
             })
@@ -259,7 +260,7 @@ impl Owned {
                     answer,
                 },
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CodingAgent),
                     actor,
                     ..EventMeta::NONE
                 },

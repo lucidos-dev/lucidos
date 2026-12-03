@@ -3,6 +3,9 @@
 - **Status**: Accepted
 - **Date**: 2026-11-29
 
+The swap corroboration rule is superseded by [ADR 0849](0849-memory-corroboration-needs-swap-growth.md).
+The standalone swap stop below still stands.
+
 ## Context
 
 macOS can retain swapped-out pages after pressure clears. A host reported normal

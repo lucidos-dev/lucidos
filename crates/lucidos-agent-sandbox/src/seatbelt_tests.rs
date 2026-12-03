@@ -163,3 +163,72 @@ fn a_folder_opened_read_only_inside_a_hidden_root_is_reopened_then_write_denied(
     let read_only = at("(deny file-write* (subpath \"/h/.lucidos/pi/profiles/own\"))");
     assert!(hide < open && open < read_only);
 }
+
+#[test]
+fn a_folder_opened_writable_inside_a_read_only_root_is_allowed_after_the_deny() {
+    let base = Policy {
+        read_only: vec!["/h/ws/.lucidos".into()],
+        ..Policy::default()
+    };
+    let text = profile(&base.open_writable(Path::new("/h/ws/.lucidos/frontend-preview")));
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    let read_only = at("(deny file-write* (subpath \"/h/ws/.lucidos\"))");
+    let writable = at("(allow file-write* (subpath \"/h/ws/.lucidos/frontend-preview\"))");
+    assert!(read_only < writable);
+}
+
+#[test]
+fn a_folder_opened_writable_cannot_override_a_hidden_root() {
+    let base = Policy {
+        hidden: vec!["/h/.lucidos/private".into(), "/h/gw".into()],
+        open_within_hidden: vec!["/h/gw/workspaces".into()],
+        read_only: vec!["/h".into()],
+        ..Policy::default()
+    };
+    let inside_hidden = base.open_writable(Path::new("/h/.lucidos/private/sub"));
+    assert!(
+        !profile(&inside_hidden).contains("/h/.lucidos/private/sub"),
+        "a writable exception inside a hidden root must emit no allow rule"
+    );
+    let inside_gw = base.open_writable(Path::new("/h/gw/secret"));
+    assert!(
+        !profile(&inside_gw).contains("/h/gw/secret"),
+        "a writable exception outside open_within_hidden must stay hidden"
+    );
+    let above_hidden = profile(&base.open_writable(Path::new("/h")));
+    assert!(
+        above_hidden.contains(
+            "(allow file-write* (require-all (subpath \"/h\") (require-not (require-any (subpath \"/h/.lucidos/private\") (require-all (subpath \"/h/gw\") (require-not (require-any (subpath \"/h/gw/workspaces\"))))))))"
+        ),
+        "{above_hidden}"
+    );
+}
+
+#[test]
+fn nested_hidden_root_inside_reopened_folder_is_denied_after_the_reopen() {
+    let policy = Policy {
+        hidden: vec!["/h/gw".into(), "/h/gw/workspaces/nested-gw".into()],
+        open_within_hidden: vec!["/h/gw/workspaces".into()],
+        read_only: vec!["/h".into()],
+        ..Policy::default()
+    }
+    .open_writable(Path::new("/h"));
+    let text = profile(&policy);
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    let outer_hide = at("(deny file-read* file-write* (subpath \"/h/gw\"))");
+    let reopen = at("(allow file-read* file-write* (subpath \"/h/gw/workspaces\"))");
+    let nested_hide = at("(deny file-read* file-write* (subpath \"/h/gw/workspaces/nested-gw\"))");
+    assert!(outer_hide < reopen && reopen < nested_hide, "{text}");
+    assert!(
+        text.contains(
+            "(allow file-write* (require-all (subpath \"/h\") (require-not (require-any (require-all (subpath \"/h/gw\") (require-not (require-any (require-all (subpath \"/h/gw/workspaces\") (require-not (require-any (subpath \"/h/gw/workspaces/nested-gw\")))))))))))"
+        ),
+        "{text}"
+    );
+}

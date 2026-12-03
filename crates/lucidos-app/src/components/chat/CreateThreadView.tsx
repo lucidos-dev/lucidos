@@ -7,6 +7,7 @@ import {
   focusedThreadId,
   threadMap,
   isRenderedThreadIdle,
+  isThreadStreaming,
   cancelingThreadIds,
   removingQueuedMessageIds,
   queuedMessageRemovalKey,
@@ -99,6 +100,7 @@ export function renderExchanges(
   const firstBackend = thread?.hasOlderEvents ? undefined : threadMeta?.codingAgents?.[0];
   const sessionBackends = threadIsCC ? sessionCodingAgents(exchanges, threadBackend, firstBackend) : [];
   const threadIdle = isRenderedThreadIdle(thread);
+  const threadRunning = thread ? isThreadStreaming(thread) || thread.pendingUserMessages.length > 0 : false;
   const threadAwaitingAnswer = threadMeta?.status === 'waiting_for_user_answer';
   const threadCanceling = cancelingThreadIds.value.has(threadId);
   const threadBusy = threadMeta?.status === 'running' || threadMeta?.status === 'waiting_for_user_answer';
@@ -177,6 +179,7 @@ export function renderExchanges(
         threadIsCC={threadIsCC}
         sessionCodingAgent={isQueued ? threadBackend : sessionBackends[i]}
         threadIdle={flagsMatter && threadIdle}
+        threadRunning={flagsMatter && threadRunning}
         threadAwaitingAnswer={flagsMatter && threadAwaitingAnswer}
         behindOpenQuestion={behindOpenQuestion}
         threadCanceling={threadCanceling}

@@ -133,7 +133,7 @@ async fn initiator_inherited_system_to_cc_child() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -151,8 +151,8 @@ async fn initiator_inherited_system_to_cc_child() {
         "CC child of scheduled task must inherit system initiator"
     );
     assert_eq!(
-        child_source, "claude_code",
-        "CC child should have claude_code source"
+        child_source, "coding_agent",
+        "CC child should have coding_agent source"
     );
 
     pool.close().await;
@@ -209,7 +209,7 @@ async fn initiator_inherited_user_to_cc_child() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -322,7 +322,7 @@ async fn initiator_preserved_on_session_started_upsert() {
             origin: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -341,12 +341,13 @@ async fn initiator_preserved_on_session_started_upsert() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

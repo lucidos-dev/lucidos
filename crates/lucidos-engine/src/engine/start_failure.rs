@@ -1,9 +1,21 @@
-use crate::engine::thread_events::CodingAgentExit;
+use crate::engine::thread_events::{CodingAgentExit, CodingAgentExitStage};
 
 #[derive(Debug)]
 pub struct AgentStartFailure {
     pub message: String,
     pub exit: CodingAgentExit,
+}
+
+impl AgentStartFailure {
+    pub fn startup(error: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(Self {
+            message: error.to_string(),
+            exit: CodingAgentExit {
+                stage: CodingAgentExitStage::Startup,
+                code: None,
+            },
+        })
+    }
 }
 
 impl std::fmt::Display for AgentStartFailure {

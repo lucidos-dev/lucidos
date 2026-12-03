@@ -2,7 +2,7 @@ use super::model_registry::gpt_major_version;
 
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
-/// INVARIANT: GPT-5+ and Codex models use the Responses API, all others use Chat Completions.
+/// INVARIANT: GPT-5+ and OpenAI coding models use the Responses API; all others use Chat Completions.
 ///
 /// The GPT half reads the id's major version through
 /// [`gpt_major_version`] rather than matching `gpt-5`. The literal spelling

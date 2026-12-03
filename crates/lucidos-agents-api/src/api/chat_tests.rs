@@ -408,13 +408,20 @@ fn a_follow_up_is_not_judged_here() {
 
 #[test]
 fn a_new_coding_agent_thread_with_an_unoffered_model_is_refused() {
-    let err = resolve_coding_agent_spawn_model(false, Some(true), None, Some("claude-sonnet-9"))
-        .expect_err("an id no list offers must fail the create");
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
+    let err = resolve_coding_agent_spawn_model(
+        &registry,
+        false,
+        Some(true),
+        None,
+        Some("claude-sonnet-9"),
+    )
+    .expect_err("an id no list offers must fail the create");
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         Err(err.message),
-        crate::runtime::validate_coding_agent_model(
-            crate::runtime::CodingAgent::ClaudeCode,
+        registry.validate_model(
+            &crate::runtime::CodingAgent::ClaudeCode.agent_id(),
             Some("claude-sonnet-9")
         ),
         "the route and the tool refuse with one text"
@@ -423,8 +430,10 @@ fn a_new_coding_agent_thread_with_an_unoffered_model_is_refused() {
 
 #[test]
 fn a_new_coding_agent_spawn_uses_the_receiving_pickers_canonical_model() {
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
     assert_eq!(
         resolve_coding_agent_spawn_model(
+            &registry,
             false,
             Some(true),
             Some(crate::runtime::CodingAgent::Pi),
@@ -438,7 +447,9 @@ fn a_new_coding_agent_spawn_uses_the_receiving_pickers_canonical_model() {
 
 #[test]
 fn the_route_checks_the_model_against_the_requested_backend() {
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
     let err = resolve_coding_agent_spawn_model(
+        &registry,
         false,
         Some(true),
         Some(crate::runtime::CodingAgent::Codex),
@@ -450,15 +461,23 @@ fn the_route_checks_the_model_against_the_requested_backend() {
 
 #[test]
 fn a_follow_up_on_a_started_thread_keeps_an_unlisted_model() {
-    assert!(
-        resolve_coding_agent_spawn_model(true, Some(true), None, Some("claude-sonnet-9")).is_ok()
-    );
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
+    assert!(resolve_coding_agent_spawn_model(
+        &registry,
+        true,
+        Some(true),
+        None,
+        Some("claude-sonnet-9")
+    )
+    .is_ok());
 }
 
 #[test]
 fn a_model_on_a_chat_agent_request_is_not_judged_here() {
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
     for use_coding_agent in [None, Some(false)] {
         assert!(resolve_coding_agent_spawn_model(
+            &registry,
             false,
             use_coding_agent,
             None,
@@ -470,9 +489,10 @@ fn a_model_on_a_chat_agent_request_is_not_judged_here() {
 
 #[test]
 fn an_offered_or_absent_model_passes() {
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
     for model in [None, Some(""), Some("claude-opus-5-5[1m]"), Some("haiku")] {
         assert!(
-            resolve_coding_agent_spawn_model(false, Some(true), None, model).is_ok(),
+            resolve_coding_agent_spawn_model(&registry, false, Some(true), None, model).is_ok(),
             "{model:?}"
         );
     }
@@ -480,12 +500,21 @@ fn an_offered_or_absent_model_passes() {
 
 #[test]
 fn the_tool_the_route_and_the_picker_share_one_list() {
-    use crate::runtime::{coding_agent_model_options, validate_coding_agent_model, CodingAgent};
-    let offered = coding_agent_model_options(CodingAgent::ClaudeCode);
-    let tool = validate_coding_agent_model(CodingAgent::ClaudeCode, Some("claude-sonnet-9"))
+    use crate::runtime::CodingAgent;
+    let registry = lucidos_engine::test_support::test_coding_agent_registry();
+    let cc = CodingAgent::ClaudeCode.agent_id();
+    let offered = registry.model_options(&cc);
+    let tool = registry
+        .validate_model(&cc, Some("claude-sonnet-9"))
         .expect_err("no row offers it");
-    let route = resolve_coding_agent_spawn_model(false, Some(true), None, Some("claude-sonnet-9"))
-        .expect_err("the route refuses the same id");
+    let route = resolve_coding_agent_spawn_model(
+        &registry,
+        false,
+        Some(true),
+        None,
+        Some("claude-sonnet-9"),
+    )
+    .expect_err("the route refuses the same id");
     assert_eq!(route.message, tool);
 
     let listed = tool
@@ -499,7 +528,9 @@ fn the_tool_the_route_and_the_picker_share_one_list() {
     let offered_ids: Vec<&str> = offered.iter().map(|o| o.value.as_str()).collect();
     assert_eq!(refused_ids, offered_ids);
 
-    let definitions = crate::runtime::claude_code::cc_command_definitions();
+    let definitions = registry
+        .command_definitions(&cc)
+        .expect("claude-code command definitions");
     let served = definitions[0]["params"][0]["options"]
         .as_array()
         .expect("set_model has options");
@@ -796,23 +827,41 @@ fn a_malformed_target_thread_id_is_still_a_400() {
     assert_eq!(spawn_refusal(&req), StatusCode::BAD_REQUEST);
 }
 
+fn check_continuity(
+    existing_source: Option<&str>,
+    existing_repo_id: Option<&str>,
+    existing_coding_agent: Option<&str>,
+    requested_use_cc: Option<bool>,
+    requested_repo_id: Option<&str>,
+    requested_coding_agent: Option<crate::runtime::CodingAgent>,
+) -> Result<(), (StatusCode, String)> {
+    validate_thread_continuity(
+        &crate::runtime::AgentRegistry::test_builtin(),
+        existing_source,
+        existing_repo_id,
+        existing_coding_agent,
+        requested_use_cc,
+        requested_repo_id,
+        requested_coding_agent,
+    )
+}
+
 #[test]
 fn continuity_new_thread_is_always_ok() {
-    assert!(validate_thread_continuity(None, None, None, None, None, None).is_ok());
-    assert!(validate_thread_continuity(None, None, None, Some(true), Some("repo-a"), None).is_ok());
+    assert!(check_continuity(None, None, None, None, None, None).is_ok());
+    assert!(check_continuity(None, None, None, Some(true), Some("repo-a"), None).is_ok());
 }
 
 #[test]
 fn continuity_chat_thread_with_chat_followup_is_ok() {
-    assert!(validate_thread_continuity(Some("chat"), None, None, None, None, None).is_ok());
-    assert!(validate_thread_continuity(Some("chat"), None, None, Some(false), None, None).is_ok());
+    assert!(check_continuity(Some("chat"), None, None, None, None, None).is_ok());
+    assert!(check_continuity(Some("chat"), None, None, Some(false), None, None).is_ok());
 }
 
 #[test]
 fn continuity_chat_thread_rejects_cc_followup() {
     let err =
-        validate_thread_continuity(Some("chat"), None, None, Some(true), Some("repo-a"), None)
-            .unwrap_err();
+        check_continuity(Some("chat"), None, None, Some(true), Some("repo-a"), None).unwrap_err();
     assert_eq!(err.0, StatusCode::CONFLICT);
     assert!(err.1.contains("Lucidos"));
     assert!(err.1.contains("coding-agent"));
@@ -821,10 +870,9 @@ fn continuity_chat_thread_rejects_cc_followup() {
 #[test]
 fn continuity_cc_thread_rejects_chat_followup() {
     let err =
-        validate_thread_continuity(Some("claude_code"), Some("repo-a"), None, None, None, None)
-            .unwrap_err();
+        check_continuity(Some("claude_code"), Some("repo-a"), None, None, None, None).unwrap_err();
     assert_eq!(err.0, StatusCode::CONFLICT);
-    let err = validate_thread_continuity(
+    let err = check_continuity(
         Some("claude_code"),
         Some("repo-a"),
         None,
@@ -838,7 +886,7 @@ fn continuity_cc_thread_rejects_chat_followup() {
 
 #[test]
 fn continuity_cc_thread_with_matching_repo_is_ok() {
-    assert!(validate_thread_continuity(
+    assert!(check_continuity(
         Some("claude_code"),
         Some("repo-a"),
         None,
@@ -851,7 +899,7 @@ fn continuity_cc_thread_with_matching_repo_is_ok() {
 
 #[test]
 fn continuity_cc_thread_rejects_different_repo() {
-    let err = validate_thread_continuity(
+    let err = check_continuity(
         Some("claude_code"),
         Some("repo-a"),
         None,
@@ -867,7 +915,7 @@ fn continuity_cc_thread_rejects_different_repo() {
 
 #[test]
 fn continuity_cc_thread_with_no_request_repo_is_ok() {
-    assert!(validate_thread_continuity(
+    assert!(check_continuity(
         Some("claude_code"),
         Some("repo-a"),
         None,
@@ -880,7 +928,7 @@ fn continuity_cc_thread_with_no_request_repo_is_ok() {
 
 #[test]
 fn continuity_cc_thread_with_no_existing_repo_is_ok() {
-    assert!(validate_thread_continuity(
+    assert!(check_continuity(
         Some("claude_code"),
         None,
         None,
@@ -893,7 +941,7 @@ fn continuity_cc_thread_with_no_existing_repo_is_ok() {
 
 #[test]
 fn continuity_cc_thread_rejects_backend_flip() {
-    let err = validate_thread_continuity(
+    let err = check_continuity(
         Some("claude_code"),
         None,
         Some("claude-code"),
@@ -906,7 +954,7 @@ fn continuity_cc_thread_rejects_backend_flip() {
     assert!(err.1.contains("codex"));
     assert!(err.1.contains("claude-code"));
 
-    let err = validate_thread_continuity(
+    let err = check_continuity(
         Some("claude_code"),
         None,
         None,
@@ -920,7 +968,7 @@ fn continuity_cc_thread_rejects_backend_flip() {
 
 #[test]
 fn continuity_cc_thread_accepts_matching_backend() {
-    assert!(validate_thread_continuity(
+    assert!(check_continuity(
         Some("claude_code"),
         None,
         Some("codex"),
@@ -929,7 +977,7 @@ fn continuity_cc_thread_accepts_matching_backend() {
         Some(crate::runtime::CodingAgent::Codex),
     )
     .is_ok());
-    assert!(validate_thread_continuity(
+    assert!(check_continuity(
         Some("claude_code"),
         None,
         Some("codex"),
@@ -942,8 +990,7 @@ fn continuity_cc_thread_accepts_matching_backend() {
 
 #[test]
 fn continuity_trigger_thread_treated_as_chat() {
-    let err = validate_thread_continuity(Some("trigger"), None, None, Some(true), None, None)
-        .unwrap_err();
+    let err = check_continuity(Some("trigger"), None, None, Some(true), None, None).unwrap_err();
     assert_eq!(err.0, StatusCode::CONFLICT);
 }
 
@@ -1651,7 +1698,7 @@ async fn coding_agent_orphan_case() {
             thread_id,
             event: crate::test_support::message_received("carry on"),
             meta: crate::engine::thread_events::EventMeta {
-                channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
                 ..crate::engine::thread_events::EventMeta::NONE
             },
         })
@@ -1665,7 +1712,7 @@ async fn coding_agent_orphan_case() {
             thread_id,
             event: crate::test_support::message_received("then check"),
             meta: crate::engine::thread_events::EventMeta {
-                channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
                 ..crate::engine::thread_events::EventMeta::NONE
             },
         })
@@ -1829,7 +1876,7 @@ async fn caller_without_a_lane_case() {
 
 #[test]
 fn pi_next_thread_backend_is_refused_even_without_a_requested_agent() {
-    let (status, message) = validate_thread_continuity(
+    let (status, message) = check_continuity(
         Some("claude_code"),
         None,
         Some("pi-next"),

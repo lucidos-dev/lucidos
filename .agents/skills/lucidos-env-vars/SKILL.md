@@ -102,6 +102,8 @@ tool unreachable.
   CLI's `apikey` login in `${CODEX_HOME:-~/.codex}/auth.json`.
   OAuth logins are ignored. The engine reads the detected key at provider-build
   time and never persists it. See `crates/lucidos-core/src/llm/openai/codex_detect.rs`.
+  Codex review sub-threads separately require this key in the engine environment:
+  the isolated review profile does not reuse the owner's shared Codex sign-in.
 - `ANTHROPIC_API_KEY` supplies the direct `anthropic` provider when no stored
   credential exists. The engine sends it via `x-api-key` and ignores Claude Code logins.
   `resolve_anthropic_auth` serves the provider, Anthropic web search and the

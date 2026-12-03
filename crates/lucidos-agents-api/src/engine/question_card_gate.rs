@@ -4,9 +4,8 @@
 //! the agent's reasoning. So a card may not be the first thing they get after
 //! tool work nobody reported. Nor may it point "above" at words the user never
 //! read. A typed answer counts as a message: it may answer the card, ask back
-//! or say something else. One rule for the chat agent,
-//! Claude Code and Codex, read from the thread's events so every agent sees
-//! the same facts.
+//! or say something else. One rule for the chat agent and every coding agent,
+//! read from the thread's events so every agent sees the same facts.
 //!
 //! Nor may it follow an artifact the agent saved and the user cannot see: a
 //! picture nobody drew, or a page nobody linked.

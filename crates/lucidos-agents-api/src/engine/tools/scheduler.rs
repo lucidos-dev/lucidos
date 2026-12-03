@@ -250,9 +250,10 @@ pub(crate) impl LucidosEngine {
                     Ok(None) => {}
                     Err(e) => return Ok(format!("Error: {}", e)),
                 }
-                if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick(
+                if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
                     &self.pool,
                     &self.model_routes(),
+                    self.agent_registry(),
                     crate::runtime::intelligence_ladder::LadderSurface::Chat,
                     event_payload["model"].as_str(),
                     event_payload["reasoning_effort"].as_str(),
@@ -454,14 +455,16 @@ pub(crate) impl LucidosEngine {
                     let effort = new_reasoning_effort
                         .clone()
                         .unwrap_or_else(|| existing.reasoning_effort.clone());
-                    if let Err(e) = crate::runtime::intelligence_ladder::check_agent_pick(
-                        &self.pool,
-                        &self.model_routes(),
-                        crate::runtime::intelligence_ladder::LadderSurface::Chat,
-                        model.as_deref(),
-                        effort.as_deref(),
-                    )
-                    .await
+                    if let Err(e) =
+                        crate::runtime::intelligence_ladder::check_agent_pick_with_registry(
+                            &self.pool,
+                            &self.model_routes(),
+                            self.agent_registry(),
+                            crate::runtime::intelligence_ladder::LadderSurface::Chat,
+                            model.as_deref(),
+                            effort.as_deref(),
+                        )
+                        .await
                     {
                         return Ok(format!("Error: {e}"));
                     }

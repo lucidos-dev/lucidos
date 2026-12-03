@@ -289,6 +289,8 @@ mod tests {
             keep_alive: false,
             agent_run,
             sandbox,
+            read_only_review: false,
+            review_openai_api_key: None,
         }
     }
 

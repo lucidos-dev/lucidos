@@ -450,7 +450,7 @@ async fn run_start(
     anchor: Uuid,
     card_id: Uuid,
 ) -> Result<String, BoxError> {
-    use crate::engine::claude_code::spawn::ClaudeCodeSpawnExt;
+    use crate::engine::coding_agent::spawn::CodingAgentSpawnExt;
     let ParkedStart {
         request,
         trigger,

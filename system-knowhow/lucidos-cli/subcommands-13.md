@@ -295,3 +295,16 @@ lucidos claude-gateway sign-out
   `POST /api/v1/providers/claude-gateway/sign-out`. Both need a person's
   credential, and an app cannot reach either.
 
+
+### `lucidos migrate-claude-profile`
+
+Run this once on the Linux engine host as the user who runs Lucidos. Stop
+Claude Code processes using the default profile first. The command moves
+`~/.claude` into `~/.claude-state/profile` and keeps the original path as a
+relative symlink. Credentials, settings, and saved sessions move together.
+
+This lets a confined Claude Code process create both OAuth renewal locks
+without write access to the home directory itself. A repeat run recognizes
+the completed migration. The command refuses conflicting profiles, concurrent
+migrations, and relative links whose targets might change after the move.
+Custom `CLAUDE_CONFIG_DIR` paths are outside the scope of this command.

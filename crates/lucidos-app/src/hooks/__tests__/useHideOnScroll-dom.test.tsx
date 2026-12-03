@@ -2,9 +2,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render } from 'preact';
 import { useRef } from 'preact/hooks';
-import { APP_PANEL_BARS_AWAY_ATTR, useHideOnScroll } from '../useHideOnScroll';
+import { APP_PANEL_BARS_AWAY_ATTR, PROMPT_AWAY_ATTR, useHideOnScroll } from '../useHideOnScroll';
 import { APP_SCROLL_MESSAGE_TYPE, APP_TOUCH_MESSAGE_TYPE } from '@lucidos/app-scroll';
-import { mobileView, preferences } from '../../store/store';
+import { focusedThreadId, mobileView, preferences } from '../../store/store';
 import { viewportIsMobile } from '../../utils/viewport';
 import { findSurface } from '../../store/actions/find-bar';
 import { notePressOwesClick } from '../../utils/pointerPress';
@@ -67,6 +67,7 @@ beforeEach(() => {
 afterEach(() => {
   render(null, host);
   findSurface.value = null;
+  focusedThreadId.value = null;
   document.body.innerHTML = '';
   document.documentElement.style.fontSize = '';
   Object.defineProperty(window, 'innerWidth', { value: desktopWidth, configurable: true });
@@ -450,5 +451,39 @@ describe('keyboard close restores the mobile header and title bar', () => {
     textarea.remove();
     document.dispatchEvent(new CustomEvent('reveal-mobile-bars'));
     expect(headerTranslate()).toBe('');
+  });
+});
+
+describe('PROMPT_AWAY_ATTR on .prompt-area', () => {
+  it('marks .prompt-area away while scrolled down and clears on reveal or unmount', async () => {
+    focusedThreadId.value = 'thread-1';
+    const tree = mountMobileTree();
+    render(<Header />, host);
+    await frames();
+
+    const scroller = tree.querySelector<HTMLElement>('.thread-content.visible')!;
+    const prompt = tree.querySelector<HTMLElement>('.prompt-area')!;
+    Object.defineProperty(scroller, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(scroller, 'clientHeight', { value: 600, configurable: true });
+
+    expect(prompt.hasAttribute(PROMPT_AWAY_ATTR)).toBe(false);
+
+    scroller.scrollTop = 200;
+    scroller.dispatchEvent(new Event('scroll'));
+    await frames();
+    expect(prompt.hasAttribute(PROMPT_AWAY_ATTR)).toBe(true);
+    expect(prompt.style.translate).toBe(`0 ${PROMPT_PX / 16}rem`);
+
+    document.dispatchEvent(new CustomEvent('reveal-mobile-bars'));
+    expect(prompt.hasAttribute(PROMPT_AWAY_ATTR)).toBe(false);
+    expect(prompt.style.translate).toBe('');
+
+    scroller.scrollTop = 400;
+    scroller.dispatchEvent(new Event('scroll'));
+    await frames();
+    expect(prompt.hasAttribute(PROMPT_AWAY_ATTR)).toBe(true);
+
+    render(null, host);
+    expect(prompt.hasAttribute(PROMPT_AWAY_ATTR)).toBe(false);
   });
 });

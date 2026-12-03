@@ -83,7 +83,7 @@ async fn raise_engine_card(engine: &LucidosEngine, thread_id: Uuid) -> String {
         &engine.event_bus,
         thread_id,
         host_log_card(thread_id),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap()
@@ -94,7 +94,7 @@ async fn raise_turn_holding_card(engine: &LucidosEngine, thread_id: Uuid) -> Str
         &engine.event_bus,
         thread_id,
         host_log_card(thread_id),
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap()

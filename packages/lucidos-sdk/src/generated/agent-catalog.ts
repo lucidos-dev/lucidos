@@ -14,6 +14,7 @@ export interface AgentCapabilities {
   readonly supports_account_pin: boolean;
   readonly supports_model_discovery: boolean;
   readonly supports_managed_install: boolean;
+  readonly supports_mid_turn_queueing: boolean;
   readonly permission_model: "hook-and-flags" | "sandbox-approval" | "gate-extension";
   readonly skill_invocation: "none" | "slash" | "skill-prefix";
 }
@@ -34,6 +35,7 @@ export const AGENT_CATALOG = [
       supports_account_pin: true,
       supports_model_discovery: true,
       supports_managed_install: false,
+      supports_mid_turn_queueing: true,
       permission_model: "hook-and-flags",
       skill_invocation: "slash",
     },
@@ -60,6 +62,7 @@ export const AGENT_CATALOG = [
       supports_account_pin: false,
       supports_model_discovery: false,
       supports_managed_install: false,
+      supports_mid_turn_queueing: false,
       permission_model: "sandbox-approval",
       skill_invocation: "slash",
     },
@@ -86,6 +89,7 @@ export const AGENT_CATALOG = [
       supports_account_pin: false,
       supports_model_discovery: false,
       supports_managed_install: true,
+      supports_mid_turn_queueing: true,
       permission_model: "gate-extension",
       skill_invocation: "skill-prefix",
     },

@@ -329,7 +329,7 @@ pub(super) fn build_system_knowhow_section(
 pub(super) const REDIRECT_INTERRUPT_MAX_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) fn should_redirect_followup(
-    coding_agent: crate::runtime::CodingAgent,
+    supports_mid_turn_queueing: bool,
     is_in_flight: bool,
     is_user_message: bool,
     urgent: bool,
@@ -338,13 +338,15 @@ pub(super) fn should_redirect_followup(
     if !is_in_flight || !is_user_message {
         return false;
     }
-    match coding_agent {
-        crate::runtime::CodingAgent::Codex => urgent || !can_steer,
-        crate::runtime::CodingAgent::ClaudeCode | crate::runtime::CodingAgent::Pi => urgent,
+    if supports_mid_turn_queueing {
+        urgent
+    } else {
+        urgent || !can_steer
     }
 }
 
 pub(super) fn arm_followup_redirect(
+    registry: &crate::runtime::AgentRegistry,
     sessions: &mut HashMap<Uuid, AgentSession>,
     thread_id: Uuid,
     is_user_message: bool,
@@ -355,8 +357,11 @@ pub(super) fn arm_followup_redirect(
     if !s.is_running() || s.in_ceiling_reentry {
         return None;
     }
+    let supports_mid_turn_queueing = registry
+        .capabilities(&s.coding_agent.agent_id())
+        .is_some_and(|caps| caps.supports_mid_turn_queueing);
     if !should_redirect_followup(
-        s.coding_agent,
+        supports_mid_turn_queueing,
         s.is_in_flight(),
         is_user_message,
         urgent,

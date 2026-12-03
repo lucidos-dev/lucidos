@@ -74,7 +74,7 @@ async fn emit_follow_up(bus: &EventBus, thread_id: Uuid) {
             coding_agent: crate::engine::thread_events::CodingAgent::ClaudeCode,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -101,7 +101,7 @@ async fn spawn_running_child(bus: &EventBus, parent_id: Uuid, wake_mode: Option<
         bus,
         parent_id,
         child_id,
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
         wake_mode,
     )
     .await;
@@ -111,7 +111,7 @@ async fn spawn_running_child(bus: &EventBus, parent_id: Uuid, wake_mode: Option<
 
 async fn spawn_reported_family(bus: &EventBus) -> (Uuid, Uuid, Uuid) {
     let (top, child) =
-        spawn_parent_child_with_mode(bus, EventChannel::ClaudeCode, Some(WakeMode::Wake)).await;
+        spawn_parent_child_with_mode(bus, EventChannel::CodingAgent, Some(WakeMode::Wake)).await;
     emit_cc_session_started(bus, child).await;
     let grandchild = spawn_running_child(bus, child, Some(WakeMode::Wake)).await;
     emit_cc_idle(bus, child, false, None).await;
@@ -124,7 +124,7 @@ async fn a_running_wake_child_is_awaited() {
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
     let (parent_id, child_id) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::Wake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::Wake)).await;
 
     assert!(awaited_by_parent(&pool, child_id).await);
     assert_eq!(awaited_children(&pool, parent_id).await, 1);
@@ -146,7 +146,7 @@ async fn a_child_with_no_stored_wake_mode_is_awaited() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, _child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, _child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
 
     assert_eq!(awaited_children(&pool, parent_id).await, 1);
 
@@ -160,7 +160,7 @@ async fn a_running_no_wake_child_is_not_awaited() {
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
     let (parent_id, child_id) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::NoWake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::NoWake)).await;
     emit_cc_session_started(&bus, child_id).await;
 
     assert!(!awaited_by_parent(&pool, child_id).await);
@@ -233,7 +233,7 @@ async fn the_roll_up_reaches_the_root_of_a_four_level_chain() {
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
     let (root, first) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::Wake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::Wake)).await;
     emit_cc_session_started(&bus, first).await;
     let second = spawn_running_child(&bus, first, Some(WakeMode::Wake)).await;
     let third = spawn_running_child(&bus, second, Some(WakeMode::Wake)).await;
@@ -266,7 +266,7 @@ async fn a_no_wake_grandchild_leaves_both_ancestors_idle() {
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
     let (top, child) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::Wake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::Wake)).await;
     emit_cc_session_started(&bus, child).await;
     spawn_running_child(&bus, child, Some(WakeMode::NoWake)).await;
     emit_cc_idle(&bus, child, false, None).await;
@@ -353,7 +353,7 @@ async fn each_awaited_child_counts_once() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, first) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, first) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, first).await;
     emit_wait_started(&bus, first).await;
     emit_wait_started(&bus, first).await;
@@ -415,7 +415,7 @@ async fn the_rebuild_reaches_the_live_values_from_drifted_columns() {
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
     let (top, child, grandchild) = spawn_reported_family(&bus).await;
-    let (lone_parent, lone_child) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (lone_parent, lone_child) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, lone_child).await;
     emit_cc_idle(&bus, lone_child, false, None).await;
 

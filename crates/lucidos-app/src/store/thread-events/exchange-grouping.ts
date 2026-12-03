@@ -959,6 +959,7 @@ export const UNANCHORABLE_ASYNC_EVENTS: ReadonlySet<string> = new Set([
 export function isUningestedMessage(exchange: Exchange): boolean {
   if (exchange.userEvent.type !== 'MessageReceived') return false;
   if (isLiveUtteranceRow(exchange.userEvent)) return false;
+  if (exchange.continuationMoved && !exchange.hookStart) return false;
   return !exchange.steps.some(isLoopStep);
 }
 
@@ -1190,9 +1191,10 @@ function ownsRequestContinuation(state: GroupFoldState, divider: Exchange): bool
 export function agentWorkedSince(exchanges: Exchange[], from: number): boolean {
   if (from === -1) return false;
   const card = exchanges[from].userEvent;
+  const cardSeq = exchanges[from].userSeq;
   const questionToolUseId = card.type === 'UserQuestionAsked' ? card.tool_use_id : null;
   for (let i = from; i < exchanges.length; i++) {
-    if (exchanges[i].steps.some(s => overtakesQuestion(s.event, questionToolUseId))) return true;
+    if (exchanges[i].steps.some(s => s.seq > cardSeq && overtakesQuestion(s.event, questionToolUseId))) return true;
   }
   return false;
 }
@@ -1233,16 +1235,33 @@ function settleGatedCall(
   state: GroupFoldState,
   requestId: string,
   allowed: boolean,
+  dividerOwner: Exchange | undefined,
   touched: Set<Exchange> | null,
-): void {
+): Exchange['steps'][number] | null {
   const gated = state.gatedCalls.get(requestId);
-  if (!gated) return;
+  if (!gated) return null;
   state.gatedCalls.delete(requestId);
   gated.exchange.blockedStepSeqs?.delete(gated.seq);
+  touched?.add(gated.exchange);
   if (!allowed) {
     (gated.exchange.deniedStepSeqs ??= new Set()).add(gated.seq);
+    return null;
   }
-  touched?.add(gated.exchange);
+  if (!dividerOwner || dividerOwner === gated.exchange) return null;
+  const idx = gated.exchange.steps.findIndex(s => s.seq === gated.seq);
+  if (idx < 0) return null;
+  const candidate = gated.exchange.steps[idx];
+  if (candidate.event.type === 'CodingAgentToolCalled' && parentToolUseIdOf(candidate.event)) {
+    return null;
+  }
+  const [moved] = gated.exchange.steps.splice(idx, 1);
+  if (moved.event.type === 'CodingAgentToolCalled') {
+    const id = toolUseIdOf(moved.event);
+    if (id) state.toolCallOwners.set(id, dividerOwner);
+  } else if (moved.event.type === 'ToolCalled' && moved.event._eventId) {
+    state.chatToolCallOwners.set(moved.event._eventId, dividerOwner);
+  }
+  return moved;
 }
 
 function foldEvent(
@@ -1487,12 +1506,13 @@ function foldEvent(
       || event.type === 'CommandPermissionResolved'
       || event.type === 'McpPermissionResolved'
     ) {
-      settleGatedCall(state, event.request_id, event.allowed, touched);
       const dividerOwner = permissionDividerOwners.get(event.request_id);
+      const moved = settleGatedCall(state, event.request_id, event.allowed, dividerOwner, touched);
       if (dividerOwner) {
         dividerOwner.steps.push({ seq, event });
-        touched?.add(dividerOwner);
         current = reanchorResolvedDivider(state, dividerOwner, current);
+        if (moved) dividerOwner.steps.push(moved);
+        touched?.add(dividerOwner);
         return;
       }
     }

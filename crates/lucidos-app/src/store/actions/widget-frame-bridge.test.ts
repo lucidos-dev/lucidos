@@ -5,6 +5,7 @@ import {
   WIDGET_CONTENT_SIZE_MESSAGE_TYPE,
   WIDGET_FIT_MESSAGE_TYPE,
   WIDGET_MENU_MESSAGE_TYPE,
+  WIDGET_PREFER_SIZE_MESSAGE_TYPE,
 } from '@lucidos/widget-frame';
 import { overlayStack, pushOverlay } from '../overlayStack';
 import { primaryPointerIsDown } from '../../utils/pointerPress';
@@ -15,7 +16,7 @@ const appFrameFor = vi.fn();
 vi.mock('../../utils/appFrame', () => ({ appFrameFor }));
 
 const {
-  handleWidgetFrameMessage, APP_FRAME_FIT_EVENT, APP_FRAME_MENU_EVENT, APP_FRAME_SIZE_EVENT,
+  handleWidgetFrameMessage, APP_FRAME_FIT_EVENT, APP_FRAME_MENU_EVENT, APP_FRAME_SIZE_EVENT, APP_FRAME_PREFER_SIZE_EVENT,
 } = await import('./widget-frame-bridge');
 
 const SOURCE = { name: 'the dashboard tile' };
@@ -51,6 +52,15 @@ describe('handleWidgetFrameMessage', () => {
     handleWidgetFrameMessage(message({ type: WIDGET_CONTENT_SIZE_MESSAGE_TYPE, height: 312 }));
     expect(dispatched().type).toBe(APP_FRAME_SIZE_EVENT);
     expect(dispatched().detail).toEqual({ height: 312 });
+  });
+
+  it('dispatches only valid suggestions on their owning frame', () => {
+    const request = { type: WIDGET_PREFER_SIZE_MESSAGE_TYPE, size: 'tall' };
+    handleWidgetFrameMessage(message(request, {}));
+    handleWidgetFrameMessage(message({ ...request, size: 'quarter' }));
+    expect(frame.dispatchEvent).not.toHaveBeenCalled();
+    handleWidgetFrameMessage(message(request));
+    expect(dispatched()).toMatchObject({ type: APP_FRAME_PREFER_SIZE_EVENT, detail: 'tall', bubbles: true });
   });
 
   it('carries the width, so the box can fade a sideways spill', () => {

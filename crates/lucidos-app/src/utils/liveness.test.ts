@@ -1,5 +1,52 @@
-import { describe, it, expect } from 'vitest';
-import { classifyStartup } from './liveness';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { postClientLog } from './clientLog';
+import { classifyStartup, reportStartupKind } from './liveness';
+
+vi.mock('./clientLog', () => ({ postClientLog: vi.fn() }));
+
+describe('startup navigation telemetry', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it('records a picker resume without sending referrer or picker query values', async () => {
+    vi.stubGlobal('document', { referrer: 'https://gateway.example/~/?pair=12345678#token' });
+    vi.stubGlobal('window', {
+      __lucidosPickerResumeFrom: '/~/?',
+      location: new URL('https://gateway.example/work@peer/'),
+    });
+    await reportStartupKind();
+    expect(postClientLog).toHaveBeenCalledWith('lifecycle', 'startup', expect.objectContaining({
+      referrer: 'picker',
+      from_picker_resume: '/~/?',
+      landing_search: '',
+    }));
+  });
+
+  it.each([
+    ['https://gateway.example/private-workspace/?key=value', 'same-origin'],
+    ['https://gateway.example/~/index.html', 'picker'],
+    ['https://gateway.example:8443/~/', 'external'],
+    ['not a URL', ''],
+  ])('classifies referrer %s without sending the URL or inferring a redirect', async (referrer, category) => {
+    vi.stubGlobal('document', { referrer });
+    vi.stubGlobal('window', { location: new URL('https://gateway.example/work@peer/') });
+    await reportStartupKind();
+    expect(postClientLog).toHaveBeenCalledWith('lifecycle', 'startup', expect.objectContaining({
+      referrer: category,
+      from_picker_resume: '',
+    }));
+  });
+
+  it('reports absent navigation signals as empty strings outside a browser', async () => {
+    await reportStartupKind();
+    expect(postClientLog).toHaveBeenCalledWith('lifecycle', 'startup', expect.objectContaining({
+      referrer: '',
+      from_picker_resume: '',
+    }));
+  });
+});
 
 describe('classifyStartup', () => {
   const base = {

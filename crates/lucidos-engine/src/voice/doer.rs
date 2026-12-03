@@ -25,8 +25,8 @@ pub enum ThreadDoer {
 ///
 /// `thread_summaries.source` is the whole answer, and it is already correct
 /// before a draft's first send: the compose write mirrors `compose_mode` into
-/// it, so a draft with a coding destination picked reads `claude_code` with no
-/// message in it yet.
+/// it, so a draft with a coding destination picked reads `coding_agent`
+/// before its first message.
 pub async fn doer_for(pool: &sqlx::PgPool, thread_id: Uuid) -> ThreadDoer {
     let source: Result<Option<(String,)>, _> =
         sqlx::query_as("SELECT source FROM thread_summaries WHERE thread_id = $1")

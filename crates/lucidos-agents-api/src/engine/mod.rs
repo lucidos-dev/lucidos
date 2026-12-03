@@ -6,7 +6,7 @@ pub(crate) mod agent_sign_in;
 pub(crate) mod agentic_loop;
 mod archive_request;
 pub mod chat;
-pub(crate) mod claude_code;
+pub(crate) mod coding_agent;
 pub mod draft_submission;
 pub mod http;
 pub(crate) mod question_card_gate;

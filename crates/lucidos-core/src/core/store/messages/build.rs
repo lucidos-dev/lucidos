@@ -456,8 +456,8 @@ pub(crate) fn build_session_messages_with(
     let mut messages: Vec<SessionMessage> = Vec::new();
     let mut pending_steps: Vec<Step> = Vec::new();
     let mut pending_image_handles: Vec<String> = Vec::new();
-    let mut claude_code_text_buf = String::new();
-    let mut claude_code_text_last_ts: Option<DateTime<Utc>> = None;
+    let mut coding_agent_text_buf = String::new();
+    let mut coding_agent_text_last_ts: Option<DateTime<Utc>> = None;
     let mut text_buf = String::new();
     let mut text_last_ts: Option<DateTime<Utc>> = None;
     let mut pending_text_chunks: Vec<String> = Vec::new();
@@ -492,20 +492,20 @@ pub(crate) fn build_session_messages_with(
         }
         match event.event_type.as_str() {
             "MessageReceived" | "UserMessage" => {
-                if !claude_code_text_buf.is_empty() {
-                    if claude_code_text_buf.len() > last_cc_chunk_len {
+                if !coding_agent_text_buf.is_empty() {
+                    if coding_agent_text_buf.len() > last_cc_chunk_len {
                         pending_text_chunks
-                            .push(claude_code_text_buf[last_cc_chunk_len..].to_string());
+                            .push(coding_agent_text_buf[last_cc_chunk_len..].to_string());
                     }
-                    if claude_code_text_buf.len() > last_cc_event_len {
+                    if coding_agent_text_buf.len() > last_cc_event_len {
                         pending_events.push(ResponseEvent::Text {
-                            md: claude_code_text_buf[last_cc_event_len..].to_string(),
+                            md: coding_agent_text_buf[last_cc_event_len..].to_string(),
                         });
                     }
-                    let created_at = claude_code_text_last_ts.take().unwrap_or(event.created);
+                    let created_at = coding_agent_text_last_ts.take().unwrap_or(event.created);
                     messages.push(SessionMessage {
                         role: "assistant".to_string(),
-                        content: std::mem::take(&mut claude_code_text_buf),
+                        content: std::mem::take(&mut coding_agent_text_buf),
                         created_at,
                         channel: Some("claude_code".to_string()),
                         steps: std::mem::take(&mut pending_steps),
@@ -721,11 +721,11 @@ pub(crate) fn build_session_messages_with(
                 });
             }
             "ToolCalled" => {
-                if claude_code_text_buf.len() > last_cc_chunk_len {
-                    let delta = &claude_code_text_buf[last_cc_chunk_len..];
+                if coding_agent_text_buf.len() > last_cc_chunk_len {
+                    let delta = &coding_agent_text_buf[last_cc_chunk_len..];
                     if delta.len() >= 80 {
                         pending_text_chunks.push(delta.to_string());
-                        last_cc_chunk_len = claude_code_text_buf.len();
+                        last_cc_chunk_len = coding_agent_text_buf.len();
                     }
                 } else if text_buf.len() > last_text_chunk_len {
                     let delta = &text_buf[last_text_chunk_len..];
@@ -737,12 +737,12 @@ pub(crate) fn build_session_messages_with(
 
                 // INVARIANT: For events: snapshot text delta (no minimum size — interleaving
                 // with step events matters more than avoiding small text blocks)
-                if claude_code_text_buf.len() > last_cc_event_len {
-                    let delta = &claude_code_text_buf[last_cc_event_len..];
+                if coding_agent_text_buf.len() > last_cc_event_len {
+                    let delta = &coding_agent_text_buf[last_cc_event_len..];
                     pending_events.push(ResponseEvent::Text {
                         md: delta.to_string(),
                     });
-                    last_cc_event_len = claude_code_text_buf.len();
+                    last_cc_event_len = coding_agent_text_buf.len();
                 } else if text_buf.len() > last_text_event_len {
                     let delta = &text_buf[last_text_event_len..];
                     pending_events.push(ResponseEvent::Text {
@@ -830,8 +830,8 @@ pub(crate) fn build_session_messages_with(
                         || event.payload.get("channel").and_then(|v| v.as_str())
                             == Some("claude_code");
                     if is_cc {
-                        claude_code_text_buf.push_str(text);
-                        claude_code_text_last_ts = Some(event.created);
+                        coding_agent_text_buf.push_str(text);
+                        coding_agent_text_last_ts = Some(event.created);
                     } else {
                         text_buf.push_str(text);
                         text_last_ts = Some(event.created);
@@ -849,17 +849,18 @@ pub(crate) fn build_session_messages_with(
                     .unwrap_or("")
                     .to_string();
 
-                if claude_code_text_buf.len() > last_cc_chunk_len {
-                    pending_text_chunks.push(claude_code_text_buf[last_cc_chunk_len..].to_string());
-                    last_cc_chunk_len = claude_code_text_buf.len();
+                if coding_agent_text_buf.len() > last_cc_chunk_len {
+                    pending_text_chunks
+                        .push(coding_agent_text_buf[last_cc_chunk_len..].to_string());
+                    last_cc_chunk_len = coding_agent_text_buf.len();
                 } else if text_buf.len() > last_text_chunk_len {
                     pending_text_chunks.push(text_buf[last_text_chunk_len..].to_string());
                     last_text_chunk_len = text_buf.len();
                 }
 
-                if claude_code_text_buf.len() > last_cc_event_len {
+                if coding_agent_text_buf.len() > last_cc_event_len {
                     pending_events.push(ResponseEvent::Text {
-                        md: claude_code_text_buf[last_cc_event_len..].to_string(),
+                        md: coding_agent_text_buf[last_cc_event_len..].to_string(),
                     });
                 } else if text_buf.len() > last_text_event_len {
                     pending_events.push(ResponseEvent::Text {
@@ -869,8 +870,8 @@ pub(crate) fn build_session_messages_with(
 
                 let is_cc_channel =
                     event.payload.get("channel").and_then(|v| v.as_str()) == Some("claude_code");
-                if is_cc_channel && !result_text.is_empty() && !claude_code_text_buf.is_empty() {
-                    let buf = claude_code_text_buf.trim();
+                if is_cc_channel && !result_text.is_empty() && !coding_agent_text_buf.is_empty() {
+                    let buf = coding_agent_text_buf.trim();
                     let result = result_text.trim();
                     if result.len() > buf.len() && result.starts_with(buf) {
                         let extra = result[buf.len()..].trim();
@@ -911,19 +912,19 @@ pub(crate) fn build_session_messages_with(
                     .map(|s| s.to_string());
 
                 let content = if channel.as_deref() == Some("claude_code")
-                    && !claude_code_text_buf.is_empty()
+                    && !coding_agent_text_buf.is_empty()
                 {
-                    if result_text.starts_with(claude_code_text_buf.trim())
-                        || claude_code_text_buf.trim() == result_text.trim()
+                    if result_text.starts_with(coding_agent_text_buf.trim())
+                        || coding_agent_text_buf.trim() == result_text.trim()
                     {
-                        claude_code_text_buf.clear();
-                        claude_code_text_last_ts = None;
+                        coding_agent_text_buf.clear();
+                        coding_agent_text_last_ts = None;
                         last_cc_chunk_len = 0;
                         result_text
                     } else {
-                        let full = format!("{}\n\n{}", claude_code_text_buf, result_text);
-                        claude_code_text_buf.clear();
-                        claude_code_text_last_ts = None;
+                        let full = format!("{}\n\n{}", coding_agent_text_buf, result_text);
+                        coding_agent_text_buf.clear();
+                        coding_agent_text_last_ts = None;
                         last_cc_chunk_len = 0;
                         full
                     }
@@ -1243,26 +1244,26 @@ pub(crate) fn build_session_messages_with(
     }
 
     // INVARIANT: Flush any remaining streaming text or pending events as a single assistant message.
-    // Both text_buf (outer LLM preamble) and claude_code_text_buf (CC output) may
+    // Both text_buf (outer LLM preamble) and coding_agent_text_buf (CC output) may
     // have content when the user reloads mid-Claude Code session. They're part of the same
     // response and must be combined — creating separate messages would orphan one.
     // Also flush when pending_events exist without text (e.g. CC made tool calls
     // before sending any text) — without this, step events are lost on reload and
     // the frontend has no events to show in the More/Less and Steps toggles.
     // completed: None — still in progress, not an interruption.
-    let has_cc_text = !claude_code_text_buf.is_empty();
+    let has_cc_text = !coding_agent_text_buf.is_empty();
     let has_text = !text_buf.is_empty();
     let has_pending_events = !pending_events.is_empty();
     if has_cc_text || has_text || has_pending_events {
-        if claude_code_text_buf.len() > last_cc_chunk_len {
-            pending_text_chunks.push(claude_code_text_buf[last_cc_chunk_len..].to_string());
+        if coding_agent_text_buf.len() > last_cc_chunk_len {
+            pending_text_chunks.push(coding_agent_text_buf[last_cc_chunk_len..].to_string());
         }
         if text_buf.len() > last_text_chunk_len {
             pending_text_chunks.push(text_buf[last_text_chunk_len..].to_string());
         }
-        if claude_code_text_buf.len() > last_cc_event_len {
+        if coding_agent_text_buf.len() > last_cc_event_len {
             pending_events.push(ResponseEvent::Text {
-                md: claude_code_text_buf[last_cc_event_len..].to_string(),
+                md: coding_agent_text_buf[last_cc_event_len..].to_string(),
             });
         }
         if text_buf.len() > last_text_event_len {
@@ -1272,9 +1273,9 @@ pub(crate) fn build_session_messages_with(
         }
 
         let content = if has_text && has_cc_text {
-            format!("{}\n\n{}", text_buf, claude_code_text_buf)
+            format!("{}\n\n{}", text_buf, coding_agent_text_buf)
         } else if has_cc_text {
-            claude_code_text_buf.clone()
+            coding_agent_text_buf.clone()
         } else if has_text {
             text_buf.clone()
         } else {
@@ -1285,11 +1286,11 @@ pub(crate) fn build_session_messages_with(
         } else {
             None
         };
-        let created_at = claude_code_text_last_ts
+        let created_at = coding_agent_text_last_ts
             .or(text_last_ts)
             .unwrap_or_else(|| messages.last().map(|m| m.created_at).unwrap_or_default());
 
-        claude_code_text_buf.clear();
+        coding_agent_text_buf.clear();
         text_buf.clear();
 
         messages.push(SessionMessage {

@@ -25,16 +25,25 @@ describe('the rung control keeps one face per face set', () => {
     expect(css).not.toContain('data-shed');
   });
 
-  it('gives the label one width per face set', () => {
-    expect(rule(css, '.rung-label')).toContain('width: var(--rung-label-width);');
+  it('adapts the desktop label width to the widest ladder model name up to a cap, and fixes the compact width', () => {
+    expect(rule(desktop, '.rung-label-slot')).toContain('max-width: var(--rung-label-width);');
+    expect(rule(desktop, '.rung-sizer')).toContain('grid-area: 1 / 1;');
+    expect(rule(desktop, '.rung-sizer')).toContain('height: 0;');
     expect(rule(desktop, '.rung-control')).toMatch(/--rung-label-width: [\d.]+rem;/);
+    expect(rule(compact, '.rung-label-slot')).toContain('width: var(--rung-label-width);');
     expect(rule(compact, '.rung-control')).toMatch(/--rung-label-width: [\d.]+rem;/);
   });
 
-  it('ends a long name in an ellipsis and keeps the effort whole', () => {
+  it('centers the stacked model and indented effort pair together and ends a long name in an ellipsis', () => {
+    expect(rule(css, '.rung-control')).toContain('min-height: var(--rung-height);');
+    expect(rule(desktop, '.rung-label-slot')).toContain('justify-items: center;');
     expect(rule(css, '.rung-label')).toContain('overflow: hidden;');
+    expect(rule(css, '.rung-pair')).toContain('flex-direction: column;');
+    expect(rule(css, '.rung-pair')).toContain('align-items: flex-start;');
     expect(rule(css, '.rung-name')).toContain('text-overflow: ellipsis;');
     expect(rule(css, '.rung-effort')).toContain('flex-shrink: 0;');
+    expect(rule(css, '.rung-effort')).toContain('font-size: var(--font-size-3xs);');
+    expect(rule(css, '.rung-effort')).toContain('padding-left: 0.375rem;');
   });
 
   it('hides the badge on the desktop face', () => {
@@ -48,6 +57,7 @@ describe('the rung control keeps one face per face set', () => {
     expect(badge).not.toContain('padding');
     const hidden = compact.match(/([^{}]+) \{\s*display: none;\s*\}/)![1].split(',').map((s) => s.trim());
     expect(hidden).toEqual([
+      '.rung-sizer',
       '.rung-effort',
       '.rung-label:has(> .rung-intelligence) .rung-name',
       '.rung-pill .rung-step',

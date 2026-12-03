@@ -170,7 +170,7 @@ async fn settle_dropped_session(pool: &sqlx::PgPool, event_bus: &EventBus, threa
         None,
         None,
         EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CODING_AGENT),
             ..EventMeta::NONE
         },
         "[AgentSession] ResponseAborted (session future dropped)",
@@ -278,7 +278,7 @@ mod tests {
                 origin: None,
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         })
@@ -295,7 +295,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("a running thread whose session dropped gets one abort");
-        assert_eq!(channel.as_deref(), Some(EventChannel::ClaudeCode.as_str()));
+        assert_eq!(channel.as_deref(), Some(EventChannel::CodingAgent.as_str()));
 
         pool.close().await;
         crate::test_support::teardown_test_db(&db_name).await;

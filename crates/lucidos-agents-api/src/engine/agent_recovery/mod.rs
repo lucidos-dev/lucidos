@@ -77,7 +77,7 @@ pub(crate) use recovery::{
 #[cfg(test)]
 pub(crate) use recovery::branch_awaits_recovery;
 #[cfg(test)]
-pub(crate) use recovery::unengaged_switch_resume_candidates;
+pub(crate) use recovery::{review_switch_resume_candidates, unengaged_switch_resume_candidates};
 // The boot floor that withdraws a resume promise this boot could not keep, so a
 // switch-interrupted thread never sits paused with no Continue button. `main.rs`
 // reaches it through `settle_agent_switch_threads`; the free

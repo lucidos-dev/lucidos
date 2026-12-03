@@ -7,35 +7,35 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::engine::start_failure::AgentStartFailure;
 use crate::notes::NotesReminderDue;
 use crate::parse;
 use crate::runtime::agent_runtime::{
     AccountPin, AgentEvent, AgentExitFacts, AgentInput, AgentRuntime, CodingAgent, ControlRequest,
     InputWithdrawal, RunningAgent, SessionContextDue, SpawnArgs, WithdrawRequest,
 };
-use crate::runtime::agent_sandbox::SandboxedCommand;
+use crate::runtime::agent_sandbox::{Sandbox, SandboxedCommand};
 use crate::runtime::lucidos_cli::{
     ensure_workspace_bin_symlink, lucidos_cli_dir, place_lucidos_cli_skill, LUCIDOS_BIN_NAME,
     LUCIDOS_CLI_SKILL,
 };
 use crate::runtime::spawn_env::{
-    apply_lucidos_env, command_secret_values, format_exit_status, tear_down_cold_child,
-    ColdProcessGroup, StderrTail, EXIT_AFTER_STDOUT_EOF_GRACE, GROUP_TEARDOWN_GRACE,
+    apply_lucidos_env, apply_review_temp_env, command_secret_values, format_exit_status,
+    tear_down_cold_child, ColdProcessGroup, StderrTail, EXIT_AFTER_STDOUT_EOF_GRACE,
+    GROUP_TEARDOWN_GRACE,
 };
 use crate::startup_instructions::{self, claude_version, StartupDecision, StartupFollowUp};
 
-#[cfg(test)]
-pub(super) use crate::llm::coding_agent_models::offered_cc_model_options;
-pub use crate::llm::coding_agent_models::{
-    cc_model_base, cc_model_options, cc_reasoning_effort_options, curated_cc_model_options,
-    CcMenuOption,
-};
-pub use crate::runtime::agent_commands::{
-    cc_command_definitions, normalize_cc_model_id, reconcile_cc_model, substituted_cc_model,
+pub use crate::llm::coding_agent_models::CcMenuOption;
+pub use crate::models::{
+    cc_command_definitions, cc_model_base, cc_model_options, cc_reasoning_effort_options,
+    curated_cc_model_options, normalize_cc_model_id, reconcile_cc_model, substituted_cc_model,
     CcSettingsScope,
 };
 #[cfg(test)]
-pub(super) use crate::runtime::agent_commands::{cc_picker_rows, model_and_effort_options};
+pub(super) use crate::models::{cc_picker_rows, offered_cc_model_options};
+#[cfg(test)]
+pub(super) use crate::runtime::agent_commands::model_and_effort_options;
 pub use crate::runtime::agent_runtime::{SessionCopyAsk, SessionCopyReply};
 pub use parse::{parse_line, CcStreamState};
 
@@ -253,7 +253,7 @@ pub async fn ask_session_copy(
         crate::runtime::spawn_env::resolve_binary_override(
             path,
             "Claude Code (`claude`)",
-            crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key(),
+            crate::prefs::CODING_AGENT_CLAUDE_PATH.key(),
         )?;
     }
     let settings = crate::cc_settings::write_cc_side_question_settings(args.workspace_path).await?;
@@ -273,7 +273,7 @@ fn build_session_copy_command(
     settings: &Path,
     max_turns: usize,
 ) -> std::io::Result<CcCommand> {
-    let mut command = build_command_with_settings(args, cli_dir, settings)?;
+    let mut command = build_command_with_settings(args, cli_dir, settings, &args.sandbox, None)?;
     command
         .cmd
         .arg("--no-session-persistence")
@@ -400,7 +400,7 @@ pub async fn probe_cc_models(
         crate::runtime::spawn_env::resolve_binary_override(
             path,
             "Claude Code (`claude`)",
-            crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key(),
+            crate::prefs::CODING_AGENT_CLAUDE_PATH.key(),
         )?;
     }
     // The session command names this file with --settings, and a fresh install
@@ -415,7 +415,7 @@ pub async fn probe_cc_models(
     let mut command = build_command(&args, lucidos_cli_dir())?;
     command.cmd.arg("--no-session-persistence");
     let cc_version = crate::runtime::probe_agent_version(
-        CodingAgent::ClaudeCode,
+        CodingAgent::ClaudeCode.as_str(),
         Path::new(command.cmd.as_std().get_program()),
         std::time::Duration::from_secs(10),
     )
@@ -517,7 +517,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             crate::runtime::spawn_env::resolve_binary_override(
                 path,
                 "Claude Code (`claude`)",
-                crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key(),
+                crate::prefs::CODING_AGENT_CLAUDE_PATH.key(),
             )?;
         }
         place_lucidos_cli_skill(
@@ -542,16 +542,40 @@ impl AgentRuntime for ClaudeCodeRuntime {
             );
         }
 
+        let (review_state, sandbox) = if args.read_only_review {
+            let private = Sandbox::prepare_review_tempdir(
+                "lucidos-claude-review-",
+                args.workspace_path,
+                args.worktree_path,
+            )
+            .await
+            .map_err(AgentStartFailure::startup)?;
+            let sandbox = args
+                .sandbox
+                .for_review(&private)
+                .await
+                .map_err(AgentStartFailure::startup)?;
+            (Some(private), sandbox)
+        } else {
+            (None, args.sandbox.clone())
+        };
+
         warm_claude_version(&args).await;
         let CcCommand {
             mut cmd,
             system_prompt_file,
             session_settings_file,
             startup_follow_up,
-        } = build_command(&args, cli_dir)?;
+        } = build_command_with_settings(
+            &args,
+            cli_dir,
+            &cc_settings_path,
+            &sandbox,
+            review_state.as_ref().map(|dir| dir.path()),
+        )?;
         let observation = FailureObservation::from_command(&cmd, args.thread_id);
         let agent_run = args.agent_run.clone();
-        let stream_state = CcStreamState::default();
+        let stream_state = CcStreamState::for_session(args.read_only_review);
         let secrets = command_secret_values(&cmd);
         let mut child = crate::runtime::spawn_env::spawn_below_engine(&mut cmd)?;
         let mut stdin = child.stdin.take().ok_or("Failed to capture stdin")?;
@@ -605,6 +629,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
             .await;
             drop(system_prompt_file);
             drop(session_settings_file);
+            drop(review_state);
             agent_run.finish(GROUP_TEARDOWN_GRACE).await;
         });
 
@@ -634,7 +659,7 @@ impl AgentRuntime for ClaudeCodeRuntime {
 /// install, then the Homebrew prefixes. Bare `"claude"` is last, so
 /// `Command::spawn` does its own PATH lookup for npm globals and custom
 /// symlinks. `home` is injected to keep the function pure and testable.
-pub(crate) use crate::runtime::resolve_claude_binary;
+pub(crate) use crate::models::resolve_claude_binary;
 
 /// Resolve the absolute path to the `lucidos` CLI binary that backs the CC
 /// permission-prompt MCP server (`lucidos mcp-permission-server`).
@@ -883,6 +908,8 @@ fn build_command(args: &SpawnArgs<'_>, cli_dir: Option<&Path>) -> std::io::Resul
         args,
         cli_dir,
         &crate::cc_settings::cc_settings_path_for_workspace(args.workspace_path),
+        &args.sandbox,
+        None,
     )
 }
 
@@ -893,6 +920,8 @@ fn build_command_with_settings(
     args: &SpawnArgs<'_>,
     cli_dir: Option<&Path>,
     settings: &Path,
+    sandbox: &Sandbox,
+    review_temp_dir: Option<&Path>,
 ) -> std::io::Result<CcCommand> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let claude_bin = resolve_claude_binary(home.as_deref(), args.binary_override.map(Path::new));
@@ -930,16 +959,21 @@ fn build_command_with_settings(
             )?);
         }
     }
-    if args.sandbox.is_enforced() {
+    if sandbox.is_enforced() && !args.read_only_review {
         prepare_config_folder(home.as_deref());
     }
-    let mut cmd = args.sandbox.command(claude_bin)?;
+    let mut cmd = sandbox.command(claude_bin)?;
     // The user's `coding_agent_claude_permission_mode`, defaulting to
     // acceptEdits: in-cwd writes auto-approve, and out-of-cwd writes plus Bash
     // route through --permission-prompt-tool to a PermissionCard. The flag is
     // passed unconditionally, and CC takes the CLI value over any settings
     // file. So this is the only place the mode can be chosen.
     let permission_mode = resolve_permission_mode(args.permission_mode);
+    let permission_mode_flag = if args.read_only_review {
+        "plan"
+    } else {
+        permission_mode.flag()
+    };
     if let Some(sid) = args.resume_session_id {
         cmd.arg("--print").arg("--resume").arg(sid);
     }
@@ -952,12 +986,11 @@ fn build_command_with_settings(
         // the only proof an input was read (ADR 0268).
         .arg("--replay-user-messages")
         .arg("--permission-mode")
-        .arg(permission_mode.flag())
+        .arg(permission_mode_flag)
         .arg("--permission-prompt-tool")
         .arg(CC_PERMISSION_PROMPT_TOOL)
-        // Added to Claude Code's own MCP sources, never in place of them, so
-        // enabled plugin servers start too. A same-named server cannot replace
-        // it. No `--strict-mcp-config`: see ADR 0398.
+        // Normal sessions add the permission server alongside the owner's MCP
+        // sources (ADR 0398). Reviews only load this managed server.
         .arg("--mcp-config")
         .arg(permission_mcp_config_json(cli_dir))
         .arg("--settings")
@@ -991,7 +1024,16 @@ fn build_command_with_settings(
     // flag is a streaming-output option, orthogonal to `--resume`.
     cmd.arg("--include-partial-messages");
 
-    if let Some(tools) = args.allowed_tools {
+    if args.read_only_review {
+        cmd.arg("--setting-sources")
+            .arg("")
+            .arg("--strict-mcp-config")
+            .arg("--no-session-persistence")
+            .arg("--tools")
+            .arg("Bash,Read,Glob,Grep")
+            .arg("--json-schema")
+            .arg(crate::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON);
+    } else if let Some(tools) = args.allowed_tools {
         cmd.arg("--allowedTools").arg(tools);
     }
     cmd.arg("--disallowedTools").arg(DISALLOWED_TOOLS.join(","));
@@ -1018,7 +1060,7 @@ fn build_command_with_settings(
         &mut cmd,
         args,
         cli_dir,
-        args.sandbox.compile_cache(),
+        sandbox.compile_cache(),
         "ClaudeCode",
     );
     // Push CC's own byte-idle streaming deadline out past the engine's
@@ -1051,8 +1093,15 @@ fn build_command_with_settings(
     // another `.claude.json` once the variable exists, even at its default
     // path, and then reports "Not logged in".
     apply_account_pin(&mut cmd, args.account_pin);
-    if args.sandbox.is_enforced() {
-        move_config_into_a_folder(&mut cmd, home.as_deref());
+    if sandbox.is_enforced() {
+        if args.read_only_review {
+            point_review_at_config_folder(&mut cmd, home.as_deref());
+        } else {
+            move_config_into_a_folder(&mut cmd, home.as_deref());
+        }
+    }
+    if let Some(review_root) = review_temp_dir {
+        apply_review_temp_env(&mut cmd, review_root)?;
     }
     // The effort the thread records is the effort CC runs at. So it goes AFTER
     // `apply_lucidos_env`, where a workspace `CLAUDE_CODE_EFFORT_LEVEL` cannot
@@ -1124,6 +1173,26 @@ fn move_config_into_a_folder(cmd: &mut tokio::process::Command, home: Option<&Pa
     }
     cmd.env(VAR, dir);
 }
+
+#[cfg(target_os = "linux")]
+fn point_review_at_config_folder(cmd: &mut tokio::process::Command, home: Option<&Path>) {
+    const VAR: &str = "CLAUDE_CONFIG_DIR";
+    let Some(home) = home else { return };
+    let explicit = match cmd.as_std().get_envs().find(|(key, _)| *key == VAR) {
+        Some((_, value)) => value.is_some_and(|value| !value.is_empty()),
+        None => std::env::var_os(VAR).is_some_and(|value| !value.is_empty()),
+    };
+    if explicit {
+        return;
+    }
+    let dir = home.join(".claude");
+    if dir.join(".claude.json").exists() {
+        cmd.env(VAR, dir);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn point_review_at_config_folder(_cmd: &mut tokio::process::Command, _home: Option<&Path>) {}
 
 /// Make `~/.claude` before the sandbox is built. Landlock grants a folder that
 /// exists then, and one made later only inherits `$HOME`'s list right.
@@ -1252,7 +1321,7 @@ impl CcPermissionMode {
 /// `default`, which cards more. Every arm names a catalog value, so a renamed
 /// value cannot hide behind a catch-all.
 pub(crate) fn resolve_permission_mode(preference: Option<&str>) -> CcPermissionMode {
-    let mode = crate::core::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE.resolve(preference);
+    let mode = crate::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE.resolve(preference);
     match mode.as_str() {
         "accept-edits" => CcPermissionMode::AcceptEdits,
         "auto" => CcPermissionMode::Auto,
@@ -1265,7 +1334,7 @@ pub(crate) fn resolve_permission_mode(preference: Option<&str>) -> CcPermissionM
 /// (the `mcpServers` key in [`permission_mcp_config_json`]). CC prefixes every
 /// MCP tool with `mcp__<server>__`, so this is also the first half of both wire
 /// names below. Codex mounts the SAME binary under the name `lucidos`, so its
-/// question tool ([`super::CODEX_ASK_USER_QUESTION_TOOL`]) has a different wire
+/// question tool ([`super::MCP_ASK_USER_QUESTION_TOOL`]) has a different wire
 /// name for the same server-side tool.
 const CC_PERMISSION_MCP_SERVER: &str = "lucidos_perm";
 
@@ -1822,6 +1891,8 @@ pub mod build_command_test_support {
             keep_alive: false,
             agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
             sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+            read_only_review: false,
+            review_openai_api_key: None,
         }
     }
 }

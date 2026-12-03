@@ -25,17 +25,16 @@ use super::pi_profile::{
 };
 use super::pi_session_keys::{PiSessionKey, PiSessionKeys, PiWireFamily, RouteCall, RouteCalls};
 use super::spawn_env::{
-    apply_lucidos_env, command_secret_values, graceful_kill_child_process_group,
-    spawn_below_engine, StderrTail,
+    apply_lucidos_env, apply_review_temp_env, command_secret_values,
+    graceful_kill_child_process_group, spawn_below_engine, StderrTail,
 };
 use super::spawn_env::{format_exit_status, EXIT_AFTER_STDOUT_EOF_GRACE, GROUP_TEARDOWN_GRACE};
 use crate::engine::event_bus::EventBus;
 use crate::engine::start_failure::AgentStartFailure;
-use crate::engine::thread_events::{CodingAgentExit, CodingAgentExitStage};
-use crate::llm::coding_agent_models::pi_model_options;
 use crate::llm::model_registry::{ModelRegistry, ProviderKind};
 use crate::llm::LlmProvider;
 use crate::managed;
+use crate::models::pi_model_options;
 
 type LlmHandle = std::sync::Arc<std::sync::RwLock<std::sync::Arc<dyn LlmProvider>>>;
 
@@ -103,16 +102,16 @@ impl AgentRuntime for PiRuntime {
         // reads as a failed resume, and the retry drops the session.
         // INVARIANT: The gate is the Lucidos CLI. A pi without it would run ungated.
         let cli_dir = lucidos_cli_dir().ok_or_else(|| {
-            start_failure(
+            AgentStartFailure::startup(
                 "Pi needs the Lucidos CLI for its permission gate, and it was not found \
-                 alongside the engine"
-                    .to_string(),
+                 alongside the engine",
             )
         })?;
-        let root = managed::root().map_err(|e| start_failure(managed::spec().error_message(&e)))?;
+        let root = managed::root()
+            .map_err(|e| AgentStartFailure::startup(managed::spec().error_message(&e)))?;
         let binary = managed::ensure_pinned_before_turn(&root, args.binary_override, &self.bus)
             .await
-            .map_err(|e| start_failure(managed::spec().error_message(&e)))?;
+            .map_err(|e| AgentStartFailure::startup(managed::spec().error_message(&e)))?;
         place_lucidos_cli_skill(
             args.worktree_path,
             args.coding_agent_kind,
@@ -130,6 +129,23 @@ impl AgentRuntime for PiRuntime {
             .model
             .map(|m| resolve_pi_wire_family(&self.registry, &configured, m))
             .unwrap_or(PiWireFamily::Vertex);
+        let (review_state, sandbox) = if args.read_only_review {
+            let private = crate::runtime::agent_sandbox::Sandbox::prepare_review_tempdir(
+                "lucidos-pi-review-",
+                args.workspace_path,
+                args.worktree_path,
+            )
+            .await
+            .map_err(AgentStartFailure::startup)?;
+            let sandbox = args
+                .sandbox
+                .for_review(&private)
+                .await
+                .map_err(AgentStartFailure::startup)?;
+            (Some(private), sandbox)
+        } else {
+            (None, args.sandbox.clone())
+        };
         let Launched {
             child,
             secrets,
@@ -141,10 +157,14 @@ impl AgentRuntime for PiRuntime {
             &self.keys,
             Launch {
                 args: &args,
+                sandbox: &sandbox,
+                review_temp_dir: review_state.as_ref().map(|dir| dir.path()),
                 managed_root: &root,
                 binary: &binary.path,
                 copy: None,
                 wire_family,
+                model_registry: &self.registry,
+                configured_providers: &configured,
                 session: SessionArgs::Own {
                     resume_session_id: args.resume_session_id,
                     skills_dir: skills.as_deref(),
@@ -152,7 +172,7 @@ impl AgentRuntime for PiRuntime {
                 gate_command: &gate_command_value(&cli_dir.join(LUCIDOS_BIN_NAME)),
             },
         )
-        .map_err(|e| start_failure(e.to_string()))?;
+        .map_err(AgentStartFailure::startup)?;
 
         let tracker = TrackerSpawn {
             nonce,
@@ -161,6 +181,7 @@ impl AgentRuntime for PiRuntime {
             resume_session_id: args.resume_session_id.map(str::to_string),
             session_context: args.session_context.cloned(),
             agent_version: binary.version,
+            read_only_review: args.read_only_review,
         };
         let recorder = CallRecorder {
             calls,
@@ -181,6 +202,7 @@ impl AgentRuntime for PiRuntime {
             };
             driver_task(child, secrets, tracker, channels, cancel).await;
             drop(key);
+            drop(review_state);
             agent_run.finish(GROUP_TEARDOWN_GRACE).await;
         });
 
@@ -198,10 +220,14 @@ impl AgentRuntime for PiRuntime {
 /// What one pi process starts with: a session's own, or a side question's copy.
 pub(super) struct Launch<'a> {
     pub args: &'a SpawnArgs<'a>,
+    pub sandbox: &'a crate::runtime::agent_sandbox::Sandbox,
+    pub review_temp_dir: Option<&'a Path>,
     pub managed_root: &'a Path,
     pub binary: &'a Path,
     pub copy: Option<uuid::Uuid>,
     pub wire_family: PiWireFamily,
+    pub model_registry: &'a ModelRegistry,
+    pub configured_providers: &'a [ProviderKind],
     pub session: SessionArgs<'a>,
     /// The gate command as JSON. An empty list makes the gate refuse every call.
     pub gate_command: &'a str,
@@ -243,16 +269,19 @@ pub(super) fn launch(
         workspace: args.workspace_path,
         thread_id: args.thread_id,
         copy: launch.copy,
+        state_dir_override: launch.review_temp_dir,
         api_v1_origin: &api_v1_origin,
         key: key.value(),
         system_prompt: args.system_prompt,
+        model_registry: launch.model_registry,
+        configured_providers: launch.configured_providers,
     })?;
     let nonce = uuid::Uuid::new_v4().simple().to_string();
 
     let cli_dir = lucidos_cli_dir();
     // INVARIANT: The sandbox hides every profile, since each holds a live session key.
     // This pi process is shown its own.
-    let mut cmd = args
+    let mut cmd = launch
         .sandbox
         .opening_read_only(&profile.dir)
         .command(launch.binary)?;
@@ -262,12 +291,22 @@ pub(super) fn launch(
         model,
         reasoning_effort: args.reasoning_effort,
         session: launch.session,
+        read_only_review: args.read_only_review,
     }))
     .current_dir(args.worktree_path)
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
-    apply_lucidos_env(&mut cmd, args, cli_dir, args.sandbox.compile_cache(), "Pi");
+    apply_lucidos_env(
+        &mut cmd,
+        args,
+        cli_dir,
+        launch.sandbox.compile_cache(),
+        "Pi",
+    );
+    if let Some(review_root) = launch.review_temp_dir {
+        apply_review_temp_env(&mut cmd, review_root)?;
+    }
     let mut session = PiEnv {
         set: Vec::new(),
         removed: Vec::new(),
@@ -279,7 +318,13 @@ pub(super) fn launch(
         }
     }
     let inherited: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    let env = pi_env(session, &inherited, launch.gate_command, &nonce);
+    let env = pi_env(
+        session,
+        &inherited,
+        launch.gate_command,
+        &nonce,
+        args.read_only_review && launch.copy.is_none(),
+    );
     for name in &env.removed {
         cmd.env_remove(name);
     }
@@ -292,7 +337,7 @@ pub(super) fn launch(
         if launch.copy.is_some() {
             profile.remove();
         }
-        start_failure(format!(
+        AgentStartFailure::startup(format!(
             "Failed to start Pi ({}): {e}",
             launch.binary.display()
         ))
@@ -304,18 +349,6 @@ pub(super) fn launch(
         calls,
         profile,
         nonce,
-    })
-}
-
-/// A spawn that failed for a reason the owner settles in Settings: pi is not
-/// installed, was removed, or cannot run.
-fn start_failure(message: String) -> Box<dyn std::error::Error + Send + Sync> {
-    Box::new(AgentStartFailure {
-        message,
-        exit: CodingAgentExit {
-            stage: CodingAgentExitStage::Startup,
-            code: None,
-        },
     })
 }
 

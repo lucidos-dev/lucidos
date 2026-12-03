@@ -1,8 +1,10 @@
 use super::*;
 use crate::api::error::ApiError;
 use crate::diagnostic_log::CLIENT_LOG_MAX_BATCH;
-use crate::engine::agent_permission::{prompt_coding_agent_permission, CodingAgentPermissionInput};
-use crate::engine::claude_code::control::ControlExt;
+use crate::engine::agent_permission::{
+    prompt_coding_agent_permission, CodingAgentPermissionInput, PermissionPromptContext,
+};
+use crate::engine::coding_agent::control::ControlExt;
 use crate::engine::event_bus::BusEvent;
 use crate::engine::git_ops::{PlanApprovalError, PlanMarkerKind};
 use crate::engine::thread_events::{EventChannel, EventMeta, ThreadEvent};
@@ -37,10 +39,9 @@ fn should_auto_allow(tool_name: &str) -> bool {
 /// `MCP_TOOL_TIMEOUT` env vars (both set to 24h in `runtime::claude_code`)
 /// are the only practical bounds.
 ///
-/// The dedup / session-allow / emit / wait core is shared with the Codex
-/// app-server approval bridge — see
-/// `engine::agent_permission::prompt_coding_agent_permission`. This handler
-/// only adds the CC-specific auto-allow gate and the HTTP wire shape.
+/// The dedup, session-allow, emit, and wait core is shared with in-band
+/// sandbox-approval agents. See `engine::agent_permission::prompt_coding_agent_permission`.
+/// This handler only adds the auto-allow gate and the HTTP wire shape.
 pub(super) async fn permission_prompt(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -83,12 +84,15 @@ pub(super) async fn permission_prompt(
     .await;
 
     let outcome = prompt_coding_agent_permission(
-        state.engine.pool(),
-        &state.engine.event_bus,
-        &state.engine.pending_agent_permission,
-        &state.workspace_path,
-        worktree_path.as_deref(),
-        Some(&state.engine),
+        PermissionPromptContext {
+            pool: state.engine.pool(),
+            event_bus: &state.engine.event_bus,
+            pending: &state.engine.pending_agent_permission,
+            workspace_path: &state.workspace_path,
+            worktree_path: worktree_path.as_deref(),
+            registry: state.engine.agent_registry(),
+            engine: Some(&state.engine),
+        },
         CodingAgentPermissionInput {
             thread_id,
             tool_use_id: body.tool_use_id,
@@ -1225,7 +1229,7 @@ pub(super) async fn seed_change_for_test(
                 diff: String::new(),
             },
             meta: EventMeta {
-                channel: Some(EventChannel::ClaudeCode),
+                channel: Some(EventChannel::CODING_AGENT),
                 ..EventMeta::NONE
             },
         })
@@ -1419,7 +1423,7 @@ pub(super) async fn ask_user_question(
             None,
             crate::engine::agent_question::QuestionAsker {
                 cc_session_id: body.session_id.clone(),
-                channel: EventChannel::ClaudeCode,
+                channel: EventChannel::CODING_AGENT,
                 permission_request,
             },
         )

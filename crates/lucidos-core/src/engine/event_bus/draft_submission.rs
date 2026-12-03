@@ -195,14 +195,21 @@ impl EventBus {
                 }
                 if coding {
                     let backend = coding_agent.ok_or("draft_coding_backend_missing")?;
+                    // INVARIANT: A Rust-only prepared payload still cannot smuggle a pick
+                    // the runtime would replace, trim, or silently discard.
+                    let validator = self
+                        .coding_selection_validator
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .ok_or("draft_coding_validator_unavailable")?;
                     let bound = if active {
-                        // INVARIANT: NULL alone is the legacy Claude Code binding. An unknown
-                        // stored value is refused, never read as Claude Code.
+                        // INVARIANT: NULL alone is the legacy default binding. An unknown
+                        // stored value is refused, never silently replaced.
                         Some(
-                            crate::engine::thread_events::CodingAgent::parse_stored(
-                                bound_backend.as_deref(),
-                            )
-                            .map_err(|_| "draft_coding_backend_unsupported")?,
+                            validator
+                                .parse_stored_backend(bound_backend.as_deref())
+                                .map_err(|_| "draft_coding_backend_unsupported")?,
                         )
                     } else {
                         None
@@ -210,9 +217,7 @@ impl EventBus {
                     if bound.is_some_and(|bound| bound != backend) {
                         return Err("draft_coding_backend_locked".into());
                     }
-                    // INVARIANT: A Rust-only prepared payload still cannot smuggle a pick
-                    // the runtime would replace, trim, or silently discard.
-                    current.resolve_coding_selection(bound, backend)?;
+                    current.resolve_coding_selection(bound, backend, validator.as_ref())?;
                 }
             }
             _ => return Err("draft_queue_payload_mismatch".into()),

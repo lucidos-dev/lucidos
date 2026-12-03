@@ -29,9 +29,22 @@ The arg picks the recipe. Default to **medium** when no arg is passed.
 | high | **recall-biased** | 3 correctness + 4 cleanup-class + altitude (7) | 6 | 1-vote (recall-biased) | no | 10 |
 | xhigh / max | **recall** — a missed bug ships; err toward surfacing | 5 correctness + 3 cleanup + 1 altitude (9) | 8 | 1-vote | yes | 15 |
 
-`/harden` calls this at **high**. It is each iteration's one review by the
-hardening model's family, beside the other-model review. So a missed bug costs
-more than a false positive (ADR 0476).
+`/harden` calls this at **high** on Round 1 (the full-branch review). Repeat fix
+rounds use **Delta review mode** at **medium** precision (ADR 0846).
+
+### Delta review mode (Round 2+ fix verification)
+
+When reviewing a fix delta on Round 2 or later (`delta` scope or `medium`
+verify-only pass):
+
+- Scope the diff strictly to the fix commits (`<prev-round-head>...HEAD`), not
+  the full branch.
+- Use **medium** precision bias: report ONLY regressions, broken contracts, or
+  incomplete fixes introduced by the changed lines in the fix delta.
+- Do NOT flag pre-existing issues outside the fix delta, style nitpicks, or
+  speculative edge cases.
+- If the fix cleanly resolves its target without introducing new bugs, return
+  an empty findings array (`[]`).
 
 ## Phase 0 — Gather the diff
 

@@ -57,7 +57,7 @@ fn accepted_message(
             .ok_or("saved_draft_message_identity_missing")?,
     )?;
     let channel = Some(if *use_coding_agent == Some(true) {
-        EventChannel::ClaudeCode
+        EventChannel::CODING_AGENT
     } else {
         EventChannel::Chat
     });

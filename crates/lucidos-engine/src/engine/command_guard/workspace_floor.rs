@@ -12,6 +12,49 @@ pub(super) fn formats_or_overwrites_disk(command: &str, is_python: bool) -> bool
     operations::disk(command, is_python)
 }
 
+pub(super) enum ScopeInput {
+    Shell(String),
+    Python(String),
+}
+
+pub(super) struct ScopeSegment {
+    pub(super) text: String,
+    pub(super) piped: bool,
+    pub(super) backgrounded: bool,
+    pub(super) chained: bool,
+    pub(super) inputs: Vec<ScopeInput>,
+}
+
+pub(super) fn live_segments_for_scope(
+    command: &str,
+    amp_gt_is_redirect: bool,
+) -> Option<Vec<ScopeSegment>> {
+    live_segments::live_segments_mode(command, amp_gt_is_redirect).map(|segs| {
+        segs.into_iter()
+            .map(|seg| {
+                let inputs = seg
+                    .inputs
+                    .into_iter()
+                    .filter_map(|input| match input {
+                        Input::Shell(body) | Input::Uncertain(body) => {
+                            Some(ScopeInput::Shell(body))
+                        }
+                        Input::Python(body) => Some(ScopeInput::Python(body)),
+                        Input::Data { .. } => None,
+                    })
+                    .collect();
+                ScopeSegment {
+                    text: seg.text,
+                    piped: seg.piped,
+                    backgrounded: seg.backgrounded,
+                    chained: seg.and_chained || seg.or_chained,
+                    inputs,
+                }
+            })
+            .collect()
+    })
+}
+
 const REASON: &str = "a command that deletes a Lucidos workspace (only the gateway may do that, \
                       after the user confirms it on a paired device)";
 
@@ -77,9 +120,56 @@ fn judge(
 }
 
 fn sql_drop_database(command: &str) -> bool {
-    static DROP: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\bdrop\s+database\b").unwrap());
-    DROP.is_match(command)
+    let lower = command.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find("drop") {
+        let start = offset + pos;
+        let end = start + 4;
+        offset = end;
+        if (start > 0 && is_ident(bytes[start - 1])) || (end < bytes.len() && is_ident(bytes[end]))
+        {
+            continue;
+        }
+        let mut i = end;
+        let mut saw_sep = false;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() || bytes[i] == 0x0b {
+                saw_sep = true;
+                i += 1;
+            } else if lower[i..].starts_with("--") {
+                saw_sep = true;
+                i += lower[i..]
+                    .find(['\n', '\r'])
+                    .map_or(lower.len() - i, |n| n + 1);
+            } else if lower[i..].starts_with("/*") {
+                saw_sep = true;
+                let mut nesting = 1usize;
+                i += 2;
+                while nesting > 0 && i < bytes.len() {
+                    if lower[i..].starts_with("/*") {
+                        nesting += 1;
+                        i += 2;
+                    } else if lower[i..].starts_with("*/") {
+                        nesting -= 1;
+                        i += 2;
+                    } else {
+                        i += lower[i..].chars().next().unwrap().len_utf8();
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if saw_sep
+            && lower[i..].starts_with("database")
+            && bytes.get(i + 8).is_none_or(|b| !is_ident(*b))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn registered_roots() -> Vec<PathBuf> {
@@ -326,22 +416,24 @@ fn xargs_deletes(args: &[&str]) -> bool {
 }
 
 fn destructive_text(command: &str) -> bool {
-    super::command_segments(command).any(|segment| {
-        let inner = super::unwrap_shell_command(&segment);
-        let words = super::shell_argv(&inner);
-        let refs: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
-        super::danger_head_candidates(&refs)
-            .iter()
-            .any(|(head, args)| {
-                matches!(head.as_str(), "rm" | "mv" | "trash")
-                    || (matches!(head.as_str(), "xargs" | "gxargs") && xargs_deletes(args))
-                    || ((head.starts_with("python") || head == "perl")
-                        && args.iter().any(|s| s.contains("rmtree(")))
-                    || (matches!(head.as_str(), "sh" | "bash" | "zsh")
-                        && args
-                            .iter()
-                            .any(|s| s.contains("rm ") || s.contains("rmtree(")))
-            })
+    super::shell_segment_modes(command).into_iter().any(|mode| {
+        super::command_segments_mode(command, mode).any(|segment| {
+            let inner = super::unwrap_shell_command_mode(&segment, mode.bang_is_clobber);
+            let words = super::shell_argv(&inner);
+            let refs: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
+            super::danger_head_candidates(&refs)
+                .iter()
+                .any(|(head, args)| {
+                    matches!(head.as_str(), "rm" | "mv" | "trash")
+                        || (matches!(head.as_str(), "xargs" | "gxargs") && xargs_deletes(args))
+                        || ((head.starts_with("python") || head == "perl")
+                            && args.iter().any(|s| s.contains("rmtree(")))
+                        || (matches!(head.as_str(), "sh" | "bash" | "zsh")
+                            && args
+                                .iter()
+                                .any(|s| s.contains("rm ") || s.contains("rmtree(")))
+                })
+        })
     })
 }
 
@@ -516,12 +608,22 @@ struct Target {
 
 #[derive(Clone, Default)]
 struct Scope {
-    cwd: Option<PathBuf>,
+    cwds: Vec<Option<PathBuf>>,
     variables: std::collections::HashMap<String, String>,
     stdout_may_execute: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SimpleSegmentCtx {
+    feeds_delete: bool,
+    cd_may_be_skipped: bool,
+    live: bool,
+    depth: usize,
+    bang_is_clobber: bool,
+}
+
 const MAX_SCAN_DEPTH: usize = 8;
+const MAX_TRACKED_CWDS: usize = 8;
 
 struct TargetScan<'a> {
     home: Option<&'a Path>,
@@ -541,7 +643,7 @@ impl<'a> TargetScan<'a> {
             limit_reached: false,
         };
         let mut scope = Scope {
-            cwd: cwd.map(Path::to_path_buf),
+            cwds: vec![cwd.map(Path::to_path_buf)],
             ..Scope::default()
         };
         read(&mut scan, &mut scope);
@@ -559,8 +661,10 @@ impl<'a> TargetScan<'a> {
                 .cloned()
                 .unwrap_or_else(|| caps[0].to_string())
         });
-        if let Some(path) = expand_path(&operand, scope.cwd.as_deref(), self.home) {
-            self.targets.push(Target { path, live });
+        for cwd in &scope.cwds {
+            if let Some(path) = expand_path(&operand, cwd.as_deref(), self.home) {
+                self.targets.push(Target { path, live });
+            }
         }
     }
 
@@ -574,15 +678,72 @@ impl<'a> TargetScan<'a> {
                 self.push(&target, scope, live && direct);
             }
         }
-        let segments =
-            live_segments::live_segments(command).unwrap_or_else(|| plain_segments(command));
+        if let Some(segments) = live_segments::live_segments_mode(command, true) {
+            let needs_bash = super::has_bang_redirect(command);
+            let needs_posix = super::has_background_redirect(command);
+            let initial_scope = (needs_bash || needs_posix).then(|| scope.clone());
+            self.scan_segments(&segments, scope, live, depth, true);
+            if needs_bash {
+                if let Some(mut bash_scope) = initial_scope.clone() {
+                    self.scan_segments(&segments, &mut bash_scope, live, depth, false);
+                }
+            }
+            if needs_posix {
+                if let Some(mut posix_scope) = initial_scope {
+                    if let Some(posix) = live_segments::live_segments_mode(command, false) {
+                        if posix.len() != segments.len() {
+                            self.scan_segments(&posix, &mut posix_scope, live, depth, false);
+                        }
+                    }
+                }
+            }
+        } else {
+            let modes = super::shell_segment_modes(command);
+            if modes.len() == 1 {
+                self.scan_segments(
+                    &plain_segments(command, modes[0]),
+                    scope,
+                    live,
+                    depth,
+                    modes[0].bang_is_clobber,
+                );
+            } else {
+                for mode in modes {
+                    self.scan_segments(
+                        &plain_segments(command, mode),
+                        &mut scope.clone(),
+                        live,
+                        depth,
+                        mode.bang_is_clobber,
+                    );
+                }
+            }
+        }
+    }
+
+    fn scan_segments(
+        &mut self,
+        segments: &[LiveSegment],
+        scope: &mut Scope,
+        live: bool,
+        depth: usize,
+        bang_is_clobber: bool,
+    ) {
+        let mut pre_and_cwds: Option<Vec<Option<PathBuf>>> = None;
+        let mut compound_depth: usize = 0;
         for (index, segment) in segments.iter().enumerate() {
+            let prev_and = index > 0 && segments[index - 1].and_chained;
+            let prev_or = index > 0 && segments[index - 1].or_chained;
+            let prev_piped = index > 0 && segments[index - 1].piped;
+            if prev_and && pre_and_cwds.is_none() {
+                pre_and_cwds = Some(scope.cwds.clone());
+            }
             for body in super::substitution_bodies(&segment.text) {
                 let mut child_scope = scope.clone();
                 child_scope.stdout_may_execute = true;
                 self.shell(body, &mut child_scope, live, depth + 1);
             }
-            let inner = super::unwrap_shell_command(&segment.text);
+            let inner = super::unwrap_shell_command_mode(&segment.text, bang_is_clobber);
             if *inner != *segment.text {
                 self.shell(&inner, &mut scope.clone(), live, depth + 1);
             } else {
@@ -600,7 +761,37 @@ impl<'a> TargetScan<'a> {
                                 matches!(head.as_str(), "xargs" | "gxargs") && xargs_deletes(args)
                             })
                     });
-                self.simple(&inner, feeds_delete, scope, live, depth);
+                let cd_may_be_skipped = segment.piped
+                    || segment.backgrounded
+                    || segment.or_chained
+                    || prev_piped
+                    || prev_or
+                    || compound_depth > 0;
+                self.simple(
+                    &inner,
+                    scope,
+                    SimpleSegmentCtx {
+                        feeds_delete,
+                        cd_may_be_skipped,
+                        live,
+                        depth,
+                        bang_is_clobber,
+                    },
+                );
+            }
+            update_compound_depth(&mut compound_depth, &segment.text);
+            if !segment.and_chained {
+                if let Some(saved) = pre_and_cwds.take() {
+                    for path in saved {
+                        if !scope.cwds.contains(&path) {
+                            if scope.cwds.len() >= MAX_TRACKED_CWDS {
+                                self.limit_reached = true;
+                                break;
+                            }
+                            scope.cwds.push(path);
+                        }
+                    }
+                }
             }
             for input in &segment.inputs {
                 match input {
@@ -618,14 +809,7 @@ impl<'a> TargetScan<'a> {
         }
     }
 
-    fn simple(
-        &mut self,
-        command: &str,
-        feeds_delete: bool,
-        scope: &mut Scope,
-        live: bool,
-        depth: usize,
-    ) {
+    fn simple(&mut self, command: &str, scope: &mut Scope, ctx: SimpleSegmentCtx) {
         let argv = super::shell_argv(command);
         if argv.first().is_some_and(|w| w.text == "exec") && command.contains('>') {
             scope.stdout_may_execute = true;
@@ -637,28 +821,47 @@ impl<'a> TargetScan<'a> {
                 }
             }
         }
-        let destination = if argv
-            .first()
-            .is_some_and(|w| w.text.trim_start_matches('(') == "cd")
-        {
-            Some(
-                argv.iter()
-                    .skip(1)
-                    .find(|w| !w.text.starts_with('-'))
-                    .map_or("~".to_string(), |w| w.text.clone()),
-            )
-        } else {
-            super::cd_destination(command)
-        };
-        if let Some(destination) = destination {
-            scope.cwd = expand_path(&destination, scope.cwd.as_deref(), self.home);
+        if let Some(floor_cd) = super::cd_destination_in_floor(command, ctx.bang_is_clobber) {
+            let floor_cd = if ctx.cd_may_be_skipped {
+                floor_cd.into_conditional()
+            } else {
+                floor_cd
+            };
+            match floor_cd {
+                super::FloorCd::Certain(destination) => {
+                    let mut next = Vec::new();
+                    for cwd in &scope.cwds {
+                        let moved = expand_path(&destination, cwd.as_deref(), self.home);
+                        if !next.contains(&moved) {
+                            next.push(moved);
+                        }
+                    }
+                    scope.cwds = next;
+                }
+                super::FloorCd::Conditional(destination) => {
+                    let moved: Vec<Option<PathBuf>> = scope
+                        .cwds
+                        .iter()
+                        .map(|cwd| expand_path(&destination, cwd.as_deref(), self.home))
+                        .collect();
+                    for path in moved {
+                        if !scope.cwds.contains(&path) {
+                            if scope.cwds.len() >= MAX_TRACKED_CWDS {
+                                self.limit_reached = true;
+                                break;
+                            }
+                            scope.cwds.push(path);
+                        }
+                    }
+                }
+            }
             return;
         }
         for code in python_command_code(&argv) {
-            self.python(&code, scope, live, depth + 1);
+            self.python(&code, scope, ctx.live, ctx.depth + 1);
         }
         let mut operands = destructive_operands(command);
-        if feeds_delete {
+        if ctx.feeds_delete {
             let refs: Vec<_> = argv.iter().map(|w| w.text.as_str()).collect();
             let heads = super::danger_head_candidates(&refs);
             if heads.iter().any(|(head, _)| head == "find") {
@@ -678,7 +881,7 @@ impl<'a> TargetScan<'a> {
             }
         }
         for operand in operands {
-            self.push(&operand, scope, live);
+            self.push(&operand, scope, ctx.live);
         }
     }
 
@@ -706,17 +909,57 @@ impl<'a> TargetScan<'a> {
     }
 }
 
-fn plain_segments(command: &str) -> Vec<LiveSegment> {
-    let separators = super::segment_separators(command);
-    super::command_segments(command)
+fn update_compound_depth(depth: &mut usize, segment: &str) {
+    let mut quote: Option<char> = None;
+    let mut word = String::new();
+    let flush = |word: &mut String, depth: &mut usize| {
+        if word.is_empty() {
+            return;
+        }
+        match word.as_str() {
+            "{" | "if" | "while" | "until" | "for" | "case" => *depth += 1,
+            "}" | "fi" | "done" | "esac" => *depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        word.clear();
+    };
+    let mut chars = segment.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => {
+                flush(&mut word, depth);
+                quote = Some(c);
+            }
+            (Some(q), ch) if ch == q => quote = None,
+            (None, '\\') | (Some('"'), '\\') => {
+                chars.next();
+            }
+            (None, '(') => {
+                flush(&mut word, depth);
+                *depth += 1;
+            }
+            (None, ')') => {
+                flush(&mut word, depth);
+                *depth = depth.saturating_sub(1);
+            }
+            (None, c) if c.is_whitespace() => flush(&mut word, depth),
+            (None, c) => word.push(c),
+            _ => {}
+        }
+    }
+    flush(&mut word, depth);
+}
+
+fn plain_segments(command: &str, mode: super::ShellSegmentMode) -> Vec<LiveSegment> {
+    let separators = super::segment_separators_mode(command, mode);
+    super::command_segments_mode(command, mode)
         .enumerate()
         .map(|(index, text)| LiveSegment {
             text,
             piped: separators.get(index).is_some_and(|s| s == "|"),
             backgrounded: separators.get(index).is_some_and(|s| s == "&"),
-            conditional: separators
-                .get(index)
-                .is_some_and(|s| matches!(s.as_str(), "&&" | "||")),
+            and_chained: separators.get(index).is_some_and(|s| s == "&&"),
+            or_chained: separators.get(index).is_some_and(|s| s == "||"),
             inputs: Vec::new(),
         })
         .collect()
@@ -1331,6 +1574,242 @@ mod tests {
         assert_eq!(
             verdict("sh <<'DATA'\nrm demo\nDATA"),
             Some(Catastrophe::Unproven(REASON))
+        );
+    }
+
+    #[test]
+    fn redirected_cd_into_spaced_workspace_stays_on_hard_floor() {
+        let temp = tempfile::tempdir().unwrap();
+        let spaced_ws = temp.path().join("my workspace");
+        std::fs::create_dir_all(&spaced_ws).unwrap();
+        let root = normalize(&spaced_ws);
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let escaped_ws = spaced_ws.display().to_string().replace(' ', "\\ ");
+        for cd_cmd in [
+            format!(r#"cd "{}" 2>/dev/null && rm -rf ."#, spaced_ws.display()),
+            format!(r#"cd "{}" 2>/dev/"null" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"cd "{}" >/dev/null && rm -rf ."#, spaced_ws.display()),
+            format!(r#"cd "{}">/dev/null && rm -rf ."#, spaced_ws.display()),
+            format!(r#"cd >\foo "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#">/dev/"null" cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(
+                r#"cd >/dev/null< /dev/null "{}" && rm -rf ."#,
+                spaced_ws.display()
+            ),
+            format!(
+                r#">/dev/null< /dev/null cd "{}" && rm -rf ."#,
+                spaced_ws.display()
+            ),
+            format!(
+                r#"cd 2>&1< /dev/null "{}" && rm -rf ."#,
+                spaced_ws.display()
+            ),
+            format!(r#"cd {escaped_ws} >/dev/null && rm -rf ."#),
+            format!(r#"cd >! "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"> /dev/null cd >! "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"builtin cd >>! "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"\builtin cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"X="1" cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"FOO='a b' cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#">! cd >!"foo" "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"( cd "{}" >/dev/null && rm -rf . )"#, spaced_ws.display()),
+            format!(r#"(2>/dev/null cd "{}" && rm -rf .)"#, spaced_ws.display()),
+            format!(r#"(&>/dev/null cd "{}" && rm -rf .)"#, spaced_ws.display()),
+            format!(r#"(>/dev/null cd "{}" && rm -rf .)"#, spaced_ws.display()),
+            format!(
+                r#"{{ cd "{}" >/dev/null && rm -rf .; }}"#,
+                spaced_ws.display()
+            ),
+            format!(r#"if cd "{}"; then rm -rf .; fi"#, spaced_ws.display()),
+            format!(
+                r#"while cd "{}"; do rm -rf .; break; done"#,
+                spaced_ws.display()
+            ),
+            format!(
+                r#"until ! cd "{}"; do rm -rf .; break; done"#,
+                spaced_ws.display()
+            ),
+            format!(r#"eval cd '"{}"'; rm -rf ."#, spaced_ws.display()),
+            format!(r#"eval -- cd '"{}"'; rm -rf ."#, spaced_ws.display()),
+            format!(r#"eval 'cd "{}"'; rm -rf ."#, spaced_ws.display()),
+            format!(
+                r#"eval 'cd "{}" # comment' && rm -rf ."#,
+                spaced_ws.display()
+            ),
+            format!(
+                "eval 'cd \"{}\" <<EOF\nEOF' && rm -rf .",
+                spaced_ws.display()
+            ),
+            format!(
+                r#"command eval X=1 cd '"{}"'; rm -rf ."#,
+                spaced_ws.display()
+            ),
+            format!(r#"command -p cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"command -- cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"command -p -- cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"builtin -- cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"time cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"time ! cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"time -p cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"time -- cd "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"cd -Pe "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"cd -q "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(r#"pushd -P "{}" && rm -rf ."#, spaced_ws.display()),
+            format!(
+                r#"command >/dev/null -p cd "{}" && rm -rf ."#,
+                spaced_ws.display()
+            ),
+        ] {
+            assert_eq!(
+                shell_verdict(&cd_cmd, Some(&outside), std::slice::from_ref(&root), None),
+                Some(Catastrophe::Proven(REASON)),
+                "redirected cd to spaced workspace must stay on hard floor: {cd_cmd}"
+            );
+        }
+        // Adjacent redirects must not merge so `cd >/dev/null< /tmp` still goes to $HOME.
+        let home_ws = temp.path().join("home-with-ws");
+        let nested_ws = home_ws.join("ws");
+        std::fs::create_dir_all(&nested_ws).unwrap();
+        let nested_root = normalize(&nested_ws);
+        for home_cd in [
+            "cd >/dev/null< /tmp && rm -rf .",
+            "cd 2>&1< /tmp && rm -rf .",
+            "eval 'cd $HOME' && rm -rf ws",
+            "eval 'cd \"${HOME}/ws\"' && rm -rf .",
+        ] {
+            assert_eq!(
+                shell_verdict(
+                    home_cd,
+                    Some(&outside),
+                    std::slice::from_ref(&nested_root),
+                    Some(&home_ws),
+                ),
+                Some(Catastrophe::Proven(REASON)),
+                "chained redirect must still send bare cd to home: {home_cd}"
+            );
+        }
+        // Quoted assignment-like or compound-like words are literal command names.
+        // The first command fails, so `rm -rf .` still deletes the workspace.
+        for bad_head in [
+            "'X=1' cd /tmp; rm -rf .",
+            "'(cd' /tmp; rm -rf .",
+            "'{cd' /tmp; rm -rf .",
+            r"'\cd' /tmp; rm -rf .",
+            "('' cd /tmp; rm -rf .)",
+            r#"("" cd /tmp; rm -rf .)"#,
+            "{2>/dev/null cd /tmp; rm -rf .; }",
+            "'if' cd /tmp; rm -rf .",
+            "'while' cd /tmp; rm -rf .",
+            "command -v cd /tmp; rm -rf .",
+            "command -V cd /tmp; rm -rf .",
+            "command -pv cd /tmp; rm -rf .",
+            "command -x cd /tmp; rm -rf .",
+            "command --invalid cd /tmp; rm -rf .",
+            "builtin -p cd /tmp; rm -rf .",
+            "builtin -x cd /tmp; rm -rf .",
+            "cd -x /tmp; rm -rf .",
+            "cd --invalid /tmp; rm -rf .",
+            "cd /tmp -L; rm -rf .",
+            "cd /tmp --; rm -rf .",
+            "cd -e /tmp; rm -rf .",
+            "cd -q /tmp; rm -rf .",
+            "cd -e -q /tmp; rm -rf .",
+            "pushd -n /tmp; rm -rf .",
+            "pushd -P /tmp; rm -rf .",
+            "command X=1 cd /tmp; rm -rf .",
+            "builtin X=1 cd /tmp; rm -rf .",
+            "command time cd /tmp; rm -rf .",
+            "time -p cd /tmp; rm -rf .",
+            "time -- cd /tmp; rm -rf .",
+            "time '-p' cd /tmp; rm -rf .",
+            "time '--' cd /tmp; rm -rf .",
+            "time >/dev/null -p cd /tmp; rm -rf .",
+            "time -p -p cd /tmp; rm -rf .",
+            "X=1 if cd /tmp; rm -rf .",
+            ">/dev/null if cd /tmp; rm -rf .",
+            "X=1 while cd /tmp; rm -rf .",
+            ">/dev/null until cd /tmp; rm -rf .",
+            "X=1 time cd /tmp; rm -rf .",
+            ">/dev/null time cd /tmp; rm -rf .",
+            ">/dev/null (cd /tmp); rm -rf .",
+            r#"eval cd "/tmp;cd -"; rm -rf ."#,
+            r#"eval cd "/tmp /x"; rm -rf ."#,
+            r"eval cd /tmp\ /x; rm -rf .",
+            r#"eval "cd /tmp; cd -"; rm -rf ."#,
+            "eval -x cd /tmp; rm -rf .",
+            "eval '(cd /tmp)'; rm -rf .",
+            "eval '! (cd /tmp)'; rm -rf .",
+            "eval 'time (cd /tmp)'; rm -rf .",
+            "eval 'if cd /tmp'; rm -rf .",
+            "eval '{ cd /tmp'; rm -rf .",
+            "eval 'cd /tmp)'; rm -rf .",
+            "eval 'cd /tmp &&'; rm -rf .",
+            "eval 'cd /tmp ; ;'; rm -rf .",
+            r"eval cd $'/tmp\x3b\x63\x64\x20-'; rm -rf .",
+            r#"X=';cd -'; eval cd /tmp"$X"; rm -rf ."#,
+            "eval 'cd /tmp &'; rm -rf .",
+            "eval 'cd `pwd`' && rm -rf .",
+            "eval 'cd /tmp/x*' && rm -rf .",
+            "eval 'cd /tmp >'; rm -rf .",
+            "eval 'cd /tmp <'; rm -rf .",
+            "eval 'cd /tmp > <'; rm -rf .",
+            "(cd /tmp && true); rm -rf .",
+            "(true; cd /tmp; true); rm -rf .",
+            "if false; then cd /tmp; fi; rm -rf .",
+            "if false; then true; cd /tmp; fi; rm -rf .",
+            "false && { true; cd /tmp; }; rm -rf .",
+            "{ true; cd /tmp; } | cat; rm -rf .",
+            "f() { true; cd /tmp; }; rm -rf .",
+            "sh -c 'pushd /tmp; rm -rf .'",
+            "sh -c 'builtin cd /tmp; rm -rf .'",
+            "sh -c 'time cd /tmp; rm -rf .'",
+            "cd /tmp | rm -rf .",
+            "cd /tmp & rm -rf .",
+            "cd /nonexistent || rm -rf .",
+            "false && cd /tmp; rm -rf .",
+        ] {
+            assert_eq!(
+                shell_verdict(
+                    bad_head,
+                    Some(&spaced_ws),
+                    std::slice::from_ref(&root),
+                    None
+                ),
+                Some(Catastrophe::Proven(REASON)),
+                "quoted non-cd word must not move floor cwd: {bad_head}"
+            );
+        }
+        // Plain `eval cd` and `&&`-chained `cd` move cwd reliably for later
+        // commands in the same `&&` chain and must not false-block.
+        for safe_move in [
+            "eval cd /tmp/build && rm -rf .",
+            "mkdir -p /tmp/build && cd /tmp/build && rm -rf .",
+        ] {
+            assert_eq!(
+                shell_verdict(
+                    safe_move,
+                    Some(&spaced_ws),
+                    std::slice::from_ref(&root),
+                    None
+                ),
+                None,
+                "guaranteed cd in && chain must not trigger workspace catastrophe: {safe_move}"
+            );
+        }
+        // `cd >!"..."` has its target glued to the redirect in both zsh and bash,
+        // so `cd` goes home rather than entering the redirected path.
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let glued_bang = format!(r#"cd >!"{}" && rm -rf ."#, spaced_ws.display());
+        assert_eq!(
+            shell_verdict(
+                &glued_bang,
+                Some(&outside),
+                std::slice::from_ref(&root),
+                Some(&home)
+            ),
+            None,
         );
     }
 }

@@ -1,8 +1,10 @@
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -179,8 +181,102 @@ class ShadowReaderTest(unittest.TestCase):
             self.assertIn('"verdict": "unavailable"', result.stdout)
             self.assertIn("No shard artifacts remain", result.stdout)
             result = self.run_helper(scratch, URL, available="1")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn("main-check verdict", result.stdout)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "main-check artifact download retry")
+
+    def test_failed_download_is_retried_and_recorded_on_next_scan(self):
+        self.check_download_retry(artifacts_expire=False)
+
+    def test_expired_artifacts_are_recorded_and_alert_once(self):
+        self.check_download_retry(artifacts_expire=True)
+
+    def test_download_without_the_shard_plan_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.run_helper(scratch, URL, download="shards-only")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"verdict": "unavailable"', result.stdout)
+            self.assertIn("The shard plan is missing", result.stdout)
+
+    def check_download_retry(self, *, artifacts_expire):
+        snapshot = {
+            "MainCheckStarted": [START],
+            "MainCheckRunLinked": [LINK],
+            "MainCheckPassed": [RESULT],
+            reader.EVENT: [],
+        }
+
+        def emit(args, *, check):
+            self.assertTrue(check)
+            snapshot[reader.EVENT].append(json.loads(args[-1]))
+
+        run_subprocess = subprocess.run
+
+        def run(args, **kwargs):
+            if args[0] == "lucidos":
+                return emit(args, **kwargs)
+            return run_subprocess(args, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            patch.object(reader, "event_payloads", side_effect=lambda kind, _: snapshot.get(kind, [])),
+            patch.object(reader.subprocess, "run", side_effect=run),
+            patch.dict(os.environ, self.helper_env(scratch, available="1")),
+            redirect_stdout(io.StringIO()) as output,
+            patch("sys.stderr", new_callable=io.StringIO) as error,
+        ):
+            self.assertEqual(reader.scan("start", Path(scratch)), 0)
+            self.assertEqual(snapshot[reader.EVENT], [])
+            self.assertEqual(output.getvalue().splitlines(), [
+                "run 42: artifact download failed, will retry next pass",
+            ])
+            self.assertEqual(error.getvalue(), "")
+            if artifacts_expire:
+                os.environ["FIXTURE_ARTIFACTS"] = ""
+                self.assertEqual(reader.scan("start", Path(scratch)), 1)
+                self.assertIn("run 42: artifacts unavailable", error.getvalue())
+                self.assertEqual(snapshot[reader.EVENT][0]["verdict"], "unavailable")
+                self.assertIsNone(snapshot[reader.EVENT][0]["matches"])
+                self.assertEqual(reader.scan("start", Path(scratch)), 0)
+            else:
+                os.environ["FIXTURE_DOWNLOAD_OK"] = "1"
+                self.assertEqual(reader.scan("start", Path(scratch)), 0)
+                self.assertEqual(snapshot[reader.EVENT][0]["verdict"], "pass")
+            self.assertEqual([row["run_id"] for row in snapshot[reader.EVENT]], ["42"])
+
+    def test_wrong_identity_and_malformed_report_fail_scan(self):
+        snapshot = {
+            "MainCheckStarted": [START],
+            "MainCheckRunLinked": [LINK],
+            "MainCheckPassed": [RESULT],
+        }
+        with tempfile.TemporaryDirectory() as scratch:
+            for env, malformed in [
+                (self.helper_env(scratch, head_branch="e2e/other"), False),
+                (self.helper_env(scratch), True),
+            ]:
+                with (
+                    self.subTest(malformed=malformed),
+                    patch.dict(os.environ, env),
+                    patch.object(reader, "event_payloads", side_effect=lambda kind, _: snapshot.get(kind, [])),
+                    patch("sys.stderr", new_callable=io.StringIO) as error,
+                ):
+                    if malformed:
+                        with patch.object(reader.subprocess, "check_output", return_value="main-check verdict {}"):
+                            self.assertEqual(reader.scan("start", Path(scratch)), 1)
+                    else:
+                        self.assertEqual(reader.scan("start", Path(scratch)), 1)
+                    self.assertIn("could not record run 42", error.getvalue())
+
+    def test_signed_download_url_is_absent_from_helper_output(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            for available in ("", "1"):
+                with self.subTest(available=available):
+                    result = self.run_helper(scratch, URL, available=available)
+                    for stream in (result.stdout, result.stderr):
+                        self.assertNotIn("sig=fixture-secret", stream)
+                        self.assertNotIn("se=fixture-expiry", stream)
+                        self.assertNotIn("sv=fixture-version", stream)
+
 
     def test_pending_run_is_retried_without_a_failed_scan(self):
         snapshot = {
@@ -191,7 +287,7 @@ class ShadowReaderTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             pending = self.run_helper(scratch, URL, status="in_progress")
             self.assertEqual(pending.returncode, 0, pending.stderr)
-            completed = self.run_helper(scratch, URL)
+            completed = self.run_helper(scratch, URL, download="1")
             self.assertEqual(completed.returncode, 0, completed.stderr)
             with (
                 patch.object(reader, "event_payloads", side_effect=lambda kind, _: snapshot.get(kind, [])),
@@ -216,7 +312,7 @@ class ShadowReaderTest(unittest.TestCase):
             self.assertIn("saw a new attempt", result.stderr)
             self.assertNotIn("main-check verdict", result.stdout)
 
-    def run_helper(self, scratch, url, available="", latest="completed\t1", **overrides):
+    def helper_env(self, scratch, available="", latest="completed\t1", download="", **overrides):
         run = {
             "head_branch": LINK["branch"],
             "repository": {"full_name": self.workflow["repo"]},
@@ -242,14 +338,28 @@ case "$1:$2" in
             printf '%s\\n' "$FIXTURE_RUN"
         fi
         ;;
-    'run:download') false ;;
+    'run:download')
+        if [ "$FIXTURE_DOWNLOAD_OK" = shards-only ]; then
+            mkdir -p "$7/e2e-out-engine"
+        elif [ "$FIXTURE_DOWNLOAD_OK" = 1 ]; then
+            mkdir -p "$7/e2e-plan"
+            printf '%s\\n' '# no selected shards' >"$7/e2e-plan/entries"
+        else
+            echo 'download failed: https://example.invalid/shard?sig=fixture-secret&se=fixture-expiry&sv=fixture-version' >&2
+            false
+        fi
+        ;;
     *) false ;;
 esac
 """)
         gh.chmod(0o700)
-        env = {**os.environ, "PATH": f"{scratch}:{os.environ['PATH']}",
+        return {**os.environ, "PATH": f"{scratch}:{os.environ['PATH']}",
                "GH_ACCOUNT_GITHUB_COM": "fixture", "FIXTURE_ARTIFACTS": available,
-               "FIXTURE_LATEST": latest, "FIXTURE_RUN": json.dumps(run)}
+               "FIXTURE_LATEST": latest, "FIXTURE_RUN": json.dumps(run),
+               "FIXTURE_DOWNLOAD_OK": download}
+
+    def run_helper(self, scratch, url, **kwargs):
+        env = self.helper_env(scratch, **kwargs)
         helper = Path(__file__).with_name("read-run.sh")
         return subprocess.run(
             ["bash", str(helper), url, "e2e/run", scratch],

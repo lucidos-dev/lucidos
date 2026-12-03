@@ -52,7 +52,7 @@ impl LucidosEngine {
                                     provider_error: None,
                                 },
                                 meta: crate::engine::thread_events::EventMeta {
-                                    channel: Some(EventChannel::ClaudeCode),
+                                    channel: Some(EventChannel::CODING_AGENT),
                                     ..crate::engine::thread_events::EventMeta::NONE
                                 },
                             },

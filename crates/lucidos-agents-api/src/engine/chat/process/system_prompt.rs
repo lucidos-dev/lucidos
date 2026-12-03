@@ -434,7 +434,7 @@ EVENTS (the `events` tool):
 PARALLEL WORK (FAN-OUT):
 - Code: run_coding_agent; non-code: run_thread. Steer: follow_up_child_thread. Stop waiting: `threads` 'detach_child'. Address only your DIRECT children: `threads` 'list' with `my_children: true`.
 - A child can park on an event hook card. The owner answers in Blocked. Wait for its report.
-- Ordinary follow-ups steer capable Codex turns. Use urgent to interrupt active work.
+- Ordinary follow-ups steer capable coding-agent turns. Use urgent to interrupt active work.
 - A DIRECT CHILD REPORTS BACK ON ITS OWN: when it finishes, fails, is canceled or is cut by an engine crash, its status, summary and pending change ids reach THIS thread. The spawn's `wake_mode` decides: 'wake' re-opens it for any report, 'wake-when-all-done' for a failure or once the last such child finishes, 'no-wake' FILES every report for your next turn. Default: 'no-wake' from the home thread, 'wake' elsewhere. The mode lasts the child's life. Say what you're waiting for and END YOUR TURN.
 - WON'T ACT ON THE RESULT? relation='top': a child's report costs you a turn.
 - NEVER `await_event` ON YOUR OWN CHILD's `CodingAgentIdled`, `ResponseGenerated` or `ChildThreadCompleted`: a second wake for one finish.
@@ -1581,16 +1581,22 @@ mod tests {
     /// guidance.
     const ALWAYS_LOADED_BUDGET_CHARS: usize = 137_621;
 
-    const BILLED: ToolCapabilities = ToolCapabilities {
-        email_account: true,
-        image_provider: false,
-        judgment_provider: false,
-        context_mode: false,
-        memory_tree: false,
-    };
+    fn billed() -> ToolCapabilities {
+        ToolCapabilities {
+            email_account: true,
+            image_provider: false,
+            judgment_provider: false,
+            context_mode: false,
+            memory_tree: false,
+            coding_agents: crate::test_support::test_coding_agent_registry()
+                .ids()
+                .map(|id| id.as_str().to_string())
+                .collect(),
+        }
+    }
 
     fn flat_chat_tools() -> Vec<crate::llm::provider::ToolDefinition> {
-        super::flat_chat_tools(&BILLED)
+        super::flat_chat_tools(&billed())
     }
 
     fn largest_tool_schemas(n: usize) -> String {
@@ -1927,6 +1933,7 @@ mod tests {
                     judgment_provider: false,
                     context_mode: false,
                     memory_tree: false,
+                    coding_agents: Vec::new(),
                 },
             ),
             ("no capability at all", ToolCapabilities::default()),
@@ -2848,7 +2855,7 @@ mod tests {
                 .list_reusable_widgets()
                 .expect("built-in widgets load");
             system_prompt_footprint(
-                &BILLED,
+                &billed(),
                 &crate::core::SystemKnowhowStore::load_summaries(&repo.join("system-knowhow")),
                 &built_in_widgets,
             )

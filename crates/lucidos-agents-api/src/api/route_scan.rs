@@ -21,7 +21,7 @@ pub(crate) fn scan_api_routes() -> Vec<RouteHit> {
 pub(crate) fn scan_driver_routes() -> Vec<RouteHit> {
     let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(crates).expect("crates dir is readable") {
+    for entry in std::fs::read_dir(&crates).expect("crates dir is readable") {
         let entry = entry.expect("crate dir entry");
         if entry
             .file_name()
@@ -33,6 +33,11 @@ pub(crate) fn scan_driver_routes() -> Vec<RouteHit> {
                 found.extend(scan_routes_in(&src));
             }
         }
+    }
+    let legacy_routes = crates.join("lucidos-engine-bin/src/legacy_routes.rs");
+    if legacy_routes.is_file() {
+        let src = std::fs::read_to_string(&legacy_routes).expect("legacy_routes.rs is readable");
+        collect_routes(&src, "lucidos-engine-bin/src/legacy_routes.rs", &mut found);
     }
     found
 }

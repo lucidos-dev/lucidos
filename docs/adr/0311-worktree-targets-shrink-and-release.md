@@ -128,3 +128,11 @@ The worker still checks liveness and restore exemptions before reclaiming.
 Stranded and temporary worktrees keep their fixed grace periods.
 Worktrees without a matching thread keep their grace period until hard pressure.
 Only reclamation under hard pressure triggers the auto-cleanup notification.
+
+## Amendment: hard-pressure reclamation logs silently
+
+Plan: [`docs/plans/2026-12-03-critical-only-disk-alerts.md`](../plans/2026-12-03-critical-only-disk-alerts.md).
+
+Hard-pressure auto-cleanup no longer emits a separate "Lucidos reclaimed disk space" notification.
+It logs reclaimed bytes and emits per-thread `WorktreeCleaned` events silently.
+User-visible disk alerts belong solely to `DiskMonitor` (ADR 0302).

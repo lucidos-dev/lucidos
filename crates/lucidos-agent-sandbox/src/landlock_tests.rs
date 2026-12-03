@@ -132,3 +132,55 @@ fn a_folder_opened_read_only_inside_a_hidden_root_is_the_only_one_readable_there
     assert_eq!(g("pi/profiles/other"), None);
     assert_eq!(g("pi/releases"), Some(Grant::Read));
 }
+
+#[test]
+fn a_folder_opened_writable_inside_a_read_only_root_gets_full_access_without_widening_siblings() {
+    let scratch = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    for dir in ["ws/.lucidos/frontend-preview", "ws/.lucidos/sandbox-bin"] {
+        std::fs::create_dir_all(top.join(dir)).unwrap();
+    }
+    let policy = Policy {
+        read_only: vec![top.join("ws/.lucidos")],
+        ..Policy::default()
+    }
+    .open_writable(&top.join("ws/.lucidos/frontend-preview"));
+    let grants = grants_from(&top, &policy).unwrap();
+    let g = |rel: &str| grant_of(&grants, &top.join(rel));
+    assert_eq!(g("ws/.lucidos"), Some(Grant::Read));
+    assert_eq!(g("ws/.lucidos/frontend-preview"), Some(Grant::Full));
+    assert_eq!(g("ws/.lucidos/sandbox-bin"), Some(Grant::Read));
+}
+
+#[test]
+fn a_folder_opened_writable_cannot_override_a_hidden_root() {
+    let scratch = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(scratch.path()).unwrap();
+    for dir in [
+        "gw/secret/sub",
+        "gw/workspaces/ws/.lucidos/frontend-preview",
+        "gw/workspaces/ws/.lucidos/sandbox-bin",
+    ] {
+        std::fs::create_dir_all(top.join(dir)).unwrap();
+    }
+    let policy = Policy {
+        hidden: vec![top.join("gw")],
+        open_within_hidden: vec![top.join("gw/workspaces")],
+        read_only: vec![top.join("gw/workspaces/ws/.lucidos")],
+        ..Policy::default()
+    }
+    .open_writable(&top.join("gw/secret/sub"))
+    .open_writable(&top.join("gw/workspaces/ws/.lucidos/frontend-preview"));
+    let grants = grants_from(&top, &policy).unwrap();
+    let g = |rel: &str| grant_of(&grants, &top.join(rel));
+    assert_eq!(g("gw/secret"), None);
+    assert_eq!(g("gw/secret/sub"), None);
+    assert_eq!(
+        g("gw/workspaces/ws/.lucidos/frontend-preview"),
+        Some(Grant::Full)
+    );
+    assert_eq!(
+        g("gw/workspaces/ws/.lucidos/sandbox-bin"),
+        Some(Grant::Read)
+    );
+}

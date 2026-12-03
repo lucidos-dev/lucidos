@@ -331,7 +331,7 @@ mod guard_tests {
     #[test]
     fn stop_agent_kills_the_threads_tasks_whether_or_not_a_session_is_live() {
         let src = crate::test_support::source_scan::read_production_source(
-            &crate::test_support::source_scan::engine_source("engine/claude_code/control.rs"),
+            &crate::test_support::source_scan::engine_source("engine/coding_agent/control.rs"),
         );
         let body = &src[src.find("async fn stop_agent(").expect("stop_agent")..];
         let kill = body

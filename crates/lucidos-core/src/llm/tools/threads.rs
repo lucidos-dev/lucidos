@@ -1,4 +1,3 @@
-use crate::engine::thread_events::CodingAgent;
 use crate::engine::thread_events::WakeMode;
 use crate::llm::provider::ToolDefinition;
 use crate::llm::tool_names as tn;
@@ -8,13 +7,7 @@ fn coding_agent_effort_vocabulary() -> Vec<&'static str> {
     crate::llm::EFFORT_LADDER
         .iter()
         .copied()
-        .filter(|tier| {
-            CodingAgent::ALL.into_iter().any(|agent| {
-                crate::llm::coding_agent_models::coding_agent_reasoning_effort_options(agent)
-                    .iter()
-                    .any(|option| option.value == *tier)
-            })
-        })
+        .filter(|tier| crate::llm::coding_agent_models::ALL_CODING_AGENT_EFFORTS.contains(tier))
         .collect()
 }
 
@@ -34,7 +27,14 @@ fn hook_args_property() -> serde_json::Value {
     })
 }
 
-pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
+pub(super) fn spawn_tools(caps: &crate::llm::ToolCapabilities) -> Vec<ToolDefinition> {
+    let mut coding_agent_prop = json!({
+        "type": "string",
+        "description": "Pass the user's backend choice. Default: installed agent locally, or the engine default across workspaces."
+    });
+    if !caps.coding_agents.is_empty() {
+        coding_agent_prop["enum"] = json!(caps.coding_agents);
+    }
     vec![
         ToolDefinition {
             name: tn::RUN_THREAD.to_string(),
@@ -80,11 +80,7 @@ pub(super) fn spawn_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "The coding task. Name the files and the outcome. Its folder already sets defaults for review, merging and hardening: mention one only to ask for something other than that default."
                     },
-                    "coding_agent": {
-                        "type": "string",
-                        "enum": CodingAgent::WIRE_VALUES,
-                        "description": "Pass the user's backend choice. Default: installed agent locally (Claude Code first), Claude Code across workspaces."
-                    },
+                    "coding_agent": coding_agent_prop,
                     "folder": {
                         "type": "string",
                         "description": "What to edit, which also picks the spawn kind: `data/apps/<id>`, or a registered repository name or UUID from `manage_repositories`. Omit to edit Lucidos source, which works only on an install launched from a Lucidos source checkout."
@@ -168,9 +164,8 @@ const FOLLOW_UP_CHILD_THREAD_DESCRIPTION: &str = concat!(
     "report never wakes you.\n\n",
     "By default the message QUEUES: a mid-turn child reads it at its next natural break, ",
     "which inside a long tool call can be many minutes, and nothing in flight is thrown away. ",
-    "urgent: true stops the child's current turn instead, on either backend. Codex with ",
-    "app-server steer support takes ordinary messages mid-turn; older app-servers and ",
-    "exec interrupt for every follow-up.\n\n",
+    "urgent: true stops the child's current turn instead, on any backend. Backends with ",
+    "mid-turn steer support take ordinary messages mid-turn; others interrupt for every follow-up.\n\n",
     "Side effects invisible from the verb, all three in ",
     "`system-knowhow/coding-agent-events`: a child's PENDING PERMISSION CARD HOLDS your ",
     "message until a human acts; a follow-up racing the child's own finish can produce a completion ",
@@ -181,7 +176,19 @@ const FOLLOW_UP_CHILD_THREAD_DESCRIPTION: &str = concat!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::thread_events::CodingAgent;
     use crate::llm::tool_names as tn;
+
+    fn spawn_tools() -> Vec<ToolDefinition> {
+        let caps = crate::llm::ToolCapabilities {
+            coding_agents: CodingAgent::WIRE_VALUES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            ..Default::default()
+        };
+        super::spawn_tools(&caps)
+    }
 
     #[test]
     fn run_coding_agent_tool_declares_coding_agent_selector() {
@@ -284,8 +291,8 @@ mod tests {
             "the default must be stated, or the model cannot tell what urgent changes:\n{d}"
         );
         assert!(
-            d.contains("app-server steer support") && d.contains("exec interrupt"),
-            "the model must know when Codex preserves the turn and when it interrupts:\n{d}"
+            d.contains("mid-turn steer support") && d.contains("interrupt for every follow-up"),
+            "the model must know when a backend preserves the turn and when it interrupts:\n{d}"
         );
     }
 
@@ -423,19 +430,13 @@ mod tests {
     }
 
     #[test]
-    fn the_effort_enum_is_the_union_of_what_the_backends_offer() {
+    fn the_effort_enum_is_ordered_by_the_effort_ladder() {
         let vocabulary = coding_agent_effort_vocabulary();
-        for agent in CodingAgent::ALL {
-            for option in
-                crate::llm::coding_agent_models::coding_agent_reasoning_effort_options(agent)
-            {
-                assert!(
-                    vocabulary.contains(&option.value.as_str()),
-                    "{} offers '{}' but the schema does not advertise it",
-                    agent.as_str(),
-                    option.value
-                );
-            }
+        for effort in crate::llm::coding_agent_models::ALL_CODING_AGENT_EFFORTS {
+            assert!(
+                vocabulary.contains(effort),
+                "schema does not advertise '{effort}'"
+            );
         }
         let ladder: Vec<&str> = crate::llm::EFFORT_LADDER
             .iter()

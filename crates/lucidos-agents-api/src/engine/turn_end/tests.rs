@@ -677,7 +677,7 @@ async fn trigger_read_decision_case() {
 async fn a_coding_agent_turn_reads_only_its_own_handoff() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let cc = EventChannel::ClaudeCode;
+    let cc = EventChannel::CodingAgent;
     let thread_id = Uuid::new_v4();
     emit(&bus, thread_id, cc, message("check the build")).await;
     start_cc_session(&bus, thread_id, "claude-code/test", None).await;
@@ -750,7 +750,7 @@ async fn a_coding_agent_turn_reads_only_its_own_handoff() {
 async fn a_coding_agent_turn_reads_its_own_decision_message_and_reply() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let cc = EventChannel::ClaudeCode;
+    let cc = EventChannel::CodingAgent;
     let thread_id = Uuid::new_v4();
     emit(&bus, thread_id, cc, message("fix the build")).await;
     start_cc_session(&bus, thread_id, "claude-code/test", None).await;
@@ -827,7 +827,7 @@ async fn a_coding_agent_turn_reads_its_own_decision_message_and_reply() {
 async fn a_coding_agent_turn_opened_by_an_agent_prompt_says_so() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let cc = EventChannel::ClaudeCode;
+    let cc = EventChannel::CodingAgent;
     let thread_id = Uuid::new_v4();
     emit(&bus, thread_id, cc, message("fix the build")).await;
     start_cc_session(&bus, thread_id, "claude-code/test", None).await;
@@ -870,7 +870,7 @@ async fn a_coding_agent_turn_opened_by_an_agent_prompt_says_so() {
 async fn a_turn_holding_a_change_decides_no_without_a_call() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let cc = EventChannel::ClaudeCode;
+    let cc = EventChannel::CodingAgent;
     let thread_id = Uuid::new_v4();
     emit(&bus, thread_id, cc, message("move the widget pills")).await;
     start_cc_session(&bus, thread_id, "claude-code/test", None).await;
@@ -1062,7 +1062,7 @@ async fn integrated_read_request_is_carried_only_for_agent_turns() {
     let (bus, _rx) = EventBus::new(pool.clone());
     let parent = Uuid::new_v4();
     let child = Uuid::new_v4();
-    let cc = EventChannel::ClaudeCode;
+    let cc = EventChannel::CodingAgent;
     emit(&bus, parent, cc, message("Coordinate the work")).await;
     emit(&bus, child, cc, child_message("Write the report", parent)).await;
     sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE, is_coding_agent = TRUE WHERE thread_id = $1")
@@ -1308,7 +1308,7 @@ async fn a_chat_turn_reads_the_answer_after_its_opener_only() {
 async fn a_coding_agent_turn_reads_the_answer_since_its_last_idle() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let cc = EventChannel::ClaudeCode;
+    let cc = EventChannel::CodingAgent;
     let thread_id = Uuid::new_v4();
     emit(&bus, thread_id, cc, message("fix the build")).await;
     start_cc_session(&bus, thread_id, "claude-code/test", None).await;
@@ -1420,7 +1420,7 @@ async fn both_turn_readers_see_a_running_sub_thread_and_a_live_wait() {
         }
     );
 
-    let cc = EventChannel::ClaudeCode;
+    let cc = EventChannel::CodingAgent;
     let agent = Uuid::new_v4();
     emit(&bus, agent, cc, message("run the e2e suite")).await;
     start_cc_session(&bus, agent, "claude-code/test", None).await;
@@ -1847,7 +1847,7 @@ async fn a_later_no_leaves_a_request_from_a_turn_the_user_wrote_into() {
 async fn a_coding_agent_turn_counts_only_human_input_as_the_users() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let cc = EventChannel::ClaudeCode;
+    let cc = EventChannel::CodingAgent;
     let parent = Uuid::new_v4();
     emit(&bus, parent, EventChannel::Chat, message("run the program")).await;
     let child = Uuid::new_v4();

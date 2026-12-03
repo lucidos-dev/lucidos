@@ -97,6 +97,14 @@ pub enum CodingAgent {
     Pi,
 }
 
+/// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
+/// ("CodingAgent enum-to-AgentRegistry migration bridge").
+impl Default for CodingAgent {
+    fn default() -> Self {
+        Self::LEGACY_DEFAULT
+    }
+}
+
 impl CodingAgent {
     pub const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::Pi];
 
@@ -150,6 +158,16 @@ impl CodingAgent {
     /// ("CodingAgent enum-to-AgentRegistry migration bridge").
     pub fn from_agent_id(id: &AgentId) -> Option<Self> {
         Self::parse(id.as_str())
+    }
+}
+
+/// INVARIANT: Temporary migration bridge tracked in `docs/temporary-measures.md`
+/// ("CodingAgent enum-to-AgentRegistry migration bridge").
+impl FromStr for CodingAgent {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_stored(Some(s))
     }
 }
 

@@ -12,6 +12,7 @@ use super::propagation::{
     reincrement_parent_active_count_if_revived, settle_parent_callback,
 };
 use crate::core::store::integrated::queued_spawn_is_integrated;
+use crate::core::store::review::queued_spawn_review;
 use crate::core::store::{
     ComposeReport, ComposeReportRow, EventWaitSummary, LegacyInitiator, COMPOSE_REPORT_COLS,
 };
@@ -238,7 +239,7 @@ impl EventBus {
 
         let match_side_effects: Vec<BusEvent> = match event {
             ThreadEvent::MessageReceived { text, parent_thread_id, spawning_event_id, wake_mode, mode, .. } => {
-                let source = meta.channel.as_ref().map(|c| c.as_str()).unwrap_or("chat");
+                let source = meta.channel.as_ref().map(|c| c.thread_source()).unwrap_or("chat");
                 let msg_initiator = match mode {
                     ActorMode::Human => LegacyInitiator::User.as_str(),
                     ActorMode::Agent | ActorMode::Engine => LegacyInitiator::System.as_str(),
@@ -277,10 +278,19 @@ impl EventBus {
                     Some(_) => queued_spawn_is_integrated(tx, thread_id).await?,
                     None => false,
                 };
+                // INVARIANT: A review sub-thread is read-only from its first row, so a
+                // first run that fails before `SessionStarted` still reads it.
+                let review_spawn = match parent_thread_id {
+                    Some(_) => queued_spawn_review(tx, thread_id).await?,
+                    None => None,
+                };
+                let review_is_set = review_spawn.is_some();
+                let review_base_sha = review_spawn.as_ref().map(|r| r.base_sha.as_str());
+                let review_head_sha = review_spawn.as_ref().map(|r| r.head_sha.as_str());
                 let backend = meta.initial_coding_agent.map(|agent| agent.as_str());
                 sqlx::query(&format!(
-                    r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, message_count, parent_thread_id, spawning_event_id, depth, status, last_revived_at, state, parent_callback_pending, wake_mode, coding_agent_integrated, successor_of, coding_agent, coding_agents)
-                       VALUES ($1, $2, $3, $6, NOW(), NOW(), 1, $4, $7, $5, {RUNNING}, NOW(), 'active', $4 IS NOT NULL, $9, $10,
+                    r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, message_count, parent_thread_id, spawning_event_id, depth, status, last_revived_at, state, parent_callback_pending, wake_mode, coding_agent_integrated, coding_agent_review, review_base_sha, review_head_sha, successor_of, coding_agent, coding_agents)
+                       VALUES ($1, $2, $3, $6, NOW(), NOW(), 1, $4, $7, $5, {RUNNING}, NOW(), 'active', $4 IS NOT NULL, $9, $10, $13, $14, $15,
                                (SELECT s.thread_id FROM thread_summaries s WHERE s.successor_thread_id = $1 LIMIT 1),
                                $12::text, CASE WHEN $12::text IS NULL THEN ARRAY[]::text[] ELSE ARRAY[$12::text] END)
                        ON CONFLICT (thread_id) DO UPDATE
@@ -294,6 +304,9 @@ impl EventBus {
                            parent_callback_pending = CASE WHEN $4 IS NOT NULL THEN TRUE ELSE thread_summaries.parent_callback_pending END,
                            -- Monotone, as in the `SessionStarted` arm.
                            coding_agent_integrated = thread_summaries.coding_agent_integrated OR $10,
+                           coding_agent_review = thread_summaries.coding_agent_review OR $13,
+                           review_base_sha = COALESCE(thread_summaries.review_base_sha, $14),
+                           review_head_sha = COALESCE(thread_summaries.review_head_sha, $15),
                            -- Attributed recency: a human follow-up bumps
                            -- last_user_action (the drawer sort key); an
                            -- agent/engine follow-up bumps last_agent_action.
@@ -339,6 +352,9 @@ impl EventBus {
                 .bind(integrated_spawn)
                 .bind(meta.queued_for_permission)
                 .bind(backend)
+                .bind(review_is_set)
+                .bind(review_base_sha)
+                .bind(review_head_sha)
                 .execute(&mut **tx)
                 .await?;
 
@@ -384,33 +400,41 @@ impl EventBus {
                 // `emit_resume_anchor`, reached from `continue_chat` via
                 // `POST /api/v1/threads/:id/continue` and from the chat
                 // answer-resume path), so it speaks for a coding agent only on
-                // the ClaudeCode channel. This arm used to hardcode
+                // the coding-agent channel. This arm used to hardcode
                 // `is_coding_agent = TRUE`, which permanently relabeled a chat
                 // thread on its first Continue click — and since
                 // `continue_thread` dispatches on that flag, the NEXT click then
                 // took the coding-agent branch and never reached `continue_chat`
                 // at all.
                 let is_coding_agent_event = matches!(event, ThreadEvent::SessionStarted { .. })
-                    || meta.channel == Some(EventChannel::ClaudeCode);
+                    || meta.channel == Some(EventChannel::CODING_AGENT);
                 // INVARIANT: Gated by `$7` below, so the fallback is load-bearing only on
                 // the INSERT path (row absent) — where the row's channel still
                 // has to come from somewhere. A channel-less
                 // `ContinuationStarted` can no longer stamp 'claude_code' onto
                 // an existing chat thread.
-                let source = meta.channel.as_ref().map(|c| c.as_str()).unwrap_or(
+                let source = meta.channel.as_ref().map(|c| c.thread_source()).unwrap_or(
                     if is_coding_agent_event {
-                        "claude_code"
+                        crate::engine::thread_lifecycle::CODING_AGENT_SOURCE
                     } else {
                         "chat"
                     },
                 );
-                let (session_repo_id, session_kind, session_folder, session_agent, session_integrated) = match &event {
+                let (
+                    session_repo_id,
+                    session_kind,
+                    session_folder,
+                    session_agent,
+                    session_integrated,
+                    session_review,
+                ) = match &event {
                     ThreadEvent::SessionStarted {
                         repo_id,
                         coding_agent_kind,
                         coding_agent_folder,
                         coding_agent,
                         integrated,
+                        review,
                         ..
                     } => (
                         repo_id.as_deref(),
@@ -422,13 +446,17 @@ impl EventBus {
                         },
                         Some(coding_agent.as_str()),
                         *integrated,
+                        review.as_ref(),
                     ),
-                    _ => (None, None, None, None, false),
+                    _ => (None, None, None, None, false, None),
                 };
+                let session_review_is_set = session_review.is_some();
+                let session_review_base = session_review.map(|r| r.base_sha.as_str());
+                let session_review_head = session_review.map(|r| r.head_sha.as_str());
                 sqlx::query(&format!(
-                    r#"INSERT INTO thread_summaries (thread_id, source, is_coding_agent, created_at, last_activity, message_count, status, last_revived_at, cc_repo_id, coding_agent_kind, coding_agent_folder, coding_agent, coding_agents, coding_agent_integrated, state)
+                    r#"INSERT INTO thread_summaries (thread_id, source, is_coding_agent, created_at, last_activity, message_count, status, last_revived_at, cc_repo_id, coding_agent_kind, coding_agent_folder, coding_agent, coding_agents, coding_agent_integrated, coding_agent_review, review_base_sha, review_head_sha, state)
                        VALUES ($1, $2, $7, NOW(), NOW(), 0, {RUNNING}, NOW(), $3, $4, $5, $6,
-                               CASE WHEN $6::text IS NULL THEN '{{}}'::text[] ELSE ARRAY[$6::text] END, $8, 'active')
+                               CASE WHEN $6::text IS NULL THEN '{{}}'::text[] ELSE ARRAY[$6::text] END, $8, $9, $10, $11, 'active')
                        ON CONFLICT (thread_id) DO UPDATE
                        -- Monotone: a coding-agent event sets the flag and
                        -- nothing here clears it, so no ordering of events can
@@ -462,6 +490,9 @@ impl EventBus {
                            -- Monotone like `is_coding_agent`: an integrated
                            -- thread stays integrated for its whole life.
                            coding_agent_integrated = thread_summaries.coding_agent_integrated OR $8,
+                           coding_agent_review = thread_summaries.coding_agent_review OR $9,
+                           review_base_sha = COALESCE(thread_summaries.review_base_sha, $10),
+                           review_head_sha = COALESCE(thread_summaries.review_head_sha, $11),
                            -- The compose fields are not touched: the send that
                            -- started this session consumed the compose slot
                            -- when the engine accepted it (ADR 0450).
@@ -477,12 +508,15 @@ impl EventBus {
                 .bind(session_agent)
                 .bind(is_coding_agent_event)
                 .bind(session_integrated)
+                .bind(session_review_is_set)
+                .bind(session_review_base)
+                .bind(session_review_head)
                 .execute(&mut **tx)
                 .await?;
                 Vec::new()
             }
             ThreadEvent::TriggerStarted { trigger_id, trigger_name, go_to_review, continue_key, .. } => {
-                let source = meta.channel.as_ref().map(|c| c.as_str()).unwrap_or("trigger");
+                let source = meta.channel.as_ref().map(|c| c.thread_source()).unwrap_or("trigger");
                 sqlx::query(&format!(
                     r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, message_count, status, last_revived_at, trigger_id, trigger_name, trigger_go_to_review, state, continue_key)
                        VALUES ($1, $2, $3, 'system', NOW(), NOW(), 1, {RUNNING}, NOW(), $4, $5, $6, 'active', $7)
@@ -724,30 +758,60 @@ impl EventBus {
 
             ThreadEvent::CodingAgentUserMessageSent { .. }
             | ThreadEvent::PromptInjected { .. } => {
-                let (status, human) = match event {
-                    ThreadEvent::PromptInjected { mode, .. } => (
-                        format!("CASE WHEN status = {WAITING_FOR_USER_ANSWER} THEN status ELSE {RUNNING} END"),
-                        *mode == ActorMode::Human,
-                    ),
-                    _ => (RUNNING.to_string(), true),
+                // INVARIANT: `reenter_from_wait` gates event-wait re-entries on
+                // `may_start_turn` (`turn_hold`). When a Stop, Hold, or open
+                // card holds the thread, no turn starts. Keep the existing
+                // status so the thread does not spin on "Requesting" until the
+                // watchdog settles it.
+                let held_wait_reentry = match event {
+                    ThreadEvent::PromptInjected {
+                        origin:
+                            Some(MessageOrigin::Engine {
+                                reason:
+                                    crate::engine::thread_events::EngineReason::EventWait { .. },
+                            }),
+                        ..
+                    } => crate::core::store::thread_hold::turn_hold_on(tx, thread_id)
+                        .await?
+                        .is_some(),
+                    _ => false,
                 };
-                let (action_column, read_requested) = if human {
-                    ("last_user_action", "FALSE")
+                if held_wait_reentry {
+                    sqlx::query(
+                        "UPDATE thread_summaries \
+                         SET last_activity = NOW(), last_agent_action = NOW(), \
+                             message_count = message_count + 1 \
+                         WHERE thread_id = $1",
+                    )
+                    .bind(thread_id)
+                    .execute(&mut **tx)
+                    .await?;
                 } else {
-                    ("last_agent_action", "read_requested")
-                };
-                sqlx::query(&format!(
-                    "UPDATE thread_summaries SET last_activity = NOW(), {action_column} = NOW(), message_count = message_count + 1, status = {status}, last_revived_at = NOW(), coding_agent_unproposed_reason = NULL, read_requested = {read_requested} WHERE thread_id = $1",
-                ))
-                .bind(thread_id)
-                .execute(&mut **tx)
-                .await?;
-                // INVARIANT: Start event: the parent owes a card for the turn this begins.
-                mark_parent_callback_pending(tx, thread_id).await?;
-                if let Some(pid) =
-                    reincrement_parent_active_count_if_revived(tx, thread_id, &prev_sample).await?
-                {
-                    extra_ancestors.push(pid);
+                    let (status, human) = match event {
+                        ThreadEvent::PromptInjected { mode, .. } => (
+                            format!("CASE WHEN status = {WAITING_FOR_USER_ANSWER} THEN status ELSE {RUNNING} END"),
+                            *mode == ActorMode::Human,
+                        ),
+                        _ => (RUNNING.to_string(), true),
+                    };
+                    let (action_column, read_requested) = if human {
+                        ("last_user_action", "FALSE")
+                    } else {
+                        ("last_agent_action", "read_requested")
+                    };
+                    sqlx::query(&format!(
+                        "UPDATE thread_summaries SET last_activity = NOW(), {action_column} = NOW(), message_count = message_count + 1, status = {status}, last_revived_at = NOW(), coding_agent_unproposed_reason = NULL, read_requested = {read_requested} WHERE thread_id = $1",
+                    ))
+                    .bind(thread_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    // INVARIANT: Start event: the parent owes a card for the turn this begins.
+                    mark_parent_callback_pending(tx, thread_id).await?;
+                    if let Some(pid) =
+                        reincrement_parent_active_count_if_revived(tx, thread_id, &prev_sample).await?
+                    {
+                        extra_ancestors.push(pid);
+                    }
                 }
                 Vec::new()
             }
@@ -770,7 +834,7 @@ impl EventBus {
             ThreadEvent::ThreadReadRequested { parent_report } => {
                 sqlx::query(
                     "UPDATE thread_summaries SET read_requested = TRUE, reply_seen_devices = '{}' \
-                     WHERE thread_id = $1 AND NOT ($2 AND coding_agent_integrated)",
+                     WHERE thread_id = $1 AND NOT ($2 AND coding_agent_integrated) AND NOT coding_agent_review",
                 )
                 .bind(thread_id)
                 .bind(parent_report)
@@ -918,7 +982,11 @@ impl EventBus {
                 let text = seed.map_or("", |(text, _, _)| text.as_str());
                 let images = serde_json::json!(seed.map(|(_, images, _)| images.clone()).unwrap_or_default());
                 let selection = seed.and_then(|(_, _, selection)| selection.as_ref());
-                let source = if mode == "claude_code" { "claude_code" } else { "chat" };
+                let source = if crate::engine::thread_lifecycle::is_coding_agent_source(mode) {
+                    crate::engine::thread_lifecycle::CODING_AGENT_SOURCE
+                } else {
+                    "chat"
+                };
                 let initiator = if agent_draft.is_some() { "system" } else { "user" };
                 sqlx::query(&format!(
                     r#"INSERT INTO thread_summaries
@@ -1034,7 +1102,7 @@ impl EventBus {
                 }
                 sqlx::query(&format!(
                     "UPDATE thread_summaries SET status = {IDLE} \
-                     WHERE thread_id = $1 AND status = {RUNNING} AND source <> $3 \
+                     WHERE thread_id = $1 AND status = {RUNNING} AND source NOT IN ($3, $4) \
                        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.thread_id = $1 \
                          AND e.event_type IN ('MessageReceived', 'ChatTurnSettingsResolved') \
                          AND e.sequence > COALESCE((SELECT t.sequence FROM events t \
@@ -1049,6 +1117,7 @@ impl EventBus {
                 .bind(thread_id)
                 .bind(removed_message_id)
                 .bind(crate::engine::thread_lifecycle::CODING_AGENT_SOURCE)
+                .bind(crate::engine::thread_lifecycle::LEGACY_CODING_AGENT_SOURCE)
                 .execute(&mut **tx)
                 .await?;
                 if let Some(pid) =
@@ -1225,7 +1294,12 @@ impl EventBus {
                     let resumed = sqlx::query(&format!(
                         "UPDATE thread_summaries SET status={RUNNING}, last_revived_at=NOW()
                          WHERE thread_id=$1 AND EXISTS (SELECT 1 FROM events WHERE id=$2
-                           AND thread_id=$1 AND payload->>'queued_for_permission'='true')",
+                           AND thread_id=$1 AND (
+                             payload->>'queued_for_permission'='true'
+                             OR (event_type='PromptInjected'
+                                 AND payload->'origin'->'reason'->>'kind'='event_wait'
+                                 AND thread_summaries.status <> {RUNNING})
+                           ))",
                     ))
                     .bind(thread_id)
                     .bind(message)
@@ -1244,19 +1318,44 @@ impl EventBus {
                 Vec::new()
             }
             ThreadEvent::CodingAgentInputRead {
-                started_turn: true, ..
+                input_event_id,
+                started_turn,
+                ..
             } => {
-                sqlx::query(&format!(
-                    "UPDATE thread_summaries SET status = {RUNNING}, last_revived_at = NOW() WHERE thread_id = $1",
-                ))
-                .bind(thread_id)
-                .execute(&mut **tx)
-                .await?;
-                mark_parent_callback_pending(tx, thread_id).await?;
-                if let Some(pid) =
-                    reincrement_parent_active_count_if_revived(tx, thread_id, &prev_sample).await?
-                {
-                    extra_ancestors.push(pid);
+                let resumed = if *started_turn {
+                    sqlx::query(&format!(
+                        "UPDATE thread_summaries SET status = {RUNNING}, last_revived_at = NOW(), \
+                         coding_agent_unproposed_reason = NULL WHERE thread_id = $1",
+                    ))
+                    .bind(thread_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    true
+                } else {
+                    sqlx::query(&format!(
+                        "UPDATE thread_summaries SET status = {RUNNING}, last_revived_at = NOW(), \
+                         coding_agent_unproposed_reason = NULL \
+                         WHERE thread_id = $1 AND status <> {RUNNING} AND EXISTS ( \
+                           SELECT 1 FROM events WHERE id = $2 AND thread_id = $1 \
+                           AND event_type = 'PromptInjected' \
+                           AND payload->'origin'->'reason'->>'kind' = 'event_wait' \
+                         )",
+                    ))
+                    .bind(thread_id)
+                    .bind(input_event_id)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected()
+                        > 0
+                };
+                if resumed {
+                    mark_parent_callback_pending(tx, thread_id).await?;
+                    if let Some(pid) =
+                        reincrement_parent_active_count_if_revived(tx, thread_id, &prev_sample)
+                            .await?
+                    {
+                        extra_ancestors.push(pid);
+                    }
                 }
                 Vec::new()
             }
@@ -1786,7 +1885,7 @@ impl EventBus {
             ThreadEvent::CodingAgentCommandReceived { text, agent, repo_id, app_folder, .. } => {
                 sqlx::query(&format!(
                     r#"INSERT INTO thread_summaries (thread_id, first_message, source, initiator, created_at, last_activity, last_user_action, message_count, status, state, has_response, is_coding_agent, coding_agent, cc_repo_id, coding_agent_kind, coding_agent_folder)
-                       VALUES ($1, $2, 'claude_code', 'user', NOW(), NOW(), NOW(), 0, {IDLE}, 'active', TRUE, TRUE, $3, $4,
+                       VALUES ($1, $2, 'coding_agent', 'user', NOW(), NOW(), NOW(), 0, {IDLE}, 'active', TRUE, TRUE, $3, $4,
                                CASE WHEN $5::text IS NOT NULL THEN 'app' END, $5)
                        ON CONFLICT (thread_id) DO UPDATE
                        SET last_activity = NOW(),
@@ -1929,7 +2028,6 @@ impl EventBus {
             | ThreadEvent::SideQuestionDismissed { .. }
             | ThreadEvent::MessageHeld { .. }
             | ThreadEvent::HeldMessageReleased { .. }
-            | ThreadEvent::CodingAgentInputRead { started_turn: false, .. }
             | ThreadEvent::CodingAgentInputDiscarded { .. }
             | ThreadEvent::ChildReportTaken { .. }
             | ThreadEvent::ContextDismissed { .. }

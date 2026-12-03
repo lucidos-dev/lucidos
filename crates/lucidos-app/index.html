@@ -128,6 +128,17 @@
           if (!base) return;
           var baseHref = base.getAttribute('href');
           var picker = baseHref === '/~/';
+          var pickerResumeKey = previewStoragePrefix + 'lucidos-picker-resume-from';
+          if (!picker) {
+            // Consume before the bundle namespaces session storage by workspace or peer.
+            try {
+              var fromPicker = sessionStorage.getItem(pickerResumeKey);
+              if (fromPicker) {
+                sessionStorage.removeItem(pickerResumeKey);
+                window.__lucidosPickerResumeFrom = fromPicker;
+              }
+            } catch (e) { /* telemetry only */ }
+          }
           if (window.lucidosHistoryBounce ||
               document.querySelector('meta[name="lucidos-pairing"]')) return;
 
@@ -155,9 +166,15 @@
           if (!slug || !routeSegment.test(slug)) slug = localStorage.getItem(previewStoragePrefix + 'lucidos-last-workspace');
           if ((picker || legacyLaunch) && slug && routeSegment.test(slug) && baseHref !== '/' + slug + '/') {
             window.lucidosWorkspaceResume = true;
-            Promise.resolve(window.lucidosRemoteClientReady).then(function () {
+            var resume = function () {
+              if (picker) {
+                try { sessionStorage.setItem(pickerResumeKey, baseHref + (location.search ? '?' : '')); }
+                catch (e) { /* telemetry only */ }
+              }
               location.replace('/' + slug + '/' + location.search + location.hash);
-            }).catch(function () { /* boot reports retirement failure */ });
+            };
+            if (window.lucidosRemoteClientMigrated === true) resume();
+            else Promise.resolve(window.lucidosRemoteClientReady).then(resume).catch(function () { /* boot reports retirement failure */ });
             return;
           }
 

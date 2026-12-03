@@ -12,6 +12,8 @@ the report. This file carries its scan, its checks and its fixes.
 
 Command permission events may carry a decision trace.
 That optional payload does not change event names or triggerability.
+Coding-agent subscriptions still use the same event names and wire channel.
+The `coding_agent` value belongs to the persisted thread summary source.
 
 An event hook card on a trigger thread means the fire is waiting for the owner. `HookStartParked` records the visible starter. Look for `TriggerStarted` or `EventHookRefused` to see how the wait settled.
 
@@ -19,6 +21,8 @@ A `BatchItemRan` receipt for `workspace_deletion` covers the named group.
 Check its outcome before counting any of the group as moved to Trash.
 
 Frontend preview storage prefixes affect browser app state, not trigger execution or permissions.
+
+`lucidos.ui.preferSize` stores browser-local widget size hints and writes no thread event, so triggers cannot subscribe to them. `DashboardArranged` accepts `tall` alongside the other widget tile sizes.
 
 ## Parts
 

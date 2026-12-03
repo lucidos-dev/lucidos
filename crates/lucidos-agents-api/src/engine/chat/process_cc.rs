@@ -72,7 +72,7 @@ pub(crate) impl LucidosEngine {
             .await;
         let mut result = result;
         if let Err(ref e) = result {
-            if e.to_string() == crate::engine::claude_code::STALE_RESUME_ERROR {
+            if e.to_string() == crate::engine::coding_agent::STALE_RESUME_ERROR {
                 log_legacy!("[Chat] Stale CC resume — retrying with fresh session");
                 let retry_text = crate::engine::successor::resume_failed_input(
                     &self.pool,

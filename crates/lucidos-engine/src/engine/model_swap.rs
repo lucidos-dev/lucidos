@@ -56,16 +56,15 @@ impl crate::engine::LucidosEngine {
         use crate::engine::thread_events::{
             ActorMode, EngineReason, EventChannel, EventMeta, MessageOrigin, ThreadEvent,
         };
-        let ladder = crate::runtime::intelligence_ladder::load(
+        let agent_id = self.agent_registry().legacy_default_id().clone();
+        let ladder = crate::runtime::intelligence_ladder::load_with_registry(
             self.pool(),
+            self.agent_registry(),
             &self.model_routes(),
-            crate::runtime::intelligence_ladder::LadderSurface::ClaudeCode,
+            crate::runtime::intelligence_ladder::LadderSurface::from(agent_id.clone()),
         )
         .await;
-        let refused = |model: &str| {
-            self.agent_registry()
-                .is_model_refused(&crate::runtime::CodingAgent::ClaudeCode.agent_id(), model)
-        };
+        let refused = |model: &str| self.agent_registry().is_model_refused(&agent_id, model);
         let text =
             model_swap_reentry_text(swap, &ladder.swap_suggestions(&swap.requested, refused));
         let origin = MessageOrigin::engine(EngineReason::ModelSubstituted);
@@ -81,7 +80,7 @@ impl crate::engine::LucidosEngine {
                     delivered_event_id: None,
                 },
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CODING_AGENT),
                     actor: Some(origin),
                     ..EventMeta::NONE
                 },

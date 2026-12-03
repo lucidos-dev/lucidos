@@ -8,6 +8,7 @@ mod billing;
 mod driver;
 mod install_pin;
 mod managed;
+pub mod models;
 mod pi;
 mod pi_gate;
 mod pi_install;
@@ -16,6 +17,7 @@ mod pi_parse;
 mod pi_profile;
 mod pi_session_keys;
 mod pi_side_question;
+pub mod prefs;
 mod prompt;
 
 pub use driver::PiDriver;

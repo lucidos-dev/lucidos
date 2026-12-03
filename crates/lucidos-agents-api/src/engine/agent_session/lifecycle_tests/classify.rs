@@ -10,7 +10,7 @@ fn question_tools_are_suppressed_other_tools_are_not() {
         crate::runtime::CC_MCP_ASK_USER_QUESTION_TOOL
     ));
     assert!(is_user_question_tool(
-        crate::runtime::CODEX_ASK_USER_QUESTION_TOOL
+        crate::runtime::MCP_ASK_USER_QUESTION_TOOL
     ));
     for name in [
         "Bash",
@@ -945,6 +945,19 @@ fn only_a_clean_turn_end_arms_the_background_wait() {
         "a keep-alive or a ceiling re-entry"
     );
 
+    assert!(
+        turn_end_arms_background_wait(&generated, false, false),
+        "ordinary and lane turns both arm"
+    );
+    assert!(
+        !turn_end_arms_background_wait(&generated, true, false),
+        "merge-fix turn"
+    );
+    assert!(
+        !turn_end_arms_background_wait(&generated, false, true),
+        "keep-alive or ceiling re-entry"
+    );
+
     let stopped = classify_result(true, None, false, None, false).0;
     let redirected = classify_result(
         true,
@@ -974,11 +987,11 @@ fn only_a_clean_turn_end_arms_the_background_wait() {
         );
     for terminal in unfinished {
         assert!(
-            !turn_ended_cleanly(&Some(terminal.clone()), false, false),
+            !turn_end_arms_background_wait(&Some(terminal.clone()), false, false),
             "{terminal:?} must arm nothing"
         );
     }
-    assert!(!turn_ended_cleanly(&None, false, false));
+    assert!(!turn_end_arms_background_wait(&None, false, false));
 }
 
 #[test]
@@ -1095,18 +1108,4 @@ fn context_ceiling_turn_ends_settle_debt_by_kind() {
         CeilingTurnEnd::Wait
     );
     assert_eq!(ceiling_turn_end(None, false), CeilingTurnEnd::Wait);
-}
-
-#[test]
-fn the_pi_question_tool_is_a_question_tool_and_pi_work_tools_are_not() {
-    use crate::core::pi_tools::PiTool;
-
-    for tool in PiTool::ALL {
-        assert_eq!(
-            is_user_question_tool(tool.pi_name()),
-            tool == PiTool::AskUserQuestion,
-            "{}",
-            tool.pi_name()
-        );
-    }
 }

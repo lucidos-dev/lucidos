@@ -73,7 +73,17 @@ const { clip } = lucidos.params();   // {} when the widget was given none
 
 The host carries them in the frame URL, so they are visible there. Never put a credential in a param. Params over 2 KB are refused: put large data in a file and pass its path.
 
-**Sizes: how big its box may be.** A widget's card and its dashboard tile take one of four *widget sizes*: `small` (one square cell), `medium` (two cells wide, one high), `large` (two by two) or `xl` (four cells wide, two high). A widget that declares none takes small, medium and large and starts medium, so draw for each. `xl` is opt-in: an XL box is 42.75rem wide, so a widget takes it only by listing it. Declare `sizes` to drop a size the widget cannot draw well or to add `xl`, default first, with `create_app`'s `sizes` or in the manifest. Only a widget takes sizes, and each name may appear once.
+**Sizes: how big its box may be.** A widget card or dashboard tile takes one of five *widget sizes*:
+
+| Size | Cells wide | Cells high |
+|---|---:|---:|
+| `small` | 1 | 1 |
+| `medium` | 2 | 1 |
+| `tall` | 1 | 2 |
+| `large` | 2 | 2 |
+| `xl` | 4 | 2 |
+
+A widget that declares none takes small, medium and large, and starts medium. Tall and XL are opt-in. Set `sizes` in `create_app` or the manifest, with the default first. Only a widget takes sizes, and each name may appear once.
 
 ```json
 { "name": "Clock", "kind": "widget", "sizes": ["small", "medium"], "transparent": true }
@@ -106,7 +116,7 @@ Sizes are names, never pixels. A cell is one size in rem, and a narrow phone col
 
 - **In an option**, the engine lifts the embed into the option, and the card draws the widget under the option's label. One embed per option. A broken embed, an unknown or non-widget id, another thread's widget that is not reusable, or params the manifest does not take refuse the card. Fix the embed and ask again.
 - **In a reply**, a bad embed cannot be refused, so it reads "This widget is not available" in place. Under that it gives the reason an option would get, such as `Widget 'habit-tracker' takes no param 'date'.` Pass only the params the widget's manifest declares. While the reply streams it shows its label; the widget mounts once the text is final.
-- **A card starts at the widget's default size.** The user's size pick in its menu sticks to that instance in the thread, on every device and after a reload.
+- **A card starts at the widget's default size** unless the device remembers a suggestion from `lucidos.ui.preferSize()`. The user's size pick wins and sticks to that instance in the thread, on every device and after a reload.
 
 **Built-in widgets ship with Lucidos.** A *built-in widget* is a reusable widget under an id starting `lucidos-`, such as `lucidos-sound-player` or `lucidos-video-player` (each takes param `clip`: a workspace path or an https URL). It is read-only: no tool, route or CLI command can change, delete or stop reusing it, and `create_app` refuses a new `lucidos-` id. Read its files at `apps/<id>/` to build your own from it. Prefer a built-in over building the same thing again.
 

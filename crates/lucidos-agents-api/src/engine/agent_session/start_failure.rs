@@ -1,4 +1,6 @@
+use crate::engine::review_verdict::{ReviewStatus, ReviewVerdict, VerdictOutcome};
 use crate::engine::start_failure::AgentStartFailure;
+use crate::runtime::agent_sandbox::{ExactWriteScopeUnavailable, LinuxSandboxUnavailable};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -15,11 +17,72 @@ pub(super) fn spawn_failed(error: BoxError) -> BoxError {
     }
 }
 
+pub(super) fn unavailable_review(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<VerdictOutcome> {
+    let summary = if let Some(host) = error.downcast_ref::<LinuxSandboxUnavailable>() {
+        format!(
+            "{}. {}",
+            host.0,
+            ExactWriteScopeUnavailable::MissingLandlockTruncate
+        )
+    } else {
+        error
+            .downcast_ref::<std::io::Error>()?
+            .get_ref()?
+            .downcast_ref::<ExactWriteScopeUnavailable>()?
+            .to_string()
+    };
+    Some(VerdictOutcome::Unavailable(ReviewVerdict {
+        status: ReviewStatus::Unable,
+        summary,
+        changed_files: vec![],
+        findings: vec![],
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::start_failure::agent_exit_of;
     use crate::engine::thread_events::{CodingAgentExit, CodingAgentExitStage};
+
+    #[test]
+    fn host_refusal_becomes_an_unable_review_response() {
+        use crate::engine::review_verdict::format_verdict_report;
+
+        let reason = ExactWriteScopeUnavailable::MissingLandlockTruncate;
+        let error = std::io::Error::other(reason);
+        let outcome = unavailable_review(&error).expect("typed review refusal");
+        let VerdictOutcome::Unavailable(ref verdict) = outcome else {
+            panic!("host refusal counted as a review: {outcome:?}");
+        };
+        assert_eq!(verdict.status, ReviewStatus::Unable);
+        assert_eq!(verdict.summary, reason.to_string());
+        assert!(verdict.changed_files.is_empty());
+        assert!(verdict.findings.is_empty());
+        assert_eq!(
+            format_verdict_report("Codex", &outcome),
+            format!("Codex review unavailable on this host. {reason}")
+        );
+        assert!(unavailable_review(&std::io::Error::other(reason.to_string())).is_none());
+    }
+
+    #[test]
+    fn host_without_landlock_gets_exact_review_guidance() {
+        let reason = "Landlock is built but disabled";
+        let error = LinuxSandboxUnavailable(reason.into());
+        let VerdictOutcome::Unavailable(verdict) =
+            unavailable_review(&error).expect("typed review refusal")
+        else {
+            panic!("host refusal counted as a review");
+        };
+        assert!(verdict.summary.contains(reason));
+        assert!(verdict
+            .summary
+            .contains("Linux 6.2 or later with Landlock enabled"));
+        assert!(!verdict.summary.contains("turns off"));
+    }
 
     #[test]
     fn a_boxed_start_failure_gives_back_its_exit_and_prints_its_message() {

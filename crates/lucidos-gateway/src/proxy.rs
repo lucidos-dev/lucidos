@@ -1016,10 +1016,12 @@ mod tests {
             3,
             "raw tag survived: {html}"
         );
-        assert!(html.contains("&lt;script&gt;"), "{html}");
-        assert!(html.contains("&amp;"), "{html}");
-        assert!(html.contains("&quot;"), "{html}");
-        assert!(html.contains("&#39;"), "{html}");
+        assert!(
+            html.contains(
+                "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;"
+            ),
+            "{html}"
+        );
     }
 
     #[test]

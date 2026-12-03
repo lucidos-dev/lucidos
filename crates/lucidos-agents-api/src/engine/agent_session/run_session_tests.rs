@@ -62,7 +62,7 @@ async fn resume_prompt_is_prefixed_with_applied_change_note() {
     let branch = "claude-code/applied-resume";
 
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -200,7 +200,7 @@ async fn resume_prompt_is_prefixed_with_discarded_change_note() {
     let branch = "claude-code/discarded-resume";
 
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -398,7 +398,7 @@ async fn a_switch_resume_is_told_the_restart_stopped_the_call() {
     let thread_id = Uuid::new_v4();
     let branch = "claude-code/restart-resume";
     let cc_meta = EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     };
 
@@ -511,7 +511,7 @@ async fn a_report_filed_mid_turn_reaches_the_kept_alive_follow_up_once() {
                 thread_id,
                 event,
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CodingAgent),
                     ..EventMeta::NONE
                 },
             })
@@ -665,7 +665,7 @@ async fn an_image_only_follow_up_still_carries_the_note() {
                 thread_id,
                 event,
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CodingAgent),
                     ..EventMeta::NONE
                 },
             })
@@ -822,7 +822,7 @@ async fn emit_on(
         thread_id,
         event,
         meta: crate::engine::thread_events::EventMeta {
-            channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+            channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
             ..crate::engine::thread_events::EventMeta::NONE
         },
     })
@@ -1394,7 +1394,8 @@ mod run_loop_rule_tests {
             "let records_rung = !self.event_bus.in_keep_alive_turn(thread_id);",
             "model: normalized_model.clone().filter(|_| records_rung),",
             "reasoning_effort: rung_effort.clone().filter(|_| records_rung),",
-            "if records_rung && (normalized_model.is_some() || cc_reasoning_effort.is_some()) {",
+            "if records_rung && !already_anchored {",
+            "&& (normalized_model != cc_model || cc_reasoning_effort != pinned_effort)",
         ] {
             assert!(RUN_SRC.contains(needle), "run.rs lost `{needle}`");
         }

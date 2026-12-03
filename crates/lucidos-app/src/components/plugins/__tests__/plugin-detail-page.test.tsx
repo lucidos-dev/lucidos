@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { render } from 'preact';
+import { act } from 'preact/test-utils';
+import { MAX_ATTEMPTS, retryDelayMs } from '../../../utils/imageRetry';
+import { SPINNER_DELAY_MS } from '../../../utils/loadingTiming';
 // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
 import { readFileSync } from 'node:fs';
 const uninstallMarketplacePlugin = vi.fn();
@@ -64,13 +67,14 @@ const MODIFIED_INSTALL: Partial<MarketplacePlugin> = {
 
 afterEach(() => {
   if (host) {
-    render(null, host);
+    act(() => render(null, host!));
     host.remove();
   }
   host = null;
   panelOverlay.value = null;
   marketplaceCatalog.value = initialCatalog;
   installedPlugins.value = initialInstalled;
+  vi.useRealTimers();
 });
 
 describe.each(['panel', 'detail'])('plugin description in the %s', (surface) => {
@@ -234,5 +238,49 @@ describe('the plugin detail page source', () => {
     const uses = page.split('\n').filter((line) => line.includes('dangerouslySetInnerHTML'));
     expect(uses).toEqual([expect.stringContaining('__html: html')]);
     expect(page).toContain('renderPluginReadme(readme.data)');
+  });
+});
+
+describe('plugin detail screenshots', () => {
+  function showDetail(plugin: MarketplacePlugin): HTMLDivElement {
+    marketplaceCatalog.value = {
+      status: 'loaded',
+      data: { marketplaces: [], plugins: [plugin], errors: [], scanned_at: null, scanning: false, scan_error: null },
+    };
+    installedPlugins.value = { status: 'loaded', data: [] };
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    act(() => render(<PluginDetailPage marketplaceId={plugin.marketplace_id} pluginId={plugin.id} name={plugin.name} />, host!));
+    return host;
+  }
+
+  it('drops loading="lazy", shows a delayed shimmer skeleton, retries transient errors, and falls back without nested buttons', async () => {
+    vi.useFakeTimers();
+    const shotUrl = '/api/v1/plugins/media/installed/habit-tracker/media/shot-1.png';
+    const el = showDetail(row({ media: { ...NO_MEDIA, screenshots: [shotUrl] } }));
+
+    const shot = el.querySelector('.plugin-detail-shot')!;
+    const img = shot.querySelector('img')!;
+    expect(img.getAttribute('loading')).toBeNull();
+    expect(shot.querySelector('.image-loading-skeleton')).toBeNull();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS); });
+    expect(shot.querySelector('.image-loading-skeleton')).not.toBeNull();
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      act(() => { img.dispatchEvent(new Event('error')); });
+      expect(el.querySelector('.image-loading-failed')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(retryDelayMs(attempt)); });
+    }
+
+    act(() => { img.dispatchEvent(new Event('error')); });
+    const failedShot = el.querySelector('.plugin-detail-shot-failed')!;
+    expect(failedShot).not.toBeNull();
+    expect(failedShot.tagName).toBe('DIV');
+    expect(failedShot.querySelectorAll('button')).toHaveLength(1);
+
+    act(() => { failedShot.querySelector<HTMLButtonElement>('.image-loading-retry')!.click(); });
+    expect(el.querySelector('.plugin-detail-shot-failed')).toBeNull();
+    expect(el.querySelector('.plugin-detail-shot img')?.getAttribute('src')).toContain(`?retry=${MAX_ATTEMPTS + 1}`);
   });
 });

@@ -616,7 +616,7 @@ pub async fn record_ceiling_reentry(
 fn ceiling_meta() -> super::thread_events::EventMeta {
     use super::thread_events::{EngineReason, EventChannel, EventMeta, MessageOrigin};
     EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         actor: Some(MessageOrigin::engine(EngineReason::ContextCeiling)),
         ..EventMeta::NONE
     }

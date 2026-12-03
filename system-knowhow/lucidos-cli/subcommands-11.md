@@ -84,7 +84,7 @@ Use the normal user question tool with a short set of relevant choices.
 Follow-up questions may choose the backend first, then its rung. The examples
 need not list every available rung. Choices sharing one question use slot
 priority A, P, X, R, F, T. A approves here; P commits the plan for later;
-X names the other backend. R offers a fresh session; F names a fork;
+X names another backend, one X per readable other backend. R offers a fresh session; F names a fork;
 T names this thread's rung.
 
 Display at most four. The recommended option comes first and carries
@@ -93,8 +93,11 @@ first.
 
 At plan approval, a non-paying card recommends staying: it reads
 `Approve here (Recommended)` and displays A, R, X, P, F. At plan approval,
-always include R when handoff is available. Always include X when another
-backend ladder is readable, merging it into R when R names that backend.
+always include R when handoff is available. Always include an X for each
+readable other backend ladder, merging one into R when R names its backend.
+Only one X takes the X slot, and any further X ranks after T. When not every X
+fits, keep the one the flow's backend policy prefers, else the first listed. Let
+a follow-up question choose among the rest.
 Other checkpoints require a user request or flow policy permitting X.
 T requires a paying card and must differ from R.
 

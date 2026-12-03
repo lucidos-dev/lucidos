@@ -155,9 +155,52 @@ fn a_seed_fills_in_its_derived_tokens() {
     assert!(dark["--bg-secondary"].contains("var(--bg-primary)"));
     assert!(dark["--text-muted"].contains("var(--text-primary)"));
     assert_eq!(dark["--accent-action"], "var(--accent)");
+    let notable_derive = &catalog_token("--accent-notable")
+        .expect("--accent-notable in catalog")
+        .derive
+        .as_ref()
+        .expect("--accent-notable has a derive rule")
+        .value;
+    assert_eq!(&dark["--accent-notable"], notable_derive);
     assert!(dark["--header-bar-top"].contains("var(--accent)"));
     assert_eq!(dark["--header-fg"], "var(--text-primary)");
     assert!(resolve_mode(&d, ThemeMode::Light, None).is_empty());
+}
+
+#[test]
+fn notable_derives_from_theme_palette_when_omitted_and_keeps_explicit_values() {
+    let expected = &catalog_token("--accent-notable")
+        .expect("--accent-notable in catalog")
+        .derive
+        .as_ref()
+        .expect("--accent-notable has a derive rule")
+        .value;
+    for id in ["ember", "harbour"] {
+        let theme = built_in(id).unwrap_or_else(|| panic!("{id} builtin"));
+        for (mode, tokens) in [
+            (ThemeMode::Dark, &theme.resolved.dark),
+            (ThemeMode::Light, &theme.resolved.light),
+        ] {
+            assert_eq!(
+                tokens.get("--accent-notable"),
+                Some(expected),
+                "{id} {mode:?}"
+            );
+            assert!(
+                evaluate_in(tokens, mode, &tokens["--accent-notable"]).is_some(),
+                "{id} {mode:?} --accent-notable must evaluate to a concrete colour"
+            );
+        }
+    }
+    let gruvbox = built_in("gruvbox").expect("gruvbox builtin");
+    assert_eq!(
+        gruvbox
+            .resolved
+            .dark
+            .get("--accent-notable")
+            .map(String::as_str),
+        Some("#a89984")
+    );
 }
 
 #[test]

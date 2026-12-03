@@ -294,7 +294,7 @@ async fn completed_fire_reports_without_retry() {
 fn boot_reports_before_registration_and_catchup() {
     let source = include_str!("mod.rs");
     let start = source
-        .split("pub async fn start(")
+        .split("pub async fn prepare(")
         .nth(1)
         .unwrap()
         .split("log_legacy!(\"[Scheduler] Started\")")
@@ -314,7 +314,9 @@ fn boot_reports_before_registration_and_catchup() {
             < boot.find(".recover_persisted_entries()").unwrap()
     );
     assert!(
-        boot.find("scheduler.start().await?").unwrap() < boot.find(".start_draining()").unwrap()
+        boot.find("scheduler_start.start(subscriber).await?")
+            .unwrap()
+            < boot.find(".start_draining()").unwrap()
     );
 }
 

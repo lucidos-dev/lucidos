@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
-import { SETTLE_CAP_MS, WIDGET_CHANNEL } from '@lucidos/widget-frame';
+import { SETTLE_CAP_MS, WIDGET_CHANNEL, type WidgetSize } from '@lucidos/widget-frame';
+import { WIDGET_SIZES } from '@lucidos/engine-constants';
 
 const { postToAppFrame, postWidgetFitReportApi } = vi.hoisted(() => ({
   postToAppFrame: vi.fn(),
@@ -57,7 +58,7 @@ const lastMeasure = (name: string): string | undefined => {
 };
 const fits = (token: string): WidgetFit => ({ token, box: { width: 1, height: 1 }, findings: [], total: 0 });
 
-function check(sizes: Array<'small' | 'medium' | 'large' | 'xl'>, scaleDevice: string | null = 'the-phone') {
+function check(sizes: WidgetSize[], scaleDevice: string | null = 'the-phone') {
   act(() => { requestWidgetFit({ requestId: 'r1', appId: 'trip', sizes, scale: 125, scaleDevice: scaleDevice ?? undefined }); });
   for (const name of ['desk-tile', 'phone-column']) act(() => { frameOn(name)!.dispatchEvent(new Event('load')); });
 }
@@ -89,9 +90,9 @@ describe('the widget fit check', () => {
   });
 
   it('walks every size on both surfaces, then reports each box once', async () => {
-    check(['small', 'large', 'xl']);
+    check([...WIDGET_SIZES]);
     for (const name of ['desk-tile', 'phone-column']) {
-      for (const size of ['small', 'large', 'xl']) {
+      for (const size of WIDGET_SIZES) {
         expect(surface(name)!.querySelector('.widget-box')!.getAttribute('data-size')).toBe(size);
         answer(name);
       }
@@ -101,8 +102,8 @@ describe('the widget fit check', () => {
     const [requestId, boxes] = postWidgetFitReportApi.mock.calls[0];
     expect(requestId).toBe('r1');
     expect(boxes.map((b) => `${b.surface} ${b.size}`)).toEqual([
-      'desk-tile small', 'desk-tile large', 'desk-tile xl',
-      'phone-column small', 'phone-column large', 'phone-column xl',
+      'desk-tile small', 'desk-tile medium', 'desk-tile tall', 'desk-tile large', 'desk-tile xl',
+      'phone-column small', 'phone-column medium', 'phone-column tall', 'phone-column large', 'phone-column xl',
     ]);
     expect(widgetFitRequests.value, 'the next check may run').toEqual([]);
     expect(host.querySelector('iframe')).toBeNull();

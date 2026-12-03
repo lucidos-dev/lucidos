@@ -2263,7 +2263,7 @@ impl LucidosEngine {
             Agent::CodingAgent {
                 supports_cache_keep_alive: true,
                 ..
-            } if row.awaiting_user => self.cc_thread_settings(row.thread_id).await,
+            } if row.awaiting_user => self.cc_applied_settings(row.thread_id).await,
             Agent::CodingAgent {
                 supports_cache_keep_alive: true,
                 ..
@@ -2457,7 +2457,7 @@ impl LucidosEngine {
                 thread_id,
                 event: anchor,
                 meta: EventMeta {
-                    channel: Some(EventChannel::ClaudeCode),
+                    channel: Some(EventChannel::CodingAgent),
                     ..EventMeta::NONE
                 },
             })

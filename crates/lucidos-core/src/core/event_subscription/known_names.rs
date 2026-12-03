@@ -87,9 +87,9 @@ fn subject(tokens: &[String]) -> Option<String> {
 /// * **Rule B**: same first token, within [`FIRST_TOKEN_MATCH_MAX_RATIO`].
 ///   Catches `CredentialRequestResolved`, subject `CredentialRequest`.
 ///
-/// A rename that changed the leading words, such as `ClaudeCodeIdled`, is
-/// caught by exact lookup against `ThreadEvent::LEGACY_TYPE_NAME_ALIASES`. No
-/// name-only heuristic can separate it from a domain event.
+/// A rename that changed the leading words is caught by exact lookup against
+/// `ThreadEvent::LEGACY_TYPE_NAME_ALIASES`. No name-only heuristic can
+/// separate it from a domain event.
 ///
 /// The wait catalog is the spelling reference for both surfaces.
 pub fn is_near_miss(name: &str) -> bool {

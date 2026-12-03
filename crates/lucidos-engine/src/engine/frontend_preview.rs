@@ -300,24 +300,123 @@ fn process_command_line(pid: u32) -> Option<String> {
     }
 }
 
+fn open_owned_socket_dir(dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let dir_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => format!(
+                "The frontend preview socket directory {} must be a directory owned by this user.",
+                dir.display()
+            ),
+            _ => format!("Could not inspect {}: {e}", dir.display()),
+        })?;
+    let meta = dir_file
+        .metadata()
+        .map_err(|e| format!("Could not inspect {}: {e}", dir.display()))?;
+    if !meta.file_type().is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "The frontend preview socket directory {} must be a directory owned by this user.",
+            dir.display()
+        ));
+    }
+    Ok(dir_file)
+}
+
+/// Prepare the private directory that holds `vite.sock` before spawning Vite.
+///
+/// INVARIANT: Create this `0700` directory before the sandboxed child starts.
+/// Seatbelt then canonicalizes symlinked roots, and Landlock grants writes on the existing entry.
+fn prepare_socket_dir(socket: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = socket
+        .parent()
+        .ok_or_else(|| "The frontend preview socket path has no parent directory.".to_string())?;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not prepare {}: {e}", parent.display()))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("Could not create {}: {e}", dir.display())),
+    }
+    let dir_file = open_owned_socket_dir(dir)?;
+    dir_file
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("Could not secure {}: {e}", dir.display()))?;
+    Ok(dir.to_path_buf())
+}
+
+fn fstatat_nofollow(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> Option<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is open, `name` is NUL-terminated, and `stat` is initialized on 0.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `fstatat` succeeded, so `stat` is initialized.
+    Some(unsafe { stat.assume_init() })
+}
+
 /// Remove only a private socket that has no listener. A live collision is never unlinked.
 async fn cleanup_unused_socket(socket: &Path) {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let Ok(metadata) = std::fs::symlink_metadata(socket) else {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let (Some(dir), Some(name)) = (socket.parent(), socket.file_name()) else {
         return;
     };
-    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+    let Ok(dir_file) = open_owned_socket_dir(dir) else {
+        return;
+    };
+    let Ok(dir_meta) = dir_file.metadata() else {
+        return;
+    };
+    let Ok(c_name) = CString::new(name.as_bytes()) else {
+        return;
+    };
+    let Some(stat) = fstatat_nofollow(dir_file.as_raw_fd(), &c_name) else {
+        return;
+    };
+    let is_socket = (stat.st_mode & libc::S_IFMT) == libc::S_IFSOCK;
+    if !is_socket || stat.st_uid != unsafe { libc::geteuid() } {
         return;
     }
     if matches!(
         tokio::time::timeout(READY_POLL, tokio::net::UnixStream::connect(socket)).await,
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
     ) {
-        if let Err(e) = std::fs::remove_file(socket) {
+        let Ok(rechecked_dir) = open_owned_socket_dir(dir).and_then(|f| {
+            f.metadata()
+                .map_err(|e| format!("Could not inspect {}: {e}", dir.display()))
+        }) else {
+            return;
+        };
+        let Some(rechecked_sock) = fstatat_nofollow(dir_file.as_raw_fd(), &c_name) else {
+            return;
+        };
+        if (rechecked_dir.dev(), rechecked_dir.ino()) != (dir_meta.dev(), dir_meta.ino())
+            || (rechecked_sock.st_dev, rechecked_sock.st_ino) != (stat.st_dev, stat.st_ino)
+        {
+            return;
+        }
+        // SAFETY: `dir_file` is an open directory fd and `c_name` is NUL-terminated.
+        if unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_name.as_ptr(), 0) } != 0 {
             log_legacy!(
                 "[FrontendPreview] could not remove stale socket {}: {}",
                 socket.display(),
-                e
+                std::io::Error::last_os_error()
             );
         }
     }
@@ -402,13 +501,15 @@ impl LucidosEngine {
             return Err("This branch has no socket preview launcher. Update the branch before previewing it.".into());
         }
         self.stop_frontend_preview_locked().await;
+        let socket_dir = prepare_socket_dir(&socket)?;
         cleanup_unused_socket(&socket).await;
         if std::fs::symlink_metadata(&socket).is_ok() {
             return Err("The frontend preview socket is already occupied. Stop its owning preview before starting another.".into());
         }
         let sandbox = crate::runtime::agent_sandbox::Sandbox::resolve(self.pool(), &workspace)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .opening_writable(&socket_dir);
         let mut cmd = sandbox
             .command(Path::new("node"))
             .map_err(|e| format!("Could not prepare Node for the frontend preview: {e}"))?;
@@ -739,6 +840,76 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         cleanup_unused_socket(&link).await;
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn prepare_socket_dir_creates_0700_and_refuses_symlinks_and_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = tempfile::tempdir().unwrap();
+        let socket = ws.path().join(".lucidos/frontend-preview/vite.sock");
+
+        let dir = prepare_socket_dir(&socket).unwrap();
+        assert_eq!(dir, ws.path().join(".lucidos/frontend-preview"));
+        assert_eq!(
+            dir.symlink_metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Tightens overly permissive existing directory back to 0700.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_socket_dir(&socket).unwrap();
+        assert_eq!(
+            dir.symlink_metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Refuses a symlink in place of the directory without altering the target.
+        let target = ws.path().join("other");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        assert!(prepare_socket_dir(&socket).is_err());
+        assert_eq!(
+            target.symlink_metadata().unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Refuses a regular file in place of the directory.
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::write(&dir, "not a dir").unwrap();
+        assert!(prepare_socket_dir(&socket).is_err());
+    }
+
+    #[tokio::test]
+    async fn cleanup_unused_socket_refuses_symlinked_parent_directory() {
+        let ws = tempfile::tempdir().unwrap();
+        let target = ws.path().join("other");
+        std::fs::create_dir(&target).unwrap();
+        let real_socket = target.join("vite.sock");
+        {
+            let _listener = std::os::unix::net::UnixListener::bind(&real_socket).unwrap();
+        }
+        assert!(real_socket.exists());
+
+        let lucidos_dir = ws.path().join(".lucidos");
+        std::fs::create_dir(&lucidos_dir).unwrap();
+        let symlink_dir = lucidos_dir.join("frontend-preview");
+        std::os::unix::fs::symlink(&target, &symlink_dir).unwrap();
+        cleanup_unused_socket(&symlink_dir.join("vite.sock")).await;
+        assert!(
+            real_socket.exists(),
+            "cleanup must not follow a symlinked socket directory"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while real_socket.exists() {
+                cleanup_unused_socket(&real_socket).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cleanup still removes a stale socket in a real owned directory");
     }
 
     #[tokio::test]

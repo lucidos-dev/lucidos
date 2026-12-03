@@ -117,6 +117,9 @@ A day-of-month that the month is never long enough to contain is valid syntax an
 
 ### A fire due while the engine restarts
 
+The engine replays trigger configuration and settles interrupted fires during
+startup. Cron workers and the event subscriber begin firing after the API is ready.
+
 A scheduled fire never starts on an engine that is shutting down, because its run could not reach the API. The slot stays unrun, and the next engine's **missed-slot catch-up** fires it when it starts. A fire already waiting in the Thread Queue stays queued and runs on the next engine instead.
 
 The catch-up fires only the most recent slot of the past hour, and only one with no recorded run at or after it. A recorded run counts whatever its status, `failed` included. So a run that failed on a healthy engine is not repeated on restart. Fix the cause, then run the trigger once if the user wants the result now.

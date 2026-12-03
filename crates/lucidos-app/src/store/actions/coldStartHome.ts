@@ -7,6 +7,15 @@ import { formatThreadLabel } from './thread-label';
 import { homeThreadId } from './homeThread';
 import { focusThread, focusThreadOrBootstrap } from './threads';
 
+export function windowHadStoredFocus(opts: {
+  savedThreadId: string | null;
+  hasOwnFocusSlot: boolean;
+  withheld: boolean;
+}): boolean {
+  if (opts.savedThreadId !== null) return true;
+  return !opts.withheld && opts.hasOwnFocusSlot;
+}
+
 export function coldStartFocus(opts: {
   storedFocus: boolean;
   focusedNow: string | null;

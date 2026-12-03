@@ -36,7 +36,6 @@ paths:
   - "scripts/lane-report.sh"
   - "scripts/scoreboard.sh"
   - "scripts/scoreboard/**"
-  - "scripts/**/*other*model*review*.sh"
   - "scripts/lib/proc_tree.sh"
   - "scripts/lib/ps_tools*.sh"
   - "scripts/lib/bin/ps"
@@ -77,6 +76,8 @@ paths:
   - "scripts/lib/check_retired_terms_test.sh"
   - "scripts/check-default-flows.sh"
   - "scripts/lib/check_default_flows_test.sh"
+  - "scripts/check-non-rust-guards.sh"
+  - "scripts/lib/check_non_rust_guards_test.sh"
   - "scripts/check-plan-sections.sh"
   - "scripts/lib/check_plan_sections_test.sh"
   - "scripts/archive-landed-plans.sh"
@@ -217,9 +218,9 @@ Packaged uses 5252.
 
 ### Published launch binaries (ADR 0022 + 0063): never launch from `target/<profile>/lucidos-engine`
 
-Every cargo variant uplifts there, and the last writer wins. A completed `build_or_find_engine` publishes the engine, gateway and CLI into `.launch/<profile>/<variant>/`, and every launch path points there.
+Cargo variants overwrite that path. `build_or_find_engine` publishes engine, gateway and CLI into `.launch/<profile>/<variant>/`, and every launcher points there.
 
-- **`-r` compiles cargo `local-release`** into `.launch/release/` (ADR 0669).
+- **`-r` compiles `local-release`** into `.launch/release/` (ADR 0669).
 - **Atomic:** copy to a temp name, then `mv -f`.
 - **Compile once from a pinned launch tree** in primary checkouts; linked worktrees build live (ADR 0668).
 - **`.launch/` stays in the checkout, outside `target/`,** so `cargo clean` never reaches it.

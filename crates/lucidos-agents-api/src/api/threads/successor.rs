@@ -222,16 +222,21 @@ pub(in crate::api) struct CheckpointRequest {
 }
 
 async fn floor_rungs(state: &AppState, thread_id: Uuid) -> Result<FloorRungs, ApiError> {
-    let surface = crate::runtime::intelligence_ladder::LadderSurface::try_from(
+    let surface = crate::runtime::intelligence_ladder::LadderSurface::from(
         state
             .engine
             .thread_coding_agent(thread_id)
             .await
-            .map_err(ApiError::db)?,
+            .map_err(ApiError::db)?
+            .agent_id(),
+    );
+    let ladder = intelligence_ladder::load_with_registry(
+        &state.pool,
+        state.engine.agent_registry(),
+        &state.engine.model_routes(),
+        surface,
     )
-    .map_err(ApiError::bad_request)?;
-    let ladder =
-        intelligence_ladder::load(&state.pool, &state.engine.model_routes(), surface).await;
+    .await;
     let thread = match state
         .engine
         .cc_thread_runs_on(thread_id)
@@ -242,8 +247,8 @@ async fn floor_rungs(state: &AppState, thread_id: Uuid) -> Result<FloorRungs, Ap
         _ => None,
     };
     let registry = state.engine.agent_registry();
-    let refused = |agent: crate::runtime::CodingAgent, model: &str| {
-        registry.is_model_refused(&agent.agent_id(), model)
+    let refused = |agent_id: &crate::runtime::AgentId, model: &str| {
+        registry.is_model_refused(agent_id, model)
     };
     let mut rungs = FloorRungs::on_ladder(&ladder, thread.as_ref(), refused);
     rungs.other_backends = intelligence_ladder::other_backend_ladders_with_registry(
@@ -325,8 +330,10 @@ async fn thread_implementer(
     thread_id: Uuid,
     coding_agent: Option<&str>,
 ) -> Result<Implementer, ApiError> {
-    let coding_agent =
-        crate::runtime::CodingAgent::parse_stored(coding_agent).map_err(ApiError::bad_request)?;
+    let coding_agent = engine
+        .agent_registry()
+        .parse_stored_agent(coding_agent)
+        .map_err(ApiError::bad_request)?;
     let (model, reasoning_effort) = engine
         .cc_thread_runs_on(thread_id)
         .await
@@ -596,6 +603,7 @@ pub(in crate::api) async fn continue_in_successor(
     });
     let (thread, _) = hand_off_candidate(&state, thread_id, true).await?;
     let implementer = resolve_implementer(
+        state.engine.agent_registry(),
         &thread_implementer(&state.engine, thread_id, thread.coding_agent.as_deref()).await?,
         &request.implementer,
     )
@@ -713,6 +721,7 @@ async fn hand_off(
     let (thread, title) =
         hand_off_candidate(state, thread_id, matches!(opening, Opening::Brief { .. })).await?;
     let implementer = resolve_implementer(
+        state.engine.agent_registry(),
         &thread_implementer(&state.engine, thread_id, thread.coding_agent.as_deref()).await?,
         &requested,
     )
@@ -729,8 +738,9 @@ async fn hand_off(
     if from_agent && picked_by_agent {
         crate::api::intelligence_ladder::refuse_off_ladder(
             state,
-            crate::runtime::intelligence_ladder::LadderSurface::try_from(implementer.coding_agent)
-                .map_err(ApiError::bad_request)?,
+            crate::runtime::intelligence_ladder::LadderSurface::from(
+                implementer.coding_agent.agent_id(),
+            ),
             implementer.model.as_deref(),
             implementer.reasoning_effort.as_deref(),
         )

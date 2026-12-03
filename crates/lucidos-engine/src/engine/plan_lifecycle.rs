@@ -630,12 +630,13 @@ mod tests {
                 coding_agent_folder: folder.to_string_lossy().into_owned(),
                 app_id: None,
                 integrated: false,
+                review: None,
                 auto_compact_window: None,
                 auto_compact_arm: None,
                 continuity: None,
             },
             meta: EventMeta {
-                channel: Some(super::super::thread_events::EventChannel::ClaudeCode),
+                channel: Some(super::super::thread_events::EventChannel::CodingAgent),
                 ..EventMeta::NONE
             },
         };
@@ -897,12 +898,13 @@ mod tests {
                     coding_agent_folder: folder,
                     app_id: None,
                     integrated: false,
+                    review: None,
                     auto_compact_window: None,
                     auto_compact_arm: None,
                     continuity: None,
                 },
                 meta: EventMeta {
-                    channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                    channel: Some(crate::engine::thread_events::EventChannel::CodingAgent),
                     ..EventMeta::NONE
                 },
             })

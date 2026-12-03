@@ -128,11 +128,40 @@ fn retryable_connect_error(err: &reqwest::Error) -> bool {
     false
 }
 
-fn is_boot_rejection(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+pub(crate) fn is_boot_rejection(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> bool {
     status == reqwest::StatusCode::SERVICE_UNAVAILABLE
         && headers
             .get("x-lucidos-engine-booting")
             .is_some_and(|value| value == "1")
+}
+
+pub(crate) fn require_live_response(
+    response: reqwest::blocking::Response,
+) -> Result<reqwest::blocking::Response, BoxError> {
+    let status = response.status();
+    if is_boot_rejection(status, response.headers()) {
+        return Err(format!("{status}: {}", response.text()?).into());
+    }
+    Ok(response)
+}
+
+fn buffer_boot_rejection(
+    response: reqwest::blocking::Response,
+) -> Result<reqwest::blocking::Response, reqwest::Error> {
+    use reqwest::ResponseBuilderExt as _;
+
+    let mut buffered = ::http::Response::builder()
+        .status(response.status())
+        .version(response.version())
+        .url(response.url().clone());
+    *buffered.headers_mut().expect("valid response metadata") = response.headers().clone();
+    Ok(buffered
+        .body(response.bytes()?)
+        .expect("valid boot response")
+        .into())
 }
 
 pub(crate) trait ConnectRetry {
@@ -157,20 +186,33 @@ impl ConnectRetry for reqwest::blocking::RequestBuilder {
         let start = Instant::now();
         let mut delay = Duration::from_millis(100);
         let mut request = self;
+        let mut first_boot_rejection = None;
         loop {
             let next = request.try_clone();
             let result = request.send();
-            let retryable = match &result {
-                Err(error) => retryable_connect_error(error),
-                Ok(response) => is_boot_rejection(response.status(), response.headers()),
+            let boot_rejection = result
+                .as_ref()
+                .is_ok_and(|response| is_boot_rejection(response.status(), response.headers()));
+            if !boot_rejection && !result.as_ref().is_err_and(retryable_connect_error) {
+                return result;
+            }
+            // INVARIANT: Read the first rejection before its request deadline can
+            // expire while we wait for a later attempt.
+            let result = if boot_rejection && first_boot_rejection.is_none() {
+                result.and_then(buffer_boot_rejection)
+            } else {
+                result
             };
             let remaining = wait.saturating_sub(start.elapsed());
-            let Some(next) = next.filter(|_| retryable && !remaining.is_zero()) else {
-                return result;
+            let Some(next) = next.filter(|_| !remaining.is_zero()) else {
+                return first_boot_rejection.unwrap_or(result);
             };
             std::thread::sleep(delay.min(remaining));
             if start.elapsed() >= wait {
-                return result;
+                return first_boot_rejection.unwrap_or(result);
+            }
+            if boot_rejection && first_boot_rejection.is_none() {
+                first_boot_rejection = Some(result);
             }
             delay = (delay * 2).min(Duration::from_secs(1));
             request = next;
@@ -184,6 +226,16 @@ pub(crate) fn format_request_error(
     err: &reqwest::Error,
     elapsed: Duration,
 ) -> String {
+    format_request_error_with_timeout_note(method, url, err, elapsed, None)
+}
+
+fn format_request_error_with_timeout_note(
+    method: &str,
+    url: &str,
+    err: &reqwest::Error,
+    elapsed: Duration,
+    timeout_note: Option<&str>,
+) -> String {
     let elapsed_s = elapsed.as_secs_f64();
     let cause = root_cause(err);
     if err.is_connect() {
@@ -193,10 +245,9 @@ pub(crate) fn format_request_error(
              or restarting, so retry once it is back."
         )
     } else if err.is_timeout() {
-        format!(
-            "{method} {url} timed out after {elapsed_s:.1}s ({cause}). \
-             The request outcome is unknown. The engine may still finish it."
-        )
+        let note = timeout_note
+            .unwrap_or("The request outcome is unknown. The engine may still finish it.");
+        format!("{method} {url} timed out after {elapsed_s:.1}s ({cause}). {note}")
     } else if is_tls_against_plain_http(&cause) {
         format!(
             "{method} {url} failed after {elapsed_s:.1}s: {cause}. That is a TLS \
@@ -272,10 +323,19 @@ fn send_or_refusal_with_headers(
     url: &str,
     req: reqwest::blocking::RequestBuilder,
 ) -> Result<Result<(reqwest::header::HeaderMap, String), BoxError>, BoxError> {
+    send_or_refusal_with_headers_and_timeout_note(method, url, req, None)
+}
+
+fn send_or_refusal_with_headers_and_timeout_note(
+    method: &str,
+    url: &str,
+    req: reqwest::blocking::RequestBuilder,
+    timeout_note: Option<&str>,
+) -> Result<Result<(reqwest::header::HeaderMap, String), BoxError>, BoxError> {
     let start = Instant::now();
-    let resp = req
-        .send_with_connect_retry()
-        .map_err(|e| format_request_error(method, url, &e, start.elapsed()))?;
+    let resp = req.send_with_connect_retry().map_err(|e| {
+        format_request_error_with_timeout_note(method, url, &e, start.elapsed(), timeout_note)
+    })?;
     let status = resp.status();
     if let Some(note) = child_reports_note(resp.headers()) {
         eprintln!("{note}");
@@ -311,6 +371,18 @@ pub(crate) fn send_and_print(
     req: reqwest::blocking::RequestBuilder,
 ) -> Result<(), BoxError> {
     println!("{}", send_expect_success(method, url, req)?);
+    Ok(())
+}
+
+pub(crate) fn send_and_print_with_timeout_note(
+    method: &str,
+    url: &str,
+    req: reqwest::blocking::RequestBuilder,
+    timeout_note: &str,
+) -> Result<(), BoxError> {
+    let (_, text) =
+        send_or_refusal_with_headers_and_timeout_note(method, url, req, Some(timeout_note))??;
+    println!("{text}");
     Ok(())
 }
 
@@ -542,6 +614,19 @@ mod tests {
             assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.text().unwrap(), "{}");
         }
+    }
+
+    #[test]
+    fn boot_retry_keeps_the_first_body_past_its_request_timeout() {
+        let url = format!("http://127.0.0.1:{}/x", spawn_status_server(BOOT_RESPONSE));
+        let response = client()
+            .unwrap()
+            .get(url)
+            .timeout(Duration::from_millis(250))
+            .send_with_connect_retry_within(Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.text().unwrap(), "{}");
     }
 
     #[test]

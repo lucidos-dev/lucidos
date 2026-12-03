@@ -258,11 +258,26 @@ if ! pg_client_covers_server "$CLIENT_VERSION" "$SERVER_VERSION"; then
     exit 1
 fi
 
+TEST_PRIVATE_DIR=""
+if [ -z "${LUCIDOS_PRIVATE_DIR:-}" ]; then
+    # Isolate unit tests from the host's ~/.lucidos/private, which is hidden
+    # inside sandboxed coding-agent sessions and holds real user secrets.
+    TEST_PRIVATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lucidos-test-private.XXXXXX")"
+    export LUCIDOS_PRIVATE_DIR="$TEST_PRIVATE_DIR"
+fi
+
+cleanup_test_run() {
+    sweep_orphan_test_dbs
+    if [ -n "$TEST_PRIVATE_DIR" ]; then
+        rm -rf "$TEST_PRIVATE_DIR"
+    fi
+}
+
 # Reclaim leaked test databases after the run completes (covers normal exit plus
 # SIGINT/SIGTERM); a previous run hard-killed before its trap fired is caught by
 # the next invocation's sweep. Registered after ensure_test_pg so the container
 # is guaranteed to exist when the trap fires.
-trap sweep_orphan_test_dbs EXIT
+trap cleanup_test_run EXIT
 
 cd "$PROJECT_DIR"
 
@@ -272,6 +287,8 @@ cd "$PROJECT_DIR"
 # `lucidos` binary, and passes straight through when an outer wrapper (a `make
 # test` that already took one) marked the process tree as holding.
 SLOT="$PROJECT_DIR/scripts/with-build-slot.sh"
+# shellcheck source=scripts/lib/build_slot_lease.sh
+source "$SCRIPT_DIR/lib/build_slot_lease.sh"
 # Inside the slot, so the time spent waiting for one never counts. The limit
 # guards the test run only: the build above it finishes first, because compile
 # time swings 2x on a loaded runner and a hung test is what the limit names.
@@ -313,7 +330,10 @@ if [ "$FULL" = 1 ] || [ "$PACKAGE_TARGETS" = 1 ]; then
     TEST_ARGS=()
 fi
 echo "[test] cargo test --locked ${PACKAGES[*]} ${TEST_ARGS[*]-}"
-"$SLOT" --label "engine test build" -- \
-    cargo test --locked --no-run "${PACKAGES[@]}" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"}
-"$SLOT" --label "engine tests" -- "${LIMIT[@]}" "engine tests" -- \
-    cargo test --locked "${PACKAGES[@]}" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"}
+run_engine_tests() {
+    "$SLOT" --label "engine test build" -- \
+        cargo test --locked --no-run "${PACKAGES[@]}" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"} || return $?
+    "$SLOT" --label "engine tests" -- "${LIMIT[@]}" "engine tests" -- \
+        cargo test --locked "${PACKAGES[@]}" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} ${PASSTHRU[@]+"${PASSTHRU[@]}"}
+}
+build_slot_leased "engine tests" run_engine_tests

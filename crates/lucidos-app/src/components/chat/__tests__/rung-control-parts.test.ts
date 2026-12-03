@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { shownRung, stepTargets } from '../rungControlParts';
+import { rungSizerNames, shownRung, stepTargets } from '../rungControlParts';
 import { LADDER_LINK_VALUE } from '../rungRows';
 
 const rungs = [
@@ -73,5 +73,26 @@ describe('stepTargets', () => {
 
   it('offers no step from a row the list does not hold', () => {
     expect(stepTargets(rows, 'gone')).toEqual({ prev: null, next: null });
+  });
+});
+
+describe('rungSizerNames', () => {
+  it('deduplicates ladder labels in order regardless of which rung is shown', () => {
+    const ladder = [
+      { label: 'Opus 5.5' },
+      { label: 'Opus 5.5' },
+      { label: 'GPT-6.2 Astra' },
+      { label: 'Gemini 4 Neon' },
+    ];
+    expect(rungSizerNames(ladder, 'GPT-6.2 Astra')).toEqual(['Opus 5.5', 'GPT-6.2 Astra', 'Gemini 4 Neon']);
+    expect(rungSizerNames(ladder, 'Gemini 4 Neon')).toEqual(['Opus 5.5', 'GPT-6.2 Astra', 'Gemini 4 Neon']);
+  });
+
+  it('includes an off-ladder shown name', () => {
+    expect(rungSizerNames([{ label: 'Opus 5.5' }], 'Opus 4.8 (1M)')).toEqual(['Opus 5.5', 'Opus 4.8 (1M)']);
+  });
+
+  it('returns an empty list when there are no names', () => {
+    expect(rungSizerNames([], null)).toEqual([]);
   });
 });

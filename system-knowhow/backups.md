@@ -21,6 +21,20 @@ The pipeline is: `pg_dump` the workspace database → `tar` the workspace files 
 `zstd` compress → seal with [age](https://age-encryption.org) to the workspace's
 *backup recipient* → upload to the provider. The archive ends in `.age`.
 
+Each cloud backup stages its bundles, database dump and archives in a unique
+private temporary directory. This uses the private `tmp/` entry, normally
+`~/.lucidos/private/tmp/`, including relocated private storage.
+The existing private subtree blocks sandboxed agent access to plaintext scratch.
+
+Allow space on private storage for the dump, bundles and both archives at once.
+Its capacity can differ from workspace storage, independently of OS temporary settings.
+The archive and size estimate exclude the resolved private subtree, including
+scratch, even inside a workspace or its relocated `data/` tree. Backup refuses
+a workspace or whole data tree inside private storage.
+
+Normal completion or errors remove scratch;
+abrupt process termination can leave it on disk inside the protected subtree.
+
 Included:
 
 - The workspace **database**: the event store and all projections, as a

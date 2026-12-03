@@ -492,7 +492,7 @@ impl AppServerTracker {
                                 .unwrap_or_else(|| "turn failed".to_string()),
                         ),
                         turn.get("error")
-                            .and_then(ProviderError::from_codex_error)
+                            .and_then(crate::codex_error::from_codex_error)
                             .or_else(|| self.last_provider_error.take()),
                     ),
                     // INVARIANT: A requested interrupt is error-free: the engine's
@@ -521,7 +521,7 @@ impl AppServerTracker {
                     self.last_error = Some(message);
                     self.last_provider_error = params
                         .get("error")
-                        .and_then(ProviderError::from_codex_error);
+                        .and_then(crate::codex_error::from_codex_error);
                 }
                 Vec::new()
             }
@@ -678,7 +678,7 @@ impl AppServerTracker {
                 self.restored_turn_id = turn_id.clone();
             }
             return vec![AgentEvent::UsageRestored {
-                snapshot: crate::runtime::agent_runtime::CodexUsageSnapshot {
+                snapshot: crate::runtime::agent_runtime::AgentUsageSnapshot {
                     session_id: thread_id,
                     turn_id,
                     input_tokens: input.uncached,
@@ -694,7 +694,7 @@ impl AppServerTracker {
         };
         if parent_tool_use_id.is_none() && (turn_id.is_none() || turn_id != self.current_turn_id) {
             return vec![AgentEvent::UsageUnscoped {
-                snapshot: crate::runtime::agent_runtime::CodexUsageSnapshot {
+                snapshot: crate::runtime::agent_runtime::AgentUsageSnapshot {
                     session_id: thread_id,
                     turn_id,
                     input_tokens: input.uncached,

@@ -13,8 +13,8 @@ pub(crate) mod browser_origin;
 pub(crate) mod changes;
 pub(crate) mod chat;
 mod chatgpt_plan;
-mod claude_code;
 mod claude_gateway;
+pub mod coding_agent;
 mod command_checkpoint;
 mod command_permission;
 pub(crate) mod credential_reveal;
@@ -60,6 +60,8 @@ mod onepassword;
 mod recall;
 mod request_caller;
 mod restore_generation;
+mod review;
+mod review_policy;
 #[cfg(test)]
 pub(crate) mod route_scan;
 mod side_questions;
@@ -1147,7 +1149,12 @@ fn driver_routes(state: &AppState) -> Router<AppState> {
         })
 }
 
+#[cfg(test)]
 pub(crate) fn api_routes(state: &AppState) -> Router {
+    api_routes_with_extra(state, Router::new())
+}
+
+fn api_routes_with_extra(state: &AppState, extra_api_routes: Router<AppState>) -> Router {
     // INVARIANT: ALL routes live under `/api/v1/`: see `.claude/rules/rust.md`
     // § API URL Conventions.
     // Convention: query params for identifiers, path segments only for file paths.
@@ -1166,7 +1173,8 @@ pub(crate) fn api_routes(state: &AppState) -> Router {
         .merge(history::router())
         .merge(hooks::router())
         .merge(chat::router())
-        .merge(claude_code::router())
+        .merge(coding_agent::router())
+        .merge(extra_api_routes)
         .merge(driver_routes(state))
         .merge(claude_gateway::router())
         .merge(chatgpt_plan::router())
@@ -1215,6 +1223,7 @@ pub(crate) fn api_routes(state: &AppState) -> Router {
         .merge(search::router())
         .merge(release_notices::router())
         .merge(repositories::router())
+        .merge(review::router())
         .merge(sdk::router())
         .merge(fonts::router())
         .merge(sdk_prefs::router())
@@ -1260,7 +1269,10 @@ pub(crate) fn api_routes(state: &AppState) -> Router {
             state.clone(),
             threads::child_reports::note_waiting_child_reports,
         ))
-        .layer(axum::middleware::from_fn(app_reach::enforce_app_reach))
+        .layer(axum::middleware::from_fn_with_state(
+            state.engine.agent_registry().clone(),
+            app_reach::enforce_app_reach,
+        ))
         .layer(axum::middleware::from_fn(
             crate::core::oauth_callback::note_browser_context,
         ))
@@ -1296,6 +1308,33 @@ pub fn create_router(
     scheduler: Arc<tokio::sync::Mutex<SchedulerManager>>,
     started_at: chrono::DateTime<chrono::Utc>,
     event_hooks: Arc<dyn crate::core::event_hooks::EventHooks>,
+) -> Router {
+    create_router_with_extra_api_routes(
+        engine,
+        pool,
+        event_store,
+        embedder,
+        memory_index,
+        workspace_path,
+        scheduler,
+        started_at,
+        event_hooks,
+        Router::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_router_with_extra_api_routes(
+    engine: SharedEngine,
+    pool: PgPool,
+    event_store: EventStore,
+    embedder: Arc<EmbedderSlot>,
+    memory_index: Option<PgVectorIndex>,
+    workspace_path: PathBuf,
+    scheduler: Arc<tokio::sync::Mutex<SchedulerManager>>,
+    started_at: chrono::DateTime<chrono::Utc>,
+    event_hooks: Arc<dyn crate::core::event_hooks::EventHooks>,
+    extra_api_routes: Router<AppState>,
 ) -> Router {
     let app_manager = engine.shared_app_manager();
 
@@ -1335,7 +1374,7 @@ pub fn create_router(
 
     let app_ui_state = state.clone();
 
-    let api_routes = api_routes(&state);
+    let api_routes = api_routes_with_extra(&state, extra_api_routes);
     state.engine.set_api_router(api_routes.clone());
 
     // INVARIANT: Refuse a browser request that came from another origin (403), in front of

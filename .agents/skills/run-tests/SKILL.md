@@ -103,10 +103,11 @@ live-provider checks**, and **one subprocess body**.
 
 ### The one codegen writer
 
-`codegen::tests::write_generated_outputs` writes every generated file
-into `$LUCIDOS_CODEGEN_OUT`. It is not a test: `scripts/codegen.sh`
-runs it to render a cache miss when no freshly built `lucidos-codegen`
-is at hand, because it reuses the compile `make test` already paid for.
+`tests::write_generated_outputs` in `lucidos-engine-bin`'s
+`lucidos-codegen` binary writes every generated file into
+`$LUCIDOS_CODEGEN_OUT`. It is not a test: `scripts/codegen.sh` runs it
+to render a cache miss when no freshly built `lucidos-codegen` is at
+hand, because it reuses the compile `make test` already paid for.
 It satisfies clause (a): the non-ignored
 `every_generated_file_renders_once_into_a_generated_folder` runs every
 renderer on every suite run, so a renderer that refuses still reds it.

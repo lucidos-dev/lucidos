@@ -275,16 +275,28 @@ async fn thread_ladder_serves_other_installed_backends_on_a_common_reference() {
         .as_array()
         .expect("alternative ladders");
     let mut installed = Vec::new();
-    for agent in lucidos_engine::runtime::CodingAgent::ALL {
-        let driver = lucidos_engine::runtime::LegacyCodingAgentDriver::legacy_capabilities(agent);
-        if !driver.supports_managed_install {
-            let key = lucidos_engine::runtime::LegacyCodingAgentDriver::legacy_binary_path_pref_key(
-                agent,
-            );
-            let path = lucidos_engine::core::preferences::read_pref_optional(&pool, key).await;
-            if lucidos_engine::runtime::detect_agent_binary(agent, path.as_deref()).valid {
-                installed.push(agent);
-            }
+    for (agent, key, binary) in [
+        (
+            lucidos_engine::runtime::CodingAgent::ClaudeCode,
+            "coding_agent_claude_path",
+            "claude",
+        ),
+        (
+            lucidos_engine::runtime::CodingAgent::Codex,
+            "coding_agent_codex_path",
+            "codex",
+        ),
+    ] {
+        let path = lucidos_engine::core::preferences::read_pref_optional(&pool, key).await;
+        if lucidos_engine::runtime::binary_probe::detect_cli_binary(
+            binary,
+            std::ffi::OsString::from(binary),
+            path.as_deref(),
+            key,
+        )
+        .valid
+        {
+            installed.push(agent);
         }
     }
     let expected = installed

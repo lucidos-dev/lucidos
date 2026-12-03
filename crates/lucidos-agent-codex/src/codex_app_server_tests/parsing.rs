@@ -665,7 +665,7 @@ fn mcp_tool_call_uses_cc_compatible_name() {
         matches!(
             &evs[..],
             [AgentEvent::ToolUse { name, .. }]
-                if name == crate::runtime::CODEX_ASK_USER_QUESTION_TOOL
+                if name == crate::runtime::MCP_ASK_USER_QUESTION_TOOL
         ),
         "the app-server driver must produce the same mcp__<server>__<tool> \
          name the exec driver and the run-loop suppression gate use; got {evs:?}"

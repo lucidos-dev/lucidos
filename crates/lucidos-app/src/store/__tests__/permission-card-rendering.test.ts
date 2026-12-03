@@ -121,13 +121,13 @@ describe('exchangeStatus around CommandPermissionRequested (chat command guard)'
     const [msg, divider] = exchanges;
     expect(msg.userEvent.type).toBe('MessageReceived');
     expect(divider.userEvent.type).toBe('CommandPermissionRequested');
-    expect(msg.steps.map(s => s.event.type)).toEqual(['ToolCalled', 'ToolResult']);
+    expect(msg.steps.map(s => s.event.type)).toEqual([]);
     expect(divider.steps.map(s => s.event.type)).toEqual([
-      'CommandPermissionResolved', 'TextStreamed', 'ResponseGenerated',
+      'CommandPermissionResolved', 'ToolCalled', 'ToolResult', 'TextStreamed', 'ResponseGenerated',
     ]);
 
     expect(exchangeStatus(divider, '', true, false, false, true)).toBe('done');
-    expect(exchangeStatus(msg, '', false, false, false, true)).toBe('interrupted');
+    expect(exchangeStatus(msg, '', false, false, false, true)).toBe('done');
   });
 
   it('keeps post-grant thinking + reply below the card across a python git pull', () => {
@@ -146,10 +146,10 @@ describe('exchangeStatus around CommandPermissionRequested (chat command guard)'
     ]);
     const [msg, divider] = groupIntoExchanges(events);
     expect(msg.steps.map(s => s.event.type)).toEqual([
-      'ThoughtStreamed', 'ToolCalled', 'ToolResult',
+      'ThoughtStreamed',
     ]);
     expect(divider.steps.map(s => s.event.type)).toEqual([
-      'CommandPermissionResolved', 'ThoughtStreamed', 'TextStreamed', 'ResponseGenerated',
+      'CommandPermissionResolved', 'ToolCalled', 'ToolResult', 'ThoughtStreamed', 'TextStreamed', 'ResponseGenerated',
     ]);
   });
 
@@ -235,12 +235,12 @@ describe('exchangeStatus around McpPermissionRequested (chat MCP gate)', () => {
     const [msg, divider] = exchanges;
     expect(msg.userEvent.type).toBe('MessageReceived');
     expect(divider.userEvent.type).toBe('McpPermissionRequested');
-    expect(msg.steps.map(s => s.event.type)).toEqual(['ToolCalled', 'ToolResult']);
+    expect(msg.steps.map(s => s.event.type)).toEqual([]);
     expect(divider.steps.map(s => s.event.type)).toEqual([
-      'McpPermissionResolved', 'TextStreamed', 'ResponseGenerated',
+      'McpPermissionResolved', 'ToolCalled', 'ToolResult', 'TextStreamed', 'ResponseGenerated',
     ]);
 
     expect(exchangeStatus(divider, '', true, false, false, true)).toBe('done');
-    expect(exchangeStatus(msg, '', false, false, false, true)).toBe('interrupted');
+    expect(exchangeStatus(msg, '', false, false, false, true)).toBe('done');
   });
 });

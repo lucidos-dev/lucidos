@@ -111,3 +111,16 @@ it('Pi stays listed while a recheck is in flight', async () => {
   await settle();
   expect(pi.usable).toBe(false);
 });
+
+it('reports known as false until the initial Pi status fetch settles', async () => {
+  let land: (value: PiInstallStatus) => void = () => {};
+  vi.mocked(getPiInstallStatus).mockReturnValueOnce(new Promise((resolve) => { land = resolve; }));
+  await act(async () => { render(<Probe />, host); });
+  expect(pi.known).toBe(false);
+  expect(pi.usable).toBe(false);
+
+  await act(async () => { land(status('installed')); });
+  await settle();
+  expect(pi.known).toBe(true);
+  expect(pi.usable).toBe(true);
+});

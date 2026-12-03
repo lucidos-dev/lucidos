@@ -13,7 +13,7 @@ const drawerTsx = readFileSync(resolve(here, '../../components/drawer/ThreadDraw
 const iconsTsx = readFileSync(resolve(here, '../../components/shared/icons.tsx'), 'utf8');
 
 const LINE = '--thread-row-title-line';
-const MARK = '.thread-row-title-text > .thread-status';
+const MARK = '.thread-status-line > .thread-status';
 const ACTIONS = '.thread-row-actions';
 
 function capCentringRule(): Map<string, string> {
@@ -48,21 +48,26 @@ describe('drawer status mark starts the title line', () => {
     const rows = drawerTsx.split('<span class="thread-row-title-text">').slice(1);
     expect(rows.length).toBe(2);
     for (const row of rows) {
-      expect(row.trimStart().startsWith('<ThreadStatusIcon')).toBe(true);
+      expect(row.trimStart().startsWith('<span class="thread-status-line"><ThreadStatusIcon')).toBe(true);
     }
     expect(drawerTsx.match(/<ThreadStatusIcon/g)?.length).toBe(2);
   });
 
   it('takes no room on an idle row', () => {
-    const idle = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-row-title-text > .thread-status-idle'));
+    const idleLine = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-status-line:has(> .thread-status-idle)'));
+    expect(idleLine?.props.get('display')).toBe('none');
+    const idle = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-status-line > .thread-status-idle'));
     expect(idle?.props.get('display')).toBe('none');
   });
 
-  it('draws the thread pane title\'s mark the same way, so the two read alike', () => {
-    const shared = cssRules(drawerCss).find(r => selectorList(r.selector).includes(MARK));
-    expect(selectorList(shared!.selector)).toContain('.thread-title-text > .thread-status');
-    const idle = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-title-text > .thread-status-idle'));
-    expect(idle?.props.get('display')).toBe('none');
+  it('keeps wrapped title lines aligned after the status mark in both the drawer and mobile header', () => {
+    const drawerTitle = block(drawerCss, '.thread-row-title-text {');
+    expect(decl(drawerTitle, 'display')).toBe('flex');
+    expect(decl(drawerTitle, 'align-items')).toBe('flex-start');
+    const mobileTitle = block(drawerCss, '.mobile-thread-title-row .thread-title-text {');
+    expect(decl(mobileTitle, 'display')).toBe('flex');
+    expect(decl(mobileTitle, 'align-items')).toBe('flex-start');
+    expect(decl(block(drawerCss, '.thread-status-line {'), 'flex-shrink')).toBe('0');
   });
 
   it('centers the row actions on the same cap height as the mark', () => {

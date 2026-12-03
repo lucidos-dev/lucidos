@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Terminal, type ILink, type ILinkProvider } from '@xterm/xterm';
-import { hyperlinkTarget, installHyperlinks, labelShowsTarget, type OpenHyperlink } from './hyperlinks';
+import { hyperlinkId, hyperlinkTarget, installHyperlinks, labelShowsTarget, type OpenHyperlink } from './hyperlinks';
 
 const COLS = 20;
 const URL_TEXT = 'https://example.com/authorize?state=abcdefghijklmnop';
@@ -22,6 +22,17 @@ function setup() {
 }
 
 const hyperlink = (uri: string, text: string) => `\x1b]8;;${uri}\x07${text}\x1b]8;;\x07`;
+const hyperlinkWith = (params: string, uri: string, text: string) => `\x1b]8;${params};${uri}\x1b\\${text}\x1b]8;;\x1b\\`;
+
+describe('hyperlinkId', () => {
+  it('reads the id parameter from OSC 8 metadata', () => {
+    expect(hyperlinkId('id=42;https://a.test/')).toBe('42');
+    expect(hyperlinkId('foo=1:id=abc:bar=2;https://a.test/')).toBe('abc');
+    expect(hyperlinkId(';https://a.test/')).toBe('');
+    expect(hyperlinkId('id=;https://a.test/')).toBe('');
+    expect(hyperlinkId('https://a.test/')).toBe('');
+  });
+});
 
 describe('hyperlinkTarget', () => {
   it('keeps semicolons inside the uri', () => {
@@ -148,5 +159,93 @@ describe('installHyperlinks', () => {
     const { write, linksAt } = setup();
     await write(`abc${hyperlink('https://a.test/', '')}def`);
     expect(await linksAt(1)).toBeUndefined();
+  });
+
+  it('merges a URL wrapped across padded rows as separate OSC 8 links without merging the next link', async () => {
+    const { write, linksAt, open } = setup();
+    const parts = [URL_TEXT.slice(0, 18), URL_TEXT.slice(18, 36), URL_TEXT.slice(36)];
+    for (const part of parts) {
+      await write(` ${hyperlinkWith('', URL_TEXT, part)}\r\n`);
+    }
+    await write(` ${hyperlinkWith('', URL_TEXT, 'Click to open')}\r\n`);
+
+    const expected = {
+      start: { x: 2, y: 1 },
+      end: { x: 1 + parts[2].length, y: 3 },
+    };
+    for (let y = 1; y <= 3; y++) {
+      const links = await linksAt(y);
+      expect(links, `row ${y}`).toHaveLength(1);
+      expect(links![0].range).toEqual(expected);
+      expect(links![0].text).toBe(URL_TEXT);
+    }
+
+    (await linksAt(2))![0].activate({} as MouseEvent, URL_TEXT);
+    expect(open).toHaveBeenCalledWith(URL_TEXT, URL_TEXT);
+
+    const hintLinks = await linksAt(4);
+    expect(hintLinks).toHaveLength(1);
+    expect(hintLinks![0].range).toEqual({ start: { x: 2, y: 4 }, end: { x: 14, y: 4 } });
+    hintLinks![0].activate({} as MouseEvent, URL_TEXT);
+    expect(open).toHaveBeenLastCalledWith(URL_TEXT, 'Click to open');
+  });
+
+  it('merges consecutive rows sharing an OSC 8 id and keeps non-consecutive rows separate', async () => {
+    const { write, linksAt, open } = setup();
+    await write(` ${hyperlinkWith('id=login', 'https://a.test/', 'Open login')}\r\n`);
+    await write(` ${hyperlinkWith('id=login', 'https://a.test/', 'page here')}\r\n`);
+    await write(' unrelated\r\n');
+    await write(` ${hyperlinkWith('id=login', 'https://a.test/', 'again')}\r\n`);
+
+    const expected = { start: { x: 2, y: 1 }, end: { x: 10, y: 2 } };
+    expect((await linksAt(1))![0].range).toEqual(expected);
+    expect((await linksAt(2))![0].range).toEqual(expected);
+    (await linksAt(1))![0].activate({} as MouseEvent, 'https://a.test/');
+    expect(open).toHaveBeenCalledWith('https://a.test/', 'Open login page here');
+
+    expect(await linksAt(3)).toBeUndefined();
+    expect((await linksAt(4))![0].range).toEqual({ start: { x: 2, y: 4 }, end: { x: 6, y: 4 } });
+  });
+
+  it('keeps identical complete URLs on consecutive rows separate', async () => {
+    const { write, linksAt } = setup();
+    await write(`${hyperlink('https://a.test/', 'https://a.test/')}\r\n`);
+    await write(`${hyperlink('https://a.test/', 'https://a.test/')}\r\n`);
+
+    expect((await linksAt(1))![0].range).toEqual({ start: { x: 1, y: 1 }, end: { x: 15, y: 1 } });
+    expect((await linksAt(2))![0].range).toEqual({ start: { x: 1, y: 2 }, end: { x: 15, y: 2 } });
+  });
+
+  it('stops merging across a middle row once that row is overwritten', async () => {
+    const { write, linksAt } = setup();
+    const parts = [URL_TEXT.slice(0, 18), URL_TEXT.slice(18, 36), URL_TEXT.slice(36)];
+    for (const part of parts) {
+      await write(` ${hyperlinkWith('', URL_TEXT, part)}\r\n`);
+    }
+    await write('\x1b[2;1H overwritten     ');
+
+    expect((await linksAt(1))![0].range).toEqual({ start: { x: 2, y: 1 }, end: { x: 19, y: 1 } });
+    expect(await linksAt(2)).toBeUndefined();
+    expect((await linksAt(3))![0].range).toEqual({ start: { x: 2, y: 3 }, end: { x: 1 + parts[2].length, y: 3 } });
+  });
+
+  it('does not merge across non-whitespace text between consecutive rows', async () => {
+    const { write, linksAt } = setup();
+    const first = URL_TEXT.slice(0, 12);
+    const second = URL_TEXT.slice(12, 24);
+    await write(`${hyperlinkWith('', URL_TEXT, first)} ok\r\n`);
+    await write(`${hyperlinkWith('', URL_TEXT, second)}\r\n`);
+
+    expect((await linksAt(1))![0].range).toEqual({ start: { x: 1, y: 1 }, end: { x: 12, y: 1 } });
+    expect((await linksAt(2))![0].range).toEqual({ start: { x: 1, y: 2 }, end: { x: 12, y: 2 } });
+  });
+
+  it('does not merge a whitespace-only link into a following URL', async () => {
+    const { write, linksAt } = setup();
+    await write(`${hyperlink('https://a.test/', '   ')}\r\n`);
+    await write(`${hyperlink('https://a.test/', 'https://a.test/')}\r\n`);
+
+    expect((await linksAt(1))![0].range).toEqual({ start: { x: 1, y: 1 }, end: { x: 3, y: 1 } });
+    expect((await linksAt(2))![0].range).toEqual({ start: { x: 1, y: 2 }, end: { x: 15, y: 2 } });
   });
 });

@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 fn cc_meta() -> EventMeta {
     EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     }
 }
@@ -57,6 +57,7 @@ async fn seed_session_started(bus: &EventBus, thread_id: Uuid, session_id: &str,
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -157,6 +158,7 @@ async fn pending_change_branch_with_idled_session_recovers_sid() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -1693,6 +1695,7 @@ mod run_resume {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity,

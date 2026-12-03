@@ -123,4 +123,44 @@ describe('initiateEngineRestart surfaces spawn failures', () => {
     expect(activeProgressDialog.value.visible).toBe(true);
     expect(toasts.value.find(t => t.key === RESTART_FAILURE_TOAST_KEY)).toBeUndefined();
   });
+
+  it('keeps restarting flag set when the gateway answers 503 boot splash or remote restart teardown as the engine shuts down', async () => {
+    for (const err of [
+      new ApiError(503, 'Lucidos is restarting', undefined, true),
+      new ApiError(503, 'remote workspace client negotiation was refused or unavailable', undefined, false, false, true),
+    ]) {
+      engineRestarting.value = false;
+      toasts.value = [];
+      localStorage.removeItem(RESTART_IN_FLIGHT_LS_KEY);
+      mockRestartEngine.mockRejectedValueOnce(err);
+
+      await initiateEngineRestart();
+
+      expect(engineRestarting.value).toBe(true);
+      expect(localStorage.getItem(RESTART_IN_FLIGHT_LS_KEY)).not.toBeNull();
+      expect(toasts.value.find(t => t.key === RESTART_FAILURE_TOAST_KEY)).toBeUndefined();
+    }
+  });
+
+  it('surfaces non-transient 502/503, stopped-workspace, and restore refusals as restart failures', async () => {
+    const errors = [
+      new ApiError(502, 'relay unreachable'),
+      new ApiError(503, 'engine unreachable'),
+      new ApiError(503, 'Lucidos is restarting', undefined, false, true),
+      new ApiError(503, 'workspace_restoring', { error: 'workspace_restoring' }, false, false),
+    ];
+    for (const err of errors) {
+      engineRestarting.value = false;
+      toasts.value = [];
+      mockRestartEngine.mockRejectedValueOnce(err);
+
+      await initiateEngineRestart();
+
+      expect(engineRestarting.value).toBe(false);
+      expect(localStorage.getItem(RESTART_IN_FLIGHT_LS_KEY)).toBeNull();
+      const toast = toasts.value.find(t => t.key === RESTART_FAILURE_TOAST_KEY);
+      expect(toast).toBeTruthy();
+      expect(toast!.message).toBe(`Restart failed: ${err.reason}`);
+    }
+  });
 });

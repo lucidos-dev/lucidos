@@ -738,6 +738,37 @@ pub async fn restore_archive_into(
     Ok(warnings)
 }
 
+const BACKUP_SCRATCH_ENTRY: &str = "tmp";
+
+fn backup_scratch() -> Result<tempfile::TempDir, BoxError> {
+    let parent = lucidos_home::ensure_private_entry(BACKUP_SCRATCH_ENTRY)
+        .map_err(|e| format!("could not resolve private backup scratch: {e}"))?;
+    backup_scratch_in(&parent)
+}
+
+fn backup_scratch_in(parent: &Path) -> Result<tempfile::TempDir, BoxError> {
+    std::fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "could not create backup scratch parent {}: {e}",
+            parent.display()
+        )
+    })?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("backup-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(parent).map_err(|e| {
+        format!(
+            "could not create private backup scratch in {}: {e}",
+            parent.display()
+        )
+        .into()
+    })
+}
+
 pub async fn create_backup(
     pool: &PgPool,
     workspace: &Path,
@@ -770,7 +801,7 @@ pub async fn create_backup(
 
     provider.preflight(estimate_archive_size(ws_bytes)).await?;
 
-    let temp_dir = tempfile::tempdir()?;
+    let temp_dir = backup_scratch()?;
     let progress = Arc::new(progress);
 
     let pending_dir = temp_dir.path().join(pending_bundles::ARCHIVE_DIR);
@@ -943,23 +974,18 @@ pub async fn prune_old_backups(
 /// INVARIANT: The snapshot capture's free-space estimate. Unlike the backup preflight it
 /// refuses an unreadable tree, so a disk floor is never checked against zero.
 pub(crate) fn snapshot_file_estimate(workspace: &Path) -> Result<u64, BoxError> {
-    included_file_bytes(
+    sum_file_bytes(
         workspace,
+        walkdir(workspace)?,
         &BackupIgnore::load(workspace),
         Unreadable::Refuse,
     )
 }
 
 fn workspace_backup_size(workspace: &Path, ignore: &BackupIgnore) -> u64 {
-    included_file_bytes(workspace, ignore, Unreadable::Skip).unwrap_or_default()
-}
-
-fn included_file_bytes(
-    workspace: &Path,
-    ignore: &BackupIgnore,
-    unreadable: Unreadable,
-) -> Result<u64, BoxError> {
-    sum_file_bytes(workspace, walkdir(workspace)?, ignore, unreadable)
+    walk_cloud_backup(workspace)
+        .and_then(|paths| sum_file_bytes(workspace, paths, ignore, Unreadable::Skip))
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1659,7 +1685,7 @@ fn tar_and_compress(
     let encoder = zstd::Encoder::new(file, 3)?;
     let mut builder = tar::Builder::new(encoder);
 
-    for path in walkdir(workspace)? {
+    for path in walk_cloud_backup(workspace)? {
         let rel = path.strip_prefix(workspace)?;
 
         if is_excluded_workspace_path(rel, ignore) {
@@ -1689,6 +1715,48 @@ fn tar_and_compress(
     Ok(())
 }
 
+fn walk_cloud_backup(workspace: &Path) -> Result<Vec<PathBuf>, BoxError> {
+    let private = lucidos_home::private::relocated().or_else(|| {
+        lucidos_home::path()
+            .as_deref()
+            .map(lucidos_home::private::path_in)
+    });
+    let private = private
+        .map(|path| match path.canonicalize() {
+            Ok(resolved) => Ok(Some(resolved)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!(
+                "Cannot resolve private storage at {}: {error}",
+                path.display()
+            )),
+        })
+        .transpose()?
+        .flatten();
+    walkdir_excluding_private(workspace, private.as_deref())
+}
+
+/// INVARIANT: Map the resolved private subtree to the paths used by the walker.
+/// Only the workspace root and the relocated data root can cross symlinks.
+fn private_subtree(dir: &Path, private: Option<&Path>) -> Result<Option<PathBuf>, BoxError> {
+    let Some(private) = private else {
+        return Ok(None);
+    };
+    let Some(resolved) = skip_if_vanished(dir, dir.canonicalize())? else {
+        return Ok(None);
+    };
+    if resolved.starts_with(private) {
+        return Err(format!(
+            "Refusing to back up {} inside private storage",
+            dir.display()
+        )
+        .into());
+    }
+    Ok(private
+        .strip_prefix(resolved)
+        .ok()
+        .map(|relative| dir.join(relative)))
+}
+
 /// INVARIANT: Recursively walk the workspace, returning all regular file paths.
 ///
 /// One symlink is followed: a top-level `data` relocating the tree to another
@@ -1704,9 +1772,24 @@ fn tar_and_compress(
 /// of the workspace is refused, and no other link is entered, so the walk only
 /// descends real directories.
 fn walkdir(root: &Path) -> Result<Vec<PathBuf>, BoxError> {
+    walkdir_excluding_private(root, None)
+}
+
+fn walkdir_excluding_private(
+    root: &Path,
+    private: Option<&Path>,
+) -> Result<Vec<PathBuf>, BoxError> {
     let mut results = Vec::new();
     let mut skipped = 0usize;
-    walkdir_inner(root, root, &mut results, &mut skipped)?;
+    let excluded = private_subtree(root, private)?;
+    walkdir_inner(
+        root,
+        root,
+        private,
+        excluded.as_deref(),
+        &mut results,
+        &mut skipped,
+    )?;
     if skipped > 0 {
         crate::log_legacy!(
             "[Backup] Skipped {} symlink(s); only a relocated {}/ is followed",
@@ -1767,6 +1850,8 @@ pub(crate) fn classify_symlink(path: &Path, root: &Path) -> Result<SymlinkAction
 fn walkdir_inner(
     dir: &Path,
     root: &Path,
+    private: Option<&Path>,
+    excluded: Option<&Path>,
     results: &mut Vec<PathBuf>,
     skipped: &mut usize,
 ) -> Result<(), BoxError> {
@@ -1781,12 +1866,21 @@ fn walkdir_inner(
             continue;
         };
         let path = entry.path();
+        if Some(path.as_path()) == excluded {
+            if dir == root && entry.file_name() == crate::core::DATA_DIR {
+                return Err("Refusing to back up data/ inside private storage".into());
+            }
+            continue;
+        }
         let Some(file_type) = skip_if_vanished(&path, entry.file_type())? else {
             continue;
         };
         if file_type.is_symlink() {
             match classify_symlink(&path, root)? {
-                SymlinkAction::Follow => walkdir_inner(&path, root, results, skipped)?,
+                SymlinkAction::Follow => {
+                    let excluded = private_subtree(&path, private)?;
+                    walkdir_inner(&path, root, private, excluded.as_deref(), results, skipped)?;
+                }
                 SymlinkAction::Skip => {
                     *skipped += 1;
                     if dir == root {
@@ -1795,7 +1889,7 @@ fn walkdir_inner(
                 }
             }
         } else if file_type.is_dir() {
-            walkdir_inner(&path, root, results, skipped)?;
+            walkdir_inner(&path, root, private, excluded, results, skipped)?;
         } else if file_type.is_file() {
             results.push(path);
         }

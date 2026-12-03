@@ -16,7 +16,7 @@ async fn emit_session_ended(bus: &EventBus, thread_id: Uuid) {
             reason: SessionEndReason::Panic,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })
@@ -31,7 +31,7 @@ async fn emit_continuation_requested(bus: &EventBus, thread_id: Uuid) {
             reason: crate::engine::continuation_reason::USER_CLICKED_CONTINUE_REASON.to_string(),
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

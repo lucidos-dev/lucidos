@@ -75,6 +75,38 @@ fn require_sandbox() {
 
 #[test]
 #[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
+fn private_scratch_created_after_child_start_remains_unreadable() {
+    use std::io::{BufRead, Read, Write};
+    use std::process::Stdio;
+
+    require_sandbox();
+    let t = Tree::new();
+    let secret = t.top.join("private/tmp/backup-run/secret");
+    let mut child = command("/bin/sh", &t.policy())
+        .unwrap()
+        .args(["-c", "echo ready; read signal; cat \"$1\"", "sh"])
+        .arg(&secret)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim(), "ready");
+    std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    std::fs::write(&secret, "backup-secret").unwrap();
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let mut output = String::new();
+    stdout.read_to_string(&mut output).unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(output.is_empty(), "{output}");
+    assert_eq!(std::fs::read_to_string(secret).unwrap(), "backup-secret");
+}
+
+#[test]
+#[ignore = "confinement test: ./scripts/confinement-tests.sh runs it"]
 fn a_hidden_file_cannot_be_read_written_or_replaced() {
     require_sandbox();
     let t = Tree::new();

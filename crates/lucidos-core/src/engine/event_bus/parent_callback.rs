@@ -67,15 +67,23 @@ fn child_row_sql() -> String {
 /// pending works on: its successor session is about to start. A sibling that
 /// handed off to a legacy successor thread works on until that thread's row exists,
 /// since the Thread Queue may hold the spawn. From then on the successor counts
-/// as the sibling.
+/// as the sibling. A sibling still in `thread_queue` with no `thread_summaries`
+/// row yet also holds the batch open until its thread exists.
 pub fn batch_still_working_sql(child: &str, statuses_param: &str, mode_param: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM thread_summaries s \
-                  WHERE s.parent_thread_id = {child}.parent_thread_id \
-                    AND s.thread_id <> {child}.thread_id AND s.wake_mode = {mode_param} \
-                    AND CASE WHEN s.successor_thread_id IS NULL THEN ({} OR {}) \
-                        ELSE NOT EXISTS (SELECT 1 FROM thread_summaries n \
-                                         WHERE n.thread_id = s.successor_thread_id) END)",
+        "(EXISTS (SELECT 1 FROM thread_summaries s \
+                   WHERE s.parent_thread_id = {child}.parent_thread_id \
+                     AND s.thread_id <> {child}.thread_id AND s.wake_mode = {mode_param} \
+                     AND CASE WHEN s.successor_thread_id IS NULL THEN ({} OR {}) \
+                         ELSE NOT EXISTS (SELECT 1 FROM thread_summaries n \
+                                          WHERE n.thread_id = s.successor_thread_id) END) \
+          OR EXISTS (SELECT 1 FROM thread_queue q \
+                      WHERE q.thread_id IS DISTINCT FROM {child}.thread_id \
+                        AND q.request->>'parent_thread_id' = {child}.parent_thread_id::text \
+                        AND q.request->>'wake_mode' = {mode_param} \
+                        AND (q.thread_id IS NULL \
+                             OR NOT EXISTS (SELECT 1 FROM thread_summaries s2 \
+                                            WHERE s2.thread_id = q.thread_id))))",
         crate::core::store::still_working_sql("s", statuses_param),
         crate::engine::handoff_sql::pending_handoff_sql("s.thread_id")
     )
@@ -308,7 +316,7 @@ impl EventBus {
         //
         // Cancel splits on `CancelCause` for the same reason. A
         // `SupersededByFollowup` is the mid-turn redirect `arm_followup_redirect`
-        // arms when a follow-up lands on a live Codex turn: the caller steered,
+        // arms when a follow-up lands on a live coding-agent turn: the caller steered,
         // they did not abandon (`thread_events/cause.rs`), and the child runs
         // the redirected turn immediately after. An older `EffortRestart` is the
         // same shape: the engine resumed the child. Reporting it would wake the

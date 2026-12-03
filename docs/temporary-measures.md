@@ -3606,10 +3606,14 @@ event that retires it.
 
 - **Added:** 2026-11-29
 - **Lives in:** `CodingAgent::agent_id`, `CodingAgent::from_agent_id`, and
-  `From`/`TryFrom` impls in `crates/lucidos-core/src/core/coding_agent.rs`;
+  `Default`/`FromStr`/`From`/`TryFrom` impls in
+  `crates/lucidos-core/src/core/coding_agent.rs`;
+  `CodingSelectionValidator::parse_stored_backend` and `parse_backend` in
+  `crates/lucidos-core/src/core/draft_submission/coding_settings.rs`;
   `LegacyCodingAgentDriver` in `crates/lucidos-engine/src/runtime/agent_driver.rs`;
-  `AgentRegistry::from_backend` and `AgentRegistry::get_legacy` in
-  `crates/lucidos-engine/src/runtime/agent_registry.rs`;
+  `AgentRegistry::from_backend`, `get_legacy`, `parse_stored_legacy`,
+  `parse_legacy`, `registered_coding_agents`, and `legacy_default_coding_agent`
+  in `crates/lucidos-engine/src/runtime/agent_registry.rs`;
   registry-less wrappers `derive_allow_pattern` and `input_touches_protected_path` in
   `crates/lucidos-engine/src/engine/coding_command_grants.rs`.
 - **What it is:** A Step 1 adapter that wraps the existing `CodingAgent` enum
@@ -3621,7 +3625,11 @@ event that retires it.
   Verify that `rg -n 'LegacyCodingAgentDriver|get_legacy|from_agent_id' crates/`
   returns zero matches and `scripts/check-crate-tiers.sh` passes. Then delete
   the bridge types, methods, and tests.
-- **Status:** `active`.
+- **Status:** `removed 2026-12-01`. Deleted `LegacyCodingAgentDriver`,
+  `AgentRegistry::from_backend`, `AgentBackend` coding-agent bridge methods,
+  `agent_profile.rs`, and registry-less grant wrappers. Kept the closed
+  `CodingAgent` enum per ADR 0845 with the variant-branch guard in
+  `scripts/check-crate-tiers.sh`.
 - **Investigation:** n/a. The engine coding-agent interface plan owns it.
 
 ### Engine tailnet and gateway-bind reads for workspace-client contract 1

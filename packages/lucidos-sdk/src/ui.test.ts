@@ -786,6 +786,32 @@ describe('lucidos.ui.ready', () => {
   });
 });
 
+describe('lucidos.ui.preferSize', () => {
+  let origParent: unknown;
+  let postMessage: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    origParent = (globalThis as { parent?: unknown }).parent;
+    postMessage = vi.fn();
+    (globalThis as { parent?: unknown }).parent = { postMessage };
+    vi.stubGlobal('location', { origin: HOST_ORIGIN });
+  });
+  afterEach(() => {
+    (globalThis as { parent?: unknown }).parent = origParent;
+  });
+
+  it('posts lucidos:ui:prefer-size to the host', () => {
+    expect(ui.preferSize('tall')).toBeUndefined();
+    expect(postMessage).toHaveBeenCalledWith({ type: 'lucidos:ui:prefer-size', size: 'tall' }, HOST_ORIGIN);
+  });
+
+  it('standalone (no host parent): sends nothing and does not throw', () => {
+    (globalThis as { parent?: unknown }).parent = globalThis;
+    expect(() => ui.preferSize('tall')).not.toThrow();
+    expect(postMessage).not.toHaveBeenCalled();
+  });
+});
+
 describe('lucidos.ui.dismissToast', () => {
   let origParent: unknown;
   let postMessage: ReturnType<typeof vi.fn>;

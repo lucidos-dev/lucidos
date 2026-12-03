@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::dispatch::{copilot_body_signals, forward_copilot, prepare_call};
 use super::vertex::{forward, upstream_url, VertexTarget};
 use super::*;
-use crate::llm::coding_agent_models::pi_model_options;
 use crate::llm::github_copilot::{CopilotSessionToken, CopilotTokenError};
 use crate::llm::model_registry::{ModelRegistry, ModelRouting, ProviderKind, RouteEntry};
 use crate::llm::provider_factory::CopilotSessionAccess;
+use crate::models::pi_model_options;
 use crate::pi_session_keys::PiWireFamily;
 
 const PROJECT: &str = "example-project";
@@ -495,7 +495,7 @@ fn claude_on_vertex_uses_anthropic_wire_family_and_keeps_mid_session_stability()
 
 #[test]
 fn pi_effort_vocabulary_stays_within_pi_accepted_thinking_levels() {
-    let vocab = crate::llm::coding_agent_models::pi_effort_vocabulary();
+    let vocab = crate::models::pi_effort_vocabulary();
     assert!(!vocab.contains(&"none"), "pi rejects --thinking none");
     assert!(!vocab.contains(&"max"), "pi rejects --thinking max");
     assert!(vocab.contains(&"high"));
@@ -759,6 +759,75 @@ async fn a_refusal_from_vertex_reaches_pi_as_it_came() {
     );
 }
 
+struct FlakyResolver {
+    lookups: AtomicUsize,
+    refused: std::net::SocketAddr,
+    live: std::net::SocketAddr,
+}
+
+impl reqwest::dns::Resolve for FlakyResolver {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let address = if self.lookups.fetch_add(1, Ordering::SeqCst) < 2 {
+            self.refused
+        } else {
+            self.live
+        };
+        Box::pin(async move { Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs) })
+    }
+}
+
+#[tokio::test]
+async fn vertex_recovers_after_refused_connections() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused = listener.local_addr().unwrap();
+    let live = serve_on_loopback(Router::new().route("/call", post(|| async { "answer" }))).await;
+    drop(listener);
+    let resolver = Arc::new(FlakyResolver {
+        lookups: AtomicUsize::new(0),
+        refused,
+        live,
+    });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(resolver.clone())
+        .build()
+        .unwrap();
+
+    let upstream = forward(&client, "http://vertex.test/call", "token", Bytes::new())
+        .await
+        .unwrap();
+    assert_eq!(upstream.text().await.unwrap(), "answer");
+    assert_eq!(resolver.lookups.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn vertex_passes_through_gateway_timeout_without_replay() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let address = serve_on_loopback(Router::new().route(
+        "/call",
+        post({
+            let calls = calls.clone();
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::GATEWAY_TIMEOUT, "upstream timed out")
+            }
+        }),
+    ))
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let upstream = forward(
+        &client,
+        &format!("http://{address}/call"),
+        "token",
+        Bytes::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(upstream.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(upstream.text().await.unwrap(), "upstream timed out");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn an_unreachable_vertex_is_a_bad_gateway() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -798,15 +867,20 @@ async fn a_vertex_that_never_answers_is_a_gateway_timeout() {
 async fn a_vertex_stream_that_goes_silent_breaks_the_answer_off_for_its_caller() {
     use futures::StreamExt;
     const FIRST: &str = "data: {\"candidates\":[]}\n\n";
+    let calls = Arc::new(AtomicUsize::new(0));
     let vertex = Router::new().route(
         "/v1/model:streamGenerateContent",
-        post(|| async {
-            let frames = futures::stream::once(async { Ok::<_, std::io::Error>(FIRST) })
-                .chain(futures::stream::pending());
-            (
-                [(header::CONTENT_TYPE, "text/event-stream")],
-                Body::from_stream(frames),
-            )
+        post({
+            let calls = calls.clone();
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let frames = futures::stream::once(async { Ok::<_, std::io::Error>(FIRST) })
+                    .chain(futures::stream::pending());
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(frames),
+                )
+            }
         }),
     );
     let url = format!(
@@ -842,6 +916,7 @@ async fn a_vertex_stream_that_goes_silent_breaks_the_answer_off_for_its_caller()
         answer.chunk().await.is_err(),
         "a silent Vertex must never read as an answer that ended"
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

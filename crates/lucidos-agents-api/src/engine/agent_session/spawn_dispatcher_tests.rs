@@ -18,7 +18,7 @@ use crate::engine::continuation_queries::thread_has_unactuated_continuation;
 
 fn cc_meta() -> EventMeta {
     EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     }
 }
@@ -72,7 +72,7 @@ async fn abort_as_system(bus: &EventBus, thread_id: Uuid) {
         None,
         None,
         EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             actor: Some(MessageOrigin::system()),
             ..EventMeta::NONE
         },

@@ -194,6 +194,7 @@ pub(crate) fn require_input_to_create(
 }
 
 pub(crate) fn resolve_coding_agent_spawn_model(
+    registry: &crate::runtime::AgentRegistry,
     has_started: bool,
     use_coding_agent: Option<bool>,
     coding_agent: Option<crate::runtime::CodingAgent>,
@@ -202,8 +203,12 @@ pub(crate) fn resolve_coding_agent_spawn_model(
     if has_started || use_coding_agent != Some(true) {
         return Ok(cc_model.map(str::to_string));
     }
-    let agent = coding_agent.unwrap_or(crate::runtime::CodingAgent::ClaudeCode);
-    crate::runtime::validate_coding_agent_model(agent, cc_model).map_err(ApiError::bad_request)
+    let agent_id = coding_agent
+        .map(|agent| agent.agent_id())
+        .unwrap_or_else(|| registry.legacy_default_id().clone());
+    registry
+        .validate_model(&agent_id, cc_model)
+        .map_err(ApiError::bad_request)
 }
 
 /// INVARIANT: Announce every orphan in `batch` as `PromptInjected`, anchored on the
@@ -635,6 +640,7 @@ async fn refuse_unfit_integrated_spawn(
 }
 
 pub(super) fn validate_thread_continuity(
+    registry: &crate::runtime::AgentRegistry,
     existing_source: Option<&str>,
     existing_repo_id: Option<&str>,
     existing_coding_agent: Option<&str>,
@@ -675,12 +681,13 @@ pub(super) fn validate_thread_continuity(
             }
         }
         // INVARIANT: Backend lock: the new backend has no session to resume, so a flip
-        // would silently lose the whole conversation context. NULL stored
-        // value = legacy Claude Code thread.
-        let existing_agent = crate::runtime::CodingAgent::parse_stored(existing_coding_agent)
+        // would silently lose the whole conversation context. A NULL stored value
+        // maps to the registry's legacy default agent.
+        let existing_agent = registry
+            .parse_stored(existing_coding_agent)
             .map_err(|error| (StatusCode::CONFLICT, error))?;
         if let Some(req_agent) = requested_coding_agent {
-            if req_agent != existing_agent {
+            if req_agent.as_str() != existing_agent.as_str() {
                 return Err((
                     StatusCode::CONFLICT,
                     format!(
@@ -1121,7 +1128,7 @@ pub(super) async fn chat_submit(
 
     let chat_thread = existing_thread_row
         .as_ref()
-        .filter(|(_, source, ..)| source != crate::engine::thread_lifecycle::CODING_AGENT_SOURCE)
+        .filter(|(_, source, ..)| !crate::engine::thread_lifecycle::is_coding_agent_source(source))
         .and(target_thread_id);
     if let (Some(tid), false) = (chat_thread, request.use_coding_agent == Some(true)) {
         let overrides = crate::core::ResolvedModelSelection {
@@ -1185,6 +1192,7 @@ pub(super) async fn chat_submit(
             .map_err(|error| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
     }
     let cc_model = resolve_coding_agent_spawn_model(
+        state.engine.agent_registry(),
         has_started,
         use_coding_agent,
         coding_agent,
@@ -1193,10 +1201,13 @@ pub(super) async fn chat_submit(
     if !has_started && super::intelligence_ladder::is_agent_caller(&headers, origin.as_ref()) {
         let (surface, picked_model) = match use_coding_agent {
             Some(true) => (
-                crate::runtime::intelligence_ladder::LadderSurface::try_from(
-                    coding_agent.unwrap_or(crate::runtime::CodingAgent::ClaudeCode),
-                )
-                .map_err(ApiError::bad_request)?,
+                crate::runtime::intelligence_ladder::LadderSurface::from(
+                    coding_agent
+                        .map(|agent| agent.agent_id())
+                        .unwrap_or_else(|| {
+                            state.engine.agent_registry().legacy_default_id().clone()
+                        }),
+                ),
                 cc_model.as_deref(),
             ),
             _ => (
@@ -1397,6 +1408,7 @@ pub(super) async fn chat_submit(
         })?;
         if !existing_state.can_change_mode() {
             if let Err((sc, msg)) = validate_thread_continuity(
+                state.engine.agent_registry(),
                 Some(&source),
                 existing_repo.as_deref(),
                 existing_agent.as_deref(),
@@ -1507,6 +1519,7 @@ pub(super) async fn chat_submit(
             wake_mode,
             app_id: app_id_to_stash.map(|(_, app_id)| app_id),
             integrated: request_integrated,
+            review: None,
             spawning_trigger_id,
         };
         let acceptor = state.engine.clone();
@@ -1588,6 +1601,7 @@ pub(super) async fn chat_submit(
                 wake_mode,
                 app_id: app_id_to_stash.take().map(|(_, app_id)| app_id),
                 integrated: request_integrated,
+                review: None,
                 spawning_trigger_id,
             };
             Some((queue_thread_id, queue_request))
@@ -1910,9 +1924,9 @@ pub(super) async fn chat_settings(
             .map_err(|e| ApiError::internal(format!("Could not read thread {thread_id}: {e}")))?;
     match source.as_deref() {
         None => return Err(ApiError::not_found(format!("No thread {thread_id}"))),
-        Some(crate::engine::thread_lifecycle::CODING_AGENT_SOURCE) => {
+        Some(s) if crate::engine::thread_lifecycle::is_coding_agent_source(s) => {
             return Err(ApiError::bad_request(
-                "A coding-agent thread picks its model through /api/v1/claude-code/control",
+                "A coding-agent thread picks its model through /api/v1/coding-agents/control",
             ))
         }
         Some(_) => {}
@@ -1974,7 +1988,7 @@ pub(super) async fn cancel_chat(
     // INVARIANT: Resolve any pending question card before firing the cancel token.
     // Otherwise the chat agent's `ask_user_question` tool stays blocked on
     // `walk_question_batch.recv()`, which has no cancel-aware select, and the
-    // cancel token is never observed. Mirrors `claude_code_stop`. A resolved
+    // cancel token is never observed. Mirrors `coding_agent_stop`. A resolved
     // card counts toward `canceled`: it is a status-changing event the client
     // will receive.
     let question_resolved = if let Some(tid) = thread_id {
@@ -1992,15 +2006,15 @@ pub(super) async fn cancel_chat(
             if state.engine.cancel_thread(uuid, actor.clone()) {
                 true
             } else {
-                match crate::engine::claude_code::settle_stuck_running_thread(
+                match crate::engine::coding_agent::settle_stuck_running_thread(
                     &state.pool,
                     &state.engine.event_bus,
                     uuid,
                     actor,
                     if question_resolved {
-                        crate::engine::claude_code::SettleTerminal::CanceledQuestion
+                        crate::engine::coding_agent::SettleTerminal::CanceledQuestion
                     } else {
-                        crate::engine::claude_code::SettleTerminal::StuckProjection
+                        crate::engine::coding_agent::SettleTerminal::StuckProjection
                     },
                 )
                 .await

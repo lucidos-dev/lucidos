@@ -26,13 +26,22 @@ export function RungMenuIcon() {
   );
 }
 
-function RungLabel({ shown }: { shown: ShownRung }) {
+function RungLabel({ shown, sizerNames = [] }: { shown: ShownRung; sizerNames?: readonly string[] }) {
   return (
-    <span class="rung-label">
-      {shown.intelligence && <span class="rung-intelligence">{shown.intelligence}</span>}
-      <span class="rung-name">{shown.name}</span>
-      {shown.effort && <span class="rung-effort">{` · ${shown.effort}`}</span>}
-      {shown.nextTurn && <span class="rung-next-turn" aria-hidden="true">*</span>}
+    <span class="rung-label-slot">
+      <span class="rung-label">
+        {shown.intelligence && <span class="rung-intelligence">{shown.intelligence}</span>}
+        <span class="rung-pair">
+          <span class="rung-name-row">
+            <span class="rung-name">{shown.name}</span>
+            {shown.nextTurn && <span class="rung-next-turn" aria-hidden="true">*</span>}
+          </span>
+          {shown.effort && <span class="rung-effort">{shown.effort}</span>}
+        </span>
+      </span>
+      {sizerNames.map((name) => (
+        <span key={name} class="rung-sizer" aria-hidden="true">{name}</span>
+      ))}
     </span>
   );
 }
@@ -62,10 +71,9 @@ function stepOnArrow(step: RungSteps | undefined, e: KeyboardEvent): void {
   (e.key === 'ArrowLeft' ? step?.prev : step?.next)?.();
 }
 
-function RungStep({ dir, step, disabledReason, lockedReason }: {
+function RungStep({ dir, step, disabledReason }: {
   dir: 'prev' | 'next';
   disabledReason?: string | null;
-  lockedReason?: string | null;
   step: RungSteps | undefined;
 }) {
   const label = dir === 'prev' ? 'Previous model and effort' : 'Next model and effort';
@@ -74,7 +82,7 @@ function RungStep({ dir, step, disabledReason, lockedReason }: {
       type="button"
       class="rung-step"
       aria-label={label}
-      data-tooltip={disabledReason ?? lockedReason ?? label}
+      data-tooltip={disabledReason ?? label}
       aria-disabled={!!disabledReason || !step?.[dir]}
       onMouseDown={keepFocusOnPress}
       onKeyDown={(e) => stepOnArrow(disabledReason ? undefined : step, e)}
@@ -86,12 +94,12 @@ function RungStep({ dir, step, disabledReason, lockedReason }: {
 }
 
 export function RungButtons({
-  shown, rowAttrs = PINNED_ROW_ATTRS, expanded, triggerRef, onOpen, step, disabledReason, lockedReason,
+  shown, sizerNames, rowAttrs = PINNED_ROW_ATTRS, expanded, triggerRef, onOpen, step, disabledReason,
 }: {
   rowAttrs?: Record<string, string>;
   disabledReason?: string | null;
-  lockedReason?: string | null;
   shown: ShownRung | null;
+  sizerNames?: readonly string[];
   expanded: boolean;
   triggerRef?: (el: HTMLButtonElement | null) => void;
   onOpen: (e: MouseEvent) => void;
@@ -103,11 +111,11 @@ export function RungButtons({
       data-pending={shown === null || undefined}
       {...rowAttrs}
     >
-      <RungStep dir="prev" step={step} disabledReason={disabledReason} lockedReason={lockedReason} />
+      <RungStep dir="prev" step={step} disabledReason={disabledReason} />
       <button
         type="button"
         class="rung-trigger"
-        data-tooltip={disabledReason ?? lockedReason ?? tooltipWithShortcut(pairName(shown), 'openAgentMenu')}
+        data-tooltip={disabledReason ?? tooltipWithShortcut(pairName(shown), 'openAgentMenu')}
         aria-disabled={!!disabledReason}
         ref={triggerRef}
         aria-label={openLabel(shown)}
@@ -117,10 +125,10 @@ export function RungButtons({
         onKeyDown={(e) => stepOnArrow(disabledReason ? undefined : step, e)}
         onClick={(e) => { if (!disabledReason) onOpen(e); }}
       >
-        {shown ? <RungLabel shown={shown} /> : <span class="rung-label">Model and effort</span>}
+        {shown ? <RungLabel shown={shown} sizerNames={sizerNames} /> : <span class="rung-label-slot"><span class="rung-label">Model and effort</span></span>}
         <ChevronDownIcon size="0.75rem" />
       </button>
-      <RungStep dir="next" step={step} disabledReason={disabledReason} lockedReason={lockedReason} />
+      <RungStep dir="next" step={step} disabledReason={disabledReason} />
     </div>
   );
 }

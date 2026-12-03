@@ -197,7 +197,7 @@ describe('the nominal glyph size is declared per band, on the shared tap target'
     }
 
     expect(chatExchange, 'the queued button no longer carries the inline-icon class')
-      .toContain('class="icon-btn inline-icon queued-message-remove exchange-status-glyph"');
+      .toContain('class="icon-btn inline-icon queued-message-remove"');
     for (const name of ['trigger-group-rename', 'trigger-group-delete']) {
       expect(groupHeader, `${name} no longer carries the row-icon class`)
         .toContain(`class="icon-btn row-icon ${name}"`);

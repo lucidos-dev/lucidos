@@ -443,7 +443,7 @@ mod a_stale_recovery_keeps_withheld_work_visible {
         let branch = "claude-code/stale-withheld";
         start_cc_session(&bus, thread_id, branch, None).await;
         let meta = || EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         };
         for event in [
@@ -718,6 +718,33 @@ mod recovery_pass_shape {
         assert!(
             main[floor..(floor + 160).min(main.len())].contains("&resumed_switch_threads"),
             "the floor takes the union of both drains"
+        );
+    }
+
+    #[test]
+    fn review_threads_interrupted_by_user_switch_are_enqueued_for_auto_resume() {
+        let body = squash(&recover_body());
+        assert!(
+            body.contains(&squash(
+                "for thread_id in review_switch_resume_candidates(self.pool()).await {"
+            )),
+            "recover_orphaned_worktrees must scan review_switch_resume_candidates"
+        );
+        let review_loop = body
+            .find(&squash(
+                "for thread_id in review_switch_resume_candidates(self.pool()).await {",
+            ))
+            .expect("review loop");
+        let slice = &body[review_loop..];
+        assert!(
+            slice.contains(&squash(
+                "crate::core::store::thread_hold::may_start_turn(self.pool(), thread_id).await"
+            )),
+            "review auto-resume must respect thread holds"
+        );
+        assert!(
+            slice.contains("self.enqueue_switch_resume(thread_id);"),
+            "review auto-resume must enqueue the switch resume"
         );
     }
 }

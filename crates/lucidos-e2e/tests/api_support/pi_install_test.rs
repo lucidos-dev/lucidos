@@ -3,7 +3,6 @@ use crate::support::{
     workspace_tree_lock, write_data_fixture,
 };
 use axum::{http::StatusCode, routing::get, Router};
-use lucidos_engine::core::prefs::CODING_AGENT_PI_PATH;
 use lucidos_engine::engine::managed_binary::BinaryLayout;
 #[path = "../../../lucidos-agent-pi/src/install_pin.rs"]
 mod pin;
@@ -171,11 +170,7 @@ async fn pi_settings_marks_an_override_as_unmanaged() {
     let version = Command::new(&fake).arg("--version").output().unwrap();
     assert!(version.status.success());
     let version = std::str::from_utf8(&version.stdout).unwrap().trim();
-    let url = format!(
-        "{}/api/v1/preferences?key={}",
-        base_url(),
-        CODING_AGENT_PI_PATH.key()
-    );
+    let url = format!("{}/api/v1/preferences?key=coding_agent_pi_path", base_url());
     client
         .put(&url)
         .json(&json!({ "value": fake }))

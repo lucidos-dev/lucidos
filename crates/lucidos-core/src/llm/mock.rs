@@ -31,6 +31,10 @@ pub const MOCK_READ_YES_SENTINEL: &str = "MOCK_READ_YES";
 
 pub const MOCK_FAIL_AFTER_MS_SENTINEL: &str = "MOCK_FAIL_AFTER_MS:";
 
+pub const MOCK_WORD_MS_SENTINEL: &str = "MOCK_WORD_MS:";
+
+pub const MOCK_WORD_MS: u64 = 30;
+
 pub const MOCK_SCRIPTED_FAILURE: &str = "mock provider: scripted failure";
 
 pub fn scripted_failure_delay(messages: &[Message]) -> Option<u64> {
@@ -39,6 +43,12 @@ pub fn scripted_failure_delay(messages: &[Message]) -> Option<u64> {
         .next()?
         .parse()
         .ok()
+}
+
+pub fn scripted_word_delay(messages: &[Message]) -> u64 {
+    sentinel_line(messages, MOCK_WORD_MS_SENTINEL)
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .unwrap_or(MOCK_WORD_MS)
 }
 
 fn forced_arguments(
@@ -415,12 +425,13 @@ impl LlmProvider for MockProvider {
         };
 
         if let Some(cb) = &on_token {
+            let word_delay = Duration::from_millis(scripted_word_delay(&messages));
             for (i, word) in body.split_whitespace().enumerate() {
                 if i > 0 {
                     cb(" ");
                 }
                 cb(word);
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(word_delay).await;
             }
         }
 
@@ -807,6 +818,25 @@ mod tests {
             scripted_failure_delay(&assembled("", "MOCK_FAIL_AFTER_MS: soon")),
             None
         );
+    }
+
+    #[test]
+    fn a_scripted_word_delay_reads_this_turns_request_only() {
+        assert_eq!(
+            scripted_word_delay(&assembled("", "go MOCK_WORD_MS: 150")),
+            150
+        );
+        for (memory, request) in [
+            ("earlier: MOCK_WORD_MS: 150", "hello"),
+            ("", "MOCK_WORD_MS: slowly"),
+            ("", "hello"),
+        ] {
+            assert_eq!(
+                scripted_word_delay(&assembled(memory, request)),
+                MOCK_WORD_MS,
+                "{memory} / {request}"
+            );
+        }
     }
 
     #[tokio::test]

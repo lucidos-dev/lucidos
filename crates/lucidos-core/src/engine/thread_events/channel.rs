@@ -5,24 +5,43 @@ use serde::{Deserialize, Serialize};
 pub enum EventChannel {
     Chat,
     #[serde(rename = "claude_code")]
-    ClaudeCode,
+    CodingAgent,
     #[serde(alias = "scheduled_trigger")]
     Trigger,
 }
 
 impl EventChannel {
+    pub const CODING_AGENT: Self = Self::CodingAgent;
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Chat => "chat",
-            Self::ClaudeCode => "claude_code",
+            Self::CodingAgent => "claude_code",
             Self::Trigger => "trigger",
         }
+    }
+
+    /// Returns the persisted `thread_summaries.source` value for this channel.
+    pub fn thread_source(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::CodingAgent => crate::engine::thread_lifecycle::CODING_AGENT_SOURCE,
+            Self::Trigger => "trigger",
+        }
+    }
+
+    /// Reads a persisted thread source, including sources written before the migration.
+    pub fn from_thread_source(source: &str) -> Option<Self> {
+        if crate::engine::thread_lifecycle::is_coding_agent_source(source) {
+            return Some(Self::CODING_AGENT);
+        }
+        Self::from_wire(source)
     }
 
     pub fn from_wire(s: &str) -> Option<Self> {
         match s {
             "chat" => Some(Self::Chat),
-            "claude_code" => Some(Self::ClaudeCode),
+            "claude_code" => Some(Self::CodingAgent),
             "trigger" | "scheduled_trigger" => Some(Self::Trigger),
             _ => None,
         }
@@ -88,14 +107,14 @@ mod channel_tests {
 
     const ALL_CHANNELS: &[EventChannel] = &[
         EventChannel::Chat,
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
         EventChannel::Trigger,
     ];
 
     fn exhaustive_marker(c: EventChannel) -> u8 {
         match c {
             EventChannel::Chat => 0,
-            EventChannel::ClaudeCode => 1,
+            EventChannel::CodingAgent => 1,
             EventChannel::Trigger => 2,
         }
     }

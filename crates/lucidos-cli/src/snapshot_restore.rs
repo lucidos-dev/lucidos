@@ -1,3 +1,4 @@
+use crate::http::{require_live_response, ConnectRetry};
 use crate::workspace::BoxError;
 use serde_json::{json, Value};
 
@@ -82,10 +83,12 @@ pub(super) fn run(
 }
 
 fn caller_proof(client: &reqwest::blocking::Client, engine: &str) -> Result<Value, BoxError> {
-    let response = client
-        .get(format!("{engine}/api/v1/snapshots/restore-caller"))
-        .send()
-        .map_err(|_| "snapshot_restore_caller_unverified")?;
+    let response = require_live_response(
+        client
+            .get(format!("{engine}/api/v1/snapshots/restore-caller"))
+            .send_with_connect_retry()
+            .map_err(|_| "snapshot_restore_caller_unverified")?,
+    )?;
     if !response.status().is_success() {
         return Err("snapshot_restore_caller_unverified".into());
     }

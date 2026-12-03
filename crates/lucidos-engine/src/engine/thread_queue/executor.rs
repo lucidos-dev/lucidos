@@ -491,7 +491,7 @@ impl LucidosEngine {
                             }
                             let (thread_id, request_event_id, channel) = match &entry.request {
                                 ThreadQueueRequest::CodingAgent { cc_thread_id, .. } => {
-                                    (*cc_thread_id, None, EventChannel::ClaudeCode)
+                                    (*cc_thread_id, None, EventChannel::CODING_AGENT)
                                 }
                                 ThreadQueueRequest::AgentChat {
                                     thread_id,
@@ -781,6 +781,7 @@ impl LucidosEngine {
                 wake_mode,
                 app_id,
                 integrated: _,
+                review: _,
                 spawning_trigger_id: _,
             } => {
                 let mut routed_user_slot = None;
@@ -1054,7 +1055,7 @@ impl LucidosEngine {
                         meta: EventMeta {
                             event_id: Some(id),
                             actor: origin.clone(),
-                            channel: Some(EventChannel::ClaudeCode),
+                            channel: Some(EventChannel::CODING_AGENT),
                             ..EventMeta::NONE
                         },
                     },
@@ -1134,7 +1135,7 @@ mod tests {
                 }],
                 batch: None,
             },
-            EventChannel::ClaudeCode,
+            EventChannel::CodingAgent,
         )
         .await
         .unwrap();

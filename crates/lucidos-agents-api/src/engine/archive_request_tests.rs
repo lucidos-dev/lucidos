@@ -82,7 +82,7 @@ async fn cc_idled(bus: &EventBus, thread_id: Uuid) {
             bg_bash_pending: false,
             turn_end: None,
         },
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await;
 }
@@ -111,7 +111,7 @@ async fn propose(bus: &EventBus, thread_id: Uuid) {
             path: String::new(),
             diff: String::new(),
         },
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await;
 }
@@ -133,7 +133,7 @@ async fn apply(bus: &EventBus, thread_id: Uuid) {
             landing_merge_sha: None,
             path: String::new(),
         },
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await;
 }
@@ -355,7 +355,7 @@ async fn a_pending_change_holds_the_request_until_it_is_applied() {
 
     start_cc_session(&bus, thread, "claude-code/test", None).await;
     request(&bus, thread).await;
-    reply(&bus, thread, EventChannel::ClaudeCode).await;
+    reply(&bus, thread, EventChannel::CodingAgent).await;
     propose(&bus, thread).await;
     cc_idled(&bus, thread).await;
     assert_eq!(verdict(&pool, thread).await, RequestVerdict::Wait);
@@ -374,7 +374,7 @@ async fn a_turn_between_its_terminal_and_its_idle_holds_the_request() {
 
     start_cc_session(&bus, thread, "claude-code/test", None).await;
     request(&bus, thread).await;
-    reply(&bus, thread, EventChannel::ClaudeCode).await;
+    reply(&bus, thread, EventChannel::CodingAgent).await;
     assert_eq!(verdict(&pool, thread).await, RequestVerdict::Wait);
 
     cc_idled(&bus, thread).await;
@@ -404,7 +404,7 @@ async fn an_external_repo_change_does_not_hold_the_request() {
 
     start_cc_session(&bus, thread, "claude-code/test", None).await;
     request(&bus, thread).await;
-    reply(&bus, thread, EventChannel::ClaudeCode).await;
+    reply(&bus, thread, EventChannel::CodingAgent).await;
     propose(&bus, thread).await;
     cc_idled(&bus, thread).await;
     assert_eq!(verdict(&pool, thread).await, RequestVerdict::Wait);

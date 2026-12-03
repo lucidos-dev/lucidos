@@ -20,7 +20,9 @@ pub async fn thread_agent(
     .fetch_optional(pool)
     .await?;
     Ok(source.map(|source| match source.as_deref() {
-        Some("claude_code") => ThreadAgent::CodingAgent,
+        Some(s) if crate::engine::thread_lifecycle::is_coding_agent_source(s) => {
+            ThreadAgent::CodingAgent
+        }
         _ => ThreadAgent::LucidosAgent,
     }))
 }

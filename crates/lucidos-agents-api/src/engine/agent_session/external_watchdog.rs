@@ -265,12 +265,12 @@ impl ExternalWatchdog {
                     continue;
                 }
             }
-            match crate::engine::claude_code::settle_stuck_running_thread(
+            match crate::engine::coding_agent::settle_stuck_running_thread(
                 &self.pool,
                 &self.event_bus,
                 thread_id,
                 Some(MessageOrigin::system()),
-                crate::engine::claude_code::SettleTerminal::StuckProjection,
+                crate::engine::coding_agent::SettleTerminal::StuckProjection,
             )
             .await
             {

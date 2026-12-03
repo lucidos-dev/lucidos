@@ -681,7 +681,7 @@ async fn lookup_question_channel_returns_claude_code_for_cc_emitter() {
     let channel = lookup_question_channel(&pool, thread_id, tool_use_id)
         .await
         .expect("lookup must succeed");
-    assert_eq!(channel, Some(EventChannel::ClaudeCode));
+    assert_eq!(channel, Some(EventChannel::CodingAgent));
 
     pool.close().await;
     teardown_test_db(&db_name).await;
@@ -724,7 +724,7 @@ async fn lookup_question_channel_returns_none_when_channel_absent() {
 #[test]
 fn should_emit_cc_resume_side_effects_only_for_claude_code_channel() {
     assert!(should_emit_cc_resume_side_effects(Some(
-        EventChannel::ClaudeCode
+        EventChannel::CodingAgent
     )));
     assert!(
         should_emit_cc_resume_side_effects(None),

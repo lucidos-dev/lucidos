@@ -10,7 +10,7 @@ const BRANCH: &str = "claude-code/turn-gap";
 
 fn cc_meta() -> EventMeta {
     EventMeta {
-        channel: Some(EventChannel::ClaudeCode),
+        channel: Some(EventChannel::CodingAgent),
         ..EventMeta::NONE
     }
 }
@@ -1797,7 +1797,7 @@ async fn a_restart_that_cut_off_the_last_turn_is_named_on_resume() {
         start_cc_session(&bus, thread_id, BRANCH, None).await;
 
         emit_message_received(&bus, thread_id, "run the engine tests").await;
-        emit_abort(&bus, thread_id, cause, Some(EventChannel::ClaudeCode)).await;
+        emit_abort(&bus, thread_id, cause, Some(EventChannel::CodingAgent)).await;
         let current = emit_switch_continuation(&bus, thread_id).await;
 
         let note = compute_turn_gap_note(&pool, thread_id, current, Some(BRANCH))
@@ -1837,7 +1837,7 @@ async fn two_restarts_in_one_gap_are_one_line() {
     start_cc_session(&bus, thread_id, BRANCH, None).await;
 
     emit_message_received(&bus, thread_id, "run the engine tests").await;
-    let cc = Some(EventChannel::ClaudeCode);
+    let cc = Some(EventChannel::CodingAgent);
     emit_abort(&bus, thread_id, AbortCause::EngineShutdown, cc).await;
     emit_switch_continuation(&bus, thread_id).await;
     emit_abort(&bus, thread_id, AbortCause::EngineShutdown, cc).await;
@@ -1867,7 +1867,7 @@ async fn a_turn_that_finished_after_the_restart_carries_no_restart_line() {
         &bus,
         thread_id,
         AbortCause::EngineShutdown,
-        Some(EventChannel::ClaudeCode),
+        Some(EventChannel::CodingAgent),
     )
     .await;
     emit_switch_continuation(&bus, thread_id).await;
@@ -1893,7 +1893,7 @@ async fn only_a_coding_agent_restart_abort_names_a_restart() {
         Aborted(AbortCause, Option<EventChannel>),
         UserStop,
     }
-    let cc = Some(EventChannel::ClaudeCode);
+    let cc = Some(EventChannel::CodingAgent);
     for ending in [
         Ending::Aborted(AbortCause::ProcessKilled, cc),
         Ending::Aborted(AbortCause::SafetyNet, cc),

@@ -34,9 +34,13 @@ const DEFAULT_NICE: i32 = 10;
 
 const MAX_NICE: i32 = 19;
 
-const GIB_PER_BUILD: u64 = 12;
+const GIB_PER_BUILD: u64 = 16;
 
-const GIB_HOST_RESERVE: u64 = 8;
+const GIB_HOST_RESERVE: u64 = 16;
+
+const GIB_PER_CARGO_JOB: u64 = 3;
+
+const CAPACITY_OVERRIDE_PREFIX: &str = "override=";
 
 const MAX_DERIVED_CAPACITY: u64 = 8;
 
@@ -123,16 +127,26 @@ pub fn resolve_capacity(
             source: CapacitySource::EnvVar,
         };
     }
-    if let Some(value) = parse_capacity(file_contents) {
+    let ram_cap = total_ram_bytes.map(ram_derived_capacity);
+    if let Some((value, is_explicit_override)) = parse_capacity_file(file_contents) {
+        if !is_explicit_override {
+            if let Some(cap) = ram_cap {
+                if value > cap {
+                    return Capacity {
+                        value: cap,
+                        source: CapacitySource::HostRam,
+                    };
+                }
+            }
+        }
         return Capacity {
             value,
             source: CapacitySource::File,
         };
     }
-    match total_ram_bytes {
-        Some(bytes) => Capacity {
-            value: ((bytes / GIB).saturating_sub(GIB_HOST_RESERVE) / GIB_PER_BUILD)
-                .clamp(1, MAX_DERIVED_CAPACITY) as usize,
+    match ram_cap {
+        Some(value) => Capacity {
+            value,
             source: CapacitySource::HostRam,
         },
         None => Capacity {
@@ -142,9 +156,22 @@ pub fn resolve_capacity(
     }
 }
 
+fn ram_derived_capacity(bytes: u64) -> usize {
+    ((bytes / GIB).saturating_sub(GIB_HOST_RESERVE) / GIB_PER_BUILD).clamp(1, MAX_DERIVED_CAPACITY)
+        as usize
+}
+
 fn parse_capacity(raw: Option<&str>) -> Option<usize> {
     let n: usize = raw?.trim().parse().ok()?;
     (n >= 1).then_some(n)
+}
+
+fn parse_capacity_file(raw: Option<&str>) -> Option<(usize, bool)> {
+    let trimmed = raw?.trim();
+    if let Some(rest) = trimmed.strip_prefix(CAPACITY_OVERRIDE_PREFIX) {
+        return parse_capacity(Some(rest)).map(|value| (value, true));
+    }
+    parse_capacity(Some(trimmed)).map(|value| (value, false))
 }
 
 pub fn host_total_ram_bytes() -> Option<u64> {
@@ -281,6 +308,25 @@ pub fn cpu_share(ncpu: usize, holders: usize, capacity: usize) -> usize {
     allocated.max(guaranteed)
 }
 
+pub fn job_budget(
+    ncpu: usize,
+    holders: usize,
+    capacity: usize,
+    total_ram_bytes: Option<u64>,
+) -> usize {
+    let cpu = cpu_share(ncpu, holders, capacity);
+    let Some(bytes) = total_ram_bytes else {
+        return cpu;
+    };
+    let ram_jobs = ((bytes / GIB).saturating_sub(GIB_HOST_RESERVE) / GIB_PER_CARGO_JOB).max(1);
+    let ram_jobs = usize::try_from(ram_jobs).unwrap_or(usize::MAX);
+    // Divide the host RAM job budget by active holders per ADR 0847: capacity
+    // scales with RAM / 16 GiB, so dividing by capacity would cap every host at
+    // ~3 jobs even when solo.
+    let per_slot_ram_jobs = (ram_jobs / holders.max(1)).max(1);
+    cpu.min(per_slot_ram_jobs)
+}
+
 pub fn host_ncpu() -> Option<usize> {
     std::thread::available_parallelism().ok().map(|n| n.get())
 }
@@ -330,8 +376,19 @@ impl BuildSlotPool {
         if value < 1 {
             return Err("a build-slot capacity of 0 would freeze every build on this host".into());
         }
-        std::fs::write(self.dir.join(CAPACITY_FILE), format!("{value}\n"))?;
+        std::fs::write(
+            self.dir.join(CAPACITY_FILE),
+            format!("{CAPACITY_OVERRIDE_PREFIX}{value}\n"),
+        )?;
         Ok(())
+    }
+
+    pub fn clear_capacity(&self) -> Result<bool, BoxError> {
+        match std::fs::remove_file(self.dir.join(CAPACITY_FILE)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn slot_path(&self, index: usize) -> PathBuf {
@@ -501,6 +558,7 @@ impl BuildSlotPool {
     pub fn granted_limits(
         &self,
         ncpu: Option<usize>,
+        total_ram_bytes: Option<u64>,
         caller_jobs: Option<&str>,
         nice_raw: Option<&str>,
         class: SlotClass,
@@ -509,7 +567,7 @@ impl BuildSlotPool {
         let jobs = if caller_set {
             None
         } else {
-            ncpu.map(|n| cpu_share(n, self.held_slots(), self.capacity.value))
+            ncpu.map(|n| job_budget(n, self.held_slots(), self.capacity.value, total_ram_bytes))
         };
         BuildLimits {
             nice: resolve_nice(nice_raw, class),

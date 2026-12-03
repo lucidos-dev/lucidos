@@ -207,6 +207,23 @@ fn a_torn_last_line_is_cut_off_and_the_rest_replays() {
 }
 
 #[test]
+fn replay_terminates_a_complete_tail_before_the_next_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let (log, mut live, _) = open(dir.path(), None).unwrap();
+    record(&log, &mut live, |d| {
+        d.pair("d1", "Phone", "digest-1", None).unwrap()
+    });
+    let raw = std::fs::read_to_string(log.path()).unwrap();
+    std::fs::write(log.path(), raw.strip_suffix('\n').unwrap()).unwrap();
+
+    let (log, replayed, opened) = open(dir.path(), None).unwrap();
+    assert_eq!(opened, Opened::Replayed);
+    assert_eq!(replayed, live);
+    record(&log, &mut live, |d| d.revoke("d1"));
+    assert_eq!(reopen(dir.path()), live);
+}
+
+#[test]
 fn a_failed_append_leaves_no_partial_line_behind() {
     let dir = tempfile::tempdir().unwrap();
     let (log, mut live, _) = open(dir.path(), None).unwrap();
@@ -235,6 +252,21 @@ fn a_bad_line_in_the_middle_is_an_error_rather_than_a_forgotten_revoke() {
     )
     .unwrap();
     assert!(open(dir.path(), None).is_err());
+}
+
+#[test]
+fn an_invalid_last_line_with_a_newline_is_not_a_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let (log, mut live, _) = open(dir.path(), None).unwrap();
+    record(&log, &mut live, |d| {
+        d.pair("d1", "Phone", "digest-1", None).unwrap()
+    });
+    let mut raw = std::fs::read_to_string(log.path()).unwrap();
+    raw.push_str("{ not json\n");
+    std::fs::write(log.path(), &raw).unwrap();
+
+    assert!(open(dir.path(), None).is_err());
+    assert_eq!(std::fs::read_to_string(log.path()).unwrap(), raw);
 }
 
 #[test]

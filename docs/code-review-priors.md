@@ -113,6 +113,15 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
 
 ## Rust engine
 
+- **Git diffstat flags do not run textconv or external diff drivers.**
+  `--stat`, `--numstat`, and `--shortstat` compute line counts directly from
+  Git blobs without invoking `diff.<driver>.textconv` or `diff.external`, even
+  on binary files or with `cachetextconv=true`. Allowing them without
+  `--no-ext-diff --no-textconv` in `review_git_reads` is safe. Re-flag if a
+  patch or pickaxe flag (`-p`, `--patch`, `-S`, `-G`, `-L`) is allowed
+  unfenced.
+  (`engine/command_guard.rs`, `review_git_reads`.)
+
 - **A held self-heal does not bypass the failure budget.** Admission spends no
   attempt, but `BuildHost::run_build` exhausts the budget on a named failure.
   Its generation guard prevents a superseded task from changing that budget.
@@ -1559,6 +1568,15 @@ with deeper rationale live in `docs/adr/`; this file is for the smaller
   engine tests build fresh databases and e2e recreates its own. Re-flag only
   when the edited migration file is already on `main`
   (`git cat-file -e main:<path>`).
+
+- **A main repair with no thread events is retried once per restart.** A
+  reviewer reads a repair whose start failed before its first event as a
+  forgotten refusal. A restart starts such an unprompted repair again, by
+  design, and only once per restart. A failed turn writes `ResponseFailed`,
+  which keeps the repair waiting across restarts. Re-flag only with a path
+  that retries more than once per restart.
+  (`a_restart_restarts_an_unprompted_flaky_repair_under_its_owner` in
+  `main_check/integration_tests.rs`.)
 
 ## Desktop client (Tauri, macOS)
 

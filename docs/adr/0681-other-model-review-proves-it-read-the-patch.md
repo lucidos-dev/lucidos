@@ -3,6 +3,9 @@
 - **Status**: Accepted
 - **Date**: 2026-11-13
 - **Amends**: ADR 0558
+- **Amended by**: [ADR 0844](0844-review-sub-threads.md) (moves proof-of-read
+  verification into the engine for read-only review sub-threads and retires
+  `scripts/harden-other-model-review.sh`).
 
 ## Context
 

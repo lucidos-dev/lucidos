@@ -25,7 +25,7 @@ import { openIntelligenceLadder } from '../../store/actions/menu';
 import { errorDetail } from '../../utils/errorDetail';
 import { providerStepOptions, providerStepCommit } from '../shared/ModelSelectionPicker';
 import type { RungProviderStep } from './RungPicker';
-import { rungIntelligence, stepTargets, type ShownRung } from './rungControlParts';
+import { rungIntelligence, rungSizerNames, stepTargets, type ShownRung } from './rungControlParts';
 import { LADDER_LINK_VALUE, rungListRows } from './rungRows';
 import { askRungSwitch } from './rungSwitch';
 
@@ -214,5 +214,7 @@ export function useChatRungState({ threadId, composeContext: perDraft }: ChatRun
     void pick(commit.encoded, undefined, true);
   }
 
-  return { lockedReason: null, shown, rungList, providerStep, pickRung, steps, step };
+  const sizerNames = shown ? rungSizerNames(onRungs, shown.name) : [];
+
+  return { shown, sizerNames, rungList, providerStep, pickRung, steps, step };
 }

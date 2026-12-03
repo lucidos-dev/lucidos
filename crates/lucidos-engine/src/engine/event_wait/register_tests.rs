@@ -276,3 +276,76 @@ fn a_missing_reason_is_caught_by_the_same_pass_as_the_rest() {
         "whitespace is not a reason"
     );
 }
+
+#[tokio::test]
+async fn concurrent_registrations_of_the_same_subscription_arm_only_once() {
+    use crate::test_support::{
+        boot_mock_engine, setup_test_db, teardown_test_db, wait_until_blocked_on_locks,
+    };
+
+    let (pool, db_name) = setup_test_db().await;
+    let (engine, _workspace) = boot_mock_engine(&db_name).await;
+    let thread_id = Uuid::new_v4();
+    let body = args(
+        json!([{"event_type": "ChangeProposed"}]),
+        json!(600),
+        "the build to finish",
+    );
+
+    let append_tx = engine.event_bus.begin_append_for_test().await.unwrap();
+
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        let body = body.clone();
+        async move { engine.register_event_wait(thread_id, "tool-1", &body).await }
+    });
+    wait_until_blocked_on_locks(&pool, 1).await;
+
+    let second = tokio::spawn({
+        let engine = engine.clone();
+        let body = body.clone();
+        async move { engine.register_event_wait(thread_id, "tool-2", &body).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    append_tx.commit().await.unwrap();
+
+    let outcomes = [first.await.unwrap(), second.await.unwrap()];
+    let registered = outcomes
+        .iter()
+        .filter(|o| matches!(o, AwaitEventOutcome::Registered(_)))
+        .count();
+    let refused: Vec<&str> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            AwaitEventOutcome::Refused(msg) => Some(msg.as_str()),
+            AwaitEventOutcome::Registered(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        registered, 1,
+        "expected exactly one registration to succeed"
+    );
+    assert_eq!(refused.len(), 1, "expected the racing call to be refused");
+    assert!(
+        refused[0].contains("already waiting on exactly this"),
+        "expected duplicate refusal, got: {}",
+        refused[0]
+    );
+
+    let live = engine.live_waits.for_thread(thread_id).await;
+    assert_eq!(live.len(), 1, "expected one live wait, got {}", live.len());
+
+    let started: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE thread_id = $1 AND event_type = 'EventWaitStarted'",
+    )
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(started, 1, "expected one EventWaitStarted row");
+
+    drop(engine);
+    pool.close().await;
+    teardown_test_db(&db_name).await;
+}

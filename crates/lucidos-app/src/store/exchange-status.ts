@@ -74,6 +74,6 @@ export function statusLabel(
     case 'error':
       return { label: 'Error', className: 'error', tooltip: 'This reply failed. The note below says why.' };
     case 'aborted':
-      return { label: 'Aborted', className: 'aborted', tooltip: 'Lucidos stopped this reply. The next card says why.' };
+      return { label: 'Interrupted', className: 'aborted', tooltip: 'This reply was interrupted. The next card says why.' };
   }
 }

@@ -330,40 +330,40 @@ test_warn_pressure_corroborates_the_floor_and_stops() {
     esac
 }
 
-test_swap_in_use_corroborates_the_floor_and_stops() {
-    echo "test: available under the floor with any swap in use stops the run"
+test_swap_growth_corroborates_the_floor_and_stops() {
+    echo "test: available under the floor with swap growth stops the run"
     local rc
     reset_state
-    # 0.25 GB of swap is well under the 1 GB ceiling that stops on its own, so the
-    # swap stop cannot be what fired. It corroborates from the first byte.
+    HOST_MEMORY_SWAP_BASELINE_GB=2.50
+    # The growth is below the standalone stop limit.
     HOST_PRESSURE_LEVEL_OVERRIDE=1 HOST_COMPRESSOR_GB_OVERRIDE=8.00 HOST_AVAIL_GB_OVERRIDE=3.00 \
-        HOST_SWAP_USED_GB_OVERRIDE=0.25 HOST_PHYSMEM_GB_OVERRIDE=48 \
+        HOST_SWAP_USED_GB_OVERRIDE=2.75 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 16/32" >"$OUT/swapcorr.out" 2>&1
     rc=$?
-    assert_eq "1" "$rc" "available under the floor with swap in use returns non-zero"
-    assert_says "$OUT/swapcorr.out" "corroborated by 0.25 GB of swap in use" "the stop names swap as its corroborator"
+    assert_eq "1" "$rc" "available under the floor with swap growth returns non-zero"
+    assert_says "$OUT/swapcorr.out" "corroborated by swap growth from 2.50 GB to 2.75 GB" "the stop names the observed growth"
     assert_says "$OUT/swapcorr.out" "CORROBORATED SCARCITY" "the stop names itself as corroborated scarcity"
     assert_silent_about "$OUT/swapcorr.out" "MEASURED DISTRESS" "the swap stop itself did not fire"
 }
 
-# The regression this whole change removes. Deep scarcity on the available
-# instrument alone, with the kernel calm and no swap, is exactly what an idle
-# host reads. It must be recorded and never acted on, however far under it is.
 test_an_uncorroborated_reading_never_stops_however_deep() {
-    echo "test: 3.00 GB available with pressure normal and swap 0 runs on"
-    local rc
-    reset_state
-    HOST_PRESSURE_LEVEL_OVERRIDE=1 HOST_COMPRESSOR_GB_OVERRIDE=8.00 HOST_AVAIL_GB_OVERRIDE=3.00 \
-        HOST_SWAP_USED_GB_OVERRIDE=0.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
-        check_host_memory_at_boundary "nav chunk 17/32" >"$OUT/uncorr.out" 2>&1
-    rc=$?
-    assert_eq "0" "$rc" "an uncorroborated sub-floor reading does not stop the run"
-    assert_silent_about "$OUT/uncorr.out" "STOP:" "no stop was announced"
-    assert_says "$OUT/uncorr.out" "note: available dipped to 3.00 GB, under the 9.60 GB floor" "the reading is still recorded"
-    assert_says "$OUT/uncorr.out" "Recorded, not a stop: it is uncorroborated." "the note says which half declined"
-    assert_says "$OUT/uncorr.out" "Pressure normal at the boundary" "the note names the signal that declined"
-    assert_says "$OUT/uncorr.out" "swap 0.00 GB" "the note names the other signal that declined"
-    assert_silent_about "$OUT/uncorr.out" "it is not sustained" "the sustain half is not blamed, because it held"
+    echo "test: 3.00 GB available at normal pressure runs on without observed swap growth"
+    local rc baseline
+    for baseline in '' unreadable 2.50 3.00; do
+        reset_state
+        HOST_MEMORY_SWAP_BASELINE_GB="$baseline"
+        HOST_PRESSURE_LEVEL_OVERRIDE=1 HOST_COMPRESSOR_GB_OVERRIDE=8.00 HOST_AVAIL_GB_OVERRIDE=3.00 \
+            HOST_SWAP_USED_GB_OVERRIDE=2.50 HOST_PHYSMEM_GB_OVERRIDE=48 \
+            check_host_memory_at_boundary "nav chunk 17/32" >"$OUT/uncorr.out" 2>&1
+        rc=$?
+        assert_eq "0" "$rc" "stale swap does not corroborate scarcity with baseline '${baseline:-missing}'"
+        assert_silent_about "$OUT/uncorr.out" "STOP:" "no stop was announced"
+        assert_says "$OUT/uncorr.out" "note: available dipped to 3.00 GB, under the 9.60 GB floor" "the reading is still recorded"
+        assert_says "$OUT/uncorr.out" "Recorded, not a stop: it is uncorroborated." "the note says which half declined"
+        assert_says "$OUT/uncorr.out" "Pressure normal at the boundary" "the note names the signal that declined"
+        assert_says "$OUT/uncorr.out" "swap 2.50 GB" "the note names the other signal that declined"
+        assert_silent_about "$OUT/uncorr.out" "it is not sustained" "the sustain half is not blamed, because it held"
+    done
 }
 
 # The fail-open contract, applied to the corroboration. An unreadable pressure
@@ -755,14 +755,12 @@ test_an_idle_host_reading_stops_neither_guard() {
     assert_silent_about "$OUT/idle-gate.out" "NO-GO" "the gate refused nothing"
 }
 
-# The other half of the agreement: the two must also both stop on a host that is
-# genuinely in trouble. Available under the floor with swap in use corroborates
-# on both sides, so neither can drift into ignoring a real one.
+# Warn pressure corroborates low available memory on both sides.
 test_a_corroborated_low_host_stops_both_guards() {
-    echo "test: available 3.00 GB with swap in use is a stop for the guard and a NO-GO for the gate"
+    echo "test: available 3.00 GB under warn is a stop for the guard and a NO-GO for the gate"
     local rc bin
     reset_state
-    HOST_PRESSURE_LEVEL_OVERRIDE=1 HOST_COMPRESSOR_GB_OVERRIDE=10.00 \
+    HOST_PRESSURE_LEVEL_OVERRIDE=2 HOST_COMPRESSOR_GB_OVERRIDE=10.00 \
         HOST_AVAIL_GB_OVERRIDE=3.00 HOST_SWAP_USED_GB_OVERRIDE=0.25 \
         HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 22/34" >"$OUT/lowboth.out" 2>&1
@@ -774,7 +772,7 @@ test_a_corroborated_low_host_stops_both_guards() {
         skip "the pre-flight gate is not on this machine ($PREFLIGHT_GATE), so its half of the agreement is unverified here"
         return
     fi
-    bin="$(install_gate_host_stubs 3.00 1 256.00 10.00 48)"
+    bin="$(install_gate_host_stubs 3.00 2 256.00 10.00 48)"
     PATH="$bin:$PATH" bash "$PREFLIGHT_GATE" >"$OUT/low-gate.out" 2>&1
     rc=$?
     assert_eq "1" "$rc" "the pre-flight gate refuses the same host"
@@ -898,15 +896,16 @@ test_critical_pressure_stops_an_otherwise_healthy_looking_host() {
 # the run at once. On the measured host that reading arrives six times in ten
 # samples with nothing running.
 test_a_single_critical_reading_at_the_boundary_does_not_stop() {
-    echo "test: a critical boundary reading that does not hold is recorded, not acted on"
+    echo "test: a critical reading with stale swap is confirmed, then runs on if it clears"
     local rc
     reset_state
+    HOST_MEMORY_SWAP_BASELINE_GB=0.25
     (
         # Critical at the boundary, then the level drops back on the very first
         # confirm sample. That is the oscillation, replayed.
         use_pressure_sequence 4 2 4 2
         HOST_COMPRESSOR_GB_OVERRIDE=17.28 HOST_AVAIL_GB_OVERRIDE=11.01 \
-            HOST_SWAP_USED_GB_OVERRIDE=0.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
+            HOST_SWAP_USED_GB_OVERRIDE=0.25 HOST_PHYSMEM_GB_OVERRIDE=48 \
             check_host_memory_at_boundary "nav chunk 9/34"
     ) >"$OUT/crittick.out" 2>&1
     rc=$?
@@ -916,7 +915,7 @@ test_a_single_critical_reading_at_the_boundary_does_not_stop() {
     assert_says "$OUT/crittick.out" "Sample 1 of 8" "the note says which sample ended the confirm"
     assert_says "$OUT/crittick.out" "read warn" "the note names the level that ended it"
     assert_says "$OUT/crittick.out" "transient edge notification" "the note names what the reading is"
-    assert_says "$OUT/crittick.out" "or available at or under 2.40 GB, or swap in use" "the note states what a stop would have needed"
+    assert_says "$OUT/crittick.out" "or available at or under 2.40 GB, or swap growth over the run-start baseline" "the note states what a stop would have needed"
     assert_eq "1" "$(confirm_wait_count)" "the confirm exited on the first non-critical sample"
 }
 
@@ -937,12 +936,11 @@ test_critical_with_the_headroom_gone_stops_without_waiting() {
     assert_eq "0" "$(confirm_wait_count)" "it waited for nothing"
 }
 
-# The swap arm. Swap is accumulated state, so it corroborates from the first byte
-# and needs no window either.
-test_critical_with_swap_in_use_stops_without_waiting() {
-    echo "test: critical with any swap in use stops at once"
+test_critical_with_swap_growth_stops_without_waiting() {
+    echo "test: critical with swap growth stops at once"
     local rc
     reset_state
+    HOST_MEMORY_SWAP_BASELINE_GB=0.20
     HOST_PRESSURE_LEVEL_OVERRIDE=4 HOST_COMPRESSOR_GB_OVERRIDE=9.00 \
         HOST_AVAIL_GB_OVERRIDE=30.00 HOST_SWAP_USED_GB_OVERRIDE=0.25 \
         HOST_PHYSMEM_GB_OVERRIDE=48 \
@@ -950,11 +948,27 @@ test_critical_with_swap_in_use_stops_without_waiting() {
     rc=$?
     assert_eq "1" "$rc" "the swap-corroborated arm stops the run"
     assert_says "$OUT/critswap.out" "CORROBORATED CRITICAL PRESSURE" "the stop names itself"
-    assert_says "$OUT/critswap.out" "0.25 GB of" "the stop quotes the swap reading"
+    assert_says "$OUT/critswap.out" "swap growth from 0.20 GB to 0.25 GB" "the stop quotes the growth"
     assert_eq "0" "$(confirm_wait_count)" "it waited for nothing"
     # 0.25 GB is under the 1 GB swap ceiling, so the swap stop of its own could
     # not have fired here. Only the conjunction did.
     assert_silent_about "$OUT/critswap.out" "MEASURED DISTRESS" "the swap stop of its own did not fire"
+
+    # High swap unchanged from baseline under critical pressure already meets
+    # standalone swap distress, so it must stop immediately without waiting out
+    # the critical confirmation window.
+    reset_state
+    HOST_MEMORY_SWAP_BASELINE_GB=3.00
+    (
+        use_pressure_sequence 4 1
+        HOST_COMPRESSOR_GB_OVERRIDE=9.00 HOST_AVAIL_GB_OVERRIDE=20.00 \
+            HOST_SWAP_USED_GB_OVERRIDE=3.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
+            check_host_memory_at_boundary "nav chunk 10/34"
+    ) >"$OUT/critdistress.out" 2>&1
+    rc=$?
+    assert_eq "1" "$rc" "critical with standalone swap distress stops at once"
+    assert_says "$OUT/critdistress.out" "MEASURED DISTRESS" "the stop names standalone swap distress"
+    assert_eq "0" "$(confirm_wait_count)" "standalone swap distress did not wait for critical confirmation"
 }
 
 # Fail open, mid-confirm. An oid that stops answering is not evidence the host is
@@ -2099,7 +2113,7 @@ test_start_records_the_baseline_and_states_the_thresholds() {
     assert_says "$OUT/start.out" \
         "stops at: kernel pressure critical (the freeze signature), swap growth over 1 GB or swap over 1 GB under warn or worse pressure (distress), available under 9.60 GB WITH a corroborating signal (corroborated scarcity), or compressor over 24.00 GB (runaway backstop)." \
         "the four thresholds are stated up front, and labelled"
-    assert_says "$OUT/start.out" "The corroborating signals are the kernel at warn or worse, or any swap in use." "the start line names what corroborates the floor"
+    assert_says "$OUT/start.out" "The corroborating signals are the kernel at warn or worse, or swap growth over the run-start baseline." "the start line names what corroborates the floor"
     assert_says "$OUT/start.out" "Available under the floor on its own is recorded and never stops the run." "the start line says a bare available reading is not a stop"
     assert_says "$OUT/start.out" "no survivability cap" "the start line says the compressor cap is gone"
 }
@@ -2461,10 +2475,8 @@ run_build_gate_once() { # <bin> <out>
         PATH="$1:$PATH" bash "$BUILD_GATE" --once >"$2" 2>&1
 }
 
-# The gate and the pre-flight gate must give one verdict per reading. Five
-# readings, the same five the running guard is replayed against above: the
-# oscillating idle host, the freeze, a held critical, the idle host and a
-# corroborated low host. Plus warn alone over the line, and warn under it.
+# The build and pre-flight gates must give one verdict per reading.
+# Neither has a run-start swap baseline.
 test_the_build_gate_agrees_with_the_preflight_gate() {
     echo "test: the build memory gate gives the pre-flight gate's verdict on every replayed reading"
     local name avail levels swap_mb comp want bin rc grc
@@ -2474,6 +2486,9 @@ test_the_build_gate_agrees_with_the_preflight_gate() {
         bin="$(install_gate_host_stubs "$avail" "$levels" "$swap_mb" "$comp" 48)"
         run_build_gate_once "$bin" "$OUT/bg-$name.out"
         rc=$?
+        if [ "$name" = critical-with-stale-swap ]; then
+            assert_eq "1" "$(gate_sleep_count)" "build gate re-sampled critical with stale swap"
+        fi
         if [ "$want" = GO ]; then
             assert_eq "0" "$rc" "build gate: $name is GO"
         else
@@ -2486,6 +2501,9 @@ test_the_build_gate_agrees_with_the_preflight_gate() {
         bin="$(install_gate_host_stubs "$avail" "$levels" "$swap_mb" "$comp" 48)"
         PATH="$bin:$PATH" bash "$PREFLIGHT_GATE" >"$OUT/pf-$name.out" 2>&1
         grc=$?
+        if [ "$name" = critical-with-stale-swap ]; then
+            assert_eq "1" "$(gate_sleep_count)" "pre-flight gate re-sampled critical with stale swap"
+        fi
         if { [ "$rc" = 0 ] && [ "$grc" = 0 ]; } || { [ "$rc" = 72 ] && [ "$grc" = 1 ]; }; then
             pass "build gate and pre-flight gate agree on $name"
         else
@@ -2496,7 +2514,8 @@ oscillation|11.01|4 4 2 4 4 2|0.00|17.28|GO
 freeze|0.30|4|0.00|17.41|NO-GO
 held-critical|11.00|4|0.00|17.28|NO-GO
 idle-host|8.79|1|0.00|14.30|GO
-corroborated-low|3.00|1|256.00|10.00|NO-GO
+normal-with-stale-swap|4.00|1|3072.00|10.00|GO
+critical-with-stale-swap|11.01|4 2|3072.00|17.28|GO
 warn-over-the-line|9.50|2|0.00|14.00|GO
 warn-under-the-line|6.66|2|0.00|14.00|NO-GO
 runaway|20.00|1|0.00|25.00|NO-GO
@@ -2509,22 +2528,28 @@ CASES
 # A host nobody can read is never refused, so a clone on Linux builds.
 test_linux_build_gate_reads_proc_and_cgroup() {
     echo "test: Linux pressure and cgroup headroom reach the build verdict"
-    local linux_fixture_proc="$SANDBOX/linux-proc" mount="$SANDBOX/linux-cgroup" result
+    local linux_fixture_proc="$SANDBOX/linux-proc" mount="$SANDBOX/linux-cgroup" result sub_fail_start="$FAIL"
     reset_state
     mkdir -p "${linux_fixture_proc}/self" "${linux_fixture_proc}/pressure" "$mount/worker/task"
-    printf 'MemTotal: 67108864 kB\nMemAvailable: 16777216 kB\n' >"${linux_fixture_proc}/meminfo"
+    printf 'MemTotal: 67108864 kB\nMemAvailable: 16777216 kB\nSwapTotal: 4194304 kB\nSwapFree: 1048576 kB\n' >"${linux_fixture_proc}/meminfo"
     printf '0::/slice/worker/task\n' >"${linux_fixture_proc}/self/cgroup"
     printf '20 10 0:12 /slice %s rw - cgroup2 cgroup rw\n' "$mount" >"${linux_fixture_proc}/self/mountinfo"
     printf 'max\n' >"$mount/worker/task/memory.max"
     printf '8589934592\n' >"$mount/worker/memory.max"
     printf '7516192768\n' >"$mount/worker/memory.current"
-    printf 'some avg10=16.00 avg60=0.00 avg300=0.00 total=10\n' >"${linux_fixture_proc}/pressure/memory"
     (
         unset HOST_PRESSURE_LEVEL_OVERRIDE
         _host_mem_os() { printf 'Linux'; }
         _host_mem_proc_root() { printf '%s' "${linux_fixture_proc}"; }
         assert_eq '1.00' "$(_host_mem_read_available_gb)" "cgroup limits available memory"
         assert_eq '8.00' "$(_host_mem_read_physical_gb)" "the parent cgroup limits physical memory"
+        assert_eq '3.00' "$(_host_mem_read_swap_used_gb)" "the fixture has stale swap"
+        printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' >"${linux_fixture_proc}/pressure/memory"
+        assert_eq '1' "$(_host_mem_read_pressure_level)" "Linux PSI reports normal pressure"
+        result=0
+        host_memory_gate_verdict 8 || result=$?
+        assert_eq '0' "$result" "Linux low headroom with stale swap and normal pressure is GO"
+        printf 'some avg10=16.00 avg60=0.00 avg300=0.00 total=10\n' >"${linux_fixture_proc}/pressure/memory"
         assert_eq '2' "$(_host_mem_read_pressure_level)" "Linux partial stalls corroborate low headroom"
         result=0
         host_memory_gate_verdict 8 >"$OUT/linux-bg.out" || result=$?
@@ -2552,7 +2577,7 @@ test_linux_build_gate_reads_proc_and_cgroup() {
         result=0
         host_memory_gate_verdict 8 || result=$?
         assert_eq '0' "$result" "an unreadable Linux host is GO"
-        [ "$FAIL" -eq 0 ]
+        [ "$FAIL" -eq "$sub_fail_start" ]
     )
     assert_eq '0' "$?" "Linux memory fixtures pass"
 }
@@ -2564,7 +2589,6 @@ test_the_build_gate_fails_open_on_an_unreadable_host() {
     (
         _host_mem_read_pressure_level() { return 0; }
         _host_mem_read_available_gb() { return 0; }
-        _host_mem_read_swap_used_gb() { return 0; }
         _host_mem_read_compressor_gb() { return 0; }
         host_memory_gate_verdict 8
     ) >"$OUT/bg-unreadable.out" 2>&1
@@ -2638,9 +2662,8 @@ test_the_build_gate_waits_for_recovery_then_refuses_at_the_deadline() {
     assert_eq "0" "$(wc -l < "$BG_WAITS" | tr -d ' ')" "a zero wait cap never sleeps"
 }
 
-# A 7 GB GitHub macOS runner after its engine build: 4.36 GB available and a
-# trace of swap. The flat 8 GB line refused codegen there for 900 s, so the
-# build job lowers it through the floor knob, as the test jobs do.
+# Warn pressure corroborates the 4.36 GB reading. Lowering the floor lets
+# the runner proceed despite that warning.
 test_the_build_gate_line_follows_the_floor_knob() {
     echo "test: the build gate's available line is LUCIDOS_E2E_FREE_FLOOR_MIN_GB, 8 GB by default"
     local rc knob
@@ -2648,8 +2671,8 @@ test_the_build_gate_line_follows_the_floor_knob() {
     for knob in 1 unset banana; do
         (
             if [ "$knob" != unset ]; then export LUCIDOS_E2E_FREE_FLOOR_MIN_GB="$knob"; fi
-            LUCIDOS_BUILD_MEMORY_WAIT_SECS=0 HOST_PRESSURE_LEVEL_OVERRIDE=1 \
-                HOST_AVAIL_GB_OVERRIDE=4.36 HOST_SWAP_USED_GB_OVERRIDE=0.01 \
+            LUCIDOS_BUILD_MEMORY_WAIT_SECS=0 HOST_PRESSURE_LEVEL_OVERRIDE=2 \
+                HOST_AVAIL_GB_OVERRIDE=4.36 HOST_SWAP_USED_GB_OVERRIDE=0.00 \
                 HOST_COMPRESSOR_GB_OVERRIDE=1 HOST_PHYSMEM_GB_OVERRIDE=7 \
                 host_memory_build_gate "codegen"
         ) >"$OUT/bg-knob-$knob.out" 2>&1
@@ -2660,8 +2683,8 @@ test_the_build_gate_line_follows_the_floor_knob() {
                assert_says "$OUT/bg-knob-$knob.out" "available 4.36 GB under 8 GB" "the refusal names the 8 GB line" ;;
         esac
     done
-    env -u LUCIDOS_BUILD_MEMORY_GATE_PASSED_AT LUCIDOS_E2E_FREE_FLOOR_MIN_GB=1 HOST_PRESSURE_LEVEL_OVERRIDE=1 \
-        HOST_AVAIL_GB_OVERRIDE=4.36 HOST_SWAP_USED_GB_OVERRIDE=0.01 \
+    env -u LUCIDOS_BUILD_MEMORY_GATE_PASSED_AT LUCIDOS_E2E_FREE_FLOOR_MIN_GB=1 HOST_PRESSURE_LEVEL_OVERRIDE=2 \
+        HOST_AVAIL_GB_OVERRIDE=4.36 HOST_SWAP_USED_GB_OVERRIDE=0.00 \
         HOST_COMPRESSOR_GB_OVERRIDE=1 HOST_PHYSMEM_GB_OVERRIDE=7 \
         bash "$BUILD_GATE" --once >"$OUT/bg-knob-once.out" 2>&1
     rc=$?
@@ -2873,6 +2896,20 @@ test_recovery_applies_the_same_swap_rule() {
     rc=$?
     assert_eq "1" "$rc" "growth above the run-start ceiling blocks recovery"
     assert_says "$OUT/rw-growth.out" "swap grew by 1.01 GB" "the recovery log names the growth arm"
+
+    # Low available with swap growth under the 1 GB distress ceiling still stops
+    # at the boundary, so recovery must not resume until headroom recovers.
+    echo "4" > "$RW_AVAIL"
+    drive_recovery "$OUT/rw-scarcity-growth.out" HOST_SWAP_USED_GB_OVERRIDE=2.75 LUCIDOS_E2E_RECOVERY_WAIT_SECS=60
+    rc=$?
+    assert_eq "1" "$rc" "low available corroborated by swap growth blocks recovery"
+    assert_says "$OUT/rw-scarcity-growth.out" "available 4 GB under 9.60 GB, corroborated by swap growth from 2.50 GB to 2.75 GB" "the recovery log names swap-growth corroboration"
+
+    # Once available rises above the floor, the same retained swap is clean.
+    echo "12" > "$RW_AVAIL"
+    drive_recovery "$OUT/rw-scarcity-recovered.out" HOST_SWAP_USED_GB_OVERRIDE=2.75 LUCIDOS_E2E_RECOVERY_WAIT_SECS=60
+    rc=$?
+    assert_eq "0" "$rc" "recovery resumes once headroom is back above the floor"
 }
 
 test_a_recovery_that_lands_past_the_deadline_does_not_resume() {
@@ -3043,7 +3080,7 @@ test_swap_over_the_limit_stops
 test_swap_at_the_limit_does_not_stop
 test_swap_wins_when_all_are_over
 test_warn_pressure_corroborates_the_floor_and_stops
-test_swap_in_use_corroborates_the_floor_and_stops
+test_swap_growth_corroborates_the_floor_and_stops
 test_an_uncorroborated_reading_never_stops_however_deep
 test_unreadable_pressure_corroborates_nothing
 test_available_at_the_floor_does_not_stop
@@ -3063,7 +3100,7 @@ test_the_runaway_backstop_scales_with_ram
 test_critical_pressure_stops_an_otherwise_healthy_looking_host
 test_a_single_critical_reading_at_the_boundary_does_not_stop
 test_critical_with_the_headroom_gone_stops_without_waiting
-test_critical_with_swap_in_use_stops_without_waiting
+test_critical_with_swap_growth_stops_without_waiting
 test_an_unreadable_level_mid_confirm_does_not_stop
 test_the_confirm_window_knobs_fall_back_rather_than_disarming
 test_the_collapse_level_scales_with_ram

@@ -14,6 +14,7 @@ path = "src/main.rs"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+http = "1"
 # Reads a picture's size from its header, for the size hint on the line
 # `lucidos data write` prints. No dependencies of its own.
 imagesize = "0.13"
@@ -31,6 +32,7 @@ lucidos-local-token = { path = "../lucidos-local-token", features = ["blocking"]
 # `lucidos tls trust` and `forget` act on the per-user loopback CA, as the
 # desktop app's Trust screen and uninstall do.
 lucidos-loopback-ca = { path = "../lucidos-loopback-ca" }
+lucidos-pi-tools = { path = "../lucidos-pi-tools" }
 # `spawn-thread --to` names a workspace call's route and its hand-back reasons.
 lucidos-gateway-stamp = { path = "../lucidos-gateway-stamp" }
 # `lucidos pair --qr` draws the code in the terminal, and needs a hostname a

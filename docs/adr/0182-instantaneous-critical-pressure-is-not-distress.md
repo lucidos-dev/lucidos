@@ -6,6 +6,9 @@
   so does all of [ADR 0177](0177-e2e-available-floor-needs-corroboration.md).)
 - **Date**: 2026-09-12
 
+The swap corroboration rule is superseded by [ADR 0849](0849-memory-corroboration-needs-swap-growth.md).
+The collapse and confirmation rules below still stand.
+
 ## Context
 
 This is the fourth instrument to false-positive on this host, and the third time

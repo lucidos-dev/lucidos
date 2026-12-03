@@ -114,7 +114,7 @@ pub(crate) async fn ask_prepared(bus: &EventBus, thread_id: Uuid, request_id: &s
             hook_input: None,
         },
         meta: EventMeta {
-            channel: Some(EventChannel::ClaudeCode),
+            channel: Some(EventChannel::CodingAgent),
             ..EventMeta::NONE
         },
     })

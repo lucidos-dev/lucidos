@@ -13,11 +13,30 @@ pub enum ThreadType {
     CodingAgent,
 }
 
-pub const CODING_AGENT_SOURCE: &str = "claude_code";
+pub const CODING_AGENT_SOURCE: &str = "coding_agent";
+pub const LEGACY_CODING_AGENT_SOURCE: &str = "claude_code";
+
+/// Returns true for persisted coding-agent thread sources, accepting both the
+/// canonical `"coding_agent"` value and legacy `"claude_code"` rows during
+/// upgrades or from older fixtures.
+pub fn is_coding_agent_source(source: &str) -> bool {
+    matches!(source, CODING_AGENT_SOURCE | LEGACY_CODING_AGENT_SOURCE)
+}
+
+/// Maps the persisted `thread_summaries.source` column to the HTTP/SSE wire
+/// `channel` value. Keeps `"claude_code"` on the wire while the frontend and
+/// external API clients still speak that token.
+pub fn coding_agent_source_wire_channel(source: String) -> String {
+    if source == CODING_AGENT_SOURCE {
+        LEGACY_CODING_AGENT_SOURCE.to_string()
+    } else {
+        source
+    }
+}
 
 impl ThreadType {
     pub fn from_source(source: &str) -> Self {
-        if source == CODING_AGENT_SOURCE {
+        if is_coding_agent_source(source) {
             Self::CodingAgent
         } else {
             Self::Chat
@@ -1441,9 +1460,10 @@ pub fn status_transitions() -> Vec<(&'static str, StatusTransition)> {
                 cc_flags: CcFlagRule::None,
             },
         ),
-        // INVARIANT: The projection keeps `WaitingForUserAnswer` instead: an injection
-        // under an open question waits for the answer. The coarse rule model
-        // cannot express that, as with `preserving_verdict`.
+        // INVARIANT: The projection keeps `WaitingForUserAnswer` under an open
+        // question, and keeps the current status for an event-wait injection
+        // held by Stop, Hold, or an open card. The coarse rule model cannot
+        // express that, as with `preserving_verdict`.
         (
             "PromptInjected",
             StatusTransition {

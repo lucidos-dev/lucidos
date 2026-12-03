@@ -107,7 +107,7 @@ EOF
     }
 }
 
-# Where resolve_claude_binary (runtime/claude_code.rs) looks first, under the
+# Where resolve_claude_binary (lucidos-agent-claude-code/src/models.rs) looks first, under the
 # home directory. e2e_github_test.sh pins it to that function.
 FAKE_CLAUDE_CODE_HOME_PATH=".local/bin/claude"
 FAKE_CLAUDE_CODE="$PROJECT_DIR/crates/lucidos-app/e2e/fake-claude-code/claude.mjs"
@@ -444,7 +444,24 @@ cmd_unpack() {
 
 # The Playwright the lockfile pins, readable before npm ci finishes.
 locked_playwright_version() {
-    node -p "require('$PROJECT_DIR/package-lock.json').packages['node_modules/playwright'].version"
+    local version
+    version="$(node -p "require('$PROJECT_DIR/package-lock.json').packages['node_modules/playwright']?.version")" || return 1
+    case "$version" in
+        '' | undefined)
+            echo "ERROR: package-lock.json pins no Playwright version" >&2
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$version"
+}
+
+# install_locked_browsers <browser args...>: an install that names the locked
+# Playwright. A bare `npx playwright` that finds no node_modules fetches the
+# latest one, and its install prunes the pinned build.
+install_locked_browsers() {
+    local version
+    version="$(locked_playwright_version)" || return 1
+    (cd "$PROJECT_DIR/crates/lucidos-app" && npx --yes "playwright@$version" install "$@")
 }
 
 warm_npm() {
@@ -555,7 +572,7 @@ warm_browsers() {
     local -a browsers=(--only-shell chromium)
     ! is_webkit_project "$1" || browsers=(webkit)
     e2e_warm_wait npm || return 1
-    (cd "$PROJECT_DIR/crates/lucidos-app" && npx playwright install "${browsers[@]}")
+    install_locked_browsers "${browsers[@]}"
 }
 
 # The frontend suite drives Chromium too (e2e/interactiveDelivery-browser.test.ts).
@@ -632,7 +649,7 @@ cmd_seed_macos_cache() {
     source "$SCRIPT_DIR/lib/e2e.sh"
     stage_runtime_fetch_postgres "$PG_VERSION" "$PGVECTOR_VERSION" "$MACOS_PG_TRIPLE" "$work" >/dev/null || return 1
     warm_npm || return 1
-    (cd "$PROJECT_DIR/crates/lucidos-app" && npx playwright install webkit)
+    install_locked_browsers webkit
 }
 
 cmd_native_postgres() {

@@ -1,7 +1,7 @@
 #[path = "support/connect.rs"]
 mod connect;
 
-use connect::{serve_once, unused_address};
+use connect::{listen_anywhere, serve_once, unused_address};
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Child, Command, Output, Stdio};
@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "test-origin-token";
-const PREFIX: &str = "Refused by the command guard: could not verify standing denies";
+const PREFIX: &str = "Refused by the command guard: could not verify command policy";
 
 fn guard(address: SocketAddr, hook: &str) -> Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lucidos"))
@@ -68,7 +68,7 @@ fn unavailable_engine_refuses_within_the_hook_budget() {
 }
 
 fn scripted_refusal(status: &str, body: &str) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = listen_anywhere();
     let child = guard(listener.local_addr().unwrap(), "cc-bash-guard");
     let check = listener.try_clone().unwrap();
     let response = format!(
@@ -115,4 +115,24 @@ fn success_requires_a_valid_decision_and_preserves_refusal_text() {
         scripted_refusal("200 OK", r#""refusal text""#),
         "refusal text\n"
     );
+}
+
+#[test]
+fn command_deny_hook_refuses_non_bash_tools_without_calling_the_engine() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lucidos"))
+        .arg("command-deny-hook")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"tool_name":"apply_patch","tool_input":{"patch":"***"}}"#)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("only allows Bash"), "{stderr}");
 }

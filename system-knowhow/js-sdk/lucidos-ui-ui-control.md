@@ -64,6 +64,11 @@ widget looks the same in both. The full contract is
   tokens, so the UI scale reaches it.
 - **Never scroll inside.** Content past the box's bottom or right edge is
   clipped under a fade, and ⋯ › Open in Canvas shows the widget full size.
+- **Suggest a size with `lucidos.ui.preferSize(size)`.** Pass a size from the
+  widget's manifest, for example `lucidos.ui.preferSize('tall')` for portrait
+  content. A thread card takes the suggestion only if the user has not picked
+  a size. The device remembers it for that widget and its params. It does not
+  change dashboard tiles, options or Canvas, and writes no event.
 - **An option has no size.** There the frame takes the height the SDK
   reports for `document.body`, so never size the body to the viewport in an
   option.

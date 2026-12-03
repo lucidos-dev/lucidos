@@ -27,10 +27,12 @@ fn file(dir: &str, name: &str, contents: String) -> GeneratedFile {
     }
 }
 
-pub fn render_all(repo_root: &Path) -> Vec<GeneratedFile> {
-    use lucidos_engine::runtime::LegacyCodingAgentDriver;
-    let agents = LegacyCodingAgentDriver::legacy_catalog_entries();
-    let agent_pref_specs = LegacyCodingAgentDriver::legacy_pref_specs();
+pub fn render_all_from_registry(
+    repo_root: &Path,
+    registry: &lucidos_engine::runtime::AgentRegistry,
+) -> Vec<GeneratedFile> {
+    let agents = registry.catalog_entries();
+    let agent_pref_specs = registry.pref_specs();
     render_all_with_agents(repo_root, &agents, &agent_pref_specs)
 }
 
@@ -106,7 +108,9 @@ pub fn render_all_with_agents(
         file(
             SDK,
             "navigate-targets.ts",
-            lucidos_engine::llm::tools::misc::navigate_targets_codegen::render(),
+            lucidos_engine::llm::tools::misc::navigate_targets_codegen::render_with_agents(
+                &agent_ids,
+            ),
         ),
         file(
             SDK,
@@ -131,16 +135,17 @@ pub fn write_all(files: &[GeneratedFile], out_dir: &Path) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lucidos_engine::runtime::CodingAgentDriver;
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
-    #[test]
-    #[ignore]
-    fn write_generated_outputs() {
-        let out = std::env::var_os("LUCIDOS_CODEGEN_OUT")
-            .expect("LUCIDOS_CODEGEN_OUT names the folder to write into");
-        let root = std::env::var_os("LUCIDOS_CODEGEN_REPO_ROOT")
-            .map_or_else(guard_tests::repo_root, std::path::PathBuf::from);
-        write_all(&render_all(&root), Path::new(&out)).expect("the outputs write");
+    fn stub_registry() -> lucidos_engine::runtime::AgentRegistry {
+        let driver = Arc::new(lucidos_engine::runtime::agent_driver::StubAgentDriver::new(
+            "stub-agent",
+        ));
+        let default_id = driver.id().clone();
+        lucidos_engine::runtime::AgentRegistry::new(vec![driver], default_id)
+            .expect("stub registry is valid")
     }
 
     mod guard_tests {
@@ -152,7 +157,7 @@ mod tests {
 
         #[test]
         fn every_generated_file_renders_once_into_a_generated_folder() {
-            let files = render_all(&repo_root());
+            let files = render_all_from_registry(&repo_root(), &stub_registry());
             let mut seen = BTreeSet::new();
             for f in &files {
                 assert!(seen.insert(&f.path), "{} is rendered twice", f.path);
@@ -224,8 +229,10 @@ mod tests {
                 .find_map(|l| l.strip_prefix("CODEGEN_SENTINEL="))
                 .expect("codegen.sh names a sentinel");
             assert!(
-                render_all(&repo_root()).iter().any(|f| f.path == sentinel),
-                "CODEGEN_SENTINEL={sentinel} is not a file render_all writes"
+                render_all_from_registry(&repo_root(), &stub_registry())
+                    .iter()
+                    .any(|f| f.path == sentinel),
+                "CODEGEN_SENTINEL={sentinel} is not a file render_all_from_registry writes"
             );
         }
     }

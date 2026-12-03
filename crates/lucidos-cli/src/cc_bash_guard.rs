@@ -49,6 +49,7 @@ const MSG_CD_WITH_REDIRECT: &str =
 
 #[derive(Debug, Deserialize)]
 struct HookPayload {
+    tool_name: Option<String>,
     tool_input: BashToolInput,
 }
 
@@ -387,7 +388,7 @@ fn is_word_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn check_standing_deny(command: &str) -> Result<Option<String>, String> {
+fn check_command_policy(command: &str, tool_name: Option<&str>) -> Result<Option<String>, String> {
     use crate::http::ConnectRetry as _;
     use std::time::{Duration, Instant};
 
@@ -403,10 +404,14 @@ fn check_standing_deny(command: &str) -> Result<Option<String>, String> {
     let client = crate::http::client_with_timeout(response_timeout)
         .map_err(|_| "could not initialize the HTTP client".to_string())?;
     let start = Instant::now();
+    let mut payload = serde_json::json!({ "command": command, "require_origin": true });
+    if let Some(tool_name) = tool_name {
+        payload["tool_name"] = tool_name.into();
+    }
     let response = client
         .post(url)
         .timeout(response_timeout)
-        .json(&serde_json::json!({ "command": command }))
+        .json(&payload)
         .send_with_connect_retry_within(Duration::from_secs(3))
         .map_err(|error| {
             if error.is_timeout() {
@@ -481,8 +486,17 @@ fn run_hook(claude_code: bool) -> Result<u8, BoxError> {
         }
     };
 
+    if !claude_code
+        && payload
+            .tool_name
+            .as_deref()
+            .is_some_and(|name| name != "Bash")
+    {
+        eprintln!("The command guard hook only allows Bash tool calls.");
+        return Ok(2);
+    }
     if lucidos_session {
-        match check_standing_deny(&payload.tool_input.command) {
+        match check_command_policy(&payload.tool_input.command, payload.tool_name.as_deref()) {
             Ok(None) => {}
             Ok(Some(reason)) => {
                 eprintln!("{reason}");
@@ -490,7 +504,7 @@ fn run_hook(claude_code: bool) -> Result<u8, BoxError> {
             }
             Err(reason) => {
                 eprintln!(
-                    "Refused by the command guard: could not verify standing denies: {reason}"
+                    "Refused by the command guard: could not verify command policy: {reason}"
                 );
                 return Ok(2);
             }

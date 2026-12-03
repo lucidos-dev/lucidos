@@ -60,7 +60,10 @@ ask the engine first, are refused while its question is open.
 ### Hidden: `lucidos cc-bash-guard`
 
 The PreToolUse hook Claude Code runs before every `Bash` call in a Lucidos
-session. It checks standing denies with the engine before applying two local rules:
+session. It verifies the caller's thread and checks standing denies with the
+engine before applying two local rules. In review sub-threads it also requires
+a statically proven read-only command, without asking the owner. Codex uses
+the same engine check through its own `lucidos command-deny-hook`.
 
 - **Broad kills.** `ps` or `pgrep` output fed to `kill`, `pkill -f`, and any
   kill aimed at `claude` or `pi`. A coding agent's argv names tools like
@@ -71,7 +74,7 @@ session. It checks standing denies with the engine before applying two local rul
   the user never sees that permission card.
 
 The local rules read the command as text, so a quoted mention can trip them.
-Inside Lucidos, an unreadable payload or an unverified standing deny decision
+Inside Lucidos, an unreadable payload or an unverified command policy decision
 refuses the call. Both hooks retry connection refusals for up to three seconds.
 If the refusal says the engine may be restarting, wait a few seconds and run
 the command again. The hook runs automatically.

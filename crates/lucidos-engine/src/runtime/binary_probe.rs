@@ -1,22 +1,90 @@
-use super::{detect_agent_binary, AgentBinaryStatus, CodingAgent};
+use super::{spawn_env, AgentBinaryStatus};
 
 const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub async fn detect_agent_binary_with_version(
-    agent: CodingAgent,
+/// Detect a CLI binary given its display label, default resolved path/name,
+/// optional user override, and preference key for error messages.
+pub fn detect_cli_binary(
+    binary_label: &str,
+    resolved_default: std::ffi::OsString,
     override_path: Option<&str>,
+    pref_key: &str,
 ) -> AgentBinaryStatus {
-    detect_agent_binary_within(agent, override_path, VERSION_PROBE_TIMEOUT).await
+    if let Some(raw) = override_path {
+        return match spawn_env::resolve_binary_override(raw, binary_label, pref_key) {
+            Ok(p) => AgentBinaryStatus {
+                path: Some(p.display().to_string()),
+                source: "override",
+                valid: true,
+                error: None,
+                version: None,
+            },
+            Err(e) => AgentBinaryStatus {
+                path: Some(raw.to_string()),
+                source: "override",
+                valid: false,
+                error: Some(e.to_string()),
+                version: None,
+            },
+        };
+    }
+    if std::path::Path::new(&resolved_default).is_absolute() {
+        return AgentBinaryStatus {
+            path: Some(resolved_default.to_string_lossy().into_owned()),
+            source: "detected",
+            valid: true,
+            error: None,
+            version: None,
+        };
+    }
+    let path_hit = spawn_env::find_on_path(&resolved_default, std::env::var_os("PATH").as_deref());
+    match path_hit {
+        Some(found) => AgentBinaryStatus {
+            path: Some(found.display().to_string()),
+            source: "path",
+            valid: true,
+            error: None,
+            version: None,
+        },
+        None => AgentBinaryStatus {
+            path: None,
+            source: "not-found",
+            valid: false,
+            error: None,
+            version: None,
+        },
+    }
 }
 
-async fn detect_agent_binary_within(
-    agent: CodingAgent,
+pub async fn detect_cli_binary_with_version(
+    agent_label: &str,
+    binary_label: &str,
+    resolved_default: std::ffi::OsString,
     override_path: Option<&str>,
+    pref_key: &str,
+) -> AgentBinaryStatus {
+    detect_cli_binary_within(
+        agent_label,
+        binary_label,
+        resolved_default,
+        override_path,
+        pref_key,
+        VERSION_PROBE_TIMEOUT,
+    )
+    .await
+}
+
+async fn detect_cli_binary_within(
+    agent_label: &str,
+    binary_label: &str,
+    resolved_default: std::ffi::OsString,
+    override_path: Option<&str>,
+    pref_key: &str,
     timeout: std::time::Duration,
 ) -> AgentBinaryStatus {
-    let mut status = detect_agent_binary(agent, override_path);
+    let mut status = detect_cli_binary(binary_label, resolved_default, override_path, pref_key);
     if let Some(binary) = version_probe_target(&status).map(std::path::PathBuf::from) {
-        status.version = probe_agent_version(agent, &binary, timeout).await;
+        status.version = probe_agent_version(agent_label, &binary, timeout).await;
     }
     status
 }
@@ -53,12 +121,12 @@ const VERSION_PROBE_LOG_EXCERPT: usize = 200;
 /// version is additive. Reporting "unknown" or a placeholder version instead
 /// would be exactly the silent default the no-silent-defaults rule bans.
 pub async fn probe_agent_version(
-    agent: CodingAgent,
+    label: &str,
     binary: &std::path::Path,
     timeout: std::time::Duration,
 ) -> Option<String> {
     probe_agent_version_command(
-        agent,
+        label,
         binary,
         timeout,
         &mut tokio::process::Command::new(binary),
@@ -67,12 +135,11 @@ pub async fn probe_agent_version(
 }
 
 pub async fn probe_agent_version_command(
-    agent: CodingAgent,
+    label: &str,
     binary: &std::path::Path,
     timeout: std::time::Duration,
     cmd: &mut tokio::process::Command,
 ) -> Option<String> {
-    let label = agent.as_str();
     let shown = binary.display();
     cmd.arg("--version")
         // INVARIANT: stdin is the one stdio tokio does NOT set for us, so closing it here
@@ -298,7 +365,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let bin = fake_binary(tmp.path(), "agent", "echo '4.5.6 (Fake Agent)'");
         assert_eq!(
-            probe_agent_version(CodingAgent::Codex, &bin, UNREACHABLE_DEADLINE)
+            probe_agent_version("test-agent", &bin, UNREACHABLE_DEADLINE)
                 .await
                 .as_deref(),
             Some("4.5.6")
@@ -315,7 +382,7 @@ mod tests {
         let timeout = UNREACHABLE_DEADLINE;
         for bin in [&exits_nonzero, &says_nothing_useful, &missing] {
             assert_eq!(
-                probe_agent_version(CodingAgent::ClaudeCode, bin, timeout).await,
+                probe_agent_version("test-agent", bin, timeout).await,
                 None,
                 "a misbehaving binary must yield no version, never an error or a placeholder"
             );
@@ -343,7 +410,7 @@ mod tests {
             "echo '5.6.7 (Chatty)'\nhead -c 262144 /dev/zero | tr '\\0' 'x'",
         );
         assert_eq!(
-            probe_agent_version(CodingAgent::Codex, &bin, UNREACHABLE_DEADLINE)
+            probe_agent_version("test-agent", &bin, UNREACHABLE_DEADLINE)
                 .await
                 .as_deref(),
             Some("5.6.7"),
@@ -357,12 +424,8 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let bin = fake_binary(tmp.path(), "wedged", "sleep 30");
         let started = tokio::time::Instant::now();
-        let version = probe_agent_version(
-            CodingAgent::Codex,
-            &bin,
-            std::time::Duration::from_millis(200),
-        )
-        .await;
+        let version =
+            probe_agent_version("test-agent", &bin, std::time::Duration::from_millis(200)).await;
         assert_eq!(version, None);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
@@ -374,13 +437,21 @@ mod tests {
     #[tokio::test]
     async fn enrichment_adds_the_version_and_leaves_the_resolution_alone() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
-        let bin = fake_binary(tmp.path(), "claude", "echo '7.8.9 (Claude Code)'");
+        let bin = fake_binary(tmp.path(), "agent", "echo '7.8.9 (Test Agent)'");
         let configured = bin.to_string_lossy().into_owned();
 
-        let sync = detect_agent_binary(CodingAgent::ClaudeCode, Some(&configured));
-        let enriched = detect_agent_binary_within(
-            CodingAgent::ClaudeCode,
+        let sync = detect_cli_binary(
+            "Test Agent (`agent`)",
+            std::ffi::OsString::from("agent"),
             Some(&configured),
+            "binary path setting",
+        );
+        let enriched = detect_cli_binary_within(
+            "test-agent",
+            "Test Agent (`agent`)",
+            std::ffi::OsString::from("agent"),
+            Some(&configured),
+            "binary path setting",
             std::time::Duration::from_secs(120),
         )
         .await;
@@ -396,15 +467,22 @@ mod tests {
     #[tokio::test]
     async fn enrichment_keeps_an_invalid_overrides_error_and_adds_no_version() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
-        let typo = tmp.path().join("claude").to_string_lossy().into_owned();
-        let status = detect_agent_binary_with_version(CodingAgent::ClaudeCode, Some(&typo)).await;
+        let typo = tmp.path().join("agent").to_string_lossy().into_owned();
+        let status = detect_cli_binary_with_version(
+            "test-agent",
+            "Test Agent (`agent`)",
+            std::ffi::OsString::from("agent"),
+            Some(&typo),
+            "custom_binary_path_pref",
+        )
+        .await;
         assert_eq!(status.source, "override");
         assert!(!status.valid);
         assert!(
             status
                 .error
                 .as_deref()
-                .is_some_and(|e| e.contains(crate::core::prefs::CODING_AGENT_CLAUDE_PATH.key())),
+                .is_some_and(|e| e.contains("custom_binary_path_pref")),
             "the spawn-failure message naming the preference must survive"
         );
         assert_eq!(status.version, None);

@@ -61,7 +61,7 @@ async fn a_user_stop_on_a_coding_agent_child_notes_the_parent_without_waking_it(
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     settle_parent(&bus, parent_id).await;
 
@@ -126,7 +126,7 @@ async fn a_user_action_cancel_still_reports_a_cancellation_to_the_parent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_response_canceled_with_cause(&bus, child_id, CancelCause::UserAction).await;
 
@@ -151,7 +151,7 @@ async fn a_user_stop_after_the_turn_already_reported_is_silent() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_cc_idle(&bus, child_id, false, None).await;
     assert_eq!(
@@ -182,7 +182,7 @@ async fn a_stopped_child_that_continues_reports_its_next_turn_once() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_response_canceled_with_cause(&bus, child_id, CancelCause::UserStop).await;
     emit_cc_idle(&bus, child_id, false, None).await;
@@ -226,7 +226,7 @@ async fn a_queued_message_read_after_a_stop_ends_the_stopped_state() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_response_canceled_with_cause(&bus, child_id, CancelCause::UserStop).await;
     emit_cc_idle(&bus, child_id, false, None).await;
@@ -277,7 +277,7 @@ async fn settling_a_stopped_child_sends_one_canceled_card_and_wakes_the_parent()
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     settle_parent(&bus, parent_id).await;
     emit_response_canceled_with_cause(&bus, child_id, CancelCause::UserStop).await;
@@ -323,7 +323,7 @@ async fn settling_a_thread_that_is_not_a_stopped_child_is_a_no_op() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     bus.settle_child(child_id, ChildSettle::Archived).await;
@@ -344,7 +344,7 @@ async fn a_stopped_child_counts_toward_attention_and_never_toward_blocking() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_response_canceled_with_cause(&bus, child_id, CancelCause::UserStop).await;
     emit_cc_idle(&bus, child_id, false, None).await;
@@ -418,7 +418,7 @@ async fn a_stopped_note_does_not_hide_an_unprocessed_card_from_the_boot_sweep() 
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, finished_child) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, finished_child) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     let stopped_child = Uuid::new_v4();
     emit_thread_message(&bus, stopped_child, Some(parent_id), "second task").await;
     emit_cc_session_started(&bus, finished_child).await;
@@ -450,7 +450,7 @@ async fn an_agents_cancel_of_its_own_child_still_reports_a_cancellation() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     bus.emit(BusEvent::Thread {
         thread_id: child_id,
@@ -489,7 +489,7 @@ async fn archiving_a_stopped_child_clears_the_flag() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, _callback_rx) = EventBus::new(pool.clone());
 
-    let (_parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (_parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_response_canceled_with_cause(&bus, child_id, CancelCause::UserStop).await;
     bus.emit(BusEvent::Thread {
@@ -515,7 +515,7 @@ async fn a_discard_does_not_settle_a_stopped_child_that_holds_a_wait() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     bus.emit(BusEvent::Thread {
         thread_id: child_id,
@@ -555,7 +555,7 @@ async fn deleting_a_stopped_child_sends_the_parent_a_canceled_card() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
 
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
     emit_response_canceled_with_cause(&bus, child_id, CancelCause::UserStop).await;
 

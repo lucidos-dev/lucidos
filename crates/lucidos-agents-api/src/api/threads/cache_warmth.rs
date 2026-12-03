@@ -9,9 +9,8 @@ use crate::api::error::ApiError;
 use crate::api::AppState;
 use crate::engine::cache_ttl::{CacheLifetime, CacheTtl};
 use crate::engine::switch_estimate::{cache_remaining_and_ttl, CacheRemaining};
-use crate::engine::thread_events::{
-    CacheKeepAliveNotKeptReason, CacheKeepAliveStatus, CodingAgent,
-};
+use crate::engine::thread_events::{CacheKeepAliveNotKeptReason, CacheKeepAliveStatus};
+use crate::runtime::AgentRegistry;
 
 #[derive(Debug, Serialize)]
 pub(in crate::api) struct CacheWarmth {
@@ -37,18 +36,12 @@ enum CacheKeepAliveResponse {
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum LegacyKeepAliveStatus {
-    NotKept { reason: LegacyUnsupportedAgent },
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum LegacyUnsupportedAgent {
-    Codex,
-    Pi,
+    NotKept { reason: String },
 }
 
 impl CacheKeepAliveResponse {
     fn for_request(
+        registry: &AgentRegistry,
         status: CacheKeepAliveStatus,
         query: &CacheWarmthQuery,
         coding_agent: Option<&str>,
@@ -62,12 +55,13 @@ impl CacheKeepAliveResponse {
                 }
             )
         {
-            let reason = match coding_agent.and_then(CodingAgent::parse) {
-                Some(CodingAgent::Codex) => LegacyUnsupportedAgent::Codex,
-                Some(CodingAgent::Pi) => LegacyUnsupportedAgent::Pi,
-                _ => return Self::Current(status),
-            };
-            return Self::Legacy(LegacyKeepAliveStatus::NotKept { reason });
+            if let Some(driver) = coding_agent.and_then(|raw| registry.get_by_str(raw)) {
+                if !driver.capabilities().supports_cache_keep_alive {
+                    return Self::Legacy(LegacyKeepAliveStatus::NotKept {
+                        reason: driver.id().as_str().to_string(),
+                    });
+                }
+            }
         }
         Self::Current(status)
     }
@@ -141,7 +135,12 @@ pub(in crate::api) async fn get_cache_warmth(
         warmth,
         remaining_secs,
         keep_alive: keep_alive.map(|status| {
-            CacheKeepAliveResponse::for_request(status, &query, coding_agent.as_deref())
+            CacheKeepAliveResponse::for_request(
+                state.engine.agent_registry(),
+                status,
+                &query,
+                coding_agent.as_deref(),
+            )
         }),
         ttl,
     }))
@@ -153,9 +152,11 @@ mod tests {
 
     #[test]
     fn unsupported_agent_reasons_preserve_the_legacy_response() {
+        let registry = AgentRegistry::test_builtin();
         for agent in ["codex", "pi"] {
             for generic_keep_alive_reason in [false, true] {
                 let response = CacheKeepAliveResponse::for_request(
+                    &registry,
                     CacheKeepAliveStatus::not_kept(CacheKeepAliveNotKeptReason::UnsupportedAgent),
                     &CacheWarmthQuery {
                         generic_keep_alive_reason,
@@ -177,9 +178,11 @@ mod tests {
 
     #[test]
     fn other_statuses_keep_their_wire_shape() {
+        let registry = AgentRegistry::test_builtin();
         let status = CacheKeepAliveStatus::not_kept(CacheKeepAliveNotKeptReason::Off);
         let expected = serde_json::to_value(&status).unwrap();
         let response = CacheKeepAliveResponse::for_request(
+            &registry,
             status,
             &CacheWarmthQuery::default(),
             Some("codex"),

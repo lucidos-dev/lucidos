@@ -301,7 +301,7 @@ if (!clip) document.body.textContent = 'No clip given';
 ## lucidos.widget: Where a Widget Shows
 
 ```ts
-lucidos.widget.size(): 'small' | 'medium' | 'large' | 'xl' | null
+lucidos.widget.size(): 'small' | 'medium' | 'tall' | 'large' | 'xl' | null
 lucidos.widget.onSize(callback: (size) => void): () => void
 lucidos.widget.place(): 'dashboard' | 'inline' | 'option' | null
 lucidos.widget.visible(): boolean
@@ -311,9 +311,9 @@ lucidos.widget.onVisibility(callback: (visible: boolean) => void): () => void
 What the host told a *widget* about the place it shows in (ADR 0432). The SDK also stamps two attributes on `<html>`, so most widgets adapt in CSS alone:
 
 - **`data-widget-place`**: `dashboard` on a *dashboard*, phone or desktop, `inline` in a thread (a reply's embed included), or `option`. Absent in the Canvas, where a widget opens as an app. Before ADR 0496 a dashboard tile read `home`, so a widget that still compares the place to `home` no longer matches.
-- **`data-widget-size`**: the *widget size* of its *widget box*, `small`, `medium`, `large` or `xl`, in a thread card and on a dashboard alike. An `xl` box keeps its true width where the host is narrower, and the host scrolls it sideways. Absent in an option and in the Canvas, where `size()` is `null`.
+- **`data-widget-size`**: the *widget size* of its *widget box*, `small`, `medium`, `tall`, `large` or `xl`. An `xl` box keeps its true width where the host is narrower, and the host scrolls it sideways. Absent in an option and in the Canvas, where `size()` is `null`.
 
-In a thread card and on a dashboard the host sets the box and the frame fills it. Draw for the size you are told, with no scroll inside (§ Sizing a widget). A widget whose manifest declares no sizes takes small, medium and large, and only a declared `xl` adds the fourth (`system-knowhow/building-an-app/when-an-app-is-the-right-answer.md` § Widgets).
+In a thread card and on a dashboard the host sets the box and the frame fills it. Draw for the size you are told, with no scroll inside (§ Sizing a widget). A widget whose manifest declares no sizes takes small, medium and large. To offer Tall or XL, list it in the manifest (`system-knowhow/building-an-app/when-an-app-is-the-right-answer.md` § Widgets).
 
 `visible()` turns false while a frame stays loaded out of sight, such as a card scrolled off or a hidden dashboard, just before it unloads. Stop timers then, and read again when it turns true.
 

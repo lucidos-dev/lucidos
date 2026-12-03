@@ -18,8 +18,8 @@ import { keyboardHolder, returnKeyboard } from '../shared/keyboardHandoff';
 import { ControlFilter, FrontendPreviewSection, controlMenuParts } from './controlMenuParts';
 import { filterSlashCommands, slashCommandText, type CommandItemKind } from './slashCommandFilter';
 import {
-  codingAgentCommandsReady, codingAgentFoldOpenRequest, codingAgentMenuOpenRequest, takeControlMenuPress,
-  useControlMenuCloseRequests,
+  codingAgentCommandsReady, codingAgentFoldOpenRequest, codingAgentMenuLit, codingAgentMenuOpenRequest,
+  commandsTriggerLit, takeControlMenuPress, useControlMenuCloseRequests,
 } from './controlMenuRequests';
 import {
   ControlMenuTrigger, codingAgentMenuLabel, menuCodingAgent, type CodingAgentMenuProps,
@@ -87,6 +87,9 @@ function KnownCodingAgentControlMenu({
   const effectiveBuiltinCommands = supportsCommandMenu ? builtinCommands.value : [];
   const effectiveSkillCommands = supportsCommandMenu ? skillCommands.value : [];
   const commandsReady = hasAnyCommands(effectiveBuiltinCommands, effectiveSkillCommands);
+  const wasLitRef = useRef(false);
+  const lit = commandsTriggerLit(commandsReady, commandCache.value.status, wasLitRef.current);
+  wasLitRef.current = lit;
 
   function clearRetryTimer() {
     if (retryTimerRef.current !== null) {
@@ -110,25 +113,26 @@ function KnownCodingAgentControlMenu({
       .then((res: CodingAgentCommandsResponse) => {
         if (seq !== loadSeqRef.current) return;
         const slashReady = hasAnyCommands(res.builtin_commands, res.skill_commands);
-        const rawPrev = loadedOr(commandCache.value, NO_COMMANDS);
-        const prev = rawPrev.key === activeCacheKey ? rawPrev : NO_COMMANDS;
-        commandCache.value = {
-          status: 'loaded',
-          data: {
-            key: activeCacheKey,
-            builtin: slashReady ? res.builtin_commands : prev.builtin,
-            skill: slashReady ? res.skill_commands : prev.skill,
-          },
-        };
+        const willRetry = !slashReady && supportsCommandMenu && Boolean(threadId) && retryCountRef.current < MAX_EMPTY_RETRIES;
+        if (!willRetry) {
+          const rawPrev = loadedOr(commandCache.value, NO_COMMANDS);
+          const prev = rawPrev.key === activeCacheKey ? rawPrev : NO_COMMANDS;
+          commandCache.value = {
+            status: 'loaded',
+            data: {
+              key: activeCacheKey,
+              builtin: slashReady ? res.builtin_commands : prev.builtin,
+              skill: slashReady ? res.skill_commands : prev.skill,
+            },
+          };
+        }
         if (slashReady) {
           builtinCommands.value = res.builtin_commands;
           skillCommands.value = res.skill_commands;
           retryCountRef.current = 0;
-        } else {
-          if (supportsCommandMenu && threadId && retryCountRef.current < MAX_EMPTY_RETRIES) {
-            retryCountRef.current++;
-            retryTimerRef.current = window.setTimeout(loadCommands, RETRY_DELAY_MS);
-          }
+        } else if (willRetry) {
+          retryCountRef.current++;
+          retryTimerRef.current = window.setTimeout(loadCommands, RETRY_DELAY_MS);
         }
       })
       .catch((err: unknown) => {
@@ -196,7 +200,14 @@ function KnownCodingAgentControlMenu({
   useEffect(() => {
     codingAgentCommandsReady.value = commandsReady;
   }, [commandsReady]);
-  useEffect(() => () => { codingAgentCommandsReady.value = false; }, []);
+  useEffect(() => {
+    codingAgentMenuLit.value = lit;
+  }, [lit]);
+  useEffect(() => () => {
+    loadSeqRef.current++;
+    codingAgentCommandsReady.value = false;
+    codingAgentMenuLit.value = false;
+  }, []);
 
   useSignalEffect(() => {
     const anchor = codingAgentFoldOpenRequest.value;
@@ -371,10 +382,14 @@ function KnownCodingAgentControlMenu({
         <div class="control-menu" {...rowAttrs} ref={menuRef}>
           <ControlMenuTrigger
             label={codingAgentMenuLabel(resolvedCodingAgent)}
-            extraClass={commandsReady ? 'commands-btn-active' : undefined}
+            extraClass={lit ? 'commands-btn-active' : undefined}
             onClick={() => {
               if (open.value) { close(); return; }
               if (pendingOpen.takeBack()) return;
+              if (!commandsReady && lit) {
+                showToast(`${CODING_AGENT_NAME[resolvedCodingAgent]} commands are still loading`, 'info');
+                return;
+              }
               openMenu();
             }}
           >

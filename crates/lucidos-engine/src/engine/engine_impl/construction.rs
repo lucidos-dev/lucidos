@@ -184,7 +184,7 @@ impl LucidosEngine {
                                             },
                                             meta: crate::engine::thread_events::EventMeta {
                                                 channel: Some(
-                                                    crate::engine::thread_events::EventChannel::ClaudeCode,
+                                                    crate::engine::thread_events::EventChannel::CODING_AGENT,
                                                 ),
                                                 actor: continue_actor.clone(),
                                                 ..crate::engine::thread_events::EventMeta::NONE
@@ -239,12 +239,25 @@ impl LucidosEngine {
                             let conflict_worktree =
                                 conflict_duty.as_ref().map(|(_, pair)| pair.clone());
 
-                            let resume_sid =
+                            let is_review = crate::core::store::review::is_review_thread(
+                                engine.pool(),
+                                thread_id,
+                            )
+                            .await
+                            .unwrap_or(false);
+                            // INVARIANT: Review sub-threads use ephemeral per-session
+                            // state across every driver, so no backend session survives
+                            // a restart. Start fresh with the full original review prompt
+                            // instead of passing a dead session id.
+                            let resume_sid = if is_review {
+                                None
+                            } else {
                                 crate::engine::session_queries::lookup_latest_cc_session_id(
                                     engine.pool(),
                                     thread_id,
                                 )
-                                .await;
+                                .await
+                            };
                             let request_id = uuid::Uuid::new_v4();
                             let cancel_token = tokio_util::sync::CancellationToken::new();
                             // INVARIANT: Reason-dependent, and guaranteed non-empty by
@@ -287,17 +300,43 @@ impl LucidosEngine {
                                 .as_ref()
                                 .map(|u| engine.resolve_message_image_hashes(&u.image_hashes))
                                 .unwrap_or(Ok(None));
-                            let continue_input = match &undelivered {
-                                Some(u) => u.text.clone(),
-                                None => {
-                                    engine
-                                        .agent_host()
-                                        .continue_input_for_reason(
-                                            &engine,
-                                            thread_id,
-                                            continue_reason.as_deref(),
-                                        )
-                                        .await
+                            let continue_input = if is_review {
+                                match crate::core::store::review::review_prompt_text(
+                                    engine.pool(),
+                                    thread_id,
+                                )
+                                .await
+                                .ok()
+                                .flatten()
+                                {
+                                    Some(prompt) => prompt,
+                                    None => match &undelivered {
+                                        Some(u) => u.text.clone(),
+                                        None => {
+                                            engine
+                                                .agent_host()
+                                                .continue_retry_input(
+                                                    &engine,
+                                                    thread_id,
+                                                    continue_reason.as_deref(),
+                                                )
+                                                .await
+                                        }
+                                    },
+                                }
+                            } else {
+                                match &undelivered {
+                                    Some(u) => u.text.clone(),
+                                    None => {
+                                        engine
+                                            .agent_host()
+                                            .continue_input_for_reason(
+                                                &engine,
+                                                thread_id,
+                                                continue_reason.as_deref(),
+                                            )
+                                            .await
+                                    }
                                 }
                             };
                             let mut result = match (claim.as_mut(), continue_images.as_ref()) {
@@ -414,7 +453,7 @@ impl LucidosEngine {
                                     engine.pool(),
                                     thread_id,
                                     event_id,
-                                    Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                                    Some(crate::engine::thread_events::EventChannel::CODING_AGENT),
                                     error.as_ref(),
                                 )
                                 .await;
@@ -709,7 +748,7 @@ impl LucidosEngine {
             agent_host,
             workspace_providers,
             Arc::new(crate::runtime::StubAgentBackend),
-            Vec::new(),
+            crate::engine_test_support::test_coding_agent_drivers(),
             None,
             &restore_boot::NormalRestoreSettlement,
         )
@@ -906,9 +945,19 @@ impl LucidosEngine {
         // INVARIANT: Subprocesses sign in as the agent role, which cannot read a secret
         // column. Without it, boot fails rather than hand out this role.
         let workspace_origin = std::env::var("LUCIDOS_WORKSPACE_ORIGIN").ok();
+        let agent_pref_specs: Vec<&'static crate::core::preference_catalog::PrefSpec> =
+            extracted_drivers
+                .iter()
+                .flat_map(|driver| driver.pref_specs())
+                .collect();
         crate::core::set_agent_database_url(
-            crate::core::agent_role::provision(&pool, database_url, workspace_origin.as_deref())
-                .await?,
+            crate::core::agent_role::provision_with_pref_specs(
+                &pool,
+                database_url,
+                workspace_origin.as_deref(),
+                &agent_pref_specs,
+            )
+            .await?,
         );
         // INVARIANT: The boot load in main.rs ran before this migrator. On a fresh database
         // it found no `models` table, and every model would read as unknown.
@@ -1353,15 +1402,28 @@ impl LucidosEngine {
             model_registry: engine_model_registry.clone(),
             llm: llm_handle.clone(),
         };
-        let agent_registry = crate::runtime::AgentRegistry::with_drivers_and_legacy_backend(
-            extracted_drivers,
-            &agent_backend,
-            &coding_agent_ctx,
-        );
-        let agent_runtimes: HashMap<CodingAgent, Arc<dyn AgentRuntime>> = CodingAgent::ALL
+        for driver in &extracted_drivers {
+            driver.attach_workspace(&coding_agent_ctx);
+        }
+        let default_id = if extracted_drivers
+            .iter()
+            .any(|driver| driver.id().as_str() == CodingAgent::LEGACY_DEFAULT.as_str())
+        {
+            CodingAgent::LEGACY_DEFAULT.agent_id()
+        } else {
+            extracted_drivers
+                .first()
+                .ok_or("LucidosEngine requires at least one registered CodingAgentDriver")?
+                .id()
+                .clone()
+        };
+        let agent_registry = crate::runtime::AgentRegistry::new(extracted_drivers, default_id)?;
+        event_bus.set_coding_selection_validator(Arc::new(agent_registry.clone()));
+        let agent_runtimes: HashMap<CodingAgent, Arc<dyn AgentRuntime>> = agent_registry
+            .registered_coding_agents()
             .into_iter()
             .filter_map(|agent| {
-                agent_registry.get_legacy(agent).map(|driver| {
+                agent_registry.get_agent(agent).map(|driver| {
                     (
                         agent,
                         crate::runtime::agent_driver::DriverRuntimeAdapter::wrap(
@@ -1575,7 +1637,7 @@ impl LucidosEngine {
             Ok(json) => {
                 let raw: HashMap<String, CcCommandsInfo> = serde_json::from_str(&json)
                     .unwrap_or_else(|e| {
-                        log_legacy!("[ClaudeCode] Failed to parse CC commands cache: {}", e);
+                        log_legacy!("[CodingAgent] Failed to parse CC commands cache: {}", e);
                         HashMap::new()
                     });
                 raw.into_iter()

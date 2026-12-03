@@ -515,7 +515,7 @@ pub(in crate::api) async fn continue_thread(
                     reason: USER_CLICKED_CONTINUE_REASON.to_string(),
                 },
                 meta: crate::engine::thread_events::EventMeta {
-                    channel: Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                    channel: Some(crate::engine::thread_events::EventChannel::CODING_AGENT),
                     actor,
                     ..crate::engine::thread_events::EventMeta::NONE
                 },
@@ -706,11 +706,23 @@ pub(in crate::api) async fn register_thread_event_wait(
     }
 
     let synthetic_tool_use_id = format!("cli-{}", Uuid::new_v4());
-    match state
-        .engine
-        .register_event_wait(thread_uuid, &synthetic_tool_use_id, &args)
-        .await
-    {
+    // INVARIANT: Spawn registration so a client disconnect cannot drop the future
+    // between EventWaitStarted emit and the live-cache insert.
+    let engine = state.engine.clone();
+    let outcome = tokio::spawn(async move {
+        engine
+            .register_event_wait(thread_uuid, &synthetic_tool_use_id, &args)
+            .await
+    })
+    .await
+    .map_err(|e| {
+        crate::log_legacy!("[EventWait] Registration task for thread {thread_uuid} failed: {e}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Event-wait registration failed unexpectedly.".to_string(),
+        )
+    })?;
+    match outcome {
         crate::engine::event_wait::AwaitEventOutcome::Registered(registration) => {
             let mut result =
                 serde_json::json!({ "status": "subscribed", "message": registration.message });
@@ -1228,6 +1240,87 @@ mod route_tests {
         .await;
         assert_eq!(status, 200);
         assert!(engine.list_event_waits_for_thread(mine).await.is_empty());
+
+        drop(app);
+        drop(engine);
+        pool.close().await;
+        teardown_test_db(&db).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_an_event_wait_request_still_finishes_arming_persisted_and_live() {
+        use crate::test_support::wait_until_blocked_on_locks;
+
+        if !in_engine_child(
+            "api::threads::actions::route_tests::dropping_an_event_wait_request_still_finishes_arming_persisted_and_live",
+        )
+        .await
+        {
+            return;
+        }
+        let (pool, db) = setup_test_db().await;
+        let (engine, _workspace) = boot_mock_engine(&db).await;
+        let app = router_for(&engine, &pool).await;
+        let thread = crate::test_support::seed_coding_thread(&engine.event_bus, None).await;
+
+        let append_tx = engine.event_bus.begin_append_for_test().await.unwrap();
+        let body = json!({
+            "on": [{"event_type": "ChangeProposed"}],
+            "timeout_secs": 600,
+            "reason": "the build to finish",
+        });
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/threads/{thread}/event-waits"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        request
+            .headers_mut()
+            .extend(crate::api::gateway_stamp::test_support::stamped_device_headers("device-abc"));
+
+        tokio::select! {
+            res = app.clone().oneshot(request) => {
+                panic!("request finished before the append lock released: {res:?}");
+            }
+            _ = wait_until_blocked_on_locks(&pool, 1) => {}
+        }
+
+        append_tx.commit().await.unwrap();
+
+        let mut live = Vec::new();
+        for _ in 0..80 {
+            live = engine.list_event_waits_for_thread(thread).await;
+            if !live.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let started_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT payload->>'wait_id' FROM events \
+             WHERE thread_id = $1 AND event_type = 'EventWaitStarted'",
+        )
+        .bind(thread)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            live.len(),
+            1,
+            "detached registration must insert into the live cache"
+        );
+        assert_eq!(
+            started_ids.len(),
+            1,
+            "detached registration must persist one EventWaitStarted row"
+        );
+        assert_eq!(
+            started_ids[0],
+            live[0].wait_id.to_string(),
+            "persisted and live waits must match"
+        );
 
         drop(app);
         drop(engine);

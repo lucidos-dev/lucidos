@@ -103,6 +103,8 @@ test.describe('Widgets', () => {
     const video = frame.locator('video');
     await expect(poster).toHaveAttribute('src', /^data:image\/jpeg;base64,/, { timeout: 30_000 });
     await expect.poll(() => poster.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+    await expect(card(page).locator('.widget-box')).toHaveAttribute('data-size', 'medium');
+    await expect(poster).toHaveCSS('object-fit', 'contain');
     await expect(video).not.toHaveAttribute('src');
     expect(await video.evaluate((media: HTMLVideoElement) => media.readyState)).toBe(0);
     await expect(frame.locator('#time')).toHaveText('0:00 / 0:02');
@@ -114,6 +116,33 @@ test.describe('Widgets', () => {
     await expect(card(page).frameLocator('iframe').locator('#poster'))
       .toHaveAttribute('src', /^data:image\/jpeg;base64,/, { timeout: 30_000 });
     await expect(card(page).frameLocator('iframe').locator('video')).not.toHaveAttribute('src');
+  });
+
+  test('a portrait clip fills a Tall card until the reader picks a different size', async ({ page }) => {
+    const path = `artifacts/e2e-portrait-${randomUUID()}.mp4`;
+    written.push(path);
+    const response = await apiRequest(page).put(`/api/v1/data/${path}`, {
+      headers: { 'Content-Type': 'video/mp4' },
+      data: readFileSync(new URL('./__fixtures__/portrait-clip.mp4', import.meta.url)),
+    });
+    expect(response.ok()).toBeTruthy();
+    seedThreadShowingWidget(threadId, 'lucidos-video-player', { params: { clip: path } });
+    await openThread(page, threadId);
+
+    const box = card(page).locator('.widget-box');
+    const frame = card(page).frameLocator('iframe');
+    await expect(frame.locator('#poster')).toHaveCSS('object-fit', 'cover', { timeout: 30_000 });
+    await expect(box).toHaveAttribute('data-size', 'tall');
+    await expect(frame.locator('.bar')).toHaveCSS('position', 'absolute');
+    await page.reload();
+    await expect(box).toHaveAttribute('data-size', 'tall');
+    await openWidgetCardMenu(page, card(page));
+    await page.getByRole('radio', { name: 'medium' }).click();
+    await expect(box).toHaveAttribute('data-size', 'medium');
+    await expect(frame.locator('#poster')).toHaveCSS('object-fit', 'contain');
+    await page.reload();
+    await expect(frame.locator('#poster')).toHaveAttribute('src', /^data:image\/jpeg;base64,/, { timeout: 30_000 });
+    await expect(box).toHaveAttribute('data-size', 'medium');
   });
 
   test('shows the widget inline in its turn, with no chip for a legacy pin, and survives a reload', async ({ page }) => {

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useWidgetCell } from '../widgets/useWidgetCell';
-import { focusedThreadId, threadMap, stepsExpanded, detailsExpanded, collapsedExchanges, activeStreamingBuffer, threadsLoaded, awaitedThreadId, promptAnimating, revealOnFocus, connectionStatus, scaledDurationMs, effectiveThreadStatus, isMidTurn } from '../../store/store';
+import { focusedThreadId, threadMap, stepsExpanded, detailsExpanded, collapsedExchanges, activeStreamingBuffer, threadsLoaded, awaitedThreadId, promptAnimating, revealOnFocus, connectionNoticeStatus, scaledDurationMs, effectiveThreadStatus, isMidTurn } from '../../store/store';
 import { getThreadEventsBump } from '../../store/threadActivity';
 import { unfocusThread } from '../../store/actions/threads';
 import { loadThreadEvents, loadOlderThreadEvents, ensureWholeThreadLoaded, forceRetryThreadEvents, retryThreadEvents, threadHistoryReadInFlight, threadLoadInFlightMs } from '../../store/actions/thread-loading';
@@ -647,7 +647,7 @@ export function ThreadView() {
         animating,
         eventsLoadFailed,
         historyLoaded,
-        disconnected: isEngineUnreachable(connectionStatus.value),
+        disconnected: isEngineUnreachable(connectionNoticeStatus.value),
     };
     const delayElapsed = useDelayedFlag(threadIsLoadingNow(loadingState));
     const showThreadSkeleton = showThreadSkeletonNow(loadingState, delayElapsed);
@@ -971,7 +971,7 @@ export function ThreadView() {
         if (threadsLoaded.value && awaitedThreadId.value !== threadId) {
             unfocusThread({ revealPane: false });
         }
-        const waitingReason: EmptyReason = isEngineUnreachable(connectionStatus.value)
+        const waitingReason: EmptyReason = isEngineUnreachable(connectionNoticeStatus.value)
             ? { kind: 'disconnected', threadId }
             : { kind: 'loading', threadId };
         return (
@@ -1015,7 +1015,7 @@ export function ThreadView() {
                             />
                         </div>
                     ) : (
-                        <ThreadEmptyState key={threadId} reason={emptyReason(animating, historyLoaded, eventsLoadFailed, hasContentEvents(eventThread.events), threadId!, isEngineUnreachable(connectionStatus.value), isMidTurn(effectiveThreadStatus(eventThread)))} />
+                        <ThreadEmptyState key={threadId} reason={emptyReason(animating, historyLoaded, eventsLoadFailed, hasContentEvents(eventThread.events), threadId!, isEngineUnreachable(connectionNoticeStatus.value), isMidTurn(effectiveThreadStatus(eventThread)))} />
                     )}
                 </div>
                 <ThreadSkeletonOverlay key="skeleton" show={showThreadSkeleton} />
@@ -1055,9 +1055,9 @@ export function DesktopThreadTitleBar({ threadId }: { threadId: string }) {
     return (
         <div class={`thread-view-header${scrolledFromTop.value ? ' scrolled' : ''}`}>
             <ThreadTitleMenu thread={thread} title={title} status={threadVisualStatus(thread)} />
-            <ThreadHarnessBadge threadId={threadId} />
             <ThreadTitlePin thread={thread} />
             <ThreadTerminalButton threadId={threadId} />
+            <ThreadHarnessBadge threadId={threadId} />
             <ThreadUsersButton threadId={threadId} />
         </div>
     );

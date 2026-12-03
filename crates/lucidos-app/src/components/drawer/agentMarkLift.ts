@@ -51,7 +51,8 @@ export function clearStackedMark(left: HTMLElement) {
 
 export function placeStackedMark(left: HTMLElement) {
     const meta = left.querySelector<HTMLElement>('.thread-row-meta');
-    const title = left.querySelector<HTMLElement>('.thread-row-title-text');
+    const title = left.querySelector<HTMLElement>('.thread-row-title-body')
+        ?? left.querySelector<HTMLElement>('.thread-row-title-text');
     const mark = left.querySelector<HTMLElement>('.thread-row-agents > .thread-row-agent:last-child');
     if (!meta || !title || !mark) {
         clearStackedMark(left);

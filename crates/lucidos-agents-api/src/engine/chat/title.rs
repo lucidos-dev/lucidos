@@ -1244,7 +1244,7 @@ mod tests {
     mod guard_tests {
         #[test]
         fn a_spawn_does_not_name_its_own_thread() {
-            for site in ["engine/chat/spawn.rs", "engine/claude_code/spawn.rs"] {
+            for site in ["engine/chat/spawn.rs", "engine/coding_agent/spawn.rs"] {
                 let text = crate::test_support::source_scan::read_production_source(
                     &crate::test_support::source_scan::engine_source(site),
                 );

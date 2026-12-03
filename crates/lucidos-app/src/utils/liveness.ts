@@ -21,6 +21,13 @@ import { onPageHide, onPageWake } from './pageVisit';
 import { noteCrashPageHide } from './crashPageHide';
 import { takeCrashRecord } from './crashStorage';
 
+declare global {
+  interface Window {
+    __lucidosPickerResumeFrom?: string;
+  }
+}
+
+const NAV_LOG_MAX_LENGTH = 200;
 const HEARTBEAT_KEY = 'lucidos-liveness-heartbeat';
 const CLEAN_CLOSE_KEY = 'lucidos-liveness-clean-close';
 const HEARTBEAT_INTERVAL_MS = 3_000;
@@ -105,6 +112,18 @@ function getNavigationStartMs(): number {
   return Date.now();
 }
 
+function startupReferrer(): '' | 'picker' | 'same-origin' | 'external' {
+  const referrer = globalThis.document?.referrer;
+  if (!referrer) return '';
+  try {
+    const source = new URL(referrer);
+    if (source.origin === 'null' || source.origin !== globalThis.window?.location.origin) return 'external';
+    return source.pathname === '/~/' || source.pathname === '/~/index.html' ? 'picker' : 'same-origin';
+  } catch {
+    return '';
+  }
+}
+
 export { postClientLog };
 
 export function reportStartupKind(): void | Promise<void> {
@@ -133,11 +152,12 @@ export function reportStartupKind(): void | Promise<void> {
   let landingHash = '';
   let landingPath = '';
   try {
-    landingSearch = window.location.search.slice(0, 200);
-    landingHash = window.location.hash.slice(0, 200);
+    landingSearch = window.location.search.slice(0, NAV_LOG_MAX_LENGTH);
+    landingHash = window.location.hash.slice(0, NAV_LOG_MAX_LENGTH);
     landingPath = window.location.pathname.slice(0, 80);
   } catch {
   }
+  const fromPicker = globalThis.window?.__lucidosPickerResumeFrom;
   const raw = takeCrashRecord();
   const data = {
     build: formatBuildId(CLIENT_BUILD_ID),
@@ -156,6 +176,8 @@ export function reportStartupKind(): void | Promise<void> {
     landing_path: landingPath,
     landing_search: landingSearch,
     landing_hash: landingHash,
+    referrer: startupReferrer(),
+    from_picker_resume: fromPicker === '/~/' || fromPicker === '/~/?' ? fromPicker : '',
   };
   if (kind === 'likely_crash' && raw) {
     return import('./crashBreadcrumbs').then(({ recoveredStartup, BreadcrumbStore }) => {

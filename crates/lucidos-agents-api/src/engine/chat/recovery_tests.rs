@@ -975,7 +975,7 @@ mod switch_resume {
         let (bus, _rx) = EventBus::new(pool.clone());
 
         let thread_id = Uuid::new_v4();
-        seed_turn(&bus, thread_id, Some(EventChannel::ClaudeCode)).await;
+        seed_turn(&bus, thread_id, Some(EventChannel::CodingAgent)).await;
         tick().await;
         emit_abort(
             &bus,
@@ -993,7 +993,7 @@ mod switch_resume {
                 .unwrap();
         assert_eq!(
             source.as_deref(),
-            Some("claude_code"),
+            Some("coding_agent"),
             "fixture precondition: the thread must project as a coding-agent thread"
         );
 

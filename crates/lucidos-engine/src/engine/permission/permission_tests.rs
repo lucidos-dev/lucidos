@@ -25,7 +25,7 @@ async fn host_log_transfer_consent_cannot_be_forged_retargeted_or_replayed() {
         options: menu::options(action, thread, "The host logs were not sent."),
         batch: None,
     };
-    let card_id = raise_request(&bus, thread, card, EventChannel::ClaudeCode)
+    let card_id = raise_request(&bus, thread, card, EventChannel::CodingAgent)
         .await
         .unwrap();
     let request = card_request(&pool, thread, &card_id)
@@ -108,7 +108,7 @@ async fn raise(
         options,
         batch: None,
     };
-    let id = raise_request(bus, thread, card, EventChannel::ClaudeCode)
+    let id = raise_request(bus, thread, card, EventChannel::CodingAgent)
         .await
         .unwrap();
     let request = card_request(bus.pool(), thread, &id)
@@ -423,7 +423,7 @@ async fn breadth_and_holders_narrow_a_grant() {
         )],
         batch: None,
     };
-    let id = raise_request(&bus, thread, card, EventChannel::ClaudeCode)
+    let id = raise_request(&bus, thread, card, EventChannel::CodingAgent)
         .await
         .unwrap();
     let request = card_request(&pool, thread, &id).await.unwrap().unwrap();

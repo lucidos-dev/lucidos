@@ -215,7 +215,7 @@ async fn a_declined_report_cut_by_a_crash_still_wakes() {
 async fn a_declined_coding_agent_idle_is_filed_with_its_status() {
     let (pool, db_name) = setup_test_db().await;
     let (bus, mut callback_rx) = EventBus::new(pool.clone());
-    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::ClaudeCode).await;
+    let (parent_id, child_id) = spawn_parent_child(&bus, EventChannel::CodingAgent).await;
     emit_cc_session_started(&bus, child_id).await;
 
     emit(&bus, child_id, ThreadEvent::ParentWakeNotRequested).await;
@@ -245,7 +245,7 @@ async fn an_integrated_hardening_hold_wakes_the_parent_without_a_branch() {
     use crate::engine::thread_events::{UnproposedReason, WakeMode};
 
     let (parent, child) =
-        spawn_parent_child_with_mode(&bus, EventChannel::ClaudeCode, Some(WakeMode::NoWake)).await;
+        spawn_parent_child_with_mode(&bus, EventChannel::CodingAgent, Some(WakeMode::NoWake)).await;
     emit(&bus, parent, reply("Started a child for it.")).await;
     emit_cc_session_started(&bus, child).await;
     sqlx::query("UPDATE thread_summaries SET coding_agent_integrated = TRUE WHERE thread_id = $1")
@@ -298,7 +298,7 @@ async fn an_unchanged_integrated_report_files_without_waking_again() {
         &bus,
         parent_id,
         child_id,
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
         Some(WakeMode::Wake),
     )
     .await;
@@ -528,7 +528,7 @@ async fn an_open_card_on_the_parent_files_the_report_and_wakes_nothing() {
             ],
             batch: None,
         },
-        EventChannel::ClaudeCode,
+        EventChannel::CodingAgent,
     )
     .await
     .unwrap();

@@ -566,10 +566,10 @@ fn the_result_arm_commits_only_as_result_auto_commits_allows() {
     const RUN_SRC: &str = include_str!("../run_session/run.rs");
     assert!(
         squashed(RUN_SRC).contains(
-            "let commits = !keep_alive_turn && \
+            "let commits = !is_review && !keep_alive_turn && \
              last_terminal_kind.as_ref().is_some_and(result_auto_commits);"
         ),
-        "the auto-commit before the idle probe must be gated by result_auto_commits"
+        "the auto-commit before the idle probe must be gated by !is_review and result_auto_commits"
     );
 }
 

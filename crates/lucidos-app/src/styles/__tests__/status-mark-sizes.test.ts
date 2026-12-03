@@ -24,16 +24,14 @@ describe('status mark sizes', () => {
 
   it('draws the row and title spinner one small step under the badge', () => {
     const maxStepRem = 0.1;
-    const spinner = block(drawerCss, '.thread-title-text > .thread-status .mini-spinner {');
+    const spinner = block(drawerCss, '.thread-status-line > .thread-status .mini-spinner {');
     const size = rem(decl(spinner, '--spinner-size'));
     expect(size).toBeLessThan(rem(badge));
     expect(size).toBeGreaterThanOrEqual(rem(badge) - maxStepRem);
   });
 
   it('draws the drawer row and the pane title with one spinner rule', () => {
-    expect(drawerCss).toMatch(
-      /\.thread-row-title-text > \.thread-status \.mini-spinner,\s*\.thread-title-text > \.thread-status \.mini-spinner \{/,
-    );
+    expect(drawerCss).toContain('.thread-status-line > .thread-status .mini-spinner {');
   });
 
   it('draws the change glyph at the question badge size', () => {

@@ -13,6 +13,7 @@ import { MarkdownDocument } from './MarkdownDocument';
 import { handlePreviewLinkClick } from './previewIframeLinks';
 import { renderCsvTable } from '../../utils/csv';
 import { PreviewImage } from './PreviewImage';
+import { retrySrc } from '../../utils/imageRetry';
 import { previewExt, repoPreviewBody } from './previewBody';
 import { viewportIsMobile } from '../../utils/viewport';
 import { useLoadableFetch } from '../../hooks/useLoadableFetch';
@@ -166,8 +167,20 @@ function RepoFileMedia({ repoId, path, changeId, gitRef, revision, kind }: RepoF
 
 function RepoImage({ src, path }: { src: string; path: string }) {
   const [failed, setFailed] = useState(false);
-  if (failed) return <LoadableError noun="image" error={`${path} could not be read from the repository`} />;
-  return <PreviewImage src={src} alt={path} onError={() => setFailed(true)} />;
+  const [retryCount, setRetryCount] = useState(0);
+  if (failed) {
+    return (
+      <LoadableError
+        noun="image"
+        error={`${path} could not be read from the repository`}
+        onRetry={() => {
+          setRetryCount((n) => n + 1);
+          setFailed(false);
+        }}
+      />
+    );
+  }
+  return <PreviewImage src={retrySrc(src, retryCount)} alt={path} retry={false} onError={() => setFailed(true)} />;
 }
 
 function RepoFileText({ repoId, path, changeId, gitRef, revision, body }: RepoFileContentProps & { body: 'markdown' | 'csv' | 'source' }) {

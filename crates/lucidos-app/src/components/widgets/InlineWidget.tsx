@@ -6,10 +6,11 @@ import type { ViewportPoint } from '../../hooks/useAnchoredPopover';
 import { readAppsById } from '../../store/actions/appsById';
 import { appById } from '../../store/appsById';
 import { widgetCardSize } from '../../store/widgetCardSizes';
+import { rememberedWidgetSize, rememberWidgetSize } from '../../store/widgetSizeSuggestions';
 import type { App, WidgetSize } from '../../store/types';
-import type { WidgetParams } from '../../utils/widgetParams';
+import { widgetInstanceKey, type WidgetParams } from '../../utils/widgetParams';
 import { widgetRefusal } from '../../utils/widgetEmbed';
-import { widgetBoxCss } from '../../utils/dashboardGeometry';
+import { fitWidgetSize, widgetBoxCss } from '../../utils/dashboardGeometry';
 import type { WidgetMenuTarget } from './WidgetMenu';
 import { WidgetMenuItems } from './widgetMenuChunks';
 import { WidgetBox } from './WidgetBox';
@@ -73,7 +74,7 @@ function WidgetCard({ style, stamp, target, frame }: {
 
 const UNREAD_BOX_SIZE: WidgetSize = 'medium';
 
-export function InlineWidget({ threadId, appId, params, label, eventId, stamped = false, refusal = widgetRefusal }: {
+type InlineWidgetProps = {
   threadId: string;
   appId: string;
   params?: WidgetParams;
@@ -81,7 +82,15 @@ export function InlineWidget({ threadId, appId, params, label, eventId, stamped 
   eventId?: string;
   stamped?: boolean;
   refusal?: (app: App) => string | null;
-}) {
+};
+
+export function InlineWidget(props: InlineWidgetProps) {
+  const instance = widgetInstanceKey(props.appId, props.params);
+  return <InlineWidgetInstance key={instance} instance={instance} {...props} />;
+}
+
+function InlineWidgetInstance({ instance, threadId, appId, params, label, eventId, stamped = false, refusal = widgetRefusal }: InlineWidgetProps & { instance: string }) {
+  const suggested = rememberedWidgetSize(instance);
   const stamp = stamped ? eventId : undefined;
   const read = appById(appId);
   useEffect(() => {
@@ -98,7 +107,13 @@ export function InlineWidget({ threadId, appId, params, label, eventId, stamped 
     return <UnavailableWidget appId={appId} stamp={stamp} reason={reason} />;
   }
   const picked = widgetCardSize(threadId, appId, params);
-  const size = picked && sizes.includes(picked) ? picked : sizes[0] ?? UNREAD_BOX_SIZE;
+  const defaultSize = sizes[0] ?? UNREAD_BOX_SIZE;
+  const dashboardSize = picked && sizes.length > 0 ? fitWidgetSize(picked, sizes) : defaultSize;
+  const size = picked === undefined && suggested && sizes.includes(suggested) ? suggested : dashboardSize;
+  const onPreferSize = (suggestion: WidgetSize) => {
+    if (picked !== undefined || !sizes.includes(suggestion) || suggested === suggestion) return;
+    rememberWidgetSize(instance, suggestion);
+  };
   const target: WidgetMenuTarget = {
     threadId,
     appId,
@@ -110,6 +125,7 @@ export function InlineWidget({ threadId, appId, params, label, eventId, stamped 
     builtIn: app?.built_in ?? false,
     sizes,
     size,
+    dashboardSize,
   };
   const box = widgetBoxCss(size);
   return (
@@ -126,6 +142,7 @@ export function InlineWidget({ threadId, appId, params, label, eventId, stamped 
           size={size}
           transparent={app.transparent}
           onMenu={onMenu}
+          onPreferSize={onPreferSize}
         />
       ) : (
         <div class="widget-box" data-size={size} />

@@ -1,5 +1,5 @@
 use crate::core::EventStore;
-use crate::runtime::agent_runtime::CodexUsageSnapshot;
+use crate::runtime::agent_runtime::AgentUsageSnapshot;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -7,7 +7,7 @@ pub(super) async fn restored_provider(
     store: &EventStore,
     thread_id: Uuid,
     launch_id: Uuid,
-    snapshot: &CodexUsageSnapshot,
+    snapshot: &AgentUsageSnapshot,
 ) -> Option<String> {
     let history = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -39,7 +39,7 @@ pub(super) async fn restored_provider(
 }
 
 fn matching_provider<'a>(
-    snapshot: &CodexUsageSnapshot,
+    snapshot: &AgentUsageSnapshot,
     capture: &'a Value,
     session_id: Option<&str>,
     agent: Option<&str>,
@@ -77,8 +77,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn snapshot() -> CodexUsageSnapshot {
-        CodexUsageSnapshot {
+    fn snapshot() -> AgentUsageSnapshot {
+        AgentUsageSnapshot {
             session_id: "codex-session".into(),
             turn_id: Some("old-turn".into()),
             input_tokens: 30,

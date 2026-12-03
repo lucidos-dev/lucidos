@@ -30,6 +30,34 @@ pub enum LaneThreadEnd {
     Failed(String),
 }
 
+/// INVARIANT: A turn end does not settle a lane thread that still owes work or an answer.
+/// Queued awaited children in `thread_queue` also keep it unsettled until their
+/// `thread_summaries` rows exist.
+pub(super) async fn lane_thread_still_works(
+    pool: &sqlx::PgPool,
+    thread_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    use crate::core::store::{active_thread_statuses, still_working_sql};
+    use crate::engine::thread_events::WakeMode;
+
+    sqlx::query_scalar(&format!(
+        "SELECT {} OR t.awaited_children_count > 0 \
+             OR EXISTS (SELECT 1 FROM thread_queue q \
+                        WHERE q.request->>'parent_thread_id' = t.thread_id::text \
+                          AND q.request->>'wake_mode' IS DISTINCT FROM $3 \
+                          AND (q.thread_id IS NULL \
+                               OR NOT EXISTS (SELECT 1 FROM thread_summaries s2 \
+                                              WHERE s2.thread_id = q.thread_id))) \
+         FROM thread_summaries t WHERE t.thread_id = $1",
+        still_working_sql("t", "$2")
+    ))
+    .bind(thread_id)
+    .bind(active_thread_statuses())
+    .bind(WakeMode::NoWake.as_str())
+    .fetch_one(pool)
+    .await
+}
+
 pub const LANE_THREAD_CLOSED: &str = "The lane thread was archived, deleted or discarded.";
 
 /// INVARIANT: The persisted events that close a thread for good: an archive and a

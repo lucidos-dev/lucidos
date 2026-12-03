@@ -181,8 +181,9 @@ pub(crate) async fn verify_submit_draft_transports(engine: Arc<crate::engine::Lu
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status().as_u16(), 403);
+        let status = response.status().as_u16();
         let refusal: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(status, 403, "{refusal}");
         let message = refusal["error"].as_str().unwrap();
         assert_eq!(
             message.contains("ask-permission"),

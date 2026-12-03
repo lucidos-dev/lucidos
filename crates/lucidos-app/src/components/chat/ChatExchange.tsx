@@ -69,6 +69,7 @@ interface Props {
   threadIsCC: boolean;
   sessionCodingAgent?: CodingAgent;
   threadIdle: boolean;
+  threadRunning?: boolean;
   threadAwaitingAnswer: boolean;
   behindOpenQuestion?: boolean;
   threadCanceling: boolean;
@@ -107,7 +108,7 @@ const TAKE_BACK_STEERED: Record<CodingAgent, boolean> = {
   pi: false,
 };
 
-function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMarker, threadId, hasPriorActive, priorModel, priorEffort, isContinuableAbort, threadIsCC, sessionCodingAgent, threadIdle, threadAwaitingAnswer, behindOpenQuestion, threadCanceling, rowsHidden = 0, proposedChangeDesc, proposedChangeFileCount, proposedChangeSummary, matchedEventType, matchedEventId, matchedPayloadJson, pausedBy, sideQuestions = NO_SIDE_QUESTIONS, cacheCards }: ImplProps) {
+function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMarker, threadId, hasPriorActive, priorModel, priorEffort, isContinuableAbort, threadIsCC, sessionCodingAgent, threadIdle, threadRunning, threadAwaitingAnswer, behindOpenQuestion, threadCanceling, rowsHidden = 0, proposedChangeDesc, proposedChangeFileCount, proposedChangeSummary, matchedEventType, matchedEventId, matchedPayloadJson, pausedBy, sideQuestions = NO_SIDE_QUESTIONS, cacheCards }: ImplProps) {
   const showDetails = detailsExpanded.value;
   const showSteps = stepsExpanded.value;
   const artifactPaths = loadedOr(artifacts.value, NO_ARTIFACTS);
@@ -123,7 +124,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
   const allEvents = drawnResponseEvents(exchange, isLast, threadIdle, cacheCards);
   const keepAliveRuns = opensAwaitingAnswer(exchange) ? allEvents.filter((e) => e.type === 'cache_keep_alive') : NO_EVENTS;
   const events = keepAliveRuns.length > 0 ? allEvents.filter((e) => e.type !== 'cache_keep_alive') : allEvents;
-  const status = exchangeStatus(exchange, streamingBuffer, isLast, hasPriorActive, threadIsCC, threadIdle, threadAwaitingAnswer, behindOpenQuestion);
+  const status = exchangeStatus(exchange, streamingBuffer, isLast, hasPriorActive, threadIsCC, threadIdle, threadAwaitingAnswer, behindOpenQuestion, threadRunning);
   const error = exchangeError(exchange);
   const interruption = triggerRunInterruption(exchange);
   const agentExitCard = error?.agentExit && agentExitCopy(error.agentExit, sessionCodingAgent);
@@ -276,11 +277,15 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
       {exchange.userEvent.type === 'MessageReceived' && exchange.userEvent.queued_for_permission
         ? QUEUED_BEHIND_CARD_LABEL
         : 'Queued'}
+    </span>
+  );
+  const queuedActions = isUserMessageBubble && (
+    <Disclosure open={!!queuedMessageId} bodyClass="queued-message-actions">
       {queuedMessageId && (
         <>
           <button
             type="button"
-            class="icon-btn inline-icon queued-message-edit exchange-status-glyph"
+            class="icon-btn inline-icon queued-message-edit"
             aria-label="Edit queued message"
             data-tooltip="Edit queued message"
             onClick={(e) => {
@@ -296,7 +301,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
           </button>
           <button
             type="button"
-            class="icon-btn inline-icon queued-message-remove exchange-status-glyph"
+            class="icon-btn inline-icon queued-message-remove"
             aria-label="Remove queued message"
             data-tooltip="Remove queued message"
             onClick={(e) => {
@@ -308,7 +313,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
           </button>
         </>
       )}
-    </span>
+    </Disclosure>
   );
   const readStatus = readMarker && !isQueuedUserMessage && (
     <span class={`exchange-status-label exchange-status-${readMarker}`}>
@@ -431,6 +436,7 @@ function ChatExchangeImpl({ exchange, streamingBuffer, isLast, isQueued, readMar
         collapsed={isInitiatorCollapsed}
         onToggle={canCollapseInitiator ? toggleInitiator : undefined}
         held={panelHeld}
+        footer={queuedActions}
       />
       )}
 
@@ -590,6 +596,7 @@ export function chatExchangePropsEqual(prev: ImplProps, next: ImplProps): boolea
   if (prev.threadIsCC !== next.threadIsCC) return false;
   if (prev.sessionCodingAgent !== next.sessionCodingAgent) return false;
   if (prev.threadIdle !== next.threadIdle) return false;
+  if (prev.threadRunning !== next.threadRunning) return false;
   if (prev.threadAwaitingAnswer !== next.threadAwaitingAnswer) return false;
   if (prev.behindOpenQuestion !== next.behindOpenQuestion) return false;
   if (prev.threadCanceling !== next.threadCanceling) return false;

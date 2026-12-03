@@ -1651,6 +1651,55 @@ mod tests {
         pool.close().await;
         teardown_test_db(&db_name).await;
     }
+
+    #[tokio::test]
+    async fn every_active_builtin_model_declares_a_context_window_on_every_route() {
+        // Legacy Codex rows whose windows are intentionally undeclared
+        // (see migration 20260725211150 and the assertion above).
+        const UNVERIFIED_LEGACY_CODEX: &[&str] =
+            &["gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-5.2-codex"];
+
+        let (pool, db_name) = setup_test_db().await;
+        let models: Vec<Model> = ModelStore::list(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| {
+                m.is_builtin()
+                    && m.successor.is_none()
+                    && !UNVERIFIED_LEGACY_CODEX.contains(&m.id.as_str())
+            })
+            .collect();
+        assert!(!models.is_empty(), "expected active builtin models");
+        let missing: Vec<String> = models
+            .iter()
+            .flat_map(|m| {
+                m.routes.iter().filter_map(move |r| {
+                    // `[1m]` on the route wire id is Lucidos's explicit 1M marker;
+                    // `context_window_from_prefix` answers 1,000,000 for it.
+                    if r.context_window.is_some_and(|w| w > 0) || r.wire_id(&m.id).contains("[1m]")
+                    {
+                        None
+                    } else {
+                        Some(format!(
+                            "{} (route provider={}, wire_id={})",
+                            m.id,
+                            r.provider,
+                            r.wire_id(&m.id)
+                        ))
+                    }
+                })
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "Every active builtin model must declare a positive context_window on every route \
+             so consumers (including Pi's models.json) never fall back to a 200k guess: {missing:?}"
+        );
+
+        pool.close().await;
+        teardown_test_db(&db_name).await;
+    }
 }
 
 #[cfg(test)]

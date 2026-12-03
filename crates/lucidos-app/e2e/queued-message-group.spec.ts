@@ -76,22 +76,24 @@ test.describe('Queued chat messages', () => {
         const overlay = getComputedStyle(btn, '::before');
         const reachX = parseFloat(overlay.width) / 2;
         const reachY = parseFloat(overlay.height) / 2;
-        const stamp = btn.closest('.initiator-header')!
-          .querySelector('.initiator-timestamp') as HTMLElement;
+        const panel = btn.closest('.initiator-panel')!;
+        const stamp = panel.querySelector('.initiator-timestamp') as HTMLElement;
         const stampBox = stamp.getBoundingClientRect();
         const atStampEdge = document.elementFromPoint(stampBox.left + 2, stampBox.top + stampBox.height / 2);
-        const label = document.createRange();
-        label.selectNodeContents(btn.closest('.exchange-status-label')!.firstChild!);
-        const labelRight = label.getBoundingClientRect().right;
+        const status = panel.querySelector('.exchange-status-label') as HTMLElement;
+        const editBtn = btn.closest('.queued-message-actions')!
+          .querySelector('.queued-message-edit') as HTMLElement;
+        const bubbleBox = (panel.querySelector('.user-bubble') as HTMLElement).getBoundingClientRect();
         return {
-          fieldHeight: btn.closest('.exchange-status-label')!.getBoundingClientRect().height,
+          fieldHeight: status.getBoundingClientRect().height,
           lineHeight: parseFloat(line) * root,
           targetHeight: parseFloat(overlay.height),
           fullTarget: 2.25 * root,
           insideTarget: [hits(-(reachX - 2), 0), hits(reachX - 2, 0), hits(0, -(reachY - 2)), hits(0, reachY - 2)],
           pastTarget: [hits(0, -(reachY + 3)), hits(0, reachY + 3), hits(-(reachX + 3), 0), hits(reachX + 3, 0)],
           stampIsOwnTarget: atStampEdge === stamp || stamp.contains(atStampEdge),
-          labelClearance: (cx - reachX) - labelRight,
+          editClearance: (cx - reachX) - editBtn.getBoundingClientRect().right,
+          belowBubble: box.top - bubbleBox.bottom,
         };
       });
 
@@ -106,9 +108,36 @@ test.describe('Queued chat messages', () => {
       ).toBeLessThan(1.5);
       expect(measured.stampIsOwnTarget, 'the trash overlay swallowed the timestamp button').toBe(true);
       expect(
-        measured.labelClearance,
-        `the overlay's left edge is ${(-measured.labelClearance).toFixed(2)}px into the Queued label`,
+        measured.editClearance,
+        `the overlay's left edge is ${(-measured.editClearance).toFixed(2)}px into the Edit button`,
       ).toBeGreaterThanOrEqual(0);
+      expect(measured.belowBubble, 'the queued actions do not sit below the bubble').toBeGreaterThanOrEqual(0);
+
+      const firstPanel = group.locator('.initiator-panel').first();
+      const firstActions = firstPanel.locator('.queued-message-actions');
+      const spacingAndRest = await firstPanel.evaluate(panel => {
+        const style = getComputedStyle(panel);
+        const feedPad = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--turn-feed-pad-y'))
+          * parseFloat(getComputedStyle(document.documentElement).fontSize);
+        const actions = panel.querySelector('.queued-message-actions') as HTMLElement;
+        return {
+          paddingBottom: parseFloat(style.paddingBottom),
+          feedPad,
+          canHover: window.matchMedia('(hover: hover)').matches,
+          restOpacity: parseFloat(getComputedStyle(actions).opacity),
+        };
+      });
+      expect(spacingAndRest.paddingBottom, 'queued item bottom padding was not tightened')
+        .toBeLessThan(spacingAndRest.feedPad);
+      if (spacingAndRest.canHover) {
+        expect(spacingAndRest.restOpacity, 'queued actions should be hidden at rest on hover devices').toBe(0);
+        await firstPanel.hover();
+        await expect.poll(async () =>
+          firstActions.evaluate(el => parseFloat(getComputedStyle(el).opacity)),
+        ).toBe(1);
+      } else {
+        expect(spacingAndRest.restOpacity, 'queued actions must stay visible on touch devices').toBe(1);
+      }
     } finally {
       psql([
         `DELETE FROM events WHERE thread_id = '${threadId}'`,

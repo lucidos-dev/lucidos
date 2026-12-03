@@ -20,7 +20,7 @@ export const SSE_KEEPALIVE_EVENT = "keepalive";
 export const WIDGET_PARAMS_MAX_BYTES = 2048;
 
 /** `WidgetSize::ALL` in `core/apps.rs`. */
-export const WIDGET_SIZES = ["small", "medium", "large", "xl"] as const;
+export const WIDGET_SIZES = ["small", "medium", "tall", "large", "xl"] as const;
 
 /** `LivenessState::ALL` in `engine/thread_liveness.rs`. */
 export const LIVENESS_STATES = ["working", "quiet", "waiting_for_user_answer", "paused", "failed", "queued", "held", "stalled", "waiting", "idle"] as const;
@@ -120,6 +120,9 @@ export const QUESTION_OVERTAKEN_EVENT_TYPES = ["ResponseAborted", "ResponseCance
 
 /** `Action::ENGINE_STEPS` in `../../lucidos-core/src/engine/thread_events/permission/action.rs`. */
 export const ENGINE_STEP_ACTIONS = ["harden","set-plan-marker","build-approved-plan","hand-off","read-waiting-reports"] as const;
+
+/** `FALLBACK_TITLE_MAX_CHARS` in `../../lucidos-core/src/core/store/threads/mod.rs`. */
+export const FALLBACK_TITLE_MAX_CHARS = 100;
 
 /** `ROOT_THREAD_ROLE_ALIASES` in `../../lucidos-core/src/core/event_subscription/mod.rs`. */
 export const ROOT_THREAD_ROLE_ALIASES = [["WorkItemDriverTaken","RootThreadDriverTaken"],["WorkItemDriverReleased","RootThreadDriverReleased"],["WorkItemGateEscalated","RootThreadGateEscalated"],["WorkItemWatched","RootThreadWatched"],["WorkItemUnwatched","RootThreadUnwatched"]] as const;

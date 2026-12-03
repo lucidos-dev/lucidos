@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use sqlx::PgPool;
@@ -10,33 +10,28 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use lucidos_core::core::preference_catalog::PrefSpec;
-use lucidos_core::core::prefs;
 use lucidos_core::engine::thread_events::auto_compact::AutoCompactSetting;
 use lucidos_core::engine::thread_events::AgentSignInTarget;
-use lucidos_core::llm::coding_agent_models::{
-    cc_model_options, cc_reasoning_effort_options, register_discovered_cc_options_provider,
-    validate_coding_agent_effort, validate_coding_agent_model_id, CcMenuOption,
-};
+use lucidos_core::llm::coding_agent_models::CcMenuOption;
 use lucidos_core::llm::intelligence_rungs::{LadderSurface, SurfacePair};
-use lucidos_core::runtime::{AgentCapabilities, AgentId, NotesVisibility};
-use lucidos_engine::engine::types::ChatImage;
-use lucidos_engine::runtime::agent_commands::{
-    cc_command_definitions, reconcile_cc_model, substituted_cc_model,
+use lucidos_core::runtime::{
+    AgentCapabilities, AgentId, McpSignInTrigger, NotesVisibility, PermissionModel, SignInKind,
+    SkillInvocation,
 };
+use lucidos_engine::engine::types::ChatImage;
 use lucidos_engine::runtime::agent_driver::{
-    CanonicalTool, CodingAgentDriver, LegacyCodingAgentDriver,
+    canonicalize_standard_file_tool, CanonicalTool, CodingAgentDriver, FILE_TOOL_NO_BROAD,
 };
 use lucidos_engine::runtime::agent_runtime::{
-    AccountPin, AgentBinaryStatus, AgentRuntime, CodingAgent, RunningAgent, SessionCopyAsk,
-    SessionCopyReply, SpawnArgs,
+    AccountPin, AgentBinaryStatus, AgentRuntime, RunningAgent, SessionCopyAsk, SessionCopyReply,
+    SpawnArgs,
 };
 use lucidos_engine::runtime::agent_sandbox::SandboxedCommand;
-use lucidos_engine::runtime::agent_sign_in::{self, SignInReason, SignInSuggestion};
-use lucidos_engine::runtime::detect_agent_binary_with_version;
+use lucidos_engine::runtime::agent_sign_in::{SignInReason, SignInSuggestion};
 
-use crate::{auto_compact_trial, cc_settings, model_discovery, notes, repo_directory_grants};
-
-static REGISTER_DISCOVERY_PROVIDER: Once = Once::new();
+use crate::{
+    auto_compact_trial, cc_settings, model_discovery, models, notes, repo_directory_grants,
+};
 
 /// Concrete [`CodingAgentDriver`] for Claude Code.
 #[derive(Debug, Clone)]
@@ -53,14 +48,8 @@ impl Default for ClaudeCodeDriver {
 
 impl ClaudeCodeDriver {
     pub fn new() -> Self {
-        REGISTER_DISCOVERY_PROVIDER.call_once(|| {
-            register_discovered_cc_options_provider(model_discovery::offered_options);
-            lucidos_core::llm::coding_agent_models::register_cc_model_refused_checker(
-                model_discovery::is_refused,
-            );
-        });
         Self {
-            id: CodingAgent::ClaudeCode.agent_id(),
+            id: lucidos_core::runtime::CodingAgent::ClaudeCode.agent_id(),
             runtime: crate::claude_code::ClaudeCodeRuntime,
         }
     }
@@ -73,47 +62,64 @@ impl CodingAgentDriver for ClaudeCodeDriver {
     }
 
     fn display_name(&self) -> &str {
-        CodingAgent::ClaudeCode.display_name()
+        "Claude Code"
+    }
+
+    fn review_thread_title(&self) -> String {
+        "Review (Claude)".to_string()
     }
 
     fn binary_name(&self) -> &str {
-        LegacyCodingAgentDriver::legacy_binary_name(CodingAgent::ClaudeCode)
+        "claude"
     }
 
     fn capabilities(&self) -> AgentCapabilities {
-        LegacyCodingAgentDriver::legacy_capabilities(CodingAgent::ClaudeCode)
+        AgentCapabilities {
+            sign_in_kind: SignInKind::CliLogin,
+            mcp_sign_in_trigger: McpSignInTrigger::OnToolCall,
+            supports_side_questions: true,
+            supports_session_copy: true,
+            supports_cache_keep_alive: true,
+            supports_plan_gate: true,
+            supports_account_pin: true,
+            supports_model_discovery: true,
+            supports_managed_install: false,
+            supports_mid_turn_queueing: true,
+            permission_model: PermissionModel::HookAndFlags,
+            skill_invocation: SkillInvocation::Slash,
+        }
     }
 
     fn legacy_branch_prefixes(&self) -> &'static [&'static str] {
-        LegacyCodingAgentDriver::legacy_branch_prefixes_for(CodingAgent::ClaudeCode)
+        &["claude-code/"]
     }
 
     fn protected_path_markers(&self) -> &'static [&'static str] {
-        LegacyCodingAgentDriver::legacy_protected_path_markers_for(CodingAgent::ClaudeCode)
+        &[".claude/", ".claude-state/"]
     }
 
     fn pref_specs(&self) -> Vec<&'static PrefSpec> {
-        LegacyCodingAgentDriver::legacy_pref_specs_for(CodingAgent::ClaudeCode)
+        crate::prefs::ALL_SPECS.to_vec()
     }
 
     fn binary_path_pref_key(&self) -> &'static str {
-        LegacyCodingAgentDriver::legacy_binary_path_pref_key(CodingAgent::ClaudeCode)
+        crate::prefs::CODING_AGENT_CLAUDE_PATH.key()
     }
 
     fn default_model_pref_key(&self) -> &'static str {
-        LegacyCodingAgentDriver::legacy_default_model_pref_key(CodingAgent::ClaudeCode)
+        crate::prefs::MODEL_CLAUDE_CODE.key()
     }
 
     fn default_effort_pref_key(&self) -> &'static str {
-        LegacyCodingAgentDriver::legacy_default_effort_pref_key(CodingAgent::ClaudeCode)
+        crate::prefs::REASONING_CLAUDE_CODE.key()
     }
 
     fn ladder_pref_key(&self) -> &'static str {
-        LegacyCodingAgentDriver::legacy_ladder_pref_key(CodingAgent::ClaudeCode)
+        crate::prefs::INTELLIGENCE_LADDER_CLAUDE_CODE.key()
     }
 
     fn permission_mode_pref_key(&self) -> Option<&'static str> {
-        LegacyCodingAgentDriver::legacy_permission_mode_pref_key(CodingAgent::ClaudeCode)
+        Some(crate::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE.key())
     }
 
     async fn spawn(
@@ -125,11 +131,16 @@ impl CodingAgentDriver for ClaudeCodeDriver {
     }
 
     async fn is_binary_installed(&self, override_path: Option<&str>) -> bool {
-        lucidos_engine::runtime::detect_agent_binary(CodingAgent::ClaudeCode, override_path).valid
+        models::detect_claude_binary(override_path, crate::prefs::CODING_AGENT_CLAUDE_PATH.key())
+            .valid
     }
 
     async fn detect_binary(&self, override_path: Option<&str>) -> AgentBinaryStatus {
-        detect_agent_binary_with_version(CodingAgent::ClaudeCode, override_path).await
+        models::detect_claude_binary_with_version(
+            override_path,
+            crate::prefs::CODING_AGENT_CLAUDE_PATH.key(),
+        )
+        .await
     }
 
     fn profile_env(&self, args: &SpawnArgs<'_>) -> std::io::Result<Vec<(OsString, OsString)>> {
@@ -151,29 +162,27 @@ impl CodingAgentDriver for ClaudeCodeDriver {
         gateway: bool,
         binary_override: Option<&str>,
     ) -> Option<SignInSuggestion> {
-        agent_sign_in::suggestion(
-            CodingAgent::ClaudeCode,
-            target,
-            reason,
-            gateway,
-            binary_override,
-        )
+        models::claude_sign_in_suggestion(target, reason, gateway, binary_override)
+    }
+
+    fn extra_prompt_rules(&self) -> Option<crate::runtime::agent_driver::AgentPromptRules> {
+        Some(crate::prompt::rules())
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {
-        cc_model_options()
+        models::cc_model_options()
     }
 
     fn effort_options(&self) -> &'static [CcMenuOption] {
-        cc_reasoning_effort_options()
+        models::cc_reasoning_effort_options()
     }
 
     fn command_definitions(&self) -> serde_json::Value {
-        cc_command_definitions()
+        models::cc_command_definitions()
     }
 
     fn validate_model_id(&self, value: &str) -> Result<(), String> {
-        validate_coding_agent_model_id(CodingAgent::ClaudeCode, value)
+        models::validate_cc_model_id(value)
     }
 
     fn validate_effort(
@@ -181,15 +190,34 @@ impl CodingAgentDriver for ClaudeCodeDriver {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<Option<String>, String> {
-        validate_coding_agent_effort(CodingAgent::ClaudeCode, model, effort)
+        models::validate_cc_effort(model, effort)
+    }
+
+    fn context_window(&self, model: &str) -> Option<usize> {
+        models::context_window_for_cc_model(model)
+    }
+
+    fn resolve_session_defaults(
+        &self,
+        env: &[(String, String)],
+        config_dir: Option<&Path>,
+        project_dir: &Path,
+    ) -> (Option<String>, Option<String>) {
+        let scope = models::CcSettingsScope {
+            env,
+            inherited: lucidos_core::core::inherited_env_var,
+            config_dir,
+            project_dir,
+        };
+        (scope.default_model(), scope.default_effort())
     }
 
     fn reconcile_model_id(&self, requested: Option<&str>, reported: &str) -> String {
-        reconcile_cc_model(requested, reported)
+        models::reconcile_cc_model(requested, reported)
     }
 
     fn substituted_model_id(&self, requested: Option<&str>, reported: &str) -> Option<String> {
-        substituted_cc_model(requested, reported)
+        models::substituted_cc_model(requested, reported)
     }
 
     fn is_model_refused(&self, model: &str) -> bool {
@@ -201,11 +229,11 @@ impl CodingAgentDriver for ClaudeCodeDriver {
     }
 
     fn effort_vocabulary(&self) -> &'static [&'static str] {
-        LadderSurface::ClaudeCode.efforts()
+        models::CC_EFFORTS
     }
 
     fn shipped_ladder_pairs(&self) -> &'static [SurfacePair] {
-        LadderSurface::ClaudeCode.shipped_pairs()
+        LadderSurface::from(self.id.clone()).shipped_pairs()
     }
 
     fn effort_in_force(
@@ -233,7 +261,7 @@ impl CodingAgentDriver for ClaudeCodeDriver {
     }
 
     async fn stored_permission_mode(&self, pool: &PgPool) -> Option<String> {
-        prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE
+        crate::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE
             .stored(pool)
             .await
     }
@@ -299,8 +327,8 @@ impl CodingAgentDriver for ClaudeCodeDriver {
         };
         tokio::spawn(async move {
             let _slot = slot;
-            let binary_override = prefs::CODING_AGENT_CLAUDE_PATH.read(&pool).await;
-            let permission_mode = prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE
+            let binary_override = crate::prefs::CODING_AGENT_CLAUDE_PATH.read(&pool).await;
+            let permission_mode = crate::prefs::CODING_AGENT_CLAUDE_PERMISSION_MODE
                 .stored(&pool)
                 .await;
             let user_env =
@@ -342,6 +370,8 @@ impl CodingAgentDriver for ClaudeCodeDriver {
                 keep_alive: false,
                 agent_run: lucidos_engine::runtime::agent_run_marker::AgentRun::unrecorded(),
                 sandbox,
+                read_only_review: false,
+                review_openai_api_key: None,
             };
             match crate::claude_code::probe_cc_models(args).await {
                 Ok(found) => {
@@ -402,14 +432,17 @@ impl CodingAgentDriver for ClaudeCodeDriver {
     }
 
     fn canonicalize_tool_name(&self, raw_tool: &str) -> CanonicalTool {
-        LegacyCodingAgentDriver::legacy_canonicalize_tool_name_for(
-            CodingAgent::ClaudeCode,
-            raw_tool,
-        )
+        match raw_tool {
+            "Bash" => CanonicalTool::Command {
+                persisted_name: "Bash",
+                auto_allow_safe_without_opt_in: false,
+            },
+            _ => canonicalize_standard_file_tool(raw_tool),
+        }
     }
 
     fn allows_broad_grant(&self, tool: &str) -> bool {
-        LegacyCodingAgentDriver::legacy_allows_broad_grant_for(CodingAgent::ClaudeCode, tool)
+        !FILE_TOOL_NO_BROAD.contains(&tool)
     }
 
     fn render_allowed_tools(&self, standing_grants: Vec<String>) -> Option<String> {

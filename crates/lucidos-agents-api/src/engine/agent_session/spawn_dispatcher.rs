@@ -119,7 +119,7 @@ impl SpawnDispatcher {
              JOIN thread_summaries t ON t.thread_id = e.aggregate_id::uuid \
              WHERE e.event_type = 'ContinuationRequested' \
                AND e.aggregate = 'thread' \
-               AND t.source = 'claude_code' \
+               AND t.source IN ('coding_agent', 'claude_code') \
                AND t.status = {} \
                AND NOT EXISTS ( \
                    SELECT 1 FROM events e2 \

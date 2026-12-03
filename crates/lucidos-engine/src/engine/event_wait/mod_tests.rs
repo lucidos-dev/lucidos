@@ -571,6 +571,7 @@ async fn seed_coding_agent_idle(
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: None,
@@ -3093,4 +3094,51 @@ async fn sub_thread_card_report_pages_current_open_cards_below_the_relay_waterma
 
     pool.close().await;
     teardown_test_db(&db_name).await;
+}
+
+#[tokio::test]
+async fn arming_lock_entries_are_removed_once_no_holder_or_waiter_remains() {
+    let waits = std::sync::Arc::new(LiveWaits::new());
+    let thread = Uuid::new_v4();
+
+    assert_eq!(waits.arm_lock_count(), 0);
+    {
+        let _guard = waits.lock_for_arming(thread).await;
+        assert_eq!(waits.arm_lock_count(), 1);
+    }
+    assert_eq!(waits.arm_lock_count(), 0);
+
+    // Cancel a queued waiter while the first holder still owns the lock.
+    let first = waits.lock_for_arming(thread).await;
+    let waiter = tokio::spawn({
+        let waits = waits.clone();
+        async move {
+            let _second = waits.lock_for_arming(thread).await;
+        }
+    });
+    tokio::task::yield_now().await;
+    waiter.abort();
+    let _ = waiter.await;
+    assert_eq!(waits.arm_lock_count(), 1);
+    drop(first);
+    assert_eq!(waits.arm_lock_count(), 0);
+}
+
+#[tokio::test]
+async fn arming_locks_for_different_threads_do_not_block_each_other() {
+    let waits = LiveWaits::new();
+    let thread_a = Uuid::new_v4();
+    let thread_b = Uuid::new_v4();
+
+    let _guard_a = waits.lock_for_arming(thread_a).await;
+    let guard_b = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        waits.lock_for_arming(thread_b),
+    )
+    .await
+    .expect("a different thread must acquire its own arming lock immediately");
+    assert_eq!(waits.arm_lock_count(), 2);
+
+    drop(guard_b);
+    assert_eq!(waits.arm_lock_count(), 1);
 }

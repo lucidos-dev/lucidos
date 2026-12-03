@@ -1,6 +1,7 @@
 import { Page, APIResponse, expect, Locator, Request } from '@playwright/test';
 import { HARNESS_DEVICE_ID, ensurePageDeviceRegistered, registerHarnessDevice } from './harnessDevice';
 import { withDeviceStamp } from './harnessStamp';
+import { KEEP_WINDOW_ONCE_KEY } from './fixtures';
 import { MODAL_EXIT_DRAWING_CLASS } from '../src/components/shared/overlayExitClass';
 import { computeMinThreadPaneWidth, THREAD_ROW_LEAD_CONTROLS } from '../src/store/paneMinimums';
 import { DASHBOARD_RAIL_SHOWN_KEY } from '../src/store/dashboardRailKeys';
@@ -167,13 +168,25 @@ export async function navigateToApp(page: Page): Promise<void> {
   await leaveColdStartHome(page);
 }
 
+export async function reloadInSameWindow(page: Page): Promise<void> {
+  await page.evaluate((key) => sessionStorage.setItem(key, '1'), KEEP_WINDOW_ONCE_KEY);
+  await page.reload();
+}
+
 export async function leaveColdStartHome(page: Page): Promise<void> {
   const home = homeThreadIdInDb();
   if (!home) return;
   const focusKey = 'lucidos-focused-thread';
   let focused: string | null = null;
   for (let waited = 0; waited < 10_000 && focused === null; waited += 100) {
-    focused = await page.evaluate((key) => localStorage.getItem(key), focusKey);
+    const state = await page.evaluate((key) => {
+      const winId = sessionStorage.getItem('lucidos-window-id');
+      const own = winId ? localStorage.getItem(`${key}@window:${winId}`) : null;
+      if (own === '') return { focused: null, inComposer: true };
+      return { focused: own ?? localStorage.getItem(key), inComposer: false };
+    }, focusKey);
+    if (state.inComposer) return;
+    focused = state.focused;
     if (focused === null) await page.waitForTimeout(100);
   }
   if (focused !== home) return;

@@ -1095,7 +1095,7 @@ fn capture(
     parent_tool_use_id: Option<&str>,
 ) -> ThreadEvent {
     ThreadEvent::ContextCaptured {
-        producer: ContextProducer::ClaudeCode,
+        producer: ContextProducer::from_coding_agent(crate::runtime::CodingAgent::ClaudeCode),
         model: model.to_string(),
         context_window: 0,
         sections: Vec::new(),
@@ -4385,6 +4385,7 @@ async fn a_new_session_never_turns_a_re_armed_switch_off_again() {
             coding_agent_folder: String::new(),
             app_id: None,
             integrated: false,
+            review: None,
             auto_compact_window: None,
             auto_compact_arm: None,
             continuity: Some(crate::engine::thread_events::SessionContinuity::Fresh {
@@ -5832,14 +5833,17 @@ async fn no_beat_past_the_ceiling() {
 
 #[tokio::test]
 async fn copy_beats_record_billing_even_without_an_answer() {
-    use crate::runtime::billing_provider::BillingAttribution;
+    use crate::runtime::billing_provider::{
+        BillingAttribution, BillingEvidenceSource, BillingProvider,
+    };
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
     let thread = Uuid::new_v4();
     for billing in [
-        BillingAttribution::claude_initialize(&serde_json::json!({
-            "account":{"apiProvider":"gateway"}
-        })),
+        BillingAttribution::known(
+            BillingProvider::ClaudeGateway,
+            BillingEvidenceSource::new("claude-initialize"),
+        ),
         BillingAttribution::default(),
     ] {
         let reply = crate::runtime::SessionCopyReply {

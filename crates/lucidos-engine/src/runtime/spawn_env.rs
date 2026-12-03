@@ -52,6 +52,11 @@ pub fn apply_lucidos_env(
         cmd.env_remove("LUCIDOS_SESSION_KIND");
     }
     cmd.env(AGENT_RUN_ENV, args.agent_run.marker().value());
+    if args.read_only_review {
+        cmd.envs(REVIEW_GIT_ENV.iter().copied())
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+    }
     // INVARIANT: sccache speeds up the heavy lucidos-engine rebuilds an agent session
     // triggers, but it's a dev-machine optimization (installed by
     // scripts/lib/preflight.sh), not a runtime dependency of the shipped
@@ -83,6 +88,26 @@ pub fn apply_lucidos_env(
         }
     }
 }
+
+/// Git reads must not run a configured pager, fetch missing objects, refresh
+/// an index on disk, or invoke external hooks, signature verifiers, or merge
+/// drivers.
+pub const REVIEW_GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_PAGER", "cat"),
+    ("GIT_CONFIG_COUNT", "5"),
+    ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+    ("GIT_CONFIG_VALUE_0", "false"),
+    ("GIT_CONFIG_KEY_1", "diff.submodule"),
+    ("GIT_CONFIG_VALUE_1", "short"),
+    ("GIT_CONFIG_KEY_2", "log.showSignature"),
+    ("GIT_CONFIG_VALUE_2", "false"),
+    ("GIT_CONFIG_KEY_3", "format.pretty"),
+    ("GIT_CONFIG_VALUE_3", "medium"),
+    ("GIT_CONFIG_KEY_4", "log.diffMerges"),
+    ("GIT_CONFIG_VALUE_4", "separate"),
+];
 
 fn engine_credential_env(thread_id: uuid::Uuid) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = crate::core::lucidos_database_url_env()
@@ -142,6 +167,25 @@ pub(crate) fn agent_path_prefixes(
         }
     }
     prefixes
+}
+
+/// Point a review sub-thread's temp and XDG cache/state dirs at its private
+/// writable directory inside the `StrictReview` write scope.
+pub fn apply_review_temp_env(
+    cmd: &mut tokio::process::Command,
+    review_root: &Path,
+) -> std::io::Result<()> {
+    let review_root = review_root.canonicalize()?;
+    for (name, value) in [
+        ("TMPDIR", review_root.clone()),
+        ("TEMP", review_root.clone()),
+        ("TMP", review_root.clone()),
+        ("XDG_CACHE_HOME", review_root.join("cache")),
+        ("XDG_STATE_HOME", review_root.join("state")),
+    ] {
+        cmd.env(name, value);
+    }
+    Ok(())
 }
 
 /// INVARIANT: Resolve a user-configured agent binary path (`SpawnArgs::binary_override`)
@@ -774,6 +818,8 @@ mod tests {
             keep_alive: false,
             agent_run: AgentRun::unrecorded(),
             sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
+            read_only_review: false,
+            review_openai_api_key: None,
         }
     }
 
@@ -850,6 +896,48 @@ mod tests {
                 .any(|(key, value)| key == AUTO_COMPACT_WINDOW_ENV && value.is_some()),
             "a Codex spawn must not get the window"
         );
+    }
+
+    #[test]
+    fn review_spawn_pins_git_env_and_strips_config_parameters() {
+        let workspace = tempfile::TempDir::new().expect("tempdir");
+        let mut args = spawn_args_for(uuid::Uuid::new_v4(), workspace.path());
+        let user_env = vec![
+            (
+                "GIT_CONFIG_PARAMETERS".into(),
+                "'format.pretty=format:%G?'".into(),
+            ),
+            ("RIPGREP_CONFIG_PATH".into(), "/tmp/rg.conf".into()),
+        ];
+        args.user_env_vars = &user_env;
+        args.read_only_review = true;
+        let mut cmd = tokio::process::Command::new("true");
+        apply_lucidos_env(
+            &mut cmd,
+            &args,
+            None,
+            AgentSandbox::Unsandboxed,
+            "SpawnEnvTest",
+        );
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for (key, value) in REVIEW_GIT_ENV {
+            assert_eq!(
+                envs.get(*key).and_then(|v| v.as_deref()),
+                Some(*value),
+                "review spawn must set {key}={value}"
+            );
+        }
+        assert_eq!(envs.get("GIT_CONFIG_PARAMETERS"), Some(&None));
+        assert_eq!(envs.get("RIPGREP_CONFIG_PATH"), Some(&None));
     }
 
     #[test]

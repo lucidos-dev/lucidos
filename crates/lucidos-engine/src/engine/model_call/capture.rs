@@ -238,7 +238,7 @@ mod tests {
         match event {
             ThreadEvent::ContextCaptured {
                 producer, purpose, ..
-            } => (*producer, *purpose),
+            } => (producer.clone(), *purpose),
             other => panic!("expected ContextCaptured, got {:?}", other),
         }
     }

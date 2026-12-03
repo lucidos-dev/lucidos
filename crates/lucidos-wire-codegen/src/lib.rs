@@ -169,6 +169,7 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
     ("SessionStart", "engine/thread_events/session.rs"),
     ("VoiceSessionEndReason", "engine/thread_events/session.rs"),
     ("WakeMode", "engine/thread_events/session.rs"),
+    ("ReviewRange", "engine/thread_events/session.rs"),
     ("CeilingSource", "engine/thread_events/context_ceiling.rs"),
     ("CeilingCrossing", "engine/thread_events/context_ceiling.rs"),
     ("AutoCompactArm", "engine/thread_events/auto_compact.rs"),
@@ -458,6 +459,8 @@ enum TypeDef {
     },
     /// A struct. Becomes an interface.
     Interface { fields: Vec<Field>, doc: Doc },
+    /// A transparent or custom-serde type alias (for example `string`).
+    Alias { ts_type: String, doc: Doc },
 }
 
 /// Everything parsed out of the Rust source, ready to emit.
@@ -483,6 +486,7 @@ struct SerdeAttrs {
     tag: Option<String>,
     content: Option<String>,
     untagged: bool,
+    transparent: bool,
     has_default: bool,
     skip_serializing_if: bool,
     skip: bool,
@@ -516,6 +520,7 @@ fn serde_attrs(attrs: &[syn::Attribute]) -> SerdeAttrs {
                 "tag" => out.tag = value(),
                 "content" => out.content = value(),
                 "untagged" => out.untagged = true,
+                "transparent" => out.transparent = true,
                 "default" => {
                     out.has_default = true;
                     value();
@@ -796,9 +801,34 @@ fn parse_named_type(src: &Path, name: &str, rel: &str) -> Result<TypeDef, String
     let file = parse_source(src, rel);
     for item in &file.items {
         match item {
-            syn::Item::Enum(e) if e.ident == name => return parse_enum(e),
+            syn::Item::Enum(e) if e.ident == name => {
+                if name == "ContextProducer" {
+                    return Ok(TypeDef::Alias {
+                        ts_type: "string".to_string(),
+                        doc: doc_of(&e.attrs),
+                    });
+                }
+                return parse_enum(e);
+            }
             syn::Item::Struct(s) if s.ident == name => {
                 let container = serde_attrs(&s.attrs);
+                if container.transparent {
+                    let syn::Fields::Unnamed(unnamed) = &s.fields else {
+                        return Err(format!(
+                            "`{name}` is #[serde(transparent)] but not a single-field tuple struct"
+                        ));
+                    };
+                    let fields: Vec<_> = unnamed.unnamed.iter().collect();
+                    let [only] = fields.as_slice() else {
+                        return Err(format!(
+                            "`{name}` is #[serde(transparent)] but does not have exactly one field"
+                        ));
+                    };
+                    return Ok(TypeDef::Alias {
+                        ts_type: ts_type(&only.ty)?,
+                        doc: doc_of(&s.attrs),
+                    });
+                }
                 return Ok(TypeDef::Interface {
                     fields: parse_fields(name, &s.fields, container.rename_all.as_deref())?,
                     doc: doc_of(&s.attrs),
@@ -1019,6 +1049,10 @@ fn emit_supporting(out: &mut String, name: &str, def: &TypeDef) {
                 emit_field(out, f, "  ");
             }
             out.push_str("}\n\n");
+        }
+        TypeDef::Alias { ts_type, doc } => {
+            emit_doc(out, doc, "");
+            out.push_str(&format!("export type {name} = {ts_type};\n\n"));
         }
     }
 }

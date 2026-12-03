@@ -155,7 +155,7 @@ impl LucidosEngine {
                         &self.pool,
                         &self.event_bus,
                         *thread_id,
-                        Some(crate::engine::thread_events::EventChannel::ClaudeCode),
+                        Some(crate::engine::thread_events::EventChannel::CODING_AGENT),
                         String::new(),
                         originating_event_id,
                         actor,

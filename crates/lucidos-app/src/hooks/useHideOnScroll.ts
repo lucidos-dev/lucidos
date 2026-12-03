@@ -131,6 +131,7 @@ const SCROLL_SELECTORS: Record<string, string> = {
 };
 
 export const APP_PANEL_BARS_AWAY_ATTR = 'data-bars-away';
+export const PROMPT_AWAY_ATTR = 'data-prompt-away';
 
 export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
   const mobileLayout = viewportIsMobile.value;
@@ -301,6 +302,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
       if (!promptEl) return;
       promptEl.style.translate = '';
       promptEl.style.removeProperty('--mobile-prompt-offset');
+      promptEl.removeAttribute(PROMPT_AWAY_ATTR);
     }
 
     function bindPrompt() {
@@ -375,6 +377,7 @@ export function useHideOnScroll(headerRef: { current: HTMLElement | null }) {
         if (promptEl) {
           promptEl.style.translate = promptOffsetRem ? `0 ${promptOffsetRem}rem` : '';
           promptEl.style.setProperty('--mobile-prompt-offset', `${promptOffsetRem}rem`);
+          promptEl.toggleAttribute(PROMPT_AWAY_ATTR, promptOffset > 0);
         }
         downChevronEl?.style.setProperty('--mobile-prompt-offset', `${promptOffsetRem}rem`);
       }

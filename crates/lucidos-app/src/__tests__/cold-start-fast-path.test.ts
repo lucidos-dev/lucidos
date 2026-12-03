@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import upgrade from '../../public/remote-client-upgrade.js?raw';
 // @ts-expect-error: Node APIs available at runtime via Vitest, no @types/node in project
 import { readFileSync } from 'node:fs';
 // @ts-expect-error: same
@@ -16,7 +17,7 @@ function fastPathSource(): string {
   const open = INDEX_HTML.lastIndexOf('<script>', at);
   const close = INDEX_HTML.indexOf('</script>', at);
   expect(open, 'unterminated script').toBeGreaterThanOrEqual(0);
-  return 'var previewStoragePrefix = "";\n' + INDEX_HTML.slice(open + '<script>'.length, close);
+  return INDEX_HTML.slice(open + '<script>'.length, close);
 }
 
 interface Env {
@@ -34,12 +35,19 @@ interface Env {
   navigationType?: string;
   remembered?: Map<string, string>;
   remember?: string;
+  cookie?: string;
+  session?: Map<string, string>;
+  prefix?: string;
 }
 
-async function run(env: Env): Promise<string | null> {
+function start(env: Env) {
   const { base = '/~/', pairingMeta = false, slug = 'demo', search = '', hash = '', bouncing = false, pairingLaunch = false } = env;
   let replaced: string | null = null;
+  const prefix = env.prefix ?? '';
+  const session = env.session ?? new Map<string, string>();
   const document = {
+    cookie: env.cookie ?? '',
+    referrer: '',
     querySelector(selector: string) {
       if (selector === 'base') return base === null ? null : { getAttribute: () => base };
       if (selector === 'meta[name="lucidos-pairing"]') return pairingMeta ? {} : null;
@@ -48,39 +56,74 @@ async function run(env: Env): Promise<string | null> {
     },
   };
   const localStorage = {
-    getItem: (key: string) => key === 'lucidos-last-workspace' ? slug : env.remembered?.get(key) ?? null,
+    getItem: (key: string) => key === prefix + 'lucidos-last-workspace' ? slug : env.remembered?.get(key) ?? null,
     setItem: (key: string, value: string) => env.remembered?.set(key, value),
+    removeItem: (key: string) => env.remembered?.delete(key),
   };
   const location = { pathname: base, search, hash, replace: (url: string) => void (replaced = url) };
   const window = {
     lucidosHistoryBounce: bouncing,
     lucidosPairingLaunch: pairingLaunch,
     lucidosRemoteClientReady: env.retirement,
+    __lucidosPickerResumeFrom: undefined as string | undefined,
     matchMedia: () => ({ matches: env.standalone ?? false }),
     lucidosRememberPwaWorkspace: undefined as ((route: string) => void) | undefined,
   };
-  const sessionStorage = { getItem: () => env.seen ? '1' : null, setItem: () => {} };
+  const sessionStorage = {
+    getItem: (key: string) => session.get(key) ?? (env.seen && key === prefix + 'lucidos-pwa-workspace-session' ? '1' : null),
+    setItem: (key: string, value: string) => session.set(key, value),
+    removeItem: (key: string) => session.delete(key),
+  };
   const performance = { getEntriesByType: () => [{ type: env.navigationType ?? 'navigate' }] };
-  new Function('document', 'localStorage', 'location', 'window', 'navigator', 'sessionStorage', 'performance', fastPathSource())(
-    document, localStorage, location, window, {}, sessionStorage, performance,
+  if (env.cookie !== undefined) {
+    new Function('window', 'navigator', 'document', 'location', 'localStorage', upgrade)(window, {}, document, location, localStorage);
+  }
+  new Function('document', 'localStorage', 'location', 'window', 'navigator', 'sessionStorage', 'performance', 'previewStoragePrefix', fastPathSource())(
+    document, localStorage, location, window, {}, sessionStorage, performance, prefix,
   );
-  await env.retirement?.catch(() => {});
-  await Promise.resolve();
   if (env.remember) window.lucidosRememberPwaWorkspace?.(env.remember);
-  return replaced;
+  return { window, get replaced() { return replaced; } };
+}
+
+async function run(env: Env): Promise<string | null> {
+  const boot = start(env);
+  await boot.window.lucidosRemoteClientReady?.catch(() => {});
+  await Promise.resolve();
+  return boot.replaced;
 }
 
 describe('picker cold-start fast path', () => {
   it('waits for retirement and stays at trusted entry on failure', async () => {
     let release!: () => void;
     const retirement = new Promise<void>(resolve => { release = resolve; });
-    let finished = false;
-    const pending = run({ slug: 'work@peer', retirement }).then(url => { finished = true; return url; });
+    const session = new Map<string, string>();
+    const boot = start({ slug: 'work@peer', retirement, session });
     await Promise.resolve();
-    expect(finished).toBe(false);
+    expect(boot.replaced).toBeNull();
+    expect(session.size).toBe(0);
     release();
-    expect(await pending).toBe('/work@peer/');
-    expect(await run({ slug: 'work@peer', retirement: Promise.reject(new Error('retirement failed')) })).toBeNull();
+    await retirement;
+    expect(boot.replaced).toBe('/work@peer/');
+    expect(session.get('lucidos-picker-resume-from')).toBe('/~/');
+
+    session.clear();
+    expect(await run({ slug: 'work@peer', session, retirement: Promise.reject(new Error('retirement failed')) })).toBeNull();
+    expect(session.size).toBe(0);
+  });
+
+  it.each(['', 'preview:'])('resumes in the same tick and consumes the %s breadcrumb once', async prefix => {
+    const remembered = new Map<string, string>();
+    await run({ cookie: '', slug: null, remembered, prefix });
+    const session = new Map<string, string>();
+    const search = '?notification=n1';
+    const hash = '#thread=t1';
+    const boot = start({ cookie: '', slug: 'work@peer', search, hash, session, prefix, remembered });
+    expect(boot.replaced).toBe('/work@peer/?notification=n1#thread=t1');
+    expect(session.get(prefix + 'lucidos-picker-resume-from')).toBe('/~/?');
+    const target = { base: '/work@peer/', search, hash, session, prefix };
+    expect(start(target).window.__lucidosPickerResumeFrom).toBe('/~/?');
+    expect(session.has(prefix + 'lucidos-picker-resume-from')).toBe(false);
+    expect(start(target).window.__lucidosPickerResumeFrom).toBeFalsy();
   });
   it('opens the remembered workspace, carrying the query and hash', async () => {
     expect(await run({})).toBe('/demo/');
