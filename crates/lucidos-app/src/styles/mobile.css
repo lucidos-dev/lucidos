@@ -376,6 +376,7 @@
         will-change: translate;
         transition: translate var(--bars-glide-duration, 0s) ease;
         background: var(--header-gradient);
+        background-color: var(--header-bar-top);
         padding-top: var(--header-controls-top);
         padding-inline: 0;
         flex-direction: column;
@@ -572,6 +573,7 @@
     .mobile-swipe-pane .mobile-thread-title-row {
         flex-shrink: 0;
         transition: background-color var(--duration-normal) ease,
+            box-shadow var(--duration-normal) ease,
             translate var(--bars-glide-duration, 0s) ease;
         will-change: translate;
         translate: 0 var(--mobile-header-offset, 0rem);
@@ -590,7 +592,22 @@
     }
 
     .mobile-swipe-pane .mobile-thread-title-row.scrolled {
+        background: var(--header-bar-bottom);
+        box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--border-color) 40%, var(--bg-primary));
+    }
+
+    html[data-theme-mode="light"] .mobile-swipe-pane .mobile-thread-title-row.scrolled {
         background: var(--bg-secondary);
+        box-shadow: none;
+    }
+
+    html:not([data-theme-mode="light"]) .mobile-swipe-pane .mobile-thread-title-row.scrolled .thread-title {
+        color: var(--header-fg);
+    }
+
+    html:not([data-theme-mode="light"]) .mobile-swipe-pane .mobile-thread-title-row.scrolled .thread-users-button,
+    html:not([data-theme-mode="light"]) .mobile-swipe-pane .mobile-thread-title-row.scrolled .thread-view-header-actions .icon-btn {
+        color: var(--header-fg-muted);
     }
 
     .mobile-swipe-pane .mobile-thread-title-row::after {

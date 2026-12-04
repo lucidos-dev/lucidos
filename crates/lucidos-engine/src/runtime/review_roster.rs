@@ -5,17 +5,23 @@
 //! skipping refused models. Uninstalled or unservable families are reported as
 //! `unavailable` rather than failing the spawn.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use lucidos_core::llm::intelligence_rungs::rung_estimates;
+use lucidos_core::llm::intelligence_rungs::{intelligence_rung_model_base, rung_estimates};
 use lucidos_core::runtime::AgentId;
 
 use super::agent_registry::AgentRegistry;
 use super::agent_runtime::CodingAgent;
 use super::intelligence_ladder::{
     load_with_registry, IntelligenceLadder, IntelligenceRung, LadderSurface, ModelRoutes,
+    ServedIntelligenceRung,
 };
+
+pub const CODEX_REVIEW_UNAVAILABLE: &str =
+    "Codex reviews require a verified tool-free native sign-in runner.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -97,36 +103,68 @@ pub struct ReviewRoster {
     pub unavailable: Vec<UnavailableReviewFamily>,
 }
 
-/// Select a rung on `ladder` for `tier` among runnable (`on` and not refused)
-/// rungs by targeting `tier.target_coding_band()` in `rung_estimates()`.
-///
-/// Picks the lowest runnable rung with `coding_band >= target`, breaking ties
-/// by ladder order. If every estimated runnable rung sits below `target`, picks
-/// the highest-band runnable rung. When no runnable rung has an estimate (for
-/// example a custom local model), falls back to `default` for `Light` and
-/// `default + 1` for `Standard`/`Deep`.
-pub fn review_rung_for_tier(
-    ladder: &IntelligenceLadder,
+/// Model-family key used to keep review panels diverse when a multi-provider
+/// harness (such as Pi) has models from several vendors on its intelligence
+/// ladder.
+pub fn model_family(model: &str) -> String {
+    let canonical = intelligence_rung_model_base(model);
+    let lower = canonical.to_ascii_lowercase();
+    let (prefix, bare) = match lower.split_once('/') {
+        Some((p, rest)) => (Some(p), rest),
+        None => (None, lower.as_str()),
+    };
+    if bare.starts_with("claude-")
+        || matches!(bare, "opus" | "sonnet" | "haiku")
+        || bare.starts_with("opus-")
+        || bare.starts_with("sonnet-")
+        || bare.starts_with("haiku-")
+        || prefix == Some("anthropic")
+    {
+        return "anthropic".to_string();
+    }
+    if bare.starts_with("gpt-")
+        || bare.starts_with("chatgpt-")
+        || bare.starts_with("o1")
+        || bare.starts_with("o3")
+        || bare.starts_with("o4")
+        || prefix == Some("openai")
+    {
+        return "openai".to_string();
+    }
+    if bare.starts_with("gemini-") || prefix == Some("google") {
+        return "google".to_string();
+    }
+    if bare.starts_with("grok-") || prefix == Some("xai") {
+        return "xai".to_string();
+    }
+    if let Some(p) = prefix.filter(|p| !p.is_empty()) {
+        return p.to_string();
+    }
+    bare.split('-').next().unwrap_or(bare).to_string()
+}
+
+fn author_model_family(author: ReviewAuthor<'_>, registry: &AgentRegistry) -> Option<String> {
+    if let Some(model) = author.model.map(str::trim).filter(|m| !m.is_empty()) {
+        return Some(model_family(model));
+    }
+    author
+        .agent
+        .and_then(|agent| registry.get_agent(agent))
+        .and_then(|driver| driver.default_model_family())
+        .map(str::to_string)
+}
+
+fn pick_rung_from_runnable(
+    runnable: &[&ServedIntelligenceRung],
     tier: ReviewTier,
-    refused: impl Fn(&AgentId, &str) -> bool,
 ) -> Option<IntelligenceRung> {
-    let coding_agent = ladder.coding_agent.as_ref()?;
-    let runnable: Vec<_> = ladder
-        .intelligence_rungs
-        .iter()
-        .filter(|r| r.on && !refused(coding_agent, &r.model))
-        .collect();
     if runnable.is_empty() {
         return None;
     }
 
     let estimates = rung_estimates();
     let target = tier.target_coding_band();
-    let estimated: Vec<(
-        usize,
-        &super::intelligence_ladder::ServedIntelligenceRung,
-        i32,
-    )> = runnable
+    let estimated: Vec<(usize, &ServedIntelligenceRung, i32)> = runnable
         .iter()
         .enumerate()
         .filter_map(|(idx, r)| {
@@ -164,6 +202,126 @@ pub fn review_rung_for_tier(
     Some(IntelligenceRung::new(&picked.model, &picked.effort))
 }
 
+/// Select a rung on `ladder` for `tier` among runnable (`on` and not refused)
+/// rungs by targeting `tier.target_coding_band()` in `rung_estimates()`.
+///
+/// Picks the lowest runnable rung with `coding_band >= target`, breaking ties
+/// by ladder order. If every estimated runnable rung sits below `target`, picks
+/// the highest-band runnable rung. When no runnable rung has an estimate (for
+/// example a custom local model), falls back to `default` for `Light` and
+/// `default + 1` for `Standard`/`Deep`.
+pub fn review_rung_for_tier(
+    ladder: &IntelligenceLadder,
+    tier: ReviewTier,
+    refused: impl Fn(&AgentId, &str) -> bool,
+) -> Option<IntelligenceRung> {
+    let coding_agent = ladder.coding_agent.as_ref()?;
+    let runnable: Vec<_> = ladder
+        .intelligence_rungs
+        .iter()
+        .filter(|r| r.on && !refused(coding_agent, &r.model))
+        .collect();
+    pick_rung_from_runnable(&runnable, tier)
+}
+
+/// Assign rungs across selected reviewer harnesses to diversify model families.
+///
+/// Multi-provider harnesses (such as Pi) avoid families already claimed by peer
+/// reviewers or the authoring thread whenever another family is runnable.
+/// Harnesses with fewer distinct families pick first.
+fn assign_panel_rungs(
+    entries: &mut [ReviewFamilyEntry],
+    ladders: &[IntelligenceLadder],
+    tier: ReviewTier,
+    author_family: Option<&str>,
+    refused: &impl Fn(&AgentId, &str) -> bool,
+) {
+    let runnable_per_slot: Vec<Vec<&ServedIntelligenceRung>> = ladders
+        .iter()
+        .map(|ladder| {
+            let Some(agent_id) = ladder.coding_agent.as_ref() else {
+                return Vec::new();
+            };
+            ladder
+                .intelligence_rungs
+                .iter()
+                .filter(|r| r.on && !refused(agent_id, &r.model))
+                .collect()
+        })
+        .collect();
+
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&idx| {
+        let distinct_families: HashSet<String> = runnable_per_slot[idx]
+            .iter()
+            .map(|r| model_family(&r.model))
+            .collect();
+        (distinct_families.len(), idx)
+    });
+
+    let estimates = rung_estimates();
+    let target_band = tier.target_coding_band();
+    let mut taken_families: HashSet<String> = HashSet::new();
+    let mut taken_models: HashSet<String> = HashSet::new();
+
+    for idx in order {
+        let runnable = &runnable_per_slot[idx];
+        let unconstrained = pick_rung_from_runnable(runnable, tier);
+        let min_band = unconstrained
+            .as_ref()
+            .and_then(|r| estimates.coding_band(&r.model, &r.effort))
+            .map(|b| b.min(target_band));
+        let meets_floor = |rung: &IntelligenceRung| match min_band {
+            Some(floor) => estimates
+                .coding_band(&rung.model, &rung.effort)
+                .is_some_and(|b| b >= floor),
+            None => true,
+        };
+        let mut chosen: Option<IntelligenceRung> = None;
+
+        // 1. Prefer a family unused by both the panel and the author.
+        if let Some(af) = author_family {
+            let filtered: Vec<&ServedIntelligenceRung> = runnable
+                .iter()
+                .copied()
+                .filter(|r| {
+                    let fam = model_family(&r.model);
+                    fam != af && !taken_families.contains(&fam)
+                })
+                .collect();
+            chosen = pick_rung_from_runnable(&filtered, tier).filter(meets_floor);
+        }
+
+        // 2. Otherwise prefer a family unused by the rest of the panel.
+        if chosen.is_none() && !taken_families.is_empty() {
+            let filtered: Vec<&ServedIntelligenceRung> = runnable
+                .iter()
+                .copied()
+                .filter(|r| !taken_families.contains(&model_family(&r.model)))
+                .collect();
+            chosen = pick_rung_from_runnable(&filtered, tier).filter(meets_floor);
+        }
+
+        // 3. Otherwise avoid duplicating an exact canonical model already picked.
+        if chosen.is_none() && !taken_models.is_empty() {
+            let filtered: Vec<&ServedIntelligenceRung> = runnable
+                .iter()
+                .copied()
+                .filter(|r| !taken_models.contains(&intelligence_rung_model_base(&r.model)))
+                .collect();
+            chosen = pick_rung_from_runnable(&filtered, tier).filter(meets_floor);
+        }
+
+        // 4. Final fallback: keep the initial unconstrained pick.
+        if let Some(rung) = chosen.or(unconstrained) {
+            taken_families.insert(model_family(&rung.model));
+            taken_models.insert(intelligence_rung_model_base(&rung.model));
+            entries[idx].model = rung.model;
+            entries[idx].effort = rung.effort;
+        }
+    }
+}
+
 /// Select reviewer families for `tier`, preferring `preferred_family` (when
 /// cross-family) and other cross-family reviewers relative to `parent_agent`.
 ///
@@ -178,6 +336,7 @@ pub fn select_families_for_tier(
     mut available: Vec<ReviewFamilyEntry>,
     tier: ReviewTier,
     parent_agent: Option<CodingAgent>,
+    author_family: Option<&str>,
     preferred_family: Option<CodingAgent>,
 ) -> Vec<ReviewFamilyEntry> {
     let Some(limit) = tier.panel_size() else {
@@ -199,7 +358,21 @@ pub fn select_families_for_tier(
         }
     }
 
-    // 2. Remaining cross-family reviewers in canonical order.
+    // 2a. Cross-harness reviewers whose initial model family also differs from the author.
+    if let Some(af) = author_family {
+        let mut idx = 0;
+        while chosen.len() < limit && idx < available.len() {
+            if Some(available[idx].coding_agent) != parent_agent
+                && model_family(&available[idx].model) != af
+            {
+                chosen.push(available.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    // 2b. Remaining cross-harness reviewers in canonical order.
     let mut idx = 0;
     while chosen.len() < limit && idx < available.len() {
         if Some(available[idx].coding_agent) != parent_agent {
@@ -227,6 +400,16 @@ fn candidate_families(filter: Option<&[CodingAgent]>) -> Vec<CodingAgent> {
     }
 }
 
+/// Identity of the parent thread that authored the change under review.
+///
+/// Keeps cross-family reviewers off the author's harness and model family
+/// whenever another runnable option exists.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReviewAuthor<'a> {
+    pub agent: Option<CodingAgent>,
+    pub model: Option<&'a str>,
+}
+
 /// Resolve the available and unavailable review families from `registry`,
 /// `routes`, and each family's intelligence ladder for `tier`.
 pub async fn resolve_review_roster(
@@ -235,12 +418,25 @@ pub async fn resolve_review_roster(
     routes: &ModelRoutes,
     filter_families: Option<&[CodingAgent]>,
     tier: ReviewTier,
-    parent_agent: Option<CodingAgent>,
+    author: ReviewAuthor<'_>,
     preferred_family: Option<CodingAgent>,
 ) -> ReviewRoster {
     let mut available = Vec::new();
+    let mut ladders_by_agent: Vec<(CodingAgent, IntelligenceLadder)> = Vec::new();
     let mut unavailable = Vec::new();
     let explicit_families = filter_families.is_some_and(|f| !f.is_empty());
+
+    let is_unrunnable = |id: &AgentId, model: &str| {
+        registry.is_model_refused(id, model)
+            || (registry.uses_workspace_provider_routes(id)
+                && crate::llm::model_registry::resolve_route(
+                    &routes.registry,
+                    model,
+                    None,
+                    |kind| routes.configured.contains(&kind),
+                )
+                .is_err())
+    };
 
     for agent in candidate_families(filter_families) {
         let Some(driver) = registry.get_agent(agent) else {
@@ -253,12 +449,19 @@ pub async fn resolve_review_roster(
             continue;
         };
 
-        if !driver.installed_and_usable(pool, routes).await {
+        let unavailable_reason = if let Some(reason) = driver.review_unavailable_reason() {
+            Some(reason)
+        } else if !driver.installed_and_usable(pool, routes).await {
+            Some("not installed or not servable")
+        } else {
+            None
+        };
+        if let Some(reason) = unavailable_reason {
             unavailable.push(UnavailableReviewFamily {
                 coding_agent: agent,
                 agent_id: driver.id().as_str().to_string(),
                 display_name: driver.display_name().to_string(),
-                reason: "not installed or not servable".to_string(),
+                reason: reason.to_string(),
             });
             continue;
         }
@@ -270,18 +473,19 @@ pub async fn resolve_review_roster(
             LadderSurface::from(driver.id().clone()),
         )
         .await;
-        let rung = review_rung_for_tier(&ladder, tier, |id, model| {
-            registry.is_model_refused(id, model)
-        });
+        let rung = review_rung_for_tier(&ladder, tier, is_unrunnable);
         match rung {
-            Some(rung) => available.push(ReviewFamilyEntry {
-                coding_agent: agent,
-                agent_id: driver.id().as_str().to_string(),
-                display_name: driver.display_name().to_string(),
-                thread_title: driver.review_thread_title(),
-                model: rung.model,
-                effort: rung.effort,
-            }),
+            Some(rung) => {
+                available.push(ReviewFamilyEntry {
+                    coding_agent: agent,
+                    agent_id: driver.id().as_str().to_string(),
+                    display_name: driver.display_name().to_string(),
+                    thread_title: driver.review_thread_title(),
+                    model: rung.model,
+                    effort: rung.effort,
+                });
+                ladders_by_agent.push((agent, ladder));
+            }
             None => unavailable.push(UnavailableReviewFamily {
                 coding_agent: agent,
                 agent_id: driver.id().as_str().to_string(),
@@ -291,8 +495,35 @@ pub async fn resolve_review_roster(
         }
     }
 
+    let author_family = author_model_family(author, registry);
+
     if !explicit_families {
-        available = select_families_for_tier(available, tier, parent_agent, preferred_family);
+        available = select_families_for_tier(
+            available,
+            tier,
+            author.agent,
+            author_family.as_deref(),
+            preferred_family,
+        );
+    }
+
+    let selected_ladders: Vec<IntelligenceLadder> = available
+        .iter()
+        .filter_map(|entry| {
+            ladders_by_agent
+                .iter()
+                .find(|(agent, _)| *agent == entry.coding_agent)
+                .map(|(_, ladder)| ladder.clone())
+        })
+        .collect();
+    if selected_ladders.len() == available.len() {
+        assign_panel_rungs(
+            &mut available,
+            &selected_ladders,
+            tier,
+            author_family.as_deref(),
+            &is_unrunnable,
+        );
     }
 
     ReviewRoster {
@@ -486,6 +717,7 @@ mod tests {
             ReviewTier::Light,
             Some(CodingAgent::ClaudeCode),
             None,
+            None,
         );
         assert_eq!(
             light.iter().map(|e| e.coding_agent).collect::<Vec<_>>(),
@@ -495,6 +727,7 @@ mod tests {
             all.clone(),
             ReviewTier::Light,
             Some(CodingAgent::ClaudeCode),
+            None,
             Some(CodingAgent::Pi),
         );
         assert_eq!(
@@ -511,6 +744,7 @@ mod tests {
             ReviewTier::Standard,
             Some(CodingAgent::ClaudeCode),
             None,
+            None,
         );
         assert_eq!(
             standard.iter().map(|e| e.coding_agent).collect::<Vec<_>>(),
@@ -523,6 +757,7 @@ mod tests {
             ReviewTier::Deep,
             Some(CodingAgent::ClaudeCode),
             None,
+            None,
         );
         assert_eq!(deep.len(), 3);
 
@@ -532,6 +767,7 @@ mod tests {
             pair,
             ReviewTier::Standard,
             Some(CodingAgent::ClaudeCode),
+            None,
             None,
         );
         assert_eq!(
@@ -544,9 +780,38 @@ mod tests {
 
         // Single-family host still returns its sole family.
         let solo = vec![entry(CodingAgent::ClaudeCode)];
-        let solo_light =
-            select_families_for_tier(solo, ReviewTier::Light, Some(CodingAgent::ClaudeCode), None);
+        let solo_light = select_families_for_tier(
+            solo,
+            ReviewTier::Light,
+            Some(CodingAgent::ClaudeCode),
+            None,
+            None,
+        );
         assert_eq!(solo_light.len(), 1);
+
+        // Light prefers a cross-model-family reviewer when Pi authored with Anthropic.
+        let mut model_entries = vec![
+            entry(CodingAgent::ClaudeCode),
+            entry(CodingAgent::Codex),
+            entry(CodingAgent::Pi),
+        ];
+        model_entries[0].model = "claude-opus-5-5".to_string();
+        model_entries[1].model = "gpt-6.2-sol".to_string();
+        model_entries[2].model = "gemini-4-neon".to_string();
+        let light_pi_anthropic = select_families_for_tier(
+            model_entries,
+            ReviewTier::Light,
+            Some(CodingAgent::Pi),
+            Some("anthropic"),
+            None,
+        );
+        assert_eq!(
+            light_pi_anthropic
+                .iter()
+                .map(|e| e.coding_agent)
+                .collect::<Vec<_>>(),
+            vec![CodingAgent::Codex]
+        );
     }
 
     #[test]
@@ -574,5 +839,231 @@ mod tests {
         assert!(ReviewTier::Light < ReviewTier::Standard);
         assert!(ReviewTier::Standard < ReviewTier::Deep);
         assert_eq!(ReviewTier::Deep.max(ReviewTier::Light), ReviewTier::Deep);
+    }
+
+    #[test]
+    fn model_family_groups_vendor_models_and_strips_context_and_version_pins() {
+        assert_eq!(model_family("claude-opus-5-5"), "anthropic");
+        assert_eq!(model_family("claude-opus-5-5[1m]"), "anthropic");
+        assert_eq!(model_family("claude-opus-4-5@20251101"), "anthropic");
+        assert_eq!(model_family("opus"), "anthropic");
+        assert_eq!(model_family("opus[1m]"), "anthropic");
+        assert_eq!(model_family("sonnet"), "anthropic");
+        assert_eq!(model_family("haiku"), "anthropic");
+        assert_eq!(model_family("gpt-6.2-sol"), "openai");
+        assert_eq!(model_family("gemini-4-neon"), "google");
+        assert_eq!(model_family("grok-4.6"), "xai");
+        assert_eq!(model_family("z-ai/glm-5.2"), "z-ai");
+        assert_eq!(model_family("nemotron-3-ultra-free"), "nemotron");
+    }
+
+    #[test]
+    fn multi_provider_pi_deduplicates_against_claude_and_codex_on_deep_panel() {
+        let claude = make_ladder(
+            CodingAgent::ClaudeCode,
+            &[
+                ("claude-opus-5-5", "medium", true, true),
+                ("claude-opus-5-5", "high", true, false),
+            ],
+        );
+        let codex = make_ladder(
+            CodingAgent::Codex,
+            &[
+                ("gpt-6.2-sol", "medium", true, true),
+                ("gpt-6.2-sol", "high", true, false),
+                ("gpt-6.2-sol", "xhigh", true, false),
+            ],
+        );
+        let pi = make_ladder(
+            CodingAgent::Pi,
+            &[
+                ("claude-opus-5-5", "medium", true, false),
+                ("gpt-6.2-sol", "medium", true, false),
+                ("gpt-6.2-sol", "high", true, false),
+                ("claude-opus-5-5", "high", true, false),
+                ("gemini-4-neon", "medium", true, true),
+                ("gemini-4-neon", "high", true, false),
+            ],
+        );
+        let entry = |agent: CodingAgent| ReviewFamilyEntry {
+            coding_agent: agent,
+            agent_id: agent.as_str().to_string(),
+            display_name: agent.display_name().to_string(),
+            thread_title: format!("Review ({})", agent.display_name()),
+            model: String::new(),
+            effort: String::new(),
+        };
+        let mut entries = vec![
+            entry(CodingAgent::ClaudeCode),
+            entry(CodingAgent::Codex),
+            entry(CodingAgent::Pi),
+        ];
+        assign_panel_rungs(
+            &mut entries,
+            &[claude, codex, pi],
+            ReviewTier::Deep,
+            Some("google"),
+            &|_, _| false,
+        );
+
+        assert_eq!(entries[0].model, "claude-opus-5-5");
+        assert_eq!(entries[0].effort, "high");
+        assert_eq!(entries[1].model, "gpt-6.2-sol");
+        assert_eq!(entries[1].effort, "xhigh");
+        // Pi skips claude-opus-5-5=high (band 26) and gpt-6.2-sol=high (band 25)
+        // because Anthropic and OpenAI are already claimed by Claude Code and Codex.
+        assert_eq!(entries[2].model, "gemini-4-neon");
+        assert_eq!(entries[2].effort, "medium");
+    }
+
+    #[test]
+    fn multi_provider_pi_avoids_author_and_peer_families_even_when_preferred_first() {
+        let codex = make_ladder(
+            CodingAgent::Codex,
+            &[
+                ("gpt-6.2-sol", "medium", true, true),
+                ("gpt-6.2-sol", "high", true, false),
+            ],
+        );
+        let pi = make_ladder(
+            CodingAgent::Pi,
+            &[
+                ("claude-opus-5-5", "medium", true, false),
+                ("gpt-6.2-sol", "medium", true, false),
+                ("gpt-6.2-sol", "high", true, false),
+                ("claude-opus-5-5", "high", true, false),
+                ("gemini-4-neon", "medium", true, true),
+            ],
+        );
+        let entry = |agent: CodingAgent| ReviewFamilyEntry {
+            coding_agent: agent,
+            agent_id: agent.as_str().to_string(),
+            display_name: agent.display_name().to_string(),
+            thread_title: format!("Review ({})", agent.display_name()),
+            model: String::new(),
+            effort: String::new(),
+        };
+        // Pi sits first in panel order (e.g. preferred_family = Some(Pi)),
+        // while the author was ClaudeCode.
+        let mut entries = vec![entry(CodingAgent::Pi), entry(CodingAgent::Codex)];
+        assign_panel_rungs(
+            &mut entries,
+            &[pi, codex],
+            ReviewTier::Standard,
+            Some("anthropic"),
+            &|_, _| false,
+        );
+
+        assert_eq!(entries[0].coding_agent, CodingAgent::Pi);
+        assert_eq!(entries[0].model, "gemini-4-neon");
+        assert_eq!(entries[0].effort, "medium");
+        assert_eq!(entries[1].coding_agent, CodingAgent::Codex);
+        assert_eq!(entries[1].model, "gpt-6.2-sol");
+        assert_eq!(entries[1].effort, "high");
+    }
+
+    #[test]
+    fn light_tier_pi_avoids_author_model_family_when_other_family_exists() {
+        let pi = make_ladder(
+            CodingAgent::Pi,
+            &[
+                ("claude-opus-5-5", "medium", true, true),
+                ("gpt-6.2-sol", "medium", true, false),
+                ("gemini-4-neon", "medium", true, false),
+            ],
+        );
+        let mut entries = vec![ReviewFamilyEntry {
+            coding_agent: CodingAgent::Pi,
+            agent_id: "pi".to_string(),
+            display_name: "Pi".to_string(),
+            thread_title: "Review (Pi)".to_string(),
+            model: String::new(),
+            effort: String::new(),
+        }];
+        assign_panel_rungs(
+            &mut entries,
+            &[pi],
+            ReviewTier::Light,
+            Some("anthropic"),
+            &|_, _| false,
+        );
+
+        assert_eq!(entries[0].model, "gpt-6.2-sol");
+        assert_eq!(entries[0].effort, "medium");
+    }
+
+    #[test]
+    fn panel_falls_back_gracefully_when_ladders_only_share_one_family() {
+        let claude = make_ladder(
+            CodingAgent::ClaudeCode,
+            &[("claude-opus-5-5", "high", true, true)],
+        );
+        let pi_same_family = make_ladder(
+            CodingAgent::Pi,
+            &[
+                ("claude-sonnet-5-5", "xhigh", true, false),
+                ("claude-opus-5-5", "high", true, true),
+            ],
+        );
+        let entry = |agent: CodingAgent| ReviewFamilyEntry {
+            coding_agent: agent,
+            agent_id: agent.as_str().to_string(),
+            display_name: agent.display_name().to_string(),
+            thread_title: format!("Review ({})", agent.display_name()),
+            model: String::new(),
+            effort: String::new(),
+        };
+        let mut entries = vec![entry(CodingAgent::ClaudeCode), entry(CodingAgent::Pi)];
+        assign_panel_rungs(
+            &mut entries,
+            &[claude, pi_same_family],
+            ReviewTier::Deep,
+            None,
+            &|_, _| false,
+        );
+
+        assert_eq!(entries[0].model, "claude-opus-5-5");
+        // No other vendor is available, so Pi falls back to avoiding the exact
+        // duplicate model when a band-capable alternative exists.
+        assert_eq!(entries[1].model, "claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn diversity_never_downgrades_below_tier_capability_floor() {
+        let claude = make_ladder(
+            CodingAgent::ClaudeCode,
+            &[("claude-opus-5-5", "high", true, true)],
+        );
+        let codex = make_ladder(CodingAgent::Codex, &[("gpt-6.2-sol", "xhigh", true, true)]);
+        let pi = make_ladder(
+            CodingAgent::Pi,
+            &[
+                ("gemini-3.8-flash", "medium", true, false),
+                ("claude-opus-5-5", "high", true, true),
+            ],
+        );
+        let entry = |agent: CodingAgent| ReviewFamilyEntry {
+            coding_agent: agent,
+            agent_id: agent.as_str().to_string(),
+            display_name: agent.display_name().to_string(),
+            thread_title: format!("Review ({})", agent.display_name()),
+            model: String::new(),
+            effort: String::new(),
+        };
+        let mut entries = vec![
+            entry(CodingAgent::ClaudeCode),
+            entry(CodingAgent::Codex),
+            entry(CodingAgent::Pi),
+        ];
+        assign_panel_rungs(
+            &mut entries,
+            &[claude, codex, pi],
+            ReviewTier::Deep,
+            Some("anthropic"),
+            &|_, _| false,
+        );
+
+        assert_eq!(entries[2].model, "claude-opus-5-5");
+        assert_eq!(entries[2].effort, "high");
     }
 }

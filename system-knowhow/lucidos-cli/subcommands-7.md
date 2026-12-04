@@ -19,12 +19,11 @@ the same events: `ThreadReadRequested` for `yes`, `ThreadReadNotRequested` for
 `no` (ADR 0409, ADR 0417). It takes the thread from `$LUCIDOS_THREAD_ID` and
 has no thread flag, so it can only decide for your own reply.
 
-Say `yes` when you end with a pure answer and no change to apply: an
-investigation, a review, or a researched answer. With no ready change or parent
-acting on your report, put proposed fixes, recommendations, or offers on a
-question card instead of `yes`. Say it too when they said they would read it
-later. Once your turn ends, the thread waits under **Review** until they have
-seen your final reply.
+Say `yes` only for info to learn or act on outside this thread (no continuation
+here), or when they said they would read it later. With no ready change or
+parent acting on your report, put in-thread next steps or recommendations on a
+question card instead. Once your turn ends, the thread waits under **Review**
+until they have seen your final reply.
 
 Say `no` for a plain "done", and when you propose a change, since a ready change
 already lists the thread under Review. Say `no` too for a progress report while

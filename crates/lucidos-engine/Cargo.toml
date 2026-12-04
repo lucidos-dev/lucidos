@@ -65,7 +65,7 @@ git2 = { version = "0.20", features = ["vendored-openssl"] }
 # `native-tls` adds nothing to the tree, since `default-tls` is already on
 # through other crates. It unlocks `ClientBuilder::use_native_tls`, which the
 # embedding-model downloader calls to trust the system CA store as hf-hub did.
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
 axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
 # Outbound WebSocket client, for the voice talker. axum's `ws` feature serves a
 # socket; nothing here dialled one until voice needed to. Already in the tree

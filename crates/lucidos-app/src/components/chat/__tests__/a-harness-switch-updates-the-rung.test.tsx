@@ -113,6 +113,7 @@ vi.mock('../../../api/client', async (importOriginal) => ({
 }));
 
 const { RungControl } = await import('../RungControl');
+const { _resetRungCacheForTesting } = await import('../useRungState');
 const { controlMenuParts } = await import('../controlMenuParts');
 
 beforeAll(() => controlMenuParts.preload());
@@ -124,6 +125,8 @@ async function settle(): Promise<void> {
 }
 
 beforeEach(() => {
+  _resetRungCacheForTesting();
+  fetchMock.mockReset();
   fetchMock.mockImplementation((_threadId?: string, _repoId?: string, agent?: CodingAgent) =>
     Promise.resolve(responses[agent ?? 'claude-code']));
   vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
@@ -139,6 +142,116 @@ afterEach(() => {
 });
 
 describe('switching harness in a draft updates the rung', () => {
+  it('shows the target agent rung immediately on the first switch without flashing pending', async () => {
+    render(<RungControl composeThreadId="d-first" codingAgent="claude-code" />, host);
+    await settle();
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+
+    let resolveFresh: ((value: CodingAgentCommandsResponse) => void) | undefined;
+    fetchMock.mockImplementationOnce(() => new Promise((r) => { resolveFresh = r; }));
+
+    render(<RungControl composeThreadId="d-first" codingAgent="codex" />, host);
+
+    const pill = host.querySelector('.rung-pill')!;
+    expect(pill.hasAttribute('data-pending')).toBe(false);
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('GPT-6 Codex');
+    expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('Model and effort');
+
+    await settle();
+    expect(pill.hasAttribute('data-pending')).toBe(false);
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('GPT-6 Codex');
+    expect(resolveFresh).toBeTypeOf('function');
+
+    resolveFresh!(responses.codex);
+    await settle();
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('GPT-6 Codex');
+  });
+
+  it('holds the previous face instead of flashing Model and effort when switching before prefetch resolves', async () => {
+    let resolvePi!: (value: CodingAgentCommandsResponse) => void;
+    const piPromise = new Promise<CodingAgentCommandsResponse>((r) => { resolvePi = r; });
+    fetchMock.mockImplementation((_threadId?: string, _repoId?: string, agent?: CodingAgent) => {
+      if (agent === 'pi') return piPromise;
+      return Promise.resolve(responses[agent ?? 'claude-code']);
+    });
+
+    render(<RungControl composeThreadId="d-fast-click" codingAgent="claude-code" />, host);
+    await settle();
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+
+    const piCallsBeforeSwitch = fetchMock.mock.calls.filter(([, , a]) => a === 'pi').length;
+    expect(piCallsBeforeSwitch).toBe(1);
+
+    render(<RungControl composeThreadId="d-fast-click" codingAgent="pi" />, host);
+
+    const pill = host.querySelector('.rung-pill')!;
+    expect(pill.hasAttribute('data-pending')).toBe(false);
+    expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('Model and effort');
+    expect(host.querySelectorAll('.rung-sizer').length).toBeGreaterThan(0);
+
+    await settle();
+    expect(pill.hasAttribute('data-pending')).toBe(false);
+    expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('Model and effort');
+    expect(fetchMock.mock.calls.filter(([, , a]) => a === 'pi')).toHaveLength(1);
+
+    resolvePi(responses.pi);
+    await settle();
+    expect(pill.hasAttribute('data-pending')).toBe(false);
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Gemini 4 Neon');
+  });
+
+  it('does not carry one active thread face onto another uncached active thread', async () => {
+    let resolveThreadB!: (value: CodingAgentCommandsResponse) => void;
+    const threadBPromise = new Promise<CodingAgentCommandsResponse>((r) => { resolveThreadB = r; });
+    fetchMock.mockImplementation((threadId?: string) => {
+      if (threadId === 't-b') return threadBPromise;
+      return Promise.resolve({
+        ...responses['claude-code'],
+        current_model: 'claude-opus-5-6',
+        current_reasoning_effort: 'high',
+        has_active_session: true,
+      } as unknown as CodingAgentCommandsResponse);
+    });
+
+    render(<RungControl threadId="t-a" codingAgent="claude-code" />, host);
+    await settle();
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+
+    render(<RungControl threadId="t-b" codingAgent="codex" />, host);
+
+    const pill = host.querySelector('.rung-pill')!;
+    expect(pill.hasAttribute('data-pending')).toBe(true);
+    expect(host.querySelector('.rung-trigger')?.textContent).not.toContain('Opus 5.6');
+
+    resolveThreadB({
+      ...responses.codex,
+      current_model: 'gpt-6-codex',
+      current_reasoning_effort: 'high',
+      has_active_session: true,
+    } as unknown as CodingAgentCommandsResponse);
+    await settle();
+    expect(pill.hasAttribute('data-pending')).toBe(false);
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('GPT-6 Codex');
+  });
+
+  it('keeps the rung face without pending flicker when switching compose repo', async () => {
+    patchComposeSelection('d-repo', { scope: { kind: 'external', repoId: 'repo-a' } });
+    render(<RungControl composeThreadId="d-repo" codingAgent="claude-code" />, host);
+    await settle();
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+
+    fetchMock.mockClear();
+    patchComposeSelection('d-repo', { scope: { kind: 'external', repoId: 'repo-b' } });
+    render(<RungControl composeThreadId="d-repo" codingAgent="claude-code" />, host);
+
+    const pill = host.querySelector('.rung-pill')!;
+    expect(pill.hasAttribute('data-pending')).toBe(false);
+    expect(host.querySelector('.rung-trigger')?.textContent).toContain('Opus 5.6');
+
+    await settle();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('clears a stale model override from another harness so the active harness shows its own default rung', async () => {
     patchComposeSelection('d1', {
       codingAgent: 'claude-code',
@@ -218,5 +331,33 @@ describe('switching harness in a draft updates the rung', () => {
 
     expect(getComposeSelectionOverride('d4').ccModel).toBe('claude-sonnet-6');
     expect(getComposeSelectionOverride('d4').ccReasoningEffort).toBe('high');
+  });
+
+  it('retries a failed compose prefetch on the next compose mount', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let piAttempts = 0;
+    fetchMock.mockImplementation((_threadId?: string, _repoId?: string, agent?: CodingAgent) => {
+      if (agent === 'pi') {
+        piAttempts += 1;
+        if (piAttempts === 1) return Promise.reject(new Error('transient error'));
+      }
+      return Promise.resolve(responses[agent ?? 'claude-code']);
+    });
+
+    try {
+      render(<RungControl composeThreadId="d-retry-1" codingAgent="claude-code" />, host);
+      await settle();
+      expect(piAttempts).toBe(1);
+
+      render(null, host);
+      render(<RungControl composeThreadId="d-retry-2" codingAgent="claude-code" />, host);
+      await settle();
+      expect(piAttempts).toBe(2);
+
+      render(<RungControl composeThreadId="d-retry-2" codingAgent="pi" />, host);
+      expect(host.querySelector('.rung-trigger')?.textContent).toContain('Gemini 4 Neon');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

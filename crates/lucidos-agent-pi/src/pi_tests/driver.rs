@@ -64,6 +64,7 @@ fn stub(script: &str) -> Stub {
         recorder: CallRecorder {
             calls,
             reasoning_effort: Some(effort().to_string()),
+            last_provider: None,
         },
     };
     tokio::spawn(driver_task(
@@ -87,11 +88,13 @@ fn stub(script: &str) -> Stub {
 impl Stub {
     /// Report one model call, as the route does when an answer ends.
     fn route_reports(&self, input_tokens: u32, cache_read_tokens: u32, output_tokens: u32) {
-        self.keys
+        let capture = self
+            .keys
             .admit(self.key.value())
             .expect("the key is live")
             .report(RouteCall {
                 model: "gemini-4-neon".to_string(),
+                provider: crate::llm::ProviderKind::Vertex.into(),
                 usage: crate::llm::api_usage::ApiUsage {
                     input_tokens,
                     output_tokens,
@@ -99,8 +102,8 @@ impl Stub {
                     ..Default::default()
                 },
                 duration_ms: 5,
-            })
-            .expect("the driver holds the calls");
+            });
+        assert!(capture.is_none(), "the driver holds the calls");
     }
 
     fn send(&self, text: &str) -> uuid::Uuid {
@@ -281,8 +284,10 @@ async fn a_turn_records_what_the_route_saw_and_nothing_pi_says_it_used() {
     pi.send("do the work");
 
     let mut usage = Vec::new();
+    let mut billing = None;
     loop {
         match pi.next().await {
+            AgentEvent::BillingObserved { attribution } => billing = Some(attribution),
             AgentEvent::Usage {
                 model,
                 input_tokens,
@@ -294,6 +299,10 @@ async fn a_turn_records_what_the_route_saw_and_nothing_pi_says_it_used() {
                 ..
             } => {
                 assert_eq!(model.as_deref(), Some("gemini-4-neon"));
+                assert_eq!(
+                    billing.as_ref().map(|value| value.provider_id()),
+                    Some("vertex")
+                );
                 assert_eq!(duration_ms, Some(5));
                 assert_eq!(reasoning_effort.as_deref(), Some(effort()));
                 assert!(api_call_id.is_some());

@@ -90,7 +90,10 @@ impl Endpoint {
         requested: &str,
     ) -> Result<(CallAuth<'_>, String), Box<dyn std::error::Error + Send + Sync>> {
         match self {
-            Self::Direct(auth) => Ok((CallAuth::Direct(auth), requested.to_string())),
+            Self::Direct(auth) => {
+                crate::llm::call_trace::billed_to(auth.billing_provider());
+                Ok((CallAuth::Direct(auth), requested.to_string()))
+            }
             Self::ClaudeGateway { access, served, .. } => {
                 let policy = access.managed_settings().await?;
                 let (model, bearer) = served

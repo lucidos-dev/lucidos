@@ -3872,10 +3872,11 @@ async fn only_the_entry_flag_reaches_the_unverified_client() {
     let from_builtin = dispatch_resolved(
         &engine,
         "openai",
-        ResolvedProxy::Builtin {
+        ResolvedProxy::Builtin(crate::api::proxy_builtin::ResolvedBuiltin {
+            provider: crate::engine::thread_events::billing_provider::BillingProvider::Openai,
             base_url: refused.clone(),
             layers: Vec::new(),
-        },
+        }),
         Method::GET,
         "v1/items".into(),
         None,

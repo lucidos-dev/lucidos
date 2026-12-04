@@ -58,6 +58,10 @@ impl CodingAgentDriver for CodexDriver {
         "Codex"
     }
 
+    fn review_unavailable_reason(&self) -> Option<&'static str> {
+        Some(lucidos_engine::runtime::review_roster::CODEX_REVIEW_UNAVAILABLE)
+    }
+
     fn binary_name(&self) -> &str {
         "codex"
     }
@@ -154,8 +158,8 @@ impl CodingAgentDriver for CodexDriver {
         Some(crate::prompt::rules())
     }
 
-    fn needs_review_openai_api_key(&self) -> bool {
-        true
+    fn default_model_family(&self) -> Option<&'static str> {
+        Some("openai")
     }
 
     fn model_options(&self) -> Arc<[CcMenuOption]> {

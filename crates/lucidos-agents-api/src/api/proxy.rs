@@ -47,6 +47,7 @@ pub enum Transport {
 
 fn proxy_client_options() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .use_rustls_tls()
         .no_proxy()
         .pool_max_idle_per_host(5)
         .pool_idle_timeout(Duration::from_secs(30))
@@ -960,7 +961,15 @@ pub async fn forward_request(
         builder = builder.body(body);
     }
 
-    match builder.send().await {
+    let (client, request) = builder.build_split();
+    let (result, auth) = match request {
+        Ok(request) => {
+            let auth = super::proxy_cost::ForwardedAnthropicAuth::from_headers(request.headers());
+            (client.execute(request).await, auth)
+        }
+        Err(error) => (Err(error), None),
+    };
+    match result {
         Ok(resp) => {
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -990,6 +999,9 @@ pub async fn forward_request(
                 }
             }
             confine_proxied_response(response.headers_mut());
+            if let Some(auth) = auth {
+                response.extensions_mut().insert(auth);
+            }
             super::internal_faults::external(response)
         }
         Err(e) => {
@@ -1126,10 +1138,7 @@ fn resolve_redirect_location(current_url: &str, location: &str) -> Option<reqwes
 
 pub(crate) enum ResolvedProxy {
     Config(ProxyConfig),
-    Builtin {
-        base_url: String,
-        layers: Vec<Arc<dyn crate::proxy_auth_layer::AuthLayer>>,
-    },
+    Builtin(crate::api::proxy_builtin::ResolvedBuiltin),
 }
 
 pub(crate) async fn resolve_named_proxy(
@@ -1141,7 +1150,7 @@ pub(crate) async fn resolve_named_proxy(
         Ok(config) => Ok(ResolvedProxy::Config(config)),
         Err((StatusCode::NOT_FOUND, generic)) => {
             match crate::api::proxy_builtin::resolve_builtin_provider(engine, name).await? {
-                Some((base_url, layers)) => Ok(ResolvedProxy::Builtin { base_url, layers }),
+                Some(builtin) => Ok(ResolvedProxy::Builtin(builtin)),
                 None => Err((StatusCode::NOT_FOUND, generic)),
             }
         }
@@ -1165,7 +1174,7 @@ pub(crate) async fn dispatch_resolved(
     use crate::api::proxy_speech::{ask_for_usage, finish};
     let base_url = match &resolved {
         ResolvedProxy::Config(config) => config.base_url.as_str(),
-        ResolvedProxy::Builtin { base_url, .. } => base_url.as_str(),
+        ResolvedProxy::Builtin(builtin) => builtin.base_url.as_str(),
     };
     let (body, speech) = ask_for_usage(base_url, &path, body)?;
     let response = match resolved {
@@ -1187,11 +1196,13 @@ pub(crate) async fn dispatch_resolved(
             .await?;
             record_model_call(engine, owner.clone(), upstream, &path, &body, response).await
         }
-        ResolvedProxy::Builtin { base_url, layers } => {
+        ResolvedProxy::Builtin(builtin) => {
             let ctx = ScopeContext::from_engine(engine);
-            let scoped = ScopedPipeline::bind(&ctx, name, base_url, layers, false).await?;
+            let scoped =
+                ScopedPipeline::bind(&ctx, name, builtin.base_url, builtin.layers, false).await?;
             let timeout = crate::api::proxy_timeout::resolve(ctx.pool, None).await?;
-            prepare_request(&Upstream::Builtin { name }, &mut headers);
+            let upstream = Upstream::Builtin(builtin.provider);
+            prepare_request(&upstream, &mut headers);
             let response = dispatch_scoped(
                 name,
                 &scoped,
@@ -1203,15 +1214,7 @@ pub(crate) async fn dispatch_resolved(
                 body.clone(),
             )
             .await?;
-            record_model_call(
-                engine,
-                owner.clone(),
-                Upstream::Builtin { name },
-                &path,
-                &body,
-                response,
-            )
-            .await
+            record_model_call(engine, owner.clone(), upstream, &path, &body, response).await
         }
     };
     Ok(finish(engine, owner, speech, &body, response).await)

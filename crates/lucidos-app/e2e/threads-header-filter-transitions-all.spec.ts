@@ -431,10 +431,20 @@ test.describe('Threads Filter fades', () => {
       shapes: Array.from(btn.querySelectorAll('.crossfade-glyph svg')).map(s => getComputedStyle(s).color),
     }));
 
+    const themed = await page.evaluate(() => {
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--header-fg)';
+      document.body.append(probe);
+      probe.style.opacity = 'var(--header-fg-muted-alpha)';
+      const fg = getComputedStyle(probe).color;
+      const alpha = getComputedStyle(probe).opacity;
+      probe.remove();
+      return { alpha, fg };
+    });
     const resting = await read();
-    expect(resting.wrapper).toBe('0.72');
+    expect(resting.wrapper).toBe(themed.alpha);
     expect(resting.shapes.length).toBeGreaterThan(1);
-    for (const c of resting.shapes) expect(c, 'a shape inside the stack is translucent').toBe('rgb(255, 255, 255)');
+    for (const c of resting.shapes) expect(c, 'a shape inside the stack is translucent').toBe(themed.fg);
 
     await button.click();
     await page.mouse.move(1, 700);

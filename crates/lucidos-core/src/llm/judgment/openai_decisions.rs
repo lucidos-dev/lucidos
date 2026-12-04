@@ -45,7 +45,10 @@ impl OpenAiDecisionsProvider {
         api_key: String,
         timeout: Duration,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let client = reqwest::Client::builder().timeout(timeout).build()?;
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(timeout)
+            .build()?;
         Ok(Self {
             url: decisions_url(),
             model: OPENAI_DECISIONS_MODEL.to_string(),
@@ -180,6 +183,7 @@ pub(crate) fn parse_response(
             .and_then(Value::as_str)
             .map(str::to_string),
         served_model: None,
+        provider: Some(crate::llm::billing_provider::BillingProvider::Openai),
         request_chars: 0,
     })
 }

@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
+use crate::llm::billing_provider::BillingProvider;
 use crate::llm::spend_cap::SpendCapPolicy;
 
 use crate::llm::call_trace::{self, CallFailure};
@@ -56,14 +57,6 @@ impl Reported<'_> {
             Self::Image { .. } | Self::Search(_) => None,
         }
     }
-
-    pub(crate) fn provider(&self) -> Option<&'static str> {
-        match self {
-            Self::Chat(response) => response.provider.map(|kind| kind.as_str()),
-            Self::Search(result) => result.provider.map(|provider| provider.id()),
-            Self::Judgment(_) | Self::Image { .. } => None,
-        }
-    }
 }
 
 pub struct CallCost<'a> {
@@ -76,7 +69,7 @@ pub struct CallCost<'a> {
     pub(crate) duration_ms: Option<u64>,
     pub(crate) ttft_ms: Option<u64>,
     pub(crate) request_id: Option<&'a str>,
-    pub(crate) provider: Option<crate::llm::ProviderKind>,
+    pub(crate) provider: Option<BillingProvider>,
 }
 
 /// INVARIANT: How a metered chat call failed, as facts. Never the error message: a
@@ -89,7 +82,7 @@ pub struct CallFailed<'a> {
     pub failure: CallFailure,
     pub status_code: Option<u16>,
     pub request_id: Option<&'a str>,
-    pub provider: Option<crate::llm::ProviderKind>,
+    pub provider: Option<BillingProvider>,
 }
 
 #[async_trait]
@@ -228,7 +221,7 @@ pub async fn chat<P: LlmProvider + ?Sized>(
                 failure: trace.failure(timed_out),
                 status_code: trace.status,
                 request_id: trace.request_id.as_deref(),
-                provider: trace.provider,
+                provider: trace.observed_provider(None),
             })
             .await;
             return Err(error);
@@ -249,7 +242,7 @@ pub async fn chat<P: LlmProvider + ?Sized>(
             .first_delta
             .map(|first| first.saturating_duration_since(started).as_millis() as u64),
         request_id: trace.request_id.as_deref(),
-        provider: trace.provider,
+        provider: trace.observed_provider(response.provider.map(Into::into)),
     })
     .await;
     Ok(response)
@@ -281,7 +274,7 @@ pub async fn prefill<P: LlmProvider + ?Sized>(
                 failure: trace.failure(error.is::<tokio::time::error::Elapsed>()),
                 status_code: trace.status,
                 request_id: trace.request_id.as_deref(),
-                provider: trace.provider,
+                provider: trace.observed_provider(None),
             })
             .await;
             return Err(error);
@@ -299,7 +292,7 @@ pub async fn prefill<P: LlmProvider + ?Sized>(
         duration_ms: Some(started.elapsed().as_millis() as u64),
         ttft_ms: None,
         request_id: trace.request_id.as_deref(),
-        provider: trace.provider,
+        provider: trace.observed_provider(response.provider.map(Into::into)),
     })
     .await;
     Ok(response)
@@ -323,7 +316,7 @@ pub async fn judge<J: JudgmentProvider + ?Sized>(
         duration_ms: Some(elapsed_ms(started)),
         ttft_ms: None,
         request_id: trace.request_id.as_deref(),
-        provider: trace.provider,
+        provider: trace.observed_provider(judgment.provider),
     })
     .await;
     Ok(judgment)
@@ -355,7 +348,7 @@ pub async fn generate<I: ImageProvider + ?Sized>(
         duration_ms: Some(elapsed_ms(started)),
         ttft_ms: None,
         request_id: trace.request_id.as_deref(),
-        provider: trace.provider,
+        provider: trace.observed_provider(None),
     })
     .await;
     Ok(result)
@@ -379,7 +372,7 @@ pub async fn search(
         duration_ms: Some(elapsed_ms(started)),
         ttft_ms: None,
         request_id: trace.request_id.as_deref(),
-        provider: None,
+        provider: result.provider,
     })
     .await;
     Ok(result.text)

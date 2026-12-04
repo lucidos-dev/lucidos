@@ -339,6 +339,44 @@ async fn an_ask_waiting_for_admission_rechecks_the_id_once_admitted() {
     teardown_test_db(&db).await;
 }
 
+#[tokio::test]
+async fn finishing_a_routed_side_question_never_duplicates_its_captures() {
+    use crate::runtime::agent_runtime::SessionCopyCost;
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _rx) = EventBus::new(pool.clone());
+    let thread = Uuid::new_v4();
+    let result = finish_driver_side_question(
+        &bus,
+        thread,
+        "unused-aggregate-model",
+        "question",
+        &crate::core::coding_agent::CodingAgent::Pi.agent_id(),
+        SessionCopyReply {
+            answer: Err("test failure".into()),
+            model: None,
+            cost: SessionCopyCost::CapturedByRoute,
+        },
+    )
+    .await;
+    assert_eq!(
+        result,
+        Err(SideQuestionFailure::Failed("test failure".into()))
+    );
+
+    let captures: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE thread_id = $1 AND event_type = 'ContextCaptured'",
+    )
+    .bind(thread)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(captures, 0);
+
+    pool.close().await;
+    teardown_test_db(&db).await;
+}
+
 #[test]
 fn a_pi_thread_asks_pi_and_an_unknown_backend_is_refused() {
     let registry = crate::runtime::AgentRegistry::test_builtin();

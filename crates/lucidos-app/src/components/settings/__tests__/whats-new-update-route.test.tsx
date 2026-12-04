@@ -17,6 +17,7 @@ vi.mock('../../../utils/platform', async (importOriginal) => ({
 vi.mock('../../../utils/tauri', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../utils/tauri')>()),
   setTitlebarColor: vi.fn().mockResolvedValue(undefined),
+  windowReadyToShow: vi.fn(),
 }));
 vi.mock('../../../api/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../api/client')>()),

@@ -120,7 +120,9 @@ A `reconstructed: true` row was rebuilt by the startup backfill from events neve
 
 `served_model` is the model id the provider's reply named, verbatim: Gemini's `modelVersion`, or `model` from OpenAI, Anthropic and OpenRouter. `model` is the one Lucidos asked for. The two differ when another model answered: a provider routed the id elsewhere, or Lucidos sent a retired model's successor. A dated snapshot of the same id (`claude-haiku-4-5-20251001`) is not a reroute. Absent when the reply named no model, on a streamed proxy reply, and on every row written before the field existed.
 
-`provider` names the billing backend proved by the call's route or process (`vertex`, `anthropic`, `claude-gateway`, ...). Coding-agent calls and session-copy pings use `unknown` when their process supplied no proof. Native searches use their serving backend's endpoint and authentication; unproven endpoints omit the field. Older captures can also omit it. Scope a cost rollup with `condition: { provider: "claude-gateway" }`.
+`provider` names the billing backend proved by the call's route or process (`vertex`, `anthropic`, `claude-gateway`, ...). A direct Anthropic call with subscription authentication records `anthropic-subscription`, not `anthropic`. Live captures use `unknown` when evidence does not identify a backend. Reconstructed and older captures can omit the field.
+
+Typed replay and thread snapshots read unrecognized legacy provider IDs as `unknown`. Neither rewrites the stored row. Scope a cost rollup with `condition: { provider: "claude-gateway" }`.
 
 `telemetry_owned_by_cli: true` marks an auxiliary capture whose CLI process owns telemetry, such as a session-copy ping. The engine exporter excludes it without changing its producer or billing totals. Absent means false; coding-agent producers retain their own exclusion. Engine-owned prefill pings still export.
 
@@ -193,7 +195,7 @@ To fetch them on demand (as the step-detail modal does), call `GET /api/v1/event
 }
 ```
 
-One row per failed metered chat call, on any provider. `purpose` names which call it was, as on a `ContextCaptured`, and is absent for an agent turn. `attempts` counts every HTTP send across the call's retries and model fallback. `duration_ms` spans them too.
+One row per failed metered chat call, on any provider. `provider` follows `ContextCaptured`: new rows use `unknown` without route evidence, and older rows can omit it. `purpose` names which call it was and is absent for an agent turn. `attempts` counts every HTTP send across the call's retries and model fallback. `duration_ms` spans them too.
 
 `failure` says how it failed, from what the *call trace* saw. `http` is a non-success status, and `status_code` carries it. `connection` and `timeout` mean no response arrived, and `timeout` also covers a caller's own deadline running out. `stream` is a success status followed by a stream that broke. `other` is a failure with none of those facts, such as a credential error before anything was sent. `status_code` and `request_id` are absent when there is none.
 
@@ -210,6 +212,7 @@ Settings → Providers shows current holds and offers **Try now** after a cap ch
 
 A `ResponseFailed` can also carry `spend_cap: { provider, resets_at, message }`.
 Older events omit it. The frontend displays the provider message and distinguishes an unknown reset time.
+The notice uses a canonical provider ID or a fallback label: `Provider`, `Coding agent`, `Claude Code`, `Codex` or `Pi`.
 A coding-agent notice does not start an engine hold.
 `TreeBackfillProgressed.progress` adds `spend_cap_held_until` and `spend_cap_resets_at`, both optional, for Memory's waiting status.
 

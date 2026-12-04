@@ -61,9 +61,21 @@ export function getAttachedImages(threadId: string | null): AttachedImage[] {
   }));
 }
 
-export const attachedImagesForCurrentThread = computed<AttachedImage[]>(() =>
-  getAttachedImages(focusedThreadId.value),
-);
+let lastAttachedImages: AttachedImage[] = EMPTY;
+
+export const attachedImagesForCurrentThread = computed<AttachedImage[]>(() => {
+  const next = getAttachedImages(focusedThreadId.value);
+  if (
+    next.length === lastAttachedImages.length
+    && next.every((img, i) =>
+      img.hash === lastAttachedImages[i].hash && img.previewUrl === lastAttachedImages[i].previewUrl,
+    )
+  ) {
+    return lastAttachedImages;
+  }
+  lastAttachedImages = next;
+  return next;
+});
 
 export function addAttachedImageHash(threadId: string, hash: string): boolean {
   const current = getDraft(threadId).image_hashes;
@@ -81,4 +93,5 @@ export function _resetSessionBlobUrlsForTesting(): void {
   for (const url of sessionBlobUrls.values()) safeRevokeObjectUrl(url);
   sessionBlobUrls.clear();
   sentSessionHashes.clear();
+  lastAttachedImages = EMPTY;
 }

@@ -452,8 +452,8 @@ pub(in crate::engine::agent_session) impl LucidosEngine {
                             thread_id,
                             event: crate::engine::thread_events::ThreadEvent::ResponseFailed {
                                 error: error.clone(),
-                                spend_cap: crate::llm::spend_cap::SpendCapNotice::from_agent_text(
-                                    "Coding agent",
+                                spend_cap: crate::llm::spend_cap::SpendCapNotice::from_text(
+                                    crate::llm::spend_cap::SpendCapFallback::CodingAgent,
                                     error,
                                 ),
                                 agent_exit: Some(*agent_exit),

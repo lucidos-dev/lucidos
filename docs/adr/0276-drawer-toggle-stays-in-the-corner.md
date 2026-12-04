@@ -22,6 +22,12 @@ nothing would move (`docs/plans/2026-08-09-drawer-toggle-travels-with-the-header
 
 ## Decision
 
+*Superseded in part 2026-12-04, for the desktop toggle position and row order
+(ADR 0860). Grouping and Filter now lead the desktop row, and Search ends it.
+The toggle sits at the drawer's trailing edge while open and rests at
+`--header-lead-inset` when closed. The glyph, Filter funnel, pressed highlight
+and fade rules below still hold.*
+
 The toggle rests in the header's leading corner in both drawer states: at
 `--header-lead-inset`, which is 0.5rem on the web build and clears the traffic
 lights on the packaged one. The drawer row keeps that end free for it and clips

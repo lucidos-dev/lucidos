@@ -38,6 +38,7 @@ fn retry_allowed(method: &str, outcome: AttemptOutcome) -> bool {
 /// a hung server without depending on the full tool surface.
 pub(crate) fn build_http_tool_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .use_rustls_tls()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()

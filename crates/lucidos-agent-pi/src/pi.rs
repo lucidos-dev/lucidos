@@ -31,6 +31,7 @@ use super::spawn_env::{
 use super::spawn_env::{format_exit_status, EXIT_AFTER_STDOUT_EOF_GRACE, GROUP_TEARDOWN_GRACE};
 use crate::engine::event_bus::EventBus;
 use crate::engine::start_failure::AgentStartFailure;
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::llm::model_registry::{ModelRegistry, ProviderKind};
 use crate::llm::LlmProvider;
 use crate::managed;
@@ -146,15 +147,14 @@ impl AgentRuntime for PiRuntime {
         } else {
             (None, args.sandbox.clone())
         };
+        let (key, calls) = self.keys.mint(args.thread_id);
         let Launched {
             child,
             secrets,
-            key,
-            calls,
             profile,
             nonce,
         } = launch(
-            &self.keys,
+            &key,
             Launch {
                 args: &args,
                 sandbox: &sandbox,
@@ -186,6 +186,7 @@ impl AgentRuntime for PiRuntime {
         let recorder = CallRecorder {
             calls,
             reasoning_effort: args.reasoning_effort.map(str::to_string),
+            last_provider: None,
         };
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -236,16 +237,13 @@ pub(super) struct Launch<'a> {
 pub(super) struct Launched {
     pub child: Child,
     pub secrets: Vec<String>,
-    pub key: PiSessionKey,
-    /// The model calls made with `key`, as the route reports them.
-    pub calls: RouteCalls,
     pub profile: PiProfile,
     pub nonce: String,
 }
 
-/// Write the profile and start pi on it, with a session key of its own.
+/// Write the profile and start pi on it with the supplied key.
 pub(super) fn launch(
-    keys: &PiSessionKeys,
+    key: &PiSessionKey,
     launch: Launch<'_>,
 ) -> Result<Launched, Box<dyn std::error::Error + Send + Sync>> {
     let args = launch.args;
@@ -263,7 +261,6 @@ pub(super) fn launch(
         lucidos_local_token::client::engine_origin(crate::net_config::tls_scheme(), port),
         crate::net_config::API_V1_PREFIX,
     );
-    let (key, calls) = keys.mint(args.thread_id);
     let profile = write_profile(&ProfileInputs {
         managed_root: launch.managed_root,
         workspace: args.workspace_path,
@@ -345,8 +342,6 @@ pub(super) fn launch(
     Ok(Launched {
         child,
         secrets,
-        key,
-        calls,
         profile,
         nonce,
     })
@@ -364,6 +359,7 @@ pub(super) struct DriverChannels {
 pub(super) struct CallRecorder {
     pub calls: RouteCalls,
     pub reasoning_effort: Option<String>,
+    pub(super) last_provider: Option<BillingProvider>,
 }
 
 impl CallRecorder {
@@ -385,12 +381,18 @@ impl CallRecorder {
     }
 
     fn emit(
-        &self,
+        &mut self,
         calls: Vec<RouteCall>,
         mut api_call_id: Option<String>,
         events_tx: &mpsc::UnboundedSender<AgentEvent>,
     ) {
         for call in calls {
+            if self.last_provider != Some(call.provider) {
+                self.last_provider = Some(call.provider);
+                let _ = events_tx.send(AgentEvent::BillingObserved {
+                    attribution: crate::billing::routed(call.provider),
+                });
+            }
             let id = api_call_id
                 .take()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());

@@ -61,6 +61,7 @@ impl AnthropicProvider {
         model: String,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let streaming_client = reqwest::Client::builder()
+            .use_rustls_tls()
             .pool_idle_timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {

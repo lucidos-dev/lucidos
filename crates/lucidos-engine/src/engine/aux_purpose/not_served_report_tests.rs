@@ -129,13 +129,22 @@ async fn concurrent_failures_record_once() {
 fn the_query_reads_the_variant_it_emits() {
     let event = SystemEvent::ModelNotServedObserved {
         model: HAIKU.to_string(),
-        provider: "vertex".to_string(),
+        provider: ProviderKind::Vertex,
         purpose: ContextPurpose::CommandJudge,
         message: String::new(),
         moved_to: None,
     };
     assert_eq!(event.event_type(), NOT_SERVED_EVENT);
     assert!(event.is_persisted());
+    let payload = event.to_payload();
+    assert_eq!(payload["data"]["provider"], ProviderKind::Vertex.as_str());
+    assert!(matches!(
+        SystemEvent::from_stored(payload),
+        Ok(SystemEvent::ModelNotServedObserved {
+            provider: ProviderKind::Vertex,
+            ..
+        })
+    ));
 }
 
 #[test]

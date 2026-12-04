@@ -121,7 +121,7 @@ impl Fixture {
             ..
         } = &mut event
         {
-            *served_by = provider.map(|kind| kind.as_str().to_string());
+            *served_by = provider.map(Into::into);
             sections[0].content = Some(CONTENT_MARKER.into());
             *ttft_ms = Some(25);
             *request_id = Some("req_capture".into());
@@ -152,7 +152,7 @@ impl Fixture {
                     event: ThreadEvent::ModelCallFailed {
                         model: "claude-opus-5-5".into(),
                         purpose: ContextPurpose::Title,
-                        provider: provider.map(|kind| kind.as_str().to_string()),
+                        provider: provider.map(Into::into),
                         reasoning_effort: None,
                         duration_ms: 90,
                         attempts: 4,
@@ -268,7 +268,7 @@ async fn coding_agent_gateway_attribution_does_not_duplicate_cli_telemetry() {
             ..
         } = &mut event
         {
-            *provider = Some("claude-gateway".into());
+            *provider = Some(ProviderKind::ClaudeGateway.into());
             *captured_by = producer;
             *telemetry_owned_by_cli = cli_owned;
         }
@@ -299,7 +299,7 @@ async fn coding_agent_gateway_attribution_does_not_duplicate_cli_telemetry() {
         false,
     );
     if let ThreadEvent::ContextCaptured { provider, .. } = &mut prefill {
-        *provider = Some("claude-gateway".into());
+        *provider = Some(ProviderKind::ClaudeGateway.into());
     }
     f.bus
         .emit_or_log(
@@ -544,7 +544,7 @@ async fn a_capture_that_commits_late_is_still_sent() {
         false,
     );
     if let ThreadEvent::ContextCaptured { provider, .. } = &mut event {
-        *provider = Some(ProviderKind::ClaudeGateway.as_str().to_string());
+        *provider = Some(ProviderKind::ClaudeGateway.into());
     }
     let thread_id = Uuid::new_v4();
     let late_sequence: i64 = sqlx::query_scalar(
@@ -840,7 +840,7 @@ fn a_failed_gateway_call_wakes_the_exporter() {
         event: ThreadEvent::ModelCallFailed {
             model: "claude-opus-5-5".into(),
             purpose: ContextPurpose::Title,
-            provider: provider.map(|kind| kind.as_str().to_string()),
+            provider: provider.map(Into::into),
             reasoning_effort: None,
             duration_ms: 1,
             attempts: 1,

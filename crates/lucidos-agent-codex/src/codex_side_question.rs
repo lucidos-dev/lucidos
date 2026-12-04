@@ -1,10 +1,15 @@
+use crate::billing::{
+    codex_account, codex_endpoint_checked, CodexEndpointConfig, CodexModelProvider,
+    CodexProviderEndpoints, ACCOUNT_READ, BILLING_READ_TIMEOUT, MODEL_PROVIDER_LIST,
+};
 use crate::codex_app_server_parse::{parse_app_server_line, AppServerLine, AppServerTracker};
 use crate::engine::side_question_policy::{
     kept_reaching_for_tools, side_question_timeout_message, SIDE_QUESTION_INSTRUCTIONS,
     SIDE_QUESTION_MAX_TURNS, SIDE_QUESTION_TOOL_REFUSAL,
 };
+use crate::engine::thread_events::billing_provider::BillingAttribution;
 use crate::log_legacy;
-use crate::runtime::agent_runtime::{AgentEvent, SessionCopyReply, SpawnArgs};
+use crate::runtime::agent_runtime::{AgentEvent, SessionCopyCost, SessionCopyReply, SpawnArgs};
 use crate::runtime::spawn_env::{tear_down_cold_child, ColdProcessGroup};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -220,6 +225,7 @@ async fn ask_child(
     let mut resolved_model = model.map(str::to_owned);
     let mut usage = crate::engine::ApiUsage::default();
     let mut seen_usage = false;
+    let mut billing = BillingAttribution::default();
     let exchange = async {
         request(&mut input, 1, "initialize", json!({"clientInfo":{"name":"lucidos-side-question","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
         let mut thread = String::new();
@@ -228,12 +234,69 @@ async fn ask_child(
         let mut refused = false;
         let mut tool_completed = false;
         let mut turn_id = String::new();
+        let mut model_provider = None;
+        let mut endpoints = CodexEndpointConfig::Unknown;
+        let mut account = None;
+        let mut providers = None;
+        let mut billing_deadline: Option<tokio::time::Instant> = None;
         loop {
-            let line = lines
-                .next_line()
-                .await?
-                .ok_or("Codex exited before answering the side question")?;
+            if billing_deadline.is_some_and(|until| {
+                (account.is_some() && providers.is_some()) || tokio::time::Instant::now() >= until
+            }) {
+                billing_deadline = None;
+                if let Some((account, providers)) = account.take().zip(providers) {
+                    billing = codex_endpoint_checked(account, endpoints.is_default(providers));
+                }
+                tracker = AppServerTracker::new(Some(thread.clone()));
+                tracker.begin_turn(effort.map(str::to_owned));
+                turns += 1;
+                let text = format!("{SIDE_QUESTION_INSTRUCTIONS}\n\n{question}");
+                request(
+                    &mut input,
+                    3,
+                    "turn/start",
+                    super::codex_app_server::build_turn_start_params(
+                        &thread, &text, images, model, effort,
+                    ),
+                )
+                .await?;
+            }
+            let line = tokio::select! {
+                line = lines.next_line() => line?,
+                () = async {
+                    if let Some(until) = billing_deadline {
+                        tokio::time::sleep_until(until).await;
+                    }
+                }, if billing_deadline.is_some() => continue,
+            }
+            .ok_or("Codex exited before answering the side question")?;
             match parse_app_server_line(&line) {
+                AppServerLine::Response {
+                    id: 8,
+                    result,
+                    error,
+                } => {
+                    if billing_deadline.is_some() {
+                        account = Some(if error.is_none() {
+                            codex_account(model_provider, &result)
+                        } else {
+                            BillingAttribution::default()
+                        });
+                    }
+                }
+                AppServerLine::Response {
+                    id: 9,
+                    result,
+                    error,
+                } => {
+                    if billing_deadline.is_some() {
+                        providers = Some(if error.is_none() {
+                            CodexProviderEndpoints::read(&result)
+                        } else {
+                            CodexProviderEndpoints::Unavailable
+                        });
+                    }
+                }
                 AppServerLine::Response {
                     id: 4,
                     error: Some(error),
@@ -258,6 +321,7 @@ async fn ask_child(
                     request(&mut input, 5, "config/read", json!({"cwd": fork["cwd"]})).await?;
                 }
                 AppServerLine::Response { id: 5, result, .. } => {
+                    endpoints = CodexEndpointConfig::read(&result);
                     // INVARIANT: Empty tables merge with inherited config; each server needs an explicit disable.
                     let servers = result["config"]["mcp_servers"]
                         .as_object()
@@ -288,23 +352,20 @@ async fn ask_child(
                         .as_str()
                         .map(str::to_owned)
                         .or_else(|| resolved_model.clone());
+                    model_provider = CodexModelProvider::from_thread_response(&result);
                     request(&mut input, 6, "hooks/list", json!({"threadId":thread})).await?;
                 }
                 AppServerLine::Response { id: 6, result, .. } => {
                     verify_fork_hooks(&result)?;
-                    tracker = AppServerTracker::new(Some(thread.clone()));
-                    tracker.begin_turn(effort.map(str::to_owned));
-                    turns += 1;
-                    let text = format!("{SIDE_QUESTION_INSTRUCTIONS}\n\n{question}");
-                    request(
-                        &mut input,
-                        3,
-                        "turn/start",
-                        super::codex_app_server::build_turn_start_params(
-                            &thread, &text, images, model, effort, false,
-                        ),
-                    )
-                    .await?;
+                    let now = tokio::time::Instant::now();
+                    if model_provider == Some(CodexModelProvider::OpenAi) {
+                        billing_deadline = Some(now + BILLING_READ_TIMEOUT);
+                        request(&mut input, 8, ACCOUNT_READ, json!({"refreshToken":false})).await?;
+                        request(&mut input, 9, MODEL_PROVIDER_LIST, json!({})).await?;
+                    } else {
+                        billing = codex_account(model_provider, &Value::Null);
+                        billing_deadline = Some(now);
+                    }
                 }
                 AppServerLine::Response { id: 3, result, .. } => {
                     turn_id = result["turn"]["id"].as_str().unwrap_or_default().to_owned();
@@ -416,9 +477,11 @@ async fn ask_child(
                             };
                             return Ok(SessionCopyReply {
                                 answer,
-                                usage: seen_usage.then_some(usage),
                                 model: resolved_model.clone(),
-                                billing: Default::default(),
+                                cost: SessionCopyCost::Cli {
+                                    usage: seen_usage.then_some(usage),
+                                    billing: billing.clone(),
+                                },
                             });
                         }
                         turns += 1;
@@ -434,7 +497,6 @@ async fn ask_child(
                                 &[],
                                 model,
                                 effort,
-                                false,
                             ),
                         )
                         .await?;
@@ -462,9 +524,11 @@ async fn ask_child(
     match result {
         Err(error) if seen_usage => Ok(SessionCopyReply {
             answer: Err(error.to_string()),
-            usage: Some(usage),
             model: resolved_model,
-            billing: Default::default(),
+            cost: SessionCopyCost::Cli {
+                usage: Some(usage),
+                billing,
+            },
         }),
         other => other,
     }
@@ -481,7 +545,10 @@ mod tests {
         stub_with_config(
             body,
             timeout,
-            json!({"id":5,"result":{"config":{"mcp_servers":{"inherited":{"enabled":true}}}}}),
+            json!({"id":5,"result":{"config":{
+                "chatgpt_base_url":"https://chatgpt.com/backend-api",
+                "mcp_servers":{"inherited":{"enabled":true}}
+            }}}),
         )
         .await
     }
@@ -525,7 +592,10 @@ mod tests {
             format!("*'\"method\":\"hooks/list\"'*) printf '%s\\n' '{guard_reply}' ;;");
         let body = body.replace(
             "  case \"$line\" in",
-            &format!("  case \"$line\" in\n    {guard_case}"),
+            &format!(r#"  case "$line" in
+    {guard_case}
+    *'"method":"account/read"'*) printf '%s\n' '{{"id":8,"result":{{"requiresOpenaiAuth":true,"account":{{"type":"chatgpt"}}}}}}' ;;
+    *'"method":"modelProvider/list"'*) printf '%s\n' '{{"id":9,"result":{{"defaultProviderId":"openai","data":[{{"id":"openai","baseUrl":null,"settings":{{"type":"openai"}}}}]}}}}' ;;"#),
         );
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("requests");
@@ -624,9 +694,9 @@ done
     }
 
     #[tokio::test]
-    async fn answer_reports_resolved_model_and_normalized_usage() {
+    async fn answer_reports_resolved_model_usage_and_billing() {
         let body = r#"
-printf '%s\n' '{"id":2,"result":{"thread":{"id":"fork"},"model":"resolved"}}'
+printf '%s\n' '{"id":2,"result":{"thread":{"id":"fork"},"model":"resolved","modelProvider":"openai"}}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$SQ_LOG"
   case "$line" in
@@ -645,7 +715,13 @@ done
         let reply = reply.unwrap();
         assert_eq!(reply.answer.unwrap(), "Forty two");
         assert_eq!(reply.model.as_deref(), Some("resolved"));
-        let usage = reply.usage.unwrap();
+        let SessionCopyCost::Cli { usage, billing } = reply.cost else {
+            panic!("expected CLI usage");
+        };
+        assert_eq!(billing.provider_id(), "chatgpt-plan");
+        assert!(log.find("account/read").unwrap() < log.find("turn/start").unwrap());
+        assert!(log.find("modelProvider/list").unwrap() < log.find("turn/start").unwrap());
+        let usage = usage.unwrap();
         assert_eq!(
             (
                 usage.input_tokens,
@@ -682,9 +758,9 @@ done
     }
 
     #[tokio::test]
-    async fn usage_survives_an_exchange_error() {
+    async fn usage_and_billing_survive_an_exchange_error() {
         let body = r#"
-printf '%s\n' '{"id":2,"result":{"thread":{"id":"fork"},"model":"resolved"}}'
+printf '%s\n' '{"id":2,"result":{"thread":{"id":"fork","modelProvider":"openai"},"model":"resolved"}}'
 while IFS= read -r line; do
   case "$line" in
     *'"method":"turn/start"'*)
@@ -698,7 +774,11 @@ break
         let reply = reply.unwrap();
         assert!(reply.answer.unwrap_err().contains("exited"));
         assert_eq!(reply.model.as_deref(), Some("resolved"));
-        let usage = reply.usage.unwrap();
+        let SessionCopyCost::Cli { usage, billing } = reply.cost else {
+            panic!("expected CLI usage");
+        };
+        assert_eq!(billing.provider_id(), "chatgpt-plan");
+        let usage = usage.unwrap();
         assert_eq!(usage.input_tokens, 100);
         assert_eq!(usage.cache_read_tokens, 30);
         assert_eq!(usage.output_tokens, 5);
@@ -844,7 +924,7 @@ done
             let (reply, log) = stub(&body, std::time::Duration::from_secs(3)).await;
             let reply = reply.unwrap();
             assert!(reply.answer.unwrap_err().contains("completed a tool"));
-            assert_eq!(reply.usage.unwrap().input_tokens, 10);
+            assert_eq!(reply.cost.cli_usage().unwrap().input_tokens, 10);
             assert_eq!(log.matches("turn/start").count(), 1);
         }
     }

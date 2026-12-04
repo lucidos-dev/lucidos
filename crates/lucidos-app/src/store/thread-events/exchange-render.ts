@@ -358,14 +358,16 @@ export function exchangeSteps(exchange: Exchange, isLast = true, threadIdle = fa
         resolveLastPendingStep(steps, answeredBy(event, isNotThinking), toolResultOutcome(event));
         break;
       case 'CodingAgentPromptSent':
-        steps.push({ description: 'Thinking', outcome: 'pending' });
+        if (!steps.some(s => s.outcome === 'pending' && isThinking(s))) {
+          steps.push({ description: 'Thinking', outcome: 'pending' });
+        }
         break;
       case 'CodingAgentToolCalled': {
         const e = event as { name: string; args: unknown; description?: string };
         const parent = parentToolUseIdOf(event);
         const apiCall = apiCallIdOf(event);
         const naming = {
-          description: e.description || describeCCTool(e.name, e.args),
+          description: (e.description && e.description !== e.name) ? e.description : describeCCTool(e.name, e.args),
           tool_use_id: toolUseIdOf(event),
           ...(parent ? { parent_tool_use_id: parent } : {}),
           ...(apiCall ? { api_call_id: apiCall } : {}),
@@ -677,15 +679,24 @@ export function exchangeResponseEvents(exchange: Exchange, isLast = true, thread
         if (event.continuity?.kind === 'fresh') events.push({ type: 'fresh_session', reason: event.continuity.reason });
         if (event.continuity?.kind === 'handoff') events.push(handoffSession(event.continuity));
         break;
-      case 'CodingAgentPromptSent':
-        pushStep({ type: 'step', description: 'Thinking', outcome: 'pending', created });
+      case 'CodingAgentPromptSent': {
+        const pending = lastPendingStepIndex(events, isThinking);
+        if (pending < 0) {
+          pushStep({ type: 'step', description: 'Thinking', outcome: 'pending', created });
+        } else if (pending !== events.length - 1) {
+          const [existing] = events.splice(pending, 1);
+          if (existing.type === 'step') existing.created = created;
+          existing.seq = seq;
+          events.push(existing);
+        }
         break;
+      }
       case 'CodingAgentToolCalled': {
         const e = event as { name: string; args?: unknown; description?: string; args_stripped?: boolean };
         const parent = parentToolUseIdOf(event);
         const apiCall = apiCallIdOf(event);
         const naming = {
-          description: e.description || describeCCTool(e.name, e.args),
+          description: (e.description && e.description !== e.name) ? e.description : describeCCTool(e.name, e.args),
           tool_name: e.name,
           tool_use_id: toolUseIdOf(event),
           ...(parent ? { parent_tool_use_id: parent } : {}),

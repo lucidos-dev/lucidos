@@ -160,9 +160,9 @@ async fn dispatch_retries_401_once_and_preserves_quota_refusals() {
         .unwrap();
         let mut headers = HeaderMap::new();
         crate::api::proxy_cost::prepare_request(
-            &crate::api::proxy_cost::Upstream::Builtin {
-                name: "claude-gateway",
-            },
+            &crate::api::proxy_cost::Upstream::Builtin(
+                crate::engine::thread_events::billing_provider::BillingProvider::ClaudeGateway,
+            ),
             &mut headers,
         );
         let response = dispatch_scoped(

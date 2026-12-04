@@ -213,11 +213,14 @@ export function useAnchoredPosition(
 export function naturalPanelHeight(panel: HTMLElement): number {
   const room = panel.style.getPropertyValue('--anchor-room');
   if (!room) return panel.offsetHeight;
-  const { scrollTop } = panel;
+  const inner = panel.querySelector?.<HTMLElement>('.control-list-items') ?? null;
+  const panelTop = panel.scrollTop;
+  const innerTop = inner?.scrollTop ?? 0;
   panel.style.removeProperty('--anchor-room');
   const height = panel.offsetHeight;
   panel.style.setProperty('--anchor-room', room);
-  panel.scrollTop = scrollTop;
+  panel.scrollTop = panelTop;
+  if (inner) inner.scrollTop = innerTop;
   return height;
 }
 

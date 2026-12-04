@@ -5842,20 +5842,22 @@ async fn copy_beats_record_billing_even_without_an_answer() {
     for billing in [
         BillingAttribution::known(
             BillingProvider::ClaudeGateway,
-            BillingEvidenceSource::new("claude-initialize"),
+            BillingEvidenceSource::ClaudeInitialize,
         ),
         BillingAttribution::default(),
     ] {
         let reply = crate::runtime::SessionCopyReply {
             answer: Err("turn cap".into()),
-            usage: Some(crate::engine::ApiUsage {
-                input_tokens: 90_000,
-                cache_read_tokens: 90_000,
-                output_tokens: 2,
-                ..Default::default()
-            }),
             model: Some("test-model".into()),
-            billing,
+            cost: crate::runtime::agent_runtime::SessionCopyCost::Cli {
+                usage: Some(crate::engine::ApiUsage {
+                    input_tokens: 90_000,
+                    cache_read_tokens: 90_000,
+                    output_tokens: 2,
+                    ..Default::default()
+                }),
+                billing,
+            },
         };
         record_copy_usage(
             &bus,

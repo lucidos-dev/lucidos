@@ -56,7 +56,7 @@ pub struct Session {
     #[cfg(test)]
     faults: std::sync::Mutex<std::collections::BTreeSet<&'static str>>,
     _lock: StoreLock,
-    _slot: ArchiveJobGuard,
+    slot: ArchiveJobGuard,
 }
 
 #[path = "restore_runner.rs"]
@@ -319,7 +319,7 @@ impl Session {
         action: super::jobs::Action,
         actor: MessageOrigin,
     ) -> Result<super::jobs::Job, BoxError> {
-        super::jobs::create(
+        let job = super::jobs::create(
             self.store.root(),
             &self.store.workspace_id,
             self.restore_generation,
@@ -327,7 +327,9 @@ impl Session {
             action,
             actor,
         )
-        .map_err(|_| "snapshot_job_write_failed".into())
+        .map_err(|_| "snapshot_job_write_failed")?;
+        self.slot.bind_job(job.id);
+        Ok(job)
     }
 
     pub fn job(&self, id: uuid::Uuid) -> Result<super::jobs::Job, BoxError> {
@@ -381,7 +383,7 @@ impl Session {
             #[cfg(test)]
             faults: Default::default(),
             _lock: lock,
-            _slot: slot,
+            slot,
         })
     }
 

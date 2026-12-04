@@ -10,7 +10,7 @@ pub struct WebSearchResult {
     pub text: String,
     pub usage: Option<ApiUsage>,
     pub model: String,
-    pub provider: Option<crate::engine::thread_events::billing_provider::BillingProvider>,
+    pub provider: Option<crate::llm::billing_provider::BillingProvider>,
 }
 
 #[async_trait]

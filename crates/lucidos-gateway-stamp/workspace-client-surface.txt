@@ -789,5 +789,5 @@ event thread WidgetUnpinned
 event thread WorkDelegated
 event thread WorkingUnderstandingWritten
 event thread WorktreeCleaned
-wire crates/lucidos-app/src/generated/thread-event-wire.ts 3a4581072fe9d27534c53ad0ffe96a6c889114da6be22867e1489bf8a76e1845
+wire crates/lucidos-app/src/generated/thread-event-wire.ts c3019a386532a0723c164ddd61839ff96426729ecc09ddfb219dafe3d9e5e2d2
 wire crates/lucidos-app/src/generated/thread-lifecycle.ts ef637d7faf95b4bc084df19c2cd5066de49bf33a870522fba97fd3ba41548bba

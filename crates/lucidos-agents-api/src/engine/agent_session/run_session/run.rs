@@ -552,7 +552,7 @@ fn coding_agent_capture(
         reasoning_effort,
         duration_ms: reported.duration_ms,
         served_model: models.served_model,
-        provider: Some(reported.billing.provider_id().to_string()),
+        provider: Some(reported.billing.recorded_provider()),
         stable_prefix_fingerprint: None,
         ttft_ms: None,
         request_id: None,
@@ -699,7 +699,7 @@ pub(crate) impl LucidosEngine {
             if let crate::engine::thread_events::ThreadEvent::ContextCaptured { provider, .. } =
                 &mut capture
             {
-                *provider = Some(restored_provider.unwrap_or_else(|| "unknown".to_string()));
+                *provider = Some(restored_provider.map(Into::into).unwrap_or_default());
             }
         }
         self.event_bus
@@ -1482,19 +1482,6 @@ pub(crate) impl LucidosEngine {
         };
         let sandbox_mode = sandbox.as_ref().ok().map(|sandbox| sandbox.mode());
         let execution_sandbox = sandbox.as_ref().ok().cloned();
-        let review_driver = if is_review {
-            self.agent_registry().get(&agent_id)
-        } else {
-            None
-        };
-        let review_openai_api_key =
-            if review_driver.is_some_and(|driver| driver.needs_review_openai_api_key()) {
-                crate::llm::provider_credentials::openai_api_key(&self.pool)
-                    .await
-                    .map(|(key, _)| key)
-            } else {
-                None
-            };
         let mut auth_status = None;
         let mut sign_in_context = None;
         let spawned = match sandbox {
@@ -1528,7 +1515,6 @@ pub(crate) impl LucidosEngine {
                     ),
                     sandbox,
                     read_only_review: is_review,
-                    review_openai_api_key: review_openai_api_key.as_deref(),
                 };
                 if agent_caps.supports_account_pin {
                     auth_status = Some(args.clone());
@@ -2755,7 +2741,7 @@ pub(crate) impl LucidosEngine {
                                             );
                                             if let crate::engine::thread_events::ThreadEvent::ResponseFailed { spend_cap, provider_error: failed_provider_error, .. } = &mut terminal_event {
                                                 if let Some(notice) = spend_cap {
-                                                    notice.provider = coding_agent.display_name().to_owned();
+                                                    notice.provider = crate::llm::spend_cap::SpendCapSource::Fallback(coding_agent.into());
                                                 }
                                                 *failed_provider_error = provider_error;
                                             }
@@ -4530,7 +4516,7 @@ mod usage_flushed_at_stop_tests {
         tx.send(AgentEvent::UsageUnscoped { snapshot }).unwrap();
         let mut billing = super::BillingAttribution::known(
             crate::runtime::billing_provider::BillingProvider::Openai,
-            crate::runtime::billing_provider::BillingEvidenceSource::new("codex-account"),
+            crate::runtime::billing_provider::BillingEvidenceSource::CodexAccount,
         );
         let original = billing.clone();
         drop(tx);
@@ -4573,7 +4559,7 @@ mod usage_flushed_at_stop_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let gateway = super::BillingAttribution::known(
             crate::runtime::billing_provider::BillingProvider::ClaudeGateway,
-            crate::runtime::billing_provider::BillingEvidenceSource::new("claude-initialize"),
+            crate::runtime::billing_provider::BillingEvidenceSource::ClaudeInitialize,
         );
         tx.send(AgentEvent::BillingObserved {
             attribution: gateway.clone(),
@@ -4972,7 +4958,7 @@ mod coding_agent_capture_tests {
         let launch = Uuid::new_v4();
         let live_billing = BillingAttribution::Known {
             provider: BillingProvider::ChatgptPlan,
-            source: BillingEvidenceSource::new("codex-account"),
+            source: BillingEvidenceSource::CodexAccount,
         };
         let settings = || ThreadEvent::CodingAgentSettingsChanged {
             model: None,
@@ -4995,7 +4981,7 @@ mod coding_agent_capture_tests {
         let mut original = reported();
         original.billing = BillingAttribution::Known {
             provider: BillingProvider::Openai,
-            source: BillingEvidenceSource::new("codex-account"),
+            source: BillingEvidenceSource::CodexAccount,
         };
         let original = coding_agent_capture(
             CodingAgent::Codex,
@@ -5224,7 +5210,7 @@ mod coding_agent_capture_tests {
         for billing in [
             BillingAttribution::known(
                 crate::runtime::billing_provider::BillingProvider::ClaudeGateway,
-                crate::runtime::billing_provider::BillingEvidenceSource::new("claude-initialize"),
+                crate::runtime::billing_provider::BillingEvidenceSource::ClaudeInitialize,
             ),
             BillingAttribution::default(),
         ] {
@@ -5275,7 +5261,7 @@ mod coding_agent_capture_tests {
             let mut usage = reported();
             usage.billing = super::BillingAttribution::known(
                 crate::runtime::billing_provider::BillingProvider::ClaudeGateway,
-                crate::runtime::billing_provider::BillingEvidenceSource::new("claude-initialize"),
+                crate::runtime::billing_provider::BillingEvidenceSource::ClaudeInitialize,
             );
             let event = coding_agent_capture(
                 agent,

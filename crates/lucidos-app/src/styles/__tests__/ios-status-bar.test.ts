@@ -13,6 +13,7 @@ const stylesDir: string = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const indexHtml: string = readFileSync(resolve(stylesDir, '../../index.html'), 'utf-8');
 const baseCss: string = readFileSync(resolve(stylesDir, 'global/base.css'), 'utf-8');
 const mobileCss: string = readFileSync(resolve(stylesDir, 'mobile.css'), 'utf-8');
+const shellCss: string = readFileSync(resolve(stylesDir, 'panels/shell.css'), 'utf-8');
 const drawerCss: string = readFileSync(resolve(stylesDir, 'drawer.css'), 'utf-8');
 
 function rootToken(selector: string, token: string): string {
@@ -67,5 +68,30 @@ describe('the iOS status bar', () => {
 
   it('starts on the dark header top colour before any script runs', () => {
     expect(indexHtml).toContain(`<meta name="theme-color" content="${THEME_MODE_HEADER_TOP.dark}">`);
+  });
+
+  it('gives the mobile header a solid background-color after its gradient so WebKit samples the header, not the page', () => {
+    for (const [label, css, selector] of [
+      ['mobile.css', mobileCss, '.app-header'],
+      ['panels/shell.css', shellCss, '.pane-header'],
+    ] as const) {
+      const rule = cssRules(css).find((r) => r.selector === selector && r.props.has('background'));
+      expect(rule, `${label} ${selector} must paint the header gradient`).toBeTruthy();
+      expect(rule?.props.get('background')).toBe('var(--header-gradient)');
+      expect(rule?.props.get('background-color')).toBe('var(--header-bar-top)');
+      const keys = [...(rule?.props.keys() ?? [])];
+      expect(
+        keys.indexOf('background-color'),
+        `${label} ${selector} must declare background-color after the background shorthand`,
+      ).toBeGreaterThan(keys.indexOf('background'));
+    }
+  });
+
+  it('keeps body light in light mode and html background on --bg-primary for the bottom safe area', () => {
+    const lightBody = cssRules(baseCss).find((r) => r.selector === 'html[data-theme-mode="light"] body');
+    expect(lightBody?.props.get('color-scheme')).toBe('light');
+
+    const htmlRules = cssRules(baseCss).filter((r) => r.selector === 'html' && r.props.has('background'));
+    expect(htmlRules.map((r) => r.props.get('background'))).toEqual(['var(--bg-primary)']);
   });
 });

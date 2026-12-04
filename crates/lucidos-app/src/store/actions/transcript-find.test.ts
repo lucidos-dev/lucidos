@@ -181,6 +181,37 @@ describe('the transcript target', () => {
     expect(painter.painted[painter.painted.length - 1]).toEqual({ ranges: ['apple', 'apple', 'apple'], current: -1 });
   });
 
+  it('drops a painted match when a transcript update inserts text inside its live range', async () => {
+    thread(conversation);
+    drawTurns();
+    const paragraph = document.querySelector('.response-chunk p')!;
+    paragraph.innerHTML = 'The <strong>ap</strong><em>ple</em> is on the table.';
+    let painted: Range[] = [];
+    const target = transcriptTarget(ID, {
+      paint: (ranges) => { painted = ranges; },
+      clear: () => { painted = []; },
+    });
+    await target.run('apple');
+    expect(painted.map(String)).toEqual(['apple', 'apple', 'apple']);
+
+    paragraph.querySelector('em')!.before(document.createTextNode('now the doc'));
+    await Promise.resolve();
+
+    expect(painted.map(String)).toEqual(['apple', 'apple']);
+
+    const remounted = paragraph.cloneNode() as HTMLElement;
+    remounted.textContent = 'The apple is back.';
+    paragraph.replaceWith(remounted);
+    await target.run('apple');
+    expect(painted.map(String)).toEqual(['apple', 'apple', 'apple']);
+    expect(painted[1].startContainer).toBe(remounted.firstChild);
+
+    target.clear();
+    remounted.textContent = 'Another apple.';
+    await Promise.resolve();
+    expect(painted).toEqual([]);
+  });
+
   it('a step asks for its turn, unfolds it, and marks the occurrence it counted', async () => {
     thread(conversation);
     drawTurns();

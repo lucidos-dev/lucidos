@@ -4,10 +4,28 @@ use crate::engine::thread_events::billing_provider::{
     BillingAttribution, BillingEvidenceSource, BillingProvider, UnresolvedBillingReason,
 };
 
-pub const CODEX_ACCOUNT_SOURCE: &str = "codex-account";
+pub(super) const ACCOUNT_READ: &str = "account/read";
+pub(super) const MODEL_PROVIDER_LIST: &str = "modelProvider/list";
+pub(super) const BILLING_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-pub fn codex_account_source() -> BillingEvidenceSource {
-    BillingEvidenceSource::new(CODEX_ACCOUNT_SOURCE)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexModelProvider {
+    OpenAi,
+    Other,
+}
+
+impl CodexModelProvider {
+    pub fn from_thread_response(response: &Value) -> Option<Self> {
+        let provider = response
+            .get("modelProvider")
+            .or_else(|| response["thread"].get("modelProvider"))?
+            .as_str()?;
+        match provider {
+            "" => None,
+            "openai" => Some(Self::OpenAi),
+            _ => Some(Self::Other),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,19 +137,22 @@ pub fn codex_endpoint_checked(
     if !config_is_default && matches!(attribution, BillingAttribution::Known { .. }) {
         BillingAttribution::unresolved(
             UnresolvedBillingReason::UnknownEndpoint,
-            codex_account_source(),
+            BillingEvidenceSource::CodexAccount,
         )
     } else {
         attribution
     }
 }
 
-pub fn codex_account(model_provider: Option<&str>, body: &Value) -> BillingAttribution {
+pub fn codex_account(
+    model_provider: Option<CodexModelProvider>,
+    body: &Value,
+) -> BillingAttribution {
     use UnresolvedBillingReason as R;
-    let source = codex_account_source();
+    let source = BillingEvidenceSource::CodexAccount;
     match model_provider {
         None => BillingAttribution::unresolved(R::MissingEvidence, source),
-        Some("openai") => match body["account"]["type"].as_str() {
+        Some(CodexModelProvider::OpenAi) => match body["account"]["type"].as_str() {
             Some("apiKey") if body["requiresOpenaiAuth"].as_bool() == Some(true) => {
                 BillingAttribution::known(BillingProvider::Openai, source)
             }
@@ -140,7 +161,9 @@ pub fn codex_account(model_provider: Option<&str>, body: &Value) -> BillingAttri
             }
             _ => BillingAttribution::unresolved(R::UnknownAuthMethod, source),
         },
-        Some(_) => BillingAttribution::unresolved(R::UnsupportedBackend, source),
+        Some(CodexModelProvider::Other) => {
+            BillingAttribution::unresolved(R::UnsupportedBackend, source)
+        }
     }
 }
 
@@ -150,6 +173,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn parses_thread_provider_without_guessing_from_the_model() {
+        for (response, expected) in [
+            (
+                json!({"modelProvider":"openai"}),
+                Some(CodexModelProvider::OpenAi),
+            ),
+            (
+                json!({"thread":{"modelProvider":"openai"}}),
+                Some(CodexModelProvider::OpenAi),
+            ),
+            (
+                json!({"modelProvider":"custom","thread":{"modelProvider":"openai"}}),
+                Some(CodexModelProvider::Other),
+            ),
+            (json!({"modelProvider":null}), None),
+            (json!({"modelProvider":""}), None),
+            (json!({"model":"gpt-5.4"}), None),
+        ] {
+            assert_eq!(
+                CodexModelProvider::from_thread_response(&response),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn codex_openai_transport_alone_does_not_prove_billing() {
         for (auth, expected) in [
             ("apiKey", "openai"),
@@ -157,14 +206,17 @@ mod tests {
             ("future-auth", "unknown"),
         ] {
             let body = json!({"requiresOpenaiAuth": true, "account": {"type": auth}});
-            assert_eq!(codex_account(Some("openai"), &body).provider_id(), expected);
             assert_eq!(
-                codex_account(Some("custom"), &body).provider_id(),
+                codex_account(Some(CodexModelProvider::OpenAi), &body).provider_id(),
+                expected
+            );
+            assert_eq!(
+                codex_account(Some(CodexModelProvider::Other), &body).provider_id(),
                 "unknown"
             );
         }
         assert_eq!(
-            codex_account(Some("openai"), &json!({})).provider_id(),
+            codex_account(Some(CodexModelProvider::OpenAi), &json!({})).provider_id(),
             "unknown"
         );
     }
@@ -182,7 +234,7 @@ mod tests {
         for auth in ["apiKey", "chatgpt"] {
             let attribution = codex_endpoint_checked(
                 codex_account(
-                    Some("openai"),
+                    Some(CodexModelProvider::OpenAi),
                     &json!({"requiresOpenaiAuth":true,"account":{"type":auth}}),
                 ),
                 config.is_default(CodexProviderEndpoints::read(&providers)),
@@ -231,7 +283,7 @@ mod tests {
             json!({"config": {"model_providers": {"openai": {"base_url": "https://example.com/v1"}}}}),
         ] {
             let evidence = codex_endpoint_checked(
-                codex_account(Some("openai"), &account),
+                codex_account(Some(CodexModelProvider::OpenAi), &account),
                 codex_default_endpoints(&config),
             );
             assert_eq!(evidence.provider_id(), "unknown");

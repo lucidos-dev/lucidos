@@ -16,6 +16,7 @@ pub(crate) async fn seed_not_served(pool: &PgPool, ledger: &NotServedLedger) {
         "SELECT payload->'data'->>'provider', payload->'data'->>'model', \
          EXTRACT(EPOCH FROM now() - max(created))::bigint FROM events \
          WHERE event_type = $1 AND created >= now() - make_interval(secs => $2) \
+         AND payload->'data'->>'provider' IS NOT NULL AND payload->'data'->>'model' IS NOT NULL \
          GROUP BY 1, 2",
     )
     .bind(NOT_SERVED_EVENT)
@@ -25,8 +26,10 @@ pub(crate) async fn seed_not_served(pool: &PgPool, ledger: &NotServedLedger) {
     match rows {
         Ok(rows) => {
             for (provider, model, age) in rows {
-                let age = Duration::from_secs(age.max(0) as u64);
-                ledger.seed(ProviderKind::parse(&provider), &model, age);
+                if let Some(provider) = ProviderKind::from_name(&provider) {
+                    let age = Duration::from_secs(age.max(0) as u64);
+                    ledger.seed(provider, &model, age);
+                }
             }
         }
         Err(e) => crate::log_legacy!("[AuxPurpose] could not read not-served models: {}", e),
@@ -124,7 +127,7 @@ mod tests {
     use crate::test_support::{setup_test_db, teardown_test_db};
     use serde_json::json;
 
-    async fn observe(pool: &PgPool, provider: &str, model: &str, age_secs: i64) {
+    async fn observe(pool: &PgPool, provider: Option<&str>, model: &str, age_secs: i64) {
         sqlx::query(
             "INSERT INTO events (id, event_type, payload, aggregate, aggregate_id, created) \
              VALUES ($1, $2, $3, 'ops', 'global', now() - make_interval(secs => $4))",
@@ -139,11 +142,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_events_seed_the_ledger_inside_the_window() {
+    async fn only_supported_observations_inside_the_window_seed_the_ledger() {
         let (pool, db_name) = setup_test_db().await;
         let window = NOT_SERVED_WINDOW.as_secs() as i64;
-        observe(&pool, "vertex", "claude-haiku-5-5", 3600).await;
-        observe(&pool, "anthropic", "claude-haiku-4-5", window + 60).await;
+        observe(&pool, Some("vertex"), "claude-haiku-5-5", 3600).await;
+        observe(&pool, Some("anthropic"), "claude-haiku-4-5", window + 60).await;
+        observe(&pool, Some("retired-provider"), "example-model", 3600).await;
+        observe(&pool, None, "example-model", 3600).await;
         let ledger = NotServedLedger::default();
         seed_not_served(&pool, &ledger).await;
         assert_eq!(

@@ -28,10 +28,19 @@ describe('the browser tab', () => {
     expect(documentTitle('dev', 2)).toBe('(2) Lucidos - dev');
   });
 
+  it('appends the remote gateway when viewing a remote workspace', () => {
+    expect(documentTitle('dev', 0, 'cloud')).toBe('Lucidos - dev @cloud');
+    expect(documentTitle('dev', 2, 'cloud')).toBe('(2) Lucidos - dev @cloud');
+    expect(documentTitle('dev', 0, null)).toBe('Lucidos - dev');
+    expect(documentTitle('dev', 0, '  ')).toBe('Lucidos - dev');
+  });
+
   it('degrades to the product name alone when no workspace is known', () => {
     expect(documentTitle('', 0)).toBe('Lucidos');
     expect(documentTitle('   ', 0)).toBe('Lucidos');
     expect(documentTitle('', 3)).toBe('(3) Lucidos');
+    expect(documentTitle('', 0, 'cloud')).toBe('Lucidos');
+    expect(documentTitle('', 3, 'cloud')).toBe('(3) Lucidos');
   });
 });
 
@@ -41,9 +50,17 @@ describe('the native window', () => {
     expect(nativeWindowTitle('My Workspace')).toBe('My Workspace');
   });
 
+  it('appends the remote gateway when viewing a remote workspace', () => {
+    expect(nativeWindowTitle('dev', 'cloud')).toBe('dev @cloud');
+    expect(nativeWindowTitle('My Workspace', 'cloud')).toBe('My Workspace @cloud');
+    expect(nativeWindowTitle('dev', null)).toBe('dev');
+    expect(nativeWindowTitle('dev', '  ')).toBe('dev');
+  });
+
   it('falls back to the product name with no workspace', () => {
     expect(nativeWindowTitle('')).toBe('Lucidos');
     expect(nativeWindowTitle('  ')).toBe('Lucidos');
+    expect(nativeWindowTitle('', 'cloud')).toBe('Lucidos');
   });
 });
 
@@ -57,6 +74,12 @@ describe('the push', () => {
     platform.isTauri = true;
     await pushNativeWindowTitle('dev');
     expect(setWindowTitle).toHaveBeenCalledWith('dev');
+  });
+
+  it('includes the remote gateway when pushing a remote workspace', async () => {
+    platform.isTauri = true;
+    await pushNativeWindowTitle('dev', 'cloud');
+    expect(setWindowTitle).toHaveBeenCalledWith('dev @cloud');
   });
 
   it('does not repeat itself when the name has not changed', async () => {

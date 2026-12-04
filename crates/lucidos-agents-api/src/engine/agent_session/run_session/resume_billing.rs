@@ -1,5 +1,7 @@
 use crate::core::EventStore;
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::runtime::agent_runtime::AgentUsageSnapshot;
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -8,7 +10,7 @@ pub(super) async fn restored_provider(
     thread_id: Uuid,
     launch_id: Uuid,
     snapshot: &AgentUsageSnapshot,
-) -> Option<String> {
+) -> Option<BillingProvider> {
     let history = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         store.coding_agent_capture_before_launch(thread_id, launch_id),
@@ -17,7 +19,6 @@ pub(super) async fn restored_provider(
     match history {
         Ok(Ok(Some((capture, session_id, agent)))) => {
             matching_provider(snapshot, &capture, session_id.as_deref(), agent.as_deref())
-                .map(String::from)
         }
         Ok(Ok(None)) => None,
         Ok(Err(error)) => {
@@ -38,12 +39,12 @@ pub(super) async fn restored_provider(
     }
 }
 
-fn matching_provider<'a>(
+fn matching_provider(
     snapshot: &AgentUsageSnapshot,
-    capture: &'a Value,
+    capture: &Value,
     session_id: Option<&str>,
     agent: Option<&str>,
-) -> Option<&'a str> {
+) -> Option<BillingProvider> {
     if session_id != Some(snapshot.session_id.as_str())
         || agent != Some("codex")
         || capture["producer"] != "codex"
@@ -66,10 +67,12 @@ fn matching_provider<'a>(
             return None;
         }
     }
-    match capture["provider"].as_str()? {
-        provider @ ("openai" | "chatgpt-plan") => Some(provider),
-        _ => None,
-    }
+    let provider = BillingProvider::deserialize(capture.get("provider")?).ok()?;
+    matches!(
+        provider,
+        BillingProvider::Openai | BillingProvider::ChatgptPlan
+    )
+    .then_some(provider)
 }
 
 #[cfg(test)]
@@ -101,7 +104,7 @@ mod tests {
         let capture = capture();
         assert_eq!(
             matching_provider(&snapshot, &capture, Some("codex-session"), Some("codex")),
-            Some("openai")
+            Some(BillingProvider::Openai)
         );
         for (session, agent) in [
             (None, Some("codex")),
@@ -181,19 +184,15 @@ mod tests {
         emit(json!({"type": "CodingAgentBillingObserved", "coding_agent": "codex",
             "launch_id": launch, "attribution": {"status": "known", "provider": "chatgpt-plan", "source": "codex-account"}})).await;
         assert_eq!(
-            restored_provider(&store, thread_id, launch, &snapshot())
-                .await
-                .as_deref(),
-            Some("openai")
+            restored_provider(&store, thread_id, launch, &snapshot()).await,
+            Some(BillingProvider::Openai)
         );
         let mut current = capture();
         current["provider"] = json!("chatgpt-plan");
         emit(current).await;
         assert_eq!(
-            restored_provider(&store, thread_id, launch, &snapshot())
-                .await
-                .as_deref(),
-            Some("openai")
+            restored_provider(&store, thread_id, launch, &snapshot()).await,
+            Some(BillingProvider::Openai)
         );
         assert!(
             restored_provider(&store, Uuid::new_v4(), launch, &snapshot())

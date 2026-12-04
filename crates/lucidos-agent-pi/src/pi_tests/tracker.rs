@@ -1085,3 +1085,34 @@ fn a_subsequent_clean_stop_clears_an_earlier_length_error() {
         }] if text == "All done" && facts.status == TurnEndStatus::Completed
     ));
 }
+
+#[test]
+fn every_pi_tool_has_a_presentable_step_label() {
+    let empty = json!({});
+    for tool in PiTool::ALL {
+        let name = tool.permission_name();
+        let label = lucidos_core::core::cc_tool_label(name, &empty).unwrap_or_else(|| {
+            panic!(
+                "PiTool::{tool:?} ({name}) has no explicit arm in lucidos_core::core::cc_tool_label; \
+                 add a presentable step label so raw tool names never appear in steps."
+            )
+        });
+        assert!(
+            !label.is_empty(),
+            "PiTool::{tool:?} ({name}) produced an empty step label"
+        );
+        assert!(
+            !label.contains('_'),
+            "PiTool::{tool:?} ({name}) produced a raw snake_case step label: {label:?}"
+        );
+        assert!(
+            label.chars().next().is_some_and(char::is_uppercase),
+            "PiTool::{tool:?} ({name}) step label must be sentence-cased: {label:?}"
+        );
+        assert_ne!(
+            label,
+            tool.pi_name(),
+            "PiTool::{tool:?} ({name}) echoed its raw pi_name as the step label"
+        );
+    }
+}

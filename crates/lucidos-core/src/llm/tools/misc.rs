@@ -454,7 +454,7 @@ pub const READ_ARG: &str = "read";
 pub(super) fn request_read_tools() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: tn::REQUEST_READ.to_string(),
-        description: "Decide if this reply belongs in Review. read: true for pure findings (if proposing fixes or options, use ask_user_question) or a later read. read: false for acknowledgements, ready or applied changes, kickoffs or progress. Trigger runs: false for routine reports or after a notification, except for failures it omitted. The engine judges a trigger run's yes. Unsure or asking a question: skip. This sends no notification.".to_string(),
+        description: "Decide if this reply belongs in Review. read: true ONLY for info to learn or act on outside this thread (no continuation here), or a later read — NEVER when there is a way forward in this thread (proposed fixes, recommendations, next steps): use ask_user_question instead. read: false for acknowledgements, ready or applied changes, kickoffs or progress. Trigger runs: false for routine reports or after a notification, except for failures it omitted. The engine judges a trigger run's yes. Unsure or asking a question: skip. This sends no notification.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {

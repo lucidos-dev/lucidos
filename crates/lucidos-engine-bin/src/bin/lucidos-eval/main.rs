@@ -15,6 +15,7 @@ mod judge;
 mod manipulation;
 mod metrics;
 mod probe;
+mod provider_pin;
 mod read_decision;
 mod replay;
 mod results;
@@ -421,7 +422,7 @@ fn checked_window(window: Option<i64>) -> Fallible<Option<i64>> {
 
 fn preflight(paths: &Paths, fixture: &Fixture) -> Fallible<()> {
     fixture.validate()?;
-    fixture.check_models_priced(seed_pins(None).model)?;
+    fixture.check_models_priced(seed_pins(None)?.model)?;
     manipulation::preflight(manipulation::flag_availability_in_checkout(
         &paths.repo_root,
     )?)
@@ -443,15 +444,16 @@ fn read_runs(paths: &Paths, run_ids: &[String]) -> Fallible<Vec<ResultRow>> {
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
-fn seed_pins(window: Option<i64>) -> workspace::SeedPins<'static> {
-    workspace::SeedPins {
+fn seed_pins(window: Option<i64>) -> Fallible<workspace::SeedPins<'static>> {
+    let model_provider = provider_pin::model_provider()?;
+    Ok(workspace::SeedPins {
         model: leak_env("LUCIDOS_EVAL_MODEL", DEFAULT_MODEL),
         model_label: leak_env("LUCIDOS_EVAL_MODEL_LABEL", "Model under test"),
-        model_provider: leak_env("LUCIDOS_EVAL_MODEL_PROVIDER", "vertex"),
+        model_provider,
         reasoning_effort: leak_env("LUCIDOS_EVAL_REASONING_EFFORT", "default"),
         background_model: lucidos_engine::core::prefs::BACKGROUND_MODEL,
         context_window: window,
-    }
+    })
 }
 
 fn run_label() -> &'static workspace::RunLabel {
@@ -540,7 +542,7 @@ async fn seed_repeat(
     window: Option<i64>,
     sweep: SweepPins,
 ) -> Fallible<()> {
-    let pins = seed_pins(window);
+    let pins = seed_pins(window)?;
     let mut digests = Vec::new();
     for arm in arms.iter().copied() {
         let slug = workspace::arm_workspace_name(run_label(), arm, repeat);
@@ -615,7 +617,7 @@ async fn run_command(
         }
         None => selected.len(),
     };
-    let pins = seed_pins(shape.window);
+    let pins = seed_pins(shape.window)?;
     let under_test = models_under_test(pins.model);
     judge::check_judge_is_independent(
         &fixture.judge,

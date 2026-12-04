@@ -1396,7 +1396,9 @@ function foldEvent(
     }
     if (event.type === 'CodingAgentPromptSent' && current && stillRunning(current)
       && state.unreadMessages.some(({ userEvent }) =>
-        userEvent.type === 'MessageReceived' && userEvent.text === event.text)) {
+        userEvent.type === 'MessageReceived'
+        && ((event.input_event_id != null && userEvent._eventId === event.input_event_id)
+          || userEvent.text === event.text))) {
       return;
     }
 

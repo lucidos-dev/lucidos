@@ -98,8 +98,8 @@ pub(crate) impl LucidosEngine {
             }
             TerminalKind::Failed { error } => {
                 crate::engine::thread_events::ThreadEvent::ResponseFailed {
-                    spend_cap: crate::llm::spend_cap::SpendCapNotice::from_agent_text(
-                        "Coding agent",
+                    spend_cap: crate::llm::spend_cap::SpendCapNotice::from_text(
+                        crate::llm::spend_cap::SpendCapFallback::CodingAgent,
                         &error,
                     ),
                     error,

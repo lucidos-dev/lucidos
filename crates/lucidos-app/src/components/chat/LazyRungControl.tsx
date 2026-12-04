@@ -7,6 +7,7 @@ function RungPlaceholder({ folded, rowAttrs, disabledReason }: RungControlProps)
   return (
     <RungButtons
       shown={null}
+      pendingState="blank"
       disabledReason={disabledReason}
       rowAttrs={rowAttrs}
       expanded={false}

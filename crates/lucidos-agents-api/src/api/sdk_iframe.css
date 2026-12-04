@@ -69,7 +69,7 @@ html, html[data-theme-mode="dark"] {
     --bg-quaternary: #21406c;
     --border-color: #2c456a;
     --bg-hover: #122a4a;
-    --bg-selected: #163356;
+    --bg-selected: #0c213e;
     --surface-bg: var(--bg-secondary);
     --text-primary: #e6edf3;
     --text-secondary: #8b949e;

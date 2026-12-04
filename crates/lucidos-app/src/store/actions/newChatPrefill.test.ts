@@ -40,7 +40,7 @@ vi.mock('../../api/client', async (importOriginal) => ({
 
 vi.mock('./thread-navigation', () => ({ pushThreadNavState: vi.fn(), removeThreadNavEntries: vi.fn() }));
 vi.mock('./devices', () => ({ getDeviceId: () => 'device-test' }));
-vi.mock('../../utils/platform', () => ({ isTauri: () => false, isIOS: () => false }));
+vi.mock('../../utils/platform', () => ({ isTauri: () => false, isIOS: () => false, isIOSPwa: () => false }));
 
 const { refreshRepositories } = vi.hoisted(() => ({ refreshRepositories: vi.fn(async () => {}) }));
 vi.mock('./repositoriesLoader', () => ({ refreshRepositories }));

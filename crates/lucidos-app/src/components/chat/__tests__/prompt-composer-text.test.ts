@@ -44,12 +44,15 @@ describe('the submit paths read the draft, the one copy of the message', () => {
       /composeHasContent\(msg, currentImages\.length, uploadInFlight\)/,
     );
     expect(promptSource).toMatch(
-      /const hasContent = composeHasContent\(composeText, images\.length, uploadsBlocking\)/,
+      /useComputed\(\(\) => getDraft\(focusedThreadId\.value\)\.text\.trim\(\)\.length > 0\)/,
+    );
+    expect(promptSource).toMatch(
+      /const hasContent = composeHasContent\(hasTrimmedText \? 'x' : '', images\.length, uploadsBlocking\)/,
     );
   });
 
   it('the multi answer reads the source its own count came from', () => {
-    expect(promptSource).toContain('computeSubmitMultiCount(multiSelectedIds.length, composeText)');
+    expect(promptSource).toContain("computeSubmitMultiCount(multiSelectedIds.length, hasTrimmedText ? 'x' : '')");
     expect(submitMultiBody()).toMatch(/const text = getDraft\(focused\)\.text\.trim\(\)/);
   });
 });

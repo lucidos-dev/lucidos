@@ -175,7 +175,17 @@ pub async fn close_unmatched_opens(engine: &LucidosEngine) -> usize {
 
 /// Boot recovery, run before the API is ready.
 pub async fn recover_at_boot(engine: &LucidosEngine) {
-    let swept = sweep_orphaned_shells(engine.workspace_path());
+    let workspace = engine.workspace_path().to_path_buf();
+    let swept = match tokio::task::spawn_blocking(move || sweep_orphaned_shells(&workspace)).await {
+        Ok(swept) => swept,
+        Err(e) => {
+            crate::log!(
+                "[Terminal] the boot sweep of orphaned shells failed: {}",
+                lucidos_diagnostic_log::private(e.to_string())
+            );
+            0
+        }
+    };
     let closed = close_unmatched_opens(engine).await;
     if swept + closed > 0 {
         crate::log!(

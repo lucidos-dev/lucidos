@@ -106,4 +106,15 @@ mod tests {
         assert_eq!(tls_scheme_from(Some(""), Some("")), SCHEME_HTTP);
         assert_eq!(tls_scheme_from(Some("   "), Some("   ")), SCHEME_HTTP);
     }
+
+    #[test]
+    fn default_crypto_provider_prefers_post_quantum_key_exchange() {
+        install_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("default rustls CryptoProvider must be installed");
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
 }

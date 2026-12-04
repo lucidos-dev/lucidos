@@ -60,9 +60,11 @@ test.describe('Threads-header unified Filter control — desktop layout', () => 
     expect(empty!.filterWidth, 'single Filter button is visible').toBeGreaterThan(20);
     expect(empty!.filterRight, 'Filter button sits left of the pane title')
       .toBeLessThanOrEqual(empty!.titleLeft + 1);
-    const groupingToSearch = empty!.searchLeft - empty!.groupingRight;
-    expect(groupingToSearch, 'Grouping button sits just left of Search').toBeGreaterThanOrEqual(0);
-    expect(groupingToSearch, 'Grouping button sits just left of Search').toBeLessThanOrEqual(8);
+    const groupingToFilter = empty!.filterLeft - empty!.groupingRight;
+    expect(groupingToFilter, 'Grouping button sits just left of Filter').toBeGreaterThanOrEqual(0);
+    expect(groupingToFilter, 'Grouping button sits just left of Filter').toBeLessThanOrEqual(8);
+    expect(empty!.titleRight, 'Threads title sits left of Search')
+      .toBeLessThanOrEqual(empty!.searchLeft + 1);
     expect(empty!.titleTextAlign, 'Threads title text centres in its box').toBe('center');
 
     const input = await waitForVisibleInput(page);

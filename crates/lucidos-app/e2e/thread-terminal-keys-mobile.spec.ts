@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test';
 import { test, expect } from './fixtures';
 import {
   apiRequest, assertHealthy, ensureOnThreadPane, navigateToApp, sendMessage, uniqueMessage,
-  waitForEventStream, waitForResponse,
+  touchPress, waitForEventStream, waitForResponse,
 } from './helpers';
 
 const SWITCH = '/api/v1/preferences?key=terminal_enabled';
@@ -50,7 +50,7 @@ test.describe('the thread terminal on a phone', () => {
     await apiRequest(page).delete(SWITCH);
   });
 
-  test('the key row sends Escape and a sticky Control, and the shell refits', async ({ page }) => {
+  test('the key row sends Escape and a sticky Control, and the shell refits', async ({ page, browserName }) => {
     await navigateToApp(page);
     await waitForEventStream(page);
     await sendMessage(page, `Say exactly: "${uniqueMessage('terminal-phone')}"`);
@@ -67,8 +67,31 @@ test.describe('the thread terminal on a phone', () => {
     await page.keyboard.press('Enter');
     await expect(page.locator(SCREEN)).toContainText('^[', { timeout: 10_000 });
 
-    await key(page, 'Control').click();
-    await expect(key(page, 'Control')).toHaveAttribute('aria-pressed', 'true');
+    const control = key(page, 'Control');
+    const toolbar = page.locator(`${VIEW} .terminal-key-row`);
+    const box = (await control.boundingBox())!;
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    if (browserName === 'chromium') {
+      await touchPress(page, [
+        { type: 'touchStart', x, y },
+        { type: 'touchMove', x: x - 40, y },
+        { type: 'touchMove', x: x - 75, y },
+        { type: 'touchEnd' },
+      ]);
+      await expect.poll(() => toolbar.evaluate((row) => row.scrollLeft)).toBeGreaterThan(0);
+    } else {
+      const pointer = { pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0 };
+      await control.dispatchEvent('pointerdown', { ...pointer, screenX: x, screenY: y });
+      await control.dispatchEvent('pointermove', { ...pointer, screenX: x - 75, screenY: y });
+      await control.dispatchEvent('pointerup', { ...pointer, screenX: x - 75, screenY: y });
+    }
+    await expect(control).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator(`${SCREEN} .xterm-helper-textarea`)).toBeFocused();
+    await toolbar.evaluate((row) => { row.scrollLeft = 0; });
+
+    await control.click();
+    await expect(control).toHaveAttribute('aria-pressed', 'true');
     await page.keyboard.type('c');
     await expect(key(page, 'Control')).toHaveAttribute('aria-pressed', 'false');
     await typeLine(page, 'echo "done-$((1+1))"');
@@ -84,16 +107,17 @@ test.describe('the thread terminal on a phone', () => {
       viewport.dispatchEvent(new Event('resize'));
       return height;
     });
-    const toolbar = page.locator(`${VIEW} .terminal-key-row`);
     await expect.poll(async () => {
       const box = await toolbar.boundingBox();
       return box ? Math.abs(box.y + box.height - keyboardTop) : Infinity;
     }, { message: 'the shortcut row sits at the top of the keyboard' }).toBeLessThan(2);
-    await page.evaluate(() => {
-      const viewport = window.visualViewport!;
-      Reflect.deleteProperty(viewport, 'height');
-      viewport.dispatchEvent(new Event('resize'));
-    });
+    await terminalInput.blur();
+    await expect.poll(async () => {
+      const box = await toolbar.boundingBox();
+      return box ? Math.abs(box.y + box.height - viewport.height) : Infinity;
+    }, { message: 'the shortcut row returns to the bottom without a viewport resize' }).toBeLessThan(2);
+    await page.evaluate(() => Reflect.deleteProperty(window.visualViewport!, 'height'));
+    await page.locator(SCREEN).click();
 
     await page.setViewportSize({ width: viewport.width, height: Math.round(viewport.height * 0.6) });
     await expect.poll(async () => {
@@ -102,5 +126,25 @@ test.describe('the thread terminal on a phone', () => {
       return { shellMatchesScreen: shell.rows === pane.rows, screenFillsPane: Math.abs(pane.rows - pane.fits) <= 1 };
     }, { message: 'the shell follows the smaller pane', timeout: 15_000 })
       .toEqual({ shellMatchesScreen: true, screenFillsPane: true });
+
+    const view = page.locator(VIEW);
+    await view.getByRole('button', { name: 'Kill', exact: true }).click();
+    await expect(view.locator('[data-role="terminal-status"]')).toContainText('Shell ended. It was killed.');
+    await expect(toolbar).toHaveCount(0);
+    await expect(view.getByRole('button', { name: 'Copy', exact: true })).toBeVisible();
+    await expect(terminalInput).toBeDisabled();
+    await expect(page.locator(`${SCREEN} .xterm-screen`)).toHaveCSS('opacity', '0.8');
+    const cursor = page.locator(`${SCREEN} .xterm-cursor`);
+    await expect(cursor).not.toHaveClass(/xterm-cursor-(?:blink|block|outline|bar|underline)/);
+    await expect(page.locator(SCREEN)).toContainText('done-2');
+    await page.locator(SCREEN).click();
+    await expect(terminalInput).not.toBeFocused();
+
+    await view.getByRole('button', { name: 'New shell' }).click();
+    await expect(view.locator('[data-role="terminal-status"]')).toContainText('1 device');
+    await expect(terminalInput).toBeEnabled();
+    await expect(terminalInput).toBeFocused();
+    await expect(toolbar).toBeVisible();
+    await expect(page.locator(SCREEN)).not.toContainText('done-2');
   });
 });

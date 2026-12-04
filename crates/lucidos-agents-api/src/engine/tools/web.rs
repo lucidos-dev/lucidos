@@ -20,6 +20,7 @@ pub(crate) impl LucidosEngine {
 
                 let mut all_articles: Vec<String> = Vec::new();
                 let client = match reqwest::Client::builder()
+                    .use_rustls_tls()
                     .timeout(Duration::from_secs(15))
                     .build()
                 {

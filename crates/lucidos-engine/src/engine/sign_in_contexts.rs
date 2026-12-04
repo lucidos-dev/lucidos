@@ -54,7 +54,6 @@ impl SignInContext {
             agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
             sandbox: self.sandbox.clone(),
             read_only_review: false,
-            review_openai_api_key: None,
         }
     }
 }

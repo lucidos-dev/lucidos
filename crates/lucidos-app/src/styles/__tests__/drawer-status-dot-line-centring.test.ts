@@ -53,11 +53,28 @@ describe('drawer status mark starts the title line', () => {
     expect(drawerTsx.match(/<ThreadStatusIcon/g)?.length).toBe(2);
   });
 
-  it('takes no room on an idle row', () => {
+  it('takes no room on an idle thread header, while drawer rows reserve a uniform hanging status gutter', () => {
     const idleLine = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-status-line:has(> .thread-status-idle)'));
     expect(idleLine?.props.get('display')).toBe('none');
     const idle = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-status-line > .thread-status-idle'));
     expect(idle?.props.get('display')).toBe('none');
+
+    const row = block(drawerCss, '.thread-row {');
+    expect(decl(row, '--thread-status-slot')).toBeTruthy();
+    expect(decl(row, '--thread-status-gap')).toBeTruthy();
+    expect(decl(row, '--thread-status-gutter')).toBe('calc(var(--thread-status-slot) + var(--thread-status-gap))');
+
+    const rowIdleLine = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-row .thread-status-line:has(> .thread-status-idle)'));
+    expect(rowIdleLine?.props.get('display')).toBe('block');
+    const rowIdle = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-row .thread-status-line > .thread-status-idle'));
+    expect(rowIdle?.props.get('display')).toBe('inline-flex');
+    const rowMark = cssRules(drawerCss).find(r => selectorList(r.selector).includes('.thread-row .thread-status-line > .thread-status'));
+    expect(rowMark?.props.get('width')).toBe('var(--thread-status-slot)');
+    expect(rowMark?.props.get('justify-content')).toBe('center');
+    expect(rowMark?.props.get('margin-right')).toBe('var(--thread-status-gap)');
+
+    expect(decl(block(drawerCss, '.thread-row-meta {'), 'padding-left')).toBe('var(--thread-status-gutter)');
+    expect(decl(block(drawerCss, '.thread-row-family-line {'), 'padding-left')).toBe('var(--thread-status-gutter)');
   });
 
   it('keeps wrapped title lines aligned after the status mark in both the drawer and mobile header', () => {

@@ -1,5 +1,5 @@
 import { useRef, useEffect, useLayoutEffect } from 'preact/hooks';
-import { mobileView, MOBILE_VIEWS, PANE_INDEX, PANE_COUNT, appPseudoFullscreen, type MobileView } from '../../store/store';
+import { mobileView, MOBILE_VIEWS, PANE_INDEX, PANE_COUNT, appPseudoFullscreen, showToast, dismissToast, type MobileView } from '../../store/store';
 import { swipeToNeighbourPane } from '../../store/actions/pane';
 import { MOBILE_PANE_CONFIGS } from './MobileAppHeader';
 import { DashboardPanel } from '../dashboard/DashboardPanel';
@@ -267,31 +267,74 @@ export function trackAppHeight(): (() => void) | undefined {
   if (!vv) return;
   let lastSetHeight = -1;
 
+  const root = document.documentElement;
   const setHeight = (h: number) => {
+    root.toggleAttribute('data-keyboard-shrunk', h < window.innerHeight);
     if (h === lastSetHeight) return;
     lastSetHeight = h;
-    document.documentElement.style.setProperty('--app-height', `${h}px`);
+    root.style.setProperty('--app-height', `${h}px`);
   };
 
   const bandMemory = keyboardBandMemory(window.localStorage);
   const layoutViewport = () => ({ width: window.innerWidth, height: window.innerHeight });
 
+  // INVARIANT: temporary workaround for upstream iOS PWA WKWebView bug where
+  // `visualViewport.height` latches at 0 or `-33554432` until relaunch.
+  // Registered in `docs/temporary-measures.md` § 1, "Blind visual viewport".
   // The visual viewport is *blind* from a zero or negative reading until it
   // next measures a keyboard. iOS can launch the PWA that way, even after a
   // few real readings, and keep the full height with the keys up until a
   // relaunch. Focus then decides alone, and the band is the remembered
   // keyboard. Once this page has measured a keyboard, a zero is a wake's
-  // transient one and leaves this alone. Registered in
-  // `docs/temporary-measures.md` § 1, "Blind visual viewport".
+  // transient one and leaves this alone.
+  const BLIND_VIEWPORT_TOAST_KEY = 'ios-blind-viewport';
+  const BLIND_VIEWPORT_NOTICE = 'iOS display glitch detected. Close and reopen Lucidos if typing flickers.';
   let viewportBlind = false;
   let keyboardMeasured = false;
-  const keyboardReading = (): KeyboardReading => {
-    const activeElementOpensKeyboard = opensSoftwareKeyboard(document.activeElement);
-    if (!readableVisualViewport()) {
-      if (!keyboardMeasured) viewportBlind = true;
+  let blindNoticeShown = false;
+  let blindNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearBlindNoticeTimer = () => {
+    if (blindNoticeTimer === null) return;
+    clearTimeout(blindNoticeTimer);
+    blindNoticeTimer = null;
+  };
+  const notifyBlindViewport = () => {
+    clearBlindNoticeTimer();
+    if (blindNoticeShown) return;
+    blindNoticeShown = true;
+    showToast(BLIND_VIEWPORT_NOTICE, 'info', {
+      key: BLIND_VIEWPORT_TOAST_KEY,
+      showWhileUnavailable: true,
+    });
+  };
+  const scheduleBlindNotice = () => {
+    if (blindNoticeShown || blindNoticeTimer !== null) return;
+    blindNoticeTimer = setTimeout(() => {
+      blindNoticeTimer = null;
+      if (!viewportBlind || !opensSoftwareKeyboard(document.activeElement)) return;
+      if (readableVisualViewport() && viewportIsKeyboardShrunk(vv.height, window.innerHeight)) {
+        return;
+      }
+      notifyBlindViewport();
+    }, KEYBOARD_RISE_GRACE_MS);
+  };
+  const keyboardReading = (activeOverride?: boolean): KeyboardReading => {
+    const activeElementOpensKeyboard = activeOverride ?? opensSoftwareKeyboard(document.activeElement);
+    if (vv.height < 0) {
+      viewportBlind = true;
+      notifyBlindViewport();
+    } else if (!readableVisualViewport()) {
+      if (!keyboardMeasured) {
+        viewportBlind = true;
+        if (activeElementOpensKeyboard) {
+          scheduleBlindNotice();
+        }
+      }
     } else if (viewportIsKeyboardShrunk(vv.height, window.innerHeight)) {
       keyboardMeasured = true;
       viewportBlind = false;
+      clearBlindNoticeTimer();
+      if (blindNoticeShown) dismissToast(BLIND_VIEWPORT_TOAST_KEY);
       if (activeElementOpensKeyboard) bandMemory.note(window.innerHeight - vv.height, layoutViewport());
     }
     return {
@@ -303,9 +346,9 @@ export function trackAppHeight(): (() => void) | undefined {
   };
   const layoutViewportKey = () => `${window.innerWidth}x${window.innerHeight}`;
   let measuredLayoutViewport = '';
-  const currentAppHeight = () => {
+  const currentAppHeight = (reading = keyboardReading()) => {
     measuredLayoutViewport = layoutViewportKey();
-    return computeAppHeight(keyboardReading());
+    return computeAppHeight(reading);
   };
   let lastSetBand = -1;
   interface Hold { px: number; anchorContentPx: number; recheck: () => void; observer: MutationObserver }
@@ -357,14 +400,17 @@ export function trackAppHeight(): (() => void) | undefined {
     document.documentElement.style.setProperty('--keyboard-band', `${px}px`);
   };
   const syncBand = () => setBand(keyboardBandPx(keyboardReading()));
-  const syncShell = () => {
-    setHeight(currentAppHeight());
-    syncBand();
+  const syncShell = (activeOverride?: boolean) => {
+    const reading = keyboardReading(activeOverride);
+    setHeight(currentAppHeight(reading));
+    setBand(keyboardBandPx(reading));
   };
   const armBand = (e: FocusEvent) => {
     if (!opensSoftwareKeyboard(e.target)) return;
-    if (viewportBlind) syncShell();
-    else setBand(bandMemory.reserve(layoutViewport()));
+    const reading = keyboardReading(true);
+    setHeight(currentAppHeight(reading));
+    setBand(keyboardBandPx(reading) || bandMemory.reserve(layoutViewport()));
+    if (viewportBlind) scheduleBlindNotice();
   };
 
   let observedHeight = vv.height;
@@ -385,8 +431,8 @@ export function trackAppHeight(): (() => void) | undefined {
   };
   const onFocusOut = (e: FocusEvent) => {
     if (opensSoftwareKeyboard(e.relatedTarget)) return;
-    if (viewportBlind) syncShell();
-    else syncBand();
+    clearBlindNoticeTimer();
+    syncShell(false);
   };
   const onWake = () => {
     const vvLooksShrunk =
@@ -437,6 +483,8 @@ export function trackAppHeight(): (() => void) | undefined {
   return () => {
     stopPoll();
     unsubscribeOptIn();
+    clearBlindNoticeTimer();
+    if (blindNoticeShown) dismissToast(BLIND_VIEWPORT_TOAST_KEY);
     vv.removeEventListener('resize', onResize);
     window.removeEventListener('orientationchange', onLayoutViewportChange);
     window.removeEventListener('resize', onWindowResize);
@@ -445,8 +493,9 @@ export function trackAppHeight(): (() => void) | undefined {
     document.removeEventListener('focusin', armBand);
     document.removeEventListener('focusout', onFocusOut);
     for (const el of Array.from(holds.keys())) releaseHold(el);
-    document.documentElement.style.removeProperty('--app-height');
-    document.documentElement.style.removeProperty('--keyboard-band');
+    root.style.removeProperty('--app-height');
+    root.style.removeProperty('--keyboard-band');
+    root.removeAttribute('data-keyboard-shrunk');
   };
 }
 

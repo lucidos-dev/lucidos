@@ -3,7 +3,8 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::ProviderKind;
+use super::billing_provider::BillingProvider;
+use super::ProviderKind;
 
 /// INVARIANT: How a failed call failed, from what the trace saw. Never the message: a
 /// provider's error body can echo request content.
@@ -24,10 +25,20 @@ pub struct CallTrace {
     pub request_id: Option<String>,
     pub first_delta: Option<Instant>,
     pub(crate) provider: Option<ProviderKind>,
+    billed_to: Option<BillingProvider>,
     transport_failure: Option<CallFailure>,
 }
 
 impl CallTrace {
+    pub(crate) fn observed_provider(
+        &self,
+        reported: Option<BillingProvider>,
+    ) -> Option<BillingProvider> {
+        self.billed_to
+            .or(reported)
+            .or_else(|| self.provider.map(Into::into))
+    }
+
     pub fn failure(&self, timed_out: bool) -> CallFailure {
         if timed_out {
             return CallFailure::Timeout;
@@ -104,7 +115,14 @@ pub fn content_arrived() {
 }
 
 pub fn routed_to(provider: ProviderKind) {
-    write(|trace| trace.provider = Some(provider));
+    write(|trace| {
+        trace.provider = Some(provider);
+        trace.billed_to = None;
+    });
+}
+
+pub fn billed_to(provider: BillingProvider) {
+    write(|trace| trace.billed_to = Some(provider));
 }
 
 #[cfg(test)]

@@ -13,11 +13,12 @@ use super::wire::{ClientControl, ServerFrame};
 use super::{build, language, resident, EARLIER_TAG, WORKING_NOTE_TAG};
 use crate::core::store::messages::spoken_merge::join_spoken;
 use crate::engine::event_bus::{BusEvent, EmittedEvent, EventBus, LagReplay, ReplayScope};
+use crate::engine::model_call::CallDetail;
 use crate::engine::permission::legacy::LegacyCard;
 use crate::engine::thread_events::{
     AgentParticipant, EventMeta, MessageOrigin, ThreadEvent, VoiceSessionEndReason,
 };
-use crate::engine::{AuxCapture, ContextPurpose, LucidosEngine};
+use crate::engine::{ApiUsage, AuxCapture, ContextPurpose, LucidosEngine};
 use crate::llm::tool_names;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -796,9 +797,7 @@ impl Call<'_> {
                 //
                 // Recorded for a turn nobody heard as well. We were billed for
                 // it whoever it reached.
-                self.capture
-                    .record_usage(self.provider.model(), 0, Some(usage))
-                    .await;
+                self.record_talker_usage(usage).await;
                 let heard = self.the_caller_hears_this();
                 let holding = !heard
                     && self.floor.is_open()
@@ -1475,6 +1474,20 @@ impl Call<'_> {
         self.held.pop_front()
     }
 
+    async fn record_talker_usage(&self, usage: ApiUsage) {
+        self.capture
+            .record_usage_detailed(
+                self.provider.model(),
+                0,
+                Some(usage),
+                CallDetail {
+                    provider: self.provider.billing_provider().map(Into::into),
+                    ..CallDetail::default()
+                },
+            )
+            .await;
+    }
+
     async fn forget_the_hold(&mut self) {
         if self.held.is_empty() {
             return;
@@ -1482,9 +1495,7 @@ impl Call<'_> {
         self.talker_has_the_floor = false;
         for event in std::mem::take(&mut self.held) {
             if let VoiceEvent::TalkerTurnEnded { usage, .. } = event {
-                self.capture
-                    .record_usage(self.provider.model(), 0, Some(usage))
-                    .await;
+                self.record_talker_usage(usage).await;
             }
         }
         log_legacy!("[Voice] Nobody spoke over it, so the talker's held output went unheard");
@@ -1636,9 +1647,7 @@ impl Call<'_> {
                     // INVARIANT: The spend is recorded wherever the turn end arrives, and
                     // this is the other place it can: a socket that closed over
                     // a running response hands it back here.
-                    self.capture
-                        .record_usage(self.provider.model(), 0, Some(usage))
-                        .await;
+                    self.record_talker_usage(usage).await;
                     if !transcript.trim().is_empty()
                         && self.reply_was_cut_off != CutReply::CutAndWritten
                     {

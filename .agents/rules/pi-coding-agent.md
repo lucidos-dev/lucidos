@@ -63,9 +63,9 @@ Pi calls four engine loopback routes. `pi_model_route/mod.rs` registers the Vert
 - **The session key is the caller's only credential.** It lives in memory and ends with its pi process.
 - **The Vertex route path holds no `v<digits>` part of its own.** pi would read one as its API version and drop its own.
 - **The route refuses a model outside the Pi menu, and a method outside its list.**
-- **The route reads each call's usage from the provider's answer** and hands it to the key's holder, which records it. Nothing from pi's own stream is recorded.
+- **The route reads each call's usage from the provider's answer** and sends turn usage to the key's holder. It never uses pi's own usage stream.
 - **The tracker reads no usage figure.** It emits `Step::RecordCalls`, and the driver's `CallRecorder` turns the route's reports into `AgentEvent::Usage`.
-- **The route records a call that outlives its pi process itself**, under `ContextPurpose::Proxy` and the thread its key named.
+- **The route records a turn call that outlives its session** under `ContextPurpose::Proxy` on the thread its key named.
 
 ## Side questions
 
@@ -75,4 +75,4 @@ A side question runs one pi process on a copy of the session (`pi_side_question.
 - **The copy has no tool.** It runs with `--no-tools`, and its gate command names no program, so the gate refuses every call.
 - **The copy's profile and session folders are deleted when the question ends**, through a drop guard.
 - **The copy runs the installed pi as it is.** Only a turn moves pi to the pin.
-- **The copy's usage is the sum of its route reports**, recorded under `ContextPurpose::SideQuestion`.
+- **The route records each call as it finishes** under `ContextPurpose::SideQuestion`. The copy waits for admitted captures to persist before settling and records no aggregate.

@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::api::AppState;
 use crate::core::events::HasEventPayload;
 use crate::core::ThreadEventRow;
+use crate::engine::thread_events::billing_provider::RecordedProvider;
 
 #[derive(Deserialize)]
 pub struct ThreadEventsQuery {
@@ -143,6 +144,7 @@ pub(in crate::api) async fn get_thread_events_snapshot(
             strip_tool_call_args(row);
         }
         rename_legacy_section_size_in_row(row);
+        normalize_model_call_provider(row);
     }
 
     let current_aggregate = aggregate_res.unwrap_or_else(|e| {
@@ -162,6 +164,28 @@ pub(in crate::api) async fn get_thread_events_snapshot(
         pair_stamps,
         card_sizes,
     }))
+}
+
+fn normalize_model_call_provider(row: &mut ThreadEventRow) {
+    if !matches!(
+        row.event_type.as_str(),
+        "ContextCaptured" | "ModelCallFailed"
+    ) {
+        return;
+    }
+    let Some(payload) = row.payload.as_object_mut() else {
+        return;
+    };
+    if let Some(value) = payload.get_mut("provider") {
+        if value.is_null() {
+            payload.remove("provider");
+        } else {
+            *value = RecordedProvider::deserialize(&*value)
+                .unwrap_or_default()
+                .id()
+                .into();
+        }
+    }
 }
 
 pub(super) fn rename_legacy_section_size_in_row(row: &mut ThreadEventRow) {

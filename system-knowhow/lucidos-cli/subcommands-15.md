@@ -210,7 +210,7 @@ default) computes a deterministic *review tier* (`light`, `standard`, or
 `deep`) and targets a shared `coding_band` per family (ADR 0854). `--tier`
 escalates upward only. `--scope delta` reassesses prior Round 1 verdicts and
 delta diff facts, staying light, escalating, or returning `skipped: true` on
-small mechanical edits after a clean review. The engine caps review spawns at 2
+small mechanical edits after a clean review. The engine caps review spawns at 6
 rounds per hardening cycle (HTTP `409` beyond that) unless `--max-rounds <n>`
 explicitly raises the ceiling. The response lists `tier`, `tier_reason`,
 `skipped`, `spawned` sub-threads, and any `unavailable` families, and arms

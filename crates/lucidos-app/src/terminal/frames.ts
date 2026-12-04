@@ -4,15 +4,17 @@ import type { TerminalSize } from '../api/client/terminal';
 export type ClientFrame =
   | ({ type: 'hello'; resume_from?: number } & TerminalSize)
   | ({ type: 'resize' } & TerminalSize)
-  | { type: 'focus' };
+  | { type: 'focus' }
+  | { type: 'ping' };
 
 export type ServerFrame =
   | { type: 'sync'; terminal_id: string; offset: number; reset: boolean }
   | ({ type: 'size' } & TerminalSize)
   | { type: 'attachments'; count: number }
-  | { type: 'exit'; cause: TerminalExitCause; status: number | null };
+  | { type: 'exit'; cause: TerminalExitCause; status: number | null }
+  | { type: 'pong' };
 
-const SERVER_FRAME_TYPES: ReadonlySet<string> = new Set(['sync', 'size', 'attachments', 'exit']);
+const SERVER_FRAME_TYPES: ReadonlySet<string> = new Set(['sync', 'size', 'attachments', 'exit', 'pong']);
 
 export function parseServerFrame(text: string): ServerFrame | null {
   let value: unknown;

@@ -149,14 +149,14 @@ describe('on the overlay build the leading control only steps sideways', () => {
       .toBe(resolved);
   });
 
-  it('the drawer toggle clears the lights, and moves in no other direction', () => {
+  it('the drawer toggle clears the lights as its floor, and moves in no other direction', () => {
     expect(desktopRule(':root[data-titlebar-overlay]').props.get('--header-lead-inset'))
       .toBe('var(--titlebar-lights-reserve)');
     expect(shellRules.filter(
       r => r.selector === ':root[data-titlebar-overlay] .thread-toggle-slot',
     ), 'the resting place has two declarations again').toEqual([]);
     expect(desktopRule('.thread-toggle-slot').props.get('left'))
-      .toBe('var(--header-lead-inset)');
+      .toBe('max(var(--header-lead-inset), calc(var(--co) - 0.5rem - var(--header-icon-box)))');
     expect(shellCss, '--thread-toggle-home is retired; one name for one place')
       .not.toContain('--thread-toggle-home');
   });
@@ -188,9 +188,11 @@ describe('on the overlay build the leading control only steps sideways', () => {
     expect([...rule.props.keys()], 'horizontal-only here too').toEqual(['--content-leading-inset', 'padding-left']);
   });
 
-  it('the drawer row leads with the toggle\'s room, which carries the lights reserve', () => {
-    expect(desktopRule('.threads-header').props.get('--threads-row-lead'))
-      .toContain('var(--header-lead-inset)');
+  it('the drawer row leads with the lights reserve, and reserves the toggle\'s room at its trail', () => {
+    expect(desktopRule('.threads-header').props.get('padding'))
+      .toBe('0 var(--threads-row-trail) 0 var(--header-lead-inset)');
+    expect(desktopRule('.threads-header').props.get('--threads-row-trail'))
+      .toBe('calc(0.5rem + var(--header-icon-box) + var(--pane-header-gap))');
     expect(shellRules.filter(
       r => r.selector === ':root[data-titlebar-overlay] .threads-header',
     ), 'the row has an overlay-only lead again').toEqual([]);
@@ -233,15 +235,15 @@ describe('the Threads title is centred on the pane, not between the icons', () =
     expect(title.props.get('top')).toBe('50%');
   });
 
-  it('packs Grouping and Search at the row\'s trailing edge, and Filter at its leading one', () => {
+  it('packs Grouping and Filter at the row\'s leading edge, and Search at its trailing one', () => {
     expect(desktopRule('.threads-header').props.get('justify-content')).toBe('flex-end');
     expect(desktopRule('.threads-header .filter-slot').props.get('margin-right')).toBe('auto');
   });
 
   it('clears the WIDER of the row\'s two ends on BOTH sides, on both builds', () => {
     expect(desktopRule('.threads-header-title').props.get('max-width')).toBe(
-      'calc(100% - 2 * max(var(--threads-row-lead) + var(--header-icon-box) + var(--pane-header-gap), '
-        + '0.5rem + 2 * (var(--header-icon-box) + var(--pane-header-gap))))',
+      'calc(100% - 2 * max(var(--header-lead-inset) + 2 * (var(--header-icon-box) + var(--pane-header-gap)), '
+        + 'var(--threads-row-trail) + var(--header-icon-box) + var(--pane-header-gap)))',
     );
     expect(shellRules.filter(
       r => r.selector === ':root[data-titlebar-overlay] .threads-header-title',
@@ -250,29 +252,30 @@ describe('the Threads title is centred on the pane, not between the icons', () =
 
   it('counts the same two ends the row actually keeps clear', () => {
     const clamp = desktopRule('.threads-header-title').props.get('max-width')!;
-    const [, lead, trailPad] = /max\((var\([\w-]+\)) [^,]+, ([\d.]+rem) \+/.exec(clamp) ?? [];
+    const [, lead, trail] = /max\((var\([\w-]+\)) [^,]+, (var\([\w-]+\)) \+/.exec(clamp) ?? [];
     expect(desktopRule('.threads-header').props.get('padding'))
-      .toBe(`0 ${trailPad} 0 ${lead}`);
+      .toBe(`0 ${trail} 0 ${lead}`);
   });
 
-  it('declares the lead on the row, where --pane-header-gap actually resolves', () => {
-    const declaring = shellRules.filter(r => r.props.has('--threads-row-lead'));
+  it('declares the trail on the row, where --pane-header-gap actually resolves', () => {
+    const declaring = shellRules.filter(r => r.props.has('--threads-row-trail'));
     expect(declaring.map(r => r.selector)).toEqual(['.threads-header']);
-    expect(shellCss, '--threads-title-lead is retired; the row owns the lead')
+    expect(shellCss, '--threads-title-lead is retired; the row owns its insets')
       .not.toContain('--threads-title-lead');
   });
 });
 
 describe('the threads header clips sideways only, on both builds', () => {
-  it('its top and bottom let out the focus ring, and its right edge is flush', () => {
+  it('its top, bottom and sides let out the focus ring while clipping at lead and trail', () => {
     const clip = desktopRule('.threads-header').props.get('clip-path') ?? '';
-    const [, top, right, bottom] = /^inset\((-?[\d.]+(?:rem)?) (-?[\d.]+(?:rem)?) (-?[\d.]+(?:rem)?) /
+    const [, top, right, bottom, left] = /^inset\((-?[\d.]+(?:rem)?) (calc\((?:[^()]+|\([^()]*\))+\)) (-?[\d.]+(?:rem)?) (calc\((?:[^()]+|\([^()]*\))+\))\)$/
       .exec(clip) ?? [];
     const band = focusRingWidthRem(styles('global/base.css'));
     for (const edge of [top, bottom]) {
       expect(-parseFloat(edge), `clip ${clip} cuts the ${band}rem focus ring`).toBeGreaterThanOrEqual(band);
     }
-    expect(right).toBe('0');
+    expect(right).toBe('calc(var(--threads-row-trail) - var(--focus-ring-width))');
+    expect(left).toBe('calc(var(--header-lead-inset) - var(--focus-ring-width))');
   });
 
   it('carries no clip release for the popout that no longer exists', () => {

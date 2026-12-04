@@ -11,6 +11,7 @@ import { installUnregisteredRepoTargetReset } from './actions/compose';
 import { installLiveUtteranceRow } from './liveUtterance';
 import { syncWorkspaceAppBadge } from './actions/app-badge';
 import { pushNativeWindowTitle } from '../utils/windowTitle';
+import { REMOTE_GATEWAY } from '../utils/basePath';
 import { installMotionAttribute } from '../utils/motion';
 import { installThemeEffectsAttribute } from '../utils/themeEffects';
 import { ANIMATION_SPEED_STORAGE_KEY } from '@lucidos/appearance';
@@ -26,7 +27,7 @@ effect(() => {
 });
 
 effect(() => {
-  void pushNativeWindowTitle(visibleWorkspaceName.value);
+  void pushNativeWindowTitle(visibleWorkspaceName.value, REMOTE_GATEWAY);
 });
 
 effect(() => {

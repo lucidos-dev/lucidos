@@ -29,7 +29,7 @@ lucidos-home = { path = "../lucidos-home" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 # `test-support` only: a throwaway CA, and a stand-in listener serving its leaf.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"], optional = true }
 axum = { version = "0.7", default-features = false, optional = true }
 axum-server = { version = "0.7", features = ["tls-rustls"], optional = true }
 tokio = { version = "1", features = ["rt", "net"], optional = true }

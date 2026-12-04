@@ -109,7 +109,6 @@ export HOST_MEMORY_RUNNER_PIDFILE="$SANDBOX/host-memory-runner.pid"
 # A critical reading is now re-sampled before it is believed, up to 8 times 5 s
 # apart. Shadow the confirm's wait seam for the WHOLE file and record what it was
 # asked to wait, so the suite stays instant and the spacing is still assertable.
-# The seam has exactly one caller, so nothing else changes behaviour.
 CONFIRM_WAITS="$SANDBOX/confirm-waits"
 : > "$CONFIRM_WAITS"
 # shellcheck disable=SC2329 # a seam: invoked by the sourced guard, not from this file
@@ -826,13 +825,13 @@ test_a_garbage_confirm_knob_does_not_refuse_the_gate() {
 
 # ── Test 4: the runaway backstop, the only compressor ceiling left ───────────
 test_the_runaway_backstop_scales_with_ram() {
-    echo "test: the runaway is 50% of RAM, and no lower compressor ceiling exists"
+    echo "test: the runaway is 60% of RAM, and no lower compressor ceiling exists"
     local rc got
     reset_state
     got="$(HOST_PHYSMEM_GB_OVERRIDE=48 _host_mem_compressor_ceiling_gb)"
-    assert_eq "24.00" "$got" "48 GB runaway resolves to 50% of RAM"
+    assert_eq "28.80" "$got" "48 GB runaway resolves to 60% of RAM"
     got="$(HOST_PHYSMEM_GB_OVERRIDE=16 _host_mem_compressor_ceiling_gb)"
-    assert_eq "8.00" "$got" "16 GB runaway resolves to 50% of RAM"
+    assert_eq "9.60" "$got" "16 GB runaway resolves to 60% of RAM"
 
     # The retired survivability cap. Its resolver is gone, so a reader that comes
     # back is a revert, and the assertion names it rather than leaving a hole.
@@ -844,22 +843,22 @@ test_the_runaway_backstop_scales_with_ram() {
 
     # A compressor above the retired cap but below the runaway, on a healthy host,
     # now runs on. That is the whole point of the change.
-    HOST_COMPRESSOR_GB_OVERRIDE=17.32 HOST_AVAIL_GB_OVERRIDE=20.00 \
+    HOST_COMPRESSOR_GB_OVERRIDE=25.98 HOST_AVAIL_GB_OVERRIDE=20.00 \
         HOST_SWAP_USED_GB_OVERRIDE=0.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 18/34" >"$OUT/nocap.out" 2>&1
     rc=$?
-    assert_eq "0" "$rc" "17.32 GB compressed on a healthy 48 GB host runs on"
+    assert_eq "0" "$rc" "the survived peak of 25.98 GB no longer crosses the backstop"
     assert_silent_about "$OUT/nocap.out" "STOP" "no stop was announced"
 
     # Over the runaway, on the same healthy host, it stops. The backstop is the
     # one compressor ceiling left.
     reset_state
-    HOST_COMPRESSOR_GB_OVERRIDE=25.00 HOST_AVAIL_GB_OVERRIDE=20.00 \
+    HOST_COMPRESSOR_GB_OVERRIDE=29.00 HOST_AVAIL_GB_OVERRIDE=20.00 \
         HOST_SWAP_USED_GB_OVERRIDE=0.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 30/34" >"$OUT/runaway.out" 2>&1
     rc=$?
-    assert_eq "1" "$rc" "25 GB compressed stops on the runaway"
-    assert_says "$OUT/runaway.out" "over the 24.00 GB backstop" "the runaway is half of RAM"
+    assert_eq "1" "$rc" "29 GB compressed stops on the runaway"
+    assert_says "$OUT/runaway.out" "over the 28.80 GB backstop" "the runaway is 60% of RAM"
     assert_says "$OUT/runaway.out" "RUNAWAY BACKSTOP" "the runaway names itself"
     assert_silent_about "$OUT/runaway.out" "SURVIVABILITY" "no survivability cap wording survives"
 }
@@ -1926,8 +1925,7 @@ test_compressor_percent_knob_sets_the_runaway() {
     echo "test: LUCIDOS_E2E_COMPRESSOR_MAX_PCT moves the runaway backstop"
     local rc got
     reset_state
-    # MAX_PCT=25 lowers the runaway to 12 GB, under the default 24. A 14 GB
-    # compressor is over the lowered one, so the runaway is what stops it.
+    # MAX_PCT=25 lowers the backstop on a 48 GB host from 28.80 GB to 12 GB.
     HOST_COMPRESSOR_GB_OVERRIDE=14.00 HOST_AVAIL_GB_OVERRIDE=20.00 \
         HOST_SWAP_USED_GB_OVERRIDE=0.00 HOST_PHYSMEM_GB_OVERRIDE=48 LUCIDOS_E2E_COMPRESSOR_MAX_PCT=25 \
         check_host_memory_at_boundary "nav chunk 3/32" >"$OUT/pct.out" 2>&1
@@ -2083,10 +2081,16 @@ test_compressor_uses_the_reported_page_size() {
 
 test_available_sums_free_speculative_purgeable_filebacked() {
     echo "test: available sums free + speculative + purgeable + file-backed, matching the gate"
-    local got
-    # 65536 pages of 16 KB is 1 GB each, so the four buckets add to 4.00 GB. This is
-    # the pre-flight gate's definition; inactive is deliberately NOT summed. A reader
-    # that summed inactive instead, missed a bucket, or used 4 KB would come back wrong.
+    local got test_memorystatus=44 test_memsize=51539607552 invalid
+    # shellcheck disable=SC2329 # a seam: invoked by the sourced guard, not from this file
+    sysctl() {
+        case "$2" in
+            kern.memorystatus_level) printf '%s' "$test_memorystatus" ;;
+            hw.memsize) printf '%s' "$test_memsize" ;;
+            *) return 1 ;;
+        esac
+    }
+    # The fallback has four buckets of 1 GB each. Inactive is not summed.
     # shellcheck disable=SC2329 # a seam: invoked by the sourced guard, not from this file
     vm_stat() {
         echo "Mach Virtual Memory Statistics: (page size of 16384 bytes)"
@@ -2096,9 +2100,18 @@ test_available_sums_free_speculative_purgeable_filebacked() {
         echo "Pages purgeable:                              65536."
         echo "File-backed pages:                            65536."
     }
-    got="$(_host_mem_read_available_gb)"
-    assert_eq "4.00" "$got" "four buckets of 1 GB read as 4.00 GB, inactive ignored"
-    unset -f vm_stat
+    assert_eq "21.12" "$(_host_mem_read_available_gb)" "44% of 48 GB wins over vm_stat"
+    assert_eq "0.00" "$(HOST_MEMORYSTATUS_LEVEL_OVERRIDE=0 _host_mem_read_available_gb)" "zero is a measured percentage"
+    assert_eq "48.00" "$(HOST_MEMORYSTATUS_LEVEL_OVERRIDE=100 _host_mem_read_available_gb)" "100% is a valid percentage"
+    assert_eq "6.00" "$(HOST_AVAIL_GB_OVERRIDE=6.00 _host_mem_read_available_gb)" "explicit available GB wins"
+    for invalid in '' -1 101 broken 44.5; do
+        test_memorystatus="$invalid"
+        got="$(_host_mem_read_available_gb)"
+        assert_eq "4.00" "$got" "invalid percentage '$invalid' falls back to vm_stat"
+    done
+    test_memorystatus=44 test_memsize=0
+    assert_eq "4.00" "$(_host_mem_read_available_gb)" "invalid RAM total falls back to vm_stat"
+    unset -f vm_stat sysctl
 }
 
 # ── Test 8: the reports ─────────────────────────────────────────────────────
@@ -2111,7 +2124,7 @@ test_start_records_the_baseline_and_states_the_thresholds() {
     assert_eq "4.39" "$HOST_MEMORY_BASELINE_GB" "the baseline was recorded"
     assert_says "$OUT/start.out" "browser phase start: pressure normal, compressor 4.39 GB, available 30.00 GB, swap 0.00 GB" "the start line states all four readings"
     assert_says "$OUT/start.out" \
-        "stops at: kernel pressure critical (the freeze signature), swap growth over 1 GB or swap over 1 GB under warn or worse pressure (distress), available under 9.60 GB WITH a corroborating signal (corroborated scarcity), or compressor over 24.00 GB (runaway backstop)." \
+        "stops at: kernel pressure critical (the freeze signature), swap growth over 1 GB or swap over 1 GB under warn or worse pressure (distress), available under 9.60 GB WITH a corroborating signal (corroborated scarcity), or compressor over 28.80 GB (runaway backstop)." \
         "the four thresholds are stated up front, and labelled"
     assert_says "$OUT/start.out" "The corroborating signals are the kernel at warn or worse, or swap growth over the run-start baseline." "the start line names what corroborates the floor"
     assert_says "$OUT/start.out" "Available under the floor on its own is recorded and never stops the run." "the start line says a bare available reading is not a stop"
@@ -2142,7 +2155,7 @@ test_the_swap_stop_calls_itself_measured_distress() {
 test_the_compressor_stop_reports_swap() {
     echo "test: the runaway stop includes the swap reading"
     reset_state
-    HOST_COMPRESSOR_GB_OVERRIDE=25.00 HOST_AVAIL_GB_OVERRIDE=20.00 \
+    HOST_COMPRESSOR_GB_OVERRIDE=29.00 HOST_AVAIL_GB_OVERRIDE=20.00 \
         HOST_SWAP_USED_GB_OVERRIDE=0.25 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 30/33" >"$OUT/backstop.out" 2>&1
     assert_says "$OUT/backstop.out" "RUNAWAY BACKSTOP" "the stop names itself as the backstop"
@@ -2165,7 +2178,7 @@ test_the_backstop_stop_does_not_clear_a_host_it_could_not_read() {
     reset_state
     # shellcheck disable=SC2329 # a seam: invoked by the sourced guard, not from this file
     sysctl() { return 1; }
-    HOST_COMPRESSOR_GB_OVERRIDE=25.00 HOST_AVAIL_GB_OVERRIDE=20.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
+    HOST_COMPRESSOR_GB_OVERRIDE=29.00 HOST_AVAIL_GB_OVERRIDE=20.00 HOST_PHYSMEM_GB_OVERRIDE=48 \
         check_host_memory_at_boundary "nav chunk 18/33" >"$OUT/blindswap.out" 2>&1
     rc=$?
     unset -f sysctl
@@ -2475,13 +2488,11 @@ run_build_gate_once() { # <bin> <out>
         PATH="$1:$PATH" bash "$BUILD_GATE" --once >"$2" 2>&1
 }
 
-# The build and pre-flight gates must give one verdict per reading.
-# Neither has a run-start swap baseline.
-test_the_build_gate_agrees_with_the_preflight_gate() {
-    echo "test: the build memory gate gives the pre-flight gate's verdict on every replayed reading"
-    local name avail levels swap_mb comp want bin rc grc
+test_build_and_ops_gate_replay() {
+    echo "test: replay shared and divergent build and ops gate verdicts"
+    local name avail levels swap_mb comp want ops_want bin rc grc
     reset_state
-    while IFS='|' read -r name avail levels swap_mb comp want; do
+    while IFS='|' read -r name avail levels swap_mb comp want ops_want; do
         [ -n "$name" ] || continue
         bin="$(install_gate_host_stubs "$avail" "$levels" "$swap_mb" "$comp" 48)"
         run_build_gate_once "$bin" "$OUT/bg-$name.out"
@@ -2504,10 +2515,10 @@ test_the_build_gate_agrees_with_the_preflight_gate() {
         if [ "$name" = critical-with-stale-swap ]; then
             assert_eq "1" "$(gate_sleep_count)" "pre-flight gate re-sampled critical with stale swap"
         fi
-        if { [ "$rc" = 0 ] && [ "$grc" = 0 ]; } || { [ "$rc" = 72 ] && [ "$grc" = 1 ]; }; then
-            pass "build gate and pre-flight gate agree on $name"
+        if [ "${ops_want:-$want}" = GO ]; then
+            assert_eq 0 "$grc" "ops pre-flight: $name is GO"
         else
-            fail "build gate exit $rc and pre-flight gate exit $grc disagree on $name"
+            assert_eq 1 "$grc" "ops pre-flight: $name is NO-GO"
         fi
     done <<'CASES'
 oscillation|11.01|4 4 2 4 4 2|0.00|17.28|GO
@@ -2518,11 +2529,75 @@ normal-with-stale-swap|4.00|1|3072.00|10.00|GO
 critical-with-stale-swap|11.01|4 2|3072.00|17.28|GO
 warn-over-the-line|9.50|2|0.00|14.00|GO
 warn-under-the-line|6.66|2|0.00|14.00|NO-GO
-runaway|20.00|1|0.00|25.00|NO-GO
+survived-compressor-peak|20.00|1|0.00|25.98|GO|NO-GO
+runaway|20.00|1|0.00|29.00|NO-GO
 CASES
     assert_says "$OUT/bg-freeze.out" "the freeze signature" "the refusal names the freeze signature"
     assert_says "$OUT/bg-warn-under-the-line.out" "available 6.66 GB under 8 GB, corroborated by the kernel at warn pressure" "the refusal names the corroboration"
     assert_says "$OUT/bg-held-critical.out" "held through all 8 re-samples over 40s" "a held critical spent the whole window"
+}
+
+test_build_gate_confirms_macos_pressure() {
+    echo "test: macOS build admission corroborates low memory with sustained pressure"
+    local name avail levels want waits intervals rc
+    while IFS='|' read -r name avail levels want waits intervals; do
+        reset_state
+        rc=0
+        (
+            # shellcheck disable=SC2086 # split fixture into individual readings
+            use_pressure_sequence $levels
+            HOST_AVAIL_GB_OVERRIDE="$avail" HOST_COMPRESSOR_GB_OVERRIDE=19.66 HOST_PHYSMEM_GB_OVERRIDE=48 \
+                host_memory_gate_verdict 8
+        ) >"$OUT/bg-confirm-$name.out" 2>&1 || rc=$?
+        assert_eq "$want" "$rc" "$name: gate status"
+        assert_eq "$waits" "$(confirm_wait_count)" "$name: number of re-samples"
+        assert_eq "$intervals" "$(confirm_wait_intervals)" "$name: re-sample spacing"
+    done <<'CASES'
+transient-warn|7.19|2 1|0|1|3
+sustained-warn|7.19|2 4 2 2|1|3|3
+unreadable|7.19|2 x|0|1|3
+critical-to-normal|7.19|4 1|0|1|5
+critical-to-warn|7.19|4 2|1|4|3 5
+sustained-critical|7.19|4|1|8|5
+collapse|2.40|4|1|0|
+warn-at-collapse|2.40|2|1|0|
+ample-memory|21.12|2|0|0|
+CASES
+    assert_says "$OUT/bg-confirm-critical-to-warn.out" "at warn pressure" "the log uses the level that corroborated scarcity"
+    reset_state
+    rc=0
+    HOST_PRESSURE_LEVEL_OVERRIDE=2 HOST_AVAIL_GB_OVERRIDE=7.19 HOST_COMPRESSOR_GB_OVERRIDE=19.66 \
+        HOST_PHYSMEM_GB_OVERRIDE=48 LUCIDOS_E2E_WARN_SAMPLES=2 LUCIDOS_E2E_WARN_SECS=1 \
+        host_memory_gate_verdict 8 >"$OUT/bg-tuned-warn.out" 2>&1 || rc=$?
+    assert_eq 1 "$rc" "the tuned window still detects sustained warn pressure"
+    assert_eq 2 "$(confirm_wait_count)" "the warn sample count can be overridden"
+    assert_eq 1 "$(confirm_wait_intervals)" "the warn sample interval can be overridden"
+
+    reset_state
+    rc=0
+    (
+        use_pressure_sequence 2 4 1
+        _host_mem_read_available_gb() {
+            if [ -s "$CONFIRM_WAITS" ]; then printf '0.48'; else printf '7.20'; fi
+        }
+        HOST_COMPRESSOR_GB_OVERRIDE=19.66 HOST_PHYSMEM_GB_OVERRIDE=48 host_memory_gate_verdict 8
+    ) >"$OUT/bg-warn-collapse.out" 2>&1 || rc=$?
+    assert_eq 1 "$rc" "collapse during warn confirmation refuses admission"
+    assert_eq 1 "$(confirm_wait_count)" "the collapse does not wait for another sample"
+    assert_says "$OUT/bg-warn-collapse.out" "available 0.48 GB" "the refusal names the fresh reading"
+
+    reset_state
+    rc=0
+    (
+        use_pressure_sequence 4 2 1
+        _host_mem_read_available_gb() {
+            if [ -s "$CONFIRM_WAITS" ]; then printf '0.48'; else printf '7.20'; fi
+        }
+        HOST_COMPRESSOR_GB_OVERRIDE=19.66 HOST_PHYSMEM_GB_OVERRIDE=48 host_memory_gate_verdict 8
+    ) >"$OUT/bg-crit-to-warn-collapse.out" 2>&1 || rc=$?
+    assert_eq 1 "$rc" "collapse on critical-to-warn handoff refuses admission"
+    assert_eq 1 "$(confirm_wait_count)" "the critical-to-warn collapse does not wait for another sample"
+    assert_says "$OUT/bg-crit-to-warn-collapse.out" "available 0.48 GB" "the refusal names the fresh critical-to-warn reading"
 }
 
 # A host nobody can read is never refused, so a clone on Linux builds.
@@ -2554,6 +2629,7 @@ test_linux_build_gate_reads_proc_and_cgroup() {
         result=0
         host_memory_gate_verdict 8 >"$OUT/linux-bg.out" || result=$?
         assert_eq '1' "$result" "low headroom under Linux pressure is NO-GO"
+        assert_eq '0' "$(confirm_wait_count)" "Linux PSI warn corroborates without another window"
         assert_says "$OUT/linux-bg.out" 'available 1.00 GB under 8 GB' 'the gate names the measured headroom'
         printf '8589934592\n' >"$mount/worker/memory.current"
         printf 'inactive_file 8589934592\n' >"$mount/worker/memory.stat"
@@ -2905,7 +2981,19 @@ test_recovery_applies_the_same_swap_rule() {
     assert_eq "1" "$rc" "low available corroborated by swap growth blocks recovery"
     assert_says "$OUT/rw-scarcity-growth.out" "available 4 GB under 9.60 GB, corroborated by swap growth from 2.50 GB to 2.75 GB" "the recovery log names swap-growth corroboration"
 
+    reset_state
+    rc=0
+    (
+        use_pressure_sequence 2 1
+        HOST_MEMORY_SWAP_BASELINE_GB=0.25 HOST_SWAP_USED_GB_OVERRIDE=0.50 \
+            HOST_AVAIL_GB_OVERRIDE=7.20 HOST_PHYSMEM_GB_OVERRIDE=48 HOST_COMPRESSOR_GB_OVERRIDE=10 \
+            _host_mem_recovery_reading
+    ) >"$OUT/rw-transient-warn-growth.out" 2>&1 || rc=$?
+    assert_eq 1 "$rc" "transient warn does not cancel independent swap corroboration"
+    assert_says "$OUT/rw-transient-warn-growth.out" "swap growth from 0.25 GB to 0.50 GB" "the refusal names swap growth"
+
     # Once available rises above the floor, the same retained swap is clean.
+    HOST_MEMORY_SWAP_BASELINE_GB=2.50
     echo "12" > "$RW_AVAIL"
     drive_recovery "$OUT/rw-scarcity-recovered.out" HOST_SWAP_USED_GB_OVERRIDE=2.75 LUCIDOS_E2E_RECOVERY_WAIT_SECS=60
     rc=$?
@@ -3169,7 +3257,8 @@ test_attribution_degrades_to_a_note_on_measurement_failure
 test_attribution_does_not_change_the_stop_decision
 test_attribution_classifies_by_run_membership_not_name
 
-test_the_build_gate_agrees_with_the_preflight_gate
+test_build_and_ops_gate_replay
+test_build_gate_confirms_macos_pressure
 test_linux_build_gate_reads_proc_and_cgroup
 test_the_build_gate_fails_open_on_an_unreadable_host
 test_the_build_gate_waits_for_recovery_then_refuses_at_the_deadline

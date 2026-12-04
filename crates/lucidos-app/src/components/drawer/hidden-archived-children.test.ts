@@ -21,6 +21,8 @@ type ThreadOpts = {
     saved?: boolean;
     totalChildrenCount?: number;
     codingAgentChangeState?: CodingAgentChangeState;
+    state?: ThreadMeta['state'];
+    hold?: ThreadMeta['hold'];
 };
 
 function makeThread(id: string, opts: ThreadOpts = {}): ThreadState {
@@ -43,7 +45,8 @@ function makeThread(id: string, opts: ThreadOpts = {}): ThreadState {
         codingAgentIsExternalRepo: false,
         lastRevivedAt: '',
         parentThreadId: opts.parentId,
-        state: 'active',
+        state: opts.state ?? 'active',
+        hold: opts.hold,
         latestTodoList: null,
         liveEventWaitCount: 0,
         liveEventWaits: [],
@@ -235,10 +238,113 @@ describe('visibleChildrenCount', () => {
 
     it('returns the full count when nothing is hidden', () => {
         const parent = running('parent', { totalChildrenCount: 2 });
-        const graph = computeFamilyGraph([parent]);
-        const decorations = computeFamilyDecorations([parent], graph);
+        const child1 = running('child1', { parentId: 'parent' });
+        const child2 = running('child2', { parentId: 'parent' });
+        const threads = [parent, child1, child2];
+        const graph = computeFamilyGraph(threads);
+        const decorations = computeFamilyDecorations(threads, graph);
 
         expect(visibleChildrenCount(parent, decorations)).toBe(2);
+    });
+
+    it('counts only rendered live children when an archived child is not loaded', () => {
+        const parent = running('parent', { totalChildrenCount: 11 });
+        const liveChild = running('live', { parentId: 'parent' });
+        const archivedChildren = Array.from({ length: 9 }, (_, i) =>
+            inArchive(`arch-${i}`, { parentId: 'parent' }),
+        );
+        const threads = [parent, liveChild, ...archivedChildren];
+        const graph = computeFamilyGraph(threads);
+        const decorations = computeFamilyDecorations(threads, graph);
+
+        expect(decorations.hiddenDirectChildCount.get('parent')).toBe(9);
+        expect(visibleChildrenCount(parent, decorations)).toBe(1);
+    });
+
+    it('returns 0 when every loaded child is hidden archived even if totalChildrenCount is higher', () => {
+        const parent = running('parent', { totalChildrenCount: 3 });
+        const archived = inArchive('arch-1', { parentId: 'parent' });
+        const threads = [parent, archived];
+        const graph = computeFamilyGraph(threads);
+        const decorations = computeFamilyDecorations(threads, graph);
+
+        expect(decorations.hiddenDirectChildCount.get('parent')).toBe(1);
+        expect(visibleChildrenCount(parent, decorations)).toBe(0);
+    });
+
+    it('excludes a held direct child split into On hold from the parent count', () => {
+        const parent = running('parent', { totalChildrenCount: 2 });
+        const liveChild = running('live', { parentId: 'parent' });
+        const heldChild = makeThread('held', {
+            parentId: 'parent',
+            hold: {
+                root_thread_id: 'held',
+                reason: 'waiting on review',
+                placed_at: '2026-04-12T00:00:00Z',
+            },
+        });
+        const threads = [parent, liveChild, heldChild];
+        const graph = computeFamilyGraph(threads);
+        const decorations = computeFamilyDecorations(threads, graph);
+
+        expect(visibleChildrenCount(parent, decorations)).toBe(1);
+    });
+
+    it('counts a separately held direct child when its parent is also in On hold', () => {
+        const parent = makeThread('parent', {
+            totalChildrenCount: 2,
+            hold: {
+                root_thread_id: 'parent',
+                reason: 'parent hold',
+                placed_at: '2026-04-12T00:00:00Z',
+            },
+        });
+        const ownHeldChild = makeThread('child-a', {
+            parentId: 'parent',
+            hold: {
+                root_thread_id: 'child-a',
+                reason: 'child hold',
+                placed_at: '2026-04-12T00:00:00Z',
+            },
+        });
+        const inheritedHeldChild = makeThread('child-b', {
+            parentId: 'parent',
+            hold: {
+                root_thread_id: 'parent',
+                reason: 'parent hold',
+                placed_at: '2026-04-12T00:00:00Z',
+            },
+        });
+        const threads = [parent, ownHeldChild, inheritedHeldChild];
+        const graph = computeFamilyGraph(threads);
+        const decorations = computeFamilyDecorations(threads, graph);
+
+        expect(visibleChildrenCount(parent, decorations)).toBe(2);
+    });
+
+    it('excludes composing and discarded direct children from the parent count', () => {
+        const parent = running('parent', { totalChildrenCount: 3 });
+        const liveChild = running('live', { parentId: 'parent' });
+        const composingChild = makeThread('draft', { parentId: 'parent', state: 'composing' });
+        const discardedChild = makeThread('discarded', { parentId: 'parent', state: 'discarded' });
+        const threads = [parent, liveChild, composingChild, discardedChild];
+        const graph = computeFamilyGraph(threads);
+        const decorations = computeFamilyDecorations(threads, graph);
+
+        expect(visibleChildrenCount(parent, decorations)).toBe(1);
+    });
+
+    it('counts an archived direct child that stays visible because it has a live grandchild', () => {
+        const parent = running('parent', { totalChildrenCount: 2 });
+        const liveChild = running('live', { parentId: 'parent' });
+        const archivedWithLiveGrandchild = inArchive('mid', { parentId: 'parent', totalChildrenCount: 1 });
+        const liveGrandchild = running('leaf', { parentId: 'mid' });
+        const threads = [parent, liveChild, archivedWithLiveGrandchild, liveGrandchild];
+        const graph = computeFamilyGraph(threads);
+        const decorations = computeFamilyDecorations(threads, graph);
+
+        expect(visibleChildrenCount(parent, decorations)).toBe(2);
+        expect(visibleChildrenCount(archivedWithLiveGrandchild, decorations)).toBe(1);
     });
 });
 

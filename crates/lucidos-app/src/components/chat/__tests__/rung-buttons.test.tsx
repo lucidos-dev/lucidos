@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'preact';
 import { act } from 'preact/test-utils';
 import { RungButtons } from '../RungButtons';
+import { SPINNER_DELAY_MS } from '../../../utils/loadingTiming';
 
 let host: HTMLDivElement;
 
@@ -89,9 +90,77 @@ describe('the pill', () => {
       .toBe('Model and effort: Opus 5.5, medium. Choose another');
   });
 
-  it('holds a visible loading label until the commands have loaded', () => {
-    draw({ shown: null });
-    expect(host.querySelector('.rung-label')!.textContent).toBe('Model and effort');
+  it('stays blank during the delay gate instead of flashing "Model and effort", then shows a skeleton', () => {
+    vi.useFakeTimers();
+    try {
+      draw({ shown: null });
+      const trigger = host.querySelector('.rung-trigger')!;
+      expect(trigger.textContent).toBe('');
+      expect(trigger.getAttribute('aria-label')).toBe('Choose model and effort');
+      expect(host.querySelector('.sk-bar')).toBeNull();
+
+      act(() => { vi.advanceTimersByTime(SPINNER_DELAY_MS - 1); });
+      expect(host.querySelector('.sk-bar')).toBeNull();
+
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(host.querySelectorAll('.loading-fade-skeleton .sk-bar')).toHaveLength(2);
+      expect(host.querySelector('.loading-fade-skeleton .rung-name .sk-bar')).not.toBeNull();
+      expect(host.querySelector('.loading-fade-skeleton .rung-effort .sk-bar')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never mounts a skeleton when the selection arrives before the delay gate', () => {
+    vi.useFakeTimers();
+    try {
+      draw({ shown: null });
+      act(() => { vi.advanceTimersByTime(SPINNER_DELAY_MS - 10); });
+      draw({ shown });
+      act(() => { vi.advanceTimersByTime(SPINNER_DELAY_MS); });
+      expect(host.querySelector('.loading-fade-skeleton')).toBeNull();
+      expect(host.querySelector('.rung-name')!.textContent).toBe('Opus 5.5');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hides the loaded label while the shown skeleton finishes its minimum floor', () => {
+    vi.useFakeTimers();
+    try {
+      draw({ shown: null });
+      act(() => { vi.advanceTimersByTime(SPINNER_DELAY_MS); });
+      expect(host.querySelector('.loading-fade-skeleton')).not.toBeNull();
+
+      draw({ shown });
+      expect(host.querySelector('.rung-label-fade')!.classList.contains('loading-fade-held')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stays blank without shimmering for the lazy chunk placeholder', () => {
+    vi.useFakeTimers();
+    try {
+      draw({ shown: null, pendingState: 'blank' });
+      act(() => { vi.advanceTimersByTime(SPINNER_DELAY_MS * 2); });
+      expect(host.querySelector('.loading-fade-skeleton')).toBeNull();
+      expect(host.querySelector('.rung-trigger')!.textContent).toBe('');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the readable fallback without shimmering when the read fails', () => {
+    vi.useFakeTimers();
+    try {
+      draw({ shown: null, pendingState: 'failed' });
+      act(() => { vi.advanceTimersByTime(SPINNER_DELAY_MS * 2); });
+      expect(host.querySelector('.loading-fade-skeleton')).toBeNull();
+      expect(host.querySelector('.rung-name')!.textContent).toBe('Model and effort');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('badges the rung with its intelligence band, and says its place to a screen reader', () => {

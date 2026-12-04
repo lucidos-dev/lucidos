@@ -41,6 +41,7 @@ use super::provider::{
     drain_held, wait_until, SessionOpening, VoiceEvent, VoiceProvider, VoiceSession,
 };
 use super::{DELEGATION_POLICY, EARLIER_TAG, WORKING_NOTE_TAG};
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::engine::ApiUsage;
 use timing_log::TimingLog;
 
@@ -121,6 +122,10 @@ impl VoiceProvider for LiveProvider {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn billing_provider(&self) -> Option<BillingProvider> {
+        Some(BillingProvider::Openai)
     }
 
     /// No. Client delegation declares no functions, so there is nowhere for a

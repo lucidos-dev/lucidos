@@ -111,6 +111,7 @@ impl OpenAiResponsesSearch {
         base_url: &str,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(REQUEST_TIMEOUT)
             .build()?;
         Ok(Self {

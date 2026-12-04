@@ -11,6 +11,7 @@ use super::{
     ANSWER_CHOICE_ARG, ANSWER_TOOL, ANSWER_TOOL_DESCRIPTION, DELEGATE_REASON_ARG, DELEGATE_TOOL,
     DELEGATE_TOOL_DESCRIPTION, HANGUP_TOOL, HANGUP_TOOL_DESCRIPTION,
 };
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::engine::{ApiUsage, ModalityUsage};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -46,6 +47,10 @@ impl VoiceProvider for RealtimeProvider {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn billing_provider(&self) -> Option<BillingProvider> {
+        Some(BillingProvider::Openai)
     }
 
     async fn open(&self, opening: SessionOpening) -> Result<Box<dyn VoiceSession>, BoxError> {

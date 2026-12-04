@@ -194,6 +194,36 @@ async fn ending_a_terminal_leaves_no_process_in_its_session() {
 }
 
 #[tokio::test]
+async fn teardown_sweeps_a_session_still_waiting_out_its_end_grace() {
+    let bench = Bench::new().await;
+    let thread_id = seed_chat_thread(&bench.bus, "terminal").await;
+    let terminal = bench.open(thread_id).await;
+    let mut view = terminal.attach(None);
+    terminal
+        .write(b"trap '' HUP; (trap '' HUP; sleep 120) & echo bac''kground\n")
+        .unwrap();
+    read_until(&mut view, "background").await;
+    let session = terminal.pid();
+    assert!(
+        bench
+            .registry
+            .end(thread_id, TerminalExitCause::Killed)
+            .await
+    );
+    bench.registry.teardown(Duration::from_secs(3)).await;
+    // A killed job can linger as a zombie until its new parent reaps it.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !pty::session_members(session).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "teardown left the graced session alive"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bench.finish().await;
+}
+
+#[tokio::test]
 async fn a_shell_that_exits_by_itself_records_exited_and_signals_nothing() {
     let bench = Bench::new().await;
     let thread_id = seed_chat_thread(&bench.bus, "terminal").await;

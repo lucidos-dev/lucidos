@@ -66,12 +66,10 @@
     "--syntax-control": "#9a6f9a",
     "--syntax-type": "#3d7a78",
     "--syntax-function": "#4c6c93",
-    "--header-bar-top": "#5e81ac",
-    "--header-bar-bottom": "#4c6c93",
-    "--header-fg": "#eceff4",
-    "--focus-header-tint": "transparent",
-    "--focus-header-underline": "#eceff4",
-    "--header-badge-bg": "#eceff4",
-    "--header-badge-fg": "#2e3440"
+    "--header-bar-top": "#ffffff",
+    "--header-bar-bottom": "color-mix(in srgb, var(--accent) 12%, var(--header-bar-top))",
+    "--focus-header-tint": "color-mix(in srgb, var(--accent) 5%, transparent)",
+    "--header-badge-bg": "color-mix(in srgb, var(--text-primary) 25%, var(--accent))",
+    "--focus-pill-bg": "var(--header-badge-bg)"
   }
 }

@@ -183,9 +183,10 @@ const ASK_USER_QUESTION_RULE: &str =
      parked, or unblocked, OR listing concrete recommendations, a diagnosed fix, or an offer \
      (\"I can plan that\", \"ready when you are\") hands the user a fork with no question mark. \
      Proposed next steps are a real fork, not finished-work confirmation: with no ready change \
-     or parent thread acting on your report, put the answer and choices on a card in the SAME \
-     turn (with a `[quiet]` opt-out if sensible) instead of `request-read yes` (which parks it \
-     in Review). The tell: you can predict their next reply.\n\n\
+     or parent thread acting on your report, NEVER strand on idle with `request-read yes` \
+     (only for info to learn or act on outside this thread). Put the answer (or a summary / \
+     artifact link for a long report) and ways forward on a card in the SAME turn (with a \
+     `[quiet]` opt-out if sensible). The tell: you can predict their next reply.\n\n\
      NEVER AUTHOR AN \"OTHER\" OPTION: do not add an option meaning \"Other\", \"Something \
      else\", \"Let me type it\" or \"I'll write my own answer\". Your tool description says an \
      \"Other\" option is provided automatically. In Lucidos it is NOT: the card renders exactly \
@@ -299,13 +300,14 @@ macro_rules! tool_question_rule {
     Ask to DECIDE, never to CONFIRM finished work: do NOT ask a \"does this look good / \
     complete?\" question about a change you've already made. A held-open question just parks \
     the thread and stalls hand-off, and the user can't judge a visual result until it's \
-    landed and running — finish and hand it off instead so they can review it. \
+    landed and running — finish and hand it off instead so they can review it.\n\n\
     A DANGLING ITEM IS A DECISION IN DISGUISE: naming something outstanding, parked, or \
     unblocked, OR listing concrete recommendations, a diagnosed fix, or an offer (\"I can plan \
     that\", \"ready when you are\") hands the user a fork with no question mark. That is a real \
     fork, not finished-work confirmation: with no ready change or parent thread acting on your \
-    report, put answer and choices on a card in the same turn (with a `quiet: true` opt-out if \
-    sensible) instead of `request-read yes`. \
+    report, NEVER strand on idle with `request-read yes` (only for info to learn or act on \
+    outside this thread). Put the answer (or summary / artifact link) and ways forward on a \
+    card in the same turn (with a `quiet: true` opt-out if sensible).\n\n\
     Approving a plan BEFORE you implement it is the opposite case: a DECISION you cannot \
     proceed without, about work you have NOT done. Always ask for plan approval through this \
     tool, with `Approve` and `Request changes` as the options, never in plain prose. That pair \
@@ -479,9 +481,10 @@ const THREAD_TERMINAL_RULE: &str = "\n\n\
 
 const READ_DECISION_RULE: &str = "\n\n\
     READ DECISION: End every turn asking no question: run `lucidos request-read yes|no` \
-    as a prose-free tool call, then answer once. Yes for a pure answer (no next-step fork) \
-    or later read; proposed fixes/offers ask. Else no. No if you only point at an open card in this \
-    workspace: Blocked lists it. \
+    as a prose-free tool call, then answer once. `yes` is ONLY for info to learn or act on \
+    outside this thread, or a later read. With no ready change, NEVER `yes` for a way forward \
+    here (fixes, recommendations, next steps): use your question tool. Else `no`. No if you \
+    only point at an open card in this workspace: Blocked lists it. \
     A SUB-THREAD READ DECISION in your session context replaces this rule.";
 
 const READ_NARROWLY_RULE: &str = "\n\n\
@@ -2809,9 +2812,11 @@ mod tests {
             );
         }
         assert!(
-            READ_DECISION_RULE.contains("no next-step fork")
-                && READ_DECISION_RULE.contains("proposed fixes/offers ask"),
-            "READ_DECISION_RULE must steer proposed fixes/options to the question tool"
+            READ_DECISION_RULE.contains("outside this thread")
+                && READ_DECISION_RULE.contains("no ready change")
+                && READ_DECISION_RULE.contains("way forward here")
+                && READ_DECISION_RULE.contains("question tool"),
+            "READ_DECISION_RULE must restrict `yes` to learn/outside-thread info and steer in-thread ways forward to the question tool without blocking ready changes"
         );
         for (rules, _) in all_backends() {
             let full = append_driver_prompt_rules(external_repo_system_prompt("Acme"), rules);

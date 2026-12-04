@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 use uuid::Uuid;
 
+use crate::engine::ContextPurpose;
 use crate::llm::api_usage::ApiUsage;
+use crate::llm::billing_provider::BillingProvider;
 use crate::llm::github_copilot::{wire_api_for_model, CopilotWireApi};
 use crate::llm::model_registry::{self, ModelRegistry, ProviderKind};
 use crate::llm::openai_wire::uses_responses_api;
@@ -94,11 +96,11 @@ impl PiWireFamily {
     }
 }
 
-/// What the model route saw one call use, read from the upstream provider's answer.
+/// The usage the route read from one upstream reply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteCall {
-    /// The model id pi named, which is the one on the Pi menu.
     pub model: String,
+    pub provider: BillingProvider,
     pub usage: ApiUsage,
     pub duration_ms: u64,
 }
@@ -112,9 +114,58 @@ struct InFlight {
     changed: Notify,
 }
 
+impl InFlight {
+    fn enter(self: &Arc<Self>) -> InFlightGuard {
+        *lock(&self.calls) += 1;
+        InFlightGuard(self.clone())
+    }
+
+    async fn wait_idle(&self, timeout_message: &str) {
+        let idle = async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if *lock(&self.calls) == 0 {
+                    break;
+                }
+                changed.await;
+            }
+        };
+        if tokio::time::timeout(SETTLE_LIMIT, idle).await.is_err() {
+            crate::log_legacy!("{}", timeout_message);
+        }
+    }
+}
+
+/// Keeps an admitted call or its route-side capture counted until dropped.
+pub struct InFlightGuard(Arc<InFlight>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut calls = lock(&self.0.calls);
+        *calls = calls.saturating_sub(1);
+        self.0.changed.notify_waiters();
+    }
+}
+
+/// A call the route itself persists, plus the guard keeping a side-question
+/// copy waiting until persistence finishes when required.
+pub struct RouteCaptureTask {
+    pub purpose: ContextPurpose,
+    pub call: RouteCall,
+    pub in_flight: Option<InFlightGuard>,
+}
+
+#[derive(Clone)]
+enum CallSink {
+    Turn(mpsc::UnboundedSender<RouteCall>),
+    SideQuestion,
+}
+
 struct Holder {
     thread_id: Uuid,
-    calls: mpsc::UnboundedSender<RouteCall>,
+    sink: CallSink,
     in_flight: Arc<InFlight>,
 }
 
@@ -126,35 +177,42 @@ pub struct PiSessionKeys(Arc<Mutex<HashMap<String, Holder>>>);
 impl PiSessionKeys {
     /// A new key for one pi process of `thread_id`, and the calls made with it.
     pub fn mint(&self, thread_id: Uuid) -> (PiSessionKey, RouteCalls) {
-        let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let (calls, rx) = mpsc::unbounded_channel();
         let in_flight = Arc::new(InFlight::default());
+        let key = self.issue(thread_id, CallSink::Turn(calls), in_flight.clone());
+        (key, RouteCalls { rx, in_flight })
+    }
+
+    pub fn mint_side_question(&self, thread_id: Uuid) -> (PiSessionKey, SideQuestionCaptures) {
+        let in_flight = Arc::new(InFlight::default());
+        let key = self.issue(thread_id, CallSink::SideQuestion, in_flight.clone());
+        (key, SideQuestionCaptures { in_flight })
+    }
+
+    fn issue(&self, thread_id: Uuid, sink: CallSink, in_flight: Arc<InFlight>) -> PiSessionKey {
+        let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         lock(&self.0).insert(
             key.clone(),
             Holder {
                 thread_id,
-                calls,
-                in_flight: in_flight.clone(),
+                sink,
+                in_flight,
             },
         );
-        (
-            PiSessionKey {
-                key,
-                keys: self.clone(),
-            },
-            RouteCalls { rx, in_flight },
-        )
+        PiSessionKey {
+            key,
+            keys: self.clone(),
+        }
     }
 
     /// Let one model call in under `key`. `None` when no live pi process holds it.
     pub fn admit(&self, key: &str) -> Option<AdmittedCall> {
         let keys = lock(&self.0);
         let holder = keys.get(key)?;
-        *lock(&holder.in_flight.calls) += 1;
         Some(AdmittedCall {
             thread_id: holder.thread_id,
-            calls: holder.calls.clone(),
-            in_flight: holder.in_flight.clone(),
+            sink: holder.sink.clone(),
+            in_flight: holder.in_flight.enter(),
         })
     }
 }
@@ -165,11 +223,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// One model call the route let in. Dropping it marks the call as over.
+/// One model call the route let in. Dropping it marks the call as over unless
+/// `report` transfers its guard to a route-side capture task.
 pub struct AdmittedCall {
     thread_id: Uuid,
-    calls: mpsc::UnboundedSender<RouteCall>,
-    in_flight: Arc<InFlight>,
+    sink: CallSink,
+    in_flight: InFlightGuard,
 }
 
 impl AdmittedCall {
@@ -177,20 +236,36 @@ impl AdmittedCall {
         self.thread_id
     }
 
-    /// Hand what the call used to the key's holder, which records it.
-    ///
-    /// INVARIANT: A call can outlive its holder. The call comes back then, and the
-    /// route must record it itself.
-    pub fn report(self, call: RouteCall) -> Result<(), RouteCall> {
-        self.calls.send(call).map_err(|unsent| unsent.0)
+    /// Deliver turn usage, or return the call for the route to record now.
+    pub fn report(self, call: RouteCall) -> Option<RouteCaptureTask> {
+        match self.sink {
+            CallSink::Turn(calls) => calls.send(call).err().map(|unsent| RouteCaptureTask {
+                purpose: ContextPurpose::Proxy,
+                call: unsent.0,
+                in_flight: None,
+            }),
+            CallSink::SideQuestion => Some(RouteCaptureTask {
+                purpose: ContextPurpose::SideQuestion,
+                call,
+                in_flight: Some(self.in_flight),
+            }),
+        }
     }
 }
 
-impl Drop for AdmittedCall {
-    fn drop(&mut self) {
-        let mut calls = lock(&self.in_flight.calls);
-        *calls = calls.saturating_sub(1);
-        self.in_flight.changed.notify_waiters();
+/// Tracks admitted side-question calls and their route-side billing captures.
+pub struct SideQuestionCaptures {
+    in_flight: Arc<InFlight>,
+}
+
+impl SideQuestionCaptures {
+    /// Wait for every admitted call and its route-side capture to finish.
+    pub async fn settled(&self) {
+        self.in_flight
+            .wait_idle(
+                "[Pi] a side-question billing capture was still in flight when the copy ended",
+            )
+            .await;
     }
 }
 
@@ -222,20 +297,9 @@ impl RouteCalls {
     }
 
     async fn idle(&self) {
-        let idle = async {
-            loop {
-                let changed = self.in_flight.changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if *lock(&self.in_flight.calls) == 0 {
-                    break;
-                }
-                changed.await;
-            }
-        };
-        if tokio::time::timeout(SETTLE_LIMIT, idle).await.is_err() {
-            crate::log_legacy!("[Pi] a model call was still in flight when its turn ended");
-        }
+        self.in_flight
+            .wait_idle("[Pi] a model call was still in flight when its turn ended")
+            .await;
     }
 
     fn reported(&mut self) -> Vec<RouteCall> {
@@ -285,6 +349,7 @@ mod tests {
     fn call(input_tokens: u32) -> RouteCall {
         RouteCall {
             model: "gemini-4-neon".to_string(),
+            provider: BillingProvider::Vertex,
             usage: ApiUsage {
                 input_tokens,
                 ..ApiUsage::default()
@@ -320,7 +385,7 @@ mod tests {
         let keys = PiSessionKeys::default();
         let (first, mut first_calls) = keys.mint(Uuid::new_v4());
         let (_second, mut second_calls) = keys.mint(Uuid::new_v4());
-        keys.admit(first.value()).unwrap().report(call(7)).unwrap();
+        assert!(keys.admit(first.value()).unwrap().report(call(7)).is_none());
         assert_eq!(first_calls.settled().await, [call(7)]);
         assert_eq!(second_calls.settled().await, []);
     }
@@ -332,7 +397,7 @@ mod tests {
         let admitted = keys.admit(key.value()).unwrap();
         let reporting = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            admitted.report(call(9)).unwrap();
+            assert!(admitted.report(call(9)).is_none());
         });
         assert_eq!(calls.settled().await, [call(9)]);
         reporting.await.unwrap();
@@ -350,12 +415,22 @@ mod tests {
     async fn a_call_reported_after_the_last_read_comes_back_to_the_route() {
         let keys = PiSessionKeys::default();
         let (key, mut calls) = keys.mint(Uuid::new_v4());
-        keys.admit(key.value()).unwrap().report(call(5)).unwrap();
+        assert!(keys.admit(key.value()).unwrap().report(call(5)).is_none());
         let open = keys.admit(key.value()).unwrap();
         assert_eq!(calls.closed().await, [call(5)]);
-        assert_eq!(open.report(call(6)), Err(call(6)));
+        let open_task = open.report(call(6)).expect("route captures orphan");
+        assert_eq!(
+            (open_task.purpose, open_task.call),
+            (ContextPurpose::Proxy, call(6))
+        );
+        assert!(open_task.in_flight.is_none());
         let late = keys.admit(key.value()).unwrap();
-        assert_eq!(late.report(call(7)), Err(call(7)));
+        let late_task = late.report(call(7)).expect("route captures late orphan");
+        assert_eq!(
+            (late_task.purpose, late_task.call),
+            (ContextPurpose::Proxy, call(7))
+        );
+        assert!(late_task.in_flight.is_none());
     }
 
     #[test]
@@ -364,7 +439,40 @@ mod tests {
         let (key, calls) = keys.mint(Uuid::new_v4());
         let admitted = keys.admit(key.value()).unwrap();
         drop(calls);
-        assert_eq!(admitted.report(call(3)), Err(call(3)));
+        let task = admitted.report(call(3)).expect("route captures orphan");
+        assert_eq!((task.purpose, task.call), (ContextPurpose::Proxy, call(3)));
+        assert!(task.in_flight.is_none());
+    }
+
+    #[tokio::test]
+    async fn side_question_captures_wait_until_route_persistence_drops_the_guard() {
+        let keys = PiSessionKeys::default();
+        let (key, captures) = keys.mint_side_question(Uuid::new_v4());
+        let admitted = keys.admit(key.value()).unwrap();
+        let dropped_without_usage = keys.admit(key.value()).unwrap();
+        drop(key);
+        drop(dropped_without_usage);
+
+        let task = admitted
+            .report(call(11))
+            .expect("route captures side question");
+        assert_eq!(
+            (task.purpose, task.call),
+            (ContextPurpose::SideQuestion, call(11))
+        );
+        let guard = task
+            .in_flight
+            .expect("side question keeps in-flight guard until persisted");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), captures.settled())
+                .await
+                .is_err(),
+            "settled must wait while route persistence holds the guard"
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_millis(200), captures.settled())
+            .await
+            .expect("settled finishes once the guard drops");
     }
 
     #[test]

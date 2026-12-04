@@ -7,6 +7,7 @@ use lucidos_core::runtime::{
 use lucidos_engine::runtime::agent_driver::{CanonicalTool, CodingAgentDriver};
 use lucidos_engine::runtime::agent_registry::AgentRegistry;
 use lucidos_engine::runtime::agent_sandbox::Sandbox;
+use lucidos_engine::runtime::review_roster::CODEX_REVIEW_UNAVAILABLE;
 
 use crate::driver::codex_home;
 use crate::{prefs, CodexDriver};
@@ -18,6 +19,10 @@ fn codex_driver_identity_and_capabilities() {
     assert_eq!(driver.id(), &codex_id);
     assert_eq!(driver.display_name(), "Codex");
     assert_eq!(driver.review_thread_title(), "Review (Codex)");
+    assert_eq!(
+        driver.review_unavailable_reason(),
+        Some(CODEX_REVIEW_UNAVAILABLE)
+    );
     assert_eq!(driver.binary_name(), "codex");
 
     let caps = driver.capabilities();
@@ -41,6 +46,10 @@ fn codex_driver_identity_and_capabilities() {
         .get_agent(CodingAgent::Codex)
         .expect("Codex in test_builtin");
     assert_eq!(driver.capabilities(), stub.capabilities());
+    assert_eq!(
+        driver.review_unavailable_reason(),
+        stub.review_unavailable_reason()
+    );
     assert_eq!(
         driver.legacy_branch_prefixes(),
         stub.legacy_branch_prefixes()

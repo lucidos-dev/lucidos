@@ -251,8 +251,8 @@ mod tests {
                 answers: self.answers.clone(),
                 usage: Some(stub_usage()),
                 model: Some(STUB_MODEL.to_string()),
-                served_model: None,
                 request_chars,
+                ..Judgment::default()
             })
         }
     }

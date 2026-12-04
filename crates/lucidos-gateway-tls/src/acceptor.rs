@@ -49,6 +49,7 @@ impl<S: Send + 'static> axum_server::accept::Accept<TcpStream, S> for GatewayAcc
         let tls = self.tls.clone();
         let public_listener = self.public_listener;
         Box::pin(async move {
+            let _ = stream.set_nodelay(true);
             let local = stream.local_addr()?;
             accept_at(tls, stream, local, public_listener, service).await
         })
@@ -221,6 +222,29 @@ impl AsyncWrite for MaybeTlsStream {
             MaybeTlsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             MaybeTlsStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum_server::accept::Accept;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn accepted_tcp_stream_has_nodelay_enabled() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let _client = TcpStream::connect(listener.local_addr()?).await?;
+        let (stream, _) = listener.accept().await?;
+        stream.set_nodelay(false)?;
+        let (MaybeTlsStream::Plain(stream), _) = GatewayAcceptor::new(ListenerTls::Plain)
+            .accept(stream, ())
+            .await?
+        else {
+            panic!("expected a plain stream");
+        };
+        assert!(stream.nodelay()?);
+        Ok(())
     }
 }
 

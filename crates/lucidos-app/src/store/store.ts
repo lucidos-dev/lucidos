@@ -5,7 +5,7 @@ import type { WidgetParams } from '../utils/widgetParams';
 import { hydratePinnedAppsFromStorage } from './actions/pinnedApps';
 import { gapClearedProgress, gapRefreshedVersion } from './eventGap';
 import { enginePackaged, restartRestartsGateway } from './enginePackaging';
-import { WORKSPACE_ID } from '../utils/basePath';
+import { REMOTE_GATEWAY, WORKSPACE_ID } from '../utils/basePath';
 import { minDrawerWidth } from './paneMinimums';
 import { armRestoreGuard, readGuardedFocus } from './restoreGuard';
 import { DRAWER_GROUPING_KEY, SELECTED_ONGOING_GROUP_KEY, THREAD_DRAWER_WIDTH_KEY } from './drawerKeys';
@@ -1271,7 +1271,7 @@ export const notificationsFilter = signal<NotificationsFilter>(
 export const notificationsHasMore = signal(false);
 export const notificationsLoadingMore = signal(false);
 export const pageTitle = computed(() =>
-  documentTitle(visibleWorkspaceName.value, unreadCount.value)
+  documentTitle(visibleWorkspaceName.value, unreadCount.value, REMOTE_GATEWAY)
 );
 export const credentials = signal<Loadable<CredentialInfo[]>>({ status: 'not-loaded' });
 

@@ -95,6 +95,50 @@ describe('a live coding-agent turn always has exactly one pending row', () => {
       expect(pendingOf(rows), projection).toEqual([{ description: 'Thinking', outcome: 'pending' }]);
     });
   });
+
+  it('back-to-back CodingAgentPromptSent (e.g. question resume marker + continuation) keeps one Thinking row', () => {
+    const resumeMarker = ev({ type: 'CodingAgentPromptSent', text: '' });
+    const continuationPrompt = ev({ type: 'CodingAgentPromptSent', text: 'The user answered: ...' });
+    forBoth([resumeMarker, continuationPrompt], (rows, projection) => {
+      expect(rows, projection).toEqual([{ description: 'Thinking', outcome: 'pending' }]);
+    });
+  });
+
+  it('back-to-back CodingAgentPromptSent across a SessionStarted moves the single Thinking row after the banner', () => {
+    const resumeMarker = ev({ type: 'CodingAgentPromptSent', text: '' });
+    const session = ev({ type: 'SessionStarted', session_id: 's2', continuity: { kind: 'fresh', reason: 'not_found' } });
+    const continuationTs = '2026-08-11T09:00:05Z';
+    const continuationPrompt = ev({ type: 'CodingAgentPromptSent', text: 'The user answered: ...', created: continuationTs });
+    const events = exchangeResponseEvents(ccExchange([resumeMarker, session, continuationPrompt]), true, false);
+    expect(events.map(e => e.type === 'step' ? `${e.description}:${e.outcome}` : e.type)).toEqual([
+      'section_break',
+      'fresh_session',
+      'Thinking:pending',
+    ]);
+    const thinking = events[2];
+    expect(thinking.seq).toBe(continuationPrompt.seq);
+    expect(thinking.type === 'step' ? thinking.created : undefined).toBe(continuationTs);
+    const withCall = exchangeResponseEvents(
+      ccExchange([resumeMarker, session, continuationPrompt, toolCalled('tu-a', 'a.rs')]),
+      true,
+      false,
+    );
+    expect(withCall.map(e => e.type === 'step' ? `${e.description}:${e.outcome}` : e.type)).toEqual([
+      'section_break',
+      'fresh_session',
+      'Read a.rs:pending',
+    ]);
+  });
+
+  it('CodingAgentThoughtStreamed followed by CodingAgentPromptSent keeps one Thinking row with its thought text', () => {
+    const thought = ev({ type: 'CodingAgentThoughtStreamed', text: 'checking the options' });
+    forBoth([thought, promptSent()], (rows, projection) => {
+      expect(rows, projection).toEqual([{ description: 'Thinking', outcome: 'pending' }]);
+    });
+    const events = exchangeResponseEvents(ccExchange([thought, promptSent()]), true, false);
+    const step = events.find((e): e is Extract<ResponseEvent, { type: 'step' }> => e.type === 'step');
+    expect(step?.thinkingText).toBe('checking the options');
+  });
 });
 
 describe('parallel tool calls do not each open a row', () => {

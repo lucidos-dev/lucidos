@@ -41,8 +41,8 @@ export const THEME_MODE_BG: Record<ResolvedThemeMode, string> = {
 };
 
 export const THEME_MODE_HEADER_TOP: Record<ResolvedThemeMode, string> = {
-  light: '#1a6fd0',
-  dark: '#15549e',
+  light: '#ffffff',
+  dark: '#07172e',
 };
 
 export function statusBarColor(inlineHeaderTop: string, resolved: ResolvedThemeMode): string {

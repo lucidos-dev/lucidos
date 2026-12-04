@@ -1,3 +1,4 @@
+use super::billing_provider::BillingProvider;
 use crate::core::AuthType;
 #[path = "openai_cli_auth.rs"]
 pub mod openai_cli_auth;
@@ -6,6 +7,15 @@ pub mod openai_cli_auth;
 pub enum AnthropicAuth {
     ApiKey(String),
     OAuthBearer(String),
+}
+
+impl AnthropicAuth {
+    pub const fn billing_provider(&self) -> BillingProvider {
+        match self {
+            Self::ApiKey(_) => BillingProvider::Anthropic,
+            Self::OAuthBearer(_) => BillingProvider::AnthropicSubscription,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

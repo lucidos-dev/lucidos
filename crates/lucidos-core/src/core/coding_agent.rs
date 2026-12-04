@@ -177,6 +177,16 @@ impl From<CodingAgent> for AgentId {
     }
 }
 
+impl From<CodingAgent> for crate::llm::spend_cap::SpendCapFallback {
+    fn from(agent: CodingAgent) -> Self {
+        match agent {
+            CodingAgent::ClaudeCode => Self::ClaudeCode,
+            CodingAgent::Codex => Self::Codex,
+            CodingAgent::Pi => Self::Pi,
+        }
+    }
+}
+
 impl TryFrom<&AgentId> for CodingAgent {
     type Error = String;
 

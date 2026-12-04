@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.64.1 — 2026-12-04
+
+### Changed
+
+- Plain http and https URLs in thread terminal output open on click, also when they wrap across lines.
+- Outbound TLS connections from the engine, gateway, CLI and desktop app prefer post-quantum key exchange.
+- Light mode uses a soft ice-blue header, and dark mode's default header matches the background. Nord and Tokyo Night get the light header wash too.
+- Window and browser tab titles show the gateway for a remote workspace, for example "dev @cloud".
+- The desktop drawer header swaps the grouping control and the toggle.
+- A thread terminal on the phone keeps its layout after the app wakes, ignores swipes on the key row, and freezes input when the shell ends.
+- The model picker shows a short skeleton while it loads.
+- Codex reviews use your Codex sign-in only.
+- On iOS, the composer warns when the keyboard hides the view.
+
+### Fixed
+
+- Typing in the composer no longer re-renders the page on each keystroke.
+- The model pill no longer flickers on the first coding-agent switch, and the picker keeps its scroll position and centres the selected model.
+- PageDown and Home move through the model picker as expected.
+- Token cost records Codex and Pi side questions and Anthropic proxy calls under the right provider.
+- Pairing with a remote gateway survives worker handoffs, picker fallbacks and links from other sites.
+- Terminal suggestions type straight into a shell that is already running.
+- Terminal links handle curly quotes, brackets, resizes and redraws.
+- A remote terminal stays responsive after the device wakes.
+- Video and sound players show the full duration at the end of a clip, and replay from the end works.
+- The In flight drawer counts sub-threads correctly, also when parent and child are both On hold.
+- Find in thread keeps its highlights current while the transcript changes.
+- Thread rows keep a uniform status column.
+- A pending Thinking row no longer shows twice.
+- On iOS, the top edge colour matches the header in light mode.
+- Solarized light badges keep readable contrast.
 ## v0.64.0 — 2026-12-03
 
 ### Added

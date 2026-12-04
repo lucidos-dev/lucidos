@@ -89,6 +89,7 @@ export type FamilyDecorations = {
     archivedSubThreads: ReadonlySet<string>;
     hiddenArchivedThreads: ReadonlySet<string>;
     hiddenDirectChildCount: ReadonlyMap<string, number>;
+    visibleDirectChildCount: ReadonlyMap<string, number>;
 };
 
 function buildChildrenByParent(threads: ThreadState[]): Map<string, string[]> {
@@ -179,16 +180,16 @@ export function inboxThreadCount(threads: readonly ThreadState[]): number {
 
 export function visibleChildrenCount(
     thread: ThreadState,
-    decorations: Pick<FamilyDecorations, 'hiddenDirectChildCount'>,
+    decorations: Pick<FamilyDecorations, 'visibleDirectChildCount'>,
 ): number {
-    return thread.meta.totalChildrenCount - (decorations.hiddenDirectChildCount.get(thread.meta.id) ?? 0);
+    return decorations.visibleDirectChildCount.get(thread.meta.id) ?? 0;
 }
 
 export function renderedFamilyRows(
     visible: readonly ThreadState[],
     collapsed: ReadonlySet<string>,
     graph: FamilyGraph,
-    decorations: Pick<FamilyDecorations, 'hiddenDirectChildCount'>,
+    decorations: Pick<FamilyDecorations, 'visibleDirectChildCount'>,
 ): NestedThread[] {
     const honoured = new Set<string>();
     for (const id of collapsed) {
@@ -246,7 +247,31 @@ export function computeFamilyDecorations(
     }
     const { hidden: hiddenArchivedThreads, hiddenDirectChildCount } =
         computeHiddenArchivedThreads(threads, graph, familySection);
-    return { routedByThread, liftedRoots, archivedSubThreads, hiddenArchivedThreads, hiddenDirectChildCount };
+    const visibleDirectChildCount = new Map<string, number>();
+    for (const t of threads) {
+        if (!inLifecycleSections(t)) continue;
+        const id = t.meta.id;
+        const parentId = t.meta.parentThreadId;
+        if (!parentId || hiddenArchivedThreads.has(id)) continue;
+        const routed = routedByThread.get(id);
+        if (routed === undefined || routed !== routedByThread.get(parentId)) continue;
+        if (routed === 'saved') {
+            const root = graph.rootByThread.get(id);
+            const parentRoot = graph.rootByThread.get(parentId);
+            if (root !== parentRoot && graph.byId.get(root ?? id)?.meta.pinFolder !== graph.byId.get(parentRoot ?? parentId)?.meta.pinFolder) {
+                continue;
+            }
+        }
+        visibleDirectChildCount.set(parentId, (visibleDirectChildCount.get(parentId) ?? 0) + 1);
+    }
+    return {
+        routedByThread,
+        liftedRoots,
+        archivedSubThreads,
+        hiddenArchivedThreads,
+        hiddenDirectChildCount,
+        visibleDirectChildCount,
+    };
 }
 
 export function hasCollapsedAncestor(

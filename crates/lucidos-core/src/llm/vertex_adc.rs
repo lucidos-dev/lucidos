@@ -94,6 +94,7 @@ pub async fn refresh_access_token(
     creds: &AdcCredentials,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let resp = reqwest::Client::builder()
+        .use_rustls_tls()
         .timeout(TOKEN_REQUEST_TIMEOUT)
         .build()?
         .post(GOOGLE_TOKEN_URI)

@@ -39,7 +39,7 @@ async fn announce(
                 held_until: hold.held_until,
             },
             SpendCapHoldChange::Ended { provider, cause } => SystemEvent::ModelSpendCapHoldEnded {
-                provider: provider.as_str().to_owned(),
+                provider,
                 cause,
                 actor: actor.clone(),
             },

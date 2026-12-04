@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { ApiError } from '../../api/client/_core';
 import { focusedThreadId, panelOverlay, threadMap, toasts } from '../store';
 import { makeThreadState } from './threads-test-helpers';
 
@@ -18,11 +19,16 @@ vi.mock('../../utils/basePath', async (original) => ({
   REMOTE_GATEWAY: 'cloud',
 }));
 
-const { openTerminal, typeTerminalCommand } = vi.hoisted(() => ({
+const { openTerminal, typeTerminalCommand, blockedRelayGateway } = vi.hoisted(() => ({
   openTerminal: vi.fn(async () => ({ terminal_id: 'term-1', cols: 80, rows: 24, attachments: 0, ticket: 'x', expires_in_secs: 30 })),
   typeTerminalCommand: vi.fn(async () => 'typed' as const),
+  blockedRelayGateway: vi.fn(async (): Promise<string | null> => null),
 }));
 vi.mock('../../api/client/terminal', () => ({ openTerminal, typeTerminalCommand }));
+vi.mock('../../utils/socketProbe', async (original) => ({
+  ...(await original<typeof import('../../utils/socketProbe')>()),
+  blockedRelayGateway,
+}));
 
 const {
   openThreadTerminal, runTerminalSuggestion, takeTerminalOpenIntent, terminalEntryShown,
@@ -144,6 +150,9 @@ describe('running a terminal suggestion', () => {
     panelOverlay.value = null;
     openTerminal.mockClear();
     typeTerminalCommand.mockClear();
+    blockedRelayGateway.mockReset();
+    blockedRelayGateway.mockResolvedValue(null);
+    revealContentPane.mockClear();
   });
 
   it('opens or joins the shell, shows the pane, and types into that shell', async () => {
@@ -151,5 +160,43 @@ describe('running a terminal suggestion', () => {
     expect(openTerminal).toHaveBeenCalledWith('t1', expect.objectContaining({ cols: 80, rows: 24 }));
     expect(panelOverlay.value).toEqual({ type: 'terminal', threadId: 't1' });
     expect(typeTerminalCommand).toHaveBeenCalledWith('t1', 'term-1', 'ls -la');
+  });
+
+  it('types straight into a known live terminal without re-opening it', async () => {
+    seed({ liveTerminal: { terminalId: 'existing-1' } });
+    await expect(runTerminalSuggestion('t1', 'ls -la')).resolves.toBe('typed');
+    expect(blockedRelayGateway).toHaveBeenCalledTimes(1);
+    expect(openTerminal).not.toHaveBeenCalled();
+    expect(panelOverlay.value).toEqual({ type: 'terminal', threadId: 't1' });
+    expect(typeTerminalCommand).toHaveBeenCalledWith('t1', 'existing-1', 'ls -la');
+  });
+
+  it('refuses before typing into a known live terminal when the relay blocks live connections', async () => {
+    seed({ liveTerminal: { terminalId: 'existing-1' } });
+    blockedRelayGateway.mockResolvedValueOnce('cloud');
+    await expect(runTerminalSuggestion('t1', 'ls -la')).rejects.toThrow('Live connections can\'t get through the relay');
+    expect(typeTerminalCommand).not.toHaveBeenCalled();
+    expect(openTerminal).not.toHaveBeenCalled();
+    expect(panelOverlay.value).toBeNull();
+  });
+
+  it('falls back to opening a shell when a known live terminal has already ended (404)', async () => {
+    seed({ liveTerminal: { terminalId: 'stale-1' } });
+    typeTerminalCommand
+      .mockRejectedValueOnce(new ApiError(404, 'Not Found'))
+      .mockResolvedValueOnce('typed');
+    await expect(runTerminalSuggestion('t1', 'ls -la')).resolves.toBe('typed');
+    expect(openTerminal).toHaveBeenCalledTimes(1);
+    expect(revealContentPane).toHaveBeenCalledTimes(1);
+    expect(typeTerminalCommand).toHaveBeenNthCalledWith(1, 't1', 'stale-1', 'ls -la');
+    expect(typeTerminalCommand).toHaveBeenNthCalledWith(2, 't1', 'term-1', 'ls -la');
+  });
+
+  it('propagates non-404 errors without re-opening the shell or showing the pane', async () => {
+    seed({ liveTerminal: { terminalId: 'existing-1' } });
+    typeTerminalCommand.mockRejectedValueOnce(new ApiError(403, 'Forbidden'));
+    await expect(runTerminalSuggestion('t1', 'ls -la')).rejects.toThrow('403 Forbidden');
+    expect(openTerminal).not.toHaveBeenCalled();
+    expect(panelOverlay.value).toBeNull();
   });
 });

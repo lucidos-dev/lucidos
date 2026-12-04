@@ -151,7 +151,7 @@ test.describe('CC mid-session model/effort persistence', () => {
     expect(eventsOf('ResponseCanceled', 'cause')).toEqual([]);
     await expect(page.locator('.rung-control:visible .rung-next-turn')).toHaveCount(0);
 
-    const after = await (await apiRequest(page).get(`/api/v1/claude-code/commands?thread_id=${threadId}`)).json();
+    const after = await (await page.request.get(`/api/v1/claude-code/commands?thread_id=${threadId}`)).json();
     expect(after.current_reasoning_effort).toBe(picked);
     expect(after.pending_reasoning_effort).toBeNull();
 

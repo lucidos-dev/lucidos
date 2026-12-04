@@ -41,6 +41,7 @@ impl GitHubCopilotProvider {
         model: String,
     ) -> Result<Self, BoxError> {
         let streaming_client = reqwest::Client::builder()
+            .use_rustls_tls()
             .pool_idle_timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {

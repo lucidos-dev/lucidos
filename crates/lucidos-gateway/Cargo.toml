@@ -54,7 +54,7 @@ lucidos-shell-env = { path = "../lucidos-shell-env" }
 # Free disk space for the slowness warning, the same call the engine makes.
 # Already in the lockfile through the engine.
 fs2 = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls", "rustls-tls-native-roots"] }
 axum = { version = "0.7", features = ["macros"] }
 # The workspace engine WebSocket hop (ADR 0151) speaks HTTP/1.1 directly
 # over the engine socket and splices the two byte streams.
@@ -71,7 +71,7 @@ tower = { version = "0.5", features = ["util", "limit"] }
 # internet, and it shares this process with every workspace's supervisor.
 tower-http = { version = "0.6", features = ["catch-panic", "cors", "fs", "set-header", "timeout"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 dotenvy = "0.15"
 # Inbound auth stores a digest of each paired device's credential, never the
 # credential. A leaked store then grants nobody remote reuse. A leaf crypto

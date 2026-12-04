@@ -290,7 +290,6 @@ mod tests {
             agent_run,
             sandbox,
             read_only_review: false,
-            review_openai_api_key: None,
         }
     }
 

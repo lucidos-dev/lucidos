@@ -5,13 +5,12 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 
-use super::agent_runtime::SessionCopyReply;
-use super::agent_runtime::SpawnArgs;
+use super::agent_runtime::{SessionCopyCost, SessionCopyReply, SpawnArgs};
 use super::pi::{launch, Launch, Launched};
 use super::pi_gate::PROOF_KEY;
 use super::pi_parse::{content_text, side_question_message_error, str_of, NO_GATE_ERROR};
 use super::pi_profile::{session_file, PiProfile, SessionArgs};
-use super::pi_session_keys::{resolve_pi_wire_family, PiSessionKeys, PiWireFamily, RouteCall};
+use super::pi_session_keys::{resolve_pi_wire_family, PiSessionKeys, PiWireFamily};
 use super::spawn_env::StderrTail;
 use super::spawn_env::{tear_down_cold_child, ColdProcessGroup};
 use crate::engine::side_question_policy::{
@@ -19,7 +18,6 @@ use crate::engine::side_question_policy::{
     SIDE_QUESTION_MAX_TURNS,
 };
 use crate::engine::types::ChatImage;
-use crate::llm::api_usage::ApiUsage;
 use crate::llm::model_registry::ModelRegistry;
 use crate::llm::ProviderKind;
 use crate::managed;
@@ -71,15 +69,14 @@ pub async fn ask_side_question(
         .ok_or("Pi is not installed. Install it in Settings, then ask again.")?;
     let source = session_file(args.workspace_path, args.thread_id, session)?
         .ok_or("Pi no longer has this thread's session file")?;
+    let (key, captures) = keys.mint_side_question(args.thread_id);
     let Launched {
         child,
         secrets,
-        key,
-        mut calls,
         profile,
         nonce,
     } = launch(
-        keys,
+        &key,
         Launch {
             args: &args,
             sandbox: &args.sandbox,
@@ -96,39 +93,13 @@ pub async fn ask_side_question(
     )?;
     let _folders = CopyFolders(profile);
     let answer = ask_child(child, &nonce, question, images, secrets, deadline).await;
-    // INVARIANT: The copy is dead here, so every call it made has ended.
-    let spent = calls.closed().await;
     drop(key);
-    Ok(reply_of(answer, spent))
-}
-
-/// INVARIANT: A copy that failed or ran out of time still spent what the route saw.
-/// So its failure travels inside the reply, beside that usage.
-fn reply_of(
-    answer: Result<Result<String, String>, Error>,
-    spent: Vec<RouteCall>,
-) -> SessionCopyReply {
-    let model = spent.last().map(|call| call.model.clone());
-    let usage = spent
-        .into_iter()
-        .map(|call| call.usage)
-        .reduce(|total, call| ApiUsage {
-            input_tokens: total.input_tokens.saturating_add(call.input_tokens),
-            output_tokens: total.output_tokens.saturating_add(call.output_tokens),
-            cache_read_tokens: total
-                .cache_read_tokens
-                .saturating_add(call.cache_read_tokens),
-            cache_creation_tokens: total
-                .cache_creation_tokens
-                .saturating_add(call.cache_creation_tokens),
-            ..total
-        });
-    SessionCopyReply {
-        answer: answer.unwrap_or_else(|e| Err(e.to_string())),
-        usage,
-        model,
-        billing: Default::default(),
-    }
+    captures.settled().await;
+    Ok(SessionCopyReply {
+        answer: answer?,
+        model: None,
+        cost: SessionCopyCost::CapturedByRoute,
+    })
 }
 
 fn is_proof(record: &Value, nonce: &str) -> bool {

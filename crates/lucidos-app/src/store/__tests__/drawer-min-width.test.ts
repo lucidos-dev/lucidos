@@ -164,10 +164,10 @@ describe('the TS mirror of the row still matches the CSS', () => {
     expect(paneHeader?.props.get('--pane-header-gap')).toBe('0.25rem');
   });
 
-  it('the row pads 0.5rem at its trailing end and the toggle\'s room at its leading one', () => {
-    expect(row?.props.get('padding')).toBe(`0 ${PAD_REM}rem 0 var(--threads-row-lead)`);
-    expect(row?.props.get('--threads-row-lead'))
-      .toBe('calc(var(--header-lead-inset) + var(--header-icon-box) + var(--pane-header-gap))');
+  it('the row pads the lights reserve at its leading end and the toggle\'s room at its trailing one', () => {
+    expect(row?.props.get('padding')).toBe('0 var(--threads-row-trail) 0 var(--header-lead-inset)');
+    expect(row?.props.get('--threads-row-trail'))
+      .toBe(`calc(${PAD_REM}rem + var(--header-icon-box) + var(--pane-header-gap))`);
   });
 
   it('the lights reserve still SUMS to the px value the fallback restates', () => {
@@ -191,7 +191,7 @@ describe('the TS mirror of the row still matches the CSS', () => {
       r => r.selector === '.threads-header-title' && r.atRules === DESKTOP,
     );
     const clamp = title?.props.get('max-width') ?? '';
-    expect(clamp).toContain('2 * max(var(--threads-row-lead) + var(--header-icon-box) + var(--pane-header-gap),');
-    expect(clamp).toContain(`${PAD_REM}rem + 2 * (var(--header-icon-box) + var(--pane-header-gap))`);
+    expect(clamp).toContain('2 * max(var(--header-lead-inset) + 2 * (var(--header-icon-box) + var(--pane-header-gap)),');
+    expect(clamp).toContain('var(--threads-row-trail) + var(--header-icon-box) + var(--pane-header-gap)');
   });
 });

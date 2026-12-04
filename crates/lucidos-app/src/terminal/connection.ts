@@ -37,6 +37,8 @@ export interface ConnectionDeps {
 }
 
 const OPEN = 1;
+const WAKE_PROBE_MS = 3000;
+const inputEncoder = new TextEncoder();
 export const BACKOFF_MS = [250, 500, 1000, 2000, 4000, 8000] as const;
 
 export function backoffDelay(attempt: number): number {
@@ -49,6 +51,7 @@ export class TerminalConnection {
   private offset: number | null = null;
   private attempt = 0;
   private cancelRetry: (() => void) | null = null;
+  private cancelWakeProbe: (() => void) | null = null;
   private finished = false;
   private size: TerminalSize;
   private firstTicket: string | null;
@@ -70,10 +73,11 @@ export class TerminalConnection {
 
   input(data: string | Uint8Array): void {
     if (this.socket?.readyState !== OPEN) return;
-    this.socket.send(typeof data === 'string' ? new TextEncoder().encode(data) : data);
+    this.socket.send(typeof data === 'string' ? inputEncoder.encode(data) : data);
   }
 
   resize(size: TerminalSize): void {
+    if (size.cols === this.size.cols && size.rows === this.size.rows) return;
     this.size = size;
     this.sendFrame({ type: 'resize', ...size });
   }
@@ -83,10 +87,17 @@ export class TerminalConnection {
   }
 
   resumeNow(): void {
-    if (this.finished || !this.cancelRetry) return;
-    this.cancelRetry();
-    this.cancelRetry = null;
-    void this.dial();
+    if (this.finished) return;
+    if (this.cancelRetry) {
+      this.cancelRetry();
+      this.cancelRetry = null;
+      void this.dial();
+      return;
+    }
+    const socket = this.socket;
+    if (socket?.readyState !== OPEN || this.cancelWakeProbe) return;
+    this.armWakeDeadline(socket);
+    this.sendFrame({ type: 'ping' });
   }
 
   dispose(): void {
@@ -97,8 +108,22 @@ export class TerminalConnection {
     if (this.socket?.readyState === OPEN) this.socket.send(encodeClientFrame(frame));
   }
 
+  private armWakeDeadline(socket: SocketLike): void {
+    this.cancelWakeProbe?.();
+    this.cancelWakeProbe = this.deps.schedule(() => {
+      this.onClose(socket);
+      socket.close();
+    }, WAKE_PROBE_MS);
+  }
+
+  private clearWakeProbe(): void {
+    this.cancelWakeProbe?.();
+    this.cancelWakeProbe = null;
+  }
+
   private finish(state?: ConnectionState): void {
     this.finished = true;
+    this.clearWakeProbe();
     this.cancelRetry?.();
     this.cancelRetry = null;
     const socket = this.socket;
@@ -121,11 +146,14 @@ export class TerminalConnection {
     socket.binaryType = 'arraybuffer';
     this.socket = socket;
     socket.onopen = () => {
+      if (this.socket !== socket) return;
       const hello: ClientFrame = { type: 'hello', ...this.size };
       if (this.offset !== null) hello.resume_from = this.offset;
       socket.send(encodeClientFrame(hello));
     };
-    socket.onmessage = (ev) => this.onMessage(ev);
+    socket.onmessage = (ev) => {
+      if (this.socket === socket) this.onMessage(socket, ev);
+    };
     socket.onclose = () => this.onClose(socket);
   }
 
@@ -142,8 +170,9 @@ export class TerminalConnection {
     this.retry();
   }
 
-  private onMessage(ev: MessageEvent): void {
+  private onMessage(socket: SocketLike, ev: MessageEvent): void {
     if (typeof ev.data !== 'string') {
+      if (this.cancelWakeProbe) this.armWakeDeadline(socket);
       const bytes = new Uint8Array(ev.data as ArrayBuffer);
       if (this.offset !== null) this.offset += bytes.length;
       this.sink.write(bytes);
@@ -151,6 +180,7 @@ export class TerminalConnection {
     }
     const frame = parseServerFrame(ev.data);
     if (!frame) return;
+    if (frame.type !== 'pong' && this.cancelWakeProbe) this.armWakeDeadline(socket);
     switch (frame.type) {
       case 'sync':
         if (frame.reset) this.sink.reset();
@@ -164,6 +194,9 @@ export class TerminalConnection {
       case 'attachments':
         this.sink.attachments(frame.count);
         break;
+      case 'pong':
+        this.clearWakeProbe();
+        break;
       case 'exit':
         this.finish({ kind: 'ended', cause: frame.cause, status: frame.status });
         break;
@@ -173,6 +206,7 @@ export class TerminalConnection {
   private onClose(socket: SocketLike): void {
     if (this.socket !== socket) return;
     this.socket = null;
+    this.clearWakeProbe();
     if (!this.finished) this.retry();
   }
 

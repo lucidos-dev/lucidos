@@ -1158,6 +1158,7 @@ const MAX_OAUTH_REDIRECTS: usize = 10;
 fn bounded_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if !is_secure_endpoint(attempt.url()) {

@@ -49,7 +49,6 @@ fn test_spawn_args_with_event<'a>(
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
         read_only_review: false,
-        review_openai_api_key: None,
     }
 }
 
@@ -84,7 +83,6 @@ fn test_spawn_args_with_repo<'a>(
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
         read_only_review: false,
-        review_openai_api_key: None,
     }
 }
 
@@ -121,7 +119,6 @@ fn build_command_injects_user_env_vars_and_engine_wins() {
         agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
         read_only_review: false,
-        review_openai_api_key: None,
     };
     let cmd = session_command(&args, None);
     let env = collect_envs(&cmd);
@@ -179,8 +176,13 @@ fn review_command_isolates_temp_and_preserves_config_dir() {
     let p = Path::new("/tmp");
     let review_dir = tempfile::tempdir().unwrap();
     let canonical = review_dir.path().canonicalize().unwrap();
+    let user_env = vec![(
+        "CLAUDE_CODE_TMPDIR".to_string(),
+        "/tmp/ambient-claude-tmp".to_string(),
+    )];
     let mut args = test_spawn_args(p, p, uuid::Uuid::new_v4());
     args.read_only_review = true;
+    args.user_env_vars = &user_env;
     let pin = AccountPin::ExplicitConfigDir {
         dir: "/home/u/.claude-pinned".to_string(),
     };
@@ -203,6 +205,17 @@ fn review_command_isolates_temp_and_preserves_config_dir() {
     assert_eq!(
         env.get(std::ffi::OsStr::new("TMPDIR")).map(PathBuf::from),
         Some(canonical.clone())
+    );
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("CLAUDE_CODE_TMPDIR"))
+            .map(PathBuf::from),
+        Some(canonical.clone()),
+        "CLAUDE_CODE_TMPDIR must point at the private review root and override user env"
+    );
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("TMPPREFIX"))
+            .map(PathBuf::from),
+        Some(canonical.join("zsh"))
     );
     assert_eq!(
         env.get(std::ffi::OsStr::new("XDG_CACHE_HOME"))

@@ -6,10 +6,10 @@
 #   scripts/build-memory-gate.sh [--label "<build>"]   # wait, then 0 GO or 72 refused
 #   scripts/build-memory-gate.sh --once                # one reading: 0 GO, 72 NO-GO
 #
-# The rule is the pre-flight gate's, applied by host_memory_gate_verdict in
-# scripts/lib/host_memory_guard.sh. LUCIDOS_E2E_FREE_FLOOR_MIN_GB moves its
-# available line (host_memory_build_line_gb). Callers: scripts/with-build-slot.sh, before
-# it asks for a slot, and scripts/harden-suites.sh, before each cargo suite.
+# host_memory_gate_verdict in scripts/lib/host_memory_guard.sh owns the policy.
+# LUCIDOS_E2E_FREE_FLOOR_MIN_GB sets the available line.
+# with-build-slot.sh checks before asking for a slot.
+# harden-suites.sh checks before each Cargo suite.
 #
 # A pass holds for 60 s in the process tree. A caller that just passed exports
 # LUCIDOS_BUILD_MEMORY_GATE_PASSED_AT, so a nested build skips the readings.

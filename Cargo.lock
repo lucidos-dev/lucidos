@@ -3729,6 +3729,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
@@ -4806,6 +4807,7 @@ dependencies = [
  "objc2-web-kit",
  "reqwest 0.12.28",
  "reqwest 0.13.2",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",
@@ -4829,6 +4831,9 @@ dependencies = [
 [[package]]
 name = "lucidos-capabilities"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "lucidos-claude-code-managed"
@@ -4859,6 +4864,7 @@ dependencies = [
  "lucidos-update-channel",
  "qrcode",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -7430,6 +7436,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",

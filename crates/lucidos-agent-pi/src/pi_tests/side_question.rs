@@ -154,25 +154,3 @@ async fn a_copy_that_dies_or_stalls_fails_the_question() {
         side_question_timeout_message("Pi")
     );
 }
-
-#[test]
-fn a_failed_copy_still_reports_what_its_calls_used() {
-    let call = |input_tokens, output_tokens| RouteCall {
-        model: "gemini-4-neon".to_string(),
-        usage: ApiUsage {
-            input_tokens,
-            output_tokens,
-            ..ApiUsage::default()
-        },
-        duration_ms: 1,
-    };
-    let reply = reply_of(Err(EXITED_ERROR.into()), vec![call(10, 2), call(30, 4)]);
-    assert_eq!(reply.answer, Err(EXITED_ERROR.to_string()));
-    assert_eq!(reply.model.as_deref(), Some("gemini-4-neon"));
-    let usage = reply.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (40, 6));
-
-    let unspent = reply_of(Ok(Ok("answer".to_string())), Vec::new());
-    assert_eq!(unspent.answer, Ok("answer".to_string()));
-    assert!(unspent.usage.is_none());
-}

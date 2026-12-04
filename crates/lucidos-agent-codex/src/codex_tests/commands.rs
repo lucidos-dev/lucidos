@@ -10,8 +10,6 @@ fn test_config(worktree: &Path) -> CodexConfig {
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-        read_only_review: false,
-        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env: vec![
@@ -59,69 +57,6 @@ fn codex_runs_its_own_sandbox_only_while_lucidos_runs_none() {
         .position(|a| a == "--sandbox")
         .expect("--sandbox");
     assert_eq!(args[at + 1], "danger-full-access");
-}
-
-#[test]
-fn codex_review_never_treats_an_inherited_policy_as_a_write_boundary() {
-    let mut config = test_config(Path::new("/tmp/wt"));
-    config.read_only_review = true;
-    config.sandbox = crate::runtime::agent_sandbox::Sandbox::inherited();
-    assert_eq!(codex_sandbox_mode(&config), "read-only");
-    assert_eq!(codex_approval_policy(&config), "never");
-    let private = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    config.review_output_schema = Some(write_review_output_schema(&private).unwrap());
-    let args = collect_args(&build_codex_turn_command(&config, None, None, None, &[]).unwrap());
-    assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
-    assert!(args.iter().any(|arg| arg.contains("matcher = \"*\"")));
-    assert!(!args
-        .iter()
-        .any(|arg| arg.starts_with("mcp_servers.lucidos")));
-}
-
-#[test]
-fn codex_exec_requests_the_shared_verdict_schema_only_for_reviews() {
-    let private = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let mut config = test_config(Path::new("/tmp/wt"));
-    let normal = build_codex_turn_command(&config, None, None, None, &[]).unwrap();
-    assert!(!collect_args(&normal)
-        .iter()
-        .any(|arg| arg == "--output-schema"));
-
-    config.read_only_review = true;
-    assert!(build_codex_turn_command(&config, None, None, None, &[]).is_err());
-    let schema = write_review_output_schema(&private).unwrap();
-    config.review_output_schema = Some(schema.clone());
-    let cmd = build_codex_turn_command(&config, None, None, None, &[]).unwrap();
-    let argv: Vec<_> = cmd.as_std().get_args().collect();
-    assert!(argv
-        .windows(2)
-        .any(|pair| { pair[0] == "--output-schema" && pair[1] == schema.as_os_str() }));
-    assert_eq!(
-        std::fs::read_to_string(schema).unwrap(),
-        crate::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON
-    );
-}
-
-#[test]
-fn codex_review_replaces_a_profile_pointing_at_the_checkout() {
-    let root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let mut env = vec![("CODEX_HOME".into(), "/repo".into())];
-    let mut removed = Vec::new();
-    assert!(isolate_review_env(root.path(), None, &mut env, &mut removed).is_err());
-    isolate_review_env(root.path(), Some("example-key"), &mut env, &mut removed).unwrap();
-    let path = root.path().canonicalize().unwrap();
-    assert!(env.contains(&("CODEX_HOME".into(), path.join("profile").into_os_string())));
-    assert!(env.contains(&("TMPDIR".into(), path.join("scratch").into_os_string())));
-}
-
-#[test]
-fn codex_review_rejects_blank_key_and_trims_valid_key() {
-    let root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
-    let mut env = Vec::new();
-    let mut removed = Vec::new();
-    assert!(isolate_review_env(root.path(), Some("   "), &mut env, &mut removed).is_err());
-    isolate_review_env(root.path(), Some("  example-key  "), &mut env, &mut removed).unwrap();
-    assert!(env.contains(&("OPENAI_API_KEY".into(), "example-key".into())));
 }
 
 #[test]
@@ -740,14 +675,12 @@ fn write_image_files_decodes_and_names_by_mime() {
     assert!(!paths[0].exists(), "temp files are cleaned up on drop");
 }
 
-#[test]
-fn the_baked_env_compiles_without_the_shared_sccache_daemon() {
+fn spawn_args(workspace: &Path) -> SpawnArgs<'_> {
     use crate::runtime::agent_run_marker::AgentRun;
-    let workspace = tempfile::TempDir::new().expect("tempdir");
-    let args = SpawnArgs {
-        worktree_path: workspace.path(),
+    SpawnArgs {
+        worktree_path: workspace,
         coding_agent_kind: Default::default(),
-        workspace_path: workspace.path(),
+        workspace_path: workspace,
         allowed_tools: None,
         system_prompt: None,
         session_context: None,
@@ -769,8 +702,30 @@ fn the_baked_env_compiles_without_the_shared_sccache_daemon() {
         agent_run: AgentRun::unrecorded(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
         read_only_review: false,
-        review_openai_api_key: None,
+    }
+}
+
+#[tokio::test]
+async fn codex_review_refuses_before_loading_any_profile_or_binary() {
+    let workspace = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let user_env = [("OPENAI_API_KEY".into(), "synthetic-key".into())];
+    let mut args = spawn_args(workspace.path());
+    args.read_only_review = true;
+    args.binary_override = Some("/nonexistent/codex");
+    args.user_env_vars = &user_env;
+    let err = match CodexRuntime.spawn(args, CancellationToken::new()).await {
+        Err(err) => err,
+        Ok(_) => panic!("review must not start with an API key fallback"),
     };
+    assert!(err.is::<AgentStartFailure>());
+    assert_eq!(err.to_string(), CODEX_REVIEW_UNAVAILABLE);
+    assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn the_baked_env_compiles_without_the_shared_sccache_daemon() {
+    let workspace = tempfile::TempDir::new().expect("tempdir");
+    let args = spawn_args(workspace.path());
     let (env, _) = baked_lucidos_env(&args, None, &args.sandbox);
     let value_of = |name: &str| {
         env.iter()

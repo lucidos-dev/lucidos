@@ -24,10 +24,10 @@ use crate::engine::thread_events::{ActorMode, MessageOrigin, ReviewRange, WakeMo
 use crate::engine::thread_queue::ThreadQueueRequest;
 use crate::runtime::agent_runtime::CodingAgent;
 use crate::runtime::review_roster::{
-    resolve_review_roster, ReviewScope, ReviewTier, UnavailableReviewFamily,
+    resolve_review_roster, ReviewAuthor, ReviewScope, ReviewTier, UnavailableReviewFamily,
 };
 
-pub(crate) const DEFAULT_MAX_REVIEW_ROUNDS: u32 = 2;
+pub(crate) const DEFAULT_MAX_REVIEW_ROUNDS: u32 = 6;
 
 /// Serializes review admission and queueing per parent thread so concurrent
 /// `POST /review/spawn` calls cannot race past the round cap or share a
@@ -436,13 +436,32 @@ async fn spawn_review_threads_inner(
         floor_reason
     };
 
+    let parent_model: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT payload->>'model' FROM events \
+         WHERE thread_id = $1 \
+           AND ( \
+             (event_type = 'ContextCaptured' AND payload->>'channel' = 'claude_code') \
+             OR event_type = 'MessageReceived' \
+           ) \
+           AND payload->>'model' IS NOT NULL \
+         ORDER BY (event_type = 'ContextCaptured') DESC, sequence DESC LIMIT 1",
+    )
+    .bind(parent_thread_id)
+    .fetch_optional(state.engine.pool())
+    .await
+    .map_err(|e| ApiError::internal(format!("Failed to inspect parent thread model: {e}")))?
+    .flatten();
+
     let roster = Box::pin(resolve_review_roster(
         state.engine.pool(),
         state.engine.agent_registry(),
         &state.engine.model_routes(),
         request.families.as_deref(),
         effective_tier,
-        parent_agent,
+        ReviewAuthor {
+            agent: parent_agent,
+            model: parent_model.as_deref(),
+        },
         preferred_family,
     ))
     .await;
@@ -983,8 +1002,9 @@ mod tests {
         .await
         .unwrap();
 
-        // Seed 2 review rounds in the current cycle.
-        for title in ["Review #1 (Claude)", "Review #2 (Codex)"] {
+        // Seed 6 review rounds in the current cycle (DEFAULT_MAX_REVIEW_ROUNDS).
+        for round in 1..=DEFAULT_MAX_REVIEW_ROUNDS {
+            let title = format!("Review #{round} (Claude)");
             sqlx::query(
                 "INSERT INTO thread_summaries \
                  (thread_id, parent_thread_id, title, coding_agent_review, review_base_sha, \
@@ -993,7 +1013,7 @@ mod tests {
             )
             .bind(Uuid::new_v4())
             .bind(parent)
-            .bind(title)
+            .bind(&title)
             .bind(&base)
             .bind(&head)
             .execute(engine.pool())
@@ -1017,8 +1037,8 @@ mod tests {
             .status()
         }
 
-        // Default max_rounds (2) refuses round 3 with 409 Conflict even when
-        // scope and max_rounds are omitted (ADR 0846).
+        // Default max_rounds (6) refuses round 7 with 409 Conflict even when
+        // scope and max_rounds are omitted (ADR 0846, ADR 0857).
         let status = post_spawn(
             &app,
             serde_json::json!({
@@ -1056,7 +1076,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        // Explicit max_rounds: 3 bypasses the 409 cap and succeeds (200 OK).
+        // Explicit max_rounds: 7 bypasses the 409 cap and succeeds (200 OK).
         let status = post_spawn(
             &app,
             serde_json::json!({
@@ -1064,7 +1084,7 @@ mod tests {
                 "base": base,
                 "head": head,
                 "scope": "delta",
-                "max_rounds": 3,
+                "max_rounds": DEFAULT_MAX_REVIEW_ROUNDS + 1,
             }),
         )
         .await;
@@ -1228,6 +1248,14 @@ mod tests {
         assert_eq!(
             parsed.spawned.len() + parsed.unavailable.len(),
             CodingAgent::ALL.len()
+        );
+        assert_eq!(
+            parsed
+                .unavailable
+                .iter()
+                .find(|reviewer| reviewer.coding_agent == CodingAgent::Codex)
+                .map(|reviewer| reviewer.reason.as_str()),
+            Some(crate::runtime::review_roster::CODEX_REVIEW_UNAVAILABLE)
         );
         for item in &parsed.spawned {
             assert!(

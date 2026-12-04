@@ -205,6 +205,23 @@ mod guard_tests {
     }
 
     #[test]
+    fn untagged_newtypes_emit_their_payload_types() {
+        let item = syn::parse_str(
+            "#[serde(untagged)] enum E { Known(BillingProvider), Other(String), #[serde(skip)] Hidden }",
+        )
+        .unwrap();
+        let mut out = String::new();
+        emit_supporting(&mut out, "E", &parse_enum(&item).unwrap());
+        assert_eq!(out.trim(), "export type E = BillingProvider | string;");
+
+        for variants in ["Unit", "Tuple(u8, u8)", "Named { field: u8 }"] {
+            let item =
+                syn::parse_str(&format!("#[serde(untagged)] enum E {{ {variants} }}")).unwrap();
+            assert!(parse_enum(&item).is_err());
+        }
+    }
+
+    #[test]
     fn a_skipped_variant_never_reaches_the_wire_union() {
         let unit: syn::ItemEnum = syn::parse_str(
             "#[serde(rename_all = \"snake_case\")] enum E { Kept, #[serde(skip)] Hidden }",

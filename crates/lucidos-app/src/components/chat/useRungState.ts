@@ -1,10 +1,10 @@
 import { useSignal, useSignalEffect, untracked } from '@preact/signals';
 import { useEffect, useRef } from 'preact/hooks';
 import {
-  showToast, codingAgentSessionVersion, scopeToRepoId, engineRestarting, threadMap,
+  showToast, codingAgentSessionVersion, engineRestarting, threadMap,
   effectiveThreadStatus, successorCardThreadId, successorCardPick,
 } from '../../store/store';
-import { resolveScope, getComposeSelectionOverride } from '../../store/composeSelections';
+import { getComposeSelectionOverride } from '../../store/composeSelections';
 import { updateComposeSelection } from '../../store/actions/compose';
 import { sendCodingAgentControl } from '../../store/actions/chat-claude-code';
 import {
@@ -44,6 +44,48 @@ interface RungData {
 }
 
 const lastRead = new Map<string, RungData>();
+const inFlightPrefetch = new Map<string, Promise<CodingAgentCommandsResponse>>();
+
+export function _resetRungCacheForTesting(): void {
+  lastRead.clear();
+  inFlightPrefetch.clear();
+}
+
+function toRungData(res: CodingAgentCommandsResponse): RungData {
+  return {
+    commands: res.control_commands,
+    currentModel: (res.current_model as CodingAgentModelValue) ?? null,
+    currentEffort: (res.current_reasoning_effort as CodingAgentReasoningEffort) ?? null,
+    pendingModel: (res.pending_model as CodingAgentModelValue) ?? null,
+    pendingEffort: (res.pending_reasoning_effort as CodingAgentReasoningEffort) ?? null,
+    defaultImplementer: res.default_implementer ?? null,
+    ladderRungs: res.ladder_rungs ?? [],
+  };
+}
+
+function warmComposeAgents(activeAgent: CodingAgent): void {
+  if (engineRestarting.value) return;
+  for (const candidate of Object.keys(CODING_AGENT_NAME) as CodingAgent[]) {
+    if (candidate === activeAgent) continue;
+    const key = `compose:${candidate}`;
+    if (lastRead.has(key) || inFlightPrefetch.has(key)) continue;
+    const req = fetchCodingAgentCommands(undefined, '', candidate);
+    inFlightPrefetch.set(key, req);
+    req
+      .then((res) => {
+        if (res && Array.isArray(res.control_commands)) {
+          lastRead.set(key, toRungData(res));
+        }
+      })
+      .catch((err: unknown) => {
+        // BEST-EFFORT: compose prefetch only warms the cache for other agents; switching to that agent runs loadNow(), which retries and toasts on failure.
+        console.warn(`[rung] prefetch for ${candidate} failed:`, err);
+      })
+      .finally(() => {
+        if (inFlightPrefetch.get(key) === req) inFlightPrefetch.delete(key);
+      });
+  }
+}
 
 function cachedRead(requestKey: string): Loadable<RungData> {
   const data = lastRead.get(requestKey);
@@ -71,7 +113,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
   const retryTimerRef = useRef<number | null>(null);
   const retryCountRef = useRef(0);
   const inCompose = !threadId;
-  const requestKey = threadId ?? `compose:${scopeToRepoId(resolveScope(composeThreadId)) ?? ''}:${agent}`;
+  const requestKey = threadId ?? `compose:${agent}`;
   const read = useSignal<{ key: string; loadable: Loadable<RungData>; fresh: boolean }>({
     key: requestKey,
     loadable: cachedRead(requestKey),
@@ -175,25 +217,21 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
   function loadNow() {
     clearRetryTimer();
     if (engineRestarting.value) return;
-    const repoId = threadId ? undefined : (scopeToRepoId(resolveScope(composeThreadId)) ?? '');
+    const repoId = threadId ? undefined : '';
     const requestAgent = threadId ? undefined : agent;
     const seq = ++loadSeqRef.current;
     const current = read.value.key === requestKey ? read.value.loadable : cachedRead(requestKey);
     if (current.status === 'not-loaded') {
       read.value = { key: requestKey, loadable: { status: 'loading' }, fresh: false };
     }
-    fetchCodingAgentCommands(threadId, repoId, requestAgent)
+    let req = !threadId ? inFlightPrefetch.get(requestKey) : undefined;
+    if (!req) {
+      req = fetchCodingAgentCommands(threadId, repoId, requestAgent);
+    }
+    req
       .then((res) => {
         if (seq !== loadSeqRef.current) return;
-        setLoaded(requestKey, {
-          commands: res.control_commands,
-          currentModel: (res.current_model as CodingAgentModelValue) ?? null,
-          currentEffort: (res.current_reasoning_effort as CodingAgentReasoningEffort) ?? null,
-          pendingModel: (res.pending_model as CodingAgentModelValue) ?? null,
-          pendingEffort: (res.pending_reasoning_effort as CodingAgentReasoningEffort) ?? null,
-          defaultImplementer: res.default_implementer ?? null,
-          ladderRungs: res.ladder_rungs ?? [],
-        });
+        setLoaded(requestKey, toRungData(res));
         retryCountRef.current = 0;
       })
       .catch((err: unknown) => {
@@ -213,6 +251,7 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
     retryCountRef.current = 0;
     read.value = { key: requestKey, loadable: cachedRead(requestKey), fresh: false };
     load();
+    if (inCompose) untracked(() => warmComposeAgents(agent));
     return clearRetryTimer;
   }, [requestKey]);
 
@@ -400,6 +439,17 @@ export function useRungState({ threadId, composeThreadId, codingAgent: agent }: 
   }
 
   const sizerNames = shown ? rungSizerNames(ladderRungs, shown.name) : [];
+  const failed = currentRead.status === 'failed';
+  const lastComposeFaceRef = useRef<{ shown: ShownRung; sizerNames: string[] } | null>(null);
+  if (!inCompose) {
+    lastComposeFaceRef.current = null;
+  } else if (shown) {
+    lastComposeFaceRef.current = { shown, sizerNames };
+  } else if (failed) {
+    lastComposeFaceRef.current = null;
+  }
+  const displayShown = shown ?? (inCompose ? lastComposeFaceRef.current?.shown ?? null : null);
+  const displaySizerNames = shown ? sizerNames : (inCompose ? lastComposeFaceRef.current?.sizerNames ?? [] : []);
 
-  return { sending, shown, sizerNames, rungList, pickRung, steps, step };
+  return { sending, shown: displayShown, failed, sizerNames: displaySizerNames, rungList, pickRung, steps, step };
 }

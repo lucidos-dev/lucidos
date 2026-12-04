@@ -338,6 +338,11 @@ pub fn test_coding_agent_drivers() -> Vec<std::sync::Arc<dyn crate::runtime::Cod
         fn display_name(&self) -> &str {
             self.agent.display_name()
         }
+        fn review_unavailable_reason(&self) -> Option<&'static str> {
+            crate::runtime::AgentRegistry::test_builtin()
+                .get_agent(self.agent)
+                .and_then(|d| d.review_unavailable_reason())
+        }
         fn binary_name(&self) -> &str {
             match self.agent {
                 CodingAgent::ClaudeCode => "claude",

@@ -21,11 +21,14 @@ async function readBand(page: import('@playwright/test').Page) {
     const row = Array.from(document.querySelectorAll<HTMLElement>('.mobile-thread-title-row'))
       .find((r) => r.getBoundingClientRect().width > 0);
     if (!row) return null;
+    const bandToken = document.documentElement.getAttribute('data-theme-mode') === 'light'
+      ? '--bg-secondary'
+      : '--header-bar-bottom';
     return {
       background: getComputedStyle(row).backgroundColor,
       hairline: getComputedStyle(row, '::before').content,
       page: probe('--bg-primary'),
-      band: probe('--bg-secondary'),
+      band: probe(bandToken),
     };
   });
 }

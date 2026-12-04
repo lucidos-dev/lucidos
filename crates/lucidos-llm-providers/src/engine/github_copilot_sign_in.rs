@@ -240,6 +240,7 @@ impl GitHubCopilotSignIn {
             }
             Ok(PollOutcome::Authorized { access_token }) => {
                 let client = reqwest::Client::builder()
+                    .use_rustls_tls()
                     .timeout(Duration::from_secs(30))
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new());

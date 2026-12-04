@@ -2107,13 +2107,40 @@ fn change_kind_verb(kind: Option<&serde_json::Value>) -> &'static str {
     }
 }
 
-pub fn describe_cc_tool(name: &str, args: &serde_json::Value) -> String {
+fn humanize_tool_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "Run tool".to_string();
+    }
+    if !trimmed.contains('_') && !trimmed.contains('-') {
+        return trimmed.to_string();
+    }
+    let words: Vec<&str> = trimmed
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if words.is_empty() {
+        return "Run tool".to_string();
+    }
+    let joined = words.join(" ");
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Run tool".to_string(),
+    }
+}
+
+/// Presentable step label for a known coding-agent tool.
+///
+/// Returns `None` if `name` has no dedicated arm. [`describe_cc_tool`] then
+/// humanizes the name so raw `snake_case` names never leak into steps.
+pub fn cc_tool_label(name: &str, args: &serde_json::Value) -> Option<String> {
     fn basename(p: &str) -> &str {
         p.rsplit('/').next().unwrap_or(p)
     }
     let str_arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
 
-    match name {
+    let label = match name {
         "Read" => {
             let p = str_arg("file_path");
             if p.is_empty() {
@@ -2208,6 +2235,40 @@ pub fn describe_cc_tool(name: &str, args: &serde_json::Value) -> String {
         // assumes that, rendering both with one marker list.
         "TodoWrite" => "Update plan".into(),
         "ExitPlanMode" => "Present plan for approval".into(),
+        "ask_user_question" | "AskUserQuestion" => {
+            let direct = str_arg("question").trim();
+            if !direct.is_empty() {
+                format!("Ask: {}", middle_truncate(first_command_line(direct), 60))
+            } else if let Some(questions) = args.get("questions").and_then(|v| v.as_array()) {
+                if questions.len() > 1 {
+                    format!("Ask {} questions", questions.len())
+                } else if let Some(first) = questions.first() {
+                    let q = first
+                        .get("question")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            first
+                                .get("header")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    match q {
+                        Some(text) => {
+                            format!("Ask: {}", middle_truncate(first_command_line(text), 60))
+                        }
+                        None => "Ask user".into(),
+                    }
+                } else {
+                    "Ask user".into()
+                }
+            } else {
+                "Ask user".into()
+            }
+        }
+        "submit_review_verdict" => "Submit review verdict".into(),
         "command_execution" => {
             let script = shell_script_body(str_arg("command"));
             let line = first_command_line(&script);
@@ -2255,8 +2316,13 @@ pub fn describe_cc_tool(name: &str, args: &serde_json::Value) -> String {
         _ if name.starts_with("mcp__") => {
             format!("MCP: {}", mcp_tool_suffix(name).unwrap_or(name))
         }
-        _ => name.to_string(),
-    }
+        _ => return None,
+    };
+    Some(label)
+}
+
+pub fn describe_cc_tool(name: &str, args: &serde_json::Value) -> String {
+    cc_tool_label(name, args).unwrap_or_else(|| humanize_tool_name(name))
 }
 
 #[cfg(test)]

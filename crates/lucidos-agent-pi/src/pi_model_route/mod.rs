@@ -3,11 +3,12 @@
 //! through `model_registry::resolve_route` to the configured provider (ADR 0831, ADR 0836).
 //!
 //! INVARIANT: Every call's usage is read here, from the upstream provider's
-//! own answer, and handed to the pi process that holds the key. Whoever calls
-//! with a live key is recorded, and nothing pi says about its own usage is.
+//! own answer. The key decides whether its holder or the route records the usage.
 
 mod dispatch;
 mod vertex;
+
+pub(super) use dispatch::anthropic_auth;
 
 use std::pin::Pin;
 use std::sync::LazyLock;
@@ -24,6 +25,9 @@ use axum::{
 use futures::Stream;
 use serde_json::{json, Value};
 
+use crate::engine::model_call::CallDetail;
+use crate::engine::thread_events::billing_provider::BillingProvider;
+use crate::engine::AuxCapture;
 use crate::runtime::agent_driver::AgentRouteContext;
 
 #[derive(Clone)]
@@ -42,7 +46,9 @@ impl std::ops::Deref for RouteState {
 use crate::llm::api_usage::ApiUsage;
 use crate::llm::usage_wire;
 use crate::llm::vertex_defaults as llm_vertex;
-use crate::pi_session_keys::{AdmittedCall, PiSessionKeys, RouteCall, KEY_HEADER};
+use crate::pi_session_keys::{
+    AdmittedCall, PiSessionKeys, RouteCall, RouteCaptureTask, KEY_HEADER,
+};
 
 /// How long an upstream provider may send nothing before a call counts as lost.
 /// It bounds the wait for the answer's headers and each gap between chunks,
@@ -55,6 +61,7 @@ pub(super) const UPSTREAM_IDLE_TIMEOUT: Duration = llm_vertex::WHOLE_CALL_TIMEOU
 /// the machine's proxy settings, as the Lucidos Agent's own calls do.
 pub(super) fn upstream_client(idle: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .use_rustls_tls()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(idle)
         .pool_idle_timeout(Duration::from_secs(30))
@@ -189,14 +196,16 @@ impl UsageReader {
     }
 }
 
+type RouteCapture = Box<dyn FnOnce(uuid::Uuid, RouteCaptureTask) + Send>;
+
 /// What reports one call once its answer ended.
 pub(super) struct Report {
     pub(super) admitted: AdmittedCall,
     pub(super) model: String,
+    pub(super) provider: BillingProvider,
     pub(super) started: Instant,
     pub(super) reader: UsageReader,
-    /// Records a call whose pi process is gone.
-    pub(super) orphaned: Box<dyn FnOnce(uuid::Uuid, RouteCall) + Send>,
+    pub(super) capture: RouteCapture,
 }
 
 impl Report {
@@ -207,11 +216,12 @@ impl Report {
         let thread_id = self.admitted.thread_id();
         let call = RouteCall {
             model: self.model,
+            provider: self.provider,
             usage,
             duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         };
-        if let Err(call) = self.admitted.report(call) {
-            (self.orphaned)(thread_id, call);
+        if let Some(task) = self.admitted.report(call) {
+            (self.capture)(thread_id, task);
         }
     }
 }
@@ -281,14 +291,21 @@ pub(super) fn streamed(upstream: reqwest::Response, mut report: Report) -> Respo
     response
 }
 
-/// Record a call whose pi process ended before its answer did.
-pub(super) fn record_orphan(
-    bus: crate::engine::event_bus::EventBus,
-) -> Box<dyn FnOnce(uuid::Uuid, RouteCall) + Send> {
-    Box::new(move |thread_id, call| {
+pub(super) fn capture_on_route(bus: crate::engine::event_bus::EventBus) -> RouteCapture {
+    Box::new(move |thread_id, task| {
         tokio::spawn(async move {
-            crate::engine::AuxCapture::new(&bus, thread_id, crate::engine::ContextPurpose::Proxy)
-                .record_usage(&call.model, 0, Some(call.usage))
+            let _in_flight = task.in_flight;
+            AuxCapture::new(&bus, thread_id, task.purpose)
+                .record_usage_detailed(
+                    &task.call.model,
+                    0,
+                    Some(task.call.usage),
+                    CallDetail {
+                        provider: Some(task.call.provider.into()),
+                        duration_ms: Some(task.call.duration_ms),
+                        ..CallDetail::default()
+                    },
+                )
                 .await;
         });
     })

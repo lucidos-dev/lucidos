@@ -52,7 +52,7 @@
 #   LUCIDOS_TEST_DATABASE_URL    an external Postgres with pgvector instead of the
 #                                container: a macOS CI runner has no Docker. No
 #                                container is touched, and the sweep runs there.
-#   LUCIDOS_TEST_RUN_LIMIT_SECS  stop a run that outlives this, compile included
+#   LUCIDOS_TEST_RUN_LIMIT_SECS  stop a test run that outlives this, compile excluded
 #                                (default RUN_LIMIT_DEFAULT_SECS below). A hung
 #                                test then exits 124 and frees its build slot.
 set -euo pipefail

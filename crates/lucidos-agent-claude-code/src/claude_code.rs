@@ -334,9 +334,8 @@ async fn ask_session_copy_of(
             {
                 return Ok(SessionCopyReply {
                     answer,
-                    usage,
                     model,
-                    billing,
+                    cost: crate::runtime::agent_runtime::SessionCopyCost::Cli { usage, billing },
                 });
             }
         }
@@ -1101,7 +1100,11 @@ fn build_command_with_settings(
         }
     }
     if let Some(review_root) = review_temp_dir {
-        apply_review_temp_env(&mut cmd, review_root)?;
+        let review_root = apply_review_temp_env(&mut cmd, review_root)?;
+        // Claude Code ignores TMPDIR/TEMP/TMP for its per-uid temp folder
+        // (`/tmp/claude-<uid>/...`) and only respects `CLAUDE_CODE_TMPDIR`.
+        // Without this, every Bash call fails with EPERM under `StrictReview`.
+        cmd.env("CLAUDE_CODE_TMPDIR", review_root);
     }
     // The effort the thread records is the effort CC runs at. So it goes AFTER
     // `apply_lucidos_env`, where a workspace `CLAUDE_CODE_EFFORT_LEVEL` cannot
@@ -1892,7 +1895,6 @@ pub mod build_command_test_support {
             agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
             sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
             read_only_review: false,
-            review_openai_api_key: None,
         }
     }
 }

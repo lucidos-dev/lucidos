@@ -13,6 +13,9 @@ pub(crate) trait BuildHost: Send + Sync + 'static {
     async fn covers_head(&self, finished: &FinishedBuild) -> bool;
     async fn automatic_deferral(&self) -> BuildDeferral;
     async fn deferred_build_needed(&self) -> bool;
+    async fn final_build_state(&self, state: BuildState) -> BuildState {
+        state
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +216,7 @@ enum Settled {
 /// INVARIANT: Decide what a finished build does next. Retiring happens under the slot
 /// lock, so a join that lands after this check starts a fresh build instead.
 async fn settle<H: BuildHost>(host: &Arc<H>, generation: u64, finished: &FinishedBuild) -> Settled {
+    let retired_state = host.final_build_state(finished.state.clone()).await;
     loop {
         {
             let mut slot = host.background_build().slot.lock().unwrap();
@@ -221,7 +225,7 @@ async fn settle<H: BuildHost>(host: &Arc<H>, generation: u64, finished: &Finishe
             }
             if !slot.joined {
                 slot.task = None;
-                host.set_build_state(finished.state.clone());
+                host.set_build_state(retired_state);
                 return Settled::Done;
             }
             slot.joined = false;
@@ -236,7 +240,7 @@ async fn settle<H: BuildHost>(host: &Arc<H>, generation: u64, finished: &Finishe
             }
             if matches!(deferral, BuildDeferral::Defer(_)) {
                 slot.task = None;
-                host.set_build_state(finished.state.clone().with_deferral());
+                host.set_build_state(retired_state.with_deferral());
                 return Settled::Done;
             }
             return Settled::BuildAgain;

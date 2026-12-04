@@ -97,7 +97,7 @@ All use aggregate `ops` and `aggregate_id` `global`.
 - **Restore is not an engine concern.** The workspace picker (gateway control plane) provisions a new workspace, then runs the one-shot `lucidos-engine restore-archive` subcommand. It does not restore the archive's `user_dir/` over `~/.lucidos`, which would clobber the gateway registry. Progress is the gateway's single-slot `RestoreStatus` at `GET /~/api/v1/control/restore-status`.
 - **Recommended cleanup.** `RecommendedCleanupStarted`, then transient `RecommendedCleanupProgress` per worktree, then one of `RecommendedCleanupCompleted` or `RecommendedCleanupFailed`. They report the "Free up space" pass behind `POST /api/v1/disk-usage/cleanup`, which answers 202 at once. A long pass outlives any request, so these events are its only report.
 - **`ProxyConfigRejected`** is emitted once at boot, only when `data/config/apis.json` holds entries the engine will not serve (ADR 0135). It fires before the HTTP port binds, so an ordinary boot reaches no SSE subscriber. The user sees the `NotificationCreated` emitted beside it.
-- **`ModelNotServedObserved`** is emitted by `aux_purpose::not_served_report` at most once per provider, model and purpose within six hours. At boot `aux_purpose::reach::seed_not_served` seeds the router's `NotServedLedger` from the last six hours through `idx_events_type_created` (ADRs 0403, 0519).
+- **`ModelNotServedObserved`** is emitted by `aux_purpose::not_served_report` at most once per provider, model and purpose within six hours. At boot `aux_purpose::reach::seed_not_served` reads that window through `idx_events_type_created`. Only supported provider IDs seed `NotServedLedger` (ADRs 0403, 0519).
 - **`ThreadsDeleted` carries neither `aggregate = 'thread'` nor a `thread_id`**, so no later thread sweep can delete it (ADR 0192). It carries no content (no title, first message or summary), because a row nothing can delete must not re-file what the delete removed. `POST /api/v1/threads/delete` is the only production path that removes an `events` row, and it refuses anything but a signed-in device.
 
 ## Local workspace snapshot events
@@ -127,6 +127,7 @@ After an already-merged change, a failed resolution raises a notification and pr
 `ModelSpendCapReached` announces one provider's hold on background model calls.
 It carries `provider`, the optional provider-supplied `resets_at`, and the engine's `held_until` retry boundary.
 `ModelSpendCapHoldEnded` announces reset, a successful call, or an explicit clear; a user clear also carries its actor.
+Both events use the canonical model provider ID, not a display label.
 These events persist, but hold state belongs to the current engine run and is not reconstructed after a restart.
 
 The first event creates one notification. Further blocked calls do not create another hold notification.

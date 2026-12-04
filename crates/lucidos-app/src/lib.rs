@@ -71,10 +71,17 @@ pub(crate) const LUCIDOS_RELEASE: &str = {
     }
 };
 
+/// Install `aws_lc_rs` (with `prefer-post-quantum`) as the process-wide rustls
+/// `CryptoProvider` so `reqwest` does not fall back to `ring`. Idempotent.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// Headless launchd entry point — `Lucidos --service` (see `desktop::run_service`).
 /// Boots the bundled Postgres + engine and supervises them with no window. The
 /// caller (`main`) routes the process here before any Tauri init.
 pub fn run_service() -> i32 {
+    install_crypto_provider();
     desktop::run_service()
 }
 
@@ -125,15 +132,16 @@ struct DockBadgeNudge(Mutex<std::sync::mpsc::Sender<()>>);
 /// while the always-on launchd service runs untouched. Packaged only.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
-/// Default macOS window background tint, the dark-theme header-top blue. Under
-/// `titleBarStyle: "Overlay"` the webview paints the reclaimed title-bar band
-/// itself. This NSWindow background is the behind-the-webview fallback, so the
-/// band reads blue rather than black before the page paints.
+/// Default macOS window background tint, the dark-theme header-top midnight
+/// navy. Under `titleBarStyle: "Overlay"` the webview paints the reclaimed
+/// title-bar band itself. This NSWindow background is the behind-the-webview
+/// fallback, so the band matches the dark header rather than flashing black
+/// before the page paints.
 ///
 /// The FALLBACK only: once the frontend has reported a color it is remembered
 /// (see [`TITLE_BAR_COLOR_FILE`]), so this constant covers a first run and an
 /// unreadable file.
-const TITLE_BAR_DEFAULT_COLOR: &str = "#15549e";
+const TITLE_BAR_DEFAULT_COLOR: &str = "#07172e";
 
 /// JS appended to every app window's startup injection, and empty off macOS.
 /// It stamps three facts pre-paint, so the header's first frame lays out right.
@@ -977,6 +985,7 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_crypto_provider();
     // First, before anything can have something to say. A packaged client's
     // streams are discarded until this points them somewhere.
     client_log::install();
@@ -2555,5 +2564,19 @@ mod close_guard_tests {
             .unwrap()
             .0;
         assert!(hide.find("return false;").unwrap() < hide.find("note_window_shown").unwrap());
+    }
+}
+
+#[cfg(test)]
+mod crypto_provider_tests {
+    #[test]
+    fn default_crypto_provider_prefers_post_quantum_key_exchange() {
+        crate::install_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("default rustls CryptoProvider must be installed");
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }

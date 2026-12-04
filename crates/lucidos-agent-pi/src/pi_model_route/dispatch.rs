@@ -13,12 +13,12 @@ use serde_json::Value;
 
 use super::RouteState;
 use super::{
-    authorize, record_orphan, refusal, streamed, vertex, Refusal, Report, UsageReader, UPSTREAM,
+    authorize, capture_on_route, refusal, streamed, vertex, Refusal, Report, UsageReader, UPSTREAM,
 };
 use crate::core::{prefs, AuthType, CredentialStore};
 use crate::llm::anthropic_wire::ANTHROPIC_OAUTH_BETA;
 use crate::llm::github_copilot::{copilot_headers, copilot_request_headers};
-use crate::llm::model_registry::{self, ModelRegistry, ProviderKind, RouteEntry};
+use crate::llm::model_registry::{self, ModelRegistry, ProviderKind, RouteEntry, Unconfigured};
 use crate::llm::provider_factory::{CopilotSessionAccess, GatewayOrigin};
 use crate::llm::vertex_defaults as llm_vertex;
 use crate::llm::{
@@ -67,14 +67,17 @@ pub(super) fn prepare_call(
 
     let primary_route =
         model_registry::resolve_route(registry, &model, None, |p| configured.contains(&p))
-            .map_err(|unconfigured| {
-                refusal(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!(
+            .map_err(|error| {
+                let message = match error {
+                    Unconfigured::Provider(provider) => format!(
                         "No configured provider serves '{model}' (configure {})",
-                        unconfigured.0.label()
+                        provider.label()
                     ),
-                )
+                    Unconfigured::NoSupportedRoute => {
+                        model_registry::no_supported_route_message(&model)
+                    }
+                };
+                refusal(StatusCode::SERVICE_UNAVAILABLE, message)
             })?;
 
     let route = if PiWireFamily::for_provider_model(primary_route.provider, &primary_route.wire_id)
@@ -369,6 +372,18 @@ async fn credential_pair(
     }
 }
 
+pub(crate) async fn anthropic_auth(pool: &sqlx::PgPool) -> Result<AnthropicAuth, Refusal> {
+    let cred = credential_pair(pool, ProviderKind::Anthropic.as_str()).await?;
+    resolve_anthropic_auth(cred, std::env::var("ANTHROPIC_API_KEY").ok())
+        .map(|(auth, _)| auth)
+        .ok_or_else(|| {
+            refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Anthropic is not configured in this workspace",
+            )
+        })
+}
+
 async fn forward_claude_gateway(
     state: &RouteState,
     incoming_headers: &HeaderMap,
@@ -495,12 +510,13 @@ async fn dispatch_call(
     let admitted = authorize(&state.keys, &headers)?;
     let configured = engine.configured_provider_kinds();
     let prepared = prepare_call(engine.model_registry(), &configured, family, raw_body)?;
-    let report = Report {
+    let mut report = Report {
         admitted,
         model: prepared.model.clone(),
+        provider: prepared.route.provider.into(),
         started: Instant::now(),
         reader: UsageReader::new(false),
-        orphaned: record_orphan(engine.event_bus.clone()),
+        capture: capture_on_route(engine.event_bus.clone()),
     };
 
     let upstream = match prepared.route.provider {
@@ -520,18 +536,12 @@ async fn dispatch_call(
             .await?
         }
         ProviderKind::Anthropic => {
-            let cred = credential_pair(&state.pool, "anthropic").await?;
-            let (auth, _) = resolve_anthropic_auth(cred, std::env::var("ANTHROPIC_API_KEY").ok())
-                .ok_or_else(|| {
-                refusal(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Anthropic is not configured in this workspace",
-                )
-            })?;
+            let auth = anthropic_auth(&state.pool).await?;
             let url = with_query(
                 format!("{}/messages", ANTHROPIC_API_BASE_URL.trim_end_matches('/')),
                 query.as_deref(),
             );
+            report.provider = auth.billing_provider();
             let (builder, extra_beta) = match auth {
                 AnthropicAuth::ApiKey(key) => (UPSTREAM.post(&url).header("x-api-key", key), None),
                 AnthropicAuth::OAuthBearer(token) => (

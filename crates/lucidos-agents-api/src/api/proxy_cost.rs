@@ -1,11 +1,13 @@
 use axum::body::{Body, Bytes};
-use axum::http::header::{ACCEPT_ENCODING, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::api::proxy_builtin::BUILTIN_PROXIES;
 use crate::engine::model_call::CallDetail;
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::engine::ApiUsage;
 use crate::engine::{AuxCapture, ContextPurpose, LucidosEngine};
 use crate::llm::served_model::served_model_of;
@@ -14,29 +16,69 @@ use crate::llm::usage_wire;
 const GEMINI_API_HOST: &str = "generativelanguage.googleapis.com";
 
 pub(crate) enum Upstream<'a> {
-    Builtin { name: &'a str },
+    Builtin(BillingProvider),
     Configured { base_url: &'a str },
 }
 
 impl Upstream<'_> {
-    fn is_model_provider(&self) -> bool {
+    fn model_provider(&self) -> Option<BillingProvider> {
         match self {
-            Self::Builtin { .. } => true,
-            Self::Configured { base_url } => is_model_host(base_url),
+            Self::Builtin(provider) => Some(*provider),
+            Self::Configured { base_url } => model_host_provider(base_url),
+        }
+    }
+
+    fn billing_provider(&self, evidence: &Extensions) -> Option<BillingProvider> {
+        let provider = self.model_provider()?;
+        if matches!(self, Self::Configured { .. }) && provider == BillingProvider::Anthropic {
+            return match evidence.get::<ForwardedAnthropicAuth>()? {
+                ForwardedAnthropicAuth::ApiKey => Some(BillingProvider::Anthropic),
+                ForwardedAnthropicAuth::Bearer => Some(BillingProvider::AnthropicSubscription),
+            };
+        }
+        Some(provider)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ForwardedAnthropicAuth {
+    ApiKey,
+    Bearer,
+}
+
+impl ForwardedAnthropicAuth {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let sole_key = headers.get_all("x-api-key");
+        let authorization = headers.get_all(AUTHORIZATION);
+        let mut keys = sole_key.iter();
+        let mut auth = authorization.iter();
+        match (keys.next(), auth.next()) {
+            (Some(key), None) if keys.next().is_none() && single_credential(key.to_str().ok()?) => {
+                Some(Self::ApiKey)
+            }
+            (None, Some(value)) if auth.next().is_none() => {
+                let (scheme, credential) = value.to_str().ok()?.split_once(' ')?;
+                (scheme.eq_ignore_ascii_case("bearer") && single_credential(credential))
+                    .then_some(Self::Bearer)
+            }
+            _ => None,
         }
     }
 }
 
+fn single_credential(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && !value
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte == b',')
+}
+
 pub(crate) fn prepare_request(upstream: &Upstream<'_>, headers: &mut HeaderMap) {
-    if upstream.is_model_provider() {
+    if upstream.model_provider().is_some() {
         headers.remove(ACCEPT_ENCODING);
     }
-    if matches!(
-        upstream,
-        Upstream::Builtin {
-            name: "claude-gateway"
-        }
-    ) {
+    if matches!(upstream, Upstream::Builtin(BillingProvider::ClaudeGateway)) {
         headers.insert(
             axum::http::header::USER_AGENT,
             crate::llm::lucidos_user_agent()
@@ -46,24 +88,20 @@ pub(crate) fn prepare_request(upstream: &Upstream<'_>, headers: &mut HeaderMap) 
     }
 }
 
-fn is_model_host(base_url: &str) -> bool {
+fn model_host_provider(base_url: &str) -> Option<BillingProvider> {
     use crate::engine::tools::credentials::host_of;
-    let Some(host) = host_of(base_url) else {
-        return false;
-    };
-    let provider_bases = [
-        crate::llm::openai_wire::OPENAI_DEFAULT_BASE_URL,
-        crate::llm::ANTHROPIC_API_BASE_URL,
-        crate::llm::OPENROUTER_BASE_URL,
-        crate::llm::XAI_BASE_URL,
-        crate::llm::judgment::TYPESAFE_API_BASE_URL,
-    ];
-    provider_bases
-        .iter()
-        .filter_map(|base| host_of(base))
-        .any(|known| known == host)
-        || host == GEMINI_API_HOST
-        || crate::llm::vertex_defaults::is_vertex_host(&host)
+    let host = host_of(base_url)?;
+    if host == GEMINI_API_HOST {
+        return Some(BillingProvider::GoogleAi);
+    }
+    if crate::llm::vertex_defaults::is_vertex_host(&host) {
+        return Some(BillingProvider::Vertex);
+    }
+    BUILTIN_PROXIES.iter().find_map(|proxy| {
+        let provider = proxy.billing_provider();
+        (provider != BillingProvider::Local && host_of(proxy.default_base_url?)? == host)
+            .then_some(provider)
+    })
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -94,7 +132,7 @@ pub(crate) async fn record_model_call(
     request_body: &Bytes,
     response: Response,
 ) -> Response {
-    if !upstream.is_model_provider() {
+    if upstream.model_provider().is_none() {
         return response;
     }
     let (parts, body) = response.into_parts();
@@ -114,7 +152,8 @@ pub(crate) async fn record_model_call(
         record(
             engine,
             owner,
-            call.answered_by(&parts.headers).with_upstream(&upstream),
+            call.answered_by(&parts.headers)
+                .with_upstream(&upstream, &parts.extensions),
             request_body,
         );
     }
@@ -140,7 +179,7 @@ pub(crate) fn record(
                 CallDetail {
                     served_model: call.served_model,
                     request_id: call.request_id,
-                    provider: call.provider,
+                    provider: call.provider.map(Into::into),
                     ..CallDetail::default()
                 },
             )
@@ -157,7 +196,7 @@ pub(crate) fn is_event_stream(headers: &HeaderMap) -> bool {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct ReportedCall {
-    pub(crate) provider: Option<String>,
+    pub(crate) provider: Option<BillingProvider>,
     pub(crate) usage: ApiUsage,
     pub(crate) model: String,
     pub(crate) served_model: Option<String>,
@@ -165,10 +204,8 @@ pub(crate) struct ReportedCall {
 }
 
 impl ReportedCall {
-    fn with_upstream(mut self, upstream: &Upstream<'_>) -> Self {
-        if let Upstream::Builtin { name } = upstream {
-            self.provider = Some((*name).to_string());
-        }
+    fn with_upstream(mut self, upstream: &Upstream<'_>, evidence: &Extensions) -> Self {
+        self.provider = upstream.billing_provider(evidence);
         self
     }
     pub(crate) fn answered_by(self, headers: &HeaderMap) -> Self {

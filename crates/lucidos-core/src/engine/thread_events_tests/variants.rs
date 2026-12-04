@@ -327,11 +327,40 @@ fn a_capture_reads_with_or_without_the_transport_facts() {
 }
 
 #[test]
+fn stored_call_rows_preserve_canonical_ids_and_handle_legacy_providers() {
+    for (event_type, base) in [
+        (
+            "ContextCaptured",
+            serde_json::json!({"model":"test-model","producer":"auxiliary","context_window":0,"sections":[],"estimated_total_tokens":0}),
+        ),
+        (
+            "ModelCallFailed",
+            serde_json::json!({"model":"test-model","duration_ms":0,"attempts":1,"failure":"http"}),
+        ),
+    ] {
+        let event = ThreadEvent::from_stored(event_type, base.clone()).unwrap();
+        assert!(serde_json::to_value(event)
+            .unwrap()
+            .get("provider")
+            .is_none());
+        for (inbound, outbound) in [
+            ("claude-gateway", "claude-gateway"),
+            ("legacy-provider", "unknown"),
+        ] {
+            let mut payload = base.clone();
+            payload["provider"] = serde_json::json!(inbound);
+            let event = ThreadEvent::from_stored(event_type, payload).unwrap();
+            assert_eq!(serde_json::to_value(event).unwrap()["provider"], outbound);
+        }
+    }
+}
+
+#[test]
 fn a_model_call_failed_row_carries_facts_and_no_text() {
     let event = ThreadEvent::ModelCallFailed {
         model: "claude-opus-5-5".to_string(),
         purpose: crate::engine::thread_events::ContextPurpose::Turn,
-        provider: Some("claude-gateway".to_string()),
+        provider: Some(crate::llm::ProviderKind::ClaudeGateway.into()),
         reasoning_effort: None,
         duration_ms: 900,
         attempts: 4,

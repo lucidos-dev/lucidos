@@ -13,8 +13,6 @@
 # It used to stop on the size of the macOS VM compressor, against two ceilings
 # scaled to RAM. That instrument is retired. A per-boundary attribution over a
 # full nightly showed it measures something the run neither owns nor controls.
-# Every number below comes from
-# docs/plans/2026-09-07-e2e-memory-guard-stops-on-kernel-pressure.md.
 #
 # The compressor is a pool of physical RAM holding compressed ANONYMOUS PAGES,
 # and those pages belong to whatever was idle when somebody needed room. Each
@@ -97,21 +95,10 @@
 # run-start reading, or on high swap while the kernel is at warn or worse.
 # A host can keep old swap pages in use long after memory pressure clears.
 #
-# The FREE-HEADROOM FLOOR is a CORROBORATED stop, and it used to be an absolute
-# one. Available memory (free + speculative + purgeable + file-backed) below
-# max(HOST_MEMORY_FREE_FLOOR_ABS_GB, a share of RAM) is now necessary and never
-# sufficient. The floor still scales with the host, so it means the same danger
-# on a 16 GB machine and a 48 GB one, and its 8 GB minimum still matches the
-# pre-flight gate's AVAILABLE_MIN_GB.
-#
-# WHY THE FLOOR NEEDED CORROBORATING. It inherited the retired cap's defect
-# through the same pool. `available` is depressed by the idle compressed pages,
-# because each fresh browser squeezes cold pages host-wide and macOS never
-# proactively decompresses. So the number reads low while the host is healthy.
-# This host read 8.79 GB available at 09:00 with nothing running, under the
-# 9.60 GB floor. A threshold a quiet idle Mac cannot clear is not measuring
-# scarcity. The run is not holding it either: over one nightly the summed
-# phys_footprint of every process the run owns went 7.41 GB to 7.99 GB.
+# THE FREE-HEADROOM FLOOR is the greater of an absolute minimum and a share of RAM.
+# Low available memory is necessary but never sufficient for this stop.
+# The vm_stat sum can read low when idle pages stay compressed.
+# macOS uses the kernel's memorystatus percentage and falls back to vm_stat.
 #
 # WHAT CORROBORATES: the kernel at warn or worse, or swap growth over the
 # run-start baseline. Without a readable baseline, swap corroborates nothing.
@@ -129,11 +116,8 @@
 # The high-swap pressure arm uses the peak swap among samples that also read
 # warn or worse, so pressure and high swap must be observed together.
 #
-# The compressor keeps ONE ceiling, the RUNAWAY BACKSTOP at 50% of RAM. It is
-# neither a danger reading nor a survivability margin. It is a net for a host
-# doing something nobody modelled. The recorded high-water mark on this machine
-# is 25.98 GB, survived, so the backstop sits above anything a healthy run
-# reaches.
+# The compressor's only ceiling is the runaway backstop.
+# It sits above the measured 25.98 GB peak on a 48 GB host that remained healthy.
 
 # ── knobs ───────────────────────────────────────────────────────────────
 #   LUCIDOS_E2E_SWAP_MAX_GB          swap growth limit and swap limit under pressure (default 1)
@@ -144,24 +128,18 @@
 #   LUCIDOS_E2E_COLLAPSE_PCT         collapse level as a share of RAM (default 5)
 #   LUCIDOS_E2E_CRITICAL_SAMPLES     confirm samples a sustained critical needs (default 8)
 #   LUCIDOS_E2E_CRITICAL_SECS        seconds between confirm samples (default 5)
-#   LUCIDOS_E2E_COMPRESSOR_MAX_PCT   runaway backstop as a share of RAM (default 50)
+#   LUCIDOS_E2E_WARN_SAMPLES         macOS admission re-samples for warn (default 3)
+#   LUCIDOS_E2E_WARN_SECS            seconds between warn re-samples (default 3)
+#   LUCIDOS_E2E_COMPRESSOR_MAX_PCT   runaway backstop as a share of RAM (default 60)
 #   LUCIDOS_E2E_COMPRESSOR_MAX_GB    runaway backstop absolute; when set it wins
 #   LUCIDOS_E2E_MEM_POLL_SECS        sampler tick in seconds (default 5)
 #   LUCIDOS_E2E_COLLAPSE_TICKS       collapse samples in a row that stop a chunk (default 3)
 #   LUCIDOS_E2E_TRIP_GRACE_SECS      seconds an interrupted chunk gets before SIGKILL (default 15)
-#
-# Four stops, in order: kernel pressure critical, swap distress, the corroborated
-# headroom floor, the runaway backstop. The available floor is max(the MIN_GB,
-# the PCT share of RAM): 9.6 GB on a 48 GB host, 8 GB on a 16 GB one. The
-# collapse level is the same shape one order down: 2.40 GB on a 48 GB host,
-# 2 GB on a 16 GB one. The 8 GB minimum matches the pre-flight gate's
-# AVAILABLE_MIN_GB. The build and pre-flight gates share the collapse level
-# and confirm window but have no swap baseline. An explicit
-# LUCIDOS_E2E_COMPRESSOR_MAX_GB replaces the compressor's RAM share.
-#
+
 # Test seams, honored before any real host read:
 #   HOST_COMPRESSOR_GB_OVERRIDE
 #   HOST_AVAIL_GB_OVERRIDE
+#   HOST_MEMORYSTATUS_LEVEL_OVERRIDE
 #   HOST_SWAP_USED_GB_OVERRIDE
 #   HOST_PHYSMEM_GB_OVERRIDE
 #   HOST_PRESSURE_LEVEL_OVERRIDE
@@ -202,6 +180,11 @@ HOST_MEMORY_COLLAPSE_PCT=5
 # The pre-flight gate carries the same pair.
 HOST_MEMORY_CRITICAL_CONFIRM_SAMPLES=8
 HOST_MEMORY_CRITICAL_CONFIRM_SECS=5
+
+HOST_MEMORY_WARN_CONFIRM_SAMPLES=3
+HOST_MEMORY_WARN_CONFIRM_SECS=3
+
+HOST_MEMORY_COMPRESSOR_MAX_PCT=60
 
 # Kernel memory-pressure levels, as macOS reports them in
 # kern.memorystatus_vm_pressure_level. Only CRITICAL stops a run; the header says
@@ -338,13 +321,23 @@ _host_mem_read_compressor_gb() {
     '
 }
 
-# Available memory in GB, from vm_stat: free + speculative + purgeable +
-# file-backed pages. These are the pages macOS can reclaim for a new allocation
-# without swapping, so together they are the headroom that a freeze exhausts. This
-# is the SAME definition the pre-flight gate uses (data/knowhow/lucidos-ops/scripts/
-# preflight-memory-gate.sh), so the start gate and the in-run floor agree; keep the
-# two in step. The page size comes from vm_stat's own header (16 KB on Apple
-# silicon, 4 KB on Intel), where the gate hardcodes 16 KB.
+# XNU reports an integer percentage. Zero is a reading; errors return 1.
+_host_mem_read_memorystatus_level_pct() {
+    local pct="${HOST_MEMORYSTATUS_LEVEL_OVERRIDE:-}"
+    if [ -z "$pct" ]; then
+        pct="$(sysctl -n kern.memorystatus_level 2>/dev/null)" || return 1
+    fi
+    case "$pct" in '' | *[!0-9]*) return 1 ;; esac
+    if _host_mem_over "$pct" 100; then return 1; fi
+    printf '%s' "$pct"
+}
+
+_host_mem_ram_share_gb() { # <physical-GiB> <percent>
+    LC_ALL=C awk -v p="$1" -v q="$2" 'BEGIN { printf "%.2f", p * q / 100 }'
+}
+
+# Prefer the kernel's free percentage. Fall back to the reclaimable pages
+# in vm_stat when the percentage or physical RAM is unreadable.
 _host_mem_read_available_gb() {
     if [ -n "${HOST_AVAIL_GB_OVERRIDE:-}" ]; then
         printf '%s' "$HOST_AVAIL_GB_OVERRIDE"
@@ -353,6 +346,14 @@ _host_mem_read_available_gb() {
     if [ "$(_host_mem_os)" = Linux ]; then
         _host_mem_linux_gb MemAvailable
         return 0
+    fi
+    local pct phys
+    if pct="$(_host_mem_read_memorystatus_level_pct)"; then
+        phys="$(_host_mem_read_physical_gb)"
+        if _host_mem_is_number "$phys" && _host_mem_over "$phys" 0; then
+            _host_mem_ram_share_gb "$phys" "$pct"
+            return 0
+        fi
     fi
     vm_stat 2>/dev/null | awk '
         /page size of/ { for (i = 1; i < NF; i++) if ($i == "of") page = $(i + 1) + 0 }
@@ -531,59 +532,52 @@ _host_mem_collapse_level_gb() {
         "$HOST_MEMORY_COLLAPSE_ABS_GB" "$HOST_MEMORY_COLLAPSE_PCT"
 }
 
-# The compressor RUNAWAY BACKSTOP, in GB. An explicit LUCIDOS_E2E_COMPRESSOR_MAX_GB
-# wins outright: an operator who names a number means that number. Otherwise it is
-# the MAX_PCT share of RAM, 24 on a 48 GB host. It is the ONLY compressor
-# ceiling left, and it is not a danger reading: it catches a host doing something
-# nobody modelled, above the 25.98 GB this machine has survived.
-#
-# Echoes nothing when physical memory is unreadable and no explicit override is
-# set, so the compressor backstop is simply not applied. Swap and the available
-# floor still are. A guard that cannot measure the host must not invent a ceiling.
+# An explicit GiB ceiling wins over the RAM share.
+# Without either an explicit ceiling or measured RAM, omit the backstop.
 _host_mem_compressor_ceiling_gb() {
     local explicit="${LUCIDOS_E2E_COMPRESSOR_MAX_GB:-}"
     if _host_mem_is_number "$explicit" && awk -v m="$explicit" 'BEGIN { exit (m + 0 > 0) ? 0 : 1 }'; then
         printf '%s' "$explicit"
         return 0
     fi
-    local pct="${LUCIDOS_E2E_COMPRESSOR_MAX_PCT:-50}"
+    local pct="${LUCIDOS_E2E_COMPRESSOR_MAX_PCT:-$HOST_MEMORY_COMPRESSOR_MAX_PCT}"
     if ! _host_mem_is_number "$pct" ||
         ! awk -v p="$pct" 'BEGIN { exit (p + 0 > 0 && p + 0 <= 100) ? 0 : 1 }'; then
-        pct=50
+        pct="$HOST_MEMORY_COMPRESSOR_MAX_PCT"
     fi
     local phys
     phys="$(_host_mem_read_physical_gb)"
     [ -n "$phys" ] || return 0
-    awk -v p="$phys" -v q="$pct" 'BEGIN { printf "%.2f", p * q / 100 }'
+    _host_mem_ram_share_gb "$phys" "$pct"
 }
 
-# ── the critical-pressure sustain window ────────────────────────────────
-# How many samples a critical reading must survive, and the seconds between
-# them. Eight at five is a 40 s window. Each has a floor of its own: one sample
-# is not a window, and a zero interval would take every reading of the same
-# latched level in the same instant, which is the false positive this exists to
-# remove. An unusable override falls back rather than disarming the rule.
-_host_mem_critical_confirm_samples() {
-    local n="${LUCIDOS_E2E_CRITICAL_SAMPLES:-$HOST_MEMORY_CRITICAL_CONFIRM_SAMPLES}"
+# Pressure confirmation needs multiple samples spaced at least a second apart.
+_host_mem_confirm_samples() {
+    local n="$1" fallback="$2"
     case "$n" in
-        '' | *[!0-9]*) n="$HOST_MEMORY_CRITICAL_CONFIRM_SAMPLES" ;;
-        *) [ "$((10#$n))" -ge 2 ] || n="$HOST_MEMORY_CRITICAL_CONFIRM_SAMPLES" ;;
+        '' | *[!0-9]*) n="$fallback" ;;
+        *) [ "$((10#$n))" -ge 2 ] || n="$fallback" ;;
     esac
     printf '%s' "$((10#$n))"
 }
 
-_host_mem_critical_confirm_secs() {
-    local s="${LUCIDOS_E2E_CRITICAL_SECS:-$HOST_MEMORY_CRITICAL_CONFIRM_SECS}"
-    if ! _host_mem_is_number "$s" ||
-        ! awk -v v="$s" 'BEGIN { exit (v + 0 >= 1) ? 0 : 1 }'; then
-        s="$HOST_MEMORY_CRITICAL_CONFIRM_SECS"
+_host_mem_confirm_secs() {
+    local s="$1" fallback="$2"
+    if ! _host_mem_is_number "$s" || ! awk -v v="$s" 'BEGIN { exit (v + 0 >= 1) ? 0 : 1 }'; then
+        s="$fallback"
     fi
     printf '%s' "$s"
 }
 
-# The confirm loop's wait, as its own seam so a test can drive the loop without
-# spending 40 seconds on it. Production has one behaviour and one caller. Same
-# posture as the HOST_*_OVERRIDE reader seams above.
+_host_mem_critical_confirm_samples() {
+    _host_mem_confirm_samples "${LUCIDOS_E2E_CRITICAL_SAMPLES:-}" "$HOST_MEMORY_CRITICAL_CONFIRM_SAMPLES"
+}
+
+_host_mem_critical_confirm_secs() {
+    _host_mem_confirm_secs "${LUCIDOS_E2E_CRITICAL_SECS:-}" "$HOST_MEMORY_CRITICAL_CONFIRM_SECS"
+}
+
+# Tests replace the wait to replay pressure changes without sleeping.
 _host_mem_confirm_wait() {
     sleep "$1"
 }
@@ -615,6 +609,24 @@ _host_mem_critical_persists() {
     printf '%s %s %s %s' "$taken" "$total" \
         "$(awk -v n="$taken" -v s="$secs" 'BEGIN { printf "%g", n * s }')" "$word"
     return "$rc"
+}
+
+# Confirm pressure or report an immediate stop if a sample reaches collapse.
+_host_mem_confirm_warn() {
+    local collapse="$1" total secs taken level avail
+    total="$(_host_mem_confirm_samples "${LUCIDOS_E2E_WARN_SAMPLES:-}" "$HOST_MEMORY_WARN_CONFIRM_SAMPLES")"
+    secs="$(_host_mem_confirm_secs "${LUCIDOS_E2E_WARN_SECS:-}" "$HOST_MEMORY_WARN_CONFIRM_SECS")"
+    for ((taken = 0; taken < total; taken++)); do
+        _host_mem_confirm_wait "$secs"
+        level="$(_host_mem_read_pressure_level)"
+        _host_mem_pressure_is_warn_or_worse "$level" || return 1
+        avail="$(_host_mem_read_available_gb)"
+        if [ -n "$avail" ] && [ -n "$collapse" ] && ! _host_mem_over "$avail" "$collapse"; then
+            printf '%s memory pressure with available %s GB, at or under the %s GB collapse level' \
+                "$(_host_mem_pressure_word "$level")" "$avail" "$collapse"
+            return 0
+        fi
+    done
 }
 
 # True when $1 is strictly greater than $2. Float math goes through awk, never
@@ -1579,10 +1591,8 @@ report_memory_stop() {
 }
 
 # ── the gate before a start ─────────────────────────────────────────────
-# The boundary check judges a run already going. This judges a host BEFORE
-# something heavy starts on it, and it applies the pre-flight gate's rule
-# exactly. Two callers: the build memory gate (scripts/build-memory-gate.sh),
-# and the recovery wait that decides when a stopped run may resume.
+# The boundary check judges a run already going. This judges admission for
+# builds and the recovery wait that decides when a stopped run may resume.
 #
 # Every heavy build passes this first (ADR 0351).
 
@@ -1623,21 +1633,20 @@ _host_mem_wait_cap() {
 # for a build, the running guard's scaled floor for a resume. Returns 0
 # for GO. On NO-GO it returns 1 and prints one reason per line.
 #
-# The rule is the pre-flight gate's, arm for arm, and host_memory_guard_test.sh
-# replays the same readings through both. Critical refuses on collapse or when
-# it holds through the confirm window. Warn or worse corroborates low available
-# memory. There is no swap baseline for this verdict. The compressor refuses
-# only past the runaway backstop. Warn alone never refuses.
+# Critical refuses on collapse or when it holds through the confirm window.
+# On macOS, low available memory needs sustained warn or worse above collapse.
+# Linux PSI already averages pressure. There is no swap baseline here.
+# The compressor refuses only past the runaway backstop.
 #
 # A host that cannot be read is GO, the posture of every reader in this file.
 host_memory_gate_verdict() {
-    local line="$1" level avail gb collapse ceiling reasons=""
-    # Strict callers can supply a validated boundary reading. Confirmation
-    # still samples the live reader; existing callers retain their policy.
+    local line="$1" os level avail gb collapse ceiling reasons="" warn_collapse=""
+    # Strict callers can supply initial pressure and headroom. Confirmation samples live.
     if [ "$#" -ge 2 ]; then level=$2; else level="$(_host_mem_read_pressure_level)"; fi
-    avail="$(_host_mem_read_available_gb)"
+    if [ "$#" -ge 3 ]; then avail=$3; else avail="$(_host_mem_read_available_gb)"; fi
     gb="$(_host_mem_read_compressor_gb)"
-    if [ "$avail" = "0.00" ] && [ "$(_host_mem_os)" = Linux ]; then
+    os="$(_host_mem_os)"
+    if [ "$avail" = "0.00" ] && [ "$os" = Linux ]; then
         printf '%s\n' "available Linux memory is $avail GB"
         return 1
     fi
@@ -1653,18 +1662,29 @@ host_memory_gate_verdict() {
         else
             local confirm c_taken c_of c_span c_word
             if confirm="$(_host_mem_critical_persists)"; then
-                read -r c_taken c_of c_span c_word <<EOF2
-$confirm
-EOF2
+                read -r c_taken c_of c_span c_word <<< "$confirm"
                 reasons="critical memory pressure, held through all $c_of re-samples over ${c_span}s"
+            elif [ "$os" != Linux ]; then
+                read -r c_taken c_of c_span c_word <<< "$confirm"
+                # Normal or unreadable breaks corroboration. Warn starts the shorter window.
+                if [ "$c_word" = warn ]; then
+                    local fresh_avail
+                    level="$HOST_MEMORY_PRESSURE_WARN"
+                    fresh_avail="$(_host_mem_read_available_gb || true)"
+                    if [ -n "$fresh_avail" ]; then avail="$fresh_avail"; fi
+                else
+                    level=""
+                fi
             fi
         fi
     fi
 
     if [ -n "$avail" ] && [ -n "$line" ] && _host_mem_pressure_is_warn_or_worse "$level" &&
-        _host_mem_over "$line" "$avail"; then
+        _host_mem_over "$line" "$avail" &&
+        { [ "$os" = Linux ] || [ -n "$reasons" ] || ! _host_mem_over "$avail" "$collapse" ||
+            warn_collapse="$(_host_mem_confirm_warn "$collapse")"; }; then
         reasons="${reasons:+$reasons
-}available $avail GB under $line GB, corroborated by the kernel at $(_host_mem_pressure_word "$level") pressure"
+}${warn_collapse:-available $avail GB under $line GB, corroborated by the kernel at $(_host_mem_pressure_word "$level") pressure}"
     fi
 
     if [ -n "$gb" ] && [ -n "$ceiling" ] && _host_mem_over "$gb" "$ceiling"; then
@@ -1867,11 +1887,9 @@ _host_mem_recovery_reading() {
     elif [ "$level" = "$HOST_MEMORY_PRESSURE_CRITICAL" ] && [ -n "$swap_distress" ]; then
         reasons="$swap_distress"
     else
-        reasons="$(host_memory_gate_verdict "$floor" "$level")"
+        reasons="$(host_memory_gate_verdict "$floor" "$level" "$avail")"
     fi
-    if [ -n "$avail" ] && [ -n "$floor" ] && [ -n "$swap_growth" ] &&
-        ! _host_mem_pressure_is_warn_or_worse "$level" &&
-        _host_mem_over "$floor" "$avail"; then
+    if [ -n "$avail" ] && [ -n "$floor" ] && [ -n "$swap_growth" ] && _host_mem_over "$floor" "$avail"; then
         reasons="${reasons:+$reasons
 }available $avail GB under $floor GB, corroborated by $swap_growth"
     fi

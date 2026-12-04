@@ -227,6 +227,7 @@ async fn probe_one(target: &ProbeTarget, address: IpAddr, family: Family) -> Add
 /// it off would report a hijacked ingress as healthy.
 fn build_client(host: &str, port: u16, address: IpAddr) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .use_rustls_tls()
         // INVARIANT: The pin. The URL keeps the hostname, so SNI and the certificate are
         // checked against it while the connection goes to this address.
         .resolve(host, SocketAddr::new(address, port))

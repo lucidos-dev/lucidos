@@ -143,10 +143,10 @@ function assertConsistentThroughout(samples: Sample[], what: string): void {
     for (const c of s.rowControls) {
       if (!c.painted || s.toggle!.width === 0) continue;
       expect(
-        c.painted.left,
-        `${what} frame ${s.frame}: "${c.name}" painted from ${c.painted.left.toFixed(1)}, `
-          + `under a toggle ending at ${s.toggle!.right.toFixed(1)} (row clip ${s.rowClip})`,
-      ).toBeGreaterThanOrEqual(s.toggle!.right - 1);
+        c.painted.right,
+        `${what} frame ${s.frame}: "${c.name}" painted up to ${c.painted.right.toFixed(1)}, `
+          + `under a toggle starting at ${s.toggle!.left.toFixed(1)} (row clip ${s.rowClip})`,
+      ).toBeLessThanOrEqual(s.toggle!.left + 1);
     }
   }
 }
@@ -165,19 +165,10 @@ function assertGlyphsApart(samples: Sample[], what: string): void {
   }
 }
 
-function assertStaysPut(samples: Sample[], home: number, what: string): void {
-  for (const s of samples) {
-    expect(
-      Math.abs(s.toggleLeft - home),
-      `${what} frame ${s.frame}: the toggle moved from ${home.toFixed(1)} to ${s.toggleLeft.toFixed(1)}`,
-    ).toBeLessThanOrEqual(1);
-  }
-}
-
 for (const packaged of [false, true]) {
   const build = packaged ? 'packaged macOS' : 'web';
 
-  test.describe(`Desktop header, ${build}: the drawer toggle stays in the corner`, () => {
+  test.describe(`Desktop header, ${build}: the drawer toggle trails the open drawer and rests in the corner when closed`, () => {
     test.beforeEach(async ({ page, context }) => {
       await assertHealthy(page);
       await context.addInitScript((width) => {
@@ -191,7 +182,7 @@ for (const packaged of [false, true]) {
       await page.waitForTimeout(SETTLE_MS);
     });
 
-    test('shutting and opening the drawer never moves, dims or doubles it', async ({ page }) => {
+    test('shutting and opening the drawer glides it between the drawer edge and corner without dimming or doubling', async ({ page }) => {
       await startSampling(page);
       await clickToggle(page);
       const shut = await finishSampling(page);
@@ -201,23 +192,22 @@ for (const packaged of [false, true]) {
 
       assertConsistentThroughout(shut, 'shut');
       assertConsistentThroughout(opened, 'open');
-      const home = shut[0].toggle!;
-      assertStaysPut([...shut, ...opened], home.left, 'shut and open');
+      const openPos = shut[0].toggle!;
+      const closedPos = shut[shut.length - 1].toggle!;
+      const reopenedPos = opened[opened.length - 1].toggle!;
       for (const s of [...shut, ...opened]) {
-        expect(Math.abs(s.toggle!.width - home.width), `frame ${s.frame}: the toggle resized`)
+        expect(Math.abs(s.toggle!.width - openPos.width), `frame ${s.frame}: the toggle resized`)
           .toBeLessThanOrEqual(1);
       }
-      if (packaged) expect(home.left, 'the toggle sits on the traffic lights').toBeGreaterThanOrEqual(70);
-      else expect(home.left, 'the toggle left the corner').toBeLessThan(20);
-
-      const lowestFilter = Math.min(...shut.flatMap(s => s.rowControls
-        .filter(c => c.name === 'Filter threads' && c.painted)
-        .map(c => c.painted!.left)));
-      expect(lowestFilter, 'Filter never travelled toward the corner')
-        .toBeLessThan(home.right + OPEN_DRAWER_WIDTH / 2);
+      expect(openPos.right, 'the open toggle left the drawer trailing edge')
+        .toBeGreaterThan(OPEN_DRAWER_WIDTH - 20);
+      expect(Math.abs(reopenedPos.left - openPos.left), 'reopening did not return the toggle to the drawer edge')
+        .toBeLessThanOrEqual(1);
+      if (packaged) expect(closedPos.left, 'the closed toggle sits on the traffic lights').toBeGreaterThanOrEqual(70);
+      else expect(closedPos.left, 'the closed toggle left the corner').toBeLessThan(20);
     });
 
-    test('the search field starts after the toggle, which stays clickable', async ({ page }) => {
+    test('the search field ends before the toggle, which stays clickable', async ({ page }) => {
       await page.locator('.desktop-header .threads-header button[aria-label="Search threads"]').click();
       await expect(page.locator('.desktop-header .threads-header.search-active')).toHaveCount(1);
       await page.waitForTimeout(SETTLE_MS);
@@ -226,21 +216,22 @@ for (const packaged of [false, true]) {
         const toggle = document.querySelector('.desktop-header .thread-toggle-slot .thread-toggle')!;
         const field = document.querySelector('.desktop-header .threads-header .thread-search-bar')!;
         const t = toggle.getBoundingClientRect();
+        const f = field.getBoundingClientRect();
         const hit = document.elementFromPoint(t.left + t.width / 2, t.top + t.height / 2);
         return {
-          toggleRight: t.right,
-          fieldLeft: field.getBoundingClientRect().left,
-          fieldWidth: field.getBoundingClientRect().width,
+          toggleLeft: t.left,
+          fieldRight: f.right,
+          fieldWidth: f.width,
           hitIsToggle: !!hit?.closest('.thread-toggle'),
         };
       });
       expect(g.fieldWidth, 'the search field did not open').toBeGreaterThan(100);
-      expect(g.fieldLeft, 'the search field starts under the toggle')
-        .toBeGreaterThanOrEqual(g.toggleRight);
+      expect(g.fieldRight, 'the search field runs under the toggle')
+        .toBeLessThanOrEqual(g.toggleLeft);
       expect(g.hitIsToggle, 'the toggle is covered while searching').toBe(true);
     });
 
-    test('a Conversation-pane collapse wipes it away in place, and back, clear of the hamburger', async ({ page }) => {
+    test('a Conversation-pane collapse wipes it away clear of the hamburger, and restores it to the drawer edge', async ({ page }) => {
       await startSampling(page);
       await toggleConversationPane(page);
       const out = await finishSampling(page);
@@ -252,12 +243,15 @@ for (const packaged of [false, true]) {
       assertConsistentThroughout(back, 're-expand');
       assertGlyphsApart(out, 'collapse');
       assertGlyphsApart(back, 're-expand');
-      assertStaysPut([...out, ...back], out[0].toggleLeft, 'collapse and re-expand');
 
       expect(out[out.length - 1].toggleGlyph, 'the icon is still painting after the collapse')
         .toBeNull();
       expect(back[back.length - 1].toggleGlyph?.width ?? 0, 'the icon did not come back whole')
         .toBeGreaterThan(8);
+      expect(
+        Math.abs(back[back.length - 1].toggleLeft - out[0].toggleLeft),
+        're-expanding did not return the toggle to the drawer edge',
+      ).toBeLessThanOrEqual(1);
     });
   });
 }

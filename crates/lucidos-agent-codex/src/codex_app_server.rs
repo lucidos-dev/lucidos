@@ -4,7 +4,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::billing::{
-    codex_account, codex_endpoint_checked, CodexEndpointConfig, CodexProviderEndpoints,
+    codex_account, codex_endpoint_checked, CodexEndpointConfig, CodexModelProvider,
+    CodexProviderEndpoints, ACCOUNT_READ, BILLING_READ_TIMEOUT, MODEL_PROVIDER_LIST,
 };
 use crate::codex::{
     answer_withdraw, lucidos_mcp_server_config_json, write_image_files, CodexConfig,
@@ -48,7 +49,30 @@ fn parse_mcp_server_statuses(
     Some((servers, cursor))
 }
 
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Per-step budget for the startup handshake (`initialize`, `thread/start` or
+/// `thread/resume`, and `hooks/list`). Reset on each step transition so heavy
+/// concurrent load does not kill a live child mid-startup.
+const HANDSHAKE_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const STEER_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeStep {
+    Initialize,
+    ThreadStart,
+    ThreadResume,
+    CommandDenyHook,
+}
+
+impl HandshakeStep {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize",
+            Self::ThreadStart => "thread/start",
+            Self::ThreadResume => "thread/resume",
+            Self::CommandDenyHook => "hooks/list",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingRequest {
@@ -152,17 +176,10 @@ fn build_thread_request(
         "project_doc_fallback_filenames": super::codex::CODEX_PROJECT_DOC_FALLBACKS,
         "project_doc_max_bytes": super::codex::CODEX_PROJECT_DOC_MAX_BYTES,
     });
-    if config.read_only_review {
-        config_obj["mcp_servers"] = serde_json::json!({});
-        for feature in super::codex::DISABLED_REVIEW_FEATURES {
-            config_obj["features"][*feature] = false.into();
-        }
-    } else {
-        config_obj["mcp_servers"] =
-            serde_json::json!({"lucidos": lucidos_mcp_server_config_json(&config.env)});
-    }
+    config_obj["mcp_servers"] =
+        serde_json::json!({"lucidos": lucidos_mcp_server_config_json(&config.env)});
     config_obj["features"]["hooks"] = true.into();
-    config_obj["hooks"] = super::codex::command_deny_hooks(config.read_only_review);
+    config_obj["hooks"] = super::codex::command_deny_hooks();
     if !config.login_shell {
         config_obj["allow_login_shell"] = false.into();
     }
@@ -202,18 +219,16 @@ fn build_thread_request(
     }
 }
 
-fn command_deny_hook_is_active(result: &serde_json::Value, review: bool) -> bool {
+fn command_deny_hook_is_active(result: &serde_json::Value) -> bool {
     use crate::codex_side_question::{is_trusted_pre_tool_hook, listed_hooks};
-    let matcher = super::codex::command_hook_matcher(review);
     listed_hooks(result).is_ok_and(|hooks| {
-        let is_guard = |hook: &&serde_json::Value| {
-            is_trusted_pre_tool_hook(hook, matcher, super::codex::COMMAND_DENY_HOOK)
-        };
-        hooks.iter().any(is_guard)
-            && (!review
-                || hooks
-                    .iter()
-                    .all(|hook| is_guard(hook) || hook["enabled"] == false))
+        hooks.iter().any(|hook| {
+            is_trusted_pre_tool_hook(
+                hook,
+                super::codex::COMMAND_HOOK_MATCHER,
+                super::codex::COMMAND_DENY_HOOK,
+            )
+        })
     })
 }
 
@@ -223,7 +238,6 @@ pub(super) fn build_turn_start_params(
     image_paths: &[std::path::PathBuf],
     model: Option<&str>,
     effort: Option<&str>,
-    read_only_review: bool,
 ) -> serde_json::Value {
     let mut input: Vec<serde_json::Value> = Vec::new();
     if !text.is_empty() {
@@ -244,13 +258,6 @@ pub(super) fn build_turn_start_params(
     if let Some(e) = super::codex::validate_codex_effort(model, effort) {
         params.insert("effort".to_string(), e.into());
     }
-    if read_only_review {
-        params.insert(
-            "outputSchema".into(),
-            serde_json::from_str(crate::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON)
-                .expect("the shared review verdict schema is valid JSON"),
-        );
-    }
     serde_json::Value::Object(params)
 }
 
@@ -263,9 +270,6 @@ fn spawn_app_server_child(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    if config.read_only_review {
-        super::codex::configure_review_process(&mut cmd, config);
-    }
     for k in &config.env_removed {
         cmd.env_remove(k);
     }
@@ -284,11 +288,37 @@ pub(super) async fn app_server_driver_task(
     config: CodexConfig,
     resume_session_id: Option<String>,
     events_tx: mpsc::UnboundedSender<AgentEvent>,
+    input_rx: mpsc::UnboundedReceiver<AgentInput>,
+    control_rx: mpsc::UnboundedReceiver<ControlRequest>,
+    withdraw_rx: mpsc::UnboundedReceiver<WithdrawRequest>,
+    permission_tx: mpsc::UnboundedSender<AgentPermissionRequest>,
+    cancel: CancellationToken,
+) {
+    app_server_driver_task_with_timeout(
+        config,
+        resume_session_id,
+        events_tx,
+        input_rx,
+        control_rx,
+        withdraw_rx,
+        permission_tx,
+        cancel,
+        HANDSHAKE_STEP_TIMEOUT,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn app_server_driver_task_with_timeout(
+    config: CodexConfig,
+    resume_session_id: Option<String>,
+    events_tx: mpsc::UnboundedSender<AgentEvent>,
     mut input_rx: mpsc::UnboundedReceiver<AgentInput>,
     mut control_rx: mpsc::UnboundedReceiver<ControlRequest>,
     mut withdraw_rx: mpsc::UnboundedReceiver<WithdrawRequest>,
     permission_tx: mpsc::UnboundedSender<AgentPermissionRequest>,
     cancel: CancellationToken,
+    handshake_step_timeout: std::time::Duration,
 ) {
     let (mut child, secrets) = match spawn_app_server_child(&config) {
         Ok(spawned) => spawned,
@@ -364,7 +394,7 @@ pub(super) async fn app_server_driver_task(
     let mut deferred_terminal = None;
     let mut thread_ready = false;
     let mut billing = BillingRead::default();
-    let mut billing_model_provider: Option<String> = None;
+    let mut billing_model_provider = None;
     let mut tried_fresh_thread_fallback = false;
     // INVARIANT: A fresh thread owes its first turn the session context. The fallback
     // below re-arms it, and a rejected turn leaves it owed.
@@ -388,7 +418,8 @@ pub(super) async fn app_server_driver_task(
     let mut child_reaped = false;
     let mut natural_exit_status: Option<std::process::ExitStatus> = None;
     let mut stdout_closed = false;
-    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut handshake_step = HandshakeStep::Initialize;
+    let mut handshake_deadline = tokio::time::Instant::now() + handshake_step_timeout;
 
     // INVARIANT: All stdin writes go through this macro: bounded so a wedged child
     // (stopped reading stdin, pipe full) can't block the loop beyond the
@@ -466,8 +497,7 @@ pub(super) async fn app_server_driver_task(
             billing.account = None;
             billing.endpoints = None;
             billing.providers = None;
-            billing.deadline =
-                Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+            billing.deadline = Some(tokio::time::Instant::now() + BILLING_READ_TIMEOUT);
             let id = next_id;
             next_id += 1;
             pending.insert(id, PendingRequest::BillingConfig(billing.generation));
@@ -481,17 +511,13 @@ pub(super) async fn app_server_driver_task(
             pending.insert(id, PendingRequest::BillingAccount(billing.generation));
             send_frame!(request_line(
                 id,
-                "account/read",
+                ACCOUNT_READ,
                 serde_json::json!({"refreshToken": false})
             ));
             let id = next_id;
             next_id += 1;
             pending.insert(id, PendingRequest::BillingProviders(billing.generation));
-            send_frame!(request_line(
-                id,
-                "modelProvider/list",
-                serde_json::json!({})
-            ));
+            send_frame!(request_line(id, MODEL_PROVIDER_LIST, serde_json::json!({})));
         }
         if probe_done {
             if let Some(mut init) = pending_init.take() {
@@ -540,7 +566,6 @@ pub(super) async fn app_server_driver_task(
                     &paths,
                     None,
                     None,
-                    false,
                 );
                 params
                     .as_object_mut()
@@ -552,7 +577,7 @@ pub(super) async fn app_server_driver_task(
                 next_id += 1;
                 pending.insert(id, PendingRequest::TurnSteer);
                 steer_input = queue.pop_front();
-                steer_deadline = Some(tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+                steer_deadline = Some(tokio::time::Instant::now() + STEER_ACK_TIMEOUT);
                 send_frame!(request_line(id, "turn/steer", params));
             }
         }
@@ -578,7 +603,6 @@ pub(super) async fn app_server_driver_task(
                     &image_paths,
                     config.model.as_deref(),
                     turn_effort.as_deref(),
-                    config.read_only_review,
                 );
                 let id = next_id;
                 next_id += 1;
@@ -639,7 +663,7 @@ pub(super) async fn app_server_driver_task(
                                         if generation == billing.generation && billing.deadline.is_some() {
                                             billing.account = Some(if error.is_none() {
                                                 codex_account(
-                                                    billing_model_provider.as_deref(),
+                                                    billing_model_provider,
                                                     &result,
                                                 )
                                             } else {
@@ -669,6 +693,13 @@ pub(super) async fn app_server_driver_task(
                                             &config,
                                             resume_session_id.as_deref(),
                                         );
+                                        handshake_step = if resume_session_id.is_some() {
+                                            HandshakeStep::ThreadResume
+                                        } else {
+                                            HandshakeStep::ThreadStart
+                                        };
+                                        handshake_deadline =
+                                            tokio::time::Instant::now() + handshake_step_timeout;
                                         send_frame!(request_line(id, method, params));
                                     }
                                     (PendingRequest::McpStatus, None) => {
@@ -712,12 +743,14 @@ pub(super) async fn app_server_driver_task(
                                             .and_then(|v| v.as_str())
                                             .map(str::to_string);
                                         tracker.note_resume_response(&result);
-                                        let check_hook = config.read_only_review
-                                            || config.env.iter().any(|(key, _)| key == "LUCIDOS_THREAD_ID");
+                                        let check_hook = config.env.iter().any(|(key, _)| key == "LUCIDOS_THREAD_ID");
                                         if check_hook {
                                             let id = next_id;
                                             next_id += 1;
                                             pending.insert(id, PendingRequest::CommandDenyHook);
+                                            handshake_step = HandshakeStep::CommandDenyHook;
+                                            handshake_deadline =
+                                                tokio::time::Instant::now() + handshake_step_timeout;
                                             send_frame!(request_line(id, "hooks/list", serde_json::json!({"threadId": thread_id})));
                                         }
                                         let id = next_id;
@@ -729,18 +762,12 @@ pub(super) async fn app_server_driver_task(
                                         for ev in tracker.note_thread_started(thread_id, response_model) {
                                             pending_init = Some(ev);
                                         }
-                                        billing_model_provider = result.get("modelProvider")
-                                            .or_else(|| result.get("thread").and_then(|t| t.get("modelProvider")))
-                                            .and_then(|v| v.as_str()).map(String::from);
+                                        billing_model_provider = CodexModelProvider::from_thread_response(&result);
                                         thread_ready = !check_hook;
                                     }
                                     (PendingRequest::CommandDenyHook, error) => {
-                                        if error.is_some() || !command_deny_hook_is_active(&result, config.read_only_review) {
-                                            let reason = if config.read_only_review {
-                                                "Codex could not verify the read-only review hook configuration."
-                                            } else {
-                                                "Codex could not verify the standing deny hook. Update Codex and try again."
-                                            };
+                                        if error.is_some() || !command_deny_hook_is_active(&result) {
+                                            let reason = "Codex could not verify the standing deny hook. Update Codex and try again.";
                                             fail_session(&events_tx, &mut tracker, &mut input_rx, &mut queue, turn_in_flight,
                                                 reason.into(),
                                                 turn_start.elapsed().as_millis() as u64);
@@ -830,6 +857,9 @@ pub(super) async fn app_server_driver_task(
                                         next_id += 1;
                                         pending.insert(id, PendingRequest::Thread);
                                         let (method, params) = build_thread_request(&config, None);
+                                        handshake_step = HandshakeStep::ThreadStart;
+                                        handshake_deadline =
+                                            tokio::time::Instant::now() + handshake_step_timeout;
                                         send_frame!(request_line(id, method, params));
                                     }
                                     (PendingRequest::Initialize, Some(msg))
@@ -1043,10 +1073,23 @@ pub(super) async fn app_server_driver_task(
                 break 'session;
             }
             _ = tokio::time::sleep_until(handshake_deadline), if !thread_ready => {
-                log_legacy!("[CodexAppServer] handshake timed out after {:?}", HANDSHAKE_TIMEOUT);
-                fail_session(&events_tx, &mut tracker, &mut input_rx, &mut queue, turn_in_flight,
-                    "Codex app-server did not complete its handshake".to_string(),
-                    turn_start.elapsed().as_millis() as u64);
+                let step = handshake_step.label();
+                log_legacy!(
+                    "[CodexAppServer] handshake timed out waiting for {} after {:?}",
+                    step,
+                    handshake_step_timeout,
+                );
+                fail_session(
+                    &events_tx,
+                    &mut tracker,
+                    &mut input_rx,
+                    &mut queue,
+                    turn_in_flight,
+                    format!(
+                        "Codex app-server did not complete its handshake (timed out waiting for {step} after {handshake_step_timeout:?})"
+                    ),
+                    turn_start.elapsed().as_millis() as u64,
+                );
                 break 'session;
             }
         }

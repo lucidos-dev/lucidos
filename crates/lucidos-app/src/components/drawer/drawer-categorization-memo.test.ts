@@ -102,6 +102,7 @@ function snapshot(r: DrawerCategorization) {
         archivedSubThreads: [...r.decorations.archivedSubThreads].sort(),
         hiddenArchivedThreads: [...r.decorations.hiddenArchivedThreads].sort(),
         hiddenDirectChildCount: [...r.decorations.hiddenDirectChildCount.entries()].sort(),
+        visibleDirectChildCount: [...r.decorations.visibleDirectChildCount.entries()].sort(),
     };
 }
 

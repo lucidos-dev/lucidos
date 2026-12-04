@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { trackAppHeight, KEYBOARD_BAND_STORAGE_KEY } from '../MobileSwipeContainer';
+import { trackAppHeight, KEYBOARD_BAND_STORAGE_KEY, KEYBOARD_RISE_GRACE_MS } from '../MobileSwipeContainer';
 import { resetKeyboardCloseState } from '../keyboardCloseRelayout';
+import { toasts, engineRestarting } from '../../../store/store';
+
+const BLIND_NOTICE_KEY = 'ios-blind-viewport';
+const BLIND_NOTICE_TEXT = 'iOS display glitch detected. Close and reopen Lucidos if typing flickers.';
 
 const PORTRAIT = { width: 402, height: 874 };
 const KEYS_UP = 478;
@@ -29,6 +33,8 @@ describe('trackAppHeight with a blind visual viewport', () => {
   beforeEach(() => {
     vi.stubGlobal('scrollTo', () => {});
     localStorage.clear();
+    toasts.value = [];
+    engineRestarting.value = false;
     viewport = Object.assign(new EventTarget(), { height: PORTRAIT.height, offsetTop: 0 });
     Object.defineProperty(window, 'visualViewport', { value: viewport, configurable: true });
     Object.defineProperty(window, 'innerWidth', { value: PORTRAIT.width, configurable: true });
@@ -39,8 +45,10 @@ describe('trackAppHeight with a blind visual viewport', () => {
     teardown?.();
     teardown = undefined;
     resetKeyboardCloseState();
+    toasts.value = [];
     document.body.innerHTML = '';
     localStorage.clear();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -148,5 +156,131 @@ describe('trackAppHeight with a blind visual viewport', () => {
     expect(appHeight()).toBe(`${PORTRAIT.height}px`);
     resizeViewport(KEYS_UP);
     expect(appHeight()).toBe(`${KEYS_UP}px`);
+  });
+
+  it('shows the broken-viewport notice immediately once on a negative reading', () => {
+    launch(PORTRAIT.height);
+    resizeViewport(-33554432);
+
+    const notice = toasts.value.find((t) => t.key === BLIND_NOTICE_KEY);
+    expect(notice?.type).toBe('info');
+    expect(notice?.message).toBe(BLIND_NOTICE_TEXT);
+    expect(notice?.persistent).toBe(true);
+
+    toasts.value = [];
+    resizeViewport(-33554432);
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+  });
+
+  it('waits the grace period when a zero reading occurs while a keyboard field is focused', () => {
+    vi.useFakeTimers();
+    launch(0);
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+
+    mountField().focus();
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+
+    vi.advanceTimersByTime(KEYBOARD_RISE_GRACE_MS);
+    const notice = toasts.value.find((t) => t.key === BLIND_NOTICE_KEY);
+    expect(notice?.message).toBe(BLIND_NOTICE_TEXT);
+  });
+
+  it('shows the notice on a negative reading even after a prior keyboard measurement', () => {
+    launch(PORTRAIT.height);
+    const field = mountField();
+    field.focus();
+    resizeViewport(KEYS_UP);
+    field.blur();
+    resizeViewport(PORTRAIT.height);
+
+    resizeViewport(-33554432);
+    const notice = toasts.value.find((t) => t.key === BLIND_NOTICE_KEY);
+    expect(notice?.message).toBe(BLIND_NOTICE_TEXT);
+  });
+
+  it('shows the notice even while the workspace is unavailable', () => {
+    engineRestarting.value = true;
+    launch(PORTRAIT.height);
+    resizeViewport(-33554432);
+
+    const notice = toasts.value.find((t) => t.key === BLIND_NOTICE_KEY);
+    expect(notice?.message).toBe(BLIND_NOTICE_TEXT);
+    engineRestarting.value = false;
+  });
+
+  it('does not show the notice when the viewport shrunk without firing resize before the grace period ends', () => {
+    vi.useFakeTimers();
+    launch(0);
+    viewport.height = PORTRAIT.height;
+
+    const field = mountField();
+    field.focus();
+    viewport.height = KEYS_UP;
+    vi.advanceTimersByTime(KEYBOARD_RISE_GRACE_MS);
+
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+
+    viewport.height = PORTRAIT.height;
+    field.blur();
+    expect(appHeight()).toBe(`${PORTRAIT.height}px`);
+  });
+
+  it('does not show the notice on a transient boot zero that shrinks within the grace period', () => {
+    vi.useFakeTimers();
+    launch(0);
+    viewport.height = PORTRAIT.height;
+
+    mountField().focus();
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+
+    vi.advanceTimersByTime(KEYBOARD_RISE_GRACE_MS - 100);
+    resizeViewport(KEYS_UP);
+    vi.advanceTimersByTime(200);
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+  });
+
+  it('cancels the boot-zero grace timer on blur before the grace period elapses', () => {
+    vi.useFakeTimers();
+    launch(0);
+    viewport.height = PORTRAIT.height;
+
+    const field = mountField();
+    field.focus();
+    vi.advanceTimersByTime(KEYBOARD_RISE_GRACE_MS - 100);
+    field.blur();
+    vi.advanceTimersByTime(200);
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+  });
+
+  it('shows the notice after the grace period when a boot zero stays unshrunk while focused', () => {
+    vi.useFakeTimers();
+    launch(0);
+    viewport.height = PORTRAIT.height;
+
+    mountField().focus();
+    vi.advanceTimersByTime(KEYBOARD_RISE_GRACE_MS - 1);
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+
+    vi.advanceTimersByTime(1);
+    const notice = toasts.value.find((t) => t.key === BLIND_NOTICE_KEY);
+    expect(notice?.message).toBe(BLIND_NOTICE_TEXT);
+  });
+
+  it('dismisses the notice if the viewport later recovers or on teardown', () => {
+    launch(PORTRAIT.height);
+    resizeViewport(-33554432);
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeDefined();
+
+    resizeViewport(KEYS_UP);
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
+
+    teardown?.();
+    launch(PORTRAIT.height);
+    resizeViewport(-33554432);
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeDefined();
+
+    teardown?.();
+    teardown = undefined;
+    expect(toasts.value.find((t) => t.key === BLIND_NOTICE_KEY)).toBeUndefined();
   });
 });

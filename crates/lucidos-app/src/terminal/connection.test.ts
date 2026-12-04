@@ -183,11 +183,83 @@ describe('a terminal connection', () => {
     expect(h.sockets).toHaveLength(2);
   });
 
+  it('probes once on wake and keeps the socket when it answers', async () => {
+    const h = harness();
+    h.connection.start();
+    const socket = h.sockets[0];
+    socket.open();
+    h.connection.resumeNow();
+    h.connection.resumeNow();
+    expect(socket.sent.slice(1).map((frame) => JSON.parse(frame as string))).toEqual([{ type: 'ping' }]);
+    expect(h.timers).toHaveLength(1);
+    socket.text({ type: 'pong' });
+    await flush();
+    expect(h.timers).toHaveLength(0);
+    expect(socket.closed).toBe(false);
+    expect(h.mintTicket).not.toHaveBeenCalled();
+  });
+
+  it('gives busy sockets more time but still reconnects if output stalls without a pong', () => {
+    const h = harness();
+    h.connection.start();
+    const socket = h.sockets[0];
+    socket.open();
+    h.connection.resumeNow();
+    const firstDeadline = h.timers[0];
+    socket.bytes('output');
+    expect(h.written).toEqual(['output']);
+    expect(h.timers).toHaveLength(1);
+    expect(h.timers[0]).not.toBe(firstDeadline);
+    expect(socket.closed).toBe(false);
+    h.timers[0].run();
+    expect(socket.closed).toBe(true);
+    expect(lastState(h)).toEqual({ kind: 'reconnecting', attempt: 1 });
+  });
+
+  it('reattaches a half-open socket and ignores late frames from it', async () => {
+    const h = harness();
+    h.connection.start();
+    const first = h.sockets[0];
+    first.open();
+    first.text({ type: 'sync', terminal_id: 't', offset: 100, reset: false });
+    first.bytes('hello');
+    h.connection.resumeNow();
+    h.timers[0].run();
+    expect(first.closed).toBe(true);
+    first.bytes('late output');
+    first.text({ type: 'exit', cause: 'killed', status: null });
+    first.drop();
+    expect(lastState(h)).toEqual({ kind: 'reconnecting', attempt: 1 });
+    h.timers[h.timers.length - 1]?.run();
+    await flush();
+    h.sockets[1].open();
+    expect(h.sockets[1].hello()).toEqual({ type: 'hello', resume_from: 105, cols: 80, rows: 24 });
+    expect(h.written).toEqual(['hello']);
+  });
+
+  it('sends each changed size once, including sizes measured before opening', () => {
+    const h = harness();
+    h.connection.start();
+    const socket = h.sockets[0];
+    h.connection.resize({ cols: 90, rows: 28 });
+    socket.open();
+    h.connection.resize({ cols: 90, rows: 28 });
+    h.connection.resize({ cols: 90, rows: 29 });
+    h.connection.resize({ cols: 90, rows: 29 });
+    h.connection.focus();
+    expect(socket.sent.map((frame) => JSON.parse(frame as string))).toEqual([
+      { type: 'hello', cols: 90, rows: 28 },
+      { type: 'resize', cols: 90, rows: 29 },
+      { type: 'focus' },
+    ]);
+  });
+
   it('closes its socket and stays quiet once disposed', async () => {
     const h = harness();
     h.connection.start();
     await flush();
     h.sockets[0].open();
+    h.connection.resumeNow();
     h.connection.dispose();
     expect(h.sockets[0].closed).toBe(true);
     h.sockets[0].drop();

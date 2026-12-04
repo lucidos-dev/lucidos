@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Terminal, type ITerminalOptions } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -13,16 +13,17 @@ import { appearanceVersion, currentTerminalEnabled } from '../../store/actions/p
 import { openSettingsSubview } from '../../store/actions/menu';
 import { takeTerminalOpenIntent, threadCanHaveTerminal } from '../../store/actions/terminal';
 import { viewportIsMobile } from '../../utils/viewport';
-import { onPageResume } from '../../utils/pageResume';
+import { onPageWake } from '../../utils/pageVisit';
 import { copyToClipboard, clipboardOrReport } from '../../utils/clipboard';
 import { terminalSocketUrl } from '../../utils/socketUrl';
 import { blockedRelayGateway, RelayBlockedError } from '../../utils/socketProbe';
 import { RelayBlockedExplainer } from './RelayBlockedExplainer';
+import { TerminalKeyRow } from './TerminalKeyRow';
 import { TerminalConnection, type ConnectionState } from '../../terminal/connection';
 import { terminalTheme } from '../../terminal/theme';
 import { installHyperlinks, labelShowsTarget } from '../../terminal/hyperlinks';
 import { openUrlOutsideApp } from '../../store/actions/artifacts';
-import { CTRL_KEY_ID, KEY_ROW, PASTE_KEY_ID, withControl, type KeyRowKey } from '../../terminal/keyRow';
+import { CTRL_KEY_ID, PASTE_KEY_ID, withControl, type KeyRowKey } from '../../terminal/keyRow';
 import { exitCauseText, terminalStatusText, type TerminalPhase } from '../../terminal/phase';
 import { CopyIcon } from '../shared/icons';
 
@@ -79,6 +80,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const liveRef = useRef<Live | null>(null);
+  const focusOnAttach = useRef(false);
   const ctrlRef = useRef(false);
   const [phase, setPhase] = useState<TerminalPhase>({ kind: 'checking' });
   const [attachments, setAttachments] = useState(0);
@@ -104,7 +106,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     liveRef.current = null;
   }
 
-  function attach(terminalId: string, ticket: string | null): void {
+  function attach(terminalId: string, ticket: string | null, focus = false): void {
     detach();
     const term = termRef.current;
     if (!term) return;
@@ -129,16 +131,17 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
       ticket,
     );
     liveRef.current = { terminalId, connection };
+    focusOnAttach.current = focus;
     connection.start();
   }
 
   async function startShell(): Promise<void> {
+    armCtrl(false);
     setPhase({ kind: 'checking' });
     try {
       const opened = await openTerminal(threadId, ownSize());
       termRef.current?.reset();
-      attach(opened.terminal_id, opened.ticket);
-      termRef.current?.focus();
+      attach(opened.terminal_id, opened.ticket, true);
     } catch (err) {
       setPhase(failurePhase(err));
     }
@@ -200,7 +203,8 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     const host = hostRef.current;
     if (!host) return;
     const term = new Terminal({
-      cursorBlink: true,
+      cursorBlink: false,
+      cursorInactiveStyle: 'none',
       scrollback: 5000,
       ...appearanceOptions(host),
     });
@@ -210,6 +214,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     term.open(host);
     const textarea = term.textarea;
     if (textarea) {
+      textarea.disabled = true;
       textarea.setAttribute('autocapitalize', 'off');
       textarea.setAttribute('autocorrect', 'off');
       textarea.setAttribute('autocomplete', 'off');
@@ -245,7 +250,11 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
       }, RESIZE_DEBOUNCE_MS);
     });
     observer.observe(host);
-    const stopResume = onPageResume(() => liveRef.current?.connection.resumeNow());
+    const resume = () => {
+      if (document.visibilityState === 'visible') liveRef.current?.connection.resumeNow();
+    };
+    const stopResume = onPageWake(resume);
+    window.addEventListener('focus', resume);
 
     void check();
 
@@ -253,6 +262,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
       clearTimeout(resizeTimer);
       observer.disconnect();
       stopResume();
+      window.removeEventListener('focus', resume);
       textarea?.removeEventListener('focus', onFocus);
       onData.dispose();
       onBinary.dispose();
@@ -277,12 +287,26 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
     liveRef.current?.connection.resize({ cols: term.cols, rows: term.rows });
   }, [appearanceVersion.value]);
 
-  const live = phase.kind === 'live' && (phase.state.kind === 'attached' || phase.state.kind === 'reconnecting');
   const shown: TerminalPhase = switchOn ? phase : { kind: 'off' };
+  const live = shown.kind === 'live' && (shown.state.kind === 'attached' || shown.state.kind === 'reconnecting');
+  useLayoutEffect(() => {
+    const term = termRef.current;
+    const textarea = term?.textarea;
+    if (!term || !textarea) return;
+    term.options.cursorBlink = live;
+    term.options.cursorInactiveStyle = live ? 'outline' : 'none';
+    if (!live) textarea.blur();
+    textarea.disabled = !live;
+    if (live && focusOnAttach.current) {
+      focusOnAttach.current = false;
+      term.focus();
+    }
+  }, [live]);
+
   const where = meta?.channel === 'claude_code' ? 'Worktree' : 'Workspace data';
   const status = terminalStatusText(shown, { where, attachments, mobile });
-  const offerNewShell = canRespawn && (shown.kind === 'none' || shown.kind === 'failed'
-    || (shown.kind === 'live' && (shown.state.kind === 'ended' || shown.state.kind === 'gone')));
+  const ended = shown.kind === 'live' && (shown.state.kind === 'ended' || shown.state.kind === 'gone');
+  const offerNewShell = canRespawn && (shown.kind === 'none' || shown.kind === 'failed' || ended);
 
   return (
     <div class="content-view-full-bleed active terminal-view" data-phase={shown.kind === 'live' ? shown.state.kind : shown.kind}>
@@ -300,15 +324,13 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
             Open Settings
           </button>
         )}
-        {live && (
-          <>
-            <button type="button" class="icon-btn" aria-label="Copy" data-tooltip="Copy the selection or the screen"
-              onClick={() => { const term = termRef.current; if (term) copyToClipboard(visibleText(term)); }}>
-              <CopyIcon />
-            </button>
-            <button type="button" class="action-btn action-btn-danger" onClick={() => void kill()}>Kill</button>
-          </>
+        {(live || ended) && (
+          <button type="button" class="icon-btn" aria-label="Copy" data-tooltip="Copy the selection or the screen"
+            onClick={() => { const term = termRef.current; if (term) copyToClipboard(visibleText(term)); }}>
+            <CopyIcon />
+          </button>
         )}
+        {live && <button type="button" class="action-btn action-btn-danger" onClick={() => void kill()}>Kill</button>}
         {shown.kind === 'relay-blocked' && (
           <button type="button" class="action-btn" onClick={() => { setPhase({ kind: 'checking' }); void check(); }}>
             Try again
@@ -319,18 +341,7 @@ function TerminalSurface({ threadId, mobile }: { threadId: string; mobile: boole
         )}
       </div>
       <div class="terminal-screen" ref={hostRef} />
-      {mobile && live && (
-        <div class="terminal-key-row" role="toolbar" aria-label="Terminal keys">
-          {KEY_ROW.map((key) => (
-            <button key={key.id} type="button" class="terminal-key" aria-label={key.ariaLabel}
-              aria-pressed={key.id === CTRL_KEY_ID ? ctrlArmed : undefined}
-              onPointerDown={(e) => { e.preventDefault(); pressKey(key); }}
-              onClick={(e) => { if (e.detail === 0) pressKey(key); }}>
-              {key.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {mobile && live && <TerminalKeyRow ctrlArmed={ctrlArmed} onPress={pressKey} />}
     </div>
   );
 }

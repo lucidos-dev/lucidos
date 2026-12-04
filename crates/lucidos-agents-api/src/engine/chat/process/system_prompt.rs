@@ -102,13 +102,15 @@ pub(crate) const ASK_USER_QUESTION_RULE: &str = "ASKING THE USER QUESTIONS:\n\
      name this?\") where pre-baked options would be guesses.\n\
      \n\
      A DANGLING ITEM IS A DECISION IN A STATEMENT'S CLOTHES. Naming something \
-     outstanding, parked, or unblocked, OR laying out concrete recommendations, \
-     a diagnosed fix, or a declarative offer (\"I can do X\", \"runs once you \
-     approve\") hands the user a fork with no question mark, so the test above \
-     misses it and `request_read: true` parks it in Review instead of Blocked. \
-     Put the answer in `message` and the choices on a card in the SAME turn \
-     with the replies you would have accepted. The tell is that you can \
-     predict what the user will say next.\n\
+     outstanding, parked, or unblocked, OR laying out concrete recommendations \
+     or a diagnosed fix you can act on here, or an offer (\"I can do X\", \
+     \"runs once you approve\") hands the user a fork with no question mark, \
+     so the test above misses it. NEVER strand on idle with `request_read: \
+     true` when there is a way forward in this thread: `request_read: true` is \
+     only for info to learn or act on outside this thread (no continuation \
+     here). When a way forward exists here, put the answer in `message` and \
+     choices on a card in the SAME turn (with a quiet opt-out if sensible). \
+     The tell is that you can predict what the user will say next.\n\
      \n\
      SET `multiSelect` WHEN THE ANSWERS STACK. The card is single-pick by \
      default, and the test is mechanical: could a reasonable person want two \
@@ -1635,22 +1637,24 @@ mod tests {
     const PER_TOOL_CEILING_EXCEPTIONS: &[(&str, usize, &str)] = &[
         (
             "create_app",
-            1_583,
+            1_589,
             "it makes both kinds, so it carries the app-only scaffold guidance \
              and the widget-only args together. Past the shared ceiling by \
              `sizes` (ADR 0432): a widget's tile sizes are chosen while \
              writing the call that creates it, and its enum is the frozen size \
-             contract plugins build on",
+             contract plugins build on. Raised from 1,583 for `tall`, one more \
+             value in that enum (ADR 0855)",
         ),
         (
             "widgets",
-            1_715,
+            1_725,
             "a dashboard's arrange action (ADR 0432) takes a list of tiles, \
              which no scalar arg can express, so it carries its own schema with \
              the frozen size and dashboard enums. Arranging is prompt-first: \
              every change a dashboard's edit mode makes has this one agent path. \
              Its add and remove actions are the agent's path to the two \
-             dashboards' own tiles (ADR 0496)",
+             dashboards' own tiles (ADR 0496). Raised from 1,715 for `tall`, \
+             one more value in its size enums (ADR 0855)",
         ),
         (
             "await_event",
@@ -2700,8 +2704,10 @@ mod tests {
         assert!(ASK_USER_QUESTION_RULE.contains("links, pictures and drafts"));
         assert!(
             ASK_USER_QUESTION_RULE.contains("concrete recommendations")
-                && ASK_USER_QUESTION_RULE.contains("request_read: true"),
-            "chat dangling-item rule must route recommendations/offers away from request_read: true"
+                && ASK_USER_QUESTION_RULE.contains("request_read: true")
+                && ASK_USER_QUESTION_RULE.contains("way forward in this thread")
+                && ASK_USER_QUESTION_RULE.contains("outside this thread"),
+            "chat dangling-item rule must restrict request_read: true to learn/outside-thread info and route in-thread ways forward to a card"
         );
     }
 

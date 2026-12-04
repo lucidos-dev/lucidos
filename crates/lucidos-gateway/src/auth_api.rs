@@ -129,6 +129,10 @@ fn wants_html(headers: &HeaderMap) -> bool {
     if let Some(mode) = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) {
         return mode == "navigate";
     }
+    accepts_html(headers)
+}
+
+fn accepts_html(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -142,6 +146,27 @@ pub(crate) fn is_top_level_navigation(headers: &HeaderMap) -> bool {
     }
 }
 
+fn is_worker_forwarded_navigation(req: &Request) -> bool {
+    let headers = req.headers();
+    req.method() == axum::http::Method::GET
+        && !split_workspace_path(req.uri().path())
+            .is_some_and(|(_, rest)| rest.starts_with("/api/"))
+        && headers
+            .get("sec-fetch-mode")
+            .is_some_and(|mode| mode == "same-origin" || mode == "navigate")
+        && headers
+            .get("sec-fetch-dest")
+            .is_some_and(|dest| dest == "empty")
+        && headers
+            .get("upgrade-insecure-requests")
+            .is_some_and(|upgrade| upgrade == "1")
+        && accepts_html(headers)
+        && headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("application/xhtml+xml"))
+}
+
 const REFUSED_FRAME_PAGE: &str = concat!(
     "<!doctype html><meta charset=\"utf-8\">",
     "<title>Lucidos could not load this</title>",
@@ -150,6 +175,37 @@ const REFUSED_FRAME_PAGE: &str = concat!(
     "<p>Lucidos could not load this file. The app's pass to it expired, ",
     "or this device is not paired.<br>Reload the app to try again.</p>"
 );
+
+fn worker_pairing_handoff() -> Response {
+    // The worker erases the destination for both documents and frames.
+    // The document checks its own context before navigating to the picker.
+    let page = format!(
+        concat!(
+            "{refused_frame_page}",
+            "<script>if (window.top === window.self) {{",
+            "const picker = new URL('/~/', location.origin);",
+            "const pair = new URLSearchParams(location.search).get('pair');",
+            "if (pair) picker.searchParams.set('pair', pair);",
+            "picker.hash = location.hash;",
+            "location.replace(picker.href);",
+            "}}</script>"
+        ),
+        refused_frame_page = REFUSED_FRAME_PAGE
+    );
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::HeaderName::from_static(crate::server::PAIRING_SHELL_HEADER),
+                "1",
+            ),
+        ],
+        page,
+    )
+        .into_response()
+}
 
 pub async fn enforce(State(state): State<GatewayState>, mut req: Request, next: Next) -> Response {
     if is_public_path(req.uri().path())
@@ -164,6 +220,19 @@ pub async fn enforce(State(state): State<GatewayState>, mut req: Request, next: 
         return next.run(req).await;
     }
     if crate::remote_browser::foreign_private_request(&req) {
+        if req.method() == axum::http::Method::GET
+            && req
+                .headers()
+                .get("sec-fetch-mode")
+                .is_some_and(|mode| mode == "navigate")
+            && req
+                .headers()
+                .get("sec-fetch-dest")
+                .is_some_and(|dest| dest == "document")
+            && state.authorize_request(&req) == Authorization::Unauthorized
+        {
+            return crate::server::serve_pairing_shell(&state);
+        }
         return (
             StatusCode::FORBIDDEN,
             "cross-origin access to private gateway routes is not allowed",
@@ -205,6 +274,9 @@ pub async fn enforce(State(state): State<GatewayState>, mut req: Request, next: 
     if is_top_level_navigation(req.headers()) {
         return crate::server::serve_pairing_shell(&state);
     }
+    if is_worker_forwarded_navigation(&req) {
+        return worker_pairing_handoff();
+    }
     if is_nested_frame(req.headers()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -218,6 +290,7 @@ pub async fn enforce(State(state): State<GatewayState>, mut req: Request, next: 
     }
     (
         StatusCode::UNAUTHORIZED,
+        [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
             "error": "this device is not paired with Lucidos",
             "pair_at": "/~/",
@@ -809,6 +882,71 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_cross_site_document_can_reach_pairing_but_a_fetch_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_frontend(dir.path());
+        let path = "/dev/threads/example";
+        let document = get(
+            &state,
+            path,
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+        )
+        .await;
+        assert_eq!(document.status(), StatusCode::OK);
+        assert_eq!(document.headers()[crate::server::PAIRING_SHELL_HEADER], "1");
+
+        let fetch = get(
+            &state,
+            path,
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "cors"),
+                ("sec-fetch-dest", "empty"),
+            ],
+        )
+        .await;
+        assert_eq!(fetch.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_unpaired_picker_disables_remembered_workspace_resume() {
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let router = crate::server::gateway_router(state_with_frontend(dir.path()));
+        for path in ["/", "/~/", "/~/index.html", "/~/outbox-import"] {
+            let request = Request::builder()
+                .uri(path)
+                .header(header::COOKIE, "lucidos_device_deadbeef=unknown-device")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()[crate::server::PAIRING_SHELL_HEADER], "1");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(body_text(response)
+                .await
+                .contains("name=\"lucidos-pairing\""));
+        }
+
+        let request = Request::builder()
+            .uri("/~/")
+            .header(auth::HEADER_LOCAL_TOKEN, "test-local-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response
+            .headers()
+            .get(crate::server::PAIRING_SHELL_HEADER)
+            .is_none());
+    }
+
     async fn body_text(response: Response) -> String {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1315,6 +1453,89 @@ mod tests {
             "application/json"
         )])));
         assert!(!is_top_level_navigation(&headers(&[])));
+    }
+
+    const WORKER_NAVIGATION_HEADERS: &[(&str, &str)] = &[
+        ("sec-fetch-mode", "same-origin"),
+        ("sec-fetch-dest", "empty"),
+        ("accept", "text/html,application/xhtml+xml,*/*;q=0.8"),
+        ("upgrade-insecure-requests", "1"),
+        ("cookie", "lucidos_device_deadbeef=unknown-device"),
+    ];
+
+    #[test]
+    fn a_worker_forwarded_navigation_requires_the_navigation_headers_and_a_document_route() {
+        for (method, path, pairs, expected) in [
+            ("GET", "/dev/", WORKER_NAVIGATION_HEADERS, true),
+            ("GET", "/dev/", &WORKER_NAVIGATION_HEADERS[..3], false),
+            (
+                "GET",
+                "/dev/api/v1/threads",
+                WORKER_NAVIGATION_HEADERS,
+                false,
+            ),
+            ("POST", "/dev/", WORKER_NAVIGATION_HEADERS, false),
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            *request.headers_mut() = headers(pairs);
+            assert_eq!(
+                is_worker_forwarded_navigation(&request),
+                expected,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_forwarded_navigation_gets_a_top_level_pairing_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_frontend(dir.path());
+        for path in ["/dev/", "/dev/deep/link"] {
+            let response = get(&state, path, WORKER_NAVIGATION_HEADERS).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/html; charset=utf-8"
+            );
+            let body = body_text(response).await;
+            assert!(body.contains("window.top === window.self"), "{body}");
+            assert!(body.contains("location.replace(picker.href)"), "{body}");
+            assert!(
+                body.contains("picker.searchParams.set('pair', pair)"),
+                "{body}"
+            );
+            assert!(body.contains("/~/"), "{body}");
+            assert!(!body.contains("boot-splash"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_forwarding_does_not_change_an_api_or_fetch_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_frontend(dir.path());
+        for (path, headers) in [
+            ("/dev/api/v1/threads/list", WORKER_NAVIGATION_HEADERS),
+            ("/dev/", &WORKER_NAVIGATION_HEADERS[..3]),
+            (
+                "/dev/",
+                &[
+                    ("sec-fetch-mode", "same-origin"),
+                    ("sec-fetch-dest", "empty"),
+                    ("accept", "text/html"),
+                    ("upgrade-insecure-requests", "1"),
+                ],
+            ),
+        ] {
+            let response = get(&state, path, headers).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
     }
 
     #[tokio::test]

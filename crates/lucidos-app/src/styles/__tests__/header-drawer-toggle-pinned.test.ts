@@ -42,22 +42,22 @@ describe('one toggle, in one host', () => {
     }
   });
 
-  it('reads in the order it sits on screen: toggle, Filter, title, Grouping, Search', () => {
+  it('reads in the order it sits on screen: Grouping, Filter, title, Search, toggle', () => {
     const at = (needle: string) => {
       const i = appHeader.indexOf(needle);
       expect(i, `${needle} not found in AppHeader.tsx`).toBeGreaterThanOrEqual(0);
       return i;
     };
     const threadsHeader = at('function ThreadsHeader');
-    expect(at('class="thread-toggle-slot"')).toBeLessThan(at('<ThreadsHeader />'));
+    expect(at('<ThreadsHeader />')).toBeLessThan(at('class="thread-toggle-slot"'));
+    const grouping = appHeader.indexOf('<ThreadGroupingButton', threadsHeader);
     const filter = appHeader.indexOf('<ThreadFilterButton', threadsHeader);
     const title = appHeader.indexOf('class="threads-header-title"', threadsHeader);
-    const grouping = appHeader.indexOf('<ThreadGroupingButton', threadsHeader);
     const search = appHeader.indexOf('aria-label="Search threads"', threadsHeader);
-    expect(filter).toBeGreaterThan(threadsHeader);
+    expect(grouping).toBeGreaterThan(threadsHeader);
+    expect(grouping).toBeLessThan(filter);
     expect(filter).toBeLessThan(title);
-    expect(title).toBeLessThan(grouping);
-    expect(grouping).toBeLessThan(search);
+    expect(title).toBeLessThan(search);
   });
 
   it('the host has no focus handler: the button fills it and keeps its clicks', () => {
@@ -65,13 +65,14 @@ describe('one toggle, in one host', () => {
   });
 });
 
-describe('it rests in the corner in both drawer states', () => {
-  it('no rule gives it a drawer-open position', () => {
+describe('it tracks the drawer edge when open and rests in the corner when closed', () => {
+  it('derives its position from --co with --header-lead-inset as floor, with no drawer-open override', () => {
     for (const rule of rulesTargeting(shellCss, 'thread-toggle-slot')) {
-      expect(rule.selector, `${rule.selector} moves the toggle with the drawer`)
+      expect(rule.selector, `${rule.selector} branches on drawer state instead of --co`)
         .not.toContain('data-thread-drawer-open');
     }
-    expect(desktopRule('.thread-toggle-slot').props.get('left')).toBe('var(--header-lead-inset)');
+    expect(desktopRule('.thread-toggle-slot').props.get('left'))
+      .toBe('max(var(--header-lead-inset), calc(var(--co) - 0.5rem - var(--header-icon-box)))');
   });
 
   it('no rule fades it, in any state', () => {
@@ -84,14 +85,16 @@ describe('it rests in the corner in both drawer states', () => {
     }
   });
 
-  it('the drawer row keeps the toggle\'s box free, and clips at its edge', () => {
+  it('the drawer row keeps the toggle\'s box free at its trailing edge, and clips at its edge', () => {
     const slot = desktopRule('.thread-toggle-slot');
     const row = desktopRule('.threads-header');
-    expect(row.props.get('--threads-row-lead')).toBe(
-      `calc(${slot.props.get('left')} + ${slot.props.get('width')} + var(--pane-header-gap))`,
+    expect(row.props.get('--threads-row-trail')).toBe(
+      `calc(0.5rem + ${slot.props.get('width')} + var(--pane-header-gap))`,
     );
-    expect(row.props.get('padding')).toMatch(/ var\(--threads-row-lead\)$/);
-    expect(row.props.get('clip-path')).toMatch(/ var\(--threads-row-lead\)\)$/);
+    expect(row.props.get('padding')).toBe('0 var(--threads-row-trail) 0 var(--header-lead-inset)');
+    expect(row.props.get('clip-path')).toBe(
+      'inset(-0.25rem calc(var(--threads-row-trail) - var(--focus-ring-width)) -0.25rem calc(var(--header-lead-inset) - var(--focus-ring-width)))',
+    );
   });
 });
 
@@ -103,12 +106,15 @@ describe('a Conversation-pane collapse shrinks it away', () => {
     expect(rule.props.get('pointer-events')).toBe('none');
   });
 
-  it('`left` is declared once, at the corner, and nothing transitions it', () => {
+  it('`left` is declared once, and transitions smoothly with the drawer', () => {
     const lefts = rulesTargeting(shellCss, 'thread-toggle-slot')
       .filter(r => r.props.has('left'))
       .map(r => `${r.selector} { left: ${r.props.get('left')} }`);
-    expect(lefts).toEqual(['.thread-toggle-slot { left: var(--header-lead-inset) }']);
-    expect(desktopRule('.thread-toggle-slot').props.get('transition')).not.toMatch(/\bleft\b/);
+    expect(lefts).toEqual([
+      '.thread-toggle-slot { left: max(var(--header-lead-inset), calc(var(--co) - 0.5rem - var(--header-icon-box))) }',
+    ]);
+    expect(desktopRule('.thread-toggle-slot').props.get('transition'))
+      .toContain('left var(--duration-slow) ease');
   });
 
   it('`width` is what transitions, and a pane resize kills it', () => {

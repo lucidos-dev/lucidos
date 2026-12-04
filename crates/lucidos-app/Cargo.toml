@@ -72,9 +72,12 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 # Asks `https://<name>` which gateway answers before the Access page calls it
 # served. The updater already compiles reqwest and rustls into the binary.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "rustls-tls-native-roots"] }
 # The updater's HTTP client type, for Local's redirect policy.
 reqwest-updater = { package = "reqwest", version = "0.13", default-features = false }
+# Install aws_lc_rs with hybrid post-quantum key exchange (X25519MLKEM768) as
+# the process default so reqwest does not fall back to ring.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 
 # Native macOS notifications via Apple's modern UserNotifications framework
 # (UNUserNotificationCenter), driven directly through objc2. Replaces the

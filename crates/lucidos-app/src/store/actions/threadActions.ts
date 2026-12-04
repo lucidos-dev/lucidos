@@ -3,7 +3,7 @@ import { threadMap, focusedThreadId, pendingChangeForThread, showConfirm, effect
 import { archiveRequestInFlight } from '../rowIntents';
 import { getCodingAgentWaitingInfo, threadChangeWork, type ThreadMeta } from '../thread-events';
 import { availableThreadActions, type ThreadAction } from '../../generated/thread-lifecycle';
-import { getDraft, draftIsEmpty } from '../composeDrafts';
+import { draftPresentThreadIds } from '../composeDrafts';
 import { handleArchiveThread, handleSaveThread, handleUnsaveThread } from './threads';
 import { endClaudeCodeAndApply, handleDiscardCCChanges } from './codingAgentChanges';
 import { armStandingApply, disarmStandingApply, APPLY_NEW_VERSION_TOOLTIP } from './chat-changes';
@@ -62,7 +62,7 @@ export function resolveThreadActions(threadId: string): TaggedAction[] {
   const heldWork = !isExternalRepo && threadChangeWork(thread.meta) === 'held';
   const hasPendingChanges = !!pendingChange || (ccInfo?.proposed ?? false) || heldWork;
   const descendantsBlockArchive = thread.meta.blockingDescendantCount > 0;
-  const hasUnsentDraft = !draftIsEmpty(getDraft(threadId));
+  const hasUnsentDraft = draftPresentThreadIds.value.has(threadId);
   const isSaved = thread.meta.saved;
 
   const raw = availableThreadActions(

@@ -390,12 +390,14 @@ enum Command {
     /// Decide whether the user should read this thread's latest reply.
     ///
     /// Every turn ends with this read decision, run before your final message.
-    /// `yes` when the reply holds what they asked for (a report, findings, an
-    /// analysis, a researched answer) or they said they would read it later:
-    /// once your turn ends, the thread is listed under Review until they have
-    /// seen it. `no` for an acknowledgement, a plain "done", or a change ready
-    /// to apply, which Review lists already. It does not notify. Acts on
-    /// `$LUCIDOS_THREAD_ID` and takes no thread argument.
+    /// `yes` ONLY for info to learn or act on outside this thread (no
+    /// continuation here), or when they said they would read it later: once
+    /// your turn ends, the thread is listed under Review until they have seen
+    /// it. With no ready change, NEVER end on `yes` when there is a way forward
+    /// in this thread (proposed fixes, recommendations, next steps): use your
+    /// question tool instead. `no` for an acknowledgement, a plain "done", or a
+    /// change ready to apply, which Review lists already. It does not notify.
+    /// Acts on `$LUCIDOS_THREAD_ID` and takes no thread argument.
     #[command(name = "request-read")]
     RequestRead {
         /// `yes` or `no`. Required: there is no default.
@@ -1450,7 +1452,7 @@ enum ReviewCmd {
         /// The engine computes a deterministic diff floor and only escalates upward.
         #[arg(long)]
         tier: Option<String>,
-        /// Explicit review round ceiling for this hardening cycle (default: 2).
+        /// Explicit review round ceiling for this hardening cycle (default: 6).
         #[arg(long = "max-rounds")]
         max_rounds: Option<u32>,
     },
@@ -2417,7 +2419,12 @@ enum EventsCmd {
     },
 }
 
+fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 fn main() -> ExitCode {
+    install_crypto_provider();
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => ExitCode::from(code),
@@ -4342,5 +4349,16 @@ mod tests {
                 "{path:?}: --mine is a third name for a filter that already has one"
             );
         }
+    }
+
+    #[test]
+    fn default_crypto_provider_prefers_post_quantum_key_exchange() {
+        install_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("default rustls CryptoProvider must be installed");
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 }

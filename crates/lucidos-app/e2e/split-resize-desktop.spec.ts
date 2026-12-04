@@ -322,10 +322,10 @@ async function threadsHeaderGeometry(page: Page) {
   const geo = await page.evaluate(() => {
     const band = document.querySelector('.desktop-header .threads-header');
     const title = band?.querySelector('.threads-header-title');
-    const toggle = document.querySelector('.desktop-header .thread-toggle-slot .thread-toggle');
-    const filter = band?.querySelector('button[aria-label="Filter threads"]');
     const grouping = band?.querySelector('.grouping-btn');
-    if (!band || !title || !toggle || !filter || !grouping) return null;
+    const filter = band?.querySelector('button[aria-label="Filter threads"]');
+    const search = band?.querySelector('button[aria-label="Search threads"]');
+    if (!band || !title || !grouping || !filter || !search) return null;
     const b = band.getBoundingClientRect();
     const t = title.getBoundingClientRect();
     return {
@@ -334,9 +334,9 @@ async function threadsHeaderGeometry(page: Page) {
       titleLeft: t.left,
       titleRight: t.right,
       titleWidth: t.width,
-      toggleRight: toggle.getBoundingClientRect().right,
+      groupingRight: grouping.getBoundingClientRect().right,
       filterRight: filter.getBoundingClientRect().right,
-      groupingLeft: grouping.getBoundingClientRect().left,
+      searchLeft: search.getBoundingClientRect().left,
     };
   });
   expect(geo, 'desktop threads header not laid out').not.toBeNull();
@@ -366,14 +366,14 @@ test.describe('Threads header: a pane-centred title, and a band that answers no 
       .toBeLessThanOrEqual(1);
     expect(web.titleWidth, 'the title clamped away to nothing').toBeGreaterThan(20);
     expect(web.titleLeft, 'the title runs under the Filter button').toBeGreaterThanOrEqual(web.filterRight);
-    expect(web.titleRight, 'the title runs under the Grouping button').toBeLessThanOrEqual(web.groupingLeft);
+    expect(web.titleRight, 'the title runs under the Search button').toBeLessThanOrEqual(web.searchLeft);
 
     await stampOverlayBuild(page);
     await page.waitForTimeout(SETTLE_MS);
 
     const overlay = await threadsHeaderGeometry(page);
-    expect(overlay.toggleRight, 'the lights reserve did not apply, so this proves nothing')
-      .toBeGreaterThan(web.toggleRight + 40);
+    expect(overlay.groupingRight, 'the lights reserve did not apply, so this proves nothing')
+      .toBeGreaterThan(web.groupingRight + 40);
     expect(Math.abs(overlay.titleCentre - overlay.bandCentre),
       `with the lights reserve applied the title centred at ${overlay.titleCentre.toFixed(1)}, `
         + `the drawer pane at ${overlay.bandCentre.toFixed(1)}`)
@@ -381,8 +381,8 @@ test.describe('Threads header: a pane-centred title, and a band that answers no 
     expect(overlay.titleWidth, 'the title clamped away to nothing').toBeGreaterThan(20);
     expect(overlay.titleLeft, 'the title runs under the Filter button')
       .toBeGreaterThanOrEqual(overlay.filterRight);
-    expect(overlay.titleRight, 'the title runs under the Grouping button')
-      .toBeLessThanOrEqual(overlay.groupingLeft);
+    expect(overlay.titleRight, 'the title runs under the Search button')
+      .toBeLessThanOrEqual(overlay.searchLeft);
   });
 
   test('double-clicking the drawer header changes no pane geometry', async ({ page }) => {

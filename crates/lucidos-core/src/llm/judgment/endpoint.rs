@@ -8,15 +8,17 @@ use super::{
 };
 use crate::core::prefs::{self, Flag, Pref};
 use crate::core::{credential_scope_covers, CredentialStore};
+use crate::llm::billing_provider::BillingProvider;
 use crate::llm::{ProviderKind, OPENROUTER_API_KEY_ENV, OPENROUTER_BASE_URL};
 
 pub const TYPESAFE_API_KEY_ENV: &str = "TYPESAFE_API_KEY";
 
-pub const TYPESAFE_CREDENTIAL_SERVICE: &str = "typesafe";
+pub const TYPESAFE_CREDENTIAL_SERVICE: &str = BillingProvider::Typesafe.id();
 
-pub const CLOUDFLARE_WORKERS_AI_CREDENTIAL_SERVICE: &str = "cloudflare-workers-ai";
+pub const CLOUDFLARE_WORKERS_AI_CREDENTIAL_SERVICE: &str =
+    BillingProvider::CloudflareWorkersAi.id();
 
-pub const SYSTEM_ONE_CUSTOM_CREDENTIAL_SERVICE: &str = "system-one-custom";
+pub const SYSTEM_ONE_CUSTOM_CREDENTIAL_SERVICE: &str = BillingProvider::SystemOneCustom.id();
 
 pub const OPENROUTER_JEV_MODEL: &str = "~typesafe/jev-latest";
 
@@ -91,6 +93,16 @@ impl SystemOneEndpoint {
         }
     }
 
+    const fn billing_provider(self) -> BillingProvider {
+        match self {
+            Self::Jev => BillingProvider::Typesafe,
+            Self::OpenRouter => BillingProvider::OpenRouter,
+            Self::Clef | Self::ClefFlash => BillingProvider::CloudflareWorkersAi,
+            Self::OpenAi => BillingProvider::Openai,
+            Self::Custom => BillingProvider::SystemOneCustom,
+        }
+    }
+
     pub const fn chat_provider(self) -> Option<ProviderKind> {
         match self {
             Self::OpenRouter => Some(ProviderKind::OpenRouter),
@@ -124,7 +136,8 @@ impl SystemOneEndpoint {
         }
         let (url, model, api_key) = self.system_one_request(pool).await?;
         let provider =
-            SystemOneProvider::new(url, model, api_key, timeout).map_err(build_failed)?;
+            SystemOneProvider::new(url, model, self.billing_provider(), api_key, timeout)
+                .map_err(build_failed)?;
         Ok(Box::new(provider))
     }
 

@@ -159,27 +159,13 @@ fn live_refresh_elapsed(started: Option<(u64, Instant)>, current: u64) -> Option
 /// given the engine's rebuild state + on-disk vs running binary id?
 ///
 /// Safe ONLY when no engine version change is pending: `build_state == Idle`
-/// (no rebuild this engine triggered is in flight/ready) AND the on-disk binary
-/// still matches the running one. If EITHER signals a pending engine change, the
-/// live `dist/` was rebuilt from source that includes that engine change (new
-/// endpoint / event / migration), so serving it on the still-running OLD engine
-/// would reintroduce the incompatible pairing the snapshot exists to prevent —
-/// the Switch must advance client + engine together instead. `None` disk id
-/// mirrors `version_status`'s "no update" semantics (packaged / unreadable), and
-/// `build_state` — set to `Building` synchronously the instant a mixed Apply
-/// triggers the rebuild — covers the window before the new binary is even written.
-fn frontend_advance_is_safe(
-    build_state: &BuildState,
-    disk_build_id: Option<&str>,
-    running_build_id: &str,
-) -> bool {
-    if *build_state != BuildState::Idle {
-        return false;
-    }
-    match disk_build_id {
-        Some(disk) => disk == running_build_id,
-        None => true,
-    }
+/// and `!disk_is_upgrade`. Otherwise the live `dist/` may target the newer
+/// engine, so the Switch must advance client and engine together. Using
+/// `disk_is_upgrade` matches `version_status`'s `update_available`. A peer
+/// rebuild after a frontend-only commit offers no Switch and must not defer
+/// frontend refreshes.
+fn frontend_advance_is_safe(build_state: &BuildState, disk_is_upgrade: bool) -> bool {
+    *build_state == BuildState::Idle && !disk_is_upgrade
 }
 
 /// INVARIANT: Pure INV-A decision for a PEER engine advancing its served snapshot to a
@@ -293,12 +279,8 @@ impl LucidosEngine {
     }
 
     async fn engine_binary_is_current(&self) -> bool {
-        let disk = self.engine_disk_build_id().await;
-        frontend_advance_is_safe(
-            &self.build_state(),
-            disk.as_deref(),
-            crate::build_identity().id,
-        )
+        let disk_is_upgrade = self.disk_binary_has_engine_upgrade().await;
+        frontend_advance_is_safe(&self.build_state(), disk_is_upgrade)
     }
 
     /// INVARIANT: Runtime INV-A signal: is the running engine binary already current with
@@ -766,36 +748,24 @@ mod tests {
 
     #[test]
     fn frontend_advance_is_safe_only_when_no_engine_change_is_pending() {
-        assert!(frontend_advance_is_safe(
-            &BuildState::Idle,
-            Some("engine1"),
-            "engine1"
-        ));
-        assert!(frontend_advance_is_safe(&BuildState::Idle, None, "engine1"));
+        assert!(frontend_advance_is_safe(&BuildState::Idle, false));
 
         assert!(!frontend_advance_is_safe(
             &BuildState::building_now(),
-            Some("engine1"),
-            "engine1"
+            false
         ));
         assert!(!frontend_advance_is_safe(
             &BuildState::ready_from(Some("head1".into())),
-            Some("engine1"),
-            "engine1"
+            false
         ));
         assert!(!frontend_advance_is_safe(
             &BuildState::failed_with(crate::engine::engine_version::BuildFailure::plain(
                 "error: boom".into()
             )),
-            Some("engine1"),
-            "engine1"
+            false
         ));
 
-        assert!(!frontend_advance_is_safe(
-            &BuildState::Idle,
-            Some("engine2"),
-            "engine1"
-        ));
+        assert!(!frontend_advance_is_safe(&BuildState::Idle, true));
     }
 
     #[test]

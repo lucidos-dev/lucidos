@@ -1,6 +1,6 @@
 use crate::llm::model_registry::{
-    default_effort, reaches, resolve_generation, resolve_route, vision_flag, Generation,
-    ModelRegistry, ProviderKind, RouteEntry, Unconfigured,
+    default_effort, no_supported_route_message, reaches, resolve_generation, resolve_route,
+    vision_flag, Generation, ModelRegistry, ProviderKind, RouteEntry, Unconfigured,
 };
 use crate::llm::not_served::{ModelNotServed, NotServedLedger};
 use crate::llm::provider::{
@@ -157,7 +157,10 @@ impl RoutingProvider {
         resolve_route(&self.registry, model, chosen, |kind| {
             self.is_configured(kind)
         })
-        .map_err(|Unconfigured(kind)| unconfigured_message(kind).into())
+        .map_err(|error| match error {
+            Unconfigured::Provider(kind) => unconfigured_message(kind).into(),
+            Unconfigured::NoSupportedRoute => no_supported_route_message(model).into(),
+        })
     }
 }
 

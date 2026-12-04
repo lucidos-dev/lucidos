@@ -681,6 +681,7 @@ function ThreadList({ frozen }: { frozen: boolean }) {
                 decorations: {
                     routedByThread: new Map(), liftedRoots: new Set(), archivedSubThreads: new Set(),
                     hiddenArchivedThreads: new Set(), hiddenDirectChildCount: new Map(),
+                    visibleDirectChildCount: new Map(),
                 },
             },
         [hydrated, threadMapValue, applied],
@@ -828,6 +829,7 @@ function ThreadList({ frozen }: { frozen: boolean }) {
                     ? null
                     : threadRowLayoutKey(threadRowLayoutProps(n.thread, {
                         depth: n.depth,
+                        visibleChildrenCount: visibleChildrenCount(n.thread, decorations),
                         hiddenArchivedCount: decorations.hiddenDirectChildCount.get(id) ?? 0,
                         isArchivedRevealed: revealedArchivedSet.has(id),
                         enableFamilyToggle: true,
@@ -855,6 +857,7 @@ function ThreadList({ frozen }: { frozen: boolean }) {
                         isLiftedParent={isLiftedParent}
                         isResponsibleChild={isResponsibleChild}
                         isArchivedSubThread={decorations.archivedSubThreads.has(id)}
+                        visibleChildrenCount={visibleChildrenCount(n.thread, decorations)}
                         hiddenArchivedCount={decorations.hiddenDirectChildCount.get(id) ?? 0}
                         isArchivedRevealed={revealedArchivedSet.has(id)}
                         enableFamilyToggle
@@ -1280,6 +1283,7 @@ export function threadRowLayoutKey(layout: ThreadRowLayoutProps): string {
 
 export interface ThreadRowLayoutInput {
     depth: number;
+    visibleChildrenCount?: number;
     hiddenArchivedCount: number;
     isArchivedRevealed?: boolean;
     enableFamilyToggle?: boolean;
@@ -1287,10 +1291,10 @@ export interface ThreadRowLayoutInput {
 
 export function threadRowLayoutProps(
     thread: ThreadState,
-    { depth, hiddenArchivedCount, isArchivedRevealed, enableFamilyToggle }: ThreadRowLayoutInput,
+    { depth, visibleChildrenCount: visibleChildren, hiddenArchivedCount, isArchivedRevealed, enableFamilyToggle }: ThreadRowLayoutInput,
 ): ThreadRowLayoutProps {
     const { meta } = thread;
-    const liveChildrenCount = meta.totalChildrenCount - hiddenArchivedCount;
+    const liveChildrenCount = visibleChildren ?? Math.max(0, meta.totalChildrenCount - hiddenArchivedCount);
     const collapsible = !!enableFamilyToggle && liveChildrenCount > 0;
     return {
         depth,
@@ -1480,13 +1484,14 @@ const ThreadRowContent = memo(ThreadRowContentImpl, (prev, next) =>
     && prev.isArchivedRevealed === next.isArchivedRevealed
 );
 
-export function ThreadRow({ threadId, status, depth = 0, isLiftedParent, isResponsibleChild, isArchivedSubThread, hiddenArchivedCount = 0, isArchivedRevealed, enableFamilyToggle, offerShowInFolders, onOpen = focusThread }: {
+export function ThreadRow({ threadId, status, depth = 0, isLiftedParent, isResponsibleChild, isArchivedSubThread, visibleChildrenCount: visibleChildren, hiddenArchivedCount = 0, isArchivedRevealed, enableFamilyToggle, offerShowInFolders, onOpen = focusThread }: {
     threadId: string;
     status: ThreadStatus;
     depth?: number;
     isLiftedParent?: boolean;
     isResponsibleChild?: boolean;
     isArchivedSubThread?: boolean;
+    visibleChildrenCount?: number;
     hiddenArchivedCount?: number;
     isArchivedRevealed?: boolean;
     enableFamilyToggle?: boolean;
@@ -1502,7 +1507,7 @@ export function ThreadRow({ threadId, status, depth = 0, isLiftedParent, isRespo
 
     return (
         <ThreadRowContent
-            {...threadRowLayoutProps(thread, { depth, hiddenArchivedCount, isArchivedRevealed, enableFamilyToggle })}
+            {...threadRowLayoutProps(thread, { depth, visibleChildrenCount: visibleChildren, hiddenArchivedCount, isArchivedRevealed, enableFamilyToggle })}
             id={meta.id}
             flipId={meta.id}
             visualStatus={visualStatus}

@@ -56,9 +56,9 @@ function ThreadsHeader() {
           </svg>
         </button>
       </div>
+      <ThreadGroupingButton class="threads-header-btn" />
       <ThreadFilterButton class="threads-header-btn" tooltip={tooltipWithShortcut('Filter threads', 'toggleThreadFilter')} />
       <ThreadsPaneTitle class="threads-header-title" />
-      <ThreadGroupingButton class="threads-header-btn" />
       <button
         class="icon-btn header-icon threads-header-btn"
         {...openSearchHandlers}
@@ -194,10 +194,10 @@ export function AppHeader() {
 
         <div class="desktop-header">
           <div class="thread-header-elements">
+            <ThreadsHeader />
             <div class="thread-toggle-slot">
               <ThreadToggleButton />
             </div>
-            <ThreadsHeader />
             <span class="pane-header-brand" onClick={onThreadHeaderClick}>
               <ThreadHeaderHomeButton />
               <ThreadHeaderNewThreadButton />

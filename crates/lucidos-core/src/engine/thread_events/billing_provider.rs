@@ -1,45 +1,52 @@
-//! INVARIANT: Secret-free evidence of the backend a coding-agent process reports.
-//!
-//! Model ids, account directories and the engine's own provider settings are
-//! deliberately not inputs. A caller must bind observations to the process
-//! that produced the usage; these types establish no historical scope.
+//! INVARIANT: Billing observations identify the backend without retaining account details.
+//! A caller must bind observations to the process or route that produced the usage.
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::llm::billing_provider::BillingProvider;
+use crate::llm::ProviderKind;
+
+/// The observed billing provider, or `unknown` when the evidence is inconclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BillingProvider {
-    ClaudeGateway,
-    Vertex,
-    Bedrock,
-    Foundry,
-    Anthropic,
-    AnthropicSubscription,
-    Openai,
-    ChatgptPlan,
-    GithubCopilot,
+#[serde(untagged)]
+pub enum RecordedProvider {
+    Known(BillingProvider),
+    Unresolved(UnknownRecordedProvider),
 }
 
-impl BillingProvider {
-    pub fn id(self) -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnknownRecordedProvider {
+    #[serde(other)]
+    Unknown,
+}
+
+impl RecordedProvider {
+    pub const UNKNOWN: Self = Self::Unresolved(UnknownRecordedProvider::Unknown);
+
+    pub const fn id(self) -> &'static str {
         match self {
-            Self::ClaudeGateway => "claude-gateway",
-            Self::Vertex => "vertex",
-            Self::Bedrock => "bedrock",
-            Self::Foundry => "foundry",
-            Self::Anthropic => "anthropic",
-            Self::AnthropicSubscription => "anthropic-subscription",
-            Self::Openai => "openai",
-            Self::ChatgptPlan => "chatgpt-plan",
-            Self::GithubCopilot => "github-copilot",
+            Self::Known(provider) => provider.id(),
+            Self::Unresolved(UnknownRecordedProvider::Unknown) => "unknown",
         }
     }
+}
 
-    pub fn is_plan(self) -> bool {
-        matches!(
-            self,
-            Self::AnthropicSubscription | Self::ChatgptPlan | Self::GithubCopilot
-        )
+impl Default for RecordedProvider {
+    fn default() -> Self {
+        Self::UNKNOWN
+    }
+}
+
+impl From<BillingProvider> for RecordedProvider {
+    fn from(provider: BillingProvider) -> Self {
+        Self::Known(provider)
+    }
+}
+
+impl From<ProviderKind> for RecordedProvider {
+    fn from(kind: ProviderKind) -> Self {
+        Self::Known(kind.into())
     }
 }
 
@@ -52,26 +59,15 @@ pub enum BillingMode {
     Unknown,
 }
 
-/// Opaque kebab-case tag naming the driver mechanism that produced a
-/// [`BillingAttribution`], or `"unavailable"` when none was observed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct BillingEvidenceSource(String);
-
-impl BillingEvidenceSource {
-    pub const UNAVAILABLE: &'static str = "unavailable";
-
-    pub fn new(raw: impl Into<String>) -> Self {
-        Self(raw.into())
-    }
-
-    pub fn unavailable() -> Self {
-        Self(Self::UNAVAILABLE.to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BillingEvidenceSource {
+    CodexAccount,
+    ClaudeInitialize,
+    PiModelRoute,
+    Unavailable,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +99,7 @@ impl Default for BillingAttribution {
     fn default() -> Self {
         Self::Unresolved {
             reason: UnresolvedBillingReason::MissingEvidence,
-            source: BillingEvidenceSource::unavailable(),
+            source: BillingEvidenceSource::Unavailable,
         }
     }
 }
@@ -113,7 +109,11 @@ impl BillingAttribution {
         match self {
             Self::Known { provider, .. } if provider.is_plan() => BillingMode::Plan,
             Self::Known {
-                provider: BillingProvider::ClaudeGateway,
+                provider:
+                    BillingProvider::ClaudeGateway
+                    | BillingProvider::Local
+                    | BillingProvider::OpencodeFree
+                    | BillingProvider::SystemOneCustom,
                 ..
             }
             | Self::Unresolved { .. } => BillingMode::Unknown,
@@ -121,11 +121,15 @@ impl BillingAttribution {
         }
     }
 
-    pub fn provider_id(&self) -> &'static str {
+    pub fn recorded_provider(&self) -> RecordedProvider {
         match self {
-            Self::Known { provider, .. } => provider.id(),
-            Self::Unresolved { .. } => "unknown",
+            Self::Known { provider, .. } => RecordedProvider::Known(*provider),
+            Self::Unresolved { .. } => RecordedProvider::UNKNOWN,
         }
+    }
+
+    pub fn provider_id(&self) -> &'static str {
+        self.recorded_provider().id()
     }
 
     pub fn known(provider: BillingProvider, source: BillingEvidenceSource) -> Self {
@@ -142,10 +146,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn billing_sources_read_legacy_values_without_retaining_them() {
+        for (wire, expected) in [
+            ("codex-account", BillingEvidenceSource::CodexAccount),
+            ("claude-initialize", BillingEvidenceSource::ClaudeInitialize),
+            ("pi-model-route", BillingEvidenceSource::PiModelRoute),
+            ("unavailable", BillingEvidenceSource::Unavailable),
+            ("agent-initialize", BillingEvidenceSource::Unknown),
+        ] {
+            let json = serde_json::json!(wire);
+            let source = serde_json::from_value::<BillingEvidenceSource>(json.clone()).unwrap();
+            assert_eq!(source, expected);
+            assert_eq!(
+                serde_json::to_value(source).unwrap(),
+                if source == BillingEvidenceSource::Unknown {
+                    serde_json::json!("unknown")
+                } else {
+                    json
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_providers_keep_their_canonical_ids() {
+        use BillingProvider as P;
+        let billing_only = [
+            P::Bedrock,
+            P::Foundry,
+            P::AnthropicSubscription,
+            P::Typesafe,
+            P::CloudflareWorkersAi,
+            P::SystemOneCustom,
+            P::GoogleAi,
+        ];
+        for kind in ProviderKind::ALL {
+            assert_eq!(BillingProvider::from(kind).id(), kind.as_str());
+        }
+        for provider in ProviderKind::ALL
+            .map(P::from)
+            .into_iter()
+            .chain(billing_only)
+        {
+            let recorded = RecordedProvider::Known(provider);
+            let wire = serde_json::to_value(recorded).unwrap();
+            assert_eq!(wire, provider.id());
+            assert_eq!(
+                serde_json::from_value::<RecordedProvider>(wire).unwrap(),
+                recorded
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(RecordedProvider::UNKNOWN).unwrap(),
+            "unknown"
+        );
+    }
+
+    #[test]
     fn serialization_is_allowlisted_and_roundtrips() {
         let evidence = BillingAttribution::known(
             BillingProvider::ClaudeGateway,
-            BillingEvidenceSource::new("agent-initialize"),
+            BillingEvidenceSource::ClaudeInitialize,
         );
         let wire = serde_json::to_string(&evidence).unwrap();
         assert_eq!(

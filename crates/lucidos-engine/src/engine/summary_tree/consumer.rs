@@ -92,7 +92,7 @@ async fn listen(
                 ..
             }) = &emitted.typed
             {
-                notify_spend_cap(engine, provider, *resets_at).await;
+                notify_spend_cap(engine, provider.as_str(), *resets_at).await;
             }
             let Some(compactor) = &running else {
                 continue;

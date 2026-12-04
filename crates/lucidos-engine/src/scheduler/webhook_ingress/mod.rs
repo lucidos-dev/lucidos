@@ -642,6 +642,7 @@ fn parse_declaration(event_type: &str, data: &serde_json::Value) -> Option<Degra
 
 fn resolver_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .use_rustls_tls()
         .no_proxy()
         .timeout(RESOLVE_TIMEOUT)
         .build()

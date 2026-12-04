@@ -31,6 +31,7 @@ const MAX_INPUT_FRAME: usize = 64 * 1024;
 /// Output bytes gathered into one frame, at most.
 const MAX_OUTPUT_FRAME: usize = 32 * 1024;
 const HELLO_LIMIT: Duration = Duration::from_secs(10);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const NO_LIVE_TICKET: &str =
     "A terminal socket needs a live ticket for this terminal. Mint one at \
      POST /api/v1/threads/:thread_id/terminal/:terminal_id/ticket and dial before it expires.";
@@ -51,6 +52,7 @@ pub(super) enum ClientFrame {
     },
     /// The client became the active view, so its size wins.
     Focus,
+    Ping,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -69,6 +71,7 @@ pub(super) enum ServerFrame {
     Attachments {
         count: usize,
     },
+    Pong,
     Exit {
         cause: TerminalExitCause,
         status: Option<i32>,
@@ -285,22 +288,32 @@ async fn relay(
         pending: None,
         expected,
     };
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
+        KEEPALIVE_INTERVAL,
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = keepalive.tick() => socket.send(Message::Ping(Vec::new())).await?,
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Binary(input))) => write_input(&terminal, input).await,
-                    Some(Ok(Message::Text(text))) => {
-                        if let Some(size) = client_size(&text, own_size) {
-                            own_size = size;
-                            if let Err(e) = terminal.resize(size) {
-                                crate::log!(
-                                    "[Terminal] Could not resize a terminal: {}",
-                                    lucidos_diagnostic_log::private(e.to_string())
-                                );
+                    Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                        Ok(ClientFrame::Ping) => send_frame(socket, &ServerFrame::Pong).await?,
+                        Ok(frame) => {
+                            if let Some(size) = client_size(frame, own_size) {
+                                own_size = size;
+                                if let Err(e) = terminal.resize(size) {
+                                    crate::log!(
+                                        "[Terminal] Could not resize a terminal: {}",
+                                        lucidos_diagnostic_log::private(e.to_string())
+                                    );
+                                }
                             }
                         }
-                    }
+                        Err(_) => {}
+                    },
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
                 }
@@ -322,13 +335,12 @@ async fn relay(
     }
 }
 
-/// The size a text frame asks for: a resize, or this view's own size again
-/// when it takes focus. Unreadable frames ask for nothing.
-fn client_size(text: &str, own_size: Size) -> Option<Size> {
-    match serde_json::from_str(text).ok()? {
+/// The size a frame asks for: a resize, or this view's own size on focus.
+fn client_size(frame: ClientFrame, own_size: Size) -> Option<Size> {
+    match frame {
         ClientFrame::Resize { cols, rows } => Some(Size::clamped(cols, rows)),
         ClientFrame::Focus => Some(own_size),
-        ClientFrame::Hello { .. } => None,
+        ClientFrame::Hello { .. } | ClientFrame::Ping => None,
     }
 }
 
@@ -408,11 +420,17 @@ mod tests {
     #[test]
     fn focus_reclaims_this_views_size_and_resize_clamps() {
         let own = Size { cols: 90, rows: 30 };
-        assert_eq!(client_size(r#"{"type":"focus"}"#, own), Some(own));
+        assert_eq!(client_size(ClientFrame::Focus, own), Some(own));
         assert_eq!(
-            client_size(r#"{"type":"resize","cols":0,"rows":9999}"#, own),
+            client_size(
+                ClientFrame::Resize {
+                    cols: 0,
+                    rows: 9999,
+                },
+                own,
+            ),
             Some(Size::clamped(0, 9999))
         );
-        assert_eq!(client_size("not json", own), None);
+        assert_eq!(client_size(ClientFrame::Ping, own), None);
     }
 }

@@ -204,6 +204,7 @@ async fn status(
     Path(id): Path<uuid::Uuid>,
 ) -> Result<Json<jobs::Job>, ApiError> {
     super::actor::require_user_actor(&headers, &state.pool, None).await?;
+    let slots = state.engine.archive_job_slot.clone();
     worker(move || {
         let database = crate::core::secret_store::boot::database_name(&crate::core::database_url())
             .map_err(|_| "snapshot_job_unavailable")?;
@@ -214,7 +215,7 @@ async fn status(
         .map_err(|_| "snapshot_job_unavailable")?;
         let store = snapshot::store::Store::existing_for_database(&database, identity)
             .map_err(|_| "snapshot_job_unavailable")?;
-        jobs::read(&store, id)
+        jobs::read(&store, id).map(|job| slots.observed(job))
     })
     .await
     .map(Json)

@@ -204,6 +204,53 @@ fn notable_derives_from_theme_palette_when_omitted_and_keeps_explicit_values() {
 }
 
 #[test]
+fn built_in_notable_stays_neutral_and_legible() {
+    // `--accent-notable` marks neutral states (waiting/blocked, trimmed, changed)
+    // and must not jump to a vivid off-character accent or dip below UI contrast.
+    // `real-computer` is the one intentional exception: its design explicitly
+    // pairs green phosphor with amber for notable items.
+    for theme in BUILT_INS.iter() {
+        if theme.id == DEFAULT_THEME_ID || theme.id == "real-computer" {
+            continue;
+        }
+        for (mode, tokens) in [
+            (ThemeMode::Dark, &theme.resolved.dark),
+            (ThemeMode::Light, &theme.resolved.light),
+        ] {
+            if tokens.is_empty() {
+                continue;
+            }
+            let notable = tokens
+                .get("--accent-notable")
+                .and_then(|v| evaluate_in(tokens, mode, v))
+                .unwrap_or_else(|| panic!("{} {mode:?} --accent-notable must evaluate", theme.id));
+            let bg = tokens
+                .get("--bg-secondary")
+                .or_else(|| tokens.get("--bg-primary"))
+                .and_then(|v| evaluate_in(tokens, mode, v))
+                .unwrap_or_else(|| panic!("{} {mode:?} surface bg must evaluate", theme.id));
+            let oklch = notable.to_oklch();
+            assert!(
+                oklch.c <= 0.08,
+                "{} {mode:?} --accent-notable ({}) is too saturated (oklch chroma {:.3} > 0.08)",
+                theme.id,
+                notable.to_hex(),
+                oklch.c
+            );
+            let ratio = color::contrast(notable, bg);
+            assert!(
+                ratio >= 3.0,
+                "{} {mode:?} --accent-notable ({}) contrast on surface ({}) is {:.2} < 3.0",
+                theme.id,
+                notable.to_hex(),
+                bg.to_hex(),
+                ratio
+            );
+        }
+    }
+}
+
+#[test]
 fn strong_text_steps_away_from_the_themes_own_page() {
     let dark_page =
         def(r##"{"name":"x","tokens":{"--bg-primary":"#050805","--text-primary":"#33ff33"}}"##);
@@ -249,6 +296,52 @@ fn an_own_header_fill_continues_through_the_titlebar_band() {
     );
     let stops = def(r##"{"name":"x","dark":{"--header-bar-top":"#000000"}}"##);
     assert!(!resolve_mode(&stops, ThemeMode::Dark, None).contains_key("--titlebar-strip-continues"));
+}
+
+#[test]
+fn nord_and_tokyo_night_light_headers_follow_the_lucidos_wash() {
+    let default_top = colour_in(&TokenMap::new(), ThemeMode::Light, "--header-bar-top").unwrap();
+    for id in ["nord", "tokyo-night"] {
+        let theme = built_in(id).unwrap();
+        let tokens = &theme.resolved.light;
+        let get = |name: &str| {
+            colour_in(tokens, ThemeMode::Light, name)
+                .unwrap_or_else(|| panic!("{id}: {name} must resolve to a colour"))
+        };
+        let top = get("--header-bar-top");
+        let bottom = get("--header-bar-bottom");
+        assert_eq!(top.to_hex(), default_top.to_hex(), "{id}: header top");
+        assert_ne!(bottom.to_hex(), top.to_hex(), "{id}: visible wash");
+        assert!(color::contrast(top, bottom) < 1.25, "{id}: subtle wash");
+        for fill in [top, bottom] {
+            assert!(
+                color::contrast(get("--header-fg"), fill) >= 4.5,
+                "{id}: header text"
+            );
+        }
+        assert!(
+            color::contrast(get("--header-badge-bg"), get("--header-badge-fg")) >= 4.5,
+            "{id}: header badge"
+        );
+    }
+}
+
+#[test]
+fn light_theme_with_dark_header_stops_and_no_fg_gets_white_header_text() {
+    let dark_bar = def(
+        r##"{"name":"x","light":{"--header-bar-top":"#15549e","--header-bar-bottom":"#0b3868"}}"##,
+    );
+    assert_eq!(
+        resolve_mode(&dark_bar, ThemeMode::Light, None)
+            .get("--header-fg")
+            .map(String::as_str),
+        Some("#ffffff")
+    );
+
+    let light_bar = def(
+        r##"{"name":"x","light":{"--header-bar-top":"#f0f4f8","--header-bar-bottom":"#e2ebf5"}}"##,
+    );
+    assert!(!resolve_mode(&light_bar, ThemeMode::Light, None).contains_key("--header-fg"));
 }
 
 #[test]

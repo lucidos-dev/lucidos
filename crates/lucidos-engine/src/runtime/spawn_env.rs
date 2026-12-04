@@ -170,22 +170,27 @@ pub(crate) fn agent_path_prefixes(
 }
 
 /// Point a review sub-thread's temp and XDG cache/state dirs at its private
-/// writable directory inside the `StrictReview` write scope.
+/// writable directory inside the `StrictReview` write scope. Returns the
+/// canonicalized review root for callers that also set backend-specific temp
+/// variables (such as Claude Code's `CLAUDE_CODE_TMPDIR`).
 pub fn apply_review_temp_env(
     cmd: &mut tokio::process::Command,
     review_root: &Path,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::path::PathBuf> {
     let review_root = review_root.canonicalize()?;
     for (name, value) in [
         ("TMPDIR", review_root.clone()),
         ("TEMP", review_root.clone()),
         ("TMP", review_root.clone()),
+        // zsh ignores TMPDIR for heredocs and `=(...)` process substitutions,
+        // defaulting to `/tmp/zsh`, which `StrictReview` denies.
+        ("TMPPREFIX", review_root.join("zsh")),
         ("XDG_CACHE_HOME", review_root.join("cache")),
         ("XDG_STATE_HOME", review_root.join("state")),
     ] {
         cmd.env(name, value);
     }
-    Ok(())
+    Ok(review_root)
 }
 
 /// INVARIANT: Resolve a user-configured agent binary path (`SpawnArgs::binary_override`)
@@ -819,7 +824,6 @@ mod tests {
             agent_run: AgentRun::unrecorded(),
             sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
             read_only_review: false,
-            review_openai_api_key: None,
         }
     }
 
@@ -1475,6 +1479,38 @@ mod tests {
         assert!(
             reaped,
             "a SIGTERM-ignoring group leader must be SIGKILLed after the grace"
+        );
+    }
+
+    #[test]
+    fn apply_review_temp_env_redirects_temp_tmpprefix_and_xdg_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("true");
+        let canonical = apply_review_temp_env(&mut cmd, dir.path()).unwrap();
+        assert_eq!(canonical, dir.path().canonicalize().unwrap());
+        let env: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|val| (k.to_os_string(), std::path::PathBuf::from(val))))
+            .collect();
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(
+                env.get(std::ffi::OsStr::new(key)),
+                Some(&canonical),
+                "{key} must point at the canonical review root"
+            );
+        }
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("TMPPREFIX")),
+            Some(&canonical.join("zsh"))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("XDG_CACHE_HOME")),
+            Some(&canonical.join("cache"))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("XDG_STATE_HOME")),
+            Some(&canonical.join("state"))
         );
     }
 }

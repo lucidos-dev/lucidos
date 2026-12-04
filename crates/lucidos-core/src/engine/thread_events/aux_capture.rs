@@ -1,6 +1,7 @@
 use crate::llm::api_usage::ApiUsage;
 use crate::llm::metered::{CallCost, Reported};
 
+use super::billing_provider::RecordedProvider;
 use super::{ContextProducer, ContextPurpose, ContextRole, ContextSection, ThreadEvent};
 
 pub fn auxiliary_capture(
@@ -25,7 +26,7 @@ pub struct CallDetail {
     pub reasoning_effort: Option<String>,
     pub duration_ms: Option<u64>,
     pub served_model: Option<String>,
-    pub provider: Option<String>,
+    pub provider: Option<RecordedProvider>,
     pub telemetry_owned_by_cli: bool,
     pub ttft_ms: Option<u64>,
     pub request_id: Option<String>,
@@ -38,11 +39,11 @@ impl CallDetail {
             reasoning_effort: cost.reasoning_effort.map(str::to_string),
             duration_ms: cost.duration_ms,
             served_model: cost.reported.served_model().map(str::to_string),
-            provider: cost
-                .reported
-                .provider()
-                .or(cost.provider.map(|kind| kind.as_str()))
-                .map(str::to_string),
+            provider: Some(
+                cost.provider
+                    .map(RecordedProvider::from)
+                    .unwrap_or_default(),
+            ),
             telemetry_owned_by_cli: false,
             ttft_ms: cost.ttft_ms,
             request_id: cost.request_id.map(str::to_string),
@@ -91,7 +92,11 @@ pub fn auxiliary_capture_detailed(
         reasoning_effort: detail.reasoning_effort,
         duration_ms: detail.duration_ms,
         served_model: detail.served_model,
-        provider: detail.provider,
+        provider: if reconstructed {
+            detail.provider
+        } else {
+            Some(detail.provider.unwrap_or_default())
+        },
         stable_prefix_fingerprint,
         ttft_ms: detail.ttft_ms,
         request_id: detail.request_id,

@@ -3653,7 +3653,7 @@ The commit up to which one `/harden` run's review has covered every line, kept i
 The engine-computed scope and intelligence level for a `/harden` review round (`light`, `standard`, or `deep`). The engine derives the minimum tier deterministically from git diff facts, risk paths, and plan/ADR signals, targeting a shared `coding_band` per family from `rung_estimates()`. A hardening coding agent may request a higher tier (`--tier`), never a lower one. See [ADR 0854](adr/0854-adaptive-hardening-and-build-throughput.md).
 
 ### Suite retry
-A deterministic `/harden` fix-and-rerun cycle triggered by lint, test, or static-gate failures after code review is already clean. Tracked separately from review rounds in `scripts/harden-gates.sh` so mechanical suite retries do not consume the 2-round autonomous review budget. See [ADR 0854](adr/0854-adaptive-hardening-and-build-throughput.md).
+A deterministic `/harden` fix-and-rerun cycle triggered by lint, test, or static-gate failures after code review is already clean. Tracked separately from review rounds in `scripts/harden-gates.sh` so mechanical suite retries do not consume the 6-round autonomous review budget. See [ADR 0854](adr/0854-adaptive-hardening-and-build-throughput.md) and [ADR 0857](adr/0857-harden-review-round-cap-six.md).
 
 ### Fast tier
 The part of `/harden` an *integrated sub-thread* runs: review, clippy and rustfmt (`make lint`), tsc, Vitest, `vite build` and the gates, with no engine suite. It also skips Phase 0.3's merge of `main`, since the integrating parent merges it. `scripts/harden-suites.sh` asks the engine for the tier (`lucidos hardened expected-tier`), and Phase 5 marks it with `lucidos hardened mark --tier fast`. `hardened_branches.tier` records it.

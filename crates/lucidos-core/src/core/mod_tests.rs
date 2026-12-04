@@ -1162,6 +1162,52 @@ fn test_describe_cc_tool_unknown() {
         describe_cc_tool("CustomTool", &serde_json::json!({})),
         "CustomTool"
     );
+    assert_eq!(
+        describe_cc_tool("some_future_tool", &serde_json::json!({})),
+        "Some future tool"
+    );
+    assert_eq!(
+        describe_cc_tool("run-custom-check", &serde_json::json!({})),
+        "Run custom check"
+    );
+    assert!(cc_tool_label("some_future_tool", &serde_json::json!({})).is_none());
+}
+
+#[test]
+fn describe_cc_tool_labels_review_verdict_and_question_tools() {
+    assert_eq!(
+        cc_tool_label("submit_review_verdict", &serde_json::json!({})),
+        Some("Submit review verdict".to_string())
+    );
+    assert_eq!(
+        describe_cc_tool("submit_review_verdict", &serde_json::json!({})),
+        "Submit review verdict"
+    );
+    assert_eq!(
+        cc_tool_label("ask_user_question", &serde_json::json!({})),
+        Some("Ask user".to_string())
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "ask_user_question",
+            &serde_json::json!({ "question": "Proceed with deploy?" })
+        ),
+        "Ask: Proceed with deploy?"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "AskUserQuestion",
+            &serde_json::json!({ "questions": [{ "question": "Deploy now?" }] })
+        ),
+        "Ask: Deploy now?"
+    );
+    assert_eq!(
+        describe_cc_tool(
+            "AskUserQuestion",
+            &serde_json::json!({ "questions": [{ "question": "A?" }, { "question": "B?" }] })
+        ),
+        "Ask 2 questions"
+    );
 }
 
 #[test]

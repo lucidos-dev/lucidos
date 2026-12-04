@@ -105,17 +105,16 @@ impl NotServedReport for NotServedRecorder {
         let Some((provider, model)) = self.refused_by(model, refusal) else {
             return;
         };
-        let provider = provider.as_str();
         crate::log_legacy!(
             "[AuxPurpose] {} does not serve {} for {:?}; {}",
-            provider,
+            provider.as_str(),
             model,
             self.purpose,
             moved_to.map_or("the call failed".to_string(), |m| format!("moved to {m}"))
         );
         let _serialized = REPORTING.lock().await;
         if self
-            .observed_already(provider, model, moved_to.is_none())
+            .observed_already(provider.as_str(), model, moved_to.is_none())
             .await
         {
             return;
@@ -124,7 +123,7 @@ impl NotServedReport for NotServedRecorder {
             .emit_or_log(
                 BusEvent::System(SystemEvent::ModelNotServedObserved {
                     model: model.to_string(),
-                    provider: provider.to_string(),
+                    provider,
                     purpose: self.purpose,
                     message: refusal.to_string(),
                     moved_to: moved_to.map(str::to_string),
@@ -133,7 +132,7 @@ impl NotServedReport for NotServedRecorder {
             )
             .await;
         if moved_to.is_none() && self.source == ModelSource::Preference {
-            self.notify(provider, model, refusal).await;
+            self.notify(provider.as_str(), model, refusal).await;
         }
     }
 }

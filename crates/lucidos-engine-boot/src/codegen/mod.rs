@@ -202,7 +202,9 @@ mod tests {
         #[test]
         fn spend_cap_notice_reset_is_null_in_serde_and_in_the_wire_type() {
             let notice = lucidos_engine::llm::spend_cap::SpendCapNotice {
-                provider: "openai".into(),
+                provider: lucidos_engine::llm::spend_cap::SpendCapSource::Model(
+                    lucidos_engine::llm::ProviderKind::OpenAi,
+                ),
                 resets_at: None,
                 message: "spent".into(),
             };

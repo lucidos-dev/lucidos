@@ -48,6 +48,14 @@
     visibility: hidden;
 }
 
+.terminal-view:not([data-phase="attached"], [data-phase="reconnecting"]) .xterm {
+    cursor: default;
+}
+
+.terminal-view:is([data-phase="ended"], [data-phase="gone"]) .xterm-screen {
+    opacity: 0.8;
+}
+
 .terminal-key-row {
     display: flex;
     flex: none;
@@ -57,6 +65,10 @@
     background: var(--bg-secondary);
     overflow-x: auto;
     scrollbar-width: none;
+}
+
+:root:not([data-keyboard-shrunk]) .terminal-key-row {
+    padding-bottom: calc(var(--space-xs) + var(--safe-area-bottom));
 }
 
 .terminal-key {

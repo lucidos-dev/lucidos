@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use super::provider::{SessionOpening, VoiceEvent, VoiceProvider, VoiceSession};
+use crate::engine::thread_events::billing_provider::BillingProvider;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -26,6 +27,7 @@ pub struct MockVoiceProvider {
     open_error: Option<String>,
     ends_after_script: bool,
     holds_the_answer_tool: bool,
+    billing_provider: Option<BillingProvider>,
 }
 
 impl MockVoiceProvider {
@@ -44,7 +46,13 @@ impl MockVoiceProvider {
             open_error: None,
             ends_after_script: false,
             holds_the_answer_tool: true,
+            billing_provider: None,
         }
+    }
+
+    pub fn with_billing_provider(mut self, provider: BillingProvider) -> Self {
+        self.billing_provider = Some(provider);
+        self
     }
 
     pub fn holding_no_answer_tool(mut self) -> Self {
@@ -73,13 +81,8 @@ impl MockVoiceProvider {
 
     pub fn refusing(message: &str) -> Self {
         Self {
-            script: Mutex::new(Vec::new()),
-            live: Mutex::new(None),
-            holding: Mutex::new(Vec::new()),
-            log: Arc::new(Mutex::new(MockLog::default())),
             open_error: Some(message.to_string()),
-            ends_after_script: false,
-            holds_the_answer_tool: true,
+            ..Self::new(Vec::new())
         }
     }
 
@@ -96,6 +99,10 @@ impl VoiceProvider for MockVoiceProvider {
 
     fn model(&self) -> &str {
         "mock-talker"
+    }
+
+    fn billing_provider(&self) -> Option<BillingProvider> {
+        self.billing_provider
     }
 
     fn holds_the_answer_tool(&self) -> bool {

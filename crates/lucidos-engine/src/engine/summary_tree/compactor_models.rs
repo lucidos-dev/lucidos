@@ -213,11 +213,14 @@ pub(crate) fn compactor_route(
     configured: &[ProviderKind],
 ) -> Result<CompactorRoute, String> {
     let route = resolve_route(registry, model, None, |kind| configured.contains(&kind)).map_err(
-        |Unconfigured(kind)| {
-            format!(
+        |error| match error {
+            Unconfigured::Provider(kind) => format!(
                 "no configured provider serves {model}; configure {} or pick another model",
                 kind.as_str()
-            )
+            ),
+            Unconfigured::NoSupportedRoute => {
+                format!("model '{model}' has no supported provider route")
+            }
         },
     )?;
     Ok(CompactorRoute {

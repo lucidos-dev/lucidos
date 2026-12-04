@@ -16,6 +16,7 @@ const MAX_ERROR_BODY_CHARS: usize = 500;
 pub(super) fn http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(Duration::from_secs(30))
             .user_agent(crate::llm::lucidos_user_agent())
             .redirect(reqwest::redirect::Policy::none())

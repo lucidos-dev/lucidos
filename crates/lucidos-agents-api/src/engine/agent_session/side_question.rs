@@ -3,12 +3,14 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::engine::event_bus::{BusEvent, EventBus};
+use crate::engine::model_call::CallDetail;
 use crate::engine::session_copy::SessionCopy;
 pub(crate) use crate::engine::session_copy::SideQuestionFailure;
 use crate::engine::side_question_policy::SIDE_QUESTION_TIMEOUT;
 use crate::engine::thread_events::{EventMeta, MessageOrigin, ThreadEvent};
 use crate::engine::types::ChatImage;
 use crate::engine::LucidosEngine;
+use crate::runtime::SessionCopyReply;
 
 pub(crate) const INTERRUPTED_BY_RESTART: &str = "Interrupted by a restart. Ask again.";
 
@@ -401,18 +403,15 @@ pub(crate) impl LucidosEngine {
             .ask_side_question(agent_id, args, question, images, deadline)
             .await
             .map_err(|e| SideQuestionFailure::Failed(e.to_string()))?;
-        crate::engine::AuxCapture::new(
+        finish_driver_side_question(
             &self.event_bus,
             thread_id,
-            crate::engine::ContextPurpose::SideQuestion,
-        )
-        .record_usage(
             &copy.model_of(&reply),
-            question.chars().count(),
-            reply.usage,
+            question,
+            agent_id,
+            reply,
         )
-        .await;
-        reply.answer.map_err(SideQuestionFailure::Failed)
+        .await
     }
 
     async fn session_copy(&self, thread_id: Uuid) -> Result<SessionCopy, SideQuestionFailure> {
@@ -517,6 +516,31 @@ pub(crate) impl LucidosEngine {
             sandbox,
         })
     }
+}
+
+async fn finish_driver_side_question(
+    bus: &EventBus,
+    thread_id: Uuid,
+    model: &str,
+    question: &str,
+    agent_id: &crate::core::coding_agent::AgentId,
+    reply: SessionCopyReply,
+) -> Result<String, SideQuestionFailure> {
+    let capture =
+        crate::engine::AuxCapture::new(bus, thread_id, crate::engine::ContextPurpose::SideQuestion);
+    reply
+        .record_cost(
+            &capture,
+            model,
+            question.chars().count(),
+            CallDetail {
+                telemetry_owned_by_cli: *agent_id
+                    == crate::core::coding_agent::CodingAgent::ClaudeCode.agent_id(),
+                ..CallDetail::default()
+            },
+        )
+        .await;
+    reply.answer.map_err(SideQuestionFailure::Failed)
 }
 
 #[cfg(feature = "test-support")]

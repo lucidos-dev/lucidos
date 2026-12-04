@@ -21,12 +21,17 @@ pub struct PeerConnection {
     upgrade_loopback: reqwest::Client,
 }
 
+fn upgrade_client(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, reqwest::Error> {
+    builder.http1_only().tcp_nodelay(true).build()
+}
+
 impl PeerConnection {
     pub fn new() -> Result<Self, String> {
         let unavailable =
             |e: reqwest::Error| format!("could not start the remote gateway client: {e}");
         let http = || {
             reqwest::Client::builder()
+                .use_rustls_tls()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(PEER_TIMEOUT)
@@ -36,8 +41,8 @@ impl PeerConnection {
         Ok(Self {
             http: http().build().map_err(unavailable)?,
             loopback: loopback().build().map_err(unavailable)?,
-            upgrade_http: http().http1_only().build().map_err(unavailable)?,
-            upgrade_loopback: loopback().http1_only().build().map_err(unavailable)?,
+            upgrade_http: upgrade_client(http()).map_err(unavailable)?,
+            upgrade_loopback: upgrade_client(loopback()).map_err(unavailable)?,
         })
     }
 
@@ -56,7 +61,7 @@ impl PeerConnection {
                 .add_root_certificate(root.clone())
         };
         connection.loopback = loopback().build().map_err(|e| e.to_string())?;
-        connection.upgrade_loopback = loopback().http1_only().build().map_err(|e| e.to_string())?;
+        connection.upgrade_loopback = upgrade_client(loopback()).map_err(|e| e.to_string())?;
         Ok(connection)
     }
 

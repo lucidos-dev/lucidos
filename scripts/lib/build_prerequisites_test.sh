@@ -120,25 +120,59 @@ printf 'Pages occupied by compressor: broken.\n' >> "$fixture/vm_stat"
 assert_macos_snapshot 1
 echo 'build_prerequisites_test: PASS (6 synthetic macOS snapshot cases)'
 
-# Adapter fixtures never call the host: vm_stat and every shared reader are
-# stubbed, including pressure confirmation (which normally sleeps/re-probes).
+# Use synthetic reads and drive the warn confirmation without sleeping.
 # shellcheck source=scripts/lib/host_memory_guard.sh
 source "$SCRIPT_DIR/host_memory_guard.sh"
+unset HOST_MEMORYSTATUS_LEVEL_OVERRIDE LUCIDOS_E2E_WARN_SAMPLES LUCIDOS_E2E_WARN_SECS
 vm_stat() { cat "$fixture/vm_stat"; }
-_host_mem_read_pressure_level() { printf '%s' "$test_pressure"; }
+sysctl() {
+    [ "$*" = '-n kern.memorystatus_level' ] && [ "$test_memorystatus" != missing ] || return 1
+    if [ -f "$fixture/warn-waits" ]; then
+        printf '%s' "${test_resampled_memorystatus:-$test_memorystatus}"
+    else
+        printf '%s' "$test_memorystatus"
+    fi
+}
+_host_mem_os() { printf 'Darwin'; }
+_host_mem_read_pressure_level() {
+    if [ -f "$fixture/warn-waits" ]; then
+        printf '%s' "$test_resampled_pressure"
+    else
+        printf '%s' "$test_pressure"
+    fi
+}
 _host_mem_read_swap_used_gb() { printf '%s' "$test_swap"; }
 _host_mem_read_physical_gb() { printf '%s' "$test_physical"; }
-_host_mem_critical_persists() { return 1; }
+_host_mem_critical_persists() { printf '1 8 5 normal'; return 1; }
+_host_mem_confirm_wait() { printf '%s\n' "$1" >> "$fixture/warn-waits"; }
 assert_macos_memory() {
     local expected=$1 rc=0
+    rm -f "$fixture/warn-waits"
     bp_macos_memory_check 8 > "$fixture/output" 2>&1 || rc=$?
     [ "$rc" -eq "$expected" ] || { cat "$fixture/output"; return 1; }
 }
 write_vm_snapshot 4096
-test_pressure=1 test_swap=0 test_physical=16
-assert_macos_memory 0 # low availability alone is not distress on macOS
-test_pressure=2
-assert_macos_memory 72 # corroborated shortage
+test_pressure=2 test_swap=0 test_physical=48 test_memorystatus=44 test_resampled_pressure=2
+assert_macos_memory 0
+grep -q '^Build memory: available=21.12 GiB, memorystatus=44%, vm_stat=4.00 GiB, floor=8 GiB, physical=48 GiB, compressor=0.00 GiB, pressure=2$' "$fixture/output"
+[ ! -f "$fixture/warn-waits" ]
+test_physical=16 test_memorystatus=25 test_resampled_pressure=1
+assert_macos_memory 0 # transient warn clears
+[ "$(cat "$fixture/warn-waits")" = 3 ]
+test_resampled_pressure=2
+assert_macos_memory 72 # sustained warn corroborates the shortage
+[ "$(wc -l < "$fixture/warn-waits")" -eq 3 ]
+test_resampled_pressure=4 test_resampled_memorystatus=1
+assert_macos_memory 72
+[ "$(cat "$fixture/warn-waits")" = 3 ]
+grep -q 'available 0.16 GB' "$fixture/output"
+unset test_resampled_memorystatus
+test_resampled_pressure=1
+HOST_AVAIL_GB_OVERRIDE=1 assert_macos_memory 0
+[ "$(cat "$fixture/warn-waits")" = 3 ]
+test_resampled_pressure=2
+HOST_AVAIL_GB_OVERRIDE=1 assert_macos_memory 72
+[ "$(wc -l < "$fixture/warn-waits")" -eq 3 ]
 test_pressure=1 test_swap=3
 assert_macos_memory 0 # stale swap does not corroborate low availability
 test_swap='' # missing instrumentation is a refusal, not GO
@@ -147,11 +181,18 @@ test_swap=0 test_pressure=broken
 assert_macos_memory 1
 test_pressure=1 test_physical=0
 assert_macos_memory 1
-echo 'build_prerequisites_test: PASS (6 synthetic macOS policy cases)'
+test_physical=16 test_memorystatus=0
+assert_macos_memory 0
+grep -q 'available=0.00 GiB, memorystatus=0%, vm_stat=4.00 GiB' "$fixture/output"
+for test_memorystatus in missing '' broken -1 101; do
+    assert_macos_memory 1
+    grep -q 'ERROR: cannot read macOS kern.memorystatus_level' "$fixture/output"
+done
+echo 'build_prerequisites_test: PASS (16 synthetic macOS policy and probe cases)'
 
 # Critical pressure without corroboration uses the shared confirmation policy.
 write_vm_snapshot 16384
-test_physical=48 test_pressure=4 test_swap=3
+test_physical=48 test_pressure=4 test_swap=3 test_memorystatus=44
 assert_macos_memory 0 # stale swap does not bypass confirmation
 _host_mem_critical_persists() { printf '8 8 40 critical'; return 0; }
 assert_macos_memory 72
@@ -168,6 +209,7 @@ echo 'build_prerequisites_test: PASS (4 synthetic macOS confirmation/failure cas
 # The strict adapter must judge the pressure it validated, even if a second
 # boundary read would be unreadable. Confirmation still probes independently.
 write_vm_snapshot 4096
+test_memorystatus=5
 vm_stat() { cat "$fixture/vm_stat"; }
 _host_mem_read_pressure_level() {
     if [ ! -f "$fixture/pressure-read" ]; then

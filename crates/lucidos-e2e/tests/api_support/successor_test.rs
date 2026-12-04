@@ -1170,7 +1170,7 @@ async fn control_records_a_pending_pick_while_a_turn_runs() {
         let thread_id = Uuid::new_v4();
         seed_cc_thread_summary(&pool, thread_id, status).await;
         sqlx::query(
-            "INSERT INTO events (id, event_type, payload, thread_id, aggregate_type, aggregate_id) \
+            "INSERT INTO events (id, event_type, payload, thread_id, aggregate, aggregate_id) \
              VALUES ($1, 'CodingAgentSettingsChanged', $2, $3, 'thread', $3::text)",
         )
         .bind(Uuid::new_v4())

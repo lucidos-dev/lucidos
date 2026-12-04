@@ -6,6 +6,7 @@ use crate::core::event_subscription::EventSubscription;
 use crate::engine::thread_events::permission::Action;
 use crate::engine::thread_events::CodingAgent;
 
+use super::billing_provider::RecordedProvider;
 use super::{
     AbortCause, ActorMode, AnswerKind, ApplyNowOutcome, CacheKeepAliveStatus, CancelCause,
     CaptureFormat, ChildCompletionStatus, CodingAgentExit, Dashboard, EventWaitCancelCause,
@@ -256,13 +257,10 @@ pub enum ThreadEvent {
         stable_prefix_fingerprint: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         served_model: Option<String>,
-        /// INVARIANT: The backend the router chose or the coding agent reported
-        /// (`claude-gateway`, `vertex`, ...). Coding-agent calls use `unknown`
-        /// when unresolved; `CodingAgentBillingObserved` preserves why.
-        /// Absent on older captures without provider attribution. Gateway
-        /// telemetry selects engine-owned producers as well as this field.
+        /// INVARIANT: The billing provider proved by the route or process. An unresolved
+        /// call records `unknown`. Historical captures can omit the field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider: Option<String>,
+        provider: Option<RecordedProvider>,
         /// INVARIANT: The caller ran in a CLI process that owns its telemetry. Engine
         /// exporters must leave this capture to that process. Defaults false
         /// for older captures; producer-based exclusions still apply.
@@ -299,7 +297,7 @@ pub enum ThreadEvent {
         )]
         purpose: crate::engine::thread_events::ContextPurpose,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider: Option<String>,
+        provider: Option<RecordedProvider>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_effort: Option<String>,
         duration_ms: u64,

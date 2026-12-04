@@ -120,6 +120,7 @@ impl OpenAiProvider {
         let chat_url = format!("{base}/chat/completions");
         let responses_url = format!("{base}/responses");
         let streaming_client = reqwest::Client::builder()
+            .use_rustls_tls()
             .pool_idle_timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {

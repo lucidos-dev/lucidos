@@ -44,6 +44,75 @@ async fn snapshot(thread_id: Uuid, params: &[(&str, String)]) -> Value {
 }
 
 #[tokio::test]
+async fn snapshot_normalizes_only_model_call_providers_without_rewriting_history() {
+    let pool = pool().await;
+    let thread_id = seed_thread(&pool, 0).await;
+    for event_type in ["ContextCaptured", "ModelCallFailed", "MessageReceived"] {
+        let providers = [
+            None,
+            Some(Value::from("legacy-provider")),
+            Some(Value::from("claude-gateway")),
+            Some(Value::Null),
+        ];
+        for (index, provider) in providers.into_iter().enumerate() {
+            let mut payload = serde_json::json!({"model": "test-model", "fixture": index});
+            if let Some(provider) = provider {
+                payload["provider"] = provider;
+            }
+            sqlx::query(
+                "INSERT INTO events (id, event_type, payload, aggregate_id, aggregate, thread_id) \
+                 VALUES ($1, $2, $3, $4::text, 'thread', $4)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(event_type)
+            .bind(payload)
+            .bind(thread_id)
+            .execute(&pool)
+            .await
+            .expect("seed a historical event");
+        }
+    }
+
+    let paged = [("limit", "50".into())];
+    let delta = [("after", "0".into())];
+    for (params, failed_count) in [(&[][..], 4), (paged.as_slice(), 0), (delta.as_slice(), 4)] {
+        let body = snapshot(thread_id, params).await;
+        let events = body["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 8 + failed_count);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row["event_type"] == "ModelCallFailed")
+                .count(),
+            failed_count
+        );
+        for row in events {
+            let payload = &row["payload"];
+            assert_eq!(payload["model"], "test-model");
+            let unrelated = row["event_type"] == "MessageReceived";
+            let provider = match payload["fixture"].as_u64().unwrap() {
+                1 if unrelated => Some(Value::from("legacy-provider")),
+                1 => Some(Value::from("unknown")),
+                2 => Some(Value::from("claude-gateway")),
+                3 if unrelated => Some(Value::Null),
+                0 | 3 => None,
+                other => panic!("unexpected fixture: {other}"),
+            };
+            assert_eq!(payload.get("provider"), provider.as_ref());
+        }
+    }
+
+    let stored_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE thread_id = $1 AND payload->>'provider' = 'legacy-provider'",
+    )
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_count, 3);
+}
+
+#[tokio::test]
 async fn a_short_thread_is_served_whole_with_nothing_older() {
     let pool = pool().await;
     let thread_id = seed_thread(&pool, 5).await;

@@ -167,9 +167,16 @@ pub trait CodingAgentDriver: Send + Sync {
         format!("Review ({})", self.display_name())
     }
 
-    /// True when isolated review sub-threads for this driver need an OpenAI API key.
-    fn needs_review_openai_api_key(&self) -> bool {
-        false
+    /// Static reason why review sub-threads are unavailable for this agent,
+    /// checked before installation probes.
+    fn review_unavailable_reason(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Model family for single-vendor drivers when the author's exact model is
+    /// unknown. Multi-provider drivers return `None`.
+    fn default_model_family(&self) -> Option<&'static str> {
+        None
     }
 
     fn binary_name(&self) -> &str;
@@ -615,6 +622,7 @@ pub struct StubAgentDriver {
     broad_grant_policy: Option<fn(&str) -> bool>,
     allowed_tools_renderer: Option<fn(Vec<String>) -> Option<String>>,
     uses_spawn_effort_in_force: bool,
+    review_unavailable_reason: Option<&'static str>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -639,7 +647,13 @@ impl StubAgentDriver {
             broad_grant_policy: None,
             allowed_tools_renderer: None,
             uses_spawn_effort_in_force: false,
+            review_unavailable_reason: None,
         }
+    }
+
+    pub fn with_review_unavailable_reason(mut self, reason: &'static str) -> Self {
+        self.review_unavailable_reason = Some(reason);
+        self
     }
 
     pub fn with_spawn_effort_in_force(mut self, yes: bool) -> Self {
@@ -723,6 +737,10 @@ impl CodingAgentDriver for StubAgentDriver {
 
     fn display_name(&self) -> &str {
         &self.display_name
+    }
+
+    fn review_unavailable_reason(&self) -> Option<&'static str> {
+        self.review_unavailable_reason
     }
 
     fn binary_name(&self) -> &str {

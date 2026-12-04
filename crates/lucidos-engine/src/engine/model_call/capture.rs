@@ -1,4 +1,5 @@
 use crate::engine::event_bus::{BusEvent, EventBus};
+use crate::engine::thread_events::billing_provider::RecordedProvider;
 use crate::engine::thread_events::{EventMeta, ThreadEvent};
 use crate::engine::{ApiUsage, ContextPurpose};
 use crate::llm::metered::{CallCost, CallFailed, CostSink, Reported};
@@ -14,7 +15,12 @@ pub(crate) fn model_call_failed(purpose: ContextPurpose, failed: &CallFailed<'_>
     ThreadEvent::ModelCallFailed {
         model: failed.model.to_string(),
         purpose,
-        provider: failed.provider.map(|kind| kind.as_str().to_string()),
+        provider: Some(
+            failed
+                .provider
+                .map(RecordedProvider::from)
+                .unwrap_or_default(),
+        ),
         reasoning_effort: failed.reasoning_effort.map(str::to_string),
         duration_ms: failed.duration_ms,
         attempts: failed.attempts,
@@ -157,11 +163,6 @@ impl AuxCapture {
         if let Err(e) = task.await {
             crate::log_legacy!("[AuxCapture] The capture task failed: {}", e);
         }
-    }
-
-    pub async fn record_usage(&self, model: &str, request_chars: usize, usage: Option<ApiUsage>) {
-        self.record_usage_detailed(model, request_chars, usage, CallDetail::default())
-            .await;
     }
 
     pub async fn record_usage_detailed(

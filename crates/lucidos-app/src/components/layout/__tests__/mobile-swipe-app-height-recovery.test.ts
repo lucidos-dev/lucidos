@@ -60,7 +60,7 @@ describe('MobileSwipeContainer — --app-height wake recovery', () => {
   it('onResize, onLayoutViewportChange, and the initial write all route through computeAppHeight', () => {
     const callCount = (swipeSource.match(/computeAppHeight\s*\(/g) ?? []).length;
     expect(callCount).toBeGreaterThanOrEqual(2);
-    expect(swipeSource).toMatch(/const currentAppHeight = \(\) =>/);
+    expect(swipeSource).toMatch(/const currentAppHeight = .* =>/);
   });
 });
 

@@ -103,16 +103,24 @@ async fn round_trip(client: &reqwest::Client) -> (Value, String, Value) {
         .await
         .expect("send hello");
     socket
+        .write_all(&ws_client_frame(WS_TEXT, br#"{"type":"ping"}"#))
+        .await
+        .expect("send wake probe");
+    socket
         .write_all(&ws_client_frame(WS_BINARY, b"echo term''inal-e2e\n"))
         .await
         .expect("send input");
 
     let mut output = String::new();
-    while !output.contains("terminal-e2e") {
+    let mut pong = false;
+    while !pong || !output.contains("terminal-e2e") {
         let (opcode, payload) = ws_read_server_frame(&mut socket).await;
         assert_ne!(opcode, WS_CLOSE, "the socket closed early: {output:?}");
         if opcode == WS_BINARY {
             output.push_str(&String::from_utf8_lossy(&payload));
+        } else if opcode == WS_TEXT {
+            let frame: Value = serde_json::from_slice(&payload).expect("a JSON frame");
+            pong |= frame == json!({"type": "pong"});
         }
     }
 

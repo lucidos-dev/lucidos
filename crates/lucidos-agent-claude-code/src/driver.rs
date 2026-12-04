@@ -98,6 +98,10 @@ impl CodingAgentDriver for ClaudeCodeDriver {
         &[".claude/", ".claude-state/"]
     }
 
+    fn default_model_family(&self) -> Option<&'static str> {
+        Some("anthropic")
+    }
+
     fn pref_specs(&self) -> Vec<&'static PrefSpec> {
         crate::prefs::ALL_SPECS.to_vec()
     }
@@ -371,7 +375,6 @@ impl CodingAgentDriver for ClaudeCodeDriver {
                 agent_run: lucidos_engine::runtime::agent_run_marker::AgentRun::unrecorded(),
                 sandbox,
                 read_only_review: false,
-                review_openai_api_key: None,
             };
             match crate::claude_code::probe_cc_models(args).await {
                 Ok(found) => {

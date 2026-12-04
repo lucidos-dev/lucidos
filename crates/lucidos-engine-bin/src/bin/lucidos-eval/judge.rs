@@ -170,7 +170,7 @@ pub struct Judge<'a> {
 
 impl<'a> Judge<'a> {
     pub async fn connect(config: &'a JudgeConfig) -> Fallible<Self> {
-        let pinned = provider_override(std::env::var(JUDGE_PROVIDER_VAR).ok().as_deref())?;
+        let pinned = pinned_provider()?;
         let registry = judge_registry(&config.model, pinned)?;
         let context = judge_context(&config.model, &registry);
         let ProviderBuildOutcome { llm: provider, .. } = ProviderAdapters::default()
@@ -207,20 +207,28 @@ impl<'a> Judge<'a> {
     }
 }
 
-pub(crate) fn provider_override(raw: Option<&str>) -> Fallible<Option<ProviderKind>> {
-    let name = raw.unwrap_or_default().trim();
-    if name.is_empty() {
+pub(crate) fn pinned_provider() -> Fallible<Option<ProviderKind>> {
+    match std::env::var(JUDGE_PROVIDER_VAR) {
+        Ok(name) => provider_override(Some(&name)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(format!("{JUDGE_PROVIDER_VAR}: {error}").into()),
+    }
+}
+
+fn provider_override(raw: Option<&str>) -> Fallible<Option<ProviderKind>> {
+    let Some(name) = raw.map(str::trim).filter(|name| !name.is_empty()) else {
         return Ok(None);
-    }
-    let kind = ProviderKind::parse(name);
-    if kind.as_str() != name || !provider_kinds().contains(&kind) {
-        return Err(format!(
-            "{JUDGE_PROVIDER_VAR} is `{name}`, which the judge cannot use. Use one of: {}.",
-            provider_list(&provider_kinds())
-        )
-        .into());
-    }
-    Ok(Some(kind))
+    };
+    ProviderKind::from_name(name)
+        .filter(|kind| provider_kinds().contains(kind))
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "{JUDGE_PROVIDER_VAR} is `{name}`, which the judge cannot use. Use one of: {}.",
+                provider_list(&provider_kinds())
+            )
+            .into()
+        })
 }
 
 fn judge_registry(model: &str, pinned: Option<ProviderKind>) -> Fallible<ModelRegistry> {
@@ -272,7 +280,9 @@ pub(crate) fn resolve_provider(
     pinned: Option<ProviderKind>,
     configured: &[ProviderKind],
 ) -> Fallible<ProviderKind> {
-    let routed = model_registry::provider_kind_for(registry, model);
+    let routed = model_registry::resolve_route(registry, model, None, |_| true)
+        .map_err(|_| format!("the judge model `{model}` has no supported provider route"))?
+        .provider;
     if configured.contains(&routed) {
         return Ok(routed);
     }
@@ -422,7 +432,9 @@ mod tests {
     }
 
     fn routes_to(registry: &ModelRegistry, model: &str) -> ProviderKind {
-        model_registry::provider_kind_for(registry, model)
+        model_registry::resolve_route(registry, model, None, |_| true)
+            .unwrap()
+            .provider
     }
 
     #[test]
@@ -430,8 +442,9 @@ mod tests {
         for kind in provider_kinds() {
             assert_eq!(provider_override(Some(kind.as_str())).unwrap(), Some(kind));
         }
-        assert_eq!(provider_override(None).unwrap(), None);
-        assert_eq!(provider_override(Some("   ")).unwrap(), None);
+        for unset in [None, Some(""), Some(" \t\n")] {
+            assert_eq!(provider_override(unset).unwrap(), None);
+        }
         for typo in ["Vertex", "gemini", "claude", "claude-gateway"] {
             let err = provider_override(Some(typo)).unwrap_err().to_string();
             assert!(err.contains(JUDGE_PROVIDER_VAR), "{err}");

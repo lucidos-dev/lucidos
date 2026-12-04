@@ -4,12 +4,6 @@ use crate::engine::thread_events::billing_provider::{
     BillingAttribution, BillingEvidenceSource, BillingProvider, UnresolvedBillingReason,
 };
 
-pub const CLAUDE_INITIALIZE_SOURCE: &str = "claude-initialize";
-
-pub fn claude_initialize_source() -> BillingEvidenceSource {
-    BillingEvidenceSource::new(CLAUDE_INITIALIZE_SOURCE)
-}
-
 /// INVARIANT: The complete status section is built inside the serving CLI, after
 /// wrapper and managed settings. Endpoint overrides appear as base URL
 /// rows. Missing/changed schemas fail closed; no URL is retained.
@@ -51,7 +45,7 @@ pub fn claude_endpoint_checked(
     {
         BillingAttribution::unresolved(
             UnresolvedBillingReason::UnknownEndpoint,
-            claude_initialize_source(),
+            BillingEvidenceSource::ClaudeInitialize,
         )
     } else {
         attribution
@@ -63,7 +57,7 @@ pub fn claude_endpoint_checked(
 /// override a key or subscription present in the same environment.
 pub fn claude_initialize(body: &Value) -> BillingAttribution {
     use BillingProvider as P;
-    let source = claude_initialize_source();
+    let source = BillingEvidenceSource::ClaudeInitialize;
     let account = &body["account"];
     let provider = match account["apiProvider"].as_str() {
         Some("gateway") => P::ClaudeGateway,

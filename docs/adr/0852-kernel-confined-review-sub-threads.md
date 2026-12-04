@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Date**: 2026-12-02
 - **Amends**: ADR 0844
+- **Amended by**: [0858](0858-codex-review-native-sign-in.md) for Codex review admission.
 
 ## Context
 

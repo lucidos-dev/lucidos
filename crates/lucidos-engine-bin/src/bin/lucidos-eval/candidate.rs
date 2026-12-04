@@ -5,7 +5,8 @@ use lucidos_engine::llm::provider_factory::{ProviderBuildOutcome, ProviderFactor
 use lucidos_engine::llm::LlmProvider;
 use lucidos_llm_providers::engine::provider_adapters::ProviderAdapters;
 
-use crate::judge::{judge_context, provider_override, resolve_provider, route_to};
+pub(crate) use crate::judge::pinned_provider;
+use crate::judge::{judge_context, resolve_provider, route_to};
 use crate::Fallible;
 
 pub(crate) struct Candidate<'a> {
@@ -27,14 +28,6 @@ pub(crate) fn candidate(spec: &str) -> Candidate<'_> {
             effort: None,
         },
     }
-}
-
-pub(crate) fn pinned_provider() -> Fallible<Option<ProviderKind>> {
-    provider_override(
-        std::env::var(crate::judge::JUDGE_PROVIDER_VAR)
-            .ok()
-            .as_deref(),
-    )
 }
 
 pub(crate) async fn provider_for(

@@ -113,10 +113,12 @@ impl VertexProvider {
         token_cache: TokenCache,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(WHOLE_CALL_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(30))
             .build()?;
         let streaming_client = reqwest::Client::builder()
+            .use_rustls_tls()
             .pool_idle_timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {

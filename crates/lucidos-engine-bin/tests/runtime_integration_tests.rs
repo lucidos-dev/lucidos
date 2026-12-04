@@ -275,10 +275,12 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       printf '%s\n' '{"id":1,"result":{}}' ;;
-    *'"method":"config/read"'*) printf '%s\n' '{"id":5,"result":{"config":{"mcp_servers":{}}}}' ;;
+    *'"method":"config/read"'*) printf '%s\n' '{"id":5,"result":{"config":{"mcp_servers":{},"chatgpt_base_url":"https://chatgpt.com/backend-api"}}}' ;;
+    *'"method":"account/read"'*) printf '%s\n' '{"id":8,"result":{"requiresOpenaiAuth":true,"account":{"type":"apiKey"}}}' ;;
+    *'"method":"modelProvider/list"'*) printf '%s\n' '{"id":9,"result":{"defaultProviderId":"openai","data":[{"id":"openai","baseUrl":null,"settings":{"type":"openai"}}]}}' ;;
     *'"id":7'*) printf '%s\n' '{"id":7,"result":{"data":[{"errors":[],"hooks":[]}]}}' ;;
     *'"method":"hooks/list"'*) printf '%s\n' '__GUARD_REPLY__' ;;
-    *'"method":"thread/fork"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"fork"},"model":"gpt-5.5"}}' ;;
+    *'"method":"thread/fork"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"fork"},"model":"gpt-5.5","modelProvider":"openai"}}' ;;
     *'"method":"turn/start"'*)
       printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn"}}}'
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"fork","item":{"type":"agentMessage","id":"answer","text":"An answer"}}}'
@@ -381,6 +383,7 @@ done
     .await
     .unwrap();
     assert_eq!(capture["purpose"], "side_question");
+    assert_eq!(capture["provider"], "openai");
     assert_eq!(capture["model"], "gpt-5.5");
     assert_eq!(capture["usage"]["input_tokens"], 100);
     drop(engine);

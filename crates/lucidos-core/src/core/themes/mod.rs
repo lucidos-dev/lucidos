@@ -989,6 +989,20 @@ fn resolve_theme_tokens(
             resolved.insert(token.name.clone(), derivation.value.clone());
         }
     }
+    if !resolved.contains_key("--header-fg") {
+        let header_bg = ["--header-bar-top", "--header-bar-bottom"]
+            .into_iter()
+            .find(|stop| explicit.contains_key(*stop))
+            .and_then(|stop| colour_in(&resolved, mode, stop));
+        if let Some(bg) = header_bg {
+            let bg = bg.over(Rgba::WHITE);
+            let default_ratio = colour_in(&resolved, mode, "--header-fg")
+                .map_or(0.0, |fg| contrast(fg.over(bg), bg));
+            if default_ratio < MIN_PAGE_TEXT_CONTRAST && contrast(Rgba::WHITE, bg) > default_ratio {
+                resolved.insert("--header-fg".to_string(), "#ffffff".to_string());
+            }
+        }
+    }
     if let Some(stack) = mono_stack {
         resolved.insert(FONT_MONO_TOKEN.to_string(), stack.to_string());
     }

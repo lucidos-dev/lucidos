@@ -2,6 +2,7 @@ pub mod anthropic_wire;
 pub mod api_usage;
 mod aux_provider;
 pub mod auxiliary_prompts;
+pub mod billing_provider;
 pub mod cache_lifetime;
 /// Temporary diagnostic, off unless `LUCIDOS_CACHE_PROBE` is set. Tracked in
 /// `docs/temporary-measures.md`.

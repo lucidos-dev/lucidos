@@ -138,7 +138,7 @@ PY
     fi
 }
 
-# Read a complete vm_stat snapshot as "available-GiB compressor-GiB".
+# Read a complete vm_stat snapshot as "reclaimable-GiB compressor-GiB".
 # Unlike the browser guard's permissive readers, hardening must distinguish
 # a valid zero from a missing counter. Page size is reported by the OS, not
 # inferred from the architecture (Intel and Apple Silicon differ).
@@ -168,8 +168,8 @@ bp_macos_vm_snapshot() { # <vm_stat-output-file>
                 print "ERROR: incomplete or malformed macOS vm_stat snapshot" > "/dev/stderr"
                 exit 1
             }
-            available = counters["free"] + counters["spec"] + counters["purge"] + counters["file"]
-            printf "%.2f %.2f\n", available * page / 1073741824, counters["compressor"] * page / 1073741824
+            reclaimable = counters["free"] + counters["spec"] + counters["purge"] + counters["file"]
+            printf "%.2f %.2f\n", reclaimable * page / 1073741824, counters["compressor"] * page / 1073741824
         }
     ' "$1"
 }
@@ -178,13 +178,17 @@ bp_macos_vm_snapshot() { # <vm_stat-output-file>
 # browser policy in one place; only hardening requires every probe to succeed.
 # The subshell pins the verified initial readings without leaking overrides.
 bp_macos_memory_check() (
-    local floor=$1 snapshot available compressor level swap physical reasons
+    local floor=$1 snapshot reclaimable compressor pct level swap physical available reasons
     snapshot="$(vm_stat 2>/dev/null)" || {
         echo 'ERROR: cannot read macOS vm_stat for build prerequisites' >&2
         return 1
     }
     snapshot="$(bp_macos_vm_snapshot /dev/stdin <<< "$snapshot")" || return 1
-    read -r available compressor <<< "$snapshot"
+    read -r reclaimable compressor <<< "$snapshot"
+    pct="$(_host_mem_read_memorystatus_level_pct)" || {
+        echo 'ERROR: cannot read macOS kern.memorystatus_level for build prerequisites' >&2
+        return 1
+    }
     level="$(_host_mem_read_pressure_level)"
     swap="$(_host_mem_read_swap_used_gb)"
     physical="$(_host_mem_read_physical_gb)"
@@ -197,13 +201,13 @@ bp_macos_memory_check() (
         echo 'ERROR: invalid build floor or unreadable macOS swap/physical memory' >&2
         return 1
     fi
-    export HOST_AVAIL_GB_OVERRIDE=$available
+    available="$(_host_mem_ram_share_gb "$physical" "$pct")"
+    unset HOST_AVAIL_GB_OVERRIDE
     export HOST_COMPRESSOR_GB_OVERRIDE=$compressor
     export HOST_SWAP_USED_GB_OVERRIDE=$swap
     export HOST_PHYSMEM_GB_OVERRIDE=$physical
-    # Pin only the initial pressure; shared confirmation still re-reads the host.
-    echo "Build memory: available=$available GiB, floor=$floor GiB, physical=$physical GiB, compressor=$compressor GiB, pressure=$level"
-    if reasons="$(host_memory_gate_verdict "$floor" "$level")"; then
+    echo "Build memory: available=$available GiB, memorystatus=$pct%, vm_stat=$reclaimable GiB, floor=$floor GiB, physical=$physical GiB, compressor=$compressor GiB, pressure=$level"
+    if reasons="$(host_memory_gate_verdict "$floor" "$level" "$available")"; then
         return 0
     fi
     printf 'ERROR: build refused on host memory: %s\n' "$reasons" >&2

@@ -15,22 +15,18 @@ Its `coding_agent` is `claude-code`, `codex` or `pi`. The `launch_id` scopes the
 - `{status: "unresolved", reason, source}`
 
 Sources are `claude-initialize`, `codex-account`, `pi-model-route` and `unavailable`.
+An unrecognized historical source reads as `unknown`.
 Reasons are `missing-evidence`, `unsupported-backend`, `unknown-auth-method`,
 `unknown-endpoint` and `conflicting-evidence`.
-The provider IDs are `claude-gateway`, `vertex`, `bedrock`, `foundry`, `anthropic`,
-`anthropic-subscription`, `openai`, `chatgpt-plan` and `github-copilot`.
 
-Every new coding-agent `ContextCaptured` sets its existing `provider` field to
-one of those IDs or `unknown`. There is no nested billing block.
-Old captures without `provider` remain unattributed; do not infer from model names.
-Producer, model and token counts retain their existing meanings. Pi records the
-configured provider its model route dispatches to.
-The engine reads Pi's token counts from the upstream provider's answer to each call. Nothing pi reports about its own usage is recorded.
+Every new coding-agent `ContextCaptured` records a provider ID or `unknown`.
+There is no nested billing block. Do not infer the provider from the model name.
+Pi records the provider and authentication used for the call.
+Its token counts come from the upstream reply, not Pi's transcript.
 
-`billing_mode` is `plan` for `anthropic-subscription`, `chatgpt-plan` and `github-copilot`,
-`token-metered` for other known providers except `claude-gateway`, and `unknown`
-for the gateway or unresolved evidence. Plan costs are list-price equivalents,
-not extra charges. Gateway identity alone does not prove a billing contract.
+`billing_mode` is `plan` for `anthropic-subscription`, `chatgpt-plan` and `github-copilot`.
+It is `token-metered` for known metered providers and `unknown` where the billing terms are not verified.
+Plan costs are list-price equivalents, not extra charges.
 
 Claude queries initialize and status on the serving process, including its wrapper,
 cwd, environment and account pin. Non-gateway attribution needs complete endpoint
@@ -38,6 +34,7 @@ status. Codex app-server refreshes account, config and provider reports before
 each turn, with a bounded wait. Typed `modelProvider/list` builtin OpenAI settings
 resolve default routing when `config/read` agrees. Legacy servers need explicit
 builtin endpoint fields; missing config alone never proves default routing.
+A Codex side question reads evidence from its own app-server fork, not from the main session.
 Codex exec exposes no proven auth report and stays unresolved.
 
 Codex app-server also reports restored usage while resuming a thread.
@@ -105,7 +102,7 @@ A *side question* is asked from side-question mode. The question-mark toggle in 
 
 - **Claude Code** asks a copy of the session: the session's own command resumed with `--no-session-persistence`, under a settings file whose PreToolUse hook refuses every tool. It keeps the session's tools and appended system prompt, so the prompt cache holds, and it writes nothing to the transcript. Its cost is recorded as `ContextCaptured` with purpose `side_question`. Claude Code's own `side_question` control request is not used, since it carries text only (ADR 0324).
 - **Codex** asks an ephemeral app-server fork of its saved session with a synchronous catch-all PreToolUse denial. Shell, hosted search, image generation, browser, computer, connector, plugin and MCP tool sources are disabled. Before asking, `hooks/list` must verify the exact enabled guard as trusted or managed, without load errors. Approvals are declined and attempts interrupted; declined commands and patches permit retry, while completed or failed tools fail the ask. It never appends to the main session; usage records as `ContextCaptured` with purpose `side_question`, including failures after usage arrives. A CLI without verifiable protection shows update instructions (ADR 0684).
-- **Pi** asks a copy of its session: pi forks the session file into a profile and a session folder of the copy's own. The copy is offered no tool, and Lucidos refuses any call it makes. Lucidos deletes both folders when the question ends, so nothing reaches the main session. Its usage is the sum of what the engine read from Vertex's answers, recorded as `ContextCaptured` with purpose `side_question`, also when the ask fails.
+- **Pi** asks a copy of its session: pi forks the session file into a profile and a session folder of the copy's own. The copy is offered no tool, and Lucidos refuses any call it makes. Lucidos deletes both folders when the question ends, so nothing reaches the main session. The route records a `ContextCaptured` under `side_question` as each model call finishes, even if the answer later fails. Each capture keeps that call's model, provider, usage and duration. The copy waits for admitted captures to persist before settling and records no aggregate.
 - **Lucidos Agent** makes one model call with a turn's system prompt, tools and history. A tool call is refused, never run. Its cost is recorded as `ContextCaptured` with purpose `side_question`.
 
 The endpoints:

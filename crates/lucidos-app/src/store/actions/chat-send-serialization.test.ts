@@ -64,6 +64,7 @@ vi.mock('./devices', () => ({
 vi.mock('../../utils/platform', () => ({
   isTauri: vi.fn(() => false),
   isIOS: () => false,
+  isIOSPwa: () => false,
 }));
 
 vi.mock('../../utils/tauri', () => ({

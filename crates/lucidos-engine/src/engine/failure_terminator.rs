@@ -72,8 +72,9 @@ async fn ensure_agent_failure_terminator_emitted(
             thread_id,
             event: crate::engine::thread_events::ThreadEvent::ResponseFailed {
                 error: error.to_string(),
-                spend_cap: crate::llm::spend_cap::SpendCapNotice::from_agent_text(
-                    "Provider", error,
+                spend_cap: crate::llm::spend_cap::SpendCapNotice::from_text(
+                    crate::llm::spend_cap::SpendCapFallback::Provider,
+                    error,
                 ),
                 agent_exit,
                 provider_error: None,

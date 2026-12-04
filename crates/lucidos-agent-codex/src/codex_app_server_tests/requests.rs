@@ -13,8 +13,6 @@ fn test_config() -> CodexConfig {
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-        read_only_review: false,
-        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env: vec![
@@ -52,28 +50,10 @@ fn standing_deny_hook_is_configured_and_verified_with_agent_sandbox_off() {
         "command": super::super::codex::COMMAND_DENY_HOOK, "matcher": "Bash",
         "async": false, "enabled": true, "trustStatus": "trusted"
     }]}]});
-    assert!(command_deny_hook_is_active(&result, false));
-    assert!(
-        !command_deny_hook_is_active(&result, true),
-        "Bash-only does not cover writes"
-    );
-    result["data"][0]["hooks"][0]["matcher"] = "*".into();
-    assert!(command_deny_hook_is_active(&result, true));
+    assert!(command_deny_hook_is_active(&result));
     result["data"][0]["hooks"][0]["trustStatus"] = "untrusted".into();
-    assert!(!command_deny_hook_is_active(&result, true));
-    assert!(!command_deny_hook_is_active(&serde_json::json!({}), false));
-}
-
-#[test]
-fn codex_review_has_no_approval_or_question_tool() {
-    let mut config = test_config();
-    config.read_only_review = true;
-    let (_, params) = build_thread_request(&config, None);
-    assert_eq!(params["sandbox"], "read-only");
-    assert_eq!(params["approvalPolicy"], "never");
-    assert_eq!(params["config"]["hooks"]["PreToolUse"][0]["matcher"], "*");
-    assert_eq!(params["config"]["mcp_servers"], serde_json::json!({}));
-    assert_eq!(params["config"]["features"]["multi_agent_v2"], false);
+    assert!(!command_deny_hook_is_active(&result));
+    assert!(!command_deny_hook_is_active(&serde_json::json!({})));
 }
 
 #[test]
@@ -197,16 +177,6 @@ fn model_default_sentinel_is_omitted() {
 }
 
 #[test]
-fn turn_start_requests_the_shared_verdict_schema_only_for_reviews() {
-    let schema: serde_json::Value =
-        serde_json::from_str(crate::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON).unwrap();
-    let review = build_turn_start_params("t-1", "review", &[], None, None, true);
-    assert_eq!(review["outputSchema"], schema);
-    let normal = build_turn_start_params("t-1", "go", &[], None, None, false);
-    assert!(normal.get("outputSchema").is_none());
-}
-
-#[test]
 fn turn_start_params_carry_text_images_model_effort() {
     let params = build_turn_start_params(
         "t-1",
@@ -214,7 +184,6 @@ fn turn_start_params_carry_text_images_model_effort() {
         &[PathBuf::from("/tmp/a.png")],
         Some("gpt-5.5"),
         Some("xhigh"),
-        false,
     );
     assert_eq!(params["threadId"], "t-1");
     assert_eq!(params["input"][0]["type"], "text");
@@ -233,7 +202,6 @@ fn turn_start_params_omit_empty_text_and_default_model() {
         &[PathBuf::from("/tmp/a.png")],
         Some("default"),
         None,
-        false,
     );
     assert_eq!(params["input"].as_array().unwrap().len(), 1);
     assert_eq!(params["input"][0]["type"], "localImage");
@@ -243,23 +211,22 @@ fn turn_start_params_omit_empty_text_and_default_model() {
 
 #[test]
 fn turn_start_params_scope_max_effort_to_gpt_5_6() {
-    let params =
-        build_turn_start_params("t-1", "go", &[], Some("gpt-5.6-luna"), Some("max"), false);
+    let params = build_turn_start_params("t-1", "go", &[], Some("gpt-5.6-luna"), Some("max"));
     assert_eq!(params["effort"], "max", "GPT-5.6 models support Max");
 
-    let params = build_turn_start_params("t-1", "go", &[], Some("gpt-5.5"), Some("max"), false);
+    let params = build_turn_start_params("t-1", "go", &[], Some("gpt-5.5"), Some("max"));
     assert!(
         params.get("effort").is_none(),
         "Max must be omitted for pre-5.6 models"
     );
 
-    let params = build_turn_start_params("t-1", "go", &[], None, Some("max"), false);
+    let params = build_turn_start_params("t-1", "go", &[], None, Some("max"));
     assert!(
         params.get("effort").is_none(),
         "Max must be omitted when the default model is unknown"
     );
 
-    let params = build_turn_start_params("t-1", "go", &[], None, Some("xhigh"), false);
+    let params = build_turn_start_params("t-1", "go", &[], None, Some("xhigh"));
     assert_eq!(params["effort"], "xhigh", "vocab values still pass through");
 }
 

@@ -1256,10 +1256,18 @@ html[data-font-bold="none"] .markdown-content :is(strong, b) {
     z-index: calc(var(--z-popover) + 1);
 }
 
+.dropdown-menu:has(> .control-list) {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
 
 .control-list {
     display: flex;
     flex-direction: column;
+    flex: 1;
+    min-height: 0;
     padding: 0.25rem;
 }
 
@@ -1273,11 +1281,19 @@ html[data-font-bold="none"] .markdown-content :is(strong, b) {
 }
 
 .control-filter-bar {
+    flex: none;
     position: sticky;
     top: 0;
     z-index: 1;
     padding: 0.25rem;
     background: var(--surface-bg);
+}
+
+.control-list-items {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 .control-empty {

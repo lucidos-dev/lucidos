@@ -43,6 +43,7 @@ async fn each_chat_attempt_records_one_row() {
     assert_eq!(rows.len(), 2, "one row per attempt");
     for row in &rows {
         assert_eq!(row["model"], "title-model");
+        assert_eq!(row["provider"], "unknown");
         assert_eq!(row["reasoning_effort"], "low");
         assert!(row["duration_ms"].is_u64(), "{row}");
         assert!(row["usage"]["input_tokens"].is_u64(), "{row}");
@@ -57,10 +58,10 @@ async fn a_call_with_no_thread_records_on_the_home_thread() {
     let capture = AuxCapture::for_thread_or_home(&bus, None, ContextPurpose::Memory);
 
     capture
-        .record_usage("gemini-3-flash-preview", 120, None)
+        .record_usage_detailed("gemini-3-flash-preview", 120, None, CallDetail::default())
         .await;
     capture
-        .record_usage("gemini-3-flash-preview", 80, None)
+        .record_usage_detailed("gemini-3-flash-preview", 80, None, CallDetail::default())
         .await;
 
     let homes = marked_home(&pool).await;
@@ -85,10 +86,10 @@ async fn a_call_records_on_its_own_thread_and_reuses_home() {
     let thread = Uuid::new_v4();
 
     AuxCapture::for_thread_or_home(&bus, None, ContextPurpose::Title)
-        .record_usage("gpt-5.4", 10, None)
+        .record_usage_detailed("gpt-5.4", 10, None, CallDetail::default())
         .await;
     AuxCapture::new(&bus, thread, ContextPurpose::Title)
-        .record_usage("gpt-5.4", 10, None)
+        .record_usage_detailed("gpt-5.4", 10, None, CallDetail::default())
         .await;
 
     assert_eq!(marked_home(&pool).await, vec![home]);
@@ -104,12 +105,12 @@ async fn a_capture_stated_as_a_trigger_fire_stamps_its_row() {
 
     AuxCapture::for_thread_or_home(&bus, None, ContextPurpose::Proxy)
         .for_trigger_fire(Some("trg-hourly".into()))
-        .record_usage("gpt-5.4", 10, None)
+        .record_usage_detailed("gpt-5.4", 10, None, CallDetail::default())
         .await;
     crate::scheduler::user_tasks::ACTIVE_TRIGGER_ID
         .scope("trg-ambient".into(), async {
             AuxCapture::for_thread_or_home(&bus, None, ContextPurpose::Proxy)
-                .record_usage("gpt-5.4", 10, None)
+                .record_usage_detailed("gpt-5.4", 10, None, CallDetail::default())
                 .await;
         })
         .await;
@@ -863,10 +864,7 @@ async fn a_web_search_fallback_keeps_only_its_own_billing_evidence() {
         assert_eq!(text, "found it");
         let rows = aux_captures(&pool, thread, "web_search").await;
         assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0]["provider"],
-            serde_json::json!(provider.map(|p| p.id()))
-        );
+        assert_eq!(rows[0]["provider"], provider.map_or("unknown", |p| p.id()));
         assert!(rows[0]["request_id"].is_null());
         assert_eq!(rows[0]["usage"]["input_tokens"], 70);
         assert_eq!(rows[0]["model"], "search-model");
@@ -874,7 +872,10 @@ async fn a_web_search_fallback_keeps_only_its_own_billing_evidence() {
     teardown_test_db(&db).await;
 }
 
-struct Routed;
+struct Routed {
+    route: crate::llm::ProviderKind,
+    authenticated_as: Option<crate::llm::billing_provider::BillingProvider>,
+}
 
 #[async_trait::async_trait]
 impl crate::llm::judgment::JudgmentProvider for Routed {
@@ -884,8 +885,12 @@ impl crate::llm::judgment::JudgmentProvider for Routed {
         _questions: Vec<(String, crate::llm::judgment::Question)>,
         _call: crate::llm::metered::CallToken,
     ) -> Result<crate::llm::judgment::Judgment, BoxError> {
-        crate::llm::call_trace::routed_to(crate::llm::ProviderKind::ClaudeGateway);
+        crate::llm::call_trace::routed_to(self.route);
+        if let Some(provider) = self.authenticated_as {
+            crate::llm::call_trace::billed_to(provider);
+        }
         Ok(crate::llm::judgment::Judgment {
+            provider: self.authenticated_as.map(|_| self.route.into()),
             model: Some("gemini-3.5-flash".to_string()),
             served_model: Some("gemini-3.6-flash".to_string()),
             ..Default::default()
@@ -897,18 +902,32 @@ impl crate::llm::judgment::JudgmentProvider for Routed {
 async fn a_judgment_records_its_time_backend_and_served_model() {
     let (pool, db) = setup_test_db().await;
     let (bus, _rx) = EventBus::new(pool.clone());
-    let thread = Uuid::new_v4();
+    for (route, authenticated_as) in [
+        (crate::llm::ProviderKind::ClaudeGateway, None),
+        (
+            crate::llm::ProviderKind::Anthropic,
+            Some(crate::llm::billing_provider::BillingProvider::AnthropicSubscription),
+        ),
+    ] {
+        let thread = Uuid::new_v4();
+        let judge = Routed {
+            route,
+            authenticated_as,
+        };
+        AuxCapture::new(&bus, thread, ContextPurpose::CommandJudge)
+            .judge(&judge, serde_json::json!({}), vec![])
+            .await
+            .expect("the judge answers");
 
-    AuxCapture::new(&bus, thread, ContextPurpose::CommandJudge)
-        .judge(&Routed, serde_json::json!({}), vec![])
-        .await
-        .expect("the judge answers");
-
-    let rows = aux_captures(&pool, thread, "command_judge").await;
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0]["duration_ms"].is_u64(), "row: {}", rows[0]);
-    assert_eq!(rows[0]["provider"], "claude-gateway");
-    assert_eq!(rows[0]["served_model"], "gemini-3.6-flash");
+        let rows = aux_captures(&pool, thread, "command_judge").await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["duration_ms"].is_u64(), "row: {}", rows[0]);
+        assert_eq!(
+            rows[0]["provider"],
+            authenticated_as.unwrap_or_else(|| route.into()).id()
+        );
+        assert_eq!(rows[0]["served_model"], "gemini-3.6-flash");
+    }
     teardown_test_db(&db).await;
 }
 

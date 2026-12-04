@@ -34,6 +34,7 @@ pub struct ArchiveJobSlot(Arc<SlotState>);
 struct SlotState {
     holder: AtomicU8,
     released: tokio::sync::Notify,
+    job: std::sync::Mutex<Option<uuid::Uuid>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,16 @@ impl ArchiveJobSlot {
         }
     }
 
+    /// INVARIANT: A job is finished for a client only once its session released the slot.
+    /// The record turns terminal earlier, while the session still prunes and holds both locks.
+    pub fn observed(&self, mut job: jobs::Job) -> jobs::Job {
+        let bound = *self.0.job.lock().unwrap_or_else(|e| e.into_inner());
+        if bound == Some(job.id) {
+            job.state = jobs::State::Running;
+        }
+        job
+    }
+
     pub fn is_busy(&self) -> bool {
         self.0.holder.load(Ordering::SeqCst) != 0
     }
@@ -90,8 +101,15 @@ pub enum Busy {
 
 pub struct ArchiveJobGuard(Arc<SlotState>);
 
+impl ArchiveJobGuard {
+    pub fn bind_job(&self, id: uuid::Uuid) {
+        *self.0.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+    }
+}
+
 impl Drop for ArchiveJobGuard {
     fn drop(&mut self) {
+        *self.0.job.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.0.holder.store(0, Ordering::SeqCst);
         self.0.released.notify_waiters();
     }

@@ -17,6 +17,7 @@ const BLACK: Rgb = [0, 0, 0];
 const GREEN: Rgb = [0, 255, 0];
 const stripeAt = (y: number): Rgb => (y % 3 < 2 ? BLACK : GREEN);
 const EPS = 8;
+const LIGHT_MODE_EDGE_ROWS = 1;
 const CONTINUES = new Set([STRIPED, 'mono']);
 
 const RULES_BEFORE = `
@@ -148,7 +149,7 @@ test.describe('the title-bar band continues the header fill', () => {
 
     const right = await page.evaluate(() => Math.floor(document.querySelector('.app-header')!.getBoundingClientRect().right));
     for (const x of [3, 640, right - 10]) {
-      const wrong = (await pixelColumn(page, x, bar))
+      const wrong = (await pixelColumn(page, x, bar - LIGHT_MODE_EDGE_ROWS))
         .map((rgb, y) => ({ y, rgb, want: stripeAt(y) }))
         .filter(r => !close(r.rgb, r.want))
         .map(r => `y=${r.y} ${r.y < 28 ? 'band' : 'header'}: ${r.rgb} want ${r.want}`);

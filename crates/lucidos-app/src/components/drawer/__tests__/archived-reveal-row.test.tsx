@@ -146,6 +146,25 @@ describe('the archived-reveal toggle', () => {
     expect(controls?.querySelector('.archived-reveal-toggle')).not.toBeNull();
   });
 
+  it('uses visibleChildrenCount over totalChildrenCount minus hiddenArchivedCount when provided', () => {
+    threadMap.value = new Map([[THREAD_ID, makeThread(11)]]);
+    render(
+      <ThreadRow
+        threadId={THREAD_ID}
+        status="running"
+        enableFamilyToggle
+        visibleChildrenCount={1}
+        hiddenArchivedCount={9}
+        isArchivedRevealed={false}
+      />,
+      host,
+    );
+
+    const controls = host.querySelector('.thread-row-family-line');
+    expect(controls?.querySelector('.family-disclosure')?.textContent).toContain('Hide 1 sub-thread');
+    expect(controls?.querySelector('.archived-reveal-label')?.textContent).toBe('9 archived');
+  });
+
   it('is absent from a non-collapsible context even with hidden archived children', () => {
     threadMap.value = new Map([[THREAD_ID, makeThread(2)]]);
     render(<ThreadRow threadId={THREAD_ID} status="idle" hiddenArchivedCount={2} isArchivedRevealed={false} />, host);

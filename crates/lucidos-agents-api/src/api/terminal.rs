@@ -177,30 +177,35 @@ async fn open(
         return Err(disabled());
     }
     let device_id = device_caller(&state, &headers).await?;
-    let user_env =
-        crate::core::EnvironmentVariableStore::spawn_pairs(&state.pool, "Terminal").await;
-    let folder = terminal_folder::resolve(&state.engine, thread_id, &user_env)
-        .await
-        .map_err(folder_refusal)?;
-    let workspace = state.engine.workspace_path();
-    let spec = OpenSpec {
-        thread_id,
-        env: environment::for_thread(workspace, thread_id, &user_env, &folder.profile),
-        cwd: folder.cwd,
-        size: Size::clamped(request.cols, request.rows),
-        actor: Some(MessageOrigin::Device {
-            device_id: device_id.clone(),
-        }),
+    let terminal = match state.engine.terminals.get(thread_id).await {
+        Some(existing) => existing,
+        None => {
+            let user_env =
+                crate::core::EnvironmentVariableStore::spawn_pairs(&state.pool, "Terminal").await;
+            let folder = terminal_folder::resolve(&state.engine, thread_id, &user_env)
+                .await
+                .map_err(folder_refusal)?;
+            let workspace = state.engine.workspace_path();
+            let spec = OpenSpec {
+                thread_id,
+                env: environment::for_thread(workspace, thread_id, &user_env, &folder.profile),
+                cwd: folder.cwd,
+                size: Size::clamped(request.cols, request.rows),
+                actor: Some(MessageOrigin::Device {
+                    device_id: device_id.clone(),
+                }),
+            };
+            let pool = state.pool.clone();
+            state
+                .engine
+                .terminals
+                .open(&state.engine.event_bus, workspace, spec, || {
+                    lifecycle::switch_is_on(&pool)
+                })
+                .await
+                .map_err(open_refusal)?
+        }
     };
-    let pool = state.pool.clone();
-    let terminal = state
-        .engine
-        .terminals
-        .open(&state.engine.event_bus, workspace, spec, || {
-            lifecycle::switch_is_on(&pool)
-        })
-        .await
-        .map_err(open_refusal)?;
     let ticket = mint_ticket(&state, &device_id, &terminal).await?;
     Ok(Json(OpenedTerminal {
         terminal: TerminalView::of(&terminal),

@@ -150,6 +150,7 @@ impl DropboxBackupProvider {
             // default would kill every large restore. The upload calls set
             // their own per-request timeouts instead.
             client: reqwest::Client::builder()
+                .use_rustls_tls()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .build()
                 .expect("a reqwest client with a connect timeout is constructible"),

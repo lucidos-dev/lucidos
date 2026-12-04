@@ -2,7 +2,7 @@ import { Fragment, type VNode } from 'preact';
 import { useRef, useEffect, useLayoutEffect, useState, useMemo } from 'preact/hooks';
 import { Overlay } from '../shared/Overlay';
 import { Disclosure } from '../shared/Disclosure';
-import { signal, untracked, useSignalEffect } from '@preact/signals';
+import { effect, signal, untracked, useComputed, useSignalEffect } from '@preact/signals';
 import { pendingChatMessage, showToast, openImagePopupFromGroup, focusedThreadId, threadMap, panelUrl, panelTitle, cancelingThreadIds, answeringThreadIds, clearThreadAnswering, effectiveThreadStatus, currentApp, wipPreviewThreadId, promptSendCollapsing, composeViewActive, scaledDurationMs } from '../../store/store';
 import { resolveCodingAgent } from '../../store/composeSelections';
 import { chatTurnSelection } from '../../store/threadModelSelections';
@@ -260,39 +260,93 @@ export function PromptInput() {
   });
 
   const tid = focusedThreadId.value;
-  const composeText = getDraft(tid).text;
-  const hasText = composeText.length > 0;
+  const hasTextSignal = useComputed(() => getDraft(focusedThreadId.value).text.length > 0);
+  const hasTrimmedTextSignal = useComputed(() => getDraft(focusedThreadId.value).text.trim().length > 0);
+  const toggleModeSignal = useComputed(() => {
+    const id = focusedThreadId.value;
+    const thread = id ? threadMap.value.get(id) : undefined;
+    return effectiveSendMode(thread);
+  });
+  const promptCodingAgentSignal = useComputed(() => {
+    const id = focusedThreadId.value;
+    const thread = id ? threadMap.value.get(id) : undefined;
+    return effectiveCodingAgentBackend(thread, resolveCodingAgent(id));
+  });
+  const hasText = hasTextSignal.value;
+  const hasTrimmedText = hasTrimmedTextSignal.value;
+  const toggleMode = toggleModeSignal.value;
+  const promptCodingAgent = promptCodingAgentSignal.value;
 
   const prevTidRef = useRef<string | null | undefined>(undefined);
   const wasComposeViewRef = useRef(false);
-  const caretRequest = promptCaretRequest.value;
-  const lastCaretSeqRef = useRef(caretRequest.seq);
+  const lastCaretSeqRef = useRef(promptCaretRequest.peek().seq);
+  const syncComposerRef = useRef<() => void>(() => {});
+  // INVARIANT: a thread switch syncs in the commit's layout phase, never a microtask.
+  // The ThreadPane prompt FLIP measures right after this component's layout effects.
   useLayoutEffect(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    const sameThread = prevTidRef.current === tid;
-    const isComposeView = composeViewActive.value;
-    const caretRequested = caretRequest.seq !== lastCaretSeqRef.current;
-    lastCaretSeqRef.current = caretRequest.seq;
-    const changed = syncTextareaValue(el, composeText, sameThread && !caretRequested);
-    if (caretRequested) placeTextareaCaret(el, caretRequest.side);
-    if (changed) {
-      const animateSwitch = !sameThread && wasComposeViewRef.current && isComposeView
-        && !isMobile() && !isReducedMotion();
-      const fromHeight = animateSwitch ? el.style.height : '';
-      autoResize();
-      if (animateSwitch && fromHeight) {
-        animateTextareaHeightFrom(el, fromHeight);
-      } else {
-        requestAnimationFrame(() => requestAnimationFrame(() => autoResize()));
+    let disposed = false;
+    let syncQueued = false;
+    let initialized = false;
+
+    const runSync = () => {
+      if (disposed) return;
+      const el = inputRef.current;
+      if (!el) return;
+      const currentTid = focusedThreadId.peek();
+      const composeText = getDraft(currentTid).text;
+      const caretRequest = promptCaretRequest.peek();
+      const sameThread = prevTidRef.current === currentTid;
+      const isComposeView = composeViewActive.peek();
+      const caretRequested = caretRequest.seq !== lastCaretSeqRef.current;
+      lastCaretSeqRef.current = caretRequest.seq;
+      const changed = syncTextareaValue(el, composeText, sameThread && !caretRequested);
+      if (caretRequested) placeTextareaCaret(el, caretRequest.side);
+      if (changed) {
+        const animateSwitch = !sameThread && wasComposeViewRef.current && isComposeView
+          && !isMobile() && !isReducedMotion();
+        const fromHeight = animateSwitch ? el.style.height : '';
+        autoResize();
+        if (animateSwitch && fromHeight) {
+          animateTextareaHeightFrom(el, fromHeight);
+        } else {
+          requestAnimationFrame(() => requestAnimationFrame(() => autoResize()));
+        }
       }
-    }
-    if (!sameThread && !isMobile()) {
-      requestAnimationFrame(() => focusIntoPane(threadEntryFocusTarget(el)));
-    }
-    prevTidRef.current = tid;
-    wasComposeViewRef.current = isComposeView;
-  }, [tid, composeText, caretRequest]);
+      if (!sameThread && !isMobile()) {
+        requestAnimationFrame(() => focusIntoPane(threadEntryFocusTarget(el)));
+      }
+      prevTidRef.current = currentTid;
+      wasComposeViewRef.current = isComposeView;
+    };
+
+    const dispose = effect(() => {
+      const currentTid = focusedThreadId.value;
+      void getDraft(currentTid).text;
+      void promptCaretRequest.value;
+      if (!initialized) {
+        initialized = true;
+        runSync();
+        return;
+      }
+      if (currentTid !== prevTidRef.current) return;
+      if (syncQueued) return;
+      syncQueued = true;
+      queueMicrotask(() => {
+        syncQueued = false;
+        if (focusedThreadId.peek() !== prevTidRef.current) return;
+        runSync();
+      });
+    });
+
+    syncComposerRef.current = runSync;
+    return () => {
+      disposed = true;
+      dispose();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    syncComposerRef.current();
+  }, [tid]);
 
   useFontMetricsResize(() => {
     const el = inputRef.current;
@@ -306,14 +360,9 @@ export function PromptInput() {
   }, []);
 
   const [mention, setMention] = useState<{ query: string; start: number } | null>(null);
-  const mentionThreadId = focusedThreadId.value;
-  const mentionBackend = effectiveCodingAgentBackend(
-    mentionThreadId ? threadMap.value.get(mentionThreadId) : undefined,
-    resolveCodingAgent(mentionThreadId),
-  );
-  const mentionAgent = mentionBackend === null
+  const mentionAgent = promptCodingAgent === null
     ? LUCIDOS_AGENT_LABEL
-    : mentionBackend ? CODING_AGENT_NAME[mentionBackend] : CODING_AGENT_LABEL;
+    : promptCodingAgent ? CODING_AGENT_NAME[promptCodingAgent] : CODING_AGENT_LABEL;
   const mentionOffer = mention && mentionsEnabled.value
     ? mentionCandidates(mention.query, mentionableUsers.value, mentionAgent)
     : [];
@@ -626,10 +675,6 @@ export function PromptInput() {
   }
 
   const focusedThread = focusedThreadId.value ? threadMap.value.get(focusedThreadId.value) : undefined;
-  const promptCodingAgent = effectiveCodingAgentBackend(
-    focusedThread,
-    resolveCodingAgent(focusedThreadId.value),
-  );
 
   const showToggles = !focusedThreadId.value || focusedThread?.meta.state === 'composing';
   const [fading, setFading] = useState(false);
@@ -658,7 +703,7 @@ export function PromptInput() {
   const uploadNotice = focusedTid
     ? uploadSendNotice(queuedUploadSends.value.get(focusedTid), uploadBlockedSends.value.has(focusedTid), pending)
     : null;
-  const hasContent = composeHasContent(composeText, images.length, uploadsBlocking);
+  const hasContent = composeHasContent(hasTrimmedText ? 'x' : '', images.length, uploadsBlocking);
   void multiSelectedByToolUse.value;
   const pendingPicks = pendingAnswers.map.value;
   const focusedStatus = focusedThread ? effectiveThreadStatus(focusedThread) : 'idle';
@@ -681,7 +726,6 @@ export function PromptInput() {
   const multiSelectedIds = pendingMultiQ ? getMultiSelectedIds(pendingMultiQ.toolUseId) : [];
   const hasPendingMultiQ = pendingMultiQ !== null && !sideQuestionMode;
   const morphHasContent = hasContent && !hasPendingMultiQ && !uploadSendQueued;
-  const toggleMode = effectiveSendMode(focusedThread);
   const willUseCodingAgent = toggleMode === 'claude_code';
   const hasUrlContext = !!panelUrl.value && !willUseCodingAgent;
   const isComposingFocused = focusedThread?.meta.state === 'composing';
@@ -715,7 +759,7 @@ export function PromptInput() {
         isCanceling,
         hasContent: morphHasContent,
         multi: hasPendingMultiQ
-          ? { pickedCount: multiSelectedIds.length, text: composeText, imageCount: images.length }
+          ? { pickedCount: multiSelectedIds.length, text: hasTrimmedText ? 'x' : '', imageCount: images.length }
           : null,
       })
     : null;
@@ -890,7 +934,7 @@ export function PromptInput() {
     void handleCancelExchange(targetId);
   }
 
-  const submitMultiCount = hasPendingMultiQ ? computeSubmitMultiCount(multiSelectedIds.length, composeText) : 0;
+  const submitMultiCount = hasPendingMultiQ ? computeSubmitMultiCount(multiSelectedIds.length, hasTrimmedText ? 'x' : '') : 0;
   const submitLabel = submitMultiCount > 0 ? `Submit ${submitMultiCount}` : 'Submit';
   const answerControl = answerMode === 'canceling' ? (
     <button key="answer-lone" type="button" class="action-btn action-btn-danger action-slot" disabled aria-label="Canceling" data-row-item>

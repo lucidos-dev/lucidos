@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::model_call::CallDetail;
 use crate::engine::thread_lifecycle::LifecycleViolation;
 use crate::test_support::{setup_test_db, teardown_test_db};
 
@@ -37,7 +38,7 @@ async fn the_migration_keeps_an_upgraded_home_and_its_history() {
         None,
         crate::engine::ContextPurpose::Memory,
     )
-    .record_usage("gemini-3-flash-preview", 120, None)
+    .record_usage_detailed("gemini-3-flash-preview", 120, None, CallDetail::default())
     .await;
     let hidden = home_thread_id(&pool)
         .await
@@ -109,7 +110,7 @@ async fn an_unused_home_costs_nothing() {
         crate::engine::ContextPurpose::Title,
     ] {
         crate::engine::AuxCapture::for_thread_or_home(&bus, None, purpose)
-            .record_usage("gemini-3-flash-preview", 50, None)
+            .record_usage_detailed("gemini-3-flash-preview", 50, None, CallDetail::default())
             .await;
     }
 

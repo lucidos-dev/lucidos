@@ -7,26 +7,32 @@ fn body(value: serde_json::Value) -> Vec<u8> {
 
 #[test]
 fn a_model_provider_host_is_recognised_and_a_plain_api_is_not() {
-    for url in [
-        "https://api.openai.com/v1",
-        "https://api.anthropic.com",
-        "https://openrouter.ai/api/v1",
-        "https://api.x.ai/v1",
-        "https://api.typesafe.ai/v1",
-        "https://europe-west1-aiplatform.googleapis.com/v1",
-        "https://aiplatform.eu.rep.googleapis.com/v1",
-        "https://generativelanguage.googleapis.com/v1beta",
+    use BillingProvider as P;
+    for (url, provider) in [
+        ("https://api.openai.com/v1", P::Openai),
+        ("https://api.anthropic.com", P::Anthropic),
+        ("https://openrouter.ai/api/v1", P::OpenRouter),
+        ("https://api.x.ai/v1", P::XAi),
+        ("https://api.typesafe.ai/v1", P::Typesafe),
+        (
+            "https://europe-west1-aiplatform.googleapis.com/v1",
+            P::Vertex,
+        ),
+        ("https://aiplatform.eu.rep.googleapis.com/v1", P::Vertex),
+        (
+            "https://generativelanguage.googleapis.com/v1beta",
+            P::GoogleAi,
+        ),
     ] {
-        assert!(is_model_host(url), "{url}");
+        assert_eq!(model_host_provider(url), Some(provider), "{url}");
     }
     for url in [
         "https://api.cloudflare.com/client/v4",
         "http://127.0.0.1:8080",
         "not a url",
     ] {
-        assert!(!is_model_host(url), "{url}");
+        assert_eq!(model_host_provider(url), None, "{url}");
     }
-    assert!(Upstream::Builtin { name: "openai" }.is_model_provider());
 }
 
 #[test]
@@ -35,10 +41,74 @@ fn a_json_reply_reports_its_usage_and_serving_model() {
         json!({"model": "gpt-6.1-2026", "usage": {"prompt_tokens": 30, "completion_tokens": 4}}),
     );
     let request = body(json!({"model": "gpt-6.1"}));
-    let call = reported(&reply, false, &request, "/chat/completions").unwrap();
+    let call = reported(&reply, false, &request, "/chat/completions")
+        .unwrap()
+        .with_upstream(
+            &Upstream::Configured {
+                base_url: crate::llm::OPENAI_DEFAULT_BASE_URL,
+            },
+            &Extensions::new(),
+        );
+    assert_eq!(call.provider, Some(BillingProvider::Openai));
     assert_eq!((call.usage.input_tokens, call.usage.output_tokens), (30, 4));
     assert_eq!(call.model, "gpt-6.1");
     assert_eq!(call.served_model.as_deref(), Some("gpt-6.1-2026"));
+}
+
+#[tokio::test]
+async fn configured_anthropic_usage_uses_only_the_auth_forwarded_on_the_wire() {
+    use axum::http::{HeaderName, HeaderValue, Method};
+    use BillingProvider::{Anthropic, AnthropicSubscription};
+
+    let reply = r#"{"model":"test-model","usage":{"input_tokens":7,"output_tokens":3}}"#;
+    let app = axum::Router::new().fallback(move || async move { reply });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let target = Upstream::Configured {
+        base_url: "https://api.anthropic.com",
+    };
+    let key = ("x-api-key", "test-key");
+    let bearer = ("authorization", "bEaReR test-bearer");
+    let basic = ("authorization", "Basic test-basic");
+    let cases = [
+        (&[][..], &[][..], None),
+        (&[], &[key], Some(Anthropic)),
+        (&[], &[bearer], Some(AnthropicSubscription)),
+        (&[basic], &[bearer], Some(AnthropicSubscription)),
+        (&[bearer], &[basic], None),
+        (&[key], &[bearer], None),
+        (&[], &[key, key], None),
+        (&[], &[("authorization", "Bearer")], None),
+    ];
+    let to_header = |(name, value)| {
+        (
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        )
+    };
+    for (caller, injected, expected) in cases {
+        let response = crate::api::proxy::forward_request(
+            Method::POST,
+            &url,
+            &url,
+            caller.iter().copied().map(to_header).collect(),
+            injected.iter().copied().map(to_header).collect(),
+            Bytes::new(),
+            crate::api::proxy::Transport::Verified,
+            crate::api::proxy_timeout::default_wait(),
+        )
+        .await;
+        let (parts, wire_body) = response.into_parts();
+        assert_eq!(parts.status, StatusCode::OK);
+        let reply = axum::body::to_bytes(wire_body, 1024).await.unwrap();
+        let call = reported(&reply, false, b"{}", "/messages")
+            .unwrap()
+            .with_upstream(&target, &parts.extensions);
+        assert_eq!(call.provider, expected);
+        assert_eq!((call.usage.input_tokens, call.usage.output_tokens), (7, 3));
+    }
+    server.abort();
 }
 
 #[test]
@@ -170,7 +240,7 @@ fn only_a_model_provider_loses_the_callers_accept_encoding() {
         h
     };
     let mut model = headers();
-    prepare_request(&Upstream::Builtin { name: "openai" }, &mut model);
+    prepare_request(&Upstream::Builtin(BillingProvider::Openai), &mut model);
     assert!(model.get(ACCEPT_ENCODING).is_none());
     let mut plain = headers();
     prepare_request(
@@ -224,8 +294,11 @@ fn gateway_usage_keeps_its_provider_for_managed_telemetry() {
         (b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n".to_vec(), true),
     ] {
         let call = reported(&reply, streamed, &request, "/messages").unwrap()
-            .with_upstream(&Upstream::Builtin { name: "claude-gateway" });
-        assert_eq!(call.provider.as_deref(), Some("claude-gateway"));
+            .with_upstream(
+                &Upstream::Builtin(BillingProvider::ClaudeGateway),
+                &Extensions::new(),
+            );
+        assert_eq!(call.provider, Some(BillingProvider::ClaudeGateway));
         assert_eq!((call.usage.input_tokens, call.usage.output_tokens), (7,9));
     }
 }

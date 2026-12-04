@@ -2,6 +2,10 @@ use std::path::PathBuf;
 
 use uuid::Uuid;
 
+use super::model_call::CallDetail;
+use super::AuxCapture;
+use crate::runtime::agent_runtime::{SessionCopyCost, SessionCopyReply};
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SideQuestionFailure {
     Refused(&'static str),
@@ -62,11 +66,10 @@ impl SessionCopy {
             agent_run: crate::runtime::agent_run_marker::AgentRun::unrecorded(),
             sandbox: self.sandbox.clone(),
             read_only_review: false,
-            review_openai_api_key: None,
         }
     }
 
-    pub fn model_of(&self, reply: &crate::runtime::SessionCopyReply) -> String {
+    pub fn model_of(&self, reply: &SessionCopyReply) -> String {
         reply
             .model
             .clone()
@@ -76,5 +79,29 @@ impl SessionCopy {
 
     pub(crate) fn effort(&self) -> Option<&str> {
         self.effort.as_deref()
+    }
+}
+
+impl SessionCopyReply {
+    pub async fn record_cost(
+        &self,
+        capture: &AuxCapture,
+        model: &str,
+        question_chars: usize,
+        cli_detail: CallDetail,
+    ) {
+        if let SessionCopyCost::Cli { usage, billing } = &self.cost {
+            capture
+                .record_usage_detailed(
+                    model,
+                    question_chars,
+                    *usage,
+                    CallDetail {
+                        provider: Some(billing.recorded_provider()),
+                        ..cli_detail
+                    },
+                )
+                .await;
+        }
     }
 }

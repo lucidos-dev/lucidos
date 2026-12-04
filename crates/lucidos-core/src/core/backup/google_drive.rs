@@ -283,7 +283,10 @@ impl GoogleDriveBackupProvider {
     pub fn new(pool: PgPool, required_scopes: &'static [&'static str]) -> Self {
         Self {
             pool,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .use_rustls_tls()
+                .build()
+                .expect("a reqwest rustls client is constructible"),
             folder_id_cache: Arc::new(Mutex::new(None)),
             required_scopes,
         }

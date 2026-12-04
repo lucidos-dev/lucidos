@@ -166,12 +166,14 @@ let session: {
   current: number;
   history: Promise<boolean> | null;
   texts: Map<string, string>;
+  observer?: MutationObserver;
 } | null = null;
 
 const NONE: FindResult = { total: 0, current: 0, capped: false };
 
 export function transcriptTarget(threadId: string, painter: FindPainter): FindTarget {
   const clear = () => {
+    session?.observer?.disconnect();
     session = null;
     painter.clear();
     for (const setting of forcedOn) setting.value = false;
@@ -189,6 +191,22 @@ export function transcriptTarget(threadId: string, painter: FindPainter): FindTa
       index = ranges.length - 1;
     }
     painter.paint(ranges, index);
+    if (!session) return;
+    session.observer?.disconnect();
+    const content = turns[0]?.closest('.thread-content');
+    if (!content || ranges.length === 0) return;
+
+    const active = ranges[index];
+    let matches = ranges.map((range) => ({ range, text: range.toString() }));
+    session.observer = new MutationObserver(() => {
+      const valid = matches.filter(({ range, text }) =>
+        !range.collapsed && content.contains(range.commonAncestorContainer) && range.toString() === text);
+      if (valid.length === matches.length) return;
+      matches = valid;
+      const remaining = valid.map(({ range }) => range);
+      painter.paint(remaining, remaining.indexOf(active));
+    });
+    session.observer.observe(content, { subtree: true, childList: true, characterData: true });
   }
 
   async function run(query: string, step?: 1 | -1): Promise<FindResult | null> {
@@ -198,6 +216,7 @@ export function transcriptTarget(threadId: string, painter: FindPainter): FindTa
       return NONE;
     }
     if (session?.threadId !== threadId) {
+      session?.observer?.disconnect();
       session = { threadId, query: '', current: -1, history: null, texts: new Map() };
     }
     const own = session;

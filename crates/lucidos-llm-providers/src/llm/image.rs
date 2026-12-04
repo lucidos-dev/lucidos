@@ -26,6 +26,7 @@ impl OpenAiImageProvider {
             model,
             name,
             client: reqwest::Client::builder()
+                .use_rustls_tls()
                 .timeout(Duration::from_secs(120))
                 .build()?,
         })
@@ -122,7 +123,9 @@ impl ImageProvider for OpenAiImageProvider {
         size: ImageSize,
         _call: crate::llm::metered::CallToken,
     ) -> Result<ImageResult, Box<dyn std::error::Error + Send + Sync>> {
-        crate::llm::metered::check_provider(crate::llm::ProviderKind::OpenAi).await?;
+        let provider = crate::llm::ProviderKind::OpenAi;
+        crate::llm::call_trace::routed_to(provider);
+        crate::llm::metered::check_provider(provider).await?;
         let size_str = Self::openai_size(size);
 
         let (call, resp) = if input_images.is_empty() {
@@ -197,6 +200,7 @@ impl VertexImagenProvider {
             location,
             token_cache,
             client: reqwest::Client::builder()
+                .use_rustls_tls()
                 .timeout(Duration::from_secs(120))
                 .build()?,
         })
@@ -229,7 +233,9 @@ impl ImageProvider for VertexImagenProvider {
         size: ImageSize,
         _call: crate::llm::metered::CallToken,
     ) -> Result<ImageResult, Box<dyn std::error::Error + Send + Sync>> {
-        crate::llm::metered::check_provider(crate::llm::ProviderKind::Vertex).await?;
+        let provider = crate::llm::ProviderKind::Vertex;
+        crate::llm::call_trace::routed_to(provider);
+        crate::llm::metered::check_provider(provider).await?;
         let token = self.get_access_token().await?;
         let aspect_ratio = Self::imagen_aspect_ratio(size);
         let location = self.current_location();

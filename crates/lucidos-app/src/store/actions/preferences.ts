@@ -8,7 +8,7 @@ import type { ThreadState } from '../thread-events';
 import { failedIfFresh, type Loadable } from '../types';
 import { startSliceLoad, type SliceOf } from '../bootstrapSliceLoads';
 import { getPreferences, setPreference, isTransientFetchError, retryTransient, getTheme, ApiError, type LandingSetting, type LastSuccessfulBackupResponse, type MainCheckSetting } from '../../api/client';
-import { resolvedTokenHex } from '../../utils/cssColor';
+import { isDarkHex, resolvedTokenHex } from '../../utils/cssColor';
 import { getDeviceId } from './devices';
 import { errorDetail } from '../../utils/errorDetail';
 import { createFailureCounter } from '../../utils/failureCounter';
@@ -441,10 +441,12 @@ function paintThemeMode(mode: ThemeMode, resolved: ResolvedThemeMode, sampledLig
 }
 
 export function paintThemeColor(): void {
-  document.querySelector('meta[name="theme-color"]')?.setAttribute(
-    'content',
-    resolvedTokenHex('--header-bar-top') ?? THEME_MODE_HEADER_TOP[paintedThemeMode.value],
-  );
+  const headerTop =
+    resolvedTokenHex('--header-bar-top') ?? THEME_MODE_HEADER_TOP[paintedThemeMode.value];
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', headerTop);
+  if (isIOSPwa()) {
+    document.documentElement.style.colorScheme = isDarkHex(headerTop) ? 'dark' : 'light';
+  }
 }
 
 

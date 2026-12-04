@@ -95,6 +95,24 @@ describe('an unread coding-agent message', () => {
       expect(exchangeSteps(second, true).map(s => [s.description, s.outcome]))
         .toEqual([['Thinking', 'pending']]);
     });
+
+    it('drops a queued prompt matched by input_event_id even when its text was wrapped', () => {
+      const exchanges = groupIntoExchanges(new Map([
+        ev(1, message('start'), 'm1'),
+        ev(2, read('m1')),
+        ev(3, called),
+        ev(4, message('also check the totals'), 'm2'),
+        ev(5, {
+          type: 'CodingAgentPromptSent',
+          text: 'Message from another thread: also check the totals',
+          input_event_id: 'm2',
+          channel: 'claude_code',
+        }),
+      ]));
+      const first = byMessage(exchanges, 'start');
+      expect(first.steps.filter(s => s.event.type === 'CodingAgentPromptSent')).toEqual([]);
+      expect(thinkingRows(first)).toEqual([]);
+    });
   });
 
   it.each([

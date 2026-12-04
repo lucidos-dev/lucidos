@@ -1,8 +1,23 @@
-import type { IBuffer, IBufferCellPosition, IBufferRange, IDisposable, ILink, IMarker, Terminal } from '@xterm/xterm';
+import type {
+  IBuffer, IBufferCell, IBufferCellPosition, IBufferLine, IBufferRange, IDisposable, ILink, IMarker, Terminal,
+} from '@xterm/xterm';
 
 export const MAX_TRACKED_HYPERLINKS = 500;
 
 const OPENABLE_PROTOCOLS = new Set(['http:', 'https:']);
+const PLAIN_URL_RE = /https?:\/\/[^\s<>"`{}\\|^\x00-\x1f\x7f\u2018\u201c\u201d\u2500-\u259f]+/gi;
+const TRAILING_PUNCTUATION = new Set([
+  '.', ',', ';', ':', '!', '?', "'", '"',
+  '\u2019', '\u201d', '\u00bb', '\u203a', '\u300d', '\u300f',
+  '\u3002', '\uff0c', '\uff1b', '\uff1a', '\uff01', '\uff1f',
+]);
+const BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['(', ')'],
+  ['[', ']'],
+  ['\uff08', '\uff09'],
+  ['\uff3b', '\uff3d'],
+];
+const MAX_WRAPPED_SCAN_ROWS = 500;
 
 interface Anchor {
   head: IMarker;
@@ -130,9 +145,138 @@ function groupLabel(group: LinkGroup): string {
   return group.parts.map((part) => part.trim()).filter(Boolean).join(' ');
 }
 
+interface PlainUrlMatch {
+  uri: string;
+  range: IBufferRange;
+}
+
+interface UnreflowedLine {
+  head: IMarker | null;
+  row: number;
+  cols: number;
+}
+
+function sameRange(a: IBufferRange, b: IBufferRange): boolean {
+  return (
+    a.start.x === b.start.x &&
+    a.start.y === b.start.y &&
+    a.end.x === b.end.x &&
+    a.end.y === b.end.y
+  );
+}
+
+function trimTrailingUrlPunctuation(raw: string): string {
+  const balance = BRACKET_PAIRS.map(() => 0);
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    for (let p = 0; p < BRACKET_PAIRS.length; p++) {
+      if (ch === BRACKET_PAIRS[p][0]) balance[p]++;
+      else if (ch === BRACKET_PAIRS[p][1]) balance[p]--;
+    }
+  }
+  let end = raw.length;
+  while (end > 0) {
+    const last = raw[end - 1];
+    if (TRAILING_PUNCTUATION.has(last)) {
+      end--;
+      continue;
+    }
+    let trimmedBracket = false;
+    for (let p = 0; p < BRACKET_PAIRS.length; p++) {
+      if (last === BRACKET_PAIRS[p][1] && balance[p] < 0) {
+        balance[p]++;
+        end--;
+        trimmedBracket = true;
+        break;
+      }
+    }
+    if (trimmedBracket) continue;
+    break;
+  }
+  return raw.slice(0, end);
+}
+
+function tailIsEmpty(line: IBufferLine, from: number, cell: IBufferCell): boolean {
+  for (let col = from; col < line.length; col++) {
+    if (!line.getCell(col, cell)) return false;
+    if (cell.getChars() !== '' || cell.getWidth() !== 1) return false;
+  }
+  return true;
+}
+
+function scanPlainUrls(
+  buffer: IBuffer,
+  y: number,
+  wrappedCols: (row: number, head: number, line: IBufferLine, cell: IBufferCell) => number,
+): PlainUrlMatch[] {
+  const row = y - 1;
+  if (row < 0 || row >= buffer.length) return [];
+
+  let head = row;
+  while (head > 0 && row - head < MAX_WRAPPED_SCAN_ROWS && buffer.getLine(head)?.isWrapped) {
+    head--;
+  }
+  let tail = row;
+  while (tail + 1 < buffer.length && tail - row < MAX_WRAPPED_SCAN_ROWS && buffer.getLine(tail + 1)?.isWrapped) {
+    tail++;
+  }
+  const truncatedStart = head > 0 && (buffer.getLine(head)?.isWrapped ?? false);
+  const truncatedEnd = tail + 1 < buffer.length && (buffer.getLine(tail + 1)?.isWrapped ?? false);
+
+  const cell = buffer.getNullCell();
+  const chunks: string[] = [];
+  const cellStarts: IBufferCellPosition[] = [];
+  const cellEnds: IBufferCellPosition[] = [];
+  for (let r = head; r <= tail; r++) {
+    const line = buffer.getLine(r);
+    if (!line) break;
+    const limit = r < tail || truncatedEnd ? wrappedCols(r, head, line, cell) : line.length;
+    for (let col = 0; col < limit; col++) {
+      if (!line.getCell(col, cell)) continue;
+      const width = cell.getWidth();
+      if (width === 0) continue;
+      const chars = cell.getChars() || ' ';
+      const start: IBufferCellPosition = { x: col + 1, y: r + 1 };
+      const end: IBufferCellPosition = { x: col + width, y: r + 1 };
+      chunks.push(chars);
+      for (let i = 0; i < chars.length; i++) {
+        cellStarts.push(start);
+        cellEnds.push(end);
+      }
+    }
+  }
+
+  const text = chunks.join('');
+  if (!text) return [];
+
+  const matches: PlainUrlMatch[] = [];
+  PLAIN_URL_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PLAIN_URL_RE.exec(text)) !== null) {
+    if (match.index > 0 && /[A-Za-z0-9]/.test(text[match.index - 1])) {
+      PLAIN_URL_RE.lastIndex = match.index + 1;
+      continue;
+    }
+    const matchEnd = match.index + match[0].length;
+    if ((truncatedStart && match.index === 0) || (truncatedEnd && matchEnd === text.length)) continue;
+    const uri = trimTrailingUrlPunctuation(match[0]);
+    if (!uri || !openable(uri)) continue;
+    const range: IBufferRange = {
+      start: cellStarts[match.index],
+      end: cellEnds[match.index + uri.length - 1],
+    };
+    if (y < range.start.y || y > range.end.y) continue;
+    matches.push({ uri, range });
+  }
+  return matches;
+}
+
 export function installHyperlinks(term: Terminal, open: OpenHyperlink): IDisposable {
   let links: Hyperlink[] = [];
   let pending: { uri: string; id: string; buffer: BufferType; start: Anchor } | null = null;
+  let lastCols = term.cols;
+  let unreflowed: UnreflowedLine | null = null;
+  const altRowCols = new Map<number, number>();
   const activeBuffer = (): BufferType => term.buffer.active.type;
 
   const wrapsIntoNext = (y: number): boolean => term.buffer.active.getLine(y + 1)?.isWrapped ?? false;
@@ -145,6 +289,111 @@ export function installHyperlinks(term: Terminal, open: OpenHyperlink): IDisposa
     const padded = last?.getChars() === '' && last.getWidth() === 1 && next?.getWidth() === 2;
     return padded ? cols - 1 : cols;
   };
+
+  const unreflowedRow = (): number | null => {
+    if (!unreflowed) return null;
+    if (unreflowed.head) return unreflowed.head.isDisposed ? null : unreflowed.head.line;
+    return unreflowed.row;
+  };
+
+  const clearUnreflowed = () => {
+    unreflowed?.head?.dispose();
+    unreflowed = null;
+  };
+
+  const wrappedCols = (r: number, head: number, line: IBufferLine, cell: IBufferCell): number => {
+    const bufferType = activeBuffer();
+    if (bufferType === 'alternate') {
+      const w = altRowCols.get(r);
+      if (w !== undefined && w < line.length && tailIsEmpty(line, w, cell)) return cellsInRow(r, w);
+    } else if (
+      unreflowed &&
+      unreflowedRow() === head &&
+      unreflowed.cols < line.length &&
+      tailIsEmpty(line, unreflowed.cols, cell)
+    ) {
+      return cellsInRow(r, unreflowed.cols);
+    }
+    return cellsInRow(r, line.length);
+  };
+
+  const trackNormalUnreflowed = (prevCols: number) => {
+    const normal = term.buffer.normal;
+    const cursorRow = normal.baseY + normal.cursorY;
+    let head = cursorRow;
+    while (head > 0 && normal.getLine(head)?.isWrapped) head--;
+    if (!(normal.getLine(head + 1)?.isWrapped ?? false)) return;
+    const cell = normal.getNullCell();
+    const headLine = normal.getLine(head);
+    const keep =
+      unreflowed &&
+      unreflowedRow() === head &&
+      headLine &&
+      unreflowed.cols < headLine.length &&
+      tailIsEmpty(headLine, unreflowed.cols, cell);
+    if (!keep) {
+      clearUnreflowed();
+      const headMarker = term.buffer.active.type === 'normal' ? term.registerMarker(head - cursorRow) : null;
+      unreflowed = { head: headMarker, row: head, cols: prevCols };
+    }
+  };
+
+  const resize = term.onResize(({ cols }) => {
+    if (cols > lastCols) {
+      const buffer = term.buffer.active;
+      const cell = buffer.getNullCell();
+      if (buffer.type === 'alternate') {
+        for (let r = 0; r < buffer.length; r++) {
+          if (!wrapsIntoNext(r)) {
+            altRowCols.delete(r);
+            continue;
+          }
+          const line = buffer.getLine(r);
+          if (!line) continue;
+          const prev = altRowCols.get(r);
+          if (prev !== undefined && prev < line.length && tailIsEmpty(line, prev, cell)) continue;
+          if (lastCols < line.length && tailIsEmpty(line, lastCols, cell)) {
+            altRowCols.set(r, lastCols);
+          } else {
+            altRowCols.delete(r);
+          }
+        }
+      }
+      trackNormalUnreflowed(lastCols);
+    } else if (cols < lastCols && unreflowed && cols <= unreflowed.cols) {
+      clearUnreflowed();
+    }
+    lastCols = cols;
+  });
+
+  const bufferChange = term.buffer.onBufferChange(() => {
+    altRowCols.clear();
+    if (term.buffer.active.type === 'normal' && unreflowed && !unreflowed.head) {
+      const normal = term.buffer.normal;
+      const cursorRow = normal.baseY + normal.cursorY;
+      let head = cursorRow;
+      while (head > 0 && normal.getLine(head)?.isWrapped) head--;
+      unreflowed.row = head;
+      unreflowed.head = term.registerMarker(head - cursorRow);
+    }
+  });
+
+  const writeParsed = term.onWriteParsed(() => {
+    const buffer = term.buffer.active;
+    const cell = buffer.getNullCell();
+    if (buffer.type === 'alternate') {
+      for (const [r, w] of altRowCols) {
+        const line = buffer.getLine(r);
+        if (!line || !wrapsIntoNext(r) || !tailIsEmpty(line, w, cell)) altRowCols.delete(r);
+      }
+    } else if (unreflowed) {
+      const head = unreflowedRow();
+      const headLine = head === null ? undefined : buffer.getLine(head);
+      if (head === null || !headLine || !wrapsIntoNext(head) || !tailIsEmpty(headLine, unreflowed.cols, cell)) {
+        clearUnreflowed();
+      }
+    }
+  });
 
   const cellAt = (anchor: Anchor, offset: number): IBufferCellPosition => {
     let y = anchor.head.line;
@@ -239,25 +488,51 @@ export function installHyperlinks(term: Terminal, open: OpenHyperlink): IDisposa
     return true;
   });
 
+  const visibleOscGroups = (): LinkGroup[] => {
+    links = links.filter((link) => {
+      if (alive(link)) return true;
+      disposeLink(link);
+      return false;
+    });
+    const buffer = activeBuffer();
+    const visible: VisibleLink[] = [];
+    for (const link of links) {
+      if (link.buffer !== buffer) continue;
+      const range = shownRange(link);
+      if (range) visible.push({ link, range });
+    }
+    return groupVisibleLinks(visible, term.buffer.active);
+  };
+
   const provider = term.registerLinkProvider({
     provideLinks(y, callback) {
-      links = links.filter((link) => {
-        if (alive(link)) return true;
-        disposeLink(link);
-        return false;
-      });
       const buffer = activeBuffer();
-      const visible: VisibleLink[] = [];
-      for (const link of links) {
-        if (link.buffer !== buffer) continue;
-        const range = shownRange(link);
-        if (range) visible.push({ link, range });
-      }
+      const groups = visibleOscGroups();
       const found: ILink[] = [];
-      for (const group of groupVisibleLinks(visible, term.buffer.active)) {
+      for (const group of groups) {
         if (y < group.range.start.y || y > group.range.end.y) continue;
         const label = groupLabel(group);
         found.push({ range: group.range, text: group.uri, activate: () => open(group.uri, label) });
+      }
+      for (const match of scanPlainUrls(term.buffer.active, y, wrappedCols)) {
+        if (groups.some((group) => overlaps(group.range, match.range))) continue;
+        const { uri, range } = match;
+        found.push({
+          range,
+          text: uri,
+          activate: () => {
+            const active = term.buffer.active;
+            if (
+              active.type === buffer &&
+              !visibleOscGroups().some((group) => overlaps(group.range, range)) &&
+              scanPlainUrls(active, y, wrappedCols).some(
+                (current) => current.uri === uri && sameRange(current.range, range),
+              )
+            ) {
+              open(uri, uri);
+            }
+          },
+        });
       }
       callback(found.length ? found : undefined);
     },
@@ -266,8 +541,13 @@ export function installHyperlinks(term: Terminal, open: OpenHyperlink): IDisposa
   return {
     dispose() {
       osc.dispose();
+      resize.dispose();
+      bufferChange.dispose();
+      writeParsed.dispose();
       provider.dispose();
       dropPending();
+      clearUnreflowed();
+      altRowCols.clear();
       links.forEach(disposeLink);
       links = [];
     },

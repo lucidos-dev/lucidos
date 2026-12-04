@@ -418,29 +418,31 @@ function KnownCodingAgentControlMenu({
               highlightIndex.value = 0;
             }}
           />
-          {sections.map(section => (
-            <Fragment key={section.label}>
-              <div class="control-section-label">{section.label}</div>
-              {section.items.map(item => {
-                const idx = flatIndex(item);
-                return (
-                  <button
-                    key={`${item.kind}:${item.name}`}
-                    class={`control-item${idx === highlightIndex.value ? ' control-item-active' : ''}`}
-                    onMouseDown={keepFocusOnPress}
-                    onClick={() => sendSlashCommand(item)}
-                    onMouseEnter={() => { highlightIndex.value = idx; }}
-                  >
-                    {slashCommandText(item.name, '', item.kind, skillInvocation)}
-                  </button>
-                );
-              })}
-            </Fragment>
-          ))}
-          {sections.length === 0 && (
-            <div class="control-empty">No matching commands</div>
-          )}
-          {threadId && !filter.value &&<FrontendPreviewSection threadId={threadId} />}
+          <div class="control-list-items">
+            {sections.map(section => (
+              <Fragment key={section.label}>
+                <div class="control-section-label">{section.label}</div>
+                {section.items.map(item => {
+                  const idx = flatIndex(item);
+                  return (
+                    <button
+                      key={`${item.kind}:${item.name}`}
+                      class={`control-item${idx === highlightIndex.value ? ' control-item-active' : ''}`}
+                      onMouseDown={keepFocusOnPress}
+                      onClick={() => sendSlashCommand(item)}
+                      onMouseEnter={() => { highlightIndex.value = idx; }}
+                    >
+                      {slashCommandText(item.name, '', item.kind, skillInvocation)}
+                    </button>
+                  );
+                })}
+              </Fragment>
+            ))}
+            {sections.length === 0 && (
+              <div class="control-empty">No matching commands</div>
+            )}
+            {threadId && !filter.value &&<FrontendPreviewSection threadId={threadId} />}
+          </div>
         </div>
       </Overlay>
     </>

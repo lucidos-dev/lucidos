@@ -12,7 +12,7 @@ pub mod lifecycle;
 pub mod ring;
 pub mod suggestion;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -289,6 +289,23 @@ enum Slot {
 #[derive(Clone)]
 pub struct TerminalRegistry {
     slots: Arc<Mutex<HashMap<Uuid, Slot>>>,
+    /// Sessions whose sweep waits out the end grace. Teardown sweeps them at
+    /// once, since an engine stop cancels the wait.
+    graced: Arc<std::sync::Mutex<HashSet<u32>>>,
+}
+
+/// Sweep a session on a blocking thread, since the sweep can block.
+fn sweep_session(session: u32) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || pty::kill_session(session))
+}
+
+fn log_failed_sweep(swept: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = swept {
+        crate::log!(
+            "[Terminal] a session sweep failed: {}",
+            lucidos_diagnostic_log::private(e.to_string())
+        );
+    }
 }
 
 impl Default for TerminalRegistry {
@@ -301,6 +318,7 @@ impl TerminalRegistry {
     pub fn new() -> TerminalRegistry {
         TerminalRegistry {
             slots: Arc::new(Mutex::new(HashMap::new())),
+            graced: Arc::default(),
         }
     }
 
@@ -489,21 +507,37 @@ impl TerminalRegistry {
     }
 
     /// End one terminal: hang up, wait the grace, then sweep its session.
+    /// Without grace it returns the sweep's handle, `None` when it already ends.
     /// A shell that exits by itself never comes through here (ADR 0263).
-    fn end_terminal(&self, terminal: &Arc<Terminal>, cause: TerminalExitCause, grace: bool) {
-        if !terminal.mark_ending(cause) {
-            return;
+    fn end_terminal(
+        &self,
+        terminal: &Arc<Terminal>,
+        cause: TerminalExitCause,
+        grace: bool,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let session = terminal.pid;
+        {
+            // Mark and record under one lock, so teardown's drain sees both or neither.
+            let mut graced = self.graced.lock().unwrap();
+            if !terminal.mark_ending(cause) {
+                return None;
+            }
+            if grace {
+                graced.insert(session);
+            }
         }
         terminal.hang_up();
-        let session = terminal.pid;
-        if grace {
-            tokio::spawn(async move {
-                tokio::time::sleep(END_GRACE).await;
-                pty::kill_session(session);
-            });
-        } else {
-            pty::kill_session(session);
+        if !grace {
+            return Some(sweep_session(session));
         }
+        let graced = self.graced.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(END_GRACE).await;
+            if graced.lock().unwrap().remove(&session) {
+                log_failed_sweep(sweep_session(session).await);
+            }
+        });
+        None
     }
 
     /// End the thread's terminal. One still opening ends once it spawns.
@@ -528,13 +562,27 @@ impl TerminalRegistry {
     }
 
     /// End every terminal for an engine stop, with no grace, and wait up to
-    /// `wait` for their exits to be recorded.
+    /// `wait` for their sweeps to end and their exits to be recorded.
     pub async fn teardown(&self, wait: Duration) -> usize {
         let live = self.live().await;
-        for terminal in &live {
-            self.end_terminal(terminal, TerminalExitCause::EngineStopped, false);
-        }
+        let mut sweeps: Vec<_> = live
+            .iter()
+            .filter_map(|terminal| {
+                self.end_terminal(terminal, TerminalExitCause::EngineStopped, false)
+            })
+            .collect();
+        let graced: Vec<u32> = self.graced.lock().unwrap().drain().collect();
+        sweeps.extend(graced.into_iter().map(sweep_session));
         let deadline = Instant::now() + wait;
+        for sweep in sweeps {
+            match tokio::time::timeout_at(deadline.into(), sweep).await {
+                Ok(swept) => log_failed_sweep(swept),
+                Err(_) => {
+                    crate::log!("[Terminal] a session sweep outlasted the teardown wait");
+                    break;
+                }
+            }
+        }
         while Instant::now() < deadline && !self.slots.lock().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

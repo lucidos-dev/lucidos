@@ -30,7 +30,7 @@ vi.mock('./thread-loading', () => ({
 }));
 vi.mock('./event-stream', () => ({ restartEventStream: vi.fn(() => 'shared'), eventFramesReceived: () => 0 }));
 vi.mock('./devices', () => ({ getDeviceId: () => 'device-test' }));
-vi.mock('../../utils/platform', () => ({ isTauri: () => false, isIOS: () => false }));
+vi.mock('../../utils/platform', () => ({ isTauri: () => false, isIOS: () => false, isIOSPwa: () => false }));
 
 import { focusedThreadId, threadMap } from '../store';
 import { retryUnsentMessage, sendMessage, showRestoredUnsentMessage } from './chat';

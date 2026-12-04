@@ -178,6 +178,9 @@
     position: relative;
     --thread-row-pad-left: calc(var(--drawer-row-inset) + var(--thread-depth, 0) * 1rem);
     --thread-row-title-line: 1.0625rem;
+    --thread-status-slot: 0.7rem;
+    --thread-status-gap: 0.375rem;
+    --thread-status-gutter: calc(var(--thread-status-slot) + var(--thread-status-gap));
     padding-left: var(--thread-row-pad-left);
     padding-right: var(--thread-row-pad-right);
     padding-top: var(--space-lg);
@@ -193,7 +196,7 @@
 }
 
 .thread-drawer .thread-row {
-    --row-hairline-left: calc(var(--thread-row-pad-left) - 0.25rem);
+    --row-hairline-left: calc(var(--thread-row-pad-left) + var(--thread-status-gutter) - 0.25rem);
     --row-hairline-right: var(--thread-row-pad-right);
 }
 
@@ -372,6 +375,7 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
     justify-content: flex-end;
     align-items: last baseline;
     gap: 0.25rem 0.375rem;
+    padding-left: var(--thread-status-gutter);
 }
 
 .thread-row-meta > * {
@@ -433,6 +437,7 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
     align-items: last baseline;
     gap: 0.375rem var(--space-md);
     margin-top: var(--space-xs);
+    padding-left: var(--thread-status-gutter);
 }
 
 .thread-row-family-line > .family-disclosure {
@@ -569,6 +574,20 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
 
 .thread-status-line > .thread-status-idle {
     display: none;
+}
+
+.thread-row .thread-status-line:has(> .thread-status-idle) {
+    display: block;
+}
+
+.thread-row .thread-status-line > .thread-status {
+    width: var(--thread-status-slot);
+    justify-content: center;
+    margin-right: var(--thread-status-gap);
+}
+
+.thread-row .thread-status-line > .thread-status-idle {
+    display: inline-flex;
 }
 
 @media (--desktop-layout) {
@@ -810,13 +829,14 @@ html[data-theme-mode="dark"] .thread-row .message-channel-tag.channel-error {
 }
 
 .ongoing-tile-selected {
-    background: color-mix(in srgb, var(--accent) 12%, var(--bg-tertiary));
+    background: color-mix(in srgb, var(--accent) 4%, var(--bg-tertiary));
     box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 70%, transparent), var(--shadow-md);
-    color: var(--text-primary);
+    color: color-mix(in srgb, var(--text-primary) 50%, var(--text-secondary));
 }
 
 html[data-theme-mode="light"] .ongoing-tile-selected {
     background: color-mix(in srgb, var(--accent) 8%, var(--bg-primary));
+    color: var(--text-primary);
 }
 
 .ongoing-tile-empty:not(.ongoing-tile-selected) > * {
@@ -1128,13 +1148,29 @@ html[data-theme-mode="light"] .ongoing-tile-selected {
     gap: 0.25rem var(--title-column-gap);
     padding: 0.25rem var(--header-padding-x) 0.25rem 1rem;
     background: transparent;
-    transition: background-color var(--duration-normal) ease;
+    transition: background-color var(--duration-normal) ease,
+        box-shadow var(--duration-normal) ease;
     -webkit-user-select: none;
     user-select: none;
 }
 
 .thread-view-header.scrolled {
+    background: var(--header-bar-bottom);
+    box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--border-color) 40%, var(--bg-primary));
+}
+
+html[data-theme-mode="light"] .thread-view-header.scrolled {
     background: var(--bg-secondary);
+    box-shadow: none;
+}
+
+html:not([data-theme-mode="light"]) .thread-view-header.scrolled .thread-title {
+    color: var(--header-fg);
+}
+
+html:not([data-theme-mode="light"]) .thread-view-header.scrolled .thread-users-button,
+html:not([data-theme-mode="light"]) .thread-view-header.scrolled .thread-view-header-actions .icon-btn {
+    color: var(--header-fg-muted);
 }
 
 .thread-users-button {

@@ -389,7 +389,7 @@ pub(crate) async fn changed_files_in_range(
     repo_root: &Path,
     range: &str,
 ) -> Result<Vec<String>, String> {
-    let out = git_cmd(&["diff", "--name-only", range], repo_root).await?;
+    let out = git_cmd(&["diff", "--no-renames", "--name-only", range], repo_root).await?;
     if !out.status.success() {
         return Err(format!(
             "git diff --name-only {} failed: {}",

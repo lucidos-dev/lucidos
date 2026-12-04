@@ -181,14 +181,34 @@ fn killing_the_session_leaves_no_member_behind() {
     }
 }
 
+/// Runs the sweep over scripted listings. Every member is stopped at once and
+/// dead once killed, unless `state` says otherwise.
+fn sweep(
+    listings: Vec<Vec<u32>>,
+    mut state: impl FnMut(u32, &[(u32, libc::c_int)]) -> Proc,
+) -> Vec<(u32, libc::c_int)> {
+    let mut listings = listings.into_iter();
+    let sent = std::cell::RefCell::new(Vec::new());
+    freeze_then_kill(
+        polls(1_000),
+        || listings.next().unwrap_or_default(),
+        |pid| state(pid, &sent.borrow()),
+        |pid, signal| sent.borrow_mut().push((pid, signal)),
+    );
+    sent.into_inner()
+}
+
+fn obedient(pid: u32, sent: &[(u32, libc::c_int)]) -> Proc {
+    if sent.contains(&(pid, libc::SIGKILL)) {
+        Proc::Dead
+    } else {
+        Proc::Stopped
+    }
+}
+
 #[test]
 fn a_member_forked_during_the_sweep_is_frozen_then_killed() {
-    let mut listings = vec![vec![10], vec![10, 11], vec![10, 11]].into_iter();
-    let mut sent: Vec<(u32, libc::c_int)> = Vec::new();
-    freeze_then_kill(
-        || listings.next().unwrap_or_default(),
-        |pid, signal| sent.push((pid, signal)),
-    );
+    let sent = sweep(vec![vec![10], vec![10, 11], vec![10, 11]], obedient);
     assert_eq!(
         sent,
         vec![
@@ -202,11 +222,9 @@ fn a_member_forked_during_the_sweep_is_frozen_then_killed() {
 
 #[test]
 fn a_child_forked_by_a_resumed_member_after_the_kill_is_killed_too() {
-    let mut listings = vec![vec![10, 11], vec![10, 11], vec![12], vec![12]].into_iter();
-    let mut sent: Vec<(u32, libc::c_int)> = Vec::new();
-    freeze_then_kill(
-        || listings.next().unwrap_or_default(),
-        |pid, signal| sent.push((pid, signal)),
+    let sent = sweep(
+        vec![vec![10, 11], vec![10, 11], vec![12], vec![12]],
+        obedient,
     );
     assert_eq!(
         sent,
@@ -222,18 +240,186 @@ fn a_child_forked_by_a_resumed_member_after_the_kill_is_killed_too() {
 }
 
 #[test]
-fn a_session_that_keeps_forking_still_ends_the_sweep() {
+fn a_member_still_forking_when_signalled_gets_its_child_listed_before_the_kill() {
+    // Member 10 keeps running for two more polls after its SIGSTOP. Its child
+    // 11 is in the kernel's fork and shows up only in the third listing.
+    let mut polls_after_stop = 0;
+    let sent = sweep(
+        vec![vec![10], vec![10], vec![10], vec![10, 11], vec![10, 11]],
+        |pid, sent| {
+            if pid == 10 && !sent.contains(&(10, libc::SIGKILL)) {
+                polls_after_stop += 1;
+                if polls_after_stop <= 2 {
+                    return Proc::Running;
+                }
+            }
+            obedient(pid, sent)
+        },
+    );
+    assert_eq!(
+        sent,
+        vec![
+            (10, libc::SIGSTOP),
+            (11, libc::SIGSTOP),
+            (10, libc::SIGKILL),
+            (11, libc::SIGKILL),
+        ]
+    );
+}
+
+#[test]
+fn a_killed_member_that_is_still_dying_may_yet_leave_a_child() {
+    // Member 10 is SIGKILLed but still unwinds a fork for two more polls. The
+    // listing after the kill sees nothing until 11 appears.
+    let mut dying_polls = 0;
+    let sent = sweep(
+        vec![vec![10], vec![10], vec![], vec![], vec![11], vec![11]],
+        |pid, sent| {
+            if pid == 10 && sent.contains(&(10, libc::SIGKILL)) {
+                dying_polls += 1;
+                if dying_polls <= 2 {
+                    return Proc::Running;
+                }
+            }
+            obedient(pid, sent)
+        },
+    );
+    assert_eq!(
+        sent,
+        vec![
+            (10, libc::SIGSTOP),
+            (10, libc::SIGKILL),
+            (11, libc::SIGSTOP),
+            (11, libc::SIGKILL),
+        ]
+    );
+}
+
+/// A budget that lasts `polls` checks.
+fn polls(mut polls: usize) -> impl FnMut() -> bool {
+    move || {
+        let within = polls > 0;
+        polls = polls.saturating_sub(1);
+        within
+    }
+}
+
+#[test]
+fn a_session_that_keeps_forking_is_killed_when_the_budget_ends() {
     let mut next = 0;
-    let mut sent = 0;
+    let mut sent = Vec::new();
     freeze_then_kill(
+        polls(3),
         || {
             next += 1;
             vec![next]
         },
-        |_, _| sent += 1,
+        |_| Proc::Stopped,
+        |pid, signal| sent.push((pid, signal)),
     );
-    assert_eq!(next as usize, MAX_FREEZE_SWEEPS);
-    assert_eq!(sent, 2 * MAX_FREEZE_SWEEPS);
+    assert_eq!(
+        sent,
+        vec![
+            (1, libc::SIGSTOP),
+            (2, libc::SIGSTOP),
+            (3, libc::SIGSTOP),
+            (1, libc::SIGKILL),
+            (2, libc::SIGKILL),
+            (3, libc::SIGKILL),
+            (4, libc::SIGKILL),
+        ]
+    );
+}
+
+#[test]
+fn a_member_that_never_stops_is_killed_when_the_budget_ends() {
+    let mut sent = Vec::new();
+    freeze_then_kill(
+        polls(5),
+        || vec![10],
+        |_| Proc::Running,
+        |pid, signal| sent.push((pid, signal)),
+    );
+    assert_eq!(sent, vec![(10, libc::SIGSTOP), (10, libc::SIGKILL)]);
+}
+
+#[test]
+fn a_child_that_appears_as_the_budget_ends_is_killed() {
+    let mut listings = vec![vec![10], vec![10], vec![10, 11]].into_iter();
+    let mut sent = Vec::new();
+    freeze_then_kill(
+        polls(2),
+        || listings.next().unwrap_or_default(),
+        |_| Proc::Running,
+        |pid, signal| sent.push((pid, signal)),
+    );
+    assert_eq!(
+        sent,
+        vec![
+            (10, libc::SIGSTOP),
+            (10, libc::SIGKILL),
+            (11, libc::SIGKILL)
+        ]
+    );
+}
+
+#[test]
+fn the_state_is_the_field_after_the_last_parenthesis() {
+    assert_eq!(stat_state(b"42 (sleep) S 1 42"), Proc::Running);
+    assert_eq!(stat_state(b"42 (a) T (b) R 1 42"), Proc::Running);
+    assert_eq!(stat_state(b"42 (odd) name) T 1 42"), Proc::Stopped);
+    assert_eq!(stat_state(b"42 (job) t 1 42"), Proc::Stopped);
+    assert_eq!(stat_state(b"42 (job) Z 1 42"), Proc::Dead);
+    assert_eq!(stat_state(b"42 (job) X 1 42"), Proc::Dead);
+}
+
+#[test]
+fn a_name_cut_inside_a_character_still_yields_its_state() {
+    assert_eq!(stat_state(b"42 (caf\xc3) T 1 42"), Proc::Stopped);
+    assert_eq!(stat_state(b"42 (caf\xc3) R 1 42"), Proc::Running);
+}
+
+#[test]
+fn an_unreadable_record_counts_as_running_and_a_vanished_one_as_dead() {
+    let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+    let vanished = std::io::Error::from_raw_os_error(libc::ESRCH);
+    let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+    assert_eq!(gone_or_running(&missing), Proc::Dead);
+    assert_eq!(gone_or_running(&vanished), Proc::Dead);
+    assert_eq!(gone_or_running(&denied), Proc::Running);
+}
+
+/// A child killed and reaped on drop, so a failed assertion leaks nothing.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_process_reads_running_then_stopped_then_dead() {
+    let child = Reaped(
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let settles_to = |want: Proc| {
+        (0..2_000).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            process_state(pid) == want
+        })
+    };
+    assert!(settles_to(Proc::Running));
+    // SAFETY: the pid is our own child, not yet reaped.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+    assert!(settles_to(Proc::Stopped));
+    drop(child);
+    assert_eq!(process_state(pid), Proc::Dead);
 }
 
 #[test]

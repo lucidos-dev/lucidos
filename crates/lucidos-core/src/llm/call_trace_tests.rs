@@ -52,6 +52,28 @@ async fn the_router_names_the_provider() {
 }
 
 #[tokio::test]
+async fn billing_evidence_belongs_to_the_route_that_observed_it() {
+    let ((), trace) = scoped(async {
+        routed_to(ProviderKind::Anthropic);
+        billed_to(BillingProvider::AnthropicSubscription);
+        attempt_began();
+    })
+    .await;
+    assert_eq!(
+        trace.observed_provider(Some(BillingProvider::Anthropic)),
+        Some(BillingProvider::AnthropicSubscription)
+    );
+
+    let ((), trace) = scoped(async {
+        routed_to(ProviderKind::Anthropic);
+        billed_to(BillingProvider::AnthropicSubscription);
+        routed_to(ProviderKind::Vertex);
+    })
+    .await;
+    assert_eq!(trace.observed_provider(None), Some(BillingProvider::Vertex));
+}
+
+#[tokio::test]
 async fn each_failure_class_reads_from_the_last_attempt() {
     let classify = |steps: fn(), timed_out: bool| async move {
         let ((), trace) = scoped(async move { steps() }).await;

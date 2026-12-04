@@ -5,6 +5,7 @@ import { JSDOM } from 'jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const html = readFileSync(new URL('../../../../../../system-widgets/lucidos-video-player/index.html', import.meta.url), 'utf8');
+const soundHtml = readFileSync(new URL('../../../../../../system-widgets/lucidos-sound-player/index.html', import.meta.url), 'utf8');
 let dom: { window: Window & typeof globalThis };
 afterEach(() => { dom?.window.close(); vi.useRealTimers(); });
 
@@ -17,7 +18,7 @@ function setup(readyState = 2, clip = 'artifacts/sample.mp4', startOnScreen = tr
   Object.defineProperties(video, {
     readyState: { get: () => readyState, configurable: true },
     load: { value: () => { readyState = 0; } },
-    duration: { get: () => 120 },
+    duration: { get: () => 120, configurable: true },
     paused: { get: () => true, configurable: true },
     seekable: { value: { length: 1, start: () => 0, end: () => 120 }, configurable: true },
     currentTime: { value: 61, writable: true, configurable: true },
@@ -473,5 +474,154 @@ describe('built-in video player intent', () => {
     s.window.document.querySelector<HTMLButtonElement>('#play')!.click();
     await Promise.resolve();
     expect(s.window.document.querySelector('.error')!.textContent).toContain('refused');
+  });
+
+  it('shows the full duration when inline playback ends just shy of duration', () => {
+    const s = setup();
+    Object.defineProperty(s.video, 'duration', { get: () => 29.02, configurable: true });
+    Object.defineProperty(s.video, 'paused', { get: () => false, configurable: true });
+    s.video.dispatchEvent(new s.window.Event('play'));
+    s.video.currentTime = 28.99;
+    s.video.dispatchEvent(new s.window.Event('timeupdate'));
+    expect(s.window.document.querySelector('#time')!.textContent).toBe('0:28 / 0:29');
+
+    Object.defineProperty(s.video, 'ended', { get: () => true, configurable: true });
+    s.video.dispatchEvent(new s.window.Event('ended'));
+
+    const player = s.window.document.querySelector('#player')!;
+    const scrub = s.window.document.querySelector<HTMLInputElement>('#scrub')!;
+    expect(s.window.document.querySelector('#time')!.textContent).toBe('0:29 / 0:29');
+    expect(scrub.style.getPropertyValue('--played')).toBe('1');
+    expect(player.classList.contains('started')).toBe(false);
+    expect(player.classList.contains('playing')).toBe(false);
+  });
+
+  it('shows the full duration on a full screen end-freeze and resets to replay on exit', () => {
+    const s = setup();
+    const full = offerEveryFullScreen(s);
+    Object.defineProperty(s.video, 'duration', { get: () => 29.02, configurable: true });
+    s.video.dispatchEvent(new s.window.Event('loadedmetadata'));
+    let isPaused = false;
+    Object.defineProperty(s.video, 'paused', { get: () => isPaused, configurable: true });
+    s.pause.mockImplementation(() => { isPaused = true; });
+    s.video.dispatchEvent(new s.window.Event('play'));
+    click(s, '#full');
+    full.enter();
+
+    s.video.currentTime = 28.6;
+    s.video.dispatchEvent(new s.window.Event('timeupdate'));
+
+    const player = s.window.document.querySelector('#player')!;
+    const scrub = s.window.document.querySelector<HTMLInputElement>('#scrub')!;
+    expect(s.video.playbackRate).toBe(0);
+    expect(s.window.document.querySelector('#time')!.textContent).toBe('0:29 / 0:29');
+    expect(scrub.style.getPropertyValue('--played')).toBe('1');
+
+    full.leave();
+    expect(player.classList.contains('started')).toBe(false);
+    expect(s.window.document.querySelector('#time')!.textContent).toBe('0:29 / 0:29');
+    expect(scrub.style.getPropertyValue('--played')).toBe('1');
+
+    click(s, '#play');
+    expect(s.video.currentTime).toBe(0);
+  });
+
+  it('replays from the start after release when a clip finished in full screen or inline', () => {
+    const s = setup();
+    const full = offerEveryFullScreen(s);
+    Object.defineProperty(s.video, 'duration', { get: () => 29.02, configurable: true });
+    s.video.dispatchEvent(new s.window.Event('loadedmetadata'));
+    let isPaused = false;
+    Object.defineProperty(s.video, 'paused', { get: () => isPaused, configurable: true });
+    s.pause.mockImplementation(() => { isPaused = true; });
+    click(s, '#full');
+    full.enter();
+    s.video.currentTime = 28.6;
+    s.video.dispatchEvent(new s.window.Event('timeupdate'));
+    full.leave();
+
+    s.intersect(false);
+    s.intersect(true);
+    s.intersect(false);
+    s.intersect(true);
+    expect(s.video.getAttribute('src')).toBe('/data/artifacts/sample.mp4#t=0.001');
+    expect(s.window.document.querySelector('#time')!.textContent).toBe('0:29 / 0:29');
+
+    s.video.dispatchEvent(new s.window.Event('loadedmetadata'));
+    s.video.dispatchEvent(new s.window.Event('play'));
+    s.video.currentTime = 5;
+    s.video.dispatchEvent(new s.window.Event('timeupdate'));
+    expect(s.window.document.querySelector('#time')!.textContent).toBe('0:05 / 0:29');
+  });
+
+  it('keeps the rewind target when playing a fragment clip before seekable', () => {
+    const s = setup(2, 'artifacts/sample.mp4#t=30');
+    Object.defineProperty(s.video, 'duration', { get: () => 29.02, configurable: true });
+    Object.defineProperty(s.video, 'ended', { get: () => true, configurable: true });
+    s.video.dispatchEvent(new s.window.Event('ended'));
+    s.intersect(false);
+    s.intersect(true);
+    Object.defineProperty(s.video, 'seekable', { value: { length: 0 }, configurable: true });
+    Object.defineProperty(s.video, 'readyState', { get: () => 1, configurable: true });
+    s.video.currentTime = 30;
+    s.video.dispatchEvent(new s.window.Event('loadedmetadata'));
+    click(s, '#play');
+    Object.defineProperty(s.video, 'seekable', { value: { length: 1, start: () => 0, end: () => 29.02 }, configurable: true });
+    s.video.dispatchEvent(new s.window.Event('canplay'));
+    expect(s.video.currentTime).toBe(0.001);
+  });
+
+  it('freezes clips shorter than 500 ms near their end in full screen', () => {
+    const s = setup();
+    const full = offerEveryFullScreen(s);
+    Object.defineProperty(s.video, 'duration', { get: () => 0.4, configurable: true });
+    playing(s);
+    click(s, '#full');
+    full.enter();
+
+    s.video.currentTime = 0.05;
+    s.video.dispatchEvent(new s.window.Event('timeupdate'));
+    expect(s.video.playbackRate).toBe(1);
+
+    s.video.currentTime = 0.25;
+    s.video.dispatchEvent(new s.window.Event('timeupdate'));
+    expect(s.video.playbackRate).toBe(0);
+  });
+});
+
+describe('built-in sound player', () => {
+  it('shows the full duration when playback ends just shy of duration', () => {
+    dom = new JSDOM(soundHtml, { runScripts: 'outside-only' });
+    const { window } = dom;
+    const audio = window.document.querySelector('audio')!;
+    Object.defineProperties(audio, {
+      duration: { get: () => 29.02, configurable: true },
+      paused: { get: () => false, configurable: true },
+      ended: { get: () => false, configurable: true },
+      currentTime: { value: 28.99, writable: true, configurable: true },
+    });
+    Object.assign(window, {
+      lucidos: {
+        params: () => ({ clip: 'artifacts/sample.mp3' }),
+        data: { url: (path: string) => '/data/' + path },
+        ui: { applyPreferences() {}, watchPreferences() {} },
+      },
+    });
+    const script = [...window.document.scripts].find(s => s.textContent?.includes('const audio'))!;
+    window.eval(script.textContent!);
+    audio.dispatchEvent(new window.Event('loadedmetadata'));
+    audio.dispatchEvent(new window.Event('play'));
+    audio.dispatchEvent(new window.Event('timeupdate'));
+    expect(window.document.querySelector('#time')!.textContent).toBe('0:28 / 0:29');
+
+    Object.defineProperty(audio, 'ended', { get: () => true, configurable: true });
+    audio.dispatchEvent(new window.Event('ended'));
+
+    const player = window.document.querySelector('#player')!;
+    const scrub = window.document.querySelector<HTMLInputElement>('#scrub')!;
+    expect(window.document.querySelector('#time')!.textContent).toBe('0:29 / 0:29');
+    expect(scrub.style.getPropertyValue('--played')).toBe('1');
+    expect(player.classList.contains('playing')).toBe(false);
+    expect(window.document.querySelector('#play')!.getAttribute('aria-label')).toBe('Play');
   });
 });

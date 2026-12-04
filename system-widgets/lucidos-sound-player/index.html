@@ -159,11 +159,21 @@
       return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
     }
 
+    function showPlaying() {
+      const playing = !audio.paused && !audio.ended;
+      player.classList.toggle('playing', playing);
+      const label = playing ? 'Pause' : 'Play';
+      play.setAttribute('aria-label', label);
+      play.dataset.tooltip = label;
+    }
+
     function showPosition() {
+      const position = audio.ended && audio.duration ? audio.duration : audio.currentTime;
+      scrub.value = String(position);
       time.textContent = audio.duration
-        ? `${clock(audio.currentTime)} / ${clock(audio.duration)}`
-        : clock(audio.currentTime);
-      const played = audio.duration ? audio.currentTime / audio.duration : 0;
+        ? `${clock(position)} / ${clock(audio.duration)}`
+        : clock(position);
+      const played = audio.duration ? position / audio.duration : 0;
       scrub.style.setProperty('--played', String(played));
     }
 
@@ -182,29 +192,22 @@
       // A pause before the clip starts, by a tap or by another frame's sound,
       // rejects with AbortError. That is not a failure.
       play.addEventListener('click', () => {
-        if (!audio.paused) return audio.pause();
+        if (!audio.paused && !audio.ended) return audio.pause();
         audio.play().catch((e) => {
           if (e.name !== 'AbortError') fail(`Could not play the clip: ${e.message}`);
         });
       });
-      audio.addEventListener('play', () => {
-        player.classList.add('playing');
-        play.setAttribute('aria-label', 'Pause');
-        play.dataset.tooltip = 'Pause';
-      });
-      audio.addEventListener('pause', () => {
-        player.classList.remove('playing');
-        play.setAttribute('aria-label', 'Play');
-        play.dataset.tooltip = 'Play';
+      audio.addEventListener('play', showPlaying);
+      audio.addEventListener('pause', showPlaying);
+      audio.addEventListener('ended', () => {
+        showPlaying();
+        showPosition();
       });
       audio.addEventListener('loadedmetadata', () => {
         scrub.max = String(audio.duration || 0);
         showPosition();
       });
-      audio.addEventListener('timeupdate', () => {
-        scrub.value = String(audio.currentTime);
-        showPosition();
-      });
+      audio.addEventListener('timeupdate', showPosition);
       audio.addEventListener('error', () => fail(`Could not load ${clip}.`));
       scrub.addEventListener('input', () => {
         audio.currentTime = Number(scrub.value);

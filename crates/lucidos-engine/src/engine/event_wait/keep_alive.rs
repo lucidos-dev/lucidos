@@ -2578,7 +2578,7 @@ impl LucidosEngine {
                 return;
             }
         };
-        if let Some(usage) = reply.usage.as_ref().filter(|usage| {
+        if let Some(usage) = reply.cost.cli_usage().filter(|usage| {
             !held_context(
                 u64::from(usage.cache_read_tokens),
                 u64::from(usage.input_tokens),
@@ -2788,24 +2788,19 @@ async fn record_copy_usage(
     elapsed: std::time::Duration,
 ) {
     let detail = crate::engine::model_call::CallDetail {
-        provider: Some(reply.billing.provider_id().to_string()),
         telemetry_owned_by_cli: true,
         reasoning_effort: effort.map(str::to_string),
         duration_ms: u64::try_from(elapsed.as_millis()).ok(),
         ..Default::default()
     };
-    crate::engine::AuxCapture::new(
+    let capture = crate::engine::AuxCapture::new(
         bus,
         thread_id,
         crate::engine::ContextPurpose::CacheKeepAlive,
-    )
-    .record_usage_detailed(
-        model,
-        KEEP_ALIVE_PROMPT.chars().count(),
-        reply.usage,
-        detail,
-    )
-    .await;
+    );
+    reply
+        .record_cost(&capture, model, KEEP_ALIVE_PROMPT.chars().count(), detail)
+        .await;
 }
 
 #[cfg(test)]

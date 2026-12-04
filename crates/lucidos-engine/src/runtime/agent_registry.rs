@@ -705,7 +705,10 @@ impl AgentRegistry {
                     })
                     .with_broad_grant_policy(|tool| {
                         !FILE_TOOL_NO_BROAD.contains(&tool) && tool != "file_change"
-                    }),
+                    })
+                    .with_review_unavailable_reason(
+                        crate::runtime::review_roster::CODEX_REVIEW_UNAVAILABLE,
+                    ),
             ),
             Arc::new(
                 StubAgentDriver::new(CodingAgent::Pi.as_str())

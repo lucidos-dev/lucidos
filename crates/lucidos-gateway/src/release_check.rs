@@ -158,6 +158,7 @@ pub fn parse_response(body: &str) -> Result<Option<PublishedRelease>, String> {
 
 fn build_client(version: &str) -> reqwest::Client {
     reqwest::Client::builder()
+        .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(user_agent(version))
         .connect_timeout(Duration::from_secs(5))

@@ -285,19 +285,19 @@ pub enum SystemEvent {
         rejected: Vec<crate::engine::provider_rejection::RejectedProvider>,
     },
     ModelSpendCapReached {
-        provider: String,
+        provider: crate::llm::ProviderKind,
         resets_at: Option<chrono::DateTime<chrono::Utc>>,
         held_until: chrono::DateTime<chrono::Utc>,
     },
     ModelSpendCapHoldEnded {
-        provider: String,
+        provider: crate::llm::ProviderKind,
         cause: crate::llm::spend_cap::SpendCapHoldEndCause,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<MessageOrigin>,
     },
     ModelNotServedObserved {
         model: String,
-        provider: String,
+        provider: crate::llm::ProviderKind,
         purpose: crate::engine::thread_events::ContextPurpose,
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2726,7 +2726,7 @@ impl SystemEvent {
             Self::FrontendPreviewStarted { thread_id, .. }
             | Self::FrontendPreviewStopped { thread_id, .. } => thread_id.to_string(),
             Self::ModelSpendCapReached { provider, .. }
-            | Self::ModelSpendCapHoldEnded { provider, .. } => provider.clone(),
+            | Self::ModelSpendCapHoldEnded { provider, .. } => provider.as_str().into(),
             Self::EmailSent { account, .. } => account.clone(),
             Self::OrdinarySubmissionAccepted { thread_id, .. } => thread_id.to_string(),
             Self::DraftSubmissionAccepted { receipt, .. } => receipt.thread_id.to_string(),

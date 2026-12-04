@@ -1,4 +1,5 @@
 import { useSignal } from '@preact/signals';
+import type { ComponentChildren } from 'preact';
 import { useEffect, useRef } from 'preact/hooks';
 import { useEscapeStep } from '../../hooks/useEscapeStep';
 import { useFocusWhenPlaced } from '../../hooks/useFocusWhenPlaced';
@@ -26,6 +27,7 @@ export function RungPicker({
   rows,
   current,
   disabled,
+  header,
   back,
   keyboardHolder = null,
   providerStep,
@@ -35,6 +37,7 @@ export function RungPicker({
   rows: readonly ControlOption[];
   current: string;
   disabled?: boolean;
+  header?: ComponentChildren;
   back?: { label: string; onBack: () => void };
   keyboardHolder?: HTMLElement | null;
   providerStep?: (value: string) => RungProviderStep | null;
@@ -44,7 +47,12 @@ export function RungPicker({
   const filterRef = useRef<HTMLInputElement>(null);
   const filter = useSignal('');
   const searching = useSignal(false);
-  const highlight = useSignal(selectedOptionIndex(rows, current));
+  const initialIndex = selectedOptionIndex(rows, current);
+  const selection = useSignal<{ navigated: boolean; index: number; value: string | null }>({
+    navigated: false,
+    index: initialIndex,
+    value: rows[initialIndex]?.value ?? null,
+  });
   const openRung = useSignal<string | null>(null);
   const step = openRung.value === null ? null : providerStep?.(openRung.value) ?? null;
   const visible = filterRungRows(rows, filter.value);
@@ -63,21 +71,51 @@ export function RungPicker({
     return target === 'list' ? listRef.current : null;
   }, [openRung.value, searching.value]);
 
-  const placed = useRef(false);
+  const placedKey = useRef<string | null>(null);
+  const rowsKey = visible.map((r) => r.value).join('\0');
+
+  const activeIndex = (() => {
+    const sel = selection.value;
+    if (step) return Math.max(0, Math.min(step.options.length - 1, sel.index));
+    if (!sel.navigated && !searching.value && filter.value === '' && rows.length > 0 && current !== '') {
+      return selectedOptionIndex(visible, current);
+    }
+    if (sel.value !== null) {
+      const idx = visible.findIndex((r) => r.value === sel.value);
+      if (idx >= 0) return idx;
+    }
+    return Math.max(0, Math.min(visible.length - 1, sel.index));
+  })();
+
+  function setHighlight(index: number, list: readonly ControlOption[], navigated = true) {
+    selection.value = { navigated, index, value: list[index]?.value ?? null };
+  }
+
   useEffect(() => {
+    const syncKey = rows.length > 0 && current !== '' ? `${rowsKey}:${current}` : null;
+    const needsCentre = !selection.value.navigated && syncKey !== null && placedKey.current !== syncKey;
     const row = listRef.current?.querySelector<HTMLElement>('.control-item-active');
-    const panel = row?.closest<HTMLElement>('.control-dropdown');
-    const centre = !placed.current;
-    placed.current = true;
+    const scroller = row?.closest<HTMLElement>('.control-list-items, .control-dropdown');
+    if (row && needsCentre) placedKey.current = syncKey;
+    let rafId: number | null = null;
     whenStepSettled(row, () => {
       if (!row) return;
-      if (centre && panel) panel.scrollTop = centredScrollTop(panel, row);
-      else row.scrollIntoView({ block: 'nearest' });
+      if (needsCentre && scroller) {
+        const align = () => { scroller.scrollTop = centredScrollTop(scroller, row); };
+        align();
+        rafId = requestAnimationFrame(align);
+      } else {
+        row.scrollIntoView({ block: 'nearest' });
+      }
     });
-  }, [highlight.value, openRung.value]);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [activeIndex, openRung.value, rowsKey, current]);
 
   function backToRungs() {
-    highlight.value = Math.max(0, visible.findIndex((r) => r.value === openRung.value));
+    const idx = Math.max(0, visible.findIndex((r) => r.value === openRung.value));
+    setHighlight(idx, visible, true);
     openRung.value = null;
   }
 
@@ -94,7 +132,11 @@ export function RungPicker({
       return;
     }
     openRung.value = option.value;
-    highlight.value = Math.max(0, opened.options.findIndex((o) => o.value === opened.current));
+    selection.value = {
+      navigated: true,
+      index: Math.max(0, opened.options.findIndex((o) => o.value === opened.current)),
+      value: option.value,
+    };
   }
 
   function handleKeyDown(e: KeyboardEvent) {
@@ -104,17 +146,23 @@ export function RungPicker({
       e.preventDefault();
       e.stopPropagation();
       searching.value = true;
-      filter.value += e.key;
-      highlight.value = 0;
+      const nextFilter = filter.value + e.key;
+      filter.value = nextFilter;
+      setHighlight(0, filterRungRows(rows, nextFilter), true);
       return;
     }
     e.preventDefault();
     e.stopPropagation();
     if (action === 'choose') {
-      const row = shownRows[highlight.value];
+      const row = shownRows[activeIndex];
       if (row) choose(row);
     } else {
-      highlight.value = wrapHighlight(highlight.value, shownRows.length, action === 'next' ? 1 : -1);
+      const next = wrapHighlight(activeIndex, shownRows.length, action === 'next' ? 1 : -1);
+      if (step) {
+        selection.value = { navigated: true, index: next, value: selection.value.value };
+      } else {
+        setHighlight(next, visible, true);
+      }
     }
   }
 
@@ -124,13 +172,14 @@ export function RungPicker({
         label={step.label}
         options={step.options}
         currentValue={step.current}
-        highlightIndex={highlight.value}
+        highlightIndex={activeIndex}
         disabled={disabled}
         listRef={listRef}
+        header={header}
         back={{ label: 'Rungs', onBack: backToRungs }}
         onKeyDown={handleKeyDown}
         onPick={choose}
-        onHighlight={(i) => { highlight.value = i; }}
+        onHighlight={(i) => { selection.value = { navigated: true, index: i, value: selection.value.value }; }}
       />
     );
   }
@@ -140,19 +189,20 @@ export function RungPicker({
       label={label}
       options={visible}
       currentValue={current}
-      highlightIndex={highlight.value}
+      highlightIndex={activeIndex}
       disabled={disabled}
       listRef={listRef}
+      header={header}
       back={back}
       filter={showsFilter ? {
         value: filter.value,
         placeholder: 'Filter models…',
         inputRef: filterRef,
-        onInput: (value) => { filter.value = value; highlight.value = 0; },
+        onInput: (value) => { filter.value = value; setHighlight(0, filterRungRows(rows, value), true); },
       } : undefined}
       onKeyDown={handleKeyDown}
       onPick={choose}
-      onHighlight={(i) => { highlight.value = i; }}
+      onHighlight={(i) => setHighlight(i, visible, true)}
     />
   );
 }

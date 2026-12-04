@@ -82,8 +82,8 @@ The brand and action colours: links, active states, filled buttons.
 | `--accent` | Links, active states and highlights. A seed: set it and the action colour, the header tint and the focus cues follow. |  |
 | `--accent-light` | A lighter step of the accent, for hover and emphasis. | `--accent` |
 | `--accent-action` | The fill of primary buttons. | `--accent` |
-| `--brand-blue` | The Lucidos brand blue, behind the default action colour and light header. |  |
-| `--brand-blue-deep` | The deeper brand blue, the light header's lower stop and the header badge text. |  |
+| `--brand-blue` | The Lucidos brand blue, behind the default action colour and light header badges. |  |
+| `--brand-blue-deep` | The deeper brand blue, the light header text and dark header badge text. |  |
 | `--initiator-coding-agent` | The coding-agent brand orange. The Claude mark takes it unless a theme sets --claude-mark. |  |
 
 ### Brand marks

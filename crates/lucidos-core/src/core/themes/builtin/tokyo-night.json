@@ -21,7 +21,6 @@
     "--accent-yellow": "#e0af68",
     "--accent-red": "#f7768e",
     "--accent-orange": "#ff9e64",
-    "--accent-notable": "#737aa2",
     "--syntax-key": "#73daca",
     "--syntax-string": "#9ece6a",
     "--syntax-number": "#ff9e64",
@@ -53,7 +52,6 @@
     "--accent-yellow": "#8c6c3e",
     "--accent-red": "#f52a65",
     "--accent-orange": "#b15c00",
-    "--accent-notable": "#6172b0",
     "--syntax-key": "#007197",
     "--syntax-string": "#587539",
     "--syntax-number": "#b15c00",
@@ -62,11 +60,10 @@
     "--syntax-control": "#9854f1",
     "--syntax-type": "#118c74",
     "--syntax-function": "#2e7de9",
-    "--header-bar-top": "#2e7de9",
-    "--header-bar-bottom": "#2563c7",
-    "--header-fg": "#ffffff",
-    "--header-badge-bg": "#ffffff",
-    "--header-badge-fg": "#2563c7",
-    "--focus-pill-bg": "#ffffff"
+    "--header-bar-top": "#ffffff",
+    "--header-bar-bottom": "color-mix(in srgb, var(--accent) 12%, var(--header-bar-top))",
+    "--focus-header-tint": "color-mix(in srgb, var(--accent) 5%, transparent)",
+    "--header-badge-bg": "color-mix(in srgb, var(--text-primary) 25%, var(--accent))",
+    "--focus-pill-bg": "var(--header-badge-bg)"
   }
 }

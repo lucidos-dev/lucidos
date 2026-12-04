@@ -9,25 +9,28 @@ export function LoadingFade({
   showSkeleton,
   skeleton,
   class: cls,
+  as = 'div',
   children,
 }: {
   showSkeleton: boolean;
   skeleton: VNode;
   class?: string;
+  as?: 'div' | 'span';
   children: ComponentChildren;
 }) {
   const held = useMinimumVisibleFlag(showSkeleton);
   const skeletonMounted = useLingeringFlag(held, scaledDurationMs(SKELETON_FADE_MS) + SKELETON_FADE_SLACK_MS);
   const waitingOutFloor = held && !showSkeleton;
   const classes = ['loading-fade', cls, waitingOutFloor && 'loading-fade-held'].filter(Boolean).join(' ');
+  const Tag = as;
   return (
-    <div class={classes}>
-      <div class="loading-fade-content">{children}</div>
+    <Tag class={classes}>
+      <Tag class="loading-fade-content">{children}</Tag>
       {skeletonMounted && (
-        <div class={`loading-fade-skeleton${held ? '' : ' loading-fade-out'}`} aria-hidden="true">
+        <Tag class={`loading-fade-skeleton${held ? '' : ' loading-fade-out'}`} aria-hidden="true">
           {skeleton}
-        </div>
+        </Tag>
       )}
-    </div>
+    </Tag>
   );
 }

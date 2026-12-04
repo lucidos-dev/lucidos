@@ -703,13 +703,17 @@ fn route_info(
     context_window: Option<i32>,
     configured: Option<&[String]>,
 ) -> RouteInfo {
+    let kind = ProviderKind::from_name(provider);
     RouteInfo {
         provider: provider.to_string(),
         id: wire_id.to_string(),
         context_window,
-        reasoning_efforts: supported_efforts(ProviderKind::parse(provider), wire_id),
-        configured: configured.map(|providers| providers.iter().any(|p| p == provider)),
-        proxy: super::proxy_builtin::model_proxy_info(provider, wire_id),
+        reasoning_efforts: kind.map_or(&[], |kind| supported_efforts(kind, wire_id)),
+        configured: match kind {
+            Some(kind) => configured.map(|providers| providers.iter().any(|p| p == kind.as_str())),
+            None => Some(false),
+        },
+        proxy: kind.and_then(|kind| super::proxy_builtin::model_proxy_info(kind.as_str(), wire_id)),
     }
 }
 
@@ -1985,6 +1989,16 @@ mod model_picker_metadata_tests {
             assert!(fields.contains_key(key), "missing public field {key}");
         }
         assert_eq!(json["proxy"].as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_unrecognized_route_has_no_capabilities() {
+        let provider = "retired-provider";
+        let route = route_info(provider, "claude-example", None, Some(&[provider.into()]));
+        assert_eq!(route.provider, provider);
+        assert_eq!(route.configured, Some(false));
+        assert!(route.reasoning_efforts.is_empty());
+        assert!(route.proxy.is_none());
     }
 
     #[test]

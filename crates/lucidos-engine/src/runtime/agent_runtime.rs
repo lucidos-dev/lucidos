@@ -126,12 +126,9 @@ pub struct SpawnArgs<'a> {
     /// The OS sandbox the agent process runs in, resolved by the spawn
     /// orchestration, which holds the pool (ADR 0645).
     pub sandbox: super::agent_sandbox::Sandbox,
-    /// True for *review sub-threads*: enforces read-only tools/sandbox and
-    /// suppresses interactive approvals across every harness.
+    /// True for *review sub-threads*: requires an isolated, non-interactive
+    /// review path or a startup refusal.
     pub read_only_review: bool,
-    /// OpenAI API key resolved by the engine for isolated Codex review spawns
-    /// (stored credential, `OPENAI_API_KEY`, or Codex CLI `apikey` login).
-    pub review_openai_api_key: Option<&'a str>,
 }
 
 impl SpawnArgs<'_> {
@@ -191,12 +188,28 @@ impl SessionContextDue {
 pub struct SessionCopyReply {
     /// The answer, or why there is none.
     pub answer: Result<String, String>,
-    /// The copy's usage, summed over its turns. `None` when it reported none.
-    pub usage: Option<crate::engine::ApiUsage>,
-    /// The model the copy's init line named.
+    /// The model the CLI named for a copy with aggregate usage.
     pub model: Option<String>,
-    /// Billing evidence from this copy's process, independent of its model.
-    pub billing: super::billing_provider::BillingAttribution,
+    pub cost: SessionCopyCost,
+}
+
+#[derive(Debug)]
+pub enum SessionCopyCost {
+    Cli {
+        usage: Option<crate::engine::ApiUsage>,
+        billing: super::billing_provider::BillingAttribution,
+    },
+    /// The route records each call as it finishes, not when the copy replies.
+    CapturedByRoute,
+}
+
+impl SessionCopyCost {
+    pub fn cli_usage(&self) -> Option<crate::engine::ApiUsage> {
+        match self {
+            Self::Cli { usage, .. } => *usage,
+            Self::CapturedByRoute => None,
+        }
+    }
 }
 
 /// How long a session copy may run, and what its asker reads when it runs out.

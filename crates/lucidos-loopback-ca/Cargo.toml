@@ -18,7 +18,7 @@ lucidos-local-token = { path = "../lucidos-local-token" }
 libc = "0.2"
 # The same `aws_lc_rs` backend the gateway's rustls uses: one crypto stack.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 sha2 = "0.10"
 time = { version = "0.3", default-features = false, features = ["std"] }
 

@@ -2098,23 +2098,32 @@ outside the retired probe.
   The gateway log showed it once in 121 iPhone launches, after a notification
   tap. That launch was the only one whose keyboard readings never shrank. A
   later launch read 874, then 812, then 0, and stayed blind with readings of
-  0, 874 and -33554432.
+  0, 874 and -33554432. Another notification-tap launch (2026-12-04, Safari
+  27.2 / iOS 18.7) latched at `vvHeight: -33554432` (`LayoutUnit::min()`) even
+  across `location.reload()`. In that state WebKit blanked the composer on
+  every keystroke while Lucidos stayed quiet. Only closing and reopening the
+  PWA spawned a healthy `WKWebView`.
 
   So a zero or negative reading marks the viewport blind, until it next
   measures a keyboard. Once the page has measured a keyboard, a zero is a
   wake's transient one and is ignored. While blind, a focused keyboard field
   shrinks the shell by the last measured keyboard. That band is kept per
-  orientation in the `lucidos-keyboard-band` storage key.
+  orientation in the `lucidos-keyboard-band` storage key. Because a reload
+  cannot fix a broken `WKWebView`, `trackAppHeight` shows a persistent
+  `ios-blind-viewport` info toast once per session. It fires on a negative
+  reading, or after `KEYBOARD_RISE_GRACE_MS` when a zero reading stays
+  unshrunk while focused, and clears on recovery or teardown.
 
   Who it misses: a hardware keyboard never shrinks the viewport. The latch is
   not gated on platform. So any mobile-layout client used with one gets a
   needless band on each focus after a zero or negative reading, until a
   reload. Only the installed iOS PWA has been seen to report such a reading.
   A blind state that starts with no zero or negative reading is not detected.
-- **Removal / resolution condition:** when no iPhone launch logs a zero
-  `visualViewport` in its `[Client/safe-area]` lines across a month of use on
-  the oldest iOS we support. Then delete `viewportBlind`, the `blindBandPx`
-  field and its test, and drop the storage argument from `keyboardBandMemory`.
+- **Removal / resolution condition:** when no iPhone launch logs a zero or
+  negative `visualViewport` in its `[Client/safe-area]` lines across a month of
+  use on the oldest iOS we support. Then delete `viewportBlind`, the
+  `ios-blind-viewport` notice and timer, the `blindBandPx` field and their
+  tests, and drop the storage argument from `keyboardBandMemory`.
   The stored key can stay behind, since nothing else reads it.
 - **Status:** active
 - **Investigation:** n/a (the cause is upstream; nothing is being chased)

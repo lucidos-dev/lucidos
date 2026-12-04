@@ -125,7 +125,7 @@ pub(crate) async fn finish(
 /// card is per 1M characters.
 fn per_character_call(model: String, characters: usize) -> ReportedCall {
     ReportedCall {
-        provider: Some("openai".into()),
+        provider: Some(crate::engine::thread_events::billing_provider::BillingProvider::Openai),
         usage: ApiUsage {
             input_tokens: u32::try_from(characters).unwrap_or(u32::MAX),
             ..ApiUsage::default()

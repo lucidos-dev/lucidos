@@ -210,6 +210,42 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_job_reads_as_running_until_its_session_releases_the_archive_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let slots = ArchiveJobSlot::default();
+        let session = Session::open(
+            Store::at(root.path().into(), "demo-workspace").unwrap(),
+            &slots,
+            ArchiveJobKind::SnapshotCapture,
+            &TestKeyStore,
+            "demo",
+        )
+        .unwrap();
+        let job = session
+            .create_job(Handle::generate(), Action::Capture, actor())
+            .unwrap();
+        let finished = session
+            .finish_job(
+                job.id,
+                State::Failed {
+                    reason: Failure::CaptureFailed,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            slots.observed(finished.clone()).state,
+            State::Running
+        ));
+        assert!(slots.try_acquire(ArchiveJobKind::SnapshotCheck).is_none());
+        drop(session);
+        assert!(matches!(
+            slots.observed(finished).state,
+            State::Failed { .. }
+        ));
+        assert!(slots.try_acquire(ArchiveJobKind::SnapshotCheck).is_some());
+    }
+
+    #[test]
     fn failure_decodes_stored_unit_strings_and_the_disk_floor_shape() {
         for (wire, failure) in [
             ("\"capture-failed\"", Failure::CaptureFailed),

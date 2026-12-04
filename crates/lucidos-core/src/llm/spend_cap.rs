@@ -92,10 +92,31 @@ pub fn is_spend_cap_http(status: u16, body: &str) -> bool {
             .is_ok_and(|value| billing_error(&value["error"]))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum SpendCapSource {
+    Model(ProviderKind),
+    Fallback(SpendCapFallback),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SpendCapFallback {
+    #[serde(rename = "Provider")]
+    Provider,
+    #[serde(rename = "Coding agent")]
+    CodingAgent,
+    #[serde(rename = "Claude Code")]
+    ClaudeCode,
+    #[serde(rename = "Codex")]
+    Codex,
+    #[serde(rename = "Pi")]
+    Pi,
+}
+
 /// INVARIANT: A failed-turn notice; coding-agent notices never start engine holds.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpendCapNotice {
-    pub provider: String,
+    pub provider: SpendCapSource,
     pub resets_at: Option<DateTime<Utc>>,
     pub message: String,
 }
@@ -104,7 +125,7 @@ impl SpendCapNotice {
     pub fn from_error(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<Self> {
         if let Some(cap) = error.downcast_ref::<SpendCapReached>() {
             return Some(Self {
-                provider: cap.provider.as_str().into(),
+                provider: SpendCapSource::Model(cap.provider),
                 resets_at: cap.resets_at,
                 message: cap.message.clone(),
             });
@@ -116,7 +137,7 @@ impl SpendCapNotice {
             })
         {
             return Some(Self {
-                provider: ProviderKind::ChatGptPlan.as_str().into(),
+                provider: SpendCapSource::Model(ProviderKind::ChatGptPlan),
                 resets_at: None,
                 message: error.to_string(),
             });
@@ -124,9 +145,9 @@ impl SpendCapNotice {
         None
     }
 
-    pub fn from_agent_text(agent: &str, message: &str) -> Option<Self> {
+    pub fn from_text(source: SpendCapFallback, message: &str) -> Option<Self> {
         is_spend_cap_text(message).then(|| Self {
-            provider: agent.into(),
+            provider: SpendCapSource::Fallback(source),
             resets_at: reset_clause(message),
             message: message.into(),
         })
@@ -168,6 +189,43 @@ mod tests {
     }
     fn refusal(status: u16, headers: &HeaderMap, body: &str) -> Option<SpendCapReached> {
         SpendCapReached::from_http_at(ProviderKind::ClaudeGateway, status, headers, body, now())
+    }
+
+    #[test]
+    fn model_provider_wire_values_match_canonical_ids() {
+        for kind in ProviderKind::ALL {
+            let json = serde_json::to_value(kind).unwrap();
+            assert_eq!(json, kind.as_str());
+            assert_eq!(serde_json::from_value::<ProviderKind>(json).unwrap(), kind);
+        }
+        assert!(
+            serde_json::from_value::<ProviderKind>(serde_json::json!("retired-provider")).is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_spend_cap_notices_keep_their_provider_and_agent_labels() {
+        let generic = [
+            (SpendCapFallback::Provider, "Provider"),
+            (SpendCapFallback::CodingAgent, "Coding agent"),
+        ];
+        let agents = crate::core::coding_agent::CodingAgent::ALL
+            .map(|agent| (agent.into(), agent.display_name()));
+        for (source, label) in generic.into_iter().chain(agents) {
+            let json =
+                serde_json::json!({"provider": label, "resets_at": null, "message": "spent"});
+            let notice = serde_json::from_value::<SpendCapNotice>(json.clone()).unwrap();
+            assert_eq!(notice.provider, SpendCapSource::Fallback(source));
+            assert_eq!(serde_json::to_value(&notice).unwrap(), json);
+        }
+        let json =
+            serde_json::json!({"provider": "chatgpt-plan", "resets_at": null, "message": "spent"});
+        let notice = serde_json::from_value::<SpendCapNotice>(json.clone()).unwrap();
+        assert_eq!(
+            notice.provider,
+            SpendCapSource::Model(ProviderKind::ChatGptPlan)
+        );
+        assert_eq!(serde_json::to_value(&notice).unwrap(), json);
     }
 
     #[test]
@@ -236,7 +294,7 @@ pub const SPEND_CAP_HOLD_DEFAULT: chrono::Duration = chrono::Duration::hours(1);
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SpendCapHold {
-    pub provider: String,
+    pub provider: ProviderKind,
     pub resets_at: Option<DateTime<Utc>>,
     pub held_until: DateTime<Utc>,
     pub message: String,
@@ -268,7 +326,7 @@ struct HeldSpendCap {
 impl HeldSpendCap {
     fn snapshot(&self) -> SpendCapHold {
         SpendCapHold {
-            provider: self.refusal.provider.as_str().to_owned(),
+            provider: self.refusal.provider,
             resets_at: self.refusal.resets_at,
             held_until: self.held_until,
             message: self.refusal.message.clone(),
@@ -290,7 +348,7 @@ impl SpendCapHolds {
 
     pub fn snapshots(&self) -> Vec<SpendCapHold> {
         let mut holds: Vec<_> = self.held.values().map(HeldSpendCap::snapshot).collect();
-        holds.sort_by(|a, b| a.provider.cmp(&b.provider));
+        holds.sort_by_key(|hold| hold.provider.as_str());
         holds
     }
 

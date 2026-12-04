@@ -419,11 +419,10 @@ and Phase 4.5 fixes a deterministic lint, test, or static-gate failure, run
 ./scripts/harden-gates.sh suite-retry <attempt> <full|fast>
 ```
 
-**Escalation gate (exit `2`):** `round-start` enforces the 2-round review cap
-and consecutive same-file non-test churn (ADR 0846). `suite-retry` enforces a
-separate 3-attempt budget when review is clean (ADR 0854). On exit `2`
-(`ESCALATE reason=...`), stop the loop immediately without spawning reviewers
-or suites.
+**Escalation gate (exit `2`):** `round-start` enforces the 6-round review cap
+(ADR 0846, ADR 0857). `suite-retry` enforces a separate 3-attempt budget when
+review is clean (ADR 0854). On exit `2` (`ESCALATE reason=...`), stop the loop
+immediately without spawning reviewers or suites.
 
 - **Interactive session:** ask the user with the question tool, naming the
   reason, remaining findings, and options to extend the budget, accept as-is,
@@ -515,7 +514,7 @@ lucidos review spawn --base <base> --head HEAD --scope delta
   Round 1 had dense correctness findings, heavy rework, or `NO VERDICT`. It
   returns `skipped: true` with zero threads when Round 1 was clean and the
   delta is a small mechanical edit.
-- If the engine returns HTTP `409 Conflict` (2-round cap reached), treat it as
+- If the engine returns HTTP `409 Conflict` (6-round cap reached), treat it as
   an escalation (see the Escalation gate above). Do not retry without explicit
   user approval (`--max-rounds <n>`).
 - Each review sub-thread checks out a detached snapshot at frozen `HEAD` with

@@ -17,6 +17,7 @@ describe('ongoing tile hairlines use antialiased inset box-shadow instead of CSS
   it('draws the tile perimeter with inset box-shadow so rounded corners stay even', () => {
     const base = rule('.ongoing-tile');
     const selected = rule('.ongoing-tile-selected');
+    const selectedLight = rule('html[data-theme-mode="light"] .ongoing-tile-selected');
     const unseen = rule('.ongoing-tile-unseen:not(.ongoing-tile-selected, .ongoing-tile-highlighted)');
 
     expect(base?.props.get('border')).toBeUndefined();
@@ -25,6 +26,8 @@ describe('ongoing tile hairlines use antialiased inset box-shadow instead of CSS
     expect(selected?.props.get('box-shadow')).toBe(
       'inset 0 0 0 2px color-mix(in srgb, var(--accent) 70%, transparent), var(--shadow-md)'
     );
+    expect(selectedLight?.props.get('box-shadow')).toBeUndefined();
+    expect(selectedLight?.props.get('color')).toBe('var(--text-primary)');
     expect(unseen?.props.get('border-color')).toBeUndefined();
     expect(unseen?.props.get('box-shadow')).toMatch(/^inset 0 0 0 1px /);
   });

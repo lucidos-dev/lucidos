@@ -34,7 +34,10 @@ vi.mock('../../utils/tauri', () => ({
 }));
 
 const resolvedTokenHexMock = vi.hoisted(() => vi.fn((_name: string): string | null => null));
-vi.mock('../../utils/cssColor', () => ({ resolvedTokenHex: resolvedTokenHexMock }));
+vi.mock('../../utils/cssColor', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../utils/cssColor')>();
+  return { ...actual, resolvedTokenHex: resolvedTokenHexMock };
+});
 
 describe('currentThemeMode: localStorage fallback', () => {
   beforeEach(() => {
@@ -919,6 +922,24 @@ describe('theme-color: the bar above the page continues the header', () => {
     resolvedTokenHexMock.mockImplementation(headerTopIs('#336699'));
     applyStyleOverrides({ '--header-bar-top': '#336699' });
     expect(themeColor).toBe('#336699');
+  });
+
+  it('sets html color-scheme from the header token on installed iOS PWA without overwriting html background', () => {
+    platformMocks.isIOSPwa = true;
+    try {
+      applyThemeMode('light');
+      expect(document.documentElement.style.colorScheme).toBe('light');
+      const lightBg = document.documentElement.style.background;
+      expect(lightBg).toBe('#ffffff');
+
+      document.documentElement.style.background = 'rgb(20, 94, 185)';
+      resolvedTokenHexMock.mockImplementation(headerTopIs('#15549e'));
+      applyStyleOverrides({ '--header-bar-top': '#15549e' });
+      expect(document.documentElement.style.background).toBe('rgb(20, 94, 185)');
+      expect(document.documentElement.style.colorScheme).toBe('dark');
+    } finally {
+      platformMocks.isIOSPwa = false;
+    }
   });
 });
 

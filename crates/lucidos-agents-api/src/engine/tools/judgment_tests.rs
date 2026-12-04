@@ -73,10 +73,7 @@ async fn the_rendered_body_carries_every_probability_and_the_counts() {
                         }),
                     ),
                 ])),
-                usage: None,
-                model: None,
-                served_model: None,
-                request_chars: 0,
+                ..Judgment::default()
             })
         }
     }
@@ -132,13 +129,7 @@ async fn a_judgment_past_its_deadline_fails_and_records_nothing() {
             _call: crate::llm::metered::CallToken,
         ) -> Result<Judgment, Box<dyn std::error::Error + Send + Sync>> {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            Ok(Judgment {
-                answers: Answers::default(),
-                usage: None,
-                model: None,
-                served_model: None,
-                request_chars: 0,
-            })
+            Ok(Judgment::default())
         }
     }
 
@@ -183,8 +174,11 @@ impl JudgmentProvider for CostlyStub {
                 ..Default::default()
             }),
             model: Some("jev-1.13.0".to_string()),
-            served_model: None,
+            provider: Some(
+                crate::engine::thread_events::billing_provider::BillingProvider::Typesafe,
+            ),
             request_chars: 890,
+            ..Judgment::default()
         })
     }
 }
@@ -212,6 +206,10 @@ async fn the_judge_tool_records_what_the_judgment_cost() {
     assert_eq!(captures[0]["usage"]["input_tokens"], 1_204);
     assert_eq!(captures[0]["usage"]["output_tokens"], 16);
     assert_eq!(captures[0]["model"], "jev-1.13.0");
+    assert_eq!(
+        captures[0]["provider"],
+        crate::llm::judgment::TYPESAFE_CREDENTIAL_SERVICE
+    );
     assert_eq!(captures[0]["sections"][0]["content_chars"], 890);
 
     pool.close().await;

@@ -41,7 +41,7 @@
 @property --bg-selected {
     syntax: '<color>';
     inherits: true;
-    initial-value: #163356;
+    initial-value: #0c213e;
 }
 
 @property --border-color {

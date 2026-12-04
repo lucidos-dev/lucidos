@@ -36,7 +36,7 @@ export function drawnCaretShape(
 }
 
 function browserDrawsCaretShape(): boolean {
-  return typeof CSS !== 'undefined' && CSS.supports('caret-shape', 'block');
+  return typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('caret-shape', 'block');
 }
 
 const graphemes = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;

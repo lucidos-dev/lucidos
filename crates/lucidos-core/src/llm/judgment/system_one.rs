@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::{Answer, Answers, Judgment, JudgmentProvider, Question};
+use crate::llm::billing_provider::BillingProvider;
 
 /// INVARIANT: TypeSafe's API root. The builtin `typesafe` proxy pins it too.
 pub const TYPESAFE_API_BASE_URL: &str = "https://api.typesafe.ai/v1";
@@ -28,6 +29,7 @@ pub const JEV_DEFAULT_MODEL: &str = "jev-latest";
 pub struct SystemOneProvider {
     url: String,
     model: String,
+    provider: BillingProvider,
     /// INVARIANT: Never logged and never formatted into an error. It reaches exactly one
     /// place, the `Authorization` header. `None` for a self-hosted endpoint
     /// that takes no key.
@@ -39,13 +41,18 @@ impl SystemOneProvider {
     pub fn new(
         url: String,
         model: String,
+        provider: BillingProvider,
         api_key: Option<String>,
         timeout: Duration,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let client = reqwest::Client::builder().timeout(timeout).build()?;
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(timeout)
+            .build()?;
         Ok(Self {
             url,
             model,
+            provider,
             api_key,
             client,
         })
@@ -107,6 +114,7 @@ pub(crate) fn parse_response(
             .and_then(Value::as_str)
             .map(str::to_string),
         served_model: None,
+        provider: None,
         request_chars: 0,
     })
 }
@@ -139,6 +147,7 @@ impl JudgmentProvider for SystemOneProvider {
         }
         let mut judgment = parse_response(&text)?;
         judgment.request_chars = request_chars;
+        judgment.provider = Some(self.provider);
         judgment.model.get_or_insert_with(|| self.model.clone());
         Ok(judgment)
     }

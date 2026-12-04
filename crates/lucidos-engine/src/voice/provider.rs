@@ -14,6 +14,7 @@
 use async_trait::async_trait;
 
 use super::language::SpokenLanguage;
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::engine::ApiUsage;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -159,6 +160,8 @@ pub trait VoiceProvider: Send + Sync {
     /// The model id this provider talks to, for the usage row. Same rule: it is
     /// recorded, never served to a socket.
     fn model(&self) -> &str;
+
+    fn billing_provider(&self) -> Option<BillingProvider>;
 
     /// Whether this talker can hand a choice id back, settling what is waiting.
     ///

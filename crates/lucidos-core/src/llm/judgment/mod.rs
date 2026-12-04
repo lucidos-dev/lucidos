@@ -162,6 +162,7 @@ pub struct Judgment {
     pub usage: Option<crate::llm::api_usage::ApiUsage>,
     pub model: Option<String>,
     pub served_model: Option<String>,
+    pub provider: Option<crate::llm::billing_provider::BillingProvider>,
     pub request_chars: usize,
 }
 

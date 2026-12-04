@@ -160,6 +160,7 @@ tool unreachable.
 - **Build memory gate** (`scripts/build-memory-gate.sh`, ADR 0351). Run before every build through `with-build-slot.sh` and before every `/harden` cargo suite.
   - `LUCIDOS_BUILD_MEMORY_WAIT_SECS`: how long a NO-GO host is waited for before the build is refused with exit 72 (default 900).
   - `LUCIDOS_BUILD_MEMORY_POLL_SECS`: seconds between readings while waiting (default 30).
+  - `LUCIDOS_E2E_WARN_SAMPLES` and `LUCIDOS_E2E_WARN_SECS`: tune macOS warn confirmation. See `scripts/lib/host_memory_guard.sh` for defaults and scope.
   - `LUCIDOS_BUILD_MEMORY_GATE_PASSED_AT`: exported BY a caller that just passed the gate, as epoch seconds. A nested gate within 60 s of it skips its readings. Never set it by hand.
 - `LUCIDOS_ORT_MIRROR_URL`: build-time only, read by the vendored `ort-sys` build script (`crates/vendor/ort-sys/build.rs`, ADR 0595). It replaces the base URL the ONNX Runtime archive is fetched from before `parcel.pyke.io`. The path after the base is the upstream path after `msort-binary/`. A download must still match the `dist.txt` SHA-256, so a wrong mirror falls through to upstream.
   - Unset in normal use. `ORT_LIB_LOCATION` skips the download entirely.

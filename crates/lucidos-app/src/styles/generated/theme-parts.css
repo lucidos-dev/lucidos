@@ -41,7 +41,7 @@
 @property --bg-selected {
     syntax: '<color>';
     inherits: true;
-    initial-value: #163356;
+    initial-value: #0c213e;
 }
 
 @property --border-color {
@@ -215,25 +215,25 @@
 @property --header-bar-top {
     syntax: '<color>';
     inherits: true;
-    initial-value: #15549e;
+    initial-value: #07172e;
 }
 
 @property --header-bar-bottom {
     syntax: '<color>';
     inherits: true;
-    initial-value: #0b3868;
+    initial-value: #091c38;
 }
 
 @property --titlebar-strip-bg {
     syntax: '<color>';
     inherits: true;
-    initial-value: #15549e;
+    initial-value: #07172e;
 }
 
 @property --header-fg {
     syntax: '<color>';
     inherits: true;
-    initial-value: #ffffff;
+    initial-value: #e6edf3;
 }
 
 @property --header-fg-muted {
@@ -263,7 +263,7 @@
 @property --focus-header-tint {
     syntax: '<color>';
     inherits: true;
-    initial-value: rgba(169, 197, 232, 0.12);
+    initial-value: rgba(169, 197, 232, 0.05);
 }
 
 @property --focus-header-underline {

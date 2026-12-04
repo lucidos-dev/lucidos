@@ -58,6 +58,33 @@ describe('trackAppHeight', () => {
     expect(appHeight()).toBe('478px');
   });
 
+  it('restores full height on focusout even when the viewport and active element are stale', () => {
+    setLayoutViewport(PORTRAIT);
+    const field = document.createElement('textarea');
+    const nextField = document.createElement('input');
+    document.body.append(field, nextField);
+    field.focus();
+    viewport.height = 478;
+    viewport.dispatchEvent(new Event('resize'));
+    const band = () => document.documentElement.style.getPropertyValue('--keyboard-band');
+    expect(appHeight()).toBe('478px');
+    expect(band()).toBe('396px');
+
+    field.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: nextField }));
+    expect(appHeight()).toBe('478px');
+    field.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    expect(document.activeElement).toBe(field);
+    expect(viewport.height).toBe(478);
+    expect(appHeight()).toBe('874px');
+    expect(band()).toBe('0px');
+    expect(document.documentElement.hasAttribute('data-keyboard-shrunk')).toBe(false);
+
+    nextField.focus();
+    expect(appHeight()).toBe('478px');
+    expect(band()).toBe('396px');
+    expect(document.documentElement.hasAttribute('data-keyboard-shrunk')).toBe(true);
+  });
+
   it('keeps the focus reserve through a window resize that moved nothing', () => {
     const band = () => document.documentElement.style.getPropertyValue('--keyboard-band');
     const field = document.createElement('textarea');

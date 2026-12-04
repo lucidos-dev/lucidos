@@ -26,6 +26,7 @@ use super::otlp;
 use super::record::{log_record, unix_nanos, CallRow, Identity, Outcome};
 use super::switch::{self, Destination, EngineEnv, Off, Target};
 use crate::engine::event_bus::{committed_event_horizon, BusEvent, EmittedEvent, SystemEvent};
+use crate::engine::thread_events::billing_provider::{BillingProvider, RecordedProvider};
 use crate::engine::thread_events::ThreadEvent;
 use crate::engine::thread_events::CHAT_ORIGINATING_EVENT_TYPES;
 use crate::llm::claude_gateway::account::ClaudeGatewayAccountStore;
@@ -560,11 +561,15 @@ fn spawn(exporter: Exporter, mut rx: tokio::sync::broadcast::Receiver<EmittedEve
 /// A gateway call to send, or a sign-in or policy change that decides
 /// what happens to unsent ones.
 fn wakes_the_exporter(event: &BusEvent) -> bool {
+    let gateway = Some(RecordedProvider::Known(BillingProvider::ClaudeGateway));
     match event {
         BusEvent::Thread {
             event:
                 ThreadEvent::ContextCaptured {
-                    provider, producer, ..
+                    provider,
+                    producer,
+                    telemetry_owned_by_cli: false,
+                    ..
                 },
             ..
         } => {
@@ -572,12 +577,12 @@ fn wakes_the_exporter(event: &BusEvent) -> bool {
                 producer,
                 crate::engine::thread_events::ContextProducer::MainLlm
                     | crate::engine::thread_events::ContextProducer::Auxiliary
-            ) && provider.as_deref() == Some(ProviderKind::ClaudeGateway.as_str())
+            ) && *provider == gateway
         }
         BusEvent::Thread {
             event: ThreadEvent::ModelCallFailed { provider, .. },
             ..
-        } => provider.as_deref() == Some(ProviderKind::ClaudeGateway.as_str()),
+        } => *provider == gateway,
         BusEvent::System(
             SystemEvent::ClaudeGatewaySignedIn { .. }
             | SystemEvent::ClaudeGatewaySignedOut { .. }

@@ -1002,7 +1002,10 @@ mod tests {
             };
             assert!(!undocumented, "'{}' is listed but seeds {effort}", m.id);
             let route = &m.routes[0];
-            let provider = crate::llm::ProviderKind::parse(&route.provider);
+            let provider =
+                crate::llm::ProviderKind::from_name(&route.provider).unwrap_or_else(|| {
+                    panic!("unsupported provider '{}' for {}", route.provider, m.id)
+                });
             assert_eq!(
                 crate::llm::reasoning::clamp_effort(effort, provider, route.wire_id(&m.id)),
                 Some(effort),

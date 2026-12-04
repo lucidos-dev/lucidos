@@ -276,6 +276,7 @@ struct Probe {
 impl Probe {
     fn new(loopback: &reqwest::blocking::Client, base: &str) -> Result<Self, BoxError> {
         let remote = reqwest::blocking::Client::builder()
+            .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let ours = health(loopback, base);

@@ -40,11 +40,16 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
         "BillingAttribution",
         "engine/thread_events/billing_provider.rs",
     ),
+    ("BillingProvider", "llm/billing_provider.rs"),
+    ("BillingMode", "engine/thread_events/billing_provider.rs"),
     (
-        "BillingProvider",
+        "RecordedProvider",
         "engine/thread_events/billing_provider.rs",
     ),
-    ("BillingMode", "engine/thread_events/billing_provider.rs"),
+    (
+        "UnknownRecordedProvider",
+        "engine/thread_events/billing_provider.rs",
+    ),
     (
         "BillingEvidenceSource",
         "engine/thread_events/billing_provider.rs",
@@ -56,6 +61,9 @@ const TYPE_SOURCES: &[(&str, &str)] = &[
     ("ComposeReport", "core/store/threads/compose.rs"),
     ("ComposeRestoration", "core/store/threads/compose.rs"),
     ("SpendCapNotice", "llm/spend_cap.rs"),
+    ("SpendCapSource", "llm/spend_cap.rs"),
+    ("SpendCapFallback", "llm/spend_cap.rs"),
+    ("ProviderKind", "../../lucidos-capabilities/src/provider.rs"),
     ("RecoveredCompose", "engine/thread_events/event.rs"),
     ("AgentDraft", "engine/thread_events/event.rs"),
     ("AgentSignInTarget", "engine/thread_events/event.rs"),
@@ -713,8 +721,7 @@ fn parse_fields(
 
 fn parse_enum(item: &syn::ItemEnum) -> Result<TypeDef, String> {
     let container = serde_attrs(&item.attrs);
-    if container.untagged
-        || container.content.is_some()
+    if container.content.is_some()
         || item.variants.iter().any(|v| {
             let attrs = serde_attrs(&v.attrs);
             !attrs.skip && attrs.untagged
@@ -728,6 +735,30 @@ fn parse_enum(item: &syn::ItemEnum) -> Result<TypeDef, String> {
     let rename_all = container.rename_all.as_deref();
     let doc = doc_of(&item.attrs);
     let name = item.ident.to_string();
+    if container.untagged {
+        let mut members = Vec::new();
+        for variant in &item.variants {
+            if serde_attrs(&variant.attrs).skip {
+                continue;
+            }
+            let syn::Fields::Unnamed(fields) = &variant.fields else {
+                return Err(format!("`{name}` requires untagged newtype variants"));
+            };
+            let field = fields
+                .unnamed
+                .first()
+                .filter(|_| fields.unnamed.len() == 1)
+                .ok_or_else(|| format!("`{name}` requires untagged newtype variants"))?;
+            members
+                .push(ts_type(&field.ty).map_err(|e| format!("{name}::{}: {e}", variant.ident))?);
+        }
+        let ts_type = if members.is_empty() {
+            "never".to_string()
+        } else {
+            members.join(" | ")
+        };
+        return Ok(TypeDef::Alias { ts_type, doc });
+    }
     let all_unit = item
         .variants
         .iter()

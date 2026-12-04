@@ -6152,8 +6152,10 @@ async fn fallback(State(state): State<GatewayState>, mut req: axum::extract::Req
     if path == "/" {
         // Exactly one workspace drops the user straight in. `/` is public, so
         // only a credentialed caller learns the slug that redirect names.
-        let credentialed = state.authorize_request(&req) != auth::Authorization::Unauthorized;
-        if let Some(slug) = state.sole_workspace().filter(|_| credentialed) {
+        if state.authorize_request(&req) == auth::Authorization::Unauthorized {
+            return serve_pairing_shell(&state);
+        }
+        if let Some(slug) = state.sole_workspace() {
             return redirect(&format!("/{slug}/"));
         }
         return serve_picker_shell(&state);
@@ -6701,7 +6703,7 @@ async fn serve_sigil(state: &GatewayState, rest: &str, req: axum::extract::Reque
     // bundle would render the app rather than the picker. Mirrors the engine's
     // own `serve_frontend` index special-case.
     if rest.is_empty() || rest == "index.html" {
-        return serve_picker_shell(state);
+        return serve_picker_entry(state, &req);
     }
     // The PWA manifest needs a picker-specific re-stamp (see
     // `serve_picker_manifest`), so it must NOT be served verbatim.
@@ -6722,12 +6724,13 @@ async fn serve_sigil(state: &GatewayState, rest: &str, req: axum::extract::Reque
     };
     let asset_req = axum::extract::Request::from_parts(parts, body);
 
-    let service = ServeDir::new(&dir);
-    match service.oneshot(asset_req).await {
-        Ok(resp) if resp.status() != StatusCode::NOT_FOUND => resp.map(Body::new),
-        // No such asset. The picker is a SPA, so serve its shell.
-        _ => serve_picker_shell(state),
-    }
+    let state = state.clone();
+    let service = ServeDir::new(&dir).fallback(tower::service_fn(move |req| {
+        std::future::ready(Ok::<_, std::convert::Infallible>(serve_picker_entry(
+            &state, &req,
+        )))
+    }));
+    service.oneshot(asset_req).await.unwrap().map(Body::new)
 }
 
 fn remote_starting(state: &GatewayState, slug: &str) -> Response {
@@ -7043,6 +7046,13 @@ pub(crate) async fn serve_remote_client(
     )
 }
 
+fn serve_picker_entry(state: &GatewayState, req: &axum::extract::Request) -> Response {
+    match state.authorize_request(req) {
+        auth::Authorization::Unauthorized => serve_pairing_shell(state),
+        _ => serve_picker_shell(state),
+    }
+}
+
 /// Serve the picker shell: `index.html` from `static_dir` with `<base
 /// href="/~/">` stamped in, so the bundle's relative asset refs resolve under
 /// the sigil namespace (and `main.tsx` recognises the picker context).
@@ -7100,9 +7110,7 @@ fn stamp_picker_shell(html: &str, pairing: bool, manifest_source: &str) -> Strin
     inject_head_tags(html, &tags)
 }
 
-/// Marks a response as the pairing screen rather than the app shell, so a
-/// service worker shows it and caches nothing. Mirrors the boot splash's
-/// `X-Lucidos-Boot-Splash`.
+/// Tells the service worker to show the pairing response without caching it.
 pub(crate) const PAIRING_SHELL_HEADER: &str = "x-lucidos-pairing";
 
 /// Names the 503 a registered-but-stopped workspace gives non-document traffic,
@@ -7146,14 +7154,11 @@ pub(crate) const PAIRING_SHELL_META_NAME: &str = "lucidos-pairing";
 /// Legacy query input remains accepted; new fragment input stays in the browser.
 pub(crate) fn serve_pairing_shell(state: &GatewayState) -> Response {
     let mut response = serve_stamped_picker_shell(state, true);
-    // Only a real shell wears the marker. A missing frontend answers 404 here,
-    // and an unreadable index answers 500. A worker told either is the pairing
-    // screen shows the error text, rather than falling back as it would for any
-    // other failure.
+    // Keep missing or unreadable frontend errors eligible for the worker's fallback.
     if response.status().is_success() {
-        response
-            .headers_mut()
-            .insert(PAIRING_SHELL_HEADER, HeaderValue::from_static("1"));
+        let headers = response.headers_mut();
+        headers.insert(PAIRING_SHELL_HEADER, HeaderValue::from_static("1"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
 }

@@ -233,6 +233,7 @@ impl JudgmentProvider for ChatJudgmentProvider {
             usage: response.usage,
             model: (!model.is_empty()).then(|| model.to_string()),
             served_model: response.served_model,
+            provider: response.provider.map(Into::into),
             request_chars,
         })
     }

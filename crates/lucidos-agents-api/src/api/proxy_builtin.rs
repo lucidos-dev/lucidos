@@ -2,6 +2,7 @@ mod gateway;
 
 use crate::api::proxy_static_layers::StaticHeaderLayer;
 use crate::core::{preferences::local_base_url_rejection, prefs, AuthType, CredentialStore};
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::llm::judgment::{
     TYPESAFE_API_BASE_URL, TYPESAFE_API_KEY_ENV, TYPESAFE_CREDENTIAL_SERVICE,
 };
@@ -36,6 +37,21 @@ pub(crate) struct BuiltinProxy {
     pub aliases: &'static [&'static str],
     pub default_base_url: Option<&'static str>,
     resolver: Resolver,
+}
+
+impl BuiltinProxy {
+    pub(crate) const fn billing_provider(&self) -> BillingProvider {
+        match self.resolver {
+            Resolver::Anthropic => BillingProvider::Anthropic,
+            Resolver::ClaudeGateway => BillingProvider::ClaudeGateway,
+            Resolver::Local => BillingProvider::Local,
+            Resolver::OpenAi => BillingProvider::Openai,
+            Resolver::OpenRouter => BillingProvider::OpenRouter,
+            Resolver::TypeSafe => BillingProvider::Typesafe,
+            Resolver::Vertex => BillingProvider::Vertex,
+            Resolver::XAi => BillingProvider::XAi,
+        }
+    }
 }
 
 /// INVARIANT: Every builtin provider proxy, in the order the agent's context lists them.
@@ -179,10 +195,16 @@ pub(crate) fn model_proxy_info(provider: &str, wire_id: &str) -> Option<super::M
     })
 }
 
+pub(crate) struct ResolvedBuiltin {
+    pub(crate) provider: BillingProvider,
+    pub(crate) base_url: String,
+    pub(crate) layers: Vec<Arc<dyn AuthLayer>>,
+}
+
 pub(crate) async fn resolve_builtin_provider(
     engine: &Arc<crate::engine::LucidosEngine>,
     name: &str,
-) -> Result<Option<BuiltinTarget>, (StatusCode, String)> {
+) -> Result<Option<ResolvedBuiltin>, (StatusCode, String)> {
     match BUILTIN_PROXIES.iter().find(|proxy| proxy.name == name) {
         Some(proxy) => resolve_entry(engine, proxy).await.map(Some),
         None => Ok(None),
@@ -192,9 +214,16 @@ pub(crate) async fn resolve_builtin_provider(
 async fn resolve_entry(
     engine: &Arc<crate::engine::LucidosEngine>,
     proxy: &BuiltinProxy,
-) -> Result<BuiltinTarget, (StatusCode, String)> {
-    match proxy.resolver {
-        Resolver::Anthropic => resolve_anthropic(engine.pool()).await,
+) -> Result<ResolvedBuiltin, (StatusCode, String)> {
+    let (base_url, layers) = match proxy.resolver {
+        Resolver::Anthropic => {
+            let (provider, (base_url, layers)) = resolve_anthropic(engine.pool()).await?;
+            return Ok(ResolvedBuiltin {
+                provider,
+                base_url,
+                layers,
+            });
+        }
         Resolver::ClaudeGateway => gateway::resolve(engine).await,
         Resolver::Local => resolve_local(engine.pool()).await,
         Resolver::OpenAi => resolve_openai(engine.pool()).await,
@@ -202,7 +231,12 @@ async fn resolve_entry(
         Resolver::TypeSafe => resolve_typesafe(engine.pool()).await,
         Resolver::Vertex => resolve_vertex(engine).await,
         Resolver::XAi => resolve_xai(engine.pool()).await,
-    }
+    }?;
+    Ok(ResolvedBuiltin {
+        provider: proxy.billing_provider(),
+        base_url,
+        layers,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +254,9 @@ pub(crate) async fn builtin_proxy_state(
     proxy: &BuiltinProxy,
 ) -> BuiltinProxyState {
     match resolve_entry(engine, proxy).await {
-        Ok((base_url, layers)) => BuiltinProxyState::Configured {
+        Ok(ResolvedBuiltin {
+            base_url, layers, ..
+        }) => BuiltinProxyState::Configured {
             base_url,
             injects_auth: !layers.is_empty(),
         },
@@ -420,13 +456,18 @@ async fn resolve_typesafe(pool: &sqlx::PgPool) -> Result<BuiltinTarget, (StatusC
     Ok((TYPESAFE_API_BASE_URL.to_string(), vec![Arc::new(layer)]))
 }
 
-async fn resolve_anthropic(pool: &sqlx::PgPool) -> Result<BuiltinTarget, (StatusCode, String)> {
-    let cred = credential_pair(pool, "anthropic").await?;
-    let auth = resolve_anthropic_auth(cred, std::env::var("ANTHROPIC_API_KEY").ok());
-    anthropic_target(auth.map(|(auth, _source)| auth))
+async fn resolve_anthropic(
+    pool: &sqlx::PgPool,
+) -> Result<(BillingProvider, BuiltinTarget), (StatusCode, String)> {
+    let cred = credential_pair(pool, BillingProvider::Anthropic.id()).await?;
+    let auth =
+        resolve_anthropic_auth(cred, std::env::var("ANTHROPIC_API_KEY").ok()).map(|(auth, _)| auth);
+    anthropic_target(auth)
 }
 
-fn anthropic_target(auth: Option<AnthropicAuth>) -> Result<BuiltinTarget, (StatusCode, String)> {
+fn anthropic_target(
+    auth: Option<AnthropicAuth>,
+) -> Result<(BillingProvider, BuiltinTarget), (StatusCode, String)> {
     let Some(auth) = auth else {
         return Err(unconfigured_msg(
             "anthropic",
@@ -438,6 +479,7 @@ fn anthropic_target(auth: Option<AnthropicAuth>) -> Result<BuiltinTarget, (Statu
             ),
         ));
     };
+    let provider = auth.billing_provider();
     let layers: Vec<Arc<dyn AuthLayer>> = match auth {
         AnthropicAuth::ApiKey(key) => vec![Arc::new(
             StaticHeaderLayer::api_key(
@@ -475,7 +517,7 @@ fn anthropic_target(auth: Option<AnthropicAuth>) -> Result<BuiltinTarget, (Statu
             ),
         ],
     };
-    Ok((ANTHROPIC_API_BASE_URL.to_string(), layers))
+    Ok((provider, (ANTHROPIC_API_BASE_URL.to_string(), layers)))
 }
 
 enum LocalKeySource {
@@ -1152,7 +1194,8 @@ mod tests {
         )
         .await;
 
-        let target = resolve_anthropic(&pool).await.expect("anthropic resolves");
+        let (provider, target) = resolve_anthropic(&pool).await.expect("anthropic resolves");
+        assert_eq!(provider, BillingProvider::Anthropic);
         assert_eq!(target.0, ANTHROPIC_API_BASE_URL);
         assert_eq!(
             injected_headers(&target).await,
@@ -1173,7 +1216,8 @@ mod tests {
         )
         .await;
 
-        let target = resolve_anthropic(&pool).await.expect("anthropic resolves");
+        let (provider, target) = resolve_anthropic(&pool).await.expect("anthropic resolves");
+        assert_eq!(provider, BillingProvider::AnthropicSubscription);
         let headers = injected_headers(&target).await;
         assert!(
             headers.contains(&(
@@ -1196,7 +1240,8 @@ mod tests {
     async fn anthropic_env_key_resolves_and_injects_x_api_key() {
         let auth = resolve_anthropic_auth(None, Some("sk-ant-env".to_string()))
             .map(|(auth, _source)| auth);
-        let target = anthropic_target(auth).expect("the env key resolves the builtin");
+        let (provider, target) = anthropic_target(auth).expect("the env key resolves the builtin");
+        assert_eq!(provider, BillingProvider::Anthropic);
         assert_eq!(target.0, ANTHROPIC_API_BASE_URL);
         assert_eq!(
             injected_headers(&target).await,

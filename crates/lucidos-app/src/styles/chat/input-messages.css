@@ -714,9 +714,11 @@
     position: fixed;
     top: 0;
     left: 0;
+    display: flex;
+    flex-direction: column;
     min-width: 12rem;
     height: min(20rem, calc(var(--app-height, 100dvh) - 8rem));
-    overflow-y: auto;
+    overflow: hidden;
     z-index: calc(var(--z-popover) + 1);
 }
 

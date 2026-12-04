@@ -9,19 +9,24 @@ import { viewportIsMobile } from '../../utils/viewport';
 import { keyboardHolder, returnKeyboard } from '../shared/keyboardHandoff';
 import { RungPicker, controlMenuParts } from './controlMenuParts';
 import { rungFoldOpenRequest, takeControlMenuPress, useControlMenuCloseRequests } from './controlMenuRequests';
-import { RungButtons, type RungControlProps } from './RungButtons';
+import { RungButtons, type RungControlProps, type RungPendingState } from './RungButtons';
 import type { ShownRung } from './rungControlParts';
 import { useChatRungState } from './useChatRungState';
 import { useRungState } from './useRungState';
 
-function RungShell({ folded, rowAttrs, shown, sizerNames, step, disabledReason, children }: {
+function RungShell({ folded, rowAttrs, shown, pendingState, sizerNames, step, disabledReason, children }: {
   disabledReason?: string | null;
   folded: RungControlProps['folded'];
   rowAttrs: RungControlProps['rowAttrs'];
   shown: ShownRung | null;
+  pendingState?: RungPendingState;
   sizerNames?: readonly string[];
   step?: { prev: (() => void) | null; next: (() => void) | null };
-  children: (list: { close: () => void; keyboardHolder: HTMLElement | null }) => ComponentChildren;
+  children: (list: {
+    close: () => void;
+    keyboardHolder: HTMLElement | null;
+    summary: ComponentChildren;
+  }) => ComponentChildren;
 }) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const foldAnchorRef = useRef<HTMLElement | null>(null);
@@ -89,6 +94,7 @@ function RungShell({ folded, rowAttrs, shown, sizerNames, step, disabledReason, 
       {!folded && (
         <RungButtons
           shown={shown}
+          pendingState={pendingState}
           sizerNames={sizerNames}
           disabledReason={disabledReason}
           rowAttrs={rowAttrs}
@@ -112,11 +118,16 @@ function RungShell({ folded, rowAttrs, shown, sizerNames, step, disabledReason, 
         panelRef={panelRef}
         panelStyle={anchoredPanelStyle(pos)}
       >
-        {shown?.nextTurn && <div class="rung-turn-summary" role="status">
-          <div>Running: {shown.name}{shown.effort ? ` · ${shown.effort}` : ''}</div>
-          <div>* Next turn: {shown.nextTurn}</div>
-        </div>}
-        {children({ close, keyboardHolder: keyboardHolderRef.current })}
+        {children({
+          close,
+          keyboardHolder: keyboardHolderRef.current,
+          summary: shown?.nextTurn ? (
+            <div class="rung-turn-summary" role="status">
+              <div>Running: {shown.name}{shown.effort ? ` · ${shown.effort}` : ''}</div>
+              <div>* Next turn: {shown.nextTurn}</div>
+            </div>
+          ) : null,
+        })}
       </Overlay>
     </>
   );
@@ -131,6 +142,7 @@ function CodingAgentRungControl({
       folded={folded}
       rowAttrs={rowAttrs}
       shown={rung.shown}
+      pendingState={rung.failed ? 'failed' : 'loading'}
       sizerNames={rung.sizerNames}
       disabledReason={disabledReason ?? (rung.sending.value ? 'Changing the model and effort' : null)}
       step={{
@@ -138,12 +150,13 @@ function CodingAgentRungControl({
         next: rung.steps.next === null ? null : () => rung.step(1),
       }}
     >
-      {({ close, keyboardHolder: holder }) => (
+      {({ close, keyboardHolder: holder, summary }) => (
         <RungPicker
           label="Model"
           rows={rung.rungList.rows}
           current={rung.rungList.current}
           disabled={rung.sending.value}
+          header={summary}
           keyboardHolder={holder}
           onPick={(value) => {
             close();
@@ -169,11 +182,12 @@ function ChatRungControl({ folded, rowAttrs, threadId, composeContext, disabledR
         next: chat.steps.next === null ? null : () => chat.step(1),
       }}
     >
-      {({ close, keyboardHolder: holder }) => (
+      {({ close, keyboardHolder: holder, summary }) => (
         <RungPicker
           label={LUCIDOS_AGENT_LABEL}
           rows={chat.rungList.rows}
           current={chat.rungList.current}
+          header={summary}
           keyboardHolder={holder}
           providerStep={chat.providerStep}
           onPick={(value, provider) => {

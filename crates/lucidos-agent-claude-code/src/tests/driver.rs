@@ -932,13 +932,14 @@ async fn session_copy_billing_comes_from_its_own_control_replies() {
         .await
         .unwrap();
         assert!(reply.answer.is_err());
-        assert_eq!(reply.usage.unwrap().input_tokens, 10);
-        assert_eq!(reply.billing.provider_id(), expected);
+        let crate::runtime::agent_runtime::SessionCopyCost::Cli { usage, billing } = reply.cost
+        else {
+            panic!("expected CLI usage");
+        };
+        assert_eq!(usage.unwrap().input_tokens, 10);
+        assert_eq!(billing.provider_id(), expected);
         if expected == "unknown" {
-            assert!(matches!(
-                reply.billing,
-                BillingAttribution::Unresolved { .. }
-            ));
+            assert!(matches!(billing, BillingAttribution::Unresolved { .. }));
         }
     }
 }

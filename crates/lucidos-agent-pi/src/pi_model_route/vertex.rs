@@ -11,7 +11,9 @@ use axum::{
 
 use super::dispatch::send_upstream;
 use super::RouteState;
-use super::{authorize, record_orphan, refusal, streamed, Refusal, Report, UsageReader, UPSTREAM};
+use super::{
+    authorize, capture_on_route, refusal, streamed, Refusal, Report, UsageReader, UPSTREAM,
+};
 use crate::llm::model_registry::{route_on, ModelRegistry};
 use crate::llm::vertex_auth::{self, TokenCache};
 use crate::llm::vertex_defaults as vertex;
@@ -124,9 +126,10 @@ pub(super) async fn call_vertex(
     let report = Report {
         admitted,
         model: model.to_string(),
+        provider: ProviderKind::Vertex.into(),
         started: Instant::now(),
         reader: UsageReader::new(false),
-        orphaned: record_orphan(engine.event_bus.clone()),
+        capture: capture_on_route(engine.event_bus.clone()),
     };
     let cache = engine
         .vertex_token_cache()

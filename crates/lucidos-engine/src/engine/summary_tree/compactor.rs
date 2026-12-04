@@ -1492,7 +1492,7 @@ impl Compactor {
                 let until = crate::engine::model_call::spend_cap::status(&self.bus)
                     .await
                     .into_iter()
-                    .find(|hold| hold.provider == cap.provider.as_str())
+                    .find(|hold| hold.provider == cap.provider)
                     .map(|hold| hold.held_until)
                     .unwrap_or_else(|| {
                         cap.resets_at.unwrap_or(

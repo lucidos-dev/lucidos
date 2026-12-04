@@ -24,8 +24,7 @@ impl RouteEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRouting {
-    /// INVARIANT: Backends that can serve this model, in priority order. Never empty for a
-    /// row that came from the table.
+    /// Backends that can serve this model, in priority order. A stored row can have none.
     pub routes: Vec<RouteEntry>,
     pub preferred: Option<ProviderKind>,
     pub vision: bool,
@@ -142,10 +141,12 @@ pub fn routes_from_models(models: Vec<Model>) -> HashMap<String, ModelRouting> {
             let routes = m
                 .routes
                 .iter()
-                .map(|r| RouteEntry {
-                    provider: ProviderKind::parse(&r.provider),
-                    wire_id: r.wire_id(&m.id).to_string(),
-                    context_window: declared_window(r.context_window),
+                .filter_map(|r| {
+                    Some(RouteEntry {
+                        provider: ProviderKind::from_name(&r.provider)?,
+                        wire_id: r.wire_id(&m.id).to_string(),
+                        context_window: declared_window(r.context_window),
+                    })
                 })
                 .collect();
             let preferred = m
@@ -295,8 +296,15 @@ pub fn unknown_provider_message(name: &str) -> String {
     )
 }
 
+pub fn no_supported_route_message(model: &str) -> String {
+    format!("Model '{model}' has no supported provider route. Update its routes in Settings → Models or choose another model.")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Unconfigured(pub ProviderKind);
+pub enum Unconfigured {
+    Provider(ProviderKind),
+    NoSupportedRoute,
+}
 
 /// INVARIANT: Resolve which backend serves `model`, and what id to send it.
 ///
@@ -325,9 +333,17 @@ pub fn resolve_route(
         let guess = prefix_heuristic(model);
         return match is_configured(guess) {
             true => Ok(RouteEntry::new(guess, model)),
-            false => Err(Unconfigured(guess)),
+            false => Err(Unconfigured::Provider(guess)),
         };
     };
+    resolve_registered_route(&routing, chosen, is_configured)
+}
+
+pub fn resolve_registered_route(
+    routing: &ModelRouting,
+    chosen: Option<ProviderKind>,
+    is_configured: impl Fn(ProviderKind) -> bool,
+) -> Result<RouteEntry, Unconfigured> {
     // INVARIANT: A pick the row cannot serve is STALE, not a refusal: the model moved off
     // that backend. It yields to the row's own preference, rather than skipping
     // it and reporting a provider this model never had.
@@ -337,7 +353,7 @@ pub fn resolve_route(
     if let Some(route) = pick {
         return match is_configured(route.provider) {
             true => Ok(route.clone()),
-            false => Err(Unconfigured(route.provider)),
+            false => Err(Unconfigured::Provider(route.provider)),
         };
     }
     match routing.routes.iter().find(|r| is_configured(r.provider)) {
@@ -353,19 +369,19 @@ pub fn resolve_route(
             .unwrap_or(route)
             .clone()),
         Some(route) => Ok(route.clone()),
-        None => Err(Unconfigured(
-            routing
-                .routes
-                .iter()
-                .find(|r| {
-                    !matches!(
-                        r.provider,
-                        ProviderKind::ChatGptPlan | ProviderKind::GitHubCopilot
-                    )
-                })
-                .or(routing.routes.first())
-                .map_or_else(|| prefix_heuristic(model), |r| r.provider),
-        )),
+        None => Err(routing
+            .routes
+            .iter()
+            .find(|r| {
+                !matches!(
+                    r.provider,
+                    ProviderKind::ChatGptPlan | ProviderKind::GitHubCopilot
+                )
+            })
+            .or(routing.routes.first())
+            .map_or(Unconfigured::NoSupportedRoute, |r| {
+                Unconfigured::Provider(r.provider)
+            })),
     }
 }
 
@@ -378,11 +394,6 @@ pub fn route_on(
         Some(routing) => routing.route_on(provider).cloned(),
         None => (prefix_heuristic(model) == provider).then(|| RouteEntry::new(provider, model)),
     }
-}
-
-pub fn provider_kind_for(registry: &ModelRegistry, model: &str) -> ProviderKind {
-    resolve_route(registry, model, None, |_| true)
-        .map_or_else(|_| prefix_heuristic(model), |r| r.provider)
 }
 
 /// INVARIANT: Resolve the context window for a model id.
@@ -614,6 +625,12 @@ mod tests {
         ))
     }
 
+    fn provider_kind_for(registry: &ModelRegistry, model: &str) -> ProviderKind {
+        resolve_route(registry, model, None, all())
+            .unwrap()
+            .provider
+    }
+
     fn all() -> impl Fn(ProviderKind) -> bool {
         |_| true
     }
@@ -623,38 +640,39 @@ mod tests {
     }
 
     #[test]
-    fn parse_maps_known_providers_and_defaults_to_vertex() {
-        assert_eq!(ProviderKind::parse("anthropic"), ProviderKind::Anthropic);
-        assert_eq!(ProviderKind::parse("openai"), ProviderKind::OpenAi);
-        assert_eq!(ProviderKind::parse("openrouter"), ProviderKind::OpenRouter);
-        assert_eq!(ProviderKind::parse("xai"), ProviderKind::XAi);
-        assert_eq!(
-            ProviderKind::parse("opencode-free"),
-            ProviderKind::OpenCodeFree
-        );
-        assert_eq!(ProviderKind::parse("local"), ProviderKind::Local);
-        assert_eq!(
-            ProviderKind::parse("claude-gateway"),
-            ProviderKind::ClaudeGateway
-        );
-        assert_eq!(ProviderKind::parse("vertex"), ProviderKind::Vertex);
-        assert_eq!(ProviderKind::parse("something-new"), ProviderKind::Vertex);
-    }
+    fn stored_unsupported_routes_never_become_callable_routes() {
+        use crate::core::model_types::Route;
 
-    #[test]
-    fn as_str_round_trips_through_parse() {
-        for kind in [
-            ProviderKind::Vertex,
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAi,
-            ProviderKind::OpenRouter,
-            ProviderKind::XAi,
-            ProviderKind::OpenCodeFree,
-            ProviderKind::Local,
-            ProviderKind::ClaudeGateway,
-        ] {
-            assert_eq!(ProviderKind::parse(kind.as_str()), kind, "{kind:?}");
-        }
+        let model = |id: &str, providers: &[&str]| Model {
+            id: id.into(),
+            label: id.into(),
+            routes: providers
+                .iter()
+                .map(|provider| Route::bare(provider))
+                .collect(),
+            preferred_provider: Some("retired-provider".into()),
+            vision: false,
+            default_effort: None,
+            successor: None,
+            sort_order: 0,
+            source: crate::core::model_types::SOURCE_USER.into(),
+            created_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let registry = Arc::new(RwLock::new(routes_from_models(vec![
+            model(
+                "mixed-model",
+                &["retired-provider", ProviderKind::Local.as_str()],
+            ),
+            model("unsupported-model", &["retired-provider"]),
+        ])));
+        assert_eq!(
+            resolve_route(&registry, "mixed-model", None, all())
+                .unwrap()
+                .provider,
+            ProviderKind::Local
+        );
+        assert!(resolve_route(&registry, "unsupported-model", None, all()).is_err());
+        assert!(route_on(&registry, "unsupported-model", ProviderKind::Vertex).is_none());
     }
 
     #[test]
@@ -990,7 +1008,7 @@ mod tests {
 
         assert_eq!(
             resolve_route(&reg, "claude-opus-5", None, only(&[ProviderKind::Vertex])),
-            Err(Unconfigured(ProviderKind::Anthropic))
+            Err(Unconfigured::Provider(ProviderKind::Anthropic))
         );
 
         assert_eq!(
@@ -1000,7 +1018,7 @@ mod tests {
                 Some(ProviderKind::Vertex),
                 only(&[ProviderKind::Anthropic])
             ),
-            Err(Unconfigured(ProviderKind::Vertex))
+            Err(Unconfigured::Provider(ProviderKind::Vertex))
         );
     }
 
@@ -1016,7 +1034,7 @@ mod tests {
         let reg = registry_of(&[("gpt-x", routing)]);
         assert_eq!(
             resolve_route(&reg, "gpt-x", None, only(&[])),
-            Err(Unconfigured(ProviderKind::OpenAi))
+            Err(Unconfigured::Provider(ProviderKind::OpenAi))
         );
         let route = resolve_route(
             &reg,
@@ -1059,14 +1077,13 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_parses_strictly_and_a_stored_route_leniently() {
+    fn provider_names_parse_strictly() {
         assert_eq!(
             ProviderKind::from_name("anthropic"),
             Some(ProviderKind::Anthropic)
         );
         assert_eq!(ProviderKind::from_name("Anthropic"), None);
         assert_eq!(ProviderKind::from_name(""), None);
-        assert_eq!(ProviderKind::parse("Anthropic"), ProviderKind::Vertex);
     }
 
     #[test]
@@ -1074,7 +1091,7 @@ mod tests {
         let reg = registry_of(&[("claude-opus-5-5", dual_routed("claude-opus-5-5"))]);
         assert_eq!(
             resolve_route(&reg, "claude-opus-5-5", None, only(&[])),
-            Err(Unconfigured(ProviderKind::Vertex))
+            Err(Unconfigured::Provider(ProviderKind::Vertex))
         );
     }
 
@@ -1234,6 +1251,6 @@ mod tests {
 
         // Unconfigured error names Vertex, not GitHub Copilot.
         let err = resolve_route(&reg, "claude-opus-5-5", None, only(&[])).unwrap_err();
-        assert_eq!(err, Unconfigured(ProviderKind::Vertex));
+        assert_eq!(err, Unconfigured::Provider(ProviderKind::Vertex));
     }
 }

@@ -283,7 +283,7 @@ Create an entry with `./scripts/adr-new.sh`, never by hand. See
 - [0273: Technical literacy is the response style's second part, stated never inferred, and reaches coding agents](0273-technical-literacy-is-part-of-the-response-style.md)
 - [0274: The low-memory warning lives in the gateway and fires on sustained pressure, never on free RAM](0274-low-memory-warning-lives-in-the-gateway.md)
 - [0275: A request the user must answer is a persisted form request, not a transient frame; navigation stays transient](0275-form-requests-are-persisted-until-resolved.md)
-- [0276: The desktop drawer toggle rests in the header's corner in both drawer states, and Filter joins Search](0276-drawer-toggle-stays-in-the-corner.md)
+- [0276: The desktop drawer toggle rests in the header's corner in both drawer states, and Filter joins Search](0276-drawer-toggle-stays-in-the-corner.md) *(partly superseded by 0860: Grouping and Filter lead the desktop row, and the toggle sits at the drawer's trailing edge while open)*
 - [0277: The proxy timeout is a workspace setting, and an apis.json entry may override it](0277-proxy-timeout-is-a-workspace-setting-with-a-per-entry-override.md)
 - [0278: A child thread can move to top level: the edge is cut by an event on the former parent, and nothing is stopped](0278-a-child-thread-can-move-to-top-level.md)
 - [0279: A parent reads its sub-threads' pending changes from one loader and one sub-thread definition](0279-a-parent-reads-its-sub-threads-changes-from-one-source.md)
@@ -858,3 +858,7 @@ Create an entry with `./scripts/adr-new.sh`, never by hand. See
 - [0854: Adaptive hardening budgets, band-targeted tiered reviews, fast non-Rust guards, and build-slot throughput](0854-adaptive-hardening-and-build-throughput.md)
 - [0855: Tall widget size and local size suggestions for inline widgets](0855-tall-widget-size.md)
 - [0856: The protected-path write check resolves a variable redirect target, and counts an unresolved one as a write](0856-protected-path-check-resolves-variable-targets.md)
+- [0857: Raise the autonomous hardening review cap to 6 rounds and drop the 2-delta file-churn gate](0857-harden-review-round-cap-six.md)
+- [0858: Require a tool-free native sign-in runner for Codex reviews](0858-codex-review-native-sign-in.md)
+- [0859: Mac build admission uses kernel headroom and confirms warn pressure](0859-macos-memory-headroom-and-warn-confirmation.md)
+- [0860: Desktop thread drawer header leads with Grouping and Filter and places the drawer toggle at the drawer's trailing edge while open. Partly supersedes 0276.](0860-desktop-drawer-header-toggle-trails.md)

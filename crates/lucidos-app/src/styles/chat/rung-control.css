@@ -12,6 +12,20 @@
     color: var(--text-muted);
 }
 
+.rung-control[data-pending] .rung-label-slot {
+    min-width: min(4.5rem, var(--rung-label-width));
+}
+
+.rung-label-fade > .loading-fade-skeleton {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.rung-label .sk-bar {
+    max-width: 100%;
+}
+
 @media (--phone-layout) {
     .rung-control {
         --rung-height: 2rem;
@@ -222,6 +236,10 @@
 
 [data-composer-compact] .rung-pill .rung-trigger {
     border-inline: 0;
+}
+
+[data-composer-compact] .rung-label .sk-bar {
+    max-width: 1.75rem;
 }
 
 .rung-pill .rung-trigger[aria-disabled="true"],

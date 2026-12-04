@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use super::dispatch::{copilot_body_signals, forward_copilot, prepare_call};
 use super::vertex::{forward, upstream_url, VertexTarget};
 use super::*;
+use crate::engine::ContextPurpose;
 use crate::llm::github_copilot::{CopilotSessionToken, CopilotTokenError};
 use crate::llm::model_registry::{ModelRegistry, ModelRouting, ProviderKind, RouteEntry};
 use crate::llm::provider_factory::CopilotSessionAccess;
@@ -73,7 +74,7 @@ fn registry_with(entries: Vec<(&str, Vec<(ProviderKind, &str)>)>) -> ModelRegist
     Arc::new(RwLock::new(map))
 }
 
-type Orphans = Arc<Mutex<Vec<(uuid::Uuid, RouteCall)>>>;
+type Orphans = Arc<Mutex<Vec<(uuid::Uuid, ContextPurpose, RouteCall)>>>;
 
 /// A report for one call under a new key of `keys`, with the orphans it records.
 fn report_for(
@@ -90,9 +91,15 @@ fn report_for(
     let report = Report {
         admitted: keys.admit(key.value()).unwrap(),
         model: "gemini-4-neon".to_string(),
+        provider: ProviderKind::Vertex.into(),
         started: Instant::now(),
         reader: UsageReader::new(false),
-        orphaned: Box::new(move |thread_id, call| recorded.lock().unwrap().push((thread_id, call))),
+        capture: Box::new(move |thread_id, task| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((thread_id, task.purpose, task.call));
+        }),
     };
     (report, key, calls, orphans)
 }
@@ -253,8 +260,111 @@ async fn a_call_that_outlives_its_session_is_recorded_by_the_route() {
 
     let orphans = orphans.lock().unwrap();
     assert_eq!(orphans.len(), 1);
-    assert_eq!(orphans[0].0, thread_id);
-    assert_eq!(orphans[0].1.usage, used(50, 0, 5));
+    let (owner, purpose, call) = &orphans[0];
+    assert_eq!((*owner, *purpose), (thread_id, ContextPurpose::Proxy));
+    assert_eq!(call.provider, BillingProvider::Vertex);
+    assert_eq!(call.usage, used(50, 0, 5));
+}
+
+#[tokio::test]
+async fn side_question_calls_are_captured_before_the_copy_exits_and_if_they_outlive_it() {
+    use crate::engine::event_bus::{BusEvent, EventBus};
+    use crate::engine::thread_events::ThreadEvent;
+    use crate::test_support::{setup_test_db, teardown_test_db};
+    use futures::StreamExt;
+
+    let (pool, db) = setup_test_db().await;
+    let (bus, _callbacks) = EventBus::new(pool.clone());
+    let mut events = bus.subscribe();
+    let keys = PiSessionKeys::default();
+    let thread_id = uuid::Uuid::new_v4();
+    let (key, captures) = keys.mint_side_question(thread_id);
+    let report = |model: &str, provider| Report {
+        admitted: keys.admit(key.value()).unwrap(),
+        model: model.to_owned(),
+        provider,
+        started: Instant::now() - Duration::from_secs(2),
+        reader: UsageReader::new(false),
+        capture: capture_on_route(bus.clone()),
+    };
+    let first = report("test-first", BillingProvider::ClaudeGateway);
+    let late = report("test-late", BillingProvider::Vertex);
+    let check = |frame: crate::engine::event_bus::EmittedEvent, model, provider, usage| {
+        let BusEvent::Thread {
+            thread_id: owner,
+            event:
+                ThreadEvent::ContextCaptured {
+                    purpose,
+                    model: captured_model,
+                    provider: captured_provider,
+                    usage: captured_usage,
+                    duration_ms,
+                    telemetry_owned_by_cli,
+                    ..
+                },
+            ..
+        } = frame.typed
+        else {
+            panic!("expected a call capture");
+        };
+        assert_eq!(owner, thread_id);
+        assert_eq!(purpose, ContextPurpose::SideQuestion);
+        assert_eq!(captured_model, model);
+        assert_eq!(captured_provider, Some(provider));
+        assert_eq!(captured_usage, Some(usage));
+        assert!(duration_ms.unwrap() >= 2_000);
+        assert!(!telemetry_owned_by_cli);
+    };
+    let _: Vec<_> = Metered {
+        upstream: chunks(&[&frame(41, 0, 7, 0)]),
+        report: Some(first),
+    }
+    .collect()
+    .await;
+    let captured = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    check(
+        captured,
+        "test-first",
+        BillingProvider::ClaudeGateway.into(),
+        used(41, 0, 7),
+    );
+    assert!(
+        keys.admit(key.value()).is_some(),
+        "the copy still holds the key"
+    );
+
+    drop(key);
+    let _: Vec<_> = Metered {
+        upstream: chunks(&[&frame(53, 0, 9, 0)]),
+        report: Some(late),
+    }
+    .collect()
+    .await;
+    captures.settled().await;
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE thread_id = $1 AND event_type = 'ContextCaptured'",
+    )
+    .bind(thread_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted, 2, "settled waits until route captures commit");
+    let captured = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    check(
+        captured,
+        "test-late",
+        BillingProvider::Vertex.into(),
+        used(53, 0, 9),
+    );
+
+    pool.close().await;
+    teardown_test_db(&db).await;
 }
 
 #[tokio::test]
@@ -390,6 +500,24 @@ fn prepare_call_enforces_pi_menu_wire_family_and_rewrites_wire_id() {
     )
     .unwrap();
     assert_eq!(prepared.route.provider, ProviderKind::GitHubCopilot);
+}
+
+#[test]
+fn a_pi_model_without_a_supported_route_is_not_sent_to_vertex() {
+    let model = "claude-opus-5-5";
+    let registry = registry_with(vec![(model, vec![])]);
+    let body = Bytes::from(json!({"model": model}).to_string());
+    let Err(error) = prepare_call(
+        &registry,
+        &[ProviderKind::Vertex],
+        PiWireFamily::Anthropic,
+        body,
+    ) else {
+        panic!("a model without supported routes must not be sent");
+    };
+    assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(error.message.contains("no supported provider route"));
+    assert!(!error.message.contains("Vertex"));
 }
 
 #[test]

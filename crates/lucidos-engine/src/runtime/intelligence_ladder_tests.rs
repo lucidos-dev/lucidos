@@ -432,7 +432,8 @@ async fn the_chat_surface_lists_current_builtin_models_at_their_tiers() {
         );
         assert!(
             model.routes.iter().any(|route| {
-                let kind = crate::llm::model_registry::ProviderKind::parse(&route.provider);
+                let kind = crate::llm::ProviderKind::from_name(&route.provider)
+                    .expect("supported ladder route");
                 crate::llm::reasoning::supported_efforts(kind, route.wire_id(&model.id))
                     .contains(&p.effort.as_str())
             }),

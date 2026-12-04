@@ -291,8 +291,11 @@
     }
 
     function showPosition() {
-      const position = resumeAt ?? (released ? releasedAt ?? 0 : video.currentTime);
       const length = video.duration || duration;
+      const atEnd = (!released && resumeAt === null && video.ended) || atClipEnd;
+      const position = atEnd && length
+        ? length
+        : resumeAt ?? (released ? releasedAt ?? 0 : video.currentTime);
       scrub.value = String(position);
       time.textContent = length
         ? `${clock(position)} / ${clock(length)}`
@@ -411,9 +414,12 @@
     function release() {
       if (released || fullScreenRequestsPending || !isInline()) return;
       video.pause();
+      if (video.duration) duration = video.duration;
       released = true;
-      releasedAt = resumeAt ?? (video.readyState > 0 ? video.currentTime : null);
+      const wasAtEnd = atClipEnd || (resumeAt === null && video.ended);
+      releasedAt = wasAtEnd ? 0 : (resumeAt ?? (video.readyState > 0 ? video.currentTime : null));
       resumeAt = null;
+      atClipEnd = wasAtEnd;
       player.classList.remove('has-frame', 'started');
       video.removeAttribute('src');
       video.load();
@@ -485,7 +491,14 @@
 
     function toggle() {
       if (frozen) return thaw();
-      if (!video.paused) return inFullScreen() ? freeze() : video.pause();
+      if (!video.paused && !video.ended) return inFullScreen() ? freeze() : video.pause();
+      if (atClipEnd) {
+        atClipEnd = false;
+        if (!released && video.readyState > 0 && (!awaitingCanPlay || canSeekTo(0))) {
+          resumeAt = null;
+          video.currentTime = 0;
+        }
+      }
       attach();
       playClip();
     }
@@ -495,30 +508,41 @@
     // overlay). On macOS, WebKit covers a paused full screen video with an
     // image analysis overlay that swallows every click.
     let frozen = false;
+    let atClipEnd = false;
     // A clip that ends pauses, so it freezes this close to its end.
     const END_MARGIN_SECONDS = 0.5;
+
+    function endMargin() {
+      return Math.min(END_MARGIN_SECONDS, video.duration / 2);
+    }
 
     function inFullScreen() {
       return document.fullscreenElement === player;
     }
 
     function showPlaying() {
-      const playing = !video.paused && !frozen;
+      const playing = !video.paused && !video.ended && !frozen;
       player.classList.toggle('playing', playing);
       const label = playing ? 'Pause' : 'Play';
       play.setAttribute('aria-label', label);
       play.dataset.tooltip = label;
     }
 
-    function freeze() {
+    function freeze(atEnd = false) {
       frozen = true;
+      atClipEnd = atEnd;
       video.playbackRate = 0;
       showPlaying();
     }
 
     function thaw() {
+      const replay = atClipEnd || (video.duration > 0 && video.duration - video.currentTime < endMargin());
       frozen = false;
-      if (video.duration - video.currentTime < END_MARGIN_SECONDS) video.currentTime = 0;
+      atClipEnd = false;
+      if (replay) {
+        resumeAt = null;
+        video.currentTime = 0;
+      }
       video.playbackRate = video.defaultPlaybackRate;
       if (video.paused) playClip();
       showPlaying();
@@ -529,7 +553,9 @@
       frozen = false;
       video.pause();
       video.playbackRate = video.defaultPlaybackRate;
+      if (atClipEnd) player.classList.remove('started');
       showPlaying();
+      showPosition();
     }
 
     // Standard full screen takes the player, within the tap, wherever the
@@ -584,7 +610,7 @@
           if (standard) {
             // Start frozen playback within the tap, before full screen consumes it.
             if (video.paused) {
-              freeze();
+              freeze(atClipEnd);
               playClip();
             }
             player.requestFullscreen().catch((e) => refused(e.message));
@@ -638,11 +664,17 @@
         video.addEventListener(event, releaseIfHidden);
       }
       video.addEventListener('play', () => {
+        if (!frozen) atClipEnd = false;
         player.classList.add('started');
         showPlaying();
       });
       video.addEventListener('pause', showPlaying);
-      video.addEventListener('ended', () => player.classList.remove('started'));
+      video.addEventListener('ended', () => {
+        atClipEnd = false;
+        player.classList.remove('started');
+        showPlaying();
+        showPosition();
+      });
       video.addEventListener('loadedmetadata', () => {
         if (video.videoWidth && video.videoHeight) {
           setClipShape(video.videoWidth, video.videoHeight);
@@ -656,9 +688,9 @@
         resume(true);
       });
       video.addEventListener('timeupdate', () => {
+        const nearEnd = video.duration > 0 && video.duration - video.currentTime < endMargin();
+        if (inFullScreen() && !frozen && !video.paused && nearEnd) freeze(true);
         showPosition();
-        const nearEnd = video.duration - video.currentTime < END_MARGIN_SECONDS;
-        if (inFullScreen() && !frozen && !video.paused && nearEnd) freeze();
       });
       if ('requestVideoFrameCallback' in video) {
         watchFrames();
@@ -689,6 +721,7 @@
         if (!released) fail(`Could not load ${clip}.`);
       });
       scrub.addEventListener('input', () => {
+        atClipEnd = false;
         const target = Number(scrub.value);
         attach();
         if (video.readyState > 0 && (!awaitingCanPlay || canSeekTo(target))) {

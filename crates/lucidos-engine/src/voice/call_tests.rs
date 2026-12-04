@@ -12,6 +12,7 @@ use super::{
     WORKING_NOTE_TAG,
 };
 use crate::engine::event_bus::EventBus;
+use crate::engine::thread_events::billing_provider::BillingProvider;
 use crate::engine::thread_events::{
     ActorMode, AnswerKind, CancelCause, MessageOrigin, QuestionOption, ThreadEvent,
     VoiceSessionEndReason,
@@ -969,7 +970,7 @@ async fn a_call_with_this_doer_that_hears(
     let mut script = script;
     script.push(the_talker_draws_breath());
     let deliveries = 1 + deliveries_of(&script);
-    let provider = MockVoiceProvider::new(script);
+    let provider = MockVoiceProvider::new(script).with_billing_provider(BillingProvider::Openai);
     let woken = turns.woken();
     let anchors = turns.anchors();
     let overheard = turns.overheard();
@@ -1730,7 +1731,10 @@ async fn a_cut_reply_still_reports_what_its_turn_cost() {
         .events
         .iter()
         .filter(|(kind, payload)| kind == "ContextCaptured" && payload["purpose"] == "voice")
-        .filter_map(|(_, payload)| payload["usage"]["output_tokens"].as_i64())
+        .filter_map(|(_, payload)| {
+            assert_eq!(payload["provider"], BillingProvider::Openai.id());
+            payload["usage"]["output_tokens"].as_i64()
+        })
         .sum();
     assert!(spend > 0, "the turn's spend reached no usage row");
 
@@ -7335,6 +7339,10 @@ impl crate::voice::provider::VoiceProvider for AnswerLostToALag<'_> {
 
     fn model(&self) -> &str {
         crate::voice::provider::VoiceProvider::model(&self.inner)
+    }
+
+    fn billing_provider(&self) -> Option<BillingProvider> {
+        crate::voice::provider::VoiceProvider::billing_provider(&self.inner)
     }
 
     async fn open(

@@ -474,7 +474,7 @@ pub fn wait_for_port_free(port: u16, timeout: Duration) -> bool {
 pub struct SeedPins<'a> {
     pub model: &'a str,
     pub model_label: &'a str,
-    pub model_provider: &'a str,
+    pub model_provider: lucidos_engine::llm::ProviderKind,
     pub reasoning_effort: &'a str,
     pub background_model: &'a str,
     pub context_window: Option<i64>,
@@ -495,7 +495,7 @@ pub fn apply_seed_sql(database_url: &str, seed_sql: &Path, pins: &SeedPins) -> F
             "-v",
             &format!("model_label={}", pins.model_label),
             "-v",
-            &format!("model_provider={}", pins.model_provider),
+            &format!("model_provider={}", pins.model_provider.as_str()),
             "-v",
             &format!("reasoning_effort={}", pins.reasoning_effort),
             "-v",

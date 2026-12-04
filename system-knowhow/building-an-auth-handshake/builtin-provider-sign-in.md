@@ -13,6 +13,10 @@ The `claude-gateway` builtin uses the engine's issuer-bound sign-in and managed 
 It accepts only `POST /messages`; apps never export or supply its bearer.
 An explicit `apis.json` entry still overrides a builtin.
 
+For configured proxies to Anthropic, billing follows the final request's auth.
+A sole `x-api-key` records `anthropic`, and a sole Bearer authorization records `anthropic-subscription`.
+Without unambiguous auth, usage records `unknown`. The engine never records the credential as billing evidence.
+
 ## Decision tree
 
 1. **Single header or query param that doesn't rotate** (Bearer token, API key, basic auth) → `static_credential`. Done.

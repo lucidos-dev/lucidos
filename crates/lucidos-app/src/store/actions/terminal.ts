@@ -1,4 +1,6 @@
+import { ApiError } from '../../api/client/_core';
 import { openTerminal, typeTerminalCommand, type TypedOutcome } from '../../api/client/terminal';
+import { blockedRelayGateway, RelayBlockedError } from '../../utils/socketProbe';
 import { focusedThreadId, panelOverlay, showToast, threadMap } from '../store';
 import type { ThreadMeta } from '../thread-events';
 import { currentTerminalEnabled } from './preferences';
@@ -76,7 +78,23 @@ export function toggleFocusedThreadTerminal(): void {
 
 const SUGGESTION_OPEN_SIZE = { cols: 80, rows: 24 };
 
+function knownLiveTerminalId(threadId: string): string | null {
+  return threadMap.value.get(threadId)?.meta.liveTerminal?.terminalId ?? null;
+}
+
 export async function runTerminalSuggestion(threadId: string, command: string): Promise<TypedOutcome> {
+  const knownId = knownLiveTerminalId(threadId);
+  if (knownId) {
+    const gateway = await blockedRelayGateway();
+    if (gateway) throw new RelayBlockedError(gateway);
+    try {
+      const outcome = await typeTerminalCommand(threadId, knownId, command);
+      revealThreadTerminal(threadId);
+      return outcome;
+    } catch (err) {
+      if (!(err instanceof ApiError && err.httpCode === 404)) throw err;
+    }
+  }
   const { terminal_id } = await openTerminal(threadId, SUGGESTION_OPEN_SIZE);
   revealThreadTerminal(threadId);
   return typeTerminalCommand(threadId, terminal_id, command);

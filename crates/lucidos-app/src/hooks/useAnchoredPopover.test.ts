@@ -180,6 +180,27 @@ describe('computeAnchorPosition', () => {
     expect(panel.scrollTop).toBe(48);
   });
 
+  it('keeps the scroll position of an inner control-list-items scroller during remeasurement', () => {
+    const props = new Map<string, string>([['--anchor-room', '252px']]);
+    let innerTop = 96;
+    const inner = {
+      get scrollTop() { return innerTop; },
+      set scrollTop(v: number) { innerTop = v; },
+    } as unknown as HTMLElement;
+    const panel = {
+      style: {
+        getPropertyValue: (k: string) => props.get(k) ?? '',
+        removeProperty: (k: string) => { props.delete(k); innerTop = 0; return ''; },
+        setProperty: (k: string, v: string) => { props.set(k, v); },
+      },
+      querySelector: (sel: string) => (sel === '.control-list-items' ? inner : null),
+      get offsetHeight() { return props.has('--anchor-room') ? 252 : 300; },
+      scrollTop: 0,
+    } as unknown as HTMLElement;
+    naturalPanelHeight(panel);
+    expect(inner.scrollTop).toBe(96);
+  });
+
   it('never caps a panel that fits below it', () => {
     setViewport(1280, 800);
     const pos = computeAnchorPosition(fakeAnchor({ top: 100, bottom: 120, left: 50, right: 100 }), 200, 300);

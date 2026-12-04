@@ -993,6 +993,27 @@ describe('tool description from event', () => {
     expect(describeCCTool('mcp__example_server__create_issue', {})).toBe('MCP: create_issue');
     expect(describeCCTool('mcp__weird', {})).toBe('MCP: mcp__weird');
     expect(describeCCTool('CustomTool', {})).toBe('CustomTool');
+    expect(describeCCTool('submit_review_verdict', {})).toBe('Submit review verdict');
+    expect(describeCCTool('AskUserQuestion', { questions: [{ question: 'Deploy now?' }] })).toBe('Ask: Deploy now?');
+  });
+
+  it('re-describes stored CodingAgentToolCalled steps whose description echoed the raw tool name', () => {
+    const thread = makeThreadState();
+    thread.meta.channel = 'claude_code';
+    const map = new Map([['t', thread]]);
+    handleEvent(map, 't', 1, { type: 'MessageReceived', text: 'review' } as ThreadEvent, '2026-05-09T10:00:00Z');
+    handleEvent(
+      map,
+      't',
+      2,
+      { type: 'CodingAgentToolCalled', name: 'submit_review_verdict', args: {}, description: 'submit_review_verdict' } as ThreadEvent,
+      '2026-05-09T10:00:01Z',
+    );
+
+    const exchanges = groupIntoExchanges(map.get('t')!.events);
+    expect(exchangeSteps(exchanges[0])[0]?.description).toBe('Submit review verdict');
+    const respStep = exchangeResponseEvents(exchanges[0]).find(e => e.type === 'step') as Extract<ReturnType<typeof exchangeResponseEvents>[number], { type: 'step' }> | undefined;
+    expect(respStep?.description).toBe('Submit review verdict');
   });
 
   it('exchangeResponseEvents stamps full path on CodingAgentToolCalled steps for hover tooltip', () => {

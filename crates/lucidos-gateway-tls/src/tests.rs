@@ -30,6 +30,65 @@ fn mint(name: &str) -> Pem {
     }
 }
 
+#[test]
+fn default_provider_prefers_post_quantum_key_exchange() {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    assert_eq!(
+        provider.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+}
+
+#[tokio::test]
+async fn reqwest_rustls_client_negotiates_x25519mlkem768() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let pem = mint(NAME);
+    let config = RustlsConfig::from_pem(pem.cert.clone(), pem.key.clone())
+        .await
+        .unwrap()
+        .get_inner();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut tls = tokio_rustls::TlsAcceptor::from(config)
+            .accept(stream)
+            .await
+            .unwrap();
+        let group = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
+        let mut buf = [0u8; 512];
+        let _ = tls.read(&mut buf).await;
+        let _ = tls
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = tls.shutdown().await;
+        let _ = tx.send(group);
+    });
+
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .no_proxy()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_pem(&pem.cert).unwrap())
+        .resolve(NAME, SocketAddr::from(([127, 0, 0, 1], port)))
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://{NAME}:{port}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(rx.await.unwrap(), Some(rustls::NamedGroup::X25519MLKEM768));
+}
+
 fn loopback() -> LoopbackTls {
     lucidos_local_token::test_support::server_config()
 }
@@ -122,6 +181,7 @@ fn client_trusting(pem: &Pem, port: u16) -> reqwest::Client {
 fn client_for(pem: &Pem, name: &str, port: u16) -> reqwest::Client {
     reqwest::Client::builder()
         .use_rustls_tls()
+        .no_proxy()
         .tls_built_in_root_certs(false)
         .add_root_certificate(reqwest::Certificate::from_pem(&pem.cert).unwrap())
         .resolve(name, SocketAddr::from(([127, 0, 0, 1], port)))

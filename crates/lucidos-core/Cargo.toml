@@ -45,7 +45,7 @@ git2 = { version = "0.20", features = ["vendored-openssl"] }
 # `native-tls` adds nothing to the tree, since `default-tls` is already on
 # through other crates. It unlocks `ClientBuilder::use_native_tls`, which the
 # embedding-model downloader calls to trust the system CA store as hf-hub did.
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "rustls-tls-native-roots", "native-tls"] }
 axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
 fs2 = "0.4"
 sha2 = "0.10"
@@ -70,7 +70,7 @@ dotenvy = "0.15"
 openssl = { version = "0.10", features = ["vendored"] }
 base64 = "0.22"
 # net_config installs this provider even when core builds on its own.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "builder", "smtp-transport"] }
 async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
 tokio-native-tls = "0.3"

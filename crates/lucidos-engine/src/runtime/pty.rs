@@ -10,6 +10,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size {
@@ -187,9 +188,13 @@ pub fn session_members(session: u32) -> Vec<u32> {
 }
 
 /// SIGKILL every process in `session`, including ones forked while it dies.
+/// It blocks for up to `FREEZE_BUDGET`, so async code runs it off the runtime.
 pub fn kill_session(session: u32) {
+    let deadline = Instant::now() + FREEZE_BUDGET;
     freeze_then_kill(
+        || Instant::now() < deadline,
         || session_members(session),
+        process_state,
         |pid, signal| {
             // SAFETY: the pid still belongs to the shell's own session, which
             // `setsid` made apart from the engine's. The check right before
@@ -203,40 +208,64 @@ pub fn kill_session(session: u32) {
     );
 }
 
-const MAX_FREEZE_SWEEPS: usize = 32;
+const FREEZE_BUDGET: Duration = Duration::from_secs(2);
+const SETTLE_POLL: Duration = Duration::from_millis(1);
 
-/// A member that forks between one listing and its own death leaves a child
-/// the listing never saw. A stopped process cannot fork, so freeze every
-/// member until a sweep finds nobody new, then kill the frozen set. The kernel
-/// resumes a stopped group that the shell's exit orphans, so list again after
-/// each kill until a sweep finds nobody at all.
+/// What a process can still do to the session, least first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Proc {
+    Dead,
+    Stopped,
+    Running,
+}
+
+/// A signal lands when its target next returns to user mode. A member in
+/// `fork` still creates its child after SIGSTOP or SIGKILL is sent. The
+/// kernel may not list that child yet. So no listing counts until every
+/// member it follows is stopped, or dead once killed.
+///
+/// A stopped process cannot fork, so freeze every member until a listing
+/// taken after all are stopped finds nobody new, then kill the frozen set.
+/// The shell's exit can orphan a stopped group, and the kernel then resumes
+/// it. So keep listing until every killed member is dead and a listing finds
+/// nobody new. When the budget ends, kill the rest, then a last listing.
 fn freeze_then_kill(
+    mut within_budget: impl FnMut() -> bool,
     mut members: impl FnMut() -> Vec<u32>,
+    mut state: impl FnMut(u32) -> Proc,
     mut signal: impl FnMut(u32, libc::c_int),
 ) {
     let mut seen: Vec<u32> = Vec::new();
-    let mut frozen: Vec<u32> = Vec::new();
-    for _ in 0..MAX_FREEZE_SWEEPS {
+    let mut unkilled: Vec<u32> = Vec::new();
+    let mut killed: Vec<u32> = Vec::new();
+    while within_budget() {
+        let settled = unkilled.iter().all(|&pid| state(pid) != Proc::Running)
+            && killed.iter().all(|&pid| state(pid) == Proc::Dead);
         let fresh: Vec<u32> = members()
             .into_iter()
             .filter(|pid| !seen.contains(pid))
             .collect();
-        if fresh.is_empty() {
-            if frozen.is_empty() {
-                return;
+        if !fresh.is_empty() {
+            for &pid in &fresh {
+                signal(pid, libc::SIGSTOP);
             }
-            for pid in frozen.drain(..) {
+            seen.extend(&fresh);
+            unkilled.extend(fresh);
+        } else if !settled {
+            std::thread::sleep(SETTLE_POLL);
+        } else if unkilled.is_empty() {
+            return;
+        } else {
+            for &pid in &unkilled {
                 signal(pid, libc::SIGKILL);
             }
-            continue;
+            killed.append(&mut unkilled);
         }
-        for &pid in &fresh {
-            signal(pid, libc::SIGSTOP);
-        }
-        seen.extend(&fresh);
-        frozen.extend(fresh);
     }
-    for pid in frozen {
+    for &pid in &unkilled {
+        signal(pid, libc::SIGKILL);
+    }
+    for pid in members().into_iter().filter(|pid| !seen.contains(pid)) {
         signal(pid, libc::SIGKILL);
     }
 }
@@ -253,6 +282,90 @@ pub fn signal_group(group: u32, signal: libc::c_int) {
 pub fn is_alive(pid: u32) -> bool {
     // SAFETY: signal 0 probes for existence and delivers nothing.
     pid > 0 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+}
+
+/// A record that vanished means dead. Any other failure to read it means
+/// the process may still run.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn gone_or_running(error: &std::io::Error) -> Proc {
+    if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH) {
+        Proc::Dead
+    } else {
+        Proc::Running
+    }
+}
+
+/// The leader's state alone says nothing of its other threads, so the
+/// process counts as the most active of its threads.
+#[cfg(target_os = "linux")]
+fn process_state(pid: u32) -> Proc {
+    match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(threads) => threads
+            .map(|thread| match thread {
+                Ok(thread) => thread_state(&thread.path().join("stat")),
+                Err(e) => gone_or_running(&e),
+            })
+            .max()
+            .unwrap_or(Proc::Dead),
+        Err(e) => gone_or_running(&e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn thread_state(stat: &Path) -> Proc {
+    match std::fs::read(stat) {
+        Ok(stat) => stat_state(&stat),
+        Err(e) => gone_or_running(&e),
+    }
+}
+
+/// The command name sits in parentheses. It is raw bytes and may hold
+/// spaces or a `)`, so the state is the first field after the last `)`.
+#[cfg(any(target_os = "linux", test))]
+fn stat_state(stat: &[u8]) -> Proc {
+    let state = stat
+        .iter()
+        .rposition(|&byte| byte == b')')
+        .and_then(|close| {
+            stat[close + 1..]
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+        });
+    match state {
+        Some(b'T' | b't') => Proc::Stopped,
+        Some(b'Z' | b'X' | b'x') => Proc::Dead,
+        _ => Proc::Running,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_state(pid: u32) -> Proc {
+    // SAFETY: proc_pidinfo fills at most `size` bytes of the struct we own.
+    let status = unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let written = libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        );
+        if written < size {
+            return gone_or_running(&std::io::Error::last_os_error());
+        }
+        info.pbi_status
+    };
+    match status {
+        libc::SSTOP => Proc::Stopped,
+        libc::SZOMB => Proc::Dead,
+        _ => Proc::Running,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_state(_pid: u32) -> Proc {
+    Proc::Dead
 }
 
 #[cfg(target_os = "linux")]

@@ -161,6 +161,7 @@ async fn published_releases() -> Option<Vec<ChangelogRelease>> {
 /// is the claim `PRIVACY.md` makes for it.
 async fn fetch_published_changelog() -> Option<String> {
     let client = match reqwest::Client::builder()
+        .use_rustls_tls()
         .timeout(PUBLISHED_FETCH_TIMEOUT)
         .user_agent("lucidos")
         .build()

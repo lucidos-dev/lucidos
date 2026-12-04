@@ -343,12 +343,36 @@ export function describeCCTool(name: string, args: unknown): string {
     case 'NotebookEdit': return str('file_path') ? `Edit ${basename(str('file_path'))}` : 'Edit notebook';
     case 'TodoWrite': return 'Update plan';
     case 'ExitPlanMode': return 'Present plan for approval';
+    case 'ask_user_question':
+    case 'AskUserQuestion': {
+      const direct = str('question').trim().split('\n')[0]?.trim() ?? '';
+      if (direct) return `Ask: ${direct.slice(0, 60)}`;
+      const questions = Array.isArray(a?.questions) ? a.questions : null;
+      if (questions && questions.length > 1) return `Ask ${questions.length} questions`;
+      if (questions && questions.length === 1 && questions[0] && typeof questions[0] === 'object') {
+        const first = questions[0] as Record<string, unknown>;
+        const raw = (typeof first.question === 'string' && first.question.trim())
+          || (typeof first.header === 'string' && first.header.trim())
+          || '';
+        const q = raw.split('\n')[0]?.trim() ?? '';
+        if (q) return `Ask: ${q.slice(0, 60)}`;
+      }
+      return 'Ask user';
+    }
+    case 'submit_review_verdict': return 'Submit review verdict';
     case 'command_execution': return describeRun(shellScriptBody(str('command')));
     case 'file_change': return codexFileChangeLabel(a);
     case 'web_search': return str('query') ? `Search '${str('query')}'` : 'Web search';
     case 'todo_list': return 'Update plan';
     default:
       if (name.startsWith('mcp__')) return `MCP: ${mcpToolSuffix(name) ?? name}`;
+      if (name.includes('_') || name.includes('-')) {
+        const words = name.split(/[_-]+/).filter(Boolean);
+        if (words.length > 0) {
+          const joined = words.join(' ');
+          return joined[0].toUpperCase() + joined.slice(1);
+        }
+      }
       return name;
   }
 }

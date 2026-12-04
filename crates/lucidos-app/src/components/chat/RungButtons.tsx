@@ -1,5 +1,8 @@
 import type { CodingAgent } from '../../api/types';
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon } from '../shared/icons';
+import { LoadingFade } from '../shared/LoadingFade';
+import { SkeletonProvider, SkText } from '../shared/Skeleton';
+import { useDelayedFlag } from '../../hooks/useDelayedLoading';
 import { tooltipWithShortcut } from '../../store/actions/keybindings';
 import { keepFocusOnPress } from '../../utils/dom';
 import type { ShownRung } from './rungControlParts';
@@ -26,6 +29,8 @@ export function RungMenuIcon() {
   );
 }
 
+const SKELETON_RUNG: ShownRung = { name: '', effort: ' ', position: null, intelligence: null };
+
 function RungLabel({ shown, sizerNames = [] }: { shown: ShownRung; sizerNames?: readonly string[] }) {
   return (
     <span class="rung-label-slot">
@@ -33,16 +38,24 @@ function RungLabel({ shown, sizerNames = [] }: { shown: ShownRung; sizerNames?: 
         {shown.intelligence && <span class="rung-intelligence">{shown.intelligence}</span>}
         <span class="rung-pair">
           <span class="rung-name-row">
-            <span class="rung-name">{shown.name}</span>
+            <SkText class="rung-name" w="4.25rem">{shown.name}</SkText>
             {shown.nextTurn && <span class="rung-next-turn" aria-hidden="true">*</span>}
           </span>
-          {shown.effort && <span class="rung-effort">{shown.effort}</span>}
+          {shown.effort && <SkText class="rung-effort" w="2.25rem">{shown.effort}</SkText>}
         </span>
       </span>
       {sizerNames.map((name) => (
         <span key={name} class="rung-sizer" aria-hidden="true">{name}</span>
       ))}
     </span>
+  );
+}
+
+function RungLabelSkeleton() {
+  return (
+    <SkeletonProvider>
+      <RungLabel shown={SKELETON_RUNG} />
+    </SkeletonProvider>
   );
 }
 
@@ -93,18 +106,24 @@ function RungStep({ dir, step, disabledReason }: {
   );
 }
 
+export type RungPendingState = 'loading' | 'blank' | 'failed';
+
 export function RungButtons({
-  shown, sizerNames, rowAttrs = PINNED_ROW_ATTRS, expanded, triggerRef, onOpen, step, disabledReason,
+  shown, pendingState = 'loading', sizerNames, rowAttrs = PINNED_ROW_ATTRS, expanded, triggerRef, onOpen, step, disabledReason,
 }: {
   rowAttrs?: Record<string, string>;
   disabledReason?: string | null;
   shown: ShownRung | null;
+  pendingState?: RungPendingState;
   sizerNames?: readonly string[];
   expanded: boolean;
   triggerRef?: (el: HTMLButtonElement | null) => void;
   onOpen: (e: MouseEvent) => void;
   step?: RungSteps;
 }) {
+  const waitingForSkeleton = shown === null && pendingState === 'loading';
+  const delayedSkeleton = useDelayedFlag(waitingForSkeleton);
+  const showSkeleton = waitingForSkeleton && delayedSkeleton;
   return (
     <div
       class="rung-control rung-pill"
@@ -125,7 +144,22 @@ export function RungButtons({
         onKeyDown={(e) => stepOnArrow(disabledReason ? undefined : step, e)}
         onClick={(e) => { if (!disabledReason) onOpen(e); }}
       >
-        {shown ? <RungLabel shown={shown} sizerNames={sizerNames} /> : <span class="rung-label-slot"><span class="rung-label">Model and effort</span></span>}
+        <LoadingFade
+          as="span"
+          class="rung-label-fade"
+          showSkeleton={showSkeleton}
+          skeleton={<RungLabelSkeleton />}
+        >
+          {shown ? (
+            <RungLabel shown={shown} sizerNames={sizerNames} />
+          ) : pendingState === 'failed' ? (
+            <span class="rung-label-slot">
+              <span class="rung-label"><span class="rung-name">Model and effort</span></span>
+            </span>
+          ) : (
+            <span class="rung-label-slot" />
+          )}
+        </LoadingFade>
         <ChevronDownIcon size="0.75rem" />
       </button>
       <RungStep dir="next" step={step} disabledReason={disabledReason} />

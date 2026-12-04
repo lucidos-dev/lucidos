@@ -10,6 +10,10 @@ shown in the content pane beside the thread (ADR 0820). A coding-agent thread's
 shell starts in its worktree. A chat thread's shell starts in the workspace
 `data` folder.
 
+The terminal reconnects to the same shell after a brief disconnect. If the
+shell ends, the open pane keeps its output visible but stops accepting input.
+Select **New shell** to start a fresh shell and clear the old output.
+
 ## What you can and cannot do
 
 - **You cannot see it or type into it.** No agent reads the screen or sends

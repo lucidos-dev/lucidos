@@ -55,9 +55,11 @@ vi.mock('./devices', () => ({
   getDeviceId: () => 'device-test',
 }));
 
-vi.mock('../../utils/platform', () => ({
+vi.mock('../../utils/platform', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../utils/platform')>()),
   isTauri: () => false,
   isIOS: () => false,
+  isIOSPwa: () => false,
 }));
 
 import {

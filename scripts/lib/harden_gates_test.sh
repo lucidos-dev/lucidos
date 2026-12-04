@@ -98,7 +98,7 @@ grep -q 'cannot discover changed paths' "$TMP/.lucidos/harden-gates/change-disco
 [ "$(cat "$TMP/.lucidos/harden-gates/knowhow-generated-fixtures.exit")" = 0 ]
 echo 'PASS: failed change discovery fails closed and retains other checks'
 
-# Round-budget and file-churn gates (ADR 0846).
+# Round-budget gate (ADR 0846, ADR 0857).
 cat > "$TMP/bin/lucidos" <<'LUCIDOS'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FIXTURE_ROOT/lucidos.calls"
@@ -109,68 +109,47 @@ printf 'fn main() {}\n' > "$TMP/src/app.rs"
 git -C "$TMP" add src/app.rs
 git -C "$TMP" commit -qm "add app"
 
-# Round 1 and Round 2 succeed under default budget 2; Round 3 escalates.
+# Rounds 1 through 6 succeed under default budget 6 even when every round edits
+# the same non-test file.
 rm -f "$TMP/lucidos.calls"
 LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 1 full
 [ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 1 ]
 
-printf 'fn main() { let _ = 1; }\n' > "$TMP/src/app.rs"
-git -C "$TMP" commit -am "fix 1" > /dev/null
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 2 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 2 ]
+for iter in 2 3 4 5 6; do
+    printf 'fn main() { let _ = %d; }\n' "$iter" > "$TMP/src/app.rs"
+    git -C "$TMP" commit -am "fix $iter" > /dev/null
+    LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start "$iter" full
+    [ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = "$iter" ]
+done
 
 # Idempotent at the same (iteration, HEAD, tier): does not re-emit HardeningStarted.
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 2 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 2 ]
+LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 6 full
+[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 6 ]
 
-# Round 3 exceeds default budget 2: exits 2, prints ESCALATE, emits no event.
+# Round 7 exceeds default budget 6: exits 2, prints ESCALATE, emits no event.
+printf 'fn main() { let _ = 7; }\n' > "$TMP/src/app.rs"
+git -C "$TMP" commit -am "fix 7" > /dev/null
 rc=0
-out="$(LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 3 full 2>&1)" || rc=$?
+out="$(LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 7 full 2>&1)" || rc=$?
 [ "$rc" = 2 ]
-printf '%s' "$out" | grep -q 'ESCALATE reason=round-budget iteration=3 budget=2'
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 2 ]
-echo 'PASS: round-start enforces default budget 2, stays idempotent, and suppresses HardeningStarted on escalation'
+printf '%s' "$out" | grep -q 'ESCALATE reason=round-budget iteration=7 budget=6'
+[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 6 ]
+echo 'PASS: round-start enforces default budget 6 without file-churn escalation, stays idempotent, and suppresses HardeningStarted on escalation'
 
-# extend-budget raises the ceiling and resets the churn baseline.
-PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" extend-budget 5
-printf 'fn main() { let _ = 2; }\n' > "$TMP/src/app.rs"
-git -C "$TMP" commit -am "fix 2" > /dev/null
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 3 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 3 ]
+# extend-budget raises the ceiling and unblocks round 7 and round 8.
+PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" extend-budget 8
+LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 7 full
+[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 7 ]
+printf 'fn main() { let _ = 8; }\n' > "$TMP/src/app.rs"
+git -C "$TMP" commit -am "fix 8" > /dev/null
+LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 8 full
+[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 8 ]
+echo 'PASS: extend-budget unblocks rounds past the default ceiling'
 
-# Two consecutive fix deltas touching the same non-test file escalate on file-churn.
-printf 'fn main() { let _ = 3; }\n' > "$TMP/src/app.rs"
-git -C "$TMP" commit -am "fix 3" > /dev/null
-rc=0
-out="$(LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 4 full 2>&1)" || rc=$?
-[ "$rc" = 2 ]
-printf '%s' "$out" | grep -q 'ESCALATE reason=file-churn file=src/app.rs'
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 3 ]
-echo 'PASS: extend-budget unblocks and consecutive same-file non-test churn escalates'
-
-# Calling extend-budget at the blocked HEAD unblocks the retry at that same HEAD.
-PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" extend-budget 6
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 4 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 4 ]
-# And the next fix after the approved baseline does not immediately re-trip on the old delta.
-printf 'fn main() { let _ = 4; }\n' > "$TMP/src/app.rs"
-git -C "$TMP" commit -am "fix 4" > /dev/null
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 5 full
-[ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 5 ]
-echo 'PASS: extend-budget at the blocked HEAD unblocks file-churn escalation'
-
-# Test-only consecutive edits do not trigger file-churn.
+# reset-rounds clears the saved budget and round history.
 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" reset-rounds
 [ ! -d "$TMP/.lucidos/harden-rounds" ]
-PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" extend-budget 4
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 1 full
-printf '#[test] fn t1() {}\n' > "$TMP/src/app_test.rs"
-git -C "$TMP" add src/app_test.rs && git -C "$TMP" commit -qm "test 1"
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 2 full
-printf '#[test] fn t2() {}\n' >> "$TMP/src/app_test.rs"
-git -C "$TMP" commit -am "test 2" > /dev/null
-LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 3 full
-echo 'PASS: reset-rounds clears state and test-only edits do not trigger file-churn'
+echo 'PASS: reset-rounds clears round state'
 
 # Suite-retry budget is separate from review rounds (ADR 0854).
 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" reset-rounds
@@ -201,7 +180,7 @@ printf '%s' "$out" | grep -q 'ESCALATE reason=suite-retry-budget attempt=4 budge
 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" extend-suite-retries 5
 LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" suite-retry 4 full
 
-# Review round 2 still succeeds with zero file-churn from suite retries.
+# Review round 2 still succeeds independently of suite retries.
 LUCIDOS_THREAD_ID=t1 PATH="$TMP/bin:$PATH" bash "$TMP/scripts/harden-gates.sh" round-start 2 full
 [ "$(wc -l < "$TMP/lucidos.calls" | tr -d ' ')" = 2 ]
 echo 'PASS: suite-retry budget is independent of review rounds and escalates past 3'

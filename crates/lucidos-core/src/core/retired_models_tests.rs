@@ -311,7 +311,8 @@ mod guard_tests {
                 .routes
                 .iter()
                 .map(|route| {
-                    let provider = ProviderKind::parse(&route.provider);
+                    let provider = ProviderKind::from_name(&route.provider)
+                        .expect("supported successor route");
                     let wire_id = route.wire_id(&successor.id);
                     (provider, wire_id, supported_efforts(provider, wire_id))
                 })

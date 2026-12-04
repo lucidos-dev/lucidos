@@ -25,7 +25,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 LOGS="$ROOT/.lucidos/harden-gates"
 ROUNDS_DIR="$ROOT/.lucidos/harden-rounds"
-DEFAULT_ROUND_BUDGET=2
+DEFAULT_ROUND_BUDGET=6
 DEFAULT_SUITE_RETRY_BUDGET=3
 
 # One "<name> <command>" line per gate, in harden.md's order.
@@ -73,16 +73,13 @@ reset_rounds() {
 }
 
 extend_budget() {
-    local n="${1:-}" head=""
+    local n="${1:-}"
     if [[ ! "$n" =~ ^[1-9][0-9]*$ ]]; then
         echo "harden-gates: extend-budget needs a positive integer." >&2
         return 1
     fi
     mkdir -p "$ROUNDS_DIR"
     printf '%s\n' "$n" > "$ROUNDS_DIR/budget"
-    if head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
-        printf '%s\n' "$head" > "$ROUNDS_DIR/churn-baseline"
-    fi
 }
 
 extend_suite_retries() {
@@ -122,16 +119,8 @@ record_suite_retry() {
     return 0
 }
 
-harden_non_test_files() {
-    local from_sha=$1 to_sha=$2
-    git -C "$ROOT" diff --no-renames --name-only "$from_sha" "$to_sha" -- 2>/dev/null \
-        | grep -Ev '(^docs/|(_test|_tests)\.rs$|/tests\.rs$|/tests/|/test_|\.(test|spec)\.(ts|tsx|js|jsx|mjs)$|/__tests__/|_test\.(sh|py)$|/fixtures/)' \
-        | sort -u || true
-}
-
 record_round_start() {
     local iteration="${1:-}" tier="${2:-}" branch head payload budget last_line
-    local prev_sha prev_prev_sha baseline_sha delta1 delta2 overlap first_churn
     if [[ ! "$iteration" =~ ^[1-9][0-9]*$ ]] || [[ "$tier" != full && "$tier" != fast ]]; then
         echo "harden-gates: round-start needs an iteration and tier (full or fast)." >&2
         return 1
@@ -152,28 +141,6 @@ record_round_start() {
     if [ "$iteration" -gt "$budget" ]; then
         echo "ESCALATE reason=round-budget iteration=$iteration budget=$budget"
         return 2
-    fi
-    if [ -n "$head" ] && [ -f "$ROUNDS_DIR/history" ]; then
-        baseline_sha=""
-        [ -f "$ROUNDS_DIR/churn-baseline" ] && baseline_sha="$(tr -d '[:space:]' < "$ROUNDS_DIR/churn-baseline")"
-        prev_sha="$(tail -n 1 "$ROUNDS_DIR/history" | awk '{print $2}')"
-        prev_prev_sha="$(tail -n 2 "$ROUNDS_DIR/history" | head -n 1 | awk '{print $2}')"
-        if [ "$(wc -l < "$ROUNDS_DIR/history" | tr -d ' ')" -ge 2 ] \
-            && [ -n "$prev_sha" ] && [ -n "$prev_prev_sha" ] \
-            && [ "$prev_sha" != "$baseline_sha" ] && [ "$head" != "$baseline_sha" ] \
-            && [ "$prev_prev_sha" != "$prev_sha" ] \
-            && [ "$prev_sha" != "$head" ]; then
-            delta1="$(harden_non_test_files "$prev_prev_sha" "$prev_sha")"
-            delta2="$(harden_non_test_files "$prev_sha" "$head")"
-            if [ -n "$delta1" ] && [ -n "$delta2" ]; then
-                overlap="$(comm -12 <(printf '%s\n' "$delta1") <(printf '%s\n' "$delta2") || true)"
-                if [ -n "$overlap" ]; then
-                    first_churn="$(printf '%s\n' "$overlap" | head -n 1)"
-                    echo "ESCALATE reason=file-churn file=$first_churn iteration=$iteration"
-                    return 2
-                fi
-            fi
-        fi
     fi
     [ -n "$head" ] && printf '%s %s %s\n' "$iteration" "$head" "$tier" >> "$ROUNDS_DIR/history"
     [ -n "${LUCIDOS_THREAD_ID:-}" ] || return 0

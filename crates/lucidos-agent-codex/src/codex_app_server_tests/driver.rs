@@ -344,7 +344,16 @@ fn stub_driver_scripted(stub: &str, resume: Option<&str>) -> StubSession {
 fn stub_driver_with_env(
     stub: &str,
     resume: Option<&str>,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> StubSession {
+    stub_driver_with_timeout(stub, resume, env, HANDSHAKE_STEP_TIMEOUT)
+}
+
+fn stub_driver_with_timeout(
+    stub: &str,
+    resume: Option<&str>,
     mut env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    handshake_step_timeout: std::time::Duration,
 ) -> StubSession {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let requests_log = tmp.path().join("requests.log");
@@ -361,8 +370,6 @@ fn stub_driver_with_env(
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-        read_only_review: false,
-        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env,
@@ -373,7 +380,7 @@ fn stub_driver_with_env(
     let (withdraw_tx, withdraw_rx) = tokio::sync::mpsc::unbounded_channel();
     let (permission_tx, permission_rx) = tokio::sync::mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
-    tokio::spawn(app_server_driver_task(
+    tokio::spawn(app_server_driver_task_with_timeout(
         config,
         resume.map(str::to_string),
         events_tx,
@@ -382,6 +389,7 @@ fn stub_driver_with_env(
         withdraw_rx,
         permission_tx,
         cancel.clone(),
+        handshake_step_timeout,
     ));
     StubSession {
         _tmp: tmp,
@@ -1137,8 +1145,6 @@ done
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-        read_only_review: false,
-        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env: vec![(
@@ -1328,8 +1334,6 @@ async fn the_stderr_tail_masks_the_spawns_injected_secrets() {
         reasoning_effort: None,
         sandbox_writable_roots: Vec::new(),
         sandbox: crate::runtime::agent_sandbox::Sandbox::unsandboxed(),
-        read_only_review: false,
-        review_output_schema: None,
         login_shell: true,
         env_removed: Vec::new(),
         env: vec![(
@@ -1431,4 +1435,107 @@ async fn context_ceiling_withdraw_during_steer_refusal_never_starts_another_turn
         .iter()
         .any(|line| line.contains("\"method\":\"turn/interrupt\"")));
     s.cancel.cancel();
+}
+
+#[tokio::test]
+async fn handshake_timeout_resets_on_each_step() {
+    let script = stub_script("")
+        .replace(
+            r#"    *'"method":"initialize"'*)"#,
+            "    *'\"method\":\"initialize\"'*)\n      sleep 2.5",
+        )
+        .replace(
+            r#"    *'"method":"thread/start"'*|*'"method":"thread/resume"'*)"#,
+            "    *'\"method\":\"thread/start\"'*|*'\"method\":\"thread/resume\"'*)\n      sleep 2.5",
+        );
+    // Total handshake (>=5s) exceeds the 4s per-step budget, but each step fits.
+    let mut s =
+        stub_driver_with_timeout(&script, None, Vec::new(), std::time::Duration::from_secs(4));
+    let ev = next_event(&mut s.events_rx).await;
+    assert!(
+        matches!(ev, AgentEvent::Init { .. }),
+        "expected Init after per-step deadline reset, got {ev:?}"
+    );
+    s.cancel.cancel();
+}
+
+#[tokio::test]
+async fn stalled_thread_start_times_out_naming_the_step() {
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{"userAgent":"stub/0.139.0"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let mut s = stub_driver_with_timeout(
+        script,
+        None,
+        Vec::new(),
+        std::time::Duration::from_millis(2500),
+    );
+    s.input_tx.send(input("hello")).expect("send input");
+    loop {
+        match next_event(&mut s.events_rx).await {
+            AgentEvent::Result { error, .. } => {
+                let err = error.expect("expected handshake timeout error");
+                assert!(
+                    err.contains("Codex app-server did not complete its handshake"),
+                    "unexpected error: {err}"
+                );
+                assert!(
+                    err.contains("thread/start"),
+                    "error should name the stalled step: {err}"
+                );
+                break;
+            }
+            AgentEvent::Exited { .. } => panic!("exited without Result"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn stalled_hooks_list_times_out_naming_the_step() {
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{"userAgent":"stub/0.139.0"}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"thread":{"id":"t-1"},"model":"gpt-5.5","modelProvider":"openai"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let mut s = stub_driver_with_timeout(
+        script,
+        None,
+        vec![("LUCIDOS_THREAD_ID".into(), "thread-1".into())],
+        std::time::Duration::from_millis(2500),
+    );
+    s.input_tx.send(input("hello")).expect("send input");
+    loop {
+        match next_event(&mut s.events_rx).await {
+            AgentEvent::Result { error, .. } => {
+                let err = error.expect("expected handshake timeout error");
+                assert!(
+                    err.contains("Codex app-server did not complete its handshake"),
+                    "unexpected error: {err}"
+                );
+                assert!(
+                    err.contains("hooks/list"),
+                    "error should name the stalled step: {err}"
+                );
+                break;
+            }
+            AgentEvent::Exited { .. } => panic!("exited without Result"),
+            _ => {}
+        }
+    }
 }

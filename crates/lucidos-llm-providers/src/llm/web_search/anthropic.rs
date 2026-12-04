@@ -148,14 +148,6 @@ pub struct AnthropicServerToolSearch {
 }
 
 impl AnthropicServerToolSearch {
-    fn billing_provider(&self) -> crate::engine::thread_events::billing_provider::BillingProvider {
-        use crate::engine::thread_events::billing_provider::BillingProvider;
-        match self.auth {
-            AnthropicAuth::ApiKey(_) => BillingProvider::Anthropic,
-            AnthropicAuth::OAuthBearer(_) => BillingProvider::AnthropicSubscription,
-        }
-    }
-
     /// INVARIANT: `model` MUST be a model **Anthropic** serves — the caller resolves it via
     /// `provider_build::search_model_for`, which uses the user's chat model only
     /// when that model routes to Anthropic and a known Anthropic id otherwise.
@@ -167,6 +159,7 @@ impl AnthropicServerToolSearch {
         model: String,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .timeout(REQUEST_TIMEOUT)
             .build()?;
         Ok(Self {
@@ -227,7 +220,7 @@ impl WebSearchProvider for AnthropicServerToolSearch {
             text: parse_response(&parsed, max_results)?,
             usage: crate::llm::usage_wire::from_json(&parsed),
             model: self.model.clone(),
-            provider: Some(self.billing_provider()),
+            provider: Some(self.auth.billing_provider()),
         })
     }
 
@@ -253,7 +246,7 @@ mod tests {
             ),
         ] {
             let search = AnthropicServerToolSearch::new(auth, "model".into()).unwrap();
-            assert_eq!(search.billing_provider().id(), expected);
+            assert_eq!(search.auth.billing_provider().id(), expected);
         }
     }
 

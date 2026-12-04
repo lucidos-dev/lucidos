@@ -16,8 +16,9 @@ use crate::runtime::agent_runtime::{
     AgentEvent, AgentExitFacts, AgentInput, AgentRuntime, CodingAgent, ControlRequest,
     InputWithdrawal, RunningAgent, SpawnArgs, WithdrawRequest,
 };
-use crate::runtime::agent_sandbox::{Sandbox, SandboxedCommand};
+use crate::runtime::agent_sandbox::SandboxedCommand;
 use crate::runtime::lucidos_cli::{ensure_workspace_bin_symlink, lucidos_cli_dir};
+use crate::runtime::review_roster::CODEX_REVIEW_UNAVAILABLE;
 use crate::runtime::spawn_env::{
     apply_lucidos_env, command_secret_values, format_exit_status, AgentSandbox, StderrTail,
     GROUP_TEARDOWN_GRACE,
@@ -74,8 +75,6 @@ pub(super) struct CodexConfig {
     pub(super) reasoning_effort: Option<String>,
     pub(super) sandbox_writable_roots: Vec<PathBuf>,
     pub(super) sandbox: crate::runtime::agent_sandbox::Sandbox,
-    pub(super) read_only_review: bool,
-    pub(super) review_output_schema: Option<PathBuf>,
     /// INVARIANT: False while the `ps` shim is on PATH. A macOS login shell runs
     /// `path_helper`, which moves `/bin` ahead of the shim.
     pub(super) login_shell: bool,
@@ -109,9 +108,12 @@ impl AgentRuntime for CodexRuntime {
         args: SpawnArgs<'_>,
         cancel: CancellationToken,
     ) -> Result<RunningAgent, Box<dyn std::error::Error + Send + Sync>> {
+        if args.read_only_review {
+            return Err(AgentStartFailure::startup(CODEX_REVIEW_UNAVAILABLE));
+        }
         let cli_dir = lucidos_cli_dir();
         if cli_dir.is_none() {
-            if args.read_only_review || crate::runtime::is_packaged() {
+            if crate::runtime::is_packaged() {
                 return Err("The Lucidos CLI is required for coding-agent \
                     permission/question tools but was not found alongside the engine \
                     (expected LUCIDOS_CLI_BIN or a sibling `lucidos` binary)"
@@ -123,57 +125,24 @@ impl AgentRuntime for CodexRuntime {
                  (build with `cargo build -p lucidos-cli`)"
             );
         }
-        if !args.read_only_review {
-            ensure_workspace_bin_symlink(args.worktree_path, cli_dir);
-        }
-        let sandbox_writable_roots = if args.read_only_review {
-            Vec::new()
-        } else {
-            sandbox_writable_roots(args.worktree_path, args.workspace_path).await
-        };
+        ensure_workspace_bin_symlink(args.worktree_path, cli_dir);
+        let sandbox_writable_roots =
+            sandbox_writable_roots(args.worktree_path, args.workspace_path).await;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let protocol =
             codex_protocol_from_env(std::env::var("LUCIDOS_CODEX_PROTOCOL").ok().as_deref());
-        let review_state = if args.read_only_review {
-            Some(
-                prepare_review_state(&args)
-                    .await
-                    .map_err(AgentStartFailure::startup)?,
-            )
-        } else {
-            None
-        };
-        let sandbox = match (&review_state, protocol) {
-            (Some(private), _) => args
-                .sandbox
-                .for_review(private)
-                .await
-                .map_err(AgentStartFailure::startup)?,
-            (None, CodexProtocol::AppServer) => args.sandbox.clone(),
+        let sandbox = match protocol {
+            CodexProtocol::AppServer => args.sandbox.clone(),
             // INVARIANT: No card channel, so the allowlist is the only write guard.
-            (None, CodexProtocol::Exec) => args.sandbox.writes_only_under(&confined_write_roots(
+            CodexProtocol::Exec => args.sandbox.writes_only_under(&confined_write_roots(
                 args.worktree_path,
                 &sandbox_writable_roots,
                 codex_home(args.user_env_vars, home.as_deref()),
             )),
         };
 
-        let (mut env, mut env_removed) = baked_lucidos_env(&args, cli_dir, &sandbox);
-        if let Some(private) = &review_state {
-            isolate_review_env(
-                private.path(),
-                args.review_openai_api_key,
-                &mut env,
-                &mut env_removed,
-            )?;
-        }
-        let review_output_schema = review_state
-            .as_ref()
-            .filter(|_| protocol == CodexProtocol::Exec)
-            .map(write_review_output_schema)
-            .transpose()?;
-        let login_shell =
-            !args.read_only_review && sandbox.ps_shim_dir(args.workspace_path, cli_dir).is_none();
+        let (env, env_removed) = baked_lucidos_env(&args, cli_dir, &sandbox);
+        let login_shell = sandbox.ps_shim_dir(args.workspace_path, cli_dir).is_none();
         let agent_run = args.agent_run.clone();
 
         if let Some(path) = args.binary_override {
@@ -192,14 +161,12 @@ impl AgentRuntime for CodexRuntime {
             reasoning_effort: args.reasoning_effort.map(str::to_string),
             sandbox_writable_roots,
             sandbox,
-            read_only_review: args.read_only_review,
-            review_output_schema,
             login_shell,
             env,
             env_removed,
         };
 
-        if protocol == CodexProtocol::Exec || config.read_only_review {
+        if protocol == CodexProtocol::Exec {
             require_command_hook_release(&config).await?;
         }
 
@@ -208,11 +175,7 @@ impl AgentRuntime for CodexRuntime {
         let (control_tx, control_rx) = mpsc::unbounded_channel::<ControlRequest>();
         let (withdraw_tx, withdraw_rx) = mpsc::unbounded_channel::<WithdrawRequest>();
 
-        // A new isolated profile cannot resume a previous process's Codex state.
-        let resume_session_id = args
-            .resume_session_id
-            .filter(|_| review_state.is_none())
-            .map(str::to_string);
+        let resume_session_id = args.resume_session_id.map(str::to_string);
         let permission_rx = match protocol {
             CodexProtocol::AppServer => {
                 let (permission_tx, permission_rx) = mpsc::unbounded_channel();
@@ -229,13 +192,8 @@ impl AgentRuntime for CodexRuntime {
                     )
                     .await;
                     agent_run.finish(GROUP_TEARDOWN_GRACE).await;
-                    drop(review_state);
                 });
-                if args.read_only_review {
-                    None
-                } else {
-                    Some(permission_rx)
-                }
+                Some(permission_rx)
             }
             CodexProtocol::Exec => {
                 tokio::spawn(async move {
@@ -250,7 +208,6 @@ impl AgentRuntime for CodexRuntime {
                     )
                     .await;
                     agent_run.finish(GROUP_TEARDOWN_GRACE).await;
-                    drop(review_state);
                 });
                 None
             }
@@ -362,80 +319,8 @@ fn codex_home(user_env_vars: &[(String, String)], home: Option<&Path>) -> Option
         .or_else(|| home.map(|home| home.join(".codex")))
 }
 
-async fn prepare_review_state(args: &SpawnArgs<'_>) -> std::io::Result<tempfile::TempDir> {
-    let private = Sandbox::prepare_review_tempdir(
-        "lucidos-codex-review-",
-        args.workspace_path,
-        args.worktree_path,
-    )
-    .await?;
-    let root = private.path().canonicalize()?;
-    for child in ["home", "profile", "scratch"] {
-        std::fs::create_dir(root.join(child))?;
-    }
-    Ok(private)
-}
-
-fn write_review_output_schema(private: &tempfile::TempDir) -> std::io::Result<PathBuf> {
-    let path = private.path().canonicalize()?.join("verdict-schema.json");
-    std::fs::write(
-        &path,
-        crate::engine::review_verdict::REVIEW_FINDINGS_SCHEMA_JSON,
-    )
-    .map_err(|error| {
-        std::io::Error::other(format!("Could not write Codex review schema: {error}"))
-    })?;
-    Ok(path)
-}
-
-fn isolate_review_env(
-    root: &Path,
-    api_key: Option<&str>,
-    env: &mut Vec<(OsString, OsString)>,
-    removed: &mut Vec<OsString>,
-) -> std::io::Result<()> {
-    let api_key = api_key
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(OsString::from)
-        .ok_or_else(|| {
-            std::io::Error::other(
-                "Codex review requires an OpenAI API key (stored OpenAI credential, OPENAI_API_KEY, or Codex CLI apikey login). It does not reuse a shared ChatGPT Codex sign-in.",
-            )
-        })?;
-    let root = root.canonicalize()?;
-    env.retain(|(name, _)| name != "OPENAI_API_KEY");
-    env.push(("OPENAI_API_KEY".into(), api_key));
-    for (name, value) in [
-        ("HOME", root.join("home")),
-        ("CODEX_HOME", root.join("profile")),
-        ("XDG_CONFIG_HOME", root.join("home/.config")),
-        ("XDG_CACHE_HOME", root.join("home/.cache")),
-        ("XDG_DATA_HOME", root.join("home/.local/share")),
-        ("XDG_STATE_HOME", root.join("home/.local/state")),
-        ("TMPDIR", root.join("scratch")),
-        ("TMP", root.join("scratch")),
-        ("TEMP", root.join("scratch")),
-        ("SHELL", PathBuf::from("/bin/bash")),
-    ] {
-        env.retain(|(key, _)| key != name);
-        env.push((name.into(), value.into_os_string()));
-    }
-    for name in ["CODEX_API_KEY", "BASH_ENV", "ENV", "RIPGREP_CONFIG_PATH"] {
-        env.retain(|(key, _)| key != name);
-        removed.push(name.into());
-    }
-    Ok(())
-}
-
 pub(super) fn codex_sandbox_mode(config: &CodexConfig) -> &'static str {
-    if config.read_only_review {
-        if config.sandbox.is_strict_review() {
-            "danger-full-access"
-        } else {
-            "read-only"
-        }
-    } else if config.sandbox.is_active() {
+    if config.sandbox.is_active() {
         "danger-full-access"
     } else {
         "workspace-write"
@@ -443,9 +328,7 @@ pub(super) fn codex_sandbox_mode(config: &CodexConfig) -> &'static str {
 }
 
 pub(super) fn codex_approval_policy(config: &CodexConfig) -> &'static str {
-    if config.read_only_review {
-        "never"
-    } else if config.sandbox.is_active() {
+    if config.sandbox.is_active() {
         "untrusted"
     } else {
         "on-request"
@@ -488,19 +371,8 @@ async fn require_command_hook_release(config: &CodexConfig) -> std::io::Result<(
         &mut command,
     )
     .await;
-    let supported = if config.read_only_review {
-        version.as_deref().is_some_and(|version| {
-            semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 172, 0))
-        })
-    } else {
-        version.as_deref().is_some_and(supports_exec_command_hook)
-    };
-    if supported {
+    if version.as_deref().is_some_and(supports_exec_command_hook) {
         Ok(())
-    } else if config.read_only_review {
-        Err(std::io::Error::other(
-            "Codex review requires version 0.172.0 or later for its read-only tool policy.",
-        ))
     } else {
         Err(std::io::Error::other(
             "Codex exec requires version 0.170.0 or later for standing denies. Update Codex or use the app-server protocol.",
@@ -508,80 +380,15 @@ async fn require_command_hook_release(config: &CodexConfig) -> std::io::Result<(
     }
 }
 
-// Both startup config and app-server thread config need these overrides;
-// the session's features table otherwise replaces the startup table.
-pub(super) const DISABLED_REVIEW_FEATURES: &[&str] = &[
-    "shell_snapshot",
-    "unified_exec_tty",
-    "plugins",
-    "apps",
-    "multi_agent",
-    "multi_agent_v2",
-    "code_mode",
-    "default_mode_request_user_input",
-    "goals",
-    "skill_mcp_dependency_install",
-    "image_generation",
-    "browser_use",
-    "computer_use",
-];
-
-pub(super) fn configure_review_process(cmd: &mut SandboxedCommand, config: &CodexConfig) {
-    // These are startup overrides, not turn overrides: the checkout must not
-    // get to install hooks, MCP servers, shell startup code, or approval rules.
-    let cwd = serde_json::Value::from(config.worktree_path.to_string_lossy());
-    cmd.arg("-c").arg(format!(
-        "projects={{ {cwd} = {{ trust_level = \"untrusted\" }} }}"
-    ));
-    let endpoint = crate::llm::openai_wire::OPENAI_DEFAULT_BASE_URL;
-    cmd.arg("-c").arg(format!(
-        "model_providers.lucidos_review.base_url={endpoint:?}"
-    ));
-    for flag in [
-        "model_provider=\"lucidos_review\"",
-        "model_providers.lucidos_review.name=\"OpenAI API review\"",
-        "model_providers.lucidos_review.env_key=\"OPENAI_API_KEY\"",
-        "project_root_markers=[]",
-        "cli_auth_credentials_store=\"file\"",
-        "allow_login_shell=false",
-        "web_search=\"disabled\"",
-    ] {
-        cmd.arg("-c").arg(flag);
-    }
-    let shell_env: Vec<_> = [
-        "HOME", "PATH", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG", "LC_*",
-    ]
-    .into_iter()
-    .chain(
-        crate::runtime::spawn_env::REVIEW_GIT_ENV
-            .iter()
-            .map(|(name, _)| *name),
-    )
-    .collect();
-    cmd.arg("-c").arg(format!(
-        "shell_environment_policy.include_only={}",
-        serde_json::json!(shell_env)
-    ));
-    for feature in DISABLED_REVIEW_FEATURES {
-        cmd.arg("-c").arg(format!("features.{feature}=false"));
-    }
-}
-
 fn supports_exec_command_hook(version: &str) -> bool {
     semver::Version::parse(version).is_ok_and(|version| version >= semver::Version::new(0, 170, 0))
 }
 
-pub(super) fn command_hook_matcher(review: bool) -> &'static str {
-    if review {
-        "*"
-    } else {
-        "Bash"
-    }
-}
+pub(super) const COMMAND_HOOK_MATCHER: &str = "Bash";
 
-pub(super) fn command_deny_hooks(review: bool) -> serde_json::Value {
+pub(super) fn command_deny_hooks() -> serde_json::Value {
     crate::codex_side_question::trusted_pre_tool_hook(
-        command_hook_matcher(review),
+        COMMAND_HOOK_MATCHER,
         serde_json::json!({
             "type": "command", "command": COMMAND_DENY_HOOK, "async": false, "timeout": 10,
         }),
@@ -603,8 +410,8 @@ fn build_codex_turn_command(
 ) -> std::io::Result<SandboxedCommand> {
     let mut cmd = config.sandbox.command(&config.codex_bin)?;
     cmd.arg("exec").arg("--json");
-    let hooks = command_deny_hooks(config.read_only_review);
-    let matcher = command_hook_matcher(config.read_only_review);
+    let hooks = command_deny_hooks();
+    let matcher = COMMAND_HOOK_MATCHER;
     let key = crate::codex_side_question::GUARD_KEY;
     let hash = &hooks["state"][key]["trusted_hash"];
     let hook_command = serde_json::Value::from(COMMAND_DENY_HOOK);
@@ -628,19 +435,8 @@ fn build_codex_turn_command(
     if !config.login_shell {
         cmd.arg("-c").arg("allow_login_shell=false");
     }
-    if config.read_only_review {
-        let schema = config.review_output_schema.as_deref().ok_or_else(|| {
-            std::io::Error::other("Codex exec review requires a prepared output schema.")
-        })?;
-        cmd.arg("--ignore-user-config")
-            .arg("--ignore-rules")
-            .arg("--output-schema")
-            .arg(schema);
-        configure_review_process(&mut cmd, config);
-    } else {
-        for flag in lucidos_mcp_server_config_overrides(&config.env) {
-            cmd.arg("-c").arg(flag);
-        }
+    for flag in lucidos_mcp_server_config_overrides(&config.env) {
+        cmd.arg("-c").arg(flag);
     }
     for root in &config.sandbox_writable_roots {
         cmd.arg("--add-dir").arg(root);

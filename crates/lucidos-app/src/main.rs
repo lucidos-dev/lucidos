@@ -1,6 +1,7 @@
 use lucidos_app::LaunchRole;
 
 fn main() {
+    lucidos_app::install_crypto_provider();
     match lucidos_app::launch_role(std::env::args_os()) {
         LaunchRole::Version => println!("{}", lucidos_app::version_line()),
         LaunchRole::Service => std::process::exit(lucidos_app::run_service()),

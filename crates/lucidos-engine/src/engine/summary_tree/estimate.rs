@@ -47,9 +47,7 @@ use super::store::{ready_window_sql, THREAD_IN_SCOPE_SQL};
 use super::workspace_log::{sql_list, WORKSPACE_LEAF_EVENT_TYPES};
 use super::{NODE_BYTES, READY_DAYS};
 use crate::engine::LucidosEngine;
-use crate::llm::model_registry::{
-    provider_kind_for, resolve_route, ModelRegistry, ProviderKind, RouteEntry,
-};
+use crate::llm::model_registry::{resolve_route, ModelRegistry, ProviderKind, RouteEntry};
 use crate::llm::reasoning::clamp_effort;
 use crate::llm::{ServiceTier, EFFORT_LADDER};
 
@@ -462,8 +460,8 @@ pub(crate) fn estimate(
         turn_calls: SEED_CALLS_PER_TURN,
         costs: COMPACTOR_MODELS
             .iter()
-            .map(|model| {
-                let route = route_for(registry, model.id, configured);
+            .filter_map(|model| {
+                let route = route_for(registry, model.id, configured)?;
                 let backfill_tier =
                     serves_flex(route.provider, model.id).then_some(ServiceTier::Flex);
                 let by_effort = EFFORT_LADDER
@@ -493,19 +491,23 @@ pub(crate) fn estimate(
                         }
                     })
                     .collect();
-                ModelCost {
+                Some(ModelCost {
                     model: model.id.to_string(),
                     by_effort,
-                }
+                })
             })
             .collect(),
     }
 }
 
-fn route_for(registry: &ModelRegistry, model: &str, configured: &[ProviderKind]) -> RouteEntry {
+fn route_for(
+    registry: &ModelRegistry,
+    model: &str,
+    configured: &[ProviderKind],
+) -> Option<RouteEntry> {
     resolve_route(registry, model, None, |kind| configured.contains(&kind))
         .or_else(|_| resolve_route(registry, model, None, |_| true))
-        .unwrap_or_else(|_| RouteEntry::new(provider_kind_for(registry, model), model))
+        .ok()
 }
 
 fn priced_work(

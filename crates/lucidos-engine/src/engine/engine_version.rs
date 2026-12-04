@@ -585,16 +585,26 @@ impl PendingCommitsCache {
     }
 }
 
-/// Memoized ancestry verdict for the on-disk binary (see
+/// How a DIFFERENT on-disk engine binary relates to the running one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskRelation {
+    /// On-disk commit is a strict ancestor of the running commit (downgrade).
+    Older,
+    /// Clean builds on different commits with no restart-requiring files
+    /// changed between them (e.g. a peer workspace rebuilt HEAD after a
+    /// frontend-only commit).
+    NoEngineChange,
+    /// A genuine upgrade (or indeterminate, which fails safe to upgrade).
+    Upgrade,
+}
+
+/// Memoized upgrade relation for the on-disk binary (see
 /// [`LucidosEngine::disk_binary_is_upgrade`]). Keyed by the on-disk build id
 /// alone, because the RUNNING id is a compile-time constant.
-/// `is_strict_ancestor` is the cached
-/// `git merge-base --is-ancestor <disk> <running>` answer; `None` means git
-/// could not tell.
 #[derive(Default)]
 pub struct DiskDirectionCache {
     disk_id: Option<String>,
-    is_strict_ancestor: Option<bool>,
+    relation: Option<DiskRelation>,
 }
 
 /// The variable that pins an engine to the build it runs. Only
@@ -1156,6 +1166,18 @@ impl LucidosEngine {
         self.disk_id_is_upgrade(disk.as_deref()).await
     }
 
+    /// Whether the on-disk binary has an engine upgrade over the running one,
+    /// without the [`VersionTracking::PinnedToBuild`] announcement gate.
+    /// Frontend refresh uses this so a pinned engine still vetoes a dirty peer
+    /// binary at the same commit.
+    pub(crate) async fn disk_binary_has_engine_upgrade(&self) -> bool {
+        if crate::runtime::is_packaged() {
+            return false;
+        }
+        let disk = self.engine_disk_build_id().await;
+        self.disk_id_has_engine_upgrade(disk.as_deref()).await
+    }
+
     /// [`Self::disk_binary_is_upgrade`] for an on-disk id the caller already
     /// read. `version_status` then reports the id and the verdict from ONE
     /// read, so they cannot straddle an mtime change and disagree.
@@ -1163,6 +1185,10 @@ impl LucidosEngine {
         if !self.newer_version_visible() {
             return false;
         }
+        self.disk_id_has_engine_upgrade(disk).await
+    }
+
+    async fn disk_id_has_engine_upgrade(&self, disk: Option<&str>) -> bool {
         let Some(disk) = disk else {
             return false; // packaged or unreadable: nothing to switch onto
         };
@@ -1172,38 +1198,28 @@ impl LucidosEngine {
         disk_upgrade_verdict(
             Some(disk),
             crate::build_identity().id,
-            self.disk_is_older(disk).await,
+            self.disk_relation(disk).await,
         )
     }
 
-    /// Cached `git merge-base --is-ancestor <disk-commit> <running-commit>`.
-    /// `Some(true)` means the on-disk binary is provably OLDER, and `None` means
-    /// git could not tell. Logs the downgrade case once per distinct on-disk
-    /// build id, so a downgrade is diagnosable from the engine log.
-    async fn disk_is_older(&self, disk_id: &str) -> Option<bool> {
+    /// Cached relation between `disk_id` and the running engine's build id.
+    /// Rejects both downgrades (on-disk commit is a strict ancestor) and
+    /// clean-tree peer rebuilds where no restart-requiring file changed
+    /// between the two commits. Logs the downgrade case once per distinct
+    /// on-disk build id, so a downgrade is diagnosable from the engine log.
+    async fn disk_relation(&self, disk_id: &str) -> DiskRelation {
         {
             let cache = self.disk_direction_cache.lock().unwrap();
             if cache.disk_id.as_deref() == Some(disk_id) {
-                return cache.is_strict_ancestor;
-            }
-        }
-        let verdict = match (
-            build_id_commit(disk_id),
-            build_id_commit(crate::build_identity().id),
-        ) {
-            (Some(disk_commit), Some(running_commit)) if disk_commit != running_commit => {
-                match crate::paths::repo_root() {
-                    Ok(root) => commit_is_strict_ancestor(&root, disk_commit, running_commit).await,
-                    Err(_) => None,
+                if let Some(relation) = cache.relation {
+                    return relation;
                 }
             }
-            // Same commit, differing only in the uncommitted-diff suffix. A
-            // rebuilt dirty tree is a real update, not an older commit.
-            (Some(_), Some(_)) => Some(false),
-            // A `src-…` or empty id on either side: no commit to compare.
-            _ => None,
-        };
-        if verdict == Some(true) {
+        }
+        let root = crate::paths::repo_root().ok();
+        let relation =
+            probe_disk_relation(root.as_deref(), disk_id, crate::build_identity().id).await;
+        if relation == DiskRelation::Older {
             crate::log_legacy!(
                 "[Rebuild] on-disk engine binary ({}) is OLDER than the running engine ({}): \
                  not offering a downgrade as a new version. Something rebuilt an earlier checkout \
@@ -1214,8 +1230,8 @@ impl LucidosEngine {
         }
         let mut cache = self.disk_direction_cache.lock().unwrap();
         cache.disk_id = Some(disk_id.to_string());
-        cache.is_strict_ancestor = verdict;
-        verdict
+        cache.relation = Some(relation);
+        relation
     }
 
     /// Whether the engine SOURCE is behind HEAD by a restart-requiring change.
@@ -1897,6 +1913,14 @@ impl BuildHost for LucidosEngine {
         finished
     }
 
+    async fn final_build_state(&self, state: BuildState) -> BuildState {
+        if matches!(state, BuildState::Ready { .. }) {
+            settle_ready_state(state, self.disk_binary_has_engine_upgrade().await)
+        } else {
+            state
+        }
+    }
+
     /// A success is judged by the binary it published, which the build
     /// script's late snapshot may have moved past `built_head`.
     async fn covers_head(&self, finished: &FinishedBuild) -> bool {
@@ -2137,9 +2161,10 @@ pub(crate) async fn no_restart_between(
     to: &str,
     root: &std::path::Path,
 ) -> Option<bool> {
-    let out = crate::engine::git_ops::git_cmd(&["diff", "--name-only", from, to], root)
-        .await
-        .ok()?;
+    let out =
+        crate::engine::git_ops::git_cmd(&["diff", "--no-renames", "--name-only", from, to], root)
+            .await
+            .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2150,6 +2175,18 @@ pub(crate) async fn no_restart_between(
         .map(str::to_string)
         .collect();
     Some(!crate::engine::git_ops::files_require_restart(&files))
+}
+
+/// Settle a `Ready` build state back to `Idle` when the published binary has
+/// no engine upgrade. A manual rebuild on a frontend-only commit would
+/// otherwise strand `build_state` in `Ready` with no Switch offered and block
+/// later frontend refreshes.
+fn settle_ready_state(state: BuildState, disk_has_upgrade: bool) -> BuildState {
+    if matches!(state, BuildState::Ready { .. }) && !disk_has_upgrade {
+        BuildState::Idle
+    } else {
+        state
+    }
 }
 
 /// Whether this binary still serves the engine source at HEAD: no file
@@ -2293,20 +2330,60 @@ fn group_commit_subjects<'a>(subjects: impl IntoIterator<Item = &'a str>) -> Pen
     )
 }
 
-/// Is the on-disk binary a genuine upgrade, given its id, the running id, and
-/// the ancestry answer? `Some(true)` means the disk commit is provably older,
-/// and `None` means git could not tell.
+/// Is `id` a clean commit build id (no `-<diffhash>` dirty suffix, not
+/// `src-…`, not empty)?
+fn is_clean_commit_id(id: &str) -> bool {
+    build_id_commit(id) == Some(id)
+}
+
+/// Probe how a different on-disk build id relates to the running one.
 ///
-/// An upgrade is a readable, DIFFERENT id that is not provably older.
-/// Indeterminate ancestry keeps the plain difference test, because stranding
-/// the user on an old engine with no Switch is the worse failure.
-fn disk_upgrade_verdict(
-    disk_id: Option<&str>,
+/// - If the disk commit is a strict ancestor of the running commit, it is
+///   [`DiskRelation::Older`] (downgrade).
+/// - Clean builds on different commits with no restart-requiring diff return
+///   [`DiskRelation::NoEngineChange`]. This reuses [`no_restart_between`] so a
+///   peer rebuild after a frontend-only commit offers no Switch.
+/// - Dirty builds (`<sha>-<diffhash>`), same-commit rebuilds, and indeterminate
+///   git answers fall back to [`DiskRelation::Upgrade`] so a real update is
+///   never missed.
+async fn probe_disk_relation(
+    root: Option<&std::path::Path>,
+    disk_id: &str,
     running_id: &str,
-    disk_is_strict_ancestor: Option<bool>,
-) -> bool {
+) -> DiskRelation {
+    let (Some(disk_commit), Some(running_commit)) =
+        (build_id_commit(disk_id), build_id_commit(running_id))
+    else {
+        return DiskRelation::Upgrade;
+    };
+    if disk_commit == running_commit {
+        return DiskRelation::Upgrade;
+    }
+    let Some(root) = root else {
+        return DiskRelation::Upgrade;
+    };
+    if commit_is_strict_ancestor(root, disk_commit, running_commit).await == Some(true) {
+        return DiskRelation::Older;
+    }
+    if is_clean_commit_id(disk_id)
+        && is_clean_commit_id(running_id)
+        && no_restart_between(running_commit, disk_commit, root).await == Some(true)
+    {
+        return DiskRelation::NoEngineChange;
+    }
+    DiskRelation::Upgrade
+}
+
+/// Is the on-disk binary a genuine upgrade, given its id, the running id, and
+/// its probed [`DiskRelation`]?
+///
+/// An upgrade is a readable, DIFFERENT id that is neither provably older nor
+/// identical in restart-requiring engine source. Indeterminate probes return
+/// [`DiskRelation::Upgrade`], because stranding the user on an old engine
+/// with no Switch is the worse failure.
+fn disk_upgrade_verdict(disk_id: Option<&str>, running_id: &str, relation: DiskRelation) -> bool {
     match disk_id {
-        Some(disk) => disk != running_id && disk_is_strict_ancestor != Some(true),
+        Some(disk) => disk != running_id && relation == DiskRelation::Upgrade,
         None => false,
     }
 }
@@ -2315,10 +2392,9 @@ fn disk_upgrade_verdict(
 /// --is-ancestor` plus the two being different commits. `None` when git cannot
 /// answer, so callers can tell "provably older" from "don't know".
 ///
-/// The gateway carries a hand-synced copy of this, and of [`build_id_commit`]
-/// and [`disk_upgrade_verdict`], in `crates/lucidos-gateway/src/build_id.rs`.
-/// ADR 0014 keeps that crate free of any dependency on the engine, so **keep
-/// the two in step**.
+/// The gateway carries a hand-synced copy of this and of [`build_id_commit`] in
+/// `crates/lucidos-gateway/src/build_id.rs`. ADR 0014 keeps that crate free of
+/// any dependency on the engine, so **keep the two in step**.
 ///
 /// Takes `root` rather than resolving it internally so the tests can drive it
 /// against a throwaway repo.
@@ -2447,9 +2523,10 @@ mod tests {
         build_covers_commit, build_id_commit, classify_build_failure, classify_commit_subject,
         classify_pending_commits, commit_is_strict_ancestor, compatible_served_commit,
         disk_upgrade_verdict, group_commit_subjects, newer_version_visible, no_restart_between,
-        open_teardown, pending_commits_since, queued_behind, snapshot_since, source_state_word,
-        stash_first_restart_actor, unrecognized_build_failure, wants_pending_commits, BuildFailure,
-        BuildState, CommitGroupKind, QueuedBuild, VersionTracking, BUILD_FAILURE_SUMMARY_CAP,
+        open_teardown, pending_commits_since, probe_disk_relation, queued_behind,
+        settle_ready_state, snapshot_since, source_state_word, stash_first_restart_actor,
+        unrecognized_build_failure, wants_pending_commits, BuildFailure, BuildState,
+        CommitGroupKind, DiskRelation, QueuedBuild, VersionTracking, BUILD_FAILURE_SUMMARY_CAP,
         COMMIT_GROUP_ORDER, PENDING_COMMIT_DESCRIPTION_CAP, UNLABELLED_HOLDER,
     };
     use crate::engine::thread_events::MessageOrigin;
@@ -3429,39 +3506,189 @@ ERROR: pinned port for workspace '/Users/me/workspaces/dev' is occupied: vite 51
         }
     }
 
-    /// A DIFFERENT on-disk binary is an update only when it is not provably
-    /// OLDER. Everything indeterminate keeps the plain difference test, so this
-    /// can only remove a false positive.
+    /// A DIFFERENT on-disk binary is an update only when it is neither provably
+    /// OLDER nor identical in restart-requiring engine source. Everything
+    /// indeterminate maps to [`DiskRelation::Upgrade`], so this can only remove
+    /// false positives.
     #[test]
     fn disk_upgrade_verdict_offers_only_a_step_forward() {
         // The downgrade: disk `71c8d39b1` is an ancestor of running `aa7075ee2`.
         assert!(
-            !disk_upgrade_verdict(Some("71c8d39b1"), "aa7075ee2", Some(true)),
+            !disk_upgrade_verdict(Some("71c8d39b1"), "aa7075ee2", DiskRelation::Older),
             "an older on-disk binary is a DOWNGRADE and must not be offered"
         );
-        // The normal case: a newer binary was built (not an ancestor).
+        // Peer rebuilt HEAD after a frontend/docs/test-only commit: no engine
+        // change between running and disk, so no Switch is warranted.
+        assert!(
+            !disk_upgrade_verdict(Some("bb1122334"), "aa7075ee2", DiskRelation::NoEngineChange),
+            "a peer rebuild with no restart-requiring change must not be offered"
+        );
+        // The normal case: a newer binary with engine changes was built.
         assert!(disk_upgrade_verdict(
             Some("bb1122334"),
             "aa7075ee2",
-            Some(false)
+            DiskRelation::Upgrade
         ));
-        // Same id: nothing to switch onto, whatever git says.
+        // Same id: nothing to switch onto, whatever the relation says.
         assert!(!disk_upgrade_verdict(
             Some("aa7075ee2"),
             "aa7075ee2",
-            Some(false)
+            DiskRelation::Upgrade
         ));
         // Unreadable disk id (packaged, mid-rewrite): no update.
-        assert!(!disk_upgrade_verdict(None, "aa7075ee2", None));
-        // Indeterminate ancestry falls back to "different is an update", so a
-        // real one is never MISSED.
-        assert!(disk_upgrade_verdict(Some("cc9988776"), "aa7075ee2", None));
+        assert!(!disk_upgrade_verdict(
+            None,
+            "aa7075ee2",
+            DiskRelation::Upgrade
+        ));
         // Same commit, different uncommitted diff: a real rebuild.
         assert!(disk_upgrade_verdict(
             Some("aa7075ee2-0badc0ffee123456"),
             "aa7075ee2",
-            Some(false)
+            DiskRelation::Upgrade
         ));
+    }
+
+    /// Reproduces the multi-workspace false restart notice. Workspace A runs a
+    /// clean build, a frontend-only commit lands, and peer workspace B rebuilds
+    /// HEAD. Workspace A must see `NoEngineChange` (no Switch). A Rust change
+    /// or dirty rebuild stays `Upgrade`, and an older commit stays `Older`.
+    #[tokio::test]
+    async fn probe_disk_relation_ignores_non_restart_rebuilds_and_keeps_real_upgrades() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git runs in the test environment");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        std::fs::create_dir_all(dir.join("crates/lucidos-engine/src")).unwrap();
+        std::fs::create_dir_all(dir.join("crates/lucidos-app/src")).unwrap();
+        std::fs::write(dir.join("crates/lucidos-engine/src/lib.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(
+            dir.join("crates/lucidos-app/src/main.ts"),
+            "export const v = 1;\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = git(&["rev-parse", "--short", "HEAD"]);
+
+        // Frontend-only commit (no restart-requiring files).
+        std::fs::write(
+            dir.join("crates/lucidos-app/src/main.ts"),
+            "export const v = 2;\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "fix(chat): frontend only"]);
+        let frontend_only = git(&["rev-parse", "--short", "HEAD"]);
+
+        // Engine Rust commit (requires restart).
+        std::fs::write(
+            dir.join("crates/lucidos-engine/src/lib.rs"),
+            "fn a() { 1; }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "fix(engine): rust change"]);
+        let engine_change = git(&["rev-parse", "--short", "HEAD"]);
+
+        assert_eq!(
+            probe_disk_relation(Some(&dir), &frontend_only, &base).await,
+            DiskRelation::NoEngineChange,
+            "a clean peer rebuild after a frontend-only commit must not offer a Switch"
+        );
+        assert_eq!(
+            probe_disk_relation(Some(&dir), &engine_change, &base).await,
+            DiskRelation::Upgrade,
+            "a binary that includes a Rust change must offer a Switch"
+        );
+        assert_eq!(
+            probe_disk_relation(Some(&dir), &base, &frontend_only).await,
+            DiskRelation::Older,
+            "an older binary is still a downgrade"
+        );
+        // Dirty build on the frontend-only commit has uncommitted engine edits
+        // that `git diff` cannot see, so it must remain an Upgrade.
+        let dirty_frontend = format!("{frontend_only}-0badc0ffee123456");
+        assert_eq!(
+            probe_disk_relation(Some(&dir), &dirty_frontend, &base).await,
+            DiskRelation::Upgrade,
+            "a dirty on-disk build cannot be skipped via clean-commit diff"
+        );
+        // Dirty running engine vs clean frontend-only disk build must also
+        // stay an Upgrade (the running engine has uncommitted edits).
+        let dirty_base = format!("{base}-0badc0ffee123456");
+        assert_eq!(
+            probe_disk_relation(Some(&dir), &frontend_only, &dirty_base).await,
+            DiskRelation::Upgrade,
+            "a dirty running engine cannot skip a clean on-disk build via commit diff"
+        );
+        // Unknown commit or missing repo root fails safe to Upgrade.
+        assert_eq!(
+            probe_disk_relation(Some(&dir), "deadbeef99", &base).await,
+            DiskRelation::Upgrade
+        );
+        assert_eq!(
+            probe_disk_relation(None, &frontend_only, &base).await,
+            DiskRelation::Upgrade
+        );
+
+        // Moving a restart-requiring file into an ignored path must still
+        // count as an engine change (--no-renames exposes the deleted source).
+        std::fs::create_dir_all(dir.join("migrations")).unwrap();
+        std::fs::write(
+            dir.join("migrations/001_init.sql"),
+            "CREATE TABLE t (id INT);\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "add migration"]);
+        let with_migration = git(&["rev-parse", "--short", "HEAD"]);
+
+        std::fs::create_dir_all(dir.join("docs/archive")).unwrap();
+        std::fs::rename(
+            dir.join("migrations/001_init.sql"),
+            dir.join("docs/archive/001_init.sql"),
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "archive migration"]);
+        let archived_migration = git(&["rev-parse", "--short", "HEAD"]);
+
+        assert_eq!(
+            probe_disk_relation(Some(&dir), &archived_migration, &with_migration).await,
+            DiskRelation::Upgrade,
+            "moving a migration to docs/ must still trigger a Switch"
+        );
+    }
+
+    #[test]
+    fn settle_ready_state_clears_equivalent_rebuild_without_hiding_real_ones() {
+        assert_eq!(
+            settle_ready_state(BuildState::ready_from(Some("head1".into())), false),
+            BuildState::Idle
+        );
+        assert!(matches!(
+            settle_ready_state(BuildState::ready_from(Some("head1".into())), true),
+            BuildState::Ready { .. }
+        ));
+        let failed = BuildState::failed_with(BuildFailure::plain("boom".into()));
+        assert_eq!(settle_ready_state(failed.clone(), false), failed);
     }
 
     /// The real git probe behind the direction check, against a throwaway repo:

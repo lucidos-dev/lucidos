@@ -309,9 +309,12 @@ export type BillingAttribution =
       source: BillingEvidenceSource;
     };
 
-/** Opaque kebab-case tag naming the driver mechanism that produced a
- *  [`BillingAttribution`], or `"unavailable"` when none was observed. */
-export type BillingEvidenceSource = string;
+export type BillingEvidenceSource =
+  | 'codex-account'
+  | 'claude-initialize'
+  | 'pi-model-route'
+  | 'unavailable'
+  | 'unknown';
 
 export type BillingMode =
   | 'token-metered'
@@ -327,7 +330,15 @@ export type BillingProvider =
   | 'anthropic-subscription'
   | 'openai'
   | 'chatgpt-plan'
-  | 'github-copilot';
+  | 'github-copilot'
+  | 'openrouter'
+  | 'xai'
+  | 'opencode-free'
+  | 'local'
+  | 'typesafe'
+  | 'cloudflare-workers-ai'
+  | 'system-one-custom'
+  | 'google-ai';
 
 /** Why a waiting thread gets no keep-alive. */
 export type CacheKeepAliveNotKeptReason =
@@ -1273,6 +1284,18 @@ export interface ProviderError {
   detail?: string;
 }
 
+export type ProviderKind =
+  | 'vertex'
+  | 'anthropic'
+  | 'openai'
+  | 'openrouter'
+  | 'xai'
+  | 'opencode-free'
+  | 'local'
+  | 'claude-gateway'
+  | 'chatgpt-plan'
+  | 'github-copilot';
+
 export interface QuestionOption {
   id: string;
   label: string;
@@ -1294,6 +1317,9 @@ export interface RecalledMemory {
   src_created_at: string;
   source: MemorySource;
 }
+
+/** The observed billing provider, or `unknown` when the evidence is inconclusive. */
+export type RecordedProvider = BillingProvider | UnknownRecordedProvider;
 
 /** INVARIANT: Initial restored composer, inserted only when its fresh destination is absent.
  *  The generation fences requests delayed across another workspace restore. */
@@ -1401,12 +1427,21 @@ export type SpawnVerdict =
   /** An unattested caller started the calling thread. */
   | { kind: 'unattested' };
 
+export type SpendCapFallback =
+  | 'Provider'
+  | 'Coding agent'
+  | 'Claude Code'
+  | 'Codex'
+  | 'Pi';
+
 /** INVARIANT: A failed-turn notice; coding-agent notices never start engine holds. */
 export interface SpendCapNotice {
-  provider: string;
+  provider: SpendCapSource;
   resets_at: string | null;
   message: string;
 }
+
+export type SpendCapSource = ProviderKind | SpendCapFallback;
 
 /** One pending change held by a sub-thread of the thread a
  *  `ChildThreadCompleted` reports on: any descendant, not the thread itself.
@@ -1498,6 +1533,9 @@ export type TurnEndStatus =
   | 'interrupted'
   | 'failed'
   | 'synthesized';
+
+export type UnknownRecordedProvider =
+  | 'unknown';
 
 export type UnproposedReason =
   | 'plan_missing'
@@ -1696,12 +1734,9 @@ export type ThreadEvent =
       duration_ms?: number;
       stable_prefix_fingerprint?: string;
       served_model?: string;
-      /** INVARIANT: The backend the router chose or the coding agent reported
-       *  (`claude-gateway`, `vertex`, ...). Coding-agent calls use `unknown`
-       *  when unresolved; `CodingAgentBillingObserved` preserves why.
-       *  Absent on older captures without provider attribution. Gateway
-       *  telemetry selects engine-owned producers as well as this field. */
-      provider?: string;
+      /** INVARIANT: The billing provider proved by the route or process. An unresolved
+       *  call records `unknown`. Historical captures can omit the field. */
+      provider?: RecordedProvider;
       /** INVARIANT: The caller ran in a CLI process that owns its telemetry. Engine
        *  exporters must leave this capture to that process. Defaults false
        *  for older captures; producer-based exclusions still apply. */
@@ -1742,7 +1777,7 @@ export type ThreadEvent =
       type: 'ModelCallFailed';
       model: string;
       purpose?: ContextPurpose;
-      provider?: string;
+      provider?: RecordedProvider;
       reasoning_effort?: string;
       duration_ms: number;
       attempts: number;

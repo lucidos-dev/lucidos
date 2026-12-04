@@ -227,6 +227,7 @@ fn serves_this_gateway(url: &str) -> bool {
         return false;
     };
     let Ok(client) = reqwest::blocking::Client::builder()
+        .use_rustls_tls()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(SERVE_IDENTITY_TIMEOUT)

@@ -60,6 +60,7 @@ pub async fn probe(origin: &str) -> ProbeVerdict {
 
 async fn fetch_health(origin: &str) -> HealthAnswer {
     let client = match reqwest::Client::builder()
+        .use_rustls_tls()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)

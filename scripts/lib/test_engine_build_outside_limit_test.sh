@@ -26,7 +26,7 @@ scan() { # <script>
     local script="$1" build run
     build="$(grep -nE '^[[:space:]]+cargo test --locked --no-run ' "$script" | head -1 | cut -d: -f1)"
     # shellcheck disable=SC2016 # a grep pattern: the dollar signs are the text matched
-    run="$(grep -nE '^"\$SLOT" --label "engine tests" -- "\$\{LIMIT\[@\]\}"' "$script" | head -1 | cut -d: -f1)"
+    run="$(grep -nE '^[[:space:]]*"\$SLOT" --label "engine tests" -- "\$\{LIMIT\[@\]\}"' "$script" | head -1 | cut -d: -f1)"
     if [ -z "$build" ]; then
         echo "no --no-run build, so compile time counts against the run limit"
     elif [ -z "$run" ]; then
