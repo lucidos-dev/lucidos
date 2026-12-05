@@ -1,0 +1,21 @@
+{
+  "run_id": "20261205-110720-0043",
+  "coverage": false,
+  "suites": [
+    "browser"
+  ],
+  "api_args": [],
+  "browser": {
+    "projects": [
+      "chromium",
+      "mobile"
+    ],
+    "specs": [
+      "threads-header-filter-transitions-all.spec.ts"
+    ],
+    "pw_args": [
+      "--repeat-each",
+      "2"
+    ]
+  }
+}

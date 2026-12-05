@@ -1,0 +1,21 @@
+[
+  {"value": "gemini-4-argon", "label": "Gemini 4 Argon", "description": "Fast Gemini 4"},
+  {"value": "gemini-4-carbon", "label": "Gemini 4 Carbon", "description": "Balanced Gemini 4"},
+  {"value": "gemini-4-neon", "label": "Gemini 4 Neon", "description": "Latest Gemini 4 flagship"},
+  {"value": "gemini-3.8-flash", "label": "Gemini 3.8 Flash", "description": "Fast, low-cost Gemini"},
+  {"value": "claude-fable-5-2", "label": "Fable 5.2", "description": "Most capable Claude"},
+  {"value": "claude-opus-5-5", "label": "Opus 5.5", "description": "Strongest Opus for coding"},
+  {"value": "claude-sonnet-5-5", "label": "Sonnet 5.5", "description": "Balanced Claude for everyday coding"},
+  {"value": "claude-haiku-5-5", "label": "Haiku 5.5", "description": "Fastest, lowest-cost Claude"},
+  {"value": "gpt-6.2-sol", "label": "GPT-6.2 Sol", "description": "Latest GPT flagship"},
+  {"value": "gpt-6.2-astra", "label": "GPT-6.2 Astra", "description": "Largest GPT-6.2"},
+  {"value": "gpt-6.1-sol", "label": "GPT-6.1 Sol", "description": "Previous GPT flagship"},
+  {"value": "gpt-6-astra", "label": "GPT-6 Astra", "description": "Largest GPT-6"},
+  {"value": "gpt-6-luna", "label": "GPT-6 Luna", "description": "Fast, low-cost GPT-6"},
+  {"value": "gpt-5.3-codex", "label": "GPT-5.3 Codex", "description": "Coding-focused GPT"},
+  {"value": "grok-4.6", "label": "Grok 4.6", "description": "Latest Grok"},
+  {"value": "grok-4.5", "label": "Grok 4.5", "description": "Previous Grok"},
+  {"value": "z-ai/glm-5.2", "label": "GLM 5.2", "description": "OpenRouter GLM flagship"},
+  {"value": "x-preview-f-free", "label": "Ox Alpha (free)", "description": "OpenCode free tier"},
+  {"value": "laguna-s-2.1-free", "label": "Laguna S 2.1 (free)", "description": "OpenCode free tier"}
+]
